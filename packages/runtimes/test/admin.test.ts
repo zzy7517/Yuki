@@ -1,6 +1,8 @@
-import type { Runtime } from "@botiverse/oar";
 import { describe, expect, it, vi } from "vitest";
 import { RuntimeAdmin } from "../src/admin";
+import type { Registry } from "../src/offer";
+
+type Runtime = ReturnType<Registry["list"]>[number];
 
 const calls = vi.hoisted(() => ({
   close: vi.fn(),

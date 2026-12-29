@@ -23,7 +23,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { RawEvent } from "@botiverse/oar";
+import type { RawEvent } from "./world";
 import type {
   AgentResults,
   ConversationResults,

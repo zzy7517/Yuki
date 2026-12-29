@@ -6,11 +6,6 @@
  */
 import { expectPresent } from "../../../test/expect-present";
 import type {
-  AccountUsageSnapshot,
-  AccountUsageWindow,
-  Runtime,
-} from "@botiverse/oar";
-import type {
   MachineView,
   SubscriptionMachine,
   SubscriptionReading,
@@ -31,7 +26,22 @@ import {
   subscriptionReadingOf,
   type SourceAnswer,
 } from "../src/subscription/reading";
-import { CLAUDE, registryOf, section, until, World } from "./world";
+import {
+  CLAUDE,
+  registryOf,
+  section,
+  until,
+  World,
+  type Runtime,
+} from "./world";
+
+type AccountUsageSnapshot = Awaited<
+  ReturnType<NonNullable<Runtime["accountUsage"]>>
+>;
+type AccountUsageWindow = Extract<
+  AccountUsageSnapshot,
+  { readonly kind: "available" }
+>["windows"][number];
 
 const NOW = Date.parse("2026-11-20T10:00:00.000Z");
 const HOUR = 3_600_000;

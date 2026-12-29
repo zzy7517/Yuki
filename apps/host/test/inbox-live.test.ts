@@ -18,7 +18,7 @@ import {
   type WebSocketLike,
   type WireState,
 } from "@yuki/client-transport";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

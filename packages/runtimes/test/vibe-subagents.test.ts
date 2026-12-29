@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { vibeTaskViews } from "@botiverse/oar/community";
+import { vibeTaskViews } from "../../../apps/host/test/fixtures/oar-free-testing";
 
 const listStart = {
   sessionUpdate: "tool_call",

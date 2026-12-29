@@ -6,7 +6,7 @@
  *   without disturbing the Global Leader, and falls back to the Global Leader once Task A closes.
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 import type {
   BoardTaskDetail,
   InboxItemView,

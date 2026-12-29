@@ -10,7 +10,7 @@ import {
   TASK_OUTPUT_REFRESH_MS,
 } from "@yuki/client-contracts";
 
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";

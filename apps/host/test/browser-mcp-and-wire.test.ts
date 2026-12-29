@@ -12,12 +12,9 @@
  */
 import { expectPresent } from "../../../test/expect-present";
 import {
-  defaultRuntimes,
-  type McpServer,
-  type Runtime,
-  type SessionOptions,
-} from "@botiverse/oar";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+  ANTIGRAVITY_REFUSED_SESSION_OPTIONS,
+  type ScriptedTurn,
+} from "./fixtures/oar-free-testing";
 import { discoverChromeExecutable } from "@yuki/browser-engine";
 import {
   BROWSER_DEFAULT_VIEWPORT,
@@ -30,7 +27,11 @@ import {
   type TaskWorkspaceBrowserListResult,
   type WorkspaceBrowserEvent,
 } from "@yuki/client-contracts";
-import { YUKI_BROWSER_MCP_NAME, YUKI_MCP_BRIDGE_NAME } from "@yuki/runtimes";
+import {
+  YUKI_BROWSER_MCP_NAME,
+  YUKI_MCP_BRIDGE_NAME,
+  type McpServer,
+} from "@yuki/runtimes";
 import {
   mkdirSync,
   mkdtempSync,
@@ -44,7 +45,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { BROWSER_MCP_TOOL_NAMES, browserMcpTools } from "../src/mcp/browser";
-import { registryOf, runtimeOf, until, World } from "./world";
+import {
+  registryOf,
+  runtimeOf,
+  until,
+  World,
+  type Runtime,
+  type SessionOptions,
+} from "./world";
 
 interface McpCallResult {
   content: { type: string; text?: string; data?: string; mimeType?: string }[];
@@ -320,8 +328,7 @@ describe("yuki-browser MCP permission boundaries and Wire capability advertiseme
 
   it("bridges yuki-browser over credential-free stdio on Antigravity ordinary chats while keeping Antigravity Leaders browser-free", async () => {
     root = mkdtempSync(join(tmpdir(), "yuki-browser-agy-"));
-    const realRefused =
-      defaultRuntimes.get("antigravity")?.refusedSessionOptions ?? {};
+    const realRefused = ANTIGRAVITY_REFUSED_SESSION_OPTIONS;
     const seen = new Map<string, readonly McpServer[]>();
 
     const agyTokens = ["AGY_CHAT", "AGY_LEADER"];

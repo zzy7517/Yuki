@@ -11,8 +11,8 @@ import type {
   RawEventObserver,
   Session,
   SessionEdge,
-  TokenTotals,
-} from "@botiverse/oar";
+} from "./world";
+import type { TokenTotals } from "@yuki/runtimes";
 import {
   type AgentMessage,
   type AssistantMessage,

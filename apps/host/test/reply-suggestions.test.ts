@@ -1,4 +1,3 @@
-import type { Runtime, SessionOptions } from "@botiverse/oar";
 import { expect, it } from "vitest";
 import {
   registryOf,
@@ -7,6 +6,8 @@ import {
   until,
   WAITING as waitForAbort,
   World,
+  type Runtime,
+  type SessionOptions,
 } from "./world";
 
 async function exchange(world: World, conversationId: string, text: string) {

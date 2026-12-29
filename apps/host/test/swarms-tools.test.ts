@@ -7,7 +7,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
 import type { ServerFrame } from "@yuki/client-wire-proto";
 import { createWire } from "@yuki/host-core/pipe/wire-service";
 import { isRecord, parseJson } from "@yuki/json";

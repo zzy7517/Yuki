@@ -4,13 +4,12 @@
  * spending, and never a hand-typed name written over.
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { Runtime, SessionOptions } from "@botiverse/oar";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 import type {
   ChatNamingSettings,
   ConversationResults,
   ConversationUsage,
 } from "@yuki/client-contracts";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { describe, expect, it } from "vitest";
 import type { Settings } from "../src/settings";
 import { inboundText, type ChannelMark } from "../src/channels/mark";
@@ -23,6 +22,8 @@ import {
   until,
   type Turn,
   World,
+  type Runtime,
+  type SessionOptions,
 } from "./world";
 
 /** What a tidy is asked, as the runtime sees it: the prompt a title is asked for with. */

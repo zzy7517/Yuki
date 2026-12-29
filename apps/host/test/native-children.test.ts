@@ -1,7 +1,10 @@
 import { expectPresent } from "../../../test/expect-present";
 import { it, expect } from "vitest";
-import { antigravityTaskViews, type EventBody } from "@botiverse/oar";
-import { vibeTaskViews } from "@botiverse/oar/community";
+import {
+  antigravityTaskViews,
+  vibeTaskViews,
+} from "./fixtures/oar-free-testing";
+import type { EventBody } from "./world";
 import { NativeChildren } from "../src/sessions/native-children";
 
 function fixture() {

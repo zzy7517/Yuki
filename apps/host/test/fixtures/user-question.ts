@@ -1,4 +1,5 @@
-import type { Event, Session, UserQuestionAnswer } from "@botiverse/oar";
+import type { UserQuestionAnswer } from "@yuki/runtimes";
+import type { Event, Session } from "../world";
 
 export const SHIP = {
   request: {
@@ -17,8 +18,10 @@ export const SHIP = {
 };
 
 /** The session, plus a way for its script to ask the host one question. */
-export function hostQuestions(session: Session): {
-  session: Session;
+export function hostQuestions<T extends Session>(
+  session: T,
+): {
+  session: T;
   ask: (body: unknown) => Promise<UserQuestionAnswer>;
 } {
   const observers = new Set<(event: Event) => void>();

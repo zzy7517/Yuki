@@ -1,11 +1,6 @@
 import { expectPresent } from "../../../test/expect-present";
-import type {
-  Event,
-  Runtime,
-  Session,
-  UserQuestionAnswer,
-} from "@botiverse/oar";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import type { UserQuestionAnswer } from "@yuki/runtimes";
+import { scriptedRuntime } from "./fixtures/oar-free-testing";
 import type { ConversationResults } from "@yuki/client-contracts";
 import { assert, describe, expect, it, vi } from "vitest";
 import { Agents } from "../src/agents";
@@ -14,7 +9,15 @@ import { Engine } from "../src/conversations/engine";
 import { Machines } from "../src/machines";
 import { Projects } from "../src/projects";
 import { SHIP } from "./fixtures/user-question";
-import { World, registryOf, runtimeOf, until } from "./world";
+import {
+  World,
+  registryOf,
+  runtimeOf,
+  until,
+  type Event,
+  type Runtime,
+  type Session,
+} from "./world";
 
 function firstReply(send: ConversationResults["send"]): string {
   const reply = send.replies[0];

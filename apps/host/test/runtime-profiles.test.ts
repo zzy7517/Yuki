@@ -1,7 +1,6 @@
 import { expectPresent } from "../../../test/expect-present";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
-import type { Runtime, SessionOptions } from "@botiverse/oar";
 import type {
   AgentResults,
   RuntimeProfileResults,
@@ -17,6 +16,8 @@ import {
   section,
   until,
   World,
+  type Runtime,
+  type SessionOptions,
 } from "./world";
 
 describe("runtime account profiles", () => {

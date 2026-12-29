@@ -18,8 +18,7 @@
  */
 import { sqlNumber, sqlText, rowOf } from "@yuki/host-core/store";
 import { expectPresent } from "../../../test/expect-present";
-import type { Runtime } from "@botiverse/oar";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 import type {
   BoardTaskDetail,
   ProjectView,
@@ -32,7 +31,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { SharedReports } from "../src/tasks/shared-reports";
 import { until } from "./client";
 import { toolsOf } from "./tools";
-import { World, registryOf, runtimeOf } from "./world";
+import { World, registryOf, runtimeOf, type Runtime } from "./world";
 
 /* ---------------------------------------------------------------- the model */
 

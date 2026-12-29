@@ -1,10 +1,5 @@
 import { expectPresent } from "../../../test/expect-present";
-import type {
-  AvailableInstallation,
-  InventoryResult,
-  RawEvent,
-  Runtime,
-} from "@botiverse/oar";
+import type { AvailableInstallation } from "@yuki/runtimes";
 import type { ConversationResults, RuntimeList } from "@yuki/client-contracts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,7 +7,15 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { readSlash } from "../src/conversations/inventory";
 import { sessionCommands } from "../src/sessions/commands";
-import { puppet, registryOf, World, type Say } from "./world";
+import {
+  puppet,
+  registryOf,
+  World,
+  type InventoryResult,
+  type Say,
+  type RawEvent,
+  type Runtime,
+} from "./world";
 
 const tempDirs: string[] = [];
 afterEach(() => {

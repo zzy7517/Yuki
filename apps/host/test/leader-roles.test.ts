@@ -16,8 +16,6 @@
  */
 import { sqlNullableText, sqlText, rowOf } from "@yuki/host-core/store";
 import { expectPresent } from "../../../test/expect-present";
-import type { Runtime, SessionOptions } from "@botiverse/oar";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   ConversationResults,
   ProjectView,
@@ -29,7 +27,15 @@ import { join } from "node:path";
 import { afterEach, assert, describe, expect, it } from "vitest";
 import { section, until } from "./client";
 import { toolsOf } from "./tools";
-import { World, refused, registryOf, runtimeOf } from "./world";
+import {
+  World,
+  refused,
+  registryOf,
+  runtimeOf,
+  type Runtime,
+  type ScriptedTurn,
+  type SessionOptions,
+} from "./world";
 
 /**
  * A model that does what it is told.

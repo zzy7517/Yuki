@@ -5,13 +5,8 @@
  * runtime that refuses an option at open names it, and the open is tried again without it.
  */
 import { expectPresent } from "../../../test/expect-present";
-import {
-  UnsupportedOptionError,
-  type ResumedSessionOptions,
-  type Runtime,
-  type SessionOptions,
-} from "@botiverse/oar";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import { UnsupportedOptionError } from "@botiverse/oar";
+import { scriptedRuntime } from "./fixtures/oar-free-testing";
 import {
   AGENT_RUNTIMES,
   type AgentResults,
@@ -19,7 +14,15 @@ import {
 } from "@yuki/client-contracts";
 import { offered } from "@yuki/runtimes";
 import { describe, expect, it } from "vitest";
-import { registryOf, runtimeOf, World, type Turn } from "./world";
+import {
+  registryOf,
+  runtimeOf,
+  World,
+  type Turn,
+  type ResumedSessionOptions,
+  type Runtime,
+  type SessionOptions,
+} from "./world";
 
 /** The agent's words, as the host gives them to a session it opens. */
 const INSTRUCTIONS = "Be brief.";

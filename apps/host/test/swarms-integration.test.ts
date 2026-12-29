@@ -4,7 +4,10 @@
  * -> `Tasks` -> `SwarmService` -> `yuki` MCP server stack with isolated temp directories and
  * scripted runtimes (never `~/.yuki`).
  */
-import { type ScriptedTurn, scriptedRuntime } from "@botiverse/oar/testing";
+import {
+  type ScriptedTurn,
+  scriptedRuntime,
+} from "./fixtures/oar-free-testing";
 import {
   type BoardTaskDetail,
   type ConversationResults,

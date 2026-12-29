@@ -3,7 +3,6 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Event } from "@botiverse/oar";
 import {
   isGenerativeUiTool,
   isRenderUiTool,
@@ -37,7 +36,7 @@ import type {
 } from "../src/plugins/types";
 import { Args } from "@yuki/host-core/wire";
 import { MEMORY_LOG_PLUGIN_ID } from "../src/plugins/memory-log";
-import { registryOf, runtimeOf, until, World } from "./world";
+import { registryOf, runtimeOf, until, World, type Event } from "./world";
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));

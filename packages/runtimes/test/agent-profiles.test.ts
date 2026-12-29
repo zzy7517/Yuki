@@ -12,8 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Runtime, SessionOptions } from "@botiverse/oar";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import { scriptedRuntime } from "../../../apps/host/test/fixtures/oar-free-testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   accountUsageOf,
@@ -23,9 +22,13 @@ import {
   canonicalizeProfileHomePath,
   ProfileRemovedError,
   ProfileStorageError,
+  type Registry,
   RuntimeAdmin,
   syncAgentProfileSharedAssets,
 } from "../src";
+
+type Runtime = ReturnType<Registry["list"]>[number];
+type SessionOptions = Parameters<Runtime["session"]>[1];
 
 const dirs: string[] = [];
 async function scratchDir(prefix: string): Promise<string> {

@@ -15,7 +15,7 @@
  *    and automatic node eviction + managed Chromium teardown on toggle-off or socket drop.
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { HostTool, HostToolResult } from "@botiverse/oar";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
 import {
   BrowserEngine,
   type CdpSocket,

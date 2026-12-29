@@ -1,4 +1,5 @@
-import type { HostTool, ServedMcpTools } from "@botiverse/oar/mcp";
+import type { HostTool } from "@yuki/runtimes";
+import type { ServedMcpTools } from "./fixtures/oar-free-testing";
 import { expect, it, vi } from "vitest";
 import { SessionToolServers } from "../src/tasks/session-tools";
 

@@ -3,9 +3,10 @@
  * ids), and a sentence for everything that is not on the list.
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { Runtime } from "@botiverse/oar";
 import { describe, expect, it } from "vitest";
-import { RUNTIME_UNNAMED, offered } from "../src/offer";
+import { RUNTIME_UNNAMED, offered, type Registry } from "../src/offer";
+
+type Runtime = ReturnType<Registry["list"]>[number];
 
 /** A runtime of a test's: a brand a page knows, and a probe that says whether it is installed. */
 function runtime(

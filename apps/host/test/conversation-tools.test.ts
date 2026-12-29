@@ -11,7 +11,7 @@ import type {
   BoardTaskView,
   TaskDraftData,
 } from "@yuki/client-contracts";
-import type { HostTool } from "@botiverse/oar";
+import type { HostTool } from "@yuki/runtimes";
 import { describe, expect, it, vi } from "vitest";
 import { TaskProposals } from "../src/tasks/proposals";
 import type { AgentRecord } from "../src/agents";

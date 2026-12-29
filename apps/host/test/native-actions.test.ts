@@ -1,10 +1,16 @@
 import { expectPresent } from "../../../test/expect-present";
 import { readFileSync, statSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import type { Runtime, SessionOptions } from "@botiverse/oar";
 import { describe, expect, it } from "vitest";
 import { structuredRequest } from "../src/sessions/structured";
-import { World, registryOf, runtimeOf, puppet } from "./world";
+import {
+  World,
+  registryOf,
+  runtimeOf,
+  puppet,
+  type Runtime,
+  type SessionOptions,
+} from "./world";
 
 const objectSchema = {
   type: "object",

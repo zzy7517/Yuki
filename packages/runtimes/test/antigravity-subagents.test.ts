@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { antigravityTaskViews } from "@botiverse/oar";
+import { antigravityTaskViews } from "../../../apps/host/test/fixtures/oar-free-testing";
 
 const invokeStart = {
   sessionUpdate: "tool_call",

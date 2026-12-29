@@ -4,7 +4,6 @@
  */
 import { sqlText, rowOf, sqlNullableText } from "@yuki/host-core/store";
 import { expectPresent } from "../../../test/expect-present";
-import type { Runtime } from "@botiverse/oar";
 import type {
   ChannelResults,
   ConversationInfo,
@@ -30,7 +29,15 @@ import { describeConversation } from "../src/conversations/scope";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { section, until } from "./client";
 import { toolsOf } from "./tools";
-import { CLAUDE, World, gated, refused, registryOf, runtimeOf } from "./world";
+import {
+  CLAUDE,
+  World,
+  gated,
+  refused,
+  registryOf,
+  runtimeOf,
+  type Runtime,
+} from "./world";
 
 const folder = (prefix = "yuki-ufc-") => mkdtempSync(join(tmpdir(), prefix));
 

@@ -18,8 +18,8 @@
  */
 import { sqlText } from "@yuki/host-core/store";
 import { expectPresent } from "../../../test/expect-present";
-import type { Runtime, UserQuestionAnswer } from "@botiverse/oar";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import type { UserQuestionAnswer } from "@yuki/runtimes";
+import { scriptedRuntime } from "./fixtures/oar-free-testing";
 import type {
   ChannelResults,
   ChannelView,
@@ -38,7 +38,15 @@ import { platforms } from "../src/channels/platforms";
 import { fakePlatform } from "./channel-fake";
 import { section, until } from "./client";
 import { SHIP, hostQuestions } from "./fixtures/user-question";
-import { CLAUDE, World, gated, refused, registryOf, runtimeOf } from "./world";
+import {
+  CLAUDE,
+  World,
+  gated,
+  refused,
+  registryOf,
+  runtimeOf,
+  type Runtime,
+} from "./world";
 
 /** A directory outside the host's own, for a second project or a second place to work. */
 const folder = () => mkdtempSync(join(tmpdir(), "yuki-leader-"));
@@ -109,11 +117,11 @@ function questioning() {
   const {
     fork: _fork,
     userQuestions: _questions,
-    ...refused
+    ...restRefused
   } = inner.refusedSessionOptions ?? {};
   const runtime: Runtime = {
     ...inner,
-    refusedSessionOptions: refused,
+    refusedSessionOptions: restRefused,
     session: async (installation, sessionOptions, context) => {
       const session = await inner.session(
         installation,

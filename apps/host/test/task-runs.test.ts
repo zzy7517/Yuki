@@ -14,12 +14,12 @@ import * as workspace from "../src/tasks/workspace";
  * its session was opened with — and the repository, its worktrees and its branches are real.
  */
 import { SHIP, hostQuestions } from "./fixtures/user-question";
+import { SessionNotFoundError } from "@botiverse/oar";
+import type { UserQuestionAnswer } from "@yuki/runtimes";
 import {
-  SessionNotFoundError,
-  type Runtime,
-  type UserQuestionAnswer,
-} from "@botiverse/oar";
-import { type ScriptedTurn, scriptedRuntime } from "@botiverse/oar/testing";
+  type ScriptedTurn,
+  scriptedRuntime,
+} from "./fixtures/oar-free-testing";
 
 import type {
   AgentResults,
@@ -72,6 +72,7 @@ import {
   registryOf,
   runtimeOf,
   type WorldOptions,
+  type Runtime,
 } from "./world";
 
 /* ---------------------------------------------------------------- a model that works a task */
@@ -9383,11 +9384,11 @@ describe("a task's question to the user", () => {
       await finishes("Shipped.")(turn, tools);
     });
     const base = claude(ada.turn);
-    const { userQuestions: _questions, ...refused } =
+    const { userQuestions: _questions, ...restRefused } =
       base.refusedSessionOptions ?? {};
     const runtime: Runtime = {
       ...base,
-      refusedSessionOptions: refused,
+      refusedSessionOptions: restRefused,
       session: async (installation, options, context) => {
         const wrapped = hostQuestions(
           await base.session(installation, options, context),

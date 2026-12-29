@@ -1,6 +1,5 @@
 import { expect, it } from "vitest";
-import type { Runtime } from "@botiverse/oar";
-import { World, registryOf, runtimeOf } from "./world";
+import { World, registryOf, runtimeOf, type Runtime } from "./world";
 import { validRecording } from "@yuki/runtimes";
 
 const wav = Buffer.from(

@@ -1,9 +1,15 @@
 import { expectPresent } from "../../../test/expect-present";
 import { describe, expect, it, vi } from "vitest";
-import type { RawEvent } from "@botiverse/oar";
 import { sessionTitle } from "../src/sessions/title";
 import { cleanSessionTitle } from "../src/conversations/naming";
-import { puppet, registryOf, until, World, type Say } from "./world";
+import {
+  puppet,
+  registryOf,
+  until,
+  World,
+  type Say,
+  type RawEvent,
+} from "./world";
 
 function frame(
   type: string,

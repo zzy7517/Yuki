@@ -4,7 +4,7 @@
  */
 import { sqlText, rowOf } from "@yuki/host-core/store";
 import { expectPresent } from "../../../test/expect-present";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 import {
   statusEntry,
   type BoardTaskDetail,

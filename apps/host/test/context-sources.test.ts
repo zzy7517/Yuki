@@ -3,8 +3,8 @@
  * caching, and SSH remote `session.contextBreakdown` RPC + legacy fallback & error unwrapping.
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { ContextBreakdown, Runtime } from "@botiverse/oar";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import type { ContextBreakdown } from "@yuki/runtimes";
+import { scriptedRuntime } from "./fixtures/oar-free-testing";
 import type {
   AgentResults,
   SessionBreakdownResult,
@@ -14,7 +14,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { RemoteProgram } from "../src/ssh/remote";
 import type { ThinRuntime } from "../src/ssh/thin-runtime";
 import { RemoteRuntimes } from "../src/ssh/runtimes";
-import { registryOf, runtimeOf, section, until, World } from "./world";
+import {
+  registryOf,
+  runtimeOf,
+  section,
+  until,
+  World,
+  type Runtime,
+} from "./world";
 
 const SAMPLE_BREAKDOWN: ContextBreakdown = {
   tokens: 42_000,

@@ -5,7 +5,7 @@
  * woken agent is told (`conversations/briefing.ts`).
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { Event } from "@botiverse/oar";
+import type { Event } from "./world";
 import {
   type AgentMessage,
   type AssistantMessage,

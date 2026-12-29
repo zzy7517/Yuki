@@ -8,8 +8,8 @@
  * ordinary free chats, and Worker task sessions are completely untouched).
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type { HostTool, HostToolResult } from "@yuki/runtimes";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 import type {
   ConversationResults,
   ProjectView,

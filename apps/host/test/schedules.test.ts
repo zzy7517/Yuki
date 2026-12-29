@@ -16,13 +16,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
-  Event,
-  EventObserver,
-  Runtime,
-  Session,
-  SessionOptions,
-} from "@botiverse/oar";
-import type {
   InboxItemView,
   RemoteScheduleRun,
   ScheduleResults,
@@ -52,7 +45,17 @@ import {
 } from "../src/work-in-flight";
 import { TaskInbox } from "../src/tasks/inbox";
 import { section, until } from "./client";
-import { CLAUDE, World, registryOf, runtimeOf } from "./world";
+import {
+  CLAUDE,
+  World,
+  registryOf,
+  runtimeOf,
+  type Event,
+  type EventObserver,
+  type Runtime,
+  type Session,
+  type SessionOptions,
+} from "./world";
 
 const dirs: string[] = [];
 

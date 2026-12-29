@@ -1,4 +1,4 @@
-import type { HostToolResult } from "@botiverse/oar/mcp";
+import type { HostToolResult } from "@yuki/runtimes";
 import { discoverChromeExecutable } from "@yuki/browser-engine";
 import { mkdtempSync, rmSync } from "node:fs";
 import { once } from "node:events";

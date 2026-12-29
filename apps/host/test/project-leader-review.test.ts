@@ -31,13 +31,9 @@ import {
   sqlNullableText,
 } from "@yuki/host-core/store";
 import { expectPresent } from "../../../test/expect-present";
-import {
-  SessionNotFoundError,
-  type RawEvent,
-  type Runtime,
-} from "@botiverse/oar";
+import { SessionNotFoundError } from "@botiverse/oar";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 
-import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type { ProjectResults } from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
@@ -48,7 +44,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { until } from "./client";
 import { toolsOf } from "./tools";
-import { World, refused, registryOf, runtimeOf } from "./world";
+import {
+  World,
+  refused,
+  registryOf,
+  runtimeOf,
+  type RawEvent,
+  type Runtime,
+} from "./world";
 
 /* ---------------------------------------------------------------- the model */
 

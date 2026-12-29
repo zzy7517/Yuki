@@ -11,8 +11,7 @@
  *   runtimes lacking nativeSessionFile, and enforces remote machine scoping + offline fallbacks.
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { Runtime, Session } from "@botiverse/oar";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 import type {
   ConversationResults,
   ProjectView,
@@ -30,7 +29,13 @@ import {
 } from "../src/tasks/locate-session";
 import { until } from "./client";
 import { toolsOf } from "./tools";
-import { World, registryOf, runtimeOf } from "./world";
+import {
+  World,
+  registryOf,
+  runtimeOf,
+  type Runtime,
+  type Session,
+} from "./world";
 
 const SECRET_TRANSCRIPT = "PRIVATE-TRANSCRIPT-BODY-9f2c";
 

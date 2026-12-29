@@ -1,5 +1,5 @@
 import { expectPresent } from "../../../test/expect-present";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 import type { BoardTaskDetail, TaskResults } from "@yuki/client-contracts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";

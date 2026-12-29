@@ -4,16 +4,8 @@
  */
 import { expectPresent } from "../../../test/expect-present";
 import { SHIP, hostQuestions } from "./fixtures/user-question";
-import type {
-  GoalSetOptions,
-  ControlOutcome,
-  PromptOptions,
-  Runtime,
-  Session,
-  SessionOptions,
-  UserQuestionAnswer,
-} from "@botiverse/oar";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import type { GoalSetOptions, UserQuestionAnswer } from "@yuki/runtimes";
+import { scriptedRuntime } from "./fixtures/oar-free-testing";
 import type {
   ConversationResults,
   InteractionView,
@@ -36,6 +28,11 @@ import {
   type Turn,
   WAITING as waitForAbort,
   World,
+  type ControlOutcome,
+  type PromptOptions,
+  type Runtime,
+  type Session,
+  type SessionOptions,
 } from "./world";
 
 describe("a slash command", () => {

@@ -10,16 +10,16 @@ import { RemoteRuntimes } from "../src/ssh/runtimes";
 
 import { Ring } from "../../remote/src/daemon/records";
 import { remoteError } from "../../remote/src/daemon/errors";
+import type { AvailableInstallation } from "@yuki/runtimes";
 import {
-  type AvailableInstallation,
   ModelConfirmationError,
-  type RawEvent,
   ResumeCwdError,
   RuntimeFailureError,
   SessionNotFoundError,
   SessionUnavailableError,
   UnsupportedOptionError,
 } from "@botiverse/oar";
+import type { RawEvent } from "./world";
 
 it("accepts a replay starting at the daemon's first retained seq", async () => {
   const ring = new Ring(1);

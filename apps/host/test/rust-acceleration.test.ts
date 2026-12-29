@@ -1,10 +1,6 @@
 import { expectPresent } from "../../../test/expect-present";
-import {
-  UnsupportedOptionError,
-  type Runtime,
-  type SessionOptions,
-} from "@botiverse/oar";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import { UnsupportedOptionError } from "@botiverse/oar";
+import { scriptedRuntime } from "./fixtures/oar-free-testing";
 import type {
   AgentResults,
   BoardTaskDetail,
@@ -28,7 +24,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { registryOf, until, World } from "./world";
+import {
+  registryOf,
+  until,
+  World,
+  type Runtime,
+  type SessionOptions,
+} from "./world";
 import { usual, yard } from "./sshyard";
 
 async function sendTurn(

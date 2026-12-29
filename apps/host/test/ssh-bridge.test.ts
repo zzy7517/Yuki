@@ -5,7 +5,7 @@
  * MCP session of its own, since the one its predecessor opened went with it.
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { McpServer } from "@botiverse/oar";
+import type { McpServer } from "@yuki/runtimes";
 import { ErrorCode } from "@yuki/remote-protocol";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";

@@ -5,15 +5,10 @@
  * login). What a page reads from the host is what the tests read through this.
  */
 import { expectPresent } from "../../../test/expect-present";
-import type {
-  Event,
-  EventObserver,
-  RawEvent,
-  RawEventObserver,
-  Runtime,
-  Session,
-} from "@botiverse/oar";
-import { type ScriptedTurn, scriptedRuntime } from "@botiverse/oar/testing";
+import {
+  type ScriptedTurn,
+  scriptedRuntime,
+} from "./fixtures/oar-free-testing";
 import type {
   AgentResults,
   AgentView,
@@ -36,15 +31,42 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
-import { type Client, connect, section, until } from "./client";
+import { connect, section, until, type Client } from "./client";
 import { Projects } from "../src/projects";
 import { startHost, type Host, type HostOptions } from "../src/host";
 
+export type {
+  InventoryResult,
+  ScriptedTurn,
+} from "./fixtures/oar-free-testing";
+export { section, until } from "./client";
+export type { Client } from "./client";
+export type { MessageView } from "@yuki/client-contracts";
+
 export type Turn = (turn: ScriptedTurn) => void | Promise<void>;
 export type Registry = NonNullable<HostOptions["runtimes"]>;
+export type Runtime = ReturnType<Registry["list"]>[number];
+export type Session = Awaited<ReturnType<Runtime["session"]>>;
+export type SessionOptions = Parameters<Runtime["session"]>[1];
+export type RawEvent = ReturnType<Session["records"]>[number];
+export type RawEventObserver = Parameters<Session["rawEvents"]>[0];
+export type EventObserver = Parameters<Session["events"]>[0];
+export type Event = Parameters<EventObserver>[0];
+type OmitEnvelope<T> = T extends unknown
+  ? Omit<
+      T,
+      "sessionId" | "agentPath" | "spanId" | "seq" | "receivedAt" | "elided"
+    >
+  : never;
+export type EventBody = OmitEnvelope<Event>;
+export type ControlOutcome = Awaited<ReturnType<Session["prompt"]>>;
+export type PromptOptions = NonNullable<Parameters<Session["prompt"]>[1]>;
+export type SessionEdge = ReturnType<Session["graph"]>["edges"][number];
+export type ResumedSessionOptions = NonNullable<
+  Runtime["resumedSessionOptions"]
+>;
+export type UsageReport = Extract<Event, { readonly kind: "usage" }>["usage"];
 export type Send = ConversationArgs["send"];
-export { section, until };
-export type { Client, MessageView };
 
 /** A scripted runtime under a name the clients know, with the brand a page draws. */
 export function runtimeOf(id: string, turn: Turn, brand = id): Runtime {

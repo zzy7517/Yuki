@@ -10,7 +10,7 @@
  */
 import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import { scriptedRuntime } from "./fixtures/oar-free-testing";
 import { type HostOptions, startHost } from "../src/host";
 
 interface Facts {

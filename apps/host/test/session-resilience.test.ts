@@ -13,7 +13,7 @@
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import { scriptedRuntime } from "./fixtures/oar-free-testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { expectPresent } from "../../../test/expect-present";
 import { Fold } from "../src/sessions/fold";

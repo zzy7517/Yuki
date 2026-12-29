@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { CLAUDE, registryOf, World } from "./world";
+import { CLAUDE, registryOf, World, type Runtime } from "./world";
 import { RuntimeAdmin } from "@yuki/runtimes";
-import type { Runtime } from "@botiverse/oar";
 
 describe("runtime administration", () => {
   it("publishes account and plan usage, isolates reader failures and requires explicit confirmation", async () => {

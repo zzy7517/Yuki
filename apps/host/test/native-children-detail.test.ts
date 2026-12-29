@@ -13,8 +13,10 @@ import type {
   NativeChildView,
   TaskResults,
 } from "@yuki/client-contracts";
-import { antigravityTaskViews } from "@botiverse/oar";
-import { vibeTaskViews } from "@botiverse/oar/community";
+import {
+  antigravityTaskViews,
+  vibeTaskViews,
+} from "./fixtures/oar-free-testing";
 import { join } from "node:path";
 import { assert, describe, expect, it } from "vitest";
 import { section, until } from "./client";

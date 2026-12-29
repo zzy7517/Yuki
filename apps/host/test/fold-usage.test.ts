@@ -1,7 +1,8 @@
 import { expectPresent } from "../../../test/expect-present";
 import { restartingSessions } from "./fold-usage-sessions";
 import { describe, expect, it } from "vitest";
-import type { Event, TokenTotals, UsageReport } from "@botiverse/oar";
+import type { Event, UsageReport } from "./world";
+import type { TokenTotals } from "@yuki/runtimes";
 import type { AssistantMessage } from "@yuki/client-contracts";
 import { Fold } from "../src/sessions/fold";
 import {

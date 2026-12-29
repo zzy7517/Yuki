@@ -4,7 +4,7 @@
  * a runtime's model would be answered, not what the model says it did.
  */
 import type { TaskToolServer } from "../src/sessions";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 
 /** The host's tools of one session. */
 export interface Tools {

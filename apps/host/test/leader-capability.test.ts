@@ -9,11 +9,9 @@
  */
 import { expectPresent } from "../../../test/expect-present";
 import {
-  defaultRuntimes,
-  type Runtime,
-  type SessionOptions,
-} from "@botiverse/oar";
-import { createVibeRuntime } from "@botiverse/oar/community";
+  ANTIGRAVITY_REFUSED_SESSION_OPTIONS,
+  VIBE_REFUSED_SESSION_OPTIONS,
+} from "./fixtures/oar-free-testing";
 import type { AgentView, AgentRuntimeInfo } from "@yuki/client-contracts";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -27,7 +25,13 @@ import { applyMigrations, loadMigrations } from "../src/db";
 import { Machines } from "../src/machines";
 import { Projects } from "../src/projects";
 import { Store, sqlText, rowOf } from "@yuki/host-core/store";
-import { World, registryOf, runtimeOf } from "./world";
+import {
+  World,
+  registryOf,
+  runtimeOf,
+  type Runtime,
+  type SessionOptions,
+} from "./world";
 
 /** A model that says one thing and stops, keeping what it was asked. */
 function speaker(id: string) {
@@ -37,9 +41,9 @@ function speaker(id: string) {
       prompts.push(turn.input);
       turn.say(`${id} answers`);
     }),
-    // Mistral Vibe's own declaration, as oar's community runtime states it.
+    // Mistral Vibe's refusal declaration.
     ...(id === "vibe"
-      ? { refusedSessionOptions: createVibeRuntime().refusedSessionOptions }
+      ? { refusedSessionOptions: VIBE_REFUSED_SESSION_OPTIONS }
       : {}),
   };
   return { runtime, prompts };
@@ -293,8 +297,7 @@ describe("an agent says whether it can be a Leader", () => {
 
   it("opens local Antigravity as global Leader over a credential-free stdio MCP bridge and supports restricted oneshot", async () => {
     const opened: SessionOptions[] = [];
-    const realRefused =
-      defaultRuntimes.get("antigravity")?.refusedSessionOptions ?? {};
+    const realRefused = ANTIGRAVITY_REFUSED_SESSION_OPTIONS;
     expect(realRefused.disallowedTools).toBeDefined();
     expect(realRefused.mcpServerCredentials).toBeDefined();
 

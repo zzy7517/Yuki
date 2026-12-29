@@ -4,7 +4,7 @@
  */
 import { expectPresent } from "../../../test/expect-present";
 import type { CallFrame } from "@yuki/client-wire-proto";
-import type { McpServer } from "@botiverse/oar";
+import type { McpServer } from "@yuki/runtimes";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

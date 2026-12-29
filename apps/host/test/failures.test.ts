@@ -4,14 +4,10 @@
  */
 import { sqlNumber, rowOf } from "@yuki/host-core/store";
 import { expectPresent } from "../../../test/expect-present";
-import {
-  type CredentialProblem,
-  type FailureClass,
-  type Runtime,
-  SessionNotFoundError,
-} from "@botiverse/oar";
+import type { CredentialProblem, FailureClass } from "@yuki/runtimes";
+import { SessionNotFoundError } from "@botiverse/oar";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 
-import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type { AgentResults, ConversationResults } from "@yuki/client-contracts";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
@@ -28,6 +24,7 @@ import {
   refused,
   runtimeOf,
   type Say,
+  type Runtime,
 } from "./world";
 
 describe("a reply that could not run", () => {

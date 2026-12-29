@@ -10,7 +10,7 @@ import type {
   McpServerView,
   McpToolView,
 } from "@yuki/client-contracts";
-import type { McpServer } from "@botiverse/oar";
+import type { McpServer } from "@yuki/runtimes";
 import { PassThrough } from "node:stream";
 import {
   mkdirSync,

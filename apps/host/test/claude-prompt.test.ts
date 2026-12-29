@@ -1,4 +1,4 @@
-import type { Event, EventObserver, Session } from "@botiverse/oar";
+import type { Event, EventObserver, Session } from "./world";
 import { expect, it } from "vitest";
 import { promptEvents } from "../src/sessions/prompt-events";
 

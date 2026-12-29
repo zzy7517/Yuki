@@ -14,7 +14,7 @@
  * The model is a script; what its tools answer is read from the host.
  */
 import { expectPresent } from "../../../test/expect-present";
-import type { ScriptedTurn } from "@botiverse/oar/testing";
+import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 import type {
   BoardTaskDetail,
   ConversationResults,
