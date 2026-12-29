@@ -124,6 +124,85 @@ priv fn conv_mode_from_str(raw: str) -> ConvDeliveryMode {
     if raw == "queue" { .Queue } else { .Steer }
 }
 
+/// Append to the Host timeline in the caller's delivery transaction. A worker needs
+/// a queued reply for restart recovery. A task reserves its reply only after dispatch.
+pub fn conv_enqueue_system_tx(
+    db: SqliteDb, conversation: str, worker: Option<str>, text: str, data: str, now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let current = db.prepare(
+        "SELECT last_seq FROM conversation WHERE id=?1 AND
+         (?2 IS NULL OR ((direct_agent_id IS NULL OR direct_agent_id=?2)
+            AND EXISTS (SELECT 1 FROM agent WHERE id=?2 AND deleted_at IS NULL)));",
+    )?
+    defer current.finalize_quiet()
+    current.bind_text(1, conversation)?
+    match worker {
+        .Some(agent) => current.bind_text(2, agent)?,
+        .None => current.bind_null(2)?,
+    }
+    if current.step()? is .Done {
+        fail ServerError.Assertion { detail: "recipient unavailable" }
+    }
+    let seq = current.column_i64(0) + 1
+    let id = "system-$conversation-$seq"
+    let system = db.prepare(
+        "INSERT INTO message(id,conversation_id,seq,kind,author,text,data,created_at,updated_at)
+         VALUES (?1,?2,?3,'system','system',?4,?5,?6,?6);",
+    )?
+    defer system.finalize_quiet()
+    system.bind_text(1, id)?
+    system.bind_text(2, conversation)?
+    system.bind_i64(3, seq)?
+    system.bind_text(4, text)?
+    system.bind_text(5, data)?
+    system.bind_i64(6, now_ms)?
+    let _ = system.step()?
+
+    let queue = db.prepare(
+        "INSERT INTO conversation_input(conversation_id,message_id,reply_id) VALUES (?1,?2,?3);",
+    )?
+    defer queue.finalize_quiet()
+    queue.bind_text(1, conversation)?
+    queue.bind_text(2, id)?
+    let last_seq = seq
+    if worker is .Some(agent) {
+        let touch = db.prepare(
+            "INSERT INTO participant(conversation_id,agent_id,invited_at) VALUES (?1,?2,?3)
+             ON CONFLICT(conversation_id,agent_id) DO NOTHING;",
+        )?
+        defer touch.finalize_quiet()
+        touch.bind_text(1, conversation)?
+        touch.bind_text(2, agent)?
+        touch.bind_i64(3, now_ms)?
+        let _ = touch.step()?
+
+        last_seq += 1
+        let reply_id = "reply-$conversation-$last_seq"
+        let reply = db.prepare(
+            "INSERT INTO message(id,conversation_id,seq,kind,author,agent_id,status,root_message_id,reply_to_id,created_at,updated_at)
+             VALUES (?1,?2,?3,'message','agent',?4,'queued',?5,?5,?6,?6);",
+        )?
+        defer reply.finalize_quiet()
+        reply.bind_text(1, reply_id)?
+        reply.bind_text(2, conversation)?
+        reply.bind_i64(3, last_seq)?
+        reply.bind_text(4, agent)?
+        reply.bind_text(5, id)?
+        reply.bind_i64(6, now_ms)?
+        let _ = reply.step()?
+        queue.bind_text(3, reply_id)?
+    } else {
+        queue.bind_null(3)?
+    }
+    let _ = queue.step()?
+    let update = db.prepare("UPDATE conversation SET last_seq=?2, updated_at=?3 WHERE id=?1;")?
+    defer update.finalize_quiet()
+    update.bind_text(1, conversation)?
+    update.bind_i64(2, last_seq)?
+    update.bind_i64(3, now_ms)?
+    let _ = update.step()?
+}
+
 /// Initializes SQLite tables owned by T10 Conversations & Channels.
 pub fn conv_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     db.exec(

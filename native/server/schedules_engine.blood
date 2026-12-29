@@ -680,6 +680,7 @@ priv struct SchedHeldReservation {
     token: str
     is_delete: bool
     ids: Vec<str>
+    profile_id: Option<str>
     applied: bool
 }
 
@@ -799,11 +800,6 @@ pub fn SchedRemoteGuardState.prepare(
     }
     for k in 0..guard_ids.len() {
         let id = guard_ids[k]
-        for bi in 0..st.schedules.len() {
-            if st.schedules[bi].schedule_id == id && st.schedules[bi].owner_scope != req.scope {
-                return "unknown"
-            }
-        }
         if st.is_guarded(id) {
             return "busy"
         }
@@ -811,28 +807,47 @@ pub fn SchedRemoteGuardState.prepare(
             return "busy"
         }
     }
-    for ri in 0..st.pending_runs.len() {
-        let run = st.pending_runs[ri]
-        let linked = sched_vec_has(guard_ids.slice(0, guard_ids.len()), run.schedule_id)
-        let prof_match = sched_opt_str_eq(req.profile_id, run.profile_id)
-        if !linked && !prof_match {
-            continue
-        }
-        if !run.valid_receipt || run.owner_scope != req.scope {
-            return "unknown"
-        }
-        if req.is_delete && run.running {
-            return "busy"
-        }
-    }
-    st.held.push(SchedHeldReservation {
+    let held = SchedHeldReservation {
         scope: req.scope.clone(),
         client_id: req.client_id,
         token: req.token.clone(),
         is_delete: req.is_delete,
         ids: guard_ids,
+        profile_id: req.profile_id.clone(),
         applied: false,
-    })
+    }
+    let status = sched_check_reservation(st, held)
+    if status == "ready" {
+        st.held.push(held)
+    }
+    status
+}
+
+// A run can report its original account after prepare, even if the plan was rebound.
+priv fn sched_check_reservation(st: SchedRemoteGuardState, held: SchedHeldReservation) -> str {
+    let ids = held.ids.slice(0, held.ids.len())
+    for i in 0..st.schedules.len() {
+        let rec = st.schedules[i]
+        if sched_vec_has(ids, rec.schedule_id) {
+            if rec.owner_scope != held.scope { return "unknown" }
+        } else if sched_opt_str_eq(held.profile_id, rec.profile_id) {
+            return "busy"
+        }
+    }
+    for ri in 0..st.pending_runs.len() {
+        let run = st.pending_runs[ri]
+        let linked = sched_vec_has(ids, run.schedule_id)
+        let prof_match = sched_opt_str_eq(held.profile_id, run.profile_id)
+        if !linked && !prof_match {
+            continue
+        }
+        if !run.valid_receipt || run.owner_scope != held.scope {
+            return "unknown"
+        }
+        if held.is_delete && run.running {
+            return "busy"
+        }
+    }
     "ready"
 }
 
@@ -862,6 +877,10 @@ pub fn SchedRemoteGuardState.apply(
     }
     if st.held[idx].applied {
         return "applied"
+    }
+    let status = sched_check_reservation(st, st.held[idx])
+    if status != "ready" {
+        return status
     }
     let is_delete = st.held[idx].is_delete
     let ids = st.held[idx].ids.clone()
@@ -991,9 +1010,12 @@ pub fn sched_daemon_apply_and_persist(
     client_id: u64,
     token: str,
 ) -> str needs { SqliteFfi } fails { ServerError } {
-    let res = st.apply(scope, client_id, token)
+    // Publish both the definition and the applied flag only after SQLite commits.
+    let next = st.clone()
+    let res = next.apply(scope, client_id, token)
     if res == "applied" {
-        sched_daemon_persist(db, st)?
+        sched_daemon_persist(db, next)?
+        st = next
     }
     res
 }
@@ -1463,7 +1485,7 @@ pub fn task_run_n4_probe(
     let db = SqliteDb.open(db_path, 5000)?
     let swarm_err: Option<ServerError> = try {
         swarm_init_sqlite_schema(db)?
-        db.exec("INSERT INTO conversation (id, task_id, swarm_id) VALUES ('conv-coord', 'task-42', NULL), ('conv-wa', NULL, 'sw_0000000001');")?
+        db.exec("INSERT INTO agent(id) VALUES ('ag-wa'); INSERT INTO conversation (id, task_id, swarm_id) VALUES ('conv-coord', 'task-42', NULL), ('conv-wa', NULL, 'sw_0000000001');")?
         .None
     } catch {
         err => .Some(err),
@@ -1526,7 +1548,7 @@ pub fn task_run_n4_probe(
     let cm_msgs = try { db.query_i64("SELECT COUNT(*) FROM message;")? } catch { err => { db.close_quiet(); fail err } }
     let cm_q = try { db.query_i64("SELECT COUNT(*) FROM conversation_input;")? } catch { err => { db.close_quiet(); fail err } }
     let cm_woke = try { db.query_i64("SELECT woke_at FROM swarm_delivery WHERE swarm_id = 'sw_0000000001' AND conversation_id = 'conv-wa';")? } catch { err => { db.close_quiet(); fail err } }
-    if !cm_ok || cm_msgs != 1 || cm_q != 1 || cm_woke != post_seq || sw.members[1].woke_at != post_seq {
+    if !cm_ok || cm_msgs != 2 || cm_q != 1 || cm_woke != post_seq || sw.members[1].woke_at != post_seq {
         db.close_quiet()
         fail ServerError.Assertion { detail: "same-tx swarm delivery commit mismatch" }
     }

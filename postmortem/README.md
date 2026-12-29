@@ -198,5 +198,6 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 145  | 2026-12-29 | [重启后聊天无法继续，回滚后下一轮可能覆盖旧账](145-broker-restart-and-final-commit.md)                                                 | CP1 复审          |
 | 146  | 2026-12-29 | [PTY 组长退出后仍可能向未知成员发信号](146-pty-reap-identity.md)                                                                       | 原生服务复审      |
 | 147  | 2026-12-29 | [补扫忽略文件期间撤销丢弃授权，工作树仍会被强制删除](147-worktree-final-policy.md)                                                     | 原生服务复审      |
+| 148  | 2026-12-29 | [原生蜂群工作者回复无法恢复，计划删除漏查晚到回执](148-swarm-reply-schedule-receipt.md)                                                | 原生服务审查      |
 | 149  | 2026-12-29 | [中继接管与插件升级后旧凭据仍然有效](149-relay-plugin-generation.md)                                                                   | N5/N6 复审        |
 | 150  | 2026-12-29 | [记忆日志换行后漏脱敏，长文本仅保存了前缀](150-memory-event-text.md)                                                                   | N5 复审           |

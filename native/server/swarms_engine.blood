@@ -131,12 +131,20 @@ pub fn swarm_init_sqlite_schema(db: SqliteDb) needs { SqliteFfi } fails { Server
            name TEXT NOT NULL DEFAULT '',
            last_seq INTEGER NOT NULL DEFAULT 0,
            task_id TEXT,
+           direct_agent_id TEXT,
            archived INTEGER NOT NULL DEFAULT 0,
            archived_at INTEGER,
            deleted_at INTEGER,
            swarm_id TEXT,
            created_at INTEGER NOT NULL DEFAULT 0,
            updated_at INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS agent (id TEXT PRIMARY KEY, deleted_at INTEGER);
+         CREATE TABLE IF NOT EXISTS participant (
+           conversation_id TEXT NOT NULL REFERENCES conversation(id) ON DELETE CASCADE,
+           agent_id TEXT NOT NULL REFERENCES agent(id) ON DELETE CASCADE,
+           invited_at INTEGER NOT NULL,
+           PRIMARY KEY(conversation_id,agent_id)
          );
          CREATE TABLE IF NOT EXISTS message (
            id TEXT PRIMARY KEY,
@@ -303,7 +311,7 @@ pub fn swarm_commit_delivery_tx_guarded(
     woke_at: i64,
     nudged_at: i64,
     inject_failure: bool,
-) -> bool needs { SqliteFfi } fails { ServerError } {
+) -> bool needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
     if state.paused || state.retired || state.stop_epoch != expected_stop_epoch {
         return false
     }
@@ -318,7 +326,10 @@ pub fn swarm_commit_delivery_tx_guarded(
         .Some(v) => v,
         .None => return false,
     }
-    let member_role = state.members[idx].role
+    let worker: Option<str> = match state.members[idx].role {
+        .Worker => .Some(state.members[idx].agent_id.clone()),
+        .Coordinator => .None,
+    }
     let conv_id = state.members[idx].conversation_id.clone()
     if conv_id.is_empty() {
         return false
@@ -334,161 +345,51 @@ pub fn swarm_commit_delivery_tx_guarded(
 
     let committed = try {
         db.with_transaction() {
-            // Re-verify pause/retired/stop_epoch inside the transaction boundary.
-            if state.paused || state.retired || state.stop_epoch != expected_stop_epoch {
-                fail ServerError.Assertion { detail: "swarm paused, retired, or stop_epoch changed" }
-            }
-
-            // 1. Verify authoritative DB conversation binding, non-archived & non-deleted status.
-            let chk_conv = db.prepare(
-                "SELECT swarm_id, task_id, archived, deleted_at, last_seq FROM conversation WHERE id = ?1;",
+            // The transaction owns the write lock until both the input and the cursor commit.
+            let check = db.prepare(
+                "SELECT 1 FROM conversation c
+                 WHERE c.id=?1 AND c.archived=0 AND c.deleted_at IS NULL
+                   AND ((?3 IS NULL AND c.task_id=?4) OR (?3 IS NOT NULL AND c.swarm_id=?2 AND c.task_id IS NULL))
+                   AND NOT EXISTS (SELECT 1 FROM swarm_delivery
+                     WHERE swarm_id=?2 AND conversation_id=c.id AND woke_at>=?5 AND nudged_at>=?6);",
             )?
-            let conv_last_seq: i64 = 0
-            let conv_err: Option<ServerError> = try {
-                chk_conv.bind_text(1, conv_id)?
-                match chk_conv.step()? {
-                    .Row => {
-                        let db_swarm_id = chk_conv.column_text_opt(0)?
-                        let db_task_id = chk_conv.column_text_opt(1)?
-                        let db_archived = chk_conv.column_i64(2)
-                        let db_deleted = chk_conv.column_i64_opt(3)?
-                        conv_last_seq = chk_conv.column_i64(4)
-                        if db_archived != 0 || db_deleted is .Some(_) {
-                            fail ServerError.Assertion { detail: "conversation is archived or deleted" }
-                        }
-                        match member_role {
-                            .Worker => match db_swarm_id {
-                                .Some(sid) => if sid != swarm_id {
-                                    fail ServerError.Assertion { detail: "worker bound to a different swarm" }
-                                },
-                                .None => fail ServerError.Assertion { detail: "worker conversation lost swarm_id binding" },
-                            },
-                            .Coordinator => match db_task_id {
-                                .Some(tid) => if tid != task_id {
-                                    fail ServerError.Assertion { detail: "coordinator bound to a different task" }
-                                },
-                                .None => fail ServerError.Assertion { detail: "coordinator conversation lost task_id binding" },
-                            },
-                        }
-                    },
-                    .Done => fail ServerError.Assertion { detail: "conversation row not found" },
-                }
-                .None
-            } catch {
-                err => .Some(err),
+            defer check.finalize_quiet()
+            check.bind_text(1, conv_id)?
+            check.bind_text(2, swarm_id)?
+            match worker {
+                .Some(agent) => check.bind_text(3, agent)?,
+                .None => check.bind_null(3)?,
             }
-            chk_conv.finalize()?
-            if conv_err is .Some(err) {
-                fail err
+            check.bind_text(4, task_id)?
+            check.bind_i64(5, woke_at)?
+            check.bind_i64(6, nudged_at)?
+            if check.step()? is .Done {
+                fail ServerError.Assertion { detail: "stale swarm delivery" }
             }
 
-            // 2. Verify SQLite swarm_delivery cursor has not already covered (woke_at, nudged_at).
-            let chk_cur = db.prepare(
-                "SELECT woke_at, nudged_at FROM swarm_delivery WHERE swarm_id = ?1 AND conversation_id = ?2;",
-            )?
-            let cur_err: Option<ServerError> = try {
-                chk_cur.bind_text(1, swarm_id)?
-                chk_cur.bind_text(2, conv_id)?
-                match chk_cur.step()? {
-                    .Row => {
-                        let db_woke = chk_cur.column_i64(0)
-                        let db_nudged = chk_cur.column_i64(1)
-                        if woke_at <= db_woke && nudged_at <= db_nudged {
-                            fail ServerError.Assertion { detail: "delivery cursor already committed in SQLite" }
-                        }
-                    },
-                    .Done => (),
-                }
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            chk_cur.finalize()?
-            if cur_err is .Some(err) {
-                fail err
-            }
+            let data = std.json.Writer.with_capacity(128)
+            data.begin_object()
+            data.field_str("event", "swarm_delivery")
+            data.field_str("swarmId", swarm_id)
+            data.field_str("swarmTitle", state.title)
+            data.field_i64("wokeAt", woke_at)
+            data.field_i64("nudgedAt", nudged_at)
+            data.end_object()
+            conv_enqueue_system_tx(db, conv_id, worker, body, data.finish(), std.sys.Clock.wall().ns / 1_000_000)?
 
-            // 3. Allocate real conversation sequence number (`conversation.last_seq`).
-            let next_seq = conv_last_seq + 1
-            let upd_seq = db.prepare(
-                "UPDATE conversation SET last_seq = ?2, updated_at = ?3 WHERE id = ?1;",
-            )?
-            let seq_err: Option<ServerError> = try {
-                upd_seq.bind_text(1, conv_id)?
-                upd_seq.bind_i64(2, next_seq)?
-                upd_seq.bind_i64(3, woke_at)?
-                let _ = upd_seq.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            upd_seq.finalize()?
-            if seq_err is .Some(err) {
-                fail err
-            }
-
-            // 4. Insert real `message` row (matching `0001-init.sql` columns: `text`, `data`, `seq`, etc.).
-            let msg_id = "swarm-del-${swarm_id}-${conv_id}-${next_seq}"
-            let data_json = "{\"event\":\"swarm_delivery\",\"swarmId\":\"${swarm_id}\",\"wokeAt\":${woke_at},\"nudgedAt\":${nudged_at}}"
-            let ins_msg = db.prepare(
-                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at) VALUES (?1, ?2, ?3, 'system', 'system', NULL, ?4, '', 'done', 1, '[]', NULL, NULL, ?5, ?6, ?6);",
-            )?
-            let msg_err: Option<ServerError> = try {
-                ins_msg.bind_text(1, msg_id)?
-                ins_msg.bind_text(2, conv_id)?
-                ins_msg.bind_i64(3, next_seq)?
-                ins_msg.bind_text(4, body)?
-                ins_msg.bind_text(5, data_json)?
-                ins_msg.bind_i64(6, woke_at)?
-                let _ = ins_msg.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            ins_msg.finalize()?
-            if msg_err is .Some(err) {
-                fail err
-            }
-
-            // 5. Queue into real `conversation_input` (`message_id` NOT NULL, `note` NULL per 0077 CHECK).
-            let ins_q = db.prepare(
-                "INSERT INTO conversation_input (conversation_id, message_id, reply_id) VALUES (?1, ?2, NULL);",
-            )?
-            let q_err: Option<ServerError> = try {
-                ins_q.bind_text(1, conv_id)?
-                ins_q.bind_text(2, msg_id)?
-                let _ = ins_q.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            ins_q.finalize()?
-            if q_err is .Some(err) {
-                fail err
-            }
-
-            // 6. Upsert `swarm_delivery` cursor in the exact same transaction (`0084-swarm-delivery.sql`).
-            let ins_del = db.prepare(
+            let cursor = db.prepare(
                 "INSERT INTO swarm_delivery (swarm_id, conversation_id, woke_at, nudged_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(swarm_id, conversation_id) DO UPDATE SET
                    woke_at = max(woke_at, excluded.woke_at),
                    nudged_at = max(nudged_at, excluded.nudged_at);",
             )?
-            let del_err: Option<ServerError> = try {
-                ins_del.bind_text(1, swarm_id)?
-                ins_del.bind_text(2, conv_id)?
-                ins_del.bind_i64(3, woke_at)?
-                ins_del.bind_i64(4, nudged_at)?
-                let _ = ins_del.step()?
-                .None
-            } catch {
-                err => .Some(err),
-            }
-            ins_del.finalize()?
-            if del_err is .Some(err) {
-                fail err
-            }
+            defer cursor.finalize_quiet()
+            cursor.bind_text(1, swarm_id)?
+            cursor.bind_text(2, conv_id)?
+            cursor.bind_i64(3, woke_at)?
+            cursor.bind_i64(4, nudged_at)?
+            let _ = cursor.step()?
 
             if inject_failure {
                 fail ServerError.Assertion { detail: "injected swarm delivery rollback" }
@@ -515,7 +416,7 @@ pub fn swarm_commit_delivery_tx(
     woke_at: i64,
     nudged_at: i64,
     inject_failure: bool,
-) -> bool needs { SqliteFfi } fails { ServerError } {
+) -> bool needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
     let epoch = state.stop_epoch
     swarm_commit_delivery_tx_guarded(db, mut state, epoch, member_name, body, woke_at, nudged_at, inject_failure)?
 }
