@@ -113,7 +113,7 @@ function sanitizeNames(values: readonly string[] | undefined): string[] {
   return unique;
 }
 
-export function sanitizeDetailItems(
+function sanitizeDetailItems(
   items: readonly HostContextSourceDetail[] | undefined,
 ): HostContextSourceDetail[] {
   if (items === undefined || items.length === 0) {

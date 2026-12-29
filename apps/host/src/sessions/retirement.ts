@@ -274,13 +274,25 @@ export class SessionRetirement {
       (record.conversationId !== null && convIds.has(record.conversationId)) ||
       (record.taskId !== null && taskIds.has(record.taskId));
     this.#state.lifecycle.cancelWhere(belongs);
-    await Promise.all(
-      [...this.#state.live.values()]
+    await Promise.all([
+      ...[...this.#state.live.values()]
         .filter((one) => belongs(one.record))
         .map(async (one) => {
           await this.#state.lifecycle.release(one);
         }),
-    );
+      ...(this.#state.blood.ready
+        ? this.#state.blood
+            .managedSessionIds()
+            .map((id) => this.#state.records.get(id))
+            .filter(
+              (record): record is SessionRecord =>
+                record !== undefined && belongs(record),
+            )
+            .map(async (record) => {
+              await this.#state.blood.dispose(record).catch(() => {});
+            })
+        : []),
+    ]);
   }
 
   /**

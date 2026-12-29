@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 /**
- * N0 Baseline Benchmark Harness for the Node.js Yuki Server.
- * --compare [--rounds 2] [--sessions 1] [--acp] runs the Linux broker
- * comparison. Build "node scripts/native.mjs server:build" first.
+ * N0 Baseline & N3 Paired Benchmark Harness for Yuki Server (Node vs Blood).
+ * - Default mode: full N0 Node.js baseline.
+ * - `--backend node|blood|both [--quick] [--json] [--json-out <file>]`: paired Node vs Blood
+ *   benchmark driving the EXACT same mock ACP agent fixture (`--acp-worker`) on the same
+ *   machine and temp root (cold startup, first meaningful event latency, 1 & 20 concurrent
+ *   sessions idle/active, full process-tree Linux PSS in KiB/MiB, 0 dropped events, 0 orphans).
+ * - `--compare [--rounds 2] [--sessions 1] [--acp]`: round-interleaved Node vs Blood-OAR
+ *   (and optional Blood-ACP) comparison. Build "node scripts/native.mjs server:build" first.
  *
  * Exercises REAL Yuki Host (`apps/host/src/host.ts`), LocalDaemon (`apps/host/src/local-daemon`),
- * SessionBroker (`@yuki/remote/daemon`), OAR session kernel, SQLite store, MCP HTTP-to-stdio
- * bridge, and WebSocket Wire client (`@yuki/client-transport`) against an offline deterministic
- * mock agent running in an isolated temporary directory.
+ * SessionBroker (`@yuki/remote/daemon` or compiled Blood `yuki-server broker`), SQLite store,
+ * MCP HTTP-to-stdio bridge, and WebSocket Wire client (`@yuki/client-transport`) against an
+ * offline deterministic mock agent running in an isolated temporary directory.
  *
  * Guarantees:
  * - Never touches live `~/.yuki` (all `YUKI_*`, `SSH_*`, and agent config env vars are stripped;
@@ -286,6 +291,7 @@ function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
   let childCount = 0;
   const pids = [];
   const roles = {};
+  const rolePssKb = {};
   let unreadable = 0;
   for (const pid of treePids) {
     const info = table.get(pid);
@@ -299,6 +305,7 @@ function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
     }
     const role = processRole(info.argv) ?? "other";
     roles[role] = (roles[role] ?? 0) + 1;
+    rolePssKb[role] = (rolePssKb[role] ?? 0) + mem.pssKb;
     pids.push(`${pid}:${info.started}`);
     totalPssKb += mem.pssKb;
     totalRssKb += mem.rssKb;
@@ -318,6 +325,11 @@ function sampleProcessTree({ hostPid, brokerPid, scenarioMarker }) {
     brokerPssMb: toMb(brokerPssKb),
     childrenPssMb: toMb(childrenPssKb),
     totalPssKb,
+    totalRssKb,
+    hostPssKb,
+    brokerPssKb,
+    childrenPssKb,
+    rolePssKb,
     processCount: pids.length,
     childCount,
     pids,
@@ -430,7 +442,12 @@ async function connectAgentMcp(server) {
 
 // Same stream generator as the OAR fixture, framed as ACP v1 over stdio.
 function runAcpBenchAgent() {
-  const sessionId = process.argv[process.argv.indexOf("--session-id") + 1];
+  const sidIdx = process.argv.indexOf("--session-id");
+  const sessionId =
+    sidIdx !== -1 && process.argv[sidIdx + 1]
+      ? process.argv[sidIdx + 1]
+      : `acp-bench-${crypto.randomUUID()}`;
+  let cancelled = false;
   const update = (payload) =>
     emitJsonLine({
       jsonrpc: "2.0",
@@ -447,11 +464,14 @@ function runAcpBenchAgent() {
       });
     } else if (method === "session/new") {
       respond({ sessionId });
+    } else if (method === "session/cancel") {
+      cancelled = true;
     } else if (method === "session/prompt") {
+      cancelled = false;
       const text = params.prompt.map((block) => block.text).join("\n");
       await streamPieces(
         parseAgentDirective(text),
-        () => false,
+        () => cancelled,
         (piece) => {
           update({
             sessionUpdate: "agent_message_chunk",
@@ -466,7 +486,7 @@ function runAcpBenchAgent() {
         inputTokens: 256,
         outputTokens: 64,
       });
-      respond({ stopReason: "end_turn" });
+      respond({ stopReason: cancelled ? "cancelled" : "end_turn" });
     } else if (id !== undefined) {
       emitJsonLine({
         jsonrpc: "2.0",
@@ -475,6 +495,7 @@ function runAcpBenchAgent() {
       });
     }
   });
+  process.stdin.on("end", () => process.exit(0));
 }
 
 async function streamPieces(spec, cancelled, send) {
@@ -701,6 +722,152 @@ module.exports = async function benchRuntime({ oar, kernel: kn }) {
   };
   return [oar.defineRuntime({
     id: "bench",
+    refusedSessionOptions: {},
+    verifiedPlatforms: [],
+    installation: async () => ({ kind: "available", via: "executable", command: process.execPath, version: "1.0.0-bench" }),
+    listModels: async () => ({ kind: "ok", models: [{ id: "bench-1", displayName: "Bench 1", default: true, effortLevels: ["low", "high"] }] }),
+    sessionCapabilities: () => ({ steer: false, images: false, mcpTransports: ["stdio"], taskEventTypes: [], fileChanges: false, nativeSessionFile: false }),
+    session,
+  })];
+};
+`;
+  writeFileSync(runtimePath, source, "utf8");
+  return runtimePath;
+}
+
+/**
+ * Write a minimal CommonJS OAR runtime adapter (`id: "acp"`) that drives the EXACT SAME
+ * `--acp-worker` JSON-RPC 2.0 ACP fixture as Blood Native ACP, enabling an apples-to-apples
+ * paired Node vs Blood benchmark over the identical mock ACP agent process.
+ */
+function writeBenchAcpRuntimeAdapter(fixtureDir) {
+  mkdirSync(fixtureDir, { recursive: true });
+  const runtimePath = join(fixtureDir, "bench-acp-runtime.cjs");
+  const source = `"use strict";
+const { spawn } = require("node:child_process");
+const { StringDecoder } = require("node:string_decoder");
+const SCRIPT = ${JSON.stringify(scriptPath)};
+
+module.exports = async function benchAcpRuntime({ oar, kernel: kn }) {
+  const session = async (_inst, opts, ctx) => {
+    const k = kn.createSessionKernel();
+    k.opened(ctx ?? { requested: "auto", placement: "isolated" });
+    let activePromptId = null;
+    let nextId = 1;
+    const pending = new Map();
+    const exited = Promise.withResolvers();
+    const child = spawn(process.execPath, [SCRIPT, "--acp-worker", opts.cwd], {
+      cwd: opts.cwd,
+      env: { ...process.env, ...(opts.env ?? {}) },
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const send = (m) => {
+      if (child.stdin && !child.stdin.writableEnded) child.stdin.write(JSON.stringify(m) + "\\n");
+    };
+    const rpc = (method, params) => new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      send({ jsonrpc: "2.0", id, method, params });
+    });
+    const dec = new StringDecoder("utf8");
+    let buf = "";
+    const onMsg = (m) => {
+      if (m.method === "session/update") {
+        const u = m.params && m.params.update;
+        if (!u) return;
+        if (u.sessionUpdate === "agent_message_chunk" && u.content && u.content.type === "text") {
+          k.frame({ type: "acp/chunk", native: m, events: [{ kind: "text_delta", text: String(u.content.text ?? "") }] });
+        } else if (u.sessionUpdate === "usage_update") {
+          k.frame({
+            type: "acp/usage",
+            native: m,
+            events: [{
+              kind: "usage",
+              usage: {
+                tokens: { input: Number(u.inputTokens ?? 0), output: Number(u.outputTokens ?? 0) },
+                context: { tokens: Number(u.used ?? 0), contextWindow: Number(u.size ?? 200000), percent: 1 },
+              },
+            }],
+          });
+        }
+        return;
+      }
+      if (m.id !== undefined && pending.has(m.id)) {
+        const slot = pending.get(m.id);
+        pending.delete(m.id);
+        if (m.error) slot.reject(new Error(m.error.message || "acp error"));
+        else slot.resolve(m.result);
+      }
+    };
+    child.stdin.on("error", () => {});
+    child.stdout.on("error", () => {});
+    child.stderr.on("data", () => {});
+    child.stdout.on("data", (chunk) => {
+      buf += dec.write(chunk);
+      for (;;) {
+        const cut = buf.indexOf("\\n");
+        if (cut === -1) break;
+        const line = buf.slice(0, cut).trim();
+        buf = buf.slice(cut + 1);
+        if (line) try { onMsg(JSON.parse(line)); } catch {}
+      }
+    });
+    child.on("exit", (code, sig) => {
+      const reason = sig === null ? undefined : "killed by " + sig;
+      for (const slot of pending.values()) slot.reject(new Error("acp worker exited"));
+      pending.clear();
+      k.processExited(code, reason);
+      exited.resolve({ code, reason });
+    });
+    await rpc("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const created = await rpc("session/new", { cwd: opts.cwd, mcpServers: [] });
+    const acpSessionId = String((created && created.sessionId) || k.sessionId);
+    k.frame({ type: "acp/ready", native: created, events: [{ kind: "model", model: "bench-1" }, { kind: "effort", effort: "default" }] });
+    const stop = async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const sig = (s) => { try { process.kill(-child.pid, s); } catch { child.kill(s); } };
+      child.stdin.end();
+      sig("SIGTERM");
+      const gone = await Promise.race([exited.promise, new Promise((r) => setTimeout(() => r(null), 3000).unref())]);
+      if (gone === null) sig("SIGKILL");
+      await exited.promise;
+    };
+    return kn.sealSession({
+      id: acpSessionId,
+      capabilities: { queue: { durable: false }, attribution: "none", images: false },
+      prompt: async (input, o) => k.control({ kind: "prompt", input, ...(o ?? {}) }, (req) => {
+        if (child.exitCode !== null || child.signalCode !== null) return { kind: "rejected", code: "runtime_exited", reason: "exited" };
+        if (activePromptId !== null) return { kind: "rejected", code: "busy", reason: "busy" };
+        activePromptId = req.id;
+        void rpc("session/prompt", { sessionId: acpSessionId, prompt: [{ type: "text", text: input }] }).then(
+          (res) => {
+            activePromptId = null;
+            const outcome = res && res.stopReason === "cancelled" ? { kind: "aborted" } : { kind: "completed" };
+            k.frame({ type: "acp/end", native: res, events: [{ kind: "turn_ended", outcome }] });
+          },
+          (err) => {
+            activePromptId = null;
+            k.frame({ type: "acp/end", native: { error: String(err) }, events: [{ kind: "turn_ended", outcome: { kind: "failed", error: String(err) } }] });
+          },
+        );
+        return { kind: "accepted" };
+      }),
+      steer: async () => k.control({ kind: "steer", input: "" }, () => ({ kind: "rejected", code: "no_active_turn", reason: "unsupported" })),
+      queue: async () => k.control({ kind: "queue", input: "" }, () => ({ kind: "rejected", code: "unsupported", reason: "unsupported" })),
+      abort: async () => k.control({ kind: "abort" }, () => {
+        if (activePromptId === null) return { kind: "rejected", code: "no_active_turn", reason: "none" };
+        send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: acpSessionId } });
+        return { kind: "accepted" };
+      }),
+      rawEvents: (obs, cur) => k.rawEvents(obs, cur),
+      records: () => k.records(),
+      graph: () => k.graph(),
+      dispose: async () => k.dispose(async (req) => { await stop(); if (k.unreachable()?.code !== "runtime_exited") k.respond(req.id, { kind: "accepted" }); }),
+    });
+  };
+  return [oar.defineRuntime({
+    id: "acp",
     refusedSessionOptions: {},
     verifiedPlatforms: [],
     installation: async () => ({ kind: "available", via: "executable", command: process.execPath, version: "1.0.0-bench" }),
@@ -1160,8 +1327,17 @@ function summarizeTreeMem(snap, includeChildren) {
     totalRssMb: snap.totalRssMb,
     hostPssMb: snap.hostPssMb,
     brokerPssMb: snap.brokerPssMb,
+    totalPssKb: snap.totalPssKb,
+    totalRssKb: snap.totalRssKb,
+    hostPssKb: snap.hostPssKb,
+    brokerPssKb: snap.brokerPssKb,
     ...(includeChildren
-      ? { childrenPssMb: snap.childrenPssMb, childCount: snap.childCount }
+      ? {
+          childrenPssMb: snap.childrenPssMb,
+          childrenPssKb: snap.childrenPssKb,
+          childCount: snap.childCount,
+          rolePssKb: snap.rolePssKb,
+        }
       : {}),
     processCount: snap.processCount,
   };
@@ -2228,6 +2404,447 @@ function printHumanSummary(report) {
  * PSS is in MiB, including Agent, adapter and shim processes. The 1 s sample
  * reports live sessions even when project release did not close them.
  */
+export function parseBackendFlag(argv) {
+  const idx = argv.indexOf("--backend");
+  if (idx === -1) {
+    return null;
+  }
+  const value = argv[idx + 1];
+  if (value !== "node" && value !== "blood" && value !== "both") {
+    throw new Error(
+      `Invalid --backend ${JSON.stringify(value)}; expected "node", "blood", or "both"`,
+    );
+  }
+  return value;
+}
+
+async function benchPairedColdStart({
+  rootDir,
+  acpRuntimePath,
+  wireDeps,
+  backends,
+  iterations,
+}) {
+  const perBackend = {};
+  for (const backend of backends) {
+    perBackend[backend] = {
+      hostReadySamples: [],
+      fullReadySamples: [],
+      brokerDeltaSamples: [],
+      wsHelloSamples: [],
+      orphanCount: 0,
+    };
+  }
+  for (let i = 0; i < iterations; i += 1) {
+    for (let b = 0; b < backends.length; b += 1) {
+      const backend = backends[(i + b) % backends.length];
+      const tag = backend === "blood" ? "b" : "n";
+      const spawnKind = backend === "blood" ? "blood-acp" : "node";
+      const scen = makeScenario(rootDir, `c-${tag}-${i}`);
+      const t0 = performance.now();
+      const worker = await spawnHostProcess(
+        scen,
+        acpRuntimePath,
+        `${tag}c${i}`,
+        spawnKind,
+      );
+      const client = openWireClient(
+        wireDeps,
+        `ws://127.0.0.1:${worker.port}/ws`,
+      );
+      await client.greeted;
+      const wsHelloMs = performance.now() - t0;
+      const res = await fetch(`${worker.url}/up`);
+      if (!res.ok) {
+        throw new Error(`GET /up failed (${backend}): ${res.status}`);
+      }
+      const bucket = perBackend[backend];
+      bucket.hostReadySamples.push(worker.hostWallMs);
+      bucket.fullReadySamples.push(worker.fullWallMs);
+      bucket.brokerDeltaSamples.push(
+        Math.max(0, worker.fullWallMs - worker.hostWallMs),
+      );
+      bucket.wsHelloSamples.push(wsHelloMs);
+      bucket.orphanCount += await stopHostAndCheckOrphans(
+        `paired-cold-${backend}-${i}`,
+        worker,
+        scen,
+        client,
+      );
+    }
+  }
+  const out = {};
+  for (const backend of backends) {
+    const bucket = perBackend[backend];
+    out[backend] = {
+      iterations,
+      hostReadyMs: summarizeMs(bucket.hostReadySamples),
+      fullHostAndBrokerReadyMs: summarizeMs(bucket.fullReadySamples),
+      brokerStartupDeltaMs: summarizeMs(bucket.brokerDeltaSamples),
+      fullReadyPlusWsHelloMs: summarizeMs(bucket.wsHelloSamples),
+      orphanCount: bucket.orphanCount,
+    };
+  }
+  return out;
+}
+
+async function benchPairedFirstEvent({
+  rootDir,
+  acpRuntimePath,
+  wireDeps,
+  backend,
+  warmIterations,
+}) {
+  const tag = backend === "blood" ? "b" : "n";
+  const spawnKind = backend === "blood" ? "blood-acp" : "node";
+  const scen = makeScenario(rootDir, `l-${tag}`, {
+    withRepo: true,
+  });
+  const worker = await spawnHostProcess(
+    scen,
+    acpRuntimePath,
+    `${tag}l`,
+    spawnKind,
+  );
+  const client = openWireClient(wireDeps, `ws://127.0.0.1:${worker.port}/ws`);
+  let result = null;
+  try {
+    await client.greeted;
+    const { project } = await client.call("projects", "add", {
+      path: scen.repoDir,
+      name: `PairedLatency-${backend}`,
+    });
+    const { chat } = await createAgentChat(
+      client,
+      project.id,
+      "PairedAcp",
+      null,
+      "acp",
+    );
+    const coldTurn = await measureStream(client, chat.id, null, "cold");
+    const { rows } = await worker.command("session_info");
+    verifyRoute(spawnKind, [{ idx: 0, chatId: chat.id }], rows);
+    const sessionId = rows.find(
+      (r) => r.conversation_id === chat.id,
+    ).session_id;
+    await client.follow(`sessions.${sessionId}`);
+
+    const firstEventSamples = [];
+    const fullTurnSamples = [];
+    let streamingPushCount = 0;
+    for (let i = 0; i < warmIterations; i += 1) {
+      const sample = await measureStream(client, chat.id, sessionId, `w-${i}`);
+      firstEventSamples.push(sample.firstEventMs);
+      fullTurnSamples.push(sample.doneMs);
+      if (sample.firstSource === "streaming") {
+        streamingPushCount += 1;
+      }
+    }
+
+    const entries = await worker.command("session_entries", { sessionId });
+    const combined = entries.rows
+      .map((r) => String(r.message ?? ""))
+      .join("\n");
+    let droppedEvents = countMissingPieces(combined, "cold", 4);
+    for (let i = 0; i < warmIterations; i += 1) {
+      droppedEvents += countMissingPieces(combined, `w-${i}`, 4);
+    }
+    if (droppedEvents !== 0) {
+      throw new Error(`${backend} latency run dropped ${droppedEvents} events`);
+    }
+    trackTree(worker, scen);
+    result = {
+      backend,
+      warmIterations,
+      coldFirstEventMs: Number(coldTurn.firstEventMs.toFixed(2)),
+      coldFirstSource: coldTurn.firstSource,
+      coldFullTurnMs: Number(coldTurn.doneMs.toFixed(2)),
+      warmFirstEventMs: summarizeMs(firstEventSamples),
+      warmFullTurnMs: summarizeMs(fullTurnSamples),
+      streamingPushCount,
+      droppedEvents,
+      errors: 0,
+    };
+  } finally {
+    const orphans = await stopHostAndCheckOrphans(
+      `paired-latency-${backend}`,
+      worker,
+      scen,
+      client,
+    );
+    if (result !== null) {
+      result.orphanCount = orphans;
+    }
+  }
+  return result;
+}
+
+async function benchPairedConcurrencyTier({
+  rootDir,
+  acpRuntimePath,
+  wireDeps,
+  backend,
+  sessionCount,
+  eventsPerSession,
+  streamDelayMs,
+  payloadBytes,
+}) {
+  const tag = backend === "blood" ? "b" : "n";
+  const spawnKind = backend === "blood" ? "blood-acp" : "node";
+  const scen = makeScenario(rootDir, `s${sessionCount}-${tag}`, {
+    withRepo: true,
+  });
+  const worker = await spawnHostProcess(
+    scen,
+    acpRuntimePath,
+    `${tag}${sessionCount}`,
+    spawnKind,
+  );
+  const client = openWireClient(wireDeps, `ws://127.0.0.1:${worker.port}/ws`);
+  try {
+    await client.greeted;
+    await sleep(200);
+    const baseline0 = trackTree(worker, scen);
+
+    const { project } = await client.call("projects", "add", {
+      path: scen.repoDir,
+      name: `PairedConc-${backend}-${sessionCount}`,
+    });
+    const sessions = [];
+    for (let i = 0; i < sessionCount; i += 1) {
+      const { chat } = await createAgentChat(
+        client,
+        project.id,
+        `PairedC${sessionCount}-${String(i).padStart(3, "0")}`,
+        null,
+        "acp",
+      );
+      sessions.push({ idx: i, chatId: chat.id });
+    }
+
+    const tOpenStart = performance.now();
+    for (let start = 0; start < sessions.length; start += 10) {
+      await Promise.all(
+        sessions
+          .slice(start, start + 10)
+          .map((s) =>
+            sendAndWaitDone(
+              client,
+              s.chatId,
+              `BENCH_STREAM tag=open-${s.idx} count=1 delay_ms=0 payload_bytes=16`,
+              `open ${backend} session ${s.idx}`,
+              60_000,
+            ),
+          ),
+      );
+    }
+    const openAllMs = performance.now() - tOpenStart;
+
+    const participants = await worker.command("session_info");
+    verifyRoute(spawnKind, sessions, participants.rows);
+    const brokerStatus = await worker.command("broker_status");
+    const liveCount = brokerStatus.sessions.filter((s) => s.live).length;
+    if (liveCount !== sessionCount) {
+      throw new Error(
+        `${backend} expected ${sessionCount} live broker sessions, got ${liveCount}`,
+      );
+    }
+
+    await sleep(300);
+    const idleMem = trackTree(worker, scen);
+    const expectedBrokerRole =
+      backend === "blood" ? "bloodBroker" : "nodeBroker";
+    if (
+      idleMem.roles[expectedBrokerRole] !== 1 ||
+      idleMem.roles.acpAgent !== sessionCount ||
+      Boolean(idleMem.roles.adapter)
+    ) {
+      throw new Error(
+        `Unexpected ${backend} process tree at N=${sessionCount}: ${JSON.stringify(idleMem.roles)}`,
+      );
+    }
+
+    let peakActive = idleMem;
+    const samplerState = { active: true };
+    const samplerPromise = (async () => {
+      while (samplerState.active) {
+        const snap = trackTree(worker, scen);
+        if (snap.totalPssKb > peakActive.totalPssKb) {
+          peakActive = snap;
+        }
+        await sleep(80);
+      }
+    })();
+
+    const tActiveStart = performance.now();
+    const replies = await Promise.all(
+      sessions.map((s) =>
+        sendAndWaitDone(
+          client,
+          s.chatId,
+          `BENCH_STREAM tag=act-${sessionCount}-${s.idx} count=${eventsPerSession} delay_ms=${streamDelayMs} payload_bytes=${payloadBytes}`,
+          `active ${backend} session ${s.idx}`,
+          120_000,
+        ),
+      ),
+    );
+    const activeWallMs = performance.now() - tActiveStart;
+    samplerState.active = false;
+    await samplerPromise;
+
+    const allEntries = await worker.command("all_entries", {}, 60_000);
+    const deliveredEvents = checkSessionPieces(
+      sessions,
+      participants.rows,
+      allEntries.rows,
+      eventsPerSession,
+    );
+    const wireDelivered = checkSessionPieces(
+      sessions,
+      participants.rows,
+      replies.map((reply, i) => ({
+        session_id: participants.rows.find(
+          (r) => r.conversation_id === sessions[i].chatId,
+        ).session_id,
+        message: reply.text,
+      })),
+      eventsPerSession,
+    );
+    const totalExpectedEvents = sessionCount * eventsPerSession;
+    const droppedEvents =
+      totalExpectedEvents - Math.min(deliveredEvents, wireDelivered);
+
+    await worker.command("release_project", { projectId: project.id }, 60_000);
+    const releaseDeadline = Date.now() + 30_000;
+    while (Date.now() < releaseDeadline) {
+      const st = await worker.command("broker_status");
+      const snapNow = trackTree(worker, scen);
+      if (
+        st.sessions.filter((s) => s.live).length === 0 &&
+        snapNow.childCount === 0
+      ) {
+        break;
+      }
+      await sleep(100);
+    }
+    await sleep(400);
+
+    const postReleaseMem = trackTree(worker, scen);
+    const statusAfterRelease = await worker.command("broker_status");
+    const liveAfterRelease = statusAfterRelease.sessions.filter(
+      (s) => s.live,
+    ).length;
+    if (liveAfterRelease !== 0 || postReleaseMem.childCount !== 0) {
+      throw new Error(
+        `${backend} N=${sessionCount} left ${liveAfterRelease} live sessions and ${postReleaseMem.childCount} child processes after release`,
+      );
+    }
+
+    const postShutdownOrphanCount = await stopHostAndCheckOrphans(
+      `paired-conc-${backend}-${sessionCount}`,
+      worker,
+      scen,
+      client,
+    );
+    const activeSec = activeWallMs / 1000;
+    return {
+      backend,
+      sessionCount,
+      eventsPerSession,
+      totalExpectedEvents,
+      deliveredEvents,
+      wireDelivered,
+      droppedEvents,
+      errors: 0,
+      openAllSessionsMs: Number(openAllMs.toFixed(2)),
+      activeBurstMs: Number(activeWallMs.toFixed(2)),
+      throughputEventsPerSec: Number(
+        (totalExpectedEvents / activeSec).toFixed(1),
+      ),
+      throughputTurnsPerSec: Number((sessionCount / activeSec).toFixed(2)),
+      baselineZeroSessions: {
+        ...summarizeTreeMem(baseline0, false),
+        roles: baseline0.roles,
+        rolePssKb: baseline0.rolePssKb,
+      },
+      idle: {
+        ...summarizeTreeMem(idleMem, true),
+        roles: idleMem.roles,
+      },
+      activePeak: {
+        ...summarizeTreeMem(peakActive, true),
+        roles: peakActive.roles,
+      },
+      postReleaseRetained: {
+        ...summarizeTreeMem(postReleaseMem, false),
+        deltaOverBaselinePssKb:
+          postReleaseMem.totalPssKb - baseline0.totalPssKb,
+        deltaOverBaselinePssMb: Number(
+          (postReleaseMem.totalPssMb - baseline0.totalPssMb).toFixed(2),
+        ),
+        childCount: postReleaseMem.childCount,
+        roles: postReleaseMem.roles,
+      },
+      postShutdownOrphanCount,
+    };
+  } catch (error) {
+    client.close();
+    await worker.command("stop_all").catch(noop);
+    await worker.exited.catch(noop);
+    forceKillOrphans(findOrphans(scen.dir, scen.trackedPids));
+    throw error;
+  }
+}
+
+function printPairedBackendSummary(report) {
+  const { env, backendMode, backends, coldStart, firstEvent, concurrency } =
+    report;
+  console.log(
+    `=== Yuki Paired Broker Benchmark (--backend ${backendMode}, mock ACP fixture) ===`,
+  );
+  console.log(
+    `SHA: ${env.gitSha} | Node: ${env.nodeVersion} | Blood: ${env.bloodVersion}`,
+  );
+  console.log(
+    `OS: ${env.os} | Kernel: ${env.kernel} | CPU: ${env.cpuModel} (${env.cpuCores} vCPU)`,
+  );
+  console.log(`Memory source: ${env.pssSource}\n`);
+
+  console.log("[1] Cold Startup to Ready (ms)");
+  for (const b of backends) {
+    const c = coldStart[b];
+    console.log(
+      `  ${b.padEnd(5)} (n=${c.iterations}): host p50=${c.hostReadyMs.p50} | host+broker p50=${c.fullHostAndBrokerReadyMs.p50} (p95=${c.fullHostAndBrokerReadyMs.p95}) | brokerDelta p50=${c.brokerStartupDeltaMs.p50} | +WS hello p50=${c.fullReadyPlusWsHelloMs.p50} | orphans=${c.orphanCount}`,
+    );
+  }
+  console.log("");
+
+  console.log("[2] First Meaningful Event Latency (ms, mock ACP fixture)");
+  for (const b of backends) {
+    const l = firstEvent[b];
+    console.log(
+      `  ${b.padEnd(5)}: coldFirst=${l.coldFirstEventMs} ms (${l.coldFirstSource}) | warmFirst (n=${l.warmIterations}) p50=${l.warmFirstEventMs.p50} ms p95=${l.warmFirstEventMs.p95} ms | warmTurn p50=${l.warmFullTurnMs.p50} ms | dropped=${l.droppedEvents} | orphans=${l.orphanCount}`,
+    );
+  }
+  console.log("");
+
+  console.log(
+    "[3] Concurrent Sessions (1 & 20) — Whole Process-Tree Linux PSS",
+  );
+  for (const tier of concurrency) {
+    const b = tier.backend;
+    console.log(
+      `  ${b.padEnd(5)} N=${String(tier.sessionCount).padStart(2)} | ` +
+        `Procs=${String(tier.idle.processCount).padStart(2)} | ` +
+        `Idle=${tier.idle.totalPssMb} MiB (${tier.idle.totalPssKb} KiB) [Host=${tier.idle.hostPssMb} | Broker=${tier.idle.brokerPssMb} (${tier.idle.brokerPssKb} KiB) | Children=${tier.idle.childrenPssMb} (${tier.idle.childrenPssKb} KiB)] | ` +
+        `Peak=${tier.activePeak.totalPssMb} MiB (${tier.activePeak.totalPssKb} KiB) | ` +
+        `Burst=${tier.activeBurstMs} ms (${tier.throughputEventsPerSec} ev/s) | ` +
+        `PostRel=${tier.postReleaseRetained.totalPssMb} MiB | ` +
+        `dropped=${tier.droppedEvents} | orphans=${tier.postShutdownOrphanCount}`,
+    );
+  }
+}
+
 export function compareOptions(argv) {
   const number = (flag, fallback) => {
     const index = argv.indexOf(flag);
@@ -2507,6 +3124,107 @@ async function runBenchmarkMain(argv) {
   try {
     const env = collectEnvironmentInfo(rootDir);
     const runtimePath = writeBenchRuntimeAdapter(join(rootDir, "fixtures"));
+    const backendMode = parseBackendFlag(argv);
+
+    if (backendMode !== null) {
+      const backends =
+        backendMode === "both" ? ["node", "blood"] : [backendMode];
+      const yukiServerPath = join(repoRoot, "native/server/dist/yuki-server");
+      if (backends.includes("blood")) {
+        if (!existsSync(yukiServerPath)) {
+          throw new Error(
+            `Compiled yuki-server binary not found at ${yukiServerPath}; run "node scripts/native.mjs server:build" first`,
+          );
+        }
+        env.brokerSha256 = await fileHash(yukiServerPath);
+      }
+      env.harnessSha256 = await fileHash(scriptPath);
+      env.agentFixture = "mock-acp-worker";
+      const acpRuntimePath = writeBenchAcpRuntimeAdapter(
+        join(rootDir, "fixtures"),
+      );
+      const pairedProfile = quick
+        ? {
+            coldStartIterations: 2,
+            warmIterations: 5,
+            concurrencyTiers: [1, 5],
+            eventsPerSession: 10,
+            streamDelayMs: 25,
+            payloadBytes: 128,
+          }
+        : {
+            coldStartIterations: 5,
+            warmIterations: 20,
+            concurrencyTiers: [1, 20],
+            eventsPerSession: 20,
+            streamDelayMs: 25,
+            payloadBytes: 128,
+          };
+
+      const coldStart = await benchPairedColdStart({
+        rootDir,
+        acpRuntimePath,
+        wireDeps,
+        backends,
+        iterations: pairedProfile.coldStartIterations,
+      });
+      const firstEvent = {};
+      for (const backend of backends) {
+        firstEvent[backend] = await benchPairedFirstEvent({
+          rootDir,
+          acpRuntimePath,
+          wireDeps,
+          backend,
+          warmIterations: pairedProfile.warmIterations,
+        });
+      }
+      const concurrency = [];
+      for (const sessionCount of pairedProfile.concurrencyTiers) {
+        for (const backend of backends) {
+          concurrency.push(
+            await benchPairedConcurrencyTier({
+              rootDir,
+              acpRuntimePath,
+              wireDeps,
+              backend,
+              sessionCount,
+              eventsPerSession: pairedProfile.eventsPerSession,
+              streamDelayMs: pairedProfile.streamDelayMs,
+              payloadBytes: pairedProfile.payloadBytes,
+            }),
+          );
+        }
+      }
+      const report = {
+        schemaVersion: 2,
+        mode: "paired-acp",
+        backendMode,
+        backends,
+        profile: pairedProfile,
+        totalElapsedMs: Number((performance.now() - benchStart).toFixed(2)),
+        env,
+        coldStart,
+        firstEvent,
+        concurrency,
+      };
+      if (
+        jsonOutPath !== null &&
+        jsonOutPath !== undefined &&
+        jsonOutPath !== ""
+      ) {
+        writeFileSync(
+          jsonOutPath,
+          `${JSON.stringify(report, null, 2)}\n`,
+          "utf8",
+        );
+      }
+      if (jsonOnly) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        printPairedBackendSummary(report);
+      }
+      return;
+    }
 
     if (argv.includes("--compare")) {
       env.brokerSha256 = await fileHash(

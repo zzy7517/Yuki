@@ -119,7 +119,6 @@ interface PendingCall {
 }
 
 interface ReportedMeta {
-  readonly cache: boolean;
   readonly cacheWrite1h: number | null;
 }
 
@@ -266,14 +265,6 @@ export class Fold {
   /** Whether a committed assistant message came with a usage report, so its `usage` is a fact and not a zero. */
   reported(message: AgentMessage): boolean {
     return this.#reportedOf.has(message);
-  }
-
-  /**
-   * Whether a message that reported usage told the cache counters apart: then its cache numbers
-   * are facts, and not a runtime that counts cache reads as part of the input and says no more.
-   */
-  reportedCache(message: AgentMessage): boolean {
-    return this.#reportedOf.get(message)?.cache === true;
   }
 
   /** The 1-hour cache-write portion of `message.usage.cacheWrite`, or null when TTL was not split. */
@@ -539,7 +530,7 @@ export class Fold {
     | { usage: Usage; cache: boolean; cacheWrite1h: number | null }
     | undefined {
     if (this.#messageUsage.length === 0) {
-      return;
+      return undefined;
     }
     const usage = emptyUsage();
     let cache = false;
@@ -819,7 +810,6 @@ export class Fold {
       this.#hadUsageInTurn = true;
       message.usage = reported.usage;
       this.#reportedOf.set(message, {
-        cache: reported.cache,
         cacheWrite1h: reported.cacheWrite1h,
       });
     }

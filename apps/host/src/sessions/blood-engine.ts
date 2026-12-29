@@ -1185,6 +1185,11 @@ export class BloodSessionClient {
     return this.#managed.has(sessionId);
   }
 
+  /** Session IDs currently hosted on the Blood `session.engineV1` broker. */
+  managedSessionIds(): readonly string[] {
+    return [...this.#managed.keys()];
+  }
+
   /** Whether a managed Blood session was opened in restricted/Leader mode. */
   isRestricted(sessionId: string): boolean {
     return this.#managed.get(sessionId)?.restricted === true;

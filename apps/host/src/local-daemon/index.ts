@@ -21,6 +21,7 @@
  *   local agent sessions keep running untouched.
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
   existsSync,
@@ -29,6 +30,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -60,8 +62,12 @@ export interface LocalDaemonOptions {
   readonly loginShell?: boolean | undefined;
   /** Optional CJS runtime module forwarded to `--with-runtimes` (for integration tests). */
   readonly withRuntimes?: string | undefined;
-  /** Broker backend selection: `"node"` (default), `"blood"`, or `"auto"`. */
-  readonly backend?: "node" | "blood" | "auto" | undefined;
+  /**
+   * Broker backend selection: `"auto"` (default; Blood on Linux x64 when `yuki-server` is
+   * present, clean Node fallback otherwise), `"blood"` (fail-closed), or `"node"` (emergency
+   * rollback). Can also be set via `YUKI_BROKER_BACKEND=node|blood|auto`.
+   */
+  readonly backend?: BrokerBackendMode | undefined;
   /** Explicit path to the compiled `yuki-server` native binary (for Blood broker mode). */
   readonly bloodServerBin?: string | undefined;
   /** Optional ACP CLI command used by Blood Native ACP runtimes (`acp` / `acp.*`). */
@@ -132,47 +138,103 @@ const tsxLoader = ((): string => {
 const GENERATIONS_FILE = "generations.json";
 const DRAIN_POLL_MS = 500;
 
-function resolveBloodBrokerBinary(explicit?: string): string | null {
+export type BrokerBackendMode = "node" | "blood" | "auto";
+
+export type ResolvedBrokerBackend =
+  | { readonly kind: "blood"; readonly bin: string }
+  | { readonly kind: "node" };
+
+function nonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed !== undefined && trimmed !== "" ? trimmed : undefined;
+}
+
+/** Blood local broker auto-cutover is verified on Linux x64; other platforms keep clean Node fallback under `auto`. */
+export function bloodBrokerAutoSupported(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): boolean {
+  return platform === "linux" && arch === "x64";
+}
+
+/** Resolves the compiled `yuki-server` binary path if present on disk. */
+export function resolveBloodBrokerBinary(
+  explicit?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const defaultBin = join(
+    repoRootDir,
+    "native",
+    "server",
+    "dist",
+    platform === "win32" ? "yuki-server.exe" : "yuki-server",
+  );
   const bin =
-    explicit?.trim() ??
-    process.env.YUKI_BLOOD_SERVER_BIN?.trim() ??
-    defaultBloodServerBin;
+    nonEmpty(explicit) ?? nonEmpty(env.YUKI_BLOOD_SERVER_BIN) ?? defaultBin;
   return existsSync(bin) ? resolvePath(bin) : null;
 }
 
-function resolveBrokerBackend(
-  options: LocalDaemonOptions,
-):
-  | { readonly kind: "blood"; readonly bin: string }
-  | { readonly kind: "node" } {
-  const envBackend = process.env.YUKI_LOCAL_BROKER_BACKEND?.trim();
-  let requested: "node" | "blood" | "auto" = "node";
+/**
+ * Resolves the local broker backend using the cutover policy:
+ * - Explicit `options.backend` > `YUKI_BROKER_BACKEND` > explicit `options.bloodServerBin` > `"auto"`.
+ * - `"node"`: forces Node SessionBroker (emergency rollback switch).
+ * - `"blood"`: fail-closed; throws on Windows or when `yuki-server` is missing.
+ * - `"auto"`: selects Blood `yuki-server broker` on `linux/x64` when `yuki-server` exists
+ *   (and no Node-only `--with-runtimes` CJS fixture is injected); falls back cleanly to Node
+ *   on non-Linux-x64 platforms or clean checkouts without `yuki-server`.
+ */
+export function resolveBrokerBackend(
+  options: LocalDaemonOptions = {},
+  context?: {
+    readonly platform?: NodeJS.Platform | undefined;
+    readonly arch?: string | undefined;
+    readonly env?: NodeJS.ProcessEnv | undefined;
+  },
+): ResolvedBrokerBackend {
+  const platform = context?.platform ?? process.platform;
+  const arch = context?.arch ?? process.arch;
+  const env = context?.env ?? process.env;
+
+  const envBackend = nonEmpty(env.YUKI_BROKER_BACKEND);
+  let requested: BrokerBackendMode = "auto";
   if (options.backend !== undefined) {
     requested = options.backend;
-  } else if (
-    envBackend === "blood" ||
-    envBackend === "auto" ||
-    envBackend === "node"
-  ) {
+  } else if (envBackend !== undefined) {
+    if (
+      envBackend !== "blood" &&
+      envBackend !== "auto" &&
+      envBackend !== "node"
+    ) {
+      throw new Error(
+        `Invalid YUKI_BROKER_BACKEND=${JSON.stringify(envBackend)}; expected "node", "blood", or "auto"`,
+      );
+    }
     requested = envBackend;
-  } else if (options.bloodServerBin !== undefined) {
+  } else if (nonEmpty(options.bloodServerBin) !== undefined) {
     requested = "blood";
   }
+
   if (requested === "node") {
     return { kind: "node" };
   }
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     if (requested === "blood") {
       throw new Error(
-        "Blood local broker is not supported on Windows; use backend: 'node'",
+        "Blood local broker is not supported on Windows; use YUKI_BROKER_BACKEND=node or backend: 'node'",
       );
     }
     return { kind: "node" };
   }
-  if (requested === "auto" && options.withRuntimes !== undefined) {
-    return { kind: "node" };
+  if (requested === "auto") {
+    if (!bloodBrokerAutoSupported(platform, arch)) {
+      return { kind: "node" };
+    }
+    if (options.withRuntimes !== undefined) {
+      return { kind: "node" };
+    }
   }
-  const bin = resolveBloodBrokerBinary(options.bloodServerBin);
+  const bin = resolveBloodBrokerBinary(options.bloodServerBin, env, platform);
   if (bin !== null) {
     return { kind: "blood", bin };
   }
@@ -182,6 +244,25 @@ function resolveBrokerBackend(
     );
   }
   return { kind: "node" };
+}
+
+function defaultBloodBrokerFingerprint(bin: string): string {
+  const override = nonEmpty(process.env.YUKI_BROKER_FINGERPRINT);
+  if (override !== undefined) {
+    return override.replaceAll(/[^a-zA-Z0-9._-]/gu, "_").slice(0, 32);
+  }
+  const hash = createHash("sha256");
+  hash.update("blood-broker\0");
+  try {
+    if (statSync(bin).isFile()) {
+      hash.update(readFileSync(bin));
+    } else {
+      hash.update(bin);
+    }
+  } catch {
+    hash.update(bin);
+  }
+  return `blood-${hash.digest("hex").slice(0, 12)}`;
 }
 
 function sanitizeFingerprint(raw: string): string {
@@ -245,6 +326,7 @@ export class LocalDaemon {
   /** Current generation's `RemoteRuntimes` (all newly opened sessions route here). */
   readonly runtimes: RemoteRuntimes;
   readonly #options: LocalDaemonOptions;
+  readonly #backend: ResolvedBrokerBackend;
   readonly #warn: (message: string) => void;
   readonly #now: (() => number) | undefined;
   readonly #idempotency: SqliteMcpIdempotency;
@@ -264,13 +346,17 @@ export class LocalDaemon {
     this.machineId = deps.primaryId;
     this.#dataDir = deps.dataDir;
     this.#options = deps.options ?? {};
+    this.#backend = resolveBrokerBackend(this.#options);
     this.#warn = deps.warn;
     this.#now = deps.now;
     this.baseRoot = resolvePath(
       this.#options.root ?? join(deps.dataDir, "local-daemon"),
     );
     this.fingerprint = sanitizeFingerprint(
-      this.#options.fingerprint ?? defaultBrokerFingerprint(),
+      this.#options.fingerprint ??
+        (this.#backend.kind === "blood"
+          ? defaultBloodBrokerFingerprint(this.#backend.bin)
+          : defaultBrokerFingerprint()),
     );
     this.root = join(this.baseRoot, `gen-${this.fingerprint}`);
     this.socketPath = localBrokerPaths(this.root).socket;
@@ -300,24 +386,19 @@ export class LocalDaemon {
 
   /** Configured broker backend (`"blood"` or `"node"`). */
   get backendKind(): "blood" | "node" {
-    try {
-      return resolveBrokerBackend(this.#options).kind;
-    } catch {
-      return "node";
-    }
+    return this.#backend.kind;
   }
 
   /** Whether this Blood-backed local daemon can host `runtime` natively via ACP or on-demand OAR. */
   supportsBloodRuntime(runtime: string): boolean {
-    if (this.backendKind !== "blood") {
+    if (this.#backend.kind !== "blood") {
       return false;
     }
     if (runtime === "acp" || runtime.startsWith("acp.")) {
       const cmd =
-        this.#options.acpCommand?.trim() ??
-        process.env.YUKI_ACP_COMMAND?.trim() ??
-        "";
-      return cmd !== "";
+        nonEmpty(this.#options.acpCommand) ??
+        nonEmpty(process.env.YUKI_ACP_COMMAND);
+      return cmd !== undefined;
     }
     return this.#options.withRuntimes !== undefined && runtime !== "";
   }
@@ -355,16 +436,15 @@ export class LocalDaemon {
     const model = record.model ?? agent.model ?? undefined;
     if (record.runtime === "acp" || record.runtime.startsWith("acp.")) {
       const acpCommand =
-        this.#options.acpCommand?.trim() ??
-        process.env.YUKI_ACP_COMMAND?.trim() ??
-        "";
-      if (acpCommand === "") {
+        nonEmpty(this.#options.acpCommand) ??
+        nonEmpty(process.env.YUKI_ACP_COMMAND);
+      if (acpCommand === undefined) {
         return null;
       }
-      const envArgsRaw = process.env.YUKI_ACP_ARGS?.trim() ?? "";
+      const envArgsRaw = nonEmpty(process.env.YUKI_ACP_ARGS);
       const acpArgs =
         this.#options.acpArgs ??
-        (envArgsRaw === "" ? [] : envArgsRaw.split(/\s+/u));
+        (envArgsRaw === undefined ? [] : envArgsRaw.split(/\s+/u));
       return {
         driverProtocol: "acp",
         acpCommand,
@@ -830,7 +910,7 @@ export class LocalDaemon {
 
   async #spawnBroker(): Promise<void> {
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
-    const backend = resolveBrokerBackend(this.#options);
+    const backend = this.#backend;
     if (backend.kind === "blood") {
       const bloodArgs: string[] = [
         "broker",
