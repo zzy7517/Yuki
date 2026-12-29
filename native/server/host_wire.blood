@@ -1,0 +1,838 @@
+namespace yuki_server
+
+/// ADR-0012 Wire protocol version (`@yuki/client-wire-proto` `PROTOCOL_VERSION = 1`).
+pub const HOST_WIRE_PROTOCOL_VERSION: i64 = 1
+
+/// RFC 6455 §1.3 WebSocket handshake GUID.
+pub const HOST_WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// Default maximum incoming WebSocket message/frame payload bytes (1 MiB).
+pub const HOST_WS_DEFAULT_MAX_FRAME_BYTES: u64 = 1_048_576
+
+/// Per-connection outbound WebSocket backpressure cap (4 MiB).
+pub const HOST_WS_MAX_OUTBOX_BYTES: u64 = 4_194_304
+
+/// RFC 6455 frame opcodes.
+pub const HOST_WS_OP_CONT: u8 = 0
+pub const HOST_WS_OP_TEXT: u8 = 1
+pub const HOST_WS_OP_BIN: u8 = 2
+pub const HOST_WS_OP_CLOSE: u8 = 8
+pub const HOST_WS_OP_PING: u8 = 9
+pub const HOST_WS_OP_PONG: u8 = 10
+
+/// RFC 6455 §7.4.1 close status codes.
+pub const HOST_WS_CLOSE_NORMAL: u16 = 1000
+pub const HOST_WS_CLOSE_GOING_AWAY: u16 = 1001
+pub const HOST_WS_CLOSE_PROTOCOL_ERROR: u16 = 1002
+pub const HOST_WS_CLOSE_UNSUPPORTED: u16 = 1003
+pub const HOST_WS_CLOSE_TOO_BIG: u16 = 1009
+
+priv const HOST_B64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// ============================================================================
+// Pure Blood SHA-1 (FIPS 180-4) + RFC 4648 Base64 (zero OpenSSL / libc.so.6 only)
+// ============================================================================
+
+priv fn host_sha1_rotl32(x: u64, n: u64) -> u64 {
+    ((x << n) | (x >> (32u64 - n))) & 0xFFFF_FFFFu64
+}
+
+priv fn host_sha1_read_be32(buf: std.bytes.Bytes, off: u64) -> u64 {
+    (buf.byte(off).to_u64() << 24)
+        | (buf.byte(off + 1).to_u64() << 16)
+        | (buf.byte(off + 2).to_u64() << 8)
+        | buf.byte(off + 3).to_u64()
+}
+
+priv fn host_sha1_push_be32(mut out: std.bytes.Bytes, val: u64) {
+    out.push_byte(((val >> 24) & 0xFFu64).to_u8())
+    out.push_byte(((val >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((val >> 8) & 0xFFu64).to_u8())
+    out.push_byte((val & 0xFFu64).to_u8())
+}
+
+/// Computes the 20-byte FIPS 180-4 SHA-1 digest of `data` in pure Blood.
+pub fn host_sha1(data: [u8]) -> std.bytes.Bytes {
+    let msg_len = data.len
+    let bit_len = msg_len * 8u64
+    let pad_rem = (msg_len + 1) % 64u64
+    let zero_pad = if pad_rem <= 56u64 { 56u64 - pad_rem } else { 120u64 - pad_rem }
+    let total_len = msg_len + 1 + zero_pad + 8u64
+
+    let padded = std.bytes.Bytes.with_capacity(total_len)
+    padded.push_bytes(data)
+    padded.push_byte(0x80u8)
+    for _ in 0..zero_pad {
+        padded.push_byte(0u8)
+    }
+    padded.push_byte(((bit_len >> 56) & 0xFFu64).to_u8())
+    padded.push_byte(((bit_len >> 48) & 0xFFu64).to_u8())
+    padded.push_byte(((bit_len >> 40) & 0xFFu64).to_u8())
+    padded.push_byte(((bit_len >> 32) & 0xFFu64).to_u8())
+    padded.push_byte(((bit_len >> 24) & 0xFFu64).to_u8())
+    padded.push_byte(((bit_len >> 16) & 0xFFu64).to_u8())
+    padded.push_byte(((bit_len >> 8) & 0xFFu64).to_u8())
+    padded.push_byte((bit_len & 0xFFu64).to_u8())
+
+    let h0: u64 = 0x6745_2301u64
+    let h1: u64 = 0xEFCD_AB89u64
+    let h2: u64 = 0x98BA_DCFEu64
+    let h3: u64 = 0x1032_5476u64
+    let h4: u64 = 0xC3D2_E1F0u64
+
+    let w: Vec<u64> = Vec.with_capacity(80)
+    for _ in 0u64..80u64 {
+        w.push(0u64)
+    }
+
+    let off: u64 = 0
+    while off < total_len {
+        for i in 0u64..16u64 {
+            w[i] = host_sha1_read_be32(padded, off + i * 4u64)
+        }
+        for i in 16u64..80u64 {
+            let x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
+            w[i] = host_sha1_rotl32(x, 1u64)
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+
+        for i in 0u64..80u64 {
+            let f: u64 = if i < 20u64 {
+                (b & c) | ((b ^ 0xFFFF_FFFFu64) & d)
+            } else if i < 40u64 {
+                b ^ c ^ d
+            } else if i < 60u64 {
+                (b & c) | (b & d) | (c & d)
+            } else {
+                b ^ c ^ d
+            }
+            let k: u64 = if i < 20u64 {
+                0x5A82_7999u64
+            } else if i < 40u64 {
+                0x6ED9_EBA1u64
+            } else if i < 60u64 {
+                0x8F1B_BCDCu64
+            } else {
+                0xCA62_C1D6u64
+            }
+            let temp = (host_sha1_rotl32(a, 5u64) + f + e + k + w[i]) & 0xFFFF_FFFFu64
+            e = d
+            d = c
+            c = host_sha1_rotl32(b, 30u64)
+            b = a
+            a = temp
+        }
+
+        h0 = (h0 + a) & 0xFFFF_FFFFu64
+        h1 = (h1 + b) & 0xFFFF_FFFFu64
+        h2 = (h2 + c) & 0xFFFF_FFFFu64
+        h3 = (h3 + d) & 0xFFFF_FFFFu64
+        h4 = (h4 + e) & 0xFFFF_FFFFu64
+        off += 64u64
+    }
+
+    let digest = std.bytes.Bytes.with_capacity(20)
+    host_sha1_push_be32(mut digest, h0)
+    host_sha1_push_be32(mut digest, h1)
+    host_sha1_push_be32(mut digest, h2)
+    host_sha1_push_be32(mut digest, h3)
+    host_sha1_push_be32(mut digest, h4)
+    digest
+}
+
+/// Encodes `src` bytes as standard RFC 4648 Base64 in pure Blood.
+pub fn host_base64_encode(src: [u8]) -> str {
+    let n = src.len
+    if n == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = src[i].to_u32()
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { src[i + 1].to_u32() } else { 0u32 }
+        let b2 = if has2 { src[i + 2].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(HOST_B64_ALPHABET.byte(((triple >> 18) & 63u32).to_u64()))
+        out.push_byte(HOST_B64_ALPHABET.byte(((triple >> 12) & 63u32).to_u64()))
+        if has1 {
+            out.push_byte(HOST_B64_ALPHABET.byte(((triple >> 6) & 63u32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        if has2 {
+            out.push_byte(HOST_B64_ALPHABET.byte((triple & 63u32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    out.into_str_lossy()
+}
+
+/// Computes RFC 6455 `Sec-WebSocket-Accept` = `Base64(SHA-1(key || GUID))`.
+pub fn host_ws_accept_key(sec_ws_key: str) -> str {
+    let trimmed = sec_ws_key.trim()
+    let combined = std.bytes.Bytes.with_capacity(trimmed.len() + HOST_WS_GUID.len())
+    combined.push_str(trimmed)
+    combined.push_str(HOST_WS_GUID)
+    let digest = host_sha1(combined.view_of())
+    host_base64_encode(digest.view_of())
+}
+
+// ============================================================================
+// HTTP header parsing, constant-time Bearer auth gate, and WebSocket upgrade
+// ============================================================================
+
+priv fn wire_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn wire_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if wire_ascii_lower(a.byte(i)) != wire_ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wire_sub(text: str, start: u64, end: u64) -> str {
+    if end <= start || start >= text.len() {
+        return ""
+    }
+    let cap = if end > text.len() { text.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(cap - start)
+    for i in start..cap {
+        b.push_byte(text.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+/// Extracts the trimmed value of the first matching HTTP header (case-insensitive).
+pub fn host_header_get(headers_text: str, target_name: str) -> Option<str> {
+    let len = headers_text.len()
+    let pos: u64 = 0
+    // Skip request line.
+    while pos < len && headers_text.byte(pos) != '\n' {
+        pos += 1
+    }
+    if pos < len {
+        pos += 1
+    }
+    while pos < len {
+        let end = pos
+        while end < len && headers_text.byte(end) != '\n' {
+            end += 1
+        }
+        let line_end = if end > pos && headers_text.byte(end - 1) == '\r' { end - 1 } else { end }
+        let colon = pos
+        while colon < line_end && headers_text.byte(colon) != ':' {
+            colon += 1
+        }
+        if colon > pos && colon < line_end {
+            let name = wire_sub(headers_text, pos, colon).trim()
+            if wire_eq_ci(name, target_name) {
+                return .Some(wire_sub(headers_text, colon + 1, line_end).trim())
+            }
+        }
+        pos = end + 1
+    }
+    .None
+}
+
+priv fn wire_header_contains_token_ci(val: str, token: str) -> bool {
+    let len = val.len()
+    let pos: u64 = 0
+    while pos < len {
+        let end = pos
+        while end < len && val.byte(end) != ',' {
+            end += 1
+        }
+        let piece = wire_sub(val, pos, end).trim()
+        if wire_eq_ci(piece, token) {
+            return true
+        }
+        pos = end + 1
+    }
+    false
+}
+
+/// Constant-time token comparison via SHA-256 digest XOR (matching `apps/host/src/access.ts`).
+pub fn host_token_matches(candidate: str, expected: str) -> bool {
+    if candidate.is_empty() || expected.is_empty() {
+        return false
+    }
+    let cb = std.bytes.Bytes.with_capacity(candidate.len())
+    cb.push_str(candidate)
+    let eb = std.bytes.Bytes.with_capacity(expected.len())
+    eb.push_str(expected)
+    let cd = std.crypto.sha256(cb.view_of())
+    let ed = std.crypto.sha256(eb.view_of())
+    let diff: u8 = 0u8
+    for i in 0u64..32u64 {
+        diff |= cd[i] ^ ed[i]
+    }
+    diff == 0u8
+}
+
+/// Extracts Bearer token from `Authorization: Bearer <token>` or `X-Yuki-Token: <token>`.
+priv fn host_extract_request_token(headers_text: str) -> Option<str> {
+    if host_header_get(headers_text, "authorization") is .Some(auth) {
+        if auth.len() > 7 {
+            let prefix = wire_sub(auth, 0, 7)
+            if wire_eq_ci(prefix, "bearer ") {
+                let tok = wire_sub(auth, 7, auth.len()).trim()
+                if !tok.is_empty() {
+                    return .Some(tok)
+                }
+            }
+        }
+    }
+    if host_header_get(headers_text, "x-yuki-token") is .Some(tok) {
+        if !tok.is_empty() {
+            return .Some(tok)
+        }
+    }
+    .None
+}
+
+/// Fail-closed auth gate matching `apps/host/src/access.ts`:
+/// - When `required_token` is `.None` (loopback dev mode), all requests pass.
+/// - `/up` always passes without auth (process manager health probe).
+/// - Every other HTTP route AND WebSocket upgrade (`/ws`, `/wire`) requires valid Bearer token.
+pub fn host_auth_check(headers_text: str, required_token: Option<str>, path: str) -> bool {
+    let .Some(expected) = required_token else { return true }
+    if path == "/up" {
+        return true
+    }
+    match host_extract_request_token(headers_text) {
+        .Some(cand) => host_token_matches(cand, expected),
+        .None => false,
+    }
+}
+
+/// Result of inspecting an HTTP request for an RFC 6455 WebSocket upgrade on `/ws` or `/wire`.
+pub enum HostWsUpgradeCheck {
+    NotUpgrade
+    Valid { accept_key: str }
+    BadRequest { detail: str }
+}
+
+/// Validates whether `(method, path, headers_text)` is a valid RFC 6455 WebSocket upgrade.
+pub fn host_ws_check_upgrade(method: str, path: str, headers_text: str) -> HostWsUpgradeCheck {
+    let is_ws_path = path == "/ws" || path == "/wire"
+    let upgrade_hdr = host_header_get(headers_text, "upgrade")
+    let wants_ws = match upgrade_hdr {
+        .Some(u) => wire_eq_ci(u, "websocket"),
+        .None => false,
+    }
+    if !is_ws_path && !wants_ws {
+        return .NotUpgrade
+    }
+    if !is_ws_path {
+        return .NotUpgrade
+    }
+    if method != "GET" {
+        return .BadRequest { detail: "WebSocket upgrade requires GET" }
+    }
+    if !wants_ws {
+        return .BadRequest { detail: "missing Upgrade: websocket header" }
+    }
+    let conn_hdr = match host_header_get(headers_text, "connection") {
+        .Some(c) => c,
+        .None => return .BadRequest { detail: "missing Connection: Upgrade header" },
+    }
+    if !wire_header_contains_token_ci(conn_hdr, "upgrade") {
+        return .BadRequest { detail: "Connection header must include Upgrade" }
+    }
+    let ver_hdr = match host_header_get(headers_text, "sec-websocket-version") {
+        .Some(v) => v,
+        .None => return .BadRequest { detail: "missing Sec-WebSocket-Version header" },
+    }
+    if ver_hdr != "13" {
+        return .BadRequest { detail: "unsupported Sec-WebSocket-Version '$ver_hdr' (expected 13)" }
+    }
+    let key_hdr = match host_header_get(headers_text, "sec-websocket-key") {
+        .Some(k) => k,
+        .None => return .BadRequest { detail: "missing Sec-WebSocket-Key header" },
+    }
+    if key_hdr.is_empty() || key_hdr.len() > 128 {
+        return .BadRequest { detail: "invalid Sec-WebSocket-Key" }
+    }
+    .Valid { accept_key: host_ws_accept_key(key_hdr) }
+}
+
+/// Writes the HTTP `101 Switching Protocols` WebSocket handshake response into `out`.
+pub fn host_ws_write_upgrade_response(mut out: std.bytes.Bytes, accept_key: str) {
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Accept: $accept_key\r\n\r\n")
+}
+
+// ============================================================================
+// RFC 6455 Frame Codec + Fragmentation Reassembly + Bounded Outbox
+// ============================================================================
+
+/// Result of decoding one RFC 6455 client-to-server WebSocket frame.
+pub enum HostWsDecodeStep {
+    Incomplete
+    Frame { fin: bool, opcode: u8, payload: std.bytes.Bytes, consumed: u64 }
+    Error { close_code: u16, reason: str }
+}
+
+/// Decodes one masked client-to-server RFC 6455 frame from `buf`.
+/// Supports 7-bit, 16-bit, and 64-bit payload lengths, rejects unmasked/RSV/fragmented-control
+/// frames with `1002`, and rejects oversized frames immediately upon header parse with `1009`.
+pub fn host_ws_decode_frame(buf: std.bytes.Bytes, max_frame_bytes: u64) -> HostWsDecodeStep {
+    let avail = buf.len()
+    if avail < 2 {
+        return .Incomplete
+    }
+    let b0 = buf.byte(0)
+    let b1 = buf.byte(1)
+    let fin = (b0 & 0x80u8) != 0u8
+    let rsv = b0 & 0x70u8
+    let opcode = b0 & 0x0Fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+
+    if rsv != 0u8 {
+        return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "non-zero RSV bits" }
+    }
+    if !masked {
+        return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "client frame must be masked" }
+    }
+    let is_control = opcode >= 8u8
+    if is_control && !fin {
+        return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "fragmented control frame" }
+    }
+    if is_control && len7 > 125u64 {
+        return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "control frame payload > 125 bytes" }
+    }
+    let valid_op = opcode == HOST_WS_OP_CONT
+        || opcode == HOST_WS_OP_TEXT
+        || opcode == HOST_WS_OP_BIN
+        || opcode == HOST_WS_OP_CLOSE
+        || opcode == HOST_WS_OP_PING
+        || opcode == HOST_WS_OP_PONG
+    if !valid_op {
+        return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "unknown WebSocket opcode" }
+    }
+
+    let hdr_len: u64 = 2
+    let payload_len: u64 = len7
+    if len7 == 126u64 {
+        if avail < 4 {
+            return .Incomplete
+        }
+        payload_len = (buf.byte(2).to_u64() << 8) | buf.byte(3).to_u64()
+        hdr_len = 4
+    } else if len7 == 127u64 {
+        if avail < 10 {
+            return .Incomplete
+        }
+        if (buf.byte(2) & 0x80u8) != 0u8 {
+            return .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "invalid 64-bit length MSB" }
+        }
+        payload_len = (buf.byte(2).to_u64() << 56)
+            | (buf.byte(3).to_u64() << 48)
+            | (buf.byte(4).to_u64() << 40)
+            | (buf.byte(5).to_u64() << 32)
+            | (buf.byte(6).to_u64() << 24)
+            | (buf.byte(7).to_u64() << 16)
+            | (buf.byte(8).to_u64() << 8)
+            | buf.byte(9).to_u64()
+        hdr_len = 10
+    }
+
+    if payload_len > max_frame_bytes {
+        return .Error {
+            close_code: HOST_WS_CLOSE_TOO_BIG,
+            reason: "frame payload $payload_len exceeds cap $max_frame_bytes",
+        }
+    }
+
+    let mask_off = hdr_len
+    let data_off = hdr_len + 4u64
+    let total = data_off + payload_len
+    if avail < total {
+        return .Incomplete
+    }
+
+    let m0 = buf.byte(mask_off)
+    let m1 = buf.byte(mask_off + 1)
+    let m2 = buf.byte(mask_off + 2)
+    let m3 = buf.byte(mask_off + 3)
+
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    for i in 0..payload_len {
+        let mask_b = match i & 3u64 {
+            0 => m0,
+            1 => m1,
+            2 => m2,
+            _ => m3,
+        }
+        payload.push_byte(buf.byte(data_off + i) ^ mask_b)
+    }
+    .Frame { fin, opcode, payload: move payload, consumed: total }
+}
+
+/// Reassembles fragmented WebSocket Text messages while permitting interleaved control frames.
+pub struct HostWsFragmenter {
+    in_progress: bool
+    buf: std.bytes.Bytes
+}
+
+pub fn HostWsFragmenter.new() -> HostWsFragmenter {
+    HostWsFragmenter {
+        in_progress: false,
+        buf: std.bytes.Bytes.new(),
+    }
+}
+
+/// High-level decoded WebSocket event emitted by `HostWsFragmenter.feed`.
+pub enum HostWsEvent {
+    NeedMore
+    Text { text: str }
+    Ping { payload: std.bytes.Bytes }
+    Pong
+    Close { code: u16 }
+    Error { close_code: u16, reason: str }
+}
+
+pub fn HostWsFragmenter.feed(
+    mut frag: HostWsFragmenter,
+    fin: bool,
+    opcode: u8,
+    move payload: std.bytes.Bytes,
+    max_frame_bytes: u64,
+) -> HostWsEvent {
+    if opcode == HOST_WS_OP_PING {
+        return .Ping { payload: move payload }
+    }
+    if opcode == HOST_WS_OP_PONG {
+        return .Pong
+    }
+    if opcode == HOST_WS_OP_CLOSE {
+        let code: u16 = if payload.len() >= 2 {
+            ((payload.byte(0).to_u16() << 8) | payload.byte(1).to_u16())
+        } else {
+            HOST_WS_CLOSE_NORMAL
+        }
+        return .Close { code }
+    }
+    if opcode == HOST_WS_OP_BIN {
+        return .Error {
+            close_code: HOST_WS_CLOSE_UNSUPPORTED,
+            reason: "binary frames are not supported on Wire",
+        }
+    }
+    if opcode == HOST_WS_OP_TEXT {
+        if frag.in_progress {
+            return .Error {
+                close_code: HOST_WS_CLOSE_PROTOCOL_ERROR,
+                reason: "new text frame received during fragmented message",
+            }
+        }
+        if fin {
+            return .Text { text: payload.into_str_lossy() }
+        }
+        frag.in_progress = true
+        frag.buf.clear()
+        frag.buf.push_bytes(payload.view_of())
+        return .NeedMore
+    }
+    if opcode == HOST_WS_OP_CONT {
+        if !frag.in_progress {
+            return .Error {
+                close_code: HOST_WS_CLOSE_PROTOCOL_ERROR,
+                reason: "unexpected continuation frame",
+            }
+        }
+        if frag.buf.len() + payload.len() > max_frame_bytes {
+            frag.in_progress = false
+            frag.buf.clear()
+            return .Error {
+                close_code: HOST_WS_CLOSE_TOO_BIG,
+                reason: "fragmented message exceeds cap $max_frame_bytes",
+            }
+        }
+        frag.buf.push_bytes(payload.view_of())
+        if fin {
+            frag.in_progress = false
+            let out = std.bytes.Bytes.with_capacity(frag.buf.len())
+            out.push_bytes(frag.buf.view_of())
+            frag.buf.clear()
+            return .Text { text: out.into_str_lossy() }
+        }
+        return .NeedMore
+    }
+    .Error { close_code: HOST_WS_CLOSE_PROTOCOL_ERROR, reason: "unexpected opcode" }
+}
+
+/// Encodes one unmasked server-to-client RFC 6455 frame into `out`.
+pub fn host_ws_encode_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    let n = payload.len
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if n <= 125u64 {
+        out.push_byte(n.to_u8())
+    } else if n <= 65_535u64 {
+        out.push_byte(126u8)
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(127u8)
+        out.push_byte(((n >> 56) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 48) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 40) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 32) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 24) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 16) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    }
+    if n > 0 {
+        out.push_bytes(payload)
+    }
+}
+
+/// Encodes a server UTF-8 Text frame into `out`.
+pub fn host_ws_encode_text(mut out: std.bytes.Bytes, text: str) {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    host_ws_encode_frame(mut out, HOST_WS_OP_TEXT, b.view_of())
+}
+
+/// Encodes a server Pong frame echoing `payload` into `out`.
+pub fn host_ws_encode_pong(mut out: std.bytes.Bytes, payload: [u8]) {
+    host_ws_encode_frame(mut out, HOST_WS_OP_PONG, payload)
+}
+
+/// Encodes a server Close frame (`code` big-endian u16 + UTF-8 `reason`) into `out`.
+pub fn host_ws_encode_close(mut out: std.bytes.Bytes, code: u16, reason: str) {
+    let max_reason = if reason.len() > 123u64 { 123u64 } else { reason.len() }
+    let body = std.bytes.Bytes.with_capacity(2u64 + max_reason)
+    body.push_byte(((code >> 8) & 0xFFu16).to_u8())
+    body.push_byte((code & 0xFFu16).to_u8())
+    for i in 0..max_reason {
+        body.push_byte(reason.byte(i))
+    }
+    host_ws_encode_frame(mut out, HOST_WS_OP_CLOSE, body.view_of())
+}
+
+/// Queues a WebSocket Text frame into `outbox` if within `max_outbox` backpressure cap.
+/// Returns `false` if the slow client's outbox would overflow (caller should close connection).
+pub fn host_ws_queue_text(mut outbox: std.bytes.Bytes, text: str, max_outbox: u64) -> bool {
+    if outbox.len() + text.len() + 14u64 > max_outbox {
+        return false
+    }
+    host_ws_encode_text(mut outbox, text)
+    true
+}
+
+// ============================================================================
+// ADR-0012 Wire Protocol Codec (`@yuki/client-wire-proto`)
+// ============================================================================
+
+/// Descriptor published in `hello.ops` (honest capability declaration per ADR-0012).
+pub struct HostWireOpDesc {
+    pub name: str
+    pub target: str
+    pub action: str
+    pub description: str
+}
+
+/// Decoded client-to-host Wire protocol frame.
+pub enum HostWireInFrame {
+    Hello { protocol_version: i64 }
+    Ping
+    Subscribe { target: str, filter: Option<str> }
+    Unsubscribe { target: str }
+    Call { target: str, action: str, args_raw: str, request_id: Option<str> }
+}
+
+/// Parses a client Wire JSON frame according to `@yuki/client-wire-proto`.
+pub fn host_wire_decode_client_frame(raw: str) -> HostWireInFrame fails { ServerError } {
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "bad frame: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.Framing { detail: "bad frame: empty json" }
+    }
+    let root_kind = try {
+        doc.kind()?
+    } catch {
+        err => fail ServerError.Framing { detail: "bad frame: ${err.format()}" },
+    }
+    if root_kind != .Object {
+        fail ServerError.Framing { detail: "bad frame: root must be a JSON object" }
+    }
+    let trailing = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "bad frame trailing data: ${err.format()}" },
+    }
+    if trailing.is_some() {
+        fail ServerError.Framing { detail: "bad frame: unexpected trailing JSON document" }
+    }
+    let op = match acp_json_opt_str(doc, "op") {
+        .Some(v) => v,
+        .None => fail ServerError.Framing { detail: "bad frame: missing op" },
+    }
+    if op == "hello" {
+        let pv = match acp_json_opt_i64(doc, "protocolVersion") {
+            .Some(v) => v,
+            .None => fail ServerError.Framing { detail: "bad protocol version" },
+        }
+        return .Hello { protocol_version: pv }
+    }
+    if op == "ping" {
+        return .Ping
+    }
+    if op == "subscribe" {
+        let target = match acp_json_opt_str(doc, "target") {
+            .Some(t) if !t.is_empty() => t,
+            _ => fail ServerError.Framing { detail: "bad frame: missing target" },
+        }
+        let filter = acp_json_opt_str(doc, "filter")
+        return .Subscribe { target, filter }
+    }
+    if op == "unsubscribe" {
+        let target = match acp_json_opt_str(doc, "target") {
+            .Some(t) if !t.is_empty() => t,
+            _ => fail ServerError.Framing { detail: "bad frame: missing target" },
+        }
+        return .Unsubscribe { target }
+    }
+    if op == "call" {
+        let target = match acp_json_opt_str(doc, "target") {
+            .Some(t) if !t.is_empty() => t,
+            _ => fail ServerError.Framing { detail: "bad frame: missing call target" },
+        }
+        let action = match acp_json_opt_str(doc, "action") {
+            .Some(a) if !a.is_empty() => a,
+            _ => fail ServerError.Framing { detail: "bad frame: missing call action" },
+        }
+        let request_id = acp_json_opt_str(doc, "requestId")
+        let args_raw = match acp_json_opt_field(doc, "args") {
+            .Some(af) => {
+                let raw_slice = try {
+                    af.raw()?
+                } catch {
+                    err => fail ServerError.Framing { detail: "bad call args: ${err.format()}" },
+                }
+                let ab = std.bytes.Bytes.with_capacity(raw_slice.len)
+                ab.push_bytes(raw_slice)
+                ab.into_str_lossy()
+            },
+            .None => "{}",
+        }
+        return .Call { target, action, args_raw, request_id }
+    }
+    fail ServerError.Framing { detail: "bad frame: unknown op '$op'" }
+}
+
+/// Encodes ADR-0012 server `hello` frame with honest `ops` catalog and eager initial `state`.
+pub fn host_wire_encode_hello(ops: Vec<HostWireOpDesc>, state_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"type\":\"hello\",\"protocolVersion\":")
+    out.push_i64(HOST_WIRE_PROTOCOL_VERSION)
+    out.push_str(",\"ops\":[")
+    for i in 0..ops.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let d = ops[i]
+        out.push_str("{\"name\":")
+        out.push_str(std.json.encode<str>(d.name))
+        out.push_str(",\"target\":")
+        out.push_str(std.json.encode<str>(d.target))
+        out.push_str(",\"action\":")
+        out.push_str(std.json.encode<str>(d.action))
+        out.push_str(",\"description\":")
+        out.push_str(std.json.encode<str>(d.description))
+        out.push_byte('}')
+    }
+    out.push_str("],\"mounted\":[],\"state\":")
+    out.push_str(state_json)
+    out.push_str(",\"heartbeat\":true}")
+    out.into_str_lossy()
+}
+
+/// Encodes Wire `pong` frame.
+pub fn host_wire_encode_pong() -> str {
+    "{\"type\":\"pong\"}"
+}
+
+/// Encodes Wire successful `reply` frame.
+pub fn host_wire_encode_reply_ok(request_id: str, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + request_id.len() + result_json.len())
+    out.push_str("{\"type\":\"reply\",\"requestId\":")
+    out.push_str(std.json.encode<str>(request_id))
+    out.push_str(",\"ok\":true,\"result\":")
+    out.push_str(result_json)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Encodes Wire error `reply` frame.
+pub fn host_wire_encode_reply_err(request_id: str, error_msg: str, problem_code: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + request_id.len() + error_msg.len())
+    out.push_str("{\"type\":\"reply\",\"requestId\":")
+    out.push_str(std.json.encode<str>(request_id))
+    out.push_str(",\"ok\":false,\"error\":")
+    out.push_str(std.json.encode<str>(error_msg))
+    if problem_code is .Some(code) {
+        out.push_str(",\"problem\":{\"code\":")
+        out.push_str(std.json.encode<str>(code))
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Encodes Wire top-level `error` frame.
+pub fn host_wire_encode_error(message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(48 + message.len())
+    out.push_str("{\"type\":\"error\",\"message\":")
+    out.push_str(std.json.encode<str>(message))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Encodes ADR-0012 `protocol_mismatch` error frame sent before closing with 1002.
+pub fn host_wire_encode_protocol_mismatch() -> str {
+    "{\"type\":\"error\",\"code\":\"protocol_mismatch\",\"protocolVersion\":1,\"message\":\"Incompatible client and host protocols. Update the client and host.\"}"
+}
+
+/// Encodes Wire `event` frame.
+pub fn host_wire_encode_event(target: str, name: str, data_json: str, at_ms: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(96 + target.len() + name.len() + data_json.len())
+    out.push_str("{\"type\":\"event\",\"target\":")
+    out.push_str(std.json.encode<str>(target))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(name))
+    out.push_str(",\"data\":")
+    out.push_str(data_json)
+    out.push_str(",\"at\":")
+    out.push_i64(at_ms)
+    out.push_byte('}')
+    out.into_str_lossy()
+}

@@ -6,30 +6,52 @@ priv const HOST_HTTP_MAX_REQ_BYTES: u64 = 65_536
 priv const HOST_HTTP_READ_CHUNK: u64 = 8_192
 priv const HOST_HTTP_MAX_CONNS: u64 = 64
 priv const HOST_HTTP_DEFAULT_TIMEOUT_MS: u64 = 5_000
+priv const HOST_WS_DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000
 
-/// Configuration for the minimal standalone N7 Blood Host (`yuki-server host`).
+/// Configuration for the standalone N7 Blood Host (`yuki-server host`).
 pub struct HostBootConfig {
     pub data_dir: str
     pub migrations_dir: str
     pub port: u16
     pub ready_file: Option<str>
     pub http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
+    pub ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
+    pub ws_max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
+    pub auth_token: Option<str> = .None
+    pub acp_cmd: Option<str> = .None
+    pub acp_args: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+priv enum HostConnMode {
+    Http
+    WebSocket
 }
 
 priv struct HostHttpConn {
+    mode: HostConnMode
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
     handled: bool
     peer_eof: bool
+    ws_negotiated: bool
+    ws_closing: bool
+    ws_frag: HostWsFragmenter
+    ws_subs: Map<str, str>
     last_activity_ns: u64
 }
 
 priv fn HostHttpConn.new(now_ns: u64) -> HostHttpConn {
     HostHttpConn {
+        mode: .Http,
         inbox: std.bytes.Bytes.with_capacity(2048),
         outbox: std.bytes.Bytes.with_capacity(2048),
         handled: false,
         peer_eof: false,
+        ws_negotiated: false,
+        ws_closing: false,
+        ws_frag: HostWsFragmenter.new(),
+        ws_subs: Map.new(),
         last_activity_ns: now_ns,
     }
 }
@@ -43,6 +65,8 @@ priv struct HostHttpMeta {
     latest_migration_id: str
     latest_migration_sha256: str
     probe_token: str
+    auth_token: Option<str>
+    ws_max_frame_bytes: u64
 }
 
 @derive(Copy)
@@ -92,8 +116,11 @@ priv fn host_watch_client(
     mut poll: std.sys.Poller,
     fd: i32,
     want_write: bool,
+    also_read: bool,
 ) -> bool needs { std.sys.Poll } {
-    let interest = if want_write {
+    let interest = if want_write && also_read {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_write {
         std.sys.Interest.of(.Writable)
     } else {
         std.sys.Interest.of(.Readable)
@@ -446,12 +473,14 @@ priv fn host_handle_create_project(db: SqliteDb, body: str) -> (u16, str, str) n
 
 priv fn host_dispatch_http(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     meta: HostHttpMeta,
     method: str,
     path: str,
     body: str,
     mut out: std.bytes.Bytes,
-) needs { SqliteFfi } {
+    mut out_events: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     if method == "GET" && path == "/up" {
         host_write_http_response(mut out, 200u16, "OK", "text/plain; charset=utf-8", "ok\n")
         return
@@ -547,6 +576,10 @@ priv fn host_dispatch_http(
         host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload)
         return
     }
+    if host_api_try_http(db, mut rt, method, path, body, mut out_events) is .Some((code, reason, payload)) {
+        host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload)
+        return
+    }
     if method != "GET" && method != "POST" {
         host_write_http_response(
             mut out,
@@ -566,11 +599,192 @@ priv fn host_dispatch_http(
     )
 }
 
-priv fn host_try_handle_http(
+// ============================================================================
+// WebSocket Wire Connection Processing & Event Fan-out
+// ============================================================================
+
+priv fn host_str_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len()
+    for i in 0..(limit + 1) {
+        let matched = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_ws_matches_sub(conn: HostHttpConn, target: str, event_name: str) -> bool {
+    if conn.ws_subs.lookup(target) is .Some(filter) {
+        if host_str_contains(event_name, filter) {
+            return true
+        }
+    }
+    if conn.ws_subs.lookup("*") is .Some(filter) {
+        if host_str_contains(event_name, filter) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_ws_handle_text(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut conn: HostHttpConn,
+    text: str,
+    mut out_events: Vec<HostWireOutboundEvent>,
+) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let parsed = match try host_wire_decode_client_frame(text) {
+        .Ok(f) => f,
+        .Err(_) => {
+            if !conn.ws_negotiated {
+                let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_protocol_mismatch(), HOST_WS_MAX_OUTBOX_BYTES)
+                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_PROTOCOL_ERROR, "protocol_mismatch")
+                conn.ws_closing = true
+                return true
+            }
+            return host_ws_queue_text(mut conn.outbox, host_wire_encode_error("bad frame"), HOST_WS_MAX_OUTBOX_BYTES)
+        },
+    }
+
+    if !conn.ws_negotiated {
+        match parsed {
+            .Hello { protocol_version } if protocol_version == HOST_WIRE_PROTOCOL_VERSION => {
+                let state_json = match try host_api_initial_state_json(db) {
+                    .Ok(s) => s,
+                    .Err(err) => {
+                        let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error(err.format()), HOST_WS_MAX_OUTBOX_BYTES)
+                        host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "db_error")
+                        conn.ws_closing = true
+                        return true
+                    },
+                }
+                conn.ws_negotiated = true
+                let ops = host_api_ops()
+                let hello = host_wire_encode_hello(ops, state_json)
+                return host_ws_queue_text(mut conn.outbox, hello, HOST_WS_MAX_OUTBOX_BYTES)
+            },
+            _ => {
+                let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_protocol_mismatch(), HOST_WS_MAX_OUTBOX_BYTES)
+                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_PROTOCOL_ERROR, "protocol_mismatch")
+                conn.ws_closing = true
+                return true
+            },
+        }
+    }
+
+    match parsed {
+        .Hello { .. } => {
+            host_ws_queue_text(mut conn.outbox, host_wire_encode_error("bad frame"), HOST_WS_MAX_OUTBOX_BYTES)
+        },
+        .Ping => {
+            host_ws_queue_text(mut conn.outbox, host_wire_encode_pong(), HOST_WS_MAX_OUTBOX_BYTES)
+        },
+        .Subscribe { target, filter } => {
+            conn.ws_subs.insert(target, filter ?? "")
+            true
+        },
+        .Unsubscribe { target } => {
+            let _ = conn.ws_subs.remove(target)
+            true
+        },
+        .Call { target, action, args_raw, request_id } => {
+            match host_api_dispatch_call(db, mut rt, target, action, args_raw) {
+                .Ok { result_json, events } => {
+                    for ev in move events {
+                        out_events.push(move ev)
+                    }
+                    if request_id is .Some(rid) {
+                        let reply = host_wire_encode_reply_ok(rid, result_json)
+                        return host_ws_queue_text(mut conn.outbox, reply, HOST_WS_MAX_OUTBOX_BYTES)
+                    }
+                    true
+                },
+                .Err { message, problem_code } => {
+                    if request_id is .Some(rid) {
+                        let reply = host_wire_encode_reply_err(rid, message, problem_code)
+                        return host_ws_queue_text(mut conn.outbox, reply, HOST_WS_MAX_OUTBOX_BYTES)
+                    }
+                    host_ws_queue_text(mut conn.outbox, host_wire_encode_error(message), HOST_WS_MAX_OUTBOX_BYTES)
+                },
+            }
+        },
+    }
+}
+
+priv fn host_process_ws_frames(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
     meta: HostHttpMeta,
     mut conn: HostHttpConn,
-) -> bool needs { SqliteFfi } {
+    mut out_events: Vec<HostWireOutboundEvent>,
+) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    loop {
+        if conn.ws_closing {
+            return true
+        }
+        match host_ws_decode_frame(conn.inbox, meta.ws_max_frame_bytes) {
+            .Incomplete => return true,
+            .Error { close_code, reason } => {
+                host_ws_encode_close(mut conn.outbox, close_code, reason)
+                conn.ws_closing = true
+                return true
+            },
+            .Frame { fin, opcode, payload, consumed } => {
+                conn.inbox.consume(consumed)
+                match conn.ws_frag.feed(fin, opcode, move payload, meta.ws_max_frame_bytes) {
+                    .NeedMore => continue,
+                    .Ping { payload: p } => {
+                        host_ws_encode_pong(mut conn.outbox, p.view_of())
+                        continue
+                    },
+                    .Pong => continue,
+                    .Close { code } => {
+                        host_ws_encode_close(mut conn.outbox, code, "")
+                        conn.ws_closing = true
+                        return true
+                    },
+                    .Error { close_code, reason } => {
+                        host_ws_encode_close(mut conn.outbox, close_code, reason)
+                        conn.ws_closing = true
+                        return true
+                    },
+                    .Text { text } => {
+                        if !host_ws_handle_text(db, mut rt, mut conn, text, mut out_events) {
+                            // Slow-client outbox cap exceeded -> drop connection cleanly.
+                            return false
+                        }
+                        continue
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn host_try_handle_http(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    meta: HostHttpMeta,
+    mut conn: HostHttpConn,
+    mut out_events: Vec<HostWireOutboundEvent>,
+) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    if conn.mode == .WebSocket {
+        return host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events)
+    }
     if conn.handled {
         return true
     }
@@ -607,6 +821,42 @@ priv fn host_try_handle_http(
             return true
         },
     }
+    // Fail-closed Bearer token gate BEFORE routing or WebSocket upgrade (matches access.ts).
+    if !host_auth_check(headers_text, meta.auth_token, path) {
+        host_write_http_response(
+            mut conn.outbox,
+            401u16,
+            "Unauthorized",
+            "application/json; charset=utf-8",
+            host_json_error("unauthorized"),
+        )
+        conn.handled = true
+        return true
+    }
+
+    // Check RFC 6455 WebSocket upgrade on `/ws` or `/wire`.
+    match host_ws_check_upgrade(method, path, headers_text) {
+        .Valid { accept_key } => {
+            conn.inbox.consume(body_start)
+            host_ws_write_upgrade_response(mut conn.outbox, accept_key)
+            conn.mode = .WebSocket
+            conn.ws_negotiated = false
+            return host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events)
+        },
+        .BadRequest { detail } => {
+            host_write_http_response(
+                mut conn.outbox,
+                400u16,
+                "Bad Request",
+                "application/json; charset=utf-8",
+                host_json_error(detail),
+            )
+            conn.handled = true
+            return true
+        },
+        .NotUpgrade => (),
+    }
+
     let (content_len, authorization) = match host_validate_headers(headers_text) {
         .Ok { content_len, authorization } => (content_len, authorization),
         .BadRequest { detail } => {
@@ -666,12 +916,12 @@ priv fn host_try_handle_http(
         body_bytes.push_bytes(conn.inbox.view_range(body_start, body_start + content_len))
     }
     let body_text = body_bytes.into_str_lossy()
-    host_dispatch_http(db, meta, method, path, body_text, mut conn.outbox)
+    host_dispatch_http(db, mut rt, meta, method, path, body_text, mut conn.outbox, mut out_events)
     conn.handled = true
     true
 }
 
-priv fn host_flush_http(
+priv fn host_flush_conn(
     mut poll: std.sys.Poller,
     fd: i32,
     mut conn: HostHttpConn,
@@ -689,13 +939,64 @@ priv fn host_flush_http(
     match sent {
         .Moved { n } => {
             conn.outbox.consume(n)
-            if conn.handled && conn.outbox.len() == 0 {
-                // Response completely written; close HTTP/1.1 Connection: close socket.
+            if conn.mode == .Http {
+                if conn.handled && conn.outbox.len() == 0 {
+                    return false
+                }
+                return host_watch_client(mut poll, fd, conn.outbox.len() > 0, false)
+            }
+            // WebSocket mode: close after draining close frame; otherwise watch read (+ write if pending).
+            if conn.ws_closing && conn.outbox.len() == 0 {
                 return false
             }
-            host_watch_client(mut poll, fd, conn.outbox.len() > 0)
+            host_watch_client(mut poll, fd, conn.outbox.len() > 0, !conn.ws_closing)
         },
         _ => false,
+    }
+}
+
+priv fn host_fanout_events(
+    mut poll: std.sys.Poller,
+    mut conns: Map<i32, HostHttpConn>,
+    events: Vec<HostWireOutboundEvent>,
+    now_ns: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    if events.len() == 0 || conns.len() == 0 {
+        return
+    }
+    let fds = conns.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if conns.remove(fd) is .Some(conn) {
+            let keep = true
+            if conn.mode == .WebSocket && conn.ws_negotiated && !conn.ws_closing {
+                let queued_any = false
+                for j in 0..events.len() {
+                    let ev = events[j]
+                    if host_ws_matches_sub(conn, ev.target, ev.name) {
+                        let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
+                        if !host_ws_queue_text(mut conn.outbox, frame, HOST_WS_MAX_OUTBOX_BYTES) {
+                            keep = false
+                            break
+                        }
+                        queued_any = true
+                    }
+                }
+                if keep && queued_any {
+                    let before_out = conn.outbox.len()
+                    keep = host_flush_conn(mut poll, fd, mut conn)
+                    if conn.outbox.len() < before_out {
+                        conn.last_activity_ns = now_ns
+                    }
+                }
+            }
+            if keep {
+                conns.insert(fd, move conn)
+            } else {
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                host_close_fd(fd)
+            }
+        }
     }
 }
 
@@ -704,14 +1005,17 @@ priv fn host_write_ready_file(
     meta: HostHttpMeta,
     data_dir: str,
 ) needs { std.sys.Fs } fails { ServerError } {
-    let w = std.json.Writer.with_capacity(384)
+    let w = std.json.Writer.with_capacity(512)
     w.begin_object()
     w.field_bool("ready", true)
     w.field_str("engine", "blood")
     w.field_u64("pid", meta.pid.to_u64())
     w.field_u64("port", meta.port.to_u64())
     w.field_str("url", "http://127.0.0.1:${meta.port}")
+    w.field_str("wsUrl", "ws://127.0.0.1:${meta.port}/ws")
     w.field_str("dataDir", data_dir)
+    w.field_bool("authRequired", meta.auth_token.is_some())
+    w.field_i64("protocolVersion", HOST_WIRE_PROTOCOL_VERSION)
     w.field_u64("lockOwnerPid", meta.pid.to_u64())
     w.field_str("lockPath", meta.lock_path)
     w.field_u64("schemaMigrations", meta.schema_migrations)
@@ -723,14 +1027,15 @@ priv fn host_write_ready_file(
     host_publish_new(path, bytes.view_of())?
 }
 
-/// Boots the minimal standalone Blood Host:
+/// Boots the standalone N7 Blood Host:
 /// 1. Ensures private `0700` data directory and enforces SQLite >= 3.38.0.
 /// 2. Acquires exclusive `host.lock` (`BEGIN EXCLUSIVE` — blocks concurrent Node or Blood writers).
 /// 3. Opens & validates/migrates real product `yuki.sqlite` FIRST (any checksum drift, unknown
 ///    migration, SQL failure, or integrity/FK error exits non-zero WITHOUT binding HTTP or ready-file!).
-/// 4. Binds loopback TCP HTTP server (`127.0.0.1:<port>`, supporting `--port 0`).
+/// 4. Binds loopback TCP HTTP + RFC 6455 WebSocket Wire server (`127.0.0.1:<port>`, supporting `--port 0`).
 /// 5. Writes optional `--ready-file` atomically and prints startup line.
-/// 6. Serves HTTP until `SIGTERM`/`SIGINT`, then drains, flushes WAL checkpoint, closes DB,
+/// 6. Serves HTTP + ADR-0012 WebSocket Wire + in-process Blood `SessionEngine`/`AcpClient` until
+///    `SIGTERM`/`SIGINT`, then cancels/reaps all live ACP child groups, checkpoints WAL, closes DB,
 ///    releases `host.lock`, and exits `0` cleanly.
 pub fn host_boot_server(
     config: HostBootConfig,
@@ -742,6 +1047,7 @@ pub fn host_boot_server(
     std.sys.Clock,
     std.sys.Signals,
     std.sys.Env,
+    std.sys.Process,
     std.sys.Stdio,
 } fails { ServerError } {
     let sqlite_ver = host_require_product_sqlite()?
@@ -880,6 +1186,11 @@ pub fn host_boot_server(
         latest_migration_id: mig_report.latest_id,
         latest_migration_sha256: mig_report.latest_checksum,
         probe_token: std.sys.Env.var("YUKI_N7_TEST_TOKEN") ?? "",
+        auth_token: match config.auth_token {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        },
+        ws_max_frame_bytes: config.ws_max_frame_bytes,
     }
 
     if config.ready_file is .Some(rf) {
@@ -903,20 +1214,32 @@ pub fn host_boot_server(
     }
 
     host_write_stdout_line(
-        "yuki-server host listening on http://127.0.0.1:${meta.port} (pid=${meta.pid} migrations=${meta.schema_migrations} sqlite=${meta.sqlite_version})",
+        "yuki-server host listening on http://127.0.0.1:${meta.port} (ws=/ws pid=${meta.pid} migrations=${meta.schema_migrations} sqlite=${meta.sqlite_version})",
     )
 
+    let runtime = HostRuntimeState.new(
+        meta.auth_token.is_some(),
+        config.acp_cmd,
+        config.acp_args,
+        config.data_dir,
+    )
     let conns: Map<i32, HostHttpConn> = Map.new()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let stopping = false
-    let timeout_ns = config.http_timeout_ms * 1_000_000u64
+    let http_timeout_ns = config.http_timeout_ms * 1_000_000u64
+    let ws_timeout_ns = config.ws_idle_timeout_ms * 1_000_000u64
 
     loop {
         if stopping {
             break
         }
+        let poll_wait_ns: u64 = if runtime.has_active_sessions() {
+            10_000_000u64
+        } else {
+            100_000_000u64
+        }
         let waited = try {
-            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(100_000_000u64))?
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(poll_wait_ns))?
             true
         } catch {
             err => err.is_interrupted(),
@@ -925,6 +1248,8 @@ pub fn host_boot_server(
             break
         }
         let now_ns = std.sys.Clock.now()
+        let pending_events: Vec<HostWireOutboundEvent> = []
+
         for i in 0..ready.len() {
             let ev = ready[i]
             if ev.token.raw == HOST_TOKEN_SIGNAL {
@@ -971,7 +1296,7 @@ pub fn host_boot_server(
                                 std.sys.IoError { .. } => false,
                             }
                             let cfd = std.os.into_raw(move client_fd)
-                            if nb_ok && host_watch_client(mut poll, cfd, false) {
+                            if nb_ok && host_watch_client(mut poll, cfd, false, true) {
                                 conns.insert(cfd, HostHttpConn.new(now_ns))
                             } else {
                                 host_close_fd(cfd)
@@ -984,15 +1309,22 @@ pub fn host_boot_server(
                 let cfd = (ev.token.raw - 1).to_i32()
                 if conns.remove(cfd) is .Some(conn) {
                     let keep = !ev.error || ev.readable
-                    if keep && !conn.handled && (ev.readable || (ev.hangup && !conn.peer_eof)) {
+                    let can_read = if conn.mode == .Http { !conn.handled } else { !conn.ws_closing }
+                    if keep && can_read && (ev.readable || (ev.hangup && !conn.peer_eof)) {
                         loop {
                             match host_read_fd(cfd, mut conn.inbox) {
                                 .Moved { n } => {
                                     if n > 0 {
                                         conn.last_activity_ns = now_ns
                                     }
-                                    let _ = host_try_handle_http(db, meta, mut conn)
-                                    if conn.handled {
+                                    if !host_try_handle_http(db, mut runtime, meta, mut conn, mut pending_events) {
+                                        keep = false
+                                        break
+                                    }
+                                    if conn.mode == .Http && conn.handled {
+                                        break
+                                    }
+                                    if conn.mode == .WebSocket && conn.ws_closing {
                                         break
                                     }
                                     continue
@@ -1011,14 +1343,15 @@ pub fn host_boot_server(
                     }
                     if keep && conn.outbox.len() > 0 {
                         let before_out = conn.outbox.len()
-                        keep = host_flush_http(mut poll, cfd, mut conn)
+                        keep = host_flush_conn(mut poll, cfd, mut conn)
                         if conn.outbox.len() < before_out {
                             conn.last_activity_ns = now_ns
                         }
                     } else if keep && (conn.peer_eof || ev.hangup || ev.error) {
                         keep = false
                     } else if keep {
-                        keep = host_watch_client(mut poll, cfd, false)
+                        let also_read = if conn.mode == .WebSocket { !conn.ws_closing } else { true }
+                        keep = host_watch_client(mut poll, cfd, false, also_read)
                     }
                     if keep {
                         conns.insert(cfd, move conn)
@@ -1029,14 +1362,29 @@ pub fn host_boot_server(
                 }
             }
         }
-        // Evict idle / slowloris connections that exceed `http_timeout_ms`.
-        if !stopping && timeout_ns > 0 && conns.len() > 0 {
+
+        // Poll all live in-process Blood ACP sessions and collect streaming Wire events.
+        if !stopping && runtime.has_active_sessions() {
+            let acp_evs = host_api_poll_live_sessions(db, mut runtime)
+            for ev in move acp_evs {
+                pending_events.push(move ev)
+            }
+        }
+
+        // Fan out all outbound Wire events to subscribed WebSocket connections.
+        if !stopping && pending_events.len() > 0 {
+            host_fanout_events(mut poll, mut conns, pending_events, now_ns)
+        }
+
+        // Evict idle / slowloris connections that exceed their mode timeout.
+        if !stopping && conns.len() > 0 {
             let sweep_now = std.sys.Clock.now()
             let cur_fds = conns.keys()
             for k in 0..cur_fds.len() {
                 let fd = cur_fds[k]
                 if conns.remove(fd) is .Some(c) {
-                    if sweep_now >= c.last_activity_ns && (sweep_now - c.last_activity_ns) >= timeout_ns {
+                    let limit_ns = if c.mode == .WebSocket { ws_timeout_ns } else { http_timeout_ns }
+                    if limit_ns > 0 && sweep_now >= c.last_activity_ns && (sweep_now - c.last_activity_ns) >= limit_ns {
                         std.sys.Poll.deregister(mut poll, fd) ?? ()
                         host_close_fd(fd)
                     } else {
@@ -1048,14 +1396,21 @@ pub fn host_boot_server(
         continue
     }
 
-    // Graceful shutdown: stop accepting, close clients, checkpoint WAL, close DB, release host.lock.
+    // Graceful shutdown: close clients, reap all live ACP child groups, checkpoint WAL, close DB, release lock.
     let fds = conns.keys()
     for i in 0..fds.len() {
         let fd = fds[i]
-        let _ = conns.remove(fd)
+        if conns.remove(fd) is .Some(c) {
+            if c.mode == .WebSocket && !c.ws_closing {
+                host_ws_encode_close(mut c.outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
+                let _ = host_write_fd(fd, c.outbox, 0)
+            }
+        }
         std.sys.Poll.deregister(mut poll, fd) ?? ()
         host_close_fd(fd)
     }
+    host_api_shutdown_all(move runtime)
+
     match move sig_watcher_opt {
         .Some(sw) => std.sys.Signals.close(move sw) ?? (),
         .None => (),
@@ -1086,7 +1441,7 @@ pub fn host_boot_server(
     0u8
 }
 
-/// CLI entrypoint for `yuki-server host --data-dir <dir> --migrations-dir <dir> --port <0|port> [--ready-file <path>]`.
+/// CLI entrypoint for `yuki-server host --data-dir <dir> --migrations-dir <dir> --port <0|port> [--ready-file <path>] [--auth-token <tok>] [--acp-cmd <prog> --acp-arg <arg>...]`.
 pub fn host_run_cli(
     args: Vec<str>,
 ) -> u8 needs {
@@ -1097,6 +1452,7 @@ pub fn host_run_cli(
     std.sys.Clock,
     std.sys.Signals,
     std.sys.Env,
+    std.sys.Process,
     std.sys.Stdio,
 } {
     let data_dir = ""
@@ -1105,6 +1461,11 @@ pub fn host_run_cli(
     let has_port = false
     let ready_file: Option<str> = .None
     let http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
+    let ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
+    let ws_max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
+    let auth_token: Option<str> = .None
+    let acp_cmd: Option<str> = .None
+    let acp_args: Vec<str> = []
 
     let parse_err: Option<ServerError> = try {
         let idx: u64 = 1
@@ -1163,6 +1524,62 @@ pub fn host_run_cli(
                 }
                 http_timeout_ms = ms
                 idx += 2
+            } else if a == "--ws-idle-timeout-ms" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--ws-idle-timeout-ms requires milliseconds" }
+                }
+                let raw_t = args[idx + 1]
+                let ms = try {
+                    std.num.parse_u64(raw_t)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --ws-idle-timeout-ms '$raw_t'",
+                    },
+                }
+                if ms == 0 {
+                    fail ServerError.InvalidArg { detail: "--ws-idle-timeout-ms must be > 0" }
+                }
+                ws_idle_timeout_ms = ms
+                idx += 2
+            } else if a == "--ws-max-frame-bytes" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--ws-max-frame-bytes requires byte count" }
+                }
+                let raw_b = args[idx + 1]
+                let cap = try {
+                    std.num.parse_u64(raw_b)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --ws-max-frame-bytes '$raw_b'",
+                    },
+                }
+                if cap < 64 {
+                    fail ServerError.InvalidArg { detail: "--ws-max-frame-bytes must be >= 64" }
+                }
+                ws_max_frame_bytes = cap
+                idx += 2
+            } else if a == "--auth-token" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--auth-token requires a token" }
+                }
+                let tok = args[idx + 1].clone()
+                if tok.is_empty() {
+                    fail ServerError.InvalidArg { detail: "--auth-token must be non-empty" }
+                }
+                auth_token = .Some(tok)
+                idx += 2
+            } else if a == "--acp-cmd" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--acp-cmd requires a program path" }
+                }
+                acp_cmd = .Some(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--acp-arg" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--acp-arg requires a value" }
+                }
+                acp_args.push(args[idx + 1].clone())
+                idx += 2
             } else {
                 fail ServerError.InvalidArg { detail: "unknown host argument '$a'" }
             }
@@ -1192,6 +1609,11 @@ pub fn host_run_cli(
         port,
         ready_file,
         http_timeout_ms,
+        ws_idle_timeout_ms,
+        ws_max_frame_bytes,
+        auth_token,
+        acp_cmd,
+        acp_args,
     }
     try {
         host_boot_server(cfg)?

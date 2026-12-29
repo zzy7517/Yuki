@@ -1,0 +1,1701 @@
+namespace yuki_server
+
+/// Outbound Wire event emitted by `host_api` for delivery to subscribed WebSocket clients.
+pub struct HostWireOutboundEvent {
+    pub target: str
+    pub name: str
+    pub data_json: str
+    pub at_ms: i64
+}
+
+/// Result of dispatching one Wire `call` op.
+pub enum HostApiCallResult {
+    Ok { result_json: str, events: Vec<HostWireOutboundEvent> }
+    Err { message: str, problem_code: Option<str> }
+}
+
+/// Live in-process Blood session combining `SessionEngine` + `AcpClient` + monotonic SQLite cursors.
+priv struct HostLiveSession {
+    session_id: str
+    conversation_id: Option<str>
+    task_id: Option<str>
+    task_run_id: Option<str>
+    agent_id: str
+    provider: str
+    model: str
+    engine: SessionEngine
+    client: AcpClient
+    active_turn_id: Option<str>
+    active_user_text: str
+    active_assistant_text: std.bytes.Bytes
+    turn_input_tokens: i64
+    turn_output_tokens: i64
+    cumulative_input_tokens: i64
+    cumulative_output_tokens: i64
+    remote_seq: i64
+    usage_seq: i64
+    turn_seq: u64
+}
+
+/// Shared standalone Blood Host runtime state owned by `host_boot.blood`.
+/// Linear because it owns live `AcpClient` child process groups, guaranteeing clean reaping on shutdown.
+pub struct HostRuntimeState {
+    pub driver_registry: DriverRegistry
+    priv sessions: Vec<HostLiveSession>
+    priv next_id: u64
+    pub auth_required: bool
+    pub default_acp_cmd: Option<str>
+    pub default_acp_args: Vec<str>
+    pub default_cwd: str
+}
+
+pub fn HostRuntimeState.new(
+    auth_required: bool,
+    default_acp_cmd: Option<str>,
+    default_acp_args: Vec<str>,
+    default_cwd: str,
+) -> HostRuntimeState {
+    let args_copy: Vec<str> = Vec.with_capacity(default_acp_args.len())
+    for i in 0..default_acp_args.len() {
+        args_copy.push(default_acp_args[i].clone())
+    }
+    HostRuntimeState {
+        driver_registry: DriverRegistry.new(),
+        sessions: [],
+        next_id: 1,
+        auth_required,
+        default_acp_cmd: match default_acp_cmd {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
+        default_acp_args: args_copy,
+        default_cwd: default_cwd.clone(),
+    }
+}
+
+pub fn HostRuntimeState.has_active_sessions(rt: HostRuntimeState) -> bool {
+    !rt.sessions.is_empty()
+}
+
+priv fn rt_contains_session(rt: HostRuntimeState, session_id: str) -> bool {
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id == session_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rt_put_session(mut rt: HostRuntimeState, move sess: HostLiveSession) {
+    rt.sessions.push(move sess)
+}
+
+priv fn rt_take_session(mut rt: HostRuntimeState, session_id: str) -> Option<HostLiveSession> {
+    let old = std.mem.replace(mut rt.sessions, [])
+    let found: Option<HostLiveSession> = .None
+    for entry in move old {
+        if found.is_none() && entry.session_id == session_id {
+            let prev = std.mem.replace(mut found, .Some(move entry))
+            if move prev is .Some(dup) {
+                rt.sessions.push(move dup)
+            }
+        } else {
+            rt.sessions.push(move entry)
+        }
+    }
+    move found
+}
+
+priv fn api_next_id(mut rt: HostRuntimeState, prefix: str, now_ms: i64) -> str {
+    let n = rt.next_id
+    rt.next_id += 1
+    "$prefix-$now_ms-$n"
+}
+
+priv fn api_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+/// Returns the EXACT, HONEST list of Wire ops implemented by standalone `yuki-server host` (ADR-0012).
+/// Every op published here is implemented in `host_api_dispatch_call`; zero unimplemented ops are advertised.
+pub fn host_api_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(20)
+    ops.push(HostWireOpDesc { name: "auth.status", target: "auth", action: "status", description: "Return authentication and protocol status" })
+    ops.push(HostWireOpDesc { name: "devices.list", target: "devices", action: "list", description: "List paired devices" })
+    ops.push(HostWireOpDesc { name: "devices.register", target: "devices", action: "register", description: "Register a paired device" })
+    ops.push(HostWireOpDesc { name: "devices.revoke", target: "devices", action: "revoke", description: "Revoke a paired device" })
+    ops.push(HostWireOpDesc { name: "agents.create", target: "agents", action: "create", description: "Create an agent" })
+    ops.push(HostWireOpDesc { name: "agents.list", target: "agents", action: "list", description: "List agents" })
+    ops.push(HostWireOpDesc { name: "projects.create", target: "projects", action: "create", description: "Create a project" })
+    ops.push(HostWireOpDesc { name: "projects.list", target: "projects", action: "list", description: "List projects" })
+    ops.push(HostWireOpDesc { name: "conversations.create", target: "conversations", action: "create", description: "Create a conversation" })
+    ops.push(HostWireOpDesc { name: "conversations.list", target: "conversations", action: "list", description: "List conversations" })
+    ops.push(HostWireOpDesc { name: "conversations.history", target: "conversations", action: "history", description: "Read persisted conversation messages, session entries, and usage" })
+    ops.push(HostWireOpDesc { name: "chat.send", target: "chat", action: "send", description: "Send a chat prompt via in-process Blood SessionEngine and ACP client" })
+    ops.push(HostWireOpDesc { name: "chat.approve", target: "chat", action: "approve", description: "Answer a pending interactive permission request" })
+    ops.push(HostWireOpDesc { name: "chat.cancel", target: "chat", action: "cancel", description: "Cancel an active turn and reap child process group" })
+    ops.push(HostWireOpDesc { name: "sessions.list", target: "sessions", action: "list", description: "List persisted sessions" })
+    ops.push(HostWireOpDesc { name: "sessions.history", target: "sessions", action: "history", description: "Read persisted transcript entries and usage for a session" })
+    ops.push(HostWireOpDesc { name: "tasks.create", target: "tasks", action: "create", description: "Create a task" })
+    ops.push(HostWireOpDesc { name: "tasks.list", target: "tasks", action: "list", description: "List tasks" })
+    ops.push(HostWireOpDesc { name: "tasks.run", target: "tasks", action: "run", description: "Run a task via in-process Blood ACP session" })
+    ops.push(HostWireOpDesc { name: "tasks.complete", target: "tasks", action: "complete", description: "Update or complete a task" })
+    ops
+}
+
+// ============================================================================
+// JSON Serializers
+// ============================================================================
+
+priv fn api_encode_agent(a: HostAgentRow) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("id", a.id)
+    w.field_str("name", a.name)
+    w.field_str("runtime", a.runtime)
+    match a.model {
+        .Some(m) => w.field_str("model", m),
+        .None => w.field_null("model"),
+    }
+    w.field_i64("createdAt", a.created_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn api_encode_device(d: HostDeviceRow) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("id", d.id)
+    w.field_str("name", d.name)
+    w.field_str("pubKey", d.pub_key)
+    w.field_i64("createdAt", d.created_at)
+    match d.revoked_at {
+        .Some(r) => w.field_i64("revokedAt", r),
+        .None => w.field_null("revokedAt"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn api_encode_project(p: HostProjectRow) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("id", p.id)
+    w.field_str("name", p.name)
+    w.field_str("description", p.description)
+    w.field_i64("createdAt", p.created_at)
+    w.field_i64("updatedAt", p.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn api_encode_conversation(c: HostConversationRow) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_str("projectId", c.project_id)
+    w.field_str("name", c.name)
+    w.field_str("scope", c.scope)
+    w.field_i64("lastSeq", c.last_seq)
+    w.field_i64("createdAt", c.created_at)
+    w.field_i64("updatedAt", c.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn api_encode_message(m: HostMessageRow) -> str {
+    let w = std.json.Writer.with_capacity(192 + m.text.len())
+    w.begin_object()
+    w.field_str("id", m.id)
+    w.field_str("conversationId", m.conversation_id)
+    w.field_i64("seq", m.seq)
+    w.field_str("author", m.author)
+    match m.agent_id {
+        .Some(aid) => w.field_str("agentId", aid),
+        .None => w.field_null("agentId"),
+    }
+    w.field_str("text", m.text)
+    w.field_str("status", m.status)
+    w.field_i64("createdAt", m.created_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn api_encode_session(s: HostSessionRow, is_live: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(s.id))
+    out.push_str(",\"agentId\":")
+    out.push_str(std.json.encode<str>(s.agent_id))
+    out.push_str(",\"conversationId\":")
+    match s.conversation_id {
+        .Some(cid) => out.push_str(std.json.encode<str>(cid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"projectId\":")
+    match s.project_id {
+        .Some(pid) => out.push_str(std.json.encode<str>(pid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"taskId\":")
+    match s.task_id {
+        .Some(tid) => out.push_str(std.json.encode<str>(tid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"runtime\":")
+    out.push_str(std.json.encode<str>(s.runtime))
+    out.push_str(",\"nativeId\":")
+    match s.native_id {
+        .Some(nid) => out.push_str(std.json.encode<str>(nid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"cwd\":")
+    out.push_str(std.json.encode<str>(s.cwd))
+    out.push_str(",\"model\":")
+    match s.model {
+        .Some(m) => out.push_str(std.json.encode<str>(m)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"purpose\":")
+    out.push_str(std.json.encode<str>(s.purpose))
+    out.push_str(",\"lastSeq\":")
+    out.push_i64(s.last_seq)
+    out.push_str(",\"remoteSeq\":")
+    match s.remote_seq {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"usageSeq\":")
+    match s.usage_seq {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"chargedUsage\":")
+    match s.charged_usage {
+        .Some(cu) if !cu.is_empty() => out.push_str(cu),
+        _ => out.push_str("null"),
+    }
+    out.push_str(",\"live\":")
+    out.push_str(if is_live { "true" } else { "false" })
+    out.push_str(",\"createdAt\":")
+    out.push_i64(s.created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(s.updated_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn api_encode_session_entry(e: HostSessionEntryRow) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + e.message_json.len())
+    out.push_str("{\"sessionId\":")
+    out.push_str(std.json.encode<str>(e.session_id))
+    out.push_str(",\"seq\":")
+    out.push_i64(e.seq)
+    out.push_str(",\"entryId\":")
+    out.push_str(std.json.encode<str>(e.entry_id))
+    out.push_str(",\"message\":")
+    out.push_str(e.message_json)
+    out.push_str(",\"createdAt\":")
+    out.push_i64(e.created_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn api_encode_task_run(r: HostTaskRunRow) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("id", r.id)
+    w.field_str("taskId", r.task_id)
+    match r.agent_id {
+        .Some(aid) => w.field_str("agentId", aid),
+        .None => w.field_null("agentId"),
+    }
+    w.field_str("status", r.status)
+    match r.session_id {
+        .Some(sid) => w.field_str("sessionId", sid),
+        .None => w.field_null("sessionId"),
+    }
+    match r.workspace {
+        .Some(ws) => w.field_str("workspace", ws),
+        .None => w.field_null("workspace"),
+    }
+    match r.error {
+        .Some(e) => w.field_str("error", e),
+        .None => w.field_null("error"),
+    }
+    w.field_i64("createdAt", r.created_at)
+    match r.started_at {
+        .Some(v) => w.field_i64("startedAt", v),
+        .None => w.field_null("startedAt"),
+    }
+    match r.finished_at {
+        .Some(v) => w.field_i64("finishedAt", v),
+        .None => w.field_null("finishedAt"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn api_encode_task(t: HostTaskRow, runs: Vec<HostTaskRunRow>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"number\":")
+    out.push_i64(t.number)
+    out.push_str(",\"id\":")
+    out.push_str(std.json.encode<str>(t.id))
+    out.push_str(",\"title\":")
+    out.push_str(std.json.encode<str>(t.title))
+    out.push_str(",\"description\":")
+    out.push_str(std.json.encode<str>(t.description))
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode<str>(t.status))
+    out.push_str(",\"projectId\":")
+    match t.project_id {
+        .Some(pid) => out.push_str(std.json.encode<str>(pid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"assigneeAgent\":")
+    match t.assignee_agent {
+        .Some(aid) => out.push_str(std.json.encode<str>(aid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"runs\":[")
+    for i in 0..runs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(api_encode_task_run(runs[i]))
+    }
+    out.push_str("],\"createdAt\":")
+    out.push_i64(t.created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(t.updated_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Builds eager ADR-0012 initial `hello.state` snapshot from real 84-migration SQLite tables.
+pub fn host_api_initial_state_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let agents = host_db_list_agents(db)?
+    let projects = host_db_list_projects(db)?
+    let convs = host_db_list_conversations(db, .None)?
+    let tasks = host_db_list_tasks(db)?
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"agents\":{\"sections\":{\"items\":[")
+    for i in 0..agents.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(api_encode_agent(agents[i]))
+    }
+    out.push_str("]},\"revisions\":{\"items\":\"${agents.len()}\"}}")
+
+    out.push_str(",\"projects\":{\"sections\":{\"items\":[")
+    for i in 0..projects.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(api_encode_project(projects[i]))
+    }
+    out.push_str("]},\"revisions\":{\"items\":\"${projects.len()}\"}}")
+
+    out.push_str(",\"conversations\":{\"sections\":{\"items\":[")
+    for i in 0..convs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(api_encode_conversation(convs[i]))
+    }
+    out.push_str("]},\"revisions\":{\"items\":\"${convs.len()}\"}}")
+
+    out.push_str(",\"tasks\":{\"sections\":{\"items\":[")
+    for i in 0..tasks.len() {
+        if i > 0 { out.push_byte(',') }
+        let runs = host_db_list_task_runs(db, tasks[i].id)?
+        out.push_str(api_encode_task(tasks[i], runs))
+    }
+    out.push_str("]},\"revisions\":{\"items\":\"${tasks.len()}\"}}}")
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// JSON args helpers
+// ============================================================================
+
+priv fn api_str_bytes(raw: str) -> std.bytes.Bytes {
+    let src = if raw.is_empty() { "{}" } else { raw }
+    let bytes = std.bytes.Bytes.with_capacity(src.len())
+    bytes.push_str(src)
+    bytes
+}
+
+priv fn api_parse_str_array_field(doc: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if acp_json_opt_field(doc, key) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let .Some(item) = acp_json_next_elem(mut arr) else { break }
+            match try item.as_str() {
+                .Ok(s) => out.push(s),
+                .Err(_) => (),
+            }
+            continue
+        }
+    }
+    out
+}
+
+priv fn api_parse_charged_root(charged_opt: Option<str>) -> (i64, i64) {
+    let .Some(raw) = charged_opt else { return (0, 0) }
+    let bytes = api_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return (0, 0),
+    }
+    let .Some(doc) = doc_opt else { return (0, 0) }
+    let .Some(root) = acp_json_opt_field(doc, "root") else { return (0, 0) }
+    let inp = acp_json_opt_i64(root, "input") ?? 0
+    let out = acp_json_opt_i64(root, "output") ?? 0
+    (inp, out)
+}
+
+// ============================================================================
+// Live ACP Session Open + Event Projection + Shutdown
+// ============================================================================
+
+priv fn api_resolve_acp_command(
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> Option<(str, Vec<str>)> {
+    if acp_json_opt_str(doc, "acpCmd") is .Some(cmd) {
+        if !cmd.is_empty() {
+            let args = api_parse_str_array_field(doc, "acpArgs")
+            return .Some((cmd, args))
+        }
+    }
+    match rt.default_acp_cmd {
+        .Some(cmd) if !cmd.is_empty() => {
+            let args: Vec<str> = Vec.with_capacity(rt.default_acp_args.len())
+            for i in 0..rt.default_acp_args.len() {
+                args.push(rt.default_acp_args[i].clone())
+            }
+            .Some((cmd.clone(), args))
+        },
+        _ => .None,
+    }
+}
+
+priv fn api_emit_for_session(
+    sess: HostLiveSession,
+    name: str,
+    data_json: str,
+    at_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    out.push(HostWireOutboundEvent {
+        target: "sessions.${sess.session_id}",
+        name: name.clone(),
+        data_json: data_json.clone(),
+        at_ms,
+    })
+    if sess.conversation_id is .Some(cid) {
+        if !cid.is_empty() {
+            out.push(HostWireOutboundEvent {
+                target: "conversations.$cid",
+                name: name.clone(),
+                data_json: data_json.clone(),
+                at_ms,
+            })
+        }
+    }
+    if sess.task_id is .Some(tid) {
+        if !tid.is_empty() {
+            out.push(HostWireOutboundEvent {
+                target: "tasks.$tid",
+                name: name.clone(),
+                data_json: data_json.clone(),
+                at_ms,
+            })
+        }
+    }
+}
+
+priv fn api_open_live_session(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    row: HostSessionRow,
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    purpose: SessionPurpose,
+    task_run_id: Option<str>,
+    now_ms: i64,
+) -> HostLiveSession needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let open_req = DriverOpenRequest {
+        host_id: row.id.clone(),
+        runtime_id: row.runtime.clone(),
+        cwd: cwd.clone(),
+        additional_directories: [],
+        model: match row.model {
+            .Some(m) => .Some(m.clone()),
+            .None => .None,
+        },
+        effort: .None,
+        resume_native_id: .None,
+        append_system_prompt: .None,
+        user_questions: true,
+        goals: false,
+        end_turn_processes_on_abort: true,
+        has_profile_env: false,
+        has_injected_env: false,
+        has_given_env: false,
+        restricted: false,
+        env_pairs: [],
+    }
+    let (client, _init_events) = AcpClient.spawn(mut rt.driver_registry, open_req, program, args, 10_000u64)?
+    let native_id = client.machine.native_id.clone()
+    if (try host_db_update_session_native_id(db, row.id, native_id, now_ms)) is .Err(err) {
+        let _ = client.cancel_and_reap(mut rt.driver_registry, "db_error", 100u64)
+        fail err
+    }
+
+    let (base_in, base_out) = api_parse_charged_root(row.charged_usage)
+    let baseline: Option<SessionChargedBaseline> = if base_in > 0 || base_out > 0 {
+        .Some(SessionChargedBaseline {
+            root: .Some(SessionTokenTotals {
+                input: base_in,
+                output: base_out,
+                cache_read: .None,
+                cache_write: .None,
+                reasoning: .None,
+            }),
+            total: .None,
+            children: Map.new(),
+        })
+    } else {
+        .None
+    }
+
+    let model_name = match row.model {
+        .Some(m) if !m.is_empty() => m.clone(),
+        _ => "acp-default",
+    }
+    let caps = SessionCapabilities {
+        steer: client.machine.capabilities.steer,
+        queue: true,
+        withdraw: client.machine.capabilities.withdraw,
+        stop_task: client.machine.capabilities.stop_task,
+        resume: client.machine.capabilities.resume,
+        images: match client.machine.capabilities.images {
+            .Supported => .Some(true),
+            .Unsupported => .Some(false),
+            .Unknown => .None,
+        },
+        subagent_no_terminal: client.machine.capabilities.subagent_terminal_semantics == .NoTerminalEvent,
+    }
+    let engine = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity {
+            session_id: row.id.clone(),
+            native_id: native_id.clone(),
+            runtime: row.runtime.clone(),
+            conn_gen: 1u64,
+            instance_id: rt.next_id,
+        },
+        purpose,
+        restricted: false,
+        capabilities: caps,
+        model: model_name.clone(),
+        scope: if purpose == .Task { .Task } else { .Solo },
+        persisted_committed_seq: row.remote_seq,
+        persisted_baseline: baseline,
+        charged_unknown: false,
+        now_ms,
+    })
+
+    let init_rseq = row.remote_seq ?? 0
+    let init_useq = row.usage_seq ?? init_rseq
+    HostLiveSession {
+        session_id: row.id.clone(),
+        conversation_id: match row.conversation_id {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
+        task_id: match row.task_id {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        },
+        task_run_id: match task_run_id {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        },
+        agent_id: row.agent_id.clone(),
+        provider: row.runtime.clone(),
+        model: model_name,
+        engine,
+        client,
+        active_turn_id: .None,
+        active_user_text: "",
+        active_assistant_text: std.bytes.Bytes.new(),
+        turn_input_tokens: 0,
+        turn_output_tokens: 0,
+        cumulative_input_tokens: base_in,
+        cumulative_output_tokens: base_out,
+        remote_seq: init_rseq,
+        usage_seq: init_useq,
+        turn_seq: (row.last_seq.to_u64() + 1u64),
+    }
+}
+
+priv fn api_process_driver_events(
+    db: SqliteDb,
+    mut sess: HostLiveSession,
+    move events: Vec<DriverEvent>,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi } {
+    for ev in move events {
+        let at = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
+        match ev.payload {
+            .TurnStarted { turn_id } => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("turnId", turn_id)
+                w.end_object()
+                api_emit_for_session(sess, "chat:turn_started", w.finish(), at, mut out)
+            },
+            .TextDelta { text } => {
+                sess.active_assistant_text.push_str(text)
+                let w = std.json.Writer.with_capacity(128 + text.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                match sess.active_turn_id {
+                    .Some(tid) => w.field_str("turnId", tid),
+                    .None => w.field_null("turnId"),
+                }
+                w.field_str("text", text)
+                w.end_object()
+                api_emit_for_session(sess, "chat:delta", w.finish(), at, mut out)
+            },
+            .ThinkingDelta { text } => {
+                let w = std.json.Writer.with_capacity(128 + text.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("text", text)
+                w.end_object()
+                api_emit_for_session(sess, "chat:thinking", w.finish(), at, mut out)
+            },
+            .ToolCallStarted { call_id, name, raw_input } => {
+                let w = std.json.Writer.with_capacity(192 + raw_input.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("callId", call_id)
+                w.field_str("name", name)
+                w.field_str("rawInput", raw_input)
+                w.end_object()
+                api_emit_for_session(sess, "tool:started", w.finish(), at, mut out)
+            },
+            .ToolCallFinished { call_id, result, is_error } => {
+                let w = std.json.Writer.with_capacity(192 + result.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("callId", call_id)
+                w.field_str("result", result)
+                w.field_bool("isError", is_error)
+                w.end_object()
+                api_emit_for_session(sess, "tool:finished", w.finish(), at, mut out)
+            },
+            .UsageReported { input, output, .. } => {
+                sess.turn_input_tokens += input
+                sess.turn_output_tokens += output
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_i64("input", input)
+                w.field_i64("output", output)
+                w.end_object()
+                api_emit_for_session(sess, "chat:usage", w.finish(), at, mut out)
+            },
+            .ContextUsage { used, size } => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_u64("used", used)
+                w.field_u64("size", size)
+                w.end_object()
+                api_emit_for_session(sess, "chat:context", w.finish(), at, mut out)
+            },
+            .AppRequest { turn_id, request_id, kind, call_id, title, .. } => {
+                let _ = sess.engine.register_approval(request_id, kind, title, at)
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("turnId", turn_id)
+                w.field_str("requestId", request_id)
+                w.field_str("kind", kind)
+                w.field_str("callId", call_id)
+                w.field_str("title", title)
+                w.end_object()
+                api_emit_for_session(sess, "permission:request", w.finish(), at, mut out)
+            },
+            .AppRequestCancelled { request_id } => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("requestId", request_id)
+                w.end_object()
+                api_emit_for_session(sess, "permission:cancelled", w.finish(), at, mut out)
+            },
+            .AppAnswered { request_id, outcome } => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("requestId", request_id)
+                w.field_str("outcome", outcome)
+                w.end_object()
+                api_emit_for_session(sess, "permission:answered", w.finish(), at, mut out)
+            },
+            .TurnEnded { turn_id, status, error } => {
+                let assistant_text = sess.active_assistant_text.into_str_lossy()
+                sess.active_assistant_text = std.bytes.Bytes.new()
+                sess.remote_seq += 1
+                sess.usage_seq = sess.remote_seq
+                let turn_in = sess.turn_input_tokens
+                let turn_out = sess.turn_output_tokens
+                sess.cumulative_input_tokens += turn_in
+                sess.cumulative_output_tokens += turn_out
+                let charged_in = sess.cumulative_input_tokens
+                let charged_out = sess.cumulative_output_tokens
+
+                let commit = HostLiveTurnCommit {
+                    session_id: sess.session_id.clone(),
+                    conversation_id: match sess.conversation_id {
+                        .Some(c) => .Some(c.clone()),
+                        .None => .None,
+                    },
+                    task_id: match sess.task_id {
+                        .Some(t) => .Some(t.clone()),
+                        .None => .None,
+                    },
+                    task_run_id: match sess.task_run_id {
+                        .Some(r) => .Some(r.clone()),
+                        .None => .None,
+                    },
+                    agent_id: sess.agent_id.clone(),
+                    native_id: sess.client.machine.native_id.clone(),
+                    turn_id: turn_id.clone(),
+                    user_entry_id: "u-$turn_id",
+                    user_text: sess.active_user_text.clone(),
+                    assistant_entry_id: "a-$turn_id",
+                    assistant_text: assistant_text.clone(),
+                    status: status.clone(),
+                    error: match error {
+                        .Some(e) => .Some(e.clone()),
+                        .None => .None,
+                    },
+                    request_key: "$turn_id:${sess.remote_seq}:0",
+                    provider: sess.provider.clone(),
+                    model: sess.model.clone(),
+                    input: turn_in,
+                    output: turn_out,
+                    remote_seq: sess.remote_seq,
+                    usage_seq: sess.usage_seq,
+                    charged_input: charged_in,
+                    charged_output: charged_out,
+                    at: now_ms,
+                }
+                let commit_outcome: Result<HostTurnCommitResult, ServerError> = try {
+                    .Ok(host_db_commit_live_turn(db, commit)?)
+                } catch {
+                    err => .Err(err),
+                }
+
+                sess.engine.phase = .Idle
+                sess.engine.active_turn_id = .None
+                sess.engine.stopping_turn_id = .None
+                sess.engine.pending_approvals.clear()
+                if commit_outcome is .Ok(cr) {
+                    sess.engine.cursors.committed_seq = .Some(cr.remote_seq)
+                }
+                sess.active_turn_id = .None
+                sess.turn_input_tokens = 0
+                sess.turn_output_tokens = 0
+
+                let w = std.json.Writer.with_capacity(256 + assistant_text.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("turnId", turn_id)
+                w.field_str("status", status)
+                w.field_str("text", assistant_text)
+                w.field_i64("input", turn_in)
+                w.field_i64("output", turn_out)
+                w.field_i64("chargedInput", charged_in)
+                w.field_i64("chargedOutput", charged_out)
+                match commit_outcome {
+                    .Ok(cr) => {
+                        w.field_bool("committed", true)
+                        w.field_i64("entrySeq", cr.entry_seq)
+                        w.field_i64("remoteSeq", cr.remote_seq)
+                        w.field_i64("usageSeq", cr.usage_seq)
+                    },
+                    .Err(cerr) => {
+                        w.field_bool("committed", false)
+                        w.field_str("commitError", cerr.format())
+                    },
+                }
+                if sess.task_id is .Some(tid) {
+                    w.field_str("taskId", tid)
+                }
+                if sess.task_run_id is .Some(rid) {
+                    w.field_str("taskRunId", rid)
+                }
+                w.end_object()
+                let done_json = w.finish()
+                api_emit_for_session(sess, "chat:turn_ended", done_json, at, mut out)
+                if sess.task_id is .Some(_) {
+                    out.push(HostWireOutboundEvent {
+                        target: "tasks",
+                        name: "task:completed",
+                        data_json: done_json,
+                        at_ms: at,
+                    })
+                    sess.task_run_id = .None
+                }
+            },
+            .Exited { code, signal, reason } => {
+                let w = std.json.Writer.with_capacity(128)
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                match code {
+                    .Some(c) => w.field_u64("code", c.to_u64()),
+                    .None => w.field_null("code"),
+                }
+                match signal {
+                    .Some(s) => w.field_i64("signal", s.to_i64()),
+                    .None => w.field_null("signal"),
+                }
+                w.field_str("reason", reason)
+                w.end_object()
+                api_emit_for_session(sess, "session:exited", w.finish(), at, mut out)
+            },
+            .ProtocolError { detail } => {
+                let w = std.json.Writer.with_capacity(128 + detail.len())
+                w.begin_object()
+                w.field_str("sessionId", sess.session_id)
+                w.field_str("detail", detail)
+                w.end_object()
+                api_emit_for_session(sess, "chat:protocol_error", w.finish(), at, mut out)
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Non-blocking poll of all live in-process Blood ACP sessions.
+/// Returns outbound Wire events to fan out to subscribed WebSocket clients.
+pub fn host_api_poll_live_sessions(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let out: Vec<HostWireOutboundEvent> = []
+    if rt.sessions.is_empty() {
+        return out
+    }
+    let now_ms = api_now_ms()
+    let active = std.mem.replace(mut rt.sessions, [])
+    for sess in move active {
+        let evs = sess.client.poll_events(1u64)
+        if evs.len() > 0 {
+            api_process_driver_events(db, mut sess, move evs, now_ms, mut out)
+        }
+        if sess.client.exited {
+            let sid = sess.session_id.clone()
+            let HostLiveSession { client, .. } = move sess
+            let _ = client.cancel_and_reap(mut rt.driver_registry, "exited", 10u64)
+            let _ = rt.driver_registry.release(sid)
+        } else {
+            rt.sessions.push(move sess)
+        }
+    }
+    out
+}
+
+/// Gracefully cancels and reaps all live in-process ACP child process groups on host shutdown.
+pub fn host_api_shutdown_all(
+    move rt: HostRuntimeState,
+) needs { std.sys.Process, std.sys.Clock } {
+    let HostRuntimeState { driver_registry, sessions, .. } = move rt
+    for sess in move sessions {
+        let HostLiveSession { client, .. } = move sess
+        let _ = client.cancel_and_reap(mut driver_registry, "host_shutdown", 200u64)
+    }
+}
+
+// ============================================================================
+// Wire Call Dispatcher (every op in `host_api_ops()`)
+// ============================================================================
+
+priv fn api_start_acp_turn(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    session_row: HostSessionRow,
+    doc: std.json.Cursor,
+    prompt_text: str,
+    purpose: SessionPurpose,
+    task_run_id: Option<str>,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let sid = session_row.id.clone()
+    let live_opt = rt_take_session(mut rt, sid)
+    let sess = match move live_opt {
+        .Some(existing) => {
+            if existing.client.exited {
+                let HostLiveSession { client, .. } = move existing
+                let _ = client.cancel_and_reap(mut rt.driver_registry, "reopen", 10u64)
+                let Some((program, args)) = api_resolve_acp_command(rt, doc) else {
+                    return .Err {
+                        message: "no ACP runtime configured (pass --acp-cmd or args.acpCmd)",
+                        problem_code: .Some("runtime_unavailable"),
+                    }
+                }
+                let cwd = acp_json_opt_str(doc, "cwd") ?? session_row.cwd.clone()
+                match try api_open_live_session(db, mut rt, session_row, program, args, cwd, purpose, task_run_id, now_ms) {
+                    .Ok(s) => move s,
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
+                }
+            } else {
+                existing.task_run_id = match task_run_id {
+                    .Some(r) => .Some(r.clone()),
+                    .None => .None,
+                }
+                move existing
+            }
+        },
+        .None => {
+            let Some((program, args)) = api_resolve_acp_command(rt, doc) else {
+                return .Err {
+                    message: "no ACP runtime configured (pass --acp-cmd or args.acpCmd)",
+                    problem_code: .Some("runtime_unavailable"),
+                }
+            }
+            let cwd = acp_json_opt_str(doc, "cwd") ?? session_row.cwd.clone()
+            match try api_open_live_session(db, mut rt, session_row, program, args, cwd, purpose, task_run_id, now_ms) {
+                .Ok(s) => move s,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
+            }
+        },
+    }
+
+    if sess.active_turn_id.is_some() {
+        rt_put_session(mut rt, move sess)
+        return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
+    }
+
+    let tseq = sess.turn_seq
+    sess.turn_seq += 1
+    let turn_id = acp_json_opt_str(doc, "turnId") ?? "turn-$sid-$now_ms-$tseq"
+
+    let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(prompt_text.clone()), now_ms)
+    sess.active_turn_id = .Some(turn_id.clone())
+    sess.active_user_text = prompt_text.clone()
+    sess.active_assistant_text = std.bytes.Bytes.new()
+    sess.turn_input_tokens = 0
+    sess.turn_output_tokens = 0
+
+    let start_evs = match try sess.client.start_prompt(turn_id.clone(), prompt_text) {
+        .Ok(evs) => move evs,
+        .Err(err) => {
+            sess.active_turn_id = .None
+            sess.engine.phase = .Idle
+            sess.engine.active_turn_id = .None
+            rt_put_session(mut rt, move sess)
+            return .Err { message: err.format(), problem_code: .Some("prompt_failed") }
+        },
+    }
+
+    let out_events: Vec<HostWireOutboundEvent> = []
+    api_process_driver_events(db, mut sess, move start_evs, now_ms, mut out_events)
+
+    let native_id = sess.client.machine.native_id.clone()
+    let child_pid = sess.client.child_pid
+    let conv_id: Option<str> = match sess.conversation_id {
+        .Some(c) => .Some(c.clone()),
+        .None => .None,
+    }
+    let t_id: Option<str> = match sess.task_id {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    let tr_id: Option<str> = match sess.task_run_id {
+        .Some(r) => .Some(r.clone()),
+        .None => .None,
+    }
+    rt_put_session(mut rt, move sess)
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("sessionId", sid)
+    w.field_str("nativeId", native_id)
+    w.field_str("turnId", turn_id)
+    w.field_u64("childPid", child_pid.to_u64())
+    if conv_id is .Some(c) { w.field_str("conversationId", c) }
+    if t_id is .Some(t) { w.field_str("taskId", t) }
+    if tr_id is .Some(r) { w.field_str("taskRunId", r) }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move out_events }
+}
+
+/// Dispatches one Wire `call` `(target, action, args_raw)` against `yuki.sqlite` and live Blood runtime.
+pub fn host_api_dispatch_call(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let now_ms = api_now_ms()
+    let args_bytes = api_str_bytes(args_raw)
+    let args_cur = std.json.Cursor.new(args_bytes.view_of())
+    let doc_opt = try {
+        args_cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") },
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") }
+    }
+    let doc_kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") },
+    }
+    if doc_kind != .Object {
+        return .Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") }
+    }
+
+    // ---- auth ----
+    if target == "auth" && action == "status" {
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_bool("authenticated", true)
+        w.field_bool("authRequired", rt.auth_required)
+        w.field_str("engine", "blood")
+        w.field_i64("protocolVersion", HOST_WIRE_PROTOCOL_VERSION)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    // ---- devices ----
+    if target == "devices" && action == "list" {
+        let rows = match try host_db_list_devices(db) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"devices\":[")
+        for i in 0..rows.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(api_encode_device(rows[i]))
+        }
+        out.push_str("]}")
+        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    }
+    if target == "devices" && action == "register" {
+        let id = acp_json_opt_str(doc, "id") ?? api_next_id(mut rt, "dev", now_ms)
+        let name = acp_json_opt_str(doc, "name") ?? ""
+        let pub_key = acp_json_opt_str(doc, "pubKey") ?? ""
+        if (try host_db_register_device(db, id, name, pub_key, now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("invalid_args") }
+        }
+        let row = HostDeviceRow { id, name, pub_key, created_at: now_ms, revoked_at: .None }
+        return .Ok { result_json: api_encode_device(row), events: [] }
+    }
+    if target == "devices" && action == "revoke" {
+        let id = acp_json_opt_str(doc, "id") ?? ""
+        if id.is_empty() {
+            return .Err { message: "devices.revoke requires id", problem_code: .Some("invalid_args") }
+        }
+        let revoked = match try host_db_revoke_device(db, id, now_ms) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let w = std.json.Writer.with_capacity(96)
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_bool("revoked", revoked)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    // ---- agents ----
+    if target == "agents" && action == "list" {
+        let rows = match try host_db_list_agents(db) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"agents\":[")
+        for i in 0..rows.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(api_encode_agent(rows[i]))
+        }
+        out.push_str("]}")
+        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    }
+    if target == "agents" && action == "create" {
+        let id = acp_json_opt_str(doc, "id") ?? api_next_id(mut rt, "agent", now_ms)
+        let name = acp_json_opt_str(doc, "name") ?? ""
+        let runtime = acp_json_opt_str(doc, "runtime") ?? "acp"
+        let model = acp_json_opt_str(doc, "model")
+        let row = match try host_db_create_agent(db, id, name, runtime, model, now_ms) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
+        }
+        return .Ok { result_json: api_encode_agent(row), events: [] }
+    }
+
+    // ---- projects ----
+    if target == "projects" && action == "list" {
+        let rows = match try host_db_list_projects(db) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"projects\":[")
+        for i in 0..rows.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(api_encode_project(rows[i]))
+        }
+        out.push_str("]}")
+        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    }
+    if target == "projects" && action == "create" {
+        let id = acp_json_opt_str(doc, "id") ?? api_next_id(mut rt, "proj", now_ms)
+        let name = acp_json_opt_str(doc, "name") ?? ""
+        let desc = acp_json_opt_str(doc, "description") ?? ""
+        let row = match try host_db_create_project(db, id, name, desc, now_ms) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
+        }
+        let json = api_encode_project(row)
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "projects", name: "project:created", data_json: json.clone(), at_ms: now_ms },
+        ]
+        return .Ok { result_json: json, events: move evs }
+    }
+
+    // ---- conversations ----
+    if target == "conversations" && action == "list" {
+        let pid_filter = acp_json_opt_str(doc, "projectId")
+        let rows = match try host_db_list_conversations(db, pid_filter) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"conversations\":[")
+        for i in 0..rows.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(api_encode_conversation(rows[i]))
+        }
+        out.push_str("]}")
+        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    }
+    if target == "conversations" && action == "create" {
+        let id = acp_json_opt_str(doc, "id") ?? api_next_id(mut rt, "conv", now_ms)
+        let project_id = acp_json_opt_str(doc, "projectId") ?? ""
+        let name = acp_json_opt_str(doc, "name") ?? ""
+        let row = match try host_db_create_conversation(db, id, project_id, name, now_ms) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
+        }
+        let json = api_encode_conversation(row)
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "conversations", name: "conversation:created", data_json: json.clone(), at_ms: now_ms },
+        ]
+        return .Ok { result_json: json, events: move evs }
+    }
+    if target == "conversations" && action == "history" {
+        let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+        if cid.is_empty() {
+            return .Err { message: "conversations.history requires conversationId", problem_code: .Some("invalid_args") }
+        }
+        let msgs = match try host_db_list_messages(db, cid) {
+            .Ok(m) => m,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let sess_opt = match try host_db_find_session_for_conversation(db, cid) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str("{\"conversationId\":")
+        out.push_str(std.json.encode<str>(cid))
+        out.push_str(",\"messages\":[")
+        for i in 0..msgs.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(api_encode_message(msgs[i]))
+        }
+        out.push_str("]")
+        if sess_opt is .Some(srow) {
+            let entries = match try host_db_list_session_entries(db, srow.id) {
+                .Ok(e) => e,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+            let usage = match try host_db_session_usage_summary(db, srow.id) {
+                .Ok(u) => u,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+            let is_live = rt_contains_session(rt, srow.id)
+            out.push_str(",\"session\":")
+            out.push_str(api_encode_session(srow, is_live))
+            out.push_str(",\"entries\":[")
+            for i in 0..entries.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(api_encode_session_entry(entries[i]))
+            }
+            out.push_str("],\"usage\":{\"rows\":")
+            out.push_i64(usage.rows)
+            out.push_str(",\"input\":")
+            out.push_i64(usage.total_input)
+            out.push_str(",\"output\":")
+            out.push_i64(usage.total_output)
+            out.push_str(",\"total\":")
+            out.push_i64(usage.total_tokens)
+            out.push_byte('}')
+        } else {
+            out.push_str(",\"session\":null,\"entries\":[],\"usage\":{\"rows\":0,\"input\":0,\"output\":0,\"total\":0}")
+        }
+        out.push_byte('}')
+        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    }
+
+    // ---- chat ----
+    if target == "chat" && action == "send" {
+        let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+        let text = acp_json_opt_str(doc, "text") ?? ""
+        if cid.is_empty() || text.is_empty() {
+            return .Err { message: "chat.send requires conversationId and text", problem_code: .Some("invalid_args") }
+        }
+        let pid_opt = match try host_db_conversation_project_id(db, cid) {
+            .Ok(p) => p,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(project_id) = pid_opt else {
+            return .Err { message: "conversation '$cid' not found", problem_code: .Some("not_found") }
+        }
+        let agent_id = acp_json_opt_str(doc, "agentId") ?? "agent-blood-default"
+        let runtime_name = acp_json_opt_str(doc, "runtime") ?? "acp"
+        let model_name = acp_json_opt_str(doc, "model") ?? "acp-default"
+        let cwd = acp_json_opt_str(doc, "cwd") ?? rt.default_cwd.clone()
+        if (try host_db_ensure_default_agent(db, agent_id, "Blood ACP Agent", runtime_name, now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let existing_sess = match try host_db_find_session_for_conversation(db, cid) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let session_row = match existing_sess {
+            .Some(s) => s,
+            .None => {
+                let sid = acp_json_opt_str(doc, "sessionId") ?? "sess-$cid"
+                match try host_db_ensure_session(
+                    db,
+                    HostEnsureSessionInput {
+                        session_id: sid,
+                        agent_id,
+                        conversation_id: .Some(cid.clone()),
+                        project_id: .Some(project_id),
+                        task_id: .None,
+                        runtime: runtime_name,
+                        cwd,
+                        model: model_name,
+                        purpose: "chat",
+                        at: now_ms,
+                    },
+                ) {
+                    .Ok(s) => s,
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+            },
+        }
+        return api_start_acp_turn(db, mut rt, session_row, doc, text, .Chat, .None, now_ms)
+    }
+
+    if target == "chat" && action == "approve" {
+        let sid = acp_json_opt_str(doc, "sessionId") ?? ""
+        let turn_id = acp_json_opt_str(doc, "turnId") ?? ""
+        let request_id = acp_json_opt_str(doc, "requestId") ?? ""
+        let decision = acp_json_opt_str(doc, "decision") ?? ""
+        if sid.is_empty() || turn_id.is_empty() || request_id.is_empty() || decision.is_empty() {
+            return .Err {
+                message: "chat.approve requires sessionId, turnId, requestId, and decision",
+                problem_code: .Some("invalid_args"),
+            }
+        }
+        let sess_opt = rt_take_session(mut rt, sid)
+        let .Some(sess) = move sess_opt else {
+            return .Err { message: "session '$sid' is not active", problem_code: .Some("stale_approval") }
+        }
+        // Strict Contract C R4 approval scoping via Blood SessionEngine BEFORE touching ACP child!
+        let eng_verdict = sess.engine.resolve_approval(sid, turn_id, request_id)
+        match eng_verdict {
+            .Accepted { .. } => (),
+            .StaleApproval { reason } => {
+                rt_put_session(mut rt, move sess)
+                return .Err { message: reason, problem_code: .Some("stale_approval") }
+            },
+            .UnknownRequest { request_id: rid } => {
+                rt_put_session(mut rt, move sess)
+                return .Err { message: "unknown approval request '$rid'", problem_code: .Some("stale_approval") }
+            },
+        }
+        let reply = DriverApprovalReply {
+            session_id: sid.clone(),
+            turn_id: turn_id.clone(),
+            request_id: request_id.clone(),
+            decision: decision.clone(),
+        }
+        let answer_res: Result<(DriverApprovalOutcome, Vec<DriverEvent>), ServerError> = try {
+            .Ok(sess.client.answer_approval(reply)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move answer_res {
+            .Err(err) => {
+                rt_put_session(mut rt, move sess)
+                return .Err { message: err.format(), problem_code: .Some("approval_failed") }
+            },
+            .Ok((outcome, evs)) => {
+                let out_events: Vec<HostWireOutboundEvent> = []
+                api_process_driver_events(db, mut sess, move evs, now_ms, mut out_events)
+                rt_put_session(mut rt, move sess)
+                match outcome {
+                    .Accepted { request_id: rid, cancelled, selected_option_id, .. } => {
+                        let label = if cancelled {
+                            "cancelled"
+                        } else {
+                            match selected_option_id {
+                                .Some(o) => o,
+                                .None => "cancelled",
+                            }
+                        }
+                        let w = std.json.Writer.with_capacity(192)
+                        w.begin_object()
+                        w.field_bool("ok", true)
+                        w.field_str("sessionId", sid)
+                        w.field_str("turnId", turn_id)
+                        w.field_str("requestId", rid)
+                        w.field_str("outcome", label)
+                        w.end_object()
+                        return .Ok { result_json: w.finish(), events: move out_events }
+                    },
+                    .Rejected { code, reason } => {
+                        return .Err { message: reason, problem_code: .Some(code) }
+                    },
+                }
+            },
+        }
+    }
+
+    if target == "chat" && action == "cancel" {
+        let sid = acp_json_opt_str(doc, "sessionId") ?? ""
+        if sid.is_empty() {
+            return .Err { message: "chat.cancel requires sessionId", problem_code: .Some("invalid_args") }
+        }
+        let sess_opt = rt_take_session(mut rt, sid)
+        let .Some(sess) = move sess_opt else {
+            return .Err { message: "session '$sid' is not active", problem_code: .Some("not_found") }
+        }
+        let _ = sess.engine.cancel_active_turn()
+        let conv_id_opt: Option<str> = match sess.conversation_id {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        }
+        let task_id_opt: Option<str> = match sess.task_id {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        }
+        let task_run_id_opt: Option<str> = match sess.task_run_id {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        }
+        let HostLiveSession { client, .. } = move sess
+        let (receipt, _evs) = client.cancel_and_reap(mut rt.driver_registry, "cancelled", 250u64)
+        if task_id_opt is .Some(tid) {
+            if !tid.is_empty() {
+                let _ = match try host_db_complete_task(db, tid, "cancelled", task_run_id_opt, now_ms) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+            }
+        }
+        let receipt_json = receipt.to_json()
+        let out_events: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent {
+                target: "sessions.$sid",
+                name: "chat:cancelled",
+                data_json: receipt_json.clone(),
+                at_ms: now_ms,
+            },
+        ]
+        if conv_id_opt is .Some(cid) {
+            if !cid.is_empty() {
+                out_events.push(HostWireOutboundEvent {
+                    target: "conversations.$cid",
+                    name: "chat:cancelled",
+                    data_json: receipt_json.clone(),
+                    at_ms: now_ms,
+                })
+            }
+        }
+        if task_id_opt is .Some(tid) {
+            if !tid.is_empty() {
+                out_events.push(HostWireOutboundEvent {
+                    target: "tasks.$tid",
+                    name: "chat:cancelled",
+                    data_json: receipt_json.clone(),
+                    at_ms: now_ms,
+                })
+            }
+        }
+        return .Ok { result_json: receipt_json, events: move out_events }
+    }
+
+    // ---- sessions ----
+    if target == "sessions" && action == "list" {
+        let rows = match try host_db_list_sessions(db) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"sessions\":[")
+        for i in 0..rows.len() {
+            if i > 0 { out.push_byte(',') }
+            let is_live = rt_contains_session(rt, rows[i].id)
+            out.push_str(api_encode_session(rows[i], is_live))
+        }
+        out.push_str("]}")
+        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    }
+    if target == "sessions" && action == "history" {
+        let sid = acp_json_opt_str(doc, "sessionId") ?? ""
+        if sid.is_empty() {
+            return .Err { message: "sessions.history requires sessionId", problem_code: .Some("invalid_args") }
+        }
+        let srow_opt = match try host_db_get_session(db, sid) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(srow) = srow_opt else {
+            return .Err { message: "session '$sid' not found", problem_code: .Some("not_found") }
+        }
+        let entries = match try host_db_list_session_entries(db, sid) {
+            .Ok(e) => e,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let usage = match try host_db_session_usage_summary(db, sid) {
+            .Ok(u) => u,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str("{\"session\":")
+        out.push_str(api_encode_session(srow, rt_contains_session(rt, sid)))
+        out.push_str(",\"entries\":[")
+        for i in 0..entries.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(api_encode_session_entry(entries[i]))
+        }
+        out.push_str("],\"usage\":{\"rows\":")
+        out.push_i64(usage.rows)
+        out.push_str(",\"input\":")
+        out.push_i64(usage.total_input)
+        out.push_str(",\"output\":")
+        out.push_i64(usage.total_output)
+        out.push_str(",\"total\":")
+        out.push_i64(usage.total_tokens)
+        out.push_str("}}")
+        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    }
+
+    // ---- tasks ----
+    if target == "tasks" && action == "list" {
+        let rows = match try host_db_list_tasks(db) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"tasks\":[")
+        for i in 0..rows.len() {
+            if i > 0 { out.push_byte(',') }
+            let runs = match try host_db_list_task_runs(db, rows[i].id) {
+                .Ok(r) => r,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+            out.push_str(api_encode_task(rows[i], runs))
+        }
+        out.push_str("]}")
+        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    }
+    if target == "tasks" && action == "create" {
+        let id = acp_json_opt_str(doc, "id") ?? api_next_id(mut rt, "task", now_ms)
+        let title = acp_json_opt_str(doc, "title") ?? ""
+        let desc = acp_json_opt_str(doc, "description") ?? ""
+        let pid = acp_json_opt_str(doc, "projectId")
+        let assignee = acp_json_opt_str(doc, "assigneeAgent")
+        let row = match try host_db_create_task(db, id, title, desc, pid, assignee, now_ms) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
+        }
+        let json = api_encode_task(row, [])
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "tasks", name: "task:created", data_json: json.clone(), at_ms: now_ms },
+        ]
+        return .Ok { result_json: json, events: move evs }
+    }
+    if target == "tasks" && action == "run" {
+        let tid = acp_json_opt_str(doc, "taskId") ?? ""
+        if tid.is_empty() {
+            return .Err { message: "tasks.run requires taskId", problem_code: .Some("invalid_args") }
+        }
+        let task_opt = match try host_db_get_task(db, tid) {
+            .Ok(t) => t,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(task_row) = task_opt else {
+            return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") }
+        }
+        let agent_id = acp_json_opt_str(doc, "agentId") ?? (task_row.assignee_agent ?? "agent-blood-default")
+        let runtime_name = acp_json_opt_str(doc, "runtime") ?? "acp"
+        let model_name = acp_json_opt_str(doc, "model") ?? "acp-default"
+        let cwd = acp_json_opt_str(doc, "cwd") ?? rt.default_cwd.clone()
+        let prompt_text = acp_json_opt_str(doc, "prompt") ?? (if !task_row.description.is_empty() { task_row.description.clone() } else { task_row.title.clone() })
+        if (try host_db_ensure_default_agent(db, agent_id, "Blood ACP Agent", runtime_name, now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let sid = acp_json_opt_str(doc, "sessionId") ?? "sess-task-$tid"
+        let session_row = match try host_db_ensure_session(
+            db,
+            HostEnsureSessionInput {
+                session_id: sid.clone(),
+                agent_id: agent_id.clone(),
+                conversation_id: .None,
+                project_id: task_row.project_id,
+                task_id: .Some(tid.clone()),
+                runtime: runtime_name,
+                cwd: cwd.clone(),
+                model: model_name,
+                purpose: "task",
+                at: now_ms,
+            },
+        ) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let run_id = api_next_id(mut rt, "run", now_ms)
+        if (try host_db_create_task_run(
+            db,
+            HostCreateTaskRunInput {
+                run_id: run_id.clone(),
+                task_id: tid,
+                agent_id,
+                session_id: sid,
+                workspace: cwd,
+                at: now_ms,
+            },
+        )) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        return api_start_acp_turn(db, mut rt, session_row, doc, prompt_text, .Task, .Some(run_id), now_ms)
+    }
+    if target == "tasks" && action == "complete" {
+        let tid = acp_json_opt_str(doc, "taskId") ?? ""
+        let status = acp_json_opt_str(doc, "status") ?? "done"
+        let run_id = acp_json_opt_str(doc, "runId")
+        if tid.is_empty() {
+            return .Err { message: "tasks.complete requires taskId", problem_code: .Some("invalid_args") }
+        }
+        let row = match try host_db_complete_task(db, tid, status, run_id, now_ms) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
+        }
+        let runs = match try host_db_list_task_runs(db, row.id) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let json = api_encode_task(row, runs)
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: json.clone(), at_ms: now_ms },
+        ]
+        return .Ok { result_json: json, events: move evs }
+    }
+
+    .Err { message: "unknown op: $target.$action", problem_code: .Some("unknown_op") }
+}
+
+/// Optional REST HTTP JSON API under `/api/v1/*` backed by the exact same domain handlers.
+/// Returns `.Some((status, reason, json_body))` if matched, or `.None` to fall through.
+pub fn host_api_try_http(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    method: str,
+    path: str,
+    body: str,
+    mut out_events: Vec<HostWireOutboundEvent>,
+) -> Option<(u16, str, str)> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    if method == "GET" && path == "/api/v1/ops" {
+        let ops = host_api_ops()
+        let out = std.bytes.Bytes.with_capacity(1024)
+        out.push_str("{\"protocolVersion\":")
+        out.push_i64(HOST_WIRE_PROTOCOL_VERSION)
+        out.push_str(",\"ops\":[")
+        for i in 0..ops.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"name\":")
+            out.push_str(std.json.encode<str>(ops[i].name))
+            out.push_str(",\"target\":")
+            out.push_str(std.json.encode<str>(ops[i].target))
+            out.push_str(",\"action\":")
+            out.push_str(std.json.encode<str>(ops[i].action))
+            out.push_str(",\"description\":")
+            out.push_str(std.json.encode<str>(ops[i].description))
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return .Some((200u16, "OK", out.into_str_lossy()))
+    }
+    let route: Option<(str, str)> = if method == "GET" && path == "/api/v1/projects" {
+        .Some(("projects", "list"))
+    } else if method == "POST" && path == "/api/v1/projects" {
+        .Some(("projects", "create"))
+    } else if method == "GET" && path == "/api/v1/conversations" {
+        .Some(("conversations", "list"))
+    } else if method == "POST" && path == "/api/v1/conversations" {
+        .Some(("conversations", "create"))
+    } else if method == "GET" && path == "/api/v1/tasks" {
+        .Some(("tasks", "list"))
+    } else if method == "POST" && path == "/api/v1/tasks" {
+        .Some(("tasks", "create"))
+    } else if method == "GET" && path == "/api/v1/sessions" {
+        .Some(("sessions", "list"))
+    } else if method == "GET" && path == "/api/v1/devices" {
+        .Some(("devices", "list"))
+    } else if method == "POST" && path == "/api/v1/devices" {
+        .Some(("devices", "register"))
+    } else {
+        .None
+    }
+    let .Some((target, action)) = route else { return .None }
+    let args = if method == "GET" { "{}" } else { body }
+    match host_api_dispatch_call(db, mut rt, target, action, args) {
+        .Ok { result_json, events } => {
+            for ev in move events {
+                out_events.push(move ev)
+            }
+            .Some((200u16, "OK", result_json))
+        },
+        .Err { message, .. } => {
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_bool("ok", false)
+            w.field_str("error", message)
+            w.end_object()
+            .Some((400u16, "Bad Request", w.finish()))
+        },
+    }
+}

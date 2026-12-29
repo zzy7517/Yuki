@@ -1,0 +1,1077 @@
+/*
+ * Wave 5 Track 6 (w5-n7-host-wire-api):
+ * Standalone Blood Host (`yuki-server host`) E2E Suite — ZERO Node Host, ZERO `@botiverse/oar`!
+ *
+ * Verifies:
+ * 1. Fail-closed Bearer token auth gate on HTTP + WebSocket `/ws` & `/wire` (`/up` open).
+ * 2. Pure Blood RFC 6455 WebSocket handshake, Ping/Pong, fragmented frames, 1009 cap enforcement.
+ * 3. ADR-0012 Wire protocol version negotiation (mismatch -> error + 1002; v1 -> honest `hello.ops` + eager `state`).
+ * 4. Full CRUD (devices/projects/conversations/sessions/tasks) over 84-migration `yuki.sqlite`.
+ * 5. Live in-process Blood `SessionEngine` + Blood `AcpClient`:
+ *    - Turn 1: interactive tool approval -> file created once in temp dir + usage + atomic SQLite commit.
+ *    - Turn 2: interactive tool denial -> file NOT created + atomic SQLite commit.
+ *    - Turn 3: mid-turn cancel -> 0 orphan ACP child/grandchild processes, 0 dangling approvals.
+ *    - Task create + run + complete via Blood ACP -> `task_run` + `task` + `usage_turn` committed.
+ * 6. Clean `SIGTERM` shutdown + restart recovery reading back exact persisted history + usage,
+ *    and verifying Node `db.ts` + `SessionStore` reads the exact 84-migration DB with
+ *    `PRAGMA integrity_check = ok` and `PRAGMA foreign_key_check = []`.
+ *
+ * Uses isolated temporary directories and loopback TCP only. NEVER touches `~/.yuki`.
+ */
+import { Store } from "@yuki/host-core/store";
+import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { connect } from "node:net";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { SessionStore } from "../src/sessions/store";
+import { PriceCatalog } from "../src/usage/pricing";
+
+const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
+  /\/$/u,
+  "",
+);
+const migrationsDir = `${repoRoot}/apps/host/src/migrations`;
+const mockAcpAgentPath = `${repoRoot}/apps/host/test/fixtures/mock-acp-agent.mjs`;
+const bloodServerBin =
+  process.env.YUKI_TEST_SERVER_BIN ??
+  `${repoRoot}/native/server/dist/yuki-server`;
+const requireBloodBin =
+  process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
+  process.env.YUKI_TEST_SERVER_BIN !== undefined;
+const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
+const tempBaseDir = process.env.TMPDIR ?? "/tmp";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonRecord(text: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(text);
+  if (!isRecord(parsed)) {
+    throw new TypeError(`expected JSON object, got ${typeof parsed}`);
+  }
+  return parsed;
+}
+
+function stringField(obj: Record<string, unknown>, key: string): string {
+  const v = obj[key];
+  if (typeof v !== "string") {
+    throw new TypeError(`expected string field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function numberField(obj: Record<string, unknown>, key: string): number {
+  const v = obj[key];
+  if (typeof v !== "number") {
+    throw new TypeError(`expected numeric field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function recordField(
+  obj: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> {
+  const v = obj[key];
+  if (!isRecord(v)) {
+    throw new TypeError(`expected object field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function asRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new TypeError(`expected object for ${label}, got ${typeof value}`);
+  }
+  return value;
+}
+
+function rawDataToUtf8(data: unknown): string {
+  if (Buffer.isBuffer(data)) {
+    return data.toString("utf8");
+  }
+  if (Array.isArray(data)) {
+    const bufs: Buffer[] = [];
+    for (const part of data) {
+      if (Buffer.isBuffer(part)) {
+        bufs.push(part);
+      }
+    }
+    return Buffer.concat(bufs).toString("utf8");
+  }
+  if (data instanceof ArrayBuffer) {
+    return Buffer.from(data).toString("utf8");
+  }
+  if (typeof data === "string") {
+    return data;
+  }
+  throw new TypeError(`unexpected WebSocket message payload: ${typeof data}`);
+}
+
+function stateSectionItems(
+  state: Record<string, unknown>,
+  target: string,
+): unknown[] {
+  const targetObj = recordField(state, target);
+  const sections = recordField(targetObj, "sections");
+  return arrayField(sections, "items");
+}
+
+function arrayField(obj: Record<string, unknown>, key: string): unknown[] {
+  const v = obj[key];
+  if (!Array.isArray(v)) {
+    throw new TypeError(`expected array field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function bloodEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (env.YUKI_SQLITE_LIB === undefined && existsSync(localSqlite350)) {
+    env.YUKI_SQLITE_LIB = localSqlite350;
+  }
+  return env;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+class WireTestClient {
+  readonly ws: WebSocket;
+  readonly frames: Record<string, unknown>[] = [];
+  readonly #waiters: {
+    pred: (f: Record<string, unknown>) => boolean;
+    resolve: (f: Record<string, unknown>) => void;
+  }[] = [];
+  #nextReq = 1;
+  closed: { code: number; reason: string } | null = null;
+  readonly closePromise: Promise<{ code: number; reason: string }>;
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    this.closePromise = new Promise((resolve) => {
+      ws.once("close", (code, reasonBuf) => {
+        const info = { code, reason: reasonBuf.toString("utf8") };
+        this.closed = info;
+        resolve(info);
+      });
+    });
+    ws.on("message", (data) => {
+      const raw = rawDataToUtf8(data);
+      const frame = parseJsonRecord(raw);
+      this.frames.push(frame);
+      for (let i = this.#waiters.length - 1; i >= 0; i--) {
+        const w = this.#waiters[i];
+        if (w !== undefined && w.pred(frame)) {
+          this.#waiters.splice(i, 1);
+          w.resolve(frame);
+        }
+      }
+    });
+  }
+
+  static async connect(url: string, token?: string): Promise<WireTestClient> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(
+        url,
+        token === undefined
+          ? undefined
+          : { headers: { authorization: `Bearer ${token}` } },
+      );
+      ws.once("open", () => {
+        resolve(new WireTestClient(ws));
+      });
+      ws.once("error", (err) => {
+        reject(err);
+      });
+    });
+  }
+
+  send(obj: Record<string, unknown>): void {
+    this.ws.send(JSON.stringify(obj));
+  }
+
+  async waitForFrame(
+    pred: (f: Record<string, unknown>) => boolean,
+    timeoutMs = 8000,
+    startIndex = 0,
+  ): Promise<Record<string, unknown>> {
+    for (let i = startIndex; i < this.frames.length; i++) {
+      const f = this.frames[i];
+      if (f !== undefined && pred(f)) {
+        return f;
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        pred,
+        resolve: (f: Record<string, unknown>) => {
+          clearTimeout(timer);
+          resolve(f);
+        },
+      };
+      const timer = setTimeout(() => {
+        const idx = this.#waiters.indexOf(waiter);
+        if (idx !== -1) {
+          this.#waiters.splice(idx, 1);
+        }
+        const tail = JSON.stringify(this.frames.slice(-5));
+        reject(
+          new Error(
+            `timed out waiting for wire frame (received ${String(this.frames.length)}: ${tail})`,
+          ),
+        );
+      }, timeoutMs);
+      this.#waiters.push(waiter);
+    });
+  }
+
+  async hello(
+    version: number = PROTOCOL_VERSION,
+  ): Promise<Record<string, unknown>> {
+    this.send({ op: "hello", protocolVersion: version });
+    return this.waitForFrame((f) => f.type === "hello" || f.type === "error");
+  }
+
+  async call(
+    target: string,
+    action: string,
+    args?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const requestId = `req-${String(this.#nextReq++)}`;
+    this.send({
+      op: "call",
+      target,
+      action,
+      ...(args === undefined ? {} : { args }),
+      requestId,
+    });
+    return this.waitForFrame(
+      (f) => f.type === "reply" && f.requestId === requestId,
+    );
+  }
+
+  subscribe(target: string, filter?: string): void {
+    this.send({
+      op: "subscribe",
+      target,
+      ...(filter === undefined ? {} : { filter }),
+    });
+  }
+
+  async close(): Promise<void> {
+    if (this.ws.readyState === WebSocket.OPEN) {
+      this.ws.close(1000, "done");
+    }
+    await this.closePromise;
+  }
+}
+
+function encodeMaskedClientWsFrame(
+  fin: boolean,
+  opcode: number,
+  payload: Buffer,
+): Buffer {
+  const mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+  const len = payload.length;
+  const hdr =
+    len <= 125
+      ? Buffer.from([(fin ? 0x80 : 0) | opcode, 0x80 | len])
+      : (() => {
+          const buf = Buffer.alloc(4);
+          buf[0] = (fin ? 0x80 : 0) | opcode;
+          buf[1] = 0x80 | 126;
+          buf.writeUInt16BE(len, 2);
+          return buf;
+        })();
+  const masked = Buffer.alloc(len);
+  for (let i = 0; i < len; i++) {
+    masked[i] = (payload[i] ?? 0) ^ (mask[i & 3] ?? 0);
+  }
+  return Buffer.concat([hdr, mask, masked]);
+}
+
+describe.skipIf(process.platform === "win32")(
+  "N7 standalone Blood Host Wire + API + in-process SessionEngine/ACP E2E (zero Node Host, zero OAR)",
+  () => {
+    const dirs: string[] = [];
+    const children: ChildProcess[] = [];
+
+    afterEach(async () => {
+      for (const child of children.splice(0)) {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await new Promise<void>((resolve) => {
+            child.once("exit", () => {
+              resolve();
+            });
+          });
+        }
+      }
+      for (const dir of dirs.splice(0)) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    function makeTempDir(prefix: string): string {
+      const dir = mkdtempSync(`${tempBaseDir}/${prefix}`);
+      dirs.push(dir);
+      return dir;
+    }
+
+    async function bootStandaloneBloodHost(opts: {
+      dataDir: string;
+      readyFile: string;
+      authToken?: string;
+      acpArgs?: readonly string[];
+      extraArgs?: readonly string[];
+    }): Promise<{
+      child: ChildProcess;
+      ready: Record<string, unknown>;
+      port: number;
+      exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+      output: () => string;
+    }> {
+      const args: string[] = [
+        "host",
+        "--data-dir",
+        opts.dataDir,
+        "--migrations-dir",
+        migrationsDir,
+        "--port",
+        "0",
+        "--ready-file",
+        opts.readyFile,
+      ];
+      if (opts.authToken !== undefined) {
+        args.push("--auth-token", opts.authToken);
+      }
+      if (opts.acpArgs !== undefined) {
+        args.push("--acp-cmd", process.execPath);
+        for (const a of opts.acpArgs) {
+          args.push("--acp-arg", a);
+        }
+      }
+      if (opts.extraArgs !== undefined) {
+        args.push(...opts.extraArgs);
+      }
+
+      const child = spawn(bloodServerBin, args, {
+        cwd: repoRoot,
+        env: bloodEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      children.push(child);
+      let combined = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        combined += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        combined += chunk.toString("utf8");
+      });
+      const exited = new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+      }>((resolve) => {
+        child.once("exit", (code, signal) => {
+          resolve({ code, signal });
+        });
+      });
+
+      await vi.waitFor(
+        () => {
+          if (child.exitCode !== null) {
+            throw new Error(
+              `yuki-server host exited early (${String(child.exitCode)}): ${combined}`,
+            );
+          }
+          expect(existsSync(opts.readyFile)).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+
+      const ready = parseJsonRecord(readFileSync(opts.readyFile, "utf8"));
+      return {
+        child,
+        ready,
+        port: numberField(ready, "port"),
+        exited,
+        output: () => combined,
+      };
+    }
+
+    const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
+
+    test("1. Full standalone Blood Host lifecycle: auth, ADR-0012 Wire, honest hello.ops, chat approve/deny/cancel, task run, 1009 cap, SIGTERM restart recovery, and Node db.ts readability", async () => {
+      expect(existsSync(bloodServerBin)).toBe(true);
+      const dataDir = makeTempDir("yuki-n7-standalone-data-");
+      const workDir = makeTempDir("yuki-n7-standalone-work-");
+      const readyFile1 = `${dataDir}/ready-1.json`;
+      const secretToken = "yuki-standalone-secret-token-987654";
+
+      // Boot ONLY compiled Blood `yuki-server host` (ZERO Node Host, ZERO OAR!).
+      const host1 = await bootStandaloneBloodHost({
+        dataDir,
+        readyFile: readyFile1,
+        authToken: secretToken,
+        acpArgs: [mockAcpAgentPath, "--load-session"],
+        extraArgs: ["--ws-max-frame-bytes", "65536"],
+      });
+
+      const httpBase = `http://127.0.0.1:${String(host1.port)}`;
+      const wsUrl = `ws://127.0.0.1:${String(host1.port)}/ws`;
+
+      // 1a. Auth gate: `/up` open, HTTP API and WebSocket fail-closed 401 without/wrong token.
+      const upRes = await fetch(`${httpBase}/up`);
+      expect(upRes.status).toBe(200);
+      expect(await upRes.text()).toBe("ok\n");
+
+      const noAuthOps = await fetch(`${httpBase}/api/v1/ops`);
+      expect(noAuthOps.status).toBe(401);
+      const wrongAuthOps = await fetch(`${httpBase}/api/v1/ops`, {
+        headers: { authorization: "Bearer wrong-secret-token" },
+      });
+      expect(wrongAuthOps.status).toBe(401);
+
+      const opsHttpRes = await fetch(`${httpBase}/api/v1/ops`, {
+        headers: { authorization: `Bearer ${secretToken}` },
+      });
+      expect(opsHttpRes.status).toBe(200);
+      const opsHttpJson = parseJsonRecord(await opsHttpRes.text());
+      expect(opsHttpJson.protocolVersion).toBe(PROTOCOL_VERSION);
+
+      // WebSocket rejected with 401 on missing and wrong token.
+      await expect(WireTestClient.connect(wsUrl)).rejects.toThrow(/401/u);
+      await expect(
+        WireTestClient.connect(wsUrl, "wrong-secret-token"),
+      ).rejects.toThrow(/401/u);
+
+      // 1b. ADR-0012 version mismatch -> error frame + close 1002.
+      const badVerClient = await WireTestClient.connect(wsUrl, secretToken);
+      const mismatch = await badVerClient.hello(999);
+      expect(mismatch).toMatchObject({
+        type: "error",
+        code: "protocol_mismatch",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      const badClose = await badVerClient.closePromise;
+      expect(badClose.code).toBe(1002);
+
+      // 1c. Valid ADR-0012 handshake -> honest `hello.ops` + Ping/Pong (both Wire & RFC 6455).
+      const client = await WireTestClient.connect(wsUrl, secretToken);
+      const hello = await client.hello(PROTOCOL_VERSION);
+      expect(hello).toMatchObject({
+        type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+        mounted: [],
+        heartbeat: true,
+      });
+      const ops = arrayField(hello, "ops").map((entry) => {
+        if (!isRecord(entry)) {
+          throw new TypeError("op descriptor must be object");
+        }
+        return stringField(entry, "name");
+      });
+      expect(ops).toContain("auth.status");
+      expect(ops).toContain("devices.register");
+      expect(ops).toContain("projects.create");
+      expect(ops).toContain("projects.list");
+      expect(ops).toContain("conversations.create");
+      expect(ops).toContain("conversations.list");
+      expect(ops).toContain("conversations.history");
+      expect(ops).toContain("chat.send");
+      expect(ops).toContain("chat.approve");
+      expect(ops).toContain("chat.cancel");
+      expect(ops).toContain("tasks.create");
+      expect(ops).toContain("tasks.run");
+      expect(ops).toContain("tasks.complete");
+      // Honest hello.ops MUST NOT advertise unimplemented Node-only ops.
+      expect(ops).not.toContain("upgrade.apply");
+      expect(ops).not.toContain("ssh.connect");
+
+      // Wire-level ping -> pong
+      client.send({ op: "ping" });
+      expect(await client.waitForFrame((f) => f.type === "pong")).toEqual({
+        type: "pong",
+      });
+
+      // RFC 6455 transport-level Ping -> Pong
+      const pongPayload = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error("timed out waiting for RFC 6455 pong"));
+        }, 3000);
+        client.ws.once("pong", (buf) => {
+          clearTimeout(timer);
+          resolve(buf.toString("utf8"));
+        });
+        client.ws.ping(Buffer.from("rfc6455-hb"));
+      });
+      expect(pongPayload).toBe("rfc6455-hb");
+
+      // Unknown op fails cleanly with unknown_op.
+      const unknownReply = await client.call("nonexistent", "op");
+      expect(unknownReply).toMatchObject({
+        ok: false,
+        problem: { code: "unknown_op" },
+      });
+
+      // 1d. Devices, Projects & Conversations CRUD over Wire.
+      const authRes = await client.call("auth", "status");
+      expect(authRes).toMatchObject({
+        ok: true,
+        result: {
+          authenticated: true,
+          authRequired: true,
+          engine: "blood",
+          protocolVersion: PROTOCOL_VERSION,
+        },
+      });
+
+      const devReg = await client.call("devices", "register", {
+        id: "dev-1",
+        name: "Test Device",
+        pubKey: "ed25519-pub-1",
+      });
+      expect(devReg.ok).toBe(true);
+      const devList = await client.call("devices", "list");
+      expect(
+        arrayField(recordField(devList, "result"), "devices"),
+      ).toHaveLength(1);
+
+      const projReply = await client.call("projects", "create", {
+        id: "proj-standalone",
+        name: "Standalone Blood Project",
+      });
+      expect(projReply).toMatchObject({
+        ok: true,
+        result: { id: "proj-standalone", name: "Standalone Blood Project" },
+      });
+
+      const convReply = await client.call("conversations", "create", {
+        id: "conv-standalone",
+        projectId: "proj-standalone",
+        name: "Standalone Chat",
+      });
+      expect(convReply).toMatchObject({
+        ok: true,
+        result: {
+          id: "conv-standalone",
+          projectId: "proj-standalone",
+          name: "Standalone Chat",
+        },
+      });
+
+      client.subscribe("conversations.conv-standalone");
+      client.subscribe("tasks");
+
+      // 1e. Turn 1: Approved tool call creates file once in temp dir + commits usage atomically!
+      const turn1Mark = client.frames.length;
+      const send1 = await client.call("chat", "send", {
+        conversationId: "conv-standalone",
+        text: "usage-tool:approved.txt:420:80",
+        cwd: workDir,
+      });
+      expect(send1.ok).toBe(true);
+      const send1Result = recordField(send1, "result");
+      const sessionId = stringField(send1Result, "sessionId");
+      const turn1Id = stringField(send1Result, "turnId");
+
+      const perm1Ev = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-standalone" &&
+          f.name === "permission:request",
+        8000,
+        turn1Mark,
+      );
+      const perm1Data = recordField(perm1Ev, "data");
+      const req1Id = stringField(perm1Data, "requestId");
+      expect(stringField(perm1Data, "turnId")).toBe(turn1Id);
+
+      // Stale/wrong-turn approval MUST be rejected before touching ACP!
+      const staleApprove = await client.call("chat", "approve", {
+        sessionId,
+        turnId: "wrong-turn-id",
+        requestId: req1Id,
+        decision: "allow_once",
+      });
+      expect(staleApprove).toMatchObject({
+        ok: false,
+        problem: { code: "stale_approval" },
+      });
+
+      // Approve Turn 1 tool call!
+      const approve1 = await client.call("chat", "approve", {
+        sessionId,
+        turnId: turn1Id,
+        requestId: req1Id,
+        decision: "allow_once",
+      });
+      expect(approve1).toMatchObject({
+        ok: true,
+        result: { ok: true, sessionId, turnId: turn1Id, requestId: req1Id },
+      });
+
+      const turn1Done = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-standalone" &&
+          f.name === "chat:turn_ended",
+        8000,
+        turn1Mark,
+      );
+      const turn1DoneData = recordField(turn1Done, "data");
+      expect(turn1DoneData).toMatchObject({
+        sessionId,
+        turnId: turn1Id,
+        status: "completed",
+        committed: true,
+        input: 420,
+        output: 80,
+      });
+      expect(stringField(turn1DoneData, "text")).toContain(
+        "created:approved.txt",
+      );
+      expect(existsSync(`${workDir}/approved.txt`)).toBe(true);
+      expect(readFileSync(`${workDir}/approved.txt`, "utf8")).toBe(
+        "approved:approved.txt\n",
+      );
+
+      // 1f. Turn 2: Denied tool call MUST NOT write file!
+      const turn2Mark = client.frames.length;
+      const send2 = await client.call("chat", "send", {
+        conversationId: "conv-standalone",
+        text: "usage-tool:denied.txt:150:30",
+        cwd: workDir,
+      });
+      expect(send2.ok).toBe(true);
+      const turn2Id = stringField(recordField(send2, "result"), "turnId");
+
+      const perm2Ev = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-standalone" &&
+          f.name === "permission:request",
+        8000,
+        turn2Mark,
+      );
+      const req2Id = stringField(recordField(perm2Ev, "data"), "requestId");
+
+      const deny2 = await client.call("chat", "approve", {
+        sessionId,
+        turnId: turn2Id,
+        requestId: req2Id,
+        decision: "reject_once",
+      });
+      expect(deny2.ok).toBe(true);
+
+      const turn2Done = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-standalone" &&
+          f.name === "chat:turn_ended",
+        8000,
+        turn2Mark,
+      );
+      const turn2DoneData = recordField(turn2Done, "data");
+      expect(turn2DoneData).toMatchObject({
+        sessionId,
+        turnId: turn2Id,
+        status: "completed",
+        committed: true,
+      });
+      expect(stringField(turn2DoneData, "text")).toContain("denied:denied.txt");
+      expect(existsSync(`${workDir}/denied.txt`)).toBe(false);
+
+      // 1g. Turn 3: Mid-turn cancel -> 0 orphan child/grandchild processes, 0 dangling approvals!
+      const grandchildPidFile = `${workDir}/grandchild.pid`;
+      const turn3Mark = client.frames.length;
+      const send3 = await client.call("chat", "send", {
+        conversationId: "conv-standalone",
+        text: `slow-subchild:${grandchildPidFile}`,
+        cwd: workDir,
+      });
+      expect(send3.ok).toBe(true);
+      const send3Result = recordField(send3, "result");
+      const turn3Id = stringField(send3Result, "turnId");
+      const acpChildPid = numberField(send3Result, "childPid");
+
+      const perm3Ev = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-standalone" &&
+          f.name === "permission:request",
+        8000,
+        turn3Mark,
+      );
+      const req3Id = stringField(recordField(perm3Ev, "data"), "requestId");
+
+      await vi.waitFor(
+        () => {
+          expect(existsSync(grandchildPidFile)).toBe(true);
+        },
+        { timeout: 5000, interval: 25 },
+      );
+      const grandchildPid = Number(
+        readFileSync(grandchildPidFile, "utf8").trim(),
+      );
+      expect(grandchildPid).toBeGreaterThan(0);
+      expect(isPidAlive(acpChildPid)).toBe(true);
+      expect(isPidAlive(grandchildPid)).toBe(true);
+
+      const cancelReply = await client.call("chat", "cancel", { sessionId });
+      expect(cancelReply.ok).toBe(true);
+      expect(recordField(cancelReply, "result")).toMatchObject({
+        sessionId,
+        status: "cancelled",
+        orphanRisk: false,
+      });
+      expect(
+        numberField(recordField(cancelReply, "result"), "reapedPidsCount"),
+      ).toBeGreaterThanOrEqual(1);
+      expect(
+        numberField(
+          recordField(cancelReply, "result"),
+          "pendingApprovalsCleared",
+        ),
+      ).toBeGreaterThanOrEqual(1);
+
+      // Wait briefly for kernel process group reap and assert 0 orphan processes!
+      await vi.waitFor(
+        () => {
+          expect(isPidAlive(acpChildPid)).toBe(false);
+          expect(isPidAlive(grandchildPid)).toBe(false);
+        },
+        { timeout: 5000, interval: 25 },
+      );
+
+      // Late approval after cancel MUST be rejected (0 dangling approvals).
+      const lateApprove = await client.call("chat", "approve", {
+        sessionId,
+        turnId: turn3Id,
+        requestId: req3Id,
+        decision: "allow_once",
+      });
+      expect(lateApprove).toMatchObject({
+        ok: false,
+        problem: { code: "stale_approval" },
+      });
+
+      // 1h. Task create + run + complete via in-process Blood ACP!
+      const taskMark = client.frames.length;
+      const taskCreate = await client.call("tasks", "create", {
+        id: "task-standalone-1",
+        projectId: "proj-standalone",
+        title: "Verify Blood Task Runner",
+        description: "delayed-turn:30:210:45:task-finished-ok",
+      });
+      expect(taskCreate).toMatchObject({
+        ok: true,
+        result: { id: "task-standalone-1", status: "todo" },
+      });
+
+      const taskRun = await client.call("tasks", "run", {
+        taskId: "task-standalone-1",
+        cwd: workDir,
+      });
+      expect(taskRun.ok).toBe(true);
+      const taskRunResult = recordField(taskRun, "result");
+      const taskRunId = stringField(taskRunResult, "taskRunId");
+      const taskSessionId = stringField(taskRunResult, "sessionId");
+
+      const taskDoneEv = await client.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "tasks" &&
+          f.name === "task:completed",
+        8000,
+        taskMark,
+      );
+      const taskDoneData = recordField(taskDoneEv, "data");
+      expect(taskDoneData).toMatchObject({
+        taskId: "task-standalone-1",
+        taskRunId,
+        sessionId: taskSessionId,
+        status: "completed",
+        committed: true,
+        input: 210,
+        output: 45,
+      });
+      expect(stringField(taskDoneData, "text")).toContain("task-finished-ok");
+
+      const tasksList = await client.call("tasks", "list");
+      expect(tasksList.ok).toBe(true);
+      const tasksArr = arrayField(recordField(tasksList, "result"), "tasks");
+      expect(tasksArr).toHaveLength(1);
+      expect(tasksArr[0]).toMatchObject({
+        id: "task-standalone-1",
+        status: "done",
+      });
+
+      // 1i. Oversized WebSocket frame rejection (`1009` Message Too Big).
+      const bigClient = await WireTestClient.connect(wsUrl, secretToken);
+      const bigHello = await bigClient.hello(PROTOCOL_VERSION);
+      expect(bigHello.type).toBe("hello");
+      bigClient.ws.send("x".repeat(70_000));
+      const bigClose = await bigClient.closePromise;
+      expect(bigClose.code).toBe(1009);
+
+      await client.close();
+
+      // 1j. Clean SIGTERM shutdown & restart recovery on the EXACT SAME dataDir!
+      host1.child.kill("SIGTERM");
+      expect(await host1.exited).toEqual({ code: 0, signal: null });
+
+      const readyFile2 = `${dataDir}/ready-2.json`;
+      const host2 = await bootStandaloneBloodHost({
+        dataDir,
+        readyFile: readyFile2,
+        authToken: secretToken,
+        acpArgs: [mockAcpAgentPath, "--load-session"],
+      });
+
+      const client2 = await WireTestClient.connect(
+        `ws://127.0.0.1:${String(host2.port)}/ws`,
+        secretToken,
+      );
+      const hello2 = await client2.hello(PROTOCOL_VERSION);
+      expect(hello2.type).toBe("hello");
+      const state2 = recordField(hello2, "state");
+      expect(stateSectionItems(state2, "projects")).toHaveLength(1);
+      expect(stateSectionItems(state2, "conversations")).toHaveLength(1);
+      expect(stateSectionItems(state2, "tasks")[0]).toMatchObject({
+        id: "task-standalone-1",
+        status: "done",
+      });
+
+      // Read back persisted conversation history + session transcript + usage!
+      const histReply = await client2.call("conversations", "history", {
+        conversationId: "conv-standalone",
+      });
+      expect(histReply.ok).toBe(true);
+      const histResult = recordField(histReply, "result");
+      const persistedMsgs = arrayField(histResult, "messages");
+      expect(persistedMsgs).toHaveLength(4); // 2 user + 2 assistant (Turn 1 approved + Turn 2 denied)
+      const msg1 = asRecord(persistedMsgs[1], "message 1");
+      const msg3 = asRecord(persistedMsgs[3], "message 3");
+      expect(msg1).toMatchObject({ author: "agent" });
+      expect(stringField(msg1, "text")).toContain("created:approved.txt");
+      expect(stringField(msg3, "text")).toContain("denied:denied.txt");
+      expect(recordField(histResult, "usage")).toMatchObject({
+        rows: 2,
+        input: 420,
+        output: 80,
+        total: 500,
+      });
+
+      const sessHist = await client2.call("sessions", "history", {
+        sessionId: taskSessionId,
+      });
+      expect(sessHist.ok).toBe(true);
+      expect(
+        recordField(recordField(sessHist, "result"), "usage"),
+      ).toMatchObject({
+        rows: 1,
+        input: 210,
+        output: 45,
+        total: 255,
+      });
+
+      // Resume chatting on the persisted conversation after restart -> monotonic history + usage!
+      client2.subscribe("conversations.conv-standalone");
+      const resumeMark = client2.frames.length;
+      const sendResume = await client2.call("chat", "send", {
+        conversationId: "conv-standalone",
+        text: "delayed-turn:15:100:20:after-restart-ok",
+        cwd: workDir,
+      });
+      expect(sendResume.ok).toBe(true);
+      const resumeDone = await client2.waitForFrame(
+        (f) =>
+          f.type === "event" &&
+          f.target === "conversations.conv-standalone" &&
+          f.name === "chat:turn_ended",
+        8000,
+        resumeMark,
+      );
+      expect(recordField(resumeDone, "data")).toMatchObject({
+        sessionId,
+        status: "completed",
+        committed: true,
+        input: 100,
+        output: 20,
+        chargedInput: 520,
+        chargedOutput: 100,
+        remoteSeq: 3,
+      });
+
+      await client2.close();
+      host2.child.kill("SIGTERM");
+      expect(await host2.exited).toEqual({ code: 0, signal: null });
+
+      // 1k. Verify the EXACT resulting 84-migration SQLite DB is 100% intact and readable by Node db.ts + SessionStore!
+      const dbPath = `${dataDir}/yuki.sqlite`;
+      const db = openDatabase(dbPath);
+      try {
+        expect(db.prepare("PRAGMA integrity_check").get()).toEqual({
+          integrity_check: "ok",
+        });
+        expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(applyMigrations(db, loadMigrations(migrationsDir))).toEqual([]);
+
+        const store = new SessionStore(
+          new Store(db),
+          () => Date.now(),
+          new PriceCatalog(),
+          undefined,
+        );
+        const chatRec = store.get(sessionId);
+        expect(chatRec).toBeDefined();
+        expect(chatRec).toMatchObject({
+          id: sessionId,
+          lastSeq: 6,
+          remoteSeq: 3,
+          usageSeq: 3,
+          chargedUsage: { root: { input: 520, output: 100 } },
+        });
+        if (chatRec !== undefined) {
+          const transcript = store.transcript(chatRec);
+          expect(transcript.messages).toHaveLength(6);
+        }
+
+        const taskRec = store.get(taskSessionId);
+        expect(taskRec).toBeDefined();
+        expect(taskRec).toMatchObject({
+          id: taskSessionId,
+          purpose: "task",
+          taskId: "task-standalone-1",
+          lastSeq: 2,
+          remoteSeq: 1,
+          usageSeq: 1,
+          chargedUsage: { root: { input: 210, output: 45 } },
+        });
+
+        const usageTurns = db
+          .prepare(
+            "SELECT session_id, task_run_id FROM usage_turn ORDER BY session_id, turn_id",
+          )
+          .all();
+        expect(usageTurns.length).toBeGreaterThanOrEqual(3);
+        expect(
+          usageTurns.some(
+            (r) =>
+              isRecord(r) &&
+              r.session_id === taskSessionId &&
+              r.task_run_id === taskRunId,
+          ),
+        ).toBe(true);
+      } finally {
+        db.close();
+      }
+    });
+
+    test("2. Loopback dev mode (no --auth-token) on /wire handles fragmented masked frames with interleaved Ping", async () => {
+      const dataDir = makeTempDir("yuki-n7-devmode-");
+      const readyFile = `${dataDir}/ready.json`;
+      const host = await bootStandaloneBloodHost({
+        dataDir,
+        readyFile,
+      });
+
+      // Raw TCP RFC 6455 upgrade to `/wire` (without auth header) + fragmented hello + interleaved Ping!
+      const rawResponse = await new Promise<Buffer>((resolve, reject) => {
+        const sock = connect(host.port, "127.0.0.1");
+        const chunks: Buffer[] = [];
+        let upgraded = false;
+        const timer = setTimeout(() => {
+          sock.destroy();
+          reject(new Error("timed out waiting for fragmented WS response"));
+        }, 5000);
+
+        sock.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        sock.once("connect", () => {
+          sock.write(
+            [
+              "GET /wire HTTP/1.1",
+              `Host: 127.0.0.1:${String(host.port)}`,
+              "Upgrade: websocket",
+              "Connection: Upgrade",
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+              "Sec-WebSocket-Version: 13",
+              "",
+              "",
+            ].join("\r\n"),
+          );
+        });
+        sock.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+          const joined = Buffer.concat(chunks);
+          if (!upgraded) {
+            const hdrEnd = joined.indexOf("\r\n\r\n");
+            if (hdrEnd === -1) {
+              return;
+            }
+            const hdrStr = joined.subarray(0, hdrEnd).toString("utf8");
+            expect(hdrStr).toContain("HTTP/1.1 101 Switching Protocols");
+            expect(hdrStr).toContain(
+              "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+            );
+            upgraded = true;
+            // Send fragmented Text frame + interleaved Ping control frame!
+            const frag1 = encodeMaskedClientWsFrame(
+              false,
+              0x1,
+              Buffer.from('{"op":"hel'),
+            );
+            const ping = encodeMaskedClientWsFrame(
+              true,
+              0x9,
+              Buffer.from("frag-ping"),
+            );
+            const frag2 = encodeMaskedClientWsFrame(
+              true,
+              0x0,
+              Buffer.from('lo","protocolVersion":1}'),
+            );
+            sock.write(Buffer.concat([frag1, ping, frag2]));
+          } else if (joined.includes(Buffer.from('"type":"hello"'))) {
+            clearTimeout(timer);
+            sock.end();
+            resolve(joined);
+          }
+        });
+      });
+
+      const bodyAfterHdr = rawResponse.subarray(
+        rawResponse.indexOf("\r\n\r\n") + 4,
+      );
+      // First server frame: Pong (0x8A = 138, length 9, "frag-ping").
+      expect(bodyAfterHdr[0]).toBe(138);
+      expect(bodyAfterHdr[1]).toBe(9);
+      expect(bodyAfterHdr.subarray(2, 11).toString("utf8")).toBe("frag-ping");
+      // Second server frame: Text (`0x81`) containing ADR-0012 `hello`.
+      expect(bodyAfterHdr[11]).toBe(0x81);
+      expect(bodyAfterHdr.toString("utf8")).toContain('"type":"hello"');
+      expect(bodyAfterHdr.toString("utf8")).toContain('"protocolVersion":1');
+
+      host.child.kill("SIGTERM");
+      expect(await host.exited).toEqual({ code: 0, signal: null });
+    });
+  },
+);

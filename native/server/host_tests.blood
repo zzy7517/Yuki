@@ -285,3 +285,218 @@ test "host_apply_migrations, tamper/unknown refusal, product writes, and downgra
         assert !chk_empty.ok && !chk_empty.downgrade_safe && !chk_empty.migrations_valid
     }
 }
+
+priv fn test_hex_bytes(b: std.bytes.Bytes) -> str {
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2)
+    for i in 0..b.len() {
+        let v = b.byte(i)
+        out.push_byte(hex_chars.byte(((v >> 4) & 15u8).to_u64()))
+        out.push_byte(hex_chars.byte((v & 15u8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn test_encode_masked_client_frame(
+    fin: bool,
+    opcode: u8,
+    payload: [u8],
+    m0: u8,
+    m1: u8,
+    m2: u8,
+    m3: u8,
+    force_64bit: bool,
+) -> std.bytes.Bytes {
+    let n = payload.len
+    let out = std.bytes.Bytes.with_capacity(n + 14)
+    let b0 = (if fin { 0x80u8 } else { 0u8 }) | (opcode & 0x0Fu8)
+    out.push_byte(b0)
+    if !force_64bit && n <= 125u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if !force_64bit && n <= 65_535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_byte(((n >> 56) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 48) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 40) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 32) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 24) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 16) & 0xFFu64).to_u8())
+        out.push_byte(((n >> 8) & 0xFFu64).to_u8())
+        out.push_byte((n & 0xFFu64).to_u8())
+    }
+    out.push_byte(m0)
+    out.push_byte(m1)
+    out.push_byte(m2)
+    out.push_byte(m3)
+    for i in 0..n {
+        let mb = match i & 3u64 {
+            0 => m0,
+            1 => m1,
+            2 => m2,
+            _ => m3,
+        }
+        out.push_byte(payload[i] ^ mb)
+    }
+    out
+}
+
+test "host_wire pure Blood SHA-1, Base64, and RFC 6455 Sec-WebSocket-Accept vectors" {
+    let empty_b = std.bytes.Bytes.new()
+    assert test_hex_bytes(host_sha1(empty_b.view_of())) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+    let abc = std.bytes.Bytes.new()
+    abc.push_str("abc")
+    assert test_hex_bytes(host_sha1(abc.view_of())) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+    let long_vec = std.bytes.Bytes.new()
+    long_vec.push_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert test_hex_bytes(host_sha1(long_vec.view_of())) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+
+    // Exact RFC 6455 Section 4.2.2 handshake vector!
+    assert host_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert host_base64_encode(abc.view_of()) == "YWJj"
+}
+
+test "host_wire auth gate, WebSocket upgrade check, RFC 6455 frames, fragmentation, and caps" {
+    let hdr_ok = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nAuthorization: Bearer secret-token-123456\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13"
+    assert host_auth_check(hdr_ok, .None, "/ws")
+    assert host_auth_check(hdr_ok, .Some("secret-token-123456"), "/ws")
+    assert !host_auth_check(hdr_ok, .Some("wrong-token-123456"), "/ws")
+    assert host_auth_check("GET /up HTTP/1.1\r\nHost: 127.0.0.1", .Some("secret-token-123456"), "/up")
+    assert !host_auth_check("GET /api/v1/ops HTTP/1.1\r\nHost: 127.0.0.1", .Some("secret-token-123456"), "/api/v1/ops")
+
+    match host_ws_check_upgrade("GET", "/ws", hdr_ok) {
+        .Valid { accept_key } => assert accept_key == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        _ => assert false,
+    }
+    match host_ws_check_upgrade("GET", "/wire", hdr_ok) {
+        .Valid { accept_key } => assert accept_key == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        _ => assert false,
+    }
+    match host_ws_check_upgrade("POST", "/ws", hdr_ok) {
+        .BadRequest { .. } => (),
+        _ => assert false,
+    }
+
+    // 7-bit, 16-bit, and 64-bit masked frame decoding + fragmentation with interleaved Ping.
+    let p1 = std.bytes.Bytes.new()
+    p1.push_str("{\"op\":\"hel")
+    let p2 = std.bytes.Bytes.new()
+    p2.push_str("lo\",\"protocolVersion\":1}")
+    let ping_p = std.bytes.Bytes.new()
+    ping_p.push_str("hb")
+
+    let stream = std.bytes.Bytes.new()
+    let f1 = test_encode_masked_client_frame(false, HOST_WS_OP_TEXT, p1.view_of(), 0x11u8, 0x22u8, 0x33u8, 0x44u8, false)
+    let fp = test_encode_masked_client_frame(true, HOST_WS_OP_PING, ping_p.view_of(), 0x55u8, 0x66u8, 0x77u8, 0x88u8, false)
+    let f2 = test_encode_masked_client_frame(true, HOST_WS_OP_CONT, p2.view_of(), 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, true)
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(fp.view_of())
+    stream.push_bytes(f2.view_of())
+
+    let frag = HostWsFragmenter.new()
+    // Frame 1: first fragment
+    match host_ws_decode_frame(stream, 4096) {
+        .Frame { fin, opcode, payload, consumed } => {
+            stream.consume(consumed)
+            assert frag.feed(fin, opcode, move payload, 4096) is .NeedMore
+        },
+        _ => assert false,
+    }
+    // Frame 2: interleaved Ping
+    match host_ws_decode_frame(stream, 4096) {
+        .Frame { fin, opcode, payload, consumed } => {
+            stream.consume(consumed)
+            match frag.feed(fin, opcode, move payload, 4096) {
+                .Ping { payload: pp } => assert pp.into_str_lossy() == "hb",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    // Frame 3: 64-bit length final continuation
+    match host_ws_decode_frame(stream, 4096) {
+        .Frame { fin, opcode, payload, consumed } => {
+            stream.consume(consumed)
+            match frag.feed(fin, opcode, move payload, 4096) {
+                .Text { text } => {
+                    assert text == "{\"op\":\"hello\",\"protocolVersion\":1}"
+                    let wire_frame = host_wire_decode_client_frame(text)?
+                    assert wire_frame is .Hello { protocol_version: 1 }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // 16-bit extended length (200 bytes) + oversized rejection (1009) + unmasked rejection (1002).
+    let med = std.bytes.Bytes.new()
+    for _ in 0u64..200u64 {
+        med.push_byte('a')
+    }
+    let f16 = test_encode_masked_client_frame(true, HOST_WS_OP_TEXT, med.view_of(), 1u8, 2u8, 3u8, 4u8, false)
+    match host_ws_decode_frame(f16, 4096) {
+        .Frame { payload, .. } => assert payload.len() == 200,
+        _ => assert false,
+    }
+    match host_ws_decode_frame(f16, 128) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_TOO_BIG,
+        _ => assert false,
+    }
+    let unmasked = std.bytes.Bytes.new()
+    host_ws_encode_text(mut unmasked, "hi")
+    match host_ws_decode_frame(unmasked, 4096) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_PROTOCOL_ERROR,
+        _ => assert false,
+    }
+
+    // Backpressure cap rejects oversized outbox queueing.
+    let small_out = std.bytes.Bytes.new()
+    assert !host_ws_queue_text(mut small_out, "0123456789abcdef", 16)
+}
+
+test "host_api honest hello.ops and standalone 84-migration SQLite CRUD" {
+    provide { std.sys.Host, SqliteFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let ops = host_api_ops()
+        assert ops.len() == 20
+        for i in 0..ops.len() {
+            assert ops[i].name == "${ops[i].target}.${ops[i].action}"
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("ys-hapi")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let migs = host_load_migrations(host_test_migrations_dir())?
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, migs)?
+
+        let rt = HostRuntimeState.new(true, .None, [], tmp.path())
+        defer host_api_shutdown_all(move rt)
+
+        assert host_api_dispatch_call(db, mut rt, "auth", "status", "{}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "devices", "register", "{\"id\":\"d1\",\"name\":\"Phone\",\"pubKey\":\"pk-1\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "devices", "list", "{}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "devices", "revoke", "{\"id\":\"d1\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "projects", "create", "{\"id\":\"p1\",\"name\":\"Standalone\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "conversations", "create", "{\"id\":\"c1\",\"projectId\":\"p1\",\"name\":\"Main\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "tasks", "create", "{\"id\":\"t1\",\"projectId\":\"p1\",\"title\":\"Ship N7\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "tasks", "complete", "{\"taskId\":\"t1\",\"status\":\"done\"}") is .Ok { .. }
+        assert host_api_dispatch_call(db, mut rt, "fake", "op", "{}") is .Err { problem_code: .Some("unknown_op"), .. }
+        assert host_api_dispatch_call(db, mut rt, "auth", "status", "123") is .Err { problem_code: .Some("invalid_args"), .. }
+        assert (try host_wire_decode_client_frame("{\"op\":\"ping\"} {\"extra\":1}")) is .Err(_)
+
+        let state_json = host_api_initial_state_json(db)?
+        assert state_json.len() > 50
+        host_verify_integrity(db)?
+    }
+}
