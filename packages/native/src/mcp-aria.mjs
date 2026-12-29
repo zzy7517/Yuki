@@ -8,19 +8,9 @@ const MCP_STATE_F64_LEN = 6;
 const MCP_HEADER_BYTES = MCP_STATE_U32_LEN * 4 + MCP_STATE_F64_LEN * 8;
 const MCP_PREFIX_BYTES = MCP_HEADER_BYTES + MCP_OUT_WORDS * 4;
 const U32_STRIDE = 4_294_967_296;
-const U32_SENTINEL = 4_294_967_295;
+const U32_MAX = 4_294_967_295;
+const U32_SENTINEL = U32_MAX;
 const DIFF_SCRATCH_WORDS = 16_384;
-
-const MCP_MODES = ["idle", "line", "header", "body"];
-
-export function mcpFrameMode(stateU32) {
-  const mode = stateU32[1];
-  const label = mode === undefined ? undefined : MCP_MODES[mode];
-  if (label === undefined) {
-    throw new RangeError(`Unknown MCP frame mode: ${String(mode)}`);
-  }
-  return label;
-}
 
 function dispatchMcpEvents(events, n, stateU32, stateF64, onEvent) {
   for (let i = 0; i < n; i += 4) {
@@ -33,11 +23,13 @@ function dispatchMcpEvents(events, n, stateU32, stateF64, onEvent) {
       });
     } else if (kind === 2) {
       const byteLength = events[i + 1] + events[i + 2] * U32_STRIDE;
+      const cursorAfter = events[i + 3];
       try {
         onEvent({ kind: "frame-complete", byteLength });
       } catch (error) {
         stateU32.fill(0);
         stateF64.fill(0);
+        stateU32[0] = cursorAfter;
         throw error;
       }
     } else if (kind === 3) {
@@ -64,6 +56,14 @@ export function createMcpAria({
     ) {
       throw new RangeError("Invalid MCP frame state size");
     }
+    if (stateU32[1] === 3) {
+      const remaining = stateF64[5];
+      if (!Number.isSafeInteger(remaining) || remaining < 0) {
+        throw new RangeError(
+          `Invalid MCP frame remaining body length: ${String(remaining)}`,
+        );
+      }
+    }
     if (chunk.length === 0) {
       return;
     }
@@ -73,6 +73,7 @@ export function createMcpAria({
     if (stateU32[1] === 3 && stateF64[5] >= chunk.length) {
       const remaining = stateF64[5] - chunk.length;
       stateF64[5] = remaining;
+      stateU32[0] = chunk.length;
       onEvent({ kind: "payload-slice", start: 0, end: chunk.length });
       if (remaining === 0) {
         const byteLength = stateF64[4];
@@ -83,6 +84,7 @@ export function createMcpAria({
         } catch (error) {
           stateU32.fill(0);
           stateF64.fill(0);
+          stateU32[0] = chunk.length;
           throw error;
         }
       }
@@ -153,7 +155,7 @@ export function createMcpAria({
     if (outOps.length < maxOps) {
       throw new RangeError("Line diff output buffer is too small");
     }
-    if (!Number.isInteger(cellLimit) || cellLimit < 0) {
+    if (!Number.isInteger(cellLimit) || cellLimit < 0 || cellLimit > U32_MAX) {
       throw new RangeError(
         `Invalid line diff cell limit: ${String(cellLimit)}`,
       );

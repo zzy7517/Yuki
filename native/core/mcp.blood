@@ -115,10 +115,10 @@ test "SSE omits blank events and joins data fields" {
 //   [0] line_pending, [1] line_payload, [2] header_line_val,
 //   [3] header_cl, [4] body_expected, [5] body_remaining
 // out (4 u32 words per event):
-//   [kind (1=payload-slice, 2=frame-complete, 3=malformed-header), a, b, 0]
-//   kind=1: a=start, b=end
-//   kind=2: a=len_lo, b=len_hi (u64 length = a + b * 2^32)
-//   kind=3: a=0, b=0
+//   [kind (1=payload-slice, 2=frame-complete, 3=malformed-header), a, b, cursor]
+//   kind=1: a=start, b=end, cursor=end
+//   kind=2: a=len_lo, b=len_hi (u64 length = a + b * 2^32), cursor=byte offset after frame
+//   kind=3: a=0, b=0, cursor=byte offset after malformed header
 
 priv fn mcp_reset_header_line(mut su: [u32], mut sf: [f64]) {
     su[2] = 0
@@ -189,22 +189,22 @@ priv fn mcp_feed_header_byte(mut su: [u32], mut sf: [f64], byte: u8) {
     }
 }
 
-priv fn mcp_emit(mut out: [u32], at: u64, kind: u32, a: u32, b: u32) -> u64 {
+priv fn mcp_emit(mut out: [u32], at: u64, kind: u32, a: u32, b: u32, cursor: u64) -> u64 {
     out[at] = kind
     out[at + 1] = a
     out[at + 2] = b
-    out[at + 3] = 0
+    out[at + 3] = cursor.to_u32()
     at + 4
 }
 
-priv fn mcp_emit_complete(mut out: [u32], at: u64, byte_len: f64) -> u64 {
+priv fn mcp_emit_complete(mut out: [u32], at: u64, byte_len: f64, cursor: u64) -> u64 {
     let v = byte_len.to_u64()
     let lo = (v % 4294967296).to_u32()
     let hi = (v / 4294967296).to_u32()
-    mcp_emit(mut out, at, 2, lo, hi)
+    mcp_emit(mut out, at, 2, lo, hi, cursor)
 }
 
-priv fn mcp_finish_header_line(mut su: [u32], mut sf: [f64], mut out: [u32], at: u64) -> u64 {
+priv fn mcp_finish_header_line(mut su: [u32], mut sf: [f64], mut out: [u32], at: u64, cursor: u64) -> u64 {
     su[3] = 0
     if su[2] == 0 {
         if su[7] == 0 && su[6] != 0 {
@@ -212,7 +212,7 @@ priv fn mcp_finish_header_line(mut su: [u32], mut sf: [f64], mut out: [u32], at:
             mcp_reset_header_block(mut su, mut sf)
             if expected == 0.0 {
                 su[1] = 0
-                return mcp_emit_complete(mut out, at, 0.0)
+                return mcp_emit_complete(mut out, at, 0.0, cursor)
             }
             su[1] = 3
             sf[4] = expected
@@ -221,7 +221,7 @@ priv fn mcp_finish_header_line(mut su: [u32], mut sf: [f64], mut out: [u32], at:
         }
         mcp_reset_header_block(mut su, mut sf)
         su[1] = 0
-        return mcp_emit(mut out, at, 3, 0, 0)
+        return mcp_emit(mut out, at, 3, 0, 0, cursor)
     }
 
     let phase = su[4]
@@ -290,7 +290,7 @@ pub fn mcp_frame(
                 size
             }
             if end > start {
-                at = mcp_emit(mut out, at, 1, start.to_u32(), end.to_u32())
+                at = mcp_emit(mut out, at, 1, start.to_u32(), end.to_u32(), end)
             }
             if end == length {
                 sf[0] = size
@@ -302,7 +302,7 @@ pub fn mcp_frame(
             sf[0] = 0.0
             sf[1] = 0.0
             su[1] = 0
-            at = mcp_emit_complete(mut out, at, payload)
+            at = mcp_emit_complete(mut out, at, payload, cursor)
             continue
         }
 
@@ -312,7 +312,7 @@ pub fn mcp_frame(
             let b = bytes[cursor]
             cursor += 1
             if b == 10 {
-                at = mcp_finish_header_line(mut su, mut sf, mut out, at)
+                at = mcp_finish_header_line(mut su, mut sf, mut out, at, cursor)
             } else if b == 13 {
                 if su[3] != 0 { mcp_feed_header_byte(mut su, mut sf, 13) }
                 su[3] = 1
@@ -329,21 +329,24 @@ pub fn mcp_frame(
         if mode == 3 {
             // Body mode may emit up to 2 events (payload-slice + frame-complete).
             if at + 8 > out.len() { break }
+            let remaining = sf[5]
+            if !remaining.is_finite() || remaining < 0.0 { break }
             let avail = (length - cursor).to_f64()
-            let take_f = if avail < sf[5] { avail } else { sf[5] }
+            let take_f = if avail < remaining { avail } else { remaining }
             let take = take_f.to_u64()
+            if remaining > 0.0 && take == 0 { break }
             let start = cursor
             let end = start + take
             cursor = end
-            sf[5] = sf[5] - take_f
+            sf[5] = remaining - take.to_f64()
             if take > 0 {
-                at = mcp_emit(mut out, at, 1, start.to_u32(), end.to_u32())
+                at = mcp_emit(mut out, at, 1, start.to_u32(), end.to_u32(), cursor)
             }
             if sf[5] == 0.0 {
                 let expected = sf[4]
                 sf[4] = 0.0
                 su[1] = 0
-                at = mcp_emit_complete(mut out, at, expected)
+                at = mcp_emit_complete(mut out, at, expected, cursor)
             }
             continue
         }
@@ -412,6 +415,20 @@ test "mcp_frame handles cross-chunk header CRLF and body mode handoff" {
     assert su[1] == 3 && sf[4] == 11.0 && sf[5] == 5.0
     let n2 = mcp_frame(b"true}", mut su.slice_mut(0,8), mut sf.slice_mut(0,6), 1, mut out.slice_mut(0,8))
     assert n2 == 8 && out[0] == 1 && out[1] == 0 && out[2] == 5
-    assert out[4] == 2 && out[5] == 11 && out[6] == 0
+    assert out[4] == 2 && out[5] == 11 && out[6] == 0 && out[7] == 5
     assert su[1] == 0 && su[0] == 5
+}
+
+test "mcp_frame breaks immediately on non-finite, negative, or sub-byte body remaining" {
+    let out: Vec<u32> = [0,0,0,0, 0,0,0,0]
+    let nan_v = 0.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let bad: Vec<f64> = [nan_v, neg_inf, pos_inf, -5.0, 0.5]
+    for v in bad {
+        let su: Vec<u32> = [0,3,0,0,0,0,0,0]
+        let sf: Vec<f64> = [0.0,0.0,0.0,0.0,5.0,v]
+        let n = mcp_frame(b"hello", mut su.slice_mut(0,8), mut sf.slice_mut(0,6), 1, mut out.slice_mut(0,8))
+        assert n == 0 && su[0] == 0 && su[1] == 3
+    }
 }

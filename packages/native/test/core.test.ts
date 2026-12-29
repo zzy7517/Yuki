@@ -24,7 +24,6 @@ import {
   unifiedDiff,
   readLines,
   scanMcpFrame,
-  mcpFrameMode,
   diffLineIds,
   splitSshArguments,
   taskQueuedDecision,
@@ -288,7 +287,7 @@ it("resumes GIF data blocks across a window and requires a nonempty first block"
   expect(rasterFrame(empty, "image/gif", crc32)).toBeUndefined();
 });
 
-it("keeps MCP frame batches valid across nested Wasm memory growth and rejects unknown modes", () => {
+it("keeps MCP frame batches valid across nested Wasm memory growth and rejects corrupted body remaining", () => {
   const frames = Array.from(
     { length: 140 },
     (_, i) => `{"id":${String(i)}}\r\n`,
@@ -318,11 +317,21 @@ it("keeps MCP frame batches valid across nested Wasm memory growth and rejects u
   expect(decoded).toHaveLength(140);
   expect(decoded[0]).toBe('{"id":0}');
   expect(decoded[139]).toBe('{"id":139}');
-  expect(mcpFrameMode(su)).toBe("idle");
+  expect(su[1]).toBe(0);
 
-  const badState = new Uint32Array(8);
-  badState[1] = 99;
-  expect(() => mcpFrameMode(badState)).toThrow(RangeError);
+  for (const remaining of [
+    Number.NaN,
+    Number.NEGATIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    -5,
+    0.5,
+  ]) {
+    const badU32 = new Uint32Array([0, 3, 0, 0, 0, 0, 0, 0]);
+    const badF64 = new Float64Array([0, 0, 0, 0, 5, remaining]);
+    expect(() => {
+      scanMcpFrame(Buffer.from("hello"), badU32, badF64, () => {});
+    }).toThrow(RangeError);
+  }
 });
 
 it("validates diffLineIds bounds and produces identical ops in scratch and heap paths", () => {
@@ -335,6 +344,7 @@ it("validates diffLineIds bounds and produces identical ops in scratch and heap 
     RangeError,
   );
   expect(() => diffLineIds(prev, curr, out, -1)).toThrow(RangeError);
+  expect(() => diffLineIds(prev, curr, out, 2 ** 32)).toThrow(RangeError);
 });
 
 it("parses large multi-batch remote ref sets and resolves workspace comparison & worktree-base rules in Blood", () => {

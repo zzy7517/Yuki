@@ -4,7 +4,6 @@ import { diffLineIds } from "@yuki/native";
 import {
   LINE_DELTA_LCS_CELL_LIMIT,
   computeLineDelta,
-  internLineSlices,
 } from "../src/aria-snapshot";
 
 /**
@@ -296,59 +295,31 @@ describe("computeLineDelta golden replay, tie-breaking, and 250,000 threshold", 
     }
   });
 
-  it("pre-interns duplicate lines to shared positive u32 IDs and emits compact op words", () => {
-    const interned = internLineSlices(
-      ["head", "a", "b", "a", "tail"],
-      1,
-      4,
-      ["head", "b", "c", "a", "tail"],
-      1,
-      4,
-    );
-    expect(interned.uniquePrevCount).toBe(2);
-    expect([...interned.prevIds]).toEqual([1, 2, 1]);
+  it("emits compact op words over pre-interned u32 IDs and rejects cellLimit above u32 max", () => {
+    const prevIds = new Uint32Array([1, 2, 1]);
     // "b" -> 2, "c" (absent from prev) -> 0, "a" -> 1
-    expect([...interned.currIds]).toEqual([2, 0, 1]);
-
-    const outOps = new Uint32Array(
-      interned.prevIds.length + interned.currIds.length,
-    );
+    const currIds = new Uint32Array([2, 0, 1]);
+    const outOps = new Uint32Array(prevIds.length + currIds.length);
     const count = diffLineIds(
-      interned.prevIds,
-      interned.currIds,
+      prevIds,
+      currIds,
       outOps,
       LINE_DELTA_LCS_CELL_LIMIT,
     );
     // Delete prev[0] ("a"), keep "b", insert curr[1] ("c"), keep "a".
     expect([...outOps.subarray(0, count)]).toEqual([0, 3]);
+    expect(() => diffLineIds(prevIds, currIds, outOps, 2 ** 32)).toThrow(
+      RangeError,
+    );
   });
 
-  it("establishes a headless timing and Wasm-ABI byte-size baseline for interning + LCS", () => {
-    const prev = Array.from({ length: 500 }, (_, idx) => {
-      if (idx === 0) {
-        return '  - button "Start" [ref=@e1]';
-      }
-      if (idx === 499) {
-        return '  - button "End" [ref=@e500]';
-      }
-      return `  - button "Item ${String(idx)}" [ref=@e${String(idx + 1)} expanded]`;
-    });
-    const curr = Array.from({ length: 500 }, (_, idx) =>
-      idx === 0 || idx === 499 || idx % 5 === 0
-        ? `  - button "Updated ${String(idx)}" [ref=@e${String(idx + 1)} pressed]`
-        : `  - button "Item ${String(idx)}" [ref=@e${String(idx + 1)} expanded]`,
-    );
-
-    const tInternStart = performance.now();
-    const { prevIds, currIds } = internLineSlices(
-      prev,
-      0,
-      prev.length,
-      curr,
-      0,
-      curr.length,
-    );
-    const internElapsedMs = performance.now() - tInternStart;
+  it("establishes a headless timing and Wasm-ABI byte-size baseline for 500x500 LCS", () => {
+    const prevIds = new Uint32Array(500);
+    const currIds = new Uint32Array(500);
+    for (let idx = 0; idx < 500; idx += 1) {
+      prevIds[idx] = idx + 1;
+      currIds[idx] = idx === 0 || idx === 499 || idx % 5 === 0 ? 0 : idx + 1;
+    }
 
     const outOps = new Uint32Array(prevIds.length + currIds.length);
     const tLcsStart = performance.now();
@@ -365,7 +336,6 @@ describe("computeLineDelta golden replay, tie-breaking, and 250,000 threshold", 
     expect(outOps.byteLength).toBe(4000);
     // 100 indices with idx % 5 === 0 plus idx === 499 -> 101 deletes + 101 inserts = 202 ops.
     expect(opCount).toBe(202);
-    expect(internElapsedMs).toBeGreaterThanOrEqual(0);
     expect(lcsElapsedMs).toBeGreaterThanOrEqual(0);
   });
 });

@@ -232,10 +232,9 @@ export interface LineDeltaResult {
   readonly changed: boolean;
 }
 
-export interface InternedLinePair {
+interface InternedLinePair {
   readonly prevIds: Uint32Array;
   readonly currIds: Uint32Array;
-  readonly uniquePrevCount: number;
 }
 
 /**
@@ -243,7 +242,7 @@ export interface InternedLinePair {
  * and resolves `currLines[currStart..currEnd)` against the same map (`0` for lines absent from
  * `prev`, which can never match any `prevIds[i] >= 1`).
  */
-export function internLineSlices(
+function internLineSlices(
   prevLines: readonly string[],
   prevStart: number,
   prevEnd: number,
@@ -274,11 +273,7 @@ export function internLineSlices(
     currIds[j] = byText.get(text) ?? 0;
   }
 
-  return {
-    prevIds,
-    currIds,
-    uniquePrevCount: nextId - 1,
-  };
+  return { prevIds, currIds };
 }
 
 /**

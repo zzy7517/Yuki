@@ -20,33 +20,65 @@ export class FrameReader {
   readonly #stateU32 = new Uint32Array(8);
   readonly #stateF64 = new Float64Array(6);
   #parts: Buffer[] = [];
+  readonly #pending: Buffer[] = [];
 
   push(chunk: Buffer | string): unknown[] {
     const next = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-    if (next.length === 0) {
-      return [];
-    }
     const out: unknown[] = [];
-    scanMcpFrame(next, this.#stateU32, this.#stateF64, (event) => {
-      switch (event.kind) {
-        case "payload-slice": {
-          this.#parts.push(next.subarray(event.start, event.end));
-          break;
+
+    if (this.#pending.length === 0) {
+      if (next.length === 0) {
+        return out;
+      }
+      this.#scan(next, out, false);
+      return out;
+    }
+
+    if (next.length > 0) {
+      this.#pending.push(next);
+    }
+    while (this.#pending.length > 0) {
+      const head = this.#pending.shift();
+      if (head !== undefined && head.length > 0) {
+        this.#scan(head, out, true);
+      }
+    }
+    return out;
+  }
+
+  #scan(buf: Buffer, out: unknown[], prependOnThrow: boolean): void {
+    try {
+      scanMcpFrame(buf, this.#stateU32, this.#stateF64, (event) => {
+        switch (event.kind) {
+          case "payload-slice": {
+            this.#parts.push(buf.subarray(event.start, event.end));
+            break;
+          }
+          case "frame-complete": {
+            const parts = this.#parts;
+            this.#parts = [];
+            const body = this.#decodeParts(parts, event.byteLength);
+            out.push(parseJson(body));
+            break;
+          }
+          case "malformed-header": {
+            this.#parts = [];
+            break;
+          }
         }
-        case "frame-complete": {
-          const parts = this.#parts;
-          this.#parts = [];
-          const body = this.#decodeParts(parts, event.byteLength);
-          out.push(parseJson(body));
-          break;
-        }
-        case "malformed-header": {
-          this.#parts = [];
-          break;
+      });
+    } catch (error) {
+      const offset = this.#stateU32[0] ?? buf.length;
+      if (offset < buf.length) {
+        const tail = buf.subarray(offset);
+        if (prependOnThrow) {
+          this.#pending.unshift(tail);
+        } else {
+          this.#pending.push(tail);
         }
       }
-    });
-    return out;
+      throw error;
+    }
   }
 
   #decodeParts(parts: readonly Buffer[], byteLength: number): string {

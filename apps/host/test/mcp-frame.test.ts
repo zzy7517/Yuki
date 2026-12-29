@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FrameReader, encodeFrame } from "@yuki/machine-library/mcp/frame";
-import { mcpFrameMode, scanMcpFrame, type McpFrameEvent } from "@yuki/native";
+import { scanMcpFrame, type McpFrameEvent } from "@yuki/native";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -187,7 +187,7 @@ describe("MCP FrameReader pure framing & postmortem 092 boundaries", () => {
         events.push(event);
       });
       expect(events).toEqual([{ kind: "malformed-header" }]);
-      expect(mcpFrameMode(u32)).toBe("idle");
+      expect(u32[1]).toBe(0);
 
       // Same-chunk recovery: bad header followed immediately by valid frame.
       const sameChunkReader = new FrameReader();
@@ -200,13 +200,67 @@ describe("MCP FrameReader pure framing & postmortem 092 boundaries", () => {
     }
   });
 
-  it("propagates JSON SyntaxError on invalid bodies and stays cleanly reset", () => {
+  it("propagates JSON SyntaxError on invalid bodies and retains trailing frames in the same chunk", () => {
     const reader = new FrameReader();
     expect(() => reader.push("Content-Length: 0\r\n\r\n")).toThrow(SyntaxError);
     expect(reader.push(encodeFrame({ id: 1 }))).toEqual([{ id: 1 }]);
 
     expect(() => reader.push('{"broken":\n')).toThrow(SyntaxError);
     expect(reader.push('{"recovered":true}\n')).toEqual([{ recovered: true }]);
+
+    // Line-delimited multi-frame chunk: Frame 1 throws, Frame 2 stays buffered for the next push.
+    const lineReader = new FrameReader();
+    expect(() => lineReader.push('{"bad"\n{"good":1}\n')).toThrow(SyntaxError);
+    expect(lineReader.push('{"rec":1}\n')).toEqual([{ good: 1 }, { rec: 1 }]);
+
+    // Content-Length multi-frame chunk: Frame 1 throws, Frame 2 stays buffered and drains on empty or next push.
+    const headedReader = new FrameReader();
+    expect(() =>
+      headedReader.push(
+        'Content-Length: 5\r\n\r\n{bad}Content-Length: 8\r\n\r\n{"id":2}',
+      ),
+    ).toThrow(SyntaxError);
+    expect(headedReader.push("")).toEqual([{ id: 2 }]);
+
+    // Split trailing frame after throwing Frame 1 stays cleanly aligned across the next chunk.
+    const splitReader = new FrameReader();
+    expect(() =>
+      splitReader.push(
+        'Content-Length: 5\r\n\r\n{bad}Content-Length: 8\r\n\r\n{"id"',
+      ),
+    ).toThrow(SyntaxError);
+    expect(splitReader.push(":2}")).toEqual([{ id: 2 }]);
+
+    // Zero-length body followed by another frame in the same chunk retains the trailing frame.
+    const zeroBodyReader = new FrameReader();
+    expect(() =>
+      zeroBodyReader.push('Content-Length: 0\r\n\r\n{"ok":1}\n'),
+    ).toThrow(SyntaxError);
+    expect(zeroBodyReader.push('{"rec":2}\n')).toEqual([{ ok: 1 }, { rec: 2 }]);
+
+    // Two consecutive bad frames in one chunk still preserve the newly pushed chunk behind the tail.
+    const doubleBadReader = new FrameReader();
+    expect(() =>
+      doubleBadReader.push('{"bad1"\n{"bad2"\n{"good":1}\n'),
+    ).toThrow(SyntaxError);
+    expect(() => doubleBadReader.push('{"next":2}\n')).toThrow(SyntaxError);
+    expect(doubleBadReader.push("")).toEqual([{ good: 1 }, { next: 2 }]);
+  });
+
+  it("rejects corrupted non-finite, negative, or fractional body remaining state immediately", () => {
+    for (const remaining of [
+      Number.NaN,
+      Number.NEGATIVE_INFINITY,
+      Number.POSITIVE_INFINITY,
+      -5,
+      0.5,
+    ]) {
+      const su = new Uint32Array([0, 3, 0, 0, 0, 0, 0, 0]);
+      const sf = new Float64Array([0, 0, 0, 0, 5, remaining]);
+      expect(() => {
+        scanMcpFrame(Buffer.from("hello"), su, sf, () => {});
+      }).toThrow(RangeError);
+    }
   });
 
   it("measures cumulative bytes copied for a 1 MiB message split into 4 KiB chunks (linear 1x copy, not quadratic)", () => {

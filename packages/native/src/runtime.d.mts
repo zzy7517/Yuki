@@ -13,8 +13,6 @@ export function readLines(
   consume: (bytes: Buffer, status: number, payload: number) => void,
 ): void;
 
-export type McpFrameMode = "idle" | "line" | "header" | "body";
-
 export type McpFrameEvent =
   | {
       readonly kind: "payload-slice";
@@ -28,8 +26,6 @@ export type McpFrameEvent =
   | {
       readonly kind: "malformed-header";
     };
-
-export function mcpFrameMode(stateU32: Uint32Array): McpFrameMode;
 
 export function scanMcpFrame(
   chunk: Uint8Array,

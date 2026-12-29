@@ -196,7 +196,6 @@ export function cell(value, low, high) {
   return typeof value === "number" ? shared.yuki_cell(value, low, high) : 0;
 }
 
-export { mcpFrameMode } from "./mcp-aria.mjs";
 export const { scanMcpFrame, diffLineIds } = createMcpAria({
   shared,
   withBuffer,
