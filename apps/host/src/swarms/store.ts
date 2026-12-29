@@ -6,6 +6,7 @@
  * - `board.jsonl`: append-only compact JSON lines; torn/corrupt lines are
  *   skipped on load while reconciling `nextSeq = max(saved || 1, lastValidSeq + 1)`.
  */
+import { type Store, rowOf, sqlNumber } from "@yuki/host-core/store";
 import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
@@ -409,6 +410,7 @@ function decodeMember(
   const wokeAt = optionalPositiveInt(raw.wokeAt);
   const nudgedAt = optionalPositiveInt(raw.nudgedAt);
   const intro = optionalString(raw.intro);
+  const introThrough = optionalPositiveInt(raw.introThrough);
   const cwd = optionalString(raw.cwd);
   const workdir = optionalString(raw.workdir);
   const branch = optionalString(raw.branch);
@@ -430,7 +432,7 @@ function decodeMember(
     lastReadSeq,
     ...(wokeAt !== undefined ? { wokeAt } : {}),
     ...(nudgedAt !== undefined ? { nudgedAt } : {}),
-    ...(intro !== undefined ? { intro } : {}),
+    ...(intro !== undefined ? { intro, introThrough } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
     ...(workdir !== undefined ? { workdir } : {}),
     ...(branch !== undefined ? { branch } : {}),
@@ -543,6 +545,7 @@ function decodeState(raw: unknown): SwarmStateRecord | undefined {
     members,
     channels,
     ...(done !== undefined ? { done } : {}),
+    ...(raw.paused === true ? { paused: true } : {}),
     ...(raw.retired === true ? { retired: true } : {}),
     monitor,
     nextSeq,
@@ -656,7 +659,9 @@ function serializeMember(member: SwarmMemberRecord): Record<string, unknown> {
     lastReadSeq: member.lastReadSeq,
     ...(member.wokeAt !== undefined ? { wokeAt: member.wokeAt } : {}),
     ...(member.nudgedAt !== undefined ? { nudgedAt: member.nudgedAt } : {}),
-    ...(member.intro !== undefined ? { intro: member.intro } : {}),
+    ...(member.intro !== undefined
+      ? { intro: member.intro, introThrough: member.introThrough }
+      : {}),
     ...(member.cwd !== undefined ? { cwd: member.cwd } : {}),
     ...(member.workdir !== undefined ? { workdir: member.workdir } : {}),
     ...(member.branch !== undefined ? { branch: member.branch } : {}),
@@ -700,6 +705,7 @@ function serializeState(state: SwarmStateRecord): Record<string, unknown> {
     members: membersObj,
     channels,
     ...(state.done !== undefined ? { done: state.done } : {}),
+    ...(state.paused === true ? { paused: true } : {}),
     ...(state.retired === true ? { retired: true } : {}),
     monitor,
     nextSeq: state.nextSeq,
@@ -729,9 +735,49 @@ export class SwarmStore {
   /** Swarms whose `board.jsonl` ended without a trailing `\n` on load (torn tail). */
   readonly #needsLeadingNewline = new Set<string>();
 
-  constructor(dataDir: string, warn?: (message: string) => void) {
+  constructor(
+    dataDir: string,
+    warn?: (message: string) => void,
+    private readonly deliveries?: Store,
+  ) {
     this.#rootDir = path.join(dataDir, "swarms");
     this.#warn = warn ?? ((): void => {});
+  }
+
+  recordDelivery(
+    swarmId: string,
+    conversationId: string,
+    wokeAt: number,
+    nudgedAt: number,
+    onCommitted: () => void,
+  ): void {
+    this.deliveries?.run(
+      `INSERT INTO swarm_delivery(swarm_id, conversation_id, woke_at, nudged_at)
+       VALUES (?, ?, ?, ?) ON CONFLICT(swarm_id, conversation_id) DO UPDATE SET
+         woke_at = max(woke_at, excluded.woke_at), nudged_at = max(nudged_at, excluded.nudged_at)`,
+      swarmId,
+      conversationId,
+      wokeAt,
+      nudgedAt,
+    );
+    this.deliveries?.afterCommit(onCommitted);
+  }
+
+  restoreDeliveries(state: SwarmStateRecord): void {
+    if (!this.deliveries || state.retired === true) {
+      return;
+    }
+    for (const member of state.members.values()) {
+      const row = this.deliveries.readOne(
+        rowOf({ woke_at: sqlNumber, nudged_at: sqlNumber }),
+        "SELECT woke_at, nudged_at FROM swarm_delivery WHERE swarm_id = ? AND conversation_id = ?",
+        state.id,
+        member.conversationId,
+      );
+      if (row) {
+        applyDelivery(member, row.woke_at, row.nudged_at);
+      }
+    }
   }
 
   swarmDir(swarmId: string): string {
@@ -903,5 +949,24 @@ export class SwarmStore {
       );
       return null;
     }
+  }
+}
+
+/** Merge a committed receipt without rewinding an explicit read or a later stop. */
+export function applyDelivery(
+  member: SwarmMemberRecord,
+  wokeAt: number,
+  nudgedAt: number,
+): void {
+  member.lastReadSeq = Math.max(member.lastReadSeq, wokeAt);
+  if (wokeAt > (member.wokeAt ?? 0)) {
+    member.wokeAt = wokeAt;
+  }
+  if (nudgedAt > (member.nudgedAt ?? 0)) {
+    member.nudgedAt = nudgedAt;
+  }
+  if (wokeAt >= (member.introThrough ?? member.brief ?? 0)) {
+    member.intro = undefined;
+    member.introThrough = undefined;
   }
 }

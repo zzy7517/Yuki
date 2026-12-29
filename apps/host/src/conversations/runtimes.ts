@@ -104,6 +104,12 @@ export function conversationRuntimes({
     conversation: ConversationRecord,
   ): Promise<ResolvedConversationRuntime> {
     const custom = swarmLocation?.(conversation.id);
+    if (conversation.swarmId !== undefined && custom === undefined) {
+      throw new Refusal(
+        "swarm_inactive",
+        "This worker no longer has an active workspace.",
+      );
+    }
     if (custom !== undefined) {
       const agent = agents.get(agentId);
       if (agent === undefined) {

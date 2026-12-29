@@ -158,6 +158,9 @@ export class TaskSchedule {
       stopPending: async () => {
         const beforeSeq =
           this.engine.conversations.get(conversationId)?.lastSeq ?? 0;
+        const stoppingWorkers = isReviewChat
+          ? undefined
+          : this.#onFullStop?.(taskId);
         const interruptedIds: string[] = [];
         const open = this.runs.openOf(taskId);
         // A dependency pause preserves pending inputs without an open executor run.
@@ -179,9 +182,7 @@ export class TaskSchedule {
             interruptedIds.map((runId) => this.runner.settled(runId)),
           );
         }
-        if (!isReviewChat) {
-          await this.#onFullStop?.(taskId);
-        }
+        await stoppingWorkers;
         return this.engine.timeline
           .after(conversationId, beforeSeq)
           .filter((row) => row.author === "agent" && row.status === "stopped");

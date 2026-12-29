@@ -12,6 +12,7 @@ import {
   type ProjectResults,
   type SwarmGetResult,
   type SwarmResults,
+  type SwarmSummaryView,
   type SwarmSnapshotView,
   type TaskResults,
   type TaskWorkspaceResults,
@@ -21,6 +22,7 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -1361,6 +1363,13 @@ describe("Task Swarm Mode host end-to-end integration", () => {
         }),
       );
       expect(doneSnap.swarm.done).not.toBeNull();
+      await refused(
+        world.call("swarms", "post", {
+          swarmId: snap1.swarm.id,
+          text: "@api resume",
+        }),
+        "swarm_inactive",
+      );
       expect(doneSnap.members.every((m) => m.state !== "killed")).toBe(true);
 
       await world.call("tasks", "update", {
@@ -1399,6 +1408,14 @@ describe("Task Swarm Mode host end-to-end integration", () => {
       expect(freshSnap.swarm.id).not.toBe(snap1.swarm.id);
       expect(freshSnap.swarm.taskId).toBe(task.id);
       expect(freshSnap.swarm.counts.workers).toBe(0);
+
+      await refused(
+        world.call("swarms", "end", { swarmId: snap1.swarm.id }),
+        "swarm_inactive",
+      );
+      expect(world.host.product.tasks.board.detail(task.id)?.status).toBe(
+        "in_progress",
+      );
 
       // 7. Cancel -> Retire.
       await world.call("tasks", "update", {
@@ -1872,6 +1889,19 @@ describe("Task Swarm Mode host end-to-end integration", () => {
       },
     );
     expect(afterRestartPost.post.seq).toBe(maxSeqBefore + 2);
+    const stateFile = join(dataDirPath, "swarms", snap.swarm.id, "swarm.json");
+    const beforeDelivery = readFileSync(stateFile);
+    const engine = world.host.product.engine;
+    const deliver = engine.deliver.bind(engine);
+    const afterCommit = vi
+      .spyOn(engine, "deliver")
+      .mockImplementation((...args) => {
+        const placed = deliver(...args);
+        if (placed?.row.text.includes("FOLLOWUP_AFTER_RESTART") === true) {
+          throw new Error("notification failed after commit");
+        }
+        return placed;
+      });
 
     await world.host.product.swarms.sweep();
     now += SETTLE_STEP_MS;
@@ -1882,9 +1912,31 @@ describe("Task Swarm Mode host end-to-end integration", () => {
         world.host.product.engine.timeline.active().length === 0,
       "recovered worker receives pending mentions after restart",
     );
+    afterCommit.mockRestore();
+    const committed = expectSnapshot(
+      world.host.product.swarms.snapshot({ swarmId: snap.swarm.id }),
+    );
+    expect(committed.members.find((m) => m.name === "reader")?.unread).toBe(0);
     const deliveredAfter = expectPresent(workerDeliveries.at(-1));
     expect(deliveredAfter).toContain("PENDING_BEFORE_RESTART");
     expect(deliveredAfter).toContain("FOLLOWUP_AFTER_RESTART");
+
+    // Simulate a crash after the SQLite commit but before updating the JSON snapshot.
+    await world.halt();
+    worlds.pop();
+    writeFileSync(stateFile, beforeDelivery);
+    world = track(
+      await World.start({
+        runtimes,
+        dataDir: dataDirPath,
+        now: () => now,
+        timer: false,
+      }),
+    );
+    const restored = expectSnapshot(
+      world.host.product.swarms.snapshot({ swarmId: snap.swarm.id }),
+    );
+    expect(restored.members.find((m) => m.name === "reader")?.unread).toBe(0);
 
     const finalTask: BoardTaskDetail | undefined =
       world.host.product.tasks.board.detail(swarmTask.id);
@@ -2039,21 +2091,53 @@ describe("Task Swarm Mode host end-to-end integration", () => {
     );
   });
 
-  it("blocks wire mutations and killed-worker MCP escalation, excludes workers from memory search, and guards switchTaskAgent without swarm.json", async () => {
-    const killedToolNames: string[] = [];
-    const killedTurnDone = Promise.withResolvers<void>();
-
+  it("publishes a settled Coordinator ask and clears it on a task chat reply", async () => {
+    const hold = Promise.withResolvers<void>();
+    const posted = Promise.withResolvers<void>();
     const runtimes = registryOf(
       runtimeOf("claude", async (turn) => {
-        const info = await mcpInfoOf(turn);
+        if (
+          turn.input.includes("ASK_ONCE") &&
+          !turn.input.includes("ANSWER_NOW")
+        ) {
+          const tools = expectPresent(await toolsOf(turn));
+          await tools.call("swarm_post", { text: "@you which next?" });
+          posted.resolve();
+          await hold.promise;
+        }
+        turn.say("Waiting.");
+      }),
+    );
+    const world = track(await World.start({ runtimes, timer: false }));
+    await world.follow("swarms");
+    const { project } = await world.project();
+    const agent = await world.agent("Ask");
+    const task = await world.createTask({
+      projectId: project.id,
+      status: "backlog",
+      tasks: [{ title: "ASK_ONCE", assignee: agent.id }],
+    });
+    await world.call("tasks", "enableSwarm", { taskId: task.id });
+    await world.call("tasks", "update", { taskId: task.id, status: "todo" });
+    await posted.promise;
+    const asks = () =>
+      section<SwarmSummaryView[]>(world.client, "swarms", "list")?.find(
+        (s) => s.taskId === task.id,
+      )?.asks;
+    hold.resolve();
+    await until(() => asks()?.length === 1, "settled ask published");
+    await world.send({
+      conversationId: expectPresent(task.executionConversationId),
+      text: "ANSWER_NOW",
+    });
+    await until(() => asks()?.length === 0, "answer clears the task ask");
+  });
+
+  it("blocks wire mutations and killed-worker MCP escalation, excludes workers from memory search, and guards switchTaskAgent without swarm.json", async () => {
+    const runtimes = registryOf(
+      runtimeOf("claude", async (turn) => {
         const tools = await toolsOf(turn);
         const sysPrompt = turn.options.appendSystemPrompt ?? "";
-        if (turn.input.includes("KILLED_WORKER_PROBE")) {
-          killedToolNames.push(...info.names);
-          turn.say("Killed probe done.");
-          killedTurnDone.resolve();
-          return;
-        }
         if (
           turn.input.includes("GUARDRAILS_SWARM_TASK") &&
           tools !== undefined
@@ -2212,28 +2296,14 @@ describe("Task Swarm Mode host end-to-end integration", () => {
       swarmId: snap.swarm.id,
       name: "guardworker",
     });
-    const probeSent = await world.send({
-      conversationId: workerConvId,
-      text: "KILLED_WORKER_PROBE",
-    });
-    await killedTurnDone.promise;
-    await world.settled(
-      workerConvId,
-      expectPresent(probeSent.replies[0]).id,
-      "done",
+    await refused(
+      world.send({ conversationId: workerConvId, text: "resume" }),
+      "swarm_inactive",
     );
-    for (const forbidden of [
-      "draft_task",
-      "update_task",
-      "archive_task",
-      "read_inbox",
-      "list_inbox",
-      "manage_schedule",
-      "enable_task_swarm",
-      ...ALL_SWARM_TOOL_NAMES,
-    ]) {
-      expect(killedToolNames).not.toContain(forbidden);
-    }
+    await refused(
+      world.call("taskWorkspace", "status", { conversationId: workerConvId }),
+      "no_workspace",
+    );
 
     // Nit (`task-read-wire.ts`): `switchTaskAgent` refuses agent swap on a Swarm task even if `isSwarmConversation` returns false.
     const spySwarmConv = vi

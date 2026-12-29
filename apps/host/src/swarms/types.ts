@@ -10,6 +10,7 @@ import type {
   SwarmPostView,
   SwarmWorkspaceStrategy,
 } from "@yuki/client-contracts";
+import type { Store } from "@yuki/host-core/store";
 import { Refusal } from "@yuki/host-core/wire";
 
 export type {
@@ -82,6 +83,7 @@ export interface SwarmMemberRecord {
   wokeAt?: number | undefined;
   nudgedAt?: number | undefined;
   intro?: string | undefined;
+  introThrough?: number | undefined;
   /** Inherited custom working directory (set only when `inherit` differs from `swarm.cwd`). */
   cwd?: string | undefined;
   workdir?: string | undefined;
@@ -110,6 +112,7 @@ export interface SwarmStateRecord {
   channels: SwarmChannelRecord[];
   done?: SwarmDoneRecord | undefined;
   retired?: boolean | undefined;
+  paused?: boolean | undefined;
   monitor: SwarmMonitorState;
   nextSeq: number;
 }
@@ -238,7 +241,10 @@ export type SwarmDoneCallback = (event: SwarmDoneEvent) => void | Promise<void>;
 
 export interface SwarmRuntimeAdapter {
   /** Whether a conversation is eligible for Swarm mode (active Swarm Task Coordinator or active Swarm worker). */
-  canSwarm(conversationId: string): boolean;
+  canSwarm(
+    conversationId: string,
+    owner?: { taskId: string } | { swarmId: string },
+  ): boolean;
   /** Resolve the owning task's current board status (used to gate stall alerts for Task Swarms). */
   taskStatus?: ((taskId: string) => BoardTaskStatus | undefined) | undefined;
   /** Notify the host when a finished Task Swarm is reopened by a directed board post. */
@@ -453,6 +459,7 @@ export interface SwarmLocation {
 }
 
 export interface SwarmServiceOptions {
+  readonly deliveryStore?: Store | undefined;
   readonly dataDir: string;
   readonly adapter: SwarmRuntimeAdapter;
   readonly onSwarmDone?: SwarmDoneCallback | undefined;
@@ -467,7 +474,6 @@ export interface SwarmServiceOptions {
   readonly startGraceMs?: number | undefined;
   readonly ownTurnMs?: number | undefined;
   readonly reviveCooldownMs?: number | undefined;
-  readonly doneCutoffMs?: number | undefined;
   readonly stallSilenceMs?: number | undefined;
   readonly stallRepeatMs?: number | undefined;
   readonly stallMax?: number | undefined;

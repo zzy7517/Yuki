@@ -129,6 +129,7 @@ export interface TaskRuns {
  * construction so `TaskBoard` stays decoupled from Swarm internals while enforcing ADR-0014 sync.
  */
 export interface TaskSwarmHooks {
+  onUserMessage(conversationId: string): void;
   hasActiveWorkers(taskId: string): boolean;
   markDone(taskId: string, summary: string): void;
   reopen(taskId: string): boolean;
@@ -1444,6 +1445,7 @@ export class TaskBoard {
       message.data.delivery !== "record"
     ) {
       this.#deps.store.afterCommit(() => {
+        this.#swarm?.onUserMessage(message.conversationId);
         if (this.#swarm !== undefined && !this.#swarm.reopen(id)) {
           const current = this.#deps.tasks.get(id);
           if (current !== undefined) {

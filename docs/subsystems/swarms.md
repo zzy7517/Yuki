@@ -81,11 +81,9 @@
 
 ### 看板投递、Coordinator 任务唤醒与原生提问路由
 
-1. 每次发帖先按 16,000 码元截断并解析点名（`@name`、`@group`、`@all`/`@everyone`、`@#channel`、`@you`，`#N` 仅作引用不唤醒），追加写入 `board.jsonl` 后原子保存 `swarm.json`，触发 300 ms 领先防抖扫描（另有 5 s 周期扫描），并推送 `swarms` 状态与非持久事件 `swarm_changed`（携带 `taskId`）。
+1. 点名优先匹配完整的成员名、组名或频道名，未命中才尝试去掉末尾的连字符和下划线。每次发帖先按 16,000 码元截断并解析点名（`@name`、`@group`、`@all`/`@everyone`、`@#channel`、`@you`，`#N` 仅作引用不唤醒），追加写入 `board.jsonl` 后原子保存 `swarm.json`，触发 300 ms 领先防抖扫描（另有 5 s 周期扫描），并推送 `swarms` 状态与非持久事件 `swarm_changed`（携带 `taskId`）。
 2. 成员聊天的普通用户消息仍按 [ADR-0001](../adr/0001-default-steer-while-running.md) 支持运行中插话；看板投递绝不插话，仅在目标成员连续 `waiting` 满 4 秒（`SWARM_TIMINGS.settleMs`）后执行。待补发 `intro` 优先于普通待送帖；否则按 `pendingFor` 选取最近最多 8 条待送帖子（单条按 3,000 码元截断，超量附 `swarm_read` 补读起点）。
-3. **双路原子投递**：
-   - **Worker 投递**：走 `Engine.deliver` 落库并排队回复，事务内经 `commitDelivery` 推进 `lastReadSeq` 与 `wokeAt` 并写盘 `swarm.json`。
-   - **Coordinator 投递**：[`SetsunaSwarmAdapter.deliverMessage`](../../apps/host/src/swarms/adapter.ts) 识别任务执行会话并路由至 [`TaskRuntime.deliverSwarmCoordinatorMessage`](../../apps/host/src/tasks/task-runtime.ts)——在单次 SQLite 事务内写入 `data.event = "swarm_delivery"` 系统消息、登记 `conversation_input` 队列并与 `commitDelivery`（落盘 `swarm.json` 游标）原子提交，再调用 `TaskRunner.pump()` 以真实任务续跑轮次拉起执行（[`TaskChats`](../../apps/host/src/tasks/chats.ts) 将 `swarm_delivery` 系统消息识别为合法输入）。投递失败且未提交时回滚游标等待重试，成功后设置 3 秒 `deliveringGuardMs` 防重入窗口。
+3. 工作者经 `Engine.deliver` 排队回复，Coordinator 经 [`TaskRuntime.deliverSwarmCoordinatorMessage`](../../apps/host/src/tasks/task-runtime.ts) 登记任务输入。两条路径都把系统消息、排队记录和 [`swarm_delivery`](../../apps/host/src/migrations/0084-swarm-delivery.sql) 游标写入同一个 SQLite 事务。提交后才更新内存、保存 `swarm.json` 并通知订阅者。
 4. 投递系统消息携带 `data.event = "swarm_delivery"` 与 `deliveryKind` / `swarmId` / `swarmTitle` / `postSeqs` / `from`：[`conversations/briefing.ts`](../../apps/host/src/conversations/briefing.ts) 的 `wakeupLabel` 将其标为 `"Swarm board"`（避免向运行时伪装为特权 `system says:`），客户端经 [`systemNoticeOf`](../../packages/client-contracts/src/system-notice.ts) 在 [`SystemNotice`](../../apps/client/src/pages/chat/system-notice.tsx) 中渲染为可折叠卡片（见[复盘 061](../../postmortem/061-worker-leader-system-notice-raw-dump.md)）。
 5. **工作者原生提问路由**：工作者触发原生 `Ask` 时，[`ConversationQuestions`](../../apps/host/src/conversations/questions.ts) 通过 `EngineDeps.taskIdOfConversation` → `SwarmService.taskIdOfConversation` 在 `InteractionView` 上附加所属任务的 `taskId`（同时保留工作者自己的 `conversationId`），使「需要你」入口可直达该任务并聚焦对应的 `swarmWorker` 标签页。
 
@@ -95,6 +93,7 @@
   - `inherit`（默认）：直接使用目标目录（显式 `cwd` → 添加者 `workdir` → 添加者 `cwd` → 任务工作区 `live.state.cwd` → 项目主目录），不操作 Git；在 Task Swarm 中持久化有效目录至 `member.cwd`（`SwarmService.locationOfConversation` 对未设置 `workdir`/`cwd` 的 Task Swarm Worker 亦回退至 `live.state.cwd`），而 `member.workdir` 严格留给 `share`/`branch`（快照中 `inherit` 成员的 `workdir` 与 `branch` 仍为 `null`）。
   - `share`：校验处于 Git 仓库（`rev-parse --show-toplevel` / `--show-prefix`，15 s 超时）后执行 `git worktree add -b <branch> -- <dest> HEAD`（120 s 超时），从任务工作区当前 `HEAD` 派生并保留仓库内相对子目录。
   - `branch`：先在 `repoRoot` 上执行 `git rev-parse --verify HEAD` 锁定精确提交 SHA，再执行 `git clone --local --no-hardlinks -- <repoRoot> <dest>` 与 `git checkout -b <branch> <headSha>`，确保当 `repoRoot` 本身是任务的 linked worktree 时新分支精确锚定在任务工作区 `HEAD`（而非项目主检出 `HEAD`）并保留相对子目录。
+- 新建副本时独占创建目标目录，即使已有空目录也拒绝接管。回滚前核对设备号与 inode，遇到替换、符号链接或无法验证的目录就保留现场。已终止或失去归属的工作者不能再次启动，无法确定工作目录时拒绝访问工作区。
 - 分支名默认 `swarm/<name>-<id6>`，宿主装配 [`product.ts`](../../apps/host/src/product.ts) 按看板 `BRANCH_PREFIX_SETTING` 挂载 `branchPrefix` 钩子；拒绝以 `-` 开头或含空白/NUL 字符的计算分支名（`400 git_failed`），且所有 `worktree add` / `worktree remove` / `branch -D` / `clone` 命令均使用 `--` 终止选项解析。复用已有检出时须同时满足 `rev-parse --show-toplevel` 等于规范化 `dest` 且 `rev-parse --verify HEAD` 成功（支持 detached HEAD 无损复用），仅本次新建且建聊失败时经 `cleanup` 回滚目录及 `share` 临时分支。
 - **路径 Containment（`trustedTaskWorkspaceRoots`）**：显式传入 `cwd` 时，本机经 [`validateLocalCwd`](../../apps/host/src/swarms/store.ts)、SSH 远端经 [`SetsunaSwarmAdapter.resolveAllowedCwd`](../../apps/host/src/swarms/adapter.ts) 规范化并校验目录归属：仅白名单放行**当前任务自身**的 `trustedTaskWorkspaceRoots`（任务工作树与本机 [`layerTaskDirectory`](../../apps/host/src/tasks/layerfs.ts) LayerFS 目录）以及所属项目在该机器上的目录，严格拒绝 `<dataDir>` / `~/.yuki-remote` 内其他路径（包含其他任务工作区）、非目录或含 NUL 字节的路径（`403 bad_cwd`）。
 - **运行时与工作区面板路由**：`SwarmService.locationOfConversation` 一方面经 `TurnResources.swarmLocation` 注入 [`ReplyTurn`](../../apps/host/src/conversations/reply-turn.ts) 与 [`conversationRuntimes`](../../apps/host/src/conversations/runtimes.ts)，另一方面经 [`TaskWorkspaces`](../../apps/host/src/tasks/task-workspaces.ts) 注入 [`WorkspaceBindings`](../../apps/host/src/tasks/workspace-bindings.ts)，使工作者会话的文件浏览、差异对比与终端全部精准落在该工作者的 `share` / `branch` 或任务工作区检出上，无需创建假项目记录或修改远端协议。
@@ -111,11 +110,13 @@
 | 任务重开、打回修改、取消归档或用户发追问                            | 回到可执行状态                                                                                                                                                                            | 调用 `reopenByTask` 清除非 retired Swarm 的 `done`；若此前已 retired 则由 `ensureTaskSwarmFor` 新建                                        |
 | 任务 `cancelled` / 手动 `archive` / 自动 `archiveStale` / `delete`  | 任务取消、归档或删除（归档/删除前将 `hasActiveWorkers` 计入活跃运行校验）                                                                                                                 | 自动调用 `SwarmService.retireByTask`：取消全部等待、永久 kill 所有工作者、标为 `retired` 与 `done`、并发停止并尽力归档工作者会话，禁止复活 |
 
+- 只有任务当前绑定的蜂群可以结束任务。等待工作者退出期间收到新请求时，旧的面板结束操作失效。Coordinator 提交失败时保留留言记录并清除完成标志，方便重试。
 - **全停（Full Stop）**：通过 `tasks.stop({ taskId })`（[`TaskRuntime.stopTaskAndSwarm`](../../apps/host/src/tasks/task-runtime.ts)）、对任务执行会话调用 `conversations.stop({ conversationId })`（[`TaskSchedule.attachFullStop`](../../apps/host/src/tasks/schedule.ts)）或中断执行者运行（[`TaskRunner.interrupt`](../../apps/host/src/tasks/runner.ts)）停止 Swarm 任务时，均执行全停——停止 Coordinator 的在途/排队轮次、清空待投递输入、取消全部成员 `swarm_wait` 并停止所有活跃或排队中的工作者（即使 Coordinator 已处于空闲状态），但**不** kill 或 retire 工作者，后续仍可继续唤醒。对单个工作者标签页调用 `conversations.stop({ conversationId: workerConversationId })` 仅停止该工作者自身。
 
 ### 客户端任务级蜂群表面
 
 - 完整门控与界面交互详见[客户端能力 · 蜂群模式](client-capabilities.md#蜂群模式)。
+- `swarms.list` 请求最多返回 50 条，常驻状态目标覆盖所有当前任务。成员轮次结束后立即刷新 `@you` 提醒，任务聊天中的用户回复在事务提交后推进该成员的答复序号。
 - 全部蜂群界面严格受 `hello.ops` 中的 `swarms.get`（及 `tasks.enableSwarm`、`tasks.stop`、`swarms.post`、`swarms.kill`、`swarms.end`）门控；普通聊天零订阅、零轮询、零嵌套。
 - 任务详情页内提供单向切换（[`TaskChatLayout`](../../apps/client/src/pages/tasks/task-chat-layout.tsx) / [`TaskDetailDialogs`](../../apps/client/src/pages/tasks/task-detail-dialogs.tsx)）、[`SwarmStrip`](../../apps/client/src/pages/chat/swarm/swarm-strip.tsx) 与四页签 [`SwarmPanel`](../../apps/client/src/pages/chat/swarm/swarm-panel.tsx)（概览 / 看板 / 成员 / 关系图）、`swarmWorker` 中央标签页（[`CenterSwarmWorkerTab`](../../apps/client/src/pages/chat/center-tabs-state.ts)）与侧栏 [`TaskL2Children`](../../apps/client/src/navigation/project-work.tsx) 工作者列表；[`SwarmBoardTab`](../../apps/client/src/pages/chat/swarm/swarm-board-tab.tsx) 打开与切换频道时自动滚底并在贴底时自动跟随新帖；[`createConversationSwarm`](../../apps/client/src/services/swarms.ts) 在已完成蜂群下将轮询退避至 6 秒（`SWARM_DONE_POLL_MS`）；[`NeedsYou`](../../apps/client/src/pages/chat/needs-you.tsx)、[`Attention`](../../apps/client/src/services/attention.tsx) 与 [`Island`](../../apps/client/src/components/island.tsx) 统一汇总活跃 Swarm 的 `@you` 与 `[stall]` 告警并经 [`swarmPanelFocus`](../../apps/client/src/services/swarms.ts) 直达看板页签。
 
@@ -149,7 +150,8 @@
 
 ### 重启与损坏行恢复
 
-- 持久化 `board.jsonl` 与 `swarm.json` 内的 `lastReadSeq` / `intro` 即耐用发件箱（参考[复盘 023](../../postmortem/023-leader-outbox-restart.md)）：`Engine.deliver` 或 `TaskRuntime.deliverSwarmCoordinatorMessage` 事务提交前崩溃由 `SwarmService.recover()` 重扫补投，提交后崩溃由 `Engine.recover()` / `TaskRunner` 续跑 SQLite 中已排队的回复。
+- 启动时按蜂群和会话合并 SQLite 投递记录与文件游标，保留较新的已读位置。事务回滚后重扫待投帖子，已提交的回复由原队列恢复。首次提示和复活提示在投递前落盘。全停先记录当前板尾和 `paused`，暂停期间跳过投递和停滞检查。详见[复盘 132](../../postmortem/132-task-swarm-ownership.md)。
+- 无 `taskId` 的旧留言板保留原文件，启动时跳过。迁移只为收到过系统入群或复活提示的旧工作者补写 `swarm_id`，普通聊天收到的唤醒帖不作为依据。
 - `SwarmStore.loadAll()` 保持只读，逐行读取 `board.jsonl` 时跳过损坏或半截行并记录告警，按 `nextSeq = Math.max(savedNextSeq > 0 ? savedNextSeq : 1, lastValidSeq + 1)` 保证序号单调递增；若截断尾行缺少换行符，在下次 `appendPost` 前补写 `\n` 避免后续帖子与残行粘连。若 `swarm.json` 不可读或结构损坏，记录告警并跳过，绝不以空状态覆写原文件。
 - [`registerProduct`](../../apps/host/src/product.ts) 在装配阶段同步 `swarms.load()`，恢复阶段在 `engine` / `collaboration` / `schedules` / `nativeChildren` 之后先调用 `tasks.reconcileSwarms()` 幂等补齐活跃 Swarm 任务的 `SwarmState`，再调用 `swarms.recover()` 启动后台扫描；停机时由 `swarms.dispose()` 清理全部计时器并释放所有在途 `swarm_wait`。
 

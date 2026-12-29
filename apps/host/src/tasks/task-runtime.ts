@@ -128,6 +128,9 @@ export class TaskRuntime {
       }
     };
     this.records.board.attachSwarm({
+      onUserMessage: (conversationId): void => {
+        swarms.onUserChatMessage(conversationId);
+      },
       hasActiveWorkers: (taskId): boolean => swarms.hasActiveWorkers(taskId),
       markDone: (taskId, summary): void => {
         swarms.markDoneByTask(taskId, summary);
@@ -166,42 +169,7 @@ export class TaskRuntime {
       if (task === undefined || task.executionMode !== "swarm") {
         return;
       }
-      const initialRunningIds = new Set(
-        this.records.runs
-          .openOf(taskId)
-          .filter(
-            (run) =>
-              run.agentId === null &&
-              run.role !== "bug_review" &&
-              run.status === "running",
-          )
-          .map((run) => run.id),
-      );
       await stopTaskWorkers(taskId);
-      // Clear any Coordinator run/input that raced worker shutdown during `stopAllByTask`
-      // without blocking on an already-stopping running turn whose steer may still be in flight.
-      const lateRuns = this.records.runs
-        .openOf(taskId)
-        .filter(
-          (run) =>
-            run.agentId === null &&
-            run.role !== "bug_review" &&
-            !initialRunningIds.has(run.id),
-        );
-      for (const run of lateRuns) {
-        this.execution.runner.interrupt(taskId, run.id, { skipSwarm: true });
-      }
-      const queuedOrStarting = lateRuns.filter(
-        (run) => run.status === "queued" || run.status === "starting",
-      );
-      if (queuedOrStarting.length > 0) {
-        await Promise.all(
-          queuedOrStarting.map(async (run) => {
-            await this.execution.runner.settled(run.id);
-          }),
-        );
-      }
-      this.deps.engine.queue.clear({ taskId, agentId: null });
     });
   }
 
@@ -329,6 +297,8 @@ export class TaskRuntime {
     for (const run of openRuns) {
       this.execution.runner.interrupt(record.id, run.id, { skipSwarm: true });
     }
+    // Inputs arriving while interrupted runs unwind belong to the next turn.
+    this.deps.engine.queue.clear({ taskId: record.id, agentId: null });
     if (openRuns.length > 0) {
       await Promise.all(
         openRuns.map(async (run) => {
@@ -336,7 +306,6 @@ export class TaskRuntime {
         }),
       );
     }
-    this.deps.engine.queue.clear({ taskId: record.id, agentId: null });
   }
 
   /**
@@ -351,13 +320,10 @@ export class TaskRuntime {
     if (record === undefined) {
       throw unknownTask(taskId);
     }
-    await this.stopCoordinatorOnly(record.id);
-    const stoppedWorkers =
-      this.deps.swarms === undefined
-        ? []
-        : await this.deps.swarms.stopAllByTask(record.id);
-    // Clear any Coordinator wake/input that raced worker shutdown during `stopAllByTask`.
-    await this.stopCoordinatorOnly(record.id);
+    const [stoppedWorkers] = await Promise.all([
+      this.deps.swarms?.stopAllByTask(record.id) ?? [],
+      this.stopCoordinatorOnly(record.id),
+    ]);
     const detail = this.records.board.detail(record.id);
     if (detail === undefined) {
       throw unknownTask(record.id);
@@ -476,6 +442,11 @@ export class TaskRuntime {
     readonly source: "coordinator" | "panel";
   }): Promise<void> {
     const task = this.records.tasks.get(event.taskId);
+    const isCurrent = (): boolean =>
+      this.deps.swarms?.isCompleting(event.taskId, event.swarmId) === true;
+    if (!isCurrent()) {
+      return;
+    }
     if (
       task === undefined ||
       !isActiveSwarmTask(task) ||
@@ -486,31 +457,7 @@ export class TaskRuntime {
     }
     const summary = event.summary.trim() || "Swarm completed.";
     if (event.source === "coordinator") {
-      const submitted = await this.execution.runner.submitFromSwarmDone(
-        task.id,
-        summary,
-      );
-      if (submitted) {
-        return;
-      }
-      const fresh = this.records.tasks.get(task.id);
-      if (
-        fresh !== undefined &&
-        (fresh.archivedAt === null || fresh.archivedAt === undefined) &&
-        (fresh.status === "in_progress" || fresh.status === "todo")
-      ) {
-        const executorId = executorOf(fresh);
-        const actor: TaskActor =
-          executorId !== null && executorId !== ""
-            ? { kind: "agent", agentId: executorId }
-            : { kind: "system", agentId: null };
-        this.deps.store.transaction(() => {
-          this.records.board.recordMessage(fresh.id, actor, () =>
-            this.records.chats.append(fresh.id, summary, actor, "record"),
-          );
-          this.records.board.update(fresh.id, { status: "in_review" }, actor);
-        });
-      }
+      await this.execution.runner.submitFromSwarmDone(task.id, summary);
       return;
     }
     // `source === "panel"` (`swarms.end` triggered by user from SwarmPanel Overview).
@@ -518,6 +465,9 @@ export class TaskRuntime {
       return;
     }
     await this.stopCoordinatorOnly(task.id);
+    if (!isCurrent()) {
+      return;
+    }
     const fresh = this.records.tasks.get(task.id);
     if (
       fresh === undefined ||

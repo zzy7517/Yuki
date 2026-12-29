@@ -46,6 +46,32 @@ function at(id: string): number {
 }
 
 describe("migrations", () => {
+  it("identifies pre-task workers by their system intro, leaving the original chat alone", () => {
+    const db = openDatabase(":memory:");
+    try {
+      applyMigrations(db, shipped.slice(0, at("0084-swarm-delivery")));
+      db.exec(`
+        INSERT INTO machine (id, kind, name, created_at) VALUES ('m', 'primary', 'here', 0);
+        INSERT INTO project (id, machine_id, name, created_at, updated_at)
+          VALUES ('p', 'm', 'Project', 0, 0);
+        INSERT INTO conversation (id, project_id, kind, name, own_context, created_at, updated_at)
+          VALUES ('c', 'p', 'group', 'chat', 1, 0, 0), ('w', 'p', 'group', 'worker', 1, 0, 0);
+        INSERT INTO message (id, conversation_id, seq, kind, author, data, created_at, updated_at)
+          VALUES ('a','c',1,'system','system','{"event":"swarm_delivery","swarmId":"sw_0123456789","deliveryKind":"wake"}',0,0),
+                 ('b','w',1,'system','system','{"event":"swarm_delivery","swarmId":"sw_0123456789","deliveryKind":"intro"}',0,0);
+      `);
+      applyMigrations(db, shipped);
+      expect(
+        db.prepare("SELECT id, swarm_id FROM conversation ORDER BY id").all(),
+      ).toEqual([
+        { id: "c", swarm_id: null },
+        { id: "w", swarm_id: "sw_0123456789" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
   it.each(["main", "preview"])(
     "applies message history and interactive artifacts once when upgrading the %s database",
     (build) => {

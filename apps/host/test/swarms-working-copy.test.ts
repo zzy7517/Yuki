@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   realpathSync,
   rmSync,
   statSync,
@@ -253,6 +254,31 @@ describe("prepareSwarmWorkingCopy", () => {
       }
     }
   });
+
+  it.each(["share", "branch"])(
+    "keeps a replacement directory on %s rollback",
+    async (workspace) => {
+      const root = makeTempDir();
+      const { repoRoot } = createRepoWithSubdir(root);
+      const { deps } = createLocalDeps(root);
+      const copy = await prepareSwarmWorkingCopy(
+        {
+          swarmId: "sw_12345678",
+          memberName: "api",
+          machineId: PRIMARY_MACHINE_ID,
+          baseCwd: repoRoot,
+          workspace,
+        },
+        deps,
+      );
+      renameSync(copy.cwd, join(root, "original"));
+      mkdirSync(copy.cwd);
+      const draft = join(copy.cwd, "draft.txt");
+      writeFileSync(draft, "keep");
+      await copy.cleanup?.();
+      expect(readFileSync(draft, "utf8")).toBe("keep");
+    },
+  );
 
   it("creates a real git worktree for share, preserves packages/sub, and rolls back via cleanup()", async () => {
     const root = makeTempDir();
@@ -551,6 +577,7 @@ describe("prepareSwarmWorkingCopy", () => {
         options.existingDetached === true;
 
       const remoteMachine: SwarmWorkingCopyMachine = {
+        directoryIdentity: async () => "1:2",
         rules: async () => remoteRules,
         place: async (op) => {
           mkdirCalls.push({ parent: op.parent, name: op.name });
@@ -664,6 +691,7 @@ describe("prepareSwarmWorkingCopy", () => {
       { parent: `${remoteHome}/.yuki-remote`, name: "swarms" },
       { parent: `${remoteHome}/.yuki-remote/swarms`, name: swarmId },
       { parent: `${remoteHome}/.yuki-remote/swarms/${swarmId}`, name: "work" },
+      { parent: expectedShareParent, name: "worker" },
     ]);
     expect(shareMock.gitCalls).toEqual([
       {
@@ -772,6 +800,28 @@ describe("prepareSwarmWorkingCopy", () => {
 
     await branchResult.cleanup?.();
     expect(branchMock.discarded).toEqual([expectedCloneDest]);
+    const replaced = createRemoteMock({});
+    let identity = "1:2";
+    const machine = replaced.deps.machineOf(remoteMachineId);
+    const owned = await prepareSwarmWorkingCopy(
+      {
+        swarmId,
+        memberName: "other",
+        machineId: remoteMachineId,
+        baseCwd: remoteSubDir,
+        workspace: "branch",
+      },
+      {
+        ...replaced.deps,
+        machineOf: () => ({
+          ...machine,
+          directoryIdentity: async () => identity,
+        }),
+      },
+    );
+    identity = "1:3";
+    await owned.cleanup?.();
+    expect(replaced.discarded).toEqual([]);
 
     // 3. Remote existing checkout reuse (skips mkdir and skips worktree/clone creation)
     const reuseMock = createRemoteMock({
@@ -943,8 +993,7 @@ describe("prepareSwarmWorkingCopy", () => {
       expect(readFileSync(sentinel, "utf8")).toBe("preserve-me\n");
     }
 
-    // 2. Empty plain dir inside enclosing git repo must create a real isolated checkout rather
-    // than returning the enclosing repo's `main` branch.
+    // An existing empty directory is not ours to remove on rollback.
     const emptyPlainDest = join(
       nestedDataDir,
       "swarms",
@@ -954,23 +1003,20 @@ describe("prepareSwarmWorkingCopy", () => {
     );
     mkdirSync(emptyPlainDest, { recursive: true });
 
-    const created = await prepareSwarmWorkingCopy(
-      {
-        swarmId: "sw_12345678",
-        memberName: "fresh",
-        machineId: PRIMARY_MACHINE_ID,
-        baseCwd: sourceRepo,
-        workspace: "share",
-      },
-      deps,
-    );
-    expect(created.branch).toBe("swarm/fresh-123456");
-    expect(created.cleanup).toBeDefined();
-    expect(statSync(join(emptyPlainDest, ".git")).isFile()).toBe(true);
-    expect(runGitSync(emptyPlainDest, "rev-parse", "--show-toplevel")).toBe(
-      emptyPlainDest,
-    );
-    await created.cleanup?.();
+    await expect(
+      prepareSwarmWorkingCopy(
+        {
+          swarmId: "sw_12345678",
+          memberName: "fresh",
+          machineId: PRIMARY_MACHINE_ID,
+          baseCwd: sourceRepo,
+          workspace: "share",
+        },
+        deps,
+      ),
+    ).rejects.toMatchObject({ code: "git_failed" });
+    expect(statSync(emptyPlainDest).isDirectory()).toBe(true);
+    expect(existsSync(join(emptyPlainDest, ".git"))).toBe(false);
   });
 
   it("reuses an existing detached-HEAD checkout cleanly for share and branch", async () => {

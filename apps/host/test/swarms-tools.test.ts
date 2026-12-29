@@ -527,7 +527,8 @@ describe("swarmTools (yuki MCP server)", () => {
     const concurrentWorkerPost = await callTool(workerTools, "swarm_post", {
       text: "@coordinator final log",
     });
-    expect(concurrentWorkerPost.isError).toBe(false);
+    expect(concurrentWorkerPost.isError).toBe(true);
+    expect(concurrentWorkerPost.text).toContain("inactive");
     expect(postResolved).toBe(false);
 
     // Finish worker stop -> onSwarmDone starts, swarm_post STILL waits for onSwarmDone to finish.
