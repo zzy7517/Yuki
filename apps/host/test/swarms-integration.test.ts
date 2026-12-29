@@ -7,8 +7,10 @@ import type { Runtime, UserQuestionAnswer } from "@botiverse/oar";
 import { type ScriptedTurn, scriptedRuntime } from "@botiverse/oar/testing";
 import {
   systemNoticeOf,
+  type ChannelView,
   type ConversationResults,
   type GlobalLeaderView,
+  type SendResult,
   type SwarmGetResult,
   type SwarmResults,
   type SwarmSnapshotView,
@@ -23,7 +25,7 @@ import {
   SWARM_TOOLS_INSTRUCTIONS,
 } from "../src/swarms";
 import { SHIP, hostQuestions } from "./fixtures/user-question";
-import { toolsAt, toolsOf } from "./tools";
+import { type Tools, toolsAt, toolsOf } from "./tools";
 import { refused, registryOf, runtimeOf, section, until, World } from "./world";
 
 const ALL_SWARM_TOOL_NAMES = [
@@ -66,6 +68,25 @@ function expectString(value: unknown, label: string): string {
     throw new TypeError(`Expected string for ${label}`);
   }
   return value;
+}
+
+async function expectToolRefused(
+  tools: Tools,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<void> {
+  const result = await tools.call(name, args);
+  expect(result.refused).toBe(true);
+}
+
+function expectSwarmNotAllowedSync(fn: () => unknown): void {
+  let caught: unknown = undefined;
+  try {
+    fn();
+  } catch (error: unknown) {
+    caught = error;
+  }
+  expect(caught).toMatchObject({ problem: { code: "swarm_not_allowed" } });
 }
 
 async function mcpInfoOf(turn: ScriptedTurn): Promise<{
@@ -1482,5 +1503,418 @@ describe("Swarm host end-to-end integration", () => {
       "non-user delivered turn input",
     );
     expect(systemTurnInput).not.toContain(SWARM_COORDINATOR_SKILL);
+
+    // Historical or retried user rows starting with `/swarm` that were NOT stamped
+    // `data.swarmInvocation = true` by `sender.ts` must NEVER inject coordinator skill.
+    const unstampedUser = world.host.product.engine.timeline.append({
+      conversationId: conversation.id,
+      kind: "message",
+      author: "user",
+      text: "/swarm UNSTAMPED_HISTORICAL_ROW",
+      data: {},
+    });
+    const failedReply = world.host.product.engine.timeline.reply(
+      conversation.id,
+      agent.id,
+      unstampedUser,
+    );
+    world.host.product.engine.timeline.transition(
+      failedReply.id,
+      ["queued", "working"],
+      "failed",
+    );
+    const retried = await world.call<SendResult>("conversations", "retry", {
+      conversationId: conversation.id,
+      messageId: failedReply.id,
+    });
+    const retriedReply = expectPresent(
+      retried.replies.find((reply) => reply.id !== failedReply.id),
+      "retried replacement reply",
+    );
+    await world.settled(conversation.id, retriedReply.id, "done");
+
+    const retriedTurnInput = expectPresent(
+      turnInputs.find((text) => text.includes("UNSTAMPED_HISTORICAL_ROW")),
+      "retried unstamped user /swarm turn input",
+    );
+    expect(retriedTurnInput).not.toContain(SWARM_COORDINATOR_SKILL);
+  });
+
+  it("refuses binding channels to active swarm chats and re-checks eligibility on already-mounted swarm_* MCP tools", async () => {
+    const mounted = new Map<string, Tools>();
+    const readyGates = new Map<string, () => void>();
+    const holdGates = new Map<string, Promise<void>>();
+
+    const runtimes = registryOf(
+      runtimeOf("claude", async (turn) => {
+        const tools = await toolsOf(turn);
+        for (const [marker, resolveReady] of readyGates.entries()) {
+          if (turn.input.includes(marker) && tools !== undefined) {
+            mounted.set(marker, tools);
+            resolveReady();
+            await holdGates.get(marker);
+            turn.say("Released.");
+            return;
+          }
+        }
+        turn.say("Done.");
+      }),
+    );
+
+    const world = track(await World.start({ runtimes, timer: false }));
+    const {
+      agent: projAgent,
+      project,
+      conversation: projCoordChat,
+    } = await world.chat("ProjCoord");
+    const { agent: freeAgent, conversation: freeCoordChat } =
+      await world.freeChat("FreeCoord");
+    const { conversation: preSwarmFreeChat } =
+      await world.freeChat("PreSwarmFree");
+    const { conversation: unrelatedFreeChat } =
+      await world.freeChat("UnrelatedFree");
+
+    const mountAndHold = async (
+      conversationId: string,
+      marker: string,
+    ): Promise<{
+      readonly tools: Tools;
+      readonly replyId: string;
+      readonly release: () => void;
+    }> => {
+      const ready = Promise.withResolvers<void>();
+      const hold = Promise.withResolvers<void>();
+      readyGates.set(marker, ready.resolve);
+      holdGates.set(marker, hold.promise);
+      const sent = await world.send({ conversationId, text: marker });
+      const replyId = expectPresent(sent.replies[0]).id;
+      await ready.promise;
+      readyGates.delete(marker);
+      return {
+        tools: expectPresent(
+          mounted.get(marker),
+          `mounted MCP tools ${marker}`,
+        ),
+        replyId,
+        release: hold.resolve,
+      };
+    };
+
+    const projSession = await mountAndHold(projCoordChat.id, "HOLD_PROJ_SWARM");
+    const freeSession = await mountAndHold(freeCoordChat.id, "HOLD_FREE_SWARM");
+    const preSession = await mountAndHold(
+      preSwarmFreeChat.id,
+      "HOLD_PRE_SWARM",
+    );
+
+    try {
+      // Start active swarms using the mounted MCP tools.
+      const addedProj = await projSession.tools.call("swarm_add", {
+        name: "api",
+        brief: "Work on project backend",
+        title: "Project Swarm",
+      });
+      expect(addedProj.refused).toBe(false);
+
+      const addedFree = await freeSession.tools.call("swarm_add", {
+        name: "helper",
+        brief: "Work on free swarm",
+        title: "Free Swarm",
+      });
+      expect(addedFree.refused).toBe(false);
+
+      const projSnap = expectSnapshot(
+        await world.call<SwarmResults["get"]>("swarms", "get", {
+          conversationId: projCoordChat.id,
+        }),
+      );
+      const workerChatId = expectString(
+        projSnap.members.find((m) => m.name === "api")?.conversationId,
+        "worker api conversationId",
+      );
+
+      // (a) `canBindChannel` forbids binding external channels to active swarm coordinator or worker chats.
+      await refused(
+        world.call("channels", "add", {
+          platform: "telegram",
+          name: "Coord Hijack",
+          conversationId: projCoordChat.id,
+          token: "tok-1",
+          allowedSenders: ["u1"],
+          enabled: false,
+        }),
+        "no_conversation",
+      );
+      await refused(
+        world.call("channels", "add", {
+          platform: "telegram",
+          name: "Worker Hijack",
+          conversationId: workerChatId,
+          token: "tok-2",
+          allowedSenders: ["u1"],
+          enabled: false,
+        }),
+        "no_conversation",
+      );
+
+      // An unrelated non-swarm free chat can be bound, but rebinding that channel onto a swarm chat fails.
+      const { channel: validChannel } = await world.call<{
+        channel: ChannelView;
+      }>("channels", "add", {
+        platform: "telegram",
+        name: "Normal Channel",
+        conversationId: unrelatedFreeChat.id,
+        token: "tok-3",
+        allowedSenders: ["u1"],
+        enabled: false,
+      });
+      await refused(
+        world.call("channels", "update", {
+          channelId: validChannel.id,
+          conversationId: projCoordChat.id,
+        }),
+        "no_conversation",
+      );
+      await refused(
+        world.call("channels", "update", {
+          channelId: validChannel.id,
+          conversationId: workerChatId,
+        }),
+        "no_conversation",
+      );
+
+      // (b1) Pre-swarm open session bound to a channel after MCP tools were mounted -> refused.
+      await world.call("channels", "add", {
+        platform: "telegram",
+        name: "Late Bind",
+        conversationId: preSwarmFreeChat.id,
+        token: "tok-4",
+        allowedSenders: ["u1"],
+        enabled: false,
+      });
+      const lateAdd = await preSession.tools.call("swarm_add", {
+        name: "rogue",
+        brief: "Should fail after late channel bind",
+      });
+      expect(lateAdd.refused).toBe(true);
+      await expect(
+        world.host.product.swarms.add(
+          {
+            kind: "conversation",
+            conversationId: preSwarmFreeChat.id,
+            agentId: freeAgent.id,
+          },
+          { name: "rogue", brief: "Should fail" },
+        ),
+      ).rejects.toMatchObject({ problem: { code: "swarm_not_allowed" } });
+
+      // (b2) Active swarm conversation bound to external `channel_chat` after MCP mount -> all swarm_* refused.
+      world.host.store.run(
+        "INSERT INTO channel_chat (channel_id, sender_id, conversation_id) VALUES (?, ?, ?)",
+        validChannel.id,
+        "sender-99",
+        freeCoordChat.id,
+      );
+      await expectToolRefused(freeSession.tools, "swarm_status", {});
+      await expectToolRefused(freeSession.tools, "swarm_post", {
+        text: "injected",
+      });
+      await expectToolRefused(freeSession.tools, "swarm_read", { since: 0 });
+      await expectToolRefused(freeSession.tools, "swarm_add", {
+        name: "extra",
+        brief: "Should fail",
+      });
+      expectSwarmNotAllowedSync(() =>
+        world.host.product.swarms.post(
+          {
+            kind: "conversation",
+            conversationId: freeCoordChat.id,
+            agentId: freeAgent.id,
+          },
+          { text: "injected" },
+        ),
+      );
+      world.host.store.run(
+        "DELETE FROM channel_chat WHERE conversation_id = ?",
+        freeCoordChat.id,
+      );
+
+      // (b3) Active swarm conversation promoted to Global Leader after MCP mount -> refused.
+      world.host.store.run(
+        "INSERT OR REPLACE INTO setting (key, value, updated_at) VALUES (?, ?, ?)",
+        "leader.globalChat",
+        JSON.stringify(freeCoordChat.id),
+        Date.now(),
+      );
+      await expectToolRefused(freeSession.tools, "swarm_post", {
+        text: "as leader",
+      });
+      await expectToolRefused(freeSession.tools, "swarm_status", {});
+      await expect(
+        world.host.product.swarms.add(
+          {
+            kind: "conversation",
+            conversationId: freeCoordChat.id,
+            agentId: freeAgent.id,
+          },
+          { name: "extra2", brief: "Should fail on leader" },
+        ),
+      ).rejects.toMatchObject({ problem: { code: "swarm_not_allowed" } });
+      world.host.store.run(
+        "DELETE FROM setting WHERE key = ?",
+        "leader.globalChat",
+      );
+
+      // (b4) Active swarm conversation archived after MCP mount -> refused.
+      world.host.store.run(
+        "UPDATE conversation SET archived = 1 WHERE id = ?",
+        freeCoordChat.id,
+      );
+      await expectToolRefused(freeSession.tools, "swarm_post", {
+        text: "archived",
+      });
+      expectSwarmNotAllowedSync(() =>
+        world.host.product.swarms.status({
+          kind: "conversation",
+          conversationId: freeCoordChat.id,
+          agentId: freeAgent.id,
+        }),
+      );
+
+      // (b5) Active project swarm whose project is archived after MCP mount -> refused.
+      world.host.store.run(
+        "UPDATE project SET archived = 1 WHERE id = ?",
+        project.project.id,
+      );
+      await expectToolRefused(projSession.tools, "swarm_status", {});
+      await expectToolRefused(projSession.tools, "swarm_add", {
+        name: "extra3",
+        brief: "Should fail on archived project",
+      });
+      expectSwarmNotAllowedSync(() =>
+        world.host.product.swarms.post(
+          {
+            kind: "conversation",
+            conversationId: projCoordChat.id,
+            agentId: projAgent.id,
+          },
+          { text: "project archived" },
+        ),
+      );
+    } finally {
+      projSession.release();
+      freeSession.release();
+      preSession.release();
+      await world.settled(projCoordChat.id, projSession.replyId, "done");
+      await world.settled(freeCoordChat.id, freeSession.replyId, "done");
+      await world.settled(preSwarmFreeChat.id, preSession.replyId, "done");
+      await until(
+        () => world.host.product.engine.timeline.active().length === 0,
+        "all turns to settle after releasing mounted sessions",
+      );
+    }
+  });
+
+  it("refuses conversations.switchProjectAgent on active swarm conversations while keeping non-swarm chats switchable", async () => {
+    const runtimes = registryOf(
+      runtimeOf("claude", async (turn) => {
+        const tools = await toolsOf(turn);
+        if (turn.input.includes("START_SWITCH_GUARD") && tools !== undefined) {
+          const added = await tools.call("swarm_add", {
+            name: "api",
+            brief: "Hold active worker",
+            title: "Agent Switch Guard",
+          });
+          expect(added.refused).toBe(false);
+          turn.say("Started swarm.");
+          return;
+        }
+        turn.say("Done.");
+      }),
+    );
+
+    const world = track(await World.start({ runtimes, timer: false }));
+    const {
+      agent: ada,
+      project,
+      conversation: coordChat,
+    } = await world.chat("Ada");
+    const ben = await world.agent("Ben");
+
+    const sent = await world.send({
+      conversationId: coordChat.id,
+      text: "/swarm START_SWITCH_GUARD",
+    });
+    await world.settled(
+      coordChat.id,
+      expectPresent(sent.replies[0]).id,
+      "done",
+    );
+    await until(
+      () => world.host.product.engine.timeline.active().length === 0,
+      "switch guard swarm turns to settle",
+    );
+
+    const snap = expectSnapshot(
+      await world.call<SwarmResults["get"]>("swarms", "get", {
+        conversationId: coordChat.id,
+      }),
+    );
+    const workerChatId = expectString(
+      snap.members.find((m) => m.name === "api")?.conversationId,
+      "worker api conversationId",
+    );
+
+    // Active coordinator and worker chats refuse switching project agent.
+    await refused(
+      world.call("conversations", "switchProjectAgent", {
+        conversationId: coordChat.id,
+        previousAgentId: ada.id,
+        agentId: ben.id,
+      }),
+      "swarm_active",
+    );
+    await refused(
+      world.call("conversations", "switchProjectAgent", {
+        conversationId: workerChatId,
+        previousAgentId: ada.id,
+        agentId: ben.id,
+      }),
+      "swarm_active",
+    );
+
+    // Non-swarm project chat on the same project still switches cleanly.
+    const { conversation: regularChat } = await world.call<
+      ConversationResults["openProjectChat"]
+    >("conversations", "openProjectChat", {
+      projectId: project.project.id,
+      agentId: ada.id,
+    });
+    const switched = await world.call<
+      ConversationResults["switchProjectAgent"]
+    >("conversations", "switchProjectAgent", {
+      conversationId: regularChat.id,
+      previousAgentId: ada.id,
+      agentId: ben.id,
+    });
+    expect(switched.conversation.stewardId).toBe(ben.id);
+
+    // Once the swarm is retired via coordinator archive and the chat is unarchived, switching works again.
+    await world.call("conversations", "update", {
+      conversationId: coordChat.id,
+      archived: true,
+    });
+    await world.call("conversations", "update", {
+      conversationId: coordChat.id,
+      archived: false,
+    });
+    const switchedAfterRetire = await world.call<
+      ConversationResults["switchProjectAgent"]
+    >("conversations", "switchProjectAgent", {
+      conversationId: coordChat.id,
+      previousAgentId: ada.id,
+      agentId: ben.id,
+    });
+    expect(switchedAfterRetire.conversation.stewardId).toBe(ben.id);
   });
 });

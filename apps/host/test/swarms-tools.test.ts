@@ -1,4 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
@@ -10,10 +16,13 @@ import { afterEach, describe, expect, test } from "vitest";
 import {
   registerSwarmWire,
   SetsunaSwarmAdapter,
+  SWARM_LIMITS,
   SwarmError,
   SwarmService,
   swarmTools,
   type SetsunaSwarmAdapterDeps,
+  type SwarmAdapterMachine,
+  type SwarmAdapterPlaceOp,
   type SwarmConversationInspection,
   type SwarmDeliveryPayload,
   type SwarmMemberProbe,
@@ -428,6 +437,15 @@ describe("swarmTools (yuki MCP server)", () => {
     });
     expect(killOut.isError).toBe(false);
     expect(parseJsonObject(killOut.text).killed).toEqual(["parser"]);
+
+    // Oversized tasks[] rejected upfront before iterating.
+    const tooManyTasks = await callTool(coordTools, "swarm_add", {
+      name: "flood",
+      brief: "work",
+      tasks: Array.from({ length: SWARM_LIMITS.membersMax + 1 }, () => "x"),
+    });
+    expect(tooManyTasks.isError).toBe(true);
+    expect(tooManyTasks.text).toContain("at most 40 members");
   });
 });
 
@@ -575,6 +593,40 @@ describe("registerSwarmWire (Wire RPC, eager target, non-retained events)", () =
     }
   });
 });
+
+type FakePlaceMkdirOp = Extract<SwarmAdapterPlaceOp, { op: "mkdir" }>;
+type FakePlaceResolveOp = Extract<SwarmAdapterPlaceOp, { op: "resolve" }>;
+interface FakePlaceMkdirResult {
+  path: string;
+  display: string;
+}
+interface FakePlaceResolveResult {
+  path: string;
+  display: string;
+  exists: boolean;
+  directory: boolean;
+}
+
+function defaultFakePlace(op: FakePlaceMkdirOp): Promise<FakePlaceMkdirResult>;
+function defaultFakePlace(
+  op: FakePlaceResolveOp,
+): Promise<FakePlaceResolveResult>;
+async function defaultFakePlace(
+  op: SwarmAdapterPlaceOp,
+): Promise<FakePlaceMkdirResult | FakePlaceResolveResult> {
+  if (op.op === "resolve") {
+    return {
+      path: op.path,
+      display: op.path,
+      exists: true,
+      directory: true,
+    };
+  }
+  return {
+    path: "/home/remote/.yuki-remote",
+    display: "~/.yuki-remote",
+  };
+}
 
 describe("SetsunaSwarmAdapter", () => {
   type AdapterConv = NonNullable<
@@ -901,12 +953,10 @@ describe("SetsunaSwarmAdapter", () => {
           return { id: record.id };
         },
       },
-      machineOf: () => ({
+      machineOf: (): SwarmAdapterMachine => ({
         rules: async () => new PathRules("posix", "/home/remote"),
-        place: async () => ({
-          path: "/home/remote/.yuki-remote",
-          display: "~/.yuki-remote",
-        }),
+        place: defaultFakePlace,
+        directoryAt: async (raw) => ({ path: raw, repository: true }),
         git: async () => ({ ok: false, why: "refused", said: "not a repo" }),
         discard: async () => {},
       }),
@@ -1090,5 +1140,367 @@ describe("SetsunaSwarmAdapter", () => {
         workspace: "inherit",
       }),
     ).toEqual({ cwd: "/repo" });
+  });
+
+  test("Red-team P0 #2, P1 #8, P1 #10: adapter cwd containment (primary + SSH), model_override inheritance & bad_model, structured failure classification", async () => {
+    const f = makeAdapterFixture();
+
+    // P1 #8a: parentConv.modelOverride propagates through inspectConversation and createMemberChat.
+    const directChat = f.convsMap.get("conv-direct");
+    expect(directChat).toBeDefined();
+    if (directChat !== undefined) {
+      f.convsMap.set("conv-direct", {
+        ...directChat,
+        modelOverride: "claude:opus",
+      });
+    }
+    expect(f.adapter.inspectConversation("conv-direct")?.model).toBe("opus");
+
+    f.sqlRuns.length = 0;
+    const inheritedWorker = await f.adapter.createMemberChat({
+      swarmId: "sw_0123456789",
+      memberName: "inherited",
+      parentConversationId: "conv-direct",
+      parentAgentId: "agent-claude",
+      cwd: "/repo",
+    });
+    expect(inheritedWorker.model).toBe("opus");
+    expect(f.sqlRuns).toHaveLength(1);
+    expect(f.sqlRuns[0]?.params).toEqual([
+      "claude:opus",
+      inheritedWorker.conversationId,
+    ]);
+
+    // P1 #8b: invalid explicit requestedModel throws SwarmError(400, "bad_model").
+    let badModelErr: unknown = undefined;
+    try {
+      await f.adapter.createMemberChat({
+        swarmId: "sw_0123456789",
+        memberName: "badmod",
+        parentConversationId: "conv-direct",
+        parentAgentId: "agent-claude",
+        requestedModel: "claude:",
+        cwd: "/repo",
+      });
+    } catch (error: unknown) {
+      badModelErr = error;
+    }
+    expect(badModelErr).toBeInstanceOf(SwarmError);
+    if (badModelErr instanceof SwarmError) {
+      expect(badModelErr.status).toBe(400);
+      expect(badModelErr.code).toBe("bad_model");
+    }
+
+    // P1 #10a: classifyFailureBlockedKind ignores partial row.text and abort/stop/cancel codes.
+    const baseFail: AdapterMsg = {
+      id: "fail-1",
+      conversationId: inheritedWorker.conversationId,
+      seq: 2,
+      kind: "message",
+      author: "agent",
+      agentId: "agent-claude",
+      text: "Checking auth billing quota rate_limit unavailable disconnected...",
+      thinking: "",
+      status: "failed",
+      revision: 1,
+      mentions: [],
+      rootMessageId: null,
+      replyToId: null,
+      data: {},
+      createdAt: 2,
+      updatedAt: 2,
+    };
+    f.recentMessages.set(inheritedWorker.conversationId, [baseFail]);
+    expect(
+      f.adapter.probeMember(inheritedWorker.conversationId, "agent-claude")
+        .status,
+    ).toBe("idle");
+
+    for (const abortCode of ["aborted", "stopped", "cancelled"]) {
+      f.recentMessages.set(inheritedWorker.conversationId, [
+        {
+          ...baseFail,
+          data: { code: abortCode, error: "quota auth disconnected" },
+        },
+      ]);
+      expect(
+        f.adapter.probeMember(inheritedWorker.conversationId, "agent-claude")
+          .status,
+      ).toBe("idle");
+    }
+
+    // Structured error field STILL classifies quota & disconnected accurately.
+    f.recentMessages.set(inheritedWorker.conversationId, [
+      {
+        ...baseFail,
+        text: "generic sentence",
+        data: { code: "run_failed", error: "rate_limit exceeded" },
+      },
+    ]);
+    const rateLimited = f.adapter.probeMember(
+      inheritedWorker.conversationId,
+      "agent-claude",
+    );
+    expect(rateLimited.status).toBe("blocked");
+    expect(rateLimited.blockedKind).toBe("usage_limit");
+
+    f.recentMessages.set(inheritedWorker.conversationId, [
+      {
+        ...baseFail,
+        text: "generic sentence",
+        data: { code: "run_failed", error: "runtime_exited unexpectedly" },
+      },
+    ]);
+    const disconnected = f.adapter.probeMember(
+      inheritedWorker.conversationId,
+      "agent-claude",
+    );
+    expect(disconnected.status).toBe("blocked");
+    expect(disconnected.blockedKind).toBe("disconnected");
+
+    // P0 #2: Primary multi-directory project + SSH machine containment via SetsunaSwarmAdapter.resolveAllowedCwd.
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "setsuna-adapter-cwd-"));
+    tempDirs.push(tmpRoot);
+    const dataDir = path.join(tmpRoot, "data");
+    const projA = path.join(tmpRoot, "proj-a");
+    const projB = path.join(tmpRoot, "proj-b");
+    const projBSub = path.join(projB, "sub");
+    const outside = path.join(tmpRoot, "outside");
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(projA, { recursive: true });
+    mkdirSync(projBSub, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const fileInA = path.join(projA, "file.txt");
+    writeFileSync(fileInA, "x", "utf8");
+    const escapeLink = path.join(projA, "escape");
+    symlinkSync(outside, escapeLink);
+
+    const dirA: AdapterDir = {
+      id: "d-a",
+      machineId: "primary",
+      path: projA,
+      git: true,
+      defaultBranch: "main",
+      position: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const dirB: AdapterDir = {
+      id: "d-b",
+      machineId: "primary",
+      path: projB,
+      git: true,
+      defaultBranch: "main",
+      position: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const dirSsh: AdapterDir = {
+      id: "d-ssh",
+      machineId: "ssh-1",
+      path: "/srv/repo",
+      git: true,
+      defaultBranch: "main",
+      position: 2,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const multiProject: AdapterProject = {
+      id: "proj-multi",
+      name: "Multi",
+      kind: "project",
+      mode: "local",
+      machineId: "primary",
+      ownerAgentId: null,
+      shareReports: false,
+      rustAcceleration: "inherit",
+      description: "",
+      archived: false,
+      directories: [dirA, dirB, dirSsh],
+      primary: dirA,
+      repos: [],
+      checkouts: [],
+      machineConfigs: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const sshResolveMap = new Map<
+      string,
+      { exists: boolean; directory: boolean; path?: string }
+    >([
+      ["/srv/repo/packages/api", { exists: true, directory: true }],
+      ["/srv/repo/file.txt", { exists: true, directory: false }],
+      ["/srv/repo/missing", { exists: false, directory: false }],
+      ["/srv/repo/link-other", { exists: true, directory: true }],
+      ["/srv/repo/link-etc", { exists: true, directory: true }],
+      ["/etc", { exists: true, directory: true }],
+    ]);
+    const sshDirectoryAtMap = new Map<
+      string,
+      { path: string; repository: boolean }
+    >([
+      ["/srv/repo", { path: "/srv/repo", repository: true }],
+      ["/srv/repo/packages/api", { path: "/srv/repo", repository: true }],
+      ["/srv/repo/link-other", { path: "/srv/other-repo", repository: true }],
+      ["/srv/repo/link-etc", { path: "/srv/repo/link-etc", repository: false }],
+    ]);
+
+    const cwdAdapter = new SetsunaSwarmAdapter({
+      dataDir,
+      primary: { id: "primary" },
+      store: {
+        value: () => undefined,
+        run: () => ({ changes: 1 }),
+      },
+      engine: {
+        isLaneBusy: () => false,
+        deliver: () => undefined,
+        stop: async () => [],
+        questions: { pending: () => [] },
+      },
+      conversations: {
+        get: () => undefined,
+        create: () => {
+          throw new Error("unused");
+        },
+        update: () => {
+          throw new Error("unused");
+        },
+        participant: () => undefined,
+      },
+      timeline: {
+        active: () => [],
+        window: () => ({ messages: [], hasMore: false }),
+      },
+      agents: {
+        get: () => undefined,
+        list: () => [],
+        ensureHome: () => multiProject,
+      },
+      projects: {
+        get: (id) => (id === multiProject.id ? multiProject : undefined),
+        requirePrimary: () => dirA,
+        directoriesOnMachine: (projId, machineId) =>
+          projId === multiProject.id
+            ? multiProject.directories.filter((d) => d.machineId === machineId)
+            : [],
+      },
+      sessions: {
+        releaseIdleConversation: async () => {},
+      },
+      bindings: {
+        resolve: async () => ({ id: "unused" }),
+      },
+      machineOf: (): SwarmAdapterMachine => {
+        function place(op: FakePlaceMkdirOp): Promise<FakePlaceMkdirResult>;
+        function place(op: FakePlaceResolveOp): Promise<FakePlaceResolveResult>;
+        async function place(
+          op: SwarmAdapterPlaceOp,
+        ): Promise<FakePlaceMkdirResult | FakePlaceResolveResult> {
+          if (op.op === "resolve") {
+            const hit = sshResolveMap.get(op.path) ?? {
+              exists: false,
+              directory: false,
+            };
+            return {
+              path: hit.path ?? op.path,
+              display: hit.path ?? op.path,
+              exists: hit.exists,
+              directory: hit.directory,
+            };
+          }
+          return {
+            path: "/home/remote/.yuki-remote",
+            display: "~/.yuki-remote",
+          };
+        }
+        return {
+          rules: async () => new PathRules("posix", "/home/remote"),
+          place,
+          directoryAt: async (raw) => {
+            const hit = sshDirectoryAtMap.get(raw);
+            if (hit === undefined) {
+              throw new Error(`unexpected directoryAt(${raw})`);
+            }
+            return hit;
+          },
+          git: async () => ({ ok: false, why: "refused", said: "unused" }),
+          discard: async () => {},
+        };
+      },
+    });
+
+    // Primary: second project dir subdir allowed, outside / file / symlink / dataDir refused.
+    const okPrimary = await cwdAdapter.resolveAllowedCwd({
+      rawCwd: path.join(projB, ".", "sub"),
+      machineId: "primary",
+      conversationId: "c1",
+      projectId: multiProject.id,
+      swarmCwd: projA,
+      anchorCwd: projA,
+    });
+    expect(okPrimary.endsWith(path.join("proj-b", "sub"))).toBe(true);
+
+    for (const bad of [dataDir, fileInA, escapeLink, outside, `${projA}\0x`]) {
+      let err: unknown = undefined;
+      try {
+        await cwdAdapter.resolveAllowedCwd({
+          rawCwd: bad,
+          machineId: "primary",
+          conversationId: "c1",
+          projectId: multiProject.id,
+          swarmCwd: projA,
+          anchorCwd: projA,
+        });
+      } catch (error: unknown) {
+        err = error;
+      }
+      expect(err).toBeInstanceOf(SwarmError);
+      if (err instanceof SwarmError) {
+        expect(err.status).toBe(403);
+        expect(err.code).toBe("bad_cwd");
+      }
+    }
+
+    // SSH: valid subdir allowed; non-dir, missing, remote data dir, outside, symlink-to-other-repo, symlink-to-non-repo refused.
+    const okSsh = await cwdAdapter.resolveAllowedCwd({
+      rawCwd: "/srv/repo/packages/./api",
+      machineId: "ssh-1",
+      conversationId: "c1",
+      projectId: multiProject.id,
+      swarmCwd: "/srv/repo",
+      anchorCwd: "/srv/repo",
+    });
+    expect(okSsh).toBe("/srv/repo/packages/api");
+
+    for (const badSsh of [
+      "/srv/repo\0bad",
+      "/srv/repo/file.txt",
+      "/srv/repo/missing",
+      "/home/remote/.yuki-remote/swarms",
+      "/etc",
+      "/srv/repo/link-other",
+      "/srv/repo/link-etc",
+    ]) {
+      let err: unknown = undefined;
+      try {
+        await cwdAdapter.resolveAllowedCwd({
+          rawCwd: badSsh,
+          machineId: "ssh-1",
+          conversationId: "c1",
+          projectId: multiProject.id,
+          swarmCwd: "/srv/repo",
+          anchorCwd: "/srv/repo",
+        });
+      } catch (error: unknown) {
+        err = error;
+      }
+      expect(err).toBeInstanceOf(SwarmError);
+      if (err instanceof SwarmError) {
+        expect(err.status).toBe(403);
+        expect(err.code).toBe("bad_cwd");
+      }
+    }
   });
 });

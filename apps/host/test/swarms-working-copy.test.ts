@@ -535,6 +535,7 @@ describe("prepareSwarmWorkingCopy", () => {
 
     const createRemoteMock = (options: {
       readonly existingBranch?: string;
+      readonly existingDetached?: boolean;
     }): {
       readonly gitCalls: RecordedGit[];
       readonly mkdirCalls: RecordedMkdir[];
@@ -545,6 +546,9 @@ describe("prepareSwarmWorkingCopy", () => {
       const mkdirCalls: RecordedMkdir[] = [];
       const discarded: string[] = [];
       const remoteRules = new PathRules("posix", remoteHome);
+      const hasExistingCheckout =
+        options.existingBranch !== undefined ||
+        options.existingDetached === true;
 
       const remoteMachine: SwarmWorkingCopyMachine = {
         rules: async () => remoteRules,
@@ -563,10 +567,34 @@ describe("prepareSwarmWorkingCopy", () => {
         git: async (args, cwd, what, limitMs) => {
           gitCalls.push({ args, cwd, what, limitMs });
           if (args[0] === "rev-parse" && args[1] === "--show-toplevel") {
-            return { ok: true, stdout: `${remoteRepoRoot}\n` };
+            if (cwd === remoteSubDir) {
+              return { ok: true, stdout: `${remoteRepoRoot}\n` };
+            }
+            if (hasExistingCheckout) {
+              return { ok: true, stdout: `${cwd}\n` };
+            }
+            return {
+              ok: false,
+              why: "refused",
+              said: "fatal: cannot change to directory",
+            };
           }
           if (args[0] === "rev-parse" && args[1] === "--show-prefix") {
             return { ok: true, stdout: "packages/sub/\n" };
+          }
+          if (
+            args[0] === "rev-parse" &&
+            args[1] === "--verify" &&
+            args[2] === "HEAD"
+          ) {
+            if (hasExistingCheckout) {
+              return { ok: true, stdout: "0123456789abcdef\n" };
+            }
+            return {
+              ok: false,
+              why: "refused",
+              said: "fatal: Needed a single revision",
+            };
           }
           if (args[0] === "symbolic-ref") {
             if (options.existingBranch !== undefined) {
@@ -575,7 +603,7 @@ describe("prepareSwarmWorkingCopy", () => {
             return {
               ok: false,
               why: "refused",
-              said: "fatal: cannot change to directory",
+              said: "fatal: ref HEAD is not a symbolic ref",
             };
           }
           if (
@@ -651,9 +679,9 @@ describe("prepareSwarmWorkingCopy", () => {
         limitMs: SWARM_GIT_PROBE_TIMEOUT_MS,
       },
       {
-        args: ["symbolic-ref", "--short", "HEAD"],
+        args: ["rev-parse", "--show-toplevel"],
         cwd: expectedShareDest,
-        what: "swarm existing branch",
+        what: "swarm existing root",
         limitMs: SWARM_GIT_PROBE_TIMEOUT_MS,
       },
       {
@@ -662,6 +690,7 @@ describe("prepareSwarmWorkingCopy", () => {
           "add",
           "-b",
           "swarm/worker-99aabb",
+          "--",
           expectedShareDest,
           "HEAD",
         ],
@@ -674,13 +703,13 @@ describe("prepareSwarmWorkingCopy", () => {
     await shareResult.cleanup?.();
     expect(shareMock.gitCalls.slice(-2)).toEqual([
       {
-        args: ["worktree", "remove", "--force", expectedShareDest],
+        args: ["worktree", "remove", "--force", "--", expectedShareDest],
         cwd: remoteRepoRoot,
         what: "swarm worktree remove",
         limitMs: SWARM_GIT_CREATE_TIMEOUT_MS,
       },
       {
-        args: ["branch", "-D", "swarm/worker-99aabb"],
+        args: ["branch", "-D", "--", "swarm/worker-99aabb"],
         cwd: remoteRepoRoot,
         what: "swarm worktree branch delete",
         limitMs: SWARM_GIT_CREATE_TIMEOUT_MS,
@@ -714,6 +743,7 @@ describe("prepareSwarmWorkingCopy", () => {
           "clone",
           "--local",
           "--no-hardlinks",
+          "--",
           remoteRepoRoot,
           expectedCloneDest,
         ],
@@ -754,7 +784,28 @@ describe("prepareSwarmWorkingCopy", () => {
     });
     expect(reuseResult.cleanup).toBeUndefined();
     expect(reuseMock.mkdirCalls).toEqual([]);
-    expect(reuseMock.gitCalls).toHaveLength(3);
+    expect(reuseMock.gitCalls).toHaveLength(5);
+
+    // 3b. Remote detached-HEAD existing checkout reuses cleanly with short promptBranch.
+    const detachedMock = createRemoteMock({ existingDetached: true });
+    const detachedResult = await prepareSwarmWorkingCopy(
+      {
+        swarmId,
+        memberName: "worker",
+        machineId: remoteMachineId,
+        baseCwd: remoteSubDir,
+        workspace: "share",
+      },
+      detachedMock.deps,
+    );
+    expect(detachedResult).toEqual({
+      cwd: expectedShareSub,
+      workdir: expectedShareSub,
+      promptBranch: "swarm/worker",
+    });
+    expect(detachedResult.branch).toBeUndefined();
+    expect(detachedResult.cleanup).toBeUndefined();
+    expect(detachedMock.mkdirCalls).toEqual([]);
 
     // 4. Remote mkdir failure (non-exists) fails with 400 git_failed.
     const deniedRules = new PathRules("posix", remoteHome);
@@ -763,8 +814,12 @@ describe("prepareSwarmWorkingCopy", () => {
       place: async () => {
         throw new PlaceError("denied");
       },
-      git: async (args) => {
-        if (args[0] === "rev-parse" && args[1] === "--show-toplevel") {
+      git: async (args, cwd) => {
+        if (
+          args[0] === "rev-parse" &&
+          args[1] === "--show-toplevel" &&
+          cwd === remoteRepoRoot
+        ) {
           return { ok: true, stdout: `${remoteRepoRoot}\n` };
         }
         if (args[0] === "rev-parse" && args[1] === "--show-prefix") {
@@ -829,5 +884,167 @@ describe("prepareSwarmWorkingCopy", () => {
       expect(failure.code).toBe("git_failed");
     }
     expect(readFileSync(draftPath, "utf8")).toBe("do not delete\n");
+  });
+
+  it("does not false-positive reuse a plain non-git dir inside an enclosing git repo", async () => {
+    const enclosing = makeTempDir("yuki-swarm-enclosing-");
+    const { repoRoot: enclosingRepo } = createRepoWithSubdir(enclosing);
+    const sourceRoot = makeTempDir("yuki-swarm-source-");
+    const { repoRoot: sourceRepo } = createRepoWithSubdir(sourceRoot);
+
+    const nestedDataDir = join(enclosingRepo, "nested-data");
+    const localMachine = createLocalMachine(enclosing);
+    const deps: PrepareSwarmWorkingCopyDeps = {
+      dataDir: nestedDataDir,
+      primaryMachineId: PRIMARY_MACHINE_ID,
+      machineOf: () => localMachine,
+    };
+
+    // 1. Non-empty plain dir inside enclosing git repo must NOT be treated as a reusable checkout.
+    const occupiedDest = join(
+      nestedDataDir,
+      "swarms",
+      "sw_12345678",
+      "work",
+      "occupied",
+    );
+    mkdirSync(occupiedDest, { recursive: true });
+    const sentinel = join(occupiedDest, "keep.txt");
+    writeFileSync(sentinel, "preserve-me\n");
+
+    for (const workspace of ["share", "branch"] as const) {
+      const failure = await prepareSwarmWorkingCopy(
+        {
+          swarmId: "sw_12345678",
+          memberName: "occupied",
+          machineId: PRIMARY_MACHINE_ID,
+          baseCwd: sourceRepo,
+          workspace,
+        },
+        deps,
+      ).catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(SwarmWorkingCopyError);
+      if (failure instanceof SwarmWorkingCopyError) {
+        expect(failure.status).toBe(400);
+        expect(failure.code).toBe("git_failed");
+      }
+      expect(readFileSync(sentinel, "utf8")).toBe("preserve-me\n");
+    }
+
+    // 2. Empty plain dir inside enclosing git repo must create a real isolated checkout rather
+    // than returning the enclosing repo's `main` branch.
+    const emptyPlainDest = join(
+      nestedDataDir,
+      "swarms",
+      "sw_12345678",
+      "work",
+      "fresh",
+    );
+    mkdirSync(emptyPlainDest, { recursive: true });
+
+    const created = await prepareSwarmWorkingCopy(
+      {
+        swarmId: "sw_12345678",
+        memberName: "fresh",
+        machineId: PRIMARY_MACHINE_ID,
+        baseCwd: sourceRepo,
+        workspace: "share",
+      },
+      deps,
+    );
+    expect(created.branch).toBe("swarm/fresh-123456");
+    expect(created.cleanup).toBeDefined();
+    expect(statSync(join(emptyPlainDest, ".git")).isFile()).toBe(true);
+    expect(runGitSync(emptyPlainDest, "rev-parse", "--show-toplevel")).toBe(
+      emptyPlainDest,
+    );
+    await created.cleanup?.();
+  });
+
+  it("reuses an existing detached-HEAD checkout cleanly for share and branch", async () => {
+    const root = makeTempDir();
+    const { subDir } = createRepoWithSubdir(root);
+    const { dataDir, deps } = createLocalDeps(root);
+    const swarmId = "sw_12345678";
+
+    for (const workspace of ["share", "branch"] as const) {
+      const memberName = `detached-${workspace}`;
+      const expectedDest = join(dataDir, "swarms", swarmId, "work", memberName);
+      const expectedSub = join(expectedDest, "packages", "sub");
+
+      const created = await prepareSwarmWorkingCopy(
+        {
+          swarmId,
+          memberName,
+          machineId: PRIMARY_MACHINE_ID,
+          baseCwd: subDir,
+          workspace,
+        },
+        deps,
+      );
+      expect(created.cleanup).toBeDefined();
+
+      // Switch checkout to a detached HEAD and write a marker proving reuse does not overwrite.
+      runGitSync(expectedDest, "checkout", "--quiet", "--detach", "HEAD");
+      const markerPath = join(expectedDest, "detached-marker.txt");
+      writeFileSync(markerPath, "stay-intact\n");
+
+      const reused = await prepareSwarmWorkingCopy(
+        {
+          swarmId,
+          memberName,
+          machineId: PRIMARY_MACHINE_ID,
+          baseCwd: subDir,
+          workspace,
+        },
+        deps,
+      );
+      expect(reused.cwd).toBe(expectedSub);
+      expect(reused.workdir).toBe(expectedSub);
+      expect(reused.branch).toBeUndefined();
+      expect(reused.promptBranch).toBe(`swarm/${memberName}`);
+      expect(reused.cleanup).toBeUndefined();
+      expect(readFileSync(markerPath, "utf8")).toBe("stay-intact\n");
+    }
+  });
+
+  it("rejects custom branchPrefix values starting with '-' or containing whitespace or NUL", async () => {
+    const root = makeTempDir();
+    const { repoRoot } = createRepoWithSubdir(root);
+    const { dataDir, deps } = createLocalDeps(root);
+
+    const badBranches = [
+      "-bad",
+      "--orphan",
+      "bad branch",
+      "bad\tbranch",
+      "bad\nbranch",
+      "bad\0branch",
+    ];
+    for (const workspace of ["share", "branch"] as const) {
+      for (const bad of badBranches) {
+        const failure = await prepareSwarmWorkingCopy(
+          {
+            swarmId: "sw_12345678",
+            memberName: "guarded",
+            machineId: PRIMARY_MACHINE_ID,
+            baseCwd: repoRoot,
+            workspace,
+            branchPrefix: () => bad,
+          },
+          deps,
+        ).catch((error: unknown) => error);
+
+        expect(failure).toBeInstanceOf(SwarmWorkingCopyError);
+        if (failure instanceof SwarmWorkingCopyError) {
+          expect(failure.status).toBe(400);
+          expect(failure.code).toBe("git_failed");
+        }
+      }
+    }
+    expect(
+      existsSync(join(dataDir, "swarms", "sw_12345678", "work", "guarded")),
+    ).toBe(false);
   });
 });

@@ -486,8 +486,21 @@ export function buildOverviewSections(
 const MENTION_BOUNDARY_RE = /[A-Za-z0-9_@#./-]/u;
 const REF_BEFORE_RE = /[A-Za-z0-9_&#]/u;
 const REF_AFTER_RE = /[A-Za-z0-9_]/u;
-const POST_TOKEN_RE =
-  /@#?[A-Za-z][A-Za-z0-9_-]*|#\d{1,6}\b|\[(?:done|stall)\]/giu;
+const LEADING_KIND_TAG_RE =
+  /^(\s*(?:@#?[A-Za-z][A-Za-z0-9_-]*[\s,:;]*)*)(\[(?:done|stall)\])( ?)/iu;
+const POST_TOKEN_RE = /@#?[A-Za-z][A-Za-z0-9_-]*|#\d{1,6}\b/gu;
+
+function stripLeadingKindTag(text: string): string {
+  const match = LEADING_KIND_TAG_RE.exec(text);
+  if (match === null) {
+    return text;
+  }
+  const prefix = match.at(1) ?? "";
+  const trailingSpace = match.at(3) ?? "";
+  const rest = text.slice(match[0].length);
+  const keepSpace = prefix !== "" && !/\s$/u.test(prefix) ? trailingSpace : "";
+  return `${prefix}${keepSpace}${rest}`;
+}
 
 function appendTextSpan(out: SwarmPostSpan[], text: string): void {
   if (text === "") {
@@ -505,37 +518,28 @@ function appendTextSpan(out: SwarmPostSpan[], text: string): void {
  * Split a swarm board post into plain text, `@mention` (with `isYou`), and `#seq` reference runs.
  * Mirrors Alma's boundary rules: emails (`a@b.com`), paths (`/@foo`), entities (`&#38;`), and
  * identifiers (`foo#1`, `##1`) stay plain text; trailing `-`/`_` are trimmed from mentions.
+ * Leading `[done]`/`[stall]` kind markers are stripped at most once from the tag position only.
  */
 export function tokenizePostText(
   text: string,
   options?: { stripKindTags?: boolean },
 ): SwarmPostSpan[] {
   const stripKindTags = options?.stripKindTags ?? true;
+  const source = stripKindTags ? stripLeadingKindTag(text) : text;
   const out: SwarmPostSpan[] = [];
   let cursor = 0;
 
   POST_TOKEN_RE.lastIndex = 0;
   for (
-    let match = POST_TOKEN_RE.exec(text);
+    let match = POST_TOKEN_RE.exec(source);
     match !== null;
-    match = POST_TOKEN_RE.exec(text)
+    match = POST_TOKEN_RE.exec(source)
   ) {
     const start = match.index;
     const raw = match[0];
     const end = start + raw.length;
-    const lower = raw.toLowerCase();
 
-    if (lower === "[done]" || lower === "[stall]") {
-      if (!stripKindTags) {
-        continue;
-      }
-      appendTextSpan(out, text.slice(cursor, start));
-      cursor = text[end] === " " ? end + 1 : end;
-      POST_TOKEN_RE.lastIndex = cursor;
-      continue;
-    }
-
-    const before = start > 0 ? (text[start - 1] ?? "") : "";
+    const before = start > 0 ? (source[start - 1] ?? "") : "";
     if (raw.startsWith("@")) {
       if (before !== "" && MENTION_BOUNDARY_RE.test(before)) {
         continue;
@@ -544,7 +548,7 @@ export function tokenizePostText(
       if (trimmed === "@" || trimmed === "@#") {
         continue;
       }
-      appendTextSpan(out, text.slice(cursor, start));
+      appendTextSpan(out, source.slice(cursor, start));
       out.push({
         kind: "mention",
         text: trimmed,
@@ -556,7 +560,7 @@ export function tokenizePostText(
     }
 
     if (raw.startsWith("#")) {
-      const after = end < text.length ? (text[end] ?? "") : "";
+      const after = end < source.length ? (source[end] ?? "") : "";
       if (
         (before !== "" && REF_BEFORE_RE.test(before)) ||
         (after !== "" && REF_AFTER_RE.test(after))
@@ -567,14 +571,14 @@ export function tokenizePostText(
       if (!Number.isSafeInteger(seq) || seq <= 0) {
         continue;
       }
-      appendTextSpan(out, text.slice(cursor, start));
+      appendTextSpan(out, source.slice(cursor, start));
       out.push({ kind: "ref", text: raw, seq });
       cursor = end;
     }
   }
 
-  if (cursor < text.length) {
-    appendTextSpan(out, text.slice(cursor));
+  if (cursor < source.length) {
+    appendTextSpan(out, source.slice(cursor));
   }
   return out;
 }
@@ -674,10 +678,16 @@ export function createConversationSwarm(
   let lastSwarmId = "";
   let lastSeenSeq = 0;
   let lastSummaryMark = "";
+  let empty = false;
+  let pendingRefresh = false;
   let inFlight = false;
   let queued = false;
   let queuedForce = false;
   let pollTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+
+  function isForegroundNow(): boolean {
+    return untracked(lifecycle) === "active" && untracked(active);
+  }
 
   function stopPoll(): void {
     if (pollTimer !== undefined) {
@@ -693,6 +703,8 @@ export function createConversationSwarm(
     lastSwarmId = "";
     lastSeenSeq = 0;
     lastSummaryMark = "";
+    empty = false;
+    pendingRefresh = false;
     inFlight = false;
     queued = false;
     queuedForce = false;
@@ -745,6 +757,7 @@ export function createConversationSwarm(
     inFlight = true;
     const token = generation;
     const requestEtag = force ? "" : etag;
+    let receivedEmpty = false;
     try {
       const result = await host.call("swarms", "get", {
         conversationId: cid,
@@ -754,8 +767,11 @@ export function createConversationSwarm(
         return;
       }
       if (isUnchangedResult(result)) {
+        empty = false;
         etag = result.etag;
       } else if (isEmptySwarmResult(result)) {
+        receivedEmpty = true;
+        empty = true;
         etag = "";
         lastSwarmId = "";
         lastSeenSeq = 0;
@@ -764,6 +780,7 @@ export function createConversationSwarm(
         panelOpen.set(false);
         stopPoll();
       } else {
+        empty = false;
         applySnapshot(result);
       }
     } catch (error) {
@@ -776,8 +793,9 @@ export function createConversationSwarm(
           const nextForce = queuedForce;
           queued = false;
           queuedForce = false;
+          empty = false;
           void runFetch(nextForce);
-        } else {
+        } else if (!receivedEmpty && !empty) {
           armPollIfNeeded();
         }
       }
@@ -785,13 +803,16 @@ export function createConversationSwarm(
   }
 
   function shouldPoll(): boolean {
+    if (empty) {
+      return false;
+    }
     if (!untracked(enabled) || untracked(host.status) !== "open") {
       return false;
     }
     if (untracked(conversationId) === "") {
       return false;
     }
-    if (untracked(lifecycle) !== "active" || !untracked(active)) {
+    if (!isForegroundNow()) {
       return false;
     }
     return untracked(summary) !== undefined || untracked(snapshot) !== null;
@@ -813,6 +834,8 @@ export function createConversationSwarm(
   }
 
   function refreshNow(force = false): void {
+    empty = false;
+    pendingRefresh = false;
     void runFetch(force);
   }
 
@@ -848,6 +871,8 @@ export function createConversationSwarm(
       stopPoll();
       etag = "";
       lastSummaryMark = "";
+      empty = false;
+      pendingRefresh = false;
       inFlight = false;
       queued = false;
       queuedForce = false;
@@ -861,15 +886,25 @@ export function createConversationSwarm(
     const mark = currentSummary
       ? `${currentSummary.id}:${String(currentSummary.updatedAt)}:${String(currentSummary.asks.length)}:${String(currentSummary.counts.working)}:${String(currentSummary.counts.done)}`
       : "";
+    if (pendingRefresh) {
+      pendingRefresh = false;
+      empty = false;
+      lastSummaryMark = mark;
+      void runFetch(false);
+      return;
+    }
     if (currentSummary !== undefined) {
       if (mark !== lastSummaryMark) {
+        empty = false;
         lastSummaryMark = mark;
         void runFetch(false);
-      } else if (pollTimer === undefined && !inFlight) {
+      } else if (!empty && pollTimer === undefined && !inFlight) {
         armPollIfNeeded();
       }
       return;
     }
+    lastSummaryMark = "";
+    empty = false;
     if (untracked(snapshot) !== null) {
       void runFetch(false);
       return;
@@ -896,6 +931,11 @@ export function createConversationSwarm(
         (currentSwarmId !== undefined && parsed.swarmId === currentSwarmId) ||
         (cid !== "" && parsed.conversationIds.includes(cid))
       ) {
+        empty = false;
+        if (!isForegroundNow()) {
+          pendingRefresh = true;
+          return;
+        }
         refreshNow(false);
       }
     });

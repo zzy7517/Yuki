@@ -839,6 +839,12 @@ export function registerConversationWire({
   offs.push(
     op(wire, "conversations", "switchProjectAgent", async (args) => {
       const id = editableChat(args.string("conversationId"));
+      if (swarms?.isSwarmConversation(id) === true) {
+        throw new Refusal(
+          "swarm_active",
+          "Cannot switch agent while this conversation belongs to an active swarm.",
+        );
+      }
       const previous = args.string("previousAgentId");
       const agentId = args.string("agentId");
       const draft = drafts.get(id);

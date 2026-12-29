@@ -13,12 +13,16 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type {
+  PathFlavor,
   SwarmMemberRole,
   SwarmPlanThread,
   SwarmPlanView,
@@ -32,16 +36,19 @@ import {
   parseJson,
 } from "@yuki/json";
 import { DEFAULT_SWARM_TITLE, MAIN_CHANNEL } from "./core";
-import type {
-  SwarmChannelRecord,
-  SwarmDoneRecord,
-  SwarmMemberRecord,
-  SwarmMonitorState,
-  SwarmPostRecord,
-  SwarmStateRecord,
+import {
+  SwarmError,
+  type SwarmChannelRecord,
+  type SwarmDoneRecord,
+  type SwarmMemberRecord,
+  type SwarmMonitorState,
+  type SwarmPostRecord,
+  type SwarmStateRecord,
 } from "./types";
 import { trimJS } from "./utf16";
 
+const SWARM_ID_RE = /^sw_[0-9a-f]{10}$/u;
+const TILDE_PREFIX_RE = /^~(?=$|[\\/])/u;
 const MEMBER_ROLES: readonly SwarmMemberRole[] = ["coordinator", "worker"];
 const POST_KINDS: readonly SwarmPostKind[] = [
   "brief",
@@ -57,6 +64,154 @@ export interface LoadedSwarm {
   readonly state: SwarmStateRecord;
   readonly posts: SwarmPostRecord[];
   readonly plan: SwarmPlanView | null;
+}
+
+/** Whether `id` matches Alma's `"sw_" + 10 lowercase hex chars` format. */
+export function isValidSwarmId(id: string): boolean {
+  return SWARM_ID_RE.test(id);
+}
+
+/** Normalize a path for containment comparisons according to `flavor`. */
+export function normalizePathForCompare(
+  target: string,
+  flavor: PathFlavor,
+): string {
+  const mod = flavor === "win32" ? path.win32 : path.posix;
+  const normalized = mod.resolve(target);
+  return flavor === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+/** Resolve a relative path against an absolute anchor using `flavor` rules. */
+export function resolvePathAgainst(
+  anchor: string,
+  relativePath: string,
+  flavor: PathFlavor,
+): string {
+  const mod = flavor === "win32" ? path.win32 : path.posix;
+  return mod.resolve(anchor, relativePath);
+}
+
+/** True when `candidate` equals `root` or lies strictly inside `root`'s directory subtree. */
+export function isPathWithin(
+  candidate: string,
+  root: string,
+  flavor: PathFlavor,
+): boolean {
+  const mod = flavor === "win32" ? path.win32 : path.posix;
+  const normCandidate = normalizePathForCompare(candidate, flavor);
+  const normRoot = normalizePathForCompare(root, flavor);
+  const rel = mod.relative(normRoot, normCandidate);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${mod.sep}`) && !mod.isAbsolute(rel))
+  );
+}
+
+function tryRealpathSync(target: string): string | undefined {
+  try {
+    return realpathSync(target);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Validate and canonicalize an explicit `cwd` on the primary (local) machine. */
+export function validateLocalCwd(input: {
+  readonly rawCwd: string;
+  readonly dataDir: string;
+  readonly allowedRoots: readonly string[];
+  readonly anchorCwd: string | null;
+}): string {
+  if (input.rawCwd.includes("\0")) {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory contains invalid characters",
+    );
+  }
+  const trimmed = input.rawCwd.trim();
+  if (trimmed === "") {
+    throw new SwarmError(403, "bad_cwd", "working directory cannot be empty");
+  }
+
+  const expanded = TILDE_PREFIX_RE.test(trimmed)
+    ? trimmed.replace(TILDE_PREFIX_RE, () => os.homedir())
+    : trimmed;
+
+  let resolved = "";
+  if (path.isAbsolute(expanded)) {
+    resolved = path.resolve(expanded);
+  } else if (
+    input.anchorCwd !== null &&
+    input.anchorCwd !== "" &&
+    path.isAbsolute(input.anchorCwd)
+  ) {
+    resolved = path.resolve(input.anchorCwd, expanded);
+  } else {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory must be an absolute path",
+    );
+  }
+
+  const canonical = tryRealpathSync(resolved);
+  if (canonical === undefined) {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory must be an existing directory",
+    );
+  }
+  let isDir = false;
+  try {
+    isDir = statSync(canonical).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory must be an existing directory",
+    );
+  }
+
+  const flavor: PathFlavor = path.sep === "\\" ? "win32" : "posix";
+  const resolvedDataDir = path.resolve(input.dataDir);
+  const canonicalDataDir = tryRealpathSync(resolvedDataDir) ?? resolvedDataDir;
+  if (
+    isPathWithin(canonical, canonicalDataDir, flavor) ||
+    isPathWithin(canonical, resolvedDataDir, flavor)
+  ) {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory cannot be inside the host data directory",
+    );
+  }
+
+  let allowed = false;
+  for (const rawRoot of input.allowedRoots) {
+    const cleanRoot = rawRoot.trim();
+    if (cleanRoot === "" || cleanRoot.includes("\0")) {
+      continue;
+    }
+    const resolvedRoot = path.resolve(cleanRoot);
+    const canonicalRoot = tryRealpathSync(resolvedRoot) ?? resolvedRoot;
+    if (isPathWithin(canonical, canonicalRoot, flavor)) {
+      allowed = true;
+      break;
+    }
+  }
+  if (!allowed) {
+    throw new SwarmError(
+      403,
+      "bad_cwd",
+      "working directory must stay inside the swarm's allowed project directories",
+    );
+  }
+  return canonical;
 }
 
 /** Generate a Swarm ID matching Alma's `"sw_" + 10 lowercase hex chars`. */
@@ -212,7 +367,7 @@ function decodeState(raw: unknown): SwarmStateRecord | undefined {
     return undefined;
   }
   const id = typeof raw.id === "string" ? raw.id : "";
-  if (id === "" || !isRecord(raw.members)) {
+  if (!SWARM_ID_RE.test(id) || !isRecord(raw.members)) {
     return undefined;
   }
   const members = new Map<string, SwarmMemberRecord>();
@@ -441,6 +596,13 @@ export class SwarmStore {
   }
 
   swarmDir(swarmId: string): string {
+    if (!SWARM_ID_RE.test(swarmId)) {
+      throw new SwarmError(
+        400,
+        "bad_swarm_id",
+        `invalid swarm id "${swarmId}"`,
+      );
+    }
     return path.join(this.#rootDir, swarmId);
   }
 
@@ -472,7 +634,7 @@ export class SwarmStore {
     let entries: string[] = [];
     try {
       entries = readdirSync(this.#rootDir)
-        .filter((entry) => entry.startsWith("sw_"))
+        .filter((entry) => SWARM_ID_RE.test(entry))
         .toSorted();
     } catch (error: unknown) {
       this.#warn(
@@ -492,6 +654,12 @@ export class SwarmStore {
   }
 
   #loadOne(dir: string): LoadedSwarm | undefined {
+    const dirName = path.basename(dir);
+    if (!SWARM_ID_RE.test(dirName)) {
+      this.#warn(`swarms: skipping invalid swarm directory ${dir}`);
+      return undefined;
+    }
+
     const statePath = path.join(dir, "swarm.json");
     let stateRaw = "";
     try {
@@ -514,7 +682,11 @@ export class SwarmStore {
     }
 
     const state = decodeState(parsedState);
-    if (state === undefined) {
+    if (
+      state === undefined ||
+      !SWARM_ID_RE.test(state.id) ||
+      state.id !== dirName
+    ) {
       this.#warn(`swarms: skipping invalid swarm state in ${statePath}`);
       return undefined;
     }

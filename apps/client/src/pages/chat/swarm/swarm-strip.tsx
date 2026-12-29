@@ -175,7 +175,7 @@ export function SwarmStrip(props: SwarmStripProps): JSX.Element {
                 weight={weight.strong}
                 tone="ink"
                 lines={1}
-                style={{ flexShrink: 0 }}
+                style={{ flexShrink: 1, minWidth: 0 }}
               >
                 {swarmDisplayTitle(snapshot())}
               </Label>

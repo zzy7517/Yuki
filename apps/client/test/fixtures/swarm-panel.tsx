@@ -146,7 +146,10 @@ const conversations: ConversationSummary[] = [
   },
 ];
 
-function makeInitialSnapshot(withAsks: boolean): SwarmSnapshotView {
+function makeInitialSnapshot(
+  withAsks: boolean,
+  titleOverride?: string,
+): SwarmSnapshotView {
   const posts: SwarmPostView[] = [
     {
       seq: 50,
@@ -209,7 +212,10 @@ function makeInitialSnapshot(withAsks: boolean): SwarmSnapshotView {
     me: "coordinator",
     swarm: {
       id: "sw-site",
-      title: "Auth hardening",
+      title:
+        titleOverride !== undefined && titleOverride !== ""
+          ? titleOverride
+          : "Auth hardening",
       coordinatorConversationId: "conv-coord",
       createdAt: minutes(20),
       updatedAt: minutes(2),
@@ -481,12 +487,13 @@ function makeDeliveryMessages(): MessageView[] {
 function SwarmShell(props: {
   host: ReturnType<typeof createHost>;
   phone: boolean;
+  active: () => boolean;
   onOpenConversation: (id: string) => void;
 }) {
   const swarm = createConversationSwarm({
     host: props.host,
     conversationId: () => "conv-coord",
-    active: () => true,
+    active: props.active,
   });
   return (
     <View style={{ flex: 1, justifyContent: "flex-end" }}>
@@ -563,8 +570,9 @@ function SlashGuardInner(props: { label: string; text: () => string }) {
 function SwarmPanelFixture(props: {
   resolvedLayout: Layout;
   scenario: string;
+  title?: string;
 }) {
-  const { resolvedLayout, scenario } = props;
+  const { resolvedLayout, scenario, title } = props;
   const legacy = scenario === "legacy";
   const readOnly = scenario === "readonly";
   const noAsks = scenario === "no-asks";
@@ -629,7 +637,8 @@ function SwarmPanelFixture(props: {
   const calls = signal<string[]>([]);
   const openedChat = signal("");
   const mounted = signal(true);
-  let snapshotState = makeInitialSnapshot(!noAsks);
+  const active = signal(true);
+  let snapshotState = makeInitialSnapshot(!noAsks, title);
   let socketEvents: SocketEvents | undefined = undefined;
   let unchangedMode = false;
   let failPost = false;
@@ -897,6 +906,12 @@ function SwarmPanelFixture(props: {
                   }}
                 />
                 <Button
+                  label="Toggle active"
+                  onPress={() => {
+                    active.set(!active());
+                  }}
+                />
+                <Button
                   label="Unmount strip"
                   onPress={() => {
                     mounted.set(false);
@@ -908,6 +923,7 @@ function SwarmPanelFixture(props: {
                 <SwarmShell
                   host={host}
                   phone={resolvedLayout === "phone"}
+                  active={active}
                   onOpenConversation={(id) => {
                     openedChat.set(id);
                   }}
@@ -922,9 +938,10 @@ function SwarmPanelFixture(props: {
   );
 }
 
-const [storedLayout, storedScenario] = await Promise.all([
+const [storedLayout, storedScenario, storedTitle] = await Promise.all([
   Storage.getItem("layout"),
   Storage.getItem("scenario"),
+  Storage.getItem("title"),
 ]);
 const resolvedLayout: Layout =
   storedLayout === "phone" || storedLayout === "tablet"
@@ -932,5 +949,11 @@ const resolvedLayout: Layout =
     : "desktop";
 const scenario = storedScenario ?? "full";
 mount(() => (
-  <SwarmPanelFixture resolvedLayout={resolvedLayout} scenario={scenario} />
+  <SwarmPanelFixture
+    resolvedLayout={resolvedLayout}
+    scenario={scenario}
+    {...(storedTitle !== null && storedTitle !== ""
+      ? { title: storedTitle }
+      : {})}
+  />
 ));

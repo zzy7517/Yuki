@@ -2,6 +2,10 @@
 export {
   SetsunaSwarmAdapter,
   type SetsunaSwarmAdapterDeps,
+  type SwarmAdapterMachine,
+  type SwarmAdapterMachineOf,
+  type SwarmAdapterPlaceOp,
+  type SwarmResolveCwdInput,
 } from "./adapter";
 export {
   briefText,
@@ -58,7 +62,16 @@ export {
   type MemberBriefFormatInput,
 } from "./prompts";
 export { SwarmService } from "./service";
-export { newSwarmId, SwarmStore, type LoadedSwarm } from "./store";
+export {
+  isPathWithin,
+  isValidSwarmId,
+  newSwarmId,
+  normalizePathForCompare,
+  resolvePathAgainst,
+  SwarmStore,
+  validateLocalCwd,
+  type LoadedSwarm,
+} from "./store";
 export { swarmTools, type SwarmToolCaller } from "./tools";
 export {
   SwarmError,

@@ -264,7 +264,7 @@ describe("describeConversation().canSwarm eligibility matrix", () => {
     expect(policy.canSwarm).toBe(false);
   });
 
-  it("denies archived chats and non-group chats", () => {
+  it("denies archived chats, archived projects, and non-group chats", () => {
     expect(
       describeConversation(
         {
@@ -275,6 +275,32 @@ describe("describeConversation().canSwarm eligibility matrix", () => {
           archived: true,
         },
         { kind: "project" },
+      ).canSwarm,
+    ).toBe(false);
+
+    expect(
+      describeConversation(
+        {
+          id: "conv-archived-project",
+          scope: "project",
+          kind: "group",
+          directAgentId: "agent-1",
+          archived: false,
+        },
+        { kind: "project", archived: true },
+      ).canSwarm,
+    ).toBe(false);
+
+    expect(
+      describeConversation(
+        {
+          id: "conv-archived-home-project",
+          scope: "free",
+          kind: "group",
+          stewardId: "agent-1",
+          archived: false,
+        },
+        { kind: "agent_home", archived: true },
       ).canSwarm,
     ).toBe(false);
 
@@ -463,6 +489,16 @@ describe("describeConversation().canSwarm eligibility matrix", () => {
       }),
     ).toBe(false);
 
+    // Archived project is refused even when the conversation itself is unarchived.
+    expect(
+      canSwarmConversation({
+        conversation: directProjectChat,
+        project: { kind: "project", archived: true },
+        agentOf,
+        store,
+      }),
+    ).toBe(false);
+
     // Unbound agent_home free chat with ordinary agent succeeds.
     expect(
       canSwarmConversation({
@@ -518,40 +554,28 @@ describe("slash.ts swarm hooks", () => {
     expect(runtimeSlash("/review diff")).toBe("/review diff");
   });
 
-  it("advertises /swarm in slashCatalog ahead of runtime commands only when enabled", () => {
-    const enabled = slashCatalog(
+  it("filters reserved /swarm collisions out of slashCatalog while keeping SWARM_SLASH_ENTRY intact", () => {
+    expect(SWARM_SLASH_ENTRY).toEqual({
+      name: "swarm",
+      description: "Start or coordinate a multi-agent swarm on a shared board",
+      argumentHint: "<goal>",
+    });
+
+    const catalog = slashCatalog(
       [
         { name: "compact", description: "Compact context" },
         { name: "swarm", description: "CLI swarm collision" },
       ],
       [{ name: "swarm", description: "Skill collision", userInvocable: true }],
-      [{ name: "review", description: "Host plugin review" }],
-      { canSwarm: true },
+      [
+        { name: "swarm", description: "Plugin swarm collision" },
+        { name: "review", description: "Host plugin review" },
+      ],
     );
-    expect(enabled).toEqual([
-      SWARM_SLASH_ENTRY,
+    expect(catalog).toEqual([
       { name: "review", description: "Host plugin review" },
       { name: "compact", description: "Compact context" },
     ]);
-
-    const disabledDefault = slashCatalog(
-      [
-        { name: "compact", description: "Compact context" },
-        { name: "swarm", description: "CLI swarm collision" },
-      ],
-      [{ name: "swarm", description: "Skill collision", userInvocable: true }],
-    );
-    expect(disabledDefault).toEqual([
-      { name: "compact", description: "Compact context" },
-    ]);
-
-    const disabledExplicit = slashCatalog(
-      [{ name: "swarm", description: "CLI swarm collision" }],
-      [],
-      [],
-      { canSwarm: false },
-    );
-    expect(disabledExplicit).toEqual([]);
   });
 });
 

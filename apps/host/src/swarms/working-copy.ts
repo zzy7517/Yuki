@@ -10,8 +10,8 @@ import type {
   MachinePlaceResults,
   SwarmWorkspaceStrategy,
 } from "@yuki/client-contracts";
-import { mkdir } from "node:fs/promises";
-import { join, posix, sep } from "node:path";
+import { mkdir, realpath } from "node:fs/promises";
+import { join, normalize, posix, resolve, sep, win32 } from "node:path";
 import type { Machine } from "../machine-work";
 import { SwarmError, type SwarmWorkingCopyResult } from "./types";
 
@@ -127,6 +127,41 @@ function isSafePathSegment(value: string): boolean {
 function normalizeGitRoot(raw: string, flavor: "posix" | "win32"): string {
   const trimmed = raw.replace(/[\r\n]+$/u, "");
   return flavor === "win32" ? trimmed.replaceAll("/", "\\") : trimmed;
+}
+
+function normalizeComparablePath(
+  raw: string,
+  flavor: "posix" | "win32",
+): string {
+  const trimmed = raw.replace(/[\r\n]+$/u, "");
+  if (flavor === "win32") {
+    const normalized = win32.normalize(trimmed.replaceAll("/", "\\"));
+    const stripped =
+      normalized.length > 3 && normalized.endsWith("\\")
+        ? normalized.replace(/\\+$/u, "")
+        : normalized;
+    return stripped.toLowerCase();
+  }
+  const normalized = posix.normalize(trimmed);
+  return normalized.length > 1 ? normalized.replace(/\/+$/u, "") : normalized;
+}
+
+async function canonicalizeComparablePath(
+  raw: string,
+  isPrimary: boolean,
+  flavor: "posix" | "win32",
+): Promise<string> {
+  const normalizedInput = normalizeGitRoot(raw, flavor);
+  if (!isPrimary) {
+    return normalizeComparablePath(normalizedInput, "posix");
+  }
+  const resolved = resolve(normalizedInput);
+  try {
+    const real = await realpath(resolved);
+    return normalizeComparablePath(real, flavor);
+  } catch {
+    return normalizeComparablePath(normalize(resolved), flavor);
+  }
 }
 
 function parseRepoPrefix(raw: string): string[] {
@@ -279,10 +314,9 @@ export async function prepareSwarmWorkingCopy(
     );
   }
 
-  const repoRoot = normalizeGitRoot(
-    topReply.stdout,
-    isPrimary && sep === "\\" ? "win32" : "posix",
-  );
+  const pathFlavor: "posix" | "win32" =
+    isPrimary && sep === "\\" ? "win32" : "posix";
+  const repoRoot = normalizeGitRoot(topReply.stdout, pathFlavor);
   if (repoRoot === "") {
     throw new SwarmWorkingCopyError(
       400,
@@ -348,26 +382,71 @@ export async function prepareSwarmWorkingCopy(
       : posix.join(dest, ...relSegments);
   }
 
-  // Reuse an existing checkout directory without overwriting or recreating it.
-  const existingReply = await machine.git(
-    ["symbolic-ref", "--short", "HEAD"],
+  // Reuse an existing checkout directory only when it is itself a git work tree root with a valid
+  // HEAD, avoiding false positives inside enclosing repositories and supporting detached HEADs.
+  const existingTopReply = await machine.git(
+    ["rev-parse", "--show-toplevel"],
     dest,
-    "swarm existing branch",
+    "swarm existing root",
     SWARM_GIT_PROBE_TIMEOUT_MS,
   );
-  if (existingReply.ok) {
-    const actualBranch = existingReply.stdout.trim();
-    return {
-      cwd: effectiveCwd,
-      workdir: effectiveCwd,
-      ...(actualBranch !== "" ? { branch: actualBranch } : {}),
-      promptBranch: swarmPromptBranch(
-        actualBranch,
-        input.swarmId,
-        input.memberName,
+  if (existingTopReply.ok && existingTopReply.stdout.trim() !== "") {
+    const [existingRoot, expectedRoot] = await Promise.all([
+      canonicalizeComparablePath(
+        existingTopReply.stdout,
+        isPrimary,
+        pathFlavor,
       ),
-    };
+      canonicalizeComparablePath(dest, isPrimary, pathFlavor),
+    ]);
+    if (existingRoot === expectedRoot) {
+      const existingHeadReply = await machine.git(
+        ["rev-parse", "--verify", "HEAD"],
+        dest,
+        "swarm existing head",
+        SWARM_GIT_PROBE_TIMEOUT_MS,
+      );
+      if (existingHeadReply.ok) {
+        const existingBranchReply = await machine.git(
+          ["symbolic-ref", "--short", "HEAD"],
+          dest,
+          "swarm existing branch",
+          SWARM_GIT_PROBE_TIMEOUT_MS,
+        );
+        const actualBranch = existingBranchReply.ok
+          ? existingBranchReply.stdout.trim()
+          : "";
+        return {
+          cwd: effectiveCwd,
+          workdir: effectiveCwd,
+          ...(actualBranch !== "" ? { branch: actualBranch } : {}),
+          promptBranch: swarmPromptBranch(
+            actualBranch,
+            input.swarmId,
+            input.memberName,
+          ),
+        };
+      }
+    }
   }
+
+  const { generated } = swarmBranchNames(input.swarmId, input.memberName);
+  const branchHook = input.branchPrefix ?? deps.branchPrefix;
+  const rawCustomized =
+    branchHook !== undefined ? branchHook(repoRoot, generated) : "";
+  const branch = rawCustomized !== "" ? rawCustomized : generated;
+  if (branch.startsWith("-") || /[\s\0]/u.test(branch)) {
+    throw new SwarmWorkingCopyError(
+      400,
+      "git_failed",
+      `invalid swarm branch name: ${branch}`,
+    );
+  }
+  const promptBranch = swarmPromptBranch(
+    branch,
+    input.swarmId,
+    input.memberName,
+  );
 
   if (isPrimary) {
     try {
@@ -388,20 +467,9 @@ export async function prepareSwarmWorkingCopy(
     ]);
   }
 
-  const { generated } = swarmBranchNames(input.swarmId, input.memberName);
-  const branchHook = input.branchPrefix ?? deps.branchPrefix;
-  const customized =
-    branchHook !== undefined ? branchHook(repoRoot, generated).trim() : "";
-  const branch = customized !== "" ? customized : generated;
-  const promptBranch = swarmPromptBranch(
-    branch,
-    input.swarmId,
-    input.memberName,
-  );
-
   if (workspace === "share") {
     const addReply = await machine.git(
-      ["worktree", "add", "-b", branch, dest, "HEAD"],
+      ["worktree", "add", "-b", branch, "--", dest, "HEAD"],
       repoRoot,
       "swarm worktree add",
       SWARM_GIT_CREATE_TIMEOUT_MS,
@@ -416,7 +484,7 @@ export async function prepareSwarmWorkingCopy(
     const cleanup = async (): Promise<void> => {
       try {
         await machine.git(
-          ["worktree", "remove", "--force", dest],
+          ["worktree", "remove", "--force", "--", dest],
           repoRoot,
           "swarm worktree remove",
           SWARM_GIT_CREATE_TIMEOUT_MS,
@@ -426,7 +494,7 @@ export async function prepareSwarmWorkingCopy(
       }
       try {
         await machine.git(
-          ["branch", "-D", branch],
+          ["branch", "-D", "--", branch],
           repoRoot,
           "swarm worktree branch delete",
           SWARM_GIT_CREATE_TIMEOUT_MS,
@@ -446,7 +514,7 @@ export async function prepareSwarmWorkingCopy(
 
   // `workspace === "branch"`: independent local clone without hardlinks + new branch.
   const cloneReply = await machine.git(
-    ["clone", "--local", "--no-hardlinks", repoRoot, dest],
+    ["clone", "--local", "--no-hardlinks", "--", repoRoot, dest],
     workParent,
     "swarm clone",
     SWARM_GIT_CREATE_TIMEOUT_MS,

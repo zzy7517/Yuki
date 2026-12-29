@@ -2,7 +2,12 @@
  * Setsuna runtime adapter bridging `SwarmService` to Setsuna's conversations,
  * `Engine`, `Agents`, `RuntimeBindings`, `Sessions`, `Projects`, and working copies.
  */
-import { isAgentRuntime, type AgentFields } from "@yuki/client-contracts";
+import {
+  isAgentRuntime,
+  type AgentFields,
+  type MachinePlaceOp,
+  type MachinePlaceResults,
+} from "@yuki/client-contracts";
 import { isList, isRecord } from "@yuki/json";
 import { scopedModel, type AgentSnapshot, type Agents } from "../agents";
 import {
@@ -24,6 +29,12 @@ import {
 } from "../projects";
 import { resolveAssignee } from "../tasks/assignee";
 import {
+  isPathWithin,
+  normalizePathForCompare,
+  resolvePathAgainst,
+  validateLocalCwd,
+} from "./store";
+import {
   SwarmError,
   type SwarmBlockedKind,
   type SwarmConversationInspection,
@@ -35,18 +46,56 @@ import {
   type SwarmWorkingCopyInput,
   type SwarmWorkingCopyResult,
 } from "./types";
-import { clipLine } from "./utf16";
 import {
   prepareSwarmWorkingCopy,
   type SwarmBranchPrefixHook,
-  type SwarmWorkingCopyMachineOf,
+  type SwarmWorkingCopyMachine,
 } from "./working-copy";
 
 const ACTIVITY_MAX_UNITS = 200;
+const WS_RUN_RE = /\s+/gu;
+const ABORT_FAILURE_CODES = new Set([
+  "aborted",
+  "stopped",
+  "cancelled",
+  "canceled",
+  "user_stopped",
+  "user_aborted",
+]);
 const QUOTA_FAILURE_RE =
   /quota|rate[_\s-]?limit|usage[_\s-]?limit|billing|insufficient[_\s-]?credit/iu;
 const DISCONNECTED_FAILURE_RE =
   /runtime[_\s-]?exited|disconnected|unavailable|machine[_\s-]?offline|not[_\s-]?logged[_\s-]?in|auth/iu;
+
+export type SwarmAdapterPlaceOp = Extract<
+  MachinePlaceOp,
+  { op: "mkdir" | "resolve" }
+>;
+
+export interface SwarmAdapterMachine extends SwarmWorkingCopyMachine {
+  readonly place: {
+    (
+      op: Extract<MachinePlaceOp, { op: "mkdir" }>,
+    ): Promise<MachinePlaceResults["mkdir"]>;
+    (
+      op: Extract<MachinePlaceOp, { op: "resolve" }>,
+    ): Promise<MachinePlaceResults["resolve"]>;
+  };
+  readonly directoryAt: (
+    raw: string,
+  ) => Promise<{ path: string; repository: boolean }>;
+}
+
+export type SwarmAdapterMachineOf = (machineId: string) => SwarmAdapterMachine;
+
+export interface SwarmResolveCwdInput {
+  readonly rawCwd: string;
+  readonly machineId: string;
+  readonly conversationId: string;
+  readonly projectId: string | null;
+  readonly swarmCwd: string | null;
+  readonly anchorCwd: string | null;
+}
 
 export interface SetsunaSwarmAdapterDeps {
   readonly dataDir: string;
@@ -85,7 +134,7 @@ export interface SetsunaSwarmAdapterDeps {
   readonly bindings: {
     resolve(input: Partial<AgentFields>): Promise<{ readonly id: string }>;
   };
-  readonly machineOf: SwarmWorkingCopyMachineOf;
+  readonly machineOf: SwarmAdapterMachineOf;
   readonly globalLeader?:
     | (() => {
         readonly conversationId: string;
@@ -102,6 +151,59 @@ export interface SetsunaSwarmAdapterDeps {
   readonly onConversationChanged?:
     | ((conversationIds: readonly string[]) => void)
     | undefined;
+}
+
+function clipActivity(raw: string): string {
+  const collapsed = raw.replaceAll(WS_RUN_RE, " ").trim();
+  if (collapsed.length <= ACTIVITY_MAX_UNITS) {
+    return collapsed;
+  }
+  const budget = ACTIVITY_MAX_UNITS - 1;
+  let end = 0;
+  while (end < collapsed.length) {
+    const cp = collapsed.codePointAt(end);
+    if (cp === undefined) {
+      break;
+    }
+    const width = cp >= 0x1_00_00 ? 2 : 1;
+    if (end + width > budget) {
+      break;
+    }
+    end += width;
+  }
+  return `${collapsed.slice(0, end)}…`;
+}
+
+function requireScopedModel(agent: AgentSnapshot, rawModel: string): string {
+  const scoped = normalizeScopedModel(agent.runtime, rawModel);
+  let validated: string | undefined = undefined;
+  try {
+    validated = scopedModel(agent, scoped);
+  } catch (error: unknown) {
+    if (error instanceof SwarmError) {
+      throw error;
+    }
+    throw new SwarmError(
+      400,
+      "bad_model",
+      error instanceof Error ? error.message : "invalid model name",
+    );
+  }
+  if (validated === undefined) {
+    throw new SwarmError(400, "bad_model", "invalid model name");
+  }
+  return validated;
+}
+
+function tryScopedModel(
+  agent: AgentSnapshot,
+  rawModel: string,
+): string | undefined {
+  try {
+    return scopedModel(agent, normalizeScopedModel(agent.runtime, rawModel));
+  } catch {
+    return undefined;
+  }
 }
 
 function stripRuntimePrefix(
@@ -128,7 +230,7 @@ function extractActivityFromEntry(entry: unknown): string | null {
   for (const key of ["title", "label", "tool", "name", "summary"]) {
     const value = entry[key];
     if (typeof value === "string" && value.trim() !== "") {
-      return clipLine(value, ACTIVITY_MAX_UNITS);
+      return clipActivity(value);
     }
   }
   return null;
@@ -158,7 +260,7 @@ function extractRowActivity(row: MessageRecord): string | null {
       .filter((line) => line !== "");
     const tail = lines.at(-1);
     if (tail !== undefined && tail !== "") {
-      return clipLine(tail, ACTIVITY_MAX_UNITS);
+      return clipActivity(tail);
     }
   }
   return null;
@@ -168,17 +270,25 @@ function classifyFailureBlockedKind(
   row: MessageRecord,
   hasActiveSession: boolean,
 ): SwarmBlockedKind | undefined {
-  const rawCode = typeof row.data.code === "string" ? row.data.code : "";
-  const rawError = typeof row.data.error === "string" ? row.data.error : "";
-  const combined = `${rawCode} ${rawError} ${row.text}`;
+  const rawCode = typeof row.data.code === "string" ? row.data.code.trim() : "";
+  const normalizedCode = rawCode.toLowerCase();
+  if (normalizedCode !== "" && ABORT_FAILURE_CODES.has(normalizedCode)) {
+    return undefined;
+  }
+  const rawError =
+    typeof row.data.error === "string" ? row.data.error.trim() : "";
+  const structured = `${rawCode} ${rawError}`.trim();
+  if (structured === "") {
+    return undefined;
+  }
 
-  if (rawCode === "quota" || QUOTA_FAILURE_RE.test(combined)) {
+  if (normalizedCode === "quota" || QUOTA_FAILURE_RE.test(structured)) {
     return "usage_limit";
   }
   if (
-    rawCode === "unavailable" ||
-    rawCode === "machine_offline" ||
-    (!hasActiveSession && DISCONNECTED_FAILURE_RE.test(combined))
+    normalizedCode === "unavailable" ||
+    normalizedCode === "machine_offline" ||
+    (!hasActiveSession && DISCONNECTED_FAILURE_RE.test(structured))
   ) {
     return "disconnected";
   }
@@ -264,7 +374,9 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
     }
     const effectiveModel = stripRuntimePrefix(
       agent.runtime,
-      conv.modelOverride ?? agent.model,
+      conv.modelOverride !== undefined && conv.modelOverride !== ""
+        ? conv.modelOverride
+        : agent.model,
     );
     return {
       agentId: agent.id,
@@ -439,6 +551,14 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
 
     let targetAgent: AgentSnapshot = parentAgent;
     let applyModelOverride: string | undefined = undefined;
+    const explicitRequestedModel =
+      input.requestedModel !== undefined && input.requestedModel.trim() !== ""
+        ? input.requestedModel.trim()
+        : undefined;
+    const parentModelOverride =
+      parentConv?.modelOverride !== undefined && parentConv.modelOverride !== ""
+        ? parentConv.modelOverride
+        : undefined;
 
     if (
       input.requestedAssignee !== undefined &&
@@ -468,14 +588,14 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
         );
       }
       targetAgent = found;
-      if (
-        input.requestedModel !== undefined &&
-        input.requestedModel.trim() !== ""
-      ) {
-        applyModelOverride = scopedModel(
+      if (explicitRequestedModel !== undefined) {
+        const validated = requireScopedModel(
           targetAgent,
-          normalizeScopedModel(targetAgent.runtime, input.requestedModel),
+          explicitRequestedModel,
         );
+        if (targetAgent.model !== validated) {
+          applyModelOverride = validated;
+        }
       }
     } else if (
       input.requestedRuntime !== undefined &&
@@ -489,10 +609,19 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
           `unsupported runtime "${runtime}"`,
         );
       }
-      const scoped =
-        input.requestedModel !== undefined && input.requestedModel.trim() !== ""
-          ? normalizeScopedModel(runtime, input.requestedModel)
-          : null;
+      let scoped: string | null = null;
+      if (explicitRequestedModel !== undefined) {
+        const candidate = normalizeScopedModel(runtime, explicitRequestedModel);
+        const cut = candidate.indexOf(":");
+        if (
+          cut <= 0 ||
+          candidate.slice(0, cut) !== runtime ||
+          candidate.slice(cut + 1).trim() === ""
+        ) {
+          throw new SwarmError(400, "bad_model", "invalid model name");
+        }
+        scoped = candidate;
+      }
       const bound = await this.#deps.bindings.resolve({
         runtime,
         machineId: parentMachineId,
@@ -507,14 +636,36 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
         );
       }
       targetAgent = resolved;
-    } else if (
-      input.requestedModel !== undefined &&
-      input.requestedModel.trim() !== ""
-    ) {
-      applyModelOverride = scopedModel(
-        targetAgent,
-        normalizeScopedModel(targetAgent.runtime, input.requestedModel),
-      );
+      if (explicitRequestedModel !== undefined) {
+        const validated = requireScopedModel(
+          targetAgent,
+          explicitRequestedModel,
+        );
+        if (targetAgent.model !== validated) {
+          applyModelOverride = validated;
+        }
+      } else if (
+        runtime === parentAgent.runtime &&
+        parentModelOverride !== undefined
+      ) {
+        const inherited = tryScopedModel(targetAgent, parentModelOverride);
+        if (inherited !== undefined && targetAgent.model !== inherited) {
+          applyModelOverride = inherited;
+        }
+      }
+    } else if (explicitRequestedModel !== undefined) {
+      const validated = requireScopedModel(targetAgent, explicitRequestedModel);
+      if (
+        targetAgent.model !== validated ||
+        parentModelOverride === validated
+      ) {
+        applyModelOverride = validated;
+      }
+    } else if (parentModelOverride !== undefined) {
+      const inherited = tryScopedModel(targetAgent, parentModelOverride);
+      if (inherited !== undefined && targetAgent.model !== inherited) {
+        applyModelOverride = inherited;
+      }
     }
 
     const targetMachineId = targetAgent.machineId ?? this.#deps.primary.id;
@@ -663,11 +814,7 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
         "switching models is not supported for codex",
       );
     }
-    const scoped = normalizeScopedModel(agent.runtime, model);
-    const validated = scopedModel(agent, scoped);
-    if (validated === undefined) {
-      throw new SwarmError(400, "bad_model", "invalid model name");
-    }
+    const validated = requireScopedModel(agent, model);
 
     this.#deps.store.run(
       "UPDATE conversation SET model_override = ? WHERE id = ?",
@@ -680,6 +827,207 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
     return {
       model: stripRuntimePrefix(agent.runtime, validated) ?? model,
     };
+  }
+
+  /** Validate and canonicalize an explicit `cwd` against the swarm's allowed project roots. */
+  async resolveAllowedCwd(input: SwarmResolveCwdInput): Promise<string> {
+    if (input.rawCwd.includes("\0")) {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory contains invalid characters",
+      );
+    }
+    const allowedRoots = this.#allowedCwdRoots(input);
+    const isPrimary =
+      input.machineId === "" || input.machineId === this.#deps.primary.id;
+    if (isPrimary) {
+      return validateLocalCwd({
+        rawCwd: input.rawCwd,
+        dataDir: this.#deps.dataDir,
+        allowedRoots,
+        anchorCwd: input.anchorCwd,
+      });
+    }
+
+    const machine = this.#deps.machineOf(input.machineId);
+    const rules = await machine.rules();
+    const flavor = rules.flavor;
+    const trimmed = input.rawCwd.trim();
+    if (trimmed === "") {
+      throw new SwarmError(403, "bad_cwd", "working directory cannot be empty");
+    }
+
+    let resolved = rules.resolve(trimmed);
+    if (
+      !resolved.ok &&
+      resolved.failure.code === "not_absolute" &&
+      input.anchorCwd !== null &&
+      input.anchorCwd !== ""
+    ) {
+      const resolvedAnchor = rules.resolve(input.anchorCwd);
+      if (resolvedAnchor.ok) {
+        resolved = rules.resolve(
+          resolvePathAgainst(resolvedAnchor.path, trimmed, flavor),
+        );
+      }
+    }
+    if (!resolved.ok) {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory is not a valid path on this machine",
+      );
+    }
+
+    const remoteDataDir = rules.join(rules.home, ".yuki-remote");
+    if (isPathWithin(resolved.path, remoteDataDir, flavor)) {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory cannot be inside the host data directory",
+      );
+    }
+
+    let placeInfo: MachinePlaceResults["resolve"] | undefined = undefined;
+    try {
+      placeInfo = await machine.place({ op: "resolve", path: resolved.path });
+    } catch {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory could not be resolved on this machine",
+      );
+    }
+    if (!placeInfo.exists || !placeInfo.directory) {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory must be an existing directory",
+      );
+    }
+    const canonical = placeInfo.path;
+    if (isPathWithin(canonical, remoteDataDir, flavor)) {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory cannot be inside the host data directory",
+      );
+    }
+
+    const matchingRoots: string[] = [];
+    for (const rawRoot of allowedRoots) {
+      const normalizedRoot = rules.resolve(rawRoot);
+      if (
+        normalizedRoot.ok &&
+        isPathWithin(canonical, normalizedRoot.path, flavor)
+      ) {
+        matchingRoots.push(normalizedRoot.path);
+      }
+    }
+    if (matchingRoots.length === 0) {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory must stay inside the swarm's allowed project directories",
+      );
+    }
+
+    let candidateDir:
+      | { readonly path: string; readonly repository: boolean }
+      | undefined = undefined;
+    try {
+      candidateDir = await machine.directoryAt(canonical);
+    } catch {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory could not be verified on this machine",
+      );
+    }
+    if (isPathWithin(candidateDir.path, remoteDataDir, flavor)) {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory cannot be inside the host data directory",
+      );
+    }
+
+    let contained = false;
+    for (const root of matchingRoots) {
+      let rootDir:
+        | { readonly path: string; readonly repository: boolean }
+        | undefined = undefined;
+      try {
+        rootDir = await machine.directoryAt(root);
+      } catch {
+        rootDir = undefined;
+      }
+      if (rootDir?.repository === true && !candidateDir.repository) {
+        continue;
+      }
+      if (isPathWithin(candidateDir.path, root, flavor)) {
+        contained = true;
+        break;
+      }
+      if (
+        rootDir !== undefined &&
+        normalizePathForCompare(candidateDir.path, flavor) ===
+          normalizePathForCompare(rootDir.path, flavor)
+      ) {
+        contained = true;
+        break;
+      }
+    }
+    if (!contained) {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory must stay inside the swarm's allowed project directories",
+      );
+    }
+    return canonical;
+  }
+
+  #allowedCwdRoots(input: SwarmResolveCwdInput): string[] {
+    const roots: string[] = [];
+    const seen = new Set<string>();
+    const addRoot = (dirPath: string | null | undefined): void => {
+      if (dirPath !== null && dirPath !== undefined && dirPath.trim() !== "") {
+        const clean = dirPath.trim();
+        if (!seen.has(clean)) {
+          seen.add(clean);
+          roots.push(clean);
+        }
+      }
+    };
+
+    const conv = this.#deps.conversations.get(input.conversationId);
+    const project =
+      (input.projectId !== null
+        ? this.#deps.projects.get(input.projectId)
+        : undefined) ??
+      (conv !== undefined
+        ? this.#deps.projects.get(conv.projectId)
+        : undefined);
+    const targetMachineId =
+      input.machineId !== "" ? input.machineId : this.#deps.primary.id;
+
+    if (project !== undefined) {
+      for (const dir of this.#deps.projects.directoriesOnMachine(
+        project.id,
+        targetMachineId,
+      )) {
+        addRoot(dir.path);
+      }
+      for (const dir of effectiveDirectoriesOf(project)) {
+        if (dir.machineId === targetMachineId) {
+          addRoot(dir.path);
+        }
+      }
+    }
+    addRoot(input.swarmCwd);
+    return roots;
   }
 
   async prepareWorkingCopy(

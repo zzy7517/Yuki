@@ -33,8 +33,15 @@ export const SWARM_WORKSPACE_STRATEGIES: readonly SwarmWorkspaceStrategy[] = [
 
 export const SWARM_LIMITS = {
   membersMax: 40,
+  memberNameMax: 24,
   groupNMax: 12,
+  channelsMax: 64,
+  waitersPerMemberMax: 4,
   planThreadsMax: 12,
+  planTasksMax: 64,
+  planKeyMax: 64,
+  planThreadIdMax: 64,
+  planThreadTasksMax: 64,
   postTextMax: 16_000,
   postsMax: 20_000,
   snapshotPostsMax: 600,
@@ -737,17 +744,26 @@ export function sanitizePlan(input: SwarmPlanInput): SwarmPlanView {
 
   if (input.tasks !== undefined) {
     const tasks: Record<string, string> = {};
-    let hasTask = false;
+    let taskCount = 0;
     for (const [rawKey, rawValue] of Object.entries(input.tasks)) {
-      const key = trimJS(rawKey).toLowerCase();
+      const key = slice16(
+        trimJS(rawKey).toLowerCase(),
+        SWARM_LIMITS.planKeyMax,
+      );
       if (key === "") {
         continue;
       }
+      const alreadyPresent = Object.hasOwn(tasks, key);
+      if (!alreadyPresent && taskCount >= SWARM_LIMITS.planTasksMax) {
+        continue;
+      }
       const value = slice16(trimJS(rawValue), SWARM_LIMITS.planTextMax);
+      if (!alreadyPresent) {
+        taskCount += 1;
+      }
       tasks[key] = value;
-      hasTask = true;
     }
-    if (hasTask) {
+    if (taskCount > 0) {
       plan.tasks = tasks;
     }
   }
@@ -760,7 +776,10 @@ export function sanitizePlan(input: SwarmPlanInput): SwarmPlanView {
       if (rawThread === undefined) {
         continue;
       }
-      const rawId = rawThread.id === undefined ? "" : trimJS(rawThread.id);
+      const rawId =
+        rawThread.id === undefined
+          ? ""
+          : slice16(trimJS(rawThread.id), SWARM_LIMITS.planThreadIdMax);
       const id = rawId !== "" ? rawId : `t${String(i + 1)}`;
       const title = slice16(trimJS(rawThread.title), SWARM_LIMITS.planTitleMax);
       const goal =
@@ -769,7 +788,13 @@ export function sanitizePlan(input: SwarmPlanInput): SwarmPlanView {
           : slice16(trimJS(rawThread.goal), SWARM_LIMITS.planTextMax);
       const tasks: string[] = [];
       for (const taskName of rawThread.tasks) {
-        const clean = trimJS(taskName).toLowerCase();
+        if (tasks.length >= SWARM_LIMITS.planThreadTasksMax) {
+          break;
+        }
+        const clean = slice16(
+          trimJS(taskName).toLowerCase(),
+          SWARM_LIMITS.planKeyMax,
+        );
         if (clean !== "") {
           tasks.push(clean);
         }

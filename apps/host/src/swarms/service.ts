@@ -19,6 +19,7 @@ import type {
   SwarmWorkspaceStrategy,
 } from "@yuki/client-contracts";
 import { isOneOf } from "@yuki/json";
+import { SetsunaSwarmAdapter } from "./adapter";
 import {
   briefText,
   clampWaitSeconds,
@@ -61,7 +62,7 @@ import {
   wakeText,
   workerPrompt,
 } from "./prompts";
-import { newSwarmId, SwarmStore } from "./store";
+import { newSwarmId, SwarmStore, validateLocalCwd } from "./store";
 import {
   SwarmError,
   type SwarmActor,
@@ -127,7 +128,7 @@ interface DeliveryDispatch {
   readonly postSeqs: number[];
   readonly from?: string | undefined;
   readonly logLabel: string;
-  readonly onCommit: () => void;
+  readonly onCommit: (persist: () => void) => void;
   readonly onFailure: (committed: boolean) => void;
   readonly restoreStoppedAtOnFailure?: boolean | undefined;
   readonly skipDeliveringCheck?: boolean | undefined;
@@ -151,6 +152,7 @@ interface ProbedSwarm {
 }
 
 export class SwarmService {
+  readonly #dataDir: string;
   readonly #store: SwarmStore;
   readonly #adapter: SwarmRuntimeAdapter;
   readonly #now: () => number;
@@ -179,6 +181,7 @@ export class SwarmService {
   #disposed = false;
 
   constructor(options: SwarmServiceOptions) {
+    this.#dataDir = options.dataDir;
     this.#adapter = options.adapter;
     this.#now = options.now ?? Date.now;
     this.#warn = options.warn ?? ((): void => {});
@@ -302,49 +305,27 @@ export class SwarmService {
     };
   }
 
-  /** Map live worker `conversationId` -> `coordinator.conversationId` across active swarms (Alma `Workers()`). */
-  workers(): Map<string, string> {
-    const out = new Map<string, string>();
-    for (const live of this.#swarms.values()) {
-      if (live.state.retired === true) {
-        continue;
-      }
-      const coord = live.state.members.get("coordinator");
-      if (coord === undefined || coord.conversationId === "") {
-        continue;
-      }
-      for (const member of live.state.members.values()) {
-        if (
-          member.role === "worker" &&
-          member.killed !== true &&
-          member.conversationId !== ""
-        ) {
-          out.set(member.conversationId, coord.conversationId);
-        }
-      }
-    }
-    return out;
-  }
-
-  /** Return up to `limit` (default 50) newest swarms sorted descending by `updatedAt`. */
+  /** Return up to `limit` (default 50) newest non-retired swarms sorted descending by `updatedAt`. */
   list(limit?: number): SwarmSummaryView[] {
     const cap =
       limit !== undefined && Number.isFinite(limit) && limit > 0
         ? Math.min(Math.trunc(limit), SWARM_LIMITS.listSwarmsMax)
         : SWARM_LIMITS.listSwarmsMax;
 
-    const sorted = [...this.#swarms.values()].toSorted((a, b) => {
-      if (a.state.updatedAt !== b.state.updatedAt) {
-        return a.state.updatedAt > b.state.updatedAt ? -1 : 1;
-      }
-      if (a.state.createdAt !== b.state.createdAt) {
-        return a.state.createdAt > b.state.createdAt ? -1 : 1;
-      }
-      if (a.state.id !== b.state.id) {
-        return a.state.id < b.state.id ? -1 : 1;
-      }
-      return 0;
-    });
+    const sorted = [...this.#swarms.values()]
+      .filter((live) => live.state.retired !== true)
+      .toSorted((a, b) => {
+        if (a.state.updatedAt !== b.state.updatedAt) {
+          return a.state.updatedAt > b.state.updatedAt ? -1 : 1;
+        }
+        if (a.state.createdAt !== b.state.createdAt) {
+          return a.state.createdAt > b.state.createdAt ? -1 : 1;
+        }
+        if (a.state.id !== b.state.id) {
+          return a.state.id < b.state.id ? -1 : 1;
+        }
+        return 0;
+      });
 
     const now = this.#now();
     const out: SwarmSummaryView[] = [];
@@ -522,6 +503,9 @@ export class SwarmService {
 
   /** Add one worker or a numbered group (`n` / `tasks[]`); creates the swarm if caller is not in one. */
   async add(actor: SwarmActor, input: SwarmAddInput): Promise<SwarmAddResult> {
+    if (this.#disposed) {
+      throw new SwarmError(409, "swarm_inactive", "swarm service is disposed");
+    }
     if (actor.kind !== "conversation") {
       throw new SwarmError(
         400,
@@ -531,6 +515,13 @@ export class SwarmService {
     }
     if (actor.conversationId === "") {
       throw new SwarmError(400, "no_pane", "missing conversation identity");
+    }
+    if (!this.#adapter.canSwarm(actor.conversationId)) {
+      throw new SwarmError(
+        403,
+        "swarm_not_allowed",
+        "Swarm mode is only available in a single-agent project or free chat.",
+      );
     }
 
     const baseName = validateMemberName(input.name);
@@ -549,6 +540,12 @@ export class SwarmService {
     }
     const workspace: SwarmWorkspaceStrategy = rawWorkspace;
 
+    if (
+      input.tasks !== undefined &&
+      input.tasks.length > SWARM_LIMITS.membersMax
+    ) {
+      throw new SwarmError(400, "too_many", "a swarm has at most 40 members");
+    }
     const cleanTasks: string[] = [];
     if (input.tasks !== undefined) {
       for (const task of input.tasks) {
@@ -566,6 +563,23 @@ export class SwarmService {
             (_, idx) => `${baseName}-${String(idx + 1)}`,
           )
         : [baseName];
+    for (const memberName of names) {
+      if (memberName.length > SWARM_LIMITS.memberNameMax) {
+        throw new SwarmError(
+          400,
+          "bad_name",
+          `expanded member name "${memberName}" exceeds ${String(SWARM_LIMITS.memberNameMax)} characters`,
+        );
+      }
+    }
+
+    if (input.cwd !== undefined && input.cwd.includes("\0")) {
+      throw new SwarmError(
+        403,
+        "bad_cwd",
+        "working directory contains invalid characters",
+      );
+    }
 
     const existingHit = this.#findLiveByConversation(actor.conversationId);
     const createdNewSwarm = existingHit === undefined;
@@ -584,9 +598,9 @@ export class SwarmService {
     const homeChannel =
       memberChannels.length > 1 ? memberChannels[1] : undefined;
 
-    // Resolve working directory.
+    // Resolve working directory (explicit `input.cwd` is validated & canonicalized inside try/finally).
     const explicitCwd = input.cwd === undefined ? "" : trimJS(input.cwd);
-    const baseCwd =
+    let baseCwd =
       explicitCwd !== ""
         ? explicitCwd
         : (adder.workdir ?? adder.cwd ?? live.state.cwd ?? "");
@@ -598,10 +612,26 @@ export class SwarmService {
       );
     }
 
-    const requestedModel =
+    const requestedRuntime =
+      input.runtime !== undefined && trimJS(input.runtime) !== ""
+        ? trimJS(input.runtime)
+        : undefined;
+    const requestedAssignee =
+      input.assignee !== undefined && trimJS(input.assignee) !== ""
+        ? trimJS(input.assignee)
+        : undefined;
+    const explicitModel =
       input.model !== undefined && trimJS(input.model) !== ""
         ? validateModelName(input.model)
         : undefined;
+    const sameRuntimeAndAgent =
+      requestedAssignee === undefined &&
+      (requestedRuntime === undefined || requestedRuntime === adder.runtime);
+    const requestedModel =
+      explicitModel ??
+      (sameRuntimeAndAgent && adder.model !== undefined && adder.model !== ""
+        ? adder.model
+        : undefined);
 
     // Register new swarm immediately so concurrent adds see it, and reserve pending names.
     if (createdNewSwarm) {
@@ -630,6 +660,17 @@ export class SwarmService {
     const prepared: PreparedLaunch[] = [];
 
     try {
+      if (explicitCwd !== "") {
+        baseCwd = await this.#validateExplicitCwd(live, adder, explicitCwd);
+        if (this.#isInactiveForAdd(live, adder)) {
+          throw new SwarmError(
+            409,
+            "swarm_inactive",
+            "swarm is no longer active",
+          );
+        }
+      }
+
       const results = await Promise.all(
         names.map(
           async (
@@ -657,12 +698,9 @@ export class SwarmService {
                 memberName,
                 parentConversationId: adder.conversationId,
                 parentAgentId: adder.agentId,
-                ...(input.runtime !== undefined && trimJS(input.runtime) !== ""
-                  ? { requestedRuntime: trimJS(input.runtime) }
-                  : {}),
-                ...(input.assignee !== undefined &&
-                trimJS(input.assignee) !== ""
-                  ? { requestedAssignee: trimJS(input.assignee) }
+                ...(requestedRuntime !== undefined ? { requestedRuntime } : {}),
+                ...(requestedAssignee !== undefined
+                  ? { requestedAssignee }
                   : {}),
                 ...(requestedModel !== undefined ? { requestedModel } : {}),
                 cwd: workCopy.cwd,
@@ -708,14 +746,31 @@ export class SwarmService {
         }
       }
 
+      if (this.#isInactiveForAdd(live, adder)) {
+        await Promise.allSettled(
+          prepared.map(async (launch) => {
+            try {
+              await this.#adapter.stopMemberChat(launch.conversationId);
+            } catch {
+              // Best-effort stop of chat created before swarm became inactive.
+            }
+            if (launch.workCopy.cleanup !== undefined) {
+              try {
+                await launch.workCopy.cleanup();
+              } catch {
+                // Best-effort cleanup of working copy created before swarm became inactive.
+              }
+            }
+          }),
+        );
+        throw new SwarmError(
+          409,
+          "swarm_inactive",
+          "swarm is no longer active",
+        );
+      }
+
       if (prepared.length === 0) {
-        if (
-          createdNewSwarm &&
-          live.state.members.size === 1 &&
-          live.reservingMembers.size === names.length
-        ) {
-          this.#swarms.delete(live.state.id);
-        }
         return {
           swarm: live.state.id,
           title: live.state.title,
@@ -854,7 +909,7 @@ export class SwarmService {
           },
           onFailure: () => {
             member.intro = introText;
-            this.#save(live);
+            this.#safePersistState(live, "intro failure");
           },
         });
       }
@@ -871,6 +926,13 @@ export class SwarmService {
       }
       if (groupCount > 0) {
         live.reservingGroups.delete(baseName);
+      }
+      if (
+        live.state.members.size === 1 &&
+        live.reservingMembers.size === 0 &&
+        live.posts.length === 0
+      ) {
+        this.#swarms.delete(live.state.id);
       }
     }
   }
@@ -990,6 +1052,23 @@ export class SwarmService {
 
     if (this.#disposed || input?.signal?.aborted === true) {
       return { text: "", last: live.state.nextSeq - 1, timedOut: true };
+    }
+
+    const existingEntries = this.#waiters.get(live.state.id);
+    if (existingEntries !== undefined) {
+      let memberWaiters = 0;
+      for (const existing of existingEntries) {
+        if (existing.memberName === member.name) {
+          memberWaiters += 1;
+        }
+      }
+      if (memberWaiters >= SWARM_LIMITS.waitersPerMemberMax) {
+        throw new SwarmError(
+          429,
+          "too_many_waiters",
+          `at most ${String(SWARM_LIMITS.waitersPerMemberMax)} concurrent waits per member`,
+        );
+      }
     }
 
     const waitResult = await new Promise<SwarmWaitResult>((resolve) => {
@@ -1151,8 +1230,42 @@ export class SwarmService {
 
       case "create": {
         const chName = validateChannelName(input.name ?? "");
+        const existing =
+          chName === MAIN_CHANNEL
+            ? undefined
+            : live.state.channels.find((ch) => ch.name === chName);
+        if (
+          chName !== MAIN_CHANNEL &&
+          existing === undefined &&
+          live.state.channels.length >= SWARM_LIMITS.channelsMax
+        ) {
+          throw new SwarmError(
+            400,
+            "too_many_channels",
+            `a swarm has at most ${String(SWARM_LIMITS.channelsMax)} channels`,
+          );
+        }
+
+        const targetsToSubscribe: SwarmMemberRecord[] = [];
+        if (input.members !== undefined) {
+          for (const rawName of input.members) {
+            const targetName = trimJS(rawName).toLowerCase();
+            const target = live.state.members.get(targetName);
+            if (target === undefined) {
+              continue;
+            }
+            if (target.name !== from && !mayManage(live.state, from, target)) {
+              throw new SwarmError(
+                403,
+                "not_yours",
+                `cannot manage channel subscriptions for "${target.name}"`,
+              );
+            }
+            targetsToSubscribe.push(target);
+          }
+        }
+
         if (chName !== MAIN_CHANNEL) {
-          const existing = live.state.channels.find((ch) => ch.name === chName);
           if (existing !== undefined) {
             existing.archived = undefined;
           } else {
@@ -1162,13 +1275,9 @@ export class SwarmService {
         if (member !== undefined && !member.channels.includes(chName)) {
           member.channels.push(chName);
         }
-        if (input.members !== undefined) {
-          for (const rawName of input.members) {
-            const targetName = trimJS(rawName).toLowerCase();
-            const target = live.state.members.get(targetName);
-            if (target !== undefined && !target.channels.includes(chName)) {
-              target.channels.push(chName);
-            }
+        for (const target of targetsToSubscribe) {
+          if (!target.channels.includes(chName)) {
+            target.channels.push(chName);
           }
         }
         this.#save(live);
@@ -1190,7 +1299,12 @@ export class SwarmService {
             `no open channel "#${chName}"`,
           );
         }
-        const target = this.#resolveChannelTarget(live, member, input.member);
+        const target = this.#resolveChannelTarget(
+          live,
+          from,
+          member,
+          input.member,
+        );
         if (!target.channels.includes(chName)) {
           target.channels.push(chName);
           this.#save(live);
@@ -1213,7 +1327,12 @@ export class SwarmService {
             `no open channel "#${chName}"`,
           );
         }
-        const target = this.#resolveChannelTarget(live, member, input.member);
+        const target = this.#resolveChannelTarget(
+          live,
+          from,
+          member,
+          input.member,
+        );
         const idx = target.channels.indexOf(chName);
         if (idx !== -1) {
           target.channels.splice(idx, 1);
@@ -1230,6 +1349,17 @@ export class SwarmService {
         const found = live.state.channels.find((ch) => ch.name === chName);
         if (found === undefined) {
           throw new SwarmError(404, "no_channel", `no channel "#${chName}"`);
+        }
+        if (
+          from !== "coordinator" &&
+          from !== "you" &&
+          found.createdBy !== from
+        ) {
+          throw new SwarmError(
+            403,
+            "not_yours",
+            `only the coordinator or creator can archive "#${chName}"`,
+          );
         }
         found.archived = true;
         this.#save(live);
@@ -1338,13 +1468,18 @@ export class SwarmService {
       target.conversationId,
       target.agentId,
     );
-    const currentState = stateOf(
+    const rawState = stateOf(
       target,
       probe,
       this.#startedRecently(live, target, now),
     );
-    if (currentState === "working") {
-      throw new SwarmError(409, "busy", `@${target.name} is currently working`);
+    const currentState = remapSnapshotState(rawState, probe);
+    if (
+      currentState === "working" ||
+      currentState === "blocked" ||
+      probe?.laneBusy === true
+    ) {
+      throw new SwarmError(409, "busy", `@${target.name} is currently busy`);
     }
 
     live.promptedAt.set(target.name, now);
@@ -1498,10 +1633,10 @@ export class SwarmService {
     for (const live of matching) {
       const workers: SwarmMemberRecord[] = [];
       for (const member of live.state.members.values()) {
+        this.#cancelWaitersForMember(live, member.name);
         if (member.role === "worker" && member.killed !== true) {
           member.killed = true;
           workers.push(member);
-          this.#cancelWaitersForMember(live, member.name);
         }
       }
       live.state.retired = true;
@@ -1642,7 +1777,7 @@ export class SwarmService {
           member.killed !== true &&
           member.conversationId === conversationId &&
           (best === undefined ||
-            live.state.createdAt > best.live.state.createdAt)
+            live.state.createdAt >= best.live.state.createdAt)
         ) {
           best = { live, member };
         }
@@ -1667,6 +1802,13 @@ export class SwarmService {
   } {
     if (conversationId === "") {
       throw new SwarmError(400, "no_pane", "missing conversation identity");
+    }
+    if (!this.#adapter.canSwarm(conversationId)) {
+      throw new SwarmError(
+        403,
+        "swarm_not_allowed",
+        "Swarm mode is only available in a single-agent project or free chat.",
+      );
     }
     const hit = this.#findLiveByConversation(conversationId);
     if (hit === undefined) {
@@ -1721,6 +1863,7 @@ export class SwarmService {
 
   #resolveChannelTarget(
     live: SwarmLive,
+    from: string,
     caller: SwarmMemberRecord | undefined,
     requestedMember: string | undefined,
   ): SwarmMemberRecord {
@@ -1729,6 +1872,13 @@ export class SwarmService {
       const target = live.state.members.get(name);
       if (target === undefined) {
         throw new SwarmError(404, "no_member", `no member "${name}"`);
+      }
+      if (target.name !== from && !mayManage(live.state, from, target)) {
+        throw new SwarmError(
+          403,
+          "not_yours",
+          `cannot manage channel subscriptions for "${target.name}"`,
+        );
       }
       return target;
     }
@@ -1740,6 +1890,44 @@ export class SwarmService {
       );
     }
     return caller;
+  }
+
+  #isInactiveForAdd(live: SwarmLive, adder: SwarmMemberRecord): boolean {
+    return (
+      this.#disposed || live.state.retired === true || adder.killed === true
+    );
+  }
+
+  async #validateExplicitCwd(
+    live: SwarmLive,
+    adder: SwarmMemberRecord,
+    rawCwd: string,
+  ): Promise<string> {
+    const anchorCwd = adder.cwd ?? live.state.cwd;
+    if (this.#adapter instanceof SetsunaSwarmAdapter) {
+      const resolved = await this.#adapter.resolveAllowedCwd({
+        rawCwd,
+        machineId: live.state.machineId,
+        conversationId: adder.conversationId,
+        projectId: live.state.projectId,
+        swarmCwd: live.state.cwd,
+        anchorCwd,
+      });
+      return resolved;
+    }
+    const allowedRoots: string[] = [];
+    if (live.state.cwd !== null && live.state.cwd !== "") {
+      allowedRoots.push(live.state.cwd);
+    }
+    if (adder.cwd !== undefined && adder.cwd !== "") {
+      allowedRoots.push(adder.cwd);
+    }
+    return validateLocalCwd({
+      rawCwd,
+      dataDir: this.#dataDir,
+      allowedRoots,
+      anchorCwd,
+    });
   }
 
   #validateNewNames(
@@ -1899,10 +2087,23 @@ export class SwarmService {
     );
   }
 
-  #save(live: SwarmLive): void {
+  #persistState(live: SwarmLive): void {
     live.revision += 1;
     live.state.updatedAt = new Date(this.#now()).toISOString();
     this.#store.saveState(live.state);
+  }
+
+  #safePersistState(live: SwarmLive, context: string): void {
+    try {
+      this.#persistState(live);
+    } catch (error: unknown) {
+      this.#warn(
+        `swarm ${live.state.id}: failed to save state (${context}): ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  #notifyChanged(live: SwarmLive): void {
     const conversationIds: string[] = [];
     for (const member of live.state.members.values()) {
       if (member.killed !== true && member.conversationId !== "") {
@@ -1923,6 +2124,11 @@ export class SwarmService {
         );
       }
     }
+  }
+
+  #save(live: SwarmLive): void {
+    this.#persistState(live);
+    this.#notifyChanged(live);
   }
 
   #append(
@@ -2204,8 +2410,20 @@ export class SwarmService {
         continue;
       }
 
-      // 5. Waiting settle debounce (4s continuous waiting).
-      if (rawState !== "waiting") {
+      // 5. Waiting settle debounce (4s continuous waiting, or fresh chat awaiting deferred intro).
+      const hasDeferredIntro =
+        member.intro !== undefined && member.intro !== "";
+      const canDeliverDeferredIntro =
+        hasDeferredIntro &&
+        (rawState === "waiting" ||
+          (rawState === "starting" &&
+            probe !== null &&
+            probe.exists &&
+            !probe.archived &&
+            probe.machineOnline &&
+            probe.agentExists &&
+            !probe.laneBusy));
+      if (rawState !== "waiting" && !canDeliverDeferredIntro) {
         continue;
       }
       const stoppedSince = live.stoppedAt.get(member.name) ?? now;
@@ -2214,7 +2432,7 @@ export class SwarmService {
       }
 
       // 6a. Pending deferred intro takes top priority.
-      if (member.intro !== undefined && member.intro !== "") {
+      if (canDeliverDeferredIntro && member.intro !== undefined) {
         const introText = member.intro;
         this.#dispatchDelivery(live, member, now, {
           kind: "intro",
@@ -2222,18 +2440,27 @@ export class SwarmService {
           postSeqs: member.brief !== undefined ? [member.brief] : [],
           ...(member.parent !== undefined ? { from: member.parent } : {}),
           logLabel: "deferred intro",
-          onCommit: () => {
+          onCommit: (persist) => {
             member.intro = undefined;
-            this.#save(live);
+            try {
+              persist();
+            } catch (error: unknown) {
+              member.intro = introText;
+              throw error;
+            }
           },
           onFailure: (committed) => {
             if (committed) {
               member.intro = introText;
-              this.#save(live);
+              this.#safePersistState(live, "deferred intro rollback");
             }
           },
           restoreStoppedAtOnFailure: true,
         });
+        continue;
+      }
+
+      if (rawState !== "waiting") {
         continue;
       }
 
@@ -2264,14 +2491,21 @@ export class SwarmService {
             text: nudgeText(member, member.parent ?? "coordinator"),
             postSeqs: [],
             logLabel: "nudge",
-            onCommit: () => {
+            onCommit: (persist) => {
               member.nudgedAt = woke;
-              this.#save(live);
+              try {
+                persist();
+              } catch (error: unknown) {
+                if (member.nudgedAt === woke) {
+                  member.nudgedAt = beforeNudgedAt;
+                }
+                throw error;
+              }
             },
             onFailure: (committed) => {
               if (committed && member.nudgedAt === woke) {
                 member.nudgedAt = beforeNudgedAt;
-                this.#save(live);
+                this.#safePersistState(live, "nudge rollback");
               }
               live.working.set(member.name, now);
             },
@@ -2281,11 +2515,11 @@ export class SwarmService {
       }
     }
 
-    // 7. Stall monitor evaluation.
+    // 7. Stall monitor evaluation (uses remapped states so usage_limit/disconnected count as stopped).
     const prevMonitor = live.state.monitor;
     const tick = stallTick({
       done: live.state.done !== undefined,
-      states: probed.rawStates,
+      states: probed.states,
       pending: pendingCounts,
       monitor: prevMonitor,
       now,
@@ -2311,12 +2545,12 @@ export class SwarmService {
       if (
         coord !== undefined &&
         coord.killed !== true &&
-        probed.rawStates.get("coordinator") !== "killed"
+        probed.states.get("coordinator") !== "killed"
       ) {
         this.#append(
           live,
           "monitor",
-          stallText(live.state, probed.rawStates, live.posts),
+          stallText(live.state, probed.states, live.posts),
           undefined,
           "stall",
         );
@@ -2338,10 +2572,14 @@ export class SwarmService {
     }
 
     const beforeStoppedAt = live.stoppedAt.get(member.name);
-    const deliveryState = { committed: false };
+    const deliveryState = { committed: false, persisted: false };
+    const persistDeferred = (): void => {
+      this.#persistState(live);
+      deliveryState.persisted = true;
+    };
     const commitDelivery = (): void => {
+      spec.onCommit(persistDeferred);
       deliveryState.committed = true;
-      spec.onCommit();
     };
 
     live.deliveringUntil.set(member.name, Number.POSITIVE_INFINITY);
@@ -2379,7 +2617,16 @@ export class SwarmService {
 
     if (ok) {
       if (!deliveryState.committed) {
-        commitDelivery();
+        try {
+          commitDelivery();
+        } catch (error: unknown) {
+          this.#warn(
+            `swarm ${live.state.id}: post-delivery commit for ${spec.logLabel} to @${member.name} failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      if (deliveryState.persisted) {
+        this.#notifyChanged(live);
       }
       live.deliveringUntil.set(member.name, doneAt + this.#deliveringGuardMs);
       return true;
@@ -2393,7 +2640,13 @@ export class SwarmService {
     ) {
       live.stoppedAt.set(member.name, beforeStoppedAt);
     }
-    spec.onFailure(deliveryState.committed);
+    try {
+      spec.onFailure(deliveryState.committed);
+    } catch (error: unknown) {
+      this.#warn(
+        `swarm ${live.state.id}: ${spec.logLabel} failure handler for @${member.name} failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     return false;
   }
 
@@ -2431,17 +2684,25 @@ export class SwarmService {
       postSeqs,
       ...(from !== undefined ? { from } : {}),
       logLabel: "deliver",
-      onCommit: () => {
+      onCommit: (persist) => {
         member.lastReadSeq = Math.max(member.lastReadSeq, lastSeq);
         member.wokeAt = lastSeq;
-        this.#save(live);
+        try {
+          persist();
+        } catch (error: unknown) {
+          if (member.wokeAt === lastSeq) {
+            member.lastReadSeq = beforeRead;
+            member.wokeAt = beforeWoke;
+          }
+          throw error;
+        }
       },
       onFailure: (committed) => {
         // Roll back cursor iff wokeAt was not overwritten by a newer delivery (Alma §6.3).
         if (committed && member.wokeAt === lastSeq) {
           member.lastReadSeq = beforeRead;
           member.wokeAt = beforeWoke;
-          this.#save(live);
+          this.#safePersistState(live, "wake rollback");
         }
       },
       restoreStoppedAtOnFailure: true,
@@ -2472,6 +2733,7 @@ export class SwarmService {
     live.deliveringUntil.set(member.name, Number.POSITIVE_INFINITY);
 
     const beforeRead = member.lastReadSeq;
+    const beforeWoke = member.wokeAt;
     const lastSeq = lastPending.seq;
     const shown = todo.slice(-SWARM_LIMITS.deliveryBatchMax);
     const briefPost =
@@ -2522,16 +2784,26 @@ export class SwarmService {
         postSeqs,
         logLabel: "revive deliver",
         skipDeliveringCheck: true,
-        onCommit: () => {
+        onCommit: (persist) => {
           member.lastReadSeq = Math.max(member.lastReadSeq, lastSeq);
           member.wokeAt = lastSeq;
-          this.#save(live);
+          try {
+            persist();
+          } catch (error: unknown) {
+            if (member.wokeAt === lastSeq) {
+              member.lastReadSeq = beforeRead;
+              member.wokeAt = beforeWoke;
+            }
+            throw error;
+          }
         },
         onFailure: (committed) => {
-          if (committed) {
+          if (committed && member.wokeAt === lastSeq) {
             member.lastReadSeq = beforeRead;
-            this.#save(live);
+            member.wokeAt = beforeWoke;
           }
+          member.intro = text;
+          this.#safePersistState(live, "revive delivery failure");
         },
       });
     } catch (error: unknown) {

@@ -440,3 +440,62 @@ test("computeEdgesUpTo accumulates edges step-by-step for Replay and skips self-
     { from: "web", to: "api", count: 1, last: 3 },
   ]);
 });
+
+test("layoutSwarmGraph keeps every node disc inside bounds on portrait phone viewports", () => {
+  // 6 direct workers place `web` at theta=0 (right extreme) and `qa` at theta=PI (left extreme).
+  const snapshot = makeSnapshot({
+    members: [
+      makeMember({ name: "coordinator", role: "coordinator", parent: null }),
+      makeMember({ name: "api", parent: "coordinator", state: "working" }),
+      makeMember({ name: "web", parent: "coordinator", state: "waiting" }),
+      makeMember({ name: "auth", parent: "coordinator", state: "blocked" }),
+      makeMember({ name: "docs", parent: "coordinator", state: "waiting" }),
+      makeMember({ name: "qa", parent: "coordinator", state: "working" }),
+      makeMember({ name: "ops", parent: "coordinator", state: "waiting" }),
+      makeMember({ name: "web-h1", parent: "web", state: "working" }),
+      makeMember({ name: "web-h2", parent: "web", state: "waiting" }),
+      makeMember({ name: "qa-h1", parent: "qa", state: "working" }),
+      makeMember({ name: "web-h1-sub", parent: "web-h1", state: "waiting" }),
+    ],
+    posts: [makePost({ seq: 1, agent: "coordinator", to: ["you"] })],
+    edges: [
+      { from: "coordinator", to: "web", count: 2, last: 2 },
+      { from: "web", to: "web-h1", count: 1, last: 3 },
+      { from: "web-h1", to: "web-h1-sub", count: 1, last: 4 },
+      { from: "coordinator", to: "you", count: 1, last: 5 },
+    ],
+  });
+
+  for (const [width, height] of [
+    [360, 640],
+    [366, 650],
+    [160, 160],
+  ] as const) {
+    const layout = layoutSwarmGraph(snapshot, width, height);
+    expect(layout.nodeByName.has("you")).toBe(true);
+    expect(layout.nodes.length).toBe(12);
+
+    for (const node of layout.nodes) {
+      expect(node.x - node.r).toBeGreaterThanOrEqual(0);
+      expect(node.x + node.r).toBeLessThanOrEqual(width);
+      expect(node.y - node.r).toBeGreaterThanOrEqual(0);
+      expect(node.y + node.r).toBeLessThanOrEqual(height);
+    }
+  }
+
+  // Ring-1-only (no helpers) portrait phone layout also keeps worker discs inside bounds.
+  const ring1Only = makeSnapshot({
+    members: [
+      makeMember({ name: "coordinator", role: "coordinator", parent: null }),
+      makeMember({ name: "left-w", parent: "coordinator" }),
+      makeMember({ name: "right-w", parent: "coordinator" }),
+    ],
+  });
+  const ring1Layout = layoutSwarmGraph(ring1Only, 360, 640);
+  for (const node of ring1Layout.nodes) {
+    expect(node.x - node.r).toBeGreaterThanOrEqual(0);
+    expect(node.x + node.r).toBeLessThanOrEqual(360);
+    expect(node.y - node.r).toBeGreaterThanOrEqual(0);
+    expect(node.y + node.r).toBeLessThanOrEqual(640);
+  }
+});

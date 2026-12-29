@@ -13,7 +13,7 @@ import {
   messageArtifactCitationsOf,
   isPictureType,
 } from "@yuki/client-contracts";
-import { bareCompact, runtimeSlash, swarmSlash } from "./slash";
+import { bareCompact, runtimeSlash } from "./slash";
 import { activeSwarmNote, SWARM_COORDINATOR_SKILL } from "../swarms";
 
 interface PromptInput {
@@ -93,8 +93,7 @@ export async function composeReply(
   const isSwarmInvocation =
     !verbatim &&
     trigger.author === "user" &&
-    (trigger.data.swarmInvocation === true ||
-      swarmSlash(trigger.text) !== undefined);
+    trigger.data.swarmInvocation === true;
   const swarmPromptPrefix = isSwarmInvocation
     ? `${[
         SWARM_COORDINATOR_SKILL,
@@ -229,11 +228,7 @@ export function commandFor(
   isContinuation: boolean,
   trigger: MessageRecord,
 ): string | undefined {
-  if (
-    trigger.author === "user" &&
-    (trigger.data.swarmInvocation === true ||
-      swarmSlash(trigger.text) !== undefined)
-  ) {
+  if (trigger.author === "user" && trigger.data.swarmInvocation === true) {
     return undefined;
   }
   return direct && !isContinuation && filesOfRow(trigger).length === 0

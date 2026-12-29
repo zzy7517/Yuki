@@ -10,6 +10,7 @@ async function openPanelFixture(options: {
   locale?: string;
   reducedMotion?: boolean;
   scenario?: "full" | "no-asks" | "legacy" | "readonly" | "slash-guard";
+  title?: string;
 }) {
   const app = await open(fixture, {
     platform: "linux",
@@ -23,6 +24,7 @@ async function openPanelFixture(options: {
     storage: {
       layout: options.layout ?? "desktop",
       scenario: options.scenario ?? "full",
+      ...(options.title !== undefined ? { title: options.title } : {}),
     },
   });
   await expectPresent(app.clock).runFor(100);
@@ -337,5 +339,82 @@ test("composer /swarm slash guard blocks prompt hijack only when host declares s
   await app.waitFor("text:capable:false");
   expect(app.shows("text:capable:false")).toBe(true);
   expect(app.shows("text:legacy:true")).toBe(true);
+  app.dispose();
+});
+
+test("SwarmStrip truncates a long 80-char title without pushing Needs you or progress off-screen", async () => {
+  const longAsciiTitle =
+    "End-to-end authentication hardening and cross-service session audit verification";
+  const longCjkTitle =
+    "跨服务认证链路安全加固与全量会话边界审计回归验证任务总览长标题防溢出检查用例";
+  expect(longAsciiTitle.length).toBe(80);
+
+  for (const title of [longAsciiTitle, longCjkTitle]) {
+    const app = await openPanelFixture({
+      layout: "phone",
+      width: 360,
+      height: 800,
+      scenario: "full",
+      title,
+    });
+    await app.waitFor("id:swarm-strip");
+
+    const strip = expectPresent(app.layout("id:swarm-strip"));
+    const needsYou = expectPresent(app.layout("id:swarm-strip-needs-you"));
+    const progress = expectPresent(app.layout("id:swarm-strip-progress"));
+
+    expect(strip.width).toBeLessThanOrEqual(360);
+    expect(needsYou.width).toBeGreaterThan(0);
+    expect(needsYou.clipped).toBe(false);
+    expect(needsYou.x).toBeGreaterThanOrEqual(strip.x);
+    expect(needsYou.x + needsYou.width).toBeLessThanOrEqual(
+      strip.x + strip.width,
+    );
+    expect(progress.width).toBeGreaterThan(0);
+    expect(progress.clipped).toBe(false);
+    expect(progress.x).toBeGreaterThanOrEqual(strip.x);
+    expect(progress.x + progress.width).toBeLessThanOrEqual(
+      strip.x + strip.width,
+    );
+
+    app.dispose();
+  }
+});
+
+test("SwarmPanel controller skips swarm_changed RPCs while backgrounded or covered and refreshes on foreground resume", async () => {
+  const app = await openPanelFixture({ scenario: "no-asks" });
+  await app.waitFor("id:swarm-strip");
+
+  // Backgrounded app (`lifecycle() !== "active"`) must not fire `swarms.get` on `swarm_changed`.
+  const callsBeforeBg =
+    app.texts().find((text) => text.startsWith("calls:")) ?? "";
+  await app.setLifecycle("background");
+  await app.press("label:Emit changed");
+  await expectPresent(app.clock).runFor(4500);
+  expect(app.texts().find((text) => text.startsWith("calls:")) ?? "").toBe(
+    callsBeforeBg,
+  );
+  expect(app.shows("text:Auth hardening v2")).toBe(false);
+
+  // Resuming foreground refreshes immediately via the reactive effect.
+  await app.setLifecycle("active");
+  await app.waitFor("text:Auth hardening v2");
+
+  // Covered chat (`active() === false`) also suppresses `swarm_changed` RPCs until active again.
+  await app.press("label:Toggle active");
+  const callsWhileInactive =
+    app.texts().find((text) => text.startsWith("calls:")) ?? "";
+  await app.press("label:Emit changed");
+  await expectPresent(app.clock).runFor(4500);
+  expect(app.texts().find((text) => text.startsWith("calls:")) ?? "").toBe(
+    callsWhileInactive,
+  );
+
+  await app.press("label:Toggle active");
+  await expectPresent(app.clock).runFor(100);
+  expect(app.texts().find((text) => text.startsWith("calls:")) ?? "").not.toBe(
+    callsWhileInactive,
+  );
+
   app.dispose();
 });

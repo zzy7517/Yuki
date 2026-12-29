@@ -166,6 +166,7 @@ export function describeConversation(
         conversation.directAgentId !== "");
   const canSwarm =
     !archived &&
+    project?.archived !== true &&
     isGroup &&
     !isGlobalLeaderDoor &&
     workspace.kind !== "task_execution" &&

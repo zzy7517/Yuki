@@ -273,3 +273,75 @@ test("createConversationSwarm skips idle polling on non-swarm chats, syncs on sw
 
   app.dispose();
 });
+
+test("createConversationSwarm stops 2s polling after { swarm: null } even while summary still matches", async () => {
+  const app = await openFixture({
+    layout: "desktop",
+    width: 1280,
+    height: 800,
+    scenario: "sync",
+    selected: "conv-coord",
+  });
+  await app.waitFor("text:etag:etag-1");
+
+  // Retired swarm still sits in `summary()`, yet `swarms.get` responds `{ swarm: null }`.
+  await app.press("label:Mode empty");
+  await app.press("label:Emit changed");
+  await app.waitFor("text:etag:none");
+
+  const callsAfterEmpty = app.texts("id:wire-calls")[0] ?? "";
+  expect(callsAfterEmpty).toContain("swarms.get:conv-coord:");
+
+  // Advancing multiple 2s poll intervals must issue ZERO further `swarms.get` polls.
+  await expectPresent(app.clock).runFor(6500);
+  expect(app.texts("id:wire-calls")[0] ?? "").toBe(callsAfterEmpty);
+
+  // Foreground toggle while summary mark is unchanged must also not re-arm polling.
+  await app.press("label:Toggle active");
+  await app.press("label:Toggle active");
+  await expectPresent(app.clock).runFor(4500);
+  expect(app.texts("id:wire-calls")[0] ?? "").toBe(callsAfterEmpty);
+
+  // A fresh `swarm_changed` event resets the empty verdict and resumes syncing.
+  await app.press("label:Mode ok");
+  await app.press("label:Emit changed");
+  await app.waitFor("text:etag:etag-2");
+
+  app.dispose();
+});
+
+test("createConversationSwarm skips swarm_changed RPCs while inactive or backgrounded and refreshes on resume", async () => {
+  const app = await openFixture({
+    layout: "desktop",
+    width: 1280,
+    height: 800,
+    scenario: "sync",
+    selected: "conv-coord",
+  });
+  await app.waitFor("text:etag:etag-1");
+
+  // Covered/inactive chat (`active() === false`) must not fire `swarms.get` on `swarm_changed`.
+  await app.press("label:Toggle active");
+  const callsWhileInactive = app.texts("id:wire-calls")[0] ?? "";
+  await app.press("label:Emit changed");
+  await expectPresent(app.clock).runFor(4500);
+  expect(app.texts("id:wire-calls")[0] ?? "").toBe(callsWhileInactive);
+  expect(app.shows("text:etag:etag-1")).toBe(true);
+
+  // Returning to active refreshes immediately via the reactive effect.
+  await app.press("label:Toggle active");
+  await app.waitFor("text:etag:etag-2");
+
+  // App background lifecycle must also suppress `swarm_changed` RPCs until foreground resumes.
+  await app.setLifecycle("background");
+  const callsWhileBackground = app.texts("id:wire-calls")[0] ?? "";
+  await app.press("label:Emit changed");
+  await expectPresent(app.clock).runFor(4500);
+  expect(app.texts("id:wire-calls")[0] ?? "").toBe(callsWhileBackground);
+  expect(app.shows("text:etag:etag-2")).toBe(true);
+
+  await app.setLifecycle("active");
+  await app.waitFor("text:etag:etag-3");
+
+  app.dispose();
+});

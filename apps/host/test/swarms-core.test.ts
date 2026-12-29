@@ -4,11 +4,13 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { isRecord, parseJson } from "@yuki/json";
 import {
   systemNoticeOf,
   type SwarmGetResult,
@@ -16,32 +18,34 @@ import {
   type SwarmSnapshotView,
 } from "@yuki/client-contracts";
 import {
+  activeSwarmNote,
   clampWaitSeconds,
+  clipLine,
   computeEdges,
   doneSummary,
   isDonePost,
   isSwarmDone,
+  len16,
   parseMentions,
   parseRefs,
   postLine,
   resolveRecipients,
   sanitizePlan,
+  slice16,
   stallTick,
+  SWARM_COORDINATOR_SKILL,
   SWARM_LIMITS,
   SWARM_TIMINGS,
+  SWARM_TOOLS_INSTRUCTIONS,
+  SwarmError,
+  SwarmService,
+  SwarmStore,
+  trimJS,
+  truncate16,
   validateChannelName,
   validateMemberName,
   validateModelName,
-} from "../src/swarms/core";
-import {
-  activeSwarmNote,
-  SWARM_COORDINATOR_SKILL,
-  SWARM_TOOLS_INSTRUCTIONS,
   workerIdentityHeader,
-} from "../src/swarms/prompts";
-import { SwarmService } from "../src/swarms/service";
-import {
-  SwarmError,
   type SwarmActor,
   type SwarmConversationInspection,
   type SwarmDeliveryPayload,
@@ -53,14 +57,7 @@ import {
   type SwarmStateRecord,
   type SwarmWorkingCopyInput,
   type SwarmWorkingCopyResult,
-} from "../src/swarms/types";
-import {
-  clipLine,
-  len16,
-  slice16,
-  trimJS,
-  truncate16,
-} from "../src/swarms/utf16";
+} from "../src/swarms";
 
 interface RecordedDelivery {
   readonly conversationId: string;
@@ -254,6 +251,36 @@ function workingProbe(activity = "editing file"): SwarmMemberProbe {
     hasCompletedTurn: true,
     status: "working",
     activity,
+  };
+}
+
+function freshMissingProbe(): SwarmMemberProbe {
+  return {
+    exists: true,
+    archived: false,
+    machineOnline: true,
+    agentExists: true,
+    laneBusy: false,
+    hasActiveSession: false,
+    hasCompletedTurn: false,
+    status: "missing",
+  };
+}
+
+function blockedProbe(
+  blockedKind?: SwarmMemberProbe["blockedKind"],
+  laneBusy = false,
+): SwarmMemberProbe {
+  return {
+    exists: true,
+    archived: false,
+    machineOnline: true,
+    agentExists: true,
+    laneBusy,
+    hasActiveSession: true,
+    hasCompletedTurn: true,
+    status: "blocked",
+    ...(blockedKind !== undefined ? { blockedKind } : {}),
   };
 }
 
@@ -696,7 +723,14 @@ describe("SwarmService core behaviors & Alma parity", () => {
     expect(h.service.roleOfConversation("coord-conv")).toBe("coordinator");
     expect(h.service.roleOfConversation(parserConvId)).toBe("worker");
     expect(h.service.isSwarmConversation(parserConvId)).toBe(true);
-    expect(h.service.workers().get(parserConvId)).toBe("coord-conv");
+    const listedInitial = h.service.list();
+    expect(listedInitial).toHaveLength(1);
+    expect(listedInitial[0]?.coordinatorConversationId).toBe("coord-conv");
+    expect(listedInitial[0]?.conversationIds).toEqual([
+      "coord-conv",
+      parserConvId,
+    ]);
+    expect("workers" in h.service).toBe(false);
 
     // Reload in a brand-new SwarmService instance from the same temp dataDir.
     const reloaded = new SwarmService({
@@ -1096,7 +1130,17 @@ describe("SwarmService core behaviors & Alma parity", () => {
     const killed = await h.service.kill(coordActor, { name: "shard" });
     expect(killed.killed).toEqual(["shard-1", "shard-2"]);
     expect(h.adapter.stoppedChats).toHaveLength(2);
-    expect(h.service.workers().size).toBe(0);
+    const listedAfterKill = h.service.list();
+    expect(listedAfterKill[0]?.counts.workers).toBe(0);
+    expect(listedAfterKill[0]?.conversationIds).toEqual(["coord-conv"]);
+    const snapAfterKill = requireSnapshot(
+      h.service.snapshot({ swarmId: added.swarm }),
+    );
+    expect(
+      snapAfterKill.members
+        .filter((m) => m.role === "worker")
+        .map((m) => m.state),
+    ).toEqual(["killed", "killed"]);
 
     // Killed names cannot be reused.
     await expectSwarmErrorAsync(
@@ -1660,7 +1704,10 @@ describe("SwarmService core behaviors & Alma parity", () => {
     const parserConv = added.added[0]?.conversationId ?? "";
     expect(h.adapter.deliveries).toHaveLength(1);
 
-    // Deferred intro delivers once member settles for 4s.
+    // Realistic fresh worker chat probe (`exists: true, status: "missing"` -> rawState "starting" during 90s grace).
+    h.adapter.probes.set(parserConv, freshMissingProbe());
+
+    // Deferred intro delivers after 4s settle even while within startGraceMs (NOT stalled for 94s).
     await h.service.sweep();
     h.advance(4000);
     await h.service.sweep();
@@ -1670,6 +1717,9 @@ describe("SwarmService core behaviors & Alma parity", () => {
     expect(h.adapter.deliveries[1]?.payload.text).toContain(
       "deferred intro brief",
     );
+
+    // Restore idle probe before adding more workers below.
+    h.adapter.probes.set(parserConv, idleProbe());
 
     // n > 12 clamps to 12; tasks[] with 15 entries creates 15 members.
     const clamped = await h.service.add(coordActor, {
@@ -1929,5 +1979,879 @@ describe("SwarmService core behaviors & Alma parity", () => {
     h.service.end(youActor, { swarmId: goodRes.swarm, summary: "All done" });
     offEndWatch();
     expect(seenDoneStates).toEqual([true]);
+  });
+
+  test("Red-team P0 #1: mid-swarm eligibility revocation blocks all conversation operations", async () => {
+    const h = createHarness();
+    const added = await h.service.add(coordActor, {
+      name: "parser",
+      brief: "work",
+    });
+    const parserConv = added.added[0]?.conversationId ?? "";
+    const parserActor = memberActor(parserConv, "agent-parser");
+
+    // Revoke coordinator eligibility mid-swarm (e.g. bound to external IM channel / archived / promoted to Leader).
+    h.adapter.eligible.delete("coord-conv");
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.add(coordActor, { name: "extra", brief: "blocked" });
+      },
+      "swarm_not_allowed",
+      403,
+    );
+    expectSwarmError(
+      () => h.service.post(coordActor, { text: "hi" }),
+      "swarm_not_allowed",
+      403,
+    );
+    expectSwarmError(
+      () => h.service.read(coordActor),
+      "swarm_not_allowed",
+      403,
+    );
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.wait(coordActor, { timeout: 5 });
+      },
+      "swarm_not_allowed",
+      403,
+    );
+    expectSwarmError(
+      () => h.service.status(coordActor),
+      "swarm_not_allowed",
+      403,
+    );
+    expectSwarmError(
+      () => h.service.title(coordActor, { title: "nope" }),
+      "swarm_not_allowed",
+      403,
+    );
+    expectSwarmError(
+      () => h.service.plan(coordActor, { goal: { title: "nope" } }),
+      "swarm_not_allowed",
+      403,
+    );
+    expectSwarmError(
+      () => h.service.channel(coordActor, { action: "list" }),
+      "swarm_not_allowed",
+      403,
+    );
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.kill(coordActor, { name: "parser" });
+      },
+      "swarm_not_allowed",
+      403,
+    );
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.model(coordActor, { name: "parser", model: "opus" });
+      },
+      "swarm_not_allowed",
+      403,
+    );
+    expectSwarmError(() => h.service.end(coordActor), "swarm_not_allowed", 403);
+
+    // Revoking worker eligibility also blocks worker calls.
+    h.adapter.eligible.delete(parserConv);
+    expectSwarmError(
+      () => h.service.post(parserActor, { text: "@coordinator hi" }),
+      "swarm_not_allowed",
+      403,
+    );
+    expect(h.service.isSwarmConversation("coord-conv")).toBe(true);
+    expect(h.service.isSwarmConversation(parserConv)).toBe(true);
+  });
+
+  test("Red-team P0 #2: explicit input.cwd is canonicalized and strictly contained outside dataDir", async () => {
+    const h = createHarness();
+    const workspaceRoot = mkdtempSync(
+      path.join(os.tmpdir(), "setsuna-swarm-cwd-"),
+    );
+    tempDirs.push(workspaceRoot);
+    const repoDir = path.join(workspaceRoot, "repo");
+    const subDir = path.join(repoDir, "packages", "api");
+    const siblingDir = path.join(workspaceRoot, "repo-sibling");
+    const outsideDir = path.join(workspaceRoot, "outside");
+    const readmeFile = path.join(repoDir, "README.md");
+    const dataSubDir = path.join(h.dir, "swarms");
+    mkdirSync(subDir, { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(dataSubDir, { recursive: true });
+    writeFileSync(readmeFile, "hello", "utf8");
+    const linkOutside = path.join(repoDir, "link-outside");
+    const linkData = path.join(repoDir, "link-data");
+    symlinkSync(outsideDir, linkOutside);
+    symlinkSync(h.dir, linkData);
+
+    h.adapter.inspections.set("coord-conv", {
+      agentId: "agent-coord",
+      runtime: "claude",
+      model: "sonnet",
+      machineId: "primary",
+      cwd: repoDir,
+      projectId: "proj-1",
+    });
+
+    // Reject NUL, non-existent, file, dataDir, symlink into dataDir, symlink outside, traversal, sibling prefix, outside.
+    const badCwds = [
+      `${subDir}\0evil`,
+      path.join(repoDir, "does-not-exist"),
+      readmeFile,
+      h.dir,
+      dataSubDir,
+      linkData,
+      linkOutside,
+      "../outside",
+      "../../../etc",
+      siblingDir,
+      outsideDir,
+    ];
+    for (const badCwd of badCwds) {
+      await expectSwarmErrorAsync(
+        async () => {
+          await h.service.add(coordActor, {
+            name: "leak",
+            brief: "escape",
+            cwd: badCwd,
+          });
+        },
+        "bad_cwd",
+        403,
+      );
+    }
+    expect(h.adapter.workingCopies).toHaveLength(0);
+    expect(h.adapter.createdChats).toHaveLength(0);
+    expect(h.service.list()).toEqual([]);
+
+    // Valid subdirectory with non-canonical segments succeeds and canonicalizes persisted member.cwd.
+    const nonCanonicalSub = path.join(repoDir, "packages", ".", "api");
+    const okRes = await h.service.add(coordActor, {
+      name: "api",
+      brief: "work in api subdir",
+      cwd: nonCanonicalSub,
+    });
+    expect(okRes.added).toHaveLength(1);
+    const apiConv = okRes.added[0]?.conversationId ?? "";
+    const resolvedSub = h.service.locationOfConversation(apiConv)?.cwd;
+    expect(resolvedSub).toBeDefined();
+    expect(resolvedSub?.endsWith(path.join("packages", "api"))).toBe(true);
+    expect(h.adapter.workingCopies[0]?.baseCwd).toBe(resolvedSub);
+  });
+
+  test("Red-team P0 #3: concurrent both-fail add leaves zero zombie swarm; retire/kill/dispose mid-add cleans up and refuses", async () => {
+    // (a) Two concurrent add() calls on a fresh chat that BOTH fail leave zero zombie swarm.
+    {
+      const h = createHarness();
+      const gateA = Promise.withResolvers<void>();
+      const gateB = Promise.withResolvers<void>();
+      h.adapter.createChatFailureNames.add("fail-a");
+      h.adapter.createChatFailureNames.add("fail-b");
+      h.adapter.createChatHook = async (input) => {
+        if (input.memberName === "fail-a") {
+          await gateA.promise;
+        } else if (input.memberName === "fail-b") {
+          await gateB.promise;
+        }
+      };
+
+      const pA = h.service.add(coordActor, { name: "fail-a", brief: "a" });
+      const pB = h.service.add(coordActor, { name: "fail-b", brief: "b" });
+      gateA.resolve();
+      const resA = await pA;
+      gateB.resolve();
+      const resB = await pB;
+
+      expect(resA.added).toEqual([]);
+      expect(resB.added).toEqual([]);
+      expect(h.service.list()).toEqual([]);
+      expect(h.service.snapshot({ conversationId: "coord-conv" })).toEqual({
+        swarm: null,
+      });
+      expect(h.service.isSwarmConversation("coord-conv")).toBe(false);
+    }
+
+    // (b1) Retire during add() await stops created chats, cleans up working copies, and rejects with 409 swarm_inactive.
+    {
+      const h = createHarness();
+      const seeded = await h.service.add(coordActor, {
+        name: "seed",
+        brief: "seed",
+      });
+      h.adapter.deliveries.length = 0;
+      h.adapter.stoppedChats.length = 0;
+      h.adapter.cleanupCount = 0;
+
+      const gate = Promise.withResolvers<void>();
+      h.adapter.createChatHook = async (input) => {
+        if (input.memberName === "late") {
+          await gate.promise;
+        }
+      };
+      const addPromise = h.service.add(coordActor, {
+        name: "late",
+        brief: "late worker",
+        workspace: "share",
+      });
+      await h.service.retireByCoordinatorConversation("coord-conv");
+      gate.resolve();
+
+      await expectSwarmErrorAsync(
+        async () => {
+          await addPromise;
+        },
+        "swarm_inactive",
+        409,
+      );
+      expect(h.adapter.cleanupCount).toBe(1);
+      expect(h.adapter.stoppedChats.length).toBeGreaterThanOrEqual(2);
+      expect(h.adapter.deliveries).toHaveLength(0);
+      const snap = requireSnapshot(
+        h.service.snapshot({ swarmId: seeded.swarm }),
+      );
+      expect(snap.members.some((m) => m.name === "late")).toBe(false);
+    }
+
+    // (b2) kill(adder) during helper's add() await stops created chat, cleans up working copy, and refuses registration.
+    {
+      const h = createHarness();
+      const seeded = await h.service.add(coordActor, {
+        name: "parent",
+        brief: "parent",
+      });
+      const parentConv = seeded.added[0]?.conversationId ?? "";
+      const parentActor = memberActor(parentConv, "agent-parent");
+      h.adapter.deliveries.length = 0;
+      h.adapter.stoppedChats.length = 0;
+      h.adapter.cleanupCount = 0;
+
+      const gate = Promise.withResolvers<void>();
+      h.adapter.createChatHook = async (input) => {
+        if (input.memberName === "helper") {
+          await gate.promise;
+        }
+      };
+      const addPromise = h.service.add(parentActor, {
+        name: "helper",
+        brief: "help",
+        workspace: "branch",
+      });
+      await h.service.kill(coordActor, { name: "parent" });
+      gate.resolve();
+
+      await expectSwarmErrorAsync(
+        async () => {
+          await addPromise;
+        },
+        "swarm_inactive",
+        409,
+      );
+      expect(h.adapter.cleanupCount).toBe(1);
+      expect(h.adapter.stoppedChats.length).toBeGreaterThanOrEqual(2);
+      expect(h.adapter.deliveries).toHaveLength(0);
+      const snap = requireSnapshot(
+        h.service.snapshot({ swarmId: seeded.swarm }),
+      );
+      expect(snap.members.some((m) => m.name === "helper")).toBe(false);
+    }
+
+    // (b3) dispose() during add() await stops created chat, cleans up working copy, and refuses registration.
+    {
+      const h = createHarness();
+      const gate = Promise.withResolvers<void>();
+      h.adapter.createChatHook = async (input) => {
+        if (input.memberName === "worker") {
+          await gate.promise;
+        }
+      };
+      const addPromise = h.service.add(coordActor, {
+        name: "worker",
+        brief: "work",
+        workspace: "share",
+      });
+      h.service.dispose();
+      gate.resolve();
+
+      await expectSwarmErrorAsync(
+        async () => {
+          await addPromise;
+        },
+        "swarm_inactive",
+        409,
+      );
+      expect(h.adapter.cleanupCount).toBe(1);
+      expect(h.adapter.stoppedChats).toHaveLength(1);
+      expect(h.adapter.deliveries).toHaveLength(0);
+    }
+  });
+
+  test("Red-team P0 #4: retired swarms disappear from list() immediately and after reload", async () => {
+    const h = createHarness();
+    const added = await h.service.add(coordActor, {
+      name: "parser",
+      brief: "work",
+    });
+    expect(h.service.list().map((s) => s.id)).toEqual([added.swarm]);
+
+    await h.service.retireByCoordinatorConversation("coord-conv");
+    expect(h.service.list()).toEqual([]);
+
+    const reloaded = new SwarmService({
+      dataDir: h.dir,
+      adapter: h.adapter,
+      now: h.getNow,
+      timer: false,
+    });
+    services.push(reloaded);
+    reloaded.load();
+    expect(reloaded.list()).toEqual([]);
+  });
+
+  test("Red-team P0 #5: plan/channel/tasks/waiter caps, channel authz, and store swarmId validation", async () => {
+    // 1. sanitizePlan caps plan.tasks count (<=64), key & thread.id length (<=64), thread.tasks count (<=64) & entry length (<=64).
+    const bigTasks: Record<string, string> = {};
+    for (let i = 0; i < 80; i += 1) {
+      bigTasks[
+        `${"k".repeat(55)}_${String(i).padStart(3, "0")}_${"z".repeat(20)}`
+      ] = `task ${String(i)}`;
+    }
+    const plan = sanitizePlan({
+      tasks: bigTasks,
+      threads: [
+        {
+          id: "i".repeat(90),
+          title: "Thread",
+          tasks: Array.from(
+            { length: 80 },
+            (_, i) => `${"t".repeat(70)}${String(i)}`,
+          ),
+        },
+      ],
+    });
+    const taskKeys = Object.keys(plan.tasks ?? {});
+    expect(taskKeys).toHaveLength(SWARM_LIMITS.planTasksMax);
+    for (const key of taskKeys) {
+      expect(len16(key)).toBeLessThanOrEqual(SWARM_LIMITS.planKeyMax);
+    }
+    expect(len16(plan.threads?.[0]?.id ?? "")).toBe(
+      SWARM_LIMITS.planThreadIdMax,
+    );
+    expect(plan.threads?.[0]?.tasks).toHaveLength(
+      SWARM_LIMITS.planThreadTasksMax,
+    );
+    for (const entry of plan.threads?.[0]?.tasks ?? []) {
+      expect(len16(entry)).toBeLessThanOrEqual(SWARM_LIMITS.planKeyMax);
+    }
+
+    // 2. add() rejects input.tasks.length > membersMax upfront (even if entries are blank).
+    const h = createHarness();
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.add(coordActor, {
+          name: "flood",
+          brief: "work",
+          tasks: Array.from({ length: SWARM_LIMITS.membersMax + 1 }, () => ""),
+        });
+      },
+      "too_many",
+      400,
+    );
+
+    // 3. channel() caps total channels at 64 and enforces subscribe/unsubscribe/create.members/archive authz.
+    const parserRes = await h.service.add(coordActor, {
+      name: "parser",
+      brief: "parse",
+    });
+    const docsRes = await h.service.add(coordActor, {
+      name: "docs",
+      brief: "docs",
+    });
+    const parserActor = memberActor(
+      parserRes.added[0]?.conversationId ?? "",
+      "agent-parser",
+    );
+    const docsActor = memberActor(
+      docsRes.added[0]?.conversationId ?? "",
+      "agent-docs",
+    );
+    const helperRes = await h.service.add(parserActor, {
+      name: "helper",
+      brief: "help",
+    });
+    const helperConv = helperRes.added[0]?.conversationId ?? "";
+    expect(helperConv).not.toBe("");
+
+    // Leaf worker cannot create channel subscribing unmanaged peers or coordinator (and channel is not created).
+    expectSwarmError(
+      () =>
+        h.service.channel(docsActor, {
+          action: "create",
+          name: "hijack",
+          members: ["coordinator"],
+        }),
+      "not_yours",
+      403,
+    );
+    expect(
+      h.service
+        .channel(coordActor, { action: "list" })
+        .channels.some((c) => c.name === "hijack"),
+    ).toBe(false);
+
+    // Worker can create a channel for itself + managed helper, and archive its own channel.
+    h.service.channel(parserActor, {
+      action: "create",
+      name: "parse-ch",
+      members: ["helper"],
+    });
+    // Sibling `docs` cannot subscribe/unsubscribe unmanaged members or archive `parse-ch`.
+    expectSwarmError(
+      () =>
+        h.service.channel(docsActor, {
+          action: "subscribe",
+          name: "parse-ch",
+          member: "coordinator",
+        }),
+      "not_yours",
+      403,
+    );
+    expectSwarmError(
+      () =>
+        h.service.channel(docsActor, {
+          action: "unsubscribe",
+          name: "parse-ch",
+          member: "parser",
+        }),
+      "not_yours",
+      403,
+    );
+    expectSwarmError(
+      () =>
+        h.service.channel(docsActor, {
+          action: "archive",
+          name: "parse-ch",
+        }),
+      "not_yours",
+      403,
+    );
+    // `docs` CAN subscribe/unsubscribe itself, and creator `parser` CAN archive `parse-ch`.
+    h.service.channel(docsActor, { action: "subscribe", name: "parse-ch" });
+    h.service.channel(docsActor, { action: "unsubscribe", name: "parse-ch" });
+    h.service.channel(parserActor, { action: "archive", name: "parse-ch" });
+
+    // Channel count cap (already have `main` + `parse-ch` = 2; add 62 more -> 64 total, 65th rejected).
+    for (let i = 0; i < SWARM_LIMITS.channelsMax - 2; i += 1) {
+      h.service.channel(coordActor, {
+        action: "create",
+        name: `ch_${String(i)}`,
+      });
+    }
+    expectSwarmError(
+      () =>
+        h.service.channel(coordActor, {
+          action: "create",
+          name: "ch_overflow",
+        }),
+      "too_many_channels",
+      400,
+    );
+    // Re-creating (unarchiving) existing channel at cap still succeeds.
+    h.service.channel(coordActor, { action: "create", name: "parse-ch" });
+
+    // 4. wait() caps concurrent waiters per member at 4 (5th throws 429 too_many_waiters).
+    const controllers = Array.from(
+      { length: SWARM_LIMITS.waitersPerMemberMax },
+      () => new AbortController(),
+    );
+    const waits = controllers.map(async (ac) =>
+      h.service.wait(coordActor, {
+        since: 100,
+        timeout: 60,
+        signal: ac.signal,
+      }),
+    );
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.wait(coordActor, { since: 100, timeout: 60 });
+      },
+      "too_many_waiters",
+      429,
+    );
+    // Another member still has its own quota.
+    const otherAc = new AbortController();
+    const otherWait = h.service.wait(parserActor, {
+      since: 100,
+      timeout: 60,
+      signal: otherAc.signal,
+    });
+    // Aborting one waiter frees a slot.
+    controllers[0]?.abort();
+    await waits[0];
+    const replacementAc = new AbortController();
+    const replacementWait = h.service.wait(coordActor, {
+      since: 100,
+      timeout: 60,
+      signal: replacementAc.signal,
+    });
+    for (const ac of controllers.slice(1)) {
+      ac.abort();
+    }
+    otherAc.abort();
+    replacementAc.abort();
+    await Promise.all([...waits.slice(1), otherWait, replacementWait]);
+
+    // 5. SwarmStore enforces /^sw_[0-9a-f]{10}$/ and state.id === basename(dir).
+    const store = new SwarmStore(h.dir);
+    expectSwarmError(() => store.swarmDir("../escape"), "bad_swarm_id", 400);
+    expectSwarmError(() => store.swarmDir("sw_short"), "bad_swarm_id", 400);
+
+    const badNameDir = path.join(h.dir, "swarms", "sw_nothexzzzz");
+    mkdirSync(badNameDir, { recursive: true });
+    writeFileSync(
+      path.join(badNameDir, "swarm.json"),
+      JSON.stringify({
+        id: "sw_nothexzzzz",
+        title: "Bad",
+        createdAt: "2026-12-29T00:00:00.000Z",
+        updatedAt: "2026-12-29T00:00:00.000Z",
+        projectId: null,
+        machineId: "primary",
+        cwd: null,
+        members: {},
+        channels: [{ name: "main" }],
+        monitor: { alerts: 0 },
+        nextSeq: 1,
+      }),
+      "utf8",
+    );
+    const mismatchedDir = path.join(h.dir, "swarms", "sw_aaaaaaaaaa");
+    mkdirSync(mismatchedDir, { recursive: true });
+    writeFileSync(
+      path.join(mismatchedDir, "swarm.json"),
+      JSON.stringify({
+        id: "sw_bbbbbbbbbb",
+        title: "Mismatch",
+        createdAt: "2026-12-29T00:00:00.000Z",
+        updatedAt: "2026-12-29T00:00:00.000Z",
+        projectId: null,
+        machineId: "primary",
+        cwd: null,
+        members: {},
+        channels: [{ name: "main" }],
+        monitor: { alerts: 0 },
+        nextSeq: 1,
+      }),
+      "utf8",
+    );
+    const loadedIds = store.loadAll().map((item) => item.state.id);
+    expect(loadedIds).not.toContain("sw_nothexzzzz");
+    expect(loadedIds).not.toContain("sw_aaaaaaaaaa");
+    expect(loadedIds).not.toContain("sw_bbbbbbbbbb");
+  });
+
+  test("Red-team P1 #6: revive delivery failure restores wokeAt, persists member.intro, and recovers in 4s with full brief", async () => {
+    const h = createHarness();
+    const added = await h.service.add(coordActor, {
+      name: "parser",
+      brief: "parse the grammar",
+    });
+    const oldConv = added.added[0]?.conversationId ?? "";
+    h.adapter.deliveries.length = 0;
+
+    // Vanish worker past 90s grace and post mention.
+    h.adapter.probes.set(oldConv, missingProbe());
+    h.service.post(coordActor, { text: "@parser fix recursion" });
+    h.advance(100_000);
+
+    // Revive creates a fresh chat probing realistically with status "missing" (exists: true),
+    // and first revive delivery commits then fails (simulating SQLite rollback).
+    let failReviveOnce = true;
+    h.adapter.deliverBehavior = (_conv, _agent, payload, commitDelivery) => {
+      if (payload.data.deliveryKind === "revive" && failReviveOnce) {
+        failReviveOnce = false;
+        commitDelivery?.();
+        return false;
+      }
+      commitDelivery?.();
+      return true;
+    };
+    const origCreate = h.adapter.createMemberChat.bind(h.adapter);
+    h.adapter.createMemberChat = async (input) => {
+      const res = await origCreate(input);
+      h.adapter.probes.set(res.conversationId, freshMissingProbe());
+      return res;
+    };
+
+    await h.service.sweep();
+    expect(h.adapter.deliveries).toHaveLength(1);
+    expect(h.adapter.deliveries[0]?.payload.data.deliveryKind).toBe("revive");
+
+    // Verify swarm.json persisted `member.intro` and restored `lastReadSeq` & `wokeAt` to 1.
+    const savedParsed = parseJson(
+      readFileSync(
+        path.join(h.dir, "swarms", added.swarm, "swarm.json"),
+        "utf8",
+      ),
+    );
+    expect(isRecord(savedParsed)).toBe(true);
+    const savedMembers =
+      isRecord(savedParsed) && isRecord(savedParsed.members)
+        ? savedParsed.members
+        : undefined;
+    const savedParser =
+      savedMembers !== undefined && isRecord(savedMembers.parser)
+        ? savedMembers.parser
+        : undefined;
+    expect(savedParser?.lastReadSeq).toBe(1);
+    expect(savedParser?.wokeAt).toBe(1);
+    expect(typeof savedParser?.intro).toBe("string");
+    if (typeof savedParser?.intro === "string") {
+      expect(savedParser.intro).toContain("parse the grammar");
+      expect(savedParser.intro).toContain("fix recursion");
+    }
+
+    // 4s later (still well inside 90s startGraceMs!) sweep delivers deferred intro with full revive brief.
+    await h.service.sweep();
+    h.advance(4000);
+    await h.service.sweep();
+    expect(h.adapter.deliveries).toHaveLength(2);
+    expect(h.adapter.deliveries[1]?.payload.data.deliveryKind).toBe("intro");
+    expect(h.adapter.deliveries[1]?.payload.text).toContain(
+      "parse the grammar",
+    );
+    expect(h.adapter.deliveries[1]?.payload.text).toContain("fix recursion");
+  });
+
+  test("Red-team P1 #7: deferred onChange after deliverMessage commit, zero pre-commit broadcast on rollback, safe onCommit save error", async () => {
+    const h = createHarness();
+    const added = await h.service.add(coordActor, {
+      name: "parser",
+      brief: "work",
+    });
+    const parserConv = added.added[0]?.conversationId ?? "";
+    const parserActor = memberActor(parserConv, "agent-parser");
+    h.adapter.deliveries.length = 0;
+
+    // 1. Successful wake delivery must NOT emit onChange inside commitDelivery; it fires right after deliverMessage returns true.
+    h.service.post(parserActor, { text: "@coordinator ready for check" });
+    await h.service.sweep();
+    h.advance(4000);
+
+    let eventsDuringCommit = 0;
+    let totalEvents = 0;
+    let insideCommit = false;
+    const offWatch = h.service.onChange(() => {
+      totalEvents += 1;
+      if (insideCommit) {
+        eventsDuringCommit += 1;
+      }
+    });
+    h.adapter.deliverBehavior = (_conv, _agent, _payload, commitDelivery) => {
+      insideCommit = true;
+      commitDelivery?.();
+      insideCommit = false;
+      expect(eventsDuringCommit).toBe(0);
+      return true;
+    };
+    await h.service.sweep();
+    expect(eventsDuringCommit).toBe(0);
+    expect(totalEvents).toBe(1);
+
+    // 2. Rolled-back delivery (commitDelivery runs, then deliverMessage throws) emits ZERO onChange notifications.
+    h.adapter.deliverBehavior = undefined;
+    h.service.post(parserActor, { text: "@coordinator will rollback" });
+    totalEvents = 0;
+    h.advance(5000);
+    await h.service.sweep();
+    h.advance(4000);
+
+    h.adapter.deliverBehavior = (_conv, _agent, _payload, commitDelivery) => {
+      commitDelivery?.();
+      throw new Error("simulated sqlite rollback");
+    };
+    await h.service.sweep();
+    expect(totalEvents).toBe(0);
+    expect(
+      requireSnapshot(
+        h.service.snapshot({ swarmId: added.swarm }),
+      ).members.find((m) => m.name === "coordinator")?.unread,
+    ).toBe(1);
+
+    // 3. Disk save failure inside onCommit leaves committed=false, restores in-memory cursor, and never crashes sweep().
+    const statePath = path.join(h.dir, "swarms", added.swarm, "swarm.json");
+    const backup = readFileSync(statePath, "utf8");
+    rmSync(statePath);
+    mkdirSync(statePath); // renameSync onto a directory reliably fails with EISDIR.
+    h.adapter.deliverBehavior = (_conv, _agent, _payload, commitDelivery) => {
+      commitDelivery?.();
+      return true;
+    };
+    try {
+      await h.service.sweep();
+      expect(totalEvents).toBe(0);
+      expect(
+        requireSnapshot(
+          h.service.snapshot({ swarmId: added.swarm }),
+        ).members.find((m) => m.name === "coordinator")?.unread,
+      ).toBe(1);
+    } finally {
+      rmSync(statePath, { recursive: true, force: true });
+      writeFileSync(statePath, backup, "utf8");
+      offWatch();
+    }
+
+    // Once disk is writable again, next sweep delivers cleanly.
+    h.adapter.deliverBehavior = undefined;
+    await h.service.sweep();
+    expect(
+      requireSnapshot(
+        h.service.snapshot({ swarmId: added.swarm }),
+      ).members.find((m) => m.name === "coordinator")?.unread,
+    ).toBe(0);
+  });
+
+  test("Red-team P1 #8/#10/#11 & P2 #14: model inheritance, busy-on-blocked model switch, retire cancels coordinator wait, group name cap, same-ms tie-break", async () => {
+    const h = createHarness();
+    h.adapter.inspections.set("coord-conv", {
+      agentId: "agent-coord",
+      runtime: "claude",
+      model: "opus",
+      machineId: "primary",
+      cwd: "/repo",
+      projectId: "proj-1",
+    });
+
+    // P1 #8: Worker inherits adder.model ("opus") on same runtime when input.model omitted; different runtime does not inherit.
+    const sameRt = await h.service.add(coordActor, {
+      name: "same",
+      brief: "work",
+    });
+    expect(sameRt.added[0]?.model).toBe("opus");
+    expect(h.adapter.createdChats[0]?.requestedModel).toBe("opus");
+
+    const diffRt = await h.service.add(coordActor, {
+      name: "other",
+      brief: "work",
+      runtime: "codex",
+    });
+    expect(h.adapter.createdChats[1]?.requestedModel).toBeUndefined();
+    expect(diffRt.added[0]?.runtime).toBe("codex");
+
+    // P1 #11b: Expanded numbered-group member names > 24 chars rejected with 400 bad_name.
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.add(coordActor, {
+          name: "a".repeat(23),
+          brief: "too long",
+          n: 2,
+        });
+      },
+      "bad_name",
+      400,
+    );
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.add(coordActor, {
+          name: "b".repeat(22),
+          brief: "10th exceeds 24",
+          n: 10,
+        });
+      },
+      "bad_name",
+      400,
+    );
+    const maxLenGroup = await h.service.add(coordActor, {
+      name: "c".repeat(22),
+      brief: "exactly 24",
+      n: 2,
+    });
+    expect(maxLenGroup.added.map((m) => m.name)).toEqual([
+      `${"c".repeat(22)}-1`,
+      `${"c".repeat(22)}-2`,
+    ]);
+
+    // P1 #10c: model() rejects blocked(ask/approve) and laneBusy=true with 409 busy, allows usage_limit (remapped stopped).
+    const sameConv = sameRt.added[0]?.conversationId ?? "";
+    h.adapter.probes.set(sameConv, blockedProbe("approve", false));
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.model(coordActor, { name: "same", model: "sonnet" });
+      },
+      "busy",
+      409,
+    );
+    h.adapter.probes.set(sameConv, {
+      ...idleProbe(),
+      laneBusy: true,
+    });
+    await expectSwarmErrorAsync(
+      async () => {
+        await h.service.model(coordActor, { name: "same", model: "sonnet" });
+      },
+      "busy",
+      409,
+    );
+    h.adapter.probes.set(sameConv, blockedProbe("usage_limit", false));
+    const recoveredModel = await h.service.model(coordActor, {
+      name: "same",
+      model: "sonnet",
+    });
+    expect(recoveredModel).toEqual({ ok: true, model: "sonnet" });
+    h.adapter.probes.set(sameConv, idleProbe());
+
+    // P1 #11a: retireByCoordinatorConversation cancels coordinator's own pending wait immediately.
+    const coordWait = h.service.wait(coordActor, { since: 100, timeout: 240 });
+    await h.service.retireByCoordinatorConversation("coord-conv");
+    const waitResult = await coordWait;
+    expect(waitResult.timedOut).toBe(true);
+
+    // P2 #14: #findLiveByConversation uses >= on createdAt so same-ms swarms pick the newest Map entry.
+    const tieDir = mkdtempSync(path.join(os.tmpdir(), "setsuna-swarm-tie-"));
+    tempDirs.push(tieDir);
+    const sameCreatedAt = "2026-12-29T12:00:00.000Z";
+    for (const id of ["sw_0000000001", "sw_0000000002"]) {
+      const sDir = path.join(tieDir, "swarms", id);
+      mkdirSync(sDir, { recursive: true });
+      writeFileSync(
+        path.join(sDir, "swarm.json"),
+        JSON.stringify({
+          id,
+          title: id,
+          createdAt: sameCreatedAt,
+          updatedAt: sameCreatedAt,
+          projectId: "proj-1",
+          machineId: "primary",
+          cwd: "/repo",
+          members: {
+            coordinator: {
+              name: "coordinator",
+              role: "coordinator",
+              conversationId: "coord-conv",
+              agentId: "agent-coord",
+              runtime: "claude",
+              channels: ["main"],
+              lastReadSeq: 0,
+              joinedAt: sameCreatedAt,
+            },
+          },
+          channels: [{ name: "main" }],
+          monitor: { alerts: 0 },
+          nextSeq: 1,
+        }),
+        "utf8",
+      );
+    }
+    const tieService = new SwarmService({
+      dataDir: tieDir,
+      adapter: h.adapter,
+      now: h.getNow,
+      timer: false,
+    });
+    services.push(tieService);
+    tieService.load();
+    expect(tieService.memberByConversation("coord-conv")?.swarmId).toBe(
+      "sw_0000000002",
+    );
   });
 });

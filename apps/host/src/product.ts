@@ -610,7 +610,8 @@ function assembleProduct(
     defaultAgent,
     hasAgent: (id) => !!agents.get(id),
     canBindChannel: (chat) =>
-      describeConversation(chat, projects.get(chat.projectId)).canBindChannel,
+      describeConversation(chat, projects.get(chat.projectId)).canBindChannel &&
+      !swarms.isSwarmConversation(chat.id),
     createDirect: (id, name) => {
       const home = agents.ensureHome(id);
       const record = conversations.create(

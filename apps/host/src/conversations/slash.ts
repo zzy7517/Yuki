@@ -112,16 +112,12 @@ export const SWARM_SLASH_ENTRY: Readonly<SlashEntry> = {
   argumentHint: "<goal>",
 };
 
-export interface SlashCatalogOptions {
-  /** Include the host built-in `/swarm` entry ahead of runtime commands. */
-  canSwarm?: boolean | undefined;
-}
-
 /**
- * Slash names a person can type: host built-ins (when enabled) and host plugin commands
- * (highest precedence), then the runtime's commands, then skills a person may invoke. A skill
- * the runtime marked `userInvocable: false` stays out. A name already offered is not listed
- * twice. Names are stored without a leading slash.
+ * Slash names a person can type: host plugin commands (highest precedence), then the runtime's
+ * commands, then skills a person may invoke. Reserved host built-ins (such as `/swarm`) are
+ * filtered out here and prepended by `conversations.commands` when eligible. A skill the runtime
+ * marked `userInvocable: false` stays out. A name already offered is not listed twice. Names are
+ * stored without a leading slash.
  */
 export function slashCatalog(
   commands: readonly {
@@ -137,17 +133,13 @@ export function slashCatalog(
     enabled?: boolean;
   }[],
   pluginCommands: readonly SlashEntry[] = [],
-  options?: SlashCatalogOptions,
 ): SlashEntry[] {
   const listed: SlashEntry[] = [];
   const names = new Set<string>();
-  const add = (entry: SlashEntry, allowHostBuiltin = false): void => {
+  const add = (entry: SlashEntry): void => {
     const name = entry.name.trim().replace(/^\/+/u, "");
     const key = name.toLowerCase();
-    const valid = allowHostBuiltin
-      ? SLASH_NAME.test(name)
-      : usableSlashName(name);
-    if (!valid || names.has(key)) {
+    if (!usableSlashName(name) || names.has(key)) {
       return;
     }
     names.add(key);
@@ -162,9 +154,6 @@ export function slashCatalog(
         : { argumentHint: entry.argumentHint }),
     });
   };
-  if (options?.canSwarm === true) {
-    add(SWARM_SLASH_ENTRY, true);
-  }
   for (const pluginCommand of pluginCommands) {
     add(pluginCommand);
   }

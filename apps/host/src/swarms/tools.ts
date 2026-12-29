@@ -9,7 +9,7 @@
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import { isList, isOneOf, isRecord } from "@yuki/json";
 import { failure, schema } from "../tasks/tool-input";
-import { SWARM_WORKSPACE_STRATEGIES } from "./core";
+import { SWARM_LIMITS, SWARM_WORKSPACE_STRATEGIES } from "./core";
 import type { SwarmService } from "./service";
 import {
   SwarmError,
@@ -369,6 +369,16 @@ export function swarmTools(
           const name = requiredString(input, "name");
           const brief = requiredString(input, "brief");
           const n = optionalInteger(input, "n");
+          if (
+            isList(input.tasks) &&
+            input.tasks.length > SWARM_LIMITS.membersMax
+          ) {
+            throw new SwarmError(
+              400,
+              "too_many",
+              "a swarm has at most 40 members",
+            );
+          }
           const tasks = optionalStringList(input, "tasks");
           const runtime = optionalString(input, "runtime");
           const assignee = optionalString(input, "assignee");

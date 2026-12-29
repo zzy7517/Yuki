@@ -470,4 +470,48 @@ describe("OpenAsks & noteAnswer parity (Alma asks_test.go #25-#31)", () => {
       expect(snap.swarm.asks).toEqual([]);
     }
   });
+
+  test("Red-team P1 #10: stallText & stallTick use remapped states so usage_limit/disconnected are not labeled waiting-on-user", async () => {
+    const h = createAsksHarness();
+    const added = await h.service.add(coordActor, {
+      name: "limited",
+      brief: "work",
+    });
+    const limitedConv = added.added[0]?.conversationId ?? "";
+    const askWorker = await h.service.add(coordActor, {
+      name: "asker",
+      brief: "ask",
+    });
+    const askerConv = askWorker.added[0]?.conversationId ?? "";
+
+    // limited hit usage_limit (remapped to stopped); asker is genuinely blocked on approve.
+    h.adapter.probes.set(limitedConv, makeProbe("blocked", "usage_limit"));
+    h.adapter.probes.set(askerConv, makeProbe("blocked", "approve"));
+
+    for (let i = 0; i < 10; i += 1) {
+      h.advance(30_000);
+      await h.service.sweep();
+    }
+
+    const snap = requireSnapshot(h.service.snapshot({ swarmId: added.swarm }));
+    const stall = snap.posts.find((p) => p.kind === "stall");
+    expect(stall).toBeDefined();
+    expect(stall?.text).toContain("asker (waiting on the user)");
+    expect(stall?.text).not.toContain("limited (waiting on the user)");
+
+    // When EVERY live member is remapped to stopped (usage_limit / disconnected), stallTick emits zero further stalls.
+    const countBefore = snap.posts.filter((p) => p.kind === "stall").length;
+    h.adapter.probes.set("coord-conv", makeProbe("blocked", "disconnected"));
+    h.adapter.probes.set(askerConv, makeProbe("blocked", "usage_limit"));
+    for (let i = 0; i < 30; i += 1) {
+      h.advance(60_000);
+      await h.service.sweep();
+    }
+    const snapAfter = requireSnapshot(
+      h.service.snapshot({ swarmId: added.swarm }),
+    );
+    expect(snapAfter.posts.filter((p) => p.kind === "stall")).toHaveLength(
+      countBefore,
+    );
+  });
 });

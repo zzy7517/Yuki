@@ -15,6 +15,8 @@ const MIN_VIEWPORT_WIDTH = 160;
 const MIN_VIEWPORT_HEIGHT = 160;
 const CENTER_Y_OFFSET = 8;
 const HORIZ_MARGIN_WIDTH = 92;
+const NODE_EDGE_PADDING = 12;
+const MIN_RING_RADIUS = 40;
 const YOU_TOP_OFFSET = 32;
 
 const COORD_RADIUS = 22;
@@ -551,20 +553,37 @@ export function layoutSwarmGraph(
     }
   }
 
-  const ry = rings > 1 ? safeHeight * 0.4 : safeHeight * 0.345;
-  const rx = Math.max(
-    ry * 0.8,
-    Math.min(ry * 1.55, safeWidth / 2 - HORIZ_MARGIN_WIDTH),
+  const maxRy = Math.max(
+    MIN_RING_RADIUS,
+    Math.min(cy, safeHeight - cy) - WORKER_RADIUS - NODE_EDGE_PADDING,
+  );
+  const maxRx = Math.max(
+    MIN_RING_RADIUS,
+    safeWidth / 2 - WORKER_RADIUS - NODE_EDGE_PADDING,
+  );
+  const ry = Math.min(rings > 1 ? safeHeight * 0.4 : safeHeight * 0.345, maxRy);
+  const rx = Math.min(
+    maxRx,
+    Math.max(ry * 0.8, Math.min(ry * 1.55, safeWidth / 2 - HORIZ_MARGIN_WIDTH)),
   );
 
   function ringPoint(
     depth: number,
     theta: number,
+    nodeRadius: number,
   ): { readonly x: number; readonly y: number } {
     const scale = rings > 1 ? 0.62 + (0.38 * (depth - 1)) / (rings - 1) : 1;
     return {
-      x: cx + rx * scale * Math.cos(theta),
-      y: cy + ry * scale * Math.sin(theta),
+      x: clamp(
+        cx + rx * scale * Math.cos(theta),
+        nodeRadius,
+        safeWidth - nodeRadius,
+      ),
+      y: clamp(
+        cy + ry * scale * Math.sin(theta),
+        nodeRadius,
+        safeHeight - nodeRadius,
+      ),
     };
   }
 
@@ -573,7 +592,7 @@ export function layoutSwarmGraph(
   for (const [index, member] of ring1.entries()) {
     const theta = -Math.PI / 2 + (2 * Math.PI * (index + 0.5)) / ring1.length;
     angleByName.set(member.name, theta);
-    const point = ringPoint(1, theta);
+    const point = ringPoint(1, theta, WORKER_RADIUS);
     nodes.push({
       name: member.name,
       role: "worker",
@@ -596,7 +615,7 @@ export function layoutSwarmGraph(
     for (const [index, child] of kids.entries()) {
       const theta = baseAngle + spread * (index - (kids.length - 1) / 2);
       angleByName.set(child.name, theta);
-      const point = ringPoint(depth, theta);
+      const point = ringPoint(depth, theta, HELPER_RADIUS);
       nodes.push({
         name: child.name,
         role: "worker",

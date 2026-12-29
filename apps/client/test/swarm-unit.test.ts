@@ -403,6 +403,39 @@ test("tokenizePostText parses mentions and refs while ignoring emails, paths, en
   ]);
 });
 
+test("tokenizePostText strips [done] and [stall] only once at the leading tag position", () => {
+  expect(tokenizePostText("@coordinator [done] fixed [done] parsing")).toEqual([
+    { kind: "mention", text: "@coordinator", isYou: false },
+    { kind: "text", text: " fixed [done] parsing" },
+  ]);
+
+  expect(tokenizePostText("@coordinator [stall] check [stall] state")).toEqual([
+    { kind: "mention", text: "@coordinator", isYou: false },
+    { kind: "text", text: " check [stall] state" },
+  ]);
+
+  // Mid-sentence or code literals without a leading kind tag are never stripped.
+  expect(tokenizePostText("Keep `[done]` and [stall] literals intact")).toEqual(
+    [{ kind: "text", text: "Keep `[done]` and [stall] literals intact" }],
+  );
+
+  // Leading mentions with punctuation before the tag strip only the first marker.
+  expect(
+    tokenizePostText("@coordinator, @api: [DONE] closed [done] check"),
+  ).toEqual([
+    { kind: "mention", text: "@coordinator", isYou: false },
+    { kind: "text", text: ", " },
+    { kind: "mention", text: "@api", isYou: false },
+    { kind: "text", text: ": closed [done] check" },
+  ]);
+
+  // Without whitespace between the mention and tag, preserve word separation after stripping.
+  expect(tokenizePostText("@coordinator[done] landed [done]")).toEqual([
+    { kind: "mention", text: "@coordinator", isYou: false },
+    { kind: "text", text: " landed [done]" },
+  ]);
+});
+
 test("formatRuntimeModel, isGroupedSwarmPost, and snapshot summary helpers work across edge cases", () => {
   expect(formatRuntimeModel("claude", "claude:claude-sonnet-4")).toBe(
     "claude · claude-sonnet-4",
