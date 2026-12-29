@@ -152,18 +152,6 @@ priv fn acp_match_exact_at(src: str, pos: u64, needle: str) -> bool {
     true
 }
 
-priv fn acp_find_line_end(src: str, start: u64) -> u64 {
-    let i = start
-    while i < src.len() {
-        let b = src.byte(i)
-        if b == '\n' || b == '\r' {
-            break
-        }
-        i += 1
-    }
-    i
-}
-
 priv fn acp_skip_token(src: str, start: u64) -> u64 {
     let i = start
     while i < src.len() && acp_is_token_char(src.byte(i)) {
@@ -197,6 +185,8 @@ priv fn acp_match_kv_secret(src: str, pos: u64) -> Option<u64> {
         "proxy-authorization",
         "authorization",
         "x-api-key",
+        "set-cookie",
+        "cookie",
         "api_key",
         "api-key",
         "apikey",
@@ -235,20 +225,48 @@ priv fn acp_match_kv_secret(src: str, pos: u64) -> Option<u64> {
     .None
 }
 
+priv fn acp_find_header_end(src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\n' || b == '\r' || b == '"' {
+            break
+        }
+        if b == '\\' && i + 1 < src.len() {
+            let nxt = src.byte(i + 1)
+            if nxt == 'n' || nxt == 'r' {
+                break
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
 priv fn acp_match_pem_end(src: str, pos: u64) -> u64 {
     if !acp_match_exact_at(src, pos, "-----BEGIN ") {
         return 0
     }
-    let line_end = acp_find_line_end(src, pos)
+    let line_end = acp_find_header_end(src, pos)
     let hdr = src[pos..line_end]
     if !hdr.contains("PRIVATE KEY-----") {
         return 0
     }
-    // Find matching `-----END ... PRIVATE KEY-----` or redact to end of buffer if truncated.
+    // Find matching `-----END ... PRIVATE KEY-----` or redact to end of JSON string / buffer if truncated.
     let i = line_end
     while i < src.len() {
+        let b = src.byte(i)
+        if b == '"' {
+            return i
+        }
+        if b == '\\' && i + 1 < src.len() && (src.byte(i + 1) == '"' || src.byte(i + 1) == '\\') {
+            i += 2
+            continue
+        }
         if acp_match_exact_at(src, i, "-----END ") {
-            let end_line = acp_find_line_end(src, i)
+            let end_line = acp_find_header_end(src, i)
             if src[i..end_line].contains("PRIVATE KEY-----") {
                 return end_line
             }
@@ -324,27 +342,27 @@ pub fn acp_redact_text(input: str) -> str {
         }
         if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "proxy-authorization:") {
             out.push_str("Proxy-Authorization: [REDACTED]")
-            i = acp_find_line_end(input, i + 20)
+            i = acp_find_header_end(input, i + 20)
             continue
         }
         if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "authorization:") {
             out.push_str("Authorization: [REDACTED]")
-            i = acp_find_line_end(input, i + 14)
+            i = acp_find_header_end(input, i + 14)
             continue
         }
         if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "x-api-key:") {
             out.push_str("X-Api-Key: [REDACTED]")
-            i = acp_find_line_end(input, i + 10)
+            i = acp_find_header_end(input, i + 10)
             continue
         }
         if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "set-cookie:") {
             out.push_str("Set-Cookie: [REDACTED]")
-            i = acp_find_line_end(input, i + 11)
+            i = acp_find_header_end(input, i + 11)
             continue
         }
         if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "cookie:") {
             out.push_str("Cookie: [REDACTED]")
-            i = acp_find_line_end(input, i + 7)
+            i = acp_find_header_end(input, i + 7)
             continue
         }
         if (i == 0 || !acp_is_ident_char(input.byte(i - 1))) && acp_match_ci_at(input, i, "bearer ") {
@@ -366,26 +384,22 @@ pub fn acp_redact_text(input: str) -> str {
             continue
         }
         if acp_match_kv_secret(input, i) is .Some(sep_end) {
-            for k in i..sep_end {
-                out.push_byte(input.byte(k))
-            }
             let j = sep_end
             while j < n && (input.byte(j) == ' ' || input.byte(j) == '\t') {
-                out.push_byte(input.byte(j))
                 j += 1
             }
             let quoted = j < n && (input.byte(j) == '"' || input.byte(j) == '\'')
             let quote_ch: u8 = if quoted { input.byte(j) } else { 0u8 }
-            if quoted {
-                out.push_byte(quote_ch)
-                j += 1
-            }
+            let val_start = if quoted { j + 1 } else { j }
             let val_end = if quoted {
-                acp_find_closing_quote(input, j, quote_ch)
+                acp_find_closing_quote(input, val_start, quote_ch)
             } else {
-                acp_skip_token(input, j)
+                acp_skip_token(input, val_start)
             }
-            if val_end > j {
+            if val_end > val_start {
+                for k in i..val_start {
+                    out.push_byte(input.byte(k))
+                }
                 out.push_str("[REDACTED]")
                 if quoted && val_end < n && input.byte(val_end) == quote_ch {
                     out.push_byte(quote_ch)
@@ -395,6 +409,13 @@ pub fn acp_redact_text(input: str) -> str {
                 }
                 continue
             }
+            // Empty quoted value (e.g. `"token":""`) or non-token value (e.g. `"secret":{}`):
+            // emit key + separator once without duplicating or corrupting JSON.
+            for k in i..sep_end {
+                out.push_byte(input.byte(k))
+            }
+            i = sep_end
+            continue
         }
         out.push_byte(input.byte(i))
         i += 1
@@ -1061,18 +1082,97 @@ priv fn acp_extract_subagent_meta(update: std.json.Cursor) -> Option<str> {
     .Some(w.finish())
 }
 
+priv fn acp_is_valid_json_doc(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let ok = try {
+        let first = cur.next_doc()?
+        if first.is_none() {
+            false
+        } else {
+            let second = cur.next_doc()?
+            second.is_none()
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    ok
+}
+
+priv fn acp_encode_bounded_json_str(clean: str, max_encoded_bytes: u64) -> str {
+    if max_encoded_bytes < 2 {
+        return "\"\""
+    }
+    let full = std.json.encode<str>(clean)
+    if full.len() <= max_encoded_bytes {
+        return full
+    }
+    let limit = max_encoded_bytes - 2
+    loop {
+        let preview = acp_bound_redacted_payload(clean, limit)
+        let enc = std.json.encode<str>(preview)
+        if enc.len() <= max_encoded_bytes || limit == 0 {
+            return if enc.len() <= max_encoded_bytes { enc } else { "\"\"" }
+        }
+        let excess = enc.len() - max_encoded_bytes
+        limit = if limit > excess { limit - excess } else { limit / 2 }
+        continue
+    }
+}
+
 priv fn acp_merge_tool_payload(raw_in: str, subagent_meta: Option<str>) -> str {
-    let combined = match subagent_meta {
-        .None => raw_in,
+    match subagent_meta {
+        .None => acp_bound_redacted_payload(raw_in, ACP_TOOL_PAYLOAD_CAP_BYTES),
         .Some(meta) => {
+            let clean_meta = acp_redact_text(meta)
             if raw_in.is_empty() {
-                meta
-            } else {
-                "{\"input\":$raw_in,\"subagentMeta\":$meta}"
+                return acp_bound_redacted_payload(clean_meta, ACP_TOOL_PAYLOAD_CAP_BYTES)
             }
+            let clean_in = acp_redact_text(raw_in)
+            let prefix = "{\"subagentMeta\":$clean_meta,\"input\":"
+            let overhead = prefix.len() + 1
+            if overhead >= ACP_TOOL_PAYLOAD_CAP_BYTES {
+                return acp_bound_redacted_payload(clean_meta, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            }
+            let remaining = ACP_TOOL_PAYLOAD_CAP_BYTES - overhead
+            if clean_in.len() <= remaining && acp_is_valid_json_doc(clean_in) {
+                return "$prefix$clean_in}"
+            }
+            let encoded_in = acp_encode_bounded_json_str(clean_in, remaining)
+            "$prefix$encoded_in}"
         },
     }
-    acp_bound_redacted_payload(combined, ACP_TOOL_PAYLOAD_CAP_BYTES)
+}
+
+priv fn acp_merge_subagent_summary_payload(summary_raw: str, subagent_meta: Option<str>) -> str {
+    let clean_summary = acp_redact_text(summary_raw)
+    match subagent_meta {
+        .None => {
+            if clean_summary.is_empty() {
+                ""
+            } else {
+                acp_encode_bounded_json_str(clean_summary, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            }
+        },
+        .Some(meta) => {
+            let clean_meta = acp_redact_text(meta)
+            if clean_summary.is_empty() {
+                return acp_bound_redacted_payload(clean_meta, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            }
+            let prefix = "{\"subagentMeta\":$clean_meta,\"summary\":"
+            let overhead = prefix.len() + 1
+            if overhead >= ACP_TOOL_PAYLOAD_CAP_BYTES {
+                return acp_bound_redacted_payload(clean_meta, ACP_TOOL_PAYLOAD_CAP_BYTES)
+            }
+            let remaining = ACP_TOOL_PAYLOAD_CAP_BYTES - overhead
+            let encoded_sum = acp_encode_bounded_json_str(clean_summary, remaining)
+            "$prefix$encoded_sum}"
+        },
+    }
 }
 
 priv fn acp_extract_content_text(c: std.json.Cursor) -> Option<str> {
@@ -1170,6 +1270,7 @@ pub fn AcpSessionMachine.plan_open_request(
 pub fn AcpSessionMachine.bind_native_id(
     mut m: AcpSessionMachine,
     native_id: str,
+    move init_commands: Option<Vec<str>>,
     now_ms: u64,
 ) -> Vec<DriverEvent> fails { ServerError } {
     if native_id.is_empty() {
@@ -1177,6 +1278,9 @@ pub fn AcpSessionMachine.bind_native_id(
     }
     m.native_id = native_id.clone()
     let flushed: Vec<DriverEvent> = Vec.new()
+    if move init_commands is .Some(icmds) {
+        flushed.push(m.emit(.CommandsUpdated { commands: icmds }, now_ms))
+    }
     let buffered: Vec<str> = Vec.with_capacity(m.early_notifications.len())
     for i in 0..m.early_notifications.len() {
         buffered.push(m.early_notifications[i].clone())
@@ -1421,11 +1525,7 @@ pub fn AcpSessionMachine.handle_update_params(
                 },
             }
             let bounded_summary = acp_bound_redacted_payload(summary_raw, ACP_TOOL_PAYLOAD_CAP_BYTES)
-            let started_input = if !bounded_summary.is_empty() {
-                acp_merge_tool_payload(std.json.encode<str>(bounded_summary), subagent_meta)
-            } else {
-                acp_merge_tool_payload("", subagent_meta)
-            }
+            let started_input = acp_merge_subagent_summary_payload(summary_raw, subagent_meta)
             let status_str = match acp_json_opt_str(update, "status") {
                 .Some(st) => st,
                 .None => if kind == "task_completed" {

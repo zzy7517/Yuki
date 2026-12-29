@@ -129,6 +129,52 @@ priv fn acp_extract_unsupported_option(error_data_raw: Option<str>) -> Option<st
     acp_json_opt_str(doc, "unsupportedOption")
 }
 
+priv fn acp_extract_load_session_id(result_raw: str, expected_resume_id: str) -> str fails { ServerError } {
+    let bytes = std.bytes.Bytes.with_capacity(result_raw.len())
+    bytes.push_str(result_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid session/load result: ${err.format()}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.Framing { detail: "empty session/load result" }
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid session/load result kind: ${err.format()}" },
+    }
+    if kind != .Object {
+        fail ServerError.Framing { detail: "ACP session/load result must be a JSON object" }
+    }
+    let sid_field = try {
+        doc.opt_field("sessionId")?
+    } catch {
+        err => fail ServerError.Framing { detail: "invalid sessionId in session/load result: ${err.format()}" },
+    }
+    match sid_field {
+        .None => expected_resume_id.clone(),
+        .Some(sf) => {
+            let sid = try {
+                sf.as_str()?
+            } catch {
+                err => fail ServerError.Framing { detail: "ACP session/load sessionId must be a string: ${err.format()}" },
+            }
+            if sid.is_empty() {
+                fail ServerError.Framing { detail: "ACP session/load returned empty sessionId" }
+            }
+            if sid != expected_resume_id {
+                fail ServerError.Framing {
+                    detail: "ACP session/load returned mismatched sessionId '$sid' (expected '$expected_resume_id')",
+                }
+            }
+            sid
+        },
+    }
+}
+
 priv fn acp_extract_session_id(result_raw: str) -> str fails { ServerError } {
     let bytes = std.bytes.Bytes.with_capacity(result_raw.len())
     bytes.push_str(result_raw)
@@ -312,19 +358,7 @@ pub fn AcpClient.spawn(
                             }
                             let open_cmds = acp_parse_available_commands_json(raw)
                             let sid = match cur_req.resume_native_id {
-                                .Some(resume_id) => {
-                                    match try acp_extract_session_id(raw) {
-                                        .Ok(s) => {
-                                            if s != resume_id {
-                                                fail ServerError.Framing {
-                                                    detail: "ACP session/load returned mismatched sessionId '$s' (expected '$resume_id')",
-                                                }
-                                            }
-                                            s
-                                        },
-                                        .Err(_) => resume_id.clone(),
-                                    }
-                                },
+                                .Some(resume_id) => acp_extract_load_session_id(raw, resume_id)?,
                                 .None => acp_extract_session_id(raw)?,
                             }
                             break .Ok((sid, move open_cmds))
@@ -347,14 +381,11 @@ pub fn AcpClient.spawn(
             match move attempt_outcome {
                 .Ok((native_id, open_commands)) => {
                     let open_now = acp_now_ms()
-                    let flushed = machine.bind_native_id(native_id.clone(), open_now)?
-                    let all_init: Vec<DriverEvent> = Vec.new()
-                    if move init_commands is .Some(icmds) {
-                        all_init.push(machine.emit(.CommandsUpdated { commands: icmds }, open_now))
-                    }
-                    for ev in move flushed {
-                        all_init.push(move ev)
-                    }
+                    let all_init = machine.bind_native_id(
+                        native_id.clone(),
+                        move init_commands,
+                        open_now,
+                    )?
                     if move open_commands is .Some(ocmds) {
                         all_init.push(machine.emit(.CommandsUpdated { commands: ocmds }, open_now))
                     }

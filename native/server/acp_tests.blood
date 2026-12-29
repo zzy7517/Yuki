@@ -117,7 +117,7 @@ test "ACP state machine handles out-of-order notifications and tool_call_update 
     assert early.is_empty()
 
     // Binding native_id flushes the buffered early notification deterministically.
-    let flushed = m.bind_native_id("nat-1", 101)?
+    let flushed = m.bind_native_id("nat-1", move .None, 101)?
     assert flushed.len() == 1
     assert flushed[0].payload is .TextDelta { text: "early" }
 
@@ -227,6 +227,12 @@ test "AcpRedactedStderr strips secrets and enforces 64 KiB cap" {
     let trunc_pem = acp_redact_text("prefix\n-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0")
     assert !trunc_pem.contains("MIIEvAIBADANBgkqhkiG9w0")
     assert trunc_pem.contains("[REDACTED_PRIVATE_KEY]")
+
+    // JSON Cookie/Set-Cookie values MUST be redacted, and empty/non-token values MUST stay valid JSON.
+    let json_cookies = acp_redact_text("{\"headers\":{\"Cookie\":\"session=LEAKED_C\",\"Set-Cookie\":\"sid=LEAKED_SC\"},\"token\":\"\",\"secret\":{}}")
+    assert !json_cookies.contains("LEAKED_C")
+    assert !json_cookies.contains("LEAKED_SC")
+    assert json_cookies == "{\"headers\":{\"Cookie\":\"[REDACTED]\",\"Set-Cookie\":\"[REDACTED]\"},\"token\":\"\",\"secret\":{}}"
 
     // Verify 64 KiB hard cap.
     let buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
@@ -512,7 +518,7 @@ test "ACP availableCommands normalizes handshake and live updates and projects b
     // Live available_commands_update + subagent/tool propagation with redaction & 4000-byte cap.
     let caps = acp_parse_initialize_result("{\"protocolVersion\":1}")?
     let m = AcpSessionMachine.new("host-sub", move caps)
-    let _ = m.bind_native_id("nat-sub", 10)?
+    let _ = m.bind_native_id("nat-sub", move .None, 10)?
 
     let cmd_evs = m.handle_update_params(
         "{\"sessionId\":\"nat-sub\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"/plan\"},{\"name\":\"test\"}]}}",
@@ -540,6 +546,14 @@ test "ACP availableCommands normalizes handshake and live updates and projects b
             assert raw_input.len() <= ACP_TOOL_PAYLOAD_CAP_BYTES
             assert !raw_input.contains("subagent_secret_999")
             assert raw_input.contains("[REDACTED]")
+            // subagentMeta and child attribution MUST survive header redaction + 4000-byte truncation as valid JSON.
+            assert raw_input.contains("\"subagentMeta\"")
+            assert raw_input.contains("child-42")
+            assert raw_input.contains("root-0")
+            let jb = std.bytes.Bytes.with_capacity(raw_input.len())
+            jb.push_str(raw_input)
+            let jc = std.json.Cursor.new(jb.view_of())
+            assert jc.next_doc()?.is_some()
         },
         _ => assert false,
     }
@@ -573,17 +587,22 @@ test "ACP availableCommands normalizes handshake and live updates and projects b
         _ => assert false,
     }
 
-    // Explicit task_started / task_progress / task_completed subagent updates.
+    // Explicit task_started / task_progress / task_completed subagent updates (including Authorization header).
     let t_start = m.handle_update_params(
-        "{\"sessionId\":\"nat-sub\",\"update\":{\"sessionUpdate\":\"task_started\",\"taskId\":\"bg-9\",\"role\":\"reviewer\",\"childSessionId\":\"child-9\",\"summary\":\"Checking Bearer tok_hidden_123\"}}",
+        "{\"sessionId\":\"nat-sub\",\"update\":{\"sessionUpdate\":\"task_started\",\"taskId\":\"bg-9\",\"role\":\"reviewer\",\"childSessionId\":\"child-9\",\"summary\":\"Authorization: Bearer tok_hidden_123\"}}",
         15,
     )?
     assert t_start.len() == 1
     match t_start[0].payload {
         .ToolCallStarted { call_id: "bg-9", name: "subagent:reviewer", raw_input } => {
+            assert raw_input.contains("\"subagentMeta\"")
             assert raw_input.contains("child-9")
             assert !raw_input.contains("tok_hidden_123")
             assert raw_input.contains("[REDACTED]")
+            let jb = std.bytes.Bytes.with_capacity(raw_input.len())
+            jb.push_str(raw_input)
+            let jc = std.json.Cursor.new(jb.view_of())
+            assert jc.next_doc()?.is_some()
         },
         _ => assert false,
     }
@@ -697,19 +716,32 @@ done
         let (_, _) = AcpClient.cancel_and_reap(move cli1, mut reg, "disposed", 100)
 
         // 2. Agent with loadSession=true and promptCapabilities.image=true:
-        //    - session/load resumes exact sessionId, replays history + availableCommands,
-        //      and accepts multimodal image prompt blocks.
+        //    - session/load rejects mismatched, empty, non-string, and non-object results fail-closed.
+        //    - session/load accepts absent sessionId (`{}`) and exact matching sessionId,
+        //      emitting strictly monotonic DriverEvent.seq across init commands + replay + open commands.
         let resume_img_script = r#"
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}}}}\n'
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}},"availableCommands":[{"name":"/init-load-cmd"}]}}\n'
       ;;
     *'"method":"session/load"'*)
       case "$line" in
         *'"sessionId":"resumed-77"'*)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"resumed-77","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed-history"}}}}\n'
           printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"resumed-77","availableCommands":[{"name":"/resume-cmd"}]}}\n'
+          ;;
+        *'"sessionId":"empty-obj-88"'*)
+          printf '{"jsonrpc":"2.0","id":2,"result":{}}\n'
+          ;;
+        *'"sessionId":"bad-empty-sid"'*)
+          printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":""}}\n'
+          ;;
+        *'"sessionId":"bad-num-sid"'*)
+          printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":123}}\n'
+          ;;
+        *'"sessionId":"bad-arr-res"'*)
+          printf '{"jsonrpc":"2.0","id":2,"result":[]}\n'
           ;;
         *)
           printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"wrong-id"}}\n'
@@ -730,42 +762,45 @@ while IFS= read -r line; do
   esac
 done
 "#
-        // Mismatched sessionId from session/load MUST fail closed and clean up.
-        let mismatch_req = acp_test_base_req("host-mismatch", tmp.path())
-        mismatch_req.resume_native_id = .Some("expected-99")
-        let mismatch_rejected = try {
-            let (c, _) = AcpClient.spawn(mut reg, mismatch_req, "/bin/sh", ["-c", resume_img_script.clone()], 4000)?
-            let (_, _) = AcpClient.cancel_and_reap(move c, mut reg, "disposed", 100)
-            false
-        } catch {
-            ServerError.Framing { .. } => true,
-            _ => ?,
+        // Mismatched, explicit empty, non-string, and non-object session/load results MUST fail closed.
+        let bad_load_ids: Vec<str> = ["expected-99", "bad-empty-sid", "bad-num-sid", "bad-arr-res"]
+        for i in 0..bad_load_ids.len() {
+            let bad_req = acp_test_base_req("host-bad-load", tmp.path())
+            bad_req.resume_native_id = .Some(bad_load_ids[i].clone())
+            let rejected = try {
+                let (c, _) = AcpClient.spawn(mut reg, bad_req, "/bin/sh", ["-c", resume_img_script.clone()], 4000)?
+                let (_, _) = AcpClient.cancel_and_reap(move c, mut reg, "disposed", 100)
+                false
+            } catch {
+                ServerError.Framing { .. } => true,
+                _ => ?,
+            }
+            assert rejected
+            assert reg.reserved_host_ids().is_empty()
         }
-        assert mismatch_rejected
+
+        // Absent sessionId (`result: {}`) cleanly adopts resumeNativeId.
+        let empty_obj_req = acp_test_base_req("host-empty-obj-load", tmp.path())
+        empty_obj_req.resume_native_id = .Some("empty-obj-88")
+        let (cli_empty_obj, _) = AcpClient.spawn(mut reg, empty_obj_req, "/bin/sh", ["-c", resume_img_script.clone()], 4000)?
+        assert cli_empty_obj.machine.native_id == "empty-obj-88"
+        let (_, _) = AcpClient.cancel_and_reap(move cli_empty_obj, mut reg, "disposed", 100)
         assert reg.reserved_host_ids().is_empty()
 
-        // Valid session/load resumes, flushes replayed history + handshake commands, and accepts image prompt!
+        // Valid session/load resumes, emits init commands -> replayed history -> open commands with strictly monotonic seq (1, 2, 3).
         let resume_req = acp_test_base_req("host-resume-img", tmp.path())
         resume_req.resume_native_id = .Some("resumed-77")
         let (cli2, init_evs2) = AcpClient.spawn(mut reg, resume_req, "/bin/sh", ["-c", resume_img_script], 4000)?
         assert cli2.machine.native_id == "resumed-77"
         assert cli2.machine.capabilities.resume
         assert cli2.machine.capabilities.images == .Supported
-        let saw_replayed = false
-        let saw_resume_cmd = false
-        for i in 0..init_evs2.len() {
-            match init_evs2[i].payload {
-                .TextDelta { text: "replayed-history" } => saw_replayed = true,
-                .CommandsUpdated { commands } => {
-                    if commands.len() == 1 && commands[0] == "resume-cmd" {
-                        saw_resume_cmd = true
-                    }
-                },
-                _ => (),
-            }
-        }
-        assert saw_replayed
-        assert saw_resume_cmd
+        assert init_evs2.len() == 3
+        assert init_evs2[0].seq == 1
+        assert init_evs2[1].seq == 2
+        assert init_evs2[2].seq == 3
+        assert init_evs2[0].payload is .CommandsUpdated { commands } && commands.len() == 1 && commands[0] == "init-load-cmd"
+        assert init_evs2[1].payload is .TextDelta { text: "replayed-history" }
+        assert init_evs2[2].payload is .CommandsUpdated { commands } && commands.len() == 1 && commands[0] == "resume-cmd"
 
         let p2_res = try cli2.start_prompt_with_images(
             "turn-img-ok",
