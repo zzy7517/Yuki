@@ -88,6 +88,7 @@ if (mode === "test") {
       "packages/mcp-bridge/test",
       "apps/host/test/mcp-frame.test.ts",
       "packages/browser-engine/test/aria-line-delta.test.ts",
+      "packages/browser-engine/test/aria-and-tab.test.ts",
       "apps/host/test/local-mcp-bridge.test.ts",
       "apps/remote/test/library.test.ts",
       "packages/reposcan/test/native-scan.test.ts",

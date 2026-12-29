@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, assert, describe, expect, test } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   buildDeviceAuthMessage,
@@ -113,9 +113,10 @@ async function createSocketPair(): Promise<{
     });
   });
   const addr = wss.address();
-  if (typeof addr !== "object" || addr === null) {
-    throw new Error("Expected bound WebSocketServer address");
-  }
+  assert.ok(
+    typeof addr === "object" && addr !== null,
+    "Expected bound WebSocketServer address",
+  );
   const serverSide = Promise.withResolvers<WebSocket>();
   wss.once("connection", (ws) => {
     sockets.push(ws);
@@ -199,20 +200,19 @@ async function makeDataLegs(opts?: {
 }
 
 function parseE2eeReady(candidate: unknown): E2eeReady {
-  if (
-    typeof candidate !== "object" ||
-    candidate === null ||
-    !("v" in candidate) ||
-    !("sessionIdB64" in candidate) ||
-    !("hostEphemeralPubB64" in candidate) ||
-    !("hostNonceB64" in candidate) ||
-    candidate.v !== E2EE_VERSION ||
-    typeof candidate.sessionIdB64 !== "string" ||
-    typeof candidate.hostEphemeralPubB64 !== "string" ||
-    typeof candidate.hostNonceB64 !== "string"
-  ) {
-    throw new TypeError("Invalid e2eeReady payload");
-  }
+  assert.ok(
+    typeof candidate === "object" &&
+      candidate !== null &&
+      "v" in candidate &&
+      "sessionIdB64" in candidate &&
+      "hostEphemeralPubB64" in candidate &&
+      "hostNonceB64" in candidate &&
+      candidate.v === E2EE_VERSION &&
+      typeof candidate.sessionIdB64 === "string" &&
+      typeof candidate.hostEphemeralPubB64 === "string" &&
+      typeof candidate.hostNonceB64 === "string",
+    "Invalid e2eeReady payload",
+  );
   return {
     v: E2EE_VERSION,
     sessionIdB64: candidate.sessionIdB64,
@@ -223,13 +223,10 @@ function parseE2eeReady(candidate: unknown): E2eeReady {
 
 function readE2eeReadyFromHello(raw: Buffer): E2eeReady {
   const parsed: unknown = JSON.parse(raw.toString("utf8"));
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    !("e2eeReady" in parsed)
-  ) {
-    throw new TypeError("Expected relay-hello with e2eeReady");
-  }
+  assert.ok(
+    typeof parsed === "object" && parsed !== null && "e2eeReady" in parsed,
+    "Expected relay-hello with e2eeReady",
+  );
   return parseE2eeReady(parsed.e2eeReady);
 }
 
@@ -271,9 +268,10 @@ async function openRelayLegSession(
     });
   });
   const addr = wss.address();
-  if (typeof addr !== "object" || addr === null) {
-    throw new Error("Expected bound WebSocketServer address");
-  }
+  assert.ok(
+    typeof addr === "object" && addr !== null,
+    "Expected bound WebSocketServer address",
+  );
   const eph = await generateX25519KeyPair();
   const ephExported = await exportKeyPair(eph);
   const hello: E2eeHello = {

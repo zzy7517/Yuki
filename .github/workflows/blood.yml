@@ -18,6 +18,7 @@ on:
       - "packages/machine-library/src/mcp/**"
       - "packages/browser-engine/src/aria-snapshot.ts"
       - "packages/browser-engine/test/aria-line-delta.test.ts"
+      - "packages/browser-engine/test/aria-and-tab.test.ts"
       - "packages/reposcan/src/**"
       - "packages/reposcan/test/native-*.test.ts"
       - "packages/reposcan/test/workspace-comparison-rules.test.ts"
@@ -39,8 +40,11 @@ on:
       - "apps/host/src/tasks/runner.ts"
       - "apps/host/test/task-lifecycle-pure.test.ts"
       - "apps/host/test/cleanup.test.ts"
+      - "apps/host/src/sessions/fold.ts"
       - "apps/host/src/usage/**"
+      - "apps/host/test/fold-usage.test.ts"
       - "apps/host/test/native-*.test.ts"
+      - "apps/host/test/request-usage.test.ts"
       - "apps/host/test/usage-counters.test.ts"
       - "apps/host/test/media-header.test.ts"
       - "apps/remote/test/protocol.test.ts"
@@ -80,8 +84,10 @@ jobs:
           pnpm exec vitest run packages/native/test packages/mcp-bridge/test
           apps/host/test/mcp-frame.test.ts
           packages/browser-engine/test/aria-line-delta.test.ts
+          packages/browser-engine/test/aria-and-tab.test.ts
           packages/reposcan/test/native-scan.test.ts
           packages/reposcan/test/workspace-comparison-rules.test.ts
+          packages/reposcan/test/worktree.test.ts
           apps/host/test/native-pty.test.ts
           apps/remote/test/native-sysmon.test.ts apps/remote/test/monitor.test.ts
           packages/reposcan/test/native-git.test.ts
@@ -98,5 +104,7 @@ jobs:
           apps/host/test/cleanup.test.ts
           apps/host/test/native-usage.test.ts
           apps/host/test/usage-counters.test.ts
+          apps/host/test/fold-usage.test.ts
+          apps/host/test/request-usage.test.ts
           apps/host/test/media-header.test.ts
           packages/relay-core/test apps/relay-cloudflare/test
