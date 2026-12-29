@@ -20,6 +20,10 @@
  * - On host stop (`detach()`), only the client sockets close; all broker generations and active
  *   local agent sessions keep running untouched.
  */
+import {
+  defaultBloodServerBin,
+  resolveBloodServerBinary as resolveBloodBrokerBinary,
+} from "../blood-server";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -47,6 +51,8 @@ import {
 } from "../ssh/remote";
 import { RemoteRuntimes } from "../ssh/runtimes";
 import { defaultBrokerFingerprint, localBrokerPaths } from "./broker-main";
+
+export { resolveBloodServerBinary as resolveBloodBrokerBinary } from "../blood-server";
 
 export interface LocalDaemonOptions {
   /** Override base directory holding broker generations (default `<dataDir>/local-daemon`). */
@@ -119,13 +125,6 @@ interface LegacyGeneration {
 const hereDir = dirname(fileURLToPath(import.meta.url));
 const hostRootDir = resolvePath(hereDir, "..", "..");
 const repoRootDir = resolvePath(hostRootDir, "..", "..");
-const defaultBloodServerBin = join(
-  repoRootDir,
-  "native",
-  "server",
-  "dist",
-  process.platform === "win32" ? "yuki-server.exe" : "yuki-server",
-);
 const brokerEntry = join(hereDir, "broker-main.ts");
 const tsxLoader = ((): string => {
   try {
@@ -155,32 +154,6 @@ export function bloodBrokerAutoSupported(
   arch: string = process.arch,
 ): boolean {
   return platform === "linux" && arch === "x64";
-}
-
-function isRegularFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/** Resolves the compiled `yuki-server` binary path if a regular file exists on disk. */
-export function resolveBloodBrokerBinary(
-  explicit?: string,
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): string | null {
-  const defaultBin = join(
-    repoRootDir,
-    "native",
-    "server",
-    "dist",
-    platform === "win32" ? "yuki-server.exe" : "yuki-server",
-  );
-  const bin =
-    nonEmpty(explicit) ?? nonEmpty(env.YUKI_BLOOD_SERVER_BIN) ?? defaultBin;
-  return isRegularFile(bin) ? resolvePath(bin) : null;
 }
 
 /**
@@ -246,18 +219,9 @@ export function resolveBrokerBackend(
   if (bin !== null) {
     return { kind: "blood", bin };
   }
-  const explicitBin = nonEmpty(options.bloodServerBin);
-  if (
-    requested === "blood" &&
-    options.backend === "blood" &&
-    explicitBin !== undefined &&
-    existsSync(explicitBin)
-  ) {
-    return { kind: "blood", bin: resolvePath(explicitBin) };
-  }
   if (requested === "blood") {
     throw new Error(
-      `Blood local broker binary not found (checked options.bloodServerBin, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerBin})`,
+      `Blood local broker binary not found (checked options.bloodServerBin, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerBin()})`,
     );
   }
   return { kind: "node" };
@@ -401,7 +365,10 @@ export class LocalDaemon {
     return this.#program;
   }
 
-  /** Configured broker backend (`"blood"` or `"node"`). */
+  get bloodServerBin(): string | undefined {
+    return this.#backend.kind === "blood" ? this.#backend.bin : undefined;
+  }
+
   get backendKind(): "blood" | "node" {
     return this.#backend.kind;
   }
@@ -434,6 +401,7 @@ export class LocalDaemon {
     },
     agent: {
       readonly machineId: string | null;
+      readonly thinkingLevel?: string | null | undefined;
       readonly model: string | null;
     },
   ): {
@@ -443,6 +411,7 @@ export class LocalDaemon {
     readonly oarCommand?: string;
     readonly oarArgs?: readonly string[];
     readonly model?: string;
+    readonly effort?: string;
   } | null {
     if (this.backendKind !== "blood") {
       return null;
@@ -451,6 +420,11 @@ export class LocalDaemon {
       return null;
     }
     const model = record.model ?? agent.model ?? undefined;
+    const effort = nonEmpty(agent.thinkingLevel ?? undefined);
+    const overrides = {
+      ...(model === undefined ? {} : { model }),
+      ...(effort === undefined ? {} : { effort }),
+    };
     if (record.runtime === "acp" || record.runtime.startsWith("acp.")) {
       const acpCommand =
         nonEmpty(this.#options.acpCommand) ??
@@ -466,7 +440,7 @@ export class LocalDaemon {
         driverProtocol: "acp",
         acpCommand,
         acpArgs,
-        ...(model === undefined ? {} : { model }),
+        ...overrides,
       };
     }
     const oarAdapterPath = join(
@@ -492,7 +466,7 @@ export class LocalDaemon {
       driverProtocol: "oar",
       oarCommand: process.execPath,
       oarArgs,
-      ...(model === undefined ? {} : { model }),
+      ...overrides,
     };
   }
 

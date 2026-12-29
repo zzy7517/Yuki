@@ -327,6 +327,7 @@ describe("Wave 5 Track 2 (T12): Blood ACP HostSchedules E2E", () => {
       // 1. Create a Blood ACP schedule with worktree isolation and run it via real wire op `schedules.runNow`.
       const created = await client.call<JsonRecord>("schedules", "create", {
         name: "Blood Nightly Audit",
+        thinkingLevel: "high",
         prompt: "delayed-turn:20:75:25:blood-schedule-ok",
         projectId,
         agentId,
@@ -372,6 +373,12 @@ describe("Wave 5 Track 2 (T12): Blood ACP HostSchedules E2E", () => {
 
       // Arm OAR poison before executing: schedule execution must never consult OAR.
       oar.armPoison();
+      await host.localDaemon?.ensureConnected();
+      const program = host.localDaemon?.program;
+      if (!program) {
+        throw new Error("Blood broker did not connect");
+      }
+      const requests = vi.spyOn(program, "request");
       const ran = await client.call<JsonRecord>("schedules", "runNow", {
         id: scheduleId,
       });
@@ -380,6 +387,9 @@ describe("Wave 5 Track 2 (T12): Blood ACP HostSchedules E2E", () => {
       expect(run.runtimeId).toBe("acp");
       expect(run.error).toBeNull();
       expect(run.output).toBe("working:blood-schedule-ok");
+      const starts = (): typeof requests.mock.calls =>
+        requests.mock.calls.filter(([method]) => method === "session.start");
+      expect(starts()[0]?.[1]).toMatchObject({ options: { effort: "high" } });
       const runConvId = readString(run, "conversationId", "run.conversationId");
       const runCwd = readString(run, "cwd", "run.cwd");
       expect(runCwd).toContain("schedule-worktrees");
@@ -457,6 +467,10 @@ describe("Wave 5 Track 2 (T12): Blood ACP HostSchedules E2E", () => {
           error: null,
         },
       );
+
+      expect(starts()).toHaveLength(2);
+      expect(starts()[1]?.[1]).not.toHaveProperty("options.effort");
+      requests.mockRestore();
 
       // Headless interactive permission request aborts immediately without hanging or writing files.
       const interactiveRes = await client.call<JsonRecord>(
@@ -1207,7 +1221,9 @@ describe("Wave 5 Track 2 (T12): Blood ACP HostSchedules E2E", () => {
       await host.localDaemon?.ensureConnected();
       oar.armPoison();
 
-      const run = await shortTimeoutLocal.runNow(createdRecord);
+      const running = shortTimeoutLocal.runNow(createdRecord);
+      const idle = shortTimeoutLocal.waitForIdle();
+      const run = await running;
       expect(run).toMatchObject({
         status: "failed",
         runtimeId: "acp",
@@ -1216,8 +1232,12 @@ describe("Wave 5 Track 2 (T12): Blood ACP HostSchedules E2E", () => {
       const worktreeCwd = run.cwd ?? "";
       expect(worktreeCwd).toContain("schedule-worktrees");
 
-      // Wait for deferred Blood start settlement -> disposal -> worktree cleanup.
-      await shortTimeoutLocal.waitForIdle();
+      expect(shortTimeoutLocal.running()).toMatchObject([{ id: createdId }]);
+      await expect(
+        shortTimeoutLocal.runNow(createdRecord),
+      ).rejects.toMatchObject({ problem: { code: "busy" } });
+      await idle;
+      expect(shortTimeoutLocal.work()).toEqual([]);
 
       expect(existsSync(promptFile)).toBe(false);
       expect(existsSync(worktreeCwd)).toBe(false);

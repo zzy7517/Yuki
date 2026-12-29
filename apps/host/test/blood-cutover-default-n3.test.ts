@@ -262,6 +262,12 @@ describe("resolveBrokerBackend default cutover & platform policy", () => {
     );
 
     expect(resolveBloodBrokerBinary(dir)).toBeNull();
+    expect(() =>
+      resolveBrokerBackend(
+        { backend: "blood", bloodServerBin: dir },
+        { platform: "linux", arch: "x64", env: {} },
+      ),
+    ).toThrow(/Blood local broker binary not found/u);
     expect(
       resolveBrokerBackend(
         {},

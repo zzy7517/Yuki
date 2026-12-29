@@ -26,7 +26,7 @@
 
 ### 占位、执行与停止
 
-两端按[相同规则](../../packages/runtimes/src/schedule-progress.ts)处理重启、到期、并发上限和运行结束。每秒优先处理最早到期的计划。本机 `tick` 同步占位并发起执行，调用方通过 `waitForIdle` 等待本机自动运行结束。自动运行先预留下次触发时间，再准备目录。仅已结束的自动运行计入 `maxRuns`。完成时使用当前计划的频率，未改变频率时保留预占的时间下限，避免夏令时回拨造成重复触发。
+两端按[相同规则](../../packages/runtimes/src/schedule-progress.ts)处理重启、到期、并发上限和运行结束。每秒优先处理最早到期的计划。本机 `tick` 同步占位并发起执行，手动和自动运行都持有占位，直到会话释放并清理工作区。即使启动超时已返回，重复触发仍会被拒绝。`waitForIdle` 和停机时的 `drain` 等待同一批占位释放。见[复盘 184](../../postmortem/184-schedule-timeout-release.md)。自动运行先预留下次触发时间，再准备目录。仅已结束的自动运行计入 `maxRuns`。完成时使用当前计划的频率，未改变频率时保留预占的时间下限，避免夏令时回拨造成重复触发。
 
 使用 [Git 隔离工作树](../../packages/reposcan/src/schedule-worktree.ts)时，调度器先独占创建临时目录，再从 HEAD 创建分离检出。撞名时本次运行失败，保留已有目录。清理前重新检查目录身份，工作树的清理与会话是否归档无关。见[复盘 040](../../postmortem/040-schedule-worktree-collision.md)。
 

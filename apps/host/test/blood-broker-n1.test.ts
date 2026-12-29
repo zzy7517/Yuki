@@ -175,8 +175,10 @@ describe.skipIf(process.platform === "win32")(
 
     it("rejects a failed broker spawn without crashing the host", async () => {
       const dir = makeTempDir("yuki-n1-spawn-");
+      const bin = join(dir, "not-executable");
+      writeFileSync(bin, "", { mode: 0o600 });
       const daemon = makeBloodDaemon(dir, "spawn-failure", {
-        bloodServerBin: dir,
+        bloodServerBin: bin,
       });
       await expect(daemon.ensureConnected()).rejects.toMatchObject({
         code: "EACCES",

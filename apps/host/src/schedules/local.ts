@@ -72,19 +72,16 @@ const REVOKED: Outcome = {
   error: "Schedule was revoked before run started",
 };
 
-/** Claims cover preparation and execution. Scheduled runs also track cleanup for waitForIdle. */
+/** Each claim lives until both the session and its workspace are released. */
 export class LocalSchedules {
   readonly #deps: LocalScheduleDeps;
   readonly #results: ScheduleResults;
   readonly #limit: number;
   readonly #claims = new Map<
     string,
-    { controller: AbortController; work: ScheduleWork }
+    { controller: AbortController; work: ScheduleWork; done: Promise<void> }
   >();
   readonly #activeSessions = new Set<ActiveScheduleSession>();
-  readonly #scheduledRuns = new Set<Promise<ScheduleRunView>>();
-  readonly #activeRuns = new Set<Promise<ScheduleRunView>>();
-  readonly #pendingCleanups = new Set<Promise<void>>();
   #stopPromise: Promise<void> | undefined;
   #timer: ReturnType<typeof setInterval> | undefined;
   #stopped = false;
@@ -137,11 +134,7 @@ export class LocalSchedules {
   async drain(): Promise<void> {
     this.stop();
     await this.#stopPromise;
-    await Promise.allSettled([
-      ...this.#scheduledRuns,
-      ...this.#activeRuns,
-      ...this.#pendingCleanups,
-    ]);
+    await this.waitForIdle();
   }
 
   work(): ScheduleWork[] {
@@ -156,11 +149,11 @@ export class LocalSchedules {
   }
 
   async waitForIdle(): Promise<void> {
-    await Promise.allSettled([
-      ...this.#scheduledRuns,
-      ...this.#activeRuns,
-      ...this.#pendingCleanups,
-    ]);
+    const pending: Promise<void>[] = [];
+    for (const claim of this.#claims.values()) {
+      pending.push(claim.done);
+    }
+    await Promise.all(pending);
   }
 
   revoke(id: string): void {
@@ -171,13 +164,8 @@ export class LocalSchedules {
     if (this.#claims.has(schedule.id)) {
       throw new Refusal("busy", "Schedule is already running");
     }
-    const run = this.#run(schedule, "manual", this.#deps.now());
-    this.#activeRuns.add(run);
-    try {
-      return await run;
-    } finally {
-      this.#activeRuns.delete(run);
-    }
+    const run = await this.#run(schedule, "manual", this.#deps.now());
+    return run;
   }
 
   #completedCount(schedule: ScheduleRecord): number {
@@ -231,24 +219,20 @@ export class LocalSchedules {
         now,
       );
       store.update(schedule.id, { nextRunAt: next, updatedAt: now });
-      const run = this.#run(schedule, "schedule", decision.scheduledFor, next);
-      void this.#trackScheduledRun(schedule.id, run);
+      void this.#observe(
+        schedule.id,
+        this.#run(schedule, "schedule", decision.scheduledFor, next),
+      );
     }
   }
 
-  async #trackScheduledRun(
-    id: string,
-    run: Promise<ScheduleRunView>,
-  ): Promise<void> {
-    this.#scheduledRuns.add(run);
+  async #observe(id: string, job: Promise<unknown>): Promise<void> {
     try {
-      await run;
+      await job;
     } catch (error) {
       this.#deps.warn(
         `[schedules] run failed for ${id}: ${errorMessage(error)}`,
       );
-    } finally {
-      this.#scheduledRuns.delete(run);
     }
   }
 
@@ -257,12 +241,15 @@ export class LocalSchedules {
     trigger: ScheduleRunTrigger,
     profileId: string | null,
   ): {
+    readonly release: () => void;
     readonly canStart: () => boolean;
     readonly revokeSignal?: AbortSignal | undefined;
   } {
     // Reserve before yielding. A pause followed by resume still revokes this automatic run.
     const claim = new AbortController();
+    const done = Promise.withResolvers<void>();
     this.#claims.set(schedule.id, {
+      done: done.promise,
       controller: claim,
       work: {
         projectId: schedule.projectId,
@@ -271,6 +258,10 @@ export class LocalSchedules {
       },
     });
     return {
+      release: () => {
+        this.#claims.delete(schedule.id);
+        done.resolve();
+      },
       canStart: () => {
         const latest = this.#deps.store.get(schedule.id);
         return (
@@ -300,7 +291,7 @@ export class LocalSchedules {
       schedule,
       this.#deps.agents,
     );
-    const { canStart, revokeSignal } = this.#claim(
+    const { release, canStart, revokeSignal } = this.#claim(
       schedule,
       trigger,
       profileId,
@@ -390,36 +381,25 @@ export class LocalSchedules {
         nextAfterClaim,
       );
     } finally {
-      this.#claims.delete(schedule.id);
       const cleanup =
         workspace?.kind === "ready" ? workspace.cleanup : undefined;
-      if (deferredRelease !== undefined) {
-        this.#trackPendingCleanup(deferredRelease, cleanup);
-      } else if (cleanup !== undefined) {
-        await cleanup();
-      }
-    }
-  }
-
-  #trackPendingCleanup(
-    releaseDone: Promise<void>,
-    cleanup?: () => Promise<void>,
-  ): void {
-    const run = async (): Promise<void> => {
-      try {
-        await releaseDone;
-      } catch {
-        // Disposal errors are already swallowed by the Blood session consumer.
-      } finally {
+      const finish = async (): Promise<void> => {
         try {
+          if (deferredRelease !== undefined) {
+            await this.#observe(schedule.id, deferredRelease);
+          }
           await cleanup?.();
         } finally {
-          this.#pendingCleanups.delete(pending);
+          release();
         }
+      };
+      if (deferredRelease === undefined) {
+        await finish();
+      } else {
+        // The caller gets its timeout result now. The original claim still owns cleanup.
+        void this.#observe(schedule.id, finish());
       }
-    };
-    const pending = run();
-    this.#pendingCleanups.add(pending);
+    }
   }
 
   #target(
