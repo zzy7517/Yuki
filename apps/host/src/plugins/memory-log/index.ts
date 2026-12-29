@@ -28,17 +28,23 @@ export {
   estimateTokens,
   extractPrecheckTerms,
   hasRecallCue,
+  preparePrecheckQuery,
 } from "./terms";
 export {
+  countIndependentHits,
   formatPrecheckClues,
-  runPrecheck,
-} from "./precheck";
+} from "./precheck-rules";
+export { runPrecheck } from "./precheck";
 export type { ExtractedTerm } from "./terms";
+export type { PrecheckOptions } from "./precheck";
 export type {
+  PrecheckCandidateEvent,
+  PrecheckCandidateInput,
   PrecheckClue,
-  PrecheckOptions,
   PrecheckResult,
-} from "./precheck";
+  PrecheckTermHit,
+  RankedPrecheckCandidate,
+} from "./precheck-rules";
 export { MemoryLogStore } from "./store";
 export type {
   EventFullSliceResult,
