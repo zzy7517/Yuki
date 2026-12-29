@@ -20,6 +20,7 @@ export class HostResources {
   localDaemon?: { detach(): void };
   sessions?: Sessions;
   mcp?: Stoppable;
+  library?: Stoppable;
   product?: Product;
   upgrade?: Upgrader;
   skills?: SkillsService;
@@ -119,6 +120,9 @@ export class HostResources {
     release(() => product?.places.cancelAll());
     await finish(() => this.mcp?.stop(), "mcp");
     release(() => this.skills?.stop());
+    await finish(async () => {
+      await this.library?.stop();
+    }, "mcp");
     await finish(() => product?.tasks.browsers.dispose(), "browser");
     await finish(() => this.pipe?.stop());
     await finish(async () => {

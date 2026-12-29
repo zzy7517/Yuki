@@ -1037,6 +1037,208 @@ priv fn lib_serve_handle_skills_sync_exclude(
     "{\"ok\":true}"
 }
 
+
+// The Host's synchronous read projection includes OAuth, Git and project data
+// absent from the engine's small wire views. Extend the same machine-scoped
+// tables, keeping mutations and their revision in one SQLite transaction.
+priv fn lib_catalog_init(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS lib_catalog_batch (machine_id TEXT PRIMARY KEY, part INTEGER);
+         CREATE TABLE IF NOT EXISTS lib_catalog_revision (
+           machine_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, commit_id TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS lib_skill_applied (
+           machine_id TEXT NOT NULL, source_path TEXT NOT NULL, skill_name TEXT NOT NULL,
+           runtime TEXT NOT NULL, target_path TEXT NOT NULL, mode TEXT NOT NULL, updated_at INTEGER NOT NULL,
+           PRIMARY KEY(machine_id, runtime, target_path)
+         );
+         CREATE TABLE IF NOT EXISTS lib_skill_projects (
+           machine_id TEXT NOT NULL, project_id TEXT NOT NULL, skill_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+           PRIMARY KEY(machine_id, project_id, skill_id)
+         );",
+    )?
+    db.with_transaction() {
+        for table in ["lib_mcp_servers", "lib_skills"] {
+            if db.query_i64("SELECT COUNT(*) FROM pragma_table_info('$table') WHERE name='host_meta'")? == 0 {
+                db.exec("ALTER TABLE $table ADD COLUMN host_meta TEXT")?
+            }
+        }
+    }?
+}
+
+priv fn lib_catalog_sql(table: str, op: str) -> str fails { ServerError } {
+    if table == "mcp_server" {
+        if op == "read" {
+            return "SELECT json_object('id',server_id, 'name',name, 'enabled',enabled, 'transport',transport, 'command',command, 'args',args_json, 'env',(SELECT json_group_object(json_extract(value,'$.k'),json_extract(value,'$.v')) FROM json_each(env_json))||'', 'url',url, 'headers',(SELECT json_group_object(json_extract(value,'$.k'),json_extract(value,'$.v')) FROM json_each(headers_json))||'', 'agents',targets_json, 'disabled_tools',disabled_tools_json, 'updated_at',updated_at, 'direct',coalesce(json_extract(host_meta,'$.direct'),0), 'auth_required',coalesce(json_extract(host_meta,'$.auth_required'),0), 'auth',json_extract(host_meta,'$.auth'), 'about',json_extract(host_meta,'$.about'), 'created_at',coalesce(json_extract(host_meta,'$.created_at'),updated_at))
+                    FROM lib_mcp_servers WHERE machine_id=?1"
+        }
+        if op == "delete" {
+            return "DELETE FROM lib_mcp_servers WHERE machine_id=?1 AND server_id=json_extract(?2,'$.id')"
+        }
+        return "INSERT INTO lib_mcp_servers(machine_id,server_id,name,enabled,transport,command,args_json,env_json,url,headers_json,targets_json,disabled_tools_json,updated_at,host_meta)
+                VALUES (?1,json_extract(?2,'$.id'), json_extract(?2,'$.name'), json_extract(?2,'$.enabled'), json_extract(?2,'$.transport'), json_extract(?2,'$.command'), json_extract(?2,'$.args'), (SELECT json_group_array(json_object('k',key,'v',value)) FROM json_each(json_extract(?2,'$.env'))), json_extract(?2,'$.url'), (SELECT json_group_array(json_object('k',key,'v',value)) FROM json_each(json_extract(?2,'$.headers'))), json_extract(?2,'$.agents'), json_extract(?2,'$.disabled_tools'), json_extract(?2,'$.updated_at'), json_object('direct',json_extract(?2,'$.direct'),'auth_required',json_extract(?2,'$.auth_required'),'auth',json_extract(?2,'$.auth'),'about',json_extract(?2,'$.about'),'created_at',json_extract(?2,'$.created_at')))
+                ON CONFLICT(machine_id,server_id) DO UPDATE SET name=excluded.name, enabled=excluded.enabled, transport=excluded.transport, command=excluded.command, args_json=excluded.args_json, env_json=excluded.env_json, url=excluded.url, headers_json=excluded.headers_json, targets_json=excluded.targets_json, disabled_tools_json=excluded.disabled_tools_json, updated_at=excluded.updated_at, host_meta=excluded.host_meta"
+    }
+    if table == "mcp_applied" {
+        if op == "read" {
+            return "SELECT json_object('runtime',runtime, 'server_name',server_name, 'server_id',server_id, 'file_path',file_path, 'updated_at',updated_at)
+                    FROM lib_mcp_applied WHERE machine_id=?1"
+        }
+        if op == "delete" {
+            return "DELETE FROM lib_mcp_applied WHERE machine_id=?1 AND runtime=json_extract(?2,'$.runtime') AND server_name=json_extract(?2,'$.server_name')"
+        }
+        return "INSERT INTO lib_mcp_applied(machine_id,runtime,server_name,server_id,file_path,updated_at)
+                VALUES (?1,json_extract(?2,'$.runtime'), json_extract(?2,'$.server_name'), json_extract(?2,'$.server_id'), json_extract(?2,'$.file_path'), json_extract(?2,'$.updated_at'))
+                ON CONFLICT(machine_id,runtime,server_name) DO UPDATE SET server_id=excluded.server_id, file_path=excluded.file_path, updated_at=excluded.updated_at"
+    }
+    if table == "skill" {
+        if op == "read" {
+            return "SELECT json_object('id',skill_id, 'name',folder_name, 'description',description, 'source_kind',source_kind, 'source',source_path, 'updated_at',updated_at, 'ref',json_extract(host_meta,'$.ref'), 'sub_path',json_extract(host_meta,'$.sub_path'), 'commit_id',json_extract(host_meta,'$.commit_id'), 'hash',coalesce(json_extract(host_meta,'$.hash'),''), 'frontmatter',coalesce(json_extract(host_meta,'$.frontmatter'),'unreadable'), 'agents',coalesce(json_extract(host_meta,'$.agents'),'[]'), 'update_state',json_extract(host_meta,'$.update_state'), 'update_note',json_extract(host_meta,'$.update_note'), 'created_at',coalesce(json_extract(host_meta,'$.created_at'),updated_at))
+                    FROM lib_skills WHERE machine_id=?1"
+        }
+        if op == "delete" {
+            return "DELETE FROM lib_skills WHERE machine_id=?1 AND skill_id=json_extract(?2,'$.id')"
+        }
+        return "INSERT INTO lib_skills(machine_id,skill_id,folder_name,description,source_kind,source_path,updated_at,host_meta)
+                VALUES (?1,json_extract(?2,'$.id'), json_extract(?2,'$.name'), json_extract(?2,'$.description'), json_extract(?2,'$.source_kind'), json_extract(?2,'$.source'), json_extract(?2,'$.updated_at'), json_object('ref',json_extract(?2,'$.ref'),'sub_path',json_extract(?2,'$.sub_path'),'commit_id',json_extract(?2,'$.commit_id'),'hash',json_extract(?2,'$.hash'),'frontmatter',json_extract(?2,'$.frontmatter'),'agents',json_extract(?2,'$.agents'),'update_state',json_extract(?2,'$.update_state'),'update_note',json_extract(?2,'$.update_note'),'created_at',json_extract(?2,'$.created_at')))
+                ON CONFLICT(machine_id,skill_id) DO UPDATE SET folder_name=excluded.folder_name, description=excluded.description, source_kind=excluded.source_kind, source_path=excluded.source_path, updated_at=excluded.updated_at, host_meta=excluded.host_meta"
+    }
+    if table == "skill_kept" {
+        if op == "read" {
+            return "SELECT json_object('skill_id',skill_id, 'place',placement_key)
+                    FROM lib_skill_kept WHERE machine_id=?1"
+        }
+        if op == "delete" {
+            return "DELETE FROM lib_skill_kept WHERE machine_id=?1 AND skill_id=json_extract(?2,'$.skill_id') AND placement_key=json_extract(?2,'$.place')"
+        }
+        return "INSERT INTO lib_skill_kept(machine_id,skill_id,placement_key,updated_at)
+                VALUES (?1,json_extract(?2,'$.skill_id'), json_extract(?2,'$.place'), 0)
+                ON CONFLICT(machine_id,skill_id,placement_key) DO UPDATE SET updated_at=excluded.updated_at"
+    }
+    if table == "skill_applied" {
+        if op == "read" {
+            return "SELECT json_object('source_path',source_path, 'skill_name',skill_name, 'runtime',runtime, 'target_path',target_path, 'mode',mode, 'updated_at',updated_at)
+                    FROM lib_skill_applied WHERE machine_id=?1"
+        }
+        if op == "delete" {
+            return "DELETE FROM lib_skill_applied WHERE machine_id=?1 AND runtime=json_extract(?2,'$.runtime') AND target_path=json_extract(?2,'$.target_path')"
+        }
+        return "INSERT INTO lib_skill_applied(machine_id,source_path,skill_name,runtime,target_path,mode,updated_at)
+                VALUES (?1,json_extract(?2,'$.source_path'), json_extract(?2,'$.skill_name'), json_extract(?2,'$.runtime'), json_extract(?2,'$.target_path'), json_extract(?2,'$.mode'), json_extract(?2,'$.updated_at'))
+                ON CONFLICT(machine_id,runtime,target_path) DO UPDATE SET source_path=excluded.source_path, skill_name=excluded.skill_name, mode=excluded.mode, updated_at=excluded.updated_at"
+    }
+    if table == "project_skill" {
+        if op == "read" {
+            return "SELECT json_object('project_id',project_id, 'skill_id',skill_id, 'created_at',created_at)
+                    FROM lib_skill_projects WHERE machine_id=?1"
+        }
+        if op == "delete" {
+            return "DELETE FROM lib_skill_projects WHERE machine_id=?1 AND project_id=json_extract(?2,'$.project_id') AND skill_id=json_extract(?2,'$.skill_id')"
+        }
+        return "INSERT INTO lib_skill_projects(machine_id,project_id,skill_id,created_at)
+                VALUES (?1,json_extract(?2,'$.project_id'), json_extract(?2,'$.skill_id'), json_extract(?2,'$.created_at'))
+                ON CONFLICT(machine_id,project_id,skill_id) DO UPDATE SET created_at=excluded.created_at"
+    }
+    fail ServerError.InvalidArg { detail: "unknown catalog table" }
+}
+
+priv fn lib_catalog_apply(db: SqliteDb, mid: str, item: std.json.Cursor) needs { SqliteFfi } fails { ServerError } {
+    let .Some(table) = lib_serve_opt_str(item, "table") else { fail ServerError.InvalidArg { detail: "missing table" } }
+    let .Some(row) = lib_serve_opt_str(item, "row") else { fail ServerError.InvalidArg { detail: "missing row" } }
+    let .Some(op) = lib_serve_opt_str(item, "op") else { fail ServerError.InvalidArg { detail: "missing operation" } }
+    if op != "delete" && op != "put" { fail ServerError.InvalidArg { detail: "invalid operation" } }
+    let stmt = db.prepare(lib_catalog_sql(table, op)?)?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, mid)?
+    stmt.bind_text(2, row)?
+    let _ = stmt.step()?
+}
+
+priv fn lib_catalog_dispatch(db: SqliteDb, method: str, params: Option<std.json.Cursor>) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(p) = params else { fail ServerError.InvalidArg { detail: "missing catalog parameters" } }
+    let .Some(mid) = lib_serve_opt_nonempty_str(p, "machineId") else { fail ServerError.InvalidArg { detail: "missing machineId" } }
+    let head = db.prepare("SELECT revision,commit_id FROM lib_catalog_revision WHERE machine_id=?1")?
+    defer head.finalize_quiet()
+    head.bind_text(1, mid)?
+    let revision = if head.step()? is .Row { head.column_i64(0) } else { 0i64 }
+    if method == "catalog.head" {
+        // An interrupted upload is never acknowledged as a committed mutation.
+        if db.query_i64("SELECT COUNT(*) FROM lib_catalog_batch")? > 0 {
+            db.exec("ROLLBACK")?
+        }
+        let receipt = if revision > 0 { head.column_text(1)? } else { "" }
+        return "{\"revision\":$revision,\"commitId\":${std.json.encode<str>(receipt)}}"
+    }
+    if method == "catalog.read" {
+        let .Some(table) = lib_serve_opt_str(p, "table") else { fail ServerError.InvalidArg { detail: "missing table" } }
+        let .Some(offset) = lib_serve_opt_i64(p, "offset") else { fail ServerError.InvalidArg { detail: "missing offset" } }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"revision\":$revision,\"rows\":[")
+        let sql = lib_catalog_sql(table, "read")?
+        let stmt = db.prepare("$sql ORDER BY rowid LIMIT -1 OFFSET ?2")?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, mid)?
+        stmt.bind_i64(2, offset)?
+        let first = true
+        let more = false
+        while stmt.step()? is .Row {
+            let row = stmt.column_text(0)?
+            if out.len() + row.len() + 256 > LIB_SERVE_MAX_LINE_BYTES {
+                if first { fail ServerError.InvalidArg { detail: "catalog row exceeds line cap" } }
+                more = true
+                break
+            }
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str(row)
+        }
+        out.push_str("],\"more\":${std.json.encode<bool>(more)}}")
+        return out.into_str_lossy()
+    }
+    let .Some(receipt) = lib_serve_opt_nonempty_str(p, "commitId") else { fail ServerError.InvalidArg { detail: "missing commit id" } }
+    let .Some(expected) = lib_serve_opt_i64(p, "revision") else { fail ServerError.InvalidArg { detail: "missing revision" } }
+    if expected != revision { fail ServerError.InvalidArg { detail: "stale catalog revision" } }
+    let .Some(arr) = lib_serve_opt_field(p, "changes") else { fail ServerError.InvalidArg { detail: "missing changes" } }
+    // Large upgrades span several frames. A restarted child cannot accept
+    // a later chunk without the same connection's uncommitted prefix.
+    let .Some(part) = lib_serve_opt_i64(p, "part") else { fail ServerError.InvalidArg { detail: "missing part" } }
+    let .Some(more) = lib_serve_opt_bool(p, "more") else { fail ServerError.InvalidArg { detail: "missing more" } }
+    if part == 0 { db.exec("BEGIN IMMEDIATE")? }
+    errdefer { db.exec("ROLLBACK") ?? () }
+    if part != 0 {
+        let cursor = db.prepare("SELECT part FROM lib_catalog_batch WHERE machine_id=?1")?
+        defer cursor.finalize_quiet()
+        cursor.bind_text(1, mid)?
+        if !(cursor.step()? is .Row) || cursor.column_i64(0) != part {
+            fail ServerError.InvalidArg { detail: "missing catalog batch prefix" }
+        }
+    }
+    loop {
+        let next = try { arr.next_elem()? } catch {
+            _ => fail ServerError.InvalidArg { detail: "invalid changes" },
+        }
+        let .Some(item) = next else { break }
+        lib_catalog_apply(db, mid, item)?
+    }
+    if more {
+        let next = db.prepare("INSERT OR REPLACE INTO lib_catalog_batch(machine_id, part) VALUES (?1, ?2)")?
+        defer next.finalize_quiet()
+        next.bind_text(1, mid)?
+        next.bind_i64(2, part + 1)?
+        let _ = next.step()?
+        return "{\"revision\":$revision}"
+    }
+    db.exec("DELETE FROM lib_catalog_batch")?
+    let stmt = db.prepare("INSERT OR REPLACE INTO lib_catalog_revision(machine_id, revision, commit_id) VALUES (?1, ?2, ?3)")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, mid)?
+    stmt.bind_i64(2, revision + 1)?
+    stmt.bind_text(3, receipt)?
+    let _ = stmt.step()?
+    db.exec("COMMIT")?
+    "{\"revision\":${revision + 1}}"
+}
+
 priv fn lib_serve_handle_status(
     db: SqliteDb,
     db_path: str,
@@ -1134,6 +1336,8 @@ priv fn lib_serve_dispatch_line(
         try lib_serve_handle_skills_preview(params_opt)
     } else if method == "skills.syncExclude" {
         try lib_serve_handle_skills_sync_exclude(params_opt)
+    } else if method == "catalog.read" || method == "catalog.commit" || method == "catalog.head" {
+        try lib_catalog_dispatch(db, method, params_opt)
     } else if method == "status" {
         try lib_serve_handle_status(db, db_path)
     } else {
@@ -1323,7 +1527,12 @@ priv fn lib_serve_run_loop(cfg: LibServeConfig) needs {
 
     let db = SqliteDb.open(cfg.db_path, cfg.busy_timeout_ms)?
     defer db.close_quiet()
+    // Force the file lock before serving even a status request. SQLite retains
+    // it through commits and releases it on close or process death, including
+    // when two processes reached the same inode through different paths.
+    db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")?
     lib_init_schema(db)?
+    lib_catalog_init(db)?
 
     let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
         let sigs: Vec<std.sys.Signal> = [.Term, .Int]

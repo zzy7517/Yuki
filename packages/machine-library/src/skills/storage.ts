@@ -1,3 +1,4 @@
+import { writeCatalog } from "../catalog-store";
 import { randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
 import { symlink, mkdir, readdir, rename, rm } from "node:fs/promises";
@@ -40,6 +41,11 @@ export class SkillStorage {
     this.dir = join(deps.dataDir, "skills");
     this.run = skillGit(deps);
     this.symlink = deps.symlink ?? symlink;
+  }
+
+  async change<T>(work: () => T): Promise<T> {
+    const result = await writeCatalog(this.deps.store, work);
+    return result;
   }
 
   /* ---------------------------------------------------------------- where things are */
@@ -122,7 +128,9 @@ export class SkillStorage {
     try {
       await rename(staging, this.folderOf(id));
     } catch (error) {
-      this.catalog.remove(id);
+      await this.change(() => {
+        this.catalog.remove(id);
+      });
       await rm(staging, { recursive: true, force: true }).catch(() => {});
       throw error;
     }

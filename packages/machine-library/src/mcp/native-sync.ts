@@ -11,10 +11,12 @@
  * 4. If an existing config file cannot be parsed cleanly, Yuki refuses to overwrite it and
  *    reports the error so user files are never corrupted.
  */
+import { CatalogProjection, writeCatalog } from "../catalog-store";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
+  lstatSync,
   readFileSync,
   renameSync,
   statSync,
@@ -101,6 +103,68 @@ export class McpAppliedStore {
     private readonly now: () => number = Date.now,
   ) {}
 
+  #before: Map<string, Buffer | null> | undefined;
+
+  /** Group the row, ownership changes and compensating file operations in one commit. */
+  async change<T>(work: () => T): Promise<T> {
+    const result = await writeCatalog(this.store, () => {
+      this.#before = new Map();
+      try {
+        return work();
+      } finally {
+        this.#before = undefined;
+      }
+    });
+    return result;
+  }
+
+  edit(path: string, work: () => void): void {
+    if (
+      !(this.store instanceof CatalogProjection) ||
+      this.#before === undefined
+    ) {
+      work();
+      return;
+    }
+    // A rename may retract and then write the same file within this mutation.
+    // Keep its first image and only undo the last inode and bytes we published.
+    if (!this.#before.has(path)) {
+      try {
+        if (!lstatSync(path).isFile()) {
+          throw new Error("cannot journal a non-file MCP configuration");
+        }
+        this.#before.set(path, readFileSync(path));
+      } catch (error) {
+        if (!noFile(error)) {
+          throw error;
+        }
+        this.#before.set(path, null);
+      }
+    }
+    const original = this.#before.get(path);
+    work();
+    const published = lstatSync(path, { throwIfNoEntry: false });
+    if (published === undefined || original === undefined) {
+      return;
+    }
+    const contents = readFileSync(path);
+    this.store.onCatalogRollback(path, () => {
+      const current = lstatSync(path, { throwIfNoEntry: false });
+      if (
+        current?.dev !== published.dev ||
+        current.ino !== published.ino ||
+        !readFileSync(path).equals(contents)
+      ) {
+        throw new Error(`MCP configuration changed during commit: ${path}`);
+      }
+      if (original === null) {
+        unlinkSync(path);
+      } else {
+        atomicWrite(path, original);
+      }
+    });
+  }
+
   list(): AppliedMcpRecord[] {
     return this.store
       .readAll(
@@ -162,7 +226,7 @@ export class McpAppliedStore {
 
 /* ---------------------------------------------------------------- atomic file IO */
 
-function atomicWrite(filePath: string, content: string): void {
+function atomicWrite(filePath: string, content: string | Buffer): void {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
   let existingMode: number | undefined;
@@ -592,7 +656,9 @@ function executeWithdrawPlan(
       continue;
     }
     try {
-      deleteNative(file, rec.serverName);
+      options.applied.edit(file.path, () => {
+        deleteNative(file, rec.serverName);
+      });
       options.applied.forget(rec.runtime, rec.serverName);
     } catch (error) {
       errors[rec.runtime] = messageOf(error);
@@ -707,7 +773,9 @@ export function syncServerNative(
           continue;
         }
       }
-      writeNative(file, row);
+      applied.edit(file.path, () => {
+        writeNative(file, row);
+      });
       applied.record(runtime, row.name, row.id, file.path);
     } catch (error) {
       errors[runtime] = messageOf(error);

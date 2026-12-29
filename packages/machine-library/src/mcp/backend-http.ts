@@ -64,7 +64,7 @@ export class HttpBackend implements Backend {
     private readonly row: () => McpRow,
     private readonly headers: () => Promise<Record<string, string>>,
     private readonly fetchImpl: typeof fetch,
-    private readonly onUnauthorized: () => void,
+    private readonly onUnauthorized: () => void | Promise<void>,
   ) {}
 
   async list(): Promise<RemoteTool[]> {
@@ -193,7 +193,7 @@ export class HttpBackend implements Backend {
     if (session !== null) {
       this.#session = session;
     }
-    this.#verifyPost(res, note);
+    await this.#verifyPost(res, note);
     return note ? undefined : resultOf(await messageOf(res));
   }
 
@@ -219,7 +219,7 @@ export class HttpBackend implements Backend {
       note ? undefined : id,
       "sse",
     );
-    this.#verifyPost(res, note);
+    await this.#verifyPost(res, note);
     const reply = await waiting;
     if (reply !== undefined && "error" in reply) {
       throw reply.error;
@@ -266,9 +266,9 @@ export class HttpBackend implements Backend {
     }
   }
 
-  #verifyPost(res: Response, note: boolean): void {
+  async #verifyPost(res: Response, note: boolean): Promise<void> {
     if (res.status === 401) {
-      this.onUnauthorized();
+      await this.onUnauthorized();
       throw new McpError("auth", "the server asked for a sign-in", {
         code: 401,
       });
@@ -311,7 +311,7 @@ export class HttpBackend implements Backend {
       throw networkFailure(error);
     }
     if (opened.status === 401) {
-      this.onUnauthorized();
+      await this.onUnauthorized();
       throw new McpError("auth", "the server asked for a sign-in", {
         code: 401,
       });

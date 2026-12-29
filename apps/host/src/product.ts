@@ -48,6 +48,8 @@ import { type LeaderMemory } from "./memory";
 import {
   BUILTIN_PLUGIN_DEFAULTS,
   HostPluginManager,
+  attachBloodPluginHost,
+  type IsolatedHostPluginSpec,
   createPluginReviewSessionService,
   createPluginWorkspaceService,
   registerBuiltinPlugins,
@@ -135,6 +137,7 @@ interface ProductDeps {
   pricing?: PriceCatalog | undefined;
   /** The SSH hosts, whose folders are walked and added as projects. */
   ssh: SshHosts;
+  isolatedPlugins?: readonly IsolatedHostPluginSpec[] | undefined;
   /** Optional local SessionBroker hosting primary-machine sessions out of process. */
   localDaemon?: LocalDaemon | undefined;
   /** Optional per-host Rust build acceleration (huacnlee/cargo). */
@@ -372,6 +375,13 @@ async function assembleProduct(
   });
   offs.push(plugins.stop.bind(plugins));
   registerBuiltinPlugins(plugins);
+  if (deps.isolatedPlugins !== undefined && deps.isolatedPlugins.length > 0) {
+    const bridge = attachBloodPluginHost(plugins, { onWarn: deps.warn });
+    offs.push(bridge.stop.bind(bridge));
+    for (const spec of deps.isolatedPlugins) {
+      bridge.register(spec);
+    }
+  }
 
   const {
     memory,

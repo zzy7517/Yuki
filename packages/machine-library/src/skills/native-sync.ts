@@ -1,3 +1,4 @@
+import { writeCatalog } from "../catalog-store";
 /*
  * Native cross-runtime skill discovery, symlink sharing, `~/.agents/skills` deduplication,
  * and ownership tracking (`skill_applied`), aligned with Magpie's `skills.go` & `skills_shared.go`.
@@ -78,6 +79,10 @@ export class SkillAppliedStore {
     private readonly store: Store,
     private readonly now: () => number = Date.now,
   ) {}
+
+  async change(work: () => void): Promise<void> {
+    await writeCatalog(this.store, work);
+  }
 
   list(): AppliedSkillRecord[] {
     return this.store
@@ -378,7 +383,9 @@ export async function syncNativeSkill(options: {
         rec.targetPath,
         toBackups(`${rec.runtime}-${skill.name}`),
       );
-      applied.forget(rec.runtime, rec.targetPath);
+      await applied.change(() => {
+        applied.forget(rec.runtime, rec.targetPath);
+      });
     } catch (error) {
       const detail = messageOf(error);
       errors[rec.runtime] = detail;
@@ -403,12 +410,14 @@ export async function syncNativeSkill(options: {
       aside: toBackups(`${runtime}-${skill.name}`),
     });
     if (standing.state === "linked" || standing.state === "copied") {
-      applied.record({
-        sourcePath: skill.realPath,
-        skillName: skill.name,
-        runtime,
-        targetPath,
-        mode: standing.state === "copied" ? "copy" : "link",
+      await applied.change(() => {
+        applied.record({
+          sourcePath: skill.realPath,
+          skillName: skill.name,
+          runtime,
+          targetPath,
+          mode: standing.state === "copied" ? "copy" : "link",
+        });
       });
     } else if (standing.state === "error") {
       errors[runtime] = standing.detail;

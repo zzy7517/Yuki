@@ -26,7 +26,7 @@ import {
   spawnProcess,
   systemClock,
 } from "./backend";
-import { Catalog, type McpDraft, type McpRow } from "./catalog";
+import { Catalog, type McpDraft } from "./catalog";
 import { Checks } from "./check";
 import { listenHub } from "./hub";
 import { Market } from "./market";
@@ -220,27 +220,29 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       { list: () => native.views(), unread: () => native.unreadFiles() },
       { eager: true },
     ),
-    op(deps.wire, "mcp", "add", (args) => {
-      const added = catalog.add(draftOf(args, true));
-      const row = catalog.require(added.id);
-      native.syncRow(row);
+    op(deps.wire, "mcp", "add", async (args) => {
+      const row = await applied.change(() => {
+        const added = catalog.add(draftOf(args, true));
+        native.syncRow(catalog.require(added.id));
+        return added;
+      });
       changed();
       return { server: native.viewForRow(catalog.require(row.id)) };
     }),
-    op(deps.wire, "mcp", "update", (args) => {
+    op(deps.wire, "mcp", "update", async (args) => {
       const id = args.string("id");
       const draft = draftOf(args, false);
-      const row = id.startsWith(NATIVE_PREFIX)
-        ? native.promoteNative(id.slice(NATIVE_PREFIX.length), draft)
-        : ((): McpRow => {
-            catalog.update(id, draft);
-            return catalog.require(id);
-          })();
-      native.syncRow(row);
+      const row = await applied.change(() => {
+        const updated = id.startsWith(NATIVE_PREFIX)
+          ? native.promoteNative(id.slice(NATIVE_PREFIX.length), draft)
+          : catalog.update(id, draft);
+        native.syncRow(catalog.require(updated.id));
+        return updated;
+      });
       changed();
       return { server: native.viewForRow(catalog.require(row.id)) };
     }),
-    op(deps.wire, "mcp", "remove", (args) => {
+    op(deps.wire, "mcp", "remove", async (args) => {
       const id = args.string("id");
       if (id.startsWith(NATIVE_PREFIX)) {
         throw new Refusal(
@@ -250,7 +252,9 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
         );
       }
       try {
-        native.remove(id);
+        await applied.change(() => {
+          native.remove(id);
+        });
       } finally {
         changed();
       }
@@ -266,8 +270,8 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       changed();
       return { ok: true as const };
     }),
-    op(deps.wire, "mcp", "logout", (args) => {
-      oauth.logout(catalog, args.string("id"));
+    op(deps.wire, "mcp", "logout", async (args) => {
+      await oauth.logout(catalog, args.string("id"));
       changed();
       return {};
     }),

@@ -231,4 +231,5 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 180  | 2026-12-30 | [错用工具审批答复 ACP 表单，导致接回时丢失待答请求](180-acp-form-approval-mismatch.md)                                                 | Blood 会话拆分    |
 | 181  | 2026-12-30 | [独立主机串用会话、回滚后漏账且重启丢失上下文](181-standalone-session-continuity.md)                                                   | Wave 5 复审       |
 | 182  | 2026-12-30 | [工作区清理误用过期归属，超时后残留锁](182-workspace-cleanup-stale-ownership.md)                                                       | Wave 5 复审       |
+| 183  | 2026-12-30 | [两个进程可同时写入同一个机器资源库](183-library-writer-lifecycle.md)                                                                  | Wave 5 复审       |
 | 184  | 2026-12-30 | [定时任务超时后会话尚未释放就允许再次运行](184-schedule-timeout-release.md)                                                            | Wave 5 复审       |

@@ -43,6 +43,8 @@ import { PairedDevices } from "./relay/devices";
 import { RelayBridge } from "./relay/bridge";
 import { Settings } from "./settings";
 import { offered } from "@yuki/runtimes";
+import { createHostBloodLibrary, type BloodLibraryBackendConfig } from "./mcp";
+import type { IsolatedHostPluginSpec } from "./plugins";
 import { type Product, registerProduct } from "./product";
 import type { TaskBrowsersDeps } from "./tasks/browser";
 import type { LeaderReportBatchConfig } from "./tasks/leader-report-batcher";
@@ -82,6 +84,8 @@ export const checkoutRoot = (): string =>
   resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
 export interface HostOptions {
+  library?: BloodLibraryBackendConfig | undefined;
+  isolatedPlugins?: readonly IsolatedHostPluginSpec[] | undefined;
   /** Everything the host keeps is in this directory. */
   dataDir: string;
   /**
@@ -510,8 +514,18 @@ async function assembleHost(
   // Start the MCP catalog router BEFORE `ssh.resume()` / `registerProduct()` / `rejoinMachine()`
   // so rejoined local-broker and SSH sessions immediately receive their HTTP MCP catalog bridges
   // instead of dropping them on restart. A failure here is the host not coming up.
+  const library = createHostBloodLibrary({
+    dataDir,
+    warn,
+    binPath: localDaemon?.bloodServerBin,
+    backend: useLocalDaemon ? undefined : "ts",
+    ...options.library,
+  });
+  resources.library = library;
+  await library.start();
+  const libraryStore = await library.catalogStore(store, primary.id);
   const mcp = await startMcp({
-    store,
+    store: libraryStore,
     wire,
     warn,
     agents,
@@ -586,6 +600,7 @@ async function assembleHost(
     pricing,
     ssh,
     localDaemon,
+    isolatedPlugins: options.isolatedPlugins,
     rustAcceleration,
     runtimeProfiles,
   };
@@ -703,7 +718,7 @@ async function assembleHost(
   let skills: SkillsService | undefined;
   try {
     skills = await startSkills({
-      store,
+      store: libraryStore,
       wire,
       dataDir,
       warn,

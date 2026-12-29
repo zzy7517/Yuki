@@ -13,9 +13,18 @@
  * - Fail-closed single-writer guard blocking any legacy TS writes on the same library SQLite DB
  *   while Blood owns it (zero dual writable state).
  */
+import {
+  defaultBloodServerBin,
+  resolveBloodServiceBinary as resolveBloodLibraryBinary,
+} from "../blood-server";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join, resolve as resolvePath } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import type { Store } from "@yuki/host-core/store";
+import {
+  type BloodCatalogStore,
+  openBloodCatalog,
+} from "./blood-catalog-store";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import {
   BloodLibrarySingleWriterError,
   assertTsLibraryWriteAllowed,
@@ -25,6 +34,8 @@ import {
   releaseBloodLibraryWriter,
   type LegacyWritableLibraryStore,
 } from "./blood-library-guard";
+
+export { resolveBloodServiceBinary as resolveBloodLibraryBinary } from "../blood-server";
 
 export {
   BloodLibrarySingleWriterError,
@@ -42,15 +53,6 @@ const SHUTDOWN_TIMEOUT_MS = 2000;
 const TERM_GRACE_MS = 1000;
 const MAX_STDERR_BYTES = 16_384;
 const DEFAULT_MAX_UNEXPECTED_RESPAWNS = 3;
-
-const repoRootDir = resolvePath(import.meta.dirname, "..", "..", "..", "..");
-const defaultBloodServerBin = join(
-  repoRootDir,
-  "native",
-  "server",
-  "dist",
-  process.platform === "win32" ? "yuki-server.exe" : "yuki-server",
-);
 
 export interface BloodLibraryBackendConfig {
   /** Backend selection: `"auto"` (default on Linux x64), `"blood"`, or `"ts"`. */
@@ -344,25 +346,6 @@ export interface BloodLibraryStatus {
   };
 }
 
-/** Resolve the compiled `yuki-server` binary path if present on disk. */
-export function resolveBloodLibraryBinary(explicit?: string): string | null {
-  const explicitTrimmed = explicit?.trim();
-  if (explicitTrimmed !== undefined && explicitTrimmed !== "") {
-    return existsSync(explicitTrimmed) ? resolvePath(explicitTrimmed) : null;
-  }
-  const testBin = process.env.YUKI_TEST_SERVER_BIN?.trim();
-  if (testBin !== undefined && testBin !== "") {
-    return existsSync(testBin) ? resolvePath(testBin) : null;
-  }
-  const bloodBin = process.env.YUKI_BLOOD_SERVER_BIN?.trim();
-  if (bloodBin !== undefined && bloodBin !== "") {
-    return existsSync(bloodBin) ? resolvePath(bloodBin) : null;
-  }
-  return existsSync(defaultBloodServerBin)
-    ? resolvePath(defaultBloodServerBin)
-    : null;
-}
-
 /**
  * Resolve whether Host Machine Library (MCP + Skills) should run on compiled Blood
  * `yuki-server library-serve` or preserve the TS fallback.
@@ -411,7 +394,7 @@ export function resolveBloodLibraryBackend(
   if (binPath === null) {
     if (requested === "blood") {
       throw new Error(
-        `Blood library server binary not found (checked binPath, YUKI_TEST_SERVER_BIN, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerBin})`,
+        `Blood library server binary not found (checked binPath, YUKI_TEST_SERVER_BIN, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerBin()})`,
       );
     }
     return { kind: "ts" };
@@ -874,6 +857,23 @@ export class BloodLibraryClient {
       }
       throw error;
     }
+  }
+
+  async catalogStore(
+    legacy: Store,
+    machineId: string,
+    migrated: boolean,
+  ): Promise<BloodCatalogStore> {
+    const store = await openBloodCatalog(
+      legacy,
+      async (method, params) => {
+        const result = await this.#request(method, { ...params, machineId });
+        return result;
+      },
+      BLOOD_LIBRARY_MAX_LINE_BYTES,
+      migrated,
+    );
+    return store;
   }
 
   async status(): Promise<BloodLibraryStatus> {
@@ -1481,6 +1481,7 @@ export interface HostBloodLibrary {
   readonly backend: "blood" | "ts";
   readonly dbPath: string | null;
   readonly client: BloodLibraryClient;
+  catalogStore(legacy: Store, machineId: string): Promise<Store>;
   assertLegacyTsAllowed(dbPath?: string): void;
   start(): Promise<BloodLibraryStatus | null>;
   stop(): Promise<void>;
@@ -1500,6 +1501,22 @@ export function createHostBloodLibrary(
       ? new BloodLibraryClient(resolved, options.warn)
       : null;
   let stopped = false;
+  let projection: BloodCatalogStore | undefined = undefined;
+  const marker = join(options.dataDir, "library", "catalog-owner.json");
+  const savedOwner = (): string | undefined => {
+    try {
+      return readFileSync(marker, "utf8");
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      ) {
+        return undefined;
+      }
+      throw error;
+    }
+  };
   const unguardLegacy =
     resolved.kind === "blood" && options.legacyStore !== undefined
       ? guardLegacyLibraryStore(
@@ -1524,6 +1541,29 @@ export function createHostBloodLibrary(
       }
       return client;
     },
+    async catalogStore(legacy: Store, machineId: string): Promise<Store> {
+      if (client === null) {
+        if (savedOwner() !== undefined) {
+          throw new Error("This machine library requires its Blood backend");
+        }
+        return legacy;
+      }
+      const owner = JSON.stringify({
+        machineId,
+        dbPath: canonicalLibraryDbPath(client.dbPath),
+      });
+      const saved = savedOwner();
+      const migrated = saved !== undefined;
+      if (migrated && saved !== owner) {
+        throw new Error("Machine library owner changed");
+      }
+      projection ??= await client.catalogStore(legacy, machineId, migrated);
+      if (!migrated) {
+        mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
+        writeFileSync(marker, owner, { flag: "wx", mode: 0o600 });
+      }
+      return projection;
+    },
     assertLegacyTsAllowed(dbPath?: string): void {
       if (resolved.kind === "blood" && !stopped) {
         throw new BloodLibrarySingleWriterError(dbPath ?? resolved.dbPath);
@@ -1536,13 +1576,21 @@ export function createHostBloodLibrary(
       if (client === null) {
         return null;
       }
+      if (savedOwner() !== undefined && !existsSync(client.dbPath)) {
+        throw new Error("Previously migrated machine library is missing");
+      }
+      mkdirSync(dirname(client.dbPath), { recursive: true, mode: 0o700 });
       const st = await client.start();
       return st;
     },
     async stop(): Promise<void> {
       try {
         if (client !== null) {
-          await client.shutdown();
+          try {
+            await projection?.close();
+          } finally {
+            await client.shutdown();
+          }
         }
       } finally {
         stopped = true;

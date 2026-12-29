@@ -396,6 +396,12 @@ pnpm exec vitest run \
 - [x] Host 发布 HTML 前用 Blood 校验入口。插件重装后旧令牌失效、追加附件保留历史版本均已在原生临时库验证。
 - [ ] 清点渠道、协作、订阅、工件、附件、资料与插件入口。Blood 负责业务路由、能力、生命周期和结果归属。保留 JS 插件调用边界，验证一个插件失败不终止其他会话。浏览器实现仍排除，调用它的工具权限和路由必须继续工作。
 
+[TS Host](../apps/host/src/host.ts) 启用本机守护进程时按[资源库选择规则](../apps/host/src/mcp/blood-library-client.ts)启动服务。Linux x64 默认探测可用的 Blood 二进制，关闭本机守护进程时默认使用 TS。显式 `HostOptions.library.backend` 优先。迁移前可选 TS，迁移完成后 `library/catalog-owner.json` 绑定机器和库路径，意外降级、库丢失或归属不符时拒绝启动。
+
+[原生资源库](../native/server/library_serve.blood)独占 `library/blood-library.sqlite`。首次按机器导入旧目录、授权、项目关联和配置归属，分帧导入在一个事务中提交。单条记录仍须容纳在 4 MiB 帧内。之后 [MCP 和 Skills 的读投影](../apps/host/src/mcp/blood-catalog-store.ts)只在内存中维护，提交回执丢失时核对持久版本和提交 ID。原有文件同步、OAuth、Git、会话工具桥仍由 TS 协调。SSH 守护进程的库未随本机切换。
+
+[产品装配](../apps/host/src/product.ts)将 `HostOptions.isolatedPlugins` 声明的模块注册到现有插件管理器。启用时才启动独立 JS 进程，内置插件保留原执行方式。启动失败和停机都等待资源回收。验证见[正式入口回归](../apps/host/test/blood-n6-prod-wire.test.ts)。
+
 #### N7 · 切换主进程、存储与发布链路（T01 牵头，全体复验）
 
 - [ ] 从 [main.ts](../apps/host/src/main.ts)、[host.ts](../apps/host/src/host.ts) 和 [product.ts](../apps/host/src/product.ts) 逐项追踪启动与退出。接管设置、设备、账号、服务注册、迁移、数据库、HTTP、Wire、事件订阅、升级和资源释放。核对[客户端协议](adr/0012-client-protocol.md)与[中继](subsystems/relay.md)。不能遗漏仍由旧主机定时触发的后台任务。

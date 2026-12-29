@@ -713,7 +713,7 @@ describe("OAuth concurrency and lifecycle safety", () => {
       agents: ["alpha"],
     });
     const nowMs = 1_000_000;
-    catalog.setAuth(
+    await catalog.setAuth(
       added.id,
       {
         accessToken: "access-1",
@@ -767,7 +767,7 @@ describe("OAuth concurrency and lifecycle safety", () => {
     expect(catalog.require(added.id).authRequired).toBe(false);
 
     // Logout while a refresh is in flight must never resurrect credentials.
-    catalog.setAuth(
+    await catalog.setAuth(
       added.id,
       {
         accessToken: "access-2",
@@ -784,7 +784,7 @@ describe("OAuth concurrency and lifecycle safety", () => {
       releaseSecond = resolve;
     });
     const inflight = oauth.token(catalog, catalog.require(added.id));
-    oauth.logout(catalog, added.id);
+    await oauth.logout(catalog, added.id);
     releaseSecond();
     expect(await inflight).toBeNull();
     expect(catalog.require(added.id).auth).toBeNull();
@@ -825,7 +825,7 @@ describe("OAuth concurrency and lifecycle safety", () => {
       await new Promise((resolve) => {
         setTimeout(resolve, 10);
       });
-      oauth.logout(catalog, added.id);
+      await oauth.logout(catalog, added.id);
       releaseExchange();
       await expect(finishing).rejects.toThrow(/did not complete/u);
       expect(catalog.require(added.id).auth).toBeNull();
@@ -972,7 +972,7 @@ describe("OAuth concurrency and lifecycle safety", () => {
       agents: ["alpha"],
     });
     const nowMs = 1_000_000;
-    catalog.setAuth(
+    await catalog.setAuth(
       added.id,
       {
         accessToken: "expired-access",

@@ -148,8 +148,8 @@ export function createIsolatedHostPlugin(
       if (!host.isRegistered(spec.pluginId)) {
         host.register(spec);
       }
-      const nextToken = await host.activate(spec.pluginId);
       try {
+        const nextToken = await host.activate(spec.pluginId);
         if (isAborted()) {
           throw new Refusal(
             "plugin_disabled",
@@ -341,10 +341,13 @@ export function attachBloodPluginHost(
       return removed;
     },
     async stop(): Promise<void> {
-      for (const id of plugins.keys()) {
-        await manager.disable(id);
+      try {
+        for (const id of plugins.keys()) {
+          await manager.disable(id);
+        }
+      } finally {
+        await host.stop();
       }
-      await host.stop();
     },
   };
 }

@@ -18,9 +18,16 @@ import type {
   ProjectResults,
   TimelineSection,
 } from "@yuki/client-contracts";
-import { spawn } from "node:child_process";
+import { Catalog } from "@yuki/machine-library/mcp/catalog";
+import { loadLibraryMigrations } from "@yuki/machine-library/migrations";
+import { Store } from "@yuki/host-core/store";
+import { openBloodCatalog } from "../src/mcp/blood-catalog-store";
+import { DatabaseSync } from "node:sqlite";
+import { registryOf } from "./world";
+import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -130,6 +137,365 @@ describe("Wave 5 Track 5 (N6 Prod Wire): Blood Machine Library & Isolated Plugin
       await fn();
     }
   }, 60_000);
+
+  bloodTest(
+    "legacy upgrade and restart page a catalog larger than the library frame cap",
+    async () => {
+      const dir = makeTempDir("n6-pages-");
+      cleanups.push(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+      const legacy = new Store(new DatabaseSync(":memory:"));
+      cleanups.push(() => {
+        legacy.db.close();
+      });
+      for (const migration of loadLibraryMigrations()) {
+        legacy.db.exec(migration.sql);
+      }
+      const large = "x".repeat(860_000);
+      const catalog = new Catalog(legacy, Date.now);
+      for (let i = 0; i < 5; i += 1) {
+        catalog.add({
+          name: `mock${i}`,
+          transport: "stdio",
+          command: "fixture",
+          env: { TEST: large },
+        });
+      }
+      const options = {
+        dataDir: dir,
+        backend: "blood",
+        binPath: bloodServerBin,
+      } as const;
+      for (let i = 0; i < 2; i += 1) {
+        const library = createHostBloodLibrary(options);
+        try {
+          await library.start();
+          const projection = await library.catalogStore(legacy, "primary");
+          expect(
+            new Catalog(projection, Date.now)
+              .rows()
+              .map((row) => row.env.TEST?.length),
+          ).toEqual(Array.from({ length: 5 }, () => large.length));
+        } finally {
+          await library.stop();
+        }
+        legacy.run("DELETE FROM mcp_server");
+      }
+    },
+    45_000,
+  );
+
+  it("publishes exactly once after a lost receipt only when the committed revision and id match", async () => {
+    const legacy = new Store(new DatabaseSync(":memory:"));
+    cleanups.push(() => {
+      legacy.db.close();
+    });
+    let commitId: unknown = null;
+    let revision = 1;
+    let submitted = 0;
+    const projection = await openBloodCatalog(
+      legacy,
+      async (method, params) => {
+        if (method === "catalog.read") {
+          return { revision, rows: [], more: false };
+        }
+        if (method === "catalog.commit") {
+          submitted += 1;
+          revision += 1;
+          commitId = submitted === 1 ? params.commitId : "different";
+          throw new Error("lost receipt");
+        }
+        await Promise.resolve();
+        return { revision, commitId };
+      },
+      BLOOD_LIBRARY_MAX_LINE_BYTES,
+    );
+    cleanups.push(async () => {
+      await projection.close();
+    });
+    const catalog = new Catalog(projection, Date.now);
+    const add = async (name: string): Promise<void> => {
+      await projection.commitCatalog(() =>
+        catalog.add({ name, transport: "stdio", command: "fixture" }),
+      );
+    };
+    await add("first");
+    await expect(add("second")).rejects.toThrow(/lost receipt/u);
+    expect(catalog.rows().map((row) => row.name)).toEqual(["first"]);
+    expect(submitted).toBe(2);
+  });
+
+  bloodTest(
+    "a failed catalog commit restores native configuration and keeps the previous published list",
+    async () => {
+      const dir = makeTempDir("n6-fault-");
+      cleanups.push(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+      vi.stubEnv("CLAUDE_CONFIG_DIR", dir);
+      cleanups.push(() => {
+        vi.unstubAllEnvs();
+      });
+      const config = join(dir, ".claude.json");
+      const before = '{"mcpServers":{}, "user":"original"}';
+      writeFileSync(config, before);
+      const opts = {
+        dataDir: dir,
+        localDaemon: false,
+        runtimes: registryOf(),
+        timer: false,
+        port: 0,
+        library: { backend: "blood", binPath: bloodServerBin },
+      } as const;
+      const seed = await startHost(opts);
+      await seed.stop();
+      const dbPath = join(dir, "library", "blood-library.sqlite");
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.exec(
+          "CREATE TRIGGER refuse BEFORE INSERT ON lib_mcp_applied BEGIN SELECT RAISE(ABORT,'injected rollback'); END",
+        );
+      } finally {
+        db.close();
+      }
+      const host = await startHost(opts);
+      cleanups.push(async () => {
+        await host.stop();
+      });
+      const client = await openPipeClient(host.port, host.token);
+      cleanups.push(() => {
+        client.close();
+      });
+      await followTarget(client, "mcp");
+      await expect(
+        client.call("mcp", "add", {
+          name: "refused",
+          transport: "stdio",
+          command: "never-spawn",
+          agents: ["runtime:claude"],
+        }),
+      ).rejects.toBeDefined();
+      expect(readFileSync(config, "utf8")).toBe(before);
+      expect(section(client, "mcp", "list")).not.toContainEqual(
+        expect.objectContaining({ name: "refused" }),
+      );
+      client.close();
+      await host.stop();
+      const inspect = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        expect(
+          inspect.prepare("SELECT name FROM lib_mcp_servers").all(),
+        ).toEqual([]);
+        expect(inspect.prepare("SELECT * FROM lib_mcp_applied").all()).toEqual(
+          [],
+        );
+      } finally {
+        inspect.close();
+      }
+    },
+    20_000,
+  );
+
+  bloodTest(
+    "library-serve excludes competing processes through symlink and hard link and recovers after death",
+    async () => {
+      const dir = makeTempDir("n6-lock-");
+      cleanups.push(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+      const dbPath = join(dir, "library.db");
+      const library = createHostBloodLibrary({
+        dataDir: dir,
+        backend: "blood",
+        binPath: bloodServerBin,
+        dbPath,
+      });
+      cleanups.push(async () => {
+        await library.stop();
+      });
+      const started = await library.start();
+      const owner = requirePresent(started?.pid, "owner");
+      await library.client.mcpUpsert({
+        machineId: "m",
+        serverId: "one",
+        name: "same",
+        command: "first",
+      });
+      const request = JSON.stringify({
+        id: 1,
+        method: "mcp.upsert",
+        params: {
+          machineId: "m",
+          serverId: "one",
+          name: "same",
+          command: "second",
+        },
+      });
+      const contender = (path: string): SpawnSyncReturns<string> =>
+        spawnSync(
+          bloodServerBin,
+          ["library-serve", "--db", path, "--busy-timeout-ms", "50"],
+          {
+            input: `${request}\n`,
+            encoding: "utf8",
+            timeout: 5000,
+          },
+        );
+      const alias = join(dir, "alias");
+      const hard = join(dir, "hard");
+      symlinkSync(dbPath, alias);
+      linkSync(dbPath, hard);
+      for (const path of [dbPath, alias, hard]) {
+        const result = contender(path);
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toMatch(/locked/u);
+        expect(result.stdout).not.toContain('"ok":true');
+      }
+      const list = await library.client.mcpList("m");
+      expect(list.servers[0]?.def.command).toBe("first");
+      process.kill(owner, "SIGKILL");
+      await until(
+        () => !isProcessAliveOrZombie(owner),
+        "library process death",
+      );
+      expect(contender(alias).stdout).toContain('"ok":true');
+      await library.stop();
+    },
+    20_000,
+  );
+
+  bloodTest(
+    "startHost migrates and commits the MCP and Skills catalogs and reaps an isolated module",
+    async () => {
+      const dir = makeTempDir("n6-start-");
+      cleanups.push(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+      const dbPath = join(dir, "library", "blood-library.sqlite");
+      const modulePath = join(dir, "external.mjs");
+      writeFileSync(
+        modulePath,
+        "export function invoke(){return String(process.pid)}",
+      );
+      const base = {
+        dataDir: dir,
+        localDaemon: false,
+        runtimes: registryOf(),
+        timer: false,
+        port: 0,
+      } as const;
+      const opts = {
+        ...base,
+        library: { backend: "blood", binPath: bloodServerBin },
+        isolatedPlugins: [
+          {
+            pluginId: "ext.test",
+            name: "Test",
+            version: "1",
+            behavior: "module",
+            modulePath,
+            stopWorkerWhenIdle: false,
+            actions: [
+              { id: "ext.test:pid", label: "PID", slots: ["tasks.toolbar"] },
+            ],
+          },
+        ],
+      } as const;
+      const open = async (
+        legacy = false,
+      ): Promise<ReturnType<typeof connect>> => {
+        const host = await startHost(legacy ? base : opts);
+        cleanups.push(async () => {
+          await host.stop();
+        });
+        const client = await openPipeClient(host.port, host.token);
+        cleanups.push(() => {
+          client.close();
+        });
+        return client;
+      };
+      const stop = async (): Promise<void> => {
+        await cleanups.pop()?.();
+        await cleanups.pop()?.();
+      };
+      const old = await open(true);
+      await old.call("mcp", "add", {
+        name: "legacy",
+        transport: "stdio",
+        command: "old",
+        agents: [],
+      });
+      await stop();
+      const client = await open();
+      expect(isBloodLibraryDbClaimed(dbPath)).toBe(true);
+      await client.call("mcp", "add", {
+        name: "test",
+        transport: "stdio",
+        command: "fixture",
+        env: { SECRET: "fake" },
+        agents: [],
+      });
+      await client.call("skills", "create", {
+        name: "offline",
+        description: "persisted",
+      });
+      await client.call("plugins", "setEnabled", {
+        pluginId: "ext.test",
+        enabled: true,
+      });
+      const result = await client.call<{ summary: string }>(
+        "plugins",
+        "invokeAction",
+        { actionId: "ext.test:pid" },
+      );
+      const workerPid = Number(result.summary);
+      expect(workerPid).toBeGreaterThan(0);
+      expect(workerPid).not.toBe(process.pid);
+      expect(isProcessAliveOrZombie(workerPid)).toBe(true);
+      await stop();
+      expect(isProcessAliveOrZombie(workerPid)).toBe(false);
+      expect(isBloodLibraryDbClaimed(dbPath)).toBe(false);
+      const db = new DatabaseSync(join(dir, "yuki.sqlite"), { readOnly: true });
+      try {
+        expect(db.prepare("SELECT name FROM mcp_server").all()).toEqual([
+          { name: "legacy" },
+        ]);
+        expect(db.prepare("SELECT name FROM skill").all()).toEqual([]);
+      } finally {
+        db.close();
+      }
+      const restarted = await open();
+      for (const target of ["mcp", "skills"]) {
+        await followTarget(restarted, target);
+      }
+      expect(section(restarted, "mcp", "list")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: "legacy" }),
+          expect.objectContaining({ name: "test", envNames: ["SECRET"] }),
+        ]),
+      );
+      expect(section(restarted, "skills", "list")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: "offline",
+            description: "persisted",
+          }),
+        ]),
+      );
+      await stop();
+      await expect(startHost(base)).rejects.toThrow(
+        /requires its Blood backend/u,
+      );
+      const failed = startHost({
+        ...opts,
+        isolatedPlugins: [...opts.isolatedPlugins, ...opts.isolatedPlugins],
+      });
+      await expect(failed).rejects.toThrow(/already registered/u);
+      expect(isBloodLibraryDbClaimed(dbPath)).toBe(false);
+    },
+    30_000,
+  );
 
   bloodTest(
     "Machine Library backed by yuki-server library-serve enforces single-writer guard, Machine A/B isolation, PM 075 path switch & retry, truncated TOML refusal, PM 086 symlink block, PM 103 copy staging, and skill_id traversal block",

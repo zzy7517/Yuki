@@ -589,7 +589,9 @@ export class SkillPlacements {
     const current =
       planned.liveAgents.length === row.agents.length
         ? row
-        : this.storage.catalog.setAgents(id, planned.liveAgents);
+        : await this.storage.change(() =>
+            this.storage.catalog.setAgents(id, planned.liveAgents),
+          );
     const folder = this.storage.folderOf(id);
     const wanted = [...planned.user, ...planned.project];
     const wheres = new Set(wanted.map((one) => one.where));
@@ -636,10 +638,14 @@ export class SkillPlacements {
       ? wanted.map((one) => standingAt(id, folder, one.directory))
       : wanted.map(() => ({ state: "absent" as const }));
     const keepMask = skillKeptSurvivors(libPresent, standings);
-    this.storage.catalog.unkeepExcept(
-      id,
-      wanted.filter((_, idx) => keepMask[idx] === true).map((one) => one.where),
-    );
+    await this.storage.change(() => {
+      this.storage.catalog.unkeepExcept(
+        id,
+        wanted
+          .filter((_, idx) => keepMask[idx] === true)
+          .map((one) => one.where),
+      );
+    });
     return { projects, absent };
   }
 
@@ -758,11 +764,15 @@ export class SkillPlacements {
         }
       }
     }
-    this.storage.catalog.unkeep(
-      id,
-      PROJECT_DIRS.map(({ dir }) => projectWhere(projectId, dir)),
-    );
-    this.storage.catalog.takeBack(projectId, id);
+    await this.storage.change(() => {
+      this.storage.catalog.unkeep(
+        id,
+        PROJECT_DIRS.map(({ dir }) => projectWhere(projectId, dir)),
+      );
+    });
+    await this.storage.change(() => {
+      this.storage.catalog.takeBack(projectId, id);
+    });
     return failures;
   }
 
@@ -789,11 +799,15 @@ export class SkillPlacements {
             }
           }
         }
-        this.storage.catalog.unkeep(
-          skillId,
-          PROJECT_DIRS.map(({ dir }) => projectWhere(project.id, dir)),
-        );
-        this.storage.catalog.takeBack(project.id, skillId);
+        await this.storage.change(() => {
+          this.storage.catalog.unkeep(
+            skillId,
+            PROJECT_DIRS.map(({ dir }) => projectWhere(project.id, dir)),
+          );
+        });
+        await this.storage.change(() => {
+          this.storage.catalog.takeBack(project.id, skillId);
+        });
       });
     }
     if (localDirs.length > 0) {
@@ -939,7 +953,9 @@ export class SkillPlacements {
           agentId.startsWith("runtime:") ||
           this.deps.agents?.get(agentId) !== undefined,
       );
-      const after = this.storage.catalog.setAgents(id, agents);
+      const after = await this.storage.change(() =>
+        this.storage.catalog.setAgents(id, agents),
+      );
       this.#worn.delete(id);
       const outcome = await this.reconcile(after, false);
       await this.excludes(outcome.projects);
@@ -978,7 +994,9 @@ export class SkillPlacements {
       this.#worn.delete(id);
       const projects = new Set<string>();
       if (choice === "keep") {
-        this.storage.catalog.keep(id, where);
+        await this.storage.change(() => {
+          this.storage.catalog.keep(id, where);
+        });
       } else {
         const standing = standingAt(id, folder, one.directory);
         if (standing.state === "conflict") {
@@ -992,7 +1010,9 @@ export class SkillPlacements {
             `[skills] moved what stood at ${one.directory} to ${kept}`,
           );
         }
-        this.storage.catalog.unkeep(id, [where]);
+        await this.storage.change(() => {
+          this.storage.catalog.unkeep(id, [where]);
+        });
       }
       const outcome = await this.reconcile(row, false);
       if (one.project !== undefined) {
