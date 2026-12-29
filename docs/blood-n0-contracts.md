@@ -160,13 +160,13 @@
 
 #### A.1 帧结构与传输层参数（强校验）
 
-| 项目             | 规范值                                                                                                                                                                                                                                                                                  | 来源与约束                                                                              |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| 帧头格式         | 13 字节大端：`[type: u8][id: u32 BE][ack: u32 BE][length: u32 BE]` + `payload[length]`                                                                                                                                                                                                  | `packages/remote-protocol/src/frames.mjs`、`native/frame/frame.blood`                   |
-| `FrameType`      | `Regular = 1`（JSON-RPC 2.0 载荷）、`Handshake = 2`（JSON-RPC 载荷）、`KeepAlive = 9`（空载荷，对端立即回 `KeepAlive`）                                                                                                                                                                 | `frames.mjs` L7、`daemon-listener.ts` L266                                              |
-| 帧大小与缓冲上限 | `MAX_FRAME = 4 MiB`（4,194,304 B）；单条记录序列化上限 `RECORD_MAX = MAX_FRAME - 1024`（超限替换为 `yuki/record-left-out` 并推送 `session.record_left_out`）；解码器保留输入上限 `MAX_RETAINED = MAX_FRAME + 13 + 1 MiB`                                                                | `frames.mjs` L5–6、`records.ts` L26、`records.ts` L53                                   |
-| 心跳与超时       | `KEEPALIVE_MS = 5,000 ms`、`TIMEOUT_MS = 20,000 ms`、默认 RPC 超时 `60,000 ms`（`session.attach` `120,000 ms`）                                                                                                                                                                         | `remote-protocol/src/index.ts` L165–166、`ssh/remote.ts` L184、`session-replay.ts` L131 |
-| 传输前导差异     | **本机 Socket / Named Pipe**：无 Sentinel，建连后客户端先发通知 `client.hello { kind: "local", pid }` 再发请求 `hello`；**SSH stdio relay**：服务端必须先输出 `YUKI-REMOTE v1 READY\n`（`MAX_PREAMBLE = 64 KiB`、`SENTINEL_MS = 15,000 ms`），拒绝输出 `YUKI-REMOTE v1 REFUSED <why>\n` | `ssh/remote.ts` L440–470、`remote-protocol/src/index.ts` L131–137                       |
+| 项目             | 规范值                                                                                                                                                                                                                                                                                       | 来源与约束                                                                                         |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| 帧头格式         | 13 字节大端：`[type: u8][id: u32 BE][ack: u32 BE][length: u32 BE]` + `payload[length]`                                                                                                                                                                                                       | `packages/remote-protocol/src/frames.mjs`、`native/frame/frame.blood`、`native/server/frame.blood` |
+| `FrameType`      | `Regular = 1`（JSON-RPC 2.0 载荷）、`Handshake = 2`（JSON-RPC 载荷）、`KeepAlive = 9`（空载荷，对端立即回 `KeepAlive`）                                                                                                                                                                      | `frames.mjs` L7、`daemon-listener.ts` L266、`native/server/frame.blood`                            |
+| 帧大小与缓冲上限 | `MAX_FRAME = 4 MiB`（4,194,304 B）；单条记录序列化上限 `RECORD_MAX = MAX_FRAME - 1024`（超限替换为 `yuki/record-left-out` 并推送 `session.record_left_out`）；解码器保留输入上限 `MAX_RETAINED = MAX_FRAME + 13 + 1 MiB`（5,242,893 B，由 `frames.mjs` 与 `native/server/frame.blood` 对齐） | `frames.mjs` L5–6、`native/server/frame.blood`、`records.ts` L26 & L53                             |
+| 心跳与超时       | `KEEPALIVE_MS = 5,000 ms`、`TIMEOUT_MS = 20,000 ms`、默认 RPC 超时 `60,000 ms`（`session.attach` `120,000 ms`）                                                                                                                                                                              | `remote-protocol/src/index.ts` L165–166、`ssh/remote.ts` L184、`session-replay.ts` L131            |
+| 传输前导差异     | **本机 Socket / Named Pipe**：无 Sentinel，建连后客户端先发通知 `client.hello { kind: "local", pid }` 再发请求 `hello`；**SSH stdio relay**：服务端必须先输出 `YUKI-REMOTE v1 READY\n`（`MAX_PREAMBLE = 64 KiB`、`SENTINEL_MS = 15,000 ms`），拒绝输出 `YUKI-REMOTE v1 REFUSED <why>\n`      | `ssh/remote.ts` L440–470、`remote-protocol/src/index.ts` L131–137                                  |
 
 #### A.2 三条独立版本与能力协商轴
 
@@ -306,7 +306,7 @@ Blood 会话引擎（T03）不直接感知底层是「Blood 原生 ACP 客户端
 ```text
 Blood Session Engine (T03)
   └── Normalized Driver Contract (T02)
-        ├── Backend 1: Blood Native ACP Client (`native/server/src/acp/`)
+        ├── Backend 1: Blood Native ACP Client (`native/server/acp*.blood`, 沿用 `native/server/` 扁平包布局)
         │     ├── 直连 ACP CLI（stdout 严格仅协议帧；stderr 独立 64 KiB 有界缓冲 + 脱敏）
         │     ├── 覆盖：acp.* 自定义代理、Antigravity (`agy acp`)、Mistral Vibe (`vibe-acp`) 等支持 ACP 的 CLI
         │     └── 独立进程组（setpgid），零 Node.js 依赖
