@@ -1,7 +1,11 @@
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer } from "ws";
-import { randomTokenB64Url, RelayCloseCode } from "@yuki/relay-contract";
+import {
+  randomTokenB64Url,
+  RELAY_LIMITS,
+  RelayCloseCode,
+} from "@yuki/relay-contract";
 import { transport } from "@yuki/native/transport";
 import { readOffer, hostPattern } from "./offer";
 import { op, Refusal } from "@yuki/host-core/wire";
@@ -68,7 +72,7 @@ export function createDevboxConnector(
       const result = await runSsh(
         program,
         [...route, remoteCommand(`${helper}offer`)],
-        15_000,
+        RELAY_LIMITS.sshConnectMs,
       );
       if (result.code !== 0) {
         const failure = failureOfRun(result);
@@ -146,7 +150,7 @@ export function createDevboxConnector(
     const isAttached = (): boolean => attached;
     const timer = setTimeout(() => {
       stream.kill();
-    }, 15_000);
+    }, RELAY_LIMITS.sshConnectMs);
     timer.unref();
     peer.once("close", () => {
       clearTimeout(timer);

@@ -302,7 +302,23 @@ export function spliceSockets(
       }
     });
 
-    dir.source.on("close", () => {
+    dir.source.on("close", (code, detail) => {
+      // A host may report a terminal authentication failure. Never forward
+      // arbitrary peer text or local connector codes through the relay.
+      if (dir.source === hostLeg && code === RelayCloseCode.BadCredential) {
+        const reason = detail.toString("utf8");
+        if (
+          [
+            "device_revoked",
+            "bad_device_signature",
+            "invalid_pair_nonce",
+            "transcript_mismatch",
+          ].includes(reason)
+        ) {
+          endBoth(code, reason);
+          return;
+        }
+      }
       endBoth(RelayCloseCode.PeerGone, "peer_closed");
     });
     dir.source.on("error", () => {

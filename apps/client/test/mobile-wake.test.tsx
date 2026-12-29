@@ -183,3 +183,19 @@ test("revocation stays paused across network and foreground changes until explic
   expect(app.shows("text:Attempts 2")).toBe(true);
   expect(app.shows("text:List retained")).toBe(true);
 });
+
+test("SSH has time to fail over and complete relay hello without extending heartbeat", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    clock: {},
+    width: 900,
+    height: 700,
+    urlScheme: "yuki://fixture/ssh",
+  });
+  const clock = manualClock(app);
+  await clock.runFor(21_000);
+  expect(app.shows("text:Attempts 1")).toBe(true);
+  await app.press("Greet");
+  await clock.runFor(25_500);
+  expect(app.shows("text:Attempts 2")).toBe(true);
+});

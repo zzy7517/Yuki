@@ -18,6 +18,8 @@ export const RELAY_LIMITS = {
   silentTimeoutMs: 75_000,
   /** Initial auth/hello and challenge/proof deadlines. */
   firstFrameMs: 5000,
+  /** Desktop connector budget before a possible handoff to Relay. */
+  sshConnectMs: 15_000,
   challengeTimeoutMs: 10_000,
   /** Deadline for the host to open its outbound data leg after conn-open. */
   attachDeadlineMs: 10_000,

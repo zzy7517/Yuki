@@ -278,3 +278,28 @@ describe("pending attachment deadlines", () => {
     }
   });
 });
+
+test("only explicit Host authentication failures reach the client across a splice", () => {
+  for (const [code, reason, forward] of [
+    [4401, "bad_device_signature", true],
+    [4401, "device_revoked", true],
+    [4401, "invalid_pair_nonce", true],
+    [4401, "private detail", false],
+    [4410, "ssh_unreachable", false],
+  ] as const) {
+    const client = new FakeSocket();
+    const host = new FakeSocket();
+    spliceSockets(client, host, { budget: { usedBytes: 0, maxBytes: 1024 } });
+    host.emit("close", code, Buffer.from(reason));
+    expect(client.closedWith).toEqual(
+      forward
+        ? { code, reason }
+        : { code: RelayCloseCode.PeerGone, reason: "peer_closed" },
+    );
+  }
+  const client = new FakeSocket();
+  const host = new FakeSocket();
+  spliceSockets(client, host, { budget: { usedBytes: 0, maxBytes: 1024 } });
+  client.emit("close", 4401, Buffer.from("device_revoked"));
+  expect(host.closedWith?.code).toBe(RelayCloseCode.PeerGone);
+});

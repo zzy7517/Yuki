@@ -221,7 +221,11 @@ test("desktop hover reveals in-place micro-actions without layout jitter and dis
   await app.waitFor("id:leader-task-action-t-191");
   expect(app.shows("id:leader-task-action-t-191 >> text:重试")).toBe(true);
   await app.press("id:leader-task-action-t-191");
-  await app.waitFor('text:rpc:tasks.rerun:{"taskId":"t-191"}');
+  const rerun = (): string =>
+    app.texts().find((line) => line.startsWith("rpc:tasks.rerun:")) ?? "";
+  await app.waitUntil(() => rerun() !== "");
+  expect(rerun()).toContain('"taskId":"t-191"');
+  expect(rerun()).toContain('"clientMutationId":"');
 
   // Hovering review #197 reveals "看变更" and clicking opens #197.
   await app.hover("id:leader-task-row-t-197");

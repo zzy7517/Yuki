@@ -1,6 +1,6 @@
 import type { DevboxRoute } from "@yuki/client-contracts";
 import type { createHost } from "./host";
-import { pairedHosts } from "./remembered-host";
+import { canResumeSsh, pairedHosts } from "./remembered-host";
 import { createRelayProfileFromOffer } from "./relay-transport";
 
 /** Only a local desktop Host can mint the in-memory tunnel capability. */
@@ -13,9 +13,9 @@ export async function openDevbox(
   if (local?.local !== true || !host.can("relay.devbox")) {
     return;
   }
-  const hosts = await pairedHosts();
+  const { hosts } = await pairedHosts();
   const previous = hosts.find(
-    (item) => item.sshHostId === hostId && !item.relay.pair,
+    (item) => item.sshHostId === hostId && canResumeSsh(item),
   );
   if (host.address() !== local) {
     return;

@@ -225,7 +225,11 @@ export function LeaderTasks(props: {
           busy,
           run: () => {
             runHostAction(task.id, () =>
-              host.call("tasks", "rerun", { taskId: task.id }),
+              host.call("tasks", "rerun", {
+                taskId: task.id,
+                // Retrying a different failed run is a new request.
+                clientMutationId: `rerun:${task.id}:${task.runId ?? task.updatedAt}`,
+              }),
             );
           },
         };

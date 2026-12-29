@@ -703,6 +703,10 @@ export class RelayDataLegs {
 
     // Paired device reconnect
     const dev = this.#context.devices.get(auth.deviceId);
+    if (leg.direct && dev === undefined) {
+      // The desktop may have persisted its key before the initial pair frame arrived.
+      return { ok: false, reason: "unknown_direct_device" };
+    }
     if (dev === undefined || dev.revokedAt !== null) {
       return { ok: false, reason: "device_revoked" };
     }

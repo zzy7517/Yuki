@@ -465,6 +465,23 @@ describe("Yuki Relay end-to-end (Host <-> Relay <-> E2EE Client)", () => {
           deviceKeyPair: await generateEd25519KeyPair(),
           credential: route.ticket,
         };
+        const changedId = randomTokenB64Url(12);
+        const stale = await lab.world.call<DevboxRoute>("relay", "devbox", {
+          hostId: target.id,
+          pairedHostId: changedId,
+          fallback: true,
+        });
+        await expect(
+          dialRelayedHost({
+            ...desktop,
+            tunnel: tunnel.replace(offer.relayHostId, changedId),
+            credential: stale.ticket,
+            mode: "device",
+          }),
+        ).rejects.toThrow(/4401: host_key_mismatch/u);
+        await expect(
+          dialRelayedHost({ ...desktop, mode: "device" }),
+        ).rejects.toThrow(/4401: unknown_direct_device/u);
         const mac = await dialRelayedHost({
           ...desktop,
           mode: "pair",

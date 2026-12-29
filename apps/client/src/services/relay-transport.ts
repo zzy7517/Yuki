@@ -486,10 +486,13 @@ export function openRelaySocket(
 
   async function start(): Promise<void> {
     const tunnel = options?.tunnel;
+    // A lost SSH receipt leaves the same device key and an unconfirmed pair.
+    // Prove ownership before deciding whether the original nonce is still needed.
+    const recovering = tunnel && profile.pair && profile.resumeBundle.pending;
     const dial = tunnel
       ? {
           credential: tunnel.ticket,
-          mode: profile.pair ? "pair" : "device",
+          mode: profile.pair && !recovering ? "pair" : "device",
           candidateKind: "direct",
         }
       : selectDialCredential(profile);
@@ -655,7 +658,11 @@ export function openRelaySocket(
             clearRejectedDialCredential(profile);
             const { pair: _done, ...rest } = profile;
             updateProfile({ ...rest, resumeBundle: committed });
-          } else if (tunnel && profile.pair && msg.resumeCommitted === false) {
+          } else if (
+            tunnel &&
+            profile.pair &&
+            (recovering || msg.resumeCommitted === false)
+          ) {
             // Pairing was committed by Devbox. Install the independent relay
             // token over the authenticated channel when the relay is available.
             const { pair: _done, ...paired } = profile;
@@ -777,6 +784,18 @@ export function openRelaySocket(
       end,
       closed(code, gotHello, reason): void {
         if (closed) {
+          return;
+        }
+        if (
+          recovering &&
+          code === RelayCloseCode.BadCredential &&
+          reason === "unknown_direct_device"
+        ) {
+          updateProfile({
+            ...profile,
+            resumeBundle: discardRejectedPending(profile.resumeBundle),
+          });
+          end(code, "retry_credential");
           return;
         }
         const rejected =

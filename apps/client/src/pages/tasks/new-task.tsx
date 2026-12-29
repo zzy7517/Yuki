@@ -85,6 +85,7 @@ export function NewTask(props: {
   const waitsFor = signal<string[]>([]);
   const start = signal<"ready" | "backlog">("ready");
   const busy = signal(false);
+  let retry: { payload: string; id: string } | undefined = undefined;
   const projects = (): ProjectView[] =>
     host
       .projects()
@@ -334,34 +335,45 @@ export function NewTask(props: {
     const convId = chosenConversation();
     const projId = convId && !free() ? "" : shownProjectId();
     const gitMachine = isGitProject() ? projectMachineId() : undefined;
+    const args = {
+      parent: parent() || undefined,
+      tasks: [
+        {
+          title: title().trim(),
+          ...branch.args(),
+          description: text,
+          assignee: executor(),
+          ...(review() && host.can("tasks.skipBugReview")
+            ? { bugReview: review() }
+            : {}),
+          dependsOn: waitsFor().map((task) => ({ task })),
+        },
+      ],
+      status: submission.initialStatus,
+      ...(projId ? { projectId: projId } : {}),
+      ...(gitMachine !== undefined && gitMachine !== ""
+        ? { machineId: gitMachine }
+        : {}),
+      ...(!parent() && !isGitProject() ? directories.args() : {}),
+      conversationId: convId || undefined,
+    };
+    // Losing a reply must not turn the next press of Create into a new task.
+    const payload = JSON.stringify(args);
+    if (retry?.payload !== payload) {
+      retry = { payload, id: crypto.randomUUID() };
+    }
+    const clientMutationId = retry.id;
     const result = await host.action(() =>
       host.call<TaskResults["create"]>("tasks", "create", {
-        parent: parent() || undefined,
-        tasks: [
-          {
-            title: title().trim(),
-            ...branch.args(),
-            description: text,
-            assignee: executor(),
-            ...(review() && host.can("tasks.skipBugReview")
-              ? { bugReview: review() }
-              : {}),
-            dependsOn: waitsFor().map((task) => ({ task })),
-          },
-        ],
-        status: submission.initialStatus,
-        ...(projId ? { projectId: projId } : {}),
-        ...(gitMachine !== undefined && gitMachine !== ""
-          ? { machineId: gitMachine }
-          : {}),
-        ...(!parent() && !isGitProject() ? directories.args() : {}),
-        conversationId: convId || undefined,
+        ...args,
+        clientMutationId,
       }),
     );
     const made = result?.tasks[0];
     const missing = made ? await submission.finish(made.id) : 0;
     busy.set(false);
     if (made) {
+      retry = undefined;
       props.onClose();
       props.onOpen(made.id);
       if (missing > 0) {

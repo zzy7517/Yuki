@@ -5,6 +5,7 @@ import { WebSocketServer } from "ws";
 import { isRecord, parseJson } from "@yuki/json";
 import {
   E2EE_VERSION,
+  RelayCloseCode,
   RELAY_LIMITS,
   type E2eeHello,
 } from "@yuki/relay-contract";
@@ -112,7 +113,7 @@ export async function listenDevbox(
   });
   server.on("upgrade", (request, peer, head) => {
     const hello = helloOf(request.headers["x-yuki-e2ee-hello"]);
-    if (!hello || request.url !== `/connect/${relay.identity.relayHostId}`) {
+    if (!hello || request.url?.startsWith("/connect/") !== true) {
       peer.destroy();
       return;
     }
@@ -120,6 +121,10 @@ export async function listenDevbox(
       ws.on("error", () => {
         ws.terminate();
       });
+      if (request.url !== `/connect/${relay.identity.relayHostId}`) {
+        ws.close(RelayCloseCode.BadCredential, "host_key_mismatch");
+        return;
+      }
       const attach = async (): Promise<void> => {
         try {
           await relay.acceptDirect(ws, hello);

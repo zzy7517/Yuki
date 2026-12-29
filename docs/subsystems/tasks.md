@@ -68,6 +68,8 @@ Worker 的宿主工具（[`tools.ts`](../../apps/host/src/tasks/tools.ts)）与�
 
 ## 主要运行路径
 
+[新建任务](../../apps/client/src/pages/tasks/new-task.tsx)在同一张表单内为未确认的相同请求复用 `clientMutationId`，提交内容改变后换号。[重跑](../../apps/client/src/pages/chat/leader-tasks.tsx)按任务和失败轮次编号。[主机](../../apps/host/src/relay/devices.ts)按设备隔离请求编号，同一设备在去重有效期内可跨 SSH 和中继取回结果。关闭表单重新创建是一次新提交。见[表单重试测试](../../apps/client/test/new-task-scope.test.tsx)。
+
 1. 任务有了执行者，又处在能做的状态，`Tasks` 排一次运行。
 2. 本机：`workspace.ts` 在数据目录的 `worktrees/` 下准备任务目录，分支从 `gitEnv` 洗净的环境里问 git。SSH 主机上的活由远端程序按同一套 `@yuki/reposcan` 规则建在 `~/.yuki-remote/worktrees/`（见 [SSH 主机](ssh-hosts.md)）。
 3. 执行者的会话只属于这个任务。它调用 `get_task`、`list_projects`、`list_host_runtimes`、`list_agents`、`list_tasks`、`message_worker`、`report_to_leader`、`ask_leader`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。正式汇报 `finish_task(in_review)` 默认把任务送进「审核中」，启用[附属 Bug Review](#附属-bug-review) 时先等待评审。`report_to_leader` 与 `ask_leader` 仅对 Worker 挂载（Leader 与评审不可见），当任务是在办父任务的子任务时以 `queue` 投递给父任务 Worker（透传 `chainDepth` 与消息子类型），否则经纯内存的 [`LeaderReportBatcher`](../../apps/host/src/tasks/leader-report-batcher.ts) 按目标全局 Leader 会话执行 2 秒合批（透传批次最大 `chainDepth`）、3 次/60 秒滑动窗口限流、忙 Leader 保护（待目标会话本轮结算后再投递）、全局 Leader 调用 `get_task(detail="full")` 完整阅读后自动已读去重（`consumeReports`，仅消费已完成轮次的 `worker_report` 并保留历史汇报与 `worker_question`）与刷新前陈旧旧轮/已归档/已取消丢弃，再单次调用 `Engine.deliver` 投递并唤醒全局 Leader（合批中每条 `report_to_leader` 仍在收件箱保持独立行，主机关闭时清理全部定时器）。

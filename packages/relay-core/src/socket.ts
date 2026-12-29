@@ -5,7 +5,8 @@ export interface RelaySocket {
   readonly readyState: number;
   readonly bufferedAmount: number;
   on(event: "message", fn: (data: RawData, binary: boolean) => void): void;
-  on(event: "close" | "error", fn: () => void): void;
+  on(event: "close", fn: (code: number, reason: Buffer) => void): void;
+  on(event: "error", fn: () => void): void;
   once(event: "message", fn: (data: RawData) => void): void;
   once(event: "close" | "error", fn: () => void): void;
   send(data: string): void;

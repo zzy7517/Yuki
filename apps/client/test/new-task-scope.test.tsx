@@ -32,6 +32,16 @@ test("a task can narrow the group to its second directory without offering other
   expect(args.directoryIds).toEqual(["sdk"]);
   expect(created(app)).not.toContain('"branchSlug"');
   expect(args.conversationId).toBe("grp-lin");
+  // No receipt: retry exactly the same submission, then make an edit.
+  await app.press("label:Create");
+  await app.type("label:Title", " again");
+  await app.press("label:Create");
+  const ids = [...created(app).matchAll(/"clientMutationId":"([^"]+)"/gu)].map(
+    (hit) => hit[1],
+  );
+  expect(ids.length).toBe(3);
+  expect(ids[0]).toBe(ids[1]);
+  expect(ids[1]).not.toBe(ids[2]);
 });
 
 test("picking a group keeps every agent on this machine as an executor", async () => {

@@ -1,5 +1,6 @@
 /** Device storage can contain partial writes or credentials from earlier releases. */
 import { isRecord, isStringArray, parseJson } from "@yuki/json";
+import { isPaired, type PairedAddress } from "./paired-connection";
 import type { RelayHostProfile } from "./relay-transport";
 import { canUsePairings, type HostAddress } from "./host-storage-key";
 import { readStored, storedKeys } from "./stored";
@@ -92,20 +93,47 @@ export function isHostAddress(value: unknown): value is HostAddress {
   );
 }
 
-export async function rememberedHost(): Promise<HostAddress | undefined> {
+const pairedKey = "yuki.paired.";
+
+function storedAddress(entry: string, raw: string): HostAddress | undefined {
   try {
-    const raw = await readStored(key);
-    const value = raw === null || raw === "" ? undefined : parseJson(raw);
-    if (isHostAddress(value)) {
+    const value = parseJson(raw);
+    if (
+      isHostAddress(value) &&
+      (entry === key ||
+        (value.relay && entry === pairedKey + value.relay.relayHostId))
+    ) {
       return value;
     }
   } catch {
-    // Invalid storage must not block launching the bundled host or overwrite the original.
+    // A torn write is reported to the list reader and preserved before replacement.
   }
   return undefined;
 }
 
-const pairedKey = "yuki.paired.";
+export async function rememberedHost(): Promise<HostAddress | undefined> {
+  try {
+    const raw = await readStored(key);
+    return raw === null ? undefined : storedAddress(key, raw);
+  } catch {
+    return undefined;
+  }
+}
+
+async function readBeforeWrite(
+  entry: string,
+): Promise<HostAddress | undefined> {
+  const raw = await readStored(entry);
+  if (raw === null || raw === "") {
+    return undefined;
+  }
+  const previous = storedAddress(entry, raw);
+  if (!previous) {
+    await Storage.setItem(`yuki.invalid.${entry}`, raw);
+  }
+  return previous;
+}
+
 let writes = Promise.resolve();
 
 /** Keep yuki.host as the last address for older installs. Per-host records
@@ -122,7 +150,7 @@ async function saveAfter(
 ): Promise<void> {
   await prior;
   try {
-    const previous = await rememberedHost();
+    const previous = await readBeforeWrite(key);
     if (
       previous?.relay &&
       previous.relay.relayHostId !== saved.relay?.relayHostId
@@ -134,7 +162,9 @@ async function saveAfter(
     }
     const raw = JSON.stringify(saved);
     if (saved.relay) {
-      await Storage.setItem(pairedKey + saved.relay.relayHostId, raw);
+      const entry = pairedKey + saved.relay.relayHostId;
+      await readBeforeWrite(entry);
+      await Storage.setItem(entry, raw);
     }
     await Storage.setItem(key, raw);
   } catch {
@@ -142,36 +172,44 @@ async function saveAfter(
   }
 }
 
-export type SavedPair = HostAddress & { relay: RelayHostProfile };
-function isPair(value: unknown): value is SavedPair {
-  return isHostAddress(value) && value.relay !== undefined;
+export function canResumeSsh({ sshHostId, relay }: PairedAddress): boolean {
+  return (
+    sshHostId !== undefined &&
+    (!relay.pair || relay.resumeBundle.pending !== undefined)
+  );
 }
 
-export async function pairedHosts(): Promise<SavedPair[]> {
+export async function pairedHosts(): Promise<{
+  hosts: PairedAddress[];
+  invalidKeys: string[];
+}> {
   if (!canPairHere()) {
-    return [];
+    return { hosts: [], invalidKeys: [] };
   }
   await writes;
-  const hosts = new Map<string, SavedPair>();
-  const last = await rememberedHost();
-  if (isPair(last)) {
-    hosts.set(last.relay.relayHostId, last);
+  const hosts = new Map<string, PairedAddress>();
+  const invalidKeys: string[] = [];
+  const keys = await storedKeys();
+  for (const entry of [
+    key,
+    ...keys.filter((name) => name.startsWith(pairedKey)),
+  ]) {
+    try {
+      const raw = await readStored(entry);
+      if (raw === null || raw === "") {
+        continue;
+      }
+      const value = storedAddress(entry, raw);
+      if (!value) {
+        invalidKeys.push(entry);
+      } else if (isPaired(value)) {
+        hosts.set(value.relay.relayHostId, value);
+      }
+    } catch {
+      invalidKeys.push(entry);
+    }
   }
-  for (const entry of await storedKeys()) {
-    if (!entry.startsWith(pairedKey)) {
-      continue;
-    }
-    const raw = await readStored(entry);
-    if (raw === null || raw === "") {
-      continue;
-    }
-    const value = parseJson(raw);
-    if (!isPair(value) || entry !== pairedKey + value.relay.relayHostId) {
-      throw new Error("Invalid stored host profile");
-    }
-    hosts.set(value.relay.relayHostId, value);
-  }
-  return [...hosts.values()];
+  return { hosts: [...hosts.values()], invalidKeys };
 }
 
 export async function forgetPair(hostId: string): Promise<void> {

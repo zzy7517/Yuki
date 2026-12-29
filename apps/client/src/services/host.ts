@@ -43,6 +43,7 @@ import {
   type Signal,
 } from "nsh";
 
+import { RELAY_LIMITS } from "@yuki/relay-contract";
 import {
   isPaired,
   openPairedSocket,
@@ -683,6 +684,14 @@ export function createHost(options: HostOptions = {}) {
     const paired = isPaired(next);
     const connection = new Wire({
       compactState: (target): boolean => taskTarget.test(target),
+      ...(next.tunnel
+        ? {
+            handshakeTimeoutMs:
+              RELAY_LIMITS.sshConnectMs +
+              RELAY_LIMITS.attachDeadlineMs +
+              RELAY_LIMITS.challengeTimeoutMs,
+          }
+        : {}),
       ...(paired
         ? {
             retryDelayMs: (retry: number): number =>

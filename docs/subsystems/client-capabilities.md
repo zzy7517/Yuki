@@ -189,7 +189,7 @@ SSH 连接已建立但远端程序启动失败时，主机页签和编辑页都�
 
 只有本地桌面 Host 声明 relay.devbox 时，[SSH 行菜单](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)才提供独立主机入口。[切换器](../../apps/client/src/pages/settings/paired-hosts.tsx)放在远程访问页。每次只激活一台 Host。切换后重新取得 hello.ops 和订阅快照。桌面端启动时仍优先进入本机。手机按上次配对恢复。详见[安装与连接](ssh-hosts.md#连接独立-devbox)。
 
-[持久化](../../apps/client/src/services/remembered-host.ts)保留 yuki.host，按 relayHostId 保存其他主机的设备身份及轮换凭据，排除桌面隧道票据。[连接适配](../../apps/client/src/services/paired-connection.ts)消费本机 Host 的选路结果，旧连接回调不能影响新连接。SSH 连接不依赖公网在线标记，也不会通过访问中继的 HTTP 状态页来诊断 SSH。见[切换测试](../../apps/client/test/relay-transport.test.ts)与[存储测试](../../apps/client/test/host-storage-key.test.ts)。
+[持久化](../../apps/client/src/services/remembered-host.ts)保留 yuki.host，按 relayHostId 保存其他主机的设备身份及轮换凭据，排除桌面隧道票据。逐条校验配对记录，保留可读主机并在设置页提示读取异常。覆盖损坏记录前先在本设备保存原文。[连接适配](../../apps/client/src/services/paired-connection.ts)消费本机 Host 的选路结果，旧连接回调不能影响新连接。SSH 连接不依赖公网在线标记，也不会通过访问中继的 HTTP 状态页来诊断 SSH。见[切换测试](../../apps/client/test/relay-transport.test.ts)与[存储测试](../../apps/client/test/host-storage-key.test.ts)。
 
 桌面、移动和安全来源的 Web 在支持远程访问及 `relay.status` 的设置页共用[配对链接校验](../../apps/client/src/pages/connection/pairing-input.ts)。Web 读写配对记录都要求 HTTPS 或 HTTP 回环地址，浏览器明确标记不安全时禁用。手机和平板还可扫码。配对连接失败时，「重试」保留目标，「返回本机」或「返回当前站点」是独立动作。[失败页](../../apps/client/src/pages/connection/saved-hosts.tsx)还提供其他有可用中继凭据的主机供用户选择。仅 SSH 的目标需要回到本机取得新票据。
 

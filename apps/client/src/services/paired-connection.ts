@@ -50,6 +50,7 @@ function pairingIssue(
     case "invite_exhausted":
     case "invalid_pair_nonce":
       return "expired";
+    case "unknown_direct_device":
     case "device_revoked":
     case "bad_device_signature":
     case "unknown_credential":

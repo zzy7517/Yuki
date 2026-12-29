@@ -1,12 +1,9 @@
+import type { PairedAddress } from "../../services/paired-connection";
 import { platform, signal, type JSX } from "nsh";
 import { uiText } from "../../i18n";
 import { defaultAddress, type HostAddress, useHost } from "../../services/host";
 import { openDevbox } from "../../services/devbox";
-import {
-  canPairHere,
-  forgetPair,
-  type SavedPair,
-} from "../../services/remembered-host";
+import { canPairHere, forgetPair } from "../../services/remembered-host";
 import {
   Button,
   Field,
@@ -25,7 +22,7 @@ import { startLocalHost } from "../connection/local-host";
 export function PairedHosts(props: { phone: boolean }): JSX.Element {
   const host = useHost();
   const { saved, failed } = createSavedHosts();
-  const forgetting = signal<SavedPair | undefined>();
+  const forgetting = signal<PairedAddress | undefined>();
   const mode = connectionMode(platform.os);
   const canReturn = mode !== "mobile-pair";
   const pairing = createPairingInput((target) => {
@@ -52,7 +49,7 @@ export function PairedHosts(props: { phone: boolean }): JSX.Element {
     }
   }
 
-  async function forget(target: SavedPair): Promise<void> {
+  async function forget(target: PairedAddress): Promise<void> {
     try {
       await forgetPair(target.relay.relayHostId);
       saved.set(

@@ -225,7 +225,7 @@ asyncTest(
       tunnel: { ticket: "grant", url: "ws://localhost/devbox" },
     });
     expect(await rememberedHost()).toEqual(second);
-    const items = await pairedHosts();
+    const { hosts: items } = await pairedHosts();
     expect(items.find((one) => one.relay.relayHostId === "office-1")).toEqual(
       first,
     );
@@ -233,7 +233,7 @@ asyncTest(
       second,
     );
     await forgetPair("office-1");
-    const remaining = await pairedHosts();
+    const { hosts: remaining } = await pairedHosts();
     expect(
       remaining.some((item) => item.relay.relayHostId === "office-1"),
     ).toBe(false);
@@ -253,3 +253,27 @@ test("web pairing reads and writes require a trusted site", () => {
   );
   expect(canUsePairings({ os, pageUrl: "yuki://localhost/" })).toBe(false);
 });
+
+asyncTest(
+  "broken pairing records do not hide unrelated hosts or get silently overwritten",
+  async () => {
+    const bad = "yuki.paired.broken";
+    const healthy = {
+      origin: "https://good.invalid",
+      relay: makeRelayProfile("working"),
+    };
+    await Storage.setItem(bad, "{broken");
+    await Storage.setItem("yuki.host", "{legacy");
+    await rememberHost(healthy);
+    const result = await pairedHosts();
+    expect(
+      result.hosts.find((item) => item.relay.relayHostId === "working"),
+    ).toEqual(healthy);
+    expect(result.invalidKeys).toContain(bad);
+    expect(await Storage.getItem(bad)).toBe("{broken");
+    expect(await Storage.getItem("yuki.invalid.yuki.host")).toBe("{legacy");
+    await Storage.removeItem(bad);
+    await Storage.removeItem("yuki.invalid.yuki.host");
+    await forgetPair("working");
+  },
+);

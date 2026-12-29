@@ -5,7 +5,8 @@ import { RelayCloseCode, RELAY_LIMITS } from "@yuki/relay-contract";
 
 type Listener =
   | ["message", (frame: Buffer, binary: boolean) => void]
-  | ["close" | "error", () => void];
+  | ["close", (code: number, reason: Buffer) => void]
+  | ["error", () => void];
 
 // Workers do not expose TCP pause/resume or the outbound queue. Apply a
 // per-direction token bucket instead, before passing frames to the splice.
@@ -34,6 +35,16 @@ export class WorkerSocket implements RelaySocket {
   }
 
   #listen([event, receive]: Listener, once: boolean): void {
+    if (event === "close") {
+      this.#socket.addEventListener(
+        "close",
+        ({ code, reason }) => {
+          receive(code, Buffer.from(reason));
+        },
+        { once },
+      );
+      return;
+    }
     if (event !== "message") {
       this.#socket.addEventListener(event, receive, { once });
       return;

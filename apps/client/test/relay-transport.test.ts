@@ -434,7 +434,7 @@ test("createUpgradeWatch restarts probe when relay mode or relay URL changes on 
   );
 });
 
-test("openRelaySocket automatically rotates expiring resume credentials over E2EE and commits current + grace", async () => {
+test("openRelaySocket rotates expiring credentials and recovers a lost SSH pairing receipt with the same device key", async () => {
   const hostX = await generateX25519KeyPair();
   const hostEd = await generateEd25519KeyPair();
   const hostXSer = await exportKeyPair(hostX);
@@ -477,7 +477,7 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
     readonly #listeners = new Map<string, Array<(ev: unknown) => void>>();
     #hostSession: E2eeSession | undefined;
 
-    constructor(_url: string) {
+    constructor(readonly url: string) {
       queueMicrotask(() => {
         this.#emit("open", {});
       });
@@ -507,7 +507,11 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
     async #handleClientSend(data: string | Uint8Array) {
       if (typeof data === "string") {
         const frame = JSON.parse(data) as RelayClientAuthFrame;
-        expect(frame.credential).toBe(oldCurrentToken);
+        expect(frame.credential).toBe(
+          this.url.startsWith("ws://localhost/")
+            ? "local-grant"
+            : oldCurrentToken,
+        );
         const hostEph = await generateX25519KeyPair();
         const e2eeReady: E2eeReady = {
           v: E2EE_VERSION,
@@ -633,6 +637,45 @@ test("openRelaySocket automatically rotates expiring resume credentials over E2E
       await sha256B64Url(expectPresent(committed.resumeBundle.current).token),
     ).toBe(rotatedTokenHash);
     expect(committed.resumeBundle.grace?.token).toBe(oldCurrentToken);
+
+    // Lose the initial SSH receipt after registration. The fake Host above
+    // verifies a device signature and rejects a second pairing attempt.
+    const pending = { reqId: "lost", token: "pending", createdAt: now };
+    const unconfirmed = {
+      ...initialProfile,
+      pair: {
+        pairNonce: "spent",
+        inviteToken: "",
+        inviteExpiresAt: now - 1,
+        deviceName: "desktop",
+      },
+      resumeBundle: { pending },
+    };
+    const recovered: RelayHostProfile[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const ssh = openRelaySocket(
+        unconfirmed,
+        {
+          open() {
+            resolve();
+            ssh.close();
+          },
+          message() {},
+          close() {
+            reject(new Error("SSH recovery failed"));
+          },
+        },
+        {
+          tunnel: { url: "ws://localhost/devbox/one", ticket: "local-grant" },
+          onProfileChange(next) {
+            recovered.push(next);
+          },
+        },
+      );
+    });
+    expect(recovered).toEqual([
+      { ...initialProfile, resumeBundle: { pending } },
+    ]);
   });
 });
 
@@ -893,4 +936,40 @@ test("a rejected current credential still permits a grace retry", async () => {
     expect(selectDialCredential(profile)?.candidateKind).toBe("grace");
     expect(reasons).toEqual(["retry_credential"]);
   });
+});
+
+test("unconfirmed SSH pairing tries the stored identity before spending the nonce again", async () => {
+  const { relay } = await createRelayProfileFromOffer(await makeValidOffer());
+  const profile = {
+    ...relay,
+    resumeBundle: beginRotation(
+      {},
+      { reqId: "req", token: "pending", createdAt: Date.now() },
+    ),
+  };
+  for (const reason of ["device_revoked", "unknown_direct_device"]) {
+    const { DelayedSocket, listening } = delayedCloseSocket();
+    const updates: RelayHostProfile[] = [];
+    await withPatchedWebSocket(DelayedSocket, async () => {
+      openRelaySocket(
+        profile,
+        { open() {}, message() {}, close() {} },
+        {
+          tunnel: { ticket: "ticket", url: "ws://localhost/devbox/one" },
+          onProfileChange: (next) => {
+            updates.push(next);
+          },
+        },
+      );
+      const closed = await listening;
+      closed({ code: 4401, reason });
+    });
+    expect(updates.length).toBe(reason === "device_revoked" ? 0 : 1);
+    if (reason === "unknown_direct_device") {
+      const next = expectPresent(updates[0]);
+      expect(next.deviceId).toBe(profile.deviceId);
+      expect(next.resumeBundle.pending).toBeUndefined();
+      expect(next.pair).toEqual(profile.pair);
+    }
+  }
 });
