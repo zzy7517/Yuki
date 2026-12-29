@@ -501,39 +501,53 @@ pub fn conv_draft_sweep(mut drafts: ConvDraftStore, cutoff_ms: i64) -> u64 {
 }
 
 /// Atomically promotes an in-memory draft into SQLite alongside its first accepted message.
+/// Checks for an already-committed message matching `(conversation_id, client_id)` FIRST so
+/// retrying after a lost first-send receipt returns the committed result idempotently.
 pub fn conv_draft_promote(
     mut drafts: ConvDraftStore,
     db: SqliteDb,
     req: ConvPromoteRequest,
 ) -> ConvSubmitResult needs { SqliteFfi } fails { ServerError } {
-    let found_idx: Option<u64> = .None
+    if req.client_id.is_empty() || req.client_id.len() > 128 {
+        fail ServerError.InvalidArg { detail: "bad_client_id" }
+    }
+    if req.text.is_empty() {
+        fail ServerError.InvalidArg { detail: "empty" }
+    }
+
+    // Snapshot matching in-memory draft (if still present) before entering the transaction.
+    let draft_info: Option<(str, str)> = .None
     let i: u64 = 0
     while i < drafts.items.len() {
         if drafts.items[i].conversation_id == req.conversation_id {
-            found_idx = .Some(i)
+            draft_info = .Some((drafts.items[i].project_id.clone(), drafts.items[i].direct_agent_id.clone()))
             break
         }
         i += 1
     }
-    let idx = match found_idx {
-        .Some(k) => k,
-        .None => fail ServerError.InvalidArg { detail: "draft_not_found: ${req.conversation_id}" },
-    }
-    let draft_project = drafts.items[idx].project_id.clone()
-    let draft_agent = drafts.items[idx].direct_agent_id.clone()
 
     let res = db.with_transaction() {
-        if req.client_id.is_empty() || req.client_id.len() > 128 {
-            fail ServerError.InvalidArg { detail: "bad_client_id" }
+        // Check idempotency BEFORE requiring the in-memory draft: if the first send already
+        // committed and removed the draft, a retry with the same (conversation_id, client_id)
+        // must return the committed message instead of failing with `draft_not_found`.
+        if conv_lookup_by_client_id(db, req.client_id)? is .Some(prev) {
+            if prev.conversation_id != req.conversation_id || prev.author != req.author {
+                fail ServerError.InvalidArg { detail: "client_id_taken: ${req.client_id}" }
+            }
+            return ConvSubmitResult {
+                seq: prev.seq,
+                target_agent_id: prev.target_agent_id,
+                deduplicated: true,
+            }
         }
-        if req.text.is_empty() {
-            fail ServerError.InvalidArg { detail: "empty" }
+
+        let (draft_project, draft_agent) = match draft_info {
+            .Some((p, a)) => (p.clone(), a.clone()),
+            .None => fail ServerError.InvalidArg { detail: "draft_not_found: ${req.conversation_id}" },
         }
-        if conv_lookup_by_client_id(db, req.client_id)? is .Some(_) {
-            fail ServerError.InvalidArg { detail: "client_id_taken: ${req.client_id}" }
-        }
+
         conv_create_conversation(db, req.conversation_id, draft_project, .Some(draft_agent.clone()), req.now_ms)?
-        conv_add_participant(db, req.conversation_id, draft_agent.clone(), "agent")?
+        conv_add_participant(db, req.conversation_id, draft_agent, "agent")?
         let empty_mentions: Vec<str> = []
         let target = conv_route_target(db, req.conversation_id, empty_mentions)?
         let ins = db.prepare(
@@ -579,11 +593,7 @@ pub fn conv_draft_promote(
             deduplicated: false,
         }
     }?
-    try {
-        let _ = drafts.items.remove(idx)?
-    } catch {
-        std.NotFound { .. } => fail ServerError.Assertion { detail: "draft vanished concurrently during promotion" },
-    }
+    let _ = conv_draft_discard(mut drafts, req.conversation_id)
     res
 }
 
@@ -1043,6 +1053,22 @@ pub fn conv_run_probe(work_dir: str) -> (u64, i64, i64) needs {
         )?
         if promoted.deduplicated || promoted.target_agent_id != "agent-1" || conv_draft_has(drafts, "draft-keep") {
             fail ServerError.Assertion { detail: "draft promotion mismatch" }
+        }
+        // Retry after lost receipt with the same (conversation_id, client_id) must deduplicate cleanly.
+        let promoted_retry = conv_draft_promote(
+            mut drafts,
+            db,
+            ConvPromoteRequest {
+                conversation_id: "draft-keep",
+                client_id: "cid-draft-1",
+                author: "user",
+                text: "hello from promoted draft",
+                mode: .Steer,
+                now_ms: 1001,
+            },
+        )?
+        if !promoted_retry.deduplicated || promoted_retry.seq != promoted.seq {
+            fail ServerError.Assertion { detail: "draft promotion retry after lost receipt failed" }
         }
         let draft_parts = conv_list_participants(db, "draft-keep")?
         if draft_parts.len() != 1 || draft_parts[0].last_seq != promoted.seq {

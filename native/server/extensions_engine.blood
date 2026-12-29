@@ -17,14 +17,17 @@ pub enum ExtHookOutcome {
     Faulted { plugin_id: str, error: str }
 }
 
-/// Initializes plugin tables (`ext_plugins`, `ext_subscriptions`), strictly separate from artifact tables.
+/// Initializes plugin tables (`ext_plugins`, `ext_subscriptions`, `ext_plugin_generations`),
+/// strictly separate from artifact tables. `ext_plugin_generations` persists a monotonic high-water
+/// generation per `plugin_id` across uninstall/reinstall so old activation tokens can never resurrect.
 pub fn ext_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     db.exec(
-        "CREATE TABLE IF NOT EXISTS ext_plugins (plugin_id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0, fault_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ext_subscriptions (sub_id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL REFERENCES ext_plugins(plugin_id) ON DELETE CASCADE, generation INTEGER NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, created_at INTEGER NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS ext_plugins (plugin_id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0, fault_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ext_subscriptions (sub_id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL REFERENCES ext_plugins(plugin_id) ON DELETE CASCADE, generation INTEGER NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS ext_plugin_generations (plugin_id TEXT PRIMARY KEY, last_generation INTEGER NOT NULL DEFAULT 0);",
     )?
 }
 
-/// Registers a plugin definition in `ext_plugins`. Rejects duplicate IDs.
+/// Registers a plugin definition in `ext_plugins`, preserving any prior generation high-water
+/// recorded in `ext_plugin_generations`. Rejects duplicate active IDs.
 pub fn ext_register_plugin(
     db: SqliteDb,
     plugin_id: str,
@@ -36,7 +39,7 @@ pub fn ext_register_plugin(
         fail ServerError.InvalidArg { detail: "plugin_id and name must be non-empty" }
     }
     let stmt = db.prepare(
-        "INSERT INTO ext_plugins (plugin_id, name, version, enabled, generation, fault_count, last_error, updated_at) VALUES (?1, ?2, ?3, 0, 0, 0, NULL, ?4);",
+        "INSERT INTO ext_plugins (plugin_id, name, version, enabled, generation, fault_count, last_error, updated_at) VALUES (?1, ?2, ?3, 0, COALESCE((SELECT last_generation FROM ext_plugin_generations WHERE plugin_id = ?1), 0), 0, NULL, ?4);",
     )?
     let res: Option<ServerError> = try {
         stmt.bind_text(1, plugin_id)?
@@ -79,7 +82,41 @@ pub fn ext_activate_plugin(
         if cur_gen < 0 {
             fail ServerError.InvalidArg { detail: "plugin_not_found: $plugin_id" }
         }
-        let next_gen = cur_gen + 1
+
+        // Consult durable generation ledger so uninstall + reinstall NEVER resets generation back to 1.
+        let lq = db.prepare("SELECT last_generation FROM ext_plugin_generations WHERE plugin_id = ?1;")?
+        let ledger_gen: i64 = 0
+        let lerr: Option<ServerError> = try {
+            lq.bind_text(1, plugin_id)?
+            if lq.step()? is .Row {
+                ledger_gen = lq.column_i64(0)
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        lq.finalize()?
+        if lerr is .Some(err) {
+            fail err
+        }
+        let base_gen = if cur_gen > ledger_gen { cur_gen } else { ledger_gen }
+        let next_gen = base_gen + 1
+
+        let lup = db.prepare(
+            "INSERT INTO ext_plugin_generations (plugin_id, last_generation) VALUES (?1, ?2) ON CONFLICT(plugin_id) DO UPDATE SET last_generation = MAX(last_generation, excluded.last_generation);",
+        )?
+        let luerr: Option<ServerError> = try {
+            lup.bind_text(1, plugin_id)?
+            lup.bind_i64(2, next_gen)?
+            let _ = lup.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        lup.finalize()?
+        if luerr is .Some(err) {
+            fail err
+        }
 
         // Remove any prior-generation subscriptions before activating the new generation.
         let del = db.prepare("DELETE FROM ext_subscriptions WHERE plugin_id = ?1;")?
@@ -1206,17 +1243,17 @@ pub fn art_list_attachments(
     out
 }
 
-/// Verifies via `sqlite_master` that plugin tables (`ext_plugins`, `ext_subscriptions`)
+/// Verifies via `sqlite_master` that plugin tables (`ext_plugins`, `ext_subscriptions`, `ext_plugin_generations`)
 /// and artifact tables (`artifacts`, `artifact_versions`, `artifact_attachments`) exist as
 /// strictly separate tables (Contract C / N6 separation invariant).
 pub fn art_verify_table_separation(db: SqliteDb) -> bool needs { SqliteFfi } fails { ServerError } {
     let ext_tables = db.query_i64(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('ext_plugins', 'ext_subscriptions');",
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('ext_plugins', 'ext_subscriptions', 'ext_plugin_generations');",
     )?
     let art_tables = db.query_i64(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('artifacts', 'artifact_versions', 'artifact_attachments');",
     )?
-    ext_tables == 2 && art_tables == 3
+    ext_tables == 3 && art_tables == 3
 }
 
 // ============================================================================
@@ -1289,11 +1326,18 @@ pub fn ext_run_probe(work_dir: str) -> (i64, bool, bool, bool) needs { SqliteFfi
             fail ServerError.Assertion { detail: "stale-generation callback was not rejected" }
         }
 
+        // Uninstall plug.bad -> 0 residual subscriptions & rejects tok_bad_g2 even after reinstall!
         let torn_down = ext_uninstall_plugin(db, "plug.bad")?
         let residual = ext_subscription_count(db, "plug.bad")?
         if torn_down != 1 || residual != 0 || ext_verify_token(db, tok_bad_g2)? {
             fail ServerError.Assertion { detail: "uninstall left residual subscriptions=$residual" }
         }
+        ext_register_plugin(db, "plug.bad", "Reinstalled Plugin", "2.0.0", 1070)?
+        let tok_bad_g3 = ext_activate_plugin(db, "plug.bad", 1071)?
+        if tok_bad_g3.generation <= tok_bad_g2.generation || ext_verify_token(db, tok_bad_g1)? || ext_verify_token(db, tok_bad_g2)? {
+            fail ServerError.Assertion { detail: "reinstalled plugin resurrected prior generation token" }
+        }
+        let _ = ext_uninstall_plugin(db, "plug.bad")?
         if ext_subscription_count(db, "plug.good")? != 1 {
             fail ServerError.Assertion { detail: "uninstalling plug.bad affected sibling plug.good" }
         }

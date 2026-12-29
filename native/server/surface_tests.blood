@@ -643,3 +643,107 @@ test "T13 P1-4 & P1-5: attachment scope/immutability/layout, stale-gen error iso
         assert ok
     }
 }
+
+test "spec-review plugin reinstall" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-review")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "review.sqlite"), 5000)?
+        defer db.close_quiet()
+        ext_init_schema(db)?
+        ext_register_plugin(db, "p", "Old", "0.1", 1)?
+        let tok = ext_activate_plugin(db, "p", 2)?
+        let _ = ext_uninstall_plugin(db, "p")?
+        assert !ext_verify_token(db, tok)?
+        ext_register_plugin(db, "p", "New", "0.2", 3)?
+        let tok2 = ext_activate_plugin(db, "p", 4)?
+        assert tok2.generation > tok.generation
+        assert !ext_verify_token(db, tok)?
+        assert ext_dispatch_hook(db, tok, 5) { .Ok("stale") }? is .RejectedStale
+        assert ext_verify_token(db, tok2)?
+    }
+}
+
+test "spec-review draft resend after lost reply" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-review")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "review.sqlite"), 5000)?
+        defer db.close_quiet()
+        conv_init_schema(db)?
+        let drafts = conv_draft_store_new()
+        conv_draft_register(mut drafts, "conv", "proj", "agent", 1)?
+        let req = ConvPromoteRequest {
+            conversation_id: "conv",
+            client_id: "c1",
+            author: "user",
+            text: "message",
+            mode: .Steer,
+            now_ms: 2,
+        }
+        let fst = conv_draft_promote(mut drafts, db, req)?
+        assert !fst.deduplicated
+        let snd = conv_draft_promote(mut drafts, db, req)?
+        assert snd.deduplicated && fst.seq == snd.seq
+        assert conv_message_count(db, "conv")? == 1
+        // Reusing the same client_id on a different conversation must still be rejected as client_id_taken.
+        let wrong_conv = try {
+            let _ = conv_draft_promote(
+                mut drafts,
+                db,
+                ConvPromoteRequest {
+                    conversation_id: "conv-other",
+                    client_id: "c1",
+                    author: "user",
+                    text: "hijack",
+                    mode: .Steer,
+                    now_ms: 3,
+                },
+            )?
+            false
+        } catch {
+            ServerError.InvalidArg { .. } => true,
+            err => fail err,
+        }
+        assert wrong_conv
+    }
+}
+
+test "spec-review relay restart" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-review")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "review.sqlite")
+        {
+            let db = SqliteDb.open(path, 5000)?
+            defer db.close_quiet()
+            relay_init_schema(db)?
+            relay_register_host(db, "dev", "dx", "de", .StandaloneDevbox, 1, 100)?
+            relay_issue_invite(db, "dev", "inv", 500, 1, 120)?
+            let _ = relay_authorize_device(
+                db,
+                RelayAuthorizeRequest {
+                    relay_host_id: "dev",
+                    device_id: "phone-1",
+                    device_name: "Pixel",
+                    device_pub_key: "pk",
+                    req_id: "r1",
+                    resume_hash: "tok-1",
+                    expires_at: 9000,
+                    grace_ms: 1000,
+                    now_ms: 125,
+                },
+            )?
+        }
+        let db2 = SqliteDb.open(path, 5000)?
+        defer db2.close_quiet()
+        relay_init_schema(db2)?
+        // Before live reconnect, BOTH invite redemption and device access must report HostOffline.
+        assert relay_redeem_invite(db2, "dev", "inv", 2000, 130)? == .HostOffline
+        assert relay_verify_device_access(db2, "dev", "tok-1", 130)? is .HostOffline
+        // After host attaches a live connection on db2, both invite redemption and device access succeed.
+        relay_register_host(db2, "dev", "dx", "de", .StandaloneDevbox, 2, 135)?
+        assert relay_redeem_invite(db2, "dev", "inv", 2000, 140)? == .Accepted
+        assert relay_verify_device_access(db2, "dev", "tok-1", 140)? is .AllowedCurrent { .. }
+    }
+}
