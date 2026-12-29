@@ -1,0 +1,584 @@
+namespace yuki_server
+
+priv fn test_caps(steer: bool, resume: bool, no_term: bool) -> SessionCapabilities {
+    SessionCapabilities {
+        steer,
+        queue: true,
+        withdraw: true,
+        stop_task: true,
+        resume,
+        images: .Some(true),
+        subagent_no_terminal: no_term,
+    }
+}
+
+priv fn test_event(session_id: str, seq: i64, at_ms: i64, kind: SessionEventKind) -> SessionEvent {
+    SessionEvent {
+        session_id: session_id.clone(),
+        agent_path: [],
+        span_id: .Some("span-1"),
+        seq,
+        received_at_ms: at_ms,
+        kind: kind.clone(),
+    }
+}
+
+test "N3 all 6 fault-injection scenarios pass end-to-end against real temp SQLite" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-n3")?
+        defer tmp.close_quiet()
+        let r = run_session_probe(tmp.path())?
+        assert r.s1_rollback_cursor == 10
+        assert r.s1_recovered_cursor == 15
+        assert r.s1_recovered_usage_rows == 1
+        assert r.s1_recovered_total_tokens == 600
+        assert r.s2_tool_result_rows == 1
+        assert r.s2_usage_rows == 2
+        assert r.s2_total_tokens == 1580
+        assert r.s3_reattach_replay_events == 5
+        assert !r.s3_respawned
+        assert r.s4_resume_when_capable
+        assert r.s4_interrupted_when_no_resume
+        assert r.s4_interrupted_when_no_native_id
+        assert r.s5_gap_detected
+        assert r.s5_stale_callbacks_rejected == 4
+        assert r.s6_bg_child_preserved
+        assert r.s6_no_terminal_converged
+        assert r.s6_late_approval_rejected
+    }
+}
+
+test "Fold monotonic seq rejection, streaming clone isolation, and Antigravity call_mcp_tool re-normalization" {
+    let f = Fold.new("turn-m", "antigravity", "gemini-2.5", .None, false, .None)
+    assert f.see(test_event("nat-m", 1, 100, .TextDelta { text: "Hello ", message_id: .Some("m1") })) == .Applied
+    // Duplicate and out-of-order seqs are deterministically rejected.
+    assert f.see(test_event("nat-m", 1, 101, .TextDelta { text: "DUP", message_id: .Some("m1") })) == .IgnoredDuplicate
+    assert f.see(test_event("nat-m", 0, 102, .TextDelta { text: "OLD", message_id: .Some("m1") })) == .IgnoredOutOfOrder
+    assert f.see(test_event("nat-m", 2, 103, .TextDelta { text: "world", message_id: .Some("m1") })) == .Applied
+
+    // Streaming snapshot is cloned and isolated from live state.
+    let .Some(snap) = f.streaming() else { assert false; return }
+    assert snap.content.len() == 1
+
+    // Antigravity call_mcp_tool starts with partial args, then re-normalizes on late tool_call_input.
+    assert f.see(test_event("nat-m", 3, 104, .ToolCallStarted {
+        call_id: "ag-1",
+        tool: "call_mcp_tool",
+        input: .Some("{\"ServerName\":"),
+    })) == .Applied
+    assert f.see(test_event("nat-m", 4, 105, .ToolCallInput {
+        call_id: "ag-1",
+        input: "{\"ServerName\":\"yuki\",\"ToolName\":\"show_widget\",\"Arguments\":{\"id\":\"w1\"}}",
+    })) == .Applied
+    assert f.see(test_event("nat-m", 5, 106, .ToolCallEnded {
+        call_id: "ag-1",
+        parts: [.Text { text: "shown" }],
+        failed: false,
+        exit_code: .Some(0),
+    })) == .Applied
+    f.end(SessionRunEnd.completed(), 107)
+
+    let .Some(batch) = f.peek_commit_batch(
+        1,
+        "s-m",
+        "nat-m",
+        SessionCommitBatchOptions { flush_cursor: true, is_final: true, end: .Some(SessionRunEnd.completed()) },
+    ) else {
+        assert false
+        return
+    }
+    assert batch.rows.len() == 2
+    assert batch.rows[0].role == .Assistant
+    assert batch.rows[0].stop_reason == "toolUse"
+    assert batch.rows[1].role == .ToolResult
+    assert batch.rows[1].tool_name == .Some("mcp__yuki__show_widget")
+}
+
+test "Fold Peek-then-Ack freezes cursor on ok=false and preserves pending rows until ok=true" {
+    let f = Fold.new("turn-p", "claude", "claude-opus-5", .None, false, .Some(10))
+    assert f.see(test_event("nat-p", 11, 100, .TextDelta { text: "Hi", message_id: .Some("m1") })) == .Applied
+    assert f.see(test_event("nat-p", 12, 101, .Usage {
+        tokens: .Some(SessionTokenTotals { input: 200, output: 50, cache_read: .None, cache_write: .None, reasoning: .None }),
+        total: .None,
+        cache_write_1h: .None,
+        context: .None,
+    })) == .Applied
+    // While assistant message is still open, commit_cursor_seq stays at before_open_seq (10), NOT 12!
+    let .Some(b_open) = f.peek_commit_batch(
+        1,
+        "s-p",
+        "nat-p",
+        SessionCommitBatchOptions { flush_cursor: false, is_final: false, end: .None },
+    ) else {
+        assert false
+        return
+    }
+    assert b_open.commit_cursor_seq == .Some(10)
+    // Simulate DB rollback:
+    let rb = f.apply_commit_ack(
+        SessionCommitAck {
+            conn_gen: 1,
+            session_id: "s-p",
+            native_id: "nat-p",
+            turn_id: "turn-p",
+            batch_seq: b_open.batch_seq,
+            ok: false,
+            committed_remote_seq: .None,
+            committed_entry_seq: 0,
+            error: .Some("disk full"),
+        },
+        1,
+        "s-p",
+        "nat-p",
+    )
+    assert rb is .RejectedRollback { frozen_cursor_seq: .Some(10), .. }
+    assert f.uncommitted_turn
+    assert !f.can_flush_pre_prompt_cursor()
+    assert f.pending_delta_count() == 1
+    assert f.committed_seq == .Some(10)
+
+    // Subsequent normal peek while uncommitted_turn is true MUST emit commit_cursor_seq = .None (frozen!).
+    f.end(SessionRunEnd.completed(), 102)
+    let .Some(b_frozen) = f.peek_commit_batch(
+        1,
+        "s-p",
+        "nat-p",
+        SessionCommitBatchOptions { flush_cursor: true, is_final: true, end: .Some(SessionRunEnd.completed()) },
+    ) else {
+        assert false
+        return
+    }
+    assert b_frozen.commit_cursor_seq is .None
+    assert b_frozen.rows.len() == 1
+    assert b_frozen.usage_deltas.len() == 1
+
+    // Acking with ok=true releases buffers and advances committed_seq!
+    let ok_res = f.apply_commit_ack(
+        SessionCommitAck {
+            conn_gen: 1,
+            session_id: "s-p",
+            native_id: "nat-p",
+            turn_id: "turn-p",
+            batch_seq: b_frozen.batch_seq,
+            ok: true,
+            committed_remote_seq: .Some(12),
+            committed_entry_seq: 2,
+            error: .None,
+        },
+        1,
+        "s-p",
+        "nat-p",
+    )
+    assert ok_res is .Accepted { committed_remote_seq: .Some(12), rows_released: 1, deltas_released: 1 }
+    assert f.pending_row_count() == 0
+    assert f.pending_delta_count() == 0
+    assert !f.uncommitted_turn
+    assert f.committed_seq == .Some(12)
+}
+
+test "SessionEngine ADR-0001 steer fallback on non-steer runtime and strict approval fencing across turns" {
+    let eng = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity { session_id: "s-vibe", native_id: "nat-vibe", runtime: "vibe", conn_gen: 1, instance_id: 1 },
+        purpose: .Task,
+        restricted: false,
+        capabilities: test_caps(false, false, true),
+        model: "vibe-large",
+        scope: .Task,
+        persisted_committed_seq: .None,
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms: 1000,
+    })
+    let p1 = eng.submit_input("start task", .DefaultSteer, "h0", false, 1001)
+    assert p1 is .Prompted { .. }
+    let q1 = eng.submit_input("follow up", .DefaultSteer, "h1", false, 1002)
+    assert q1 is .Queued { hold_id: "h1", reason: "runtime_no_steer" }
+    assert eng.holds.len() == 1
+
+    // Approval registered on turn 1 cannot survive cancel_active_turn.
+    let tid1 = eng.active_turn_id ?? ""
+    assert eng.register_approval("req-1", "tool", "edit file", 1003)
+    assert eng.cancel_active_turn()
+    assert eng.resolve_approval("s-vibe", tid1, "req-1") is .StaleApproval { .. }
+}
+
+test "SessionChildren enforces 200-step / 128KiB budgets, Codex multi-round append, and local vs global truncation" {
+    let ch = SessionChildren.with_limits("codex", 24, 3, 131_072)
+    assert ch.observe_event(test_event("root-1", 1, 100, .TaskStarted {
+        task_id: "sub-1",
+        task_type: "agent",
+        description: .Some("Worker"),
+        child_session_id: .Some("child-1"),
+        model: .Some("gpt-5.4"),
+        background: true,
+        ambient: false,
+    }), "root-1")
+    // Complete round 1, then reopen into round 2.
+    assert ch.observe_event(test_event("root-1", 2, 101, .TaskEnded {
+        task_id: "sub-1",
+        status: "completed",
+        output: .Some("round 1 done"),
+        summary: .None,
+    }), "root-1")
+    assert ch.observe_event(test_event("root-1", 3, 102, .TaskStarted {
+        task_id: "sub-1",
+        task_type: "agent",
+        description: .Some("Worker"),
+        child_session_id: .Some("child-1"),
+        model: .Some("gpt-5.4"),
+        background: true,
+        ambient: false,
+    }), "root-1")
+    // 4th step hits max_steps=3 -> StepLimit truncation reason recorded.
+    assert ch.observe_event(test_event("child-1", 4, 103, .TextDelta { text: "overflow step", message_id: .None }), "root-1")
+
+    let views = ch.snapshot_views()
+    assert views.len() == 1
+    assert views[0].rounds == 2
+    assert views[0].status == .Running
+    assert views[0].truncated
+    assert views[0].truncation_reasons.contains(.StepLimit)
+}
+
+test "SessionPromptFilter gates Claude background notification chatter and synthesizes TurnEnded on InputDropped" {
+    let pf = SessionPromptFilter.new("claude", "nat-c")
+    assert pf.filter(test_event("nat-c", 1, 100, .InputQueued { input_id: "in-7" })) is .Some(_)
+    // Background notification text and turn_ended for another input are suppressed while in-7 waits.
+    assert pf.filter(test_event("nat-c", 2, 101, .TextDelta { text: "bg", message_id: .Some("m0") })) is .None
+    assert pf.filter(test_event("nat-c", 3, 102, .TurnEnded {
+        end: SessionRunEnd.completed(),
+        input_id: .Some("other-input"),
+        input_ids: [],
+        fork_anchor: .None,
+        structured_output: .None,
+    })) is .None
+    // Task/model updates still pass through while waiting.
+    assert pf.filter(test_event("nat-c", 4, 103, .ModelChanged { model: "claude-opus-5" })) is .Some(_)
+    // TurnActive matching in-7 releases the gate!
+    assert pf.filter(test_event("nat-c", 5, 104, .TurnActive { input_id: .Some("in-7") })) is .Some(_)
+    assert pf.filter(test_event("nat-c", 6, 105, .TextDelta { text: "real reply", message_id: .Some("m1") })) is .Some(_)
+}
+
+test "SessionContextState handles Codex null-window, inconsistent percent, compaction, remodel, and command LRU isolation" {
+    let ctx = SessionContextState.new("s-cx", "codex", .ProjectShared, "codex:gpt-5.4", .None, 100)
+    ctx.start_run("run-1")
+    // Codex null window -> treated as missing rather than corrupt reading.
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(500), context_window: .None, percent: .None }), 110)
+    assert ctx.reading.reason == .Missing
+    // Inconsistent percent -> flagged Inconsistent.
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(1000), context_window: .Some(10_000), percent: .Some(42) }), 120)
+    assert ctx.reading.reason == .Inconsistent
+    // Valid sample -> Valid and live.
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(2500), context_window: .Some(10_000), percent: .Some(25) }), 130)
+    assert ctx.reading.reason == .Valid && ctx.live_observation
+    // Restore under a different model invalidates with ModelChanged while keeping compacted_at_ms.
+    let _ = ctx.compacted(140, true)
+    assert ctx.reading.compacted_at_ms == .Some(140)
+    let restored = session_context_restore(.Some(ctx.reading.clone()), "codex:o3", 200)
+    assert restored.reason == .ModelChanged
+    assert restored.compacted_at_ms == .Some(140)
+
+    // Explicit empty command list `[]` is distinct from unknown `.None`.
+    ctx.set_commands([])
+    assert ctx.commands is .Some(empty_cmds) && empty_cmds.is_empty()
+}
+
+test "SessionEngine fences stale conn_gen and post-reconcile native_id drift (Postmortem 083 & 130)" {
+    let eng = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity { session_id: "s-fence", native_id: "nat-v2", runtime: "codex", conn_gen: 5, instance_id: 50 },
+        purpose: .Chat,
+        restricted: true,
+        capabilities: test_caps(true, true, false),
+        model: "gpt-5.4",
+        scope: .ProjectShared,
+        persisted_committed_seq: .Some(20),
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms: 1000,
+    })
+    assert eng.check_scope_access(true) == .Ok
+    assert eng.check_scope_access(false) is .ScopeMismatch { .. }
+    assert eng.verify_owner(4, "nat-v2") is .StaleOwner { .. }
+    assert eng.verify_owner(5, "nat-v1") is .StaleOwner { .. }
+    assert eng.verify_owner(5, "nat-v2") == .Ok
+    assert eng.verify_after_reconcile(5, "nat-v2", "nat-v3") is .StaleOwner { .. }
+    assert eng.verify_after_reconcile(5, "nat-v2", "nat-v2") == .Ok
+    assert eng.apply_instance_release(5, "nat-v2", 49, 1010) is .StaleOwner { .. }
+    assert eng.phase == .Idle
+}
+
+test "P0-1: rollback through turn_ended keeps remote_seq frozen across Turn 2 and preserves charged_* COALESCE" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-p01")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "p01.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+
+        db.exec(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, native_id TEXT NOT NULL, runtime TEXT NOT NULL, remote_seq INTEGER, last_seq INTEGER NOT NULL DEFAULT 0, usage_seq INTEGER, charged_input INTEGER NOT NULL DEFAULT 0, charged_output INTEGER NOT NULL DEFAULT 0, charged_cache_read INTEGER NOT NULL DEFAULT 0, charged_cache_write INTEGER NOT NULL DEFAULT 0); CREATE TABLE session_entry (session_id TEXT NOT NULL REFERENCES session(id), seq INTEGER NOT NULL, turn_id TEXT NOT NULL, role TEXT NOT NULL, tool_call_id TEXT, body TEXT NOT NULL, PRIMARY KEY (session_id, seq)); CREATE TABLE session_row_dedupe (dedupe_key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES session(id)); CREATE TABLE session_usage_delta (idempotency_key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES session(id), turn_id TEXT NOT NULL, event_seq INTEGER NOT NULL, delta_index INTEGER NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL);",
+        )?
+        db.exec(
+            "INSERT INTO session (id, native_id, runtime, remote_seq, last_seq, charged_input, charged_output) VALUES ('sx', 'nat-x', 'claude', 10, 1, 777, 88);",
+        )?
+        db.exec(
+            "INSERT INTO session_entry (session_id, seq, turn_id, role, tool_call_id, body) VALUES ('sx', 1, 'seed', 'user', NULL, 'seed');",
+        )?
+
+        let eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "sx", native_id: "nat-x", runtime: "claude", conn_gen: 1, instance_id: 1 },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: test_caps(true, true, false),
+            model: "claude-opus-5",
+            scope: .Solo,
+            persisted_committed_seq: .Some(10),
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: 1000,
+        })
+
+        // Turn 1 fails commit all the way through turn_ended (seqs 11..15).
+        let _ = eng.begin_turn(.Some("turn-1"), .None, 1001)
+        db.exec(
+            "CREATE TRIGGER fail_sx BEFORE UPDATE ON session WHEN NEW.id = 'sx' BEGIN SELECT RAISE(ABORT, 'outage'); END;",
+        )?
+        let _ = eng.ingest_event(1, "nat-x", test_event("nat-x", 11, 1011, .TextDelta { text: "lost if skipped", message_id: .Some("m1") }))
+        let _ = eng.ingest_event(1, "nat-x", test_event("nat-x", 12, 1012, .Usage {
+            tokens: .Some(SessionTokenTotals { input: 500, output: 100, cache_read: .None, cache_write: .None, reasoning: .None }),
+            total: .None,
+            cache_write_1h: .None,
+            context: .None,
+        }))
+        let _ = eng.ingest_event(1, "nat-x", test_event("nat-x", 15, 1015, .TurnEnded {
+            end: SessionRunEnd.completed(),
+            input_id: .None,
+            input_ids: [],
+            fork_anchor: .None,
+            structured_output: .None,
+        }))
+        let .Some(b1) = eng.peek_commit_batch(SessionCommitBatchOptions { flush_cursor: true, is_final: true, end: .Some(SessionRunEnd.completed()) }) else {
+            assert false
+            return
+        }
+        let ack1 = session_sqlite_apply_batch(db, b1)
+        assert !ack1.ok
+        assert eng.apply_commit_ack(ack1) is .RejectedRollback { frozen_cursor_seq: .Some(10), .. }
+        assert eng.uncommitted_turn
+        assert db.query_i64("SELECT remote_seq FROM session WHERE id = 'sx';")? == 10
+        assert db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 'sx';")? == 1
+
+        // DB recovers, and Turn 2 starts on the SAME live engine instance!
+        // Postmortem 130 R2: Turn 2 MUST NOT advance remote_seq past Turn 1's uncommitted events (11..15)
+        // AND MUST NOT zero persisted `charged_input=777, charged_output=88` when baseline is .None!
+        db.exec("DROP TRIGGER fail_sx;")?
+        let _ = eng.begin_turn(.Some("turn-2"), .Some("second prompt"), 2000)
+        assert eng.cursor_permanently_frozen
+        let _ = eng.ingest_event(1, "nat-x", test_event("nat-x", 16, 2001, .TextDelta { text: "turn 2 reply", message_id: .Some("m2") }))
+        let _ = eng.ingest_event(1, "nat-x", test_event("nat-x", 17, 2002, .TurnEnded {
+            end: SessionRunEnd.completed(),
+            input_id: .None,
+            input_ids: [],
+            fork_anchor: .None,
+            structured_output: .None,
+        }))
+        let .Some(b2) = eng.peek_commit_batch(SessionCommitBatchOptions { flush_cursor: true, is_final: true, end: .Some(SessionRunEnd.completed()) }) else {
+            assert false
+            return
+        }
+        assert b2.commit_cursor_seq is .None
+        let ack2 = session_sqlite_apply_batch(db, b2)
+        assert ack2.ok
+        let _ = eng.apply_commit_ack(ack2)
+
+        // Persisted remote_seq MUST still be frozen at 10, and persisted charged_* MUST be preserved via COALESCE!
+        assert db.query_i64("SELECT remote_seq FROM session WHERE id = 'sx';")? == 10
+        assert db.query_i64("SELECT charged_input FROM session WHERE id = 'sx';")? == 777
+        assert db.query_i64("SELECT charged_output FROM session WHERE id = 'sx';")? == 88
+    }
+}
+
+test "P0-2 & P0-3: lifecycle/approvals gated by skip_before_seq & monotonic seq; derived child isolated from parent Fold" {
+    let eng = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity { session_id: "s-gate", native_id: "nat-root", runtime: "codex", conn_gen: 1, instance_id: 1 },
+        purpose: .Chat,
+        restricted: false,
+        capabilities: test_caps(true, true, false),
+        model: "gpt-5.4",
+        scope: .Solo,
+        persisted_committed_seq: .Some(10),
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms: 1000,
+    })
+    let tid = eng.begin_turn(.Some("turn-g"), .None, 1001)
+    // Replaying seq <= 10 (TurnEnded, Exited, AppRequest) MUST be ignored!
+    assert eng.ingest_event(1, "nat-root", test_event("nat-root", 8, 1002, .AppRequest { request_id: "old-req", kind: "approval", summary: "old" })) is .DuplicateIgnored { key: "skip:8" }
+    assert eng.ingest_event(1, "nat-root", test_event("nat-root", 9, 1003, .TurnEnded {
+        end: SessionRunEnd.completed(),
+        input_id: .None,
+        input_ids: [],
+        fork_anchor: .None,
+        structured_output: .None,
+    })) is .DuplicateIgnored { key: "skip:9" }
+    assert eng.ingest_event(1, "nat-root", test_event("nat-root", 10, 1004, .Exited { code: .Some(1), reason: .Some("old") })) is .DuplicateIgnored { key: "skip:10" }
+    assert eng.phase == .Running
+    assert eng.active_turn_id == .Some(tid.clone())
+    assert eng.pending_approvals.len() == 0
+
+    // Advance root to seq 12, then send duplicate 12 and out-of-order 11 -> both rejected with exact seq key.
+    assert eng.ingest_event(1, "nat-root", test_event("nat-root", 12, 1012, .TextDelta { text: "root text", message_id: .Some("m1") })) == .Ok
+    assert eng.ingest_event(1, "nat-root", test_event("nat-root", 12, 1013, .TextDelta { text: "dup", message_id: .Some("m1") })) is .DuplicateIgnored { key: "seq:12" }
+    assert eng.ingest_event(1, "nat-root", test_event("nat-root", 11, 1014, .TurnEnded {
+        end: SessionRunEnd.aborted(),
+        input_id: .None,
+        input_ids: [],
+        fork_anchor: .None,
+        structured_output: .None,
+    })) is .DuplicateIgnored { key: "out_of_order:11" }
+    assert eng.phase == .Running
+
+    // Derived child session TextDelta MUST NOT pollute root Fold or advance root last_root_seq!
+    assert eng.ingest_event(1, "nat-root", test_event("nat-root", 13, 1015, .TaskStarted {
+        task_id: "bg1",
+        task_type: "agent",
+        description: .Some("Worker"),
+        child_session_id: .Some("derived-child-1"),
+        model: .Some("gpt-5.4-mini"),
+        background: true,
+        ambient: false,
+    })) == .Ok
+    assert eng.ingest_event(1, "nat-root", test_event("derived-child-1", 99, 1016, .TextDelta { text: "CHILD ONLY", message_id: .None })) == .Ok
+    assert eng.last_root_seq == .Some(13)
+    if eng.fold is .Some(fg) {
+        let .Some(stream) = fg.streaming() else { assert false; return }
+        assert stream.content.len() == 1
+        assert stream.content[0] == .Text { text: "root text" }
+    } else {
+        assert false
+    }
+    // Submitting `.Prompt` while `.Running` reports `"turn_already_running"`, not `"turn_stopping"`.
+    assert eng.submit_input("extra", .Prompt, "h-p", false, 1020) is .Queued { hold_id: "h-p", reason: "turn_already_running" }
+}
+
+test "P1-4: before_open_seq advances cleanly across back-to-back assistant messages with distinct message_id" {
+    let f = Fold.new("turn-b2b", "claude", "claude-opus-5", .None, false, .Some(10))
+    assert f.see(test_event("nat", 11, 100, .TextDelta { text: "msg1", message_id: .Some("m1") })) == .Applied
+    assert f.before_open_seq == .Some(10)
+    // New message_id closes m1 and opens m2 in one event -> before_open_seq MUST advance to 11!
+    assert f.see(test_event("nat", 12, 101, .TextDelta { text: "msg2", message_id: .Some("m2") })) == .Applied
+    assert f.before_open_seq == .Some(11)
+    let .Some(batch) = f.peek_commit_batch(1, "s", "nat", SessionCommitBatchOptions { flush_cursor: false, is_final: false, end: .None }) else {
+        assert false
+        return
+    }
+    assert batch.commit_cursor_seq == .Some(11)
+    assert batch.rows.len() == 1
+}
+
+test "P1-5: SessionChildren source_seq replay dedupe, text merge, full secret redaction, and custom no_terminal capability" {
+    // 1. Secret redaction parity with apps/host/src/redact.ts.
+    let pem = "key=-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----"
+    assert !session_redact_secret_text(pem).contains("MIIEowIBAAK")
+    let b64_bearer = "Authorization: bearer abcDEF123+/==xyz987"
+    let red_bearer = session_redact_secret_text(b64_bearer)
+    assert !red_bearer.contains("abcDEF123") && !red_bearer.contains("xyz987")
+    let url_creds = "https://alice:supersecret@example.com/repo.git"
+    let red_url = session_redact_secret_text(url_creds)
+    assert red_url.contains("https://alice:[REDACTED]@example.com/repo.git")
+    let json_sec = "{\"api_key\": \"my-secret-val\", \"password\": \"p@ss123\", \"ok\": \"visible\"}"
+    let red_json = session_redact_secret_text(json_sec)
+    assert !red_json.contains("my-secret-val") && !red_json.contains("p@ss123") && red_json.contains("visible")
+    let aws_slack_gh = "AKIAIOSFODNN7EXAMPLE xoxb-1234567890-abcdef gho_abcdef1234567890 github_pat_1234567890abcdef"
+    let red_tokens = session_redact_secret_text(aws_slack_gh)
+    assert !red_tokens.contains("AKIAIOSFODNN7EXAMPLE")
+    assert !red_tokens.contains("1234567890-abcdef")
+    assert !red_tokens.contains("gho_abcdef1234567890")
+    assert !red_tokens.contains("github_pat_1234567890abcdef")
+
+    // 2. source_seq dedupe, non-agent filtering, text delta merging, and round-2 output reset.
+    let ch = SessionChildren.new("custom-acp", true)
+    // Non-agent task_type must be ignored.
+    assert !ch.observe_event(test_event("root", 1, 100, .TaskStarted {
+        task_id: "shell-1",
+        task_type: "shell",
+        description: .Some("build"),
+        child_session_id: .None,
+        model: .None,
+        background: true,
+        ambient: false,
+    }), "root")
+    assert ch.snapshot_views().is_empty()
+
+    // Custom ACP with `subagent_no_terminal: true` gets SummaryOnly + no_terminal_event=true.
+    assert ch.observe_event(test_event("root", 2, 101, .TaskStarted {
+        task_id: "sub-1",
+        task_type: "agent",
+        description: .Some("Custom ACP worker"),
+        child_session_id: .Some("c-acp-1"),
+        model: .None,
+        background: true,
+        ambient: false,
+    }), "root")
+    // Consecutive TextDeltas merge into ONE step and update output preview.
+    assert ch.observe_event(test_event("c-acp-1", 3, 102, .TextDelta { text: "Hello ", message_id: .None }), "root")
+    assert ch.observe_event(test_event("c-acp-1", 4, 103, .TextDelta { text: "world!", message_id: .None }), "root")
+    // Replaying seq 3 or seq 4 MUST be deduplicated via `source_seq`!
+    assert !ch.observe_event(test_event("c-acp-1", 4, 104, .TextDelta { text: "DUP", message_id: .None }), "root")
+    assert ch.observe_event(test_event("root", 5, 105, .TaskEnded { task_id: "sub-1", status: "completed", output: .Some("round1"), summary: .Some("s1") }), "root")
+    // Replaying TaskStarted(seq=2) after completion MUST NOT bump rounds!
+    assert !ch.observe_event(test_event("root", 2, 106, .TaskStarted {
+        task_id: "sub-1",
+        task_type: "agent",
+        description: .Some("Custom ACP worker"),
+        child_session_id: .Some("c-acp-1"),
+        model: .None,
+        background: true,
+        ambient: false,
+    }), "root")
+    let v1 = ch.snapshot_views()
+    assert v1.len() == 1 && v1[0].rounds == 1 && v1[0].no_terminal_event && v1[0].capability == .SummaryOnly
+    assert v1[0].step_count == 3 // status(Running) + merged text + status(Completed)
+    // Real round-2 reopen at seq=6 clears round-1 output!
+    assert ch.observe_event(test_event("root", 6, 107, .TaskStarted {
+        task_id: "sub-1",
+        task_type: "agent",
+        description: .Some("Round 2"),
+        child_session_id: .Some("c-acp-1"),
+        model: .None,
+        background: true,
+        ambient: false,
+    }), "root")
+    let v2 = ch.snapshot_views()
+    assert v2[0].rounds == 2 && v2[0].output is .None
+}
+
+test "P1-6: SessionContextState preserves Valid/Compacted/ModelChanged on partial samples and rejects out-of-bounds" {
+    let ctx = SessionContextState.new("s-p16", "codex", .Solo, "codex:gpt-5.4", .None, 100)
+    ctx.start_run("r-1")
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(2000), context_window: .Some(10_000), percent: .Some(20) }), 110)
+    assert ctx.reading.reason == .Valid && ctx.reading.used == .Some(2000)
+
+    // Partial/null-window sample must NOT clobber Valid reading!
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(2000), context_window: .None, percent: .None }), 120)
+    assert ctx.reading.reason == .Valid && ctx.reading.used == .Some(2000) && ctx.reading.window == .Some(10_000)
+
+    // Out-of-bounds (used > window, negative used, window <= 0) must be rejected as Inconsistent!
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(15_000), context_window: .Some(10_000), percent: .None }), 130)
+    assert ctx.reading.reason == .Inconsistent
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(-5), context_window: .Some(10_000), percent: .None }), 140)
+    assert ctx.reading.reason == .Inconsistent
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(100), context_window: .Some(0), percent: .None }), 150)
+    assert ctx.reading.reason == .Inconsistent
+
+    // Compacted and ModelChanged boundary reasons must NOT be overwritten by partial/null samples!
+    let _ = ctx.compacted(160, true)
+    assert ctx.reading.reason == .Compacted
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(500), context_window: .None, percent: .None }), 170)
+    assert ctx.reading.reason == .Compacted
+
+    let _ = ctx.remodel("codex:o3", 180)
+    assert ctx.reading.reason == .ModelChanged
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(500), context_window: .None, percent: .None }), 190)
+    assert ctx.reading.reason == .ModelChanged
+}

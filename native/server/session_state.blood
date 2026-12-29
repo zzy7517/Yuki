@@ -1,0 +1,2141 @@
+namespace yuki_server
+
+/// Canonical continuation prompt text (`interrupted-turn-continuation.ts`).
+pub const SESSION_CONTINUATION_TEXT: str = "continue"
+/// Canonical deterministic continuation ID prefix (`interrupted-turn-continuation.ts`).
+pub const SESSION_CONTINUATION_ID_PREFIX: str = "yuki-continue-"
+/// Bounded per-session control idempotency table size (Contract A.4).
+pub const SESSION_CONTROL_DEDUPE_MAX: u64 = 256
+/// Default idle retirement window in milliseconds (`UNATTENDED_SESSION_MS`).
+pub const SESSION_DEFAULT_IDLE_MS: i64 = 300_000
+
+/// Input delivery mode (ADR-0001: default steer while running; explicit queue is opt-in).
+@derive(Copy, Eq)
+pub enum SessionInputMode {
+    DefaultSteer
+    ExplicitQueue
+    Prompt
+}
+
+/// Result of submitting user input to `SessionEngine`.
+@derive(Eq)
+pub enum SessionInputOutcome {
+    Prompted { turn_id: str }
+    Steered { turn_id: str }
+    Queued { hold_id: str, reason: str }
+    Rejected { reason: str }
+}
+
+/// Result of idempotent `session.control` operation deduplication (Contract A.4 / R3).
+@derive(Eq)
+pub enum SessionControlDedupe {
+    Fresh
+    CachedReplay { op_id: str }
+    FingerprintConflict { op_id: str }
+}
+
+/// Held/queued input waiting for the next turn boundary.
+@derive(Eq)
+pub struct SessionHeldInput {
+    pub hold_id: str
+    pub text: str
+    pub queued_at_ms: i64
+    pub started_turn_id: Option<str>
+}
+
+/// Recovery plan explicitly distinguishing live reattach, replay gap, run resumption, and log-only recovery.
+@derive(Eq)
+pub enum SessionRecoveryPlan {
+    ReattachLive { from_seq: i64, replay_events: u64, respawn: bool }
+    ResyncAfterGap { after_seq: i64, earliest_seq: i64, last_seq: i64 }
+    ResumeRun { native_id: str, can_recover_log: bool, can_resume_run: bool }
+    LogRecoveredInterrupted { can_recover_log: bool, can_resume_run: bool, reason: str }
+}
+
+/// Continuation plan returned by `session_plan_chat_continuation` / `session_plan_task_continuation`.
+@derive(Eq)
+pub enum SessionContinuationPlan {
+    Continue { continuation_id: str, text: str, target_id: str }
+    Skip { reason: str }
+}
+
+/// Input to pure chat interrupted-turn continuation planner (`interrupted-turn-continuation.ts`).
+@derive(Eq)
+pub struct SessionChatContinuationInput {
+    pub interrupted_reply_id: str
+    pub interrupted_trigger_id: Option<str>
+    pub interrupted_by_process_end: bool
+    pub is_continuation_trigger: bool
+    pub has_native_session: bool
+    pub conversation_available: bool
+    pub conversation_is_task_or_captain: bool
+    pub conversation_archived: bool
+    pub project_archived: bool
+    pub agent_available: bool
+    pub agent_id: Option<str>
+    pub continuation_exists: bool
+    pub has_newer_user_message: bool
+    pub queued_count: u64
+    pub trigger_is_user_message: bool
+    pub trigger_is_slash_command: bool
+}
+
+/// Input to pure task interrupted-turn continuation planner (`interrupted-turn-continuation.ts`).
+@derive(Eq)
+pub struct SessionTaskContinuationInput {
+    pub interrupted_run_id: str
+    pub interrupted_by_process_end: bool
+    pub is_continuation_run: bool
+    pub reported: bool
+    pub asked: bool
+    pub waiting_for_question: bool
+    pub is_reviewer: bool
+    pub has_native_session: bool
+    pub task_available: bool
+    pub task_is_plan: bool
+    pub task_archived: bool
+    pub project_archived: bool
+    pub task_workable: bool
+    pub agent_available: bool
+    pub continuation_exists: bool
+    pub has_open_run: bool
+    pub queued_input_count: u64
+    pub has_newer_user_message: bool
+}
+
+/// Builds deterministic continuation ID `"yuki-continue-<interrupted_id>"`.
+pub fn session_continuation_id(interrupted_id: str) -> str {
+    "${SESSION_CONTINUATION_ID_PREFIX}${interrupted_id}"
+}
+
+/// True iff `id` is already a continuation ID (blocks recursive continuation crash loops).
+pub fn session_is_continuation_id(id: str) -> bool {
+    id.starts_with(SESSION_CONTINUATION_ID_PREFIX)
+}
+
+/// Pure chat interrupted-turn continuation planner (100% parity with `planChatInterruptedContinuation`).
+pub fn session_plan_chat_continuation(input: SessionChatContinuationInput) -> SessionContinuationPlan {
+    if !input.interrupted_by_process_end {
+        return .Skip { reason: "not-interrupted-by-process-end" }
+    }
+    let trigger_is_cont = match input.interrupted_trigger_id {
+        .Some(tid) => session_is_continuation_id(tid),
+        .None => false,
+    }
+    if session_is_continuation_id(input.interrupted_reply_id) || trigger_is_cont || input.is_continuation_trigger {
+        return .Skip { reason: "continuation-interrupted" }
+    }
+    if !input.has_native_session {
+        return .Skip { reason: "session-unavailable" }
+    }
+    if !input.conversation_available || input.conversation_is_task_or_captain {
+        return .Skip { reason: "conversation-unavailable" }
+    }
+    if input.conversation_archived || input.project_archived {
+        return .Skip { reason: "conversation-archived" }
+    }
+    let has_agent = match input.agent_id {
+        .Some(a) => !a.is_empty(),
+        .None => false,
+    }
+    if !input.agent_available || !has_agent {
+        return .Skip { reason: "agent-unavailable" }
+    }
+    if input.continuation_exists {
+        return .Skip { reason: "already-continued" }
+    }
+    if input.has_newer_user_message {
+        return .Skip { reason: "newer-input" }
+    }
+    if input.queued_count > 0 {
+        return .Skip { reason: "queued-input" }
+    }
+    if !input.trigger_is_user_message || input.trigger_is_slash_command {
+        return .Skip { reason: "not-a-user-turn" }
+    }
+    .Continue {
+        continuation_id: session_continuation_id(input.interrupted_reply_id),
+        text: SESSION_CONTINUATION_TEXT,
+        target_id: input.interrupted_reply_id.clone(),
+    }
+}
+
+/// Pure task interrupted-turn continuation planner (100% parity with `planTaskInterruptedContinuation`).
+pub fn session_plan_task_continuation(input: SessionTaskContinuationInput) -> SessionContinuationPlan {
+    if !input.interrupted_by_process_end {
+        return .Skip { reason: "not-interrupted-by-process-end" }
+    }
+    if input.is_continuation_run || session_is_continuation_id(input.interrupted_run_id) {
+        return .Skip { reason: "continuation-interrupted" }
+    }
+    if input.reported {
+        return .Skip { reason: "already-reported" }
+    }
+    if input.asked || input.waiting_for_question {
+        return .Skip { reason: "waiting-for-question" }
+    }
+    if input.is_reviewer {
+        return .Skip { reason: "not-executor-run" }
+    }
+    if !input.has_native_session {
+        return .Skip { reason: "session-unavailable" }
+    }
+    if !input.task_available || input.task_is_plan {
+        return .Skip { reason: "task-unavailable" }
+    }
+    if input.task_archived || input.project_archived {
+        return .Skip { reason: "task-archived" }
+    }
+    if !input.task_workable {
+        return .Skip { reason: "task-not-workable" }
+    }
+    if !input.agent_available {
+        return .Skip { reason: "agent-unavailable" }
+    }
+    if input.continuation_exists {
+        return .Skip { reason: "already-continued" }
+    }
+    if input.has_open_run || input.queued_input_count > 0 {
+        return .Skip { reason: "queued-input" }
+    }
+    if input.has_newer_user_message {
+        return .Skip { reason: "newer-input" }
+    }
+    .Continue {
+        continuation_id: session_continuation_id(input.interrupted_run_id),
+        text: SESSION_CONTINUATION_TEXT,
+        target_id: input.interrupted_run_id.clone(),
+    }
+}
+
+/// Self-heals stale persisted `remote_seq` when it exceeds `ring_last_seq` (`store.ts` `checkRemoteCursor`).
+pub fn session_check_remote_cursor(persisted_remote_seq: Option<i64>, ring_last_seq: i64) -> Option<i64> {
+    match persisted_remote_seq {
+        .Some(seq) if seq > ring_last_seq => .None,
+        other => other,
+    }
+}
+
+/// Structured input for session crash/reconnect recovery planning.
+@derive(Eq)
+pub struct SessionRecoveryInput {
+    pub daemon_alive: bool
+    pub ring_earliest_seq: i64
+    pub ring_last_seq: i64
+    pub persisted_remote_seq: Option<i64>
+    pub persisted_native_id: Option<str>
+    pub runtime_supports_resume: bool
+}
+
+/// Classifies session recovery across live daemon reconnect, evicted replay gap, and daemon/agent crash
+/// (Scenarios 3, 4, 5 in `docs/blood-server-migration.md`).
+pub fn session_plan_recovery(input: SessionRecoveryInput) -> SessionRecoveryPlan {
+    if input.daemon_alive {
+        let after = input.persisted_remote_seq ?? -1
+        if after > input.ring_last_seq {
+            return .ResyncAfterGap {
+                after_seq: after,
+                earliest_seq: input.ring_earliest_seq,
+                last_seq: input.ring_last_seq,
+            }
+        }
+        // Evicted gap: we need `after + 1`, but the ring's oldest retained record is strictly greater.
+        if input.ring_earliest_seq > 0 && after + 1 < input.ring_earliest_seq {
+            return .ResyncAfterGap {
+                after_seq: after,
+                earliest_seq: input.ring_earliest_seq,
+                last_seq: input.ring_last_seq,
+            }
+        }
+        let replay_count: u64 = if input.ring_last_seq > after {
+            (input.ring_last_seq - after).to_u64()
+        } else {
+            0
+        }
+        return .ReattachLive {
+            from_seq: after,
+            replay_events: replay_count,
+            respawn: false,
+        }
+    }
+
+    // Daemon/agent process crashed or exited: explicitly distinguish log recovery vs live run resumption.
+    let valid_native: Option<str> = match input.persisted_native_id {
+        .Some(nid) if !nid.is_empty() => .Some(nid.clone()),
+        _ => .None,
+    }
+    match valid_native {
+        .Some(nid) => {
+            if input.runtime_supports_resume {
+                .ResumeRun {
+                    native_id: nid,
+                    can_recover_log: true,
+                    can_resume_run: true,
+                }
+            } else {
+                .LogRecoveredInterrupted {
+                    can_recover_log: true,
+                    can_resume_run: false,
+                    reason: "runtime lacks native resume capability; persisted transcript recovered, run interrupted",
+                }
+            }
+        },
+        .None => .LogRecoveredInterrupted {
+            can_recover_log: true,
+            can_resume_run: false,
+            reason: "session lacks native_id; persisted transcript recovered, cannot resume live run",
+        },
+    }
+}
+
+/// Configuration for creating a single-writer `SessionEngine`.
+pub struct SessionEngineConfig {
+    pub identity: SessionIdentity
+    pub purpose: SessionPurpose
+    pub restricted: bool
+    pub capabilities: SessionCapabilities
+    pub model: str
+    pub scope: SessionContextScope
+    pub persisted_committed_seq: Option<i64>
+    pub persisted_baseline: Option<SessionChargedBaseline>
+    pub charged_unknown: bool
+    pub now_ms: i64
+}
+
+/// Complete single-writer Blood Session Engine managing lifecycle, turns, steering/queuing,
+/// `conn_gen`/`native_id` fencing, approval scoping, fold/commit-ack, native children, and context.
+pub struct SessionEngine {
+    pub identity: SessionIdentity
+    pub purpose: SessionPurpose
+    pub restricted: bool
+    pub phase: SessionPhase
+    pub draining: bool
+    pub closing: bool
+    pub capabilities: SessionCapabilities
+    pub cursors: SessionCursors
+    pub skip_before_seq: Option<i64>
+    pub last_root_seq: Option<i64>
+    pub uncommitted_turn: bool
+    pub cursor_permanently_frozen: bool
+    pub active_turn_id: Option<str>
+    pub stopping_turn_id: Option<str>
+    pub fold: Option<Fold>
+    pub prompt_filter: SessionPromptFilter
+    pub charged_baseline: Option<SessionChargedBaseline>
+    pub charged_unknown: bool
+    pub holds: Vec<SessionHeldInput>
+    pub pending_approvals: Map<str, SessionPendingApproval>
+    pub idle_since_ms: Option<i64>
+    pub idle_timeout_ms: i64
+    pub deferred_ops: u64
+    pub pending_release: bool
+    pub children: SessionChildren
+    pub context: SessionContextState
+    priv dedupe_order: Vec<str>
+    priv dedupe_ops: Map<str, str>
+    priv next_turn_seq: u64
+}
+
+pub fn SessionEngine.new(cfg: SessionEngineConfig) -> SessionEngine {
+    let runtime = cfg.identity.runtime.clone()
+    let session_id = cfg.identity.session_id.clone()
+    let native_id = cfg.identity.native_id.clone()
+    let cursors = SessionCursors {
+        produced_seq: cfg.persisted_committed_seq,
+        transport_acked_seq: cfg.persisted_committed_seq,
+        committed_seq: cfg.persisted_committed_seq,
+    }
+    SessionEngine {
+        identity: cfg.identity.clone(),
+        purpose: cfg.purpose,
+        restricted: cfg.restricted,
+        phase: .Idle,
+        draining: false,
+        closing: false,
+        capabilities: cfg.capabilities,
+        cursors,
+        skip_before_seq: cfg.persisted_committed_seq,
+        last_root_seq: cfg.persisted_committed_seq,
+        uncommitted_turn: false,
+        cursor_permanently_frozen: false,
+        active_turn_id: .None,
+        stopping_turn_id: .None,
+        fold: .None,
+        prompt_filter: SessionPromptFilter.new(runtime, native_id),
+        charged_baseline: cfg.persisted_baseline.clone(),
+        charged_unknown: cfg.charged_unknown,
+        holds: [],
+        pending_approvals: Map.new(),
+        idle_since_ms: .Some(cfg.now_ms),
+        idle_timeout_ms: SESSION_DEFAULT_IDLE_MS,
+        deferred_ops: 0,
+        pending_release: false,
+        children: SessionChildren.new(runtime, cfg.capabilities.subagent_no_terminal),
+        context: SessionContextState.new(session_id, runtime, cfg.scope, cfg.model, .None, cfg.now_ms),
+        dedupe_order: [],
+        dedupe_ops: Map.new(),
+        next_turn_seq: 1,
+    }
+}
+
+/// Checks `restricted` scope matching for named/leader sessions (Contract C R7 / A-NEG-13).
+pub fn SessionEngine.check_scope_access(eng: SessionEngine, requester_restricted: bool) -> SessionFaultVerdict {
+    if eng.restricted != requester_restricted {
+        return .ScopeMismatch {
+            detail: "session restricted=${eng.restricted} does not match requester restricted=$requester_restricted",
+        }
+    }
+    .Ok
+}
+
+/// Strict `conn_gen` + `native_id` fencing (Postmortem 083 & 130 / Contract C R1).
+pub fn SessionEngine.verify_owner(eng: SessionEngine, conn_gen: u64, native_id: str) -> SessionFaultVerdict {
+    if eng.closing {
+        return .StaleOwner { detail: "session is closing" }
+    }
+    if conn_gen != eng.identity.conn_gen {
+        return .StaleOwner {
+            detail: "stale conn_gen $conn_gen (live=${eng.identity.conn_gen})",
+        }
+    }
+    if native_id != eng.identity.native_id {
+        return .StaleOwner {
+            detail: "native_id drift '$native_id' (live='${eng.identity.native_id}')",
+        }
+    }
+    .Ok
+}
+
+/// Post-`reconcile` ownership re-verification (Postmortem 130 & 083): verifies both `conn_gen`
+/// AND persisted `native_id` against expected owner before allowing rejoin to proceed.
+pub fn SessionEngine.verify_after_reconcile(
+    eng: SessionEngine,
+    conn_gen: u64,
+    expected_native_id: str,
+    persisted_native_id: str,
+) -> SessionFaultVerdict {
+    let base = eng.verify_owner(conn_gen, expected_native_id)
+    if base != .Ok {
+        return base
+    }
+    if persisted_native_id != expected_native_id {
+        return .StaleOwner {
+            detail: "persisted native_id changed during reconcile ('$expected_native_id' -> '$persisted_native_id')",
+        }
+    }
+    .Ok
+}
+
+/// Handles a potentially stale callback/release from an older generation or instance (Postmortem 083/099).
+/// Stale callbacks are deterministically ignored and NEVER mutate or release the live instance.
+pub fn SessionEngine.apply_instance_release(
+    mut eng: SessionEngine,
+    conn_gen: u64,
+    native_id: str,
+    instance_id: u64,
+    at_ms: i64,
+) -> SessionFaultVerdict {
+    if conn_gen != eng.identity.conn_gen
+        || native_id != eng.identity.native_id
+        || instance_id != eng.identity.instance_id
+    {
+        return .StaleOwner {
+            detail: "ignored stale release (gen=$conn_gen/${eng.identity.conn_gen}, inst=$instance_id/${eng.identity.instance_id})",
+        }
+    }
+    if eng.deferred_ops > 0 {
+        eng.pending_release = true
+        return .Ok
+    }
+    eng.phase = .Closed
+    eng.active_turn_id = .None
+    eng.pending_approvals.clear()
+    let _ = eng.children.settle_active(.Stopped, false, at_ms)
+    .Ok
+}
+
+/// Advances connection generation on a clean reconnect without respawning the live session (Scenario 3).
+pub fn SessionEngine.rebind_connection(mut eng: SessionEngine, new_conn_gen: u64) -> SessionFaultVerdict {
+    if eng.closing || eng.phase == .Closed {
+        return .StaleOwner { detail: "cannot rebind closed/closing session" }
+    }
+    if new_conn_gen <= eng.identity.conn_gen {
+        return .StaleOwner {
+            detail: "non-monotonic conn_gen $new_conn_gen <= ${eng.identity.conn_gen}",
+        }
+    }
+    eng.identity.conn_gen = new_conn_gen
+    .Ok
+}
+
+/// Deduplicates `session.control` calls by `(client_operation_id, payload_fingerprint)` (Contract A.4 / R3).
+pub fn SessionEngine.check_control_idempotency(
+    mut eng: SessionEngine,
+    op_id: str,
+    payload_fingerprint: str,
+) -> SessionControlDedupe {
+    if eng.dedupe_ops.get_view(op_id) is .Some(prev_fp) {
+        if prev_fp == payload_fingerprint {
+            return .CachedReplay { op_id: op_id.clone() }
+        }
+        return .FingerprintConflict { op_id: op_id.clone() }
+    }
+    eng.dedupe_order.push(op_id.clone())
+    eng.dedupe_ops.insert(op_id.clone(), payload_fingerprint.clone())
+    while eng.dedupe_order.len() > SESSION_CONTROL_DEDUPE_MAX {
+        let oldest = eng.dedupe_order[0].clone()
+        let kept: Vec<str> = []
+        for i in 1..eng.dedupe_order.len() {
+            kept.push(eng.dedupe_order[i].clone())
+        }
+        eng.dedupe_order = move kept
+        let _ = eng.dedupe_ops.remove(oldest)
+    }
+    .Fresh
+}
+
+/// Begins a new turn (or attaches to an in-progress resumed turn).
+/// Preserves cross-turn `uncommitted_turn` / frozen cursor semantics (Postmortem 130 / R2):
+/// if a prior turn left uncommitted rows/deltas, the cursor stays permanently frozen for this
+/// live instance so Turn 2 can NEVER advance persisted `remote_seq` past Turn 1's lost rows.
+pub fn SessionEngine.begin_turn(
+    mut eng: SessionEngine,
+    turn_id_opt: Option<str>,
+    initial_user_text: Option<str>,
+    at_ms: i64,
+) -> str {
+    // Check if the previous turn left uncommitted rows/deltas or a failed commit.
+    let prior_fold = std.mem.take(mut eng.fold)
+    if prior_fold is .Some(pf) {
+        if pf.uncommitted_turn
+            || pf.cursor_permanently_frozen
+            || pf.pending_row_count() > 0
+            || pf.pending_delta_count() > 0
+        {
+            eng.uncommitted_turn = true
+            eng.cursor_permanently_frozen = true
+        }
+    }
+    if eng.uncommitted_turn {
+        eng.cursor_permanently_frozen = true
+    }
+
+    let tid = match turn_id_opt {
+        .Some(t) => t.clone(),
+        .None => {
+            let n = eng.next_turn_seq
+            eng.next_turn_seq += 1
+            "turn-${eng.identity.session_id}-$n"
+        },
+    }
+    let fold = Fold.new(
+        tid,
+        eng.identity.runtime,
+        eng.context.reading.model,
+        eng.charged_baseline,
+        eng.charged_unknown,
+        eng.cursors.committed_seq,
+    )
+    if eng.uncommitted_turn {
+        fold.uncommitted_turn = true
+    }
+    if eng.cursor_permanently_frozen {
+        fold.cursor_permanently_frozen = true
+    }
+    if initial_user_text is .Some(txt) {
+        let _ = fold.user(txt, at_ms)
+    }
+    eng.pending_approvals.clear()
+    eng.fold = .Some(move fold)
+    eng.active_turn_id = .Some(tid.clone())
+    eng.stopping_turn_id = .None
+    eng.phase = .Running
+    eng.idle_since_ms = .None
+    eng.context.start_run(tid)
+    tid
+}
+
+/// Submits user input enforcing ADR-0001 (default steer while running, queue fallback when
+/// steering is unsupported, stopping, or carries non-steerable attachments; never drops input).
+pub fn SessionEngine.submit_input(
+    mut eng: SessionEngine,
+    text: str,
+    mode: SessionInputMode,
+    hold_id: str,
+    has_non_steerable_attachment: bool,
+    at_ms: i64,
+) -> SessionInputOutcome {
+    if eng.closing || eng.phase == .Closed {
+        return .Rejected { reason: "session is closed" }
+    }
+    if eng.phase == .Opening {
+        let _ = eng.enqueue_hold(hold_id, text, at_ms)
+        return .Queued { hold_id: hold_id.clone(), reason: "session_opening" }
+    }
+    if eng.phase == .Running {
+        let can_steer = mode == .DefaultSteer
+            && eng.capabilities.steer
+            && eng.stopping_turn_id is .None
+            && !has_non_steerable_attachment
+        if can_steer {
+            let cur_fold = std.mem.take(mut eng.fold)
+            if cur_fold is .Some(f) {
+                let _ = f.user(text, at_ms)
+                eng.fold = .Some(move f)
+            }
+            let tid = eng.active_turn_id.clone() ?? ""
+            return .Steered { turn_id: tid }
+        }
+        let reason = if mode == .ExplicitQueue {
+            "explicit_queue"
+        } else if mode == .Prompt {
+            "turn_already_running"
+        } else if !eng.capabilities.steer {
+            "runtime_no_steer"
+        } else if has_non_steerable_attachment {
+            "non_steerable_attachment"
+        } else {
+            "turn_stopping"
+        }
+        let _ = eng.enqueue_hold(hold_id, text, at_ms)
+        return .Queued { hold_id: hold_id.clone(), reason }
+    }
+    if eng.phase == .Draining {
+        return .Rejected { reason: "session_draining_reopen_required" }
+    }
+    // Idle: start a new turn immediately.
+    let tid = eng.begin_turn(.None, .Some(text.clone()), at_ms)
+    .Prompted { turn_id: tid }
+}
+
+/// Enqueues a held input idempotently by `hold_id`.
+pub fn SessionEngine.enqueue_hold(mut eng: SessionEngine, hold_id: str, text: str, at_ms: i64) -> bool {
+    if eng.closing || eng.phase == .Closed {
+        return false
+    }
+    for h in eng.holds {
+        if h.hold_id == hold_id {
+            return true
+        }
+    }
+    eng.holds.push(SessionHeldInput {
+        hold_id: hold_id.clone(),
+        text: text.clone(),
+        queued_at_ms: at_ms,
+        started_turn_id: .None,
+    })
+    true
+}
+
+/// Withdraws a held input only if it has not yet started (`live.ts` `withdrawHold`).
+pub fn SessionEngine.withdraw_hold(mut eng: SessionEngine, hold_id: str) -> bool {
+    if !eng.capabilities.withdraw {
+        return false
+    }
+    let removed = false
+    let kept: Vec<SessionHeldInput> = []
+    for h in eng.holds {
+        if h.hold_id == hold_id && h.started_turn_id is .None {
+            removed = true
+        } else {
+            kept.push(h.clone())
+        }
+    }
+    eng.holds = move kept
+    removed
+}
+
+/// Marks the active turn as stopping/cancelling and immediately clears pending approvals
+/// so late approvals cannot land after cancellation (Contract C R4).
+pub fn SessionEngine.cancel_active_turn(mut eng: SessionEngine) -> bool {
+    let .Some(tid) = eng.active_turn_id.clone() else { return false }
+    if eng.stopping_turn_id is .Some(st) && st == tid {
+        return false
+    }
+    eng.stopping_turn_id = .Some(tid)
+    eng.pending_approvals.clear()
+    true
+}
+
+/// Registers an interactive approval/question strictly scoped to `(session_id, active_turn_id, request_id)`.
+pub fn SessionEngine.register_approval(
+    mut eng: SessionEngine,
+    request_id: str,
+    kind: str,
+    summary: str,
+    at_ms: i64,
+) -> bool {
+    let .Some(tid) = eng.active_turn_id.clone() else { return false }
+    if eng.phase != .Running || eng.stopping_turn_id is .Some(_) {
+        return false
+    }
+    eng.pending_approvals.insert(request_id.clone(), SessionPendingApproval {
+        session_id: eng.identity.session_id.clone(),
+        turn_id: tid,
+        request_id: request_id.clone(),
+        kind: kind.clone(),
+        summary: summary.clone(),
+        created_at_ms: at_ms,
+    })
+    true
+}
+
+/// Resolves an approval strictly scoped to `(session_id, turn_id, request_id)` (Contract C R4 / Scenario 6).
+/// Late approvals after turn end, cancel, or belonging to an older turn are rejected as `StaleApproval`
+/// and NEVER applied to the next turn.
+pub fn SessionEngine.resolve_approval(
+    mut eng: SessionEngine,
+    session_id: str,
+    turn_id: str,
+    request_id: str,
+) -> SessionApprovalVerdict {
+    if session_id != eng.identity.session_id {
+        return .StaleApproval { reason: "session_id mismatch ($session_id != ${eng.identity.session_id})" }
+    }
+    if eng.phase != .Running {
+        return .StaleApproval { reason: "turn '$turn_id' is no longer running" }
+    }
+    let .Some(active_tid) = eng.active_turn_id.clone() else {
+        return .StaleApproval { reason: "no active turn for approval '$request_id'" }
+    }
+    if active_tid != turn_id {
+        return .StaleApproval {
+            reason: "late approval for ended turn '$turn_id' cannot apply to active turn '$active_tid'",
+        }
+    }
+    if eng.stopping_turn_id is .Some(st) && st == turn_id {
+        return .StaleApproval { reason: "turn '$turn_id' is already cancelled/stopping" }
+    }
+    let .Some(pending) = eng.pending_approvals.get_view(request_id) else {
+        return .UnknownRequest { request_id: request_id.clone() }
+    }
+    if pending.turn_id != turn_id || pending.session_id != session_id {
+        return .StaleApproval { reason: "approval scope mismatch for request '$request_id'" }
+    }
+    let _ = eng.pending_approvals.remove(request_id)
+    .Accepted { request_id: request_id.clone() }
+}
+
+/// Updates transport-layer ack cursor (backpressure only; NEVER advances `committed_seq`!).
+pub fn SessionEngine.note_transport_ack(mut eng: SessionEngine, seq: i64) {
+    let cur = eng.cursors.transport_acked_seq ?? -1
+    if seq > cur {
+        eng.cursors.transport_acked_seq = .Some(seq)
+    }
+}
+
+/// Ingests one sequenced normalized event through `conn_gen` fencing, `NativeChildren`,
+/// `PromptFilter`, `skip_before_seq` & monotonic `seq` gating, derived-child isolation,
+/// `SessionContext`, `Fold`, and approval tracking.
+pub fn SessionEngine.ingest_event(
+    mut eng: SessionEngine,
+    conn_gen: u64,
+    native_id: str,
+    event: SessionEvent,
+) -> SessionFaultVerdict {
+    let owner = eng.verify_owner(conn_gen, native_id)
+    if owner != .Ok {
+        return owner
+    }
+
+    // Track execution-side produced_seq monotonically.
+    let cur_prod = eng.cursors.produced_seq ?? -1
+    if event.seq > cur_prod {
+        eng.cursors.produced_seq = .Some(event.seq)
+    }
+
+    // Observe native subagent work on full stream (independent of parent turn lifecycle;
+    // deduplicated per-child by `entry.source_seq` inside `SessionChildren`).
+    let _ = eng.children.observe_event(event, eng.identity.native_id)
+
+    // Gate Claude background notification chatter via PromptFilter.
+    let .Some(filtered) = eng.prompt_filter.filter(event) else {
+        return .Ok
+    }
+
+    // Enforce `skip_before_seq` BEFORE any lifecycle, approval, context, or fold mutation!
+    if eng.skip_before_seq is .Some(skip) && filtered.seq <= skip {
+        return .DuplicateIgnored { key: "skip:${filtered.seq}" }
+    }
+
+    // Derived child session events (`filtered.session_id != eng.identity.native_id`):
+    // NEVER pollute root parent transcript or root `last_root_seq` (`live.ts:1696-1721`).
+    // Only route Codex-style derived child `ModelChanged` and `Usage` into `Fold.see_derived_child`.
+    if filtered.session_id != eng.identity.native_id {
+        if filtered.kind is .ModelChanged { .. } || filtered.kind is .Usage { .. } {
+            let cur_fold = std.mem.take(mut eng.fold)
+            if cur_fold is .Some(f) {
+                f.see_derived_child(filtered, eng.identity.native_id)
+                eng.fold = .Some(move f)
+            }
+        }
+        return .Ok
+    }
+
+    // Enforce strict monotonic `seq` on root session stream BEFORE lifecycle/approval/context handling!
+    if eng.last_root_seq is .Some(prev) {
+        if filtered.seq == prev {
+            return .DuplicateIgnored { key: "seq:${filtered.seq}" }
+        }
+        if filtered.seq < prev {
+            return .DuplicateIgnored { key: "out_of_order:${filtered.seq}" }
+        }
+    }
+    eng.last_root_seq = .Some(filtered.seq)
+
+    // Handle root lifecycle / interactive approval / context events (only after monotonic seq check).
+    if filtered.agent_path.is_empty() {
+        match filtered.kind {
+            .AppRequest { request_id, kind, summary } => {
+                let _ = eng.register_approval(request_id, kind, summary, filtered.received_at_ms)
+            },
+            .AppRequestCancelled { request_id } | .AppAnswered { request_id } => {
+                let _ = eng.pending_approvals.remove(request_id)
+            },
+            .ModelChanged { model } => {
+                if !model.is_empty() && model != eng.context.reading.model {
+                    let _ = eng.context.remodel(model, filtered.received_at_ms)
+                }
+            },
+            .Usage { context, .. } => {
+                eng.context.sample(context, filtered.received_at_ms)
+            },
+            .CompactionStarted => {
+                let _ = eng.context.compacted(filtered.received_at_ms, false)
+            },
+            .CompactionEnded { completed } => {
+                let _ = eng.context.compacted(filtered.received_at_ms, completed)
+            },
+            .Exited { code, reason } => {
+                let cur_fold = std.mem.take(mut eng.fold)
+                if cur_fold is .Some(f) {
+                    let prev_s = f.last_seen_seq ?? -1
+                    if filtered.seq > prev_s {
+                        f.last_seen_seq = .Some(filtered.seq)
+                    }
+                    eng.fold = .Some(move f)
+                }
+                let err_msg = match reason {
+                    .Some(r) => "runtime exited: $r",
+                    .None => match code {
+                        .Some(c) => "runtime exited (code $c)",
+                        .None => "runtime exited",
+                    },
+                }
+                eng.finish_active_turn(SessionRunEnd.failed(err_msg, .Some("exited"), .None), filtered.received_at_ms)
+                let _ = eng.children.settle_active(.Stopped, false, filtered.received_at_ms)
+                eng.phase = .Closed
+                return .Ok
+            },
+            .TurnEnded { end, .. } => {
+                let cur_fold = std.mem.take(mut eng.fold)
+                if cur_fold is .Some(f) {
+                    let prev_s = f.last_seen_seq ?? -1
+                    if filtered.seq > prev_s {
+                        f.last_seen_seq = .Some(filtered.seq)
+                    }
+                    eng.fold = .Some(move f)
+                }
+                eng.finish_active_turn(end, filtered.received_at_ms)
+                return .Ok
+            },
+            _ => {},
+        }
+    }
+
+    // Fold root session event (including subagent `agent_path` tool steps inside root tool calls).
+    let ev_seq = filtered.seq
+    let cur_fold = std.mem.take(mut eng.fold)
+    if cur_fold is .Some(f) {
+        let res = f.see(filtered)
+        eng.fold = .Some(move f)
+        if res == .IgnoredDuplicate {
+            return .DuplicateIgnored { key: "seq:$ev_seq" }
+        }
+        if res == .IgnoredOutOfOrder {
+            return .DuplicateIgnored { key: "out_of_order:$ev_seq" }
+        }
+    }
+    .Ok
+}
+
+/// Finishes the active turn: closes `Fold`, clears turn-scoped approvals, converges `no_terminal_event`
+/// children ONLY (preserving standard background children!), and transitions to `Idle` (or `Draining`).
+pub fn SessionEngine.finish_active_turn(mut eng: SessionEngine, raw_end: SessionRunEnd, at_ms: i64) {
+    let .Some(tid) = eng.active_turn_id.clone() else { return }
+    let effective_end = if raw_end.status == .Failed && eng.stopping_turn_id is .Some(st) && st == tid {
+        SessionRunEnd.aborted()
+    } else {
+        raw_end
+    }
+    eng.pending_approvals.clear()
+    eng.stopping_turn_id = .None
+    let cur_fold = std.mem.take(mut eng.fold)
+    if cur_fold is .Some(f) {
+        f.end(effective_end, at_ms)
+        eng.fold = .Some(move f)
+    }
+    eng.active_turn_id = .None
+    let _ = eng.context.end_run()
+    // Converge ONLY `no_terminal_event` runtimes (Antigravity/Vibe); standard background children stay running!
+    let settle_st: SessionChildStatus = if effective_end.status == .Completed { .Completed } else { .Stopped }
+    let _ = eng.children.settle_active(settle_st, true, at_ms)
+    eng.phase = if eng.draining { .Draining } else { .Idle }
+    eng.idle_since_ms = .Some(at_ms)
+}
+
+/// Peeks a commit batch from the active/closing `Fold` without releasing pending rows.
+pub fn SessionEngine.peek_commit_batch(
+    mut eng: SessionEngine,
+    opts: SessionCommitBatchOptions,
+) -> Option<SessionCommitBatch> {
+    let cur_fold = std.mem.take(mut eng.fold)
+    let .Some(f) = cur_fold else { return .None }
+    let batch = f.peek_commit_batch(
+        eng.identity.conn_gen,
+        eng.identity.session_id,
+        eng.identity.native_id,
+        opts,
+    )
+    eng.fold = .Some(move f)
+    batch
+}
+
+/// Peeks a recovery commit batch after a DB outage so all retained pending rows + target cursor
+/// commit atomically in one SQLite transaction (remains frozen until `apply_commit_ack(ok=true)`).
+pub fn SessionEngine.peek_recovery_batch(
+    mut eng: SessionEngine,
+    is_final: bool,
+    end: Option<SessionRunEnd>,
+) -> Option<SessionCommitBatch> {
+    let cur_fold = std.mem.take(mut eng.fold)
+    let .Some(f) = cur_fold else { return .None }
+    let batch = f.peek_recovery_batch(
+        eng.identity.conn_gen,
+        eng.identity.session_id,
+        eng.identity.native_id,
+        is_final,
+        end,
+    )
+    eng.fold = .Some(move f)
+    batch
+}
+
+/// Applies SQLite `SessionCommitAck` and updates durable `committed_seq` + `charged_baseline`
+/// ONLY when `(conn_gen, session_id, native_id, turn_id, batch_seq, ok=true)` all match.
+pub fn SessionEngine.apply_commit_ack(mut eng: SessionEngine, ack: SessionCommitAck) -> SessionAckOutcome {
+    let cur_fold = std.mem.take(mut eng.fold)
+    let .Some(f) = cur_fold else {
+        return .StaleOwner { reason: "no fold active for commit_ack" }
+    }
+    let outcome = f.apply_commit_ack(
+        ack,
+        eng.identity.conn_gen,
+        eng.identity.session_id,
+        eng.identity.native_id,
+    )
+    match outcome {
+        .Accepted { committed_remote_seq, .. } => {
+            if !eng.cursor_permanently_frozen {
+                if committed_remote_seq is .Some(cs) {
+                    eng.cursors.committed_seq = .Some(cs)
+                }
+                if f.confirmed_baseline() is .Some(cb) {
+                    eng.charged_baseline = .Some(cb)
+                    eng.charged_unknown = false
+                }
+                if !f.uncommitted_turn {
+                    eng.uncommitted_turn = false
+                }
+            }
+        },
+        .RejectedRollback { .. } => {
+            eng.uncommitted_turn = true
+        },
+        _ => {},
+    }
+    eng.fold = .Some(move f)
+    outcome
+}
+
+/// Handles transport disconnect without killing the underlying daemon/agent:
+/// freezes any unacknowledged commit batch so reconnect replays safely from `committed_seq`.
+pub fn SessionEngine.on_host_disconnect(mut eng: SessionEngine) {
+    let cur_fold = std.mem.take(mut eng.fold)
+    if cur_fold is .Some(f) {
+        f.on_disconnect_unacked()
+        if f.uncommitted_turn {
+            eng.uncommitted_turn = true
+        }
+        eng.fold = .Some(move f)
+    }
+}
+
+/// Deferred release tracking (`retirement.ts` `beginRun`/`endRun`/`beginOpen`/`endOpen`).
+pub fn SessionEngine.begin_deferred_op(mut eng: SessionEngine) {
+    eng.deferred_ops += 1
+}
+
+pub fn SessionEngine.end_deferred_op(mut eng: SessionEngine, at_ms: i64) -> bool {
+    if eng.deferred_ops > 0 {
+        eng.deferred_ops -= 1
+    }
+    if eng.deferred_ops == 0 && eng.pending_release {
+        eng.pending_release = false
+        eng.phase = .Closed
+        eng.pending_approvals.clear()
+        let _ = eng.children.settle_active(.Stopped, false, at_ms)
+        return true
+    }
+    false
+}
+
+/// True iff the session is idle, has no active work/holds/deferred ops, and exceeded `idle_timeout_ms`.
+pub fn SessionEngine.can_retire_idle(eng: SessionEngine, now_ms: i64) -> bool {
+    if eng.phase != .Idle || eng.deferred_ops > 0 || !eng.holds.is_empty() || eng.children.has_active_work() {
+        return false
+    }
+    match eng.idle_since_ms {
+        .Some(since) => now_ms - since >= eng.idle_timeout_ms,
+        .None => false,
+    }
+}
+
+/// Structured report returned by `yuki-server session-probe` after executing all 6 N3
+/// fault-injection scenarios against a real temporary SQLite database.
+pub struct SessionProbeReport {
+    pub s1_rollback_cursor: i64
+    pub s1_recovered_cursor: i64
+    pub s1_recovered_usage_rows: i64
+    pub s1_recovered_total_tokens: i64
+    pub s2_tool_result_rows: i64
+    pub s2_usage_rows: i64
+    pub s2_total_tokens: i64
+    pub s3_reattach_replay_events: u64
+    pub s3_respawned: bool
+    pub s4_resume_when_capable: bool
+    pub s4_interrupted_when_no_resume: bool
+    pub s4_interrupted_when_no_native_id: bool
+    pub s5_gap_detected: bool
+    pub s5_stale_callbacks_rejected: u64
+    pub s6_bg_child_preserved: bool
+    pub s6_no_terminal_converged: bool
+    pub s6_late_approval_rejected: bool
+}
+
+priv fn session_probe_init_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, native_id TEXT NOT NULL, runtime TEXT NOT NULL, remote_seq INTEGER, last_seq INTEGER NOT NULL DEFAULT 0, usage_seq INTEGER, charged_input INTEGER NOT NULL DEFAULT 0, charged_output INTEGER NOT NULL DEFAULT 0, charged_cache_read INTEGER NOT NULL DEFAULT 0, charged_cache_write INTEGER NOT NULL DEFAULT 0); CREATE TABLE session_entry (session_id TEXT NOT NULL REFERENCES session(id), seq INTEGER NOT NULL, turn_id TEXT NOT NULL, role TEXT NOT NULL, tool_call_id TEXT, body TEXT NOT NULL, PRIMARY KEY (session_id, seq)); CREATE TABLE session_row_dedupe (dedupe_key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES session(id)); CREATE TABLE session_usage_delta (idempotency_key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES session(id), turn_id TEXT NOT NULL, event_seq INTEGER NOT NULL, delta_index INTEGER NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL);",
+    )?
+}
+
+priv fn session_probe_seed_session(
+    db: SqliteDb,
+    session_id: str,
+    native_id: str,
+    runtime: str,
+    remote_seq: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let s = db.prepare(
+            "INSERT INTO session (id, native_id, runtime, remote_seq, last_seq) VALUES (?1, ?2, ?3, ?4, 1);",
+        )?
+        let err: Option<ServerError> = try {
+            s.bind_text(1, session_id)?
+            s.bind_text(2, native_id)?
+            s.bind_text(3, runtime)?
+            s.bind_i64(4, remote_seq)?
+            let _ = s.step()?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        s.finalize()?
+        if err is .Some(e) {
+            fail e
+        }
+        let e_stmt = db.prepare(
+            "INSERT INTO session_entry (session_id, seq, turn_id, role, tool_call_id, body) VALUES (?1, 1, 'seed', 'user', NULL, 'seed');",
+        )?
+        let e_err: Option<ServerError> = try {
+            e_stmt.bind_text(1, session_id)?
+            let _ = e_stmt.step()?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        e_stmt.finalize()?
+        if e_err is .Some(e) {
+            fail e
+        }
+    }?
+}
+
+priv fn session_role_str(r: SessionMessageRole) -> str {
+    match r {
+        .User => "user",
+        .Assistant => "assistant",
+        .ToolResult => "toolResult",
+    }
+}
+
+priv fn session_message_summary_text(m: SessionMessage) -> str {
+    let out = ""
+    for blk in m.content {
+        match blk {
+            .Text { text } => out.push(text),
+            .Thinking { thinking, .. } => out.push(thinking),
+            .ToolCall { name, .. } => {
+                out.push("tool:")
+                out.push(name)
+            },
+            .Image { mime_type, .. } => {
+                out.push("image:")
+                out.push(mime_type)
+            },
+        }
+    }
+    out
+}
+
+/// Applies a `SessionCommitBatch` atomically to a real SQLite database (single-writer transaction).
+/// Returns `SessionCommitAck(ok=true)` ONLY after SQLite `COMMIT` succeeds; returns `ok=false` on
+/// any SQLite error/rollback so the Blood `Fold` freezes its cursor and retains pending rows.
+pub fn session_sqlite_apply_batch(
+    db: SqliteDb,
+    batch: SessionCommitBatch,
+) -> SessionCommitAck needs { SqliteFfi } {
+    let tx_res: Result<(Option<i64>, i64), ServerError> = try {
+        db.with_transaction() {
+            // Verify native_id ownership inside the SQLite transaction (Postmortem 083/130).
+            let check = db.prepare("SELECT native_id, remote_seq, last_seq, usage_seq FROM session WHERE id = ?1;")?
+            let row_info = try {
+                check.bind_text(1, batch.session_id)?
+                match check.step()? {
+                    .Row => (
+                        check.column_text(0)?,
+                        check.column_i64_opt(1)?,
+                        check.column_i64(2),
+                        check.column_i64_opt(3)?,
+                    ),
+                    .Done => fail ServerError.Assertion { detail: "missing session '${batch.session_id}'" },
+                }
+            } catch {
+                e => {
+                    SqliteStmt.finalize_quiet(move check)
+                    fail e
+                },
+            }
+            check.finalize()?
+            let (db_native, db_remote_seq, db_last_seq, db_usage_seq) = row_info
+            if db_native != batch.native_id {
+                fail ServerError.Assertion { detail: "native_id mismatch in SQLite: '$db_native' != '${batch.native_id}'" }
+            }
+
+            let next_entry_seq = db_last_seq
+            for i in 0..batch.rows.len() {
+                let msg = batch.rows[i]
+                let r_str = session_role_str(msg.role)
+                let body = session_message_summary_text(msg)
+                let dkey = match msg.tool_call_id {
+                    .Some(cid) => "${batch.turn_id}:toolResult:$cid",
+                    .None => "${batch.turn_id}:row:$r_str:${msg.timestamp_ms}:$body",
+                }
+                let ded = db.prepare("INSERT OR IGNORE INTO session_row_dedupe (dedupe_key, session_id) VALUES (?1, ?2);")?
+                let ded_err: Option<ServerError> = try {
+                    ded.bind_text(1, dkey)?
+                    ded.bind_text(2, batch.session_id)?
+                    let _ = ded.step()?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                ded.finalize()?
+                if ded_err is .Some(e) {
+                    fail e
+                }
+                let changed = db.query_i64("SELECT changes();")?
+                if changed > 0 {
+                    next_entry_seq += 1
+                    let ins = db.prepare(
+                        "INSERT INTO session_entry (session_id, seq, turn_id, role, tool_call_id, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+                    )?
+                    let ins_err: Option<ServerError> = try {
+                        ins.bind_text(1, batch.session_id)?
+                        ins.bind_i64(2, next_entry_seq)?
+                        ins.bind_text(3, batch.turn_id)?
+                        ins.bind_text(4, r_str)?
+                        match msg.tool_call_id {
+                            .Some(cid) => ins.bind_text(5, cid)?,
+                            .None => ins.bind_null(5)?,
+                        }
+                        ins.bind_text(6, body)?
+                        let _ = ins.step()?
+                        .None
+                    } catch {
+                        e => .Some(e),
+                    }
+                    ins.finalize()?
+                    if ins_err is .Some(e) {
+                        fail e
+                    }
+                }
+            }
+
+            let max_usage_seq = db_usage_seq
+            for d in batch.usage_deltas {
+                let uins = db.prepare(
+                    "INSERT OR IGNORE INTO session_usage_delta (idempotency_key, session_id, turn_id, event_seq, delta_index, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
+                )?
+                let uerr: Option<ServerError> = try {
+                    uins.bind_text(1, d.idempotency_key)?
+                    uins.bind_text(2, batch.session_id)?
+                    uins.bind_text(3, d.turn_id)?
+                    uins.bind_i64(4, d.seq)?
+                    uins.bind_i64(5, d.index.to_i64())?
+                    uins.bind_text(6, d.model)?
+                    uins.bind_i64(7, d.usage.input)?
+                    uins.bind_i64(8, d.usage.output)?
+                    uins.bind_i64(9, d.usage.cache_read)?
+                    uins.bind_i64(10, d.usage.cache_write)?
+                    uins.bind_i64(11, d.usage.total_tokens)?
+                    let _ = uins.step()?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                uins.finalize()?
+                if uerr is .Some(e) {
+                    fail e
+                }
+                let prev_u = max_usage_seq ?? -1
+                if d.seq > prev_u {
+                    max_usage_seq = .Some(d.seq)
+                }
+            }
+
+            let next_remote_seq: Option<i64> = match batch.commit_cursor_seq {
+                .Some(c) => {
+                    match db_remote_seq {
+                        .Some(prev) => if c > prev { .Some(c) } else { .Some(prev) },
+                        .None => .Some(c),
+                    }
+                },
+                .None => db_remote_seq,
+            }
+
+            let has_root_baseline = false
+            let ch_in: i64 = 0
+            let ch_out: i64 = 0
+            let ch_read: i64 = 0
+            let ch_write: i64 = 0
+            if batch.charged_baseline is .Some(cb) {
+                if cb.root is .Some(rt) {
+                    has_root_baseline = true
+                    ch_in = rt.input
+                    ch_out = rt.output
+                    ch_read = rt.cache_read ?? 0
+                    ch_write = rt.cache_write ?? 0
+                }
+            }
+
+            let upd = db.prepare(
+                "UPDATE session SET remote_seq = ?1, last_seq = ?2, usage_seq = ?3, charged_input = COALESCE(?4, charged_input), charged_output = COALESCE(?5, charged_output), charged_cache_read = COALESCE(?6, charged_cache_read), charged_cache_write = COALESCE(?7, charged_cache_write) WHERE id = ?8;",
+            )?
+            let upd_err: Option<ServerError> = try {
+                match next_remote_seq {
+                    .Some(rs) => upd.bind_i64(1, rs)?,
+                    .None => upd.bind_null(1)?,
+                }
+                upd.bind_i64(2, next_entry_seq)?
+                match max_usage_seq {
+                    .Some(us) => upd.bind_i64(3, us)?,
+                    .None => upd.bind_null(3)?,
+                }
+                if has_root_baseline {
+                    upd.bind_i64(4, ch_in)?
+                    upd.bind_i64(5, ch_out)?
+                    upd.bind_i64(6, ch_read)?
+                    upd.bind_i64(7, ch_write)?
+                } else {
+                    upd.bind_null(4)?
+                    upd.bind_null(5)?
+                    upd.bind_null(6)?
+                    upd.bind_null(7)?
+                }
+                upd.bind_text(8, batch.session_id)?
+                let _ = upd.step()?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            upd.finalize()?
+            if upd_err is .Some(e) {
+                fail e
+            }
+
+            (next_remote_seq, next_entry_seq)
+        }?
+    }
+
+    match tx_res {
+        .Ok((committed_rs, committed_entry)) => SessionCommitAck {
+            conn_gen: batch.conn_gen,
+            session_id: batch.session_id.clone(),
+            native_id: batch.native_id.clone(),
+            turn_id: batch.turn_id.clone(),
+            batch_seq: batch.batch_seq,
+            ok: true,
+            committed_remote_seq: committed_rs,
+            committed_entry_seq: committed_entry,
+            error: .None,
+        },
+        .Err(err) => SessionCommitAck {
+            conn_gen: batch.conn_gen,
+            session_id: batch.session_id.clone(),
+            native_id: batch.native_id.clone(),
+            turn_id: batch.turn_id.clone(),
+            batch_seq: batch.batch_seq,
+            ok: false,
+            committed_remote_seq: .None,
+            committed_entry_seq: 0,
+            error: .Some(err.format()),
+        },
+    }
+}
+
+priv fn session_probe_caps(steer: bool, resume: bool, no_term: bool) -> SessionCapabilities {
+    SessionCapabilities {
+        steer,
+        queue: true,
+        withdraw: true,
+        stop_task: true,
+        resume,
+        images: .Some(true),
+        subagent_no_terminal: no_term,
+    }
+}
+
+priv fn session_probe_event(session_id: str, seq: i64, at_ms: i64, kind: SessionEventKind) -> SessionEvent {
+    SessionEvent {
+        session_id: session_id.clone(),
+        agent_path: [],
+        span_id: .Some("span-1"),
+        seq,
+        received_at_ms: at_ms,
+        kind: kind.clone(),
+    }
+}
+
+priv fn exercise_aux_session_invariants() fails { ServerError } {
+    // 1. Antigravity call_mcp_tool normalization (initial + late tool_call_input) & isolation.
+    let (ag_name, ag_args) = session_normalize_tool_call(
+        "antigravity",
+        "call_mcp_tool",
+        "{\"ServerName\":\"yuki\",\"ToolName\":\"render_ui\",\"Arguments\":{\"title\":\"hi\"}}",
+    )
+    if ag_name != "mcp__yuki__render_ui" || !ag_args.contains("\"title\"") {
+        fail ServerError.Assertion { detail: "antigravity normalization failed: $ag_name / $ag_args" }
+    }
+    let (cl_name, _) = session_normalize_tool_call(
+        "claude",
+        "call_mcp_tool",
+        "{\"ServerName\":\"yuki\",\"ToolName\":\"render_ui\",\"Arguments\":{}}",
+    )
+    if cl_name != "call_mcp_tool" {
+        fail ServerError.Assertion { detail: "non-antigravity runtime must not normalize call_mcp_tool" }
+    }
+
+    // 2. Claude PromptFilter: suppresses notification output before queued input activates; synthesizes on drop.
+    let pf = SessionPromptFilter.new("claude", "nat-cl")
+    let _ = pf.filter(session_probe_event("nat-cl", 1, 100, .InputQueued { input_id: "in-1" }))
+    let suppressed = pf.filter(session_probe_event("nat-cl", 2, 101, .TextDelta { text: "bg noise", message_id: .Some("m0") }))
+    if suppressed is .Some(_) {
+        fail ServerError.Assertion { detail: "prompt filter failed to suppress notification chatter" }
+    }
+    let dropped = pf.filter(session_probe_event("nat-cl", 3, 102, .InputDropped {
+        input_id: "in-1",
+        reason: "turn_interrupted",
+        failure: .None,
+        message: .None,
+    }))
+    let .Some(drop_ev) = dropped else {
+        fail ServerError.Assertion { detail: "prompt filter did not synthesize TurnEnded on InputDropped" }
+    }
+    if !(drop_ev.kind is .TurnEnded { .. }) {
+        fail ServerError.Assertion { detail: "expected synthesized TurnEnded on InputDropped" }
+    }
+
+    // 3. Usage counter reset + unknown_before alignment + derived Codex child fold.
+    let f = Fold.new("t-aux", "codex", "gpt-5.4", .None, true, .None)
+    let _ = f.see(session_probe_event("nat-x", 1, 100, .Usage {
+        tokens: .Some(SessionTokenTotals { input: 230_000, output: 15_000, cache_read: .Some(0), cache_write: .Some(10_000), reasoning: .Some(500) }),
+        total: .None,
+        cache_write_1h: .None,
+        context: .None,
+    }))
+    if f.pending_delta_count() != 0 {
+        fail ServerError.Assertion { detail: "unknown_before first report must align with zero charge" }
+    }
+    let _ = f.see(session_probe_event("nat-x", 2, 101, .Usage {
+        tokens: .Some(SessionTokenTotals { input: 260_000, output: 20_000, cache_read: .Some(0), cache_write: .Some(10_000), reasoning: .Some(900) }),
+        total: .None,
+        cache_write_1h: .None,
+        context: .None,
+    }))
+    f.see_derived_child(session_probe_event("child-codex-1", 3, 102, .ModelChanged { model: "gpt-5.4-mini" }), "nat-x")
+    // Under `unknown_before=true`, first report for child-codex-1 and total aligns each counter with 0 delta.
+    f.see_derived_child(session_probe_event("child-codex-1", 4, 103, .Usage {
+        tokens: .Some(SessionTokenTotals { input: 100, output: 20, cache_read: .None, cache_write: .None, reasoning: .None }),
+        total: .Some(SessionTokenTotals { input: 260_150, output: 20_030, cache_read: .Some(0), cache_write: .Some(10_000), reasoning: .Some(900) }),
+        cache_write_1h: .Some(50),
+        context: .None,
+    }), "nat-x")
+    if f.pending_delta_count() != 1 {
+        fail ServerError.Assertion { detail: "first child/total report under unknown_before must align without extra charge" }
+    }
+    // Second report for child-codex-1 and total bills child growth (120) + unattributed total excess (120).
+    f.see_derived_child(session_probe_event("child-codex-1", 5, 104, .Usage {
+        tokens: .Some(SessionTokenTotals { input: 200, output: 40, cache_read: .None, cache_write: .None, reasoning: .None }),
+        total: .Some(SessionTokenTotals { input: 260_350, output: 20_070, cache_read: .Some(0), cache_write: .Some(10_000), reasoning: .Some(900) }),
+        cache_write_1h: .Some(50),
+        context: .None,
+    }), "nat-x")
+    if f.pending_delta_count() != 3 || f.streaming() is .Some(_) || f.has_open_message() {
+        fail ServerError.Assertion { detail: "expected 3 usage deltas (root + child + total excess) without open message" }
+    }
+    let _ = f.see(session_probe_event("nat-x", 6, 105, .ToolCallStarted { call_id: "c1", tool: "Bash", input: .Some("{\"cmd\":\"ls\"}") }))
+    let _ = f.see(session_probe_event("nat-x", 7, 106, .ToolCallInput { call_id: "c1", input: "{\"cmd\":\"ls -la\"}" }))
+    let _ = f.see(SessionEvent {
+        session_id: "nat-x",
+        agent_path: ["c1"],
+        span_id: .None,
+        seq: 8,
+        received_at_ms: 107,
+        kind: .ToolCallStarted { call_id: "sub1", tool: "Read", input: .Some("a.ts") },
+    })
+    let _ = f.see(SessionEvent {
+        session_id: "nat-x",
+        agent_path: ["c1"],
+        span_id: .None,
+        seq: 9,
+        received_at_ms: 108,
+        kind: .ToolCallInputDelta { call_id: "sub1", delta: ".bak" },
+    })
+    let _ = f.see(SessionEvent {
+        session_id: "nat-x",
+        agent_path: ["c1"],
+        span_id: .None,
+        seq: 10,
+        received_at_ms: 109,
+        kind: .ToolCallEnded { call_id: "sub1", parts: [.Text { text: "ok" }], failed: false, exit_code: .Some(0) },
+    })
+    f.end(SessionRunEnd.completed(), 110)
+    if f.pending_row_count() < 2 {
+        fail ServerError.Assertion { detail: "expected assistant + synthesized toolResult rows on end" }
+    }
+    let sb = f.staged_baseline()
+    if sb is .None {
+        fail ServerError.Assertion { detail: "expected non-empty staged baseline" }
+    }
+    if sb is .Some(b) && b.is_empty() {
+        fail ServerError.Assertion { detail: "staged baseline unexpectedly empty" }
+    }
+    let empty_b = SessionChargedBaseline.empty()
+    if !empty_b.is_empty() {
+        fail ServerError.Assertion { detail: "empty baseline check failed" }
+    }
+
+    // 4. Model ID filtering, commands LRU cache, title extraction, context invalidation, scope/reopen rules.
+    if session_model_for_launch(.Some("Grok 4.7 256K High"), .Some("codex:gpt-5.4")) != .Some("gpt-5.4") {
+        fail ServerError.Assertion { detail: "model_for_launch failed to filter display label" }
+    }
+    if session_extract_title(SessionTitleFrame {
+        runtime: "codex",
+        root_session_id: "root-1",
+        frame_session_id: "child-2",
+        frame_type: "thread/name/updated",
+        title: .Some("Child"),
+        is_root_path: true,
+    }) is .Some(_) {
+        fail ServerError.Assertion { detail: "foreign codex thread title leaked into root session" }
+    }
+    if session_extract_title(SessionTitleFrame {
+        runtime: "codex",
+        root_session_id: "root-1",
+        frame_session_id: "root-1",
+        frame_type: "thread/name/updated",
+        title: .Some("Root Title"),
+        is_root_path: true,
+    }) != .Some("Root Title") {
+        fail ServerError.Assertion { detail: "root codex title extraction failed" }
+    }
+    if session_context_allows_host_tools(SessionToolPolicyInput { scope: .Naming, is_leader: false, is_bug_review: false }) {
+        fail ServerError.Assertion { detail: "naming session must never allow host tools" }
+    }
+    if !session_context_needs_reopen(SessionReopenCheck {
+        open_model_override: .None,
+        asked_model_override: .Some("codex:o3"),
+        open_leader: false,
+        asked_leader: false,
+        open_profile_id: .None,
+        asked_profile_id: .None,
+        open_dirs: [],
+        asked_dirs: [],
+        open_rust_sig: "off",
+        asked_rust_sig: "off",
+        open_draining: false,
+        is_idle: true,
+    }) {
+        fail ServerError.Assertion { detail: "model override change must require reopen" }
+    }
+    let cache = SessionCommandCache.new()
+    let ctx = SessionContextState.new("s-ctx", "claude", .Solo, "claude:opus", .None, 1000)
+    ctx.start_run("r-1")
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(1000), context_window: .Some(10_000), percent: .Some(10) }), 1010)
+    if ctx.reading.reason != .Valid {
+        fail ServerError.Assertion { detail: "expected Valid context reading" }
+    }
+    let _ = ctx.compacted(1020, true)
+    if ctx.reading.reason != .Compacted {
+        fail ServerError.Assertion { detail: "expected Compacted context reason" }
+    }
+    let _ = ctx.remodel("claude:sonnet", 1030)
+    if ctx.reading.reason != .ModelChanged {
+        fail ServerError.Assertion { detail: "expected ModelChanged context reason" }
+    }
+    ctx.set_commands(["/compact", "/review"])
+    if ctx.commands is .Some(cmds) {
+        cache.put("local", "claude", "/repo", cmds.view_of())
+    }
+    let cached_cmds = cache.get("local", "claude", "/repo")
+    let .Some(found_cmds) = cached_cmds else {
+        fail ServerError.Assertion { detail: "command cache lookup failed" }
+    }
+    if found_cmds.len() != 2 || found_cmds[0].name != "compact" {
+        fail ServerError.Assertion { detail: "unexpected cached commands" }
+    }
+
+    // 5. ADR-0001 default steer vs queue fallback, withdraw, cancel, control idempotency, restricted scope, idle retire.
+    let eng_steer = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity { session_id: "s-adr", native_id: "nat-adr", runtime: "claude", conn_gen: 1, instance_id: 1 },
+        purpose: .Chat,
+        restricted: true,
+        capabilities: session_probe_caps(true, true, false),
+        model: "claude:opus",
+        scope: .Solo,
+        persisted_committed_seq: .None,
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms: 1000,
+    })
+    if eng_steer.check_scope_access(false) == .Ok {
+        fail ServerError.Assertion { detail: "restricted scope mismatch was not rejected" }
+    }
+    if !(eng_steer.submit_input("hello", .DefaultSteer, "h0", false, 1001) is .Prompted { .. }) {
+        fail ServerError.Assertion { detail: "idle submit must prompt" }
+    }
+    if !(eng_steer.submit_input("mid-turn fix", .DefaultSteer, "h1", false, 1002) is .Steered { .. }) {
+        fail ServerError.Assertion { detail: "ADR-0001 default steer while running failed" }
+    }
+    if !(eng_steer.submit_input("wait for next", .ExplicitQueue, "h2", false, 1003) is .Queued { .. }) {
+        fail ServerError.Assertion { detail: "explicit queue while running failed" }
+    }
+    if !eng_steer.withdraw_hold("h2") {
+        fail ServerError.Assertion { detail: "withdraw_hold failed for unstarted hold" }
+    }
+    if !(eng_steer.check_control_idempotency("op-1", "fp-a") is .Fresh) {
+        fail ServerError.Assertion { detail: "first control op should be Fresh" }
+    }
+    if !(eng_steer.check_control_idempotency("op-1", "fp-a") is .CachedReplay { .. }) {
+        fail ServerError.Assertion { detail: "duplicate same-fingerprint op should be CachedReplay" }
+    }
+    if !(eng_steer.check_control_idempotency("op-1", "fp-b") is .FingerprintConflict { .. }) {
+        fail ServerError.Assertion { detail: "conflicting fingerprint op must fail R3" }
+    }
+    eng_steer.begin_deferred_op()
+    let _ = eng_steer.cancel_active_turn()
+    eng_steer.finish_active_turn(SessionRunEnd.failed("killed", .None, .None), 1010)
+    if eng_steer.can_retire_idle(500_000) {
+        fail ServerError.Assertion { detail: "deferred op must block idle retirement" }
+    }
+    let _ = eng_steer.end_deferred_op(1020)
+    if !eng_steer.can_retire_idle(500_000) {
+        fail ServerError.Assertion { detail: "idle session past timeout should be eligible for retirement" }
+    }
+
+    // 6. NativeChildren secret redaction, manual 2-slot cap, step limit, stop_task, detail snapshot.
+    let ch = SessionChildren.with_limits("codex", 24, 4, 131_072)
+    if !ch.spawn_manual("m1") || !ch.spawn_manual("m2") || ch.spawn_manual("m3") {
+        fail ServerError.Assertion { detail: "manual child 2-slot cap failed" }
+    }
+    ch.close_manual("m1")
+    ch.close_manual("m2")
+    let _ = ch.observe_event(session_probe_event("root-c", 1, 100, .TaskStarted {
+        task_id: "t1",
+        task_type: "agent",
+        description: .Some("Secret Bearer abc123_XYZ check"),
+        child_session_id: .Some("cs-1"),
+        model: .Some("gpt-5.4"),
+        background: true,
+        ambient: false,
+    }), "root-c")
+    let _ = ch.observe_event(session_probe_event("root-c", 2, 101, .TaskUpdated {
+        task_id: "t1",
+        status: .None,
+        description: .Some("Running transient tool..."),
+        summary: .Some("using sk-secret999"),
+    }), "root-c")
+    let _ = ch.observe_event(session_probe_event("cs-1", 3, 102, .ToolCallStarted { call_id: "tc1", tool: "Bash", input: .Some("token=mysecret") }), "root-c")
+    let _ = ch.observe_event(session_probe_event("cs-1", 4, 103, .ToolCallEnded { call_id: "tc1", parts: [.Text { text: "ghp_secret12345" }], failed: false, exit_code: .Some(0) }), "root-c")
+    let views = ch.snapshot_views()
+    if views.len() != 1 || views[0].name.contains("abc123_XYZ") || views[0].name == "Running transient tool..." {
+        fail ServerError.Assertion { detail: "child redaction or explicit title preservation failed: '${views[0].name}'" }
+    }
+    let det = ch.snapshot_detail("s-c", views[0].child_key, .None, true)
+    let .Some(d) = det else {
+        fail ServerError.Assertion { detail: "expected child detail snapshot" }
+    }
+    if d.steps.is_empty() {
+        fail ServerError.Assertion { detail: "expected child detail steps" }
+    }
+    if !ch.stop_task("root-c", "t1", 104) {
+        fail ServerError.Assertion { detail: "stop_task failed on running child" }
+    }
+    if ch.active_count() != 0 {
+        fail ServerError.Assertion { detail: "stopped child still counted active" }
+    }
+
+    // 7. Interrupted-turn continuation planner (chat + task, at-most-once guard).
+    let chat_ok = session_plan_chat_continuation(SessionChatContinuationInput {
+        interrupted_reply_id: "reply-1",
+        interrupted_trigger_id: .Some("msg-1"),
+        interrupted_by_process_end: true,
+        is_continuation_trigger: false,
+        has_native_session: true,
+        conversation_available: true,
+        conversation_is_task_or_captain: false,
+        conversation_archived: false,
+        project_archived: false,
+        agent_available: true,
+        agent_id: .Some("agent-1"),
+        continuation_exists: false,
+        has_newer_user_message: false,
+        queued_count: 0,
+        trigger_is_user_message: true,
+        trigger_is_slash_command: false,
+    })
+    if !(chat_ok is .Continue { continuation_id: "yuki-continue-reply-1", .. }) {
+        fail ServerError.Assertion { detail: "chat continuation planner did not produce expected continuation id" }
+    }
+    let chat_no_loop = session_plan_chat_continuation(SessionChatContinuationInput {
+        interrupted_reply_id: "yuki-continue-reply-1",
+        interrupted_trigger_id: .Some("msg-1"),
+        interrupted_by_process_end: true,
+        is_continuation_trigger: true,
+        has_native_session: true,
+        conversation_available: true,
+        conversation_is_task_or_captain: false,
+        conversation_archived: false,
+        project_archived: false,
+        agent_available: true,
+        agent_id: .Some("agent-1"),
+        continuation_exists: false,
+        has_newer_user_message: false,
+        queued_count: 0,
+        trigger_is_user_message: true,
+        trigger_is_slash_command: false,
+    })
+    if !(chat_no_loop is .Skip { reason: "continuation-interrupted" }) {
+        fail ServerError.Assertion { detail: "continuation planner must block recursive continuation loops" }
+    }
+    let task_ok = session_plan_task_continuation(SessionTaskContinuationInput {
+        interrupted_run_id: "run-9",
+        interrupted_by_process_end: true,
+        is_continuation_run: false,
+        reported: false,
+        asked: false,
+        waiting_for_question: false,
+        is_reviewer: false,
+        has_native_session: true,
+        task_available: true,
+        task_is_plan: false,
+        task_archived: false,
+        project_archived: false,
+        task_workable: true,
+        agent_available: true,
+        continuation_exists: false,
+        has_open_run: false,
+        queued_input_count: 0,
+        has_newer_user_message: false,
+    })
+    if !(task_ok is .Continue { continuation_id: "yuki-continue-run-9", .. }) {
+        fail ServerError.Assertion { detail: "task continuation planner failed" }
+    }
+    if session_check_remote_cursor(.Some(99), 15) is .Some(_) {
+        fail ServerError.Assertion { detail: "check_remote_cursor must reset stale cursor > ring_last_seq" }
+    }
+    let _ = SessionCursors.empty()
+}
+
+/// Runs ALL 6 N3 fault-injection scenarios end-to-end against a REAL temporary SQLite database
+/// inside `work_dir` (never touching `~/.yuki`). Invoked by `yuki-server session-probe`.
+pub fn run_session_probe(work_dir: str) -> SessionProbeReport needs { SqliteFfi } fails { ServerError } {
+    exercise_aux_session_invariants()?
+
+    let db_path = std.path.join(work_dir, "session-n3-probe.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    let res = try {
+        session_probe_init_schema(db)?
+
+        // =========================================================================
+        // Scenario 1: committed=10 then DB rollback at 11-14 -> cursor stays 10,
+        // recovery commits 11-14 (+15) exactly once with exact usage (Postmortem 130)
+        // =========================================================================
+        session_probe_seed_session(db, "s1", "nat-s1", "claude", 10)?
+        let eng1 = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "s1", native_id: "nat-s1", runtime: "claude", conn_gen: 1, instance_id: 10 },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: session_probe_caps(true, true, false),
+            model: "claude-opus-5",
+            scope: .Solo,
+            persisted_committed_seq: .Some(10),
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: 1000,
+        })
+        let _ = eng1.begin_turn(.Some("turn-s1"), .Some("run task"), 1001)
+        if eng1.peek_commit_batch(SessionCommitBatchOptions { flush_cursor: false, is_final: false, end: .None }) is .Some(b0) {
+            let ack0 = session_sqlite_apply_batch(db, b0)
+            let _ = eng1.apply_commit_ack(ack0)
+        }
+
+        // Inject real SQLite failure on UPDATE session so rows + usage deltas roll back atomically!
+        db.exec(
+            "CREATE TRIGGER fail_s1_update BEFORE UPDATE ON session WHEN NEW.id = 's1' BEGIN SELECT RAISE(ABORT, 'simulated disk full at 11-14'); END;",
+        )?
+        let _ = eng1.ingest_event(1, "nat-s1", session_probe_event("nat-s1", 11, 1011, .TextDelta { text: "Draft", message_id: .Some("m1") }))
+        let _ = eng1.ingest_event(1, "nat-s1", session_probe_event("nat-s1", 12, 1012, .Usage {
+            tokens: .Some(SessionTokenTotals { input: 500, output: 100, cache_read: .Some(50), cache_write: .None, reasoning: .None }),
+            total: .None,
+            cache_write_1h: .None,
+            context: .None,
+        }))
+        let _ = eng1.ingest_event(1, "nat-s1", session_probe_event("nat-s1", 13, 1013, .ToolCallStarted { call_id: "c1", tool: "Bash", input: .Some("{}") }))
+        let _ = eng1.ingest_event(1, "nat-s1", session_probe_event("nat-s1", 14, 1014, .ToolCallEnded { call_id: "c1", parts: [.Text { text: "ran" }], failed: false, exit_code: .Some(0) }))
+        eng1.note_transport_ack(14)
+
+        let .Some(b1) = eng1.peek_commit_batch(SessionCommitBatchOptions { flush_cursor: false, is_final: false, end: .None }) else {
+            fail ServerError.Assertion { detail: "S1: expected pending commit batch at 11-14" }
+        }
+        let ack1 = session_sqlite_apply_batch(db, b1)
+        if ack1.ok {
+            fail ServerError.Assertion { detail: "S1: expected SQLite trigger to abort commit" }
+        }
+        let out1 = eng1.apply_commit_ack(ack1)
+        if !(out1 is .RejectedRollback { frozen_cursor_seq: .Some(10), .. }) {
+            fail ServerError.Assertion { detail: "S1: expected RejectedRollback with frozen cursor 10" }
+        }
+        if eng1.fold is .Some(f1) && f1.can_flush_pre_prompt_cursor() {
+            fail ServerError.Assertion { detail: "S1: uncommitted_turn must block pre-prompt cursor flush" }
+        }
+        let s1_rb_cursor = db.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")?
+        let s1_rb_usage = db.query_i64("SELECT COUNT(*) FROM session_usage_delta WHERE session_id = 's1';")?
+        let s1_rb_entries = db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 's1';")?
+        if s1_rb_cursor != 10 || s1_rb_usage != 0 || s1_rb_entries != 2 {
+            fail ServerError.Assertion { detail: "S1: rollback leaked cursor=$s1_rb_cursor usage=$s1_rb_usage entries=$s1_rb_entries" }
+        }
+
+        // DB recovers -> drop trigger -> turn ends at 15 -> pending 11-14 + 15 commit atomically!
+        db.exec("DROP TRIGGER fail_s1_update;")?
+        let _ = eng1.ingest_event(1, "nat-s1", session_probe_event("nat-s1", 15, 1015, .TurnEnded {
+            end: SessionRunEnd.completed(),
+            input_id: .None,
+            input_ids: [],
+            fork_anchor: .None,
+            structured_output: .None,
+        }))
+        let .Some(b2) = eng1.peek_recovery_batch(true, .Some(SessionRunEnd.completed())) else {
+            fail ServerError.Assertion { detail: "S1: expected recovery commit batch" }
+        }
+        let ack2 = session_sqlite_apply_batch(db, b2)
+        if !ack2.ok {
+            fail ServerError.Assertion { detail: "S1: recovery SQLite commit failed" }
+        }
+        let out2 = eng1.apply_commit_ack(ack2)
+        if !(out2 is .Accepted { .. }) {
+            fail ServerError.Assertion { detail: "S1: expected Accepted on recovery ack" }
+        }
+        let s1_rec_cursor = db.query_i64("SELECT remote_seq FROM session WHERE id = 's1';")?
+        let s1_rec_usage_rows = db.query_i64("SELECT COUNT(*) FROM session_usage_delta WHERE session_id = 's1';")?
+        let s1_rec_tokens = db.query_i64("SELECT COALESCE(SUM(total_tokens), 0) FROM session_usage_delta WHERE session_id = 's1';")?
+        let s1_rec_entries = db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 's1';")?
+        if s1_rec_cursor != 15 || s1_rec_usage_rows != 1 || s1_rec_tokens != 600 || s1_rec_entries != 4 {
+            fail ServerError.Assertion { detail: "S1 recovery mismatch: cursor=$s1_rec_cursor usage=$s1_rec_usage_rows tokens=$s1_rec_tokens entries=$s1_rec_entries" }
+        }
+
+        // =========================================================================
+        // Scenario 2: commit 14 succeeds in SQLite, then commitAck is LOST ->
+        // reconnect replays batch/records -> idempotent dedupe: zero double tool call, zero double billing!
+        // =========================================================================
+        session_probe_seed_session(db, "s2", "nat-s2", "claude", 10)?
+        let eng2 = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "s2", native_id: "nat-s2", runtime: "claude", conn_gen: 1, instance_id: 20 },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: session_probe_caps(true, true, false),
+            model: "claude-opus-5",
+            scope: .Solo,
+            persisted_committed_seq: .Some(10),
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: 2000,
+        })
+        let _ = eng2.begin_turn(.Some("turn-s2"), .Some("run tool once"), 2001)
+        let _ = eng2.ingest_event(1, "nat-s2", session_probe_event("nat-s2", 11, 2011, .TextDelta { text: "Calling", message_id: .Some("m1") }))
+        let _ = eng2.ingest_event(1, "nat-s2", session_probe_event("nat-s2", 12, 2012, .ToolCallStarted { call_id: "tool-once", tool: "Read", input: .Some("{\"p\":\"a.ts\"}") }))
+        let _ = eng2.ingest_event(1, "nat-s2", session_probe_event("nat-s2", 13, 2013, .Usage {
+            tokens: .Some(SessionTokenTotals { input: 1000, output: 120, cache_read: .Some(200), cache_write: .None, reasoning: .None }),
+            total: .None,
+            cache_write_1h: .None,
+            context: .None,
+        }))
+        let _ = eng2.ingest_event(1, "nat-s2", session_probe_event("nat-s2", 14, 2014, .ToolCallEnded { call_id: "tool-once", parts: [.Text { text: "file-body" }], failed: false, exit_code: .Some(0) }))
+
+        let .Some(s2_b1) = eng2.peek_commit_batch(SessionCommitBatchOptions { flush_cursor: false, is_final: false, end: .None }) else {
+            fail ServerError.Assertion { detail: "S2: expected batch 14" }
+        }
+        let s2_ack_lost = session_sqlite_apply_batch(db, s2_b1)
+        if !s2_ack_lost.ok {
+            fail ServerError.Assertion { detail: "S2: initial commit failed" }
+        }
+        eng2.on_host_disconnect()
+
+        if eng2.rebind_connection(2) != .Ok {
+            fail ServerError.Assertion { detail: "S2: rebind failed" }
+        }
+        let .Some(s2_b2) = eng2.peek_commit_batch(SessionCommitBatchOptions { flush_cursor: false, is_final: false, end: .None }) else {
+            fail ServerError.Assertion { detail: "S2: expected replayed batch after lost ack" }
+        }
+        let s2_ack2 = session_sqlite_apply_batch(db, s2_b2)
+        if !s2_ack2.ok {
+            fail ServerError.Assertion { detail: "S2: idempotent replay commit failed" }
+        }
+        let _ = eng2.apply_commit_ack(s2_ack2)
+
+        let _ = eng2.ingest_event(2, "nat-s2", session_probe_event("nat-s2", 15, 2015, .Usage {
+            tokens: .Some(SessionTokenTotals { input: 1400, output: 180, cache_read: .Some(200), cache_write: .None, reasoning: .None }),
+            total: .None,
+            cache_write_1h: .None,
+            context: .None,
+        }))
+        let _ = eng2.ingest_event(2, "nat-s2", session_probe_event("nat-s2", 16, 2016, .TurnEnded {
+            end: SessionRunEnd.completed(),
+            input_id: .None,
+            input_ids: [],
+            fork_anchor: .None,
+            structured_output: .None,
+        }))
+        if eng2.peek_commit_batch(SessionCommitBatchOptions { flush_cursor: true, is_final: true, end: .Some(SessionRunEnd.completed()) }) is .Some(s2_b3) {
+            let a3 = session_sqlite_apply_batch(db, s2_b3)
+            let _ = eng2.apply_commit_ack(a3)
+        }
+
+        let s2_tool_rows = db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 's2' AND role = 'toolResult';")?
+        let s2_usage_rows = db.query_i64("SELECT COUNT(*) FROM session_usage_delta WHERE session_id = 's2';")?
+        let s2_tokens = db.query_i64("SELECT COALESCE(SUM(total_tokens), 0) FROM session_usage_delta WHERE session_id = 's2';")?
+        if s2_tool_rows != 1 || s2_usage_rows != 2 || s2_tokens != 1580 {
+            fail ServerError.Assertion { detail: "S2 dedupe failed: tools=$s2_tool_rows usage=$s2_usage_rows tokens=$s2_tokens" }
+        }
+
+        // =========================================================================
+        // Scenario 3: Host disconnect while daemon alive -> reconnect replays without respawning
+        // =========================================================================
+        let eng3 = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "s3", native_id: "nat-s3", runtime: "claude", conn_gen: 1, instance_id: 30 },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: session_probe_caps(true, true, false),
+            model: "claude-opus-5",
+            scope: .Solo,
+            persisted_committed_seq: .Some(10),
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: 3000,
+        })
+        let _ = eng3.begin_turn(.Some("turn-s3"), .None, 3001)
+        eng3.on_host_disconnect()
+        let plan3 = session_plan_recovery(SessionRecoveryInput {
+            daemon_alive: true,
+            ring_earliest_seq: 1,
+            ring_last_seq: 15,
+            persisted_remote_seq: .Some(10),
+            persisted_native_id: .Some("nat-s3"),
+            runtime_supports_resume: true,
+        })
+        let .ReattachLive { from_seq: s3_from, replay_events: s3_replay, respawn: s3_respawn } = plan3 else {
+            fail ServerError.Assertion { detail: "S3: expected ReattachLive plan" }
+        }
+        if s3_from != 10 || s3_replay != 5 || s3_respawn {
+            fail ServerError.Assertion { detail: "S3: unexpected reattach plan from=$s3_from replay=$s3_replay respawn=$s3_respawn" }
+        }
+        if eng3.rebind_connection(2) != .Ok {
+            fail ServerError.Assertion { detail: "S3: rebind failed" }
+        }
+        let _ = eng3.ingest_event(2, "nat-s3", session_probe_event("nat-s3", 10, 3010, .TextDelta { text: "old", message_id: .Some("m0") }))
+        let _ = eng3.ingest_event(2, "nat-s3", session_probe_event("nat-s3", 11, 3011, .TextDelta { text: "replayed", message_id: .Some("m1") }))
+        let _ = eng3.ingest_event(2, "nat-s3", session_probe_event("nat-s3", 12, 3012, .TurnEnded {
+            end: SessionRunEnd.completed(),
+            input_id: .None,
+            input_ids: [],
+            fork_anchor: .None,
+            structured_output: .None,
+        }))
+        if eng3.phase != .Idle {
+            fail ServerError.Assertion { detail: "S3: reattached turn did not complete to Idle" }
+        }
+
+        // =========================================================================
+        // Scenario 4: Daemon/agent crash -> explicit distinction between log recovery vs run resumption
+        // =========================================================================
+        let p4_resume = session_plan_recovery(SessionRecoveryInput {
+            daemon_alive: false,
+            ring_earliest_seq: 0,
+            ring_last_seq: 0,
+            persisted_remote_seq: .Some(10),
+            persisted_native_id: .Some("nat-s4"),
+            runtime_supports_resume: true,
+        })
+        let s4_resume = p4_resume is .ResumeRun { can_recover_log: true, can_resume_run: true, .. }
+        let p4_no_cap = session_plan_recovery(SessionRecoveryInput {
+            daemon_alive: false,
+            ring_earliest_seq: 0,
+            ring_last_seq: 0,
+            persisted_remote_seq: .Some(10),
+            persisted_native_id: .Some("nat-s4"),
+            runtime_supports_resume: false,
+        })
+        let s4_no_cap = p4_no_cap is .LogRecoveredInterrupted { can_recover_log: true, can_resume_run: false, .. }
+        let p4_no_id = session_plan_recovery(SessionRecoveryInput {
+            daemon_alive: false,
+            ring_earliest_seq: 0,
+            ring_last_seq: 0,
+            persisted_remote_seq: .Some(10),
+            persisted_native_id: .None,
+            runtime_supports_resume: true,
+        })
+        let s4_no_id = p4_no_id is .LogRecoveredInterrupted { can_recover_log: true, can_resume_run: false, .. }
+        if !s4_resume || !s4_no_cap || !s4_no_id {
+            fail ServerError.Assertion { detail: "S4: crash recovery classification failed" }
+        }
+
+        // =========================================================================
+        // Scenario 5: Evicted replay gap + stale conn_gen callback -> gap reported,
+        // stale callback cannot overwrite/release live instance (Postmortem 083 & 130)
+        // =========================================================================
+        let plan5 = session_plan_recovery(SessionRecoveryInput {
+            daemon_alive: true,
+            ring_earliest_seq: 50,
+            ring_last_seq: 80,
+            persisted_remote_seq: .Some(10),
+            persisted_native_id: .Some("nat-s5-live"),
+            runtime_supports_resume: true,
+        })
+        let s5_gap = plan5 is .ResyncAfterGap { after_seq: 10, earliest_seq: 50, last_seq: 80 }
+        if !s5_gap {
+            fail ServerError.Assertion { detail: "S5: expected ResyncAfterGap" }
+        }
+        let eng5 = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "s5", native_id: "nat-s5-live", runtime: "codex", conn_gen: 2, instance_id: 200 },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: session_probe_caps(true, true, false),
+            model: "gpt-5.4",
+            scope: .Solo,
+            persisted_committed_seq: .Some(50),
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: 5000,
+        })
+        let _ = eng5.begin_turn(.Some("turn-s5"), .None, 5001)
+        let _ = eng5.children.observe_event(session_probe_event("nat-s5-live", 51, 5002, .TaskStarted {
+            task_id: "c-gap",
+            task_type: "agent",
+            description: .Some("Subagent"),
+            child_session_id: .None,
+            model: .None,
+            background: true,
+            ambient: false,
+        }), "nat-s5-live")
+        let marked_gap = eng5.children.mark_truncation_all(.SessionGap, 5003)
+        if marked_gap != 1 {
+            fail ServerError.Assertion { detail: "S5: expected child to be marked with SessionGap" }
+        }
+
+        let stale_rejected: u64 = 0
+        if eng5.ingest_event(1, "nat-s5-live", session_probe_event("nat-s5-live", 52, 5004, .Exited { code: .Some(1), reason: .Some("stale") })) is .StaleOwner { .. } {
+            stale_rejected += 1
+        }
+        if eng5.apply_instance_release(1, "nat-s5-live", 100, 5005) is .StaleOwner { .. } {
+            stale_rejected += 1
+        }
+        if eng5.verify_after_reconcile(2, "nat-s5-live", "nat-s5-replaced") is .StaleOwner { .. } {
+            stale_rejected += 1
+        }
+        let stale_ack = SessionCommitAck {
+            conn_gen: 1,
+            session_id: "s5",
+            native_id: "nat-s5-live",
+            turn_id: "turn-s5",
+            batch_seq: 1,
+            ok: true,
+            committed_remote_seq: .Some(99),
+            committed_entry_seq: 99,
+            error: .None,
+        }
+        if eng5.apply_commit_ack(stale_ack) is .StaleOwner { .. } {
+            stale_rejected += 1
+        }
+        if stale_rejected != 4 || eng5.phase != .Running {
+            fail ServerError.Assertion { detail: "S5: stale callbacks mutated live instance (rejected=$stale_rejected)" }
+        }
+
+        // =========================================================================
+        // Scenario 6: Parent turn ends while background child active + late approval arrives ->
+        // standard background child preserved, no_terminal_event child converged, late approval rejected!
+        // =========================================================================
+        let eng6 = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "s6", native_id: "nat-s6", runtime: "codex", conn_gen: 1, instance_id: 60 },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: session_probe_caps(true, true, false),
+            model: "gpt-5.4",
+            scope: .Solo,
+            persisted_committed_seq: .None,
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: 6000,
+        })
+        let t6_1 = eng6.begin_turn(.Some("turn-6-1"), .Some("spawn bg"), 6001)
+        let _ = eng6.ingest_event(1, "nat-s6", session_probe_event("nat-s6", 1, 6002, .TaskStarted {
+            task_id: "bg-normal",
+            task_type: "agent",
+            description: .Some("Background reviewer"),
+            child_session_id: .Some("child-s6-1"),
+            model: .Some("gpt-5.4"),
+            background: true,
+            ambient: false,
+        }))
+        let _ = eng6.ingest_event(1, "nat-s6", session_probe_event("nat-s6", 2, 6003, .AppRequest {
+            request_id: "req-turn1",
+            kind: "approval",
+            summary: "Run deploy?",
+        }))
+        let _ = eng6.ingest_event(1, "nat-s6", session_probe_event("nat-s6", 3, 6004, .TextDelta { text: "Parent done.", message_id: .Some("m1") }))
+        let _ = eng6.ingest_event(1, "nat-s6", session_probe_event("nat-s6", 4, 6005, .TurnEnded {
+            end: SessionRunEnd.completed(),
+            input_id: .None,
+            input_ids: [],
+            fork_anchor: .None,
+            structured_output: .None,
+        }))
+
+        let bg_views_after_turn = eng6.children.snapshot_views()
+        let bg_still_running = bg_views_after_turn.len() == 1 && bg_views_after_turn[0].status == .Running
+        let late_idle_verdict = eng6.resolve_approval("s6", t6_1, "req-turn1")
+        let late_rejected_1 = late_idle_verdict is .StaleApproval { .. }
+
+        let t6_2 = eng6.begin_turn(.Some("turn-6-2"), .Some("next turn"), 6010)
+        let _ = eng6.ingest_event(1, "nat-s6", session_probe_event("nat-s6", 5, 6011, .AppRequest {
+            request_id: "req-turn2",
+            kind: "approval",
+            summary: "Run test?",
+        }))
+        let late_next_turn_verdict = eng6.resolve_approval("s6", t6_1, "req-turn1")
+        let late_rejected_2 = late_next_turn_verdict is .StaleApproval { .. }
+        let valid_t2_verdict = eng6.resolve_approval("s6", t6_2, "req-turn2")
+        let valid_t2_ok = valid_t2_verdict is .Accepted { .. }
+
+        let _ = eng6.ingest_event(1, "nat-s6", session_probe_event("child-s6-1", 6, 6012, .TextDelta { text: "Post-parent finding", message_id: .None }))
+        // Verify derived child text NEVER polluted active parent turn-6-2's streaming assistant message or root seq!
+        let parent_polluted = match eng6.fold {
+            .Some(f6) => f6.streaming() is .Some(_) || f6.last_seen_seq == .Some(6),
+            .None => false,
+        }
+        if parent_polluted {
+            fail ServerError.Assertion { detail: "S6: derived child text polluted parent turn-6-2 transcript" }
+        }
+        let _ = eng6.ingest_event(1, "nat-s6", session_probe_event("nat-s6", 7, 6013, .TaskEnded {
+            task_id: "bg-normal",
+            status: "completed",
+            output: .Some("All checks green"),
+            summary: .Some("Done"),
+        }))
+        let bg_final = eng6.children.snapshot_views()
+        let bg_completed_cleanly = bg_final.len() == 1 && bg_final[0].status == .Completed
+
+        let eng6_ag = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "s6-ag", native_id: "nat-ag", runtime: "antigravity", conn_gen: 1, instance_id: 61 },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: session_probe_caps(false, true, true),
+            model: "gemini-2.5",
+            scope: .Solo,
+            persisted_committed_seq: .None,
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: 6100,
+        })
+        let _ = eng6_ag.begin_turn(.Some("turn-ag-1"), .Some("spawn ag subagent"), 6101)
+        let _ = eng6_ag.ingest_event(1, "nat-ag", session_probe_event("nat-ag", 1, 6102, .TaskStarted {
+            task_id: "ag-sub-1",
+            task_type: "agent",
+            description: .Some("AG subagent"),
+            child_session_id: .None,
+            model: .None,
+            background: true,
+            ambient: false,
+        }))
+        let _ = eng6_ag.ingest_event(1, "nat-ag", session_probe_event("nat-ag", 2, 6103, .TurnEnded {
+            end: SessionRunEnd.completed(),
+            input_id: .None,
+            input_ids: [],
+            fork_anchor: .None,
+            structured_output: .None,
+        }))
+        let ag_views = eng6_ag.children.snapshot_views()
+        let ag_converged = ag_views.len() == 1 && ag_views[0].status == .Completed && !eng6_ag.children.has_active_work()
+
+        if !bg_still_running || !bg_completed_cleanly || !ag_converged || !late_rejected_1 || !late_rejected_2 || !valid_t2_ok {
+            fail ServerError.Assertion { detail: "S6 failed: bg=$bg_still_running/$bg_completed_cleanly ag=$ag_converged late=$late_rejected_1/$late_rejected_2 t2=$valid_t2_ok" }
+        }
+
+        SessionProbeReport {
+            s1_rollback_cursor: s1_rb_cursor,
+            s1_recovered_cursor: s1_rec_cursor,
+            s1_recovered_usage_rows: s1_rec_usage_rows,
+            s1_recovered_total_tokens: s1_rec_tokens,
+            s2_tool_result_rows: s2_tool_rows,
+            s2_usage_rows: s2_usage_rows,
+            s2_total_tokens: s2_tokens,
+            s3_reattach_replay_events: s3_replay,
+            s3_respawned: s3_respawn,
+            s4_resume_when_capable: s4_resume,
+            s4_interrupted_when_no_resume: s4_no_cap,
+            s4_interrupted_when_no_native_id: s4_no_id,
+            s5_gap_detected: s5_gap,
+            s5_stale_callbacks_rejected: stale_rejected,
+            s6_bg_child_preserved: bg_still_running && bg_completed_cleanly,
+            s6_no_terminal_converged: ag_converged,
+            s6_late_approval_rejected: late_rejected_1 && late_rejected_2 && valid_t2_ok,
+        }
+    } catch {
+        err => {
+            db.close_quiet()
+            fail err
+        },
+    }
+    db.close()?
+    res
+}

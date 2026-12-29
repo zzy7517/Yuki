@@ -1,0 +1,517 @@
+namespace yuki_server
+
+/// Maximum command cache entries per host (`connections.ts` 128-entry bounded LRU).
+pub const SESSION_COMMAND_CACHE_MAX: u64 = 128
+/// Maximum slash commands accepted from a single runtime frame (`commands.ts`).
+pub const SESSION_MAX_COMMANDS_PER_FRAME: u64 = 512
+
+/// Context scope of a session (`contexts.ts`).
+@derive(Copy, Eq)
+pub enum SessionContextScope {
+    Solo
+    ProjectShared
+    Task
+    Naming
+}
+
+/// Reason a context window reading is unavailable or invalidated (`context.ts`).
+@derive(Copy, Eq)
+pub enum SessionContextReason {
+    Valid
+    Missing
+    Compacted
+    ModelChanged
+    Inconsistent
+    NativeSession
+}
+
+/// Persisted context window reading saved on the session row (`context.ts` `ContextSaved`).
+@derive(Eq)
+pub struct SessionContextSaved {
+    pub model: str
+    pub used: Option<i64>
+    pub window: Option<i64>
+    pub observed_at_ms: i64
+    pub compacted_at_ms: Option<i64>
+    pub reason: SessionContextReason
+}
+
+/// Executable slash command advertised by a runtime (`commands.ts` `CommandEntry`).
+@derive(Eq)
+pub struct SessionCommandEntry {
+    pub name: str
+    pub description: Option<str>
+    pub argument_hint: Option<str>
+    pub source: Option<str>
+}
+
+/// Filters display labels (containing whitespace) so only valid CLI model IDs are passed to `--model`
+/// (`model-id.ts` `modelAskedFor`).
+pub fn session_model_asked_for(value: Option<str>) -> Option<str> {
+    let .Some(raw) = value else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            return .None
+        }
+    }
+    .Some(trimmed)
+}
+
+/// Extracts `<modelId>` from `"<runtime>:<modelId>"` (`model-id.ts` `modelIdOf`).
+pub fn session_model_id_of(model: Option<str>) -> Option<str> {
+    let .Some(m) = model else { return .None }
+    let found: Option<u64> = try {
+        .Some(m.find(":")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match found {
+        .Some(cut) if cut > 0 => .Some(m[(cut + 1)..m.len()].clone()),
+        _ => .Some(m.clone()),
+    }
+}
+
+/// Chooses the CLI model ID for launch: prefers valid stored ID, falling back to agent's configured ID
+/// (`model-id.ts` `modelForLaunch`).
+pub fn session_model_for_launch(stored: Option<str>, agent_model: Option<str>) -> Option<str> {
+    match session_model_asked_for(stored) {
+        .Some(id) => .Some(id),
+        .None => session_model_asked_for(session_model_id_of(agent_model)),
+    }
+}
+
+/// Cleans a slash command name: trims, rejects embedded CR/LF, strips leading `/` (`commands.ts`).
+pub fn session_clean_command_name(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '\r' || b == '\n' {
+            return .None
+        }
+    }
+    let start: u64 = 0
+    while start < trimmed.len() && trimmed.byte(start) == '/' {
+        start += 1
+    }
+    if start >= trimmed.len() {
+        return .None
+    }
+    .Some(trimmed[start..trimmed.len()].clone())
+}
+
+/// Structured frame input for root-session native title extraction (`title.ts`).
+@derive(Eq)
+pub struct SessionTitleFrame {
+    pub runtime: str
+    pub root_session_id: str
+    pub frame_session_id: str
+    pub frame_type: str
+    pub title: Option<str>
+    pub is_root_path: bool
+}
+
+/// Extracts root-session native title only; ignores subagent paths and foreign Codex child threads (`title.ts`).
+pub fn session_extract_title(frame: SessionTitleFrame) -> Option<str> {
+    if !frame.is_root_path || frame.frame_session_id != frame.root_session_id {
+        return .None
+    }
+    let .Some(raw_title) = frame.title else { return .None }
+    let trimmed = raw_title.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let valid_frame = if frame.runtime == "claude" {
+        frame.frame_type == "session_title_changed"
+    } else if frame.runtime == "codex" {
+        frame.frame_type == "thread/name/updated"
+            || frame.frame_type == "thread/resume"
+            || frame.frame_type == "thread/start"
+            || frame.frame_type == "thread/started"
+    } else {
+        frame.frame_type == "session_info_update"
+    }
+    if !valid_frame {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+/// Structured scope/role policy input for host tool mounting (`contexts.ts`).
+@derive(Copy, Eq)
+pub struct SessionToolPolicyInput {
+    pub scope: SessionContextScope
+    pub is_leader: bool
+    pub is_bug_review: bool
+}
+
+/// Determines whether host tools may be mounted for the given session scope & role (`contexts.ts`).
+/// Naming/memory-consolidation sessions never mount host tools.
+pub fn session_context_allows_host_tools(policy: SessionToolPolicyInput) -> bool {
+    match policy.scope {
+        .Naming => false,
+        .Task => !policy.is_bug_review,
+        .Solo | .ProjectShared => !policy.is_leader && !policy.is_bug_review,
+    }
+}
+
+priv fn same_dir_set(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for dir in a {
+        let found = for other in b {
+            if dir == other {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Structured inputs deciding whether an open session must be released & reopened (`turns.ts` `open`).
+@derive(Eq)
+pub struct SessionReopenCheck {
+    pub open_model_override: Option<str>
+    pub asked_model_override: Option<str>
+    pub open_leader: bool
+    pub asked_leader: bool
+    pub open_profile_id: Option<str>
+    pub asked_profile_id: Option<str>
+    pub open_dirs: Vec<str>
+    pub asked_dirs: Vec<str>
+    pub open_rust_sig: str
+    pub asked_rust_sig: str
+    pub open_draining: bool
+    pub is_idle: bool
+}
+
+/// Determines whether an already-open session must be released & reopened (`turns.ts` `open`).
+pub fn session_context_needs_reopen(check: SessionReopenCheck) -> bool {
+    if check.open_model_override != check.asked_model_override {
+        return true
+    }
+    if check.open_leader != check.asked_leader {
+        return true
+    }
+    if check.open_profile_id != check.asked_profile_id {
+        return true
+    }
+    if !same_dir_set(check.open_dirs.view_of(), check.asked_dirs.view_of()) {
+        return true
+    }
+    if check.open_rust_sig != check.asked_rust_sig {
+        return true
+    }
+    check.open_draining && check.is_idle
+}
+
+/// Restores a persisted context window reading for `model`, invalidating with `.ModelChanged`
+/// when the model changed while preserving `compacted_at_ms` (`context.ts` `restored`).
+pub fn session_context_restore(
+    saved: Option<SessionContextSaved>,
+    model: str,
+    now_ms: i64,
+) -> SessionContextSaved {
+    let .Some(prev) = saved else {
+        return SessionContextSaved {
+            model: model.clone(),
+            used: .None,
+            window: .None,
+            observed_at_ms: now_ms,
+            compacted_at_ms: .None,
+            reason: .Missing,
+        }
+    }
+    if prev.model != model {
+        return SessionContextSaved {
+            model: model.clone(),
+            used: .None,
+            window: .None,
+            observed_at_ms: now_ms,
+            compacted_at_ms: prev.compacted_at_ms,
+            reason: .ModelChanged,
+        }
+    }
+    prev.clone()
+}
+
+priv fn round_percent_i64(used: i64, window: i64) -> i64 {
+    if window <= 0 {
+        return 0
+    }
+    (used * 100 + window / 2) / window
+}
+
+/// Per-session context reading, invalidation, commands, and title state machine.
+pub struct SessionContextState {
+    pub session_id: str
+    pub runtime: str
+    pub scope: SessionContextScope
+    pub reading: SessionContextSaved
+    pub active_run_id: Option<str>
+    pub live_observation: bool
+    pub latest_report_at_ms: i64
+    pub run_model: Option<str>
+    pub title: Option<str>
+    pub commands: Option<Vec<SessionCommandEntry>>
+    pub dirty_for_save: bool
+}
+
+pub fn SessionContextState.new(
+    session_id: str,
+    runtime: str,
+    scope: SessionContextScope,
+    model: str,
+    saved: Option<SessionContextSaved>,
+    now_ms: i64,
+) -> SessionContextState {
+    let restored = session_context_restore(saved, model, now_ms)
+    let latest = if restored.reason == .Missing { 0 } else { restored.observed_at_ms }
+    SessionContextState {
+        session_id: session_id.clone(),
+        runtime: runtime.clone(),
+        scope,
+        reading: move restored,
+        active_run_id: .None,
+        live_observation: false,
+        latest_report_at_ms: latest,
+        run_model: .None,
+        title: .None,
+        commands: .None,
+        dirty_for_save: false,
+    }
+}
+
+pub fn SessionContextState.start_run(mut ctx: SessionContextState, run_id: str) {
+    ctx.active_run_id = .Some(run_id.clone())
+    ctx.run_model = .None
+    ctx.live_observation = false
+}
+
+pub fn SessionContextState.end_run(mut ctx: SessionContextState) -> Option<SessionContextSaved> {
+    if ctx.active_run_id is .None {
+        return .None
+    }
+    ctx.active_run_id = .None
+    ctx.live_observation = false
+    if ctx.dirty_for_save {
+        ctx.dirty_for_save = false
+        return .Some(ctx.reading.clone())
+    }
+    .None
+}
+
+/// Records a context sample during an active run (`context.ts` `sample`).
+/// Validates bounds (`used >= 0`, `window > 0`, `used <= window`) and preserves existing
+/// `.Valid` / `.Compacted` / `.ModelChanged` / `.NativeSession` readings against partial/empty samples.
+pub fn SessionContextState.sample(mut ctx: SessionContextState, sample_opt: Option<SessionContextSample>, at_ms: i64) {
+    if ctx.active_run_id is .None || at_ms < ctx.latest_report_at_ms {
+        return
+    }
+    let .Some(s) = sample_opt else { return }
+    if ctx.runtime == "claude" {
+        let toks = s.tokens ?? 0
+        if toks == 0 {
+            return
+        }
+    }
+    let used: Option<i64> = if ctx.runtime == "codex" && s.context_window is .None {
+        .None
+    } else {
+        s.tokens
+    }
+    let window = s.context_window
+    let out_of_bounds = match (used, window) {
+        (.Some(u), _) if u < 0 => true,
+        (_, .Some(w)) if w <= 0 => true,
+        (.Some(u), .Some(w)) if u > w => true,
+        _ => false,
+    }
+    let pct_mismatch = match (s.percent, used, window) {
+        (.Some(pct), .Some(u), .Some(w)) if w > 0 => pct != round_percent_i64(u, w),
+        _ => false,
+    }
+    let inconsistent = out_of_bounds || pct_mismatch
+    let model = ctx.reading.model.clone()
+    if ctx.run_model is .Some(rm) && rm != model {
+        return
+    }
+    ctx.latest_report_at_ms = at_ms
+    ctx.run_model = .Some(model.clone())
+
+    // An empty/partial report carries no replacement for a compatible valid observation (`context.ts:448`).
+    if !inconsistent
+        && ctx.reading.reason == .Valid
+        && ctx.reading.model == model
+        && (used is .None || window is .None)
+        && (used is .None || used == ctx.reading.used)
+        && (window is .None || window == ctx.reading.window)
+    {
+        return
+    }
+
+    let reason: SessionContextReason = if inconsistent {
+        .Inconsistent
+    } else if used is .None || window is .None {
+        .Missing
+    } else {
+        .Valid
+    }
+
+    // Do not overwrite boundary invalidations (`.Compacted`, `.ModelChanged`, `.NativeSession`) with `.Missing`.
+    if reason == .Missing
+        && (ctx.reading.reason == .Compacted
+            || ctx.reading.reason == .ModelChanged
+            || ctx.reading.reason == .NativeSession)
+    {
+        return
+    }
+
+    ctx.reading = SessionContextSaved {
+        model,
+        used: if reason == .Valid { used } else { .None },
+        window: if reason == .Valid { window } else { .None },
+        observed_at_ms: at_ms,
+        compacted_at_ms: ctx.reading.compacted_at_ms,
+        reason,
+    }
+    ctx.live_observation = true
+    ctx.dirty_for_save = true
+}
+
+/// Immediately invalidates context reading on compaction (`context.ts` `compacted`).
+pub fn SessionContextState.compacted(mut ctx: SessionContextState, at_ms: i64, completed: bool) -> Option<SessionContextSaved> {
+    if ctx.active_run_id is .None || at_ms < ctx.latest_report_at_ms {
+        return .None
+    }
+    ctx.latest_report_at_ms = at_ms
+    let compacted_at: Option<i64> = if completed { .Some(at_ms) } else { ctx.reading.compacted_at_ms }
+    ctx.reading = SessionContextSaved {
+        model: ctx.reading.model.clone(),
+        used: .None,
+        window: .None,
+        observed_at_ms: at_ms,
+        compacted_at_ms: compacted_at,
+        reason: .Compacted,
+    }
+    ctx.dirty_for_save = false
+    .Some(ctx.reading.clone())
+}
+
+/// Immediately invalidates context reading on model switch (`context.ts` `remodel`).
+pub fn SessionContextState.remodel(mut ctx: SessionContextState, new_model: str, at_ms: i64) -> SessionContextSaved {
+    ctx.latest_report_at_ms = if at_ms > ctx.latest_report_at_ms { at_ms } else { ctx.latest_report_at_ms }
+    ctx.run_model = .Some(new_model.clone())
+    ctx.reading = SessionContextSaved {
+        model: new_model.clone(),
+        used: .None,
+        window: .None,
+        observed_at_ms: at_ms,
+        compacted_at_ms: ctx.reading.compacted_at_ms,
+        reason: .ModelChanged,
+    }
+    ctx.dirty_for_save = false
+    ctx.reading.clone()
+}
+
+/// Updates live session executable commands (distinguishing explicit `[]` from unknown `.None`).
+pub fn SessionContextState.set_commands(mut ctx: SessionContextState, raw_names: [str]) {
+    let cleaned: Vec<SessionCommandEntry> = []
+    for raw in raw_names {
+        if cleaned.len() >= SESSION_MAX_COMMANDS_PER_FRAME {
+            break
+        }
+        if session_clean_command_name(raw) is .Some(name) {
+            cleaned.push(SessionCommandEntry {
+                name,
+                description: .None,
+                argument_hint: .None,
+                source: .Some("command"),
+            })
+        }
+    }
+    if !raw_names.is_empty() && cleaned.is_empty() {
+        // Non-empty array with zero parseable entries is unknown, not explicit empty.
+        return
+    }
+    ctx.commands = .Some(move cleaned)
+}
+
+/// Bounded 128-entry LRU command cache isolated by `(machine_id, runtime, cwd)` (`connections.ts`).
+pub struct SessionCommandCache {
+    pub max_entries: u64
+    priv order: Vec<str>
+    priv entries: Map<str, Vec<SessionCommandEntry>>
+}
+
+pub fn SessionCommandCache.new() -> SessionCommandCache {
+    SessionCommandCache {
+        max_entries: SESSION_COMMAND_CACHE_MAX,
+        order: [],
+        entries: Map.new(),
+    }
+}
+
+priv fn command_cache_key(machine_id: str, runtime: str, cwd: str) -> str {
+    "$machine_id\0$runtime\0$cwd"
+}
+
+pub fn SessionCommandCache.put(
+    mut cache: SessionCommandCache,
+    machine_id: str,
+    runtime: str,
+    cwd: str,
+    commands: [SessionCommandEntry],
+) {
+    let key = command_cache_key(machine_id, runtime, cwd)
+    let copy: Vec<SessionCommandEntry> = []
+    for c in commands {
+        copy.push(c.clone())
+    }
+    let next_order: Vec<str> = []
+    for k in cache.order {
+        if k != key {
+            next_order.push(k.clone())
+        }
+    }
+    next_order.push(key.clone())
+    cache.order = move next_order
+    cache.entries.insert(key, move copy)
+    while cache.order.len() > cache.max_entries {
+        let oldest = cache.order[0].clone()
+        let trimmed: Vec<str> = []
+        for i in 1..cache.order.len() {
+            trimmed.push(cache.order[i].clone())
+        }
+        cache.order = move trimmed
+        let _ = cache.entries.remove(oldest)
+    }
+}
+
+pub fn SessionCommandCache.get(
+    cache: SessionCommandCache,
+    machine_id: str,
+    runtime: str,
+    cwd: str,
+) -> Option<Vec<SessionCommandEntry>> {
+    let key = command_cache_key(machine_id, runtime, cwd)
+    let .Some(found) = cache.entries.get_view(key) else { return .None }
+    let copy: Vec<SessionCommandEntry> = []
+    for c in found {
+        copy.push(c.clone())
+    }
+    .Some(move copy)
+}

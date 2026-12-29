@@ -1,0 +1,1513 @@
+namespace yuki_server
+
+/// Maximum subagent steps retained inside a single root tool result (`fold.ts` `MAX_CHILD_STEPS`).
+pub const FOLD_MAX_CHILD_STEPS: u64 = 200
+/// Maximum characters retained per child step output (`fold.ts` `MAX_CHILD_OUTPUT`).
+pub const FOLD_MAX_CHILD_OUTPUT: u64 = 4000
+
+/// Result of stepping a cumulative usage counter (`usage/counters.ts` & `native/core/usage.blood`).
+@derive(Copy, Eq)
+pub struct FoldUsageStep {
+    pub usage: SessionUsageCounts
+    pub reset: bool
+    pub aligned: bool
+}
+
+/// Options controlling a peeked commit batch (avoids transposable boolean flags).
+@derive(Eq)
+pub struct SessionCommitBatchOptions {
+    pub flush_cursor: bool
+    pub is_final: bool
+    pub end: Option<SessionRunEnd>
+}
+
+/// Outcome of feeding one sequenced event into `Fold`.
+@derive(Copy, Eq)
+pub enum FoldSeeResult {
+    Applied
+    IgnoredSkipped
+    IgnoredDuplicate
+    IgnoredOutOfOrder
+}
+
+priv fn nonneg_i64(n: i64) -> i64 {
+    if n <= 0 { 0 } else { n }
+}
+
+priv fn has_whitespace_or_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mcp_identifier(v: std.json.Value) -> Option<str> {
+    let .Some(raw) = v.as_str() else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || has_whitespace_or_control(trimmed) {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+priv fn wrap_input_string_json(raw: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    buf.push_str("{\"input\":")
+    std.json.push_str(mut buf, raw)
+    buf.push_byte('}')
+    buf.into_str_lossy()
+}
+
+/// Parses tool call input as a canonical JSON object string, wrapping non-object text as
+/// `{"input": "..."}` (`tool-content.ts` `argumentsOf`).
+pub fn session_arguments_json(input: Option<str>) -> str {
+    let .Some(raw) = input else { return "{}" }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(val) => {
+            if val.is_object() {
+                val.encode()
+            } else {
+                wrap_input_string_json(raw)
+            }
+        },
+        .None => wrap_input_string_json(raw),
+    }
+}
+
+priv fn unwrap_mcp_args(val: std.json.Value) -> str {
+    if val.is_null() {
+        return "{}"
+    }
+    if val.is_object() {
+        return val.encode()
+    }
+    if val.as_str() is .Some(s) {
+        return session_arguments_json(.Some(s))
+    }
+    let encoded = val.encode()
+    "{\"input\":$encoded}"
+}
+
+/// Normalizes Antigravity `call_mcp_tool({ ServerName, ToolName, Arguments })` into
+/// `mcp__<ServerName>__<ToolName>` with unwrapped arguments (`tool-content.ts` `normalizeToolCall`).
+/// Non-Antigravity runtimes and malformed wrappers stay unchanged.
+pub fn session_normalize_tool_call(runtime: str, tool: str, args_json: str) -> (str, str) {
+    if runtime != "antigravity" || tool != "call_mcp_tool" {
+        return (tool.clone(), args_json.clone())
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(args_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(obj) = parsed else { return (tool.clone(), args_json.clone()) }
+    if !obj.is_object() {
+        return (tool.clone(), args_json.clone())
+    }
+    let server_val: Option<std.json.Value> = match obj.get_view("ServerName") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => match obj.get_view("serverName") {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        },
+    }
+    let target_val: Option<std.json.Value> = match obj.get_view("ToolName") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => match obj.get_view("toolName") {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        },
+    }
+    let .Some(sv) = server_val else { return (tool.clone(), args_json.clone()) }
+    let .Some(tv) = target_val else { return (tool.clone(), args_json.clone()) }
+    let .Some(server) = mcp_identifier(sv) else { return (tool.clone(), args_json.clone()) }
+    let .Some(target) = mcp_identifier(tv) else { return (tool.clone(), args_json.clone()) }
+    let raw_args: Option<std.json.Value> = match obj.get_view("Arguments") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => match obj.get_view("arguments") {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        },
+    }
+    let unwrapped = match raw_args {
+        .Some(v) => unwrap_mcp_args(v),
+        .None => "{}",
+    }
+    ("mcp__${server}__${target}", unwrapped)
+}
+
+/// Converts tool output parts into normalized transcript content blocks (`tool-content.ts` `resultContent`).
+pub fn session_result_content(parts: [SessionToolOutputPart]) -> Vec<SessionContentBlock> {
+    let out: Vec<SessionContentBlock> = []
+    for part in parts {
+        match part {
+            .Text { text } => out.push(.Text { text: text.clone() }),
+            .Image { media_type, data } => out.push(.Image { mime_type: media_type.clone(), data: data.clone() }),
+            .Other { json } => out.push(.Text { text: json.clone() }),
+        }
+    }
+    out
+}
+
+/// Exact cumulative usage counter diff matching `native/core/usage.blood` (`usage_between`)
+/// and `apps/host/src/usage/counters.ts` (`stepUsageCounter`):
+/// - `unknown_before && previous is .None` aligns baseline with zero charge.
+/// - Only input or output decrease triggers a counter reset (cache dips are never resets).
+/// - OAR counts cache_read + cache_write inside input; non-cache input subtracts both.
+pub fn session_step_usage_counter(
+    previous: Option<SessionTokenTotals>,
+    after: SessionTokenTotals,
+    unknown_before: bool,
+) -> FoldUsageStep {
+    if unknown_before && previous is .None {
+        return FoldUsageStep {
+            usage: SessionUsageCounts.zero(),
+            reset: false,
+            aligned: true,
+        }
+    }
+    let reset = match previous {
+        .Some(prev) => after.input < prev.input || after.output < prev.output,
+        .None => false,
+    }
+    let use_prev = previous is .Some(_) && !reset
+    let base_in = if use_prev {
+        match previous { .Some(p) => p.input, .None => 0 }
+    } else {
+        0
+    }
+    let base_out = if use_prev {
+        match previous { .Some(p) => p.output, .None => 0 }
+    } else {
+        0
+    }
+    let base_read = if use_prev {
+        match previous { .Some(p) => p.cache_read ?? 0, .None => 0 }
+    } else {
+        0
+    }
+    let base_write = if use_prev {
+        match previous { .Some(p) => p.cache_write ?? 0, .None => 0 }
+    } else {
+        0
+    }
+    let base_reasoning = if use_prev {
+        match previous { .Some(p) => p.reasoning ?? 0, .None => 0 }
+    } else {
+        0
+    }
+    let grew_in = nonneg_i64(after.input - base_in)
+    let cache_read = nonneg_i64((after.cache_read ?? 0) - base_read)
+    let cache_write = nonneg_i64((after.cache_write ?? 0) - base_write)
+    let input = nonneg_i64(grew_in - cache_read - cache_write)
+    let output = nonneg_i64(after.output - base_out)
+    let reasoning: Option<i64> = match after.reasoning {
+        .Some(r) => .Some(nonneg_i64(r - base_reasoning)),
+        .None => .None,
+    }
+    let total_tokens = input + output + cache_read + cache_write
+    FoldUsageStep {
+        usage: SessionUsageCounts {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            reasoning,
+            total_tokens,
+        },
+        reset,
+        aligned: false,
+    }
+}
+
+priv fn merge_totals(prev: Option<SessionTokenTotals>, after: SessionTokenTotals, replace: bool) -> SessionTokenTotals {
+    if replace {
+        return after
+    }
+    match prev {
+        .None => after,
+        .Some(p) => SessionTokenTotals {
+            input: after.input,
+            output: after.output,
+            cache_read: match after.cache_read { .Some(v) => .Some(v), .None => p.cache_read },
+            cache_write: match after.cache_write { .Some(v) => .Some(v), .None => p.cache_write },
+            reasoning: match after.reasoning { .Some(v) => .Some(v), .None => p.reasoning },
+        },
+    }
+}
+
+/// Claude Code background-notification prompt gate (`prompt-events.ts`).
+/// Suppresses intervening notification output/end while a newly queued prompt awaits activation.
+pub struct SessionPromptFilter {
+    pub runtime: str
+    pub root_session_id: str
+    pub waiting_input_id: Option<str>
+}
+
+pub fn SessionPromptFilter.new(runtime: str, root_session_id: str) -> SessionPromptFilter {
+    SessionPromptFilter {
+        runtime: runtime.clone(),
+        root_session_id: root_session_id.clone(),
+        waiting_input_id: .None,
+    }
+}
+
+/// Filters one event for the root session. Returns `.None` when suppressed (notification chatter
+/// before queued input activates), or `.Some(event)` (possibly synthesized `TurnEnded` on `InputDropped`).
+pub fn SessionPromptFilter.filter(mut pf: SessionPromptFilter, event: SessionEvent) -> Option<SessionEvent> {
+    if pf.runtime != "claude" || event.session_id != pf.root_session_id || !event.agent_path.is_empty() {
+        return .Some(event.clone())
+    }
+    if event.kind is .InputQueued { input_id } {
+        if pf.waiting_input_id is .None {
+            pf.waiting_input_id = .Some(input_id.clone())
+        }
+        return .Some(event.clone())
+    }
+    let .Some(waiting) = pf.waiting_input_id.clone() else { return .Some(event.clone()) }
+
+    match event.kind {
+        .InputDropped { input_id, reason, failure, message } => {
+            if input_id == waiting {
+                pf.waiting_input_id = .None
+                let end = if reason == "turn_interrupted" {
+                    SessionRunEnd.aborted()
+                } else {
+                    let msg = match message {
+                        .Some(m) => m.clone(),
+                        .None => "Claude Code refused the queued input.",
+                    }
+                    let f = match failure {
+                        .Some(fl) => fl.clone(),
+                        .None => "unknown",
+                    }
+                    SessionRunEnd.failed(msg, .Some(f), .None)
+                }
+                return .Some(SessionEvent {
+                    session_id: event.session_id.clone(),
+                    agent_path: event.agent_path.clone(),
+                    span_id: event.span_id.clone(),
+                    seq: event.seq,
+                    received_at_ms: event.received_at_ms,
+                    kind: .TurnEnded {
+                        end,
+                        input_id: .Some(waiting),
+                        input_ids: [],
+                        fork_anchor: .None,
+                        structured_output: .None,
+                    },
+                })
+            }
+            .None
+        },
+        .Exited { .. } => {
+            pf.waiting_input_id = .None
+            .Some(event.clone())
+        },
+        .TurnActive { input_id } => {
+            if input_id is .Some(id) && id == waiting {
+                pf.waiting_input_id = .None
+                return .Some(event.clone())
+            }
+            .None
+        },
+        .TurnEnded { input_id, input_ids, .. } => {
+            let matched = if input_id is .Some(id) && id == waiting {
+                true
+            } else {
+                for id in input_ids {
+                    if id == waiting {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            if matched {
+                pf.waiting_input_id = .None
+                return .Some(event.clone())
+            }
+            .None
+        },
+        .TaskStarted { .. }
+        | .TaskUpdated { .. }
+        | .TaskEnded { .. }
+        | .AppRequest { .. }
+        | .AppRequestCancelled { .. }
+        | .AppAnswered { .. }
+        | .GoalChanged { .. }
+        | .ModelChanged { .. }
+        | .InputQueued { .. } => .Some(event.clone()),
+        _ => .None,
+    }
+}
+
+priv struct FoldOpenMessage {
+    open_id: u64
+    message: SessionMessage
+    native_id: Option<str>
+}
+
+priv struct FoldPendingCall {
+    raw_name: str
+    name: str
+    children: Vec<SessionChildFoldStep>
+}
+
+@derive(Copy)
+priv struct FoldBilledAcc {
+    input: i64
+    output: i64
+    cache_read: i64
+    cache_write: i64
+    reasoning: i64
+}
+
+priv fn FoldBilledAcc.zero() -> FoldBilledAcc {
+    FoldBilledAcc { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 }
+}
+
+priv fn FoldBilledAcc.add(mut acc: FoldBilledAcc, u: SessionUsageCounts) {
+    acc.input += u.input
+    acc.output += u.output
+    acc.cache_read += u.cache_read
+    acc.cache_write += u.cache_write
+    acc.reasoning += u.reasoning ?? 0
+}
+
+priv struct FoldInFlightBatch {
+    batch_seq: u64
+    row_count: u64
+    delta_count: u64
+    extra_count: u64
+    commit_cursor_seq: Option<i64>
+    staged_baseline: Option<SessionChargedBaseline>
+}
+
+priv fn format_path_key(path: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    for i in 0..path.len() {
+        if i > 0 {
+            b.push_byte(',')
+        }
+        std.json.push_str(mut b, path[i])
+    }
+    b.push_byte(']')
+    b.into_str_lossy()
+}
+
+priv fn truncate_str_chars(s: str, max_bytes: u64) -> (str, bool) {
+    if s.len() <= max_bytes {
+        return (s.clone(), false)
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    (s[0..cut].clone(), true)
+}
+
+/// Native Blood event folder (`fold.ts` + Peek-then-Ack Contract A.5 + Postmortem 130).
+/// Accumulates streaming messages, tool calls, subagent steps, and usage deltas monotonically,
+/// retaining uncommitted rows/deltas until SQLite returns a matching `SessionCommitAck(ok=true)`.
+pub struct Fold {
+    pub turn_id: str
+    pub runtime: str
+    pub model: str
+    pub skip_before_seq: Option<i64>
+    pub last_seen_seq: Option<i64>
+    pub before_open_seq: Option<i64>
+    pub committed_seq: Option<i64>
+    pub uncommitted_turn: bool
+    pub cursor_permanently_frozen: bool
+    pub unknown_before: bool
+    pub next_batch_seq: u64
+    pub committed_rows: Vec<SessionMessage>
+    priv charged_root: Option<SessionTokenTotals>
+    priv charged_total: Option<SessionTokenTotals>
+    priv charged_children: Map<str, SessionTokenTotals>
+    priv committed_baseline: Option<SessionChargedBaseline>
+    priv billed_since_total: FoldBilledAcc
+    priv had_usage_in_turn: bool
+    priv open: Option<FoldOpenMessage>
+    priv next_open_id: u64
+    priv pending_calls: Map<str, FoldPendingCall>
+    priv pending_rows: Vec<SessionMessage>
+    priv pending_deltas: Vec<SessionUsageDelta>
+    priv pending_extra_usage: Vec<SessionExtraUsage>
+    priv message_usage: Vec<SessionUsageDelta>
+    priv child_models: Map<str, str>
+    priv clock_ms: i64
+    priv next_delta_index: u64
+    priv first_pending_seq: Option<i64>
+    priv in_flight: Option<FoldInFlightBatch>
+}
+
+pub fn Fold.new(
+    turn_id: str,
+    runtime: str,
+    model: str,
+    baseline: Option<SessionChargedBaseline>,
+    unknown_before: bool,
+    skip_before_seq: Option<i64>,
+) -> Fold {
+    let charged_root: Option<SessionTokenTotals> = .None
+    let charged_total: Option<SessionTokenTotals> = .None
+    let charged_children: Map<str, SessionTokenTotals> = Map.new()
+    let billed = FoldBilledAcc.zero()
+    let committed_base: Option<SessionChargedBaseline> = baseline.clone()
+
+    if baseline is .Some(b) {
+        charged_root = b.root
+        charged_total = b.total
+        b.children.for_each { k, v =>
+            charged_children.insert(k.clone(), v)
+        }
+        if charged_total is .None {
+            charged_children.for_each { _, child_toks =>
+                let st = session_step_usage_counter(.None, child_toks, false)
+                billed.add(st.usage)
+            }
+            if charged_root is .Some(rt) {
+                let st = session_step_usage_counter(.None, rt, false)
+                billed.add(st.usage)
+            }
+        }
+    }
+
+    Fold {
+        turn_id: turn_id.clone(),
+        runtime: runtime.clone(),
+        model: model.clone(),
+        skip_before_seq,
+        last_seen_seq: skip_before_seq,
+        before_open_seq: skip_before_seq,
+        committed_seq: skip_before_seq,
+        uncommitted_turn: false,
+        cursor_permanently_frozen: false,
+        unknown_before,
+        next_batch_seq: 1,
+        committed_rows: [],
+        charged_root,
+        charged_total,
+        charged_children,
+        committed_baseline: committed_base,
+        billed_since_total: billed,
+        had_usage_in_turn: false,
+        open: .None,
+        next_open_id: 1,
+        pending_calls: Map.new(),
+        pending_rows: [],
+        pending_deltas: [],
+        pending_extra_usage: [],
+        message_usage: [],
+        child_models: Map.new(),
+        clock_ms: 0,
+        next_delta_index: 0,
+        first_pending_seq: .None,
+        in_flight: .None,
+    }
+}
+
+priv fn Fold.stamp(mut f: Fold, at_ms: i64) -> i64 {
+    let next = if at_ms > f.clock_ms { at_ms } else { f.clock_ms + 1 }
+    f.clock_ms = next
+    next
+}
+
+/// Current working baseline (reflecting folded events, staged for commit).
+pub fn Fold.staged_baseline(f: Fold) -> Option<SessionChargedBaseline> {
+    if f.charged_root is .None && f.charged_total is .None && f.charged_children.len() == 0 {
+        return .None
+    }
+    let ch: Map<str, SessionTokenTotals> = Map.new()
+    f.charged_children.for_each { k, v =>
+        ch.insert(k.clone(), v)
+    }
+    .Some(SessionChargedBaseline {
+        root: f.charged_root,
+        total: f.charged_total,
+        children: move ch,
+    })
+}
+
+/// Authoritative baseline confirmed by SQLite `commitAck(ok=true)`.
+pub fn Fold.confirmed_baseline(f: Fold) -> Option<SessionChargedBaseline> {
+    f.committed_baseline.clone()
+}
+
+/// Cloned snapshot of the currently streaming assistant message (isolated from live fold state).
+pub fn Fold.streaming(f: Fold) -> Option<SessionMessage> {
+    match f.open {
+        .Some(ref_open) => .Some(ref_open.message.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Fold.has_open_message(f: Fold) -> bool {
+    f.open is .Some(_)
+}
+
+pub fn Fold.pending_row_count(f: Fold) -> u64 {
+    f.pending_rows.len()
+}
+
+pub fn Fold.pending_delta_count(f: Fold) -> u64 {
+    f.pending_deltas.len()
+}
+
+/// True iff pre-prompt cursor flushing is permitted (Postmortem 130 R2: blocked when uncommitted_turn or frozen).
+pub fn Fold.can_flush_pre_prompt_cursor(f: Fold) -> bool {
+    if f.uncommitted_turn || f.cursor_permanently_frozen {
+        return false
+    }
+    match (f.last_seen_seq, f.committed_seq) {
+        (.Some(last), .Some(comm)) => last > comm,
+        (.Some(_), .None) => true,
+        _ => false,
+    }
+}
+
+priv fn Fold.take_message_usage(mut f: Fold) -> Option<(SessionUsageCounts, bool, Option<i64>)> {
+    if f.message_usage.is_empty() {
+        return .None
+    }
+    let total = SessionUsageCounts.zero()
+    let cache = false
+    let write_1h: Option<i64> = .None
+    for part in f.message_usage {
+        total.input += part.usage.input
+        total.output += part.usage.output
+        total.cache_read += part.usage.cache_read
+        total.cache_write += part.usage.cache_write
+        total.total_tokens += part.usage.total_tokens
+        if part.usage.reasoning is .Some(r) {
+            total.reasoning = .Some((total.reasoning ?? 0) + r)
+        }
+        if part.cache_reported {
+            cache = true
+        }
+        if part.cache_write_1h is .Some(w) {
+            write_1h = .Some((write_1h ?? 0) + w)
+        }
+    }
+    f.message_usage.clear()
+    .Some((total, cache, write_1h))
+}
+
+priv fn Fold.close_open(mut f: Fold, stop_reason: str, error_message: Option<str>) {
+    let taken = std.mem.take(mut f.open)
+    let .Some(open_msg) = taken else { return }
+    let msg = open_msg.message
+    msg.model = f.model.clone()
+    let has_tool_call = for blk in msg.content {
+        if blk is .ToolCall { .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    msg.stop_reason = if stop_reason == "stop" && has_tool_call {
+        "toolUse"
+    } else {
+        stop_reason.clone()
+    }
+    msg.error_message = error_message.clone()
+    if f.take_message_usage() is .Some((u, cache, w1h)) {
+        f.had_usage_in_turn = true
+        msg.usage = u
+        msg.usage_reported = true
+        msg.cache_reported = cache
+        msg.cache_write_1h = w1h
+    }
+    f.pending_rows.push(move msg)
+}
+
+priv fn Fold.ensure_open(mut f: Fold, native_id: Option<str>, at_ms: i64) {
+    let need_close = match f.open {
+        .Some(o) => {
+            match (native_id, o.native_id) {
+                (.Some(nid), .Some(oid)) => nid != oid,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+    if need_close {
+        f.close_open("stop", .None)
+    }
+    if f.open is .Some(o) {
+        if o.native_id is .None && native_id is .Some(nid) {
+            let owned_nid = nid.clone()
+            let cur = std.mem.take(mut f.open)
+            if cur is .Some(om) {
+                f.open = .Some(FoldOpenMessage {
+                    open_id: om.open_id,
+                    message: om.message,
+                    native_id: .Some(owned_nid),
+                })
+            }
+        }
+        return
+    }
+    let ts = f.stamp(at_ms)
+    let oid = f.next_open_id
+    f.next_open_id += 1
+    let msg = SessionMessage {
+        role: .Assistant,
+        content: [],
+        api: "oar-${f.runtime}",
+        provider: f.runtime.clone(),
+        model: f.model.clone(),
+        stop_reason: "stop",
+        error_message: .None,
+        tool_call_id: .None,
+        tool_name: .None,
+        is_error: false,
+        exit_code: .None,
+        child_steps: [],
+        usage: SessionUsageCounts.zero(),
+        usage_reported: false,
+        cache_reported: false,
+        cache_write_1h: .None,
+        timestamp_ms: ts,
+    }
+    f.open = .Some(FoldOpenMessage { open_id: oid, message: move msg, native_id: native_id.clone() })
+}
+
+/// Inserts a user/steer message, cutting any open streaming assistant message first (`fold.ts` `user`).
+pub fn Fold.user(mut f: Fold, text: str, at_ms: i64) -> SessionMessage {
+    f.close_open("stop", .None)
+    let ts = f.stamp(at_ms)
+    let msg = SessionMessage {
+        role: .User,
+        content: [.Text { text: text.clone() }],
+        api: "",
+        provider: "",
+        model: "",
+        stop_reason: "",
+        error_message: .None,
+        tool_call_id: .None,
+        tool_name: .None,
+        is_error: false,
+        exit_code: .None,
+        child_steps: [],
+        usage: SessionUsageCounts.zero(),
+        usage_reported: false,
+        cache_reported: false,
+        cache_write_1h: .None,
+        timestamp_ms: ts,
+    }
+    f.pending_rows.push(msg.clone())
+    msg
+}
+
+priv fn Fold.record_usage(
+    mut f: Fold,
+    session_id: str,
+    agent_path: [str],
+    span_id: Option<str>,
+    seq: i64,
+    at_ms: i64,
+    tokens_opt: Option<SessionTokenTotals>,
+    total_opt: Option<SessionTokenTotals>,
+    cache_write_1h_opt: Option<i64>,
+    parent_override: Option<str>,
+) {
+    let effective_path: Vec<str> = []
+    match parent_override {
+        .Some(p) if !p.is_empty() => effective_path.push(session_id.clone()),
+        _ => {
+            for s in agent_path {
+                effective_path.push(s.clone())
+            }
+        },
+    }
+    let child_key = format_path_key(effective_path.view_of())
+    let is_child = !effective_path.is_empty()
+    let remaining_1h = cache_write_1h_opt
+
+    let model_lookup_key = match parent_override {
+        .Some(p) if !p.is_empty() => session_id.clone(),
+        _ => child_key.clone(),
+    }
+    let delta_model = match f.child_models.get_view(model_lookup_key) {
+        .Some(m) => m.to_owned(),
+        .None => f.model.clone(),
+    }
+    let thread_id = match parent_override {
+        .Some(p) if !p.is_empty() => session_id.clone(),
+        _ => if !is_child { session_id.clone() } else { child_key.clone() },
+    }
+    let parent_id: Option<str> = match parent_override {
+        .Some(p) if !p.is_empty() => .Some(p.clone()),
+        _ => if is_child { .Some(session_id.clone()) } else { .None },
+    }
+
+    if tokens_opt is .Some(toks) {
+        let prev: Option<SessionTokenTotals> = if is_child {
+            match f.charged_children.get_view(child_key) {
+                .Some(t) => .Some(t.to_owned()),
+                .None => .None,
+            }
+        } else {
+            f.charged_root
+        }
+        let step = session_step_usage_counter(prev, toks, f.unknown_before)
+        if step.reset && !is_child && f.charged_total is .None {
+            f.billed_since_total = FoldBilledAcc.zero()
+        }
+        let next = merge_totals(prev, toks, step.aligned || step.reset)
+        if is_child {
+            f.charged_children.insert(child_key.clone(), next)
+        } else {
+            f.charged_root = .Some(next)
+        }
+        f.billed_since_total.add(step.usage)
+        let w1h: Option<i64> = match remaining_1h {
+            .None => .None,
+            .Some(rem) => {
+                let capped = if rem <= 0 { 0 } else if rem < step.usage.cache_write { rem } else { step.usage.cache_write }
+                remaining_1h = .Some(rem - capped)
+                .Some(capped)
+            },
+        }
+        let idx = f.next_delta_index
+        f.next_delta_index += 1
+        let delta = SessionUsageDelta {
+            idempotency_key: session_usage_delta_key(f.turn_id, seq, idx),
+            turn_id: f.turn_id.clone(),
+            seq,
+            index: idx,
+            model: delta_model.clone(),
+            usage: step.usage,
+            cache_reported: toks.cache_read is .Some(_) || toks.cache_write is .Some(_),
+            cache_write_1h: w1h,
+            aggregate: false,
+            thread: thread_id.clone(),
+            parent: parent_id.clone(),
+            span_id: span_id.clone(),
+            at_ms,
+        }
+        f.message_usage.push(delta.clone())
+        if step.usage.total_tokens > 0 {
+            if f.first_pending_seq is .None {
+                f.first_pending_seq = .Some(seq)
+            }
+            f.pending_deltas.push(move delta)
+        }
+    }
+
+    if total_opt is .Some(tot) {
+        let step = session_step_usage_counter(f.charged_total, tot, f.unknown_before)
+        let u = step.usage
+        f.charged_total = .Some(merge_totals(f.charged_total, tot, step.aligned || step.reset))
+        let adj_in = nonneg_i64(u.input - f.billed_since_total.input)
+        let adj_out = nonneg_i64(u.output - f.billed_since_total.output)
+        let adj_read = nonneg_i64(u.cache_read - f.billed_since_total.cache_read)
+        let adj_write = nonneg_i64(u.cache_write - f.billed_since_total.cache_write)
+        let adj_reason: Option<i64> = match u.reasoning {
+            .Some(r) => .Some(nonneg_i64(r - f.billed_since_total.reasoning)),
+            .None => .None,
+        }
+        let adj = SessionUsageCounts {
+            input: adj_in,
+            output: adj_out,
+            cache_read: adj_read,
+            cache_write: adj_write,
+            reasoning: adj_reason,
+            total_tokens: adj_in + adj_out + adj_read + adj_write,
+        }
+        f.billed_since_total = FoldBilledAcc.zero()
+        let w1h: Option<i64> = match remaining_1h {
+            .None => .None,
+            .Some(rem) => {
+                let capped = if rem <= 0 { 0 } else if rem < adj.cache_write { rem } else { adj.cache_write }
+                .Some(capped)
+            },
+        }
+        let idx = f.next_delta_index
+        f.next_delta_index += 1
+        let delta = SessionUsageDelta {
+            idempotency_key: session_usage_delta_key(f.turn_id, seq, idx),
+            turn_id: f.turn_id.clone(),
+            seq,
+            index: idx,
+            model: delta_model,
+            usage: adj,
+            cache_reported: tot.cache_read is .Some(_) || tot.cache_write is .Some(_),
+            cache_write_1h: w1h,
+            aggregate: true,
+            thread: thread_id,
+            parent: parent_id,
+            span_id: span_id.clone(),
+            at_ms,
+        }
+        f.message_usage.push(delta.clone())
+        if adj.total_tokens > 0 {
+            if f.first_pending_seq is .None {
+                f.first_pending_seq = .Some(seq)
+            }
+            f.pending_deltas.push(move delta)
+        }
+    }
+}
+
+priv fn Fold.append_text(mut f: Fold, text: str, message_id: Option<str>, at_ms: i64) {
+    f.ensure_open(message_id, at_ms)
+    let cur = std.mem.take(mut f.open)
+    let .Some(om) = cur else { return }
+    let msg = om.message
+    let merged = false
+    if !msg.content.is_empty() {
+        let last_idx = msg.content.len() - 1
+        if msg.content[last_idx] is .Text { text: prev } {
+            let combined = prev.clone()
+            combined.push(text)
+            msg.content[last_idx] = .Text { text: combined }
+            merged = true
+        }
+    }
+    if !merged {
+        msg.content.push(.Text { text: text.clone() })
+    }
+    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
+}
+
+priv fn Fold.append_thinking(mut f: Fold, text: str, redacted: bool, message_id: Option<str>, at_ms: i64) {
+    f.ensure_open(message_id, at_ms)
+    let cur = std.mem.take(mut f.open)
+    let .Some(om) = cur else { return }
+    let msg = om.message
+    let merged = false
+    if !redacted && !msg.content.is_empty() {
+        let last_idx = msg.content.len() - 1
+        if msg.content[last_idx] is .Thinking { thinking: prev, redacted: was_redacted } {
+            let combined = prev.clone()
+            combined.push(text)
+            msg.content[last_idx] = .Thinking { thinking: combined, redacted: was_redacted }
+            merged = true
+        }
+    }
+    if !merged {
+        msg.content.push(.Thinking { thinking: text.clone(), redacted })
+    }
+    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
+}
+
+priv fn Fold.call_started(mut f: Fold, call_id: str, tool: str, input: Option<str>, at_ms: i64) {
+    f.ensure_open(.None, at_ms)
+    let args = session_arguments_json(input)
+    let (norm_name, norm_args) = session_normalize_tool_call(f.runtime, tool, args)
+    let cur = std.mem.take(mut f.open)
+    let .Some(om) = cur else { return }
+    let msg = om.message
+    msg.content.push(.ToolCall {
+        id: call_id.clone(),
+        name: norm_name.clone(),
+        arguments_json: norm_args,
+    })
+    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
+    f.pending_calls.insert(call_id.clone(), FoldPendingCall {
+        raw_name: tool.clone(),
+        name: norm_name,
+        children: [],
+    })
+}
+
+priv fn Fold.call_input(mut f: Fold, call_id: str, input: str) {
+    let cur = std.mem.take(mut f.open)
+    let .Some(om) = cur else { return }
+    let msg = om.message
+    for i in 0..msg.content.len() {
+        if msg.content[i] is .ToolCall { id, name, .. } && id == call_id {
+            let raw_name = match f.pending_calls.get_view(call_id) {
+                .Some(pc) => pc.raw_name.clone(),
+                .None => name.clone(),
+            }
+            let args = session_arguments_json(.Some(input.clone()))
+            let (norm_name, norm_args) = session_normalize_tool_call(f.runtime, raw_name, args)
+            msg.content[i] = .ToolCall {
+                id: call_id.clone(),
+                name: norm_name.clone(),
+                arguments_json: norm_args,
+            }
+            if f.pending_calls.remove(call_id) is .Some(pc) {
+                f.pending_calls.insert(call_id.clone(), FoldPendingCall {
+                    raw_name: pc.raw_name,
+                    name: norm_name,
+                    children: pc.children,
+                })
+            }
+            break
+        }
+    }
+    f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
+}
+
+priv fn Fold.open_has_call(f: Fold, call_id: str) -> bool {
+    let .Some(om) = f.open else { return false }
+    for blk in om.message.content {
+        if blk is .ToolCall { id, .. } && id == call_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Fold.emit_tool_result(
+    mut f: Fold,
+    call_id: str,
+    move call: FoldPendingCall,
+    move content: Vec<SessionContentBlock>,
+    is_error: bool,
+    exit_code: Option<i64>,
+    at_ms: i64,
+) {
+    let ts = f.stamp(at_ms)
+    let row = SessionMessage {
+        role: .ToolResult,
+        content: move content,
+        api: "",
+        provider: "",
+        model: "",
+        stop_reason: "",
+        error_message: .None,
+        tool_call_id: .Some(call_id.clone()),
+        tool_name: .Some(call.name),
+        is_error,
+        exit_code,
+        child_steps: call.children,
+        usage: SessionUsageCounts.zero(),
+        usage_reported: false,
+        cache_reported: false,
+        cache_write_1h: .None,
+        timestamp_ms: ts,
+    }
+    f.pending_rows.push(move row)
+}
+
+priv fn Fold.see_child_step(mut f: Fold, event: SessionEvent) {
+    if event.agent_path.is_empty() {
+        return
+    }
+    let parent_call_id = event.agent_path[0].clone()
+    let .Some(pc) = f.pending_calls.remove(parent_call_id) else { return }
+    let steps = pc.children
+
+    match event.kind {
+        .ToolCallStarted { call_id, tool, input } => {
+            if steps.len() < FOLD_MAX_CHILD_STEPS {
+                steps.push(.Tool {
+                    id: call_id.clone(),
+                    name: tool.clone(),
+                    input: input.clone(),
+                    status: "running",
+                    output: .None,
+                    output_truncated: false,
+                    exit_code: .None,
+                })
+            }
+        },
+        .ToolCallInput { call_id, input } => {
+            let idx = steps.len()
+            while idx > 0 {
+                idx -= 1
+                let cur = steps[idx].clone()
+                if cur is .Tool { id, name, status, output, output_truncated, exit_code, .. } && id == call_id {
+                    steps[idx] = .Tool {
+                        id,
+                        name,
+                        input: .Some(input.clone()),
+                        status,
+                        output,
+                        output_truncated,
+                        exit_code,
+                    }
+                    break
+                }
+            }
+        },
+        .ToolCallInputDelta { call_id, delta } => {
+            let idx = steps.len()
+            while idx > 0 {
+                idx -= 1
+                let cur = steps[idx].clone()
+                if cur is .Tool { id, name, input, status, output, output_truncated, exit_code } && id == call_id {
+                    let prev = input ?? ""
+                    prev.push(delta)
+                    steps[idx] = .Tool {
+                        id,
+                        name,
+                        input: .Some(prev),
+                        status,
+                        output,
+                        output_truncated,
+                        exit_code,
+                    }
+                    break
+                }
+            }
+        },
+        .ToolCallEnded { call_id, parts, failed, exit_code } => {
+            let idx = steps.len()
+            while idx > 0 {
+                idx -= 1
+                let cur = steps[idx].clone()
+                if cur is .Tool { id, name, input, .. } && id == call_id {
+                    let joined = ""
+                    let first = true
+                    for p in parts {
+                        if p is .Text { text } {
+                            if !first {
+                                joined.push("\n")
+                            }
+                            joined.push(text)
+                            first = false
+                        }
+                    }
+                    let (clipped, trunc) = truncate_str_chars(joined, FOLD_MAX_CHILD_OUTPUT)
+                    let out_opt: Option<str> = if clipped.is_empty() { .None } else { .Some(clipped) }
+                    steps[idx] = .Tool {
+                        id,
+                        name,
+                        input,
+                        status: if failed { "failed" } else { "completed" },
+                        output: out_opt,
+                        output_truncated: trunc,
+                        exit_code,
+                    }
+                    break
+                }
+            }
+        },
+        .TextDelta { text, .. } => {
+            let merged = false
+            if !steps.is_empty() {
+                let last_idx = steps.len() - 1
+                let cur = steps[last_idx].clone()
+                if cur is .Text { text: prev } {
+                    let combined = prev
+                    combined.push(text)
+                    steps[last_idx] = .Text { text: combined }
+                    merged = true
+                }
+            }
+            if !merged && steps.len() < FOLD_MAX_CHILD_STEPS {
+                steps.push(.Text { text: text.clone() })
+            }
+        },
+        _ => {},
+    }
+
+    f.pending_calls.insert(parent_call_id, FoldPendingCall {
+        raw_name: pc.raw_name,
+        name: pc.name,
+        children: move steps,
+    })
+}
+
+/// Folds a single sequenced event, strictly rejecting duplicate or out-of-order `seq`.
+pub fn Fold.see(mut f: Fold, event: SessionEvent) -> FoldSeeResult {
+    if f.skip_before_seq is .Some(skip) && event.seq <= skip {
+        return .IgnoredSkipped
+    }
+    if f.last_seen_seq is .Some(prev_seq) {
+        if event.seq == prev_seq {
+            return .IgnoredDuplicate
+        }
+        if event.seq < prev_seq {
+            return .IgnoredOutOfOrder
+        }
+    }
+    let before = f.last_seen_seq
+    f.last_seen_seq = .Some(event.seq)
+    let open_id_before: Option<u64> = match f.open {
+        .Some(o) => .Some(o.open_id),
+        .None => .None,
+    }
+
+    if !event.agent_path.is_empty() {
+        match event.kind {
+            .ModelChanged { model } => {
+                f.child_models.insert(format_path_key(event.agent_path.view_of()), model.clone())
+            },
+            .Usage { tokens, total, cache_write_1h, .. } => {
+                f.record_usage(
+                    event.session_id,
+                    event.agent_path.view_of(),
+                    event.span_id,
+                    event.seq,
+                    event.received_at_ms,
+                    tokens,
+                    total,
+                    cache_write_1h,
+                    .None,
+                )
+            },
+            _ => f.see_child_step(event),
+        }
+        return .Applied
+    }
+
+    if f.first_pending_seq is .None {
+        f.first_pending_seq = .Some(event.seq)
+    }
+
+    match event.kind {
+        .TextDelta { text, message_id } => {
+            f.append_text(text, message_id, event.received_at_ms)
+        },
+        .Reasoning { text, redacted, empty, message_id } => {
+            if !empty {
+                let body = if redacted { "" } else { text }
+                f.append_thinking(body, redacted, message_id, event.received_at_ms)
+            }
+        },
+        .ToolCallStarted { call_id, tool, input } => {
+            f.call_started(call_id, tool, input, event.received_at_ms)
+        },
+        .ToolCallInput { call_id, input } => {
+            f.call_input(call_id, input)
+        },
+        .ToolCallEnded { call_id, parts, failed, exit_code } => {
+            if f.open_has_call(call_id) {
+                f.close_open("toolUse", .None)
+            }
+            if f.pending_calls.remove(call_id) is .Some(call) {
+                let content = session_result_content(parts.view_of())
+                f.emit_tool_result(call_id, move call, move content, failed, exit_code, event.received_at_ms)
+            }
+        },
+        .Usage { tokens, total, cache_write_1h, .. } => {
+            f.record_usage(
+                event.session_id,
+                event.agent_path.view_of(),
+                event.span_id,
+                event.seq,
+                event.received_at_ms,
+                tokens,
+                total,
+                cache_write_1h,
+                .None,
+            )
+        },
+        .ModelChanged { model } => {
+            if !model.is_empty() {
+                f.model = model.clone()
+            }
+        },
+        _ => {},
+    }
+
+    let open_id_after: Option<u64> = match f.open {
+        .Some(o) => .Some(o.open_id),
+        .None => .None,
+    }
+    if open_id_after is .Some(_) && open_id_after != open_id_before {
+        f.before_open_seq = before
+    }
+    .Applied
+}
+
+/// Folds usage/model from a derived Codex child session (`fold.ts` `child`).
+pub fn Fold.see_derived_child(mut f: Fold, event: SessionEvent, parent_session_id: str) {
+    match event.kind {
+        .ModelChanged { model } => {
+            if !model.is_empty() {
+                f.child_models.insert(event.session_id.clone(), model.clone())
+            }
+        },
+        .Usage { tokens, total, cache_write_1h, .. } => {
+            f.record_usage(
+                event.session_id,
+                [],
+                event.span_id,
+                event.seq,
+                event.received_at_ms,
+                tokens,
+                total,
+                cache_write_1h,
+                .Some(parent_session_id.clone()),
+            )
+        },
+        _ => {},
+    }
+}
+
+/// Closes any open assistant message, flushes trailing usage, and synthesizes error tool results
+/// for any pending calls that never completed (`fold.ts` `end`).
+pub fn Fold.end(mut f: Fold, end: SessionRunEnd, at_ms: i64) {
+    let stop_reason = match end.status {
+        .Aborted => "aborted",
+        .Failed => "error",
+        .Completed => "stop",
+    }
+    let err_msg: Option<str> = if end.status == .Failed { end.error.clone() } else { .None }
+    f.close_open(stop_reason, err_msg)
+
+    if f.take_message_usage() is .Some((u, cache, w1h)) {
+        let has_nonzero = u.total_tokens > 0 || (u.reasoning ?? 0) > 0
+        if has_nonzero || !f.had_usage_in_turn {
+            f.had_usage_in_turn = true
+            let status_str = match end.status {
+                .Failed => "error",
+                .Aborted => "aborted",
+                .Completed => "ok",
+            }
+            let ts = f.stamp(at_ms)
+            f.pending_extra_usage.push(SessionExtraUsage {
+                model: f.model.clone(),
+                usage: u,
+                cache_reported: cache,
+                cache_write_1h: w1h,
+                status: status_str,
+                error: err_msg,
+                at_ms: ts,
+            })
+        }
+    }
+
+    let orphan_keys: Vec<str> = []
+    f.pending_calls.for_each { k, _ =>
+        orphan_keys.push(k.clone())
+    }
+    let fallback_text = match end.status {
+        .Aborted => "The call was stopped with the turn.",
+        .Failed => "The call ended with the failed turn.",
+        .Completed => "The runtime reported no result for this call.",
+    }
+    for call_id in orphan_keys {
+        if f.pending_calls.remove(call_id) is .Some(call) {
+            let content: Vec<SessionContentBlock> = [.Text { text: fallback_text.clone() }]
+            f.emit_tool_result(call_id, move call, move content, true, .None, at_ms)
+        }
+    }
+}
+
+/// Peek-then-Ack (Contract A.5 / Postmortem 130):
+/// Emits a `SessionCommitBatch` while RETAINING pending rows, usage deltas, and extra usage in memory.
+/// They are released ONLY when `apply_commit_ack` receives a matching `ok=true` acknowledgment.
+pub fn Fold.peek_commit_batch(
+    mut f: Fold,
+    conn_gen: u64,
+    session_id: str,
+    native_id: str,
+    opts: SessionCommitBatchOptions,
+) -> Option<SessionCommitBatch> {
+    let cursor_seq: Option<i64> = if f.uncommitted_turn || f.cursor_permanently_frozen {
+        .None
+    } else if f.open is .Some(_) {
+        f.before_open_seq
+    } else {
+        f.last_seen_seq
+    }
+
+    let cursor_advanced = match (cursor_seq, f.committed_seq) {
+        (.Some(cur), .Some(comm)) => opts.flush_cursor && cur > comm,
+        (.Some(_), .None) => opts.flush_cursor,
+        _ => false,
+    }
+
+    if f.pending_rows.is_empty() && f.pending_deltas.is_empty() && f.pending_extra_usage.is_empty() && !cursor_advanced && !opts.is_final {
+        return .None
+    }
+
+    let batch_seq = f.next_batch_seq
+    f.next_batch_seq += 1
+
+    let to_seq = f.last_seen_seq ?? -1
+    let from_seq = f.first_pending_seq ?? to_seq
+    let staged = f.staged_baseline()
+
+    let rows_copy: Vec<SessionMessage> = []
+    for r in f.pending_rows {
+        rows_copy.push(r.clone())
+    }
+    let deltas_copy: Vec<SessionUsageDelta> = []
+    for d in f.pending_deltas {
+        deltas_copy.push(d.clone())
+    }
+    let extra_copy: Vec<SessionExtraUsage> = []
+    for e in f.pending_extra_usage {
+        extra_copy.push(e.clone())
+    }
+
+    f.in_flight = .Some(FoldInFlightBatch {
+        batch_seq,
+        row_count: rows_copy.len(),
+        delta_count: deltas_copy.len(),
+        extra_count: extra_copy.len(),
+        commit_cursor_seq: cursor_seq,
+        staged_baseline: staged.clone(),
+    })
+
+    .Some(SessionCommitBatch {
+        conn_gen,
+        session_id: session_id.clone(),
+        native_id: native_id.clone(),
+        turn_id: f.turn_id.clone(),
+        batch_seq,
+        from_remote_seq: from_seq,
+        to_remote_seq: to_seq,
+        commit_cursor_seq: cursor_seq,
+        rows: move rows_copy,
+        usage_deltas: move deltas_copy,
+        extra_usage: move extra_copy,
+        charged_baseline: staged,
+        is_final: opts.is_final,
+        end: opts.end.clone(),
+    })
+}
+
+/// Peeks a full atomic recovery commit batch after a prior DB rollback, re-submitting ALL retained
+/// pending rows/deltas together with the target cursor so SQLite commits them atomically.
+pub fn Fold.peek_recovery_batch(
+    mut f: Fold,
+    conn_gen: u64,
+    session_id: str,
+    native_id: str,
+    is_final: bool,
+    end: Option<SessionRunEnd>,
+) -> Option<SessionCommitBatch> {
+    if f.cursor_permanently_frozen {
+        let opts = SessionCommitBatchOptions { flush_cursor: false, is_final, end: end.clone() }
+        return f.peek_commit_batch(conn_gen, session_id, native_id, opts)
+    }
+    let was_uncommitted = f.uncommitted_turn
+    f.uncommitted_turn = false
+    let opts = SessionCommitBatchOptions { flush_cursor: true, is_final, end: end.clone() }
+    let res = f.peek_commit_batch(conn_gen, session_id, native_id, opts)
+    // Keep uncommitted_turn frozen until SQLite confirms ok=true via apply_commit_ack!
+    f.uncommitted_turn = was_uncommitted
+    res
+}
+
+priv fn drop_prefix_messages(mut v: Vec<SessionMessage>, count: u64) -> Vec<SessionMessage> {
+    let released: Vec<SessionMessage> = []
+    let kept: Vec<SessionMessage> = []
+    for i in 0..v.len() {
+        if i < count {
+            released.push(v[i].clone())
+        } else {
+            kept.push(v[i].clone())
+        }
+    }
+    v = move kept
+    released
+}
+
+priv fn drop_prefix_deltas(mut v: Vec<SessionUsageDelta>, count: u64) {
+    let kept: Vec<SessionUsageDelta> = []
+    for i in 0..v.len() {
+        if i >= count {
+            kept.push(v[i].clone())
+        }
+    }
+    v = move kept
+}
+
+priv fn drop_prefix_extra(mut v: Vec<SessionExtraUsage>, count: u64) {
+    let kept: Vec<SessionExtraUsage> = []
+    for i in 0..v.len() {
+        if i >= count {
+            kept.push(v[i].clone())
+        }
+    }
+    v = move kept
+}
+
+/// Applies SQLite `SessionCommitAck` with strict ownership & batch-seq fencing (Contract A.5 / Postmortem 130).
+/// - On `ok=true` + matching `(conn_gen, session_id, native_id, turn_id, batch_seq)`: releases buffered rows
+///   and deltas, advances `committed_seq` and `committed_baseline`.
+/// - On `ok=false`: sets `uncommitted_turn = true`, retains ALL pending rows/deltas untouched, and keeps
+///   `committed_seq` and `committed_baseline` frozen so subsequent commits cannot skip uncommitted events.
+pub fn Fold.apply_commit_ack(
+    mut f: Fold,
+    ack: SessionCommitAck,
+    expected_conn_gen: u64,
+    expected_session_id: str,
+    expected_native_id: str,
+) -> SessionAckOutcome {
+    if ack.conn_gen != expected_conn_gen
+        || ack.session_id != expected_session_id
+        || ack.native_id != expected_native_id
+        || ack.turn_id != f.turn_id
+    {
+        return .StaleOwner {
+            reason: "commit_ack owner mismatch (conn_gen=${ack.conn_gen}/$expected_conn_gen, session=${ack.session_id}, native=${ack.native_id})",
+        }
+    }
+
+    let taken = std.mem.take(mut f.in_flight)
+    let .Some(inflight) = taken else {
+        return .BatchMismatch { expected_batch_seq: 0, got_batch_seq: ack.batch_seq }
+    }
+    if ack.batch_seq != inflight.batch_seq {
+        let exp = inflight.batch_seq
+        f.in_flight = .Some(move inflight)
+        return .BatchMismatch { expected_batch_seq: exp, got_batch_seq: ack.batch_seq }
+    }
+
+    if !ack.ok {
+        f.uncommitted_turn = true
+        let err_detail = match ack.error {
+            .Some(e) => e.clone(),
+            .None => "sqlite commit rolled back",
+        }
+        return .RejectedRollback {
+            frozen_cursor_seq: f.committed_seq,
+            error: err_detail,
+        }
+    }
+
+    let released_rows = drop_prefix_messages(mut f.pending_rows, inflight.row_count)
+    let released_count = released_rows.len()
+    f.committed_rows.append_move(move released_rows)
+    drop_prefix_deltas(mut f.pending_deltas, inflight.delta_count)
+    drop_prefix_extra(mut f.pending_extra_usage, inflight.extra_count)
+
+    if !f.cursor_permanently_frozen {
+        let new_cursor: Option<i64> = match ack.committed_remote_seq {
+            .Some(s) => .Some(s),
+            .None => inflight.commit_cursor_seq,
+        }
+        if new_cursor is .Some(s) {
+            f.committed_seq = .Some(s)
+        }
+        if inflight.staged_baseline is .Some(sb) {
+            f.committed_baseline = .Some(sb.clone())
+        }
+    }
+    if f.pending_rows.is_empty() && f.pending_deltas.is_empty() && f.pending_extra_usage.is_empty() {
+        f.first_pending_seq = .None
+        if !f.cursor_permanently_frozen {
+            f.uncommitted_turn = false
+        }
+    }
+
+    .Accepted {
+        committed_remote_seq: f.committed_seq,
+        rows_released: released_count,
+        deltas_released: inflight.delta_count,
+    }
+}
+
+/// Called when transport disconnects while a commit batch is still unacknowledged.
+/// Freezes `commit_cursor_seq` (`uncommitted_turn = true`) and preserves all pending rows/deltas.
+pub fn Fold.on_disconnect_unacked(mut f: Fold) {
+    if f.in_flight is .Some(_) {
+        f.in_flight = .None
+        f.uncommitted_turn = true
+    }
+}
