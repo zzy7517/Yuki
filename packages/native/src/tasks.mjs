@@ -207,6 +207,33 @@ function assertU32(value, label) {
   return value;
 }
 
+function extractPackedGate(
+  uniqueCount,
+  n,
+  needEdges,
+  outView,
+  metaView,
+  outOffset,
+  metaOffset,
+) {
+  if (uniqueCount === INVALID_U32 || uniqueCount > n) {
+    throw new RangeError(
+      `Unexpected taskGraphGatePacked count: ${String(uniqueCount)}`,
+    );
+  }
+  const gateState = DEP_GATE_NAMES[metaView[metaOffset + 1]];
+  if (gateState === undefined || metaView[metaOffset] !== uniqueCount) {
+    throw new RangeError(
+      `Unexpected taskGraphGatePacked meta: count=${String(metaView[metaOffset])}, state=${String(metaView[metaOffset + 1])}`,
+    );
+  }
+  if (!needEdges && gateState === "resolved") {
+    return { state: "resolved", count: uniqueCount, out: null };
+  }
+  const copied = outView.slice(outOffset, outOffset + uniqueCount * 3);
+  return { state: gateState, count: uniqueCount, out: copied };
+}
+
 export function createTaskRules({ shared: api, withBuffer, scratch }) {
   const settlementOut = scratch(Uint32Array, 6);
   const SMALL_DERIVE_CAP = 64;
@@ -543,6 +570,85 @@ export function createTaskRules({ shared: api, withBuffer, scratch }) {
         const meta = new Uint32Array(wasm.memory.buffer, metaPtr, metaWords);
         const outView = new Uint32Array(wasm.memory.buffer, outPtr, count * 3);
         return decodeGate(count, outView, meta, 0, 0);
+      });
+    },
+
+    // Zero-object-allocation packed gate evaluator for TaskGraph:
+    // `edges` holds `count * 4` u32s: [targetIndex, statusCode(0..7), requireDone(0|1), inherited(0|1)].
+    // When `needEdges === false` and gate is resolved, returns `{ state: "resolved", count, out: null }`
+    // without allocating or copying any JS edge arrays.
+    taskGraphGatePacked(edges, count, needEdges = true) {
+      const n = assertU32(count, "count");
+      if (!(edges instanceof Uint32Array) || edges.length < n * 4) {
+        throw new RangeError(
+          `Invalid packed edges buffer: expected Uint32Array of length >= ${n * 4}`,
+        );
+      }
+      if (n === 0) {
+        return { state: "resolved", count: 0, out: null };
+      }
+      const inWords = n * 4;
+      const outWords = n * 3;
+      const metaWords = 2;
+      if (n <= SMALL_GATE_CAP) {
+        const buf = gateScratch();
+        for (let i = 0; i < inWords; i += 1) {
+          buf[i] = edges[i];
+        }
+        const inPtr = buf.byteOffset;
+        const outPtr = inPtr + inWords * 4;
+        const metaPtr = outPtr + outWords * 4;
+        const uniqueCount =
+          api.yuki_task_graph_gate(
+            inPtr,
+            inWords,
+            outPtr,
+            outWords,
+            metaPtr,
+            metaWords,
+          ) >>> 0;
+        const after = gateScratch();
+        return extractPackedGate(
+          uniqueCount,
+          n,
+          needEdges,
+          after,
+          after,
+          inWords,
+          inWords + outWords,
+        );
+      }
+      return withBuffer((inWords + outWords + metaWords) * 4, (wasm, ptr) => {
+        const inPtr = ptr;
+        const outPtr = inPtr + inWords * 4;
+        const metaPtr = outPtr + outWords * 4;
+        new Uint32Array(wasm.memory.buffer, inPtr, inWords).set(
+          edges.subarray(0, inWords),
+        );
+        const uniqueCount =
+          wasm.yuki_task_graph_gate(
+            inPtr,
+            inWords,
+            outPtr,
+            outWords,
+            metaPtr,
+            metaWords,
+          ) >>> 0;
+        const meta = new Uint32Array(wasm.memory.buffer, metaPtr, metaWords);
+        const outView = new Uint32Array(
+          wasm.memory.buffer,
+          outPtr,
+          uniqueCount === INVALID_U32 ? 0 : Math.min(uniqueCount, n) * 3,
+        );
+        return extractPackedGate(
+          uniqueCount,
+          n,
+          needEdges,
+          outView,
+          meta,
+          0,
+          0,
+        );
       });
     },
 

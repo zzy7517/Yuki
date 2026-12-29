@@ -8,7 +8,7 @@ import {
   taskGraphCheckMutation,
   taskGraphDerive,
   taskGraphEdgeState,
-  taskGraphGate,
+  taskGraphGatePacked,
   taskGraphPropagate,
   type TaskGraphMutationCheck,
 } from "@yuki/native";
@@ -136,6 +136,27 @@ export const branchKnown = (
 const TREE_HINT =
   " (a subtask waits for what its parents wait for, and waiting for a parent is waiting for its subtasks)";
 
+const STATUS_CODE: Record<BoardTaskStatus, number> = {
+  backlog: 0,
+  todo: 1,
+  in_progress: 2,
+  in_review: 3,
+  later: 4,
+  done: 5,
+  blocked: 6,
+  cancelled: 7,
+};
+
+interface IndexedEdge {
+  readonly edge: GraphEdge;
+  readonly target: GraphTask;
+  readonly targetIndex: number;
+  readonly targetStatusCode: number;
+  readonly requireDoneBit: number;
+}
+
+const SMALL_PACKED_EDGES = new Uint32Array(64 * 4);
+
 export class TaskGraph {
   readonly #ordered: readonly GraphTask[];
   readonly #index: Map<string, number>;
@@ -143,6 +164,8 @@ export class TaskGraph {
   readonly #edges: GraphEdge[] = [];
   /** Edges by the task that waits, in the order they were made. */
   readonly #out = new Map<string, GraphEdge[]>();
+  /** Pre-indexed outgoing edges for zero-lookup Blood gate evaluation. */
+  readonly #outIndexed = new Map<string, IndexedEdge[]>();
   /** Edges by the task waited for. */
   readonly #in = new Map<string, GraphEdge[]>();
   /** Subtasks by parent, oldest first (the order the tasks were given in, by number). */
@@ -160,11 +183,24 @@ export class TaskGraph {
     }
     for (const edge of edges) {
       // An edge to a task this graph was not given is not one it can answer for.
-      if (!this.#tasks.has(edge.taskId) || !this.#tasks.has(edge.dependsOnId)) {
+      const target = this.#tasks.get(edge.dependsOnId);
+      const targetIndex = this.#index.get(edge.dependsOnId);
+      if (
+        !this.#tasks.has(edge.taskId) ||
+        target === undefined ||
+        targetIndex === undefined
+      ) {
         continue;
       }
       this.#edges.push(edge);
       push(this.#out, edge.taskId, edge);
+      push(this.#outIndexed, edge.taskId, {
+        edge,
+        target,
+        targetIndex,
+        targetStatusCode: STATUS_CODE[target.status],
+        requireDoneBit: edge.requireDone ? 1 : 0,
+      });
       push(this.#in, edge.dependsOnId, edge);
     }
   }
@@ -273,7 +309,44 @@ export class TaskGraph {
 
   /** What the task waits on: its own edges and its parents', each target once, its own first. */
   heldBy(id: string): HeldEdge[] {
-    return this.#evaluateHeld(id).held;
+    const collected = this.#collectGateEdges(id);
+    if (collected.count === 0) {
+      return [];
+    }
+    if (collected.count === 1) {
+      const only = collected.sources[0];
+      if (only === undefined) {
+        return [];
+      }
+      return [{ ...only.edge, inherited: collected.ownCount === 0 }];
+    }
+    const evaluated = taskGraphGatePacked(
+      collected.packed,
+      collected.count,
+      true,
+    );
+    const out = evaluated.out;
+    if (out === null) {
+      return [];
+    }
+    const held: HeldEdge[] = [];
+    for (let i = 0; i < evaluated.count; i += 1) {
+      const ob = i * 3;
+      const origIdx = out[ob];
+      if (origIdx === undefined) {
+        continue;
+      }
+      const source = collected.sources[origIdx];
+      if (source === undefined) {
+        throw new RangeError(`TaskGraph gate index out of range: ${origIdx}`);
+      }
+      held.push({
+        ...source.edge,
+        requireDone: out[ob + 1] === 1,
+        inherited: origIdx >= collected.ownCount,
+      });
+    }
+    return held;
   }
 
   /** Where one edge stands. A manual plan's status is its subtasks', so it answers for them. */
@@ -287,29 +360,61 @@ export class TaskGraph {
 
   /** Whether the task's work may start: what it and its parents wait for, all resolved. */
   gate(id: string): Gate {
-    const { state, held, states } = this.#evaluateHeld(id);
-    if (state === "resolved") {
+    const collected = this.#collectGateEdges(id);
+    if (collected.count === 0) {
       return { state: "resolved" };
     }
+    if (collected.count === 1) {
+      const only = collected.sources[0];
+      if (only === undefined) {
+        return { state: "resolved" };
+      }
+      const edgeState = taskGraphEdgeState(
+        only.target.status,
+        only.edge.requireDone,
+      );
+      if (edgeState === "resolved") {
+        return { state: "resolved" };
+      }
+      if (edgeState === "cancelled") {
+        return { state: "broken", cancelled: [only.target], waitingOn: [] };
+      }
+      return { state: "waiting", waitingOn: [only.target] };
+    }
+    const evaluated = taskGraphGatePacked(
+      collected.packed,
+      collected.count,
+      false,
+    );
+    if (evaluated.state === "resolved") {
+      return { state: "resolved" };
+    }
+    const out = evaluated.out;
     const waitingOn: GraphTask[] = [];
     const cancelled: GraphTask[] = [];
-    for (let i = 0; i < held.length; i += 1) {
-      const edge = held[i];
-      if (edge === undefined) {
-        continue;
-      }
-      const edgeState = states[i];
-      const target = requireTask(
-        edge.dependsOnId,
-        this.#tasks.get(edge.dependsOnId),
-      );
-      if (edgeState === "waiting") {
-        waitingOn.push(target);
-      } else if (edgeState === "cancelled") {
-        cancelled.push(target);
+    if (out !== null) {
+      for (let i = 0; i < evaluated.count; i += 1) {
+        const ob = i * 3;
+        const edgeState = out[ob + 2];
+        if (edgeState === 0) {
+          continue;
+        }
+        const origIdx = out[ob];
+        if (origIdx === undefined) {
+          continue;
+        }
+        const source = collected.sources[origIdx];
+        if (source === undefined) {
+          throw new RangeError(`TaskGraph gate index out of range: ${origIdx}`);
+        }
+        if (edgeState === 1) {
+          waitingOn.push(source.target);
+        } else if (edgeState === 2) {
+          cancelled.push(source.target);
+        }
       }
     }
-    if (state === "broken") {
+    if (evaluated.state === "broken") {
       return { state: "broken", cancelled, waitingOn };
     }
     return { state: "waiting", waitingOn };
@@ -446,84 +551,101 @@ export class TaskGraph {
     return index;
   }
 
-  #evaluateHeld(id: string): {
-    state: "resolved" | "waiting" | "broken";
-    held: HeldEdge[];
-    states: TaskDependencyState[];
+  #collectGateEdges(id: string): {
+    readonly count: number;
+    readonly ownCount: number;
+    readonly sources: readonly IndexedEdge[];
+    readonly packed: Uint32Array;
   } {
-    const raw: HeldEdge[] = [];
-    const own = this.#out.get(id);
-    if (own !== undefined) {
-      for (const edge of own) {
-        raw.push({ ...edge, inherited: false });
+    const own = this.#outIndexed.get(id);
+    const parent = this.#tasks.get(id)?.parentId ?? null;
+    if (parent === null) {
+      if (own === undefined || own.length === 0) {
+        return {
+          count: 0,
+          ownCount: 0,
+          sources: [],
+          packed: SMALL_PACKED_EDGES,
+        };
+      }
+      const count = own.length;
+      if (count === 1) {
+        return {
+          count: 1,
+          ownCount: 1,
+          sources: own,
+          packed: SMALL_PACKED_EDGES,
+        };
+      }
+      const packed =
+        count <= 64 ? SMALL_PACKED_EDGES : new Uint32Array(count * 4);
+      for (let i = 0; i < count; i += 1) {
+        const entry = own[i];
+        if (entry === undefined) {
+          continue;
+        }
+        const base = i * 4;
+        packed[base] = entry.targetIndex;
+        packed[base + 1] = entry.targetStatusCode;
+        packed[base + 2] = entry.requireDoneBit;
+        packed[base + 3] = 0;
+      }
+      return { count, ownCount: count, sources: own, packed };
+    }
+
+    const sources: IndexedEdge[] = own === undefined ? [] : [...own];
+    const ownCount = sources.length;
+    const firstParent = parent === id ? undefined : this.#tasks.get(parent);
+    const parentEdges =
+      firstParent === undefined
+        ? undefined
+        : this.#outIndexed.get(firstParent.id);
+    if (parentEdges !== undefined) {
+      for (const entry of parentEdges) {
+        sources.push(entry);
       }
     }
-    let parent = this.#tasks.get(id)?.parentId ?? null;
-    if (parent !== null) {
-      const seen = new Set<string>([id]);
-      while (parent !== null && !seen.has(parent)) {
-        const ancestor = this.#tasks.get(parent);
+    let at: string | null = firstParent?.parentId ?? null;
+    if (
+      firstParent !== undefined &&
+      at !== null &&
+      at !== id &&
+      at !== firstParent.id
+    ) {
+      const seen = new Set<string>([id, firstParent.id]);
+      while (at !== null && !seen.has(at)) {
+        const ancestor = this.#tasks.get(at);
         if (ancestor === undefined) {
           break;
         }
-        seen.add(parent);
-        const ancestorEdges = this.#out.get(ancestor.id);
+        seen.add(at);
+        const ancestorEdges = this.#outIndexed.get(ancestor.id);
         if (ancestorEdges !== undefined) {
-          for (const edge of ancestorEdges) {
-            raw.push({ ...edge, inherited: true });
+          for (const entry of ancestorEdges) {
+            sources.push(entry);
           }
         }
-        parent = ancestor.parentId;
+        at = ancestor.parentId;
       }
     }
-    if (raw.length === 0) {
-      return { state: "resolved", held: [], states: [] };
+    const count = sources.length;
+    if (count <= 1) {
+      return { count, ownCount, sources, packed: SMALL_PACKED_EDGES };
     }
-    if (raw.length === 1) {
-      const only = raw[0];
-      if (only === undefined) {
-        return { state: "resolved", held: [], states: [] };
+    const packed =
+      count <= 64 ? SMALL_PACKED_EDGES : new Uint32Array(count * 4);
+    for (let i = 0; i < count; i += 1) {
+      const entry = sources[i];
+      if (entry === undefined) {
+        continue;
       }
-      const edgeState = taskGraphEdgeState(
-        requireTask(only.dependsOnId, this.#tasks.get(only.dependsOnId)).status,
-        only.requireDone,
-      );
-      let gateState: "resolved" | "waiting" | "broken" = "resolved";
-      if (edgeState === "cancelled") {
-        gateState = "broken";
-      } else if (edgeState === "waiting") {
-        gateState = "waiting";
-      }
-      return {
-        state: gateState,
-        held: raw,
-        states: [edgeState],
-      };
+      const base = i * 4;
+      packed[base] = entry.targetIndex;
+      packed[base + 1] = entry.targetStatusCode;
+      packed[base + 2] = entry.requireDoneBit;
+      packed[base + 3] = i >= ownCount ? 1 : 0;
     }
-    const evaluated = taskGraphGate(
-      raw.map((edge) => ({
-        targetIndex: this.#indexOf(edge.dependsOnId),
-        targetStatus: requireTask(
-          edge.dependsOnId,
-          this.#tasks.get(edge.dependsOnId),
-        ).status,
-        requireDone: edge.requireDone,
-        inherited: edge.inherited,
-      })),
-    );
-    const held: HeldEdge[] = [];
-    const states: TaskDependencyState[] = [];
-    for (const entry of evaluated.edges) {
-      const source = raw[entry.index];
-      if (source === undefined) {
-        throw new RangeError(
-          `TaskGraph gate index out of range: ${entry.index}`,
-        );
-      }
-      held.push({ ...source, requireDone: entry.requireDone });
-      states.push(entry.state);
-    }
-    return { state: evaluated.state, held, states };
+    return { count, ownCount, sources, packed };
   }
 
   #checkMutation(

@@ -679,6 +679,7 @@ export const {
   taskGraphEdgeState,
   taskGraphDerive,
   taskGraphGate,
+  taskGraphGatePacked,
   taskGraphPropagate,
   taskGraphCheckMutation,
 } = createTaskRules({ shared, withBuffer, scratch });

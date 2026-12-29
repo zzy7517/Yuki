@@ -509,27 +509,65 @@ pub fn task_graph_gate(
     let uniq_status: Vec<u32> = []
     let uniq_req: Vec<u32> = []
 
-    for i in 0..n {
-        let base = i * 4
-        let target = edges[base]
-        let status = edges[base + 1]
-        let req: u32 = if edges[base + 2] != 0 { 1 } else { 0 }
-        if status > TASK_CANCELLED { return INVALID_U32 }
+    if n <= 8 {
+        for i in 0..n {
+            let base = i * 4
+            let target = edges[base]
+            let status = edges[base + 1]
+            let req: u32 = if edges[base + 2] != 0 { 1 } else { 0 }
+            if status > TASK_CANCELLED { return INVALID_U32 }
 
-        let found_at = uniq_target.len()
-        for j in 0..uniq_target.len() {
-            if uniq_target[j] == target {
-                found_at = j
-                break
+            let found_at = uniq_target.len()
+            for j in 0..uniq_target.len() {
+                if uniq_target[j] == target {
+                    found_at = j
+                    break
+                }
+            }
+            if found_at < uniq_target.len() {
+                if req != 0 { uniq_req[found_at] = 1 }
+            } else {
+                uniq_target.push(target)
+                uniq_orig.push(i.to_u32())
+                uniq_status.push(status)
+                uniq_req.push(req)
             }
         }
-        if found_at < uniq_target.len() {
-            if req != 0 { uniq_req[found_at] = 1 }
-        } else {
-            uniq_target.push(target)
-            uniq_orig.push(i.to_u32())
-            uniq_status.push(status)
-            uniq_req.push(req)
+    } else {
+        // Open-addressed hash table (load factor <= 0.5) for O(E) dedup at high fan-in
+        // while preserving first-seen order and V-51 require_done OR-merge.
+        let cap: u64 = 16
+        while cap < n * 2 { cap = cap * 2 }
+        let mask = cap - 1
+        let table: Vec<u32> = []
+        for _ in 0..cap { table.push(INVALID_U32) }
+
+        for i in 0..n {
+            let base = i * 4
+            let target = edges[base]
+            let status = edges[base + 1]
+            let req: u32 = if edges[base + 2] != 0 { 1 } else { 0 }
+            if status > TASK_CANCELLED { return INVALID_U32 }
+
+            let h = target.to_u64() * 2654435761
+            let slot = (h ^ (h >> 16)) & mask
+            let existing = table[slot]
+            while existing != INVALID_U32 {
+                if uniq_target[existing.to_u64()] == target {
+                    if req != 0 { uniq_req[existing.to_u64()] = 1 }
+                    break
+                }
+                slot = (slot + 1) & mask
+                existing = table[slot]
+            }
+            if existing == INVALID_U32 {
+                let idx = uniq_target.len().to_u32()
+                table[slot] = idx
+                uniq_target.push(target)
+                uniq_orig.push(i.to_u32())
+                uniq_status.push(status)
+                uniq_req.push(req)
+            }
         }
     }
 
@@ -1229,6 +1267,30 @@ test "task graph edge state, derive, V-51 gate, propagation, and cycle detection
     assert task_graph_gate(gate_in.slice(0, 8), mut gate_out.slice_mut(0, 6), mut gate_meta.slice_mut(0, 2)) == 1
     assert gate_meta[0] == 1 && gate_meta[1] == GATE_WAITING
     assert gate_out[0] == 0 && gate_out[1] == 1 && gate_out[2] == EDGE_WAITING
+
+    // High-fan-in hash dedup (> 8 edges): 64 distinct targets + 16 duplicate inherited require_done overrides.
+    let big_in: Vec<u32> = []
+    for k in 0..64 {
+        big_in.push(k.to_u32())
+        big_in.push(TASK_IN_REVIEW)
+        big_in.push(0)
+        big_in.push(0)
+    }
+    for k in 0..16 {
+        big_in.push((k * 4).to_u32())
+        big_in.push(TASK_IN_REVIEW)
+        big_in.push(1)
+        big_in.push(1)
+    }
+    let big_out: Vec<u32> = []
+    for _ in 0..(80 * 3) { big_out.push(0) }
+    let big_meta: Vec<u32> = [0, 0]
+    assert task_graph_gate(big_in.slice(0, 80 * 4), mut big_out.slice_mut(0, 80 * 3), mut big_meta.slice_mut(0, 2)) == 64
+    assert big_meta[0] == 64 && big_meta[1] == GATE_WAITING
+    // First-seen order preserved; indices divisible by 4 got require_done=1 -> waiting, others resolved.
+    assert big_out[0] == 0 && big_out[1] == 1 && big_out[2] == EDGE_WAITING
+    assert big_out[3] == 1 && big_out[4] == 0 && big_out[5] == EDGE_RESOLVED
+    assert big_out[12] == 4 && big_out[13] == 1 && big_out[14] == EDGE_WAITING
 
     // Bottom-up propagation across 3-level tree: gp(todo) -> p(todo) -> c(done).
     let p_parents: Vec<u32> = [NO_PARENT, 0, 1]

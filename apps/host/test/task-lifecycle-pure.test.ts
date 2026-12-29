@@ -945,4 +945,60 @@ describe("TaskGraph Blood algorithms (derive, propagate, gate, cycles)", () => {
       }),
     ).toEqual({ kind: "descendant" });
   });
+
+  it("evaluates high-fan-in TaskGraph.gate() and heldBy() with O(E) dedup and V-51 requireDone merge", () => {
+    const N = 200;
+    const tasks: GraphTask[] = [
+      mkTask("parent", 1, { status: "todo" }),
+      mkTask("child", 2, { parentId: "parent", status: "todo" }),
+    ];
+    const edges: GraphEdge[] = [];
+    for (let i = 0; i < N; i += 1) {
+      const id = `dep-${i}`;
+      const status = i === 50 ? "in_review" : "done";
+      tasks.push(mkTask(id, i + 3, { status }));
+      // Own edge on child (requireDone: false) + inherited edge on parent (requireDone: true on dep-50)
+      edges.push(
+        { taskId: "child", dependsOnId: id, requireDone: false },
+        { taskId: "parent", dependsOnId: id, requireDone: i === 50 },
+      );
+    }
+    const graph = new TaskGraph(tasks, edges);
+    const gate = graph.gate("child");
+    expect(gate.state).toBe("waiting");
+    // V-51: dep-50 was first seen as own (requireDone: false), then inherited (requireDone: true)
+    // and must be merged into a single waiting dependency with requireDone: true.
+    if (gate.state !== "waiting") {
+      throw new Error(`expected waiting gate, got ${gate.state}`);
+    }
+    expect(gate.waitingOn.map((t) => t.id)).toEqual(["dep-50"]);
+    expect(graph.heldBy("child")).toHaveLength(N);
+    expect(
+      graph.heldBy("child").find((e) => e.dependsOnId === "dep-50"),
+    ).toMatchObject({
+      taskId: "child",
+      dependsOnId: "dep-50",
+      requireDone: true,
+      inherited: false,
+    });
+
+    // Broken state & first-seen order preservation across high-fan-in dedup.
+    tasks[2 + 10] = mkTask("dep-10", 13, { status: "todo" });
+    tasks[2 + 150] = mkTask("dep-150", 153, { status: "cancelled" });
+    const brokenGraph = new TaskGraph(tasks, edges);
+    const brokenGate = brokenGraph.gate("child");
+    if (brokenGate.state !== "broken") {
+      throw new Error(`expected broken gate, got ${brokenGate.state}`);
+    }
+    expect(brokenGate.cancelled.map((t) => t.id)).toEqual(["dep-150"]);
+    expect(brokenGate.waitingOn.map((t) => t.id)).toEqual(["dep-10", "dep-50"]);
+
+    // When all 200 deps are done, gate() resolves cleanly via the packed fast path.
+    tasks[2 + 10] = mkTask("dep-10", 13, { status: "done" });
+    tasks[2 + 50] = mkTask("dep-50", 53, { status: "done" });
+    tasks[2 + 150] = mkTask("dep-150", 153, { status: "done" });
+    const resolvedGraph = new TaskGraph(tasks, edges);
+    expect(resolvedGraph.gate("child")).toEqual({ state: "resolved" });
+    expect(resolvedGraph.heldBy("child")).toHaveLength(N);
+  });
 });

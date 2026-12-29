@@ -925,6 +925,18 @@ export function taskGraphGate(
   edges: readonly TaskGraphGateEdgeInput[],
 ): TaskGraphGateResult;
 
+export interface TaskGraphGatePackedResult {
+  readonly state: NativeDepGate;
+  readonly count: number;
+  readonly out: Uint32Array | null;
+}
+
+export function taskGraphGatePacked(
+  edges: Uint32Array,
+  count: number,
+  needEdges?: boolean,
+): TaskGraphGatePackedResult;
+
 export interface TaskGraphPropagateNodeInput {
   readonly parentIndex: number | null;
   readonly status: NativeTaskStatus;

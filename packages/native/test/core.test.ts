@@ -51,6 +51,7 @@ import {
   taskGraphEdgeState,
   taskGraphDerive,
   taskGraphGate,
+  taskGraphGatePacked,
   taskGraphPropagate,
   taskGraphCheckMutation,
   type WorkspaceVerdictRawInput,
@@ -1215,6 +1216,48 @@ it("evaluates Blood task lifecycle & workspace cleanup verdicts and fails closed
     state: "waiting",
     edges: [{ index: 0, requireDone: true, state: "waiting" }],
   });
+  // High-fan-in packed gate (>64 edges exercises hash dedup + heap path) with V-51 override.
+  const packedFanIn = new Uint32Array(256 * 4);
+  for (let i = 0; i < 200; i += 1) {
+    const base = i * 4;
+    packedFanIn[base] = i;
+    packedFanIn[base + 1] = 3; // in_review
+    packedFanIn[base + 2] = 0;
+    packedFanIn[base + 3] = 0;
+  }
+  for (let i = 0; i < 56; i += 1) {
+    const base = (200 + i) * 4;
+    packedFanIn[base] = i * 2;
+    packedFanIn[base + 1] = 3; // in_review
+    packedFanIn[base + 2] = 1; // inherited requireDone=true
+    packedFanIn[base + 3] = 1;
+  }
+  const packedRes = taskGraphGatePacked(packedFanIn, 256, true);
+  expect(packedRes.state).toBe("waiting");
+  expect(packedRes.count).toBe(200);
+  expect(packedRes.out?.[0]).toBe(0);
+  expect(packedRes.out?.[1]).toBe(1);
+  expect(packedRes.out?.[2]).toBe(1);
+  expect(packedRes.out?.[3]).toBe(1);
+  expect(packedRes.out?.[4]).toBe(0);
+  expect(packedRes.out?.[5]).toBe(0);
+  // Resolved fast path with needEdges=false returns out=null.
+  const packedResolved = new Uint32Array(20 * 4);
+  for (let i = 0; i < 20; i += 1) {
+    packedResolved[i * 4] = i;
+    packedResolved[i * 4 + 1] = 5; // done
+  }
+  expect(taskGraphGatePacked(packedResolved, 20, false)).toEqual({
+    state: "resolved",
+    count: 20,
+    out: null,
+  });
+  // Unknown status code in packed buffer fails closed with RangeError.
+  const packedBad = new Uint32Array([0, 99, 0, 0, 1, 5, 0, 0]);
+  expect(() => taskGraphGatePacked(packedBad, 2, false)).toThrow(RangeError);
+  expect(() => taskGraphGatePacked(new Uint32Array(2), 2, false)).toThrow(
+    RangeError,
+  );
   expect(
     taskGraphPropagate([
       { parentIndex: null, status: "todo", runsWithChildren: false },
