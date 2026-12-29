@@ -234,9 +234,6 @@ importers:
 
   apps/client:
     dependencies:
-      '@botiverse/oar':
-        specifier: 0.159.1
-        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
@@ -277,9 +274,6 @@ importers:
 
   apps/host:
     dependencies:
-      '@botiverse/oar':
-        specifier: 0.159.1
-        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@lydell/node-pty':
         specifier: 1.2.0-beta.19
         version: 1.2.0-beta.19
@@ -579,9 +573,6 @@ importers:
 
   packages/machine-library:
     dependencies:
-      '@botiverse/oar':
-        specifier: 0.159.1
-        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
@@ -603,9 +594,6 @@ importers:
 
   packages/mcp-bridge:
     dependencies:
-      '@botiverse/oar':
-        specifier: 0.159.1
-        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@yuki/json':
         specifier: '*'
         version: link:../json
@@ -691,9 +679,6 @@ importers:
 
   packages/remote-protocol:
     dependencies:
-      '@botiverse/oar':
-        specifier: 0.159.1
-        version: 0.159.1(patch_hash=e7cc0e0723c49500dea88e5037d7851ca1b77593720eb67804344f8159bf47b2)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@yuki/client-contracts':
         specifier: '*'
         version: link:../client-contracts
