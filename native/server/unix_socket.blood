@@ -293,9 +293,9 @@ pub linear struct BoundUnixServer {
 
 // An old listener can outlive a rename or a successor binding the same path.
 // Callers must keep the parent directory private and serialize ownership changes.
-priv fn unlink_owned_socket(path: str, owner: std.sys.FileId) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn unlink_owned_socket(path: str, owner: std.sys.FileId) needs { std.sys.Fs } fails { std.sys.IoError } {
     let current = try {
-        std.sys.Fs.stat(path)?
+        std.sys.Fs.lstat(path)?
     } catch {
         err => {
             if err.kind is .NotFound { return }

@@ -21,6 +21,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -166,6 +169,23 @@ describe.skipIf(process.platform === "win32")(
 
     // server:test supplies a freshly compiled executable.
     const test = it.skipIf(!existsSync(bloodServerBin));
+    test("leaves a replacement at the socket path intact on shutdown", async () => {
+      const dir = makeTempDir("yuki-n1-replace-");
+      const daemon = makeBloodDaemon(dir, "replace");
+      const program = await daemon.ensureConnected();
+      const pid = program.hello.pid;
+      pidsToKill.add(pid);
+      renameSync(daemon.socketPath, join(dir, "old.sock"));
+      writeFileSync(daemon.socketPath, "replacement");
+      await program.request("daemon.stop", { ifIdle: true });
+      program.close();
+      await vi.waitFor(() => {
+        expect(pidAlive(pid)).toBe(false);
+      });
+      pidsToKill.delete(pid);
+      expect(readFileSync(daemon.socketPath, "utf8")).toBe("replacement");
+    });
+
     test("1. interleaves two concurrent sessions, disconnects/reattaches reader losslessly from afterSeq, drains, and exits cleanly", async () => {
       expect(existsSync(bloodServerBin)).toBe(true);
       const dir = makeTempDir("yuki-n1-stream-");

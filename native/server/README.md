@@ -1,6 +1,12 @@
-# `native/server` — Yuki Native Blood Server (N0 Foundation)
+# `native/server` — Yuki Native Blood Server
 
-Standalone native Blood executable package (`yuki_server`) forming the N0 baseline and architectural foundation for N1 (LocalDaemon/Broker) and N2 (ACP stdio client).
+The `yuki_server` executable exposes three integration entry points alongside the N0 probes.
+
+- `broker --root <private-dir>` serves the local Broker protocol. The Host defaults to Node. The Blood broker currently advertises only `blood-echo` and `blood-script`.
+- `acp-run` handles driver requests over stdio. The OAR adapter runs separately in Node.
+- `session-probe` exercises the session engine against temporary SQLite data. Production chat and task sessions still use the existing Host path.
+
+Run `node scripts/native.mjs server:test` from the repository root to test a freshly built executable on POSIX. Without a binary, ordinary Vitest runs skip the cases that launch it.
 
 This package is isolated from the zero-import Wasm packages (`native/{core,frame,transport}`) and never introduces host imports into any Wasm artifact.
 
