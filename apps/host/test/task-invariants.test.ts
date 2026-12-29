@@ -2131,4 +2131,196 @@ describe("TaskRunner lifecycle invariants (T1)", () => {
       await probeWorld.stop();
     }
   }, 20_000);
+
+  it("aborts pre-launch start, preserves pending inputs, and requeues when a requireDone dependency is added during sessions.refusedOf", async () => {
+    let launchCount = 0;
+    const receivedInputs: string[] = [];
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          launchCount += 1;
+          receivedInputs.push(turn.input);
+          turn.say(`Completed turn ${String(launchCount)}.`);
+        }),
+      ),
+    });
+    const probeEntered = latch();
+    const allowProbe = latch();
+    const continuationEntered = latch();
+    const allowContinuation = latch();
+    const sessions = world.host.product.sessions;
+    const realRefusedOf = sessions.refusedOf.bind(sessions);
+    const realOpen = sessions.open.bind(sessions);
+    let refusedOfSpy: { mockRestore: () => void } | undefined = undefined;
+    let openSpy: { mockRestore: () => void } | undefined = undefined;
+    try {
+      const { project } = await world.project();
+      const worker = await world.agent("Worker");
+      const board = world.host.product.tasks.board;
+      const runs = new TaskRunStore(world.host.store);
+      const USER = { kind: "user" as const, agentId: null };
+
+      // 1. Create upstream task and let it run to `in_review`.
+      const { tasks: upstreamCreated } = await world.call<
+        TaskResults["create"]
+      >("tasks", "create", {
+        projectId: project.id,
+        tasks: [{ title: "Upstream task", assignee: worker.id }],
+      });
+      const upstream = expectPresent(upstreamCreated[0]);
+      await world.follow(`tasks.${upstream.id}`);
+      await waitRun(world, upstream.id, "completed");
+      await until(
+        () => board.detail(upstream.id)?.status === "in_review",
+        "upstream task to reach in_review",
+      );
+      expect(launchCount).toBe(1);
+
+      // 2. Pause `sessions.refusedOf()` on the downstream task's about-to-start initial run.
+      const openedChatIds: (string | null)[] = [];
+      openSpy = vi
+        .spyOn(sessions, "open")
+        .mockImplementation(async (record, ...rest) => {
+          openedChatIds.push(record.conversationId);
+          return realOpen(record, ...rest);
+        });
+      refusedOfSpy = vi
+        .spyOn(sessions, "refusedOf")
+        .mockImplementationOnce(async (...args) => {
+          probeEntered.open();
+          await allowProbe.wait;
+          return realRefusedOf(...args);
+        });
+
+      const { tasks: downstreamCreated } = await world.call<
+        TaskResults["create"]
+      >("tasks", "create", {
+        projectId: project.id,
+        tasks: [{ title: "Downstream task", assignee: worker.id }],
+      });
+      const downstream = expectPresent(downstreamCreated[0]);
+      const downstreamChatId = expectPresent(
+        downstream.executionConversationId,
+      );
+      const downstreamOpenCount = (): number =>
+        openedChatIds.filter((id) => id === downstreamChatId).length;
+      await world.follow(`tasks.${downstream.id}`);
+      await probeEntered.wait;
+
+      const initialRun = expectPresent(runs.ofTask(downstream.id)[0]);
+      expect(initialRun.status).toBe("starting");
+
+      // Queue a pre-start user input and add a requireDone=true dependency while upstream is in_review.
+      await world.sendTask(downstream.id, { text: "Keep this pending input" });
+      board.addDependency(
+        downstream.id,
+        upstream.id,
+        { requireDone: true },
+        USER,
+      );
+      expect(board.graph().gate(downstream.id).state).toBe("waiting");
+
+      // 3. Resume `sessions.refusedOf()`: downstream must NOT launch, must requeue as waiting_deps,
+      // and must keep the pending input intact without marking the run failed or completed.
+      allowProbe.open();
+
+      await until(() => {
+        const current = runs.get(initialRun.id);
+        if (current?.status === "completed" || launchCount > 1) {
+          throw new Error(
+            `downstream launched despite unsatisfied requireDone dependency (status=${current?.status ?? "missing"}, launchCount=${String(launchCount)})`,
+          );
+        }
+        return (
+          current?.status === "interrupted" &&
+          runs
+            .ofTask(downstream.id)
+            .some(
+              (r) => r.status === "queued" && r.queueReason === "waiting_deps",
+            )
+        );
+      }, "downstream run to defer and requeue as waiting_deps");
+
+      expect(launchCount).toBe(1);
+      expect(downstreamOpenCount()).toBe(0);
+      expect(board.detail(downstream.id)?.status).toBe("todo");
+      expect(runs.get(initialRun.id)).toMatchObject({
+        status: "interrupted",
+        error: null,
+        sessionId: null,
+      });
+      const waitingRun = expectPresent(
+        runs
+          .ofTask(downstream.id)
+          .find(
+            (r) => r.status === "queued" && r.queueReason === "waiting_deps",
+          ),
+      );
+      expect(waitingRun.waitsForDeps).toBe(true);
+
+      // 4. Once upstream reaches `done`, downstream launches once, receives the preserved input, and completes cleanly.
+      board.update(upstream.id, { status: "done" }, USER);
+      await until(
+        () => runs.get(waitingRun.id)?.status === "completed",
+        "requeued downstream run to complete after upstream is done",
+        20_000,
+      );
+      expect(launchCount).toBe(2);
+      expect(downstreamOpenCount()).toBe(1);
+      expect(board.detail(downstream.id)?.status).toBe("in_review");
+      expect(expectPresent(receivedInputs[1])).toContain(
+        "Keep this pending input",
+      );
+
+      // 5. A normal follow-up continuation on an already-started session is NOT blocked by a newly added dependency.
+      const { tasks: blockerCreated } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          status: "backlog",
+          tasks: [{ title: "Later blocker", assignee: worker.id }],
+        },
+      );
+      const blocker = expectPresent(blockerCreated[0]);
+      expect(blocker.status).toBe("backlog");
+      refusedOfSpy.mockRestore();
+      refusedOfSpy = vi
+        .spyOn(sessions, "refusedOf")
+        .mockImplementationOnce(async (...args) => {
+          continuationEntered.open();
+          await allowContinuation.wait;
+          return realRefusedOf(...args);
+        });
+      await world.sendTask(downstream.id, {
+        text: "Continue existing session",
+      });
+      await continuationEntered.wait;
+      board.addDependency(
+        downstream.id,
+        blocker.id,
+        { requireDone: true },
+        USER,
+      );
+      expect(board.graph().gate(downstream.id).state).toBe("waiting");
+      allowContinuation.open();
+      const continuationRun = await waitRun(
+        world,
+        downstream.id,
+        "completed",
+        2,
+      );
+      expect(continuationRun.continuesRunId).toBe(waitingRun.id);
+      expect(launchCount).toBe(3);
+      expect(expectPresent(receivedInputs[2])).toContain(
+        "Continue existing session",
+      );
+    } finally {
+      allowProbe.open();
+      allowContinuation.open();
+      refusedOfSpy?.mockRestore();
+      openSpy?.mockRestore();
+      await world.stop();
+    }
+  }, 20_000);
 });

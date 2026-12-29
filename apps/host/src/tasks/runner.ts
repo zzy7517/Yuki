@@ -41,6 +41,7 @@ import {
   type CommentDelivery,
   type TaskActor,
   type TaskBaseSyncView,
+  type TaskQueueReason,
   type MessageView,
 } from "@yuki/client-contracts";
 import {
@@ -49,6 +50,7 @@ import {
   taskQueuedDecision,
   taskRecoveryDecision,
   taskSettlementDecision,
+  type TaskQueuedDecision,
   type TaskRecoveryDecision,
   type TaskSettlementInput,
 } from "@yuki/native";
@@ -158,6 +160,14 @@ const nameOfDirectory = (directory: { path: string }): string =>
 
 /** What a task is, to the runner: every field it reads. */
 type Task = TaskRecord;
+
+type DeferredLaunch =
+  | { kind: "stale" }
+  | { kind: "withdraw_plan" }
+  | { kind: "block_cancelled_dep" }
+  | { kind: "requeue"; reason: TaskQueueReason };
+
+type DriveResult = { ended: Ended } | { deferred: DeferredLaunch };
 
 function worktreeFailure(
   error: unknown,
@@ -1614,6 +1624,64 @@ export class TaskRunner implements TaskRuns {
     }
   }
 
+  #queuedDecision(run: RunRecord, graph: TaskGraph): TaskQueuedDecision {
+    const gate = run.waitsForDeps ? graph.gate(run.taskId) : undefined;
+    const machine = this.#machineOf(run.machineId);
+    const isRemoteMachine =
+      machine !== undefined && this.#elsewhere(machine.id);
+    const { ownerId, sharedTaskIds } = this.#deps.reviews.workspaceScope(
+      run.taskId,
+    );
+    return taskQueuedDecision({
+      isExecutorLane: run.agentId === null,
+      derivesStatus: graph.derivesStatus(run.taskId),
+      waitsForDeps: run.waitsForDeps,
+      depGate: gate?.state ?? "resolved",
+      laneBusy: this.#deps.runs.busy(run, sharedTaskIds),
+      reviewGuarded: this.#deps.reviews.guarded(ownerId),
+      cleanupTaking: this.#deps.cleanup.taking(ownerId),
+      machineKnown: machine !== undefined,
+      isRemoteMachine,
+      machineStanding:
+        machine !== undefined && isRemoteMachine
+          ? (this.#deps.ssh?.standing(machine.id) ?? "down")
+          : "online",
+    });
+  }
+
+  /**
+   * Re-verify live run identity and live queued eligibility right before the first
+   * runtime launch after any async pre-launch probe or workspace preparation.
+   */
+  #verifyPreLaunch(run: RunRecord): DeferredLaunch | undefined {
+    const current = this.#deps.runs.get(run.id);
+    if (
+      current === undefined ||
+      current.taskId !== run.taskId ||
+      current.status !== "starting"
+    ) {
+      return { kind: "stale" };
+    }
+    if (
+      current.role === "bug_review" ||
+      isDeliveryRun(current.id) ||
+      isInterruptedTurnContinuationId(current.id)
+    ) {
+      return undefined;
+    }
+    const decision = this.#queuedDecision(current, this.#deps.board.graph());
+    if (decision.kind === "start") {
+      return undefined;
+    }
+    if (decision.kind === "withdraw_plan") {
+      return { kind: "withdraw_plan" };
+    }
+    if (decision.kind === "block_cancelled_dep") {
+      return { kind: "block_cancelled_dep" };
+    }
+    return { kind: "requeue", reason: decision.reason };
+  }
+
   /**
    * One look at the queue, oldest first. The order of the reasons is the order of the questions:
    * is the task's lane free, is what the task waits for resolved, is its machine linked. This
@@ -1629,28 +1697,7 @@ export class TaskRunner implements TaskRuns {
       if (run.role === "bug_review") {
         this.#watchReview(run);
       }
-      const gate = run.waitsForDeps ? graph.gate(run.taskId) : undefined;
-      const machine = this.#machineOf(run.machineId);
-      const isRemoteMachine =
-        machine !== undefined && this.#elsewhere(machine.id);
-      const { ownerId, sharedTaskIds } = this.#deps.reviews.workspaceScope(
-        run.taskId,
-      );
-      const decision = taskQueuedDecision({
-        isExecutorLane: run.agentId === null,
-        derivesStatus: graph.derivesStatus(run.taskId),
-        waitsForDeps: run.waitsForDeps,
-        depGate: gate?.state ?? "resolved",
-        laneBusy: runs.busy(run, sharedTaskIds),
-        reviewGuarded: this.#deps.reviews.guarded(ownerId),
-        cleanupTaking: this.#deps.cleanup.taking(ownerId),
-        machineKnown: machine !== undefined,
-        isRemoteMachine,
-        machineStanding:
-          machine !== undefined && isRemoteMachine
-            ? (this.#deps.ssh?.standing(machine.id) ?? "down")
-            : "online",
-      });
+      const decision = this.#queuedDecision(run, graph);
       if (decision.kind === "withdraw_plan") {
         // An executor queued before a task became a plan should have been withdrawn
         // (its `subtask` entries say why).
@@ -1804,7 +1851,16 @@ export class TaskRunner implements TaskRuns {
     const execution = (async (): Promise<void> => {
       let ended: Ended;
       try {
-        ended = (await this.#drive(run, live, resume)).ended;
+        const result = await this.#drive(run, live, resume);
+        if ("deferred" in result) {
+          if (live.stopped === undefined && !this.#closing) {
+            this.#defer(run, result.deferred);
+            return;
+          }
+          ended = { status: "interrupted" };
+        } else {
+          ended = result.ended;
+        }
       } catch (error) {
         this.#deps.warn(
           `[tasks] run ${run.id} of task ${run.taskId} could not be carried out: ${messageOf(error)}`,
@@ -1821,6 +1877,82 @@ export class TaskRunner implements TaskRuns {
         this.#executing.delete(run.id);
       }
     }
+  }
+
+  /**
+   * Abort a pre-launch `starting` run without opening a session, failing the run, or discarding
+   * pending inputs when eligibility changed during async pre-launch probes.
+   */
+  #defer(run: RunRecord, deferred: DeferredLaunch): void {
+    this.#live.delete(run.id);
+    if (deferred.kind === "stale") {
+      this.pump();
+      return;
+    }
+    if (deferred.kind === "withdraw_plan") {
+      this.#endWaiting(run, "discard");
+      return;
+    }
+    if (deferred.kind === "block_cancelled_dep") {
+      const lane = laneOf(run);
+      const throughSeq = isDeliveryRun(run.id) ? 0 : this.#inputs.maxSeq(lane);
+      const ended = this.#deps.runs.finish(run.id, "interrupted", null);
+      if (ended !== undefined) {
+        this.#deps.board.runEvent(run.taskId, {
+          kind: "run_interrupted",
+          runId: run.id,
+          data: { throughSeq },
+          ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
+        });
+        this.#deps.board.blockOnCancelled(run.taskId);
+        this.pump();
+      }
+      return;
+    }
+    const { runs, store, board } = this.#deps;
+    const outcome = store.transaction(
+      ():
+        | { kind: "stale" }
+        | { kind: "existing" }
+        | { kind: "requeued"; run: RunRecord } => {
+        const current = runs.get(run.id);
+        if (
+          current === undefined ||
+          current.taskId !== run.taskId ||
+          current.status !== "starting"
+        ) {
+          return { kind: "stale" };
+        }
+        if (runs.finish(run.id, "interrupted", null) === undefined) {
+          return { kind: "stale" };
+        }
+        if (this.#openIn(laneOf(current)).length > 0) {
+          return { kind: "existing" };
+        }
+        const requeued = runs.create(
+          current.taskId,
+          current.machineId,
+          current.continuesRunId,
+          current.agentId,
+          current.waitsForDeps,
+          current.role,
+        );
+        runs.setQueueReason(requeued.id, deferred.reason);
+        return { kind: "requeued", run: requeued };
+      },
+    );
+    if (outcome.kind === "requeued") {
+      board.runEvent(run.taskId, {
+        kind: "run_queued",
+        runId: outcome.run.id,
+        ...(actorOf(outcome.run) === undefined
+          ? {}
+          : { actor: actorOf(outcome.run) }),
+      });
+    } else if (outcome.kind === "existing") {
+      board.runEvent(run.taskId);
+    }
+    this.pump();
   }
 
   /** A run's end, as both a run that started here and one taken up again come to it. */
@@ -1989,7 +2121,7 @@ export class TaskRunner implements TaskRuns {
     run: RunRecord,
     live: TaskConversation,
     resume: boolean,
-  ): Promise<{ ended: Ended }> {
+  ): Promise<DriveResult> {
     const { board, runs, tasks, agents, projects } = this.#deps;
     const task = tasks.get(run.taskId);
     if (task === undefined) {
@@ -2149,6 +2281,10 @@ export class TaskRunner implements TaskRuns {
           reviews.setConversation(liveParent.id, reviewChatId);
         }
       }
+      const deferredReview = this.#verifyPreLaunch(run);
+      if (deferredReview !== undefined) {
+        return { deferred: deferredReview };
+      }
       return live.start(liveReviewTask, agent, {
         cwd,
         fixed: { prompt: reviewPrompt },
@@ -2299,6 +2435,10 @@ export class TaskRunner implements TaskRuns {
         ended: { status: "failed", error: "The task's project is gone." },
       };
     }
+    const deferredAfterProbe = this.#verifyPreLaunch(run);
+    if (deferredAfterProbe !== undefined) {
+      return { deferred: deferredAfterProbe };
+    }
 
     // Publication is only allowed in the executor's existing checkout. In
     // particular, never recreate a removed worktree or install dependencies here.
@@ -2319,18 +2459,18 @@ export class TaskRunner implements TaskRuns {
         cwd === undefined ||
         previous?.machineId !== machineId ||
         run.machineId !== machineId ||
-        project.archived ||
-        this.#deps.reviews.parentOf(task.id) !== undefined ||
-        task.workspaceMode !== "worktree" ||
-        board.blockedByDependency(task) ||
-        this.#deps.waitingForQuestion?.(task.id) === true
+        projectAfterProbe.archived ||
+        this.#deps.reviews.parentOf(taskAfterProbe.id) !== undefined ||
+        taskAfterProbe.workspaceMode !== "worktree" ||
+        board.blockedByDependency(taskAfterProbe) ||
+        this.#deps.waitingForQuestion?.(taskAfterProbe.id) === true
       ) {
         return stale;
       }
       return this.#withCheckpoints(
         machineId,
         existingPaths,
-        live.start.bind(live, task, agent, {
+        live.start.bind(live, taskAfterProbe, agent, {
           cwd,
           fixed: async () => {
             const turn = await delivery.prepare(run, agent.id);
@@ -2533,6 +2673,10 @@ export class TaskRunner implements TaskRuns {
     const liveTaskForStart = tasks.get(run.taskId);
     if (liveTaskForStart === undefined) {
       return { ended: { status: "failed", error: "The task is gone." } };
+    }
+    const deferredBeforeStart = this.#verifyPreLaunch(run);
+    if (deferredBeforeStart !== undefined) {
+      return { deferred: deferredBeforeStart };
     }
     return this.#withCheckpoints(
       machineId,
