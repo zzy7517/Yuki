@@ -7,7 +7,14 @@
  *
  * Headless only; isolated temp dirs; NEVER touches live `~/.yuki`.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
@@ -387,5 +394,184 @@ describe("Wave 4 N5: Production Host Terminal backed by Blood yuki-server pty-se
       expect(legacySpy).not.toHaveBeenCalled();
     },
     15_000,
+  );
+
+  bloodPtyTest(
+    "full-duplex 128 KiB raw-echo paste and 1.7 MiB chunked write complete without deadlock or byte loss",
+    async () => {
+      setEnv("YUKI_PTY_BACKEND", "blood");
+      setEnv("YUKI_BLOOD_SERVER_BIN", bloodServerBin);
+      const legacySpy = vi
+        .spyOn(legacyNodePty, "open")
+        .mockImplementation(forbidLegacyNodePty);
+
+      const cwd = makeTempDir("yuki-blood-pty-duplex-");
+
+      // Part A (P1 #1 repro): 128 KiB paste into `stty raw echo; exec cat` must echo + cat all 262,144 bytes without deadlocking.
+      let receivedA = 0;
+      const ready = Promise.withResolvers<void>();
+      const rawExit = Promise.withResolvers<number | null>();
+      const rawPty = openPty({
+        file: "/bin/sh",
+        args: ["-c", "stty raw echo; printf GO!; exec cat"],
+        cwd,
+        env: { PATH: "/usr/bin:/bin", HOME: cwd },
+        cols: 80,
+        rows: 24,
+        onData: (chunk) => {
+          for (let i = 0; i < chunk.length; i += 1) {
+            if (chunk.charAt(i) === "A") {
+              receivedA += 1;
+            }
+          }
+          if (chunk.includes("GO!")) {
+            ready.resolve();
+          }
+        },
+        onExit: rawExit.resolve,
+      });
+      try {
+        await ready.promise;
+        const startedAt = Date.now();
+        rawPty.write("A".repeat(131_072));
+        await expect.poll(() => receivedA, { timeout: 5000 }).toBe(262_144);
+        expect(Date.now() - startedAt).toBeLessThan(4500);
+      } finally {
+        rawPty.kill();
+      }
+      await rawExit.promise;
+
+      // Part B (P1 #2 Repro C): 1.7 MiB paste exceeds 2 MiB JSON if unchunked; chunked write delivers every byte losslessly.
+      const outPath = join(cwd, "big.txt");
+      const bigBytes = 1_750_000;
+      const bigExit = Promise.withResolvers<number | null>();
+      const bigReady = Promise.withResolvers<void>();
+      const bigPty = openPty({
+        file: "/bin/sh",
+        args: [
+          "-c",
+          `stty raw -echo; printf GO; head -c ${String(bigBytes)} > "${outPath}"`,
+        ],
+        cwd,
+        env: { PATH: "/usr/bin:/bin", HOME: cwd },
+        cols: 80,
+        rows: 24,
+        onData: (chunk) => {
+          if (chunk.includes("GO")) {
+            bigReady.resolve();
+          }
+        },
+        onExit: bigExit.resolve,
+      });
+      try {
+        await bigReady.promise;
+        bigPty.write("B".repeat(bigBytes));
+        expect(await bigExit.promise).toBe(0);
+        expect(readFileSync(outPath).length).toBe(bigBytes);
+      } finally {
+        bigPty.kill();
+      }
+      expect(legacySpy).not.toHaveBeenCalled();
+    },
+    30_000,
+  );
+
+  bloodPtyTest(
+    "pty-serve resyncs NDJSON on invalid UTF-8 and >2 MiB oversized lines without dropping subsequent close",
+    async () => {
+      const cwd = makeTempDir("yuki-blood-pty-resync-");
+
+      async function runScenario(
+        sendBadAndClose: (stdin: NodeJS.WritableStream) => void,
+      ): Promise<{ errors: number; exited: boolean; exitCode: number | null }> {
+        const proc = spawn(bloodServerBin, ["pty-serve"], {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { PATH: "/usr/bin:/bin", HOME: cwd, TERM: "xterm-256color" },
+        });
+        proc.stderr.resume();
+        const spawned = Promise.withResolvers<void>();
+        const exitedEvent = Promise.withResolvers<void>();
+        const closed = Promise.withResolvers<number | null>();
+        let errors = 0;
+        let sawExit = false;
+        let buf = "";
+
+        proc.stdout.setEncoding("utf8");
+        proc.stdout.on("data", (chunk: string) => {
+          buf += chunk;
+          for (;;) {
+            const nl = buf.indexOf("\n");
+            if (nl === -1) {
+              break;
+            }
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (line.trim() === "") {
+              continue;
+            }
+            const parsed: unknown = JSON.parse(line);
+            const type = readProp(parsed, "type");
+            if (type === "spawned") {
+              spawned.resolve();
+            } else if (type === "error") {
+              errors += 1;
+            } else if (type === "exit") {
+              sawExit = true;
+              exitedEvent.resolve();
+            }
+          }
+        });
+        proc.once("close", (code) => {
+          closed.resolve(code);
+        });
+
+        try {
+          proc.stdin.write(
+            `${JSON.stringify({
+              op: "spawn",
+              file: "/bin/sh",
+              args: ["-c", "exec sleep 30"],
+              cwd,
+              cols: 80,
+              rows: 24,
+            })}\n`,
+          );
+          await spawned.promise;
+          sendBadAndClose(proc.stdin);
+          await exitedEvent.promise;
+          const exitCode = await closed.promise;
+          return { errors, exited: sawExit, exitCode };
+        } finally {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            proc.kill("SIGKILL");
+          }
+        }
+      }
+
+      // Repro A: invalid UTF-8 line + `{"op":"close"}\n` in one write must emit 1 error and still honor `close` (stdin stays open).
+      const invalidUtf8 = await runScenario((stdin) => {
+        stdin.write(
+          Buffer.concat([
+            Buffer.from([255, 254, 10]),
+            Buffer.from('{"op":"close"}\n', "utf8"),
+          ]),
+        );
+      });
+      expect(invalidUtf8).toEqual({ errors: 1, exited: true, exitCode: 0 });
+
+      // Repro B: 2.3 MiB oversized line (> 2 MiB max) followed by `{"op":"close"}\n` must emit EXACTLY 1 error and honor `close`.
+      const oversized = await runScenario((stdin) => {
+        const prefix = '{"op":"write","b64":"';
+        const suffix = '"}\n{"op":"close"}\n';
+        stdin.write(prefix);
+        const block = "A".repeat(65_536);
+        for (let i = 0; i < 36; i += 1) {
+          stdin.write(block);
+        }
+        stdin.write(suffix);
+      });
+      expect(oversized).toEqual({ errors: 1, exited: true, exitCode: 0 });
+    },
+    30_000,
   );
 });

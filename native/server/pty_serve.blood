@@ -5,7 +5,11 @@ namespace yuki_server
 // Thin layer over `PtySession` (`pty_monitor.blood`):
 // - Accepts NDJSON commands on stdin: `spawn`, `write` (base64 or UTF-8), `resize` (TIOCSWINSZ), `close`.
 // - Emits NDJSON events on stdout: `spawned`, `data` (lossless base64 raw bytes), `exit`, `error`.
-// - Multiplexes stdin (fd 0) and PTY master_fd on a single `std.sys.Poller` with zero busy-spin.
+// - Multiplexes stdin (fd 0) and full-duplex non-blocking PTY master_fd (Readable + Writable when
+//   pending writes exist) on a single `std.sys.Poller` so large pastes into echoing slaves never
+//   deadlock or drop bytes.
+// - Resyncs strictly on `\n` boundaries on malformed UTF-8 or oversized input lines without
+//   dropping subsequent pipelined commands or misparsing oversized tails.
 // - Drains buffered PTY master output completely before emitting signal/normal `exit`.
 // - On `close` or stdin EOF (including abrupt host crash), executes `PtySession.cancel_and_close`
 //   with full Postmortem 141 + 146 fresh `/proc` identity verification and process-group reaping.
@@ -14,6 +18,7 @@ priv const PTY_SERVE_MAX_LINE_BYTES: u64 = 2_097_152
 priv const PTY_SERVE_TOKEN_STDIN: u64 = 1
 priv const PTY_SERVE_TOKEN_MASTER: u64 = 2
 priv const PTY_SERVE_MAX_DRAIN_CHUNKS: u64 = 64
+priv const PTY_SERVE_MAX_WRITE_STEPS: u64 = 64
 priv const PTY_SERVE_EOF_EXIT_WAIT_NS: u64 = 2_000_000_000
 priv const PTY_SERVE_POST_EXIT_DRAIN_NS: u64 = 150_000_000
 
@@ -25,6 +30,12 @@ pub enum PtyServeCommand {
     Write { bytes: std.bytes.Bytes }
     Resize { cols: u16, rows: u16 }
     Close
+}
+
+pub enum PtyServeLineStep {
+    Incomplete
+    Line { line: str }
+    Error { detail: str }
 }
 
 // ---------------------------------------------------------------- Base64 codec
@@ -116,6 +127,53 @@ pub fn pty_serve_b64_decode(text: str) -> std.bytes.Bytes fails { ServerError } 
         i += 4
     }
     out
+}
+
+// ---------------------------------------------------------------- Line-boundary resync framing
+
+/// Extracts one `\n`-delimited UTF-8 line bounded by `max_bytes`, resyncing strictly to the
+/// next `\n` on invalid UTF-8 or oversized lines without disturbing subsequent pipelined lines.
+pub fn pty_serve_take_line(
+    mut buf: std.bytes.Bytes,
+    mut discard_to_nl: bool,
+    max_bytes: u64,
+) -> PtyServeLineStep {
+    loop {
+        let n = buf.len()
+        let nl = std.bytes.find_byte(buf, 0, n, '\n')
+        if discard_to_nl {
+            if nl == n {
+                buf.clear()
+                return .Incomplete
+            }
+            buf.consume(nl + 1)
+            discard_to_nl = false
+            continue
+        }
+        if nl == n {
+            if n > max_bytes {
+                buf.clear()
+                discard_to_nl = true
+                return .Error { detail: "line frame exceeds maximum $max_bytes bytes" }
+            }
+            return .Incomplete
+        }
+        if nl > max_bytes {
+            buf.consume(nl + 1)
+            return .Error { detail: "line frame length $nl exceeds maximum $max_bytes bytes" }
+        }
+        let end = if nl > 0 && buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let decoded: Option<str> = try {
+            .Some(buf.to_str_range(0, end)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        buf.consume(nl + 1)
+        return match decoded {
+            .Some(line) => .Line { line },
+            .None => .Error { detail: "invalid UTF-8 in line frame" },
+        }
+    }
 }
 
 // ---------------------------------------------------------------- JSON command parser & emitters
@@ -277,19 +335,32 @@ priv fn pty_serve_emit_error(message: str) -> bool needs { std.sys.Stdio } {
     pty_serve_emit_line(w.finish())
 }
 
-// ---------------------------------------------------------------- Event-driven bridge loop
+// ---------------------------------------------------------------- Event-driven full-duplex bridge
 
 priv fn pty_serve_watch(
     mut poll: std.sys.Poller,
     fd: i32,
     raw_token: u64,
+    want_write: bool,
 ) -> bool needs { std.sys.Poll } {
     let tok = std.sys.Token { raw: raw_token }
+    let interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
     try {
-        std.sys.Poll.register(mut poll, fd, tok, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.modify(mut poll, fd, tok, interest)?
         true
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, tok, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
     }
 }
 
@@ -298,6 +369,13 @@ priv enum PtyServeDrainResult {
     Continue { bytes_read: u64 }
     Eof { bytes_read: u64 }
     StdoutBroken
+}
+
+@derive(Copy)
+priv enum PtyServeWriteResult {
+    Progress { bytes_written: u64 }
+    WouldBlock { bytes_written: u64 }
+    Closed
 }
 
 priv fn pty_serve_drain_master(
@@ -333,6 +411,42 @@ priv fn pty_serve_drain_master(
     .Continue { bytes_read: total }
 }
 
+priv fn pty_serve_flush_writes(
+    pty: PtySession,
+    mut write_buf: std.bytes.Bytes,
+) -> PtyServeWriteResult needs { PtyFfi } {
+    let total: u64 = 0
+    for _ in 0..PTY_SERVE_MAX_WRITE_STEPS {
+        if write_buf.len() == 0 {
+            return .Progress { bytes_written: total }
+        }
+        let step: Option<u64> = try {
+            pty.try_write_bytes(write_buf.view_of())?
+        } catch {
+            ServerError.Process { .. }
+            | ServerError.Io { .. }
+            | ServerError.Framing { .. }
+            | ServerError.Sqlite { .. }
+            | ServerError.Timeout { .. }
+            | ServerError.Cancelled { .. }
+            | ServerError.InvalidArg { .. }
+            | ServerError.Assertion { .. } => return .Closed,
+        }
+        match step {
+            .Some(n) => {
+                if n > 0 {
+                    write_buf.consume(n)
+                    total += n
+                } else {
+                    return .WouldBlock { bytes_written: total }
+                }
+            },
+            .None => return .WouldBlock { bytes_written: total },
+        }
+    }
+    .Progress { bytes_written: total }
+}
+
 priv fn pty_serve_finalize(
     move pty: PtySession,
     observed_exit: Option<i32>,
@@ -359,6 +473,7 @@ priv fn pty_serve_finalize(
 priv fn pty_serve_run_session(
     move pty: PtySession,
     mut stdin_buf: std.bytes.Bytes,
+    discard_init: bool,
     stdin_eof_init: bool,
     move poll_init: Option<std.sys.Poller>,
     stdin_watched: bool,
@@ -370,12 +485,13 @@ priv fn pty_serve_run_session(
     std.sys.Poll,
     std.sys.Stdio,
 } {
+    let discard_to_nl = discard_init
     let stdin_eof = stdin_eof_init
     let poll_opt = move poll_init
     let master_fd = pty.master_fd()
     let master_watched = match move poll_opt {
         .Some(p) => {
-            let ok = pty_serve_watch(mut p, master_fd, PTY_SERVE_TOKEN_MASTER)
+            let ok = pty_serve_watch(mut p, master_fd, PTY_SERVE_TOKEN_MASTER, false)
             poll_opt = .Some(move p)
             ok
         },
@@ -384,9 +500,11 @@ priv fn pty_serve_run_session(
             false
         },
     }
+    let master_want_write = false
 
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
     let scratch = std.bytes.Bytes.with_capacity(4096)
+    let write_buf = std.bytes.Bytes.with_capacity(4096)
     let exit_code: Option<i32> = .None
     let exited_at_ns: u64 = 0
     let pty_eof = false
@@ -394,19 +512,16 @@ priv fn pty_serve_run_session(
     let close_requested = false
 
     loop {
-        // 1. Process any already-buffered stdin commands first (handles pipelined spawn+write+resize).
+        // 1. Parse all complete NDJSON commands currently buffered on stdin with strict \n resync.
         loop {
-            let dec: LineDecode = try {
-                decode_line_frame(stdin_buf, PTY_SERVE_MAX_LINE_BYTES)?
-            } catch {
-                err => {
-                    stdin_buf.clear()
-                    let _ = pty_serve_emit_error(err.format())
-                    break
+            let line = match pty_serve_take_line(mut stdin_buf, mut discard_to_nl, PTY_SERVE_MAX_LINE_BYTES) {
+                .Incomplete => break,
+                .Error { detail } => {
+                    let _ = pty_serve_emit_error(detail)
+                    continue
                 },
+                .Line { line } => line,
             }
-            let .Ready { line, consumed } = dec else { break }
-            stdin_buf.consume(consumed)
             if line.trim().is_empty() {
                 continue
             }
@@ -424,25 +539,14 @@ priv fn pty_serve_run_session(
                     let _ = pty_serve_emit_error("pty-serve session already spawned")
                 },
                 .Write { bytes } => {
-                    if exit_code is .None && !pty_eof {
-                        let write_ok = try {
-                            pty.write_bytes(bytes.view_of())?
-                            true
-                        } catch {
-                            ServerError.Process { .. } | ServerError.Io { .. } => false,
-                            err => {
-                                let _ = pty_serve_emit_error(err.format())
-                                false
-                            },
-                        }
-                        if !write_ok {
-                            // Peer exited or closed master fd concurrently; drain & exit loop will settle it.
-                            let _ = pty.try_exit()
-                        }
+                    if exit_code is .None && !pty_eof && bytes.len() > 0 {
+                        write_buf.push_bytes(bytes.view_of())
                     }
                 },
                 .Resize { cols, rows } => {
                     if exit_code is .None && !pty_eof {
+                        // Best-effort flush of queued keystrokes before resizing so resize never overtakes input.
+                        let _ = pty_serve_flush_writes(pty, mut write_buf)
                         try {
                             let _ = pty.resize(cols, rows)?
                         } catch {
@@ -464,7 +568,8 @@ priv fn pty_serve_run_session(
             return pty_serve_finalize(move pty, exit_code, move poll_opt, master_watched)
         }
 
-        // 2. Drain any buffered output from the PTY master fd before checking/emitting exit.
+        // 2. Interleaved full-duplex PTY I/O: drain slave->master output FIRST so echoing slaves
+        //    never stall, then flush queued master->slave writes non-blockingly.
         let drained_bytes: u64 = 0
         if !pty_eof {
             match pty_serve_drain_master(pty, mut scratch) {
@@ -474,6 +579,7 @@ priv fn pty_serve_run_session(
                 .Eof { bytes_read } => {
                     drained_bytes = bytes_read
                     pty_eof = true
+                    write_buf.clear()
                     eof_at_ns = std.sys.Clock.now()
                     if master_watched {
                         match move poll_opt {
@@ -486,6 +592,7 @@ priv fn pty_serve_run_session(
                             },
                         }
                         master_watched = false
+                        master_want_write = false
                     }
                 },
                 .StdoutBroken => {
@@ -494,12 +601,28 @@ priv fn pty_serve_run_session(
             }
         }
 
+        let wrote_bytes: u64 = 0
+        if !pty_eof && exit_code is .None && write_buf.len() > 0 {
+            match pty_serve_flush_writes(pty, mut write_buf) {
+                .Progress { bytes_written } => {
+                    wrote_bytes = bytes_written
+                },
+                .WouldBlock { bytes_written } => {
+                    wrote_bytes = bytes_written
+                },
+                .Closed => {
+                    write_buf.clear()
+                    let _ = pty.try_exit()
+                },
+            }
+        }
+
         // 3. Check child exit without prematurely dropping buffered PTY master output.
         if exit_code is .None {
             if pty.try_exit() is .Some(code) {
                 exit_code = .Some(code)
+                write_buf.clear()
                 exited_at_ns = std.sys.Clock.now()
-                // Immediately re-drain in case kernel closed the slave fd concurrently with exit.
                 if !pty_eof {
                     continue
                 }
@@ -521,10 +644,28 @@ priv fn pty_serve_run_session(
             if std.sys.Clock.now() >= eof_at_ns + PTY_SERVE_EOF_EXIT_WAIT_NS {
                 return pty_serve_finalize(move pty, exit_code, move poll_opt, master_watched)
             }
+        } else if wrote_bytes > 0 && write_buf.len() > 0 {
+            // Immediately loop to drain newly echoed slave output before blocking on poll.
+            continue
         }
 
-        // 5. Wait on stdin + master_fd without busy-spinning.
-        let wait_ns: u64 = if exit_code is .Some(_) || pty_eof {
+        // 5. Update master_fd Writable interest whenever write_buf empties or fills.
+        let need_write = !pty_eof && exit_code is .None && write_buf.len() > 0
+        if master_watched && need_write != master_want_write {
+            match move poll_opt {
+                .Some(p) => {
+                    let _ = pty_serve_watch(mut p, master_fd, PTY_SERVE_TOKEN_MASTER, need_write)
+                    poll_opt = .Some(move p)
+                    master_want_write = need_write
+                },
+                .None => {
+                    poll_opt = .None
+                },
+            }
+        }
+
+        // 6. Wait on stdin + master_fd (Readable [+ Writable]) without busy-spinning.
+        let wait_ns: u64 = if exit_code is .Some(_) || pty_eof || need_write {
             5_000_000u64
         } else {
             20_000_000u64
@@ -582,11 +723,12 @@ pub fn pty_serve_cli(
     std.sys.Stdio,
 } {
     let stdin_buf = std.bytes.Bytes.with_capacity(4096)
+    let discard_to_nl = false
     let stdin_eof = false
     let stdin_watched = false
     let poll_opt: Option<std.sys.Poller> = try {
         let p = std.sys.Poll.open()?
-        stdin_watched = pty_serve_watch(mut p, 0i32, PTY_SERVE_TOKEN_STDIN)
+        stdin_watched = pty_serve_watch(mut p, 0i32, PTY_SERVE_TOKEN_STDIN, false)
         .Some(move p)
     } catch {
         std.sys.IoError { .. } => .None,
@@ -595,21 +737,12 @@ pub fn pty_serve_cli(
 
     // Phase 1: Wait for the initial `spawn` (or early `close` / EOF).
     loop {
-        let dec: LineDecode = try {
-            decode_line_frame(stdin_buf, PTY_SERVE_MAX_LINE_BYTES)?
-        } catch {
-            err => {
-                if move poll_opt is .Some(p) {
-                    std.sys.Poll.close(mut p) ?? ()
-                }
-                let _ = pty_serve_emit_error(err.format())
-                let _ = pty_serve_emit_exit(.Some(127), true, 0)
-                return 0
+        match pty_serve_take_line(mut stdin_buf, mut discard_to_nl, PTY_SERVE_MAX_LINE_BYTES) {
+            .Error { detail } => {
+                let _ = pty_serve_emit_error(detail)
+                continue
             },
-        }
-        match dec {
-            .Ready { line, consumed } => {
-                stdin_buf.consume(consumed)
+            .Line { line } => {
                 if line.trim().is_empty() {
                     continue
                 }
@@ -645,6 +778,7 @@ pub fn pty_serve_cli(
                         return pty_serve_run_session(
                             move pty,
                             mut stdin_buf,
+                            discard_to_nl,
                             stdin_eof,
                             move poll_opt,
                             stdin_watched,
@@ -754,6 +888,52 @@ test "pty_serve base64 roundtrips empty, padding lengths, control bytes, and UTF
         | ServerError.Assertion { .. } => false,
     }
     assert bad_char
+}
+
+test "pty_serve line framing resyncs on invalid UTF-8 and multi-chunk oversized lines without dropping close" {
+    // Case A: Invalid UTF-8 line followed immediately by `{"op":"close"}\n` in one buffer.
+    let buf_a = std.bytes.Bytes.new()
+    buf_a.push_byte(0xffu8)
+    buf_a.push_byte(0xfeu8)
+    buf_a.push_byte('\n')
+    buf_a.push_str("{\"op\":\"close\"}\n")
+    let disc_a = false
+    let step_a1 = pty_serve_take_line(mut buf_a, mut disc_a, 64)
+    assert step_a1 is .Error { .. }
+    assert !disc_a
+    let step_a2 = pty_serve_take_line(mut buf_a, mut disc_a, 64)
+    match step_a2 {
+        .Line { line } => assert line == "{\"op\":\"close\"}",
+        _ => assert false,
+    }
+
+    // Case B: Oversized line arriving across 3 chunks followed by `{"op":"close"}\n`.
+    // Must emit EXACTLY ONE error, discard the remaining oversized tail until `\n`, then yield `close`.
+    let buf_b = std.bytes.Bytes.new()
+    for _ in 0..40 {
+        buf_b.push_byte('x')
+    }
+    let disc_b = false
+    let step_b1 = pty_serve_take_line(mut buf_b, mut disc_b, 32)
+    assert step_b1 is .Error { .. }
+    assert disc_b
+
+    // Middle chunk without newline: discarded silently with zero second error.
+    for _ in 0..40 {
+        buf_b.push_byte('y')
+    }
+    let step_b2 = pty_serve_take_line(mut buf_b, mut disc_b, 32)
+    assert step_b2 is .Incomplete
+    assert disc_b
+
+    // Final tail with newline + pipelined `close` command: tail discarded, `close` preserved intact!
+    buf_b.push_str("tail\n{\"op\":\"close\"}\n")
+    let step_b3 = pty_serve_take_line(mut buf_b, mut disc_b, 32)
+    assert !disc_b
+    match step_b3 {
+        .Line { line } => assert line == "{\"op\":\"close\"}",
+        _ => assert false,
+    }
 }
 
 test "pty_serve command parser accepts spawn, write, resize, close and rejects invalid dims" {

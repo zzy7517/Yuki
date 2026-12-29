@@ -22,6 +22,7 @@ const defaultBloodServerBin = join(
 );
 
 const KILL_ESCALATION_MS = 3000;
+const WRITE_CHUNK_BYTES = 32_768;
 
 export interface BloodPtyOptions {
   /** Explicit path to the compiled `yuki-server` native binary. */
@@ -218,10 +219,11 @@ export function openBloodPty(
   return {
     write(data) {
       if (data !== "" && ptyStep(state, 0) === 0) {
-        sendJson({
-          op: "write",
-          b64: Buffer.from(data, "utf8").toString("base64"),
-        });
+        const raw = Buffer.from(data, "utf8");
+        for (let offset = 0; offset < raw.length; offset += WRITE_CHUNK_BYTES) {
+          const slice = raw.subarray(offset, offset + WRITE_CHUNK_BYTES);
+          sendJson({ op: "write", b64: slice.toString("base64") });
+        }
       }
     },
     resize(cols, rows) {

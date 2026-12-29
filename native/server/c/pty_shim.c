@@ -572,6 +572,26 @@ int32_t yuki_pty_read(int32_t master_fd, uint8_t *buf, size_t cap, int32_t timeo
     return YUKI_PTY_READ_ERROR;
 }
 
+int32_t yuki_pty_try_write(int32_t master_fd, const uint8_t *data, size_t len) {
+    if (master_fd < 0 || (len > 0 && data == NULL) || len > (size_t)INT32_MAX) {
+        return -EINVAL;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    ssize_t n;
+    do {
+        n = write(master_fd, data, len);
+    } while (n < 0 && errno == EINTR);
+    if (n > 0) {
+        return (int32_t)n;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return 0;
+    }
+    return n < 0 ? -errno : -EIO;
+}
+
 int32_t yuki_pty_write(int32_t master_fd, const uint8_t *data, size_t len) {
     if (master_fd < 0 || (len > 0 && data == NULL) || len > (size_t)INT32_MAX) {
         return -EINVAL;

@@ -23,6 +23,7 @@ shareable extern service PtyFfi {
     ) -> i32 = "yuki_pty_spawn"
     fn resize(master_fd: i32, cols: u16, rows: u16) -> i32 = "yuki_pty_resize"
     fn read(master_fd: i32, mut buf: [u8], timeout_ms: i32) -> i32 = "yuki_pty_read"
+    fn try_write(master_fd: i32, data: [u8]) -> i32 = "yuki_pty_try_write"
     fn write(master_fd: i32, data: [u8]) -> i32 = "yuki_pty_write"
     fn exit_ready(pid: i32) -> i32 = "yuki_pty_exit_ready"
     fn try_wait(pid: i32, @ptr mut out_code: [i32], @ptr mut out_sig: [i32]) -> i32 = "yuki_pty_try_wait"
@@ -718,6 +719,29 @@ pub fn PtySession.proc_id(s: PtySession) -> SysmonProcId {
 
 pub fn PtySession.master_fd(s: PtySession) -> i32 {
     s.master_fd
+}
+
+/// Non-blocking write to the PTY master fd.
+/// Returns `.Some(n)` bytes written, `.None` on `EAGAIN`/`EWOULDBLOCK` (caller should drain
+/// `master_fd` and retry on `Writable`), or fails on hard I/O error.
+pub fn PtySession.try_write_bytes(
+    s: PtySession,
+    data: [u8],
+) -> Option<u64> needs { PtyFfi } fails { ServerError } {
+    if s.closing || s.exited {
+        fail ServerError.Process { detail: "cannot write to closed/exited PTY" }
+    }
+    if data.len == 0 {
+        return .Some(0u64)
+    }
+    let rc = PtyFfi.try_write(s.master_fd, data)
+    if rc > 0 {
+        return .Some(rc.to_u64())
+    }
+    if rc == 0 {
+        return .None
+    }
+    fail ServerError.Io { context: "pty.try_write", detail: "yuki_pty_try_write returned $rc" }
 }
 
 pub fn PtySession.write_bytes(s: PtySession, data: [u8]) needs { PtyFfi } fails { ServerError } {
