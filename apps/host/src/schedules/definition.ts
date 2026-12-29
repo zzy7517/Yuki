@@ -23,7 +23,7 @@ type Executor = Pick<
 >;
 type Bindings = Pick<
   ScheduleContext,
-  "agents" | "bindings" | "primaryMachineId"
+  "agents" | "bindings" | "localDaemon" | "primaryMachineId"
 >;
 
 export function parseIsolation(raw: unknown): ScheduleIsolation {
@@ -245,9 +245,9 @@ export async function resolveExecutor(
   }
 
   if (runtime !== null) {
-    if (!isAgentRuntime(runtime)) {
-      throw new Refusal("bad_args", `Unknown runtime '${runtime}'`);
-    }
+    const supportedBloodRuntime =
+      machineId === deps.primaryMachineId &&
+      deps.localDaemon?.supportsBloodRuntime(runtime) === true;
     if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel)) {
       throw new Refusal(
         "bad_args",
@@ -256,17 +256,42 @@ export async function resolveExecutor(
     }
     const scopedModel =
       model !== null && !model.includes(":") ? `${runtime}:${model}` : model;
-    const resolvedAgent = await deps.bindings.resolve({
-      runtime,
-      machineId,
-      ...(scopedModel !== null ? { model: scopedModel } : {}),
-      ...(thinkingLevel !== null ? { thinkingLevel } : {}),
-    });
+    if (isAgentRuntime(runtime)) {
+      const resolvedAgent = await deps.bindings.resolve({
+        runtime,
+        machineId,
+        ...(scopedModel !== null ? { model: scopedModel } : {}),
+        ...(thinkingLevel !== null ? { thinkingLevel } : {}),
+      });
+      return {
+        agentId: resolvedAgent.id,
+        runtimeId: runtime,
+        model: scopedModel ?? resolvedAgent.model ?? null,
+        thinkingLevel: thinkingLevel ?? resolvedAgent.thinkingLevel ?? null,
+      };
+    }
+    if (!supportedBloodRuntime) {
+      throw new Refusal("bad_args", `Unknown runtime '${runtime}'`);
+    }
+    const bloodAgent = deps.agents
+      .list()
+      .find(
+        (entry) =>
+          entry.systemRole === null &&
+          (entry.machineId ?? deps.primaryMachineId) === machineId &&
+          entry.runtime === runtime,
+      );
+    if (!bloodAgent) {
+      throw new Refusal(
+        "bad_args",
+        `Choose an agent for runtime '${runtime}' on the project's machine`,
+      );
+    }
     return {
-      agentId: resolvedAgent.id,
+      agentId: bloodAgent.id,
       runtimeId: runtime,
-      model: scopedModel ?? resolvedAgent.model ?? null,
-      thinkingLevel: thinkingLevel ?? resolvedAgent.thinkingLevel ?? null,
+      model: scopedModel ?? option(bloodAgent.model),
+      thinkingLevel: thinkingLevel ?? option(bloodAgent.thinkingLevel),
     };
   }
 

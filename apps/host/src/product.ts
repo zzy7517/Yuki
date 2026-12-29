@@ -842,6 +842,10 @@ function assembleProduct(
     agents,
     bindings,
     engine,
+    sessions,
+    ...(deps.localDaemon === undefined
+      ? {}
+      : { localDaemon: deps.localDaemon }),
     inbox: tasks.inbox,
     ssh,
     primaryMachineId: primary.id,

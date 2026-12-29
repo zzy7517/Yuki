@@ -21,6 +21,8 @@ export type {
   LocalScheduleRunner,
 } from "./execution";
 export type { ScheduleRecord } from "./store";
+export type { ScheduleWork } from "../work-in-flight";
+export { bloodPromptRunnerFor } from "./blood-runner";
 
 export interface HostScheduleCreateInput extends ScheduleCreateInput {
   readonly initialStatus?: "active" | "paused" | undefined;
@@ -44,6 +46,7 @@ export interface HostSchedulesDeps extends ScheduleExecution {
 /** Each component selects only the dependencies it owns. */
 export interface ScheduleContext
   extends Omit<HostSchedulesDeps, "store" | "now"> {
+  readonly db: Pick<Store, "value">;
   readonly store: SchedulesStore;
   readonly now: () => number;
   readonly push: () => void;

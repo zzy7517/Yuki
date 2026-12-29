@@ -51,6 +51,7 @@ export class HostSchedules implements SchedulePlans {
     | "projects"
     | "agents"
     | "bindings"
+    | "localDaemon"
     | "primaryMachineId"
     | "now"
     | "push"
@@ -73,6 +74,7 @@ export class HostSchedules implements SchedulePlans {
     this.store = new SchedulesStore(deps.store);
     const context: ScheduleContext = {
       ...deps,
+      db: deps.store,
       store: this.store,
       now: deps.now ?? Date.now,
       push: () => {

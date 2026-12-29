@@ -18,25 +18,29 @@ import {
   type ProfileEnvOverlay,
 } from "@yuki/runtimes";
 import { effectiveDirectoriesOf } from "../projects";
-import type { ScheduleWork } from "../work-in-flight";
 import { Refusal } from "@yuki/host-core/wire";
 import {
+  bloodPromptRunnerFor,
   executionFor,
   titleFor,
   type LocalScheduleRunOutcome,
   type LocalScheduleRunRequest,
   type ScheduleContext,
   type ScheduleRecord,
+  type ScheduleWork,
 } from "./context";
 import type { FinishedRun, ScheduleResults } from "./results";
 
 type LocalScheduleDeps = Pick<
   ScheduleContext,
+  | "db"
   | "store"
   | "projects"
   | "agents"
   | "primaryMachineId"
   | "dataDir"
+  | "sessions"
+  | "localDaemon"
   | "runtimeOf"
   | "runtimeProfiles"
   | "localRunner"
@@ -229,7 +233,10 @@ export class LocalSchedules {
     schedule: ScheduleRecord,
     trigger: ScheduleRunTrigger,
     profileId: string | null,
-  ): () => boolean {
+  ): {
+    readonly canStart: () => boolean;
+    readonly revokeSignal?: AbortSignal | undefined;
+  } {
     // Reserve before yielding. A pause followed by resume still revokes this automatic run.
     const claim = new AbortController();
     this.#claims.set(schedule.id, {
@@ -240,16 +247,19 @@ export class LocalSchedules {
         profileId,
       },
     });
-    return () => {
-      const latest = this.#deps.store.get(schedule.id);
-      return (
-        latest !== undefined &&
-        latest.machineId === schedule.machineId &&
-        latest.projectId === schedule.projectId &&
-        latest.directoryId === schedule.directoryId &&
-        (trigger === "manual" ||
-          (!claim.signal.aborted && latest.status === "active"))
-      );
+    return {
+      canStart: () => {
+        const latest = this.#deps.store.get(schedule.id);
+        return (
+          latest !== undefined &&
+          latest.machineId === schedule.machineId &&
+          latest.projectId === schedule.projectId &&
+          latest.directoryId === schedule.directoryId &&
+          (trigger === "manual" ||
+            (!claim.signal.aborted && latest.status === "active"))
+        );
+      },
+      ...(trigger === "schedule" ? { revokeSignal: claim.signal } : {}),
     };
   }
 
@@ -259,11 +269,19 @@ export class LocalSchedules {
     scheduledFor: number,
     nextAfterClaim?: number | null,
   ): Promise<ScheduleRunView> {
+    const snapshotAgent =
+      schedule.agentId === null || schedule.agentId === ""
+        ? undefined
+        : this.#deps.agents.get(schedule.agentId);
     const { runtimeId: selectedRuntime, profileId } = executionFor(
       schedule,
       this.#deps.agents,
     );
-    const canStart = this.#claim(schedule, trigger, profileId);
+    const { canStart, revokeSignal } = this.#claim(
+      schedule,
+      trigger,
+      profileId,
+    );
     let workspace: Workspace | null = null;
     try {
       if (trigger === "schedule") {
@@ -322,14 +340,17 @@ export class LocalSchedules {
       } else {
         outcome = await this.#prompt(
           {
+            runId: id,
             schedule,
             cwd: workspace.cwd,
             runtimeId,
             model: schedule.model,
             thinkingLevel: schedule.thinkingLevel,
           },
+          snapshotAgent,
           profileId,
           canStart,
+          revokeSignal,
         );
       }
       if (!outcome) {
@@ -417,13 +438,27 @@ export class LocalSchedules {
 
   async #prompt(
     request: LocalScheduleRunRequest,
+    snapshotAgent: ReturnType<LocalScheduleDeps["agents"]["get"]>,
     profileId: string | null,
     canStart: () => boolean,
+    revokeSignal?: AbortSignal,
   ): Promise<Outcome | null> {
     if (this.#deps.localRunner) {
       return this.#deps.localRunner(request);
     }
     const { schedule, runtimeId } = request;
+    const runBlood = bloodPromptRunnerFor(this.#deps, runtimeId, request.model);
+    if (runBlood !== null) {
+      return runBlood({
+        request,
+        snapshotAgent,
+        profileId,
+        activeSessions: this.#activeSessions,
+        stopped: () => this.#stopped,
+        canStart,
+        revokeSignal,
+      });
+    }
     let env: ProfileEnvOverlay | undefined = undefined;
     if (profileId !== null) {
       const profiles = this.#deps.runtimeProfiles;
