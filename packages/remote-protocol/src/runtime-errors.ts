@@ -1,6 +1,12 @@
 /* oxlint-disable eslint/max-classes-per-file -- Six cohesive runtime error subclasses share one wire codec module. */
 // Zero-OAR runtime error classes and wire codecs kept out of the lightweight SSH relay entry point.
-import type { CredentialProblem, FailureClass } from "@yuki/runtimes";
+import {
+  UnsupportedOptionError,
+  type CredentialProblem,
+  type FailureClass,
+} from "@yuki/runtimes";
+
+export { UnsupportedOptionError } from "@yuki/runtimes";
 
 export type ResumeCwdReason =
   | "other_cwd"
@@ -76,34 +82,6 @@ function isResumeCwdLike(error: Error): boolean {
     typeof errorField(error, "requestedCwd") === "string" &&
     isResumeCwdReason(errorField(error, "reason"))
   );
-}
-
-export class UnsupportedOptionError extends Error {
-  override readonly name: string = "UnsupportedOptionError";
-  readonly option: string;
-
-  constructor(option: string, message: string) {
-    super(message);
-    this.option = option;
-  }
-
-  static override [Symbol.hasInstance](value: unknown): boolean {
-    if (!(value instanceof Error)) {
-      return false;
-    }
-    if (
-      Object.prototype.isPrototypeOf.call(
-        UnsupportedOptionError.prototype,
-        value,
-      )
-    ) {
-      return true;
-    }
-    return (
-      value.name === "UnsupportedOptionError" &&
-      typeof errorField(value, "option") === "string"
-    );
-  }
 }
 
 export class ResumeCwdError extends UnsupportedOptionError {
@@ -277,13 +255,21 @@ export class ModelConfirmationError extends Error {
     if (!(value instanceof Error)) {
       return false;
     }
-    return (
+    if (
       Object.prototype.isPrototypeOf.call(
         ModelConfirmationError.prototype,
         value,
-      ) ||
-      (value.name === "ModelConfirmationError" &&
-        typeof errorField(value, "requested") === "string")
+      )
+    ) {
+      return true;
+    }
+    const reported = errorField(value, "reported");
+    return (
+      value.name === "ModelConfirmationError" &&
+      typeof errorField(value, "requested") === "string" &&
+      (reported === undefined ||
+        reported === null ||
+        typeof reported === "string")
     );
   }
 }

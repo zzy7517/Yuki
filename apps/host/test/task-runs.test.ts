@@ -14,7 +14,7 @@ import * as workspace from "../src/tasks/workspace";
  * its session was opened with — and the repository, its worktrees and its branches are real.
  */
 import { SHIP, hostQuestions } from "./fixtures/user-question";
-import { SessionNotFoundError } from "@botiverse/oar";
+import { SessionNotFoundError } from "@yuki/remote-protocol/runtime-errors";
 import type { UserQuestionAnswer } from "@yuki/runtimes";
 import {
   type ScriptedTurn,

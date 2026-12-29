@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { UnsupportedOptionError as RuntimesUnsupportedOptionError } from "@yuki/runtimes";
 import {
   ModelConfirmationError,
   rebuildRemoteError,
@@ -11,6 +12,17 @@ import {
 } from "../src/runtime-errors";
 
 describe("runtime-errors", () => {
+  it("unifies UnsupportedOptionError with @yuki/runtimes", () => {
+    expect(UnsupportedOptionError).toBe(RuntimesUnsupportedOptionError);
+    const resume = new ResumeCwdError("moved", {
+      sessionId: "s1",
+      requestedCwd: "/new",
+      reason: "other_cwd",
+      savedCwd: "/old",
+    });
+    expect(resume instanceof RuntimesUnsupportedOptionError).toBe(true);
+  });
+
   it("round-trips all 6 runtime error classes through runtimeErrorData and rebuildRemoteError", () => {
     const cases = [
       new UnsupportedOptionError("placement", "unsupported"),

@@ -5,7 +5,7 @@
  * runtime that refuses an option at open names it, and the open is tried again without it.
  */
 import { expectPresent } from "../../../test/expect-present";
-import { UnsupportedOptionError } from "@botiverse/oar";
+import { UnsupportedOptionError } from "@yuki/remote-protocol/runtime-errors";
 import { scriptedRuntime } from "./fixtures/oar-free-testing";
 import {
   AGENT_RUNTIMES,

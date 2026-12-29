@@ -1,7 +1,14 @@
-# Blood OAR Exit Ledger (`w6-n2-oar-exit`)
+# Blood OAR Exit Ledger (`w6-n2-oar-exit` -> Wave 7)
 
-- **Baseline commit**: `07e1f55b` (`origin/blood-migration-guide`, incorporating `8838aaeb` `sessions/blood/*` modular split & `c16b96fc` launch-option validation)
+- **Wave 6 baseline commit**: `07e1f55b` (`origin/blood-migration-guide`, incorporating `8838aaeb` `sessions/blood/*` modular split & `c16b96fc` launch-option validation)
+- **Wave 7 base commit**: `d326a21b` (`origin/blood-migration-guide`, pre-Wave-7 integration)
 - **Target**: Retire `@botiverse/oar 0.159.1` completely from production runtime execution and shrink `@botiverse/oar` imports across Yuki until the final package uninstall is clean and mechanical.
+- **Wave 7 OAR-exit & N7 convergence landed**:
+  - **Track 1 (`w7-oar-mcp-and-pkgs`, Blocker 1 + Blocker 4)**: implemented zero-OAR `serveMcpTools` HTTP/SSE JSON-RPC MCP tool server in `@yuki/mcp-bridge`, introduced zero-OAR protocol types & runtime error codecs (`@yuki/remote-protocol/runtime-errors`) with structural `[Symbol.hasInstance]`, and purged `@botiverse/oar` completely (**0 lines / 0 files**, including `package.json`) from `apps/client`, `packages/machine-library`, `packages/mcp-bridge`, and `packages/remote-protocol`.
+  - **Track 2 (`w7-oar-test-harness`, Blocker 5)**: implemented zero-OAR `apps/host/test/fixtures/oar-free-testing.ts` (`scriptedRuntime`, `ScriptedTurn`, `antigravityTaskViews`, `vibeTaskViews`, refusal fixtures) and migrated all test suites off `@botiverse/oar/testing` and `@botiverse/oar/community` (**0** `@botiverse/oar/testing` and **0** `@botiverse/oar/community` imports repo-wide).
+  - **Track 3 (`w7-oar-runtimes-tier23`, Blocker 3)**: replaced local kernel (`local-kernel.ts`), structural contracts (`contracts.ts`), and Cursor skills parser (`cursor-skills.ts`), isolating every remaining `@botiverse/oar` reference in `packages/runtimes/src/` into a single quarantine file (`packages/runtimes/src/oar-boundary.ts`, 4 lines / 1 file).
+  - **Track 4 (`w7-host-legacy-cleanup`, Blocker 2 + N7 launcher)**: cleared all `@botiverse/oar` code imports from `apps/host/src/` (**0 code imports**; only 1 doc comment in `apps/host/src/ssh/node-runtime.ts:76`) with local `session-kernel.ts`, `oar-helpers.ts`, and `runtime-contracts.ts`, and landed the N7 standalone Blood Host launcher (`apps/host/src/blood-host-launcher.ts`).
+  - **Integration alignment**: unified `UnsupportedOptionError` across `@yuki/runtimes` and `@yuki/remote-protocol/runtime-errors` (single shared class with structural `[Symbol.hasInstance]` on all 6 runtime error classes), migrated `apps/remote/src/daemon/session-options.ts` `UnsupportedOptionError` to `@yuki/runtimes`, and swapped the remaining 6 error-class tests + `local-mcp-bridge.test.ts` off `@botiverse/oar`.
 - **Production routing landed in Wave 6 Track 1**:
   - `apps/host/src/runtime-adapters.ts`: added `RuntimeAdapterMode` (`"auto" | "acp" | "oar"`), `RuntimeAdapterRoutingConfig`, `isBloodAcpAdapterRuntime()`, `resolveRuntimeAdapterMode()`, and `resolveHostBloodAdapterLaunch()` (including first-class bare `"acp"` support & fail-closed `YUKI_RUNTIME_ADAPTERS` validation).
   - `apps/host/src/local-daemon/index.ts`: added `LocalDaemonOptions.runtimeAdapters`, synchronous `ownsBloodSession()`, and async `LocalDaemon.resolveBloodLaunch()`, routing installed/configured Lody vendor adapters (`codex` -> `acp-extension-codex`, `claude` -> `acp-extension-claude`), Tier-1 native ACP CLIs (`opencode`, `antigravity`, `grok`, `vibe`, `codebuddy`, `devin`, `kimi`), and `acp` / `acp.<slug>` directly through Blood ACP Client (`52edc06c`) with zero `oar-adapter.ts` / `@botiverse/oar` calls (preserving `c16b96fc` `thinkingLevel` -> `effort` forwarding).
@@ -10,33 +17,38 @@
 
 ---
 
-## 1. Exact `git grep "@botiverse/oar"` Count: Before vs After
+## 1. Exact `git grep "@botiverse/oar"` Count: Before vs Wave 6 vs Post-Wave-7
 
 Measured directly with `git grep -n "@botiverse/oar"` across every tracked surface (excluding only this ledger document `docs/blood-oar-exit-ledger.md`):
 
-| Surface                                  | Before (`07e1f55b`) Lines / Files | After Lines / Files |                  Delta | Import Files Cleared |
-| ---------------------------------------- | --------------------------------: | ------------------: | ---------------------: | -------------------: |
-| `apps/host/src/`                         |                           82 / 76 |             36 / 30 | **-46 lines (-56.1%)** |         **46 files** |
-| `packages/runtimes/src/`                 |                           20 / 18 |            11 / 8\* |  **-9 lines (-45.0%)** |         **11 files** |
-| `apps/remote/src/`                       |                           23 / 16 |             23 / 16 |                      0 |                    0 |
-| `apps/client/src/`                       |                             1 / 1 |               1 / 1 |                      0 |                    0 |
-| `packages/machine-library/src/`          |                             3 / 3 |               3 / 3 |                      0 |                    0 |
-| `packages/mcp-bridge/src/`               |                             1 / 1 |               1 / 1 |                      0 |                    0 |
-| `packages/remote-protocol/src/`          |                             3 / 2 |               3 / 2 |                      0 |                    0 |
-| `package.json` (7 workspace manifests)   |                             7 / 7 |               7 / 7 |                      0 |                    0 |
-| `apps/host/test/`                        |                           96 / 66 |           97 / 67\* |        +1 comment line |                    0 |
-| `apps/remote/test/`                      |                            14 / 8 |              14 / 8 |                      0 |                    0 |
-| `packages/runtimes/test/`                |                             9 / 6 |               9 / 6 |                      0 |                    0 |
-| `scripts/`                               |                             4 / 2 |               4 / 2 |                      0 |                    0 |
-| `pnpm-workspace.yaml` + `pnpm-lock.yaml` |                            12 / 2 |              12 / 2 |                      0 |                    0 |
-| `docs/` (excluding this ledger)          |                            19 / 5 |              19 / 5 |                      0 |                    0 |
-| **Subtotal (excl. `docs/`)**             |                     **275 / 208** |       **221 / 153** | **-54 lines (-19.6%)** |         **57 files** |
-| **Total repo (excl. this ledger)**       |                     **294 / 213** |       **240 / 158** | **-54 lines (-18.4%)** |         **57 files** |
+| Surface                                  | Pre-W6 (`07e1f55b`) Lines / Files | Post-W6 Lines / Files | Post-W7 Lines / Files | Total Delta (vs `07e1f55b`) |
+| ---------------------------------------- | --------------------------------: | --------------------: | --------------------: | --------------------------: |
+| `apps/host/src/`                         |                           82 / 76 |               36 / 30 |               1 / 1\* |      **-81 lines (-98.8%)** |
+| `packages/runtimes/src/`                 |                           20 / 18 |              11 / 8\* |               4 / 1\* |      **-16 lines (-80.0%)** |
+| `apps/remote/src/`                       |                           23 / 16 |               23 / 16 |               23 / 16 |                           0 |
+| `apps/client/src/`                       |                             1 / 1 |                 1 / 1 |             **0 / 0** |       **-1 line (-100.0%)** |
+| `packages/machine-library/src/`          |                             3 / 3 |                 3 / 3 |             **0 / 0** |      **-3 lines (-100.0%)** |
+| `packages/mcp-bridge/src/`               |                             1 / 1 |                 1 / 1 |             **0 / 0** |       **-1 line (-100.0%)** |
+| `packages/remote-protocol/src/`          |                             3 / 2 |                 3 / 2 |             **0 / 0** |      **-3 lines (-100.0%)** |
+| `package.json` (workspace manifests)     |                             7 / 7 |                 7 / 7 |                 3 / 3 |       **-4 lines (-57.1%)** |
+| `apps/host/test/`                        |                           96 / 66 |             97 / 67\* |              15 / 7\* |      **-81 lines (-84.4%)** |
+| `apps/remote/test/`                      |                            14 / 8 |                14 / 8 |                 6 / 3 |       **-8 lines (-57.1%)** |
+| `packages/runtimes/test/`                |                             9 / 6 |                 9 / 6 |               2 / 2\* |       **-7 lines (-77.8%)** |
+| `scripts/`                               |                             4 / 2 |                 4 / 2 |                 4 / 2 |                           0 |
+| `pnpm-workspace.yaml` + `pnpm-lock.yaml` |                            12 / 2 |                12 / 2 |                12 / 2 |                           0 |
+| `docs/` (excluding this ledger)          |                            19 / 5 |                19 / 5 |                21 / 6 |                    +2 lines |
+| **Subtotal (excl. `docs/`)**             |                     **275 / 208** |         **221 / 153** |           **70 / 37** |     **-205 lines (-74.5%)** |
+| **Total repo (excl. this ledger)**       |                     **294 / 213** |         **240 / 158** |           **91 / 43** |     **-203 lines (-69.0%)** |
 
-> \*Exact breakdown of the 3 non-import prose comment lines included in the raw `git grep` totals above:
+> \*Exact post-Wave-7 non-import / quarantine breakdown:
 >
-> - `packages/runtimes/src/contracts.ts` lines 2 & 6 mention `@botiverse/oar` in its header doc comment (0 imports; actual import-bearing files in `packages/runtimes/src/` dropped from **18 -> 7**, with **11** files completely cleared).
-> - `apps/host/test/blood-oar-exit-n2.test.ts` line 8 mentions `@botiverse/oar` in its header comment (0 imports).
+> - `apps/client/`, `packages/machine-library/`, `packages/mcp-bridge/`, `packages/remote-protocol/`: **0 lines / 0 files** (source, tests, and `package.json` all completely OAR-free).
+> - `apps/host/src/`: **0 code imports** — the sole remaining match is 1 doc comment (`apps/host/src/ssh/node-runtime.ts:76`).
+> - `packages/runtimes/src/`: **1 isolated file** — `packages/runtimes/src/oar-boundary.ts` (4 lines: header comment L4 + `@botiverse/oar` L37/L63 + `@botiverse/oar/community` L38).
+> - `apps/host/test/`: only **1** test file still imports `@botiverse/oar` (`blood-acp-oar-n2.test.ts`, 2 lines testing the OAR boundary); the remaining 13 lines are `broker-reattach-fixes.test.ts` (6 string literals for deployment-fingerprint tests), `ssh-node.test.ts` (2 Node-floor check lines), and 5 doc comments (`blood-n7-full-host-e2e.test.ts`, `blood-n7-standalone-e2e.test.ts`, `blood-oar-exit-n2.test.ts`, `fixtures/oar-free-testing.ts` x2).
+> - `apps/remote/test/`: 6 lines across 3 files (`agent-profiles.test.ts`, `services-env.test.ts`, `relay.test.ts`).
+> - `packages/runtimes/test/`: 2 lines across 2 files (`admin.test.ts:13` `vi.mock("@botiverse/oar")`, `agent-profiles.test.ts:212` comment).
+> - `package.json`: only 3 manifests remain (`apps/host/package.json`, `apps/remote/package.json`, `packages/runtimes/package.json`); `pnpm-lock.yaml` intentionally untouched until final uninstall.
 
 ---
 
@@ -111,81 +123,18 @@ Measured directly with `git grep -n "@botiverse/oar"` across every tracked surfa
 
 ---
 
-## 3. Exact Minimal Remaining Blockers to Remove `@botiverse/oar` From `package.json` & `pnpm-lock.yaml`
+## 3. Post-Wave-7 Status of the 6 Blockers to Final `@botiverse/oar` Uninstall
 
-Every remaining `@botiverse/oar` dependency falls into **6 concrete, minimal blockers** (ordered for final purge):
-
-### Blocker 1 — Host MCP HTTP Tool Server (`@botiverse/oar/mcp`: `serveMcpTools`)
-
-- **Files (3)**:
-  - `apps/host/src/mcp/browser.ts`
-  - `apps/host/src/tasks/session-tools.ts`
-  - `apps/host/src/tasks/tool-roles.ts`
-  - (+ 2 test files: `apps/host/test/blood-task-tools.test.ts`, `apps/host/test/local-mcp-bridge.test.ts`, `apps/remote/test/library.test.ts`)
-- **Action**: Move HTTP JSON-RPC MCP tool server into `@yuki/mcp-bridge` (or Blood MCP host server) using Yuki's local `HostTool` / `HostToolResult` contracts already in `@yuki/runtimes`.
-
-### Blocker 2 — Legacy Node/OAR Session Runtime & On-Demand `oar-adapter.ts`
-
-- **Host runtime value callers (6 files)**:
-  - `apps/host/src/sessions/children.ts` (`@botiverse/oar/agents`: `createSubagents`, `formatReport`)
-  - `apps/host/src/sessions/live.ts` (`@botiverse/oar/observe`: `userQuestionOf`)
-  - `apps/host/src/sessions/launch.ts` (`installedSessionCapabilities`, `UnsupportedOptionError`)
-  - `apps/host/src/sessions/opening.ts` (`SessionNotFoundError`, `SessionUnavailableError`)
-  - `apps/host/src/sessions/voyage.ts` (`openVoyage`, `@botiverse/oar/observe`: `redactRecord`)
-  - `apps/host/src/ssh/runtimes.ts`, `apps/host/src/ssh/session-mirror.ts` (`@botiverse/oar/kernel`: `createSessionKernel`, `sealSession`)
-- **Host type-only files coupled to legacy `Live`/`Fold`/`ThinRuntime` (16 files)**:
-  - `apps/host/src/conversations/{inventory,runtimes,wire}.ts`
-  - `apps/host/src/host.ts` (`HostOptions.runtimes`)
-  - `apps/host/src/schedules/execution.ts`
-  - `apps/host/src/sessions/{accounting,commands,context,contexts,fold,native-child-steps,native-children,prompt-events,rejoin,session-profile,session-runtimes,title}.ts`
-  - `apps/host/src/ssh/{session-record,thin-runtime}.ts`
-- **Remote daemon (16 files in `apps/remote/src/`)**:
-  - Runtime dynamic imports: `apps/remote/src/daemon/daemon-services.ts`, `apps/remote/src/daemon/oar-adapter.ts`
-  - Type-only daemon files: `daemon-state.ts`, `mcp-bridges.ts`, `permissions.ts`, `records.ts`, `rpc.ts`, `services.ts`, `session-{capabilities,delivery,environment,lifecycle,options,rpc,start}.ts`
-  - Banner string: `apps/remote/src/main.ts`
-- **Action**: Once Tier-2/3 runtimes migrate off OAR and Blood Remote Daemon (`yuki-server remote-daemon`) replaces `apps/remote/src/daemon/oar-adapter.ts`, delete legacy TS `Live`/`Fold`/`ThinRuntime`/`oar-adapter.ts` and drop `LocalDaemon.bloodLaunchFor` OAR fallback branch.
-
-### Blocker 3 — Tier-2/3 OAR Runtime Registry & Provider-Auth Facades (`packages/runtimes/src/`)
-
-- **Files (9 hits across 7 files)**:
-  - `packages/runtimes/src/offer.ts`: `defaultRuntimes`, `createPiRuntime`, `createRuntimeRegistry`, `createVibeRuntime` (`@botiverse/oar/community`)
-  - `packages/runtimes/src/admin.ts`: `createOpencodeProviderAuth`, `createPiProviderAuth`, `createPiCliProviderAuth`, `createQwenProviderAuth`
-  - `packages/runtimes/src/cursor-cli.ts`: `defineRuntime`, `@botiverse/oar/kernel` (`createSessionKernel`, `sealSession`, `withdrawHeld`)
-  - `packages/runtimes/src/cursor-account-usage.ts` & `packages/runtimes/src/vibe-account-usage.ts`: OAR branded `UtcInstant` (`utcInstantFromDate`) required solely because their `AccountUsageReader` attaches to OAR `Runtime` objects (`cursorRuntime` / `createVibeRuntime()`)
-  - `packages/runtimes/src/scheduled-prompt.ts` & `packages/runtimes/src/session-work.ts`: type-only `Event` / `RawEvent` / `Session` / `Runtime`
-- **Action**: Replace `defaultRuntimes` / `createVibeRuntime` with Blood ACP adapter registry for Tier-1 + Codex/Claude and standalone bridges for Tier-2/3 (`qwen`, `qoder`, `dsh`, `pi`, `cursor`, `bottega`, `factory`, `muse`); move provider-auth CLI facades directly into `@yuki/runtimes`; drop branded `UtcInstant` once `cursorRuntime` / `vibe` no longer attach to OAR `Runtime`.
-
-### Blocker 4 — Remaining Pure-Type Workspace Packages (4 Packages, 10 Lines Total)
-
-- `apps/client/src/pages/chat/context-sources-view.tsx` (1 line: type-only `ContextBreakdown` / `ContextCategory`) -> switch to `@yuki/client-contracts` or `@yuki/runtimes`
-- `packages/machine-library/src/mcp/{hub,index,session}.ts` (3 lines: type-only `McpServer`) -> switch to `@yuki/runtimes` (or move `McpServer` to `@yuki/client-contracts`)
-- `packages/mcp-bridge/src/local-bridge.ts` (1 line: type-only `McpServer`) -> switch to shared contract
-- `packages/remote-protocol/src/{index,runtime-errors}.ts` (3 lines: type-only `Event`, `RawEvent`, etc.) -> replace with Blood protocol types
-- Plus 4 `package.json` entries in those packages (`apps/client`, `packages/machine-library`, `packages/mcp-bridge`, `packages/remote-protocol`) that can be dropped as soon as those 8 type imports move!
-
-### Blocker 5 — Test Harness (`@botiverse/oar/testing`: `scriptedRuntime` / `ScriptedTurn` & Subagent View Helpers)
-
-- **Files**:
-  - `apps/host/test/` (96 lines across ~52 test files, primarily `world.ts`, `child-host.ts`, and `scriptedRuntime` / `ScriptedTurn` + `antigravityTaskViews` / `vibeTaskViews`)
-  - `apps/remote/test/` (14 lines across 8 test files)
-  - `packages/runtimes/test/` (9 lines across 6 test files)
-- **Action**: Replace `scriptedRuntime` in `apps/host/test/world.ts` with a lightweight Yuki local scripted runtime / Blood ACP mock peer (`mock-acp-agent.mjs` / `acp-extensions/agent.mjs`), and port `antigravityTaskViews` / `vibeTaskViews` tests to Blood ACP subagent fixtures.
-
-### Blocker 6 — Packaging, Fingerprints, Patches & Lockfile Cleanup
-
-- `apps/host/src/local-daemon/broker-main.ts` (2 lines: OAR fingerprint input)
-- `apps/host/src/ssh/node-runtime.ts` & `apps/host/test/ssh-node.test.ts` (OAR `engines.node` floor comment/check)
-- `scripts/remote.mjs` (3 lines: remote bundle OAR version & license header) & `scripts/mac-desktop-host.test.mjs` (1 line)
-- `patches/@botiverse__oar@0.159.1.patch` & `pnpm-workspace.yaml` (2 lines: `patchedDependencies` / `onlyBuiltDependencies`)
-- 7 workspace `package.json` manifests:
-  1. `apps/client/package.json`
-  2. `apps/host/package.json`
-  3. `apps/remote/package.json`
-  4. `packages/machine-library/package.json`
-  5. `packages/mcp-bridge/package.json`
-  6. `packages/remote-protocol/package.json`
-  7. `packages/runtimes/package.json`
-- Regenerate `pnpm-lock.yaml` (`10` lines removed) and assert `git grep "@botiverse/oar" apps/ packages/ scripts/ pnpm-workspace.yaml pnpm-lock.yaml` returns **0**.
+- **Blocker 1 (Host MCP HTTP Tool Server)**: **CLEARED in Wave 7** (`@yuki/mcp-bridge` `serveMcpTools`).
+- **Blocker 4 (4 Pure-Type Workspace Packages)**: **CLEARED in Wave 7** (`apps/client`, `packages/machine-library`, `packages/mcp-bridge`, `packages/remote-protocol` all at **0** references and dropped from `package.json`).
+- **Blocker 5 (Test Harness `@botiverse/oar/testing` & `@botiverse/oar/community`)**: **CLEARED in Wave 7** (`apps/host/test/fixtures/oar-free-testing.ts`; **0** `@botiverse/oar/testing` and **0** `@botiverse/oar/community` imports repo-wide).
+- **Blocker 2 (Host Legacy Imports vs Remote Daemon)**:
+  - `apps/host/src/`: **CLEARED in Wave 7** (**0** code imports; only 1 doc comment in `ssh/node-runtime.ts:76`).
+  - Remaining: `apps/remote/src/` (23 lines / 16 files: `daemon-services.ts`, `oar-adapter.ts`, `services.ts`, type-only daemon modules, `main.ts` banner) + 3 test files (`apps/host/test/blood-acp-oar-n2.test.ts`, `apps/remote/test/agent-profiles.test.ts`, `apps/remote/test/services-env.test.ts`). Retires once Blood Remote Daemon (`yuki-server remote-daemon`) replaces `apps/remote/src/daemon/oar-adapter.ts`.
+- **Blocker 3 (Tier-2/3 OAR Runtime Registry & Provider-Auth Facades)**:
+  - Quarantined to a **single file** in Wave 7: `packages/runtimes/src/oar-boundary.ts` (4 lines: `defaultRuntimes`, `createPiRuntime`, `createVibeRuntime`, provider-auth facades for `qwen`/`opencode`/`pi`, branded `UtcInstant` bridge) + `packages/runtimes/test/admin.test.ts` mock. Retires once Tier-2/3 runtimes and provider-auth facades land natively.
+- **Blocker 6 (Packaging, Fingerprints, Patches & Lockfile Cleanup)**:
+  - Remaining: `apps/host/src/ssh/node-runtime.ts:76` comment & `apps/host/test/ssh-node.test.ts`, `apps/host/test/broker-reattach-fixes.test.ts` fingerprint literals, `apps/remote/test/relay.test.ts`, `scripts/remote.mjs`, `scripts/mac-desktop-host.test.mjs`, `patches/@botiverse__oar@0.159.1.patch`, `pnpm-workspace.yaml`, 3 remaining `package.json` manifests (`apps/host`, `apps/remote`, `packages/runtimes`), and final `pnpm-lock.yaml` regeneration.
 
 ---
 

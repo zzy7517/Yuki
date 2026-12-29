@@ -604,7 +604,7 @@ export interface NativeUsageSession {
 
 /** Error thrown when a runtime refuses an unsupported session option at open. */
 export class UnsupportedOptionError extends Error {
-  override readonly name = "UnsupportedOptionError";
+  override readonly name: string = "UnsupportedOptionError";
   readonly option: string;
 
   constructor(option: string, message: string) {
@@ -613,7 +613,18 @@ export class UnsupportedOptionError extends Error {
   }
 
   static override [Symbol.hasInstance](value: unknown): boolean {
-    if (!(value instanceof Error) || value.name !== "UnsupportedOptionError") {
+    if (!(value instanceof Error)) {
+      return false;
+    }
+    if (
+      Object.prototype.isPrototypeOf.call(
+        UnsupportedOptionError.prototype,
+        value,
+      )
+    ) {
+      return true;
+    }
+    if (value.name !== "UnsupportedOptionError") {
       return false;
     }
     const descriptor = Object.getOwnPropertyDescriptor(value, "option");

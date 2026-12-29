@@ -8,13 +8,9 @@ import { expectPresent } from "../../../test/expect-present";
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import {
-  UnsupportedOptionError,
-  type McpServer,
-  type Runtime,
-  type SessionOptions,
-} from "@botiverse/oar";
-import { scriptedRuntime } from "@botiverse/oar/testing";
+import { UnsupportedOptionError } from "@yuki/remote-protocol/runtime-errors";
+import type { McpServer } from "@yuki/runtimes";
+import { scriptedRuntime } from "./fixtures/oar-free-testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   bridgeLocalMcpServers,
@@ -22,7 +18,7 @@ import {
   serveMcpTools,
   type LocalMcpServerConfig,
 } from "@yuki/mcp-bridge";
-import { World, registryOf } from "./world";
+import { World, registryOf, type Runtime, type SessionOptions } from "./world";
 
 /** Run one stdio shim process, send raw JSON-RPC lines, close stdin, and read all JSON replies. */
 async function callShimRaw(

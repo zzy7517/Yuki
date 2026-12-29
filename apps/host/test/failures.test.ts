@@ -5,7 +5,7 @@
 import { sqlNumber, rowOf } from "@yuki/host-core/store";
 import { expectPresent } from "../../../test/expect-present";
 import type { CredentialProblem, FailureClass } from "@yuki/runtimes";
-import { SessionNotFoundError } from "@botiverse/oar";
+import { SessionNotFoundError } from "@yuki/remote-protocol/runtime-errors";
 import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 
 import type { AgentResults, ConversationResults } from "@yuki/client-contracts";

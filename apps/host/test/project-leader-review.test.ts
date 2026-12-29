@@ -31,7 +31,7 @@ import {
   sqlNullableText,
 } from "@yuki/host-core/store";
 import { expectPresent } from "../../../test/expect-present";
-import { SessionNotFoundError } from "@botiverse/oar";
+import { SessionNotFoundError } from "@yuki/remote-protocol/runtime-errors";
 import type { ScriptedTurn } from "./fixtures/oar-free-testing";
 
 import type { ProjectResults } from "@yuki/client-contracts";

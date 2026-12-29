@@ -18,7 +18,7 @@ import {
   SessionNotFoundError,
   SessionUnavailableError,
   UnsupportedOptionError,
-} from "@botiverse/oar";
+} from "@yuki/remote-protocol/runtime-errors";
 import type { RawEvent } from "./world";
 
 it("accepts a replay starting at the daemon's first retained seq", async () => {

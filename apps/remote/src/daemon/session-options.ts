@@ -1,12 +1,12 @@
-import {
-  UnsupportedOptionError,
-  type Session,
-  type SessionOptions,
-} from "@botiverse/oar";
+import type { Session, SessionOptions } from "@botiverse/oar";
 
 import { isRecord } from "@yuki/json";
 import { bridgeLocalMcpServers, relayLocalTools } from "@yuki/mcp-bridge";
-import { isLeaderLaunch, leaderOptions } from "@yuki/runtimes";
+import {
+  isLeaderLaunch,
+  leaderOptions,
+  UnsupportedOptionError,
+} from "@yuki/runtimes";
 import { isBundledBuild, selfPath } from "../self";
 import { badRequest } from "./errors";
 import { hostMcpServers } from "./mcp-bridges";
