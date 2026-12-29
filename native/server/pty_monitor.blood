@@ -1,0 +1,1419 @@
+namespace yuki_server
+
+// Native Linux PTY session supervision (`posix_openpt` + `setsid` + `TIOCSCTTY` +
+// `TIOCSWINSZ` resize + orphan-free process-group/session reaping) and real Linux
+// `/proc` process-tree & machine resource sampling with `(pid, starttime_ticks)`
+// PID-reuse protection.
+
+priv const PTY_READ_TIMEOUT: i32 = -1
+priv const PTY_SIG_HUP: i32 = 1
+priv const PTY_SIG_TERM: i32 = 15
+priv const PTY_SIG_KILL: i32 = 9
+priv const PROC_READ_CAP_BYTES: u64 = 131_072
+
+shareable extern service PtyFfi {
+    fn spawn(
+        file: [u8],
+        argv_nul: [u8],
+        cwd: [u8],
+        cols: u16,
+        rows: u16,
+        @ptr mut out_fd: [i32],
+        @ptr mut out_pid: [i32],
+    ) -> i32 = "yuki_pty_spawn"
+    fn resize(master_fd: i32, cols: u16, rows: u16) -> i32 = "yuki_pty_resize"
+    fn read(master_fd: i32, mut buf: [u8], timeout_ms: i32) -> i32 = "yuki_pty_read"
+    fn write(master_fd: i32, data: [u8]) -> i32 = "yuki_pty_write"
+    fn try_wait(pid: i32, @ptr mut out_code: [i32], @ptr mut out_sig: [i32]) -> i32 = "yuki_pty_try_wait"
+    fn kill_group(pid: i32, sig: i32) -> i32 = "yuki_pty_kill_group"
+    fn close_fd(fd: i32) -> i32 = "yuki_pty_close_fd"
+    fn sys_info(@ptr mut out_clk_tck: [u64], @ptr mut out_page_size: [u64]) -> i32 = "yuki_pty_sys_info"
+}
+
+// ---------------------------------------------------------------- Linux `/proc` sysmon
+
+/// PID-reuse-safe process identity: PID paired with `/proc/<pid>/stat` field 22 (`starttime`).
+@derive(Copy, Eq)
+pub struct SysmonProcId {
+    pub pid: u32
+    pub starttime_ticks: u64
+}
+
+/// One live Linux process sampled from `/proc/<pid>/stat` (+ optional `/proc/<pid>/smaps_rollup`).
+@derive(Copy)
+pub struct SysmonProcEntry {
+    pub id: SysmonProcId
+    pub ppid: u32
+    pub pgid: u32
+    pub sid: u32
+    pub cpu_ticks: u64
+    pub cpu_micros: u64
+    pub rss_bytes: u64
+    pub pss_bytes: u64
+    pub has_pss: bool
+}
+
+/// Process-tree resource aggregate for one tracked session root `(pid, starttime_ticks)`.
+@derive(Copy)
+pub struct SysmonTreeSample {
+    pub root_alive: bool
+    pub pid_reused: bool
+    pub process_count: u64
+    pub cpu_ticks: u64
+    pub cpu_micros: u64
+    pub rss_bytes: u64
+    pub pss_bytes: u64
+    pub pss_count: u64
+}
+
+/// Machine CPU tick counters from `/proc/stat`.
+@derive(Copy)
+pub struct SysmonCpuTicks {
+    pub busy: u64
+    pub total: u64
+}
+
+/// Machine-level snapshot from `/proc/stat` and `/proc/meminfo`.
+@derive(Copy)
+pub struct SysmonMachineSnapshot {
+    pub cpu_ticks: SysmonCpuTicks
+    pub logical_cores: u32
+    pub mem_total_bytes: u64
+    pub mem_available_bytes: u64
+    pub pressure_level: u32
+}
+
+/// Reads a `/proc` pseudo-file without trusting `st_size` (which is 0 on procfs).
+priv fn read_proc_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let ok = loop {
+        if buf.len() >= PROC_READ_CAP_BYTES {
+            break true
+        }
+        let got: i64 = try {
+            std.sys.Fs.read_some(fd, mut buf)?.to_i64()
+        } catch {
+            std.sys.IoError { .. } => -1,
+        }
+        if got < 0 {
+            break false
+        }
+        if got == 0 {
+            break true
+        }
+        continue
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        return .None
+    }
+    .Some(buf.into_str_lossy())
+}
+
+priv fn parse_u64_clean(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_i64_clean(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Splits ASCII whitespace-separated tokens from `s[start..end]`.
+priv fn split_ws_tokens(s: str, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < end {
+        while i < end && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+            i += 1
+        }
+        if i >= end {
+            break
+        }
+        let ts = i
+        while i < end && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' && s.byte(i) != '\n' {
+            i += 1
+        }
+        out.push(s[ts..i].clone())
+    }
+    out
+}
+
+/// Parses Linux `/proc/<pid>/stat` cleanly even when `<comm>` contains spaces or `)`.
+/// Field indices after the last `')'`:
+///   [0]=state, [1]=ppid, [2]=pgrp, [3]=session, [11]=utime, [12]=stime,
+///   [19]=starttime (field 22), [21]=rss pages (field 24).
+pub fn sysmon_parse_proc_stat(
+    raw: str,
+    clk_tck: u64,
+    page_size: u64,
+) -> Option<SysmonProcEntry> {
+    let n = raw.len()
+    if n < 5 {
+        return .None
+    }
+    // Extract PID before first '('.
+    let lparen: u64 = 0
+    while lparen < n && raw.byte(lparen) != '(' {
+        lparen += 1
+    }
+    if lparen == 0 || lparen >= n {
+        return .None
+    }
+    let pid_end = lparen
+    while pid_end > 0 && raw.byte(pid_end - 1) == ' ' {
+        pid_end -= 1
+    }
+    let .Some(pid_u64) = parse_u64_clean(raw[0..pid_end]) else { return .None }
+
+    // Find LAST ')' so spaces/parens inside comm never misalign field offsets.
+    let rparen = n
+    while rparen > lparen {
+        rparen -= 1
+        if raw.byte(rparen) == ')' {
+            break
+        }
+    }
+    if rparen <= lparen || raw.byte(rparen) != ')' {
+        return .None
+    }
+
+    let fields = split_ws_tokens(raw, rparen + 1, n)
+    if fields.len() < 22 {
+        return .None
+    }
+    let .Some(ppid_u64) = parse_u64_clean(fields[1]) else { return .None }
+    let .Some(pgid_u64) = parse_u64_clean(fields[2]) else { return .None }
+    let .Some(sid_u64) = parse_u64_clean(fields[3]) else { return .None }
+    let .Some(utime) = parse_u64_clean(fields[11]) else { return .None }
+    let .Some(stime) = parse_u64_clean(fields[12]) else { return .None }
+    let .Some(starttime) = parse_u64_clean(fields[19]) else { return .None }
+    let .Some(rss_i64) = parse_i64_clean(fields[21]) else { return .None }
+
+    let tck = if clk_tck > 0 { clk_tck } else { 100u64 }
+    let ps = if page_size > 0 { page_size } else { 4096u64 }
+    let cpu_ticks = utime + stime
+    let cpu_micros = (cpu_ticks * 1_000_000u64) / tck
+    let rss_pages = if rss_i64 > 0 { rss_i64.to_u64() } else { 0u64 }
+
+    .Some(SysmonProcEntry {
+        id: SysmonProcId { pid: pid_u64.to_u32(), starttime_ticks: starttime },
+        ppid: ppid_u64.to_u32(),
+        pgid: pgid_u64.to_u32(),
+        sid: sid_u64.to_u32(),
+        cpu_ticks,
+        cpu_micros,
+        rss_bytes: rss_pages * ps,
+        pss_bytes: 0,
+        has_pss: false,
+    })
+}
+
+/// Parses `Pss:` and `Rss:` KiB counters from `/proc/<pid>/smaps_rollup`.
+/// Returns `(pss_bytes, rss_bytes)` when present.
+pub fn sysmon_parse_smaps_rollup(raw: str) -> (Option<u64>, Option<u64>) {
+    let pss: Option<u64> = .None
+    let rss: Option<u64> = .None
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && raw.byte(end) != '\n' {
+            end += 1
+        }
+        let line = raw[pos..end]
+        pos = end + 1
+        if line.starts_with("Pss:") {
+            let toks = split_ws_tokens(line, 4, line.len())
+            if !toks.is_empty() {
+                if parse_u64_clean(toks[0]) is .Some(kib) {
+                    pss = .Some(kib * 1024u64)
+                }
+            }
+        } else if line.starts_with("Rss:") {
+            let toks = split_ws_tokens(line, 4, line.len())
+            if !toks.is_empty() {
+                if parse_u64_clean(toks[0]) is .Some(kib) {
+                    rss = .Some(kib * 1024u64)
+                }
+            }
+        }
+    }
+    (pss, rss)
+}
+
+/// Reads a single live process's `(pid, starttime_ticks)` and counters from `/proc/<pid>/stat`.
+pub fn sysmon_read_proc_stat(pid: u32) -> Option<SysmonProcEntry> needs { PtyFfi, std.sys.Fs } {
+    let tck_out: Vec<u64> = [100]
+    let ps_out: Vec<u64> = [4096]
+    let _ = PtyFfi.sys_info(mut tck_out.slice_mut(0, 1), mut ps_out.slice_mut(0, 1))
+    let raw = match read_proc_file("/proc/$pid/stat") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    sysmon_parse_proc_stat(raw, tck_out[0], ps_out[0])
+}
+
+/// Reads all live numeric PIDs from `/proc` into a map keyed by PID.
+pub fn sysmon_read_proc_table() -> Map<u32, SysmonProcEntry> needs { PtyFfi, std.sys.Fs } {
+    let table: Map<u32, SysmonProcEntry> = Map.new()
+    let tck_out: Vec<u64> = [100]
+    let ps_out: Vec<u64> = [4096]
+    let _ = PtyFfi.sys_info(mut tck_out.slice_mut(0, 1), mut ps_out.slice_mut(0, 1))
+    let clk_tck = tck_out[0]
+    let page_size = ps_out[0]
+
+    let entries = try {
+        std.sys.Fs.list("/proc")?
+    } catch {
+        std.sys.IoError { .. } => return table,
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let .Some(pid_u64) = parse_u64_clean(name) else { continue }
+        if pid_u64 == 0 || pid_u64 > 4_294_967_295u64 {
+            continue
+        }
+        let .Some(raw) = read_proc_file("/proc/$name/stat") else { continue }
+        let .Some(entry) = sysmon_parse_proc_stat(raw, clk_tck, page_size) else { continue }
+        table.insert(entry.id.pid, entry)
+    }
+    table
+}
+
+/// Enriches a process entry with `/proc/<pid>/smaps_rollup` PSS (and refined RSS) if readable.
+priv fn enrich_smaps_rollup(mut entry: SysmonProcEntry) needs { std.sys.Fs } {
+    let .Some(raw) = read_proc_file("/proc/${entry.id.pid}/smaps_rollup") else { return }
+    let (pss_opt, rss_opt) = sysmon_parse_smaps_rollup(raw)
+    if pss_opt is .Some(pss) {
+        entry.pss_bytes = pss
+        entry.has_pss = true
+    }
+    if rss_opt is .Some(rss) {
+        entry.rss_bytes = rss
+    }
+}
+
+priv fn proc_parent_safe(cur: SysmonProcEntry, table: Map<u32, SysmonProcEntry>) -> Option<SysmonProcEntry> {
+    if cur.ppid <= 1 {
+        return .None
+    }
+    let .Some(parent) = table.lookup(cur.ppid) else { return .None }
+    // PID-reuse guard: a true ancestor cannot have started AFTER its child.
+    if parent.id.starttime_ticks > cur.id.starttime_ticks {
+        return .None
+    }
+    .Some(parent)
+}
+
+priv fn proc_belongs_to_root(
+    entry: SysmonProcEntry,
+    root: SysmonProcId,
+    table: Map<u32, SysmonProcEntry>,
+) -> bool {
+    if entry.id.pid == root.pid {
+        return entry.id.starttime_ticks == root.starttime_ticks
+    }
+    // A process started strictly before the session root cannot belong to that session.
+    if entry.id.starttime_ticks < root.starttime_ticks {
+        return false
+    }
+    if entry.pgid == root.pid || entry.sid == root.pid {
+        return true
+    }
+    let cur = entry
+    let seen: Set<u32> = Set.new()
+    while seen.insert(cur.id.pid) {
+        let .Some(parent) = proc_parent_safe(cur, table) else { break }
+        if parent.id.pid == root.pid {
+            return parent.id.starttime_ticks == root.starttime_ticks
+        }
+        cur = parent
+    }
+    false
+}
+
+/// Pure, PID-reuse-safe process-tree aggregator over a process table snapshot.
+/// Rejects any target whose `pid` is now occupied by a process with a different `starttime_ticks`.
+pub fn sysmon_aggregate_tree(
+    table: Map<u32, SysmonProcEntry>,
+    target: SysmonProcId,
+) -> SysmonTreeSample {
+    let .Some(root_entry) = table.lookup(target.pid) else {
+        return SysmonTreeSample {
+            root_alive: false,
+            pid_reused: false,
+            process_count: 0,
+            cpu_ticks: 0,
+            cpu_micros: 0,
+            rss_bytes: 0,
+            pss_bytes: 0,
+            pss_count: 0,
+        }
+    }
+    if root_entry.id.starttime_ticks != target.starttime_ticks {
+        // Recycled PID detected: NEVER attribute this process or its children to the old session!
+        return SysmonTreeSample {
+            root_alive: false,
+            pid_reused: true,
+            process_count: 0,
+            cpu_ticks: 0,
+            cpu_micros: 0,
+            rss_bytes: 0,
+            pss_bytes: 0,
+            pss_count: 0,
+        }
+    }
+
+    let count: u64 = 0
+    let cpu_ticks: u64 = 0
+    let cpu_micros: u64 = 0
+    let rss_bytes: u64 = 0
+    let pss_bytes: u64 = 0
+    let pss_count: u64 = 0
+
+    for pid in table.keys_view() {
+        let .Some(item) = table.lookup(pid) else { continue }
+        if !proc_belongs_to_root(item, target, table) {
+            continue
+        }
+        count += 1
+        cpu_ticks += item.cpu_ticks
+        cpu_micros += item.cpu_micros
+        rss_bytes += item.rss_bytes
+        if item.has_pss {
+            pss_bytes += item.pss_bytes
+            pss_count += 1
+        }
+    }
+
+    SysmonTreeSample {
+        root_alive: true,
+        pid_reused: false,
+        process_count: count,
+        cpu_ticks,
+        cpu_micros,
+        rss_bytes,
+        pss_bytes,
+        pss_count,
+    }
+}
+
+/// Samples a live Linux process tree rooted at `target`, reading `/proc/<pid>/smaps_rollup`
+/// only for processes proven to belong to `target` (matching `(pid, starttime_ticks)`).
+pub fn sysmon_sample_live_tree(
+    target: SysmonProcId,
+) -> SysmonTreeSample needs { PtyFfi, std.sys.Fs } {
+    let table = sysmon_read_proc_table()
+    let .Some(root_entry) = table.lookup(target.pid) else {
+        return sysmon_aggregate_tree(table, target)
+    }
+    if root_entry.id.starttime_ticks != target.starttime_ticks {
+        return sysmon_aggregate_tree(table, target)
+    }
+    let matched: Vec<u32> = []
+    for pid in table.keys_view() {
+        let .Some(item) = table.lookup(pid) else { continue }
+        if proc_belongs_to_root(item, target, table) {
+            matched.push(pid)
+        }
+    }
+    for i in 0..matched.len() {
+        let pid = matched[i]
+        if table.lookup(pid) is .Some(item) {
+            let enriched = item
+            enrich_smaps_rollup(mut enriched)
+            table.insert(pid, enriched)
+        }
+    }
+    sysmon_aggregate_tree(table, target)
+}
+
+/// CPU cores used over a tick delta (matches `native/core/sysmon.blood` `yuki_cpu`).
+pub fn sysmon_cpu_cores(busy_delta: f64, total_delta: f64, logical_cores: u32) -> f64 {
+    if busy_delta < 0.0 || total_delta <= 0.0 {
+        return -1.0
+    }
+    let frac = if busy_delta > total_delta { 1.0 } else { busy_delta / total_delta }
+    let cores = if logical_cores > 1 { logical_cores.to_f64() } else { 1.0 }
+    frac * cores
+}
+
+/// Memory pressure level: 0=normal, 1=warning, 2=critical (matches `native/core/sysmon.blood`).
+pub fn sysmon_memory_pressure(used_percent: f64, psi_some_avg10: f64) -> u32 {
+    if used_percent >= 95.0 || psi_some_avg10 >= 25.0 {
+        return 2
+    }
+    if used_percent >= 85.0 || psi_some_avg10 >= 5.0 {
+        return 1
+    }
+    0
+}
+
+/// Samples machine CPU ticks, logical core count, and reclaimable memory from `/proc/stat`
+/// and `/proc/meminfo`.
+pub fn sysmon_sample_machine() -> SysmonMachineSnapshot needs { std.sys.Fs } fails { ServerError } {
+    let stat_raw = match read_proc_file("/proc/stat") {
+        .Some(s) => s,
+        .None => fail ServerError.Io { context: "sysmon.proc_stat", detail: "could not read /proc/stat" },
+    }
+    let mem_raw = match read_proc_file("/proc/meminfo") {
+        .Some(s) => s,
+        .None => fail ServerError.Io { context: "sysmon.proc_meminfo", detail: "could not read /proc/meminfo" },
+    }
+
+    let busy: u64 = 0
+    let total: u64 = 0
+    let cores: u32 = 0
+    let pos: u64 = 0
+    let sn = stat_raw.len()
+    while pos < sn {
+        let end = pos
+        while end < sn && stat_raw.byte(end) != '\n' {
+            end += 1
+        }
+        let line = stat_raw[pos..end]
+        pos = end + 1
+        if line.starts_with("cpu ") {
+            let toks = split_ws_tokens(line, 4, line.len())
+            if toks.len() >= 4 {
+                let user = parse_u64_clean(toks[0]) ?? 0
+                let nice = parse_u64_clean(toks[1]) ?? 0
+                let sys = parse_u64_clean(toks[2]) ?? 0
+                let idle = parse_u64_clean(toks[3]) ?? 0
+                let iowait = if toks.len() >= 5 { parse_u64_clean(toks[4]) ?? 0 } else { 0 }
+                let irq = if toks.len() >= 6 { parse_u64_clean(toks[5]) ?? 0 } else { 0 }
+                let softirq = if toks.len() >= 7 { parse_u64_clean(toks[6]) ?? 0 } else { 0 }
+                let steal = if toks.len() >= 8 { parse_u64_clean(toks[7]) ?? 0 } else { 0 }
+                total = user + nice + sys + idle + iowait + irq + softirq + steal
+                busy = total - idle - iowait
+            }
+        } else if line.len() >= 4 && line.starts_with("cpu") && line.byte(3) >= '0' && line.byte(3) <= '9' {
+            cores += 1
+        }
+    }
+
+    let mem_total: u64 = 0
+    let mem_avail: u64 = 0
+    let mpos: u64 = 0
+    let mn = mem_raw.len()
+    while mpos < mn {
+        let end = mpos
+        while end < mn && mem_raw.byte(end) != '\n' {
+            end += 1
+        }
+        let line = mem_raw[mpos..end]
+        mpos = end + 1
+        if line.starts_with("MemTotal:") {
+            let toks = split_ws_tokens(line, 9, line.len())
+            if !toks.is_empty() {
+                mem_total = (parse_u64_clean(toks[0]) ?? 0) * 1024u64
+            }
+        } else if line.starts_with("MemAvailable:") {
+            let toks = split_ws_tokens(line, 13, line.len())
+            if !toks.is_empty() {
+                mem_avail = (parse_u64_clean(toks[0]) ?? 0) * 1024u64
+            }
+        }
+    }
+
+    let used_pct = if mem_total > 0 {
+        let used = if mem_avail >= mem_total { 0u64 } else { mem_total - mem_avail }
+        (used.to_f64() / mem_total.to_f64()) * 100.0
+    } else {
+        0.0
+    }
+
+    SysmonMachineSnapshot {
+        cpu_ticks: SysmonCpuTicks { busy, total },
+        logical_cores: if cores == 0 { 1 } else { cores },
+        mem_total_bytes: mem_total,
+        mem_available_bytes: mem_avail,
+        pressure_level: sysmon_memory_pressure(used_pct, 0.0),
+    }
+}
+
+// ---------------------------------------------------------------- Native Linux PTY
+
+@derive(Copy, Eq)
+pub enum PtyReadOutcome {
+    Data { n: u64 }
+    Timeout
+    Eof
+}
+
+@derive(Copy)
+pub struct PtyCloseReport {
+    pub child_pid: u32
+    pub exit_code: Option<i32>
+    pub reaped: bool
+    pub members_signaled: u64
+}
+
+/// Validates integral terminal cell dimension within `[low, high]` (matches `native/core/pty.blood`).
+pub fn pty_validate_cell(value: u32, low: u32, high: u32) -> Option<u16> {
+    if value < low || value > high || value > 65535 {
+        return .None
+    }
+    .Some(value.to_u16())
+}
+
+/// Linear handle to a live Linux PTY child running in its own session & process group.
+pub linear struct PtySession {
+    priv master_fd: i32
+    priv child_pid: i32
+    priv child_starttime: u64
+    priv closing: bool
+    priv exited: bool
+    priv cols: u16
+    priv rows: u16
+}
+
+priv fn pack_argv_nul(args: Vec<str>) -> std.bytes.Bytes fails { ServerError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..args.len() {
+        let a = args[i]
+        for j in 0..a.len() {
+            if a.byte(j) == 0 {
+                fail ServerError.InvalidArg { detail: "pty arg contains embedded NUL byte" }
+            }
+        }
+        out.push_str(a)
+        out.push_byte(0)
+    }
+    out
+}
+
+pub fn PtySession.spawn(
+    file: str,
+    args: Vec<str>,
+    cwd: str,
+    cols: u16,
+    rows: u16,
+) -> PtySession needs { PtyFfi, std.sys.Fs } fails { ServerError } {
+    if cols == 0 || rows == 0 {
+        fail ServerError.InvalidArg { detail: "pty dimensions must be non-zero (${cols}x${rows})" }
+    }
+    let fbytes = std.bytes.Bytes.with_capacity(file.len())
+    fbytes.push_str(file)
+    let abytes = pack_argv_nul(args)?
+    let cbytes = std.bytes.Bytes.with_capacity(cwd.len())
+    cbytes.push_str(cwd)
+
+    let fd_out: Vec<i32> = [-1]
+    let pid_out: Vec<i32> = [0]
+    let rc = PtyFfi.spawn(
+        fbytes.view_of(),
+        abytes.view_of(),
+        cbytes.view_of(),
+        cols,
+        rows,
+        mut fd_out.slice_mut(0, 1),
+        mut pid_out.slice_mut(0, 1),
+    )
+    if rc != 0 || fd_out[0] < 0 || pid_out[0] <= 0 {
+        fail ServerError.Process { detail: "yuki_pty_spawn failed with rc=$rc for '$file'" }
+    }
+    let pid_u32 = pid_out[0].to_u32()
+    let starttime = match sysmon_read_proc_stat(pid_u32) {
+        .Some(st) => st.id.starttime_ticks,
+        .None => 0u64,
+    }
+    PtySession {
+        master_fd: fd_out[0],
+        child_pid: pid_out[0],
+        child_starttime: starttime,
+        closing: false,
+        exited: false,
+        cols,
+        rows,
+    }
+}
+
+pub fn PtySession.proc_id(s: PtySession) -> SysmonProcId {
+    SysmonProcId {
+        pid: s.child_pid.to_u32(),
+        starttime_ticks: s.child_starttime,
+    }
+}
+
+pub fn PtySession.write_str(s: PtySession, data: str) needs { PtyFfi } fails { ServerError } {
+    if s.closing || s.exited {
+        fail ServerError.Process { detail: "cannot write to closed/exited PTY" }
+    }
+    if data.is_empty() {
+        return
+    }
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_str(data)
+    let rc = PtyFfi.write(s.master_fd, b.view_of())
+    if rc < 0 {
+        fail ServerError.Io { context: "pty.write", detail: "yuki_pty_write returned $rc" }
+    }
+}
+
+pub fn PtySession.read_within(
+    s: PtySession,
+    mut out: std.bytes.Bytes,
+    timeout_ms: i32,
+) -> PtyReadOutcome needs { PtyFfi } fails { ServerError } {
+    let scratch = std.bytes.Bytes.new()
+    scratch.resize(4096, 0)
+    let rc = PtyFfi.read(s.master_fd, mut scratch.slice_mut(0, 4096), timeout_ms)
+    if rc > 0 {
+        let n = rc.to_u64()
+        out.push_bytes(scratch.view_range(0, n))
+        return .Data { n }
+    }
+    if rc == 0 {
+        return .Eof
+    }
+    if rc == PTY_READ_TIMEOUT {
+        return .Timeout
+    }
+    fail ServerError.Io { context: "pty.read", detail: "yuki_pty_read failed with rc=$rc" }
+}
+
+/// Resizes the PTY via `ioctl(TIOCSWINSZ)`, delivering `SIGWINCH` to the foreground group.
+/// Returns `false` when already closed/exited or dimensions are unchanged.
+pub fn PtySession.resize(
+    mut s: PtySession,
+    cols: u16,
+    rows: u16,
+) -> bool needs { PtyFfi } fails { ServerError } {
+    if s.closing || s.exited || cols == 0 || rows == 0 {
+        return false
+    }
+    if s.cols == cols && s.rows == rows {
+        return false
+    }
+    let rc = PtyFfi.resize(s.master_fd, cols, rows)
+    if rc != 0 {
+        fail ServerError.Io { context: "pty.resize", detail: "ioctl(TIOCSWINSZ) failed with rc=$rc" }
+    }
+    s.cols = cols
+    s.rows = rows
+    true
+}
+
+/// Non-blocking exit check; delivers exit status (`code` or `128 + sig`) at most once.
+pub fn PtySession.try_exit(mut s: PtySession) -> Option<i32> needs { PtyFfi } {
+    if s.exited {
+        return .None
+    }
+    let code_out: Vec<i32> = [0]
+    let sig_out: Vec<i32> = [0]
+    let rc = PtyFfi.try_wait(s.child_pid, mut code_out.slice_mut(0, 1), mut sig_out.slice_mut(0, 1))
+    if rc == 1 {
+        s.exited = true
+        let status = if sig_out[0] != 0 { 128 + sig_out[0] } else { code_out[0] }
+        return .Some(status)
+    }
+    .None
+}
+
+/// Incremental complete-line marker PID parser (`<prefix><digits>\r?\n`).
+/// Never parses partial/unterminated lines (preventing chunk-boundary PID truncation).
+pub struct PtyLinePidParser {
+    priv buf: std.bytes.Bytes
+}
+
+pub fn PtyLinePidParser.new() -> PtyLinePidParser {
+    PtyLinePidParser { buf: std.bytes.Bytes.with_capacity(256) }
+}
+
+pub fn PtyLinePidParser.push_bytes(mut p: PtyLinePidParser, chunk: [u8]) {
+    p.buf.push_bytes(chunk)
+}
+
+priv fn parse_exact_pid_line(line: str, prefix: str) -> Option<u32> {
+    if !line.starts_with(prefix) {
+        return .None
+    }
+    let rest = line[prefix.len()..line.len()]
+    if rest.is_empty() {
+        return .None
+    }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let .Some(val) = parse_u64_clean(rest) else { return .None }
+    if val <= 1 || val > 4_294_967_295u64 {
+        return .None
+    }
+    .Some(val.to_u32())
+}
+
+/// Scans only complete `\n`-terminated lines currently buffered, consuming completed
+/// non-matching lines and leaving any trailing partial fragment untouched.
+pub fn PtyLinePidParser.take_pid(mut p: PtyLinePidParser, prefix: str) -> Option<u32> {
+    loop {
+        let n = p.buf.len()
+        let nl = std.bytes.find_byte(p.buf, 0, n, '\n')
+        if nl == n {
+            // Incomplete line: wait for '\n' so chunk boundaries never truncate digits.
+            return .None
+        }
+        let end = if nl > 0 && p.buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line_opt: Option<str> = try {
+            .Some(p.buf.to_str_range(0, end)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        p.buf.consume(nl + 1)
+        if line_opt is .Some(line) {
+            if parse_exact_pid_line(line, prefix) is .Some(pid) {
+                return .Some(pid)
+            }
+        }
+        continue
+    }
+}
+
+/// Verified signal dispatch action produced by `pty_plan_verified_signals`.
+@derive(Copy, Eq)
+pub enum PtySignalAction {
+    KillGroup { pgid: u32, sig: i32 }
+    KillPid { pid: u32, starttime_ticks: u64, sig: i32 }
+}
+
+priv fn lookup_candidate_starttime(candidates: [SysmonProcId], pid: u32) -> Option<u64> {
+    for i in 0..candidates.len {
+        if candidates[i].pid == pid {
+            return .Some(candidates[i].starttime_ticks)
+        }
+    }
+    .None
+}
+
+priv fn proc_has_session_ownership(
+    item: SysmonProcEntry,
+    leader: SysmonProcId,
+    leader_alive_verified: bool,
+    live_table: Map<u32, SysmonProcEntry>,
+) -> bool {
+    if item.id.pid <= 1 || item.id.pid == leader.pid {
+        return false
+    }
+    if item.id.starttime_ticks < leader.starttime_ticks {
+        return false
+    }
+    if item.pgid == leader.pid || item.sid == leader.pid {
+        return true
+    }
+    if leader_alive_verified {
+        return proc_belongs_to_root(item, leader, live_table)
+    }
+    false
+}
+
+/// Pure, PID-reuse-safe signal planner evaluated against a fresh `/proc` snapshot
+/// immediately before EVERY signal round (both soft SIGHUP/SIGTERM and post-wait SIGKILL).
+///
+/// Safety invariants:
+/// - Unknown leader identity (`pid <= 1` or `starttime_ticks == 0`) refuses ALL signals.
+/// - Recycled leader PID (`live_table[leader.pid].starttime_ticks != leader.starttime_ticks`)
+///   refuses ALL signals (neither `KillGroup` nor `KillPid`).
+/// - `KillGroup` is emitted ONLY when the verified leader or at least one verified
+///   session member currently belongs to `pgid == leader.pid`.
+/// - `KillPid` is emitted ONLY when the target proves BOTH session/group ownership AND
+///   matching `starttime_ticks` (rejecting any recycled or detached process).
+pub fn pty_plan_verified_signals(
+    leader: SysmonProcId,
+    leader_reaped: bool,
+    candidates: [SysmonProcId],
+    live_table: Map<u32, SysmonProcEntry>,
+    sig: i32,
+) -> Vec<PtySignalAction> {
+    let actions: Vec<PtySignalAction> = []
+    if leader.pid <= 1 || leader.starttime_ticks == 0 {
+        return actions
+    }
+
+    let leader_alive_verified = false
+    let has_verified_pgrp = false
+    if live_table.lookup(leader.pid) is .Some(cur_leader) {
+        if cur_leader.id.starttime_ticks != leader.starttime_ticks {
+            // Leader PID was recycled by an unrelated process: refuse all signals.
+            return actions
+        }
+        if cur_leader.pgid == leader.pid || cur_leader.sid == leader.pid {
+            leader_alive_verified = true
+            if cur_leader.pgid == leader.pid {
+                has_verified_pgrp = true
+            }
+        }
+    } else if !leader_reaped {
+        // Leader expected live but already absent without being reaped by us: still
+        // allow verified pgid/sid members below, but do not assume leader holds pgid.
+    }
+
+    let verified_members: Vec<SysmonProcId> = []
+    for pid in live_table.keys_view() {
+        let .Some(item) = live_table.lookup(pid) else { continue }
+        if !proc_has_session_ownership(item, leader, leader_alive_verified, live_table) {
+            continue
+        }
+        // If we previously snapshotted this PID, require exact starttime match.
+        if lookup_candidate_starttime(candidates, item.id.pid) is .Some(expected_st) {
+            if item.id.starttime_ticks != expected_st {
+                continue
+            }
+        }
+        if item.pgid == leader.pid {
+            has_verified_pgrp = true
+        }
+        verified_members.push(item.id)
+    }
+
+    if has_verified_pgrp {
+        actions.push(PtySignalAction.KillGroup { pgid: leader.pid, sig })
+    }
+    for i in 0..verified_members.len() {
+        actions.push(PtySignalAction.KillPid {
+            pid: verified_members[i].pid,
+            starttime_ticks: verified_members[i].starttime_ticks,
+            sig,
+        })
+    }
+    actions
+}
+
+/// Signals a single process ONLY after re-reading `/proc/<pid>/stat` and proving BOTH
+/// exact `(pid, starttime_ticks)` identity AND ownership by `leader` (`pgid`/`sid`/`ppid`).
+priv fn signal_verified_member(
+    leader: SysmonProcId,
+    pid: u32,
+    expected_starttime: u64,
+    sig: i32,
+) -> bool needs { PtyFfi, std.sys.Fs, std.sys.Process } {
+    if pid <= 1 || leader.pid <= 1 || expected_starttime == 0 || expected_starttime < leader.starttime_ticks {
+        return false
+    }
+    if sysmon_read_proc_stat(pid) is .Some(cur) {
+        let owned = cur.pgid == leader.pid || cur.sid == leader.pid || cur.ppid == leader.pid
+        if cur.id.starttime_ticks == expected_starttime && owned {
+            std.sys.Process.kill(pid.to_u64(), sig) ?? ()
+            return true
+        }
+    }
+    false
+}
+
+/// Re-reads `/proc` fresh, plans verified signal actions, and executes them safely.
+/// Returns the number of verified member PIDs signaled.
+priv fn execute_verified_signal_round(
+    leader: SysmonProcId,
+    leader_reaped: bool,
+    candidates: [SysmonProcId],
+    sig: i32,
+) -> u64 needs { PtyFfi, std.sys.Fs, std.sys.Process } {
+    let live_table = sysmon_read_proc_table()
+    let actions = pty_plan_verified_signals(leader, leader_reaped, candidates, live_table, sig)
+    let member_hits: u64 = 0
+    for i in 0..actions.len() {
+        match actions[i] {
+            .KillGroup { pgid, sig: s } => {
+                // Only signals `-pgid`; C shim NEVER falls back to single-PID kill.
+                let _ = PtyFfi.kill_group(pgid.to_i32(), s)
+            },
+            .KillPid { pid, starttime_ticks, sig: s } => {
+                if signal_verified_member(leader, pid, starttime_ticks, s) {
+                    member_hits += 1
+                }
+            },
+        }
+    }
+    member_hits
+}
+
+/// Cancels and closes the PTY with fresh `/proc` identity & ownership verification
+/// immediately before EVERY signal round (both soft SIGHUP/SIGTERM and post-wait SIGKILL).
+pub fn PtySession.cancel_and_close(
+    move s: PtySession,
+) -> PtyCloseReport needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let PtySession { master_fd, child_pid, child_starttime, closing: _, exited, cols: _, rows: _ } = move s
+    let pid_u32 = child_pid.to_u32()
+    let leader = SysmonProcId { pid: pid_u32, starttime_ticks: child_starttime }
+    let exit_code: Option<i32> = .None
+    let is_exited = exited
+
+    // Initial verified member snapshot (used to pin expected starttime across wait).
+    let tracked: Vec<SysmonProcId> = []
+    if child_starttime > 0 {
+        let initial_table = sysmon_read_proc_table()
+        let planned = pty_plan_verified_signals(leader, is_exited, [], initial_table, PTY_SIG_TERM)
+        for i in 0..planned.len() {
+            if planned[i] is .KillPid { pid, starttime_ticks, .. } {
+                tracked.push(SysmonProcId { pid, starttime_ticks })
+            }
+        }
+    }
+
+    // Soft signal round (fresh `/proc` verification inside `execute_verified_signal_round`).
+    let hup_hits = execute_verified_signal_round(leader, is_exited, tracked.slice(0, tracked.len()), PTY_SIG_HUP)
+    let term_hits = execute_verified_signal_round(leader, is_exited, tracked.slice(0, tracked.len()), PTY_SIG_TERM)
+    let members_signaled = if hup_hits > term_hits { hup_hits } else { term_hits }
+    let _ = PtyFfi.close_fd(master_fd)
+
+    // Brief graceful window waiting for leader & tracked members to exit.
+    let code_out: Vec<i32> = [0]
+    let sig_out: Vec<i32> = [0]
+    let soft_deadline = std.sys.Clock.now() + 250_000_000u64
+    loop {
+        if !is_exited {
+            let rc = PtyFfi.try_wait(child_pid, mut code_out.slice_mut(0, 1), mut sig_out.slice_mut(0, 1))
+            if rc == 1 {
+                is_exited = true
+                exit_code = .Some(if sig_out[0] != 0 { 128 + sig_out[0] } else { code_out[0] })
+            } else if rc < 0 {
+                is_exited = true
+            }
+        }
+        let any_member_alive = for i in 0..tracked.len() {
+            let m = tracked[i]
+            if sysmon_read_proc_stat(m.pid) is .Some(cur) {
+                let owned = cur.pgid == pid_u32 || cur.sid == pid_u32 || cur.ppid == pid_u32
+                if cur.id.starttime_ticks == m.starttime_ticks && owned {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if is_exited && !any_member_alive {
+            break
+        }
+        if std.sys.Clock.now() >= soft_deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+        continue
+    }
+
+    // Hard SIGKILL escalation: re-reads `/proc` FRESH after the 250ms wait so a recycled
+    // leader PID or recycled member PID can NEVER be signaled.
+    let _ = execute_verified_signal_round(leader, is_exited, tracked.slice(0, tracked.len()), PTY_SIG_KILL)
+
+    let hard_deadline = std.sys.Clock.now() + 1_200_000_000u64
+    while !is_exited {
+        let rc = PtyFfi.try_wait(child_pid, mut code_out.slice_mut(0, 1), mut sig_out.slice_mut(0, 1))
+        if rc == 1 {
+            is_exited = true
+            exit_code = .Some(if sig_out[0] != 0 { 128 + sig_out[0] } else { code_out[0] })
+            break
+        }
+        if rc < 0 {
+            is_exited = true
+            break
+        }
+        if std.sys.Clock.now() >= hard_deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+
+    let leader_gone = match sysmon_read_proc_stat(pid_u32) {
+        .None => true,
+        .Some(cur) => cur.id.starttime_ticks != child_starttime,
+    }
+    let reaped = if leader_gone { true } else { wait_pid_gone(pid_u32, 1000) }
+    PtyCloseReport {
+        child_pid: pid_u32,
+        exit_code,
+        reaped,
+        members_signaled,
+    }
+}
+
+/// Reads from a PTY until a complete newline-terminated `<prefix><digits>\n` line arrives.
+pub fn pty_read_marker_pid(
+    s: PtySession,
+    prefix: str,
+    timeout_ms: u64,
+) -> Option<u32> needs { PtyFfi, std.sys.Clock } fails { ServerError } {
+    let parser = PtyLinePidParser.new()
+    let chunk = std.bytes.Bytes.with_capacity(256)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        if parser.take_pid(prefix) is .Some(pid) {
+            return .Some(pid)
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .None
+        }
+        chunk.clear()
+        match s.read_within(mut chunk, 50)? {
+            .Data { .. } => {
+                parser.push_bytes(chunk.view_of())
+                continue
+            },
+            .Timeout => continue,
+            .Eof => return parser.take_pid(prefix),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Combined live probe (`pty-probe`)
+
+@derive(Copy)
+pub struct PtyProbeReport {
+    pub ssh_config_hosts: u64
+    pub ssh_g_port: u16
+    pub ssh_stale_ignored: bool
+    pub ssh_clock_ok: bool
+    pub ssh_dir_id_checked: bool
+    pub pty_initial_size_ok: bool
+    pub pty_resized_size_ok: bool
+    pub pty_child_reaped: bool
+    pub pty_grandchild_reaped: bool
+    pub sysmon_tree_procs: u64
+    pub sysmon_tree_rss_bytes: u64
+    pub sysmon_tree_pss_bytes: u64
+    pub sysmon_pid_reuse_rejected: bool
+    pub sysmon_machine_cores: u32
+    pub sysmon_machine_mem_total: u64
+}
+
+priv fn read_pty_until_contains(
+    s: PtySession,
+    mut acc: std.bytes.Bytes,
+    needle: str,
+    timeout_ms: u64,
+) -> bool needs { PtyFfi, std.sys.Clock } fails { ServerError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        if contains_bytes_str(acc, needle) {
+            return true
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return false
+        }
+        match s.read_within(mut acc, 50)? {
+            .Data { .. } => continue,
+            .Timeout => continue,
+            .Eof => return contains_bytes_str(acc, needle),
+        }
+    }
+}
+
+priv fn contains_bytes_str(buf: std.bytes.Bytes, needle: str) -> bool {
+    let hlen = buf.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let last = hlen - nlen
+    let i: u64 = 0
+    while i <= last {
+        let matched = true
+        let j: u64 = 0
+        while j < nlen {
+            if buf.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// End-to-end live proof for T06 (SSH policy + dir identity) & T07 (native Linux PTY + `/proc` sysmon).
+/// Runs strictly inside `work_dir` (never touches `~/.yuki`).
+pub fn run_ssh_pty_sysmon_probe(
+    work_dir: str,
+) -> PtyProbeReport needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    // 1. SSH config, `ssh -G`, ready clock (Postmortem #127), generation fence (Postmortem #083), dev:ino.
+    let ladder = ssh_default_ladder_ms()
+    let cfg_hosts = ssh_parse_config(
+        "Host devbox *.wild !neg\n  HostName 10.20.30.40\n  Port 2222\n  User alice\n  IdentityFile ~/.ssh/first\n  IdentityFile ~/.ssh/second\n  ProxyCommand ssh -W \"%h:%p\" bastion # keep\n",
+        "/home/alice",
+    )
+    let inc = ssh_parse_include_directive("Include conf.d/* \"C:\\Users\\a\\*\" # local")
+    let split_ok = ssh_split_args("\"foo\\\\\" bar", false).len() == 2
+    let g_cfg = ssh_parse_g_output(
+        "host devbox\nhostname 10.20.30.40\nuser alice\nport 2222\nidentityfile ~/.ssh/id_ed25519\nidentityfile none\nproxycommand none\nuserknownhostsfile ~/.ssh/kh1 /etc/kh2\nstricthostkeychecking accept-new\n",
+        "/home/alice",
+    )
+    let auth_kind = ssh_classify_failure("Permission denied (publickey).")
+    let auth_retryable = ssh_is_retryable_kind(auth_kind)
+    let auth_outcome = ssh_attempt_failure(0, 0, true, auth_kind, ladder.slice(0, ladder.len()))
+    let flags_dep = ssh_status_flags(.Deploying)
+
+    // Postmortem #127: repeated expired() polls must not freeze running clock; pause freezes budget.
+    let clk = SshReadyClock.new(1000.0)
+    clk.start(10_000.0)
+    let e1 = clk.expired(10_250.0)
+    let e2 = clk.expired(10_600.0)
+    clk.stop(10_600.0)
+    let paused_rem = clk.remaining_ms(999_999.0)
+    clk.start(1_000_000.0)
+    let e3 = clk.expired(1_000_400.0)
+    let ssh_clock_ok = !e1 && !e2 && paused_rem == 400.0 && e3
+
+    // Postmortem #083: stale disconnect callback returns Ignore without tearing down new generation,
+    // and disconnect never cancels active remote tasks.
+    let fence = SshConnectionFence.new()
+    fence.active_remote_tasks = 2
+    let gen1 = fence.begin_connect()
+    let gen2 = fence.begin_connect()
+    let stale_drop = fence.on_disconnect(gen1, ladder.slice(0, ladder.len()))
+    let stale_poll = fence.poll_ready(
+        gen1,
+        SshReadySignals { check_ok: true, declined: false, master_ended: false },
+        clk,
+        10_000.0,
+        250.0,
+    )
+    let connected = fence.mark_connected(gen2)
+    let live_drop = fence.on_disconnect(gen2, ladder.slice(0, ladder.len()))
+    let disc_gen = fence.request_disconnect()
+    let ssh_stale_ignored = stale_drop == .Ignore
+        && stale_poll == .Stale
+        && connected
+        && (live_drop is .Retry { cancels_remote_tasks: false, .. })
+        && disc_gen > gen2
+        && fence.active_remote_tasks == 2
+        && !auth_retryable
+        && (auth_outcome is .Stop { next_status: .AuthFailed, .. })
+        && flags_dep.being_made
+        && flags_dep.promotes_to_deploying
+        && (inc is .Some(_))
+        && split_ok
+
+    // Directory identity (dev:ino): detect delete + recreate at same path.
+    let check_dir = std.path.join(work_dir, "dir-id-check")
+    try {
+        std.sys.Fs.create_dir(check_dir)?
+    } catch {
+        err => fail io_err("pty_probe.create_dir", err),
+    }
+    let id_before = ssh_dir_identity(check_dir)?
+    let matched_same = ssh_dir_identity_matches(check_dir, id_before)
+    let _ = try {
+        std.sys.Fs.remove_tree(check_dir)?
+        std.sys.Fs.create_dir(check_dir)?
+        true
+    } catch {
+        err => fail io_err("pty_probe.recreate_dir", err),
+    }
+    let matched_recreated = ssh_dir_identity_matches(check_dir, id_before)
+    let ssh_dir_id_checked = matched_same && !matched_recreated
+
+    // 2. Real native Linux PTY: interactive stdin/stdout + live TIOCSWINSZ resize + `stty size`.
+    let cols_ok = pty_validate_cell(80, 1, 65535)
+    let rows_ok = pty_validate_cell(24, 1, 65535)
+    let init_cols = cols_ok ?? 80u16
+    let init_rows = rows_ok ?? 24u16
+
+    let pty = PtySession.spawn("/bin/sh", [], work_dir, init_cols, init_rows)?
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let pty_initial_size_ok = false
+    let pty_resized_size_ok = false
+    let pty_err: Option<ServerError> = try {
+        // Use command substitution so the expected marker `SZ:<rows> <cols>` cannot match PTY input echo.
+        pty.write_str("printf 'SZ:%s\\n' \"$(stty size)\"\n")?
+        pty_initial_size_ok = read_pty_until_contains(pty, mut buf, "SZ:24 80", 3000)?
+        let resized = pty.resize(119, 37)?
+        if !resized {
+            fail ServerError.Assertion { detail: "pty.resize(119, 37) returned false" }
+        }
+        buf.clear()
+        pty.write_str("printf 'SZ:%s\\n' \"$(stty size)\"\n")?
+        pty_resized_size_ok = read_pty_until_contains(pty, mut buf, "SZ:37 119", 3000)?
+        let _ = pty.try_exit()
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let _ = pty.cancel_and_close()
+    if pty_err is .Some(err) {
+        fail err
+    }
+
+    // 3. Real PTY + `/proc` live tree sysmon + PID-reuse rejection + orphan-free cancel/close.
+    let tree_pty = PtySession.spawn(
+        "/bin/sh",
+        ["-c", r#"sleep 60 & gpid=$!; printf 'GC:%s\n' "$gpid"; exec sleep 60"#],
+        work_dir,
+        80,
+        24,
+    )?
+    let tree_root = tree_pty.proc_id()
+    let gc_pid_opt = try {
+        pty_read_marker_pid(tree_pty, "GC:", 3000)?
+    } catch {
+        err => {
+            let _ = tree_pty.cancel_and_close()
+            fail err
+        },
+    }
+    let .Some(gc_pid) = gc_pid_opt else {
+        let _ = tree_pty.cancel_and_close()
+        fail ServerError.Assertion { detail: "did not observe complete newline-terminated GC:<pid> line from PTY" }
+    }
+    // Verify the observed grandchild actually belongs to our PTY session & capture its starttime.
+    let gc_stat = sysmon_read_proc_stat(gc_pid)
+    let gc_verified_starttime: u64 = match gc_stat {
+        .Some(st) => {
+            if (st.pgid == tree_root.pid || st.sid == tree_root.pid || st.ppid == tree_root.pid)
+                && st.id.starttime_ticks >= tree_root.starttime_ticks
+            {
+                st.id.starttime_ticks
+            } else {
+                0u64
+            }
+        },
+        .None => 0u64,
+    }
+    if gc_verified_starttime == 0 {
+        let _ = tree_pty.cancel_and_close()
+        fail ServerError.Assertion { detail: "grandchild pid $gc_pid failed session ownership/starttime verification" }
+    }
+
+    // Live `/proc` process-tree sample (real RSS, PSS via smaps_rollup, CPU ticks).
+    let live_tree = sysmon_sample_live_tree(tree_root)
+    // Simulated PID reuse: same live PID, mismatched starttime_ticks -> MUST reject!
+    let reused_id = SysmonProcId {
+        pid: tree_root.pid,
+        starttime_ticks: tree_root.starttime_ticks + 99_999u64,
+    }
+    let reused_sample = sysmon_sample_live_tree(reused_id)
+    let sysmon_pid_reuse_rejected = !reused_sample.root_alive
+        && reused_sample.pid_reused
+        && reused_sample.process_count == 0
+        && reused_sample.rss_bytes == 0
+        && reused_sample.pss_bytes == 0
+
+    // Cancel & close PTY -> verify BOTH child and grandchild are gone (0 orphans).
+    let close_rep = tree_pty.cancel_and_close()
+    let pty_grandchild_reaped = wait_pid_gone(gc_pid, 1500)
+    if !pty_grandchild_reaped {
+        // Fallback cleanup ONLY if exact ownership AND starttime still match!
+        let _ = signal_verified_member(tree_root, gc_pid, gc_verified_starttime, PTY_SIG_KILL)
+    }
+
+    // Machine snapshot + CPU cores formula.
+    let machine = sysmon_sample_machine()?
+    let _ = sysmon_cpu_cores(50.0, 100.0, machine.logical_cores)
+
+    if !ssh_stale_ignored || !ssh_clock_ok || !ssh_dir_id_checked {
+        fail ServerError.Assertion { detail: "SSH policy probe failed" }
+    }
+    if !pty_initial_size_ok || !pty_resized_size_ok || !close_rep.reaped || !pty_grandchild_reaped {
+        fail ServerError.Assertion {
+            detail: "PTY probe failed: init=$pty_initial_size_ok resized=$pty_resized_size_ok child=${close_rep.reaped} gc=$pty_grandchild_reaped",
+        }
+    }
+    if !live_tree.root_alive || live_tree.process_count < 2 || live_tree.rss_bytes == 0 || !sysmon_pid_reuse_rejected {
+        fail ServerError.Assertion {
+            detail: "Sysmon probe failed: alive=${live_tree.root_alive} procs=${live_tree.process_count} rss=${live_tree.rss_bytes} reuse_rejected=$sysmon_pid_reuse_rejected",
+        }
+    }
+
+    PtyProbeReport {
+        ssh_config_hosts: cfg_hosts.len(),
+        ssh_g_port: g_cfg.port,
+        ssh_stale_ignored,
+        ssh_clock_ok,
+        ssh_dir_id_checked,
+        pty_initial_size_ok,
+        pty_resized_size_ok,
+        pty_child_reaped: close_rep.reaped,
+        pty_grandchild_reaped,
+        sysmon_tree_procs: live_tree.process_count,
+        sysmon_tree_rss_bytes: live_tree.rss_bytes,
+        sysmon_tree_pss_bytes: live_tree.pss_bytes,
+        sysmon_pid_reuse_rejected,
+        sysmon_machine_cores: machine.logical_cores,
+        sysmon_machine_mem_total: machine.mem_total_bytes,
+    }
+}
+
+/// CLI entrypoint for `yuki-server pty-probe [--dir <temp-dir>]`.
+/// Always creates an isolated temporary directory and never touches live `~/.yuki`.
+pub fn pty_probe_cli(
+    args: Vec<str>,
+) -> u8 needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let dir_override: Option<str> = .None
+    let idx: u64 = 1
+    while idx < args.len() {
+        if args[idx] == "--dir" {
+            if idx + 1 >= args.len() {
+                std.sys.Stdio.eprintln("yuki-server: --dir requires a path")
+                return 2
+            }
+            dir_override = .Some(args[idx + 1].clone())
+            idx += 2
+        } else {
+            idx += 1
+        }
+    }
+    let tmp = match dir_override {
+        .Some(base) => {
+            try {
+                std.r#test.TempDir.new_in(base, "ys-pty")?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("yuki-server: failed to create temp dir in $base: ${err.kind.message()}")
+                    return 1
+                },
+            }
+        },
+        .None => {
+            try {
+                std.r#test.TempDir.with_prefix("ys-pty")?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("yuki-server: failed to create temp dir: ${err.kind.message()}")
+                    return 1
+                },
+            }
+        },
+    }
+    let outcome: u8 = try {
+        let r = run_ssh_pty_sysmon_probe(tmp.path())?
+        let line = "ok pty-probe ssh_hosts=${r.ssh_config_hosts} g_port=${r.ssh_g_port} stale_ignored=${r.ssh_stale_ignored} clock_ok=${r.ssh_clock_ok} dir_id=${r.ssh_dir_id_checked} pty_init=${r.pty_initial_size_ok} pty_resized=${r.pty_resized_size_ok} reaped=${r.pty_child_reaped}/${r.pty_grandchild_reaped} sysmon_procs=${r.sysmon_tree_procs} rss=${r.sysmon_tree_rss_bytes} pss=${r.sysmon_tree_pss_bytes} pid_reuse_rejected=${r.sysmon_pid_reuse_rejected} cores=${r.sysmon_machine_cores} mem=${r.sysmon_machine_mem_total}\n"
+        let out = std.bytes.Bytes.with_capacity(line.len())
+        out.push_str(line)
+        std.sys.Stdio.write_out(out.view_of()) ?? ()
+        0
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server: pty-probe failed: ${err.format()}")
+            1
+        },
+    }
+    tmp.close_quiet()
+    outcome
+}

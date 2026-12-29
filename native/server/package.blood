@@ -3,9 +3,9 @@ Package {
     entry: "yuki_server.main"
     toolchain: "0.0.25"
     ffi: Ffi {
-        symbols: ["yuki_sqlite_*"]
+        symbols: ["yuki_sqlite_*", "yuki_pty_*"]
         common: Link {
-            c_sources: ["c/sqlite_shim.c"]
+            c_sources: ["c/sqlite_shim.c", "c/pty_shim.c"]
             c_flags: ["-O2", "-Wall", "-Wextra", "-Werror"]
         }
         linux: Link {
