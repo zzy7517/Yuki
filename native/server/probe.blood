@@ -1,0 +1,579 @@
+namespace yuki_server
+
+/// Detailed result from the N0 SQLite probe.
+pub struct SqliteProbeReport {
+    pub sqlite_version: str
+    pub journal_mode: str
+    pub foreign_keys_on: bool
+    pub committed_rows: i64
+    pub committed_cursor: i64
+    pub reopened_rows: i64
+    pub reopened_cursor: i64
+    pub upgrade_rollback_schema_version: i64
+    pub upgrade_rollback_intact_rows: i64
+}
+
+/// Detailed result from the N0 AF_UNIX local socket probe.
+@derive(Copy)
+pub struct UnixProbeReport {
+    pub binary_socket_mode: u16
+    pub binary_accepted: u64
+    pub binary_frames_handled: u64
+    pub binary_frames_rejected: u64
+    pub binary_peer_verified: u64
+    pub binary_max_concurrent: u64
+    pub line_frames_handled: u64
+    pub line_frames_rejected: u64
+    pub sockets_unlinked: bool
+}
+
+/// Runs the N0 SQLite probe inside `work_dir`:
+/// 1. Open DB with WAL, busy_timeout=5000, foreign_keys=ON; verify PRAGMAs.
+/// 2. Committed transaction: insert session + 2 rows + advance cursor to 2.
+/// 3. Rolled-back transaction: insert 2 more rows + bump cursor to 4, then fail -> rollback;
+///    verify rows remain 2 and cursor remains 2 (Postmortem #130 invariant).
+/// 4. Foreign key violation rejected under `PRAGMA foreign_keys = ON`.
+/// 5. Close & reopen DB from disk; verify persistence of committed state and absence of rolled-back rows.
+/// 6. Old-DB schema upgrade failure test: create v1 DB with rows, reopen, run a v1->v2 DDL+DML
+///    migration inside a transaction with an injected failure mid-upgrade, verify rollback preserves
+///    v1 schema (`schema_version = 1`, no `v2_audit` table) and all original rows intact on reopen.
+pub fn run_sqlite_probe(work_dir: str) -> SqliteProbeReport needs { SqliteFfi } fails { ServerError } {
+    let ver = sqlite_version()?
+    let db_path = std.path.join(work_dir, "probe-main.sqlite")
+
+    let db = SqliteDb.open(db_path, 5000)?
+    let journal_mode = try {
+        db.query_text("PRAGMA journal_mode;")?
+    } catch {
+        err => {
+            db.close_quiet()
+            fail err
+        },
+    }
+    let fk_val = try {
+        db.query_i64("PRAGMA foreign_keys;")?
+    } catch {
+        err => {
+            db.close_quiet()
+            fail err
+        },
+    }
+    if journal_mode != "wal" {
+        db.close_quiet()
+        fail ServerError.Assertion { detail: "expected WAL mode, got '$journal_mode'" }
+    }
+    if fk_val != 1 {
+        db.close_quiet()
+        fail ServerError.Assertion { detail: "expected foreign_keys=1, got $fk_val" }
+    }
+
+    let phase1_err: Option<ServerError> = try {
+        db.exec(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, remote_seq INTEGER NOT NULL); CREATE TABLE events (seq INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), body TEXT NOT NULL);",
+        )?
+
+        // Committed transaction.
+        db.with_transaction() {
+            db.exec("INSERT INTO sessions (id, remote_seq) VALUES ('s-1', 0);")?
+            let ins = db.prepare("INSERT INTO events (seq, session_id, body) VALUES (?1, ?2, ?3);")?
+            let ins_err: Option<ServerError> = try {
+                ins.bind_i64(1, 1)?
+                ins.bind_text(2, "s-1")?
+                ins.bind_text(3, "committed-1")?
+                let _ = ins.step()?
+                ins.reset()?
+                ins.bind_i64(1, 2)?
+                ins.bind_text(2, "s-1")?
+                ins.bind_text(3, "committed-2")?
+                let _ = ins.step()?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            ins.finalize()?
+            if ins_err is .Some(err) {
+                fail err
+            }
+            db.exec("UPDATE sessions SET remote_seq = 2 WHERE id = 's-1';")?
+        }?
+
+        // Rolled-back transaction (injected failure after partial writes & cursor bump).
+        let rolled_back = try {
+            db.with_transaction() {
+                db.exec("INSERT INTO events (seq, session_id, body) VALUES (3, 's-1', 'rolled-back-3');")?
+                db.exec("INSERT INTO events (seq, session_id, body) VALUES (4, 's-1', 'rolled-back-4');")?
+                db.exec("UPDATE sessions SET remote_seq = 4 WHERE id = 's-1';")?
+                fail ServerError.Assertion { detail: "injected commit failure" }
+            }?
+            false
+        } catch {
+            ServerError.Assertion { .. } => true,
+            err => fail err,
+        }
+        if !rolled_back {
+            fail ServerError.Assertion { detail: "expected transaction rollback" }
+        }
+
+        // Verify foreign_keys constraint actively rejects orphan session_id.
+        let fk_rejected = try {
+            db.exec("INSERT INTO events (seq, session_id, body) VALUES (99, 'missing-session', 'bad');")?
+            false
+        } catch {
+            ServerError.Sqlite { .. } => true,
+            err => fail err,
+        }
+        if !fk_rejected {
+            fail ServerError.Assertion { detail: "expected foreign key constraint failure" }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if phase1_err is .Some(err) {
+        db.close_quiet()
+        fail err
+    }
+
+    let committed_rows = try {
+        db.query_i64("SELECT COUNT(*) FROM events;")?
+    } catch {
+        err => {
+            db.close_quiet()
+            fail err
+        },
+    }
+    let committed_cursor = try {
+        db.query_i64("SELECT remote_seq FROM sessions WHERE id = 's-1';")?
+    } catch {
+        err => {
+            db.close_quiet()
+            fail err
+        },
+    }
+    db.close()?
+
+    if committed_rows != 2 || committed_cursor != 2 {
+        fail ServerError.Assertion {
+            detail: "post-rollback state mismatch: rows=$committed_rows, cursor=$committed_cursor",
+        }
+    }
+
+    // Reopen & verify persistence across restart.
+    let db2 = SqliteDb.open(db_path, 5000)?
+    let reopened_rows = try {
+        db2.query_i64("SELECT COUNT(*) FROM events;")?
+    } catch {
+        err => {
+            db2.close_quiet()
+            fail err
+        },
+    }
+    let reopened_cursor = try {
+        db2.query_i64("SELECT remote_seq FROM sessions WHERE id = 's-1';")?
+    } catch {
+        err => {
+            db2.close_quiet()
+            fail err
+        },
+    }
+    let rb_count = try {
+        db2.query_i64("SELECT COUNT(*) FROM events WHERE seq IN (3, 4);")?
+    } catch {
+        err => {
+            db2.close_quiet()
+            fail err
+        },
+    }
+    db2.close()?
+
+    if reopened_rows != 2 || reopened_cursor != 2 || rb_count != 0 {
+        fail ServerError.Assertion {
+            detail: "reopen persistence mismatch: rows=$reopened_rows, cursor=$reopened_cursor, rb=$rb_count",
+        }
+    }
+
+    // Old-DB schema upgrade failure test: create v1 DB, reopen, fail mid-upgrade v1->v2 transaction.
+    let upgrade_path = std.path.join(work_dir, "probe-upgrade.sqlite")
+    let v1_db = SqliteDb.open(upgrade_path, 5000)?
+    let v1_err: Option<ServerError> = try {
+        v1_db.with_transaction() {
+            v1_db.exec("PRAGMA user_version = 1;")?
+            v1_db.exec("CREATE TABLE legacy_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);")?
+            v1_db.exec("INSERT INTO legacy_items (id, label) VALUES (1, 'orig-a'), (2, 'orig-b'), (3, 'orig-c');")?
+        }?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if v1_err is .Some(err) {
+        v1_db.close_quiet()
+        fail err
+    }
+    v1_db.close()?
+
+    // Reopen v1 DB and run a v1 -> v2 upgrade that fails mid-transaction after DDL + partial DML.
+    let up_db = SqliteDb.open(upgrade_path, 5000)?
+    let upgrade_failed = try {
+        up_db.with_transaction() {
+            up_db.exec("CREATE TABLE v2_audit (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL UNIQUE);")?
+            up_db.exec("ALTER TABLE legacy_items ADD COLUMN migrated INTEGER NOT NULL DEFAULT 0;")?
+            up_db.exec("UPDATE legacy_items SET migrated = 1;")?
+            up_db.exec("INSERT INTO v2_audit (id, item_id) VALUES (1, 1);")?
+            // Injected failure: duplicate UNIQUE constraint in v2_audit aborts migration!
+            up_db.exec("INSERT INTO v2_audit (id, item_id) VALUES (2, 1);")?
+            up_db.exec("PRAGMA user_version = 2;")?
+        }?
+        false
+    } catch {
+        ServerError.Sqlite { .. } => true,
+        err => {
+            up_db.close_quiet()
+            fail err
+        },
+    }
+    up_db.close()?
+    if !upgrade_failed {
+        fail ServerError.Assertion { detail: "expected injected schema upgrade failure" }
+    }
+
+    // Reopen again and prove original v1 schema and all 3 rows are completely intact and readable.
+    let check_db = SqliteDb.open(upgrade_path, 5000)?
+    let (schema_ver, intact_rows, v2_exists, first_label) = try {
+        let sv = check_db.query_i64("PRAGMA user_version;")?
+        let rows = check_db.query_i64("SELECT COUNT(*) FROM legacy_items;")?
+        let v2 = check_db.query_i64(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='v2_audit';",
+        )?
+        let lbl = check_db.query_text("SELECT label FROM legacy_items WHERE id = 2;")?
+        // Also ensure the rolled-back `migrated` column does NOT exist on `legacy_items`.
+        let col_count = check_db.query_i64(
+            "SELECT COUNT(*) FROM pragma_table_info('legacy_items') WHERE name='migrated';",
+        )?
+        if col_count != 0 {
+            fail ServerError.Assertion { detail: "rolled-back column 'migrated' leaked into schema" }
+        }
+        (sv, rows, v2, lbl)
+    } catch {
+        err => {
+            check_db.close_quiet()
+            fail err
+        },
+    }
+    check_db.close()?
+
+    if schema_ver != 1 || intact_rows != 3 || v2_exists != 0 || first_label != "orig-b" {
+        fail ServerError.Assertion {
+            detail: "upgrade rollback mismatch: ver=$schema_ver rows=$intact_rows v2=$v2_exists label=$first_label",
+        }
+    }
+
+    SqliteProbeReport {
+        sqlite_version: ver,
+        journal_mode,
+        foreign_keys_on: fk_val == 1,
+        committed_rows,
+        committed_cursor,
+        reopened_rows,
+        reopened_cursor,
+        upgrade_rollback_schema_version: schema_ver,
+        upgrade_rollback_intact_rows: intact_rows,
+    }
+}
+
+priv fn drop_ready_item(move item: Result<UnixShutdown, ServerError>) {
+    match move item {
+        .Ok(sh) => sh.close(),
+        .Err(_) => (),
+    }
+}
+
+priv fn send_ready_item(
+    ch: std.sync.Channel<Result<UnixShutdown, ServerError>>,
+    move item: Result<UnixShutdown, ServerError>,
+) {
+    match ch.try_send(move item) {
+        .Ok(()) => (),
+        .Err(.Full { item: back }) => drop_ready_item(move back),
+        .Err(.Closed { item: back }) => drop_ready_item(move back),
+    }
+}
+
+/// Runs the N0 AF_UNIX local socket probe inside `work_dir`:
+/// - Phase 1 (Binary 13-byte wire framing):
+///   * Bind with atomic `0600` permissions and verify `stat.mode & 0o777 == 0o600`
+///   * Connect 3 concurrent clients simultaneously (2 healthy + 1 sending an oversized frame > cap)
+///   * Verify oversized frame is rejected and ONLY offending client is closed while both healthy
+///     clients exchange multiple bidirectional frames concurrently
+///   * Clean shutdown via waker + verify socket file is unlinked
+/// - Phase 2 (Line-delimited framing):
+///   * Bind with `0600` permissions, exchange bidirectional line frames, reject oversized line
+///   * Clean shutdown & verify socket file is unlinked
+pub fn run_unix_socket_probe(
+    work_dir: str,
+) -> UnixProbeReport needs {
+    std.tasks.Tasks,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+} fails { ServerError } {
+    // Phase 1: Binary Yuki 13-byte wire framing with max_frame_bytes = 256.
+    let bin_sock = std.path.join(work_dir, "b.sock")
+    let bin_ready: std.sync.Channel<Result<UnixShutdown, ServerError>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move bin_ready) { move item => drop_ready_item(move item) }
+    let bin_stats = scope {
+        let srv_task = fork {
+            let cfg = UnixServerConfig {
+                socket_path: bin_sock.clone(),
+                backlog: 32,
+                mode: 384, // 0o600
+                max_frame_bytes: 256,
+                framing: .Binary,
+            }
+            let bound = match try bind_unix_server(move cfg) {
+                .Ok((b, sh)) => {
+                    send_ready_item(bin_ready, .Ok(move sh))
+                    b
+                },
+                .Err(err) => {
+                    send_ready_item(bin_ready, .Err(err.clone()))
+                    fail err
+                },
+            }
+            bound.serve()?
+        }
+
+        let ready_bin = try {
+            bin_ready.recv()?
+        } catch {
+            _ => .Err(ServerError.Io { context: "unix.ready", detail: "binary server did not report ready" }),
+        }
+        let shutdown_bin = match move ready_bin {
+            .Ok(sh) => sh,
+            .Err(err) => {
+                let _ = std.tasks.Task.join(move srv_task)
+                fail err
+            },
+        }
+
+        // Launch 2 concurrent healthy clients + 1 oversized-frame client.
+        let c1 = fork {
+            let fd = unix_connect(bin_sock)?
+            defer std.sys.Net.close_quiet(move fd)
+            let inbox = std.bytes.Bytes.with_capacity(512)
+            for i in 1u32..=4u32 {
+                let msg = std.bytes.Bytes.new()
+                msg.push_str("c1-msg-$i")
+                unix_send_wire_frame(fd, FRAME_TYPE_REGULAR, i, 0, msg.view_of(), 256)?
+                let reply = unix_recv_wire_frame(fd, mut inbox, 512)?
+                let body = reply.payload.into_str_lossy()
+                if reply.id != i || reply.ack != i || body != "ack:c1-msg-$i" {
+                    fail ServerError.Assertion { detail: "c1 reply mismatch: id=${reply.id} body='$body'" }
+                }
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+            }
+            4u64
+        }
+
+        let c2 = fork {
+            let fd = unix_connect(bin_sock)?
+            defer std.sys.Net.close_quiet(move fd)
+            let inbox = std.bytes.Bytes.with_capacity(512)
+            for i in 10u32..=13u32 {
+                let kind = if i == 10u32 { FRAME_TYPE_HANDSHAKE } else if i == 13u32 { FRAME_TYPE_KEEPALIVE } else { FRAME_TYPE_REGULAR }
+                let msg = std.bytes.Bytes.new()
+                msg.push_str("c2-msg-$i")
+                unix_send_wire_frame(fd, kind, i, 0, msg.view_of(), 256)?
+                let reply = unix_recv_wire_frame(fd, mut inbox, 512)?
+                let body = reply.payload.into_str_lossy()
+                if reply.kind != kind || reply.id != i || reply.ack != i || body != "ack:c2-msg-$i" {
+                    fail ServerError.Assertion { detail: "c2 reply mismatch: id=${reply.id} body='$body'" }
+                }
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+            }
+            4u64
+        }
+
+        let c_bad = fork {
+            let fd = unix_connect(bin_sock)?
+            defer std.sys.Net.close_quiet(move fd)
+            // Send a wire header advertising a 1024-byte payload (> server cap 256).
+            let raw = std.bytes.Bytes.with_capacity(WIRE_HEADER_BYTES + 16)
+            raw.push_byte(FRAME_TYPE_REGULAR)
+            raw.push_u32_be(99)
+            raw.push_u32_be(0)
+            raw.push_u32_be(1024)
+            raw.push_str("oversized-header")
+            try {
+                std.sys.Net.send(fd, raw.view_of())?
+            } catch {
+                err => fail io_err("unix.send_oversized", err),
+            }
+            // Server must close our connection without replying.
+            let rx = std.bytes.Bytes.with_capacity(64)
+            let closed = try {
+                let n = std.sys.Net.recv_upto(fd, mut rx, 64)?
+                n == 0
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            if !closed {
+                fail ServerError.Assertion { detail: "oversized binary client was not disconnected" }
+            }
+            true
+        }
+
+        let r1 = std.tasks.Task.join(move c1)
+        let r2 = std.tasks.Task.join(move c2)
+        let rb = std.tasks.Task.join(move c_bad)
+        shutdown_bin.request()
+        let rs = std.tasks.Task.join(move srv_task)
+        shutdown_bin.close()
+
+        if r1 is .Err(e) {
+            fail e
+        }
+        if r2 is .Err(e) {
+            fail e
+        }
+        if rb is .Err(e) {
+            fail e
+        }
+        match rs {
+            .Ok(st) => st,
+            .Err(e) => fail e,
+        }
+    }
+    let bin_exists_after = try {
+        std.sys.Fs.exists(bin_sock)?
+    } catch {
+        err => fail io_err("unix.exists_after_bin", err),
+    }
+
+    // Phase 2: Line-delimited framing with max_frame_bytes = 64.
+    let line_sock = std.path.join(work_dir, "l.sock")
+    let line_ready: std.sync.Channel<Result<UnixShutdown, ServerError>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move line_ready) { move item => drop_ready_item(move item) }
+    let line_stats = scope {
+        let srv_task = fork {
+            let cfg = UnixServerConfig {
+                socket_path: line_sock.clone(),
+                backlog: 32,
+                mode: 384, // 0o600
+                max_frame_bytes: 64,
+                framing: .Line,
+            }
+            let bound = match try bind_unix_server(move cfg) {
+                .Ok((b, sh)) => {
+                    send_ready_item(line_ready, .Ok(move sh))
+                    b
+                },
+                .Err(err) => {
+                    send_ready_item(line_ready, .Err(err.clone()))
+                    fail err
+                },
+            }
+            bound.serve()?
+        }
+        let ready_line = try {
+            line_ready.recv()?
+        } catch {
+            _ => .Err(ServerError.Io { context: "unix.ready_line", detail: "line server did not report ready" }),
+        }
+        let shutdown_line = match move ready_line {
+            .Ok(sh) => sh,
+            .Err(err) => {
+                let _ = std.tasks.Task.join(move srv_task)
+                fail err
+            },
+        }
+        let c_ok = fork {
+            let fd = unix_connect(line_sock)?
+            defer std.sys.Net.close_quiet(move fd)
+            let inbox = std.bytes.Bytes.with_capacity(256)
+            unix_send_line_frame(fd, "hello-line-1", 64)?
+            let a1 = unix_recv_line_frame(fd, mut inbox, 128)?
+            unix_send_line_frame(fd, "hello-line-2", 64)?
+            let a2 = unix_recv_line_frame(fd, mut inbox, 128)?
+            if a1 != "ack:hello-line-1" || a2 != "ack:hello-line-2" {
+                fail ServerError.Assertion { detail: "line reply mismatch: '$a1', '$a2'" }
+            }
+            2u64
+        }
+        let c_over = fork {
+            let fd = unix_connect(line_sock)?
+            defer std.sys.Net.close_quiet(move fd)
+            let big = std.bytes.Bytes.with_capacity(120)
+            for _ in 0..100 {
+                big.push_byte('x')
+            }
+            big.push_byte('\n')
+            try {
+                std.sys.Net.send(fd, big.view_of())?
+            } catch {
+                err => fail io_err("unix.send_oversized_line", err),
+            }
+            let rx = std.bytes.Bytes.with_capacity(64)
+            let closed = try {
+                let n = std.sys.Net.recv_upto(fd, mut rx, 64)?
+                n == 0
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            if !closed {
+                fail ServerError.Assertion { detail: "oversized line client was not disconnected" }
+            }
+            true
+        }
+
+        let ro = std.tasks.Task.join(move c_ok)
+        let rv = std.tasks.Task.join(move c_over)
+        shutdown_line.request()
+        let rs = std.tasks.Task.join(move srv_task)
+        shutdown_line.close()
+
+        if ro is .Err(e) {
+            fail e
+        }
+        if rv is .Err(e) {
+            fail e
+        }
+        match rs {
+            .Ok(st) => st,
+            .Err(e) => fail e,
+        }
+    }
+
+    let line_exists_after = try {
+        std.sys.Fs.exists(line_sock)?
+    } catch {
+        err => fail io_err("unix.exists_after_line", err),
+    }
+
+    if bin_stats.socket_mode != 384 || bin_stats.frames_handled != 8 || bin_stats.frames_rejected != 1 {
+        fail ServerError.Assertion {
+            detail: "binary socket stats mismatch: mode=${bin_stats.socket_mode} handled=${bin_stats.frames_handled} rejected=${bin_stats.frames_rejected}",
+        }
+    }
+    if line_stats.frames_handled != 2 || line_stats.frames_rejected != 1 {
+        fail ServerError.Assertion {
+            detail: "line socket stats mismatch: handled=${line_stats.frames_handled} rejected=${line_stats.frames_rejected}",
+        }
+    }
+    if bin_exists_after || line_exists_after {
+        fail ServerError.Assertion { detail: "socket file was not unlinked on shutdown" }
+    }
+
+    UnixProbeReport {
+        binary_socket_mode: bin_stats.socket_mode,
+        binary_accepted: bin_stats.accepted,
+        binary_frames_handled: bin_stats.frames_handled,
+        binary_frames_rejected: bin_stats.frames_rejected,
+        binary_peer_verified: bin_stats.peer_uid_verified,
+        binary_max_concurrent: bin_stats.max_concurrent_conns,
+        line_frames_handled: line_stats.frames_handled,
+        line_frames_rejected: line_stats.frames_rejected,
+        sockets_unlinked: !bin_exists_after && !line_exists_after,
+    }
+}

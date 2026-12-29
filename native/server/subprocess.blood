@@ -1,0 +1,309 @@
+namespace yuki_server
+
+/// Bounded stderr capture accumulator (foundation for N2 ACP agent stderr isolation).
+pub struct BoundedStderr {
+    pub cap_bytes: u64
+    pub total_bytes: u64
+    pub truncated: bool
+    pub retained: std.bytes.Bytes
+}
+
+pub fn BoundedStderr.new(cap_bytes: u64) -> BoundedStderr {
+    BoundedStderr {
+        cap_bytes,
+        total_bytes: 0,
+        truncated: false,
+        retained: std.bytes.Bytes.with_capacity(if cap_bytes < 4096 { cap_bytes } else { 4096 }),
+    }
+}
+
+pub fn BoundedStderr.push(mut b: BoundedStderr, chunk: [u8]) {
+    b.total_bytes += chunk.len
+    if b.retained.len() >= b.cap_bytes {
+        if chunk.len > 0 {
+            b.truncated = true
+        }
+        return
+    }
+    let room = b.cap_bytes - b.retained.len()
+    if chunk.len <= room {
+        b.retained.push_bytes(chunk)
+    } else {
+        let tmp = std.bytes.Bytes.with_capacity(room)
+        for i in 0..room {
+            tmp.push_byte(chunk[i])
+        }
+        b.retained.push_bytes(tmp.view_of())
+        b.truncated = true
+    }
+}
+
+/// Summary of the bidirectional pipe + bounded stderr + process-group cancel/reap probe.
+@derive(Copy)
+pub struct SubprocessProbeReport {
+    pub frames_exchanged: u64
+    pub stderr_retained_bytes: u64
+    pub stderr_total_bytes: u64
+    pub stderr_truncated: bool
+    pub normal_exit_code: u8
+    pub cancelled_child_pid: u32
+    pub cancelled_grandchild_pid: u32
+    pub child_reaped: bool
+    pub grandchild_reaped: bool
+}
+
+/// Checks whether a POSIX PID is no longer alive (`kill(pid, 0)` returns `ESRCH`).
+pub fn pid_is_gone(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return true
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+}
+
+/// Waits up to `max_wait_ms` for a PID to disappear (`ESRCH`).
+pub fn wait_pid_gone(pid: u32, max_wait_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + max_wait_ms * 1_000_000
+    loop {
+        if pid_is_gone(pid) {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+        continue
+    }
+}
+
+priv fn drain_stderr_nonblocking(mut child: std.sys.IoChild, mut stderr_buf: BoundedStderr) {
+    let scratch = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        scratch.clear()
+        let n = try {
+            child.read_stderr_within(mut scratch, 0)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        stderr_buf.push(scratch.view_of())
+        continue
+    }
+}
+
+priv fn read_child_line(
+    mut child: std.sys.IoChild,
+    mut stdout_buf: std.bytes.Bytes,
+    mut stderr_buf: BoundedStderr,
+    max_line_bytes: u64,
+    timeout_ms: u64,
+) -> str needs { std.sys.Clock } fails { ServerError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        match decode_line_frame(stdout_buf, max_line_bytes)? {
+            .Ready { line, consumed } => {
+                stdout_buf.consume(consumed)
+                return line
+            },
+            .Incomplete => {
+                drain_stderr_nonblocking(mut child, mut stderr_buf)
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail ServerError.Timeout { context: "subprocess.read_stdout_line" }
+                }
+                let remaining = deadline - now
+                let step = if remaining > 50_000_000 { 50_000_000 } else { remaining }
+                let got: i64 = try {
+                    child.read_stdout_within(mut stdout_buf, step)?.to_i64()
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => -1,
+                    err => fail io_err("subprocess.read_stdout", err),
+                }
+                if got == 0 {
+                    fail ServerError.Process { detail: "unexpected EOF on child stdout" }
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn build_sh_command(script: str, cwd: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.in_dir(mut cmd, cwd)
+    cmd
+}
+
+priv fn piped_own_group_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+}
+
+/// Runs both N0 subprocess capability proofs in `work_dir`:
+/// 1. Bidirectional stdin/stdout frame exchange while capturing stderr separately with a 256B cap.
+/// 2. Spawning a child in its own process group that forks a long-lived grandchild (`sleep 60`),
+///    aborting/killing the process group, and verifying BOTH child & grandchild are gone (`ESRCH`).
+pub fn run_subprocess_probe(
+    work_dir: str,
+) -> SubprocessProbeReport needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    // Part A: Bidirectional framed protocol + separate bounded stderr capture.
+    let echo_script = r#"i=0; while IFS= read -r line; do i=$((i + 1)); printf 'stderr-noise-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' "$i" >&2; printf 'stderr-noise-%04d-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n' "$i" >&2; printf '{"seq":%d,"echo":"%s"}\n' "$i" "$line"; done"#
+    let cmd_a = build_sh_command(echo_script, work_dir)
+    let child_a = try {
+        std.sys.spawn_io(cmd_a, piped_own_group_options())?
+    } catch {
+        err => fail io_err("subprocess.spawn_echo", err),
+    }
+
+    let stdout_buf = std.bytes.Bytes.with_capacity(1024)
+    let stderr_cap: u64 = 256
+    let stderr_buf = BoundedStderr.new(stderr_cap)
+    let frames_exchanged: u64 = 0
+
+    let prompts: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    let exchange_err: Option<ServerError> = try {
+        for idx in 0..prompts.len() {
+            let p = prompts[idx]
+            let wire = std.bytes.Bytes.with_capacity(p.len() + 1)
+            encode_line_frame(mut wire, p, 4096)?
+            try {
+                child_a.write_all(wire.view_of())?
+            } catch {
+                err => fail io_err("subprocess.write_stdin", err),
+            }
+            let reply = read_child_line(mut child_a, mut stdout_buf, mut stderr_buf, 4096, 5000)?
+            let expected = "{\"seq\":${idx + 1},\"echo\":\"$p\"}"
+            if reply != expected {
+                fail ServerError.Assertion { detail: "subprocess reply mismatch: got '$reply', expected '$expected'" }
+            }
+            frames_exchanged += 1
+        }
+        // Close stdin so the child exits cleanly, then drain remaining stderr.
+        child_a.close_stdin()
+        let drain_deadline = std.sys.Clock.now() + 2_000_000_000u64
+        let scratch = std.bytes.Bytes.with_capacity(1024)
+        loop {
+            scratch.clear()
+            let got: i64 = try {
+                child_a.read_stderr_within(mut scratch, 50_000_000u64)?.to_i64()
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => -1,
+                std.sys.IoError { .. } => 0,
+            }
+            if got > 0 {
+                stderr_buf.push(scratch.view_of())
+                continue
+            }
+            if got == 0 || std.sys.Clock.now() >= drain_deadline {
+                break
+            }
+            continue
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if exchange_err is .Some(err) {
+        child_a.abort()
+        fail err
+    }
+
+    let exit_a = try {
+        child_a.wait()?
+    } catch {
+        err => fail io_err("subprocess.wait", err),
+    }
+    let normal_exit_code = match exit_a {
+        .Code { code } => code,
+        .Signal { number } => fail ServerError.Process { detail: "echo child killed by signal $number" },
+        .Unknown => fail ServerError.Process { detail: "echo child exited with unknown status" },
+    }
+    if normal_exit_code != 0 {
+        fail ServerError.Assertion { detail: "echo child exited with code $normal_exit_code" }
+    }
+    if !stderr_buf.truncated || stderr_buf.retained.len() != stderr_cap || stderr_buf.total_bytes <= stderr_cap {
+        fail ServerError.Assertion {
+            detail: "stderr cap check failed: retained=${stderr_buf.retained.len()}, total=${stderr_buf.total_bytes}, truncated=${stderr_buf.truncated}",
+        }
+    }
+
+    // Part B: Process-group cancellation & orphan-free reaping (child spawns grandchild `sleep 60`).
+    let orphan_script = r#"sleep 60 & gpid=$!; printf 'GRANDCHILD:%s\n' "$gpid"; wait"#
+    let cmd_b = build_sh_command(orphan_script, work_dir)
+    let child_b = try {
+        std.sys.spawn_io(cmd_b, piped_own_group_options())?
+    } catch {
+        err => fail io_err("subprocess.spawn_cancel", err),
+    }
+    let child_pid = child_b.pid()
+
+    let out_b = std.bytes.Bytes.with_capacity(256)
+    let err_b = BoundedStderr.new(256)
+    let gc_line = try {
+        read_child_line(mut child_b, mut out_b, mut err_b, 256, 5000)?
+    } catch {
+        err => {
+            child_b.abort()
+            fail err
+        },
+    }
+    if !gc_line.starts_with("GRANDCHILD:") {
+        child_b.abort()
+        fail ServerError.Assertion { detail: "expected GRANDCHILD:<pid>, got '$gc_line'" }
+    }
+    let gc_pid_u64 = try {
+        std.num.parse_u64(gc_line[11..gc_line.len()])?
+    } catch {
+        _ => {
+            child_b.abort()
+            fail ServerError.Assertion { detail: "invalid grandchild pid in '$gc_line'" }
+        },
+    }
+    let grandchild_pid = gc_pid_u64.to_u32()
+    if grandchild_pid == 0 {
+        child_b.abort()
+        fail ServerError.Assertion { detail: "grandchild pid was 0" }
+    }
+
+    // Abort kills the entire process group (-pgid) and reaps the leader.
+    child_b.abort()
+
+    let child_reaped = wait_pid_gone(child_pid, 1500)
+    let grandchild_reaped = wait_pid_gone(grandchild_pid, 1500)
+    if !child_reaped || !grandchild_reaped {
+        // Best-effort cleanup of any straggler before failing.
+        if !grandchild_reaped {
+            std.sys.Process.kill(grandchild_pid.to_u64(), std.sys.SIGKILL) ?? ()
+        }
+        fail ServerError.Assertion {
+            detail: "orphan process check failed: child($child_pid) reaped=$child_reaped, grandchild($grandchild_pid) reaped=$grandchild_reaped",
+        }
+    }
+
+    SubprocessProbeReport {
+        frames_exchanged,
+        stderr_retained_bytes: stderr_buf.retained.len(),
+        stderr_total_bytes: stderr_buf.total_bytes,
+        stderr_truncated: stderr_buf.truncated,
+        normal_exit_code,
+        cancelled_child_pid: child_pid,
+        cancelled_grandchild_pid: grandchild_pid,
+        child_reaped,
+        grandchild_reaped,
+    }
+}

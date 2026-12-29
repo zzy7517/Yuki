@@ -1,0 +1,124 @@
+namespace yuki_server
+
+/// Yuki remote/local broker binary wire frame header size (compatible with `native/frame/frame.blood`).
+/// Layout: [type: u8][id: u32 BE][ack: u32 BE][len: u32 BE][payload: len bytes]
+pub const WIRE_HEADER_BYTES: u64 = 13
+
+/// Default maximum wire payload size (4 MiB, matching `packages/remote-protocol/src/frames.mjs`).
+pub const WIRE_MAX_PAYLOAD_BYTES: u64 = 4_194_304
+
+pub const FRAME_TYPE_REGULAR: u8 = 1
+pub const FRAME_TYPE_HANDSHAKE: u8 = 2
+pub const FRAME_TYPE_KEEPALIVE: u8 = 9
+
+/// Decoded Yuki length-prefixed binary wire frame.
+pub struct WireFrame {
+    pub kind: u8
+    pub id: u32
+    pub ack: u32
+    pub payload: std.bytes.Bytes
+}
+
+/// Result of attempting to decode one frame from an incremental byte buffer.
+pub enum WireDecode {
+    Incomplete
+    Ready { frame: WireFrame, consumed: u64 }
+}
+
+/// Result of attempting to decode one LF/CRLF-delimited UTF-8 line frame.
+pub enum LineDecode {
+    Incomplete
+    Ready { line: str, consumed: u64 }
+}
+
+priv fn read_u32_be(buf: std.bytes.Bytes, off: u64) -> u32 {
+    (buf.byte(off).to_u32() << 24)
+        | (buf.byte(off + 1).to_u32() << 16)
+        | (buf.byte(off + 2).to_u32() << 8)
+        | buf.byte(off + 3).to_u32()
+}
+
+/// Encodes a Yuki 13-byte big-endian binary frame onto `out`, enforcing `max_payload_bytes`.
+pub fn encode_wire_frame(
+    mut out: std.bytes.Bytes,
+    kind: u8,
+    id: u32,
+    ack: u32,
+    payload: [u8],
+    max_payload_bytes: u64,
+) fails { ServerError } {
+    if payload.len > max_payload_bytes || payload.len > WIRE_MAX_PAYLOAD_BYTES {
+        fail ServerError.Framing { detail: "wire frame payload ${payload.len} exceeds cap $max_payload_bytes" }
+    }
+    out.push_byte(kind)
+    out.push_u32_be(id)
+    out.push_u32_be(ack)
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+}
+
+/// Attempts to decode a single length-prefixed binary wire frame from `buf`.
+/// Rejects oversized headers immediately before waiting for the body.
+pub fn decode_wire_frame(buf: std.bytes.Bytes, max_payload_bytes: u64) -> WireDecode fails { ServerError } {
+    let available = buf.len()
+    if available < WIRE_HEADER_BYTES {
+        return .Incomplete
+    }
+    let kind = buf.byte(0)
+    let id = read_u32_be(buf, 1)
+    let ack = read_u32_be(buf, 5)
+    let body_len = read_u32_be(buf, 9).to_u64()
+    if body_len > max_payload_bytes || body_len > WIRE_MAX_PAYLOAD_BYTES {
+        fail ServerError.Framing { detail: "wire frame length $body_len exceeds cap $max_payload_bytes" }
+    }
+    let total = WIRE_HEADER_BYTES + body_len
+    if available < total {
+        return .Incomplete
+    }
+    let payload = std.bytes.Bytes.with_capacity(body_len)
+    if body_len > 0 {
+        payload.push_bytes(buf.view_range(WIRE_HEADER_BYTES, total))
+    }
+    .Ready {
+        frame: WireFrame { kind, id, ack, payload: move payload },
+        consumed: total,
+    }
+}
+
+/// Encodes a line-delimited UTF-8 frame (rejecting embedded CR/LF and oversized payloads).
+pub fn encode_line_frame(mut out: std.bytes.Bytes, line: str, max_line_bytes: u64) fails { ServerError } {
+    if line.len() > max_line_bytes {
+        fail ServerError.Framing { detail: "line frame length ${line.len()} exceeds cap $max_line_bytes" }
+    }
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '\n' || b == '\r' {
+            fail ServerError.Framing { detail: "line frame contains embedded CR/LF" }
+        }
+    }
+    out.push_str(line)
+    out.push_byte('\n')
+}
+
+/// Attempts to decode one LF/CRLF-delimited UTF-8 frame from `buf`, enforcing `max_line_bytes`
+/// even while a partial line is still buffering.
+pub fn decode_line_frame(buf: std.bytes.Bytes, max_line_bytes: u64) -> LineDecode fails { ServerError } {
+    let n = buf.len()
+    let nl = std.bytes.find_byte(buf, 0, n, '\n')
+    if nl == n {
+        if n > max_line_bytes {
+            fail ServerError.Framing { detail: "unterminated line length $n exceeds cap $max_line_bytes" }
+        }
+        return .Incomplete
+    }
+    let end = if nl > 0 && buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+    if end > max_line_bytes {
+        fail ServerError.Framing { detail: "line frame length $end exceeds cap $max_line_bytes" }
+    }
+    let text = try {
+        buf.to_str_range(0, end)?
+    } catch {
+        std.Malformed { at } => fail ServerError.Framing { detail: "invalid UTF-8 in line frame at byte $at" },
+    }
+    .Ready { line: text, consumed: nl + 1 }
+}

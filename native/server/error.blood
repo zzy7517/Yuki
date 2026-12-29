@@ -1,0 +1,32 @@
+namespace yuki_server
+
+/// Typed error domain shared across storage, IPC, framing, timers, and subprocess supervision.
+pub enum ServerError {
+    Sqlite { code: i32, detail: str }
+    Io { context: str, detail: str }
+    Framing { detail: str }
+    Timeout { context: str }
+    Cancelled { context: str }
+    Process { detail: str }
+    InvalidArg { detail: str }
+    Assertion { detail: str }
+}
+
+pub fn ServerError.format(err: ServerError) -> str {
+    match err {
+        .Sqlite { code, detail } => "sqlite($code): $detail",
+        .Io { context, detail } => "io($context): $detail",
+        .Framing { detail } => "framing: $detail",
+        .Timeout { context } => "timeout($context)",
+        .Cancelled { context } => "cancelled($context)",
+        .Process { detail } => "process: $detail",
+        .InvalidArg { detail } => "invalid_arg: $detail",
+        .Assertion { detail } => "assertion: $detail",
+    }
+}
+
+pub fn io_err(context: str, err: std.sys.IoError) -> ServerError {
+    let kind = err.kind.message()
+    let detail = if err.path.is_empty() { kind } else { "$kind (${err.path})" }
+    ServerError.Io { context: context.clone(), detail }
+}

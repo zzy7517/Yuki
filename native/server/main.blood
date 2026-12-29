@@ -1,0 +1,171 @@
+namespace yuki_server
+
+pub const SERVER_VERSION: str = "0.1.0-n0"
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let text = "yuki-server $SERVER_VERSION\nUsage:\n  yuki-server version\n  yuki-server probe [all|sqlite|unix|async|subprocess] [--dir <temp-dir>]\n  yuki-server help\n"
+    std.sys.Stdio.write_out(str_to_bytes_out(text).view_of()) ?? ()
+}
+
+priv fn str_to_bytes_out(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn write_line(line: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1)
+    b.push_str(line)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+priv fn run_probe_suite(
+    target: str,
+    work_dir: str,
+) needs {
+    SqliteFfi,
+    std.tasks.Tasks,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { ServerError } {
+    let run_all = target == "all"
+    if !run_all && target != "sqlite" && target != "unix" && target != "async" && target != "subprocess" {
+        fail ServerError.InvalidArg { detail: "unknown probe target '$target' (expected all|sqlite|unix|async|subprocess)" }
+    }
+
+    if run_all || target == "sqlite" {
+        let r = run_sqlite_probe(work_dir)?
+        write_line(
+            "ok sqlite version=${r.sqlite_version} mode=${r.journal_mode} fk=${r.foreign_keys_on} committed=${r.committed_rows}/${r.committed_cursor} reopened=${r.reopened_rows}/${r.reopened_cursor} upgrade_rollback_v${r.upgrade_rollback_schema_version}=${r.upgrade_rollback_intact_rows}",
+        )
+    }
+
+    if run_all || target == "unix" {
+        let r = run_unix_socket_probe(work_dir)?
+        write_line(
+            "ok unix mode=0600(${r.binary_socket_mode}) accepted=${r.binary_accepted} peer_verified=${r.binary_peer_verified} max_concurrent=${r.binary_max_concurrent} bin_handled=${r.binary_frames_handled} bin_rejected=${r.binary_frames_rejected} line_handled=${r.line_frames_handled} line_rejected=${r.line_frames_rejected} unlinked=${r.sockets_unlinked}",
+        )
+    }
+
+    if run_all || target == "async" {
+        let r = run_async_runtime_probe()?
+        write_line(
+            "ok async parallel_sum=${r.parallel_sum} timeout=${r.timeout_enforced}(${r.timeout_elapsed_ms}ms) cancel=${r.cancel_enforced}(${r.cancel_elapsed_ms}ms) poll_io=${r.poll_io_woken} fast_timer=${r.poll_fast_timer_fired} cancelled_skipped=${r.poll_cancelled_timer_skipped} deadline_timer=${r.poll_deadline_timer_fired}",
+        )
+    }
+
+    if run_all || target == "subprocess" {
+        let r = run_subprocess_probe(work_dir)?
+        write_line(
+            "ok subprocess frames=${r.frames_exchanged} stderr_retained=${r.stderr_retained_bytes}/${r.stderr_total_bytes} truncated=${r.stderr_truncated} exit=${r.normal_exit_code} child_reaped=${r.child_reaped}(pid=${r.cancelled_child_pid}) grandchild_reaped=${r.grandchild_reaped}(pid=${r.cancelled_grandchild_pid})",
+        )
+    }
+}
+
+priv fn dispatch(args: Vec<str>) -> u8 needs {
+    SqliteFfi,
+    std.tasks.Tasks,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    if args.len() == 0 {
+        print_usage()
+        return 0
+    }
+    let cmd = args[0]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_usage()
+        return 0
+    }
+    if cmd == "version" || cmd == "--version" {
+        write_line("yuki-server $SERVER_VERSION")
+        return 0
+    }
+    if cmd != "probe" {
+        std.sys.Stdio.eprintln("yuki-server: unknown subcommand '$cmd'")
+        print_usage()
+        return 2
+    }
+
+    let target = "all"
+    let dir_override: Option<str> = .None
+    let idx: u64 = 1
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--dir" {
+            if idx + 1 >= args.len() {
+                std.sys.Stdio.eprintln("yuki-server: --dir requires a path")
+                return 2
+            }
+            dir_override = .Some(args[idx + 1].clone())
+            idx += 2
+        } else {
+            target = a.clone()
+            idx += 1
+        }
+    }
+
+    // Always run probes in a freshly created temporary directory (never touching live ~/.yuki)
+    // and clean up on exit.
+    let tmp = match dir_override {
+        .Some(base) => {
+            try {
+                std.r#test.TempDir.new_in(base, "ys")?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("yuki-server: failed to create temp dir in $base: ${err.kind.message()}")
+                    return 1
+                },
+            }
+        },
+        .None => {
+            try {
+                std.r#test.TempDir.with_prefix("ys")?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("yuki-server: failed to create temp dir: ${err.kind.message()}")
+                    return 1
+                },
+            }
+        },
+    }
+    let work_dir = tmp.path()
+    let outcome: u8 = try {
+        run_probe_suite(target, work_dir)?
+        0
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server: probe failed: ${err.format()}")
+            1
+        },
+    }
+    tmp.close_quiet()
+    outcome
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    provide { SqliteFfi, std.tasks.PoolTasks } {
+        dispatch(std.os.args())
+    }
+}

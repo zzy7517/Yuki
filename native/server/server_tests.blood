@@ -1,0 +1,144 @@
+namespace yuki_server
+
+test "wire frame codec matches 13-byte big-endian layout and enforces cap" {
+    let out = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    body.push_str("hello")
+    encode_wire_frame(mut out, FRAME_TYPE_REGULAR, 42, 7, body.view_of(), 64)?
+    assert out.len() == WIRE_HEADER_BYTES + 5
+    assert out.byte(0) == FRAME_TYPE_REGULAR
+    assert out.byte(4) == 42
+    assert out.byte(8) == 7
+    assert out.byte(12) == 5
+
+    // Partial buffer returns Incomplete.
+    let partial = std.bytes.Bytes.new()
+    partial.push_bytes(out.view_range(0, 10))
+    let pdec = decode_wire_frame(partial, 64)?
+    assert pdec is .Incomplete
+
+    // Complete buffer decodes cleanly.
+    let dec = decode_wire_frame(out, 64)?
+    let .Ready { frame, consumed } = dec else { assert false; return }
+    assert consumed == WIRE_HEADER_BYTES + 5
+    assert frame.kind == FRAME_TYPE_REGULAR
+    assert frame.id == 42
+    assert frame.ack == 7
+    assert frame.payload.into_str_lossy() == "hello"
+
+    // Header declaring length > cap is rejected immediately without waiting for body.
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(FRAME_TYPE_REGULAR)
+    bad.push_u32_be(1)
+    bad.push_u32_be(0)
+    bad.push_u32_be(128)
+    let rejected = try {
+        let _ = decode_wire_frame(bad, 64)?
+        false
+    } catch {
+        ServerError.Framing { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "line frame codec handles CRLF and rejects oversized or embedded-newline frames" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("first\r\nsecond\n")
+    let d1 = decode_line_frame(buf, 32)?
+    let .Ready { line: l1, consumed: c1 } = d1 else { assert false; return }
+    assert l1 == "first"
+    buf.consume(c1)
+
+    let d2 = decode_line_frame(buf, 32)?
+    let .Ready { line: l2, consumed: c2 } = d2 else { assert false; return }
+    assert l2 == "second"
+    buf.consume(c2)
+    assert buf.is_empty()
+
+    // Unterminated oversized buffer fails immediately.
+    let over = std.bytes.Bytes.new()
+    for _ in 0..40 {
+        over.push_byte('a')
+    }
+    let over_err = try {
+        let _ = decode_line_frame(over, 32)?
+        false
+    } catch {
+        ServerError.Framing { .. } => true,
+        _ => ?,
+    }
+    assert over_err
+
+    // Embedded newline rejected on encode.
+    let enc_out = std.bytes.Bytes.new()
+    let nl_err = try {
+        encode_line_frame(mut enc_out, "a\nb", 32)?
+        false
+    } catch {
+        ServerError.Framing { .. } => true,
+        _ => ?,
+    }
+    assert nl_err
+}
+
+test "sqlite WAL, transactions, rollback, reopen persistence, and schema upgrade failure rollback" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-sq")?
+        defer tmp.close_quiet()
+        let r = run_sqlite_probe(tmp.path())?
+        assert !r.sqlite_version.is_empty()
+        assert r.journal_mode == "wal"
+        assert r.foreign_keys_on
+        assert r.committed_rows == 2
+        assert r.committed_cursor == 2
+        assert r.reopened_rows == 2
+        assert r.reopened_cursor == 2
+        assert r.upgrade_rollback_schema_version == 1
+        assert r.upgrade_rollback_intact_rows == 3
+    }
+}
+
+test "unix domain socket 0600 mode, concurrent clients, framing caps, and clean unlink" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ux")?
+        defer tmp.close_quiet()
+        let r = run_unix_socket_probe(tmp.path())?
+        assert r.binary_socket_mode == 384
+        assert r.binary_accepted == 3
+        assert r.binary_peer_verified == 3
+        assert r.binary_frames_handled == 8
+        assert r.binary_frames_rejected == 1
+        assert r.line_frames_handled == 2
+        assert r.line_frames_rejected == 1
+        assert r.sockets_unlinked
+    }
+}
+
+test "async tasks, timeout enforcement, timer cancellation, and OS poll timers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = run_async_runtime_probe()?
+        assert r.parallel_sum == 42
+        assert r.timeout_enforced
+        assert r.cancel_enforced
+        assert r.poll_io_woken
+        assert r.poll_fast_timer_fired
+        assert r.poll_cancelled_timer_skipped
+        assert r.poll_deadline_timer_fired
+    }
+}
+
+test "subprocess bidirectional pipes, bounded stderr cap, and orphan-free process-group reaping" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-sp")?
+        defer tmp.close_quiet()
+        let r = run_subprocess_probe(tmp.path())?
+        assert r.frames_exchanged == 5
+        assert r.stderr_retained_bytes == 256
+        assert r.stderr_total_bytes > 256
+        assert r.stderr_truncated
+        assert r.normal_exit_code == 0
+        assert r.child_reaped
+        assert r.grandchild_reaped
+    }
+}

@@ -1,0 +1,224 @@
+namespace yuki_server
+
+/// Outcome summary from running the async I/O, structured concurrency, and timer probe.
+@derive(Copy)
+pub struct AsyncRuntimeReport {
+    pub parallel_sum: u64
+    pub timeout_enforced: bool
+    pub timeout_elapsed_ms: u64
+    pub cancel_enforced: bool
+    pub cancel_elapsed_ms: u64
+    pub poll_io_woken: bool
+    pub poll_fast_timer_fired: bool
+    pub poll_cancelled_timer_skipped: bool
+    pub poll_deadline_timer_fired: bool
+}
+
+/// Exercises both layers of Blood's native async/timer runtime:
+/// 1. `std.tasks` (`PoolTasks`): concurrent scoped forks, `with_timeout` enforcement,
+///    and explicit `CancelSource` cancellation of a sleeping task.
+/// 2. `std.sys.Poll` + `std.sys.TimerHeap` (`wait_timers`): OS epoll/kqueue readiness
+///    interleaved with armed timers, cancelled timers (`set(slot, .None)`), and deadline firing.
+pub fn run_async_runtime_probe() -> AsyncRuntimeReport needs {
+    std.tasks.Tasks,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Unix,
+    std.sys.Net,
+} fails { ServerError } {
+    // 1. Concurrent scoped tasks via `scope` / `fork`.
+    let parallel_sum = scope {
+        let t1 = fork {
+            std.tasks.sleep(std.time.millis(15)) ?? ()
+            10u64
+        }
+        let t2 = fork {
+            std.tasks.sleep(std.time.millis(10)) ?? ()
+            20u64
+        }
+        let t3 = fork {
+            std.tasks.sleep(std.time.millis(5)) ?? ()
+            12u64
+        }
+        std.tasks.Task.join_ok(move t1)
+            + std.tasks.Task.join_ok(move t2)
+            + std.tasks.Task.join_ok(move t3)
+    }
+    if parallel_sum != 42 {
+        fail ServerError.Assertion { detail: "parallel_sum expected 42, got $parallel_sum" }
+    }
+
+    // 2. Timeout enforcement via `with_timeout`: a 5s sleep must abort within ~40ms.
+    let t_timeout_start = std.sys.Clock.now()
+    let timeout_enforced = try {
+        with_timeout(std.time.millis(40)) {
+            std.tasks.sleep(std.time.seconds(5)) ?? ()
+            false
+        }
+    } catch {
+        std.tasks.Timeout {} => true,
+    }
+    let timeout_elapsed_ms = (std.sys.Clock.now() - t_timeout_start) / 1_000_000
+    if !timeout_enforced {
+        fail ServerError.Assertion { detail: "with_timeout did not enforce deadline" }
+    }
+    if timeout_elapsed_ms >= 2000 {
+        fail ServerError.Assertion { detail: "with_timeout took too long: ${timeout_elapsed_ms}ms" }
+    }
+
+    // 3. Explicit cancellation via `CancelSource`: cancel a 5s timer after 25ms.
+    let cancel_src = std.tasks.CancelSource.new()
+    let cancel_start = std.sys.Clock.now()
+    let cancel_enforced = scope {
+        let canceller = fork {
+            let trigger = cancel_src.share()
+            std.tasks.sleep(std.time.millis(25)) ?? ()
+            trigger.cancel()
+            trigger.close()
+        }
+        let waiter = fork {
+            let tok = cancel_src.token()
+            // Wait up to 5s unless cancelled; returns true if cancelled before timeout.
+            tok.wait_timeout(5_000_000_000u64)
+        }
+        std.tasks.Task.join_ok(move canceller)
+        std.tasks.Task.join_ok(move waiter)
+    }
+    let cancel_elapsed_ms = (std.sys.Clock.now() - cancel_start) / 1_000_000
+    cancel_src.close()
+    if !cancel_enforced {
+        fail ServerError.Assertion { detail: "CancelSource did not wake waiting timer" }
+    }
+    if cancel_elapsed_ms >= 2000 {
+        fail ServerError.Assertion { detail: "CancelSource cancellation took too long: ${cancel_elapsed_ms}ms" }
+    }
+
+    // 4. OS Poll (epoll on Linux / kqueue on macOS) + TimerHeap:
+    //    - Verify I/O readiness on a non-blocking Unix socketpair
+    //    - Verify timer cancellation (`timers.set(SLOT_CANCELLED, .None)`) never fires
+    //    - Verify timer ordering & timeout firing (`SLOT_FAST` then `SLOT_DEADLINE`)
+    let (sock_a, sock_b) = try {
+        std.sys.Unix.pair_nonblocking()?
+    } catch {
+        err => fail io_err("unix.pair_nonblocking", err),
+    }
+    let fd_a = std.os.into_raw(move sock_a)
+    let fd_b = std.os.into_raw(move sock_b)
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            close_raw_socket(fd_a)
+            close_raw_socket(fd_b)
+            fail io_err("poll.open", err)
+        },
+    }
+
+    let slot_fast: u64 = 1
+    let slot_cancelled: u64 = 2
+    let slot_deadline: u64 = 3
+    let io_token: u64 = 100
+
+    let reg_ok = watch_token(mut poll, fd_b, io_token, std.sys.Interest.of(.Readable))
+    if !reg_ok {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raw_socket(fd_a)
+        close_raw_socket(fd_b)
+        fail ServerError.Io { context: "poll.register", detail: "failed to register socketpair fd" }
+    }
+
+    let timers = std.sys.TimerHeap.new()
+    let base_ns = std.sys.Clock.now()
+    timers.set(slot_fast, .Some(base_ns + 20_000_000u64))
+    timers.set(slot_cancelled, .Some(base_ns + 35_000_000u64))
+    timers.set(slot_deadline, .Some(base_ns + 60_000_000u64))
+
+    // Trigger immediate I/O readiness on sock_b by writing from sock_a.
+    let writer = std.os.from_raw(fd_a)
+    let write_err: Option<ServerError> = try {
+        let ping = std.bytes.Bytes.new()
+        ping.push_str("wake")
+        std.sys.Net.send(writer, ping.view_of())?
+        .None
+    } catch {
+        err => .Some(io_err("unix.pair_send", err)),
+    }
+    let _ = std.os.into_raw(move writer)
+    if write_err is .Some(err) {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raw_socket(fd_a)
+        close_raw_socket(fd_b)
+        fail err
+    }
+
+    let poll_io_woken = false
+    let poll_fast_timer_fired = false
+    let poll_cancelled_timer_fired = false
+    let poll_deadline_timer_fired = false
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let rx = std.bytes.Bytes.with_capacity(64)
+
+    let poll_err: Option<ServerError> = loop (iters: u64 = 0) {
+        if (poll_io_woken && poll_fast_timer_fired && poll_deadline_timer_fired) || iters >= 50 {
+            break .None
+        }
+        let step_err: Option<ServerError> = try {
+            let _ = std.sys.Poll.wait_timers(mut poll, mut timers, mut ready, .Some(250_000_000u64))?
+            .None
+        } catch {
+            err => if err.is_interrupted() { .None } else { .Some(io_err("poll.wait_timers", err)) },
+        }
+        if step_err is .Some(err) {
+            break .Some(err)
+        }
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == io_token {
+                let reader = std.os.from_raw(fd_b)
+                let _ = std.sys.Net.recv_upto(reader, mut rx, 64) ?? 0
+                let _ = std.os.into_raw(move reader)
+                if rx.len() >= 4 {
+                    poll_io_woken = true
+                }
+            } else if ev.token.timer_slot() is .Some(slot) {
+                if timers.take_fired(slot) {
+                    if slot == slot_fast {
+                        poll_fast_timer_fired = true
+                        // Cancel slot_cancelled before its deadline expires!
+                        timers.set(slot_cancelled, .None)
+                    } else if slot == slot_cancelled {
+                        poll_cancelled_timer_fired = true
+                    } else if slot == slot_deadline {
+                        poll_deadline_timer_fired = true
+                    }
+                }
+            }
+        }
+        continue(iters + 1)
+    }
+
+    std.sys.Poll.close(mut poll) ?? ()
+    close_raw_socket(fd_a)
+    close_raw_socket(fd_b)
+
+    if poll_err is .Some(err) {
+        fail err
+    }
+    if !poll_io_woken || !poll_fast_timer_fired || poll_cancelled_timer_fired || !poll_deadline_timer_fired {
+        fail ServerError.Assertion {
+            detail: "poll/timer mismatch: io=$poll_io_woken fast=$poll_fast_timer_fired cancelled=$poll_cancelled_timer_fired deadline=$poll_deadline_timer_fired",
+        }
+    }
+
+    AsyncRuntimeReport {
+        parallel_sum,
+        timeout_enforced,
+        timeout_elapsed_ms,
+        cancel_enforced,
+        cancel_elapsed_ms,
+        poll_io_woken,
+        poll_fast_timer_fired,
+        poll_cancelled_timer_skipped: !poll_cancelled_timer_fired,
+        poll_deadline_timer_fired,
+    }
+}

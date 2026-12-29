@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -9,18 +10,77 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { deflateRawSync } from "node:zlib";
 
 const root = resolve(import.meta.dirname, "..");
 const mode = process.argv[2];
-if (mode !== "build" && mode !== "test") {
-  throw new Error("Expected build or test");
+const validModes = new Set([
+  "build",
+  "test",
+  "server:check",
+  "server:test",
+  "server:build",
+  "server:probe",
+]);
+if (!validModes.has(mode)) {
+  throw new Error(
+    "Expected build, test, server:check, server:test, server:build, or server:probe",
+  );
 }
 const env = { ...process.env, BLOOD_OFFLINE: "1", BLOOD_CPU: "generic" };
 const version = execFileSync("blood", ["--version"], { env, encoding: "utf8" });
 if (!version.startsWith("blood 0.0.25 ")) {
   throw new Error("Expected Blood 0.0.25");
+}
+
+function runServerCommand() {
+  const cwd = join(root, "native", "server");
+  const run = (...args) =>
+    execFileSync("blood", args, { cwd, env, stdio: "inherit" });
+  if (mode === "server:check") {
+    run("check");
+    run("lint", "--dead", "--entry", "yuki_server.main");
+    return;
+  }
+  if (mode === "server:test") {
+    run("check");
+    run("lint", "--dead", "--entry", "yuki_server.main");
+    run("test");
+    return;
+  }
+  if (mode === "server:build") {
+    const exeName =
+      process.platform === "win32" ? "yuki-server.exe" : "yuki-server";
+    const out = process.argv[3]
+      ? resolve(process.cwd(), process.argv[3])
+      : join(cwd, "dist", exeName);
+    mkdirSync(dirname(out), { recursive: true });
+    run("build", "--release", "--emit", "exe", "-o", out);
+    return;
+  }
+  if (mode === "server:probe") {
+    const target = process.argv[3] ?? "all";
+    const dir = mkdtempSync(join(tmpdir(), "ys-"));
+    try {
+      const exeName =
+        process.platform === "win32" ? "yuki-server.exe" : "yuki-server";
+      const bin = join(dir, exeName);
+      run("build", "--release", "--emit", "exe", "-o", bin);
+      execFileSync(bin, ["probe", target, "--dir", dir], {
+        cwd: root,
+        env,
+        stdio: "inherit",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+}
+
+if (mode.startsWith("server:")) {
+  runServerCommand();
+  process.exit(0);
 }
 function build(name, dir) {
   const cwd = join(root, "native", name);
