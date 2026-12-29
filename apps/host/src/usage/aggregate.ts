@@ -10,14 +10,16 @@ import type {
   ConversationUsageTotals,
   ConversationUsage,
   CustomModelPrice,
+  DayUsage,
   MemberSpend,
+  ModelUsage,
   TaskTokenTotals,
   Usage,
   UsageHourBucket,
   UsageTotals,
 } from "@yuki/client-contracts";
 import type { Row, Store } from "@yuki/host-core/store";
-import { addUsage } from "@yuki/native";
+import { addUsage, aggregateUsageBatch } from "@yuki/native";
 import { emptyUsage } from "./counters";
 import type { PriceCatalog } from "./pricing";
 
@@ -179,13 +181,30 @@ export function emptyUsageTotals(): UsageTotals {
   return new UsageAccumulator().toUsageTotals();
 }
 
+const ACCUMULATOR_WORDS = 23;
+
 export class UsageAccumulator {
   // Layout of native/core/usage.blood. The first 17 words are the dense
   // hourly counters, followed by reasoning presence and child statistics.
-  readonly #values = new Float64Array(23);
+  readonly #values: Float64Array;
+
+  constructor(values?: Float64Array) {
+    this.#values = values ?? new Float64Array(ACCUMULATOR_WORDS);
+  }
+
+  static fromValues(values: Float64Array): UsageAccumulator {
+    return new UsageAccumulator(values);
+  }
 
   add(row: RawUsageRow, evaluated: EvaluatedUsage): void {
     addUsage(this.#values, row, evaluated);
+  }
+
+  addBatch(
+    rows: readonly RawUsageRow[],
+    evaluated: readonly EvaluatedUsage[],
+  ): void {
+    aggregateUsageBatch(this.#values, rows, evaluated);
   }
 
   toUsageTotals(): Required<UsageTotals> {
@@ -218,6 +237,14 @@ export class UsageAccumulator {
     model: string,
   ): UsageHourBucket {
     return { hour, agentId, provider, model, ...this.toUsageTotals() };
+  }
+
+  toDayUsage(day: string): DayUsage {
+    return { day, ...this.toUsageTotals() };
+  }
+
+  toModelUsage(provider: string, model: string): ModelUsage {
+    return { provider, model, ...this.toUsageTotals() };
   }
 
   #conversation(): ConversationUsageTotals {
@@ -301,6 +328,49 @@ export class UsageAccumulator {
   }
 }
 
+/**
+ * Collects group assignments for a batch of usage rows and executes multi-group accumulation
+ * in Blood via `aggregateUsageBatch`, returning a fail-fast group lookup.
+ */
+export class UsageGroupBatch {
+  #groupCount = 0;
+  readonly #targets: number[] = [];
+
+  createGroup(): number {
+    const index = this.#groupCount;
+    this.#groupCount += 1;
+    return index;
+  }
+
+  assign(rowIndex: number, groupIndex: number): void {
+    this.#targets.push(rowIndex, groupIndex);
+  }
+
+  run(
+    rows: readonly RawUsageRow[],
+    evaluated: readonly EvaluatedUsage[],
+  ): (groupIndex: number) => UsageAccumulator {
+    const groupCount = this.#groupCount;
+    const totals = new Float64Array(groupCount * ACCUMULATOR_WORDS);
+    if (rows.length > 0 && this.#targets.length > 0) {
+      aggregateUsageBatch(totals, rows, evaluated, this.#targets);
+    }
+    return (groupIndex: number): UsageAccumulator => {
+      if (groupIndex < 0 || groupIndex >= groupCount) {
+        throw new RangeError(
+          `Invalid usage group index: ${String(groupIndex)}`,
+        );
+      }
+      return UsageAccumulator.fromValues(
+        totals.subarray(
+          groupIndex * ACCUMULATOR_WORDS,
+          (groupIndex + 1) * ACCUMULATOR_WORDS,
+        ),
+      );
+    };
+  }
+}
+
 /** Read and aggregate all usage rows for one session using the unified evaluator. */
 export function aggregateSessionUsage(
   store: Store,
@@ -308,14 +378,17 @@ export function aggregateSessionUsage(
   pricing: PriceCatalog,
 ): UsageAccumulator {
   const acc = new UsageAccumulator();
-  const rows = store.all(
-    `SELECT ${RAW_USAGE_COLUMNS} FROM usage WHERE session_id = ?`,
-    sessionId,
-  );
-  for (const raw of rows) {
-    const row = parseRawUsageRow(raw);
-    acc.add(row, evaluateUsageRow(row, pricing));
+  const rows = store
+    .all(
+      `SELECT ${RAW_USAGE_COLUMNS} FROM usage WHERE session_id = ?`,
+      sessionId,
+    )
+    .map((raw) => parseRawUsageRow(raw));
+  if (rows.length === 0) {
+    return acc;
   }
+  const evaluated = rows.map((row) => evaluateUsageRow(row, pricing));
+  acc.addBatch(rows, evaluated);
   return acc;
 }
 

@@ -140,6 +140,19 @@ export function addUsage(
   },
   priced: Priced & { readonly providerCost: number },
 ): void;
+export function aggregateUsageBatch(
+  totals: Float64Array,
+  rows: readonly (Counts & {
+    readonly reasoning: number | null;
+    readonly total: number;
+    readonly source: string;
+    readonly parent: string | null;
+    readonly status: string;
+    readonly cacheReported: boolean;
+  })[],
+  evaluated: readonly (Priced & { readonly providerCost: number })[],
+  targets?: readonly number[],
+): void;
 export function sessionCounters(
   data: BigUint64Array,
   daemon: number,

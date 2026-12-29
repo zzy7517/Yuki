@@ -39,6 +39,71 @@ pub fn price(mut out: [f64], raw_in: f64, raw_out: f64, raw_read: f64,
     out[2] = if known != 0 || override { 1.0 } else { 0.0 }
 }
 
+// Shared 23-word accumulator update at `base` (multiples of 23).
+// Flags bit layout:
+//   bits 0..1: status_tag (0=ok, 1=error, 2=aborted, 3=other)
+//   bits 2..3: source_tag (0=other, 1=legacy, 2=delta, 3=live)
+//   bit 4 (16): has_reasoning
+//   bit 5 (32): priced
+//   bit 6 (64): cache_reported
+//   bit 7 (128): has_parent (child request)
+priv fn accumulate_at(
+    mut totals: [f64],
+    base: u64,
+    input: f64,
+    output: f64,
+    read: f64,
+    write: f64,
+    hour: f64,
+    reasoning: f64,
+    total: f64,
+    cost: f64,
+    provider: f64,
+    savings: f64,
+    flags: u32,
+) {
+    let status_tag = flags & 3
+    let source_tag = (flags >> 2) & 3
+    let has_reasoning = (flags & 16) != 0
+    let priced = (flags & 32) != 0
+    let cache = (flags & 64) != 0
+    let is_child = (flags & 128) != 0
+
+    totals[base] += 1.0
+    if status_tag == 1 { totals[base + 1] += 1.0 }
+    totals[base + 2] += input
+    totals[base + 3] += output
+    totals[base + 4] += read
+    totals[base + 5] += write
+    totals[base + 6] += nonnegative(hour)
+    if has_reasoning {
+        totals[base + 7] += reasoning
+        totals[base + 17] = 1.0
+    }
+    totals[base + 8] += total
+    if priced {
+        totals[base + 9] += cost
+        totals[base + 10] += provider
+        totals[base + 16] += savings
+    } else {
+        totals[base + 11] += 1.0
+        totals[base + 12] += total
+    }
+    if cache {
+        totals[base + 13] += 1.0
+        totals[base + 14] += input + read + write
+        totals[base + 15] += read
+    }
+    if source_tag == 1 || source_tag == 2 || source_tag == 3 {
+        totals[base + 18] += 1.0
+    }
+    if is_child {
+        totals[base + 19] += 1.0
+        totals[base + 20] += total
+        if priced { totals[base + 21] += cost } else { totals[base + 22] += 1.0 }
+    }
+}
+
 // One accumulator per session, task, agent, model or time bucket. The flags
 // distinguish missing counters from actual zeros without sentinel numbers.
 @export("yuki_usage")
@@ -46,41 +111,86 @@ pub fn usage(mut totals: [f64], input: f64, output: f64, read: f64, write: f64,
              hour: f64, reasoning: f64, total: f64, cost: f64, provider: f64,
              savings: f64, source: [u16], parent_len: f64, status: [u16],
              has_reasoning: u32, priced: u32, cache: u32) {
-    totals[0] += 1.0
-    if ascii_equal(status,b"error") { totals[1] += 1.0 }
-    totals[2] += input
-    totals[3] += output
-    totals[4] += read
-    totals[5] += write
-    totals[6] += nonnegative(hour)
-    if has_reasoning != 0 {
-        totals[7] += reasoning
-        totals[17] = 1.0
-    }
-    totals[8] += total
-    if priced != 0 {
-        totals[9] += cost
-        totals[10] += provider
-        totals[16] += savings
+    let status_tag: u32 = if ascii_equal(status, b"error") { 1 } else { 0 }
+    let source_tag: u32 = if ascii_equal(source, b"legacy") {
+        1
+    } else if ascii_equal(source, b"delta") {
+        2
+    } else if ascii_equal(source, b"live") {
+        3
     } else {
-        totals[11] += 1.0
-        totals[12] += total
+        0
     }
-    if cache != 0 {
-        totals[13] += 1.0
-        totals[14] += input+read+write
-        totals[15] += read
+    let flags: u32 = status_tag
+        | (source_tag << 2)
+        | (if has_reasoning != 0 { 16 } else { 0 })
+        | (if priced != 0 { 32 } else { 0 })
+        | (if cache != 0 { 64 } else { 0 })
+        | (if parent_len > 0.0 { 128 } else { 0 })
+    accumulate_at(
+        mut totals,
+        0,
+        input,
+        output,
+        read,
+        write,
+        hour,
+        reasoning,
+        total,
+        cost,
+        provider,
+        savings,
+        flags,
+    )
+}
+
+// Batch-accumulate rows into one or more 23-word group accumulators in a single call.
+// rows: 10 f64 per row [input, output, read, write, hour, reasoning, total, cost, provider, savings]
+// flags: 1 u32 per row (see accumulate_at bit layout)
+// targets: 2 u32 per assignment [row_index, group_index]
+// Returns 0 on success, 1 on malformed buffer lengths, 2 on out-of-range row/group index.
+@export("yuki_usage_batch")
+pub fn usage_batch(
+    mut totals: [f64],
+    rows: [f64],
+    flags: [u32],
+    targets: [u32],
+) -> u32 {
+    let row_count = flags.len()
+    if rows.len() != row_count * 10 || targets.len() % 2 != 0 || totals.len() % 23 != 0 {
+        return 1
     }
-    if ascii_equal(source,b"legacy") ||
-       ascii_equal(source,b"delta") ||
-       ascii_equal(source,b"live") {
-        totals[18] += 1.0
+    let group_count = totals.len() / 23
+    let check: u64 = 0
+    while check < targets.len() {
+        if targets[check].to_u64() >= row_count || targets[check + 1].to_u64() >= group_count {
+            return 2
+        }
+        check += 2
     }
-    if parent_len > 0.0 {
-        totals[19] += 1.0
-        totals[20] += total
-        if priced != 0 { totals[21] += cost } else { totals[22] += 1.0 }
+    let at: u64 = 0
+    while at < targets.len() {
+        let row_idx = targets[at].to_u64()
+        let r = row_idx * 10
+        let g = targets[at + 1].to_u64() * 23
+        accumulate_at(
+            mut totals,
+            g,
+            rows[r],
+            rows[r + 1],
+            rows[r + 2],
+            rows[r + 3],
+            rows[r + 4],
+            rows[r + 5],
+            rows[r + 6],
+            rows[r + 7],
+            rows[r + 8],
+            rows[r + 9],
+            flags[row_idx],
+        )
+        at += 2
     }
+    0
 }
 
 // Only cumulative input or output decreases signal a counter reset.
@@ -106,6 +216,7 @@ pub fn counter_reset(
 //   1 = monotonic delta (no reset)
 //   2 = counter reset (after counted from zero baseline)
 //   3 = unknown baseline aligned (unknown_before != 0 && has_before == 0; zero delta)
+//   4 = invalid output slice length (out.len() < 7)
 // Output out[0..7]:
 //   [input, output, cache_read, cache_write, reasoning, total_tokens, has_reasoning]
 @export("yuki_usage_between")
@@ -126,6 +237,9 @@ pub fn usage_between(
     has_after_reasoning: u32,
     unknown_before: u32,
 ) -> u32 {
+    if out.len() < 7 {
+        return 4
+    }
     if has_after == 0 {
         return 0
     }
@@ -221,4 +335,57 @@ test "usage_between handles unreported, explicit zero, corruption align, cache d
     // Duplicate identical report yields zero delta -> 1
     assert usage_between(mut out.slice_mut(0, 7), 1, 50000.0, 2000.0, 10000.0, 5000.0, 300.0, 1, 50000.0, 2000.0, 10000.0, 5000.0, 300.0, 1, 0) == 1
     assert out[0] == 0.0 && out[1] == 0.0 && out[2] == 0.0 && out[3] == 0.0 && out[4] == 0.0 && out[5] == 0.0 && out[6] == 1.0
+
+    // Undersized output buffer fails closed -> 4 without writing
+    let small: Vec<f64> = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0]
+    assert usage_between(mut small.slice_mut(0, 6), 0, 0.0, 0.0, 0.0, 0.0, 0.0, 1, 10.0, 2.0, 0.0, 0.0, 0.0, 0, 0) == 4
+    assert small[0] == 9.0
+}
+
+test "usage_batch aggregates multi-group rows with optional presence, child attribution, and atomic validation" {
+    let totals: Vec<f64> = []
+    for _ in 0..46 { totals.push(0.0) }
+    // Row 0: child + error + live (estimated) + unpriced + no reasoning + no cache
+    //   flags = 1 (error) | (3 << 2) (live) | 128 (child) = 141
+    // Row 1: parent null + ok + response (not estimated) + priced + reasoning=0 + cache_reported
+    //   flags = 0 (ok) | 0 (other) | 16 (has_reasoning) | 32 (priced) | 64 (cache) = 112
+    let rows: Vec<f64> = [
+        5.0, 4.0, 3.0, 2.0, 0.0, 0.0, 14.0, 0.0, 0.0, 0.0,
+        10.0, 2.0, 6.0, 1.0, 1.0, 0.0, 19.0, 0.5, 0.25, 0.1,
+    ]
+    let flags: Vec<u32> = [141, 112]
+    // Row 0 -> group 0; Row 1 -> group 0 and group 1
+    let targets: Vec<u32> = [0, 0, 1, 0, 1, 1]
+    assert usage_batch(
+        mut totals.slice_mut(0, 46),
+        rows.slice(0, 20),
+        flags.slice(0, 2),
+        targets.slice(0, 6),
+    ) == 0
+    // Group 0 has both rows
+    assert totals[0] == 2.0 && totals[1] == 1.0 && totals[2] == 15.0 && totals[8] == 33.0
+    assert totals[9] == 0.5 && totals[10] == 0.25 && totals[11] == 1.0 && totals[12] == 14.0
+    assert totals[13] == 1.0 && totals[14] == 17.0 && totals[15] == 6.0 && totals[16] == 0.1
+    assert totals[17] == 1.0 && totals[18] == 1.0 && totals[19] == 1.0 && totals[20] == 14.0 && totals[22] == 1.0
+    // Group 1 has only row 1
+    assert totals[23] == 1.0 && totals[24] == 0.0 && totals[31] == 19.0 && totals[32] == 0.5
+    assert totals[40] == 1.0 && totals[41] == 0.0 && totals[42] == 0.0
+
+    // Invalid layout returns 1 without mutating totals
+    assert usage_batch(
+        mut totals.slice_mut(0, 46),
+        rows.slice(0, 19),
+        flags.slice(0, 2),
+        targets.slice(0, 6),
+    ) == 1
+
+    // Out-of-range group index returns 2 atomically without mutating group 0
+    let bad_targets: Vec<u32> = [0, 0, 1, 2]
+    assert usage_batch(
+        mut totals.slice_mut(0, 46),
+        rows.slice(0, 20),
+        flags.slice(0, 2),
+        bad_targets.slice(0, 4),
+    ) == 2
+    assert totals[0] == 2.0
 }

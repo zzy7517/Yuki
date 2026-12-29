@@ -157,10 +157,12 @@ export function quoteUsage(tokens, rates, reported) {
   return { cost: out[0], cacheSavings: out[1], priceKnown: out[2] === 1 };
 }
 
-export const { counterReset, counterDiff } = createUsageAdapters({
-  shared,
-  scratch,
-});
+export const { counterReset, counterDiff, aggregateUsageBatch } =
+  createUsageAdapters({
+    shared,
+    withBuffer,
+    scratch,
+  });
 
 export function addUsage(totals, row, priced) {
   const view = usageValues();

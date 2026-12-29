@@ -35,7 +35,8 @@ import {
   parseRawUsageRow,
   RAW_USAGE_COLUMNS,
   upsertCustomPrice,
-  UsageAccumulator,
+  UsageGroupBatch,
+  type EvaluatedUsage,
   type RawUsageRow,
 } from "./aggregate";
 import type { PriceCatalog, RefreshResult } from "./pricing";
@@ -197,15 +198,24 @@ export class UsageLedger {
     return rows.map(parseRawUsageRow);
   }
 
+  #evaluate(rows: readonly RawUsageRow[]): EvaluatedUsage[] {
+    return rows.map((row) => evaluateUsageRow(row, this.#pricing));
+  }
+
   /**
    * UTC hourly buckets `(hour, agentId, provider, model)` over the last 65 days so clients can
    * slice days in the viewer's local timezone and compute same-basis period-over-period changes.
    */
   hourly(now = this.#now()): UsageHourBucket[] {
-    return this.#hourly(this.#rowsSince(now - HOURLY_WINDOW_MS));
+    const rows = this.#rowsSince(now - HOURLY_WINDOW_MS);
+    return this.#hourly(rows, this.#evaluate(rows));
   }
 
-  #hourly(rows: readonly RawUsageRow[]): UsageHourBucket[] {
+  #hourly(
+    rows: readonly RawUsageRow[],
+    evaluated: readonly EvaluatedUsage[],
+  ): UsageHourBucket[] {
+    const batch = new UsageGroupBatch();
     const buckets = new Map<
       string,
       {
@@ -213,13 +223,13 @@ export class UsageLedger {
         agentId: string | null;
         provider: string;
         model: string;
-        acc: UsageAccumulator;
+        group: number;
       }
     >();
 
-    for (const row of rows) {
+    for (const [index, row] of rows.entries()) {
       const hour = Math.floor(row.at / 3_600_000) * 3_600_000;
-      const key = `${hour}\u0000${row.agentId ?? ""}\u0000${row.agentId === null ? "0" : "1"}\u0000${row.provider}\u0000${row.model}`;
+      const key = `${String(hour)}\u0000${row.agentId ?? ""}\u0000${row.agentId === null ? "0" : "1"}\u0000${row.provider}\u0000${row.model}`;
       let entry = buckets.get(key);
       if (entry === undefined) {
         entry = {
@@ -227,17 +237,18 @@ export class UsageLedger {
           agentId: row.agentId,
           provider: row.provider,
           model: row.model,
-          acc: new UsageAccumulator(),
+          group: batch.createGroup(),
         };
         buckets.set(key, entry);
       }
-      entry.acc.add(row, evaluateUsageRow(row, this.#pricing));
+      batch.assign(index, entry.group);
     }
 
+    const at = batch.run(rows, evaluated);
     return [...buckets.values()]
       .sort((a, b) => a.hour - b.hour)
       .map((entry) =>
-        entry.acc.toHourBucket(
+        at(entry.group).toHourBucket(
           entry.hour,
           entry.agentId,
           entry.provider,
@@ -248,18 +259,21 @@ export class UsageLedger {
 
   /** Rolling windows + per-model breakdown for every agent with rows in the 30-day window. */
   agents(now = this.#now()): AgentUsage[] {
-    return this.#agents(this.#rowsSince(now - WINDOW_MS["30d"]), now);
+    const rows = this.#rowsSince(now - WINDOW_MS["30d"]);
+    return this.#agents(rows, this.#evaluate(rows), now);
   }
 
-  #agents(rows: readonly RawUsageRow[], now: number): AgentUsage[] {
+  #agents(
+    rows: readonly RawUsageRow[],
+    evaluated: readonly EvaluatedUsage[],
+    now: number,
+  ): AgentUsage[] {
     interface AgentBuild {
       agentId: string | null;
-      windows: Record<UsageWindow, UsageAccumulator>;
-      models: Map<
-        string,
-        { provider: string; model: string; acc: UsageAccumulator }
-      >;
+      windows: Record<UsageWindow, number>;
+      models: Map<string, { provider: string; model: string; group: number }>;
     }
+    const batch = new UsageGroupBatch();
     const byAgent = new Map<string, AgentBuild>();
     const ensure = (agentId: string | null): AgentBuild => {
       const k = agentId === null ? "\u0000null" : agentId;
@@ -268,10 +282,10 @@ export class UsageLedger {
         entry = {
           agentId,
           windows: {
-            "5h": new UsageAccumulator(),
-            "24h": new UsageAccumulator(),
-            "7d": new UsageAccumulator(),
-            "30d": new UsageAccumulator(),
+            "5h": batch.createGroup(),
+            "24h": batch.createGroup(),
+            "7d": batch.createGroup(),
+            "30d": batch.createGroup(),
           },
           models: new Map(),
         };
@@ -280,12 +294,11 @@ export class UsageLedger {
       return entry;
     };
 
-    for (const row of rows) {
-      const evaluated = evaluateUsageRow(row, this.#pricing);
+    for (const [index, row] of rows.entries()) {
       const entry = ensure(row.agentId);
       for (const win of USAGE_WINDOWS) {
         if (row.at >= now - WINDOW_MS[win]) {
-          entry.windows[win].add(row, evaluated);
+          batch.assign(index, entry.windows[win]);
         }
       }
       const mk = `${row.provider}\u0000${row.model}`;
@@ -294,25 +307,22 @@ export class UsageLedger {
         m = {
           provider: row.provider,
           model: row.model,
-          acc: new UsageAccumulator(),
+          group: batch.createGroup(),
         };
         entry.models.set(mk, m);
       }
-      m.acc.add(row, evaluated);
+      batch.assign(index, m.group);
     }
 
+    const at = batch.run(rows, evaluated);
     return [...byAgent.values()]
       .map((entry): AgentUsage => {
         const windows = emptyWindows();
         for (const win of USAGE_WINDOWS) {
-          windows[win] = entry.windows[win].toUsageTotals();
+          windows[win] = at(entry.windows[win]).toUsageTotals();
         }
         const models: ModelUsage[] = [...entry.models.values()]
-          .map((m) => ({
-            provider: m.provider,
-            model: m.model,
-            ...m.acc.toUsageTotals(),
-          }))
+          .map((m) => at(m.group).toModelUsage(m.provider, m.model))
           .sort((a, b) => b.total - a.total);
         return { agentId: entry.agentId, windows, models };
       })
@@ -321,63 +331,73 @@ export class UsageLedger {
 
   /** Daily totals in UTC (`YYYY-MM-DD`), oldest first, over the 30-day window (backwards-compat). */
   days(now = this.#now()): DayUsage[] {
-    return this.#days(this.#rowsSince(now - WINDOW_MS["30d"]));
+    const rows = this.#rowsSince(now - WINDOW_MS["30d"]);
+    return this.#days(rows, this.#evaluate(rows));
   }
 
-  #days(rows: readonly RawUsageRow[]): DayUsage[] {
-    const byDay = new Map<string, UsageAccumulator>();
-    for (const row of rows) {
+  #days(
+    rows: readonly RawUsageRow[],
+    evaluated: readonly EvaluatedUsage[],
+  ): DayUsage[] {
+    const batch = new UsageGroupBatch();
+    const byDay = new Map<string, number>();
+    for (const [index, row] of rows.entries()) {
       const day = utcDayOf(row.at);
-      let acc = byDay.get(day);
-      if (acc === undefined) {
-        acc = new UsageAccumulator();
-        byDay.set(day, acc);
+      let group = byDay.get(day);
+      if (group === undefined) {
+        group = batch.createGroup();
+        byDay.set(day, group);
       }
-      acc.add(row, evaluateUsageRow(row, this.#pricing));
+      batch.assign(index, group);
     }
+    const at = batch.run(rows, evaluated);
     return [...byDay.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([day, acc]) => ({ day, ...acc.toUsageTotals() }));
+      .map(([day, group]) => at(group).toDayUsage(day));
   }
 
   /** Rolling windows by provider/runtime over the 30-day window. */
   providers(now = this.#now()): ProviderUsage[] {
-    return this.#providers(this.#rowsSince(now - WINDOW_MS["30d"]), now);
+    const rows = this.#rowsSince(now - WINDOW_MS["30d"]);
+    return this.#providers(rows, this.#evaluate(rows), now);
   }
 
-  #providers(rows: readonly RawUsageRow[], now: number): ProviderUsage[] {
-    const byProvider = new Map<string, Record<UsageWindow, UsageAccumulator>>();
-    const ensure = (
-      provider: string,
-    ): Record<"5h" | "24h" | "7d" | "30d", UsageAccumulator> => {
+  #providers(
+    rows: readonly RawUsageRow[],
+    evaluated: readonly EvaluatedUsage[],
+    now: number,
+  ): ProviderUsage[] {
+    const batch = new UsageGroupBatch();
+    const byProvider = new Map<string, Record<UsageWindow, number>>();
+    const ensure = (provider: string): Record<UsageWindow, number> => {
       let entry = byProvider.get(provider);
       if (entry === undefined) {
         entry = {
-          "5h": new UsageAccumulator(),
-          "24h": new UsageAccumulator(),
-          "7d": new UsageAccumulator(),
-          "30d": new UsageAccumulator(),
+          "5h": batch.createGroup(),
+          "24h": batch.createGroup(),
+          "7d": batch.createGroup(),
+          "30d": batch.createGroup(),
         };
         byProvider.set(provider, entry);
       }
       return entry;
     };
 
-    for (const row of rows) {
-      const evaluated = evaluateUsageRow(row, this.#pricing);
+    for (const [index, row] of rows.entries()) {
       const entry = ensure(row.provider);
       for (const win of USAGE_WINDOWS) {
         if (row.at >= now - WINDOW_MS[win]) {
-          entry[win].add(row, evaluated);
+          batch.assign(index, entry[win]);
         }
       }
     }
 
+    const at = batch.run(rows, evaluated);
     return [...byProvider.entries()]
       .map(([provider, wins]): ProviderUsage => {
         const windows = emptyWindows();
         for (const win of USAGE_WINDOWS) {
-          windows[win] = wins[win].toUsageTotals();
+          windows[win] = at(wins[win]).toUsageTotals();
         }
         return { provider, windows };
       })
@@ -386,33 +406,35 @@ export class UsageLedger {
 
   /** Per-model totals over the 30-day window, most tokens first. */
   models(now = this.#now()): ModelUsage[] {
-    return this.#models(this.#rowsSince(now - WINDOW_MS["30d"]));
+    const rows = this.#rowsSince(now - WINDOW_MS["30d"]);
+    return this.#models(rows, this.#evaluate(rows));
   }
 
-  #models(rows: readonly RawUsageRow[]): ModelUsage[] {
+  #models(
+    rows: readonly RawUsageRow[],
+    evaluated: readonly EvaluatedUsage[],
+  ): ModelUsage[] {
+    const batch = new UsageGroupBatch();
     const byModel = new Map<
       string,
-      { provider: string; model: string; acc: UsageAccumulator }
+      { provider: string; model: string; group: number }
     >();
-    for (const row of rows) {
+    for (const [index, row] of rows.entries()) {
       const mk = `${row.provider}\u0000${row.model}`;
       let entry = byModel.get(mk);
       if (entry === undefined) {
         entry = {
           provider: row.provider,
           model: row.model,
-          acc: new UsageAccumulator(),
+          group: batch.createGroup(),
         };
         byModel.set(mk, entry);
       }
-      entry.acc.add(row, evaluateUsageRow(row, this.#pricing));
+      batch.assign(index, entry.group);
     }
+    const at = batch.run(rows, evaluated);
     return [...byModel.values()]
-      .map((entry) => ({
-        provider: entry.provider,
-        model: entry.model,
-        ...entry.acc.toUsageTotals(),
-      }))
+      .map((entry) => at(entry.group).toModelUsage(entry.provider, entry.model))
       .sort((a, b) => b.total - a.total);
   }
 
@@ -435,28 +457,29 @@ export class UsageLedger {
       return null;
     }
 
-    const totalAcc = new UsageAccumulator();
+    const batch = new UsageGroupBatch();
+    const totalGroup = batch.createGroup();
     const byMember = new Map<
       string,
-      { agentId: string | null; acc: UsageAccumulator }
+      { agentId: string | null; group: number }
     >();
 
-    for (const row of rows) {
-      const evaluated = evaluateUsageRow(row, this.#pricing);
-      totalAcc.add(row, evaluated);
+    for (const [index, row] of rows.entries()) {
+      batch.assign(index, totalGroup);
       const mk = row.agentId === null ? "\u0000null" : row.agentId;
       let member = byMember.get(mk);
       if (member === undefined) {
-        member = { agentId: row.agentId, acc: new UsageAccumulator() };
+        member = { agentId: row.agentId, group: batch.createGroup() };
         byMember.set(mk, member);
       }
-      member.acc.add(row, evaluated);
+      batch.assign(index, member.group);
     }
 
+    const at = batch.run(rows, this.#evaluate(rows));
     const members = [...byMember.values()]
-      .map((m) => m.acc.toConversationMemberUsage(m.agentId))
+      .map((m) => at(m.group).toConversationMemberUsage(m.agentId))
       .sort((a, b) => b.total - a.total);
-    return totalAcc.toConversationUsage(conversationId, members);
+    return at(totalGroup).toConversationUsage(conversationId, members);
   }
 
   /** Include only matches for models the ranking can display in this snapshot. */
@@ -489,14 +512,18 @@ export class UsageLedger {
       publish(wire, "usage", () => {
         const now = this.#now();
         const hourlyRows = this.#rowsSince(now - HOURLY_WINDOW_MS);
-        const hourly = this.#hourly(hourlyRows);
+        const hourlyEvaluated = this.#evaluate(hourlyRows);
+        const hourly = this.#hourly(hourlyRows, hourlyEvaluated);
         const cutoff = now - WINDOW_MS["30d"];
-        const recent = hourlyRows.filter((row) => row.at >= cutoff);
+        const recentStart = hourlyRows.findIndex((row) => row.at >= cutoff);
+        const recent = recentStart === -1 ? [] : hourlyRows.slice(recentStart);
+        const recentEvaluated =
+          recentStart === -1 ? [] : hourlyEvaluated.slice(recentStart);
         return {
-          agents: () => this.#agents(recent, now),
-          days: () => this.#days(recent),
-          providers: () => this.#providers(recent, now),
-          models: () => this.#models(recent),
+          agents: () => this.#agents(recent, recentEvaluated, now),
+          days: () => this.#days(recent, recentEvaluated),
+          providers: () => this.#providers(recent, recentEvaluated, now),
+          models: () => this.#models(recent, recentEvaluated),
           routines: () => this.routines(),
           hourly: () => hourly,
           since: () => this.since(),
