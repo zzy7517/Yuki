@@ -178,53 +178,98 @@ export function userQuestionOf(
 
 /* ---------------------------------------------------------------- redactRecord */
 
-function redactNamedValues(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((entry) => {
-      const record = asRecord(entry);
-      return record !== null && Object.hasOwn(record, "value")
-        ? { ...redactMcpFields(record), value: "[redacted]" }
-        : redactMcpTree(entry);
-    });
+function redactNamedValues(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value !== "object" || value === null) {
+    return value;
   }
-  const record = asRecord(value);
-  return record === null
-    ? value
-    : Object.fromEntries(Object.keys(record).map((key) => [key, "[redacted]"]));
+  if (seen.has(value)) {
+    return "[circular]";
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((entry) => {
+        const record = asRecord(entry);
+        return record !== null && Object.hasOwn(record, "value")
+          ? {
+              ...redactMcpFields(record, seen, entry),
+              value: "[redacted]",
+            }
+          : redactMcpTree(entry, seen);
+      });
+    }
+    const record = asRecord(value);
+    return record === null
+      ? value
+      : Object.fromEntries(
+          Object.keys(record).map((key) => [key, "[redacted]"]),
+        );
+  } finally {
+    seen.delete(value);
+  }
 }
 
 function redactMcpFields(
   record: Record<string, unknown>,
+  seen: WeakSet<object>,
+  original?: unknown,
 ): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(record).map(([key, value]) => {
-      if (key === "env" || key === "headers" || key === "http_headers") {
-        return [key, redactNamedValues(value)];
-      }
-      if (key === "bearer_token" || key === "bearerToken") {
-        return [key, value === null ? null : "[redacted]"];
-      }
-      return [key, redactMcpTree(value)];
-    }),
-  );
+  const ref =
+    typeof original === "object" && original !== null ? original : null;
+  if (ref !== null) {
+    if (seen.has(ref)) {
+      return { circular: "[circular]" };
+    }
+    seen.add(ref);
+  }
+  try {
+    return Object.fromEntries(
+      Object.entries(record).map(([key, value]) => {
+        if (key === "env" || key === "headers" || key === "http_headers") {
+          return [key, redactNamedValues(value, seen)];
+        }
+        if (key === "bearer_token" || key === "bearerToken") {
+          return [key, value === null ? null : "[redacted]"];
+        }
+        return [key, redactMcpTree(value, seen)];
+      }),
+    );
+  } finally {
+    if (ref !== null) {
+      seen.delete(ref);
+    }
+  }
 }
 
-function redactMcpTree(value: unknown): unknown {
+function redactMcpTree(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value !== "object" || value === null) {
+    return value;
+  }
+  if (seen.has(value)) {
+    return "[circular]";
+  }
   if (Array.isArray(value)) {
-    return value.map((entry) => redactMcpTree(entry));
+    seen.add(value);
+    try {
+      return value.map((entry) => redactMcpTree(entry, seen));
+    } finally {
+      seen.delete(value);
+    }
   }
   const record = asRecord(value);
-  return record === null ? value : redactMcpFields(record);
+  return record === null ? value : redactMcpFields(record, seen, value);
 }
 
 function redactCredentialNotification(
   method: string,
   params: Record<string, unknown>,
+  original: unknown,
 ): Record<string, unknown> {
+  const seen = new WeakSet<object>();
   const afterGrok =
     method.startsWith("_x.ai/mcp/") ||
     method.startsWith("_x.ai/mcp_initialized")
-      ? redactMcpFields(params)
+      ? redactMcpFields(params, seen, original)
       : params;
   if (
     method === "_codebuddy.ai/authUrl" &&
@@ -233,6 +278,14 @@ function redactCredentialNotification(
     return { ...afterGrok, authUrl: "[redacted]" };
   }
   return afterGrok;
+}
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -247,11 +300,12 @@ export function redactRecord(record: RawEvent): RawEvent {
   if (native === null) {
     return record;
   }
-  const redacted = redactCredentialNotification(record.body.type, native);
-  if (
-    redacted === native ||
-    JSON.stringify(redacted) === JSON.stringify(native)
-  ) {
+  const redacted = redactCredentialNotification(
+    record.body.type,
+    native,
+    record.body.native,
+  );
+  if (redacted === native || sameJsonValue(redacted, record.body.native)) {
     return record;
   }
   return { ...record, body: { ...record.body, native: redacted } };

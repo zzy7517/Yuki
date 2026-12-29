@@ -216,16 +216,16 @@ export function createSessionKernel(
     }
   };
 
-  const append = <R extends RawEvent>(
+  const append = (
     build: (envelope: {
       readonly sessionId: string;
       readonly agentPath: readonly string[];
       readonly spanId?: string;
       readonly seq: number;
       readonly receivedAt: number;
-    }) => R,
+    }) => RawEvent,
     at?: KernelRecordAt,
-  ): R => {
+  ): RawEvent => {
     const spanId = at?.spanId;
     const raw = build({
       sessionId: at?.sessionId ?? sessionId,
@@ -239,27 +239,50 @@ export function createSessionKernel(
     log.push(retained);
     graph = withSessionRecord(graph, retained, nodeIds);
     publish(retained);
-    // Keep exact return narrowing for callers when redact preserves kind.
-    return raw;
+    return retained;
   };
 
   return {
     sessionId,
     frame: (body, at): RawEvent =>
       append((envelope) => ({ ...envelope, kind: "frame", body }), at),
-    request: (direction, body, at): RequestRecord =>
-      append(
+    request: (direction, body, at): RequestRecord => {
+      const id = at?.id ?? randomUUID();
+      const fallback: RequestRecord = {
+        sessionId: at?.sessionId ?? sessionId,
+        agentPath: at?.agentPath ?? [],
+        ...(at?.spanId === undefined ? {} : { spanId: at.spanId }),
+        seq,
+        receivedAt: at?.receivedAt ?? Date.now(),
+        kind: "request",
+        id,
+        direction,
+        body,
+      };
+      const retained = append(
         (envelope) => ({
           ...envelope,
           kind: "request",
-          id: at?.id ?? randomUUID(),
+          id,
           direction,
           body,
         }),
         at,
-      ),
-    respond: (requestId, body, at): ResponseRecord =>
-      append(
+      );
+      return retained.kind === "request" ? retained : fallback;
+    },
+    respond: (requestId, body, at): ResponseRecord => {
+      const fallback: ResponseRecord = {
+        sessionId: at?.sessionId ?? sessionId,
+        agentPath: at?.agentPath ?? [],
+        ...(at?.spanId === undefined ? {} : { spanId: at.spanId }),
+        seq,
+        receivedAt: at?.receivedAt ?? Date.now(),
+        kind: "response",
+        requestId,
+        body,
+      };
+      const retained = append(
         (envelope) => ({
           ...envelope,
           kind: "response",
@@ -267,7 +290,9 @@ export function createSessionKernel(
           body,
         }),
         at,
-      ),
+      );
+      return retained.kind === "response" ? retained : fallback;
+    },
     rawEvents: (observer, cursor): Unsubscribe => {
       let afterSeq = cursor?.afterSeq ?? seq - 1;
       const receive: RawEventObserver = (record) => {

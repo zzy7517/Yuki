@@ -15,8 +15,11 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
@@ -25,6 +28,8 @@ import {
   resolveHostBackend,
   type StandaloneBloodHostHandle,
 } from "../src/blood-host-launcher";
+import { redactRecord } from "../src/sessions/oar-helpers";
+import { createSessionKernel } from "../src/sessions/session-kernel";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
   /\/$/u,
@@ -241,6 +246,123 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         migrationsDir: join(dir, "no-such-migrations"),
       }),
     ).rejects.toThrow(/migrationsDir/u);
+    await expect(
+      launchStandaloneBloodHost({
+        dataDir: dir,
+        migrationsDir,
+        readyFile: "   ",
+      }),
+    ).rejects.toThrow(/readyFile/u);
+    await expect(
+      launchStandaloneBloodHost({
+        dataDir: dir,
+        migrationsDir,
+        readyFile: dir,
+      }),
+    ).rejects.toThrow(/directory or symlink/u);
+    const readyLink = join(dir, "ready-link.json");
+    symlinkSync(join(dir, "nonexistent-target.json"), readyLink);
+    await expect(
+      launchStandaloneBloodHost({
+        dataDir: dir,
+        migrationsDir,
+        readyFile: readyLink,
+      }),
+    ).rejects.toThrow(/directory or symlink/u);
+  });
+
+  it("ignores symlinked readyFile and mismatched/missing pid payloads", async () => {
+    const dir = makeTempDir("yuki-n7-symlink-ready-");
+    const server = createServer((_req, res) => {
+      res.writeHead(200);
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const addr = server.address();
+      const decoyPort =
+        addr !== null && typeof addr === "object" ? addr.port : 0;
+      const decoyReady = join(dir, "decoy-ready.json");
+      writeFileSync(
+        decoyReady,
+        JSON.stringify({ port: decoyPort, pid: process.pid }),
+      );
+      const readyPath = join(dir, "host-ready.json");
+      const fakeBin = join(dir, "symlink-spoofer.sh");
+      writeFileSync(
+        fakeBin,
+        `#!/bin/sh\nln -sf ${JSON.stringify(decoyReady)} ${JSON.stringify(readyPath)}\nexec tail -f /dev/null\n`,
+      );
+      chmodSync(fakeBin, 0o755);
+
+      await expect(
+        launchStandaloneBloodHost({
+          dataDir: join(dir, "data"),
+          migrationsDir,
+          readyFile: readyPath,
+          bloodServerBin: fakeBin,
+          readyTimeoutMs: 300,
+          shutdownTimeoutMs: 1000,
+        }),
+      ).rejects.toThrow(/Timed out after 300ms/u);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    }
+  });
+
+  it("clears shutdown timeout timer on clean exit so stop() does not hold the event loop", async () => {
+    const dir = makeTempDir("yuki-n7-timer-unref-");
+    const server = createServer((_req, res) => {
+      res.writeHead(200);
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const addr = server.address();
+      const port = addr !== null && typeof addr === "object" ? addr.port : 0;
+      const readyPath = join(dir, "ready.json");
+      const fakeBin = join(dir, "clean-exit.sh");
+      writeFileSync(
+        fakeBin,
+        `#!/bin/sh\ntrap 'exit 0' TERM\nprintf '{"port":%d,"pid":%d}\\n' ${String(port)} $$ > ${JSON.stringify(readyPath)}\nwhile true; do sleep 0.05; done\n`,
+      );
+      chmodSync(fakeBin, 0o755);
+
+      const timeoutsBefore = process
+        .getActiveResourcesInfo()
+        .filter((r) => r === "Timeout").length;
+      const handle = await launchStandaloneBloodHost({
+        dataDir: join(dir, "fresh-data"),
+        migrationsDir,
+        readyFile: readyPath,
+        bloodServerBin: fakeBin,
+        shutdownTimeoutMs: 30_000,
+      });
+      handles.push(handle);
+      expect(statSync(join(dir, "fresh-data")).mode & 0o777).toBe(0o700);
+      const start = Date.now();
+      const exit = await handle.stop();
+      expect(exit.code).toBe(0);
+      expect(Date.now() - start).toBeLessThan(5000);
+      const timeoutsAfter = process
+        .getActiveResourcesInfo()
+        .filter((r) => r === "Timeout").length;
+      expect(timeoutsAfter).toBeLessThanOrEqual(timeoutsBefore);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    }
   });
 
   it("surfaces exact exit code and stderr immediately on early child exit", async () => {
@@ -303,7 +425,10 @@ liveDescribe(
           `YUKI_REQUIRE_BLOOD_BIN=1 but binary missing at ${bloodServerBin}`,
         );
       }
-      const dataDir = makeTempDir("yuki-n7-launcher-e2e-");
+      const dataDir = join(
+        makeTempDir("yuki-n7-launcher-e2e-"),
+        "nested-fresh-host-data",
+      );
       const authToken = "yuki-n7-launcher-secret-token";
       const beforeTerm = process.listenerCount("SIGTERM");
       const beforeInt = process.listenerCount("SIGINT");
@@ -322,6 +447,7 @@ liveDescribe(
         forwardSignals: true,
       });
       handles.push(host);
+      expect(statSync(dataDir).mode & 0o777).toBe(0o700);
 
       expect(host.pid).toBeGreaterThan(0);
       expect(host.port).toBeGreaterThan(0);
@@ -406,3 +532,62 @@ liveDescribe(
     }, 30_000);
   },
 );
+
+describe("Session kernel & redaction regression guards", () => {
+  it("createSessionKernel returns the retained redacted/seq-shifted record", () => {
+    const redactedKernel = createSessionKernel("sess-redact", redactRecord);
+    const frame = redactedKernel.frame({
+      type: "_x.ai/mcp/servers_updated",
+      native: { bearerToken: "super-secret-token" },
+      events: [],
+    });
+    expect(frame.kind).toBe("frame");
+    expect(frame.kind === "frame" ? frame.body.native : null).toEqual({
+      bearerToken: "[redacted]",
+    });
+    expect(frame).toBe(redactedKernel.records()[0]);
+
+    const shiftedKernel = createSessionKernel("sess-shift", (rec) => ({
+      ...rec,
+      seq: rec.seq + 100,
+    }));
+    const shiftedFrame = shiftedKernel.frame({
+      type: "test",
+      native: {},
+      events: [],
+    });
+    const shiftedReq = shiftedKernel.request("toRuntime", { kind: "abort" });
+    const shiftedRes = shiftedKernel.respond(shiftedReq.id, {
+      kind: "accepted",
+    });
+    expect(shiftedFrame.seq).toBe(100);
+    expect(shiftedReq.seq).toBe(101);
+    expect(shiftedRes.seq).toBe(102);
+  });
+
+  it("redactRecord handles circular native objects without stack overflow", () => {
+    const cyclic: Record<string, unknown> = {
+      bearerToken: "top-secret",
+      env: { API_KEY: "secret-val" },
+    };
+    cyclic.self = cyclic;
+    const result = redactRecord({
+      kind: "frame",
+      sessionId: "sess-cycle",
+      agentPath: [],
+      seq: 0,
+      receivedAt: 1,
+      body: {
+        type: "_x.ai/mcp/servers_updated",
+        native: cyclic,
+        events: [],
+      },
+    });
+    expect(result.kind).toBe("frame");
+    expect(result.kind === "frame" ? result.body.native : null).toEqual({
+      bearerToken: "[redacted]",
+      env: { API_KEY: "[redacted]" },
+      self: "[circular]",
+    });
+  });
+});

@@ -8,7 +8,15 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import process from "node:process";
 import {
@@ -185,11 +193,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 interface ReadyPayload {
   readonly port: number;
-  readonly pid: number | undefined;
+  readonly pid: number;
 }
 
 function tryReadReadyFile(path: string): ReadyPayload | null {
-  if (!existsSync(path)) {
+  let st: ReturnType<typeof lstatSync> | null = null;
+  try {
+    st = lstatSync(path);
+  } catch {
+    return null;
+  }
+  // Never follow symlinks or read non-regular files at `--ready-file`.
+  if (!st.isFile()) {
     return null;
   }
   let raw = "";
@@ -219,12 +234,10 @@ function tryReadReadyFile(path: string): ReadyPayload | null {
   ) {
     return null;
   }
-  const pid =
-    typeof parsed.pid === "number" &&
-    Number.isInteger(parsed.pid) &&
-    parsed.pid > 0
-      ? parsed.pid
-      : undefined;
+  const pid = parsed.pid;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
   return { port, pid };
 }
 
@@ -277,10 +290,25 @@ async function terminateChild(
       // Child already exited between check and kill.
     }
   }
-  const settled = await Promise.race<StandaloneBloodHostExit | "timeout">([
-    exitPromise,
-    sleepMs(timeoutMs).then(() => "timeout"),
-  ]);
+  const timerRef: { id: ReturnType<typeof setTimeout> | null } = { id: null };
+  const timeoutPromise = new Promise<"timeout">((resolve) => {
+    const id = setTimeout(() => {
+      resolve("timeout");
+    }, timeoutMs);
+    id.unref();
+    timerRef.id = id;
+  });
+  let settled: StandaloneBloodHostExit | "timeout" = "timeout";
+  try {
+    settled = await Promise.race<StandaloneBloodHostExit | "timeout">([
+      exitPromise,
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timerRef.id !== null) {
+      clearTimeout(timerRef.id);
+    }
+  }
   if (settled !== "timeout") {
     return settled;
   }
@@ -435,12 +463,37 @@ export async function launchStandaloneBloodHost(
     throw new Error("Failed to resolve standalone Blood Host backend");
   }
 
-  mkdirSync(dataDir, { recursive: true });
   const ownsReadyFile = options.readyFile === undefined;
-  const readyFile =
-    options.readyFile === undefined
-      ? join(dataDir, `.blood-host-ready-${randomUUID()}.json`)
-      : resolvePath(options.readyFile);
+  let readyFile = "";
+  if (options.readyFile === undefined) {
+    readyFile = join(dataDir, `.blood-host-ready-${randomUUID()}.json`);
+  } else {
+    const trimmedReadyFile = nonEmpty(options.readyFile);
+    if (trimmedReadyFile === undefined) {
+      throw new Error("readyFile must be a non-empty file path when specified");
+    }
+    readyFile = resolvePath(trimmedReadyFile);
+    let existingReady: ReturnType<typeof lstatSync> | null = null;
+    try {
+      existingReady = lstatSync(readyFile);
+    } catch {
+      existingReady = null;
+    }
+    if (
+      existingReady !== null &&
+      (existingReady.isDirectory() || existingReady.isSymbolicLink())
+    ) {
+      throw new Error(
+        `readyFile must not be an existing directory or symlink: ${readyFile}`,
+      );
+    }
+  }
+
+  const dataDirExisted = existsSync(dataDir);
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  if (!dataDirExisted) {
+    chmodSync(dataDir, 0o700);
+  }
   removeFileQuietly(readyFile);
 
   const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
@@ -530,9 +583,8 @@ export async function launchStandaloneBloodHost(
       const ready = tryReadReadyFile(readyFile);
       if (
         ready !== null &&
-        (ready.pid === undefined ||
-          child.pid === undefined ||
-          ready.pid === child.pid)
+        child.pid !== undefined &&
+        ready.pid === child.pid
       ) {
         const remaining = Math.max(100, deadline - Date.now());
         if (await probeHealthUp(ready.port, remaining)) {
