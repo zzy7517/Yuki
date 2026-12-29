@@ -149,34 +149,39 @@ describe.skipIf(process.platform === "win32")(
           remote: { helloMs: 5000, requestMs: 10_000 },
         };
 
-        const host1 = await startHost({
-          dataDir,
-          port: 0,
-          timer: false,
-          taskRuns: true,
-          localDaemon: daemonOpts,
-        });
-        cleanups.push(async () => {
-          await host1.localDaemon?.stopBroker(true).catch(() => undefined);
-          await host1.stop().catch(() => undefined);
-        });
-        // Hard-disable legacy TS `Sessions.open()` on the formal Host instance too!
-        vi.spyOn(host1.product.sessions, "open").mockImplementation(
-          forbidLegacy,
-        );
+        async function boot() {
+          const host = await startHost({
+            dataDir,
+            port: 0,
+            timer: false,
+            taskRuns: true,
+            localDaemon: daemonOpts,
+          });
+          cleanups.push(async () => {
+            await host.localDaemon?.stopBroker(true).catch(() => undefined);
+            await host.stop().catch(() => undefined);
+          });
+          // Hard-disable legacy TS `Sessions.open()` on the formal Host instance too!
+          vi.spyOn(host.product.sessions, "open").mockImplementation(
+            forbidLegacy,
+          );
 
-        const client1 = await openPipeClient(host1.port, host1.token);
-        cleanups.push(() => {
-          client1.close();
-        });
+          const client = await openPipeClient(host.port, host.token);
+          cleanups.push(() => {
+            client.close();
+          });
 
+          return { host, client };
+        }
+
+        const { host: originalHost, client: originalClient } = await boot();
         // 1. User-reachable project & agent creation through formal Host Pipe RPC.
-        const { project } = await client1.call<ProjectResults["add"]>(
+        const { project } = await originalClient.call<ProjectResults["add"]>(
           "projects",
           "add",
           { path: projectDir, name: "FormalCP1" },
         );
-        const { agent } = await client1.call<AgentResults["create"]>(
+        const { agent } = await originalClient.call<AgentResults["create"]>(
           "agents",
           "create",
           { name: "BloodAcpAgent", runtime: "acp" },
@@ -184,23 +189,29 @@ describe.skipIf(process.platform === "win32")(
 
         // 2. Formal Chat: create direct conversation -> send message -> lazy prepare(live) ->
         //    interactive approval via `conversations.answerAsk` (allow_once -> writes 1 file).
-        const { conversation: chat } = await client1.call<
+        const { conversation: chat } = await originalClient.call<
           ConversationResults["create"]
         >("conversations", "create", {
           projectId: project.id,
           name: "FormalChat",
           agentIds: [agent.id],
         });
-        await followTarget(client1, `conversations.${chat.id}`);
-        const timelineOf = (cid: string): MessageView[] =>
-          section<TimelineSection>(client1, `conversations.${cid}`, "timeline")
-            ?.messages ?? [];
+        await followTarget(originalClient, `conversations.${chat.id}`);
+        const timelineOf = (
+          client: ReturnType<typeof connect>,
+        ): MessageView[] =>
+          section<TimelineSection>(
+            client,
+            `conversations.${chat.id}`,
+            "timeline",
+          )?.messages ?? [];
 
-        const sentApprove = await client1.call<ConversationResults["send"]>(
-          "conversations",
-          "send",
-          { conversationId: chat.id, text: "create-file:formal-approved.txt" },
-        );
+        const sentApprove = await originalClient.call<
+          ConversationResults["send"]
+        >("conversations", "send", {
+          conversationId: chat.id,
+          text: "create-file:formal-approved.txt",
+        });
         const approveReplyId = requirePresent(
           sentApprove.replies[0]?.id,
           "approve reply id",
@@ -209,7 +220,7 @@ describe.skipIf(process.platform === "win32")(
         // Wait for interactive approval card to appear in the Chat timeline (`waiting_for_input`).
         await until(
           () =>
-            timelineOf(chat.id).some(
+            timelineOf(originalClient).some(
               (m) =>
                 m.id === approveReplyId &&
                 m.status === "waiting_for_input" &&
@@ -219,7 +230,7 @@ describe.skipIf(process.platform === "win32")(
           15_000,
         );
         const waitingApproveRow = requirePresent(
-          timelineOf(chat.id).find((m) => m.id === approveReplyId),
+          timelineOf(originalClient).find((m) => m.id === approveReplyId),
           "waiting approve row",
         );
         const approveReqId = requirePresent(
@@ -227,6 +238,23 @@ describe.skipIf(process.platform === "win32")(
           "approve request id",
         );
 
+        // Shut down only the Host. The original request must survive on the broker.
+        const originalPid = originalHost.localDaemon?.program?.hello.pid;
+        originalClient.close();
+        await originalHost.stop();
+        const { host: host1, client: client1 } = await boot();
+        expect(host1.localDaemon?.program?.hello.pid).toBe(originalPid);
+        await followTarget(client1, `conversations.${chat.id}`);
+        await until(
+          () =>
+            timelineOf(client1).some(
+              (row) =>
+                row.id === approveReplyId &&
+                row.status === "waiting_for_input" &&
+                readAskRequestId(row) === approveReqId,
+            ),
+          "original approval restored on Host restart",
+        );
         // Answer via real user-reachable `conversations.answerAsk` RPC!
         const ansApprove = await client1.call<{ answered: boolean }>(
           "conversations",
@@ -244,7 +272,7 @@ describe.skipIf(process.platform === "win32")(
         expect(ansApprove.answered).toBe(true);
         await until(
           () =>
-            timelineOf(chat.id).some(
+            timelineOf(client1).some(
               (m) => m.id === approveReplyId && m.status === "done",
             ),
           "chat approve reply done",
@@ -276,7 +304,7 @@ describe.skipIf(process.platform === "win32")(
         );
         await until(
           () =>
-            timelineOf(chat.id).some(
+            timelineOf(client1).some(
               (m) =>
                 m.id === denyReplyId &&
                 m.status === "waiting_for_input" &&
@@ -286,7 +314,7 @@ describe.skipIf(process.platform === "win32")(
           15_000,
         );
         const waitingDenyRow = requirePresent(
-          timelineOf(chat.id).find((m) => m.id === denyReplyId),
+          timelineOf(client1).find((m) => m.id === denyReplyId),
           "waiting deny row",
         );
         const denyReqId = requirePresent(
@@ -306,7 +334,7 @@ describe.skipIf(process.platform === "win32")(
         expect(ansDeny.answered).toBe(true);
         await until(
           () =>
-            timelineOf(chat.id).some(
+            timelineOf(client1).some(
               (m) => m.id === denyReplyId && m.status === "done",
             ),
           "chat deny reply done",
@@ -329,7 +357,7 @@ describe.skipIf(process.platform === "win32")(
         );
         await until(
           () =>
-            timelineOf(chat.id).some(
+            timelineOf(client1).some(
               (m) => m.id === cancelReplyId && m.status === "working",
             ),
           "cancel reply working",
@@ -341,7 +369,7 @@ describe.skipIf(process.platform === "win32")(
         });
         await until(
           () =>
-            timelineOf(chat.id).some(
+            timelineOf(client1).some(
               (m) =>
                 m.id === cancelReplyId &&
                 (m.status === "stopped" || m.status === "done"),
@@ -434,28 +462,10 @@ describe.skipIf(process.platform === "win32")(
         client1.close();
         await host1.stop();
 
-        const host2 = await startHost({
-          dataDir,
-          port: 0,
-          timer: false,
-          taskRuns: true,
-          localDaemon: daemonOpts,
-        });
-        cleanups.push(async () => {
-          await host2.localDaemon?.stopBroker(true).catch(() => undefined);
-          await host2.stop().catch(() => undefined);
-        });
-        vi.spyOn(host2.product.sessions, "open").mockImplementation(
-          forbidLegacy,
-        );
-
+        const { host: host2, client: client2 } = await boot();
         expect(host2.localDaemon?.program?.hello.pid).toBe(brokerPid);
         expect(host2.product.sessions.blood.connGen).toBeGreaterThan(connGen1);
 
-        const client2 = await openPipeClient(host2.port, host2.token);
-        cleanups.push(() => {
-          client2.close();
-        });
         await followTarget(client2, `conversations.${chat.id}`);
         const beforeRestart = requirePresent(
           host2.product.sessions.get(chatSessionId),

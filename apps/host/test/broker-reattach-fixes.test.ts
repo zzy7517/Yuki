@@ -1625,6 +1625,9 @@ describe("SessionBroker and remote-daemon reattach fixes", {
     if ("gone" in taken) {
       throw new Error(taken.why);
     }
+    if (!("live" in taken)) {
+      throw new Error("Expected the SSH runtime.");
+    }
     const seenAsks: unknown[] = [];
     taken.live.watchAsk((ask) => {
       seenAsks.push(ask);

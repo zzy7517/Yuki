@@ -1,3 +1,4 @@
+import type { ChatAsk } from "@yuki/client-contracts";
 import type { SessionConnections } from "./connections";
 import type { SessionRecord } from "./store";
 import type { AgentSnapshot } from "../agents";
@@ -39,7 +40,14 @@ export class SessionRecovery {
   async resumeChat(
     record: SessionRecord,
     agent: AgentSnapshot,
-  ): Promise<Attachment> {
+    onAsk?: (ask: ChatAsk | null) => void,
+  ): Promise<Attachment | { outcome: Promise<RunOutcome> | null }> {
+    if (
+      this.#state.blood.ready &&
+      this.#state.options.bloodLaunch?.(record, agent)
+    ) {
+      return this.#state.blood.resumeChat(record, onAsk);
+    }
     const result = await this.#attach(record, agent, {
       taskRunId: null,
       observe: false,
@@ -233,6 +241,7 @@ export class SessionRecovery {
    * his own. A task's run that worked in one knows better than to take that for its end.
    */
   detachRemote(options?: { deferToolClose?: boolean }): () => void {
+    this.#state.blood.detachProgram({ hostStopping: true });
     return this.#state.lifecycle.detachRemote(options);
   }
 }

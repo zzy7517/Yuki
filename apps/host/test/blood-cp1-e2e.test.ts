@@ -582,6 +582,10 @@ describe.skipIf(process.platform === "win32")(
         expect(reattachUsage.input).toBe(700);
         expect(reattachUsage.output).toBe(150);
         expect(reattachUsage.totalTokens).toBe(850);
+        const idle = await host2.sessions.blood.reattach(reloadedReattach, {
+          waitForFinal: true,
+        });
+        expect(idle.finalResult).toBeNull();
 
         await host2.sessions.blood.dispose(reloadedLost);
         await host2.sessions.blood.dispose(reloadedReattach);

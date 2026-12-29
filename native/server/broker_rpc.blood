@@ -2363,6 +2363,7 @@ priv fn broker_handle_session_attach(
         .Some(r) => w.field_str("reason", r),
         .None => w.field_null("reason"),
     }
+    w.field_bool("pendingFinal", session.pending_final_end.is_some())
     w.field_bool("running", !session.dead && session.running)
     if session.engine is .Some(eng) && eng.active_turn_id is .Some(turn_id) {
         w.field_str("turnId", turn_id)

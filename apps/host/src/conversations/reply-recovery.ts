@@ -237,7 +237,9 @@ export class ReplyRecovery {
       this.#interrupt(replyId, "unavailable");
       return;
     }
-    const taken = await sessions.resumeChat(session, agent);
+    const taken = await sessions.resumeChat(session, agent, (ask) => {
+      this.engine.questions.observe(conversationId, replyId, ask);
+    });
     if ("gone" in taken) {
       this.#interrupt(replyId, "gone");
       return;
@@ -252,7 +254,7 @@ export class ReplyRecovery {
         agent,
         name: conversation.name,
         session,
-        live: taken.live,
+        ...("live" in taken ? { live: taken.live } : {}),
         resumed: taken.outcome,
       },
       {

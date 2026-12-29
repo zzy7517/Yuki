@@ -25,6 +25,7 @@ import type { ChargedBaseline } from "../usage/counters";
 import { ErrorCode } from "@yuki/remote-protocol";
 import { RemoteRefusal, type RemoteProgram } from "../ssh/remote";
 import type { RunEnd } from "./fold";
+import type { RunOutcome } from "./live";
 import type {
   BloodCommitAck,
   BloodCommitBatch,
@@ -70,6 +71,7 @@ export interface BloodSessionStartResult {
 }
 
 export interface BloodTurnResult {
+  readonly detached?: boolean;
   readonly turnId: string;
   readonly end: RunEnd;
   readonly committedRemoteSeq: number | null;
@@ -826,7 +828,7 @@ export class BloodSessionClient {
     );
   }
 
-  detachProgram(): void {
+  detachProgram(options?: { hostStopping: boolean }): void {
     for (const off of this.#offs.splice(0)) {
       off();
     }
@@ -837,9 +839,21 @@ export class BloodSessionClient {
     this.#running.clear();
     this.#pendingApprovals.clear();
     this.#nativeToHost.clear();
-    for (const list of this.#waiters.values()) {
+    for (const [id, list] of this.#waiters) {
+      const record =
+        options?.hostStopping === true ? this.#records.get(id) : undefined;
       for (const waiter of list) {
-        waiter.reject(disconnectError);
+        if (record?.purpose === "chat") {
+          waiter.resolve({
+            turnId: waiter.turnId ?? "",
+            end: { status: "aborted" },
+            detached: true,
+            committedRemoteSeq: record.remoteSeq,
+            committedEntrySeq: record.lastSeq,
+          });
+        } else {
+          waiter.reject(disconnectError);
+        }
       }
     }
     this.#waiters.clear();
@@ -1004,6 +1018,7 @@ export class BloodSessionClient {
     },
   ): Promise<{
     readonly end: RunEnd;
+    readonly detached?: boolean;
     readonly rows: AgentMessage[];
     readonly record: SessionRecord;
   }> {
@@ -1060,6 +1075,9 @@ export class BloodSessionClient {
         onApproval: hooks?.onApproval,
       });
       const updated = this.#records.get(record.id) ?? active;
+      if (result.detached === true) {
+        return { end: result.end, detached: true, rows: [], record: updated };
+      }
       const rows = this.#records
         .transcript(updated)
         .messages.filter((entry) => entry.seq > beforeSeq)
@@ -1348,7 +1366,13 @@ export class BloodSessionClient {
       waiter?.cancel();
       throw error;
     }
-    const finalResult = waiter?.promise ?? null;
+    // A completed turn can still owe a final commit. A fully settled session
+    // has no more batches to send, so waiting for one would block its queue.
+    const idle = attached.running === false && attached.pendingFinal === false;
+    if (idle) {
+      waiter?.cancel();
+    }
+    const finalResult = idle ? null : (waiter?.promise ?? null);
     this.#nativeToHost.set(nativeId, persisted.id);
     this.#managed.add(persisted.id);
     const turnId = readStr(attached, "turnId");
@@ -1377,6 +1401,55 @@ export class BloodSessionClient {
     }
     this.#onStateChange?.(persisted.id);
     return { attached, finalResult };
+  }
+
+  async resumeChat(
+    record: SessionRecord,
+    onAsk?: (ask: ChatAsk | null) => void,
+  ): Promise<
+    { outcome: Promise<RunOutcome> | null } | { gone: true; why: string }
+  > {
+    const attached = await this.reattach(record, { waitForFinal: true }).catch(
+      (error: unknown) => {
+        if (
+          error instanceof RemoteRefusal &&
+          error.remoteCode === ErrorCode.unknown_session
+        ) {
+          return null;
+        }
+        throw error;
+      },
+    );
+    if (!attached) {
+      return { gone: true, why: "The broker no longer has this chat." };
+    }
+    if (!attached.finalResult) {
+      return { outcome: null };
+    }
+    return {
+      outcome: this.#resumeReply(record.id, attached.finalResult, onAsk),
+    };
+  }
+
+  async #resumeReply(
+    id: string,
+    result: Promise<BloodTurnResult>,
+    onAsk?: (ask: ChatAsk | null) => void,
+  ): Promise<RunOutcome> {
+    const show = (req: BloodApprovalRequest): void =>
+      onAsk?.(bloodApprovalToChatAsk(req));
+    const off = this.onApproval(id, show);
+    try {
+      for (const req of this.pendingApprovals(id)) {
+        show(req);
+      }
+      const { end, detached } = await result;
+      // ReplyRuns.resume rebuilds the full transcript from the original runFrom.
+      return { end, rows: [], detached: detached === true };
+    } finally {
+      off();
+      onAsk?.(null);
+    }
   }
 
   // A serial chat cannot submit the next prompt to unstick a failed final commit.
