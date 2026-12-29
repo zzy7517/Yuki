@@ -1,0 +1,308 @@
+namespace yuki_server
+
+priv fn test_caps(steer: bool, resume: bool, no_term: bool) -> SessionCapabilities {
+    SessionCapabilities {
+        steer,
+        queue: true,
+        withdraw: true,
+        stop_task: true,
+        resume,
+        images: .Some(true),
+        subagent_no_terminal: no_term,
+    }
+}
+
+priv fn test_event(session_id: str, seq: i64, at_ms: i64, kind: SessionEventKind) -> SessionEvent {
+    SessionEvent {
+        session_id: session_id.clone(),
+        agent_path: [],
+        span_id: .Some("span-1"),
+        seq,
+        received_at_ms: at_ms,
+        kind: kind.clone(),
+    }
+}
+
+test "N3 all 6 fault-injection scenarios pass end-to-end against real temp SQLite" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-n3")?
+        defer tmp.close_quiet()
+        let r = run_session_probe(tmp.path())?
+        assert r.s1_rollback_cursor == 10
+        assert r.s1_recovered_cursor == 15
+        assert r.s1_recovered_usage_rows == 1
+        assert r.s1_recovered_total_tokens == 600
+        assert r.s2_tool_result_rows == 1
+        assert r.s2_usage_rows == 2
+        assert r.s2_total_tokens == 1580
+        assert r.s3_reattach_replay_events == 5
+        assert !r.s3_respawned
+        assert r.s4_resume_when_capable
+        assert r.s4_interrupted_when_no_resume
+        assert r.s4_interrupted_when_no_native_id
+        assert r.s5_gap_detected
+        assert r.s5_stale_callbacks_rejected == 4
+        assert r.s6_bg_child_preserved
+        assert r.s6_no_terminal_converged
+        assert r.s6_late_approval_rejected
+    }
+}
+
+test "Fold monotonic seq rejection, streaming clone isolation, and Antigravity call_mcp_tool re-normalization" {
+    let f = Fold.new("turn-m", "antigravity", "gemini-2.5", .None, false, .None)
+    assert f.see(test_event("nat-m", 1, 100, .TextDelta { text: "Hello ", message_id: .Some("m1") })) == .Applied
+    // Duplicate and out-of-order seqs are deterministically rejected.
+    assert f.see(test_event("nat-m", 1, 101, .TextDelta { text: "DUP", message_id: .Some("m1") })) == .IgnoredDuplicate
+    assert f.see(test_event("nat-m", 0, 102, .TextDelta { text: "OLD", message_id: .Some("m1") })) == .IgnoredOutOfOrder
+    assert f.see(test_event("nat-m", 2, 103, .TextDelta { text: "world", message_id: .Some("m1") })) == .Applied
+
+    // Streaming snapshot is cloned and isolated from live state.
+    let .Some(snap) = f.streaming() else { assert false; return }
+    assert snap.content.len() == 1
+
+    // Antigravity call_mcp_tool starts with partial args, then re-normalizes on late tool_call_input.
+    assert f.see(test_event("nat-m", 3, 104, .ToolCallStarted {
+        call_id: "ag-1",
+        tool: "call_mcp_tool",
+        input: .Some("{\"ServerName\":"),
+    })) == .Applied
+    assert f.see(test_event("nat-m", 4, 105, .ToolCallInput {
+        call_id: "ag-1",
+        input: "{\"ServerName\":\"yuki\",\"ToolName\":\"show_widget\",\"Arguments\":{\"id\":\"w1\"}}",
+    })) == .Applied
+    assert f.see(test_event("nat-m", 5, 106, .ToolCallEnded {
+        call_id: "ag-1",
+        parts: [.Text { text: "shown" }],
+        failed: false,
+        exit_code: .Some(0),
+    })) == .Applied
+    f.end(SessionRunEnd.completed(), 107)
+
+    let .Some(batch) = f.peek_commit_batch(
+        1,
+        "s-m",
+        "nat-m",
+        SessionCommitBatchOptions { flush_cursor: true, is_final: true, end: .Some(SessionRunEnd.completed()) },
+    ) else {
+        assert false
+        return
+    }
+    assert batch.rows.len() == 2
+    assert batch.rows[0].role == .Assistant
+    assert batch.rows[0].stop_reason == "toolUse"
+    assert batch.rows[1].role == .ToolResult
+    assert batch.rows[1].tool_name == .Some("mcp__yuki__show_widget")
+}
+
+test "Fold Peek-then-Ack freezes cursor on ok=false and preserves pending rows until ok=true" {
+    let f = Fold.new("turn-p", "claude", "claude-opus-5", .None, false, .Some(10))
+    assert f.see(test_event("nat-p", 11, 100, .TextDelta { text: "Hi", message_id: .Some("m1") })) == .Applied
+    assert f.see(test_event("nat-p", 12, 101, .Usage {
+        tokens: .Some(SessionTokenTotals { input: 200, output: 50, cache_read: .None, cache_write: .None, reasoning: .None }),
+        total: .None,
+        cache_write_1h: .None,
+        context: .None,
+    })) == .Applied
+    // While assistant message is still open, commit_cursor_seq stays at before_open_seq (10), NOT 12!
+    let .Some(b_open) = f.peek_commit_batch(
+        1,
+        "s-p",
+        "nat-p",
+        SessionCommitBatchOptions { flush_cursor: false, is_final: false, end: .None },
+    ) else {
+        assert false
+        return
+    }
+    assert b_open.commit_cursor_seq == .Some(10)
+    // Simulate DB rollback:
+    let rb = f.apply_commit_ack(
+        SessionCommitAck {
+            conn_gen: 1,
+            session_id: "s-p",
+            native_id: "nat-p",
+            turn_id: "turn-p",
+            batch_seq: b_open.batch_seq,
+            ok: false,
+            committed_remote_seq: .None,
+            committed_entry_seq: 0,
+            error: .Some("disk full"),
+        },
+        1,
+        "s-p",
+        "nat-p",
+    )
+    assert rb is .RejectedRollback { frozen_cursor_seq: .Some(10), .. }
+    assert f.uncommitted_turn
+    assert !f.can_flush_pre_prompt_cursor()
+    assert f.pending_delta_count() == 1
+    assert f.committed_seq == .Some(10)
+
+    // Subsequent normal peek while uncommitted_turn is true MUST emit commit_cursor_seq = .None (frozen!).
+    f.end(SessionRunEnd.completed(), 102)
+    let .Some(b_frozen) = f.peek_commit_batch(
+        1,
+        "s-p",
+        "nat-p",
+        SessionCommitBatchOptions { flush_cursor: true, is_final: true, end: .Some(SessionRunEnd.completed()) },
+    ) else {
+        assert false
+        return
+    }
+    assert b_frozen.commit_cursor_seq is .None
+    assert b_frozen.rows.len() == 1
+    assert b_frozen.usage_deltas.len() == 1
+
+    // Acking with ok=true releases buffers and advances committed_seq!
+    let ok_res = f.apply_commit_ack(
+        SessionCommitAck {
+            conn_gen: 1,
+            session_id: "s-p",
+            native_id: "nat-p",
+            turn_id: "turn-p",
+            batch_seq: b_frozen.batch_seq,
+            ok: true,
+            committed_remote_seq: .Some(12),
+            committed_entry_seq: 2,
+            error: .None,
+        },
+        1,
+        "s-p",
+        "nat-p",
+    )
+    assert ok_res is .Accepted { committed_remote_seq: .Some(12), rows_released: 1, deltas_released: 1 }
+    assert f.pending_row_count() == 0
+    assert f.pending_delta_count() == 0
+    assert !f.uncommitted_turn
+    assert f.committed_seq == .Some(12)
+}
+
+test "SessionEngine ADR-0001 steer fallback on non-steer runtime and strict approval fencing across turns" {
+    let eng = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity { session_id: "s-vibe", native_id: "nat-vibe", runtime: "vibe", conn_gen: 1, instance_id: 1 },
+        purpose: .Task,
+        restricted: false,
+        capabilities: test_caps(false, false, true),
+        model: "vibe-large",
+        scope: .Task,
+        persisted_committed_seq: .None,
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms: 1000,
+    })
+    let p1 = eng.submit_input("start task", .DefaultSteer, "h0", false, 1001)
+    assert p1 is .Prompted { .. }
+    let q1 = eng.submit_input("follow up", .DefaultSteer, "h1", false, 1002)
+    assert q1 is .Queued { hold_id: "h1", reason: "runtime_no_steer" }
+    assert eng.holds.len() == 1
+
+    // Approval registered on turn 1 cannot survive cancel_active_turn.
+    let tid1 = eng.active_turn_id ?? ""
+    assert eng.register_approval("req-1", "tool", "edit file", 1003)
+    assert eng.cancel_active_turn()
+    assert eng.resolve_approval("s-vibe", tid1, "req-1") is .StaleApproval { .. }
+}
+
+test "SessionChildren enforces 200-step / 128KiB budgets, Codex multi-round append, and local vs global truncation" {
+    let ch = SessionChildren.with_limits("codex", 24, 3, 131_072)
+    assert ch.observe_event(test_event("root-1", 1, 100, .TaskStarted {
+        task_id: "sub-1",
+        task_type: "agent",
+        description: .Some("Worker"),
+        child_session_id: .Some("child-1"),
+        model: .Some("gpt-5.4"),
+        background: true,
+        ambient: false,
+    }), "root-1")
+    // Complete round 1, then reopen into round 2.
+    assert ch.observe_event(test_event("root-1", 2, 101, .TaskEnded {
+        task_id: "sub-1",
+        status: "completed",
+        output: .Some("round 1 done"),
+        summary: .None,
+    }), "root-1")
+    assert ch.observe_event(test_event("root-1", 3, 102, .TaskStarted {
+        task_id: "sub-1",
+        task_type: "agent",
+        description: .Some("Worker"),
+        child_session_id: .Some("child-1"),
+        model: .Some("gpt-5.4"),
+        background: true,
+        ambient: false,
+    }), "root-1")
+    // 4th step hits max_steps=3 -> StepLimit truncation reason recorded.
+    assert ch.observe_event(test_event("child-1", 4, 103, .TextDelta { text: "overflow step", message_id: .None }), "root-1")
+
+    let views = ch.snapshot_views()
+    assert views.len() == 1
+    assert views[0].rounds == 2
+    assert views[0].status == .Running
+    assert views[0].truncated
+    assert views[0].truncation_reasons.contains(.StepLimit)
+}
+
+test "SessionPromptFilter gates Claude background notification chatter and synthesizes TurnEnded on InputDropped" {
+    let pf = SessionPromptFilter.new("claude", "nat-c")
+    assert pf.filter(test_event("nat-c", 1, 100, .InputQueued { input_id: "in-7" })) is .Some(_)
+    // Background notification text and turn_ended for another input are suppressed while in-7 waits.
+    assert pf.filter(test_event("nat-c", 2, 101, .TextDelta { text: "bg", message_id: .Some("m0") })) is .None
+    assert pf.filter(test_event("nat-c", 3, 102, .TurnEnded {
+        end: SessionRunEnd.completed(),
+        input_id: .Some("other-input"),
+        input_ids: [],
+        fork_anchor: .None,
+        structured_output: .None,
+    })) is .None
+    // Task/model updates still pass through while waiting.
+    assert pf.filter(test_event("nat-c", 4, 103, .ModelChanged { model: "claude-opus-5" })) is .Some(_)
+    // TurnActive matching in-7 releases the gate!
+    assert pf.filter(test_event("nat-c", 5, 104, .TurnActive { input_id: .Some("in-7") })) is .Some(_)
+    assert pf.filter(test_event("nat-c", 6, 105, .TextDelta { text: "real reply", message_id: .Some("m1") })) is .Some(_)
+}
+
+test "SessionContextState handles Codex null-window, inconsistent percent, compaction, remodel, and command LRU isolation" {
+    let ctx = SessionContextState.new("s-cx", "codex", .ProjectShared, "codex:gpt-5.4", .None, 100)
+    ctx.start_run("run-1")
+    // Codex null window -> treated as missing rather than corrupt reading.
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(500), context_window: .None, percent: .None }), 110)
+    assert ctx.reading.reason == .Missing
+    // Inconsistent percent -> flagged Inconsistent.
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(1000), context_window: .Some(10_000), percent: .Some(42) }), 120)
+    assert ctx.reading.reason == .Inconsistent
+    // Valid sample -> Valid and live.
+    ctx.sample(.Some(SessionContextSample { tokens: .Some(2500), context_window: .Some(10_000), percent: .Some(25) }), 130)
+    assert ctx.reading.reason == .Valid && ctx.live_observation
+    // Restore under a different model invalidates with ModelChanged while keeping compacted_at_ms.
+    let _ = ctx.compacted(140, true)
+    assert ctx.reading.compacted_at_ms == .Some(140)
+    let restored = session_context_restore(.Some(ctx.reading.clone()), "codex:o3", 200)
+    assert restored.reason == .ModelChanged
+    assert restored.compacted_at_ms == .Some(140)
+
+    // Explicit empty command list `[]` is distinct from unknown `.None`.
+    ctx.set_commands([])
+    assert ctx.commands is .Some(empty_cmds) && empty_cmds.is_empty()
+}
+
+test "SessionEngine fences stale conn_gen and post-reconcile native_id drift (Postmortem 083 & 130)" {
+    let eng = SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity { session_id: "s-fence", native_id: "nat-v2", runtime: "codex", conn_gen: 5, instance_id: 50 },
+        purpose: .Chat,
+        restricted: true,
+        capabilities: test_caps(true, true, false),
+        model: "gpt-5.4",
+        scope: .ProjectShared,
+        persisted_committed_seq: .Some(20),
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms: 1000,
+    })
+    assert eng.check_scope_access(true) == .Ok
+    assert eng.check_scope_access(false) is .ScopeMismatch { .. }
+    assert eng.verify_owner(4, "nat-v2") is .StaleOwner { .. }
+    assert eng.verify_owner(5, "nat-v1") is .StaleOwner { .. }
+    assert eng.verify_owner(5, "nat-v2") == .Ok
+    assert eng.verify_after_reconcile(5, "nat-v2", "nat-v3") is .StaleOwner { .. }
+    assert eng.verify_after_reconcile(5, "nat-v2", "nat-v2") == .Ok
+    assert eng.apply_instance_release(5, "nat-v2", 49, 1010) is .StaleOwner { .. }
+    assert eng.phase == .Idle
+}
