@@ -605,6 +605,16 @@ int32_t yuki_pty_write(int32_t master_fd, const uint8_t *data, size_t len) {
     return (int32_t)sent;
 }
 
+/* Keep the child's PID pinned until its session members have been recorded. */
+int32_t yuki_pty_exit_ready(int32_t pid) {
+    siginfo_t info = {0};
+    int rc;
+    do {
+        rc = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 0 && info.si_pid == pid;
+}
+
 /*
  * Non-blocking wait on `pid`.
  * Returns: 0 = still running, 1 = exited (out_code / out_sig populated), -1 = ECHILD/error.

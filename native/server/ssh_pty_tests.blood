@@ -388,9 +388,10 @@ test "pty cancel_and_close reaps background grandchild even after try_exit() rea
     provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-exited-gc")?
         defer tmp.close_quiet()
+        // The child must outlive the terminal hangup for this test to exercise cleanup.
         let pty = PtySession.spawn(
             "/bin/sh",
-            ["-c", r#"sleep 60 & gpid=$!; printf 'GC:%s\n' "$gpid"; exit 0"#],
+            ["-c", r#"trap '' HUP; sleep 60 & gpid=$!; printf 'GC:%s\n' "$gpid"; exit 0"#],
             tmp.path(),
             80,
             24,
@@ -444,5 +445,43 @@ test "pty cancel_and_close reaps background grandchild even after try_exit() rea
         assert gc_alive_before_close
         assert rep.reaped
         assert gc_gone
+    }
+}
+
+test "pty never infers session ownership from a missing leader and unknown member" {
+    let original = SysmonProcId { pid: 1000, starttime_ticks: 500 }
+    let old = SysmonProcId { pid: 12_345, starttime_ticks: 505 }
+    let after: Map<u32, SysmonProcEntry> = Map.new()
+    after.insert(23_456, SysmonProcEntry {
+        id: SysmonProcId { pid: 23_456, starttime_ticks: 999 },
+        ppid: 1, pgid: 1000, sid: 1000, cpu_ticks: 1, cpu_micros: 10_000, rss_bytes: 1024, pss_bytes: 0, has_pss: false,
+    })
+    assert pty_plan_verified_signals(original, true, [old], after, 15).is_empty()
+}
+
+test "pty only signals pinned survivors and never broadcasts across mismatched identities" {
+    let leader = SysmonProcId { pid: 1000, starttime_ticks: 500 }
+    let member = SysmonProcId { pid: 20, starttime_ticks: 505 }
+    let stale = SysmonProcId { pid: 30, starttime_ticks: 506 }
+    let table: Map<u32, SysmonProcEntry> = Map.new()
+    table.insert(20, SysmonProcEntry {
+        id: member, ppid: 1, pgid: 1000, sid: 1000, cpu_ticks: 0, cpu_micros: 0, rss_bytes: 0, pss_bytes: 0, has_pss: false,
+    })
+    table.insert(30, SysmonProcEntry {
+        id: SysmonProcId { pid: 30, starttime_ticks: 600 },
+        ppid: 1, pgid: 1000, sid: 1000, cpu_ticks: 0, cpu_micros: 0, rss_bytes: 0, pss_bytes: 0, has_pss: false,
+    })
+    let actions = pty_plan_verified_signals(leader, true, [member, stale], table, 9)
+    assert actions.len() == 1
+    assert actions[0] == PtySignalAction.KillPid { pid: 20, starttime_ticks: 505, sig: 9 }
+
+    table.insert(1000, SysmonProcEntry {
+        id: leader, ppid: 1, pgid: 1000, sid: 1000, cpu_ticks: 0, cpu_micros: 0, rss_bytes: 0, pss_bytes: 0, has_pss: false,
+    })
+    let mixed = pty_plan_verified_signals(leader, false, [member, stale], table, 9)
+    assert mixed.len() == 2
+    for i in 0..mixed.len() {
+        let .KillPid { pid, .. } = mixed[i] else { assert false; continue }
+        assert pid == 20 || pid == 1000
     }
 }

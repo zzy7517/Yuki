@@ -24,6 +24,7 @@ shareable extern service PtyFfi {
     fn resize(master_fd: i32, cols: u16, rows: u16) -> i32 = "yuki_pty_resize"
     fn read(master_fd: i32, mut buf: [u8], timeout_ms: i32) -> i32 = "yuki_pty_read"
     fn write(master_fd: i32, data: [u8]) -> i32 = "yuki_pty_write"
+    fn exit_ready(pid: i32) -> i32 = "yuki_pty_exit_ready"
     fn try_wait(pid: i32, @ptr mut out_code: [i32], @ptr mut out_sig: [i32]) -> i32 = "yuki_pty_try_wait"
     fn kill_group(pid: i32, sig: i32) -> i32 = "yuki_pty_kill_group"
     fn close_fd(fd: i32) -> i32 = "yuki_pty_close_fd"
@@ -583,6 +584,7 @@ pub linear struct PtySession {
     priv child_starttime: u64
     priv closing: bool
     priv exited: bool
+    priv members: Vec<SysmonProcId>
     priv cols: u16
     priv rows: u16
 }
@@ -643,6 +645,7 @@ pub fn PtySession.spawn(
         child_starttime: starttime,
         closing: false,
         exited: false,
+        members: [],
         cols,
         rows,
     }
@@ -715,10 +718,11 @@ pub fn PtySession.resize(
 }
 
 /// Non-blocking exit check; delivers exit status (`code` or `128 + sig`) at most once.
-pub fn PtySession.try_exit(mut s: PtySession) -> Option<i32> needs { PtyFfi } {
-    if s.exited {
+pub fn PtySession.try_exit(mut s: PtySession) -> Option<i32> needs { PtyFfi, std.sys.Fs } {
+    if s.exited || PtyFfi.exit_ready(s.child_pid) == 0 {
         return .None
     }
+    s.members = snapshot_pty_members(s.proc_id())
     let code_out: Vec<i32> = [0]
     let sig_out: Vec<i32> = [0]
     let rc = PtyFfi.try_wait(s.child_pid, mut code_out.slice_mut(0, 1), mut sig_out.slice_mut(0, 1))
@@ -828,17 +832,8 @@ priv fn proc_has_session_ownership(
     false
 }
 
-/// Pure, PID-reuse-safe signal planner evaluated against a fresh `/proc` snapshot
-/// immediately before EVERY signal round (both soft SIGHUP/SIGTERM and post-wait SIGKILL).
-///
-/// Safety invariants:
-/// - Unknown leader identity (`pid <= 1` or `starttime_ticks == 0`) refuses ALL signals.
-/// - Recycled leader PID (`live_table[leader.pid].starttime_ticks != leader.starttime_ticks`)
-///   refuses ALL signals (neither `KillGroup` nor `KillPid`).
-/// - `KillGroup` is emitted ONLY when the verified leader or at least one verified
-///   session member currently belongs to `pgid == leader.pid`.
-/// - `KillPid` is emitted ONLY when the target proves BOTH session/group ownership AND
-///   matching `starttime_ticks` (rejecting any recycled or detached process).
+/// Once the leader is gone, PGID/SID alone cannot identify the old session.
+/// Only signal individuals whose identities were pinned before reaping.
 pub fn pty_plan_verified_signals(
     leader: SysmonProcId,
     leader_reaped: bool,
@@ -852,43 +847,33 @@ pub fn pty_plan_verified_signals(
     }
 
     let leader_alive_verified = false
-    let has_verified_pgrp = false
-    if live_table.lookup(leader.pid) is .Some(cur_leader) {
-        if cur_leader.id.starttime_ticks != leader.starttime_ticks {
-            // Leader PID was recycled by an unrelated process: refuse all signals.
+    let broadcast = false
+    if live_table.lookup(leader.pid) is .Some(cur) {
+        if leader_reaped || cur.id != leader {
             return actions
         }
-        if cur_leader.pgid == leader.pid || cur_leader.sid == leader.pid {
-            leader_alive_verified = true
-            if cur_leader.pgid == leader.pid {
-                has_verified_pgrp = true
-            }
-        }
-    } else if !leader_reaped {
-        // Leader expected live but already absent without being reaped by us: still
-        // allow verified pgid/sid members below, but do not assume leader holds pgid.
+        leader_alive_verified = cur.pgid == leader.pid || cur.sid == leader.pid
+        broadcast = cur.pgid == leader.pid
     }
-
     let verified_members: Vec<SysmonProcId> = []
     for pid in live_table.keys_view() {
+        if pid == leader.pid { continue }
         let .Some(item) = live_table.lookup(pid) else { continue }
-        if !proc_has_session_ownership(item, leader, leader_alive_verified, live_table) {
+        let matches = match lookup_candidate_starttime(candidates, pid) {
+            .Some(expected) => item.id.starttime_ticks == expected,
+            .None => leader_alive_verified,
+        }
+        if !matches || !proc_has_session_ownership(item, leader, leader_alive_verified, live_table) {
+            // A group signal would bypass individual exclusions.
+            if item.pgid == leader.pid { broadcast = false }
             continue
-        }
-        // If we previously snapshotted this PID, require exact starttime match.
-        if lookup_candidate_starttime(candidates, item.id.pid) is .Some(expected_st) {
-            if item.id.starttime_ticks != expected_st {
-                continue
-            }
-        }
-        if item.pgid == leader.pid {
-            has_verified_pgrp = true
         }
         verified_members.push(item.id)
     }
-
-    if has_verified_pgrp {
+    if broadcast {
         actions.push(PtySignalAction.KillGroup { pgid: leader.pid, sig })
+    } else if leader_alive_verified {
+        actions.push(PtySignalAction.KillPid { pid: leader.pid, starttime_ticks: leader.starttime_ticks, sig })
     }
     for i in 0..verified_members.len() {
         actions.push(PtySignalAction.KillPid {
@@ -948,32 +933,37 @@ priv fn execute_verified_signal_round(
     member_hits
 }
 
+priv fn snapshot_pty_members(leader: SysmonProcId) -> Vec<SysmonProcId> needs { PtyFfi, std.sys.Fs } {
+    let members: Vec<SysmonProcId> = []
+    if leader.starttime_ticks == 0 { return members }
+    let table = sysmon_read_proc_table()
+    let .Some(cur) = table.lookup(leader.pid) else { return members }
+    if cur.id != leader { return members }
+    for pid in table.keys_view() {
+        let .Some(item) = table.lookup(pid) else { continue }
+        if proc_has_session_ownership(item, leader, true, table) {
+            members.push(item.id)
+        }
+    }
+    members
+}
+
 /// Cancels and closes the PTY with fresh `/proc` identity & ownership verification
 /// immediately before EVERY signal round (both soft SIGHUP/SIGTERM and post-wait SIGKILL).
 pub fn PtySession.cancel_and_close(
     move s: PtySession,
 ) -> PtyCloseReport needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let PtySession { master_fd, child_pid, child_starttime, closing: _, exited, cols: _, rows: _ } = move s
+    let PtySession { master_fd, child_pid, child_starttime, closing: _, exited, members, cols: _, rows: _ } = move s
     let pid_u32 = child_pid.to_u32()
     let leader = SysmonProcId { pid: pid_u32, starttime_ticks: child_starttime }
     let exit_code: Option<i32> = .None
-    let is_exited = exited
+    let wait_done = exited
 
-    // Initial verified member snapshot (used to pin expected starttime across wait).
-    let tracked: Vec<SysmonProcId> = []
-    if child_starttime > 0 {
-        let initial_table = sysmon_read_proc_table()
-        let planned = pty_plan_verified_signals(leader, is_exited, [], initial_table, PTY_SIG_TERM)
-        for i in 0..planned.len() {
-            if planned[i] is .KillPid { pid, starttime_ticks, .. } {
-                tracked.push(SysmonProcId { pid, starttime_ticks })
-            }
-        }
-    }
+    let tracked = if exited { members } else { snapshot_pty_members(leader) }
 
     // Soft signal round (fresh `/proc` verification inside `execute_verified_signal_round`).
-    let hup_hits = execute_verified_signal_round(leader, is_exited, tracked.slice(0, tracked.len()), PTY_SIG_HUP)
-    let term_hits = execute_verified_signal_round(leader, is_exited, tracked.slice(0, tracked.len()), PTY_SIG_TERM)
+    let hup_hits = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_HUP)
+    let term_hits = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_TERM)
     let members_signaled = if hup_hits > term_hits { hup_hits } else { term_hits }
     let _ = PtyFfi.close_fd(master_fd)
 
@@ -982,13 +972,13 @@ pub fn PtySession.cancel_and_close(
     let sig_out: Vec<i32> = [0]
     let soft_deadline = std.sys.Clock.now() + 250_000_000u64
     loop {
-        if !is_exited {
+        if !wait_done {
             let rc = PtyFfi.try_wait(child_pid, mut code_out.slice_mut(0, 1), mut sig_out.slice_mut(0, 1))
             if rc == 1 {
-                is_exited = true
+                wait_done = true
                 exit_code = .Some(if sig_out[0] != 0 { 128 + sig_out[0] } else { code_out[0] })
             } else if rc < 0 {
-                is_exited = true
+                wait_done = true
             }
         }
         let any_member_alive = for i in 0..tracked.len() {
@@ -1002,7 +992,7 @@ pub fn PtySession.cancel_and_close(
         } else {
             false
         }
-        if is_exited && !any_member_alive {
+        if wait_done && !any_member_alive {
             break
         }
         if std.sys.Clock.now() >= soft_deadline {
@@ -1012,20 +1002,17 @@ pub fn PtySession.cancel_and_close(
         continue
     }
 
-    // Hard SIGKILL escalation: re-reads `/proc` FRESH after the 250ms wait so a recycled
-    // leader PID or recycled member PID can NEVER be signaled.
-    let _ = execute_verified_signal_round(leader, is_exited, tracked.slice(0, tracked.len()), PTY_SIG_KILL)
+    // Recheck identities after the grace period.
+    let _ = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_KILL)
 
     let hard_deadline = std.sys.Clock.now() + 1_200_000_000u64
-    while !is_exited {
+    while !wait_done {
         let rc = PtyFfi.try_wait(child_pid, mut code_out.slice_mut(0, 1), mut sig_out.slice_mut(0, 1))
         if rc == 1 {
-            is_exited = true
             exit_code = .Some(if sig_out[0] != 0 { 128 + sig_out[0] } else { code_out[0] })
             break
         }
         if rc < 0 {
-            is_exited = true
             break
         }
         if std.sys.Clock.now() >= hard_deadline {
@@ -1034,15 +1021,11 @@ pub fn PtySession.cancel_and_close(
         std.sys.Clock.sleep(std.time.millis(10))
     }
 
-    let leader_gone = match sysmon_read_proc_stat(pid_u32) {
-        .None => true,
-        .Some(cur) => cur.id.starttime_ticks != child_starttime,
-    }
-    let reaped = if leader_gone { true } else { wait_pid_gone(pid_u32, 1000) }
+    // Only waitpid confirms reaping. /proc may be unreadable or stale.
     PtyCloseReport {
         child_pid: pid_u32,
         exit_code,
-        reaped,
+        reaped: exited || exit_code is .Some(_),
         members_signaled,
     }
 }
@@ -1416,4 +1399,15 @@ pub fn pty_probe_cli(
     }
     tmp.close_quiet()
     outcome
+}
+
+test "pty wait error with unknown child identity does not confirm reaping" {
+    provide { std.sys.Host, PtyFfi } {
+        let pty = PtySession {
+            master_fd: -1, child_pid: 0, child_starttime: 0, closing: false,
+            exited: false, members: [], cols: 80, rows: 24,
+        }
+        let result = pty.cancel_and_close()
+        assert !result.reaped && result.exit_code is .None
+    }
 }
