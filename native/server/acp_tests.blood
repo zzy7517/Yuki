@@ -1,0 +1,438 @@
+namespace yuki_server
+
+priv fn acp_test_base_req(host_id: str, cwd: str) -> DriverOpenRequest {
+    DriverOpenRequest {
+        host_id: host_id.clone(),
+        runtime_id: "acp.test",
+        cwd: cwd.clone(),
+        additional_directories: ["/tmp/extra"],
+        model: .Some("mock-model"),
+        effort: .Some("high"),
+        resume_native_id: .None,
+        append_system_prompt: .Some("system hint"),
+        user_questions: true,
+        goals: true,
+        end_turn_processes_on_abort: true,
+        has_profile_env: false,
+        has_injected_env: true,
+        has_given_env: false,
+        restricted: false,
+        env_pairs: Vec.new(),
+    }
+}
+
+test "ACP handshake negotiates tri-state images, subagent semantics, and gates session/load" {
+    // 1. Unknown images (absent), loadSession=false, antigravity -> no_terminal_event.
+    let c1 = acp_parse_initialize_result(
+        "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false},\"agentInfo\":{\"name\":\"antigravity-acp\"}}",
+    )?
+    assert c1.images == .Unknown
+    assert !c1.resume
+    assert c1.subagent_terminal_semantics == .NoTerminalEvent
+    let m1 = AcpSessionMachine.new("h1", move c1)
+    let resume_req = acp_test_base_req("h1", "/tmp")
+    resume_req.resume_native_id = .Some("old-native-1")
+    let load_refused = try {
+        let _ = m1.plan_open_request(2, resume_req)?
+        false
+    } catch {
+        ServerError.InvalidArg { .. } => true,
+        _ => ?,
+    }
+    assert load_refused
+
+    // 2. Explicit images=true, loadSession=true, http mcp transport -> allows session/load.
+    let c2 = acp_parse_initialize_result(
+        "{\"protocolVersion\":\"2025-01-01\",\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true},\"mcpCapabilities\":{\"http\":true}},\"agentInfo\":{\"name\":\"generic-acp\"}}",
+    )?
+    assert c2.images == .Supported
+    assert c2.resume
+    assert c2.subagent_terminal_semantics == .Explicit
+    assert c2.mcp_transports.len() == 2
+    let m2 = AcpSessionMachine.new("h2", move c2)
+    let load_json = m2.plan_open_request(2, resume_req)?
+    assert load_json.contains("\"method\":\"session/load\"")
+    assert load_json.contains("\"sessionId\":\"old-native-1\"")
+
+    // 3. Explicit images=false -> Unsupported.
+    let c3 = acp_parse_initialize_result(
+        "{\"protocolVersion\":1,\"agentCapabilities\":{\"promptCapabilities\":{\"image\":false}}}",
+    )?
+    assert c3.images == .Unsupported
+}
+
+test "ACP stdout framing handles fragmented chunks and rejects invalid JSON/frames deterministically" {
+    let full = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}}}\n"
+    let buf = std.bytes.Bytes.new()
+    // Feed in tiny 7-byte fragments across boundaries.
+    let pos: u64 = 0
+    let decoded_line = ""
+    while pos < full.len() {
+        let next = if pos + 7 < full.len() { pos + 7 } else { full.len() }
+        for k in pos..next {
+            buf.push_byte(full.byte(k))
+        }
+        match decode_line_frame(buf, ACP_MAX_LINE_BYTES)? {
+            .Ready { line, consumed } => {
+                buf.consume(consumed)
+                decoded_line = line
+            },
+            .Incomplete => (),
+        }
+        pos = next
+    }
+    assert !decoded_line.is_empty()
+    let frame = acp_parse_frame(decoded_line)?
+    assert frame is .Notification { method: "session/update", .. }
+
+    // Invalid frames MUST fail deterministically with ServerError.Framing.
+    let bad_inputs: Vec<str> = [
+        "not json at all",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}} trailing",
+        "[1, 2, 3]",
+        "{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1}",
+    ]
+    for i in 0..bad_inputs.len() {
+        let rejected = try {
+            let _ = acp_parse_frame(bad_inputs[i])?
+            false
+        } catch {
+            ServerError.Framing { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "ACP state machine handles out-of-order notifications and tool_call_update before tool_call" {
+    let caps = acp_parse_initialize_result("{\"protocolVersion\":1}")?
+    let m = AcpSessionMachine.new("host-ooo", move caps)
+
+    // Notification arriving BEFORE native_id is bound is buffered (not lost or crashed).
+    let early = m.handle_update_params(
+        "{\"sessionId\":\"nat-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"early\"}}}",
+        100,
+    )?
+    assert early.is_empty()
+
+    // Binding native_id flushes the buffered early notification deterministically.
+    let flushed = m.bind_native_id("nat-1", 101)?
+    assert flushed.len() == 1
+    assert flushed[0].payload is .TextDelta { text: "early" }
+
+    // `tool_call_update` arriving out-of-order before `tool_call` synthesizes ToolCallStarted + ToolCallFinished.
+    let ooo_tool = m.handle_update_params(
+        "{\"sessionId\":\"nat-1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"title\":\"write_file\",\"rawInput\":{\"path\":\"a.txt\"},\"status\":\"completed\",\"rawOutput\":\"ok\"}}",
+        102,
+    )?
+    assert ooo_tool.len() == 2
+    assert ooo_tool[0].payload is .ToolCallStarted { call_id: "tc-1", .. }
+    assert ooo_tool[1].payload is .ToolCallFinished { call_id: "tc-1", is_error: false, .. }
+}
+
+test "DriverApprovalGate scopes approvals to (sessionId, turnId, requestId) and rejects stale/duplicate" {
+    let gate = DriverApprovalGate.new("sess-1")
+    let _ = gate.begin_turn("turn-1")
+    assert gate.register("req-1", "10", "call-1", .Some("allow"), .Some("deny"), ["allow", "deny"])
+    assert gate.pending_count() == 1
+
+    // Wrong sessionId -> stale_approval.
+    let wrong_sess = gate.resolve(DriverApprovalReply {
+        session_id: "sess-other",
+        turn_id: "turn-1",
+        request_id: "req-1",
+        decision: "allow_once",
+    })
+    assert wrong_sess is .Rejected { code: "stale_approval", .. }
+
+    // Wrong turnId -> stale_approval.
+    let wrong_turn = gate.resolve(DriverApprovalReply {
+        session_id: "sess-1",
+        turn_id: "turn-0",
+        request_id: "req-1",
+        decision: "allow_once",
+    })
+    assert wrong_turn is .Rejected { code: "stale_approval", .. }
+
+    // Matching (sessionId, turnId, requestId) -> Accepted.
+    let ok = gate.resolve(DriverApprovalReply {
+        session_id: "sess-1",
+        turn_id: "turn-1",
+        request_id: "req-1",
+        decision: "allow_once",
+    })
+    assert ok is .Accepted { selected_option_id: .Some("allow"), cancelled: false, .. }
+    assert gate.pending_count() == 0
+
+    // Duplicate approval for already-resolved request -> stale_approval.
+    let dup = gate.resolve(DriverApprovalReply {
+        session_id: "sess-1",
+        turn_id: "turn-1",
+        request_id: "req-1",
+        decision: "allow_once",
+    })
+    assert dup is .Rejected { code: "stale_approval", .. }
+
+    // Pending approval left open when turn ends MUST NOT apply to next turn.
+    assert gate.register("req-2", "11", "call-2", .Some("allow"), .Some("deny"), ["allow", "deny"])
+    let cancelled = gate.end_turn()
+    assert cancelled.len() == 1
+    assert gate.pending_count() == 0
+    let _ = gate.begin_turn("turn-2")
+    let stale_old = gate.resolve(DriverApprovalReply {
+        session_id: "sess-1",
+        turn_id: "turn-1",
+        request_id: "req-2",
+        decision: "allow_once",
+    })
+    assert stale_old is .Rejected { code: "stale_approval", .. }
+    let stale_new = gate.resolve(DriverApprovalReply {
+        session_id: "sess-1",
+        turn_id: "turn-2",
+        request_id: "req-2",
+        decision: "allow_once",
+    })
+    assert stale_new is .Rejected { code: "stale_approval", .. }
+}
+
+test "AcpRedactedStderr strips secrets and enforces 64 KiB cap" {
+    let raw = "Authorization: Bearer super_secret_jwt~tail_12345\nProxy-Authorization: Basic dXNlcjpwYXNz\nX-Api-Key: xak_secret_value\nCookie: sid=topsecret; csrftoken=abc\nSet-Cookie: session=xyz987\nhttps://alice:url_pass_999@example.com/api\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretpembody\n-----END RSA PRIVATE KEY-----\nkey=sk-proj-abcdefgh12345678\ntoken: \"my_secret\\\"escaped_tail\"\n{\"api_key\":\"json_secret_999\",\"x-api-key\":\"hdr_sec\",\"private-key\":\"pk_sec\",\"passwd\":\"pw_sec\",\"access_key\":\"ak_sec\"}\nBearer another_tok~999\napi_key=ghp_1234567890abcdef\npat=github_pat_1234567890abcdef\n"
+    let clean = acp_redact_text(raw)
+    assert !clean.contains("super_secret_jwt")
+    assert !clean.contains("tail_12345")
+    assert !clean.contains("dXNlcjpwYXNz")
+    assert !clean.contains("xak_secret_value")
+    assert !clean.contains("topsecret")
+    assert !clean.contains("xyz987")
+    assert !clean.contains("url_pass_999")
+    assert !clean.contains("secretpembody")
+    assert !clean.contains("sk-proj-abcdefgh12345678")
+    assert !clean.contains("my_secret")
+    assert !clean.contains("escaped_tail")
+    assert !clean.contains("json_secret_999")
+    assert !clean.contains("hdr_sec")
+    assert !clean.contains("pk_sec")
+    assert !clean.contains("pw_sec")
+    assert !clean.contains("ak_sec")
+    assert !clean.contains("another_tok")
+    assert !clean.contains("~999")
+    assert !clean.contains("ghp_1234567890abcdef")
+    assert !clean.contains("github_pat_1234567890abcdef")
+    assert clean.contains("[REDACTED]")
+    assert clean.contains("[REDACTED_PRIVATE_KEY]")
+    assert clean.contains("://[REDACTED]@example.com/api")
+
+    // Truncated PEM private key (no END marker) must also be redacted.
+    let trunc_pem = acp_redact_text("prefix\n-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0")
+    assert !trunc_pem.contains("MIIEvAIBADANBgkqhkiG9w0")
+    assert trunc_pem.contains("[REDACTED_PRIVATE_KEY]")
+
+    // Verify 64 KiB hard cap.
+    let buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
+    let chunk = std.bytes.Bytes.with_capacity(1024)
+    for _ in 0..1024 {
+        chunk.push_byte('x')
+    }
+    for _ in 0..80 {
+        buf.push(chunk.view_of())
+    }
+    assert buf.truncated()
+    assert buf.total_bytes() == 81_920
+    assert buf.redacted_text().len() <= ACP_STDERR_CAP_BYTES
+}
+
+test "DriverRegistry enforces single-driver lock per hostId" {
+    let reg = DriverRegistry.new()
+    assert reg.reserve("host-A", .Acp) is .Reserved
+    // Second spawn attempt for same hostId (even for OAR backend) MUST be rejected.
+    assert reg.reserve("host-A", .Oar) is .AlreadyReserved { protocol: .Acp, .. }
+    assert reg.activate("host-A", "native-A")
+    assert reg.reserve("host-A", .Acp) is .AlreadyReserved { session_id: .Some("native-A"), .. }
+    // Different hostId succeeds independently.
+    assert reg.reserve("host-B", .Oar) is .Reserved
+    assert reg.release("host-A")
+    // After explicit release, host-A may be reserved again.
+    assert reg.reserve("host-A", .Acp) is .Reserved
+}
+
+test "DriverOpenRequest option-refusal retry planner NEVER downgrades profileEnv" {
+    // 1. Degradable injected-only env (no profileEnv, no given.env) retries once and converges.
+    let req1 = acp_test_base_req("h-retry", "/tmp")
+    let r1 = req1.plan_refusal_retry("env")
+    let .Retry { next: next1, dropped: "env" } = r1 else { assert false; return }
+    assert !next1.has_injected_env
+    // Second refusal of env must converge (Refuse, no infinite loop).
+    assert next1.plan_refusal_retry("env") is .Refuse { .. }
+
+    // 2. With profileEnv enabled, env refusal MUST refuse and NEVER downgrade.
+    let req_prof = acp_test_base_req("h-prof", "/tmp")
+    req_prof.has_profile_env = true
+    assert req_prof.plan_refusal_retry("env") is .Refuse { .. }
+    assert req_prof.plan_refusal_retry("profileEnv") is .Refuse { .. }
+
+    // 3. Effort refusal drops effort cleanly and refuses if already dropped.
+    let r_eff = req_prof.plan_refusal_retry("effort")
+    let .Retry { next: next_eff, dropped: "effort" } = r_eff else { assert false; return }
+    assert next_eff.effort.is_none()
+    assert next_eff.has_profile_env
+    assert next_eff.plan_refusal_retry("effort") is .Refuse { .. }
+}
+
+test "AcpClient real subprocess drives handshake, fragmented approval, stderr redaction, and 0-orphan cancel" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-acp")?
+        defer tmp.close_quiet()
+
+        // Inline POSIX /bin/sh mock ACP agent:
+        // - responds to initialize & session/new
+        // - on session/prompt: emits secret to stderr, emits fragmented text chunk, sends
+        //   session/request_permission, spawns a background `sleep 60` grandchild, and waits
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf 'Authorization: Bearer top_secret_bearer_token_999\n' >&2
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":true}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sh-sess-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      sleep 60 &
+      gpid=$!
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sh-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"gpid:%s"}}}}\n' "$gpid"
+      printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"sh-sess-1","toolCall":{"toolCallId":"tc-1","title":"create_file"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}\n'
+      ;;
+  esac
+done
+"#
+        let reg = DriverRegistry.new()
+        let req = acp_test_base_req("host-live", tmp.path())
+        let (cli, _) = AcpClient.spawn(mut reg, req, "/bin/sh", ["-c", script], 5000)?
+        assert cli.machine.native_id == "sh-sess-1"
+        assert cli.machine.capabilities.images == .Supported
+
+        // Single-driver lock rejects second spawn for same hostId while active.
+        assert reg.reserve("host-live", .Acp) is .AlreadyReserved { .. }
+
+        let prompt_res = try cli.start_prompt("turn-live", "go")
+        if prompt_res is .Err(err) {
+            let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+            fail err
+        }
+
+        // Poll until we receive the grandchild pid text delta and permission request.
+        let grandchild_pid: u32 = 0
+        let saw_perm = false
+        let deadline = std.sys.Clock.now() + 4_000_000_000u64
+        while (!saw_perm || grandchild_pid == 0) && std.sys.Clock.now() < deadline {
+            let evs = cli.poll_events(50)
+            for i in 0..evs.len() {
+                match evs[i].payload {
+                    .TextDelta { text } => {
+                        if text.starts_with("gpid:") {
+                            let parsed: Option<u64> = try std.num.parse_u64(text[5..text.len()])
+                            grandchild_pid = match parsed {
+                                .Some(v) => v.to_u32(),
+                                .None => 0u32,
+                            }
+                        }
+                    },
+                    .AppRequest { request_id: "perm-1", .. } => {
+                        saw_perm = true
+                    },
+                    _ => (),
+                }
+            }
+        }
+        assert saw_perm
+        assert grandchild_pid > 0
+        assert cli.machine.approval_gate.pending_count() == 1
+
+        // Redacted stderr MUST NOT expose bearer token.
+        let clean_err = cli.stderr_buf.redacted_text()
+        assert !clean_err.contains("top_secret_bearer_token_999")
+        assert clean_err.contains("[REDACTED]")
+
+        // Mid-turn abort/cancel MUST reap child + grandchild (0 orphans) and clear pending approvals.
+        let (receipt, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+        assert receipt.status == "aborted"
+        assert !receipt.orphan_risk
+        assert receipt.pending_approvals_cleared == 1
+        assert wait_pid_gone(grandchild_pid, 1500)
+        // HostId reservation is released after reap.
+        assert reg.reserved_host_ids().is_empty()
+    }
+}
+
+test "AcpClient answers stale permission and unknown agent RPC requests without deadlock and reaps child on clean EOF" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rpc")?
+        defer tmp.close_quiet()
+
+        // Agent that sends:
+        // 1. An unknown agent->client request (`vendor/ping`) and blocks until it receives `-32601`.
+        // 2. A `session/request_permission` with mismatched sessionId and blocks until it receives `cancelled`.
+        // 3. Then completes the prompt and exits cleanly with code 0.
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"rpc-sess-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":"unk-1","method":"vendor/ping","params":{}}\n'
+      IFS= read -r r1
+      case "$r1" in
+        *'-32601'*)
+          printf '{"jsonrpc":"2.0","id":"bad-perm","method":"session/request_permission","params":{"sessionId":"other-session","toolCall":{"toolCallId":"tc-x","title":"x"},"options":[{"optionId":"allow","kind":"allow_once"}]}}\n'
+          IFS= read -r r2
+          case "$r2" in
+            *'"cancelled"'*)
+              printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+              exit 0
+              ;;
+          esac
+          ;;
+      esac
+      exit 7
+      ;;
+  esac
+done
+"#
+        let reg = DriverRegistry.new()
+        let req = acp_test_base_req("host-rpc", tmp.path())
+        let (cli, _) = AcpClient.spawn(mut reg, req, "/bin/sh", ["-c", script], 5000)?
+        let pid = cli.child_pid
+        let prompt_res = try cli.start_prompt("turn-rpc", "go")
+        if prompt_res is .Err(err) {
+            let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+            fail err
+        }
+
+        let saw_turn_end = false
+        let saw_exit_zero = false
+        let deadline = std.sys.Clock.now() + 4_000_000_000u64
+        while (!saw_turn_end || !saw_exit_zero) && std.sys.Clock.now() < deadline {
+            let evs = cli.poll_events(40)
+            for i in 0..evs.len() {
+                match evs[i].payload {
+                    .TurnEnded { status: "completed", .. } => saw_turn_end = true,
+                    .Exited { code: .Some(0), .. } => saw_exit_zero = true,
+                    _ => (),
+                }
+            }
+        }
+        assert saw_turn_end
+        assert saw_exit_zero
+        // Child was already reaped on EOF (no zombie).
+        assert wait_pid_gone(pid, 500)
+        let (receipt, _) = AcpClient.cancel_and_reap(move cli, mut reg, "disposed", 100)
+        assert receipt.status == "already_exited"
+        assert receipt.exit_code == .Some(0)
+    }
+}

@@ -3,7 +3,7 @@ namespace yuki_server
 pub const SERVER_VERSION: str = "0.1.0-n0"
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    let text = "yuki-server $SERVER_VERSION\nUsage:\n  yuki-server version\n  yuki-server probe [all|sqlite|unix|async|subprocess] [--dir <temp-dir>]\n  yuki-server broker --root <dir> [--fingerprint <fp>]\n  yuki-server help\n"
+    let text = "yuki-server $SERVER_VERSION\nUsage:\n  yuki-server version\n  yuki-server probe [all|sqlite|unix|async|subprocess] [--dir <temp-dir>]\n  yuki-server broker --root <dir> [--fingerprint <fp>]\n  yuki-server acp-run\n  yuki-server help\n"
     std.sys.Stdio.write_out(str_to_bytes_out(text).view_of()) ?? ()
 }
 
@@ -96,6 +96,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return 0
     } else if cmd == "broker" {
         return broker_run_cli(args)
+    } else if cmd == "acp-run" {
+        return acp_run_cli(args)
     }
     if cmd != "probe" {
         std.sys.Stdio.eprintln("yuki-server: unknown subcommand '$cmd'")
