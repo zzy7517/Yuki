@@ -2,7 +2,7 @@
 
 **当前目标是把 Yuki 服务端整体迁移到 Blood。** 接手新一轮开发时，先读[第三阶段原生服务端计划](#native-server)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
 
-**所有步骤以现有的 `blood-migration-guide` 为开发和集成分支。** 可直接在该分支开发，也可从它切出[临时 worktree](#native-branch) 并行开发。每项完成后都合回 `blood-migration-guide`，不单独向 `main` 交付。
+**所有步骤以现有的 `blood-migration-guide` 为开发和集成分支。** 开工前由 T01 确认该分支已同步 [#458](https://github.com/zzy7517/Yuki/pull/458)，并发布基线 SHA。可直接在该分支开发，也可从这个 SHA 切出[临时 worktree](#native-branch) 并行开发。每项完成后都合回 `blood-migration-guide`，不单独向 `main` 交付。
 
 - [第三阶段 · 将 Yuki 服务端迁移到 Blood（N0–N7）](#native-server)
 - [13 个任务与联合验收](#native-parallel) · [按任务生成文件清单](#native-files)
@@ -228,13 +228,18 @@ git merge-base --is-ancestor e46ddc37 HEAD
 2. **按需建树**。以下示例在已同步的仓库根目录执行。将 `t05` 换成自己的任务编号，核对远端 SHA 与 T01 发布的基线一致。若集成分支已前进，先由 T01 确认新的起点。已有临时工作树先检查状态再复用，不覆盖已有分支或目录。
 
 ```bash
-git fetch origin blood-migration-guide
-git worktree list
-base=$(git rev-parse origin/blood-migration-guide)
-echo "$base"
-# 核对 SHA 后执行
-git worktree add --no-track -b blood-t05 ../yuki-blood-t05 "$base"
-git -C ../yuki-blood-t05 status -sb
+(
+  set -eu
+  git fetch origin blood-migration-guide
+  git worktree list
+  base=$(git rev-parse origin/blood-migration-guide)
+  echo "远端基线 $base"
+  git merge-base --is-ancestor e46ddc37 "$base"
+  read -r -p '输入 T01 发布的完整基线 SHA ' expected
+  test "$base" = "$expected"
+  git worktree add --no-track -b blood-t05 ../yuki-blood-t05 "$base"
+  git -C ../yuki-blood-t05 status -sb
+)
 ```
 
 3. **开发与同步**。仅在自己的任务目录提交和运行定向测试。交付前获取最新 `origin/blood-migration-guide` 并合入临时分支，解决冲突后重测。共享契约先由 T01 合入，使用方再同步。生成文件从合并后的源码重建。
@@ -355,8 +360,10 @@ pnpm exec vitest run \
 ```text
 你负责 Yuki Blood 原生服务端的 [T 编号与名称]，交付 [用户操作 → 可观察结果]。
 阅读 docs/blood-server-migration.md 的分工、分支约定、[N 阶段] 和统一验收。
-所有步骤基于现有 blood-migration-guide 的 [基线 SHA]。可从该分支切出临时 worktree，
-完成后只合回 blood-migration-guide。不得从 main 另起开发线或直接向 main 交付。
+开工前由 T01 确认 blood-migration-guide 已同步 #458（e46ddc37），发布 [完整基线 SHA]。
+所有步骤都在该分支开发，允许从该 SHA 切出独立临时分支和 worktree 并行开发。
+按 N0 核对基线，交付前同步最新 blood-migration-guide 并重测，PR 只合回该分支。
+确认合入且无遗留改动后清理自己的临时 worktree。不得从 main 另起开发线或直接向 main 交付。
 
 先查仓库规范、设计、ADR、复盘和真实调用方。生成本任务文件清单，标出入口、状态写入方、
 依赖方、失败语义、保留理由和待删符号。未分配文件、共享入口与契约变动先同 T01 协调。
@@ -886,8 +893,9 @@ pnpm exec vitest run \
 
 ```text
 请按 docs/blood-server-migration.md「独立迁移计划 · MCP 和 Skills 管理」实施 L0 到 L3。
-你负责 T09。L0 到 L3 全部基于 blood-migration-guide，可从它切出临时 worktree，完成后合回该分支。
-记录基线 SHA。只负责机器资源库，公共入口由 T01 集成，保持已有业务语义。
+你负责 T09。按 N0 确认 blood-migration-guide 已同步 #458，记录 T01 发布的基线 SHA。
+L0 到 L3 均在该分支开发，可从该 SHA 切出临时 worktree，重测后只合回 blood-migration-guide。
+只负责机器资源库，公共入口由 T01 集成，保持已有业务语义。
 
 首要约束是升级前后功能一致。先在隔离夹具上固定本机、SSH、旧数据库及失败恢复的行为，
 再拆依赖。MCP 从发现、归并、分配一路做到同步与撤回，Skills 从导入、放置做到更新与卸载。
