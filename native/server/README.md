@@ -30,7 +30,7 @@ Requires Blood `0.0.25` and Clang (`BLOOD_CC`) on `PATH` (all commands set `BLOO
 # Check + strict lint + dead-code check
 node scripts/native.mjs server:check
 
-# Check + lint + Blood unit & integration tests (all headless in TempDir)
+# Check + lint + Blood tests. On POSIX also build a temporary server and run the Host integration tests.
 node scripts/native.mjs server:test
 
 # Build release native executable (default: native/server/dist/yuki-server)

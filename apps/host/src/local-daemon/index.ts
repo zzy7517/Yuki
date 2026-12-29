@@ -21,6 +21,7 @@
  *   local agent sessions keep running untouched.
  */
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -59,6 +60,12 @@ export interface LocalDaemonOptions {
   readonly loginShell?: boolean | undefined;
   /** Optional CJS runtime module forwarded to `--with-runtimes` (for integration tests). */
   readonly withRuntimes?: string | undefined;
+  /** Broker backend selection: `"node"` (default), `"blood"`, or `"auto"`. */
+  readonly backend?: "node" | "blood" | "auto" | undefined;
+  /** Explicit path to the compiled `yuki-server` native binary (for Blood broker mode). */
+  readonly bloodServerBin?: string | undefined;
+  /** Optional per-client unacknowledged record window forwarded to `yuki-server broker`. */
+  readonly ackWindow?: number | undefined;
   /** Socket/hello timeouts (shortened in tests). */
   readonly remote?: SocketRemoteOptions | undefined;
 }
@@ -101,6 +108,14 @@ interface LegacyGeneration {
 
 const hereDir = dirname(fileURLToPath(import.meta.url));
 const hostRootDir = resolvePath(hereDir, "..", "..");
+const repoRootDir = resolvePath(hostRootDir, "..", "..");
+const defaultBloodServerBin = join(
+  repoRootDir,
+  "native",
+  "server",
+  "dist",
+  process.platform === "win32" ? "yuki-server.exe" : "yuki-server",
+);
 const brokerEntry = join(hereDir, "broker-main.ts");
 const tsxLoader = ((): string => {
   try {
@@ -112,6 +127,58 @@ const tsxLoader = ((): string => {
 
 const GENERATIONS_FILE = "generations.json";
 const DRAIN_POLL_MS = 500;
+
+function resolveBloodBrokerBinary(explicit?: string): string | null {
+  const bin =
+    explicit?.trim() ||
+    process.env.YUKI_BLOOD_SERVER_BIN?.trim() ||
+    defaultBloodServerBin;
+  return existsSync(bin) ? resolvePath(bin) : null;
+}
+
+function resolveBrokerBackend(
+  options: LocalDaemonOptions,
+):
+  | { readonly kind: "blood"; readonly bin: string }
+  | { readonly kind: "node" } {
+  const envBackend = process.env.YUKI_LOCAL_BROKER_BACKEND?.trim();
+  let requested: "node" | "blood" | "auto" = "node";
+  if (options.backend !== undefined) {
+    requested = options.backend;
+  } else if (
+    envBackend === "blood" ||
+    envBackend === "auto" ||
+    envBackend === "node"
+  ) {
+    requested = envBackend;
+  } else if (options.bloodServerBin !== undefined) {
+    requested = "blood";
+  }
+  if (requested === "node") {
+    return { kind: "node" };
+  }
+  if (process.platform === "win32") {
+    if (requested === "blood") {
+      throw new Error(
+        "Blood local broker is not supported on Windows; use backend: 'node'",
+      );
+    }
+    return { kind: "node" };
+  }
+  if (requested === "auto" && options.withRuntimes !== undefined) {
+    return { kind: "node" };
+  }
+  const bin = resolveBloodBrokerBinary(options.bloodServerBin);
+  if (bin !== null) {
+    return { kind: "blood", bin };
+  }
+  if (requested === "blood") {
+    throw new Error(
+      `Blood local broker binary not found (checked options.bloodServerBin, YUKI_BLOOD_SERVER_BIN, and ${defaultBloodServerBin})`,
+    );
+  }
+  return { kind: "node" };
+}
 
 function sanitizeFingerprint(raw: string): string {
   const clean = raw.replaceAll(/[^a-zA-Z0-9._-]/gu, "_").slice(0, 48);
@@ -632,7 +699,7 @@ export class LocalDaemon {
       // Current generation broker not listening yet; spawn a detached one.
       this.#requireOpen();
     }
-    this.#spawnBroker();
+    await this.#spawnBroker();
     const deadline = Date.now() + 20_000;
     let lastError: unknown;
     while (Date.now() < deadline) {
@@ -654,8 +721,45 @@ export class LocalDaemon {
     );
   }
 
-  #spawnBroker(): void {
+  async #spawnBroker(): Promise<void> {
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
+    const backend = resolveBrokerBackend(this.#options);
+    if (backend.kind === "blood") {
+      const bloodArgs: string[] = [
+        "broker",
+        "--root",
+        this.root,
+        "--fingerprint",
+        this.fingerprint,
+        ...(this.#options.idleMs === undefined
+          ? []
+          : ["--idle-ms", String(this.#options.idleMs)]),
+        ...(this.#options.unattendedMs === undefined
+          ? []
+          : ["--unattended-ms", String(this.#options.unattendedMs)]),
+        ...(this.#options.retainBytes === undefined
+          ? []
+          : ["--retain-bytes", String(this.#options.retainBytes)]),
+        ...(this.#options.journalBytes === undefined
+          ? []
+          : ["--journal-bytes", String(this.#options.journalBytes)]),
+        ...(this.#options.ackWindow === undefined
+          ? []
+          : ["--ack-window", String(this.#options.ackWindow)]),
+        ...(this.#options.mcpHoldMs === undefined
+          ? []
+          : ["--mcp-hold-ms", String(this.#options.mcpHoldMs)]),
+      ];
+      const child = spawn(backend.bin, bloodArgs, {
+        cwd: hostRootDir,
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env },
+      });
+      await once(child, "spawn");
+      child.unref();
+      return;
+    }
     const useLoginShell =
       this.#options.loginShell === true ||
       (this.#options.loginShell !== false &&
@@ -694,6 +798,7 @@ export class LocalDaemon {
       stdio: "ignore",
       env: { ...process.env },
     });
+    await once(child, "spawn");
     child.unref();
   }
 
@@ -794,6 +899,15 @@ export class LocalDaemon {
       // Atomic idle-checked stop: refuses with `busy` if any work started concurrently.
       await slot.program.request("daemon.stop", { ifIdle: true }, 5000);
       this.#dropLegacy(key, slot, true);
+      if (
+        !this.#cancelled() &&
+        !slot.isLegacySingleRoot &&
+        !this.#hasLegacyRoot(slot.root)
+      ) {
+        // Fast native brokers may deliver `daemon.stopping` in the same read chunk as the
+        // stop reply, firing `onEnd` before this microtask runs; clean up now that stop succeeded.
+        this.#removeStaleDir(slot.root);
+      }
       slot.program.close();
     } catch {
       // Either still busy (`ErrorCode.busy`) or already disconnected; retry next poll/close.

@@ -1,0 +1,568 @@
+namespace yuki_server
+
+/// Protocol major version (matches `PROTOCOL = 1` in `@yuki/remote-protocol`).
+pub const BROKER_PROTOCOL: i64 = 1
+/// Private directory mode (`0o700`) required for broker root, run, journal, and logs dirs.
+pub const BROKER_DIR_MODE: u32 = 448
+/// Private socket/file mode (`0o600`) required for AF_UNIX socket and PID/WAL files.
+pub const BROKER_FILE_MODE: u32 = 384
+/// SQLite `SQLITE_BUSY` result code returned when another process holds `BEGIN EXCLUSIVE`.
+pub const BROKER_SQLITE_BUSY: i32 = 5
+
+/// Standard on-disk layout for one local broker generation rooted at `root`.
+/// Mirrors `apps/remote/src/self.ts` (`paths()`).
+pub struct BrokerPaths {
+    pub root: str
+    pub run_dir: str
+    pub journal_dir: str
+    pub logs_dir: str
+    pub socket_path: str
+    pub pid_file: str
+    pub startup_lock_file: str
+}
+
+pub fn BrokerPaths.for_root(root: str) -> BrokerPaths {
+    let run_dir = std.path.join(root, "run")
+    let journal_dir = std.path.join(root, "journal")
+    let logs_dir = std.path.join(root, "logs")
+    let socket_path = std.path.join(run_dir, "agent-1.sock")
+    let pid_file = std.path.join(run_dir, "agent-1.pid")
+    let startup_lock_file = "$pid_file.startup"
+    BrokerPaths {
+        root: root.clone(),
+        run_dir,
+        journal_dir,
+        logs_dir,
+        socket_path,
+        pid_file,
+        startup_lock_file,
+    }
+}
+
+/// Ensures `path` and its parents exist, creating `path` with private `0o700` permissions.
+pub fn broker_ensure_private_dir(path: str) needs { std.sys.Fs } fails { ServerError } {
+    if path.is_empty() {
+        fail ServerError.InvalidArg { detail: "empty directory path" }
+    }
+    let already = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail io_err("broker.exists", err),
+    }
+    if already {
+        return
+    }
+    let parent_opt = std.path.OsPath.from_str(path).parent()
+    if parent_opt is .Some(parent_bytes) {
+        let pbuf = std.bytes.Bytes.with_capacity(parent_bytes.len)
+        pbuf.push_bytes(parent_bytes)
+        let parent_str = pbuf.into_str_lossy()
+        if !parent_str.is_empty() && parent_str != path {
+            let parent_exists = try {
+                std.sys.Fs.exists(parent_str)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !parent_exists {
+                try {
+                    std.sys.Fs.make_dir_all(parent_str)?
+                } catch {
+                    err => fail io_err("broker.make_dir_all", err),
+                }
+            }
+        }
+    }
+    let _created = try {
+        std.sys.Fs.create_dir_mode(path, BROKER_DIR_MODE)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        err => fail io_err("broker.create_dir_mode", err),
+    }
+}
+
+/// Ensures the broker's private directory tree (`root`, `run`, `journal`, `logs`) exists with `0o700`.
+pub fn broker_ensure_dirs(paths: BrokerPaths) needs { std.sys.Fs } fails { ServerError } {
+    broker_ensure_private_dir(paths.root)?
+    broker_ensure_private_dir(paths.run_dir)?
+    broker_ensure_private_dir(paths.journal_dir)?
+    broker_ensure_private_dir(paths.logs_dir)?
+}
+
+/// OS-level exclusive startup ownership lock held over `<pidFile>.startup` via SQLite
+/// `BEGIN EXCLUSIVE` (postmortem 094). Linear so callers must explicitly release it.
+/// If the process crashes while holding the lock, the OS releases the file lock automatically.
+pub linear struct BrokerStartupLock {
+    priv raw_db: u64
+}
+
+priv fn broker_str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// Attempts to acquire the exclusive startup lock on `lock_path` with zero busy wait.
+/// Returns `.None` when `SQLITE_BUSY` indicates another broker is currently starting;
+/// the caller MUST exit `0` immediately without touching logs, PID file, socket, or journals.
+pub fn broker_try_acquire_startup_lock(
+    lock_path: str,
+) -> Option<BrokerStartupLock> needs { SqliteFfi } fails { ServerError } {
+    let init_rc = SqliteFfi.init()
+    if init_rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: init_rc, detail: "failed to load libsqlite3 for startup lock" }
+    }
+    let pbytes = broker_str_bytes(lock_path)
+    let out_db: Vec<u64> = [0]
+    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
+    if rc == BROKER_SQLITE_BUSY {
+        return .None
+    }
+    if rc != SQLITE_OK || out_db[0] == 0 {
+        fail ServerError.Sqlite { code: rc, detail: "sqlite3_open_v2 failed for startup lock $lock_path" }
+    }
+    let raw = out_db[0]
+    let _ = SqliteFfi.busy_timeout(raw, 0)
+    let sql = broker_str_bytes("BEGIN EXCLUSIVE")
+    let err_buf = std.bytes.Bytes.new()
+    err_buf.resize(256, 0)
+    let err_len: Vec<u32> = [0]
+    let exec_rc = SqliteFfi.exec(raw, sql.view_of(), mut err_buf.slice_mut(0, 256), mut err_len.slice_mut(0, 1))
+    if exec_rc == BROKER_SQLITE_BUSY {
+        let _ = SqliteFfi.close(raw)
+        return .None
+    }
+    if exec_rc != SQLITE_OK {
+        let _ = SqliteFfi.close(raw)
+        let len = if err_len[0].to_u64() > 256 { 256 } else { err_len[0].to_u64() }
+        err_buf.truncate(len)
+        let msg = err_buf.into_str_lossy()
+        fail ServerError.Sqlite { code: exec_rc, detail: "startup lock BEGIN EXCLUSIVE failed: $msg" }
+    }
+    .Some(BrokerStartupLock { raw_db: raw })
+}
+
+/// Releases the OS-level startup lock cleanly.
+pub fn BrokerStartupLock.release(move lock: BrokerStartupLock) needs { SqliteFfi } {
+    let BrokerStartupLock { raw_db } = move lock
+    let sql = broker_str_bytes("ROLLBACK")
+    let err_buf = std.bytes.Bytes.new()
+    err_buf.resize(64, 0)
+    let err_len: Vec<u32> = [0]
+    let _ = SqliteFfi.exec(raw_db, sql.view_of(), mut err_buf.slice_mut(0, 64), mut err_len.slice_mut(0, 1))
+    let _ = SqliteFfi.close(raw_db)
+}
+
+/// Outcome of probing an existing socket with a `hello` JSON-RPC frame.
+pub struct BrokerHelloProbe {
+    pub pid: u64
+    pub sha256: str
+}
+
+/// Probes `socket_path` with a single `hello` JSON-RPC request up to `timeout_ms`.
+/// Returns `.Some` if a live broker answers with a valid `id: 1` result object.
+pub fn broker_probe_live_socket(
+    socket_path: str,
+    timeout_ms: u64,
+) -> Option<BrokerHelloProbe> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = try {
+        std.sys.Unix.connect(socket_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let raw_fd = std.os.into_raw(move fd)
+
+    // Send framed JSON-RPC `hello` request.
+    let req_bytes = broker_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
+    let out = std.bytes.Bytes.with_capacity(WIRE_HEADER_BYTES + req_bytes.len())
+    let enc_ok = try {
+        encode_wire_frame(mut out, FRAME_TYPE_REGULAR, 1, 0, req_bytes.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+        true
+    } catch {
+        ServerError.Framing { .. }
+        | ServerError.Sqlite { .. }
+        | ServerError.Io { .. }
+        | ServerError.Timeout { .. }
+        | ServerError.Cancelled { .. }
+        | ServerError.Process { .. }
+        | ServerError.InvalidArg { .. }
+        | ServerError.Assertion { .. } => false,
+    }
+    if !enc_ok {
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+        return .None
+    }
+
+    let send_ok = {
+        let f = std.os.from_raw(raw_fd)
+        let ok = try {
+            std.sys.Net.send(f, out.view_of())?
+            std.sys.Net.set_nonblocking(f, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = std.os.into_raw(move f)
+        ok
+    }
+    if !send_ok {
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+        return .None
+    }
+
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            let f = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move f)
+            return .None
+        },
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poll, raw_fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        std.sys.Poll.close(mut poll) ?? ()
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move f)
+        return .None
+    }
+
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+
+    let found: Option<BrokerHelloProbe> = loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break .None
+        }
+        let rem = deadline - now
+        let wait_ns = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited {
+            break .None
+        }
+        if ready.len() == 0 {
+            continue
+        }
+        let f = std.os.from_raw(raw_fd)
+        let got: i64 = try {
+            std.sys.Net.recv_upto(f, mut inbox, 16_384)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => -1,
+            std.sys.IoError { .. } => -2,
+        }
+        let _ = std.os.into_raw(move f)
+        if got == 0 || got == -2 {
+            break .None
+        }
+        if got == -1 {
+            continue
+        }
+        let probe_hit: Option<BrokerHelloProbe> = loop {
+            let decoded: Option<WireDecode> = try {
+                .Some(decode_wire_frame(inbox, WIRE_MAX_PAYLOAD_BYTES)?)
+            } catch {
+                ServerError.Framing { .. }
+                | ServerError.Sqlite { .. }
+                | ServerError.Io { .. }
+                | ServerError.Timeout { .. }
+                | ServerError.Cancelled { .. }
+                | ServerError.Process { .. }
+                | ServerError.InvalidArg { .. }
+                | ServerError.Assertion { .. } => .None,
+            }
+            match decoded {
+                .None => break .None,
+                .Some(.Incomplete) => break .None,
+                .Some(.Ready { frame, consumed }) => {
+                    inbox.consume(consumed)
+                    if frame.kind != FRAME_TYPE_REGULAR {
+                        continue
+                    }
+                    let parsed = broker_parse_hello_probe(frame.payload.view_of())
+                    if parsed is .Some(hit) {
+                        break .Some(hit)
+                    }
+                    continue
+                },
+            }
+        }
+        if probe_hit is .Some(hit) {
+            break .Some(hit)
+        }
+        continue
+    }
+
+    std.sys.Poll.close(mut poll) ?? ()
+    let f = std.os.from_raw(raw_fd)
+    std.sys.Net.close_quiet(move f)
+    found
+}
+
+priv fn broker_parse_hello_probe(payload: [u8]) -> Option<BrokerHelloProbe> {
+    try {
+        let c = std.json.Cursor.new(payload)
+        if c.opt_field("method")?.is_some() {
+            return .None
+        }
+        let id_opt = c.opt_i64("id")?
+        if id_opt is .Some(id) && id == 1 {
+            if c.opt_field("result")? is .Some(res) {
+                let pid = res.u64_or("pid", 0)?
+                let sha = res.str_or("sha256", "")?
+                return .Some(BrokerHelloProbe { pid, sha256: sha })
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Returns true if `pid` exists (`kill(pid, 0)` succeeds or fails with `EPERM`).
+pub fn broker_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EPERM,
+    }
+}
+
+/// Reads the command line for `pid` via `/proc/<pid>/cmdline` (Linux) or `ps` fallback (macOS).
+pub fn broker_cmdline_of(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let proc_path = "/proc/$pid/cmdline"
+    let from_proc: Option<str> = try {
+        let raw = std.sys.Fs.read(proc_path)?
+        let out = std.bytes.Bytes.with_capacity(raw.len())
+        for i in 0..raw.len() {
+            let b = raw[i]
+            out.push_byte(if b == 0 { ' ' } else { b })
+        }
+        .Some(out.into_str_lossy())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if from_proc is .Some(line) {
+        return .Some(line)
+    }
+    let cmd = std.sys.command("ps")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, "$pid")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "command=")
+    try {
+        let res = std.sys.Process.run(cmd)?
+        .Some(res.stdout)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
+    }
+}
+
+priv fn broker_str_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return false
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        let ok = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether `cmdline` belongs to a Yuki broker/daemon process (Blood or Node).
+pub fn broker_is_own_program(cmdline: str, own_hint: str) -> bool {
+    if !own_hint.is_empty() && broker_str_contains(cmdline, own_hint) {
+        return true
+    }
+    if broker_str_contains(cmdline, "yuki-server")
+        || broker_str_contains(cmdline, "broker-main")
+        || (broker_str_contains(cmdline, "/versions/") && broker_str_contains(cmdline, ".cjs"))
+    {
+        return true
+    }
+    false
+}
+
+/// Parses the leading decimal PID from `<pid> <startedAtMs> <fingerprint>\n`.
+priv fn broker_parse_pid_word(text: str) -> u64 {
+    let end: u64 = 0
+    while end < text.len() {
+        let b = text.byte(end)
+        if b < '0' || b > '9' {
+            break
+        }
+        end += 1
+    }
+    if end == 0 {
+        return 0
+    }
+    let buf = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        buf.push_byte(text.byte(i))
+    }
+    try {
+        std.num.parse_u64(buf.into_str_lossy())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0,
+    }
+}
+
+/// Result of verifying whether this broker may take ownership of `paths.socket_path`.
+pub enum BrokerAddressCheck {
+    Available
+    AlreadyListening { pid: u64, sha256: str }
+    LivingPidConflict { pid: u64 }
+}
+
+/// Verifies socket and PID ownership while holding `BrokerStartupLock` (postmortem 094).
+/// Removes a stale socket file ONLY after confirming no live daemon is listening or running.
+pub fn broker_check_address(
+    paths: BrokerPaths,
+    own_pid: u32,
+    own_hint: str,
+) -> BrokerAddressCheck needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if broker_probe_live_socket(paths.socket_path, 2000) is .Some(other) {
+        return .AlreadyListening { pid: other.pid, sha256: other.sha256 }
+    }
+    let pid_kept_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(paths.pid_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let pid = match pid_kept_opt {
+        .Some(t) => broker_parse_pid_word(t),
+        .None => 0u64,
+    }
+    if pid > 0 && pid != own_pid.to_u64() && broker_pid_alive(pid) {
+        match broker_cmdline_of(pid) {
+            .None => return .LivingPidConflict { pid },
+            .Some(cmd) => {
+                if broker_is_own_program(cmd, own_hint) {
+                    return .LivingPidConflict { pid }
+                }
+            },
+        }
+    }
+    // Stale socket left by a dead daemon: unlink safely now that we hold the startup lock.
+    std.sys.Fs.remove(paths.socket_path) ?? ()
+    .Available
+}
+
+/// Writes `<pid> <startedAtMs> <fingerprint>\n` to `pid_file` with `0o600` permissions.
+/// Returns the exact text written so shutdown/failure cleanup only removes its own PID file.
+pub fn broker_write_pid_file(
+    pid_file: str,
+    pid: u32,
+    started_at_ms: i64,
+    fingerprint: str,
+) -> str needs { std.sys.Fs } fails { ServerError } {
+    let text = "$pid $started_at_ms $fingerprint\n"
+    let bytes = broker_str_bytes(text)
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(pid_file), std.sys.OpenHow.Truncate, BROKER_FILE_MODE)?
+    } catch {
+        err => fail io_err("broker.open_pid", err),
+    }
+    let write_err: Option<ServerError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .None
+    } catch {
+        err => .Some(io_err("broker.write_pid", err)),
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    if write_err is .Some(err) {
+        fail err
+    }
+    text
+}
+
+/// Removes `pid_file` ONLY if its contents still match `expected_text`.
+pub fn broker_remove_pid_if_matches(pid_file: str, expected_text: str) needs { std.sys.Fs } {
+    let kept_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(pid_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if kept_opt is .Some(kept) && kept == expected_text {
+        std.sys.Fs.remove(pid_file) ?? ()
+    }
+}
+
+/// Removes orphaned session journal directories under `journal_root`.
+/// MUST be invoked ONLY after AF_UNIX `listen` succeeds while still holding `BrokerStartupLock`
+/// (postmortem 094).
+pub fn broker_sweep_journals(journal_root: str) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(journal_root)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0..entries.len() {
+        let full = std.path.join(journal_root, entries[i].name)
+        std.sys.Fs.remove_tree(full) ?? ()
+    }
+}
+
+/// On graceful exit, removes `pid_file` and `socket_path` ONLY if `pid_file` still belongs to us.
+pub fn broker_take_away(paths: BrokerPaths, expected_pid_text: str) needs { std.sys.Fs } {
+    let kept_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(paths.pid_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    match kept_opt {
+        .Some(kept) => {
+            if kept != expected_pid_text {
+                return
+            }
+        },
+        .None => return,
+    }
+    std.sys.Fs.remove(paths.pid_file) ?? ()
+    std.sys.Fs.remove(paths.socket_path) ?? ()
+}
+
+/// Atomic idle-drain gate for `daemon.stop({ ifIdle: true })` (postmortem 099, Contract A.3).
+/// Returns `true` ONLY when there are zero live sessions, zero unread sessions, zero in-flight
+/// starting/controlling operations, and zero unresolved pending interactive requests.
+pub fn broker_can_idle_stop(
+    live_sessions: u64,
+    unread_sessions: u64,
+    starting_or_controlling: u64,
+    pending_requests: u64,
+) -> bool {
+    live_sessions == 0
+        && unread_sessions == 0
+        && starting_or_controlling == 0
+        && pending_requests == 0
+}

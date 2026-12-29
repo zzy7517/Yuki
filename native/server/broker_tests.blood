@@ -1,0 +1,744 @@
+namespace yuki_server
+
+priv fn test_json_record(session_id: str, seq: i64, text: str) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.key("agentPath")
+    w.begin_array()
+    w.end_array()
+    w.field_i64("seq", seq)
+    w.field_i64("receivedAt", 1_700_000_000_000 + seq)
+    w.field_str("kind", "frame")
+    w.key("body")
+    w.begin_object()
+    w.field_str("type", "blood/test")
+    w.key("events")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("kind", "text_delta")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn test_dispatch_str(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    json: str,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let b = std.bytes.Bytes.with_capacity(json.len())
+    b.push_str(json)
+    broker_dispatch_json_frame(mut state, mut client, b.view_of())
+}
+
+priv fn test_drain_outbox_frames(mut client: BrokerClient) -> Vec<WireFrame> fails { ServerError } {
+    let out: Vec<WireFrame> = []
+    loop {
+        match decode_wire_frame(client.outbox, WIRE_MAX_PAYLOAD_BYTES)? {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                client.outbox.consume(consumed)
+                out.push(move frame)
+                continue
+            },
+        }
+    }
+    out
+}
+
+priv fn test_frame_has_error_code(frame: WireFrame, want_code: i64) -> bool {
+    let c = std.json.Cursor.new(frame.payload.view_of())
+    try {
+        match c.opt_field("error")? {
+            .Some(e) => e.i64_or("code", 0)? == want_code,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn test_frame_result_str(frame: WireFrame, key: str) -> str {
+    let c = std.json.Cursor.new(frame.payload.view_of())
+    let opt: Option<str> = try {
+        match c.opt_field("result")? {
+            .Some(r) => r.opt_str(key)?,
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match opt {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn test_frame_method(frame: WireFrame) -> str {
+    let c = std.json.Cursor.new(frame.payload.view_of())
+    let opt: Option<str> = try {
+        c.opt_str("method")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match opt {
+        .Some(m) => m,
+        .None => "",
+    }
+}
+
+priv fn test_find_reply_for_id(frames: Vec<WireFrame>, want_id: i64) -> Option<u64> {
+    for i in 0..frames.len() {
+        let c = std.json.Cursor.new(frames[i].payload.view_of())
+        let matched = try {
+            match c.opt_i64("id")? {
+                .Some(id) => id == want_id,
+                .None => false,
+            }
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "broker startup lock enforces single owner via SQLITE_BUSY and leaves journals untouched (094)" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-lk")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+
+        // Verify 0700 private permissions on run & journal dirs.
+        let run_st = std.sys.Fs.stat(paths.run_dir)?
+        assert (run_st.mode & 511u16) == 448u16
+
+        // Seed an unread journal file belonging to an existing generation.
+        let seeded_dir = std.path.join(paths.journal_dir, "active-gen-uuid")
+        broker_ensure_private_dir(seeded_dir)?
+        let seeded_file = std.path.join(seeded_dir, "seg-000000000000.jsonl")
+        let seed_bytes: Vec<u8> = [123, 125, 10]
+        std.sys.Fs.write(seeded_file, seed_bytes)?
+
+        // Holder 1 acquires exclusive startup lock.
+        let lock1_opt = broker_try_acquire_startup_lock(paths.startup_lock_file)?
+        let lock1 = match move lock1_opt {
+            .Some(l) => l,
+            .None => {
+                assert false
+                return
+            },
+        }
+
+        // Contender 2 gets .None (SQLITE_BUSY) immediately and MUST NOT touch journals.
+        let lock2_busy = match try broker_try_acquire_startup_lock(paths.startup_lock_file) {
+            .Ok(.None) => true,
+            .Ok(.Some(l)) => {
+                l.release()
+                false
+            },
+            .Err(err) => {
+                lock1.release()
+                fail err
+            },
+        }
+        assert lock2_busy
+        let seeded_still_exists = match try std.sys.Fs.exists(seeded_file) {
+            .Ok(v) => v,
+            .Err(err) => {
+                lock1.release()
+                fail err
+            },
+        }
+        assert seeded_still_exists
+
+        // Once holder 1 releases, a subsequent startup can acquire the lock and sweep journals.
+        lock1.release()
+        let lock3_opt = broker_try_acquire_startup_lock(paths.startup_lock_file)?
+        let lock3 = match move lock3_opt {
+            .Some(l) => l,
+            .None => {
+                assert false
+                return
+            },
+        }
+        broker_sweep_journals(paths.journal_dir)
+        let after_sweep = match try std.sys.Fs.exists(seeded_dir) {
+            .Ok(v) => v,
+            .Err(err) => {
+                lock3.release()
+                fail err
+            },
+        }
+        lock3.release()
+        assert !after_sweep
+    }
+}
+
+test "broker ring uses independent UUID journal dirs, rotates segments, substitutes left-out, and detects gaps (095)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-rg")?
+        defer tmp.close_quiet()
+        let jroot = std.path.join(tmp.path(), "journal")
+        broker_ensure_private_dir(jroot)?
+
+        // Two rings for colliding external session IDs ("a/b" vs "a_b") must get distinct UUID dirs.
+        let r1 = BrokerRing.new(512, .Some(jroot.clone()), 4096, 1024)
+        let r2 = BrokerRing.new(512, .Some(jroot.clone()), 4096, 1024)
+        let d1 = match r1.journal_dir {
+            .Some(d) => d.clone(),
+            .None => "",
+        }
+        let d2 = match r2.journal_dir {
+            .Some(d) => d.clone(),
+            .None => "",
+        }
+        assert !d1.is_empty() && !d2.is_empty() && d1 != d2
+
+        let _ = r1.push(0, test_json_record("a/b", 0, "first-ring"))
+        let _ = r2.push(0, test_json_record("a_b", 0, "second-ring"))
+        let rec1 = r1.next(-1)
+        let rec2 = r2.next(-1)
+        assert rec1 is .Some(_) && rec2 is .Some(_)
+        let entries = std.sys.Fs.list(jroot)?
+        assert entries.len() == 2
+
+        // Push enough records into r1 to evict hot memory AND rotate/evict disk segments.
+        let pad = std.bytes.Bytes.with_capacity(320)
+        for _ in 0..320 {
+            pad.push_byte('p')
+        }
+        let chunk = pad.into_str_lossy()
+        for seq in 1..30 {
+            let s = seq.to_i64()
+            let _ = r1.push(s, test_json_record("a/b", s, chunk))
+        }
+        assert r1.last_seq == 29
+        assert r1.first_seq > 0
+        assert r1.first_seq < r1.memory_first_seq
+        assert !r1.has(-1)
+        assert r1.has(r1.first_seq - 1)
+        // Verify cached multi-record disk WAL replay recovers evicted records in order via cache.
+        assert r1.cached_seg_file.is_empty()
+        let cur_after = r1.first_seq - 1
+        let disk_replayed: u64 = 0
+        while cur_after + 1 < r1.memory_first_seq {
+            let from_disk = match r1.next(cur_after) {
+                .Some(rec) => rec,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert from_disk.seq == cur_after + 1
+            assert !r1.cached_seg_file.is_empty()
+            cur_after = from_disk.seq
+            disk_replayed += 1
+        }
+        assert disk_replayed >= 2
+        let all_kept = r1.all()
+        assert all_kept.len() > 0
+        assert all_kept[0].seq == r1.first_seq
+        assert all_kept[all_kept.len() - 1].seq == 29
+
+        // Oversized record (> BROKER_RECORD_MAX) is substituted with yuki/record-left-out keeping seq dense.
+        let big = std.bytes.Bytes.with_capacity(BROKER_RECORD_MAX + 512)
+        for _ in 0..(BROKER_RECORD_MAX + 512) {
+            big.push_byte('Z')
+        }
+        let over_res = r2.push(1, test_json_record("a_b", 1, big.into_str_lossy()))
+        assert over_res.left_out
+        assert over_res.left_out_bytes > BROKER_RECORD_MAX
+        let sub = match r2.next(0) {
+            .Some(rec) => rec,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert sub.seq == 1
+        assert sub.size < 1024
+        let c = std.json.Cursor.new(broker_str_bytes_test(sub.json).view_of())
+        let btype = c.field("body")?.str_or("type", "")?
+        assert btype == "yuki/record-left-out"
+
+        r1.forget()
+        r2.forget()
+        assert !std.sys.Fs.exists(d1)?
+        assert !std.sys.Fs.exists(d2)?
+    }
+}
+
+priv fn broker_str_bytes_test(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+test "broker session.control enforces 256-entry LRU idempotency and rejects mismatched fingerprints" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-id")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-idemp")
+        let state = BrokerState.new(move cfg, move paths, 1234, broker_now_ms(), std.sys.Clock.now())
+        let client = BrokerClient.new(1, 10, broker_now_ms())
+
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-1\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-idemp\"}}}",
+        )
+        let start_frames = test_drain_outbox_frames(mut client)?
+        assert start_frames.len() >= 2
+        // Initial session.record MUST arrive BEFORE session.start reply (respondAfter ordering).
+        assert test_frame_method(start_frames[0]) == "session.record"
+        assert test_frame_result_str(start_frames[start_frames.len() - 1], "sessionId") == "s-idemp"
+
+        // Send op-0 with fingerprint fp-0.
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-idemp\",\"op\":\"prompt\",\"args\":{\"input\":\"hello\"},\"clientOperationId\":\"op-0\",\"payloadFingerprint\":\"fp-0\"}}",
+        )
+        let f2 = test_drain_outbox_frames(mut client)?
+        let r2_idx = match test_find_reply_for_id(f2, 2) {
+            .Some(idx) => idx,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let first_req_id = test_frame_result_str(f2[r2_idx], "requestId")
+        assert !first_req_id.is_empty()
+        let seq_after_first = match state.sessions.get_view("s-idemp") {
+            .Some(s) => s.ring.last_seq,
+            .None => -1,
+        }
+
+        // Repeat op-0 with SAME fingerprint -> returns cached result, does NOT produce new records.
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-idemp\",\"op\":\"prompt\",\"args\":{\"input\":\"hello\"},\"clientOperationId\":\"op-0\",\"payloadFingerprint\":\"fp-0\"}}",
+        )
+        let f3 = test_drain_outbox_frames(mut client)?
+        let r3_idx = match test_find_reply_for_id(f3, 3) {
+            .Some(idx) => idx,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert test_frame_result_str(f3[r3_idx], "requestId") == first_req_id
+        let seq_after_repeat = match state.sessions.get_view("s-idemp") {
+            .Some(s) => s.ring.last_seq,
+            .None => -1,
+        }
+        assert seq_after_repeat == seq_after_first
+
+        // Repeat op-0 with DIFFERENT fingerprint -> rejected with BROKER_ERR_BAD_REQUEST (-32008).
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-idemp\",\"op\":\"prompt\",\"args\":{\"input\":\"different\"},\"clientOperationId\":\"op-0\",\"payloadFingerprint\":\"fp-other\"}}",
+        )
+        let f4 = test_drain_outbox_frames(mut client)?
+        assert test_frame_has_error_code(f4[f4.len() - 1], BROKER_ERR_BAD_REQUEST)
+
+        // Fill 256 more unique op IDs so op-0 is evicted from the 256-entry LRU.
+        if state.sessions.remove("s-idemp") is .Some(sess) {
+            for k in 1..257 {
+                broker_op_cache_put(mut sess, "op-$k", "fp-$k", "{\"kind\":\"accepted\",\"seq\":0}")
+            }
+            assert sess.ops.len() == BROKER_MAX_REMEMBERED_OPS
+            assert broker_op_cache_get(mut sess, "op-0") is .None
+            assert broker_op_cache_get(mut sess, "op-256") is .Some(_)
+            sess.ring.forget()
+        }
+    }
+}
+
+test "broker slow-client ackWindow backpressure isolates sibling healthy client" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-bp")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-bp")
+        cfg.ack_window = 2
+        let state = BrokerState.new(move cfg, move paths, 2222, broker_now_ms(), std.sys.Clock.now())
+
+        let slow_cli = BrokerClient.new(1, 10, broker_now_ms())
+        let fast_cli = BrokerClient.new(2, 11, broker_now_ms())
+
+        // Start session on fast_cli.
+        test_dispatch_str(
+            mut state,
+            mut fast_cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-bp\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-bp\"}}}",
+        )
+        let _ = test_drain_outbox_frames(mut fast_cli)?
+        fast_cli.acked = fast_cli.sent_records
+
+        // Attach slow_cli from -1 and do NOT advance slow_cli.acked.
+        test_dispatch_str(
+            mut state,
+            mut slow_cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.attach\",\"params\":{\"sessionId\":\"s-bp\",\"afterSeq\":-1}}",
+        )
+        let _ = test_drain_outbox_frames(mut slow_cli)?
+        assert slow_cli.sent_records == 1
+        assert slow_cli.acked == 0
+
+        // Push 4 more records into s-bp via fast_cli.
+        for i in 0..4 {
+            let next_s = (i + 1).to_i64()
+            let _ = broker_push_session_record(mut state, "s-bp", test_json_record("s-bp", next_s, "chunk-$i"))
+            broker_pump_client(mut state, mut fast_cli)
+            fast_cli.acked = fast_cli.sent_records
+            broker_pump_client(mut state, mut slow_cli)
+        }
+
+        // Slow client MUST pause at ack_window = 2 while fast client receives ALL 5 records!
+        assert slow_cli.sent_records == 2
+        assert fast_cli.sent_records == 5
+
+        // Advancing slow_cli.acked resumes pumping for slow_cli without any lost records.
+        slow_cli.acked = slow_cli.sent_records
+        broker_pump_client(mut state, mut slow_cli)
+        assert slow_cli.sent_records == 4
+        slow_cli.acked = slow_cli.sent_records
+        broker_pump_client(mut state, mut slow_cli)
+        assert slow_cli.sent_records == 5
+
+        if state.sessions.remove("s-bp") is .Some(s) {
+            s.ring.forget()
+        }
+    }
+}
+
+test "broker daemon.stop ifIdle returns -32007 busy when live/unread/pending work exists and succeeds once idle (099)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-dr")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-drain")
+        let state = BrokerState.new(move cfg, move paths, 3333, broker_now_ms(), std.sys.Clock.now())
+        let client = BrokerClient.new(1, 20, broker_now_ms())
+
+        // 1. Live session exists -> ifIdle must refuse with BROKER_ERR_BUSY (-32007).
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-dr\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-dr\"}}}",
+        )
+        let _ = test_drain_outbox_frames(mut client)?
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )
+        let f_busy_live = test_drain_outbox_frames(mut client)?
+        assert test_frame_has_error_code(f_busy_live[f_busy_live.len() - 1], BROKER_ERR_BUSY)
+        assert !state.stopping
+
+        // 2. Dead session with UNREAD records -> ifIdle must still refuse with -32007.
+        if state.sessions.remove("s-dr") is .Some(s) {
+            let extra_seq = s.next_seq
+            s.next_seq += 1
+            let _ = s.ring.push(extra_seq, test_json_record("s-dr", extra_seq, "unread-tail"))
+            s.dead = true
+            s.reason = .Some("exited")
+            state.sessions.insert("s-dr", move s)
+        }
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )
+        let f_busy_unread = test_drain_outbox_frames(mut client)?
+        assert test_frame_has_error_code(f_busy_unread[f_busy_unread.len() - 1], BROKER_ERR_BUSY)
+        assert !state.stopping
+
+        // 3. Once unread records are pumped/read and session is dead -> ifIdle succeeds!
+        broker_pump_client(mut state, mut client)
+        let _ = test_drain_outbox_frames(mut client)?
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )
+        let f_ok = test_drain_outbox_frames(mut client)?
+        assert !test_frame_has_error_code(f_ok[f_ok.len() - 1], BROKER_ERR_BUSY)
+        assert state.stopping
+
+        if state.sessions.remove("s-dr") is .Some(s) {
+            s.ring.forget()
+        }
+    }
+}
+
+test "broker ring disk write failure clears stale segments so first_seq has no silent hole (P1-1)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-df")?
+        defer tmp.close_quiet()
+        let jroot = std.path.join(tmp.path(), "journal")
+        broker_ensure_private_dir(jroot)?
+
+        let r = BrokerRing.new(400, .Some(jroot.clone()), 8192, 1024)
+        // Push initial records successfully to disk.
+        let _ = r.push(0, test_json_record("s-df", 0, "ok-0"))
+        let _ = r.push(1, test_json_record("s-df", 1, "ok-1"))
+        assert r.disk_bytes > 0
+
+        // Point journal_dir at a regular file path so subsequent disk writes fail.
+        let blocker = std.path.join(tmp.path(), "not-a-dir")
+        let bv: Vec<u8> = [65]
+        std.sys.Fs.write(blocker, bv)?
+        r.journal_dir = .Some(std.path.join(blocker, "child"))
+        r.journal_ready = false
+
+        let pad = std.bytes.Bytes.with_capacity(260)
+        for _ in 0..260 {
+            pad.push_byte('d')
+        }
+        let chunk = pad.into_str_lossy()
+        for seq in 2..10 {
+            let s = seq.to_i64()
+            let _ = r.push(s, test_json_record("s-df", s, chunk))
+        }
+        // Stale segments must be cleared so first_seq matches memory_first_seq (no silent hole!).
+        assert r.disk_bytes == 0
+        assert r.first_seq == r.memory_first_seq
+        assert r.first_seq > 1
+        assert !r.has(0)
+        assert !r.has(r.first_seq - 2)
+        assert r.has(r.first_seq - 1)
+    }
+}
+
+test "broker oversized RPC response (>4 MiB) returns -32005 error instead of hanging caller (P1-2)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-ov")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-ov")
+        let state = BrokerState.new(move cfg, move paths, 4444, broker_now_ms(), std.sys.Clock.now())
+        let client = BrokerClient.new(1, 30, broker_now_ms())
+
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-ov\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-ov\"}}}",
+        )
+        let _ = test_drain_outbox_frames(mut client)?
+
+        // Push 5 records of ~1 MiB each so ring.all() exceeds 4 MiB WIRE_MAX_PAYLOAD_BYTES.
+        let one_mb = std.bytes.Bytes.with_capacity(1_048_576)
+        for _ in 0..1_048_576 {
+            one_mb.push_byte('M')
+        }
+        let big = one_mb.into_str_lossy()
+        for i in 1..6 {
+            let _ = broker_push_session_record(mut state, "s-ov", test_json_record("s-ov", i.to_i64(), big))
+        }
+
+        // Requesting session.records must immediately return -32005 instead of dropping the frame.
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session.records\",\"params\":{\"sessionId\":\"s-ov\"}}",
+        )
+        let frames = test_drain_outbox_frames(mut client)?
+        let idx = match test_find_reply_for_id(frames, 99) {
+            .Some(i) => i,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert test_frame_has_error_code(frames[idx], BROKER_ERR_RUNTIME_ERROR)
+
+        // Also verify P2-2: session.contextBreakdown validates sessionId exists.
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"session.contextBreakdown\",\"params\":{\"sessionId\":\"no-such-session\"}}",
+        )
+        let f_cb = test_drain_outbox_frames(mut client)?
+        let cb_idx = match test_find_reply_for_id(f_cb, 100) {
+            .Some(i) => i,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert test_frame_has_error_code(f_cb[cb_idx], BROKER_ERR_UNKNOWN_SESSION)
+
+        if state.sessions.remove("s-ov") is .Some(s) {
+            s.ring.forget()
+        }
+    }
+}
+
+test "broker ackWindow enforces 8 MiB in-flight byte cap below 128 records and resumes on ack (P1-3)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-bw")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-bw")
+        // Default 128 record window + default 8 MiB (8,388,608 B) in-flight byte cap.
+        assert cfg.ack_window == 128
+        assert cfg.ack_window_bytes == 8_388_608
+        let state = BrokerState.new(move cfg, move paths, 5555, broker_now_ms(), std.sys.Clock.now())
+
+        let slow_cli = BrokerClient.new(1, 40, broker_now_ms())
+        test_dispatch_str(
+            mut state,
+            mut slow_cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-bw\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-bw\"}}}",
+        )
+        let _ = test_drain_outbox_frames(mut slow_cli)?
+        // Push 10 large ~1 MiB records (total ~10 MiB, well below 128 records!).
+        let one_mb = std.bytes.Bytes.with_capacity(1_048_576)
+        for _ in 0..1_048_576 {
+            one_mb.push_byte('B')
+        }
+        let big = one_mb.into_str_lossy()
+        for i in 1..11 {
+            let _ = broker_push_session_record(mut state, "s-bw", test_json_record("s-bw", i.to_i64(), big))
+        }
+
+        // Simulate slow consumer that drains its socket (outbox emptied) WITHOUT advancing ack!
+        for _ in 0..12 {
+            broker_pump_client(mut state, mut slow_cli)
+            let _ = test_drain_outbox_frames(mut slow_cli)?
+        }
+        // Pumping MUST have paused once unacked_bytes >= 8 MiB (far below 128 records & below all 11 records)!
+        assert slow_cli.sent_records < 11
+        assert slow_cli.unacked_bytes >= 8_388_608
+
+        // Advancing ack releases in-flight bytes and allows pumping the remaining records!
+        broker_client_advance_ack(mut slow_cli, slow_cli.sent_records)
+        assert slow_cli.unacked_bytes == 0
+        for _ in 0..4 {
+            broker_pump_client(mut state, mut slow_cli)
+            let _ = test_drain_outbox_frames(mut slow_cli)?
+        }
+        assert slow_cli.sent_records == 11
+
+        if state.sessions.remove("s-bw") is .Some(s) {
+            s.ring.forget()
+        }
+    }
+}
+
+test "broker abort and dispose cancel pending scheduled chunks and prevent leak into reopened session (P1-4)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("yb-ab")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-ab")
+        let state = BrokerState.new(move cfg, move paths, 6666, broker_now_ms(), std.sys.Clock.now())
+        let client = BrokerClient.new(1, 50, broker_now_ms())
+
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-ab\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-ab\"}}}",
+        )
+        let _ = test_drain_outbox_frames(mut client)?
+
+        // Queue delayed chunks on s-ab, then abort before they fire.
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-ab\",\"op\":\"prompt\",\"args\":{\"input\":\"cancelled\",\"options\":{\"emitChunks\":4,\"streamDelayMs\":50}}}}",
+        )
+        let _ = test_drain_outbox_frames(mut client)?
+        assert state.scheduled.len() == 4
+
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-ab\",\"op\":\"abort\"}}",
+        )
+        let _ = test_drain_outbox_frames(mut client)?
+        assert state.scheduled.len() == 0
+
+        let seq_after_abort = match state.sessions.get_view("s-ab") {
+            .Some(s) => s.ring.last_seq,
+            .None => -1,
+        }
+        let far_future = std.sys.Clock.now() + 60_000_000_000u64
+        let _ = broker_tick_scheduled(mut state, far_future, broker_now_ms())
+        let seq_after_tick = match state.sessions.get_view("s-ab") {
+            .Some(s) => s.ring.last_seq,
+            .None => -1,
+        }
+        assert seq_after_tick == seq_after_abort
+
+        // Queue delayed chunks again, then dispose and reopen same sessionId -> zero leaked chunks!
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-ab\",\"op\":\"prompt\",\"args\":{\"input\":\"stale\",\"options\":{\"emitChunks\":3,\"streamDelayMs\":50}}}}",
+        )
+        let _ = test_drain_outbox_frames(mut client)?
+        assert state.scheduled.len() == 3
+
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-ab\",\"op\":\"dispose\"}}",
+        )
+        let _ = test_drain_outbox_frames(mut client)?
+        assert state.scheduled.len() == 0
+
+        // Reopen same sessionId and tick far into the future: must only have initial seq 0!
+        test_dispatch_str(
+            mut state,
+            mut client,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-ab-2\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-ab\"}}}",
+        )
+        let _ = test_drain_outbox_frames(mut client)?
+        let _ = broker_tick_scheduled(mut state, far_future, broker_now_ms())
+        let reopened_last = match state.sessions.get_view("s-ab") {
+            .Some(s) => s.ring.last_seq,
+            .None => -1,
+        }
+        assert reopened_last == 0
+
+        // P2-1: disconnected client cleanup clears per-session gaps map.
+        if state.sessions.remove("s-ab") is .Some(s) {
+            s.gaps.insert(
+                999,
+                BrokerRpcError { code: BROKER_ERR_GAP, message: "gap", data_json: .None },
+            )
+            state.sessions.insert("s-ab", move s)
+        }
+        broker_cleanup_disconnected_client(mut state, 999)
+        let gap_remaining = match state.sessions.get_view("s-ab") {
+            .Some(s) => s.gaps.contains(999),
+            .None => true,
+        }
+        assert !gap_remaining
+
+        if state.sessions.remove("s-ab") is .Some(s) {
+            s.ring.forget()
+        }
+    }
+}

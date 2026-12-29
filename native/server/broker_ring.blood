@@ -1,0 +1,579 @@
+namespace yuki_server
+
+/// Default hot in-memory ring budget per session (32 MiB).
+pub const BROKER_DEFAULT_RETAIN_BYTES: u64 = 33_554_432
+/// Default segmented disk WAL budget per session (256 MiB).
+pub const BROKER_DEFAULT_JOURNAL_BYTES: u64 = 268_435_456
+/// Default target segment file size before rotating (4 MiB).
+pub const BROKER_DEFAULT_SEGMENT_BYTES: u64 = 4_194_304
+/// Maximum single record JSON size (`MAX_FRAME - 1024`), matching `apps/remote/src/daemon/records.ts`.
+pub const BROKER_RECORD_MAX: u64 = WIRE_MAX_PAYLOAD_BYTES - 1024
+
+/// One sequenced RawEvent record stored as its wire JSON representation.
+pub struct BrokerRecord {
+    pub seq: i64
+    pub json: str
+    pub size: u64
+}
+
+/// Metadata for a single segmented disk WAL file (`seg-000000000000.jsonl`).
+pub struct BrokerDiskSegment {
+    pub file: str
+    pub first_seq: i64
+    pub last_seq: i64
+    pub bytes: u64
+}
+
+/// Outcome of pushing one record into a `BrokerRing`.
+pub struct BrokerRingPushResult {
+    pub evicted: bool
+    pub left_out: bool
+    pub left_out_bytes: u64
+    pub left_out_kind: str
+}
+
+/// Per-session hot memory ring backed by an optional segmented disk WAL journal.
+/// Journal directories are always allocated via independent random UUIDs so colliding
+/// external session identifiers never overwrite each other (postmortem 095).
+pub struct BrokerRing {
+    records: Vec<BrokerRecord>
+    head: u64
+    pub mem_bytes: u64
+    pub max_mem_bytes: u64
+    pub memory_first_seq: i64
+    pub journal_dir: Option<str>
+    journal_ready: bool
+    pub max_disk_bytes: u64
+    pub segment_bytes: u64
+    segments: Vec<BrokerDiskSegment>
+    pub disk_bytes: u64
+    pub cached_seg_file: str
+    cached_seg_records: Vec<BrokerRecord>
+    pub first_seq: i64
+    pub last_seq: i64
+}
+
+/// Constructs a new `BrokerRing` with an optional independent UUID journal directory
+/// allocated under `journal_root`.
+pub fn BrokerRing.new(
+    max_mem_bytes: u64,
+    journal_root: Option<str>,
+    max_disk_bytes: u64,
+    segment_bytes: u64,
+) -> BrokerRing needs { std.sys.Random } {
+    let mem_cap = if max_mem_bytes == 0 { 1u64 } else { max_mem_bytes }
+    let jdir: Option<str> = match journal_root {
+        .Some(root) => {
+            if max_disk_bytes > 0 {
+                let uuid = try {
+                    std.Uuid.v4()?.text()
+                } catch {
+                    std.os.Errno { .. } => "fallback-0000",
+                }
+                .Some(std.path.join(root, uuid))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let disk_cap = if max_disk_bytes == 0 { 0u64 } else { max_disk_bytes }
+    let seg_cap = if disk_cap == 0 {
+        0u64
+    } else {
+        let clamped = if segment_bytes > disk_cap { disk_cap } else { segment_bytes }
+        if clamped < 1024 { 1024u64 } else { clamped }
+    }
+    BrokerRing {
+        records: [],
+        head: 0,
+        mem_bytes: 0,
+        max_mem_bytes: mem_cap,
+        memory_first_seq: 0,
+        journal_dir: jdir,
+        journal_ready: false,
+        max_disk_bytes: disk_cap,
+        segment_bytes: seg_cap,
+        segments: [],
+        disk_bytes: 0,
+        cached_seg_file: "",
+        cached_seg_records: [],
+        first_seq: 0,
+        last_seq: -1,
+    }
+}
+
+/// Number of records currently resident in the hot in-memory ring.
+pub fn BrokerRing.len(ring: BrokerRing) -> u64 {
+    ring.records.len() - ring.head
+}
+
+/// Builds the `yuki/record-left-out` placeholder RawEvent JSON matching `leftOut()` in
+/// `apps/remote/src/daemon/records.ts`, keeping `seq` dense for downstream replay.
+/// Returns `(placeholder_json, original_kind)`.
+pub fn broker_left_out_json(record_json: str, seq: i64, original_bytes: u64) -> (str, str) {
+    let rbytes = std.bytes.Bytes.with_capacity(record_json.len())
+    rbytes.push_str(record_json)
+    let session_id = ""
+    let agent_path_raw = "[]"
+    let span_id_opt: Option<str> = .None
+    let received_at: i64 = 0
+    let kind = "frame"
+    let body_type: Option<str> = .None
+    let request_id: Option<str> = .None
+    let body_kind: Option<str> = .None
+    let req_id_field: Option<str> = .None
+    let direction: Option<str> = .None
+
+    let _parsed = try {
+        let c = std.json.Cursor.new(rbytes.view_of())
+        session_id = c.str_or("sessionId", "")?
+        if c.opt_field("agentPath")? is .Some(ap) {
+            let ap_raw = ap.raw()?
+            let ab = std.bytes.Bytes.with_capacity(ap_raw.len)
+            ab.push_bytes(ap_raw)
+            agent_path_raw = ab.into_str_lossy()
+        }
+        span_id_opt = c.opt_str("spanId")?
+        received_at = c.i64_or("receivedAt", 0)?
+        kind = c.str_or("kind", "frame")?
+        if kind == "frame" {
+            if c.opt_field("body")? is .Some(b) {
+                body_type = b.opt_str("type")?
+            }
+        } else if kind == "response" {
+            request_id = c.opt_str("requestId")?
+            if c.opt_field("body")? is .Some(b) {
+                body_kind = b.opt_str("kind")?
+            }
+        } else {
+            req_id_field = c.opt_str("id")?
+            direction = c.opt_str("direction")?
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("sessionId", session_id)
+    w.field_raw("agentPath", agent_path_raw) ?? w.field_raw("agentPath", "[]") ?? ()
+    if span_id_opt is .Some(sid) {
+        w.field_str("spanId", sid)
+    }
+    w.field_i64("seq", seq)
+    w.field_i64("receivedAt", received_at)
+    w.field_str("kind", "frame")
+    w.key("body")
+    w.begin_object()
+    w.field_str("type", "yuki/record-left-out")
+    w.key("native")
+    w.begin_object()
+    w.field_str("leftOut", "too-large")
+    w.field_u64("bytes", original_bytes)
+    w.field_str("kind", kind)
+    if body_type is .Some(bt) {
+        w.field_str("type", bt)
+    }
+    if request_id is .Some(rid) {
+        w.field_str("requestId", rid)
+    }
+    if body_kind is .Some(bk) {
+        w.field_str("body", bk)
+    }
+    if req_id_field is .Some(idv) {
+        w.field_str("id", idv)
+    }
+    if direction is .Some(dir) {
+        w.field_str("direction", dir)
+    }
+    w.end_object()
+    w.key("events")
+    w.begin_array()
+    w.end_array()
+    w.field_bool("elided", true)
+    w.end_object()
+    w.end_object()
+    (w.finish(), kind)
+}
+
+priv fn broker_pad_seq_12(seq: i64) -> str {
+    let raw = if seq < 0 { "0" } else { "$seq" }
+    if raw.len() >= 12 {
+        return raw
+    }
+    let out = std.bytes.Bytes.with_capacity(12)
+    let pad = 12 - raw.len()
+    for _ in 0..pad {
+        out.push_byte('0')
+    }
+    out.push_str(raw)
+    out.into_str_lossy()
+}
+
+priv fn broker_compact_ring(mut ring: BrokerRing) {
+    if ring.head == 0 {
+        return
+    }
+    let live = ring.records.len() - ring.head
+    if ring.head < 64 && ring.head * 2 < ring.records.len() {
+        return
+    }
+    let fresh: Vec<BrokerRecord> = Vec.with_capacity(live)
+    for i in ring.head..ring.records.len() {
+        fresh.push(BrokerRecord {
+            seq: ring.records[i].seq,
+            json: ring.records[i].json.clone(),
+            size: ring.records[i].size,
+        })
+    }
+    ring.records = fresh
+    ring.head = 0
+}
+
+priv fn broker_append_disk(
+    mut ring: BrokerRing,
+    seq: i64,
+    json: str,
+) -> bool needs { std.sys.Fs } {
+    let dir = match ring.journal_dir {
+        .Some(d) => d.clone(),
+        .None => return false,
+    }
+    let line = std.bytes.Bytes.with_capacity(json.len() + 1)
+    line.push_str(json)
+    line.push_byte('\n')
+    let line_bytes = line.len()
+
+    let wrote_ok = try {
+        if !ring.journal_ready {
+            std.sys.Fs.remove_tree(dir) ?? ()
+            broker_ensure_private_dir(dir)?
+            ring.journal_ready = true
+        }
+        let need_new_seg = if ring.segments.len() == 0 {
+            true
+        } else {
+            let last_idx = ring.segments.len() - 1
+            ring.segments[last_idx].bytes > 0
+                && ring.segments[last_idx].bytes + line_bytes > ring.segment_bytes
+        }
+        if need_new_seg {
+            let seg_name = "seg-${broker_pad_seq_12(seq)}.jsonl"
+            ring.segments.push(BrokerDiskSegment {
+                file: std.path.join(dir, seg_name),
+                first_seq: seq,
+                last_seq: seq,
+                bytes: 0,
+            })
+        }
+        let cur_idx = ring.segments.len() - 1
+        let seg_file = ring.segments[cur_idx].file.clone()
+        let fd = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(seg_file), std.sys.OpenHow.Append, BROKER_FILE_MODE)?
+        } catch {
+            err => fail io_err("ring.open_seg", err),
+        }
+        let werr: Option<ServerError> = try {
+            std.sys.Fs.write_all(fd, line.view_of())?
+            .None
+        } catch {
+            err => .Some(io_err("ring.write_seg", err)),
+        }
+        std.sys.Fs.close(move fd) ?? ()
+        if werr is .Some(err) {
+            fail err
+        }
+        ring.segments[cur_idx].last_seq = seq
+        ring.segments[cur_idx].bytes += line_bytes
+        ring.disk_bytes += line_bytes
+        if ring.cached_seg_file == seg_file {
+            ring.cached_seg_records.push(BrokerRecord { seq, json: json.clone(), size: json.len() + 16 })
+        }
+        true
+    } catch {
+        ServerError.Io { .. }
+        | ServerError.InvalidArg { .. }
+        | ServerError.Sqlite { .. }
+        | ServerError.Framing { .. }
+        | ServerError.Timeout { .. }
+        | ServerError.Cancelled { .. }
+        | ServerError.Process { .. }
+        | ServerError.Assertion { .. } => false,
+    }
+
+    if !wrote_ok {
+        // Disk write failure: drop stale disk segment metadata so `first_seq` cannot
+        // falsely advertise unpersisted holes after hot memory evicts.
+        ring.segments = []
+        ring.disk_bytes = 0
+        ring.cached_seg_file = ""
+        ring.cached_seg_records = []
+        ring.journal_ready = false
+        ring.first_seq = ring.memory_first_seq
+        return false
+    }
+
+    let dropped = false
+    while ring.disk_bytes > ring.max_disk_bytes && ring.segments.len() > 1 {
+        let oldest_file = ring.segments[0].file.clone()
+        let oldest_bytes = ring.segments[0].bytes
+        let next_segs: Vec<BrokerDiskSegment> = Vec.with_capacity(ring.segments.len() - 1)
+        for i in 1..ring.segments.len() {
+            next_segs.push(BrokerDiskSegment {
+                file: ring.segments[i].file.clone(),
+                first_seq: ring.segments[i].first_seq,
+                last_seq: ring.segments[i].last_seq,
+                bytes: ring.segments[i].bytes,
+            })
+        }
+        ring.segments = next_segs
+        if ring.disk_bytes >= oldest_bytes {
+            ring.disk_bytes -= oldest_bytes
+        } else {
+            ring.disk_bytes = 0
+        }
+        if ring.cached_seg_file == oldest_file {
+            ring.cached_seg_file = ""
+            ring.cached_seg_records = []
+        }
+        std.sys.Fs.remove(oldest_file) ?? ()
+        dropped = true
+    }
+    dropped
+}
+
+priv fn broker_recompute_first_seq(mut ring: BrokerRing) {
+    if ring.segments.len() == 0 {
+        ring.first_seq = ring.memory_first_seq
+    } else {
+        let oldest_disk = ring.segments[0].first_seq
+        ring.first_seq = if oldest_disk < ring.memory_first_seq { oldest_disk } else { ring.memory_first_seq }
+    }
+}
+
+/// Pushes a sequenced RawEvent JSON string into `ring`.
+/// Enforces `BROKER_RECORD_MAX` via `yuki/record-left-out` placeholder substitution, hot memory
+/// eviction, and segmented disk WAL persistence/rotation/eviction.
+pub fn BrokerRing.push(
+    mut ring: BrokerRing,
+    seq: i64,
+    record_json: str,
+) -> BrokerRingPushResult needs { std.sys.Fs } {
+    let json = record_json.clone()
+    let size = json.len() + 16
+    let left_out = false
+    let left_out_bytes: u64 = 0
+    let left_out_kind = ""
+
+    if size > BROKER_RECORD_MAX {
+        left_out = true
+        left_out_bytes = size
+        let (placeholder, orig_kind) = broker_left_out_json(json, seq, size)
+        json = placeholder
+        left_out_kind = orig_kind
+        size = json.len() + 16
+    }
+
+    ring.records.push(BrokerRecord { seq, json: json.clone(), size })
+    ring.mem_bytes += size
+    if ring.last_seq < 0 || seq > ring.last_seq {
+        if ring.last_seq < 0 {
+            ring.first_seq = seq
+            ring.memory_first_seq = seq
+        }
+        ring.last_seq = seq
+    }
+
+    let dropped_mem = false
+    while ring.mem_bytes > ring.max_mem_bytes && ring.len() > 1 {
+        let gone_seq = ring.records[ring.head].seq
+        let gone_size = ring.records[ring.head].size
+        ring.head += 1
+        if ring.mem_bytes >= gone_size {
+            ring.mem_bytes -= gone_size
+        } else {
+            ring.mem_bytes = 0
+        }
+        ring.memory_first_seq = gone_seq + 1
+        dropped_mem = true
+    }
+    broker_compact_ring(mut ring)
+
+    let evicted = match ring.journal_dir {
+        .None => {
+            if dropped_mem {
+                ring.first_seq = ring.memory_first_seq
+            }
+            dropped_mem
+        },
+        .Some(_) => {
+            let dropped_disk = broker_append_disk(mut ring, seq, json)
+            broker_recompute_first_seq(mut ring)
+            dropped_disk
+        },
+    }
+
+    BrokerRingPushResult {
+        evicted,
+        left_out,
+        left_out_bytes,
+        left_out_kind,
+    }
+}
+
+/// Returns true when every record strictly after `after_seq` is still retained (memory or disk).
+pub fn BrokerRing.has(ring: BrokerRing, after_seq: i64) -> bool {
+    ring.last_seq < 0 || after_seq + 1 >= ring.first_seq
+}
+
+priv fn broker_find_first_after_in_vec(
+    records: Vec<BrokerRecord>,
+    start: u64,
+    after_seq: i64,
+) -> Option<BrokerRecord> {
+    let low = start
+    let high = records.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if records[mid].seq <= after_seq {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low < records.len() {
+        .Some(BrokerRecord {
+            seq: records[low].seq,
+            json: records[low].json.clone(),
+            size: records[low].size,
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn broker_parse_record_seq(line: str) -> i64 {
+    let b = std.bytes.Bytes.with_capacity(line.len())
+    b.push_str(line)
+    try {
+        std.json.Cursor.new(b.view_of()).i64_or("seq", -1)?
+    } catch {
+        std.json.Bad { .. } => -1,
+    }
+}
+
+priv fn broker_load_segment(file: str) -> Vec<BrokerRecord> needs { std.sys.Fs } {
+    let out: Vec<BrokerRecord> = []
+    let text = try {
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return out,
+    }
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            if i > start {
+                let lb = std.bytes.Bytes.with_capacity(i - start)
+                for j in start..i {
+                    lb.push_byte(text.byte(j))
+                }
+                let line = lb.into_str_lossy()
+                let seq = broker_parse_record_seq(line)
+                if seq >= 0 {
+                    let sz = line.len() + 16
+                    out.push(BrokerRecord { seq, json: line, size: sz })
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        let lb = std.bytes.Bytes.with_capacity(text.len() - start)
+        for j in start..text.len() {
+            lb.push_byte(text.byte(j))
+        }
+        let line = lb.into_str_lossy()
+        let seq = broker_parse_record_seq(line)
+        if seq >= 0 {
+            let sz = line.len() + 16
+            out.push(BrokerRecord { seq, json: line, size: sz })
+        }
+    }
+    out
+}
+
+/// Returns the first retained record with `seq > after_seq`, consulting hot memory first and
+/// falling back to a cached binary-searched disk WAL segment when evicted from memory.
+pub fn BrokerRing.next(mut ring: BrokerRing, after_seq: i64) -> Option<BrokerRecord> needs { std.sys.Fs } {
+    if ring.last_seq < 0 || after_seq >= ring.last_seq {
+        return .None
+    }
+    if ring.len() > 0 && after_seq + 1 >= ring.memory_first_seq {
+        return broker_find_first_after_in_vec(ring.records, ring.head, after_seq)
+    }
+    if ring.journal_dir is .None || after_seq + 1 < ring.first_seq {
+        return .None
+    }
+    let seg_file_opt: Option<str> = .None
+    for i in 0..ring.segments.len() {
+        if ring.segments[i].last_seq > after_seq && ring.segments[i].first_seq <= ring.last_seq {
+            seg_file_opt = .Some(ring.segments[i].file.clone())
+            break
+        }
+    }
+    if seg_file_opt is .Some(seg_file) {
+        if ring.cached_seg_file != seg_file {
+            ring.cached_seg_records = broker_load_segment(seg_file)
+            ring.cached_seg_file = seg_file
+        }
+        if broker_find_first_after_in_vec(ring.cached_seg_records, 0, after_seq) is .Some(rec) {
+            return .Some(rec)
+        }
+    }
+    broker_find_first_after_in_vec(ring.records, ring.head, after_seq)
+}
+
+/// Returns every retained record in `seq` order (disk segments preceding hot memory, then hot memory).
+pub fn BrokerRing.all(ring: BrokerRing) -> Vec<BrokerRecord> needs { std.sys.Fs } {
+    let out: Vec<BrokerRecord> = []
+    for i in 0..ring.segments.len() {
+        if ring.segments[i].first_seq >= ring.memory_first_seq {
+            break
+        }
+        let recs = broker_load_segment(ring.segments[i].file)
+        for j in 0..recs.len() {
+            if recs[j].seq < ring.memory_first_seq {
+                out.push(BrokerRecord {
+                    seq: recs[j].seq,
+                    json: recs[j].json.clone(),
+                    size: recs[j].size,
+                })
+            }
+        }
+    }
+    for i in ring.head..ring.records.len() {
+        out.push(BrokerRecord {
+            seq: ring.records[i].seq,
+            json: ring.records[i].json.clone(),
+            size: ring.records[i].size,
+        })
+    }
+    out
+}
+
+/// Drops all memory buffers and removes this ring's private UUID journal directory from disk.
+pub fn BrokerRing.forget(mut ring: BrokerRing) needs { std.sys.Fs } {
+    ring.records = []
+    ring.head = 0
+    ring.mem_bytes = 0
+    ring.segments = []
+    ring.disk_bytes = 0
+    ring.cached_seg_file = ""
+    ring.cached_seg_records = []
+    if ring.journal_dir is .Some(dir) {
+        std.sys.Fs.remove_tree(dir) ?? ()
+        ring.journal_ready = false
+    }
+}
