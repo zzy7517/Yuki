@@ -236,3 +236,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 185  | 2026-12-30 | [SSH 并发部署失败后覆盖已生效的新版本](185-ssh-deployment-ownership.md)                                                                | Wave 6 验收       |
 | 186  | 2026-12-30 | [独立主机在依赖未完成或清理时启动任务](186-standalone-task-start.md)                                                                   | Wave 6 验收       |
 | 187  | 2026-12-30 | [独立主机静默丢弃授权与工具列表中的无效项](187-standalone-string-arrays.md)                                                            | Wave 6 验收       |
+| 188  | 2026-12-30 | [独立主机遗漏自动调度且可能串用计划结果](188-standalone-schedule-ownership.md)                                                         | Wave 6 验收       |

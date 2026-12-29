@@ -2,7 +2,7 @@
 
 ## 1. Architecture Summary
 
-`yuki-server host` converges the Yuki Host into a **single native Blood executable** (`native/server/dist/yuki-server`, **4.58 MiB / 4,804,952 bytes**, ELF `DT_NEEDED: [libc.so.6]` only) with **zero Node Host** and **zero `@botiverse/oar`**.
+`yuki-server host` converges the Yuki Host into a **single native Blood executable** (`native/server/dist/yuki-server`, **4,990,408 bytes at `d326a21b` on Linux x64**, ELF `DT_NEEDED: [libc.so.6]` only) with **zero Node Host** and **zero `@botiverse/oar`**.
 
 ### Single-Writer SQLite Ownership & Schema Purity
 
@@ -23,7 +23,7 @@ On graceful `SIGTERM`/`SIGINT`/`SIGHUP`, `host_boot.blood` closes client sockets
 
 ## 2. Honest `hello.ops` Inventory (ADR-0012)
 
-Every single op published in `hello.ops` (47 ops total) is **100% implemented in `host_api.blood` / `host_subsystems.blood` and verified by automated tests**. Zero stubbed or Node-only ops are advertised.
+The 47 entries below describe the advertised surface at `d326a21b`. An operation count measures discovery only. The [schedule contract](subsystems/schedules.md) covers local timers and transactional completion. Remote schedule operations require confirmation from the owning machine and remain unavailable on the standalone Host.
 
 | Subsystem                            | Published Ops (`hello.ops`)                                                                                                               | Backing Engine                                                                                                                                                                                      |
 | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -71,14 +71,14 @@ Measured on Linux x86_64 in isolated temporary directories (`--port 0`, loopback
 
 ### Summary Comparison (Median of 5 Runs)
 
-| Metric                                                   | Standalone Blood Host (`yuki-server host`) |            Node Host (`startHost()`) |              Improvement |
-| -------------------------------------------------------- | -----------------------------------------: | -----------------------------------: | -----------------------: |
-| **Cold startup** (fresh DB + 84 migrations -> `/up` 200) |                               **138.7 ms** | 1,935.9 ms _(first run: 4,972.5 ms)_ |         **14.0x faster** |
-| **Warm restart** (existing 84-migration DB -> `/up` 200) |                                **15.5 ms** |                           1,741.2 ms |        **112.6x faster** |
-| **Cold idle PSS** (`/proc/<pid>/smaps_rollup`)           |                  **7.65 MiB** (`7,836 kB`) |             202.3 MiB (`207,199 kB`) | **26.4x lower (-96.2%)** |
-| **Warm idle PSS** (`/proc/<pid>/smaps_rollup`)           |                  **6.83 MiB** (`6,998 kB`) |             203.3 MiB (`208,222 kB`) | **29.8x lower (-96.6%)** |
-| **Cold idle RSS** (`/proc/<pid>/smaps_rollup`)           |                  **9.28 MiB** (`9,504 kB`) |             228.5 MiB (`234,024 kB`) | **24.6x lower (-95.9%)** |
-| **Executable binary size & dynamic deps**                |      **4.58 MiB**, `DT_NEEDED=[libc.so.6]` |  Node runtime + `node_modules` + OAR |     Single native binary |
+| Metric                                                   |          Standalone Blood Host (`yuki-server host`) |            Node Host (`startHost()`) |              Improvement |
+| -------------------------------------------------------- | --------------------------------------------------: | -----------------------------------: | -----------------------: |
+| **Cold startup** (fresh DB + 84 migrations -> `/up` 200) |                                        **138.7 ms** | 1,935.9 ms _(first run: 4,972.5 ms)_ |         **14.0x faster** |
+| **Warm restart** (existing 84-migration DB -> `/up` 200) |                                         **15.5 ms** |                           1,741.2 ms |        **112.6x faster** |
+| **Cold idle PSS** (`/proc/<pid>/smaps_rollup`)           |                           **7.65 MiB** (`7,836 kB`) |             202.3 MiB (`207,199 kB`) | **26.4x lower (-96.2%)** |
+| **Warm idle PSS** (`/proc/<pid>/smaps_rollup`)           |                           **6.83 MiB** (`6,998 kB`) |             203.3 MiB (`208,222 kB`) | **29.8x lower (-96.6%)** |
+| **Cold idle RSS** (`/proc/<pid>/smaps_rollup`)           |                           **9.28 MiB** (`9,504 kB`) |             228.5 MiB (`234,024 kB`) | **24.6x lower (-95.9%)** |
+| **Executable binary size & dynamic deps**                | **4.76 MiB at `d326a21b`**, `DT_NEEDED=[libc.so.6]` |  Node runtime + `node_modules` + OAR |     Single native binary |
 
 ### Standalone Blood Host Memory Across Active Subsystems (`/proc/<pid>/smaps_rollup`)
 

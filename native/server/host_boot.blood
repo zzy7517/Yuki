@@ -1296,6 +1296,8 @@ pub fn host_boot_server(
         config.plugin_cmd,
         config.plugin_args,
     )
+    let next_schedule_poll = 0u64
+    let schedules_starting = true
     let conns: Map<i32, HostHttpConn> = Map.new()
     let next_conn_id: u64 = 1
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
@@ -1438,6 +1440,15 @@ pub fn host_boot_server(
             }
         }
 
+        if !stopping && now_ns >= next_schedule_poll {
+            let at = if schedules_starting { boot_now_ms } else { std.sys.Clock.wall().ns / 1_000_000i64 }
+            if (try host_api_tick_schedules(db, mut runtime, at, schedules_starting)) is .Err(err) {
+                std.sys.Stdio.eprintln("schedule tick: ${err.format()}")
+            }
+            schedules_starting = false
+            next_schedule_poll = now_ns + 1_000_000_000u64
+        }
+
         // Poll all live in-process Blood ACP sessions, PTY terminals, and async plugin invokes.
         if !stopping && runtime.has_active_sessions() {
             let acp_evs = host_api_poll_live_sessions(db, mut runtime)
@@ -1510,9 +1521,8 @@ pub fn host_boot_server(
 
     // Settle any in-flight schedule/task runs whose ACP children were just reaped on shutdown.
     let stop_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-    let _ = match try host_db_sweep_orphaned_runs(db, "host_shutdown", stop_now_ms) {
-        .Ok(_) => true,
-        .Err(_) => false,
+    if (try host_db_sweep_orphaned_runs(db, "host_shutdown", stop_now_ms)) is .Err(err) {
+        if commit_err.is_none() { commit_err = .Some(err) }
     }
 
     match move sig_watcher_opt {

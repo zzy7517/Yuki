@@ -262,6 +262,103 @@ pub fn sched_next_run_utc(cron: SchedCron, after_ms: i64, tz_offset_min: i32) ->
     .None
 }
 
+// Read the system TZif transition table without changing process-wide TZ (also
+// inherited by every spawned agent). Each segment reuses the fixed-offset cron
+// search. A rollback starts its next segment after the repeated local minutes.
+priv fn sched_be(bytes: [u8], pos: u64, width: u64) -> i64 {
+    let value: i64 = if bytes[pos] >= 128 { -1 } else { 0 }
+    for i in pos..(pos + width) {
+        value = value * 256 + bytes[i].to_i64()
+    }
+    value
+}
+
+pub fn sched_next_run_zoned(
+    cron: SchedCron, after_ms: i64, timezone: str,
+) -> Option<i64> needs { std.sys.Fs } fails { ServerError } {
+    if timezone == "UTC" || timezone == "Etc/UTC" || timezone == "GMT" {
+        return sched_next_run_utc(cron, after_ms, 0)
+    }
+    if timezone.is_empty() || timezone.starts_with("/") {
+        fail ServerError.InvalidArg { detail: "expected IANA timezone" }
+    }
+    for i in 0..timezone.len() {
+        let b = timezone.byte(i)
+        if !(b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9'
+            || b == '/' || b == '_' || b == '-' || b == '+') {
+            fail ServerError.InvalidArg { detail: "invalid timezone name" }
+        }
+    }
+    let raw = try {
+        std.sys.Fs.read("/usr/share/zoneinfo/$timezone")?
+    } catch {
+        _ => fail ServerError.InvalidArg { detail: "unknown timezone '$timezone'" },
+    }
+    let bytes = raw.slice(0, raw.len())
+    let base = 0u64
+    let width = 4u64
+    loop {
+        if base + 44 > bytes.len() || sched_be(bytes, base, 4) != 0x545a6966 {
+            fail ServerError.InvalidArg { detail: "invalid zoneinfo for '$timezone'" }
+        }
+        // The six counts at the end of each TZif header are big-endian.
+        let counts: Vec<u64> = []
+        for i in 0..6 {
+            let n = sched_be(bytes, base + 20 + i * 4, 4)
+            if n < 0 { fail ServerError.InvalidArg { detail: "invalid zoneinfo count" } }
+            counts.push(n.to_u64())
+        }
+        let n = counts[3]
+        let times = base + 44
+        let kinds = times + n * width
+        let offsets = kinds + n
+        let end = offsets + counts[4] * 6 + counts[5] + counts[2] * (width + 4) + counts[1] + counts[0]
+        if end > bytes.len() || counts[4] == 0 {
+            fail ServerError.InvalidArg { detail: "incomplete zoneinfo for '$timezone'" }
+        }
+        if width == 4 && bytes[4] != 0 {
+            base = end
+            width = 8
+            continue
+        }
+        let offset = sched_be(bytes, offsets, 4) / 60
+        let cursor = after_ms
+        for i in 0..n {
+            let kind = bytes[kinds + i].to_u64()
+            if kind >= counts[4] {
+                fail ServerError.InvalidArg { detail: "invalid zoneinfo type" }
+            }
+            let next_offset = sched_be(bytes, offsets + kind * 6, 4) / 60
+            let seconds = sched_be(bytes, times + i * width, width)
+            if seconds < -86400 && after_ms >= 0 {
+                offset = next_offset
+                continue
+            }
+            if seconds > 9223372036854775 { break }
+            let change = seconds * 1000
+            if change > cursor {
+                let .Some(candidate) = sched_next_run_utc(cron, cursor, offset.to_i32()) else { return .None }
+                if candidate < change { return .Some(candidate) }
+                cursor = change - 1
+            }
+            if next_offset < offset {
+                let repeated_end = change + (offset - next_offset) * SCHED_MINUTE_MS
+                if repeated_end > cursor { cursor = repeated_end - 1 }
+            }
+            offset = next_offset
+        }
+        // A POSIX footer with recurring rules needs more transition data.
+        if width == 8 {
+            for i in end..bytes.len() {
+                if bytes[i] == ',' {
+                    fail ServerError.InvalidArg { detail: "zoneinfo transitions exhausted for '$timezone'" }
+                }
+            }
+        }
+        return sched_next_run_utc(cron, cursor, offset.to_i32())
+    }
+}
+
 /// Exact minimum interval in wall-clock minutes between any two consecutive occurrences
 /// across a full 400-year Gregorian cycle (146,097 days), matching `minCronIntervalMinutes`
 /// in `packages/client-contracts/src/schedules.ts`. Returns `.None` for impossible dates (e.g. Feb 30).

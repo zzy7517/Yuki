@@ -306,6 +306,20 @@ test "postmortem 132: swarm trailing-slash symlink rollback, retire pruning, and
     assert swarm_verify_panel_op(reg, "sw_0000000009", "t-9", 0, 1) is .Rejected { .. }
 }
 
+test "zoned cron uses wall time and fires only once across a rollback" {
+    provide { std.sys.Host } {
+        let nine = sched_parse_cron("0 9 * * *")?
+        assert sched_next_run_zoned(nine, 1767225600000, "Asia/Shanghai")? == .Some(1767229200000)
+        let missing = sched_parse_cron("30 2 * * *")?
+        // New York skips 02:30 on March 8 and repeats 01:30 on November 1.
+        assert sched_next_run_zoned(missing, 1772946000000, "America/New_York")? == .Some(1773037800000)
+        let repeated = sched_parse_cron("30 1 * * *")?
+        assert sched_next_run_zoned(repeated, 1793511000000, "America/New_York")? == .Some(1793601000000)
+        assert sched_next_run_zoned(repeated, 1793512860000, "America/New_York")? == .Some(1793601000000)
+        assert (try sched_next_run_zoned(nine, 0, "../UTC")) is .Err(_)
+    }
+}
+
 test "schedules engine & ADR-0013: cron boundaries, overlap prevention, and remote guard refusals" {
     let bad_cron = try {
         let _ = sched_parse_cron("* * * *")?

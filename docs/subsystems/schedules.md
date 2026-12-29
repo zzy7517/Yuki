@@ -60,6 +60,14 @@ SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执�
 
 新版守护进程在运行占位写盘后，通过 `schedules.runUpdated` 向绑定的主机报告开始。重连时 `schedules.pullRuns` 也能返回运行中的占位。[主机](../../apps/host/src/schedules/remote.ts)核对计划、机器和执行时的项目目录，只在当前连接有效时将已核实的项目、执行者和启动时使用的账号计入[在途工作](../../apps/host/src/work-in-flight.ts)。结束回执或后续快照移除占用。远端撤销准备中的占位后，向所属主机发送 `schedules.runDiscarded`。主机按运行 ID 立即释放占用，并忽略同一轮拉取中该运行的旧状态。见[复盘 068](../../postmortem/068-ssh-schedule-discard.md)。运行中不写完成历史、不确认。缺少启动通知无法证明空闲。
 
+## 独立 Blood Host
+
+`yuki-server host` 的[事件循环](../../native/server/host_boot.blood)每秒检查本机到期计划，按到期顺序分配最多两个并发名额。启动时跳过离线期间错过的窗口。UTC 以外的时区读取系统 `/usr/share/zoneinfo` 的转换表。夏令时跳过不存在的时刻，重复小时只运行一次。表尾仍需季节性转换但无后续记录时返回错误。自动运行在[同一事务](../../native/server/host_db.blood)中写入占位并预留下次时间。手动触发不消耗自动运行次数。每次运行创建独立 ACP 会话，需要交互时结束并记录失败。
+
+[运行入口](../../native/server/host_api.blood)按计划区分幂等键，显式运行 ID 也必须属于目标计划。运行结果、会话与用量在同一事务提交后才发布完成事件。提交失败时仅重试数据库操作，不重复发送提示词。
+
+独立 Host 当前只执行自身创建的 `primary` 本机计划。显式项目目录必须属于该项目且位于本机。独立 Host 尚无远端计划变更确认通道，因此拒绝创建、执行、暂停或删除远端计划，启动和关机清理也跳过远端占位。原有 SSH 计划继续由上文的主机与远端守护进程管理。
+
 ## 同一 SSH 账号下的计划归属
 
 一个远端账号可以被多台主机使用。每个连接在首次调度操作前以 `schedules.bind` 绑定本机数据库中持久化的主机 UUID 和目标 SSH 机器 UUID。重连复用这组标识，两个主机或同一主机的两个目标登记互不清空对方的计划。它们仍共享远端 Unix 账号的权限，标识仅用来区分数据归属。
@@ -83,6 +91,8 @@ SSH 连接建立后，主机先绑定归属、拉取并确认已完成的回执�
 - 客户端仅在主机通过 `hello.ops` 声明 `schedules.*` 时显示导航与操作入口。
 
 ## 现有验证命令
+
+独立 Host 的到期执行、幂等归属、写入故障恢复、无头审批和远端拒绝由[原生集成测试](../../apps/host/test/blood-n7-full-host-e2e.test.ts)覆盖，随 `node scripts/native.mjs server:test` 运行。
 
 共享的触发、重启和清理规则由 `pnpm exec vitest run packages/runtimes/test/schedule-progress.test.ts packages/reposcan/test/schedule-worktree.test.ts` 验证。旧版及异常回执由 `pnpm exec vitest run packages/remote-protocol/test/schedule-run.test.ts` 验证。
 

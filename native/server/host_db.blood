@@ -2472,6 +2472,7 @@ pub fn host_db_has_entry(db: SqliteDb, sid: str, entry_id: str) -> bool needs { 
 pub fn host_db_commit_live_turn(
     db: SqliteDb,
     c: HostLiveTurnCommit,
+    schedule_run_id: Option<str>,
 ) -> HostTurnCommitResult needs { SqliteFfi } fails { ServerError } {
     db.with_transaction() {
         let sel = db.prepare(
@@ -2824,6 +2825,11 @@ pub fn host_db_commit_live_turn(
                     }
                 }
             }
+        }
+
+        if schedule_run_id is .Some(id) {
+            let status = if c.status == "completed" { "completed" } else { "failed" }
+            host_db_settle_schedule_run(db, id, status, .Some(c.assistant_text.clone()), c.error, c.at)?
         }
 
         HostTurnCommitResult {
@@ -3494,7 +3500,7 @@ pub fn host_db_pause_schedule(
     at: i64,
 ) -> Option<HostScheduleRow> needs { SqliteFfi } fails { ServerError } {
     let upd = db.prepare(
-        "UPDATE schedule SET status = 'paused', paused_at = ?1, updated_at = ?2 WHERE id = ?3;",
+        "UPDATE schedule SET status = 'paused', next_run_at = NULL, paused_at = ?1, updated_at = ?2 WHERE id = ?3;",
     )?
     defer upd.finalize_quiet()
     upd.bind_i64(1, at)?
@@ -3518,6 +3524,21 @@ pub fn host_db_delete_schedule(
     del.bind_text(1, schedule_id)?
     let _ = del.step()?
     true
+}
+
+/// Resolve a directory binding against the project and machine, never from the caller's label alone.
+pub fn host_db_schedule_directory(
+    db: SqliteDb, project: str, directory: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT d.path FROM project_directory p
+         JOIN directory d ON d.id=p.directory_id JOIN machine m ON m.id=d.machine_id
+         WHERE p.project_id=?1 AND d.id=?2 AND m.kind='primary';",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project)?
+    stmt.bind_text(2, directory)?
+    if stmt.step()? is .Row { .Some(stmt.column_text(0)?) } else { .None }
 }
 
 /// Reads a single `schedule_run` row by `run_id`.
@@ -3577,7 +3598,7 @@ pub fn host_db_count_completed_schedule_runs(
     schedule_id: str,
 ) -> i64 needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
-        "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ?1 AND status = 'completed';",
+        "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ?1 AND trigger = 'schedule' AND status != 'running';",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, schedule_id)?
@@ -3638,67 +3659,97 @@ pub fn host_db_create_schedule_run(
     }
 }
 
-/// Atomically settles a `schedule_run` and updates its parent `schedule` row's `last_run_at`,
-/// `next_run_at`, and `status` (honoring any concurrent pause/delete — never unpausing a paused schedule!).
-pub fn host_db_finish_schedule_run(
+/// Caller owns the transaction, including session entries and usage when a turn ran.
+priv fn host_db_settle_schedule_run(
     db: SqliteDb,
-    schedule_id: str,
     run_id: str,
-    run_status: str,
+    status: str,
     output: Option<str>,
-    error_msg: Option<str>,
-    next_status: Option<str>,
-    next_run_at: Option<i64>,
+    error: Option<str>,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let .Some(run) = host_db_get_schedule_run(db, run_id)? else {
+        fail ServerError.InvalidArg { detail: "unknown schedule run '$run_id'" }
+    }
+    if run.status != "running" {
+        fail ServerError.InvalidArg { detail: "schedule run '$run_id' already settled" }
+    }
+    let ru = db.prepare(
+        "UPDATE schedule_run SET status = ?1, finished_at = ?2, output = ?3, error = ?4 WHERE id = ?5;",
+    )?
+    defer ru.finalize_quiet()
+    ru.bind_text(1, status)?
+    ru.bind_i64(2, at)?
+    match output {
+        .Some(v) => ru.bind_text(3, v)?,
+        .None => ru.bind_null(3)?,
+    }
+    match error {
+        .Some(e) => ru.bind_text(4, e)?,
+        .None => ru.bind_null(4)?,
+    }
+    ru.bind_text(5, run_id)?
+    let _ = ru.step()?
+
+    // The next slot was reserved on claim. Manual runs never consume automatic quota.
+    let su = db.prepare(
+        "UPDATE schedule SET last_run_at = ?1, last_error = ?2, updated_at = ?1,
+          status = CASE WHEN status = 'active' AND max_runs <= ?3 THEN 'completed' ELSE status END,
+          next_run_at = CASE WHEN max_runs <= ?3 THEN NULL ELSE next_run_at END WHERE id = ?4;",
+    )?
+    defer su.finalize_quiet()
+    su.bind_i64(1, at)?
+    match error {
+        .Some(e) => su.bind_text(2, e)?,
+        .None => su.bind_null(2)?,
+    }
+    if run.trigger == "schedule" {
+        su.bind_i64(3, host_db_count_completed_schedule_runs(db, run.schedule_id)?)?
+    } else {
+        su.bind_null(3)?
+    }
+    su.bind_text(4, run.schedule_id)?
+    let _ = su.step()?
+}
+
+pub fn host_db_fail_schedule_run(
+    db: SqliteDb,
+    run_id: str,
+    reason: str,
     at: i64,
 ) needs { SqliteFfi } fails { ServerError } {
     db.with_transaction() {
-        let ru = db.prepare(
-            "UPDATE schedule_run SET status = ?1, finished_at = ?2, output = ?3, error = ?4
-             WHERE id = ?5 AND schedule_id = ?6;",
-        )?
-        defer ru.finalize_quiet()
-        ru.bind_text(1, run_status)?
-        ru.bind_i64(2, at)?
-        match output {
-            .Some(v) => ru.bind_text(3, v)?,
-            .None => ru.bind_null(3)?,
-        }
-        match error_msg {
-            .Some(e) => ru.bind_text(4, e)?,
-            .None => ru.bind_null(4)?,
-        }
-        ru.bind_text(5, run_id)?
-        ru.bind_text(6, schedule_id)?
-        let _ = ru.step()?
-
-        // Only advance `status` / `next_run_at` if the schedule still exists and is still `'active'`.
-        let su = db.prepare(
-            "UPDATE schedule
-             SET last_run_at = ?1,
-                 last_error = ?2,
-                 status = CASE WHEN status = 'active' AND ?3 IS NOT NULL THEN ?3 ELSE status END,
-                 next_run_at = CASE WHEN status = 'active' THEN ?4 ELSE next_run_at END,
-                 updated_at = ?5
-             WHERE id = ?6;",
-        )?
-        defer su.finalize_quiet()
-        su.bind_i64(1, at)?
-        match error_msg {
-            .Some(e) => su.bind_text(2, e)?,
-            .None => su.bind_null(2)?,
-        }
-        match next_status {
-            .Some(ns) => su.bind_text(3, ns)?,
-            .None => su.bind_null(3)?,
-        }
-        match next_run_at {
-            .Some(nt) => su.bind_i64(4, nt)?,
-            .None => su.bind_null(4)?,
-        }
-        su.bind_i64(5, at)?
-        su.bind_text(6, schedule_id)?
-        let _ = su.step()?
+        host_db_settle_schedule_run(db, run_id, "failed", .None, .Some(reason.clone()), at)?
     }?
+}
+
+pub fn host_db_advance_schedule(db: SqliteDb, id: str, next: Option<i64>) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE schedule SET next_run_at = ?1, status = CASE WHEN ?1 IS NULL THEN 'completed' ELSE 'active' END
+         WHERE id = ?2 AND status = 'active' AND machine_id = 'primary';",
+    )?
+    defer stmt.finalize_quiet()
+    match next {
+        .Some(t) => stmt.bind_i64(1, t)?,
+        .None => stmt.bind_null(1)?,
+    }
+    stmt.bind_text(2, id)?
+    let _ = stmt.step()?
+}
+
+/// Local slots only. A remote daemon remains authoritative while disconnected.
+pub fn host_db_due_schedules(db: SqliteDb, at: i64, startup: bool) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id FROM schedule WHERE machine_id = 'primary' AND status = 'active' AND (?2 OR next_run_at <= ?1)
+         AND NOT EXISTS (SELECT 1 FROM schedule_run WHERE schedule_id = schedule.id AND status = 'running')
+         ORDER BY next_run_at, created_at, id;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, at)?
+    stmt.bind_i64(2, if startup { 1 } else { 0 })?
+    let out: Vec<str> = []
+    while stmt.step()? is .Row { out.push(stmt.column_text(0)?) }
+    out
 }
 
 /// Sweeps any orphaned `'running'` `schedule_run` and `'running'`/`'starting'` `task_run` rows
@@ -3712,7 +3763,7 @@ pub fn host_db_sweep_orphaned_runs(
     db.with_transaction() {
         let su = db.prepare(
             "UPDATE schedule_run SET status = 'failed', finished_at = ?1, error = COALESCE(error, ?2)
-             WHERE status = 'running';",
+             WHERE status = 'running' AND schedule_id IN (SELECT id FROM schedule WHERE machine_id = 'primary');",
         )?
         defer su.finalize_quiet()
         su.bind_i64(1, at)?
@@ -3727,5 +3778,16 @@ pub fn host_db_sweep_orphaned_runs(
         tu.bind_i64(1, at)?
         tu.bind_text(2, reason)?
         let _ = tu.step()?
+    }?
+}
+
+pub fn host_db_claim_schedule_run(
+    db: SqliteDb, inp: HostCreateScheduleRunInput, next: Option<i64>,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let _ = host_db_create_schedule_run(db, inp)?
+        if inp.trigger == "schedule" {
+            host_db_advance_schedule(db, inp.schedule_id, next)?
+        }
     }?
 }

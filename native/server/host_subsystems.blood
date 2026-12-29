@@ -829,12 +829,17 @@ pub fn host_subsystems_encode_schedule(s: HostScheduleRow, runs: Vec<HostSchedul
     out.into_str_lossy()
 }
 
+pub fn host_schedule_next(expr: str, timezone: str, after_ms: i64) -> Option<i64> needs { std.sys.Fs } fails { ServerError } {
+    let cron = sched_parse_cron(expr)?
+    sched_next_run_zoned(cron, after_ms, timezone)?
+}
+
 priv fn subs_handle_schedules_create(
     db: SqliteDb,
     mut subs: HostSubsystemsState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let id = acp_json_opt_str(doc, "id") ?? subs_next_id(mut subs, "sched", now_ms)
     let name = acp_json_opt_str(doc, "name") ?? ""
     let prompt = acp_json_opt_str(doc, "prompt") ?? ""
@@ -851,11 +856,24 @@ priv fn subs_handle_schedules_create(
     if name.is_empty() || prompt.is_empty() || cron_expr.is_empty() {
         return .Err { message: "schedules.create requires name, prompt, and cron", problem_code: .Some("invalid_args") }
     }
-    let parsed_cron = match try sched_parse_cron(cron_expr) {
-        .Ok(c) => c,
+    if machine_id != "primary" {
+        return .Err { message: "remote schedule requires a verified machine connection", problem_code: .Some("remote_offline") }
+    }
+    if directory_id != "dir-default" {
+        match try host_db_schedule_directory(db, project_id, directory_id) {
+            .Ok(.Some(_)) => (),
+            .Ok(.None) => return .Err { message: "schedule requires a local project directory", problem_code: .Some("directory_unavailable") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+    if id.is_empty() || (max_runs is .Some(limit) && limit <= 0) {
+        return .Err { message: "invalid schedule id or maxRuns", problem_code: .Some("invalid_args") }
+    }
+    let next_run_at: Option<i64> = match try host_schedule_next(cron_expr, timezone, now_ms) {
+        .Ok(.Some(t)) => .Some(t),
+        .Ok(.None) => return .Err { message: "schedule has no future occurrence", problem_code: .Some("invalid_cron") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_cron") },
     }
-    let next_run_at = sched_next_run_utc(parsed_cron, now_ms, 0i32)
 
     let row = match try host_db_create_schedule(
         db,
@@ -905,14 +923,29 @@ priv fn subs_handle_schedules_list(db: SqliteDb) -> HostApiCallResult needs { Sq
     .Ok { result_json: out.into_str_lossy(), events: [] }
 }
 
+priv fn subs_schedule_change_id(
+    db: SqliteDb, doc: std.json.Cursor,
+) -> Result<str, HostApiCallResult> needs { SqliteFfi } {
+    let id = acp_json_opt_str(doc, "scheduleId") ?? acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() {
+        return .Err(.Err { message: "schedule id required", problem_code: .Some("invalid_args") })
+    }
+    match try host_db_get_schedule(db, id) {
+        .Ok(.Some(row)) if row.machine_id == "primary" => .Ok(id),
+        .Ok(.Some(_)) => .Err(.Err { message: "remote schedule requires a verified machine connection", problem_code: .Some("remote_offline") }),
+        .Ok(.None) => .Err(.Err { message: "schedule '$id' not found", problem_code: .Some("not_found") }),
+        .Err(err) => .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+}
+
 priv fn subs_handle_schedules_pause(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
-    let sid = acp_json_opt_str(doc, "scheduleId") ?? ""
-    if sid.is_empty() {
-        return .Err { message: "schedules.pause requires scheduleId", problem_code: .Some("invalid_args") }
+    let sid = match subs_schedule_change_id(db, doc) {
+        .Ok(id) => id,
+        .Err(err) => return err,
     }
     let row_opt = match try host_db_pause_schedule(db, sid, now_ms) {
         .Ok(r) => r,
@@ -930,7 +963,8 @@ priv fn subs_handle_schedules_pause(
         HostWireOutboundEvent { target: "schedules", name: "schedule:paused", data_json: json.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "schedules.$sid", name: "schedule:paused", data_json: json.clone(), at_ms: now_ms },
     ]
-    .Ok { result_json: json, events: move evs }
+    let result = if acp_json_opt_str(doc, "scheduleId").is_some() { json } else { "{\"schedule\":$json}" }
+    .Ok { result_json: result, events: move evs }
 }
 
 priv fn subs_handle_schedules_delete(
@@ -938,9 +972,14 @@ priv fn subs_handle_schedules_delete(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
-    let sid = acp_json_opt_str(doc, "scheduleId") ?? ""
-    if sid.is_empty() {
-        return .Err { message: "schedules.delete requires scheduleId", problem_code: .Some("invalid_args") }
+    let sid = match subs_schedule_change_id(db, doc) {
+        .Ok(id) => id,
+        .Err(err) => return err,
+    }
+    match try host_db_has_running_schedule_run(db, sid) {
+        .Ok(true) => return .Err { message: "schedule '$sid' is running", problem_code: .Some("schedule_busy") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        .Ok(false) => (),
     }
     let deleted = match try host_db_delete_schedule(db, sid) {
         .Ok(v) => v,

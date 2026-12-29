@@ -819,7 +819,7 @@ describe.skipIf(process.platform === "win32")(
         ok: true,
         result: {
           scheduleId: "sched-nightly",
-          scheduleRunId: "srun-sched-nightly-slot-001",
+          scheduleRunId: "srun-key-13-sched-nightly-slot-001",
           deduplicated: false,
         },
       });
@@ -833,7 +833,7 @@ describe.skipIf(process.platform === "win32")(
       );
       expect(recordField(schDoneEv, "data")).toMatchObject({
         scheduleId: "sched-nightly",
-        scheduleRunId: "srun-sched-nightly-slot-001",
+        scheduleRunId: "srun-key-13-sched-nightly-slot-001",
         status: "completed",
       });
       expect(stringField(recordField(schDoneEv, "data"), "text")).toContain(
@@ -850,7 +850,7 @@ describe.skipIf(process.platform === "win32")(
         ok: true,
         result: {
           deduplicated: true,
-          scheduleRunId: "srun-sched-nightly-slot-001",
+          scheduleRunId: "srun-key-13-sched-nightly-slot-001",
           status: "completed",
         },
       });
@@ -1346,6 +1346,150 @@ describe.skipIf(process.platform === "win32")(
         db.close();
       }
     }, 45_000);
+
+    test("standalone schedules scope retries, commit atomically and fire due slots unattended", async () => {
+      const dataDir = makeTempDir("yuki-schedule-");
+      const authToken = "offline-schedules";
+      const host = await bootFullBloodHost({
+        dataDir,
+        readyFile: `${dataDir}/ready.json`,
+        authToken,
+      });
+      const client = await FullHostWireClient.connect(
+        `ws://127.0.0.1:${String(host.port)}/ws`,
+        authToken,
+      );
+      await client.hello();
+      client.subscribe("schedules");
+      const db = openDatabase(`${dataDir}/yuki.sqlite`);
+      const create = async (id: string, prompt: string) => {
+        await client.callOk("projects", "create", { id, name: id });
+        await client.callOk("schedules", "create", {
+          id,
+          projectId: id,
+          name: id,
+          prompt,
+          cron: "0 0 1 1 *",
+          maxRuns: 1,
+        });
+      };
+      const completion = async (id: string, mark: number) =>
+        recordField(
+          await client.waitForFrame(
+            (f) =>
+              f.target === "schedules" &&
+              f.name === "schedule:run_completed" &&
+              isRecord(f.data) &&
+              f.data.scheduleId === id,
+            5000,
+            mark,
+          ),
+          "data",
+        );
+      try {
+        await create("x-y", "delayed-turn:10:15:5:first");
+        await create("x", "delayed-turn:10:15:5:second");
+        const mark = client.frames.length;
+        await client.callOk("schedules", "trigger", {
+          id: "x-y",
+          idempotencyKey: "z",
+        });
+        const first = await completion("x-y", mark);
+        expect(
+          await client.call("schedules", "trigger", {
+            id: "x",
+            runId: first.scheduleRunId,
+          }),
+        ).toMatchObject({ ok: false, problem: { code: "run_conflict" } });
+        await client.callOk("schedules", "trigger", {
+          id: "x",
+          idempotencyKey: "y-z",
+        });
+        const second = await completion("x", mark);
+        expect(second.text).toContain("second");
+
+        db.exec(
+          `CREATE TRIGGER fail_finish BEFORE UPDATE OF status ON schedule_run BEGIN SELECT RAISE(ABORT, 'rollback'); END;`,
+        );
+        const retryMark = client.frames.length;
+        const retry = recordField(
+          await client.callOk("schedules", "trigger", {
+            id: "x",
+            prompt: "delayed-turn:250:50:10:retry",
+          }),
+          "result",
+        );
+        expect(retry.sessionId).not.toBe(second.sessionId);
+        client.subscribe(`sessions.${stringField(retry, "sessionId")}`);
+        await client.waitForFrame(
+          (f) =>
+            f.name === "chat:turn_ended" &&
+            isRecord(f.data) &&
+            f.data.committed === false,
+          5000,
+          retryMark,
+        );
+        expect(
+          client.frames
+            .slice(retryMark)
+            .some((f) => f.name === "schedule:run_completed"),
+        ).toBe(false);
+        expect(
+          db
+            .prepare("SELECT status FROM schedule_run WHERE id=?")
+            .get(stringField(retry, "scheduleRunId")),
+        ).toMatchObject({ status: "running" });
+        db.exec("DROP TRIGGER fail_finish");
+        expect(await completion("x", retryMark)).toMatchObject({
+          scheduleRunId: retry.scheduleRunId,
+        });
+        expect(
+          db.prepare("SELECT status FROM schedule WHERE id='x'").get(),
+        ).toMatchObject({ status: "active" });
+
+        const tickMark = client.frames.length;
+        db.exec("UPDATE schedule SET next_run_at=1 WHERE id='x'");
+        expect(await completion("x", tickMark)).toMatchObject({
+          status: "completed",
+        });
+        expect(
+          db.prepare("SELECT status FROM schedule WHERE id='x'").get(),
+        ).toMatchObject({ status: "completed" });
+        expect(
+          db
+            .prepare(
+              "SELECT trigger, scheduled_for FROM schedule_run WHERE trigger='schedule'",
+            )
+            .all(),
+        ).toEqual([{ trigger: "schedule", scheduled_for: 1 }]);
+
+        await create("approval", "create-file:never.txt");
+        const headless = client.frames.length;
+        await client.callOk("schedules", "trigger", { id: "approval" });
+        expect(await completion("approval", headless)).toMatchObject({
+          status: "failed",
+        });
+        expect(existsSync(`${dataDir}/never.txt`)).toBe(false);
+
+        db.exec("UPDATE schedule SET machine_id='ssh-offline' WHERE id='x-y'");
+        for (const action of ["trigger", "pause", "delete"]) {
+          expect(
+            await client.call("schedules", action, { id: "x-y" }),
+          ).toMatchObject({ ok: false, problem: { code: "remote_offline" } });
+        }
+        expect(
+          await client.callOk("schedules", "pause", { id: "approval" }),
+        ).toMatchObject({
+          result: { schedule: { id: "approval", status: "paused" } },
+        });
+        await client.callOk("schedules", "delete", { id: "approval" });
+      } finally {
+        db.close();
+        await client.close();
+        host.child.kill("SIGTERM");
+        await host.exited;
+      }
+    }, 20_000);
 
     test("Adversarial hardening (#503): timeoutMs overflow, folderName traversal, async non-blocking slow plugin, PTY caps & u64 truncation, schedule cancel/SIGTERM recovery, repeat manual triggers", async () => {
       expect(existsSync(bloodServerBin)).toBe(true);
