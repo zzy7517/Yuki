@@ -950,4 +950,151 @@ describe("shallow history, hidden untracked files, and missing-ownership retenti
     });
     expect(readFileSync(hiddenDraft, "utf8")).toBe("secret draft\n");
   });
+
+  it("keeps a protected ignored file created after inspectWorktree and after status check when keepIgnoredFiles is true", async () => {
+    const { project, work } = projectWithWorktree(scratch());
+    const runner = runnerOf("host");
+    const input = { projectPath: project, path: work };
+
+    // Initial safety inspection passes with no at-risk ignored files.
+    const initial = await inspectWorktree(runner, input);
+    expect(initial.changed).toEqual({ staged: 0, unstaged: 0, untracked: 0 });
+    expect(initial.atRisk).toEqual({
+      count: 0,
+      samplePaths: [],
+      complete: true,
+    });
+    expect(keptForIgnoredFiles(initial.atRisk)).toBe(false);
+
+    // An ignored .env.local is created right before deletion.
+    const envLocal = join(work, ".env.local");
+    writeFileSync(envLocal, "API_SECRET=keep-me\n");
+
+    expect(
+      await takeAwayWorktree(runner, { ...input, keepIgnoredFiles: true }),
+    ).toEqual({
+      result: "kept",
+      why: "ignored-files",
+    });
+    expect(existsSync(work)).toBe(true);
+    expect(readFileSync(envLocal, "utf8")).toBe("API_SECRET=keep-me\n");
+
+    // discardChanges does not bypass keepIgnoredFiles protection.
+    expect(
+      await takeAwayWorktree(runner, {
+        ...input,
+        discardChanges: true,
+        keepIgnoredFiles: true,
+      }),
+    ).toEqual({
+      result: "kept",
+      why: "ignored-files",
+    });
+    expect(existsSync(work)).toBe(true);
+    expect(readFileSync(envLocal, "utf8")).toBe("API_SECRET=keep-me\n");
+
+    // Also catches an ignored file created right after the pre-delete status check.
+    rmSync(envLocal);
+    const lateEnvRunner: GitRunner = {
+      ...runner,
+      async ask(args, cwd, what) {
+        const reply = await runner.ask(args, cwd, what);
+        if (args.includes("status")) {
+          writeFileSync(envLocal, "LATE_SECRET=keep-me-too\n");
+        }
+        return reply;
+      },
+    };
+    expect(
+      await takeAwayWorktree(lateEnvRunner, {
+        ...input,
+        keepIgnoredFiles: true,
+      }),
+    ).toEqual({
+      result: "kept",
+      why: "ignored-files",
+    });
+    expect(existsSync(work)).toBe(true);
+    expect(readFileSync(envLocal, "utf8")).toBe("LATE_SECRET=keep-me-too\n");
+
+    // Once the project checkout holds an identical copy, removal is safe even with keepIgnoredFiles.
+    writeFileSync(join(project, ".env.local"), "LATE_SECRET=keep-me-too\n");
+    expect(
+      await takeAwayWorktree(runner, { ...input, keepIgnoredFiles: true }),
+    ).toEqual({
+      result: "removed",
+      branch: "none",
+    });
+    expect(existsSync(work)).toBe(false);
+  });
+
+  it("keeps the worktree when keepIgnoredFiles is true and ignored-file inspection is incomplete or fails", async () => {
+    const { project, work } = projectWithWorktree(scratch());
+    const runner = runnerOf("host");
+    const input = { projectPath: project, path: work, keepIgnoredFiles: true };
+
+    // Case 1: git ls-files for ignored entries fails/times out -> complete: false -> kept.
+    const failingLsFiles: GitRunner = {
+      ...runner,
+      async ask(args, cwd, what) {
+        if (args.includes("ls-files") && args.includes("--ignored")) {
+          return {
+            ok: false,
+            why: "timeout",
+            said: "ls-files timed out",
+          };
+        }
+        return runner.ask(args, cwd, what);
+      },
+    };
+    expect(await takeAwayWorktree(failingLsFiles, input)).toEqual({
+      result: "kept",
+      why: "ignored-files",
+    });
+    expect(existsSync(work)).toBe(true);
+
+    // Case 2: unexpected error thrown while scanning ignored files -> conservatively kept.
+    const throwingLsFiles: GitRunner = {
+      ...runner,
+      async ask(args, cwd, what) {
+        if (args.includes("ls-files") && args.includes("--ignored")) {
+          throw new Error("synthetic ls-files failure");
+        }
+        return runner.ask(args, cwd, what);
+      },
+    };
+    expect(await takeAwayWorktree(throwingLsFiles, input)).toEqual({
+      result: "kept",
+      why: "ignored-files",
+    });
+    expect(existsSync(work)).toBe(true);
+
+    // Case 3: real filesystem scan exceeds MAX_FILE (4 MiB) -> count: 0, complete: false -> kept.
+    const huge = Buffer.alloc(4 * 1024 * 1024 + 1, 0x41);
+    writeFileSync(join(project, ".env.huge"), huge);
+    writeFileSync(join(work, ".env.huge"), huge);
+    const facts = await inspectWorktree(runner, {
+      projectPath: project,
+      path: work,
+    });
+    expect(facts.atRisk).toEqual({
+      count: 0,
+      samplePaths: [],
+      complete: false,
+    });
+    expect(await takeAwayWorktree(runner, input)).toEqual({
+      result: "kept",
+      why: "ignored-files",
+    });
+    expect(existsSync(work)).toBe(true);
+
+    // Default keepIgnoredFiles (omitted / false) preserves backward-compatible removal.
+    expect(
+      await takeAwayWorktree(runner, { projectPath: project, path: work }),
+    ).toEqual({
+      result: "removed",
+      branch: "none",
+    });
+    expect(existsSync(work)).toBe(false);
+  });
 });

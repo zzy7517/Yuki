@@ -474,4 +474,18 @@ describe("embedded browser remote protocol", () => {
     expect(stateNotif.state.control).toBe("agent");
     expect(closedNotif.reason).toBe("idle_timeout");
   });
+
+  it("exposes keepIgnoredFiles and ignored-files keep reason on worktree.remove", () => {
+    const params: ParamsOf<"worktree.remove"> = {
+      path: "/tmp/worktrees/task-1",
+      projectPath: "/tmp/project",
+      keepIgnoredFiles: true,
+    };
+    const reply: ReplyOf<"worktree.remove"> = {
+      result: "kept",
+      why: "ignored-files",
+    };
+    expect(params.keepIgnoredFiles).toBe(true);
+    expect(reply).toEqual({ result: "kept", why: "ignored-files" });
+  });
 });

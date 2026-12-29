@@ -139,6 +139,11 @@ export interface TakingInput {
    * delete (`-d`), so a branch that is not merged, or that another worktree is on, is kept.
    */
   readonly deleteBranch?: boolean | undefined;
+  /**
+   * Refuse removal when ignored files at risk exist or the ignored-file scan cannot confirm safety.
+   * Defaults to `false` for backward compatibility.
+   */
+  readonly keepIgnoredFiles?: boolean | undefined;
 }
 
 /** What became of taking a worktree away. A question git did not answer is thrown (`WorktreeFailure`). */
@@ -148,5 +153,5 @@ export type WorktreeTaking =
       /** The branch went with it, was kept (git's own refusal: not merged, or another worktree's), or was not asked for. */
       readonly branch: "deleted" | "kept" | "none";
     }
-  | { readonly result: "kept"; readonly why: "uncommitted" }
+  | { readonly result: "kept"; readonly why: "uncommitted" | "ignored-files" }
   | { readonly result: "absent" };

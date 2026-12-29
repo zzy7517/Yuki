@@ -507,6 +507,8 @@ export interface Methods extends BrowserMethods {
       readonly result: WorktreeRemoval;
       /** A requested deletion with no usable branch or checkout returns "none". */
       readonly branch?: "deleted" | "kept" | "none";
+      /** Why a kept worktree stayed; omitted for uncommitted to stay backward-compatible. */
+      readonly why?: "uncommitted" | "ignored-files";
     },
     typeof ErrorCode.runtime_error
   >;
@@ -1239,6 +1241,7 @@ export type WorktreeTaking = {
   readonly base?: string;
   readonly discardChanges?: boolean;
   readonly deleteBranch?: boolean;
+  readonly keepIgnoredFiles?: boolean;
   readonly root?: string;
 };
 

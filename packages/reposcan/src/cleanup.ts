@@ -49,7 +49,12 @@ import { taskNumberIn } from "./branches";
 import { CLEANUP_STATUS_ARGS, cleanupBaseRef } from "./git";
 import { failed, taskBranchExists } from "./worktree-git";
 import { isDirectory } from "./worktree";
-import { atRiskFiles, type AtRiskFiles, type Ask } from "./ignored-files";
+import {
+  atRiskFiles,
+  keptForIgnoredFiles,
+  type AtRiskFiles,
+  type Ask,
+} from "./ignored-files";
 import type { GitRunner, TakingInput, WorktreeTaking } from "./worktree-types";
 
 export {
@@ -425,14 +430,19 @@ async function branchCheckedOutElsewhere(
 
 /**
  * Take a worktree away, as `TakingInput` asks: one with work not committed goes only when the
- * caller says to discard it, and the branch stays unless the caller asks for it and it has landed.
- * Nothing else is forced: git's own refusal (a locked worktree, a submodule) is the failure.
+ * caller says to discard it, one protected by `keepIgnoredFiles` stays when ignored files at risk
+ * exist or cannot be confirmed safe, and the branch stays unless the caller asks for it and it has
+ * landed. Nothing else is forced: git's own refusal (a locked worktree, a submodule) is the
+ * failure.
  */
 export async function takeAwayWorktree(
   runner: GitRunner,
   input: TakingInput,
 ): Promise<WorktreeTaking> {
   if (await isBrokenMount(input.path)) {
+    if (input.discardChanges === true && input.keepIgnoredFiles === true) {
+      return { result: "kept", why: "ignored-files" };
+    }
     const layer = await takeLayer(runner, input);
     if (layer) {
       return layer;
@@ -460,6 +470,24 @@ export async function takeAwayWorktree(
   const status = await ask(CLEANUP_STATUS_ARGS, input.path);
   if (status.trim() !== "" && input.discardChanges !== true) {
     return { result: "kept", why: "uncommitted" };
+  }
+  if (input.keepIgnoredFiles === true) {
+    const askIgnored: Ask = async (args, cwd, what) => {
+      const answer = await runner.ask(args, cwd, what);
+      return answer.ok ? answer.stdout : null;
+    };
+    try {
+      const atRisk = await atRiskFiles(
+        runner,
+        { path: input.path, checkout },
+        askIgnored,
+      );
+      if (keptForIgnoredFiles(atRisk)) {
+        return { result: "kept", why: "ignored-files" };
+      }
+    } catch {
+      return { result: "kept", why: "ignored-files" };
+    }
   }
   const layer = await takeLayer(runner, input);
   if (layer) {
