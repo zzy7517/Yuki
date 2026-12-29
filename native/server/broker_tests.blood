@@ -1371,7 +1371,7 @@ test "broker ACP session.acpEnvV1 gates profile env and verified Leader enforcem
         let env_script = "while IFS= read -r line; do case \"$$line\" in *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false}}}\\n' ;; *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"env-%s\"}}\\n' \"$$YUKI_PROFILE_MARKER\" ;; esac; done"
         let env_script_j = std.json.encode<str>(env_script)
 
-        // 2. Unverified profile & restricted requests MUST still be rejected fail-closed!
+        // 2. Unverified profile & restricted requests + malformed/dangerous envPairs MUST fail closed (-32008)!
         test_dispatch_with_drivers(
             mut state,
             mut drivers,
@@ -1384,11 +1384,42 @@ test "broker ACP session.acpEnvV1 gates profile env and verified Leader enforcem
             72,
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-bad2\",\"runtimeId\":\"acp\",\"options\":{\"cwd\":$cwd_j,\"restricted\":true,\"acpCommand\":\"/bin/sh\",\"acpArgs\":[\"-c\",$env_script_j]}}}",
         )
+        test_dispatch_with_drivers(
+            mut state,
+            mut drivers,
+            72,
+            "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-bad3\",\"runtimeId\":\"acp\",\"options\":{\"cwd\":$cwd_j,\"acpCommand\":\"/bin/sh\",\"acpArgs\":[\"-c\",$env_script_j]},\"blood\":{\"envPairs\":[\"LD_PRELOAD=/tmp/evil.so\",\"YUKI_OK=1\"]}}}",
+        )
+        test_dispatch_with_drivers(
+            mut state,
+            mut drivers,
+            72,
+            "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-bad4\",\"runtimeId\":\"acp\",\"options\":{\"cwd\":$cwd_j,\"acpCommand\":\"/bin/sh\",\"acpArgs\":[\"-c\",$env_script_j]},\"blood\":{\"envPairs\":[123,\"YUKI_OK=1\"]}}}",
+        )
+        test_dispatch_with_drivers(
+            mut state,
+            mut drivers,
+            72,
+            "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-bad5\",\"runtimeId\":\"acp\",\"options\":{\"cwd\":$cwd_j,\"acpCommand\":\"/bin/sh\",\"acpArgs\":[\"-c\",$env_script_j]},\"blood\":{\"envPairs\":\"not-an-array\"}}}",
+        )
+        test_dispatch_with_drivers(
+            mut state,
+            mut drivers,
+            72,
+            "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-bad6\",\"runtimeId\":\"acp\",\"options\":{\"cwd\":$cwd_j,\"acpCommand\":\"/bin/sh\",\"acpArgs\":[\"-c\",$env_script_j]},\"blood\":{\"hasProfileEnv\":true,\"envPairs\":[]}}}",
+        )
+        test_dispatch_with_drivers(
+            mut state,
+            mut drivers,
+            72,
+            "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-bad7\",\"runtimeId\":\"acp\",\"options\":{\"cwd\":$cwd_j,\"acpCommand\":\"/bin/sh\",\"acpArgs\":[\"-c\",$env_script_j]},\"blood\":{\"envPairs\":[\"YUKI_OK=a\\u0000b\"]}}}",
+        )
         if state.clients.remove(72) is .Some(c) {
             let frames = test_drain_outbox_safe(mut c)
-            assert frames.len() == 2
-            assert test_frame_has_error_code(frames[0], BROKER_ERR_BAD_REQUEST)
-            assert test_frame_has_error_code(frames[1], BROKER_ERR_BAD_REQUEST)
+            assert frames.len() == 7
+            for fi in 0..7 {
+                assert test_frame_has_error_code(frames[fi], BROKER_ERR_BAD_REQUEST)
+            }
             state.clients.insert(72, move c)
         }
 

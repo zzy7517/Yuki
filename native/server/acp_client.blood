@@ -81,6 +81,11 @@ priv fn acp_reply_unhandled_request(mut child: std.sys.IoChild, id_raw: str, met
     let _ = acp_try_write_line(mut child, reply)
 }
 
+priv const ACP_MAX_EARLY_NOTIFICATIONS: u64 = 256
+priv const ACP_MAX_EARLY_BYTES: u64 = 262_144
+priv const ACP_OPEN_MAX_READS_PER_TICK: u64 = 2
+priv const ACP_OPEN_MAX_FRAMES_PER_TICK: u64 = 32
+
 /// Result of one non-blocking handshake step on an in-flight `AcpOpening`.
 pub enum AcpOpenStep {
     Pending { opening: AcpOpening }
@@ -100,6 +105,7 @@ pub struct AcpOpening {
     priv stderr_buf: AcpRedactedStderr
     priv req: DriverOpenRequest
     priv early_raw: Vec<(str, str)>
+    priv early_bytes: u64
     priv machine: Option<AcpSessionMachine>
     priv init_commands: Option<Vec<str>>
     priv next_rpc_id: u64
@@ -269,6 +275,7 @@ pub fn AcpOpening.start(
         stderr_buf: AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES),
         req: req.clone_req(),
         early_raw: Vec.new(),
+        early_bytes: 0u64,
         machine: .None,
         init_commands: .None,
         next_rpc_id: 2u64,
@@ -292,6 +299,7 @@ pub fn AcpOpening.abort(
         stderr_buf: _,
         req: _,
         early_raw: _,
+        early_bytes: _,
         machine: _,
         init_commands: _,
         next_rpc_id: _,
@@ -313,14 +321,20 @@ pub fn AcpOpening.poll(
     wait_ns: u64,
 ) -> AcpOpenStep needs { std.sys.Process, std.sys.Clock } {
     let first_read = true
+    let reads_done: u64 = 0
+    let frames_done: u64 = 0
     let outcome: Result<Option<(str, Vec<DriverEvent>)>, ServerError> = try {
         loop {
             if std.sys.Clock.now() >= opening.deadline_ns {
                 fail ServerError.Timeout { context: "acp.read_stdout_line" }
             }
+            if wait_ns == 0 && frames_done >= ACP_OPEN_MAX_FRAMES_PER_TICK {
+                break .Ok(.None)
+            }
             match decode_line_frame(opening.stdout_buf, ACP_MAX_LINE_BYTES)? {
                 .Ready { line, consumed } => {
                     opening.stdout_buf.consume(consumed)
+                    frames_done += 1
                     let frame = acp_parse_frame(line)?
                     if opening.machine is .None {
                         match frame {
@@ -354,7 +368,13 @@ pub fn AcpOpening.poll(
                             },
                             .Notification { method, params_raw } => {
                                 if method == "session/update" || method.starts_with("_lody/") {
-                                    opening.early_raw.push((method, params_raw))
+                                    let entry_bytes = method.len() + params_raw.len()
+                                    if opening.early_raw.len() < ACP_MAX_EARLY_NOTIFICATIONS
+                                        && opening.early_bytes + entry_bytes <= ACP_MAX_EARLY_BYTES
+                                    {
+                                        opening.early_bytes += entry_bytes
+                                        opening.early_raw.push((method, params_raw))
+                                    }
                                 }
                                 continue
                             },
@@ -380,6 +400,7 @@ pub fn AcpOpening.poll(
                                                     }
                                                     opening.attempts += 1
                                                     machine.early_notifications.clear()
+                                                    opening.early_bytes = 0u64
                                                     opening.req = next
                                                     let rpc_id = opening.next_rpc_id
                                                     opening.next_rpc_id += 1
@@ -431,17 +452,25 @@ pub fn AcpOpening.poll(
                                 continue
                             },
                             .Notification { method, params_raw } => {
-                                let notif_res: Result<(), ServerError> = try {
-                                    let _ = machine.on_notification(method, params_raw, acp_now_ms())?
-                                    .Ok(())
-                                } catch {
-                                    err => .Err(err),
+                                let should_buffer = (method == "session/update" || method.starts_with("_lody/"))
+                                    && machine.early_notifications.len() < ACP_MAX_EARLY_NOTIFICATIONS
+                                    && opening.early_bytes + method.len() + params_raw.len() <= ACP_MAX_EARLY_BYTES
+                                if should_buffer {
+                                    opening.early_bytes += method.len() + params_raw.len()
+                                    let notif_res: Result<(), ServerError> = try {
+                                        let _ = machine.on_notification(method, params_raw, acp_now_ms())?
+                                        .Ok(())
+                                    } catch {
+                                        err => .Err(err),
+                                    }
+                                    opening.machine = .Some(move machine)
+                                    match notif_res {
+                                        .Ok(()) => continue,
+                                        .Err(err) => fail err,
+                                    }
                                 }
                                 opening.machine = .Some(move machine)
-                                match notif_res {
-                                    .Ok(()) => continue,
-                                    .Err(err) => fail err,
-                                }
+                                continue
                             },
                             .Request { id_raw, method, .. } => {
                                 acp_reply_unhandled_request(mut opening.child, id_raw, method)
@@ -457,6 +486,9 @@ pub fn AcpOpening.poll(
                     if now >= opening.deadline_ns {
                         fail ServerError.Timeout { context: "acp.read_stdout_line" }
                     }
+                    if wait_ns == 0 && reads_done >= ACP_OPEN_MAX_READS_PER_TICK {
+                        break .Ok(.None)
+                    }
                     let step = if first_read {
                         first_read = false
                         let remaining = opening.deadline_ns - now
@@ -464,6 +496,7 @@ pub fn AcpOpening.poll(
                     } else {
                         0u64
                     }
+                    reads_done += 1
                     let got: i64 = try {
                         opening.child.read_stdout_within(mut opening.stdout_buf, step)?.to_i64()
                     } catch {
@@ -501,6 +534,7 @@ pub fn AcpOpening.poll(
                 stderr_buf,
                 req: _,
                 early_raw: _,
+                early_bytes: _,
                 machine: machine_opt,
                 init_commands: _,
                 next_rpc_id,

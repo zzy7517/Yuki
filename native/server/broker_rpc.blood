@@ -1428,6 +1428,97 @@ priv fn broker_already_exists_data_json(
     w.finish()
 }
 
+priv fn broker_parse_strict_str_array(c: std.json.Cursor, key: str) -> Result<Option<Vec<str>>, str> {
+    let field_opt: Option<std.json.Cursor> = try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid $key field"),
+    }
+    let .Some(arr) = field_opt else { return .Ok(.None) }
+    let arr_cur = arr
+    let kind = try {
+        arr_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid $key field"),
+    }
+    if kind == .Null {
+        return .Ok(.None)
+    }
+    if kind != .Array {
+        return .Err("$key must be an array of strings")
+    }
+    let out: Vec<str> = []
+    loop {
+        let next_el: Option<std.json.Cursor> = try {
+            arr_cur.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("invalid $key array"),
+        }
+        let .Some(el) = next_el else { break }
+        let s = try {
+            el.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .Err("$key entries must be strings"),
+        }
+        out.push(s)
+        continue
+    }
+    .Ok(.Some(out))
+}
+
+priv fn broker_is_forbidden_acp_env_key(key: str) -> bool {
+    key.starts_with("LD_")
+        || key.starts_with("DYLD_")
+        || key == "NODE_OPTIONS"
+        || key == "NODE_PATH"
+        || key == "BASH_ENV"
+        || key == "ENV"
+        || key == "SHELLOPTS"
+        || key == "BASHOPTS"
+        || key == "PS4"
+        || key == "IFS"
+        || key == "ZDOTDIR"
+        || key == "PYTHONPATH"
+        || key == "PYTHONSTARTUP"
+        || key == "PERL5OPT"
+        || key == "RUBYOPT"
+        || key == "GCONV_PATH"
+        || key == "LOCPATH"
+}
+
+priv fn broker_validate_acp_env_pair(pair: str) -> Result<(), str> {
+    if pair.is_empty() {
+        return .Err("ACP envPairs entries must be KEY=VALUE")
+    }
+    let eq_idx: Option<u64> = .None
+    for i in 0..pair.len() {
+        let b = pair.byte(i)
+        if b == 0u8 {
+            return .Err("ACP envPairs entries must not contain NUL bytes")
+        }
+        if eq_idx is .None && b == '=' {
+            eq_idx = .Some(i)
+        }
+    }
+    let .Some(eq) = eq_idx else {
+        return .Err("ACP envPairs entries must be KEY=VALUE")
+    }
+    if eq == 0 {
+        return .Err("ACP envPairs entries must be KEY=VALUE")
+    }
+    for ki in 0..eq {
+        let kb = pair.byte(ki)
+        if kb < 32u8 || kb == 127u8 {
+            return .Err("ACP envPairs key contains invalid control characters")
+        }
+    }
+    let key = pair[0..eq]
+    if broker_is_forbidden_acp_env_key(key) {
+        return .Err("ACP envPairs key '$key' is forbidden")
+    }
+    .Ok(())
+}
+
 priv fn broker_parse_str_array_opt(c: std.json.Cursor, key: str) -> Vec<str> {
     let out: Vec<str> = []
     let field_opt: Option<std.json.Cursor> = try {
@@ -1614,6 +1705,7 @@ priv fn broker_handle_session_start(
     let driver_timeout_ms: u64 = 15_000
     let has_profile_env = false
     let env_pairs: Vec<str> = []
+    let env_pairs_err: Option<str> = .None
     let leader_enforcement: Option<str> = .None
 
     try {
@@ -1695,9 +1787,10 @@ priv fn broker_handle_session_start(
                 if bopts.bool_or("hasProfileEnv", false)? {
                     has_profile_env = true
                 }
-                let b_env_pairs = broker_parse_str_array_opt(bopts, "envPairs")
-                if !b_env_pairs.is_empty() {
-                    env_pairs = move b_env_pairs
+                match broker_parse_strict_str_array(bopts, "envPairs") {
+                    .Ok(.Some(b_env_pairs)) => env_pairs = move b_env_pairs,
+                    .Ok(.None) => (),
+                    .Err(msg) => env_pairs_err = .Some(msg),
                 }
                 if bopts.opt_str("leaderEnforcement")? is .Some(v) {
                     leader_enforcement = .Some(v)
@@ -1755,6 +1848,22 @@ priv fn broker_handle_session_start(
             })
             return
         }
+        if env_pairs_err is .Some(emsg) {
+            broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                code: BROKER_ERR_BAD_REQUEST,
+                message: emsg,
+                data_json: .None,
+            })
+            return
+        }
+        if has_profile_env && env_pairs.is_empty() {
+            broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                code: BROKER_ERR_BAD_REQUEST,
+                message: "ACP hasProfileEnv requires non-empty envPairs",
+                data_json: .None,
+            })
+            return
+        }
         if (profile_id.is_some() && !(has_profile_env && !env_pairs.is_empty()))
             || (restricted && leader_enforcement != .Some("verified"))
         {
@@ -1766,11 +1875,10 @@ priv fn broker_handle_session_start(
             return
         }
         for ei in 0..env_pairs.len() {
-            let pair = env_pairs[ei]
-            if pair.is_empty() || !pair.contains("=") || pair.starts_with("=") {
+            if broker_validate_acp_env_pair(env_pairs[ei]) is .Err(emsg) {
                 broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                     code: BROKER_ERR_BAD_REQUEST,
-                    message: "ACP envPairs entries must be KEY=VALUE",
+                    message: emsg,
                     data_json: .None,
                 })
                 return
@@ -2456,10 +2564,6 @@ pub fn broker_complete_pending_acp_open(
     client.attached.insert(native_id.clone(), -1)
     state.idle_since_ms = .None
 
-    if !init_events.is_empty() {
-        broker_ingest_driver_events(mut state, native_id, init_events)
-    }
-
     let w = std.json.Writer.with_capacity(512)
     w.begin_object()
     w.field_str("sessionId", native_id)
@@ -2475,6 +2579,10 @@ pub fn broker_complete_pending_acp_open(
     w.end_object()
     broker_respond_after(mut state, mut client, meta.req_id, w.finish(), native_id, target_seq)
     state.clients.insert(meta.client_fd, move client)
+
+    if !init_events.is_empty() {
+        broker_ingest_driver_events(mut state, native_id, init_events)
+    }
 }
 
 priv fn broker_handle_session_attach(

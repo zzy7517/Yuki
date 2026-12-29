@@ -1982,6 +1982,8 @@ pub fn broker_poll_live_drivers(
     }
 
     // 1. Poll every live Blood Native ACP client session (unbounded concurrent sessions).
+    // Exited clients are immediately reaped and released from `DriverRegistry` so `hostId`
+    // can reopen cleanly and idle brokers stop polling exited children.
     let old_acp = std.mem.replace(mut drivers.acp, [])
     let collected_acp: Vec<(str, Vec<DriverEvent>)> = []
     for entry in move old_acp {
@@ -1990,7 +1992,11 @@ pub fn broker_poll_live_drivers(
         if !evs.is_empty() {
             collected_acp.push((sid.clone(), move evs))
         }
-        drivers.acp.push(BrokerLiveAcp { session_id: move sid, client: move cli })
+        if cli.exited {
+            let _ = cli.cancel_and_reap(mut state.driver_registry, "exited", 50u64)
+        } else {
+            drivers.acp.push(BrokerLiveAcp { session_id: move sid, client: move cli })
+        }
     }
     for ci in 0..collected_acp.len() {
         let (sid, evs) = collected_acp[ci]

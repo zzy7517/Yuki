@@ -439,5 +439,167 @@ describe.skipIf(process.platform === "win32")(
       }
       expect(reopened.sessionId).toBe("disc-reopened");
     });
+
+    test("bounds handshake notification floods, delivers init commandsUpdated, validates envPairs strictly, and frees hostId on EOF", async () => {
+      const dir = makeTempDir("yuki-n3-hardening-");
+      const daemon = makeBloodDaemon(dir, "parallel-acp-hardening");
+      const program = await daemon.ensureConnected();
+
+      // 1. Handshake Phase 2 notification flood MUST NOT stall broker or explode RSS!
+      const pad = "x".repeat(1024);
+      const floodLine = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "flood-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: pad },
+          },
+        },
+      });
+      const floodScript = `read -r _init; printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\\n'; read -r _open; yes '${floodLine}'`;
+      const floodResultPromise = (async (): Promise<unknown> => {
+        try {
+          await program.request("session.start", {
+            hostId: "host-flood",
+            runtimeId: "acp",
+            installation: null,
+            options: { cwd: dir },
+            blood: {
+              driverProtocol: "acp",
+              acpCommand: "/bin/sh",
+              acpArgs: ["-c", floodScript],
+              timeoutMs: 600,
+            },
+          });
+          return null;
+        } catch (error) {
+          return error;
+        }
+      })();
+
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      const pingStart = performance.now();
+      await program.request("daemon.status", {});
+      const statusMs = performance.now() - pingStart;
+      expect(statusMs).toBeLessThan(100);
+
+      const floodErr = await floodResultPromise;
+      expect(floodErr).toBeInstanceOf(Error);
+      expect(String(floodErr)).toMatch(/timed out|Timeout/iu);
+
+      if (
+        process.platform === "linux" &&
+        existsSync(`/proc/${program.hello.pid}/smaps_rollup`)
+      ) {
+        const smaps = readFileSync(
+          `/proc/${program.hello.pid}/smaps_rollup`,
+          "utf8",
+        );
+        const rssMatch = /^Rss:\s+(\d+)\s+kB/mu.exec(smaps);
+        const rssKb = rssMatch ? Number(rssMatch[1]) : 0;
+        // Previously spiked to 671–970 MiB; bounded early buffer keeps broker RSS < 50 MiB!
+        expect(rssKb).toBeLessThan(50 * 1024);
+      }
+
+      // 2. Strict `session.acpEnvV1` validation rejects loader injection, non-string/non-array, NUL, and empty hasProfileEnv.
+      const quickCmdScript = String.raw`while IFS= read -r line; do case "$line" in *\"method\":\"initialize\"*) printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false},"availableCommands":[{"name":"/testcmd","description":"demo"}]}}\n' ;; *\"method\":\"session/new\"*) printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"cmd-sess-1"}}\n' ;; esac; done`;
+      for (const badBlood of [
+        { envPairs: ["LD_PRELOAD=/tmp/evil.so", "YUKI_OK=1"] },
+        { envPairs: ["DYLD_INSERT_LIBRARIES=/tmp/evil.dylib"] },
+        { envPairs: ["NODE_OPTIONS=--require=/tmp/evil.js"] },
+        { envPairs: ["YUKI_OK=a\u0000b"] },
+        { hasProfileEnv: true, envPairs: [] },
+      ]) {
+        await expect(
+          program.request("session.start", {
+            hostId: "host-bad-env",
+            runtimeId: "acp",
+            installation: null,
+            options: { cwd: dir },
+            blood: {
+              driverProtocol: "acp",
+              acpCommand: "/bin/sh",
+              acpArgs: ["-c", quickCmdScript],
+              timeoutMs: 3000,
+              ...badBlood,
+            },
+          }),
+        ).rejects.toThrow(/forbidden|NUL|hasProfileEnv|KEY=VALUE/iu);
+      }
+
+      // 3. Init `availableCommands` MUST deliver `session.commandsUpdated` to the requesting client!
+      const commandsUpdated = new Promise<string>((resolve) => {
+        program.on("session.commandsUpdated", (raw) => {
+          const text = JSON.stringify(raw);
+          if (text.includes("testcmd")) {
+            resolve(text);
+          }
+        });
+      });
+      const cmdStarted = await program.request("session.start", {
+        hostId: "host-cmds",
+        runtimeId: "acp",
+        installation: null,
+        options: { cwd: dir },
+        blood: {
+          driverProtocol: "acp",
+          acpCommand: "/bin/sh",
+          acpArgs: ["-c", quickCmdScript],
+          timeoutMs: 5000,
+        },
+      });
+      const cmdPid = readChildPid(cmdStarted);
+      if (cmdPid > 0) {
+        pidsToKill.add(cmdPid);
+      }
+      expect(await commandsUpdated).toContain("testcmd");
+
+      // 4. Natural ACP child EOF releases DriverRegistry lock so the same `hostId` can immediately reopen!
+      const eofClosed = new Promise<void>((resolve) => {
+        program.on("session.closed", (raw) => {
+          if (JSON.stringify(raw).includes('"eof-sess-1"')) {
+            resolve();
+          }
+        });
+      });
+      const eofScript = String.raw`read -r _i; printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'; read -r _o; printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"eof-sess-1"}}\n'; sleep 0.08; exit 0`;
+      const eofStarted = await program.request("session.start", {
+        hostId: "host-eof-reuse",
+        runtimeId: "acp",
+        installation: null,
+        options: { cwd: dir },
+        blood: {
+          driverProtocol: "acp",
+          acpCommand: "/bin/sh",
+          acpArgs: ["-c", eofScript],
+          timeoutMs: 5000,
+        },
+      });
+      expect(eofStarted.sessionId).toBe("eof-sess-1");
+      await eofClosed;
+
+      const reopenScript = String.raw`while IFS= read -r line; do case "$line" in *\"method\":\"initialize\"*) printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' ;; *\"method\":\"session/new\"*) printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"eof-sess-2"}}\n' ;; esac; done`;
+      const reopenedAfterEof = await program.request("session.start", {
+        hostId: "host-eof-reuse",
+        runtimeId: "acp",
+        installation: null,
+        options: { cwd: dir },
+        blood: {
+          driverProtocol: "acp",
+          acpCommand: "/bin/sh",
+          acpArgs: ["-c", reopenScript],
+          timeoutMs: 5000,
+        },
+      });
+      const reopenPid = readChildPid(reopenedAfterEof);
+      if (reopenPid > 0) {
+        pidsToKill.add(reopenPid);
+      }
+      expect(reopenedAfterEof.sessionId).toBe("eof-sess-2");
+    });
   },
 );
