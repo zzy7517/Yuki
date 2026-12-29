@@ -210,6 +210,12 @@ export type BloodRemoteDeployResult =
       readonly transitions: readonly BloodRemoteDeployPhase[];
     };
 
+/** Normalize a POSIX remote path (collapse duplicate slashes, trim trailing `/` except root). */
+export function normalizeRemotePath(raw: string): string {
+  const collapsed = raw.replaceAll(/\/+/gu, "/");
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/u, "") : collapsed;
+}
+
 /** Parse `ldd --version` output to classify libc (`glibc` / `musl` / `unknown`) and glibc version. */
 export function parseLddVersion(output: string): ParsedLddInfo {
   const text = output.trim();
@@ -219,22 +225,15 @@ export function parseLddVersion(output: string): ParsedLddInfo {
   if (/musl/iu.test(text)) {
     return { libc: "musl", glibcVersion: null };
   }
-  const firstLine = text.split(/\r?\n/u)[0] ?? "";
-  if (/(?:glibc|gnu libc|eglibc)/iu.test(firstLine)) {
-    // Standard glibc first lines end with the release version, e.g.:
-    //   "ldd (GNU libc) 2.39"
-    //   "ldd (Ubuntu GLIBC 2.35-0ubuntu3.8) 2.35"
-    //   "ldd (Debian GLIBC 2.36-9+deb12u4) 2.36"
-    const trailing = /(\d+\.\d+)(?:\.\d+)?\s*$/u.exec(firstLine);
-    if (trailing?.[1] !== undefined) {
-      return { libc: "glibc", glibcVersion: trailing[1] };
-    }
-    const inline = /(?:glibc|gnu libc|eglibc)[^0-9]*(\d+\.\d+)/iu.exec(
+  const firstLine = (text.split(/\r?\n/u)[0] ?? "").trim();
+  // Anchor strictly to GNU `ldd (<brand> glibc|GNU libc|EGLIBC ...) <major.minor[.patch]>`
+  // so error output like `error: /opt/glibc-2.39/bin/ldd: permission denied` fails closed.
+  const gnuMatch =
+    /^ldd\s*\([^)]*(?:glibc|gnu libc|eglibc)[^)]*\)\s+(\d+\.\d+)(?:\.\d+)?$/iu.exec(
       firstLine,
     );
-    if (inline?.[1] !== undefined) {
-      return { libc: "glibc", glibcVersion: inline[1] };
-    }
+  if (gnuMatch?.[1] !== undefined) {
+    return { libc: "glibc", glibcVersion: gnuMatch[1] };
   }
   return { libc: "unknown", glibcVersion: null };
 }
@@ -348,12 +347,20 @@ export function selectPrunableGenerations(
   keepDirs: ReadonlySet<string>,
   drainingDirs: ReadonlySet<string>,
 ): readonly string[] {
+  const normKeep = new Set([...keepDirs].map((d) => normalizeRemotePath(d)));
+  const normDraining = new Set(
+    [...drainingDirs].map((d) => normalizeRemotePath(d)),
+  );
   const out: string[] = [];
   for (const dir of existingVersionDirs) {
-    if (dir === "" || keepDirs.has(dir) || drainingDirs.has(dir)) {
+    if (dir === "") {
       continue;
     }
-    out.push(dir);
+    const normDir = normalizeRemotePath(dir);
+    if (normKeep.has(normDir) || normDraining.has(normDir)) {
+      continue;
+    }
+    out.push(normDir);
   }
   return out;
 }
@@ -363,7 +370,7 @@ export function bloodVersionDirOf(remoteRoot: string, sha256: string): string {
   if (!HASH.test(sha256)) {
     throw new Error(`Invalid Blood remote binary sha256: ${sha256}`);
   }
-  const cleanRoot = remoteRoot.replace(/\/+$/u, "");
+  const cleanRoot = normalizeRemotePath(remoteRoot);
   return `${cleanRoot}/versions/blood-${sha256}`;
 }
 
@@ -393,7 +400,8 @@ export async function deployBloodRemoteBinary(
   }
 
   const transitions: BloodRemoteDeployPhase[] = [];
-  const { executor, remoteRoot } = options;
+  const { executor } = options;
+  const remoteRoot = normalizeRemotePath(options.remoteRoot);
   const socketPath = options.socketPath ?? null;
 
   // 1. Platform / arch / glibc negotiation.
@@ -482,9 +490,18 @@ export async function deployBloodRemoteBinary(
     sha256: expectedSha256,
   });
 
-  // 6. Run remote `--version` / `status` smoke check; roll back atomically on failure.
+  // 6. Run remote `--version` / `status` smoke check; roll back atomically on failure or throw.
   transitions.push("health_checking");
-  const health = await executor.healthCheck(targetBinaryPath, socketPath);
+  let health: HealthCheckResult = { ok: false, version: "", detail: "" };
+  try {
+    health = await executor.healthCheck(targetBinaryPath, socketPath);
+  } catch (error) {
+    health = {
+      ok: false,
+      version: "",
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
   if (!health.ok) {
     transitions.push("rolling_back");
     await executor.rollbackActive({
@@ -551,7 +568,7 @@ export const BLOOD_PLATFORM_PROBE_SCRIPT = [
   `printf '%s\\n' ${shellQuote(FENCE)}`,
   `printf 'uname_s=%s\\n' "$(uname -s 2>/dev/null)"`,
   `printf 'uname_m=%s\\n' "$(uname -m 2>/dev/null)"`,
-  `printf 'ldd_line=%s\\n' "$(ldd --version 2>&1 | head -n 1)"`,
+  `if ldd_out="$(ldd --version 2>&1)"; then printf 'ldd_line=%s\\n' "$(printf '%s\\n' "$ldd_out" | head -n 1)"; elif printf '%s' "$ldd_out" | grep -qi musl; then printf 'ldd_line=musl\\n'; else printf 'ldd_line=\\n'; fi`,
 ].join("\n");
 
 /** Parse fenced stdout from `BLOOD_PLATFORM_PROBE_SCRIPT`. */
@@ -594,7 +611,8 @@ export function createLinkBloodRemoteExecutor(
     },
 
     async readState(remoteRoot: string): Promise<RemoteGenerationState> {
-      const rootQ = shellQuote(remoteRoot);
+      const cleanRoot = normalizeRemotePath(remoteRoot);
+      const rootQ = shellQuote(cleanRoot);
       const script = [
         `printf '%s\\n' ${shellQuote(FENCE)}`,
         `r=${rootQ}`,
@@ -615,22 +633,23 @@ export function createLinkBloodRemoteExecutor(
         ?.slice("active=".length);
       const existingVersionDirs = lines
         .filter((l) => l.startsWith("dir="))
-        .map((l) => l.slice("dir=".length));
+        .map((l) => normalizeRemotePath(l.slice("dir=".length)));
       const drainingDirs = new Set(
         lines
           .filter((l) => l.startsWith("draining="))
-          .map((l) => l.slice("draining=".length)),
+          .map((l) => normalizeRemotePath(l.slice("draining=".length))),
       );
       let active: KnownGoodGeneration | null = null;
       if (activeRaw !== undefined && activeRaw !== "") {
+        const normActive = normalizeRemotePath(activeRaw);
         const match = /\/versions\/blood-([0-9a-f]{64})\/yuki-server$/u.exec(
-          activeRaw,
+          normActive,
         );
         if (match?.[1] !== undefined) {
           active = {
             sha256: match[1],
-            versionDir: activeRaw.slice(0, -"/yuki-server".length),
-            binaryPath: activeRaw,
+            versionDir: normActive.slice(0, -"/yuki-server".length),
+            binaryPath: normActive,
           };
         }
       }
@@ -642,17 +661,19 @@ export function createLinkBloodRemoteExecutor(
       _versionDir: string,
       bytes: Buffer,
     ): Promise<StagedBinaryResult> {
+      const cleanRoot = normalizeRemotePath(remoteRoot);
       const stageId = randomUUID();
-      const stageDir = `${remoteRoot.replace(/\/+$/u, "")}/versions/.stage-${stageId}`;
+      const stageDir = `${cleanRoot}/versions/.stage-${stageId}`;
       const stagedPath = `${stageDir}/yuki-server`;
       const script = [
         `printf '%s\\n' ${shellQuote(FENCE)}`,
         "umask 077",
-        `mkdir -p ${shellQuote(`${remoteRoot.replace(/\/+$/u, "")}/versions`)} && chmod 700 ${shellQuote(`${remoteRoot.replace(/\/+$/u, "")}/versions`)} || exit 1`,
+        `mkdir -p ${shellQuote(`${cleanRoot}/versions`)} && chmod 700 ${shellQuote(`${cleanRoot}/versions`)} || exit 1`,
         `mkdir -m 700 ${shellQuote(stageDir)} || exit 1`,
         `cat > ${shellQuote(stagedPath)} || { rm -rf ${shellQuote(stageDir)}; exit 1; }`,
         `chmod 700 ${shellQuote(stagedPath)} || { rm -rf ${shellQuote(stageDir)}; exit 1; }`,
-        `if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum ${shellQuote(stagedPath)} | cut -d' ' -f1)"; elif command -v shasum >/dev/null 2>&1; then got="$(shasum -a 256 ${shellQuote(stagedPath)} | cut -d' ' -f1)"; else got="no-sha256"; fi`,
+        // Redirect via stdin (`< file`) so GNU `sha256sum` never emits a leading `\` escape on paths containing `\`.
+        `if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum < ${shellQuote(stagedPath)} | cut -d' ' -f1)"; elif command -v shasum >/dev/null 2>&1; then got="$(shasum -a 256 < ${shellQuote(stagedPath)} | cut -d' ' -f1)"; else got="no-sha256"; fi`,
         `printf 'sha256=%s\\n' "$got"`,
       ].join("\n");
       const stream = await link.stream(script);

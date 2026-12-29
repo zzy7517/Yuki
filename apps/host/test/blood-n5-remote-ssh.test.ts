@@ -535,10 +535,43 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
       glibcVersion: "2.31",
     });
 
-    // Unknown libc -> fallback to two-file JS
+    // Unknown libc & error strings masquerading as glibc -> fail closed to two-file JS
     expect(parseLddVersion("custom-ldd 1.0")).toEqual({
       libc: "unknown",
       glibcVersion: null,
+    });
+    expect(
+      parseLddVersion("error: /opt/glibc-2.39/bin/ldd: permission denied"),
+    ).toEqual({
+      libc: "unknown",
+      glibcVersion: null,
+    });
+    expect(
+      parseLddVersion("ldd: cannot load glibc 2.39 shared object"),
+    ).toEqual({
+      libc: "unknown",
+      glibcVersion: null,
+    });
+    expect(
+      negotiateRemoteChannel({
+        unameS: "Linux",
+        unameM: "x86_64",
+        lddVersionOutput: "ldd (GNU libc) 2.34.1",
+      }),
+    ).toMatchObject({
+      channel: "blood-native",
+      glibcVersion: "2.34",
+    });
+    expect(
+      negotiateRemoteChannel({
+        unameS: "Linux",
+        unameM: "x86_64",
+        lddVersionOutput: "ldd (GNU libc) 2.9",
+      }),
+    ).toMatchObject({
+      channel: "two-file-js",
+      reason: "glibc_too_old",
+      glibcVersion: "2.9",
     });
   });
 
@@ -713,15 +746,81 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
       "rolled_back",
     ]);
 
-    // Verify pure pruning filter also never selects draining or keep dirs.
+    // Verify pure pruning filter also never selects draining or keep dirs (including trailing slashes).
     const obsoleteDir = bloodVersionDirOf(remoteRoot, "a".repeat(64));
     expect(
       selectPrunableGenerations(
-        [activeGen.versionDir, drainingDir, obsoleteDir],
+        [
+          `${activeGen.versionDir}/`,
+          `${remoteRoot}//versions/blood-${drainingSha}`,
+          obsoleteDir,
+        ],
         new Set([activeGen.versionDir]),
         new Set([drainingDir]),
       ),
     ).toEqual([obsoleteDir]);
+  });
+
+  it("rolls back atomically when healthCheck throws (e.g. transient SSH error)", async () => {
+    const payload = Buffer.from("health-throw-v2", "utf8");
+    const expectedSha = sha256Hex(payload);
+    const prevSha = sha256Hex(Buffer.from("known-good-throw-v1", "utf8"));
+    const remoteRoot = "/remote/.yuki-remote/";
+    const activeGen: KnownGoodGeneration = {
+      sha256: prevSha,
+      versionDir: bloodVersionDirOf(remoteRoot, prevSha),
+      binaryPath: `${bloodVersionDirOf(remoteRoot, prevSha)}/yuki-server`,
+    };
+    let currentActive: KnownGoodGeneration | null = activeGen;
+    let rollbackCalls = 0;
+
+    const executor: BloodRemoteDeployExecutor = {
+      async probePlatform() {
+        return {
+          unameS: "Linux",
+          unameM: "x86_64",
+          lddVersionOutput: "ldd (GNU libc) 2.39",
+        };
+      },
+      async readState() {
+        return {
+          active: currentActive,
+          drainingDirs: new Set(),
+          existingVersionDirs: [activeGen.versionDir],
+        };
+      },
+      async stageBinary() {
+        return {
+          stagedPath: "/remote/.yuki-remote/versions/.stage-t/yuki-server",
+          remoteSha256: expectedSha,
+        };
+      },
+      async cleanupStaging() {},
+      async promoteAtomic(params) {
+        currentActive = {
+          sha256: params.sha256,
+          versionDir: params.versionDir,
+          binaryPath: params.targetBinaryPath,
+        };
+      },
+      async healthCheck() {
+        throw new Error("SSH channel dropped mid health-check");
+      },
+      async rollbackActive({ previous }) {
+        rollbackCalls += 1;
+        currentActive = previous;
+      },
+    };
+
+    const res = await deployBloodRemoteBinary({
+      remoteRoot,
+      binaryBytes: payload,
+      expectedSha256: expectedSha,
+      executor,
+    });
+    expect(res.outcome).toBe("rolled_back");
+    expect(rollbackCalls).toBe(1);
+    expect(currentActive).toEqual(activeGen);
   });
 
   it("cleanly falls back to two-file JS channel on unverified platform without staging or touching remote native dirs", async () => {
@@ -840,6 +939,47 @@ describe("Wave 6 N5: SSH Blood Binary Deployment, Rollback & Two-File Fallback",
       // Draining generation directory MUST NOT be deleted!
       expect(existsSync(drainingDir)).toBe(true);
       expect(existsSync(join(drainingDir, ".draining"))).toBe(true);
+
+      // 5. Trailing `/` in remoteRoot and `\` in remoteRoot MUST NOT cause pruning of active/previous
+      //    generations or `sha256sum` escape mismatch!
+      const slashRoot = `${makeTempDir("yuki-n5-slash-")}/`;
+      const backslashRoot = join(makeTempDir("yuki-n5-bs-"), String.raw`a\b`);
+      mkdirSync(backslashRoot, { recursive: true, mode: 0o700 });
+      const v1Script = Buffer.from(
+        "#!/bin/sh\necho 'yuki-server 0.1.0-v1'\n",
+        "utf8",
+      );
+      const v2Script = Buffer.from(
+        "#!/bin/sh\necho 'yuki-server 0.1.0-v2'\n",
+        "utf8",
+      );
+      const dSlash1 = await deployBloodRemoteBinary({
+        remoteRoot: slashRoot,
+        binaryBytes: v1Script,
+        expectedSha256: sha256Hex(v1Script),
+        executor: link,
+      });
+      expect(dSlash1.outcome).toBe("deployed");
+      const dSlash2 = await deployBloodRemoteBinary({
+        remoteRoot: slashRoot,
+        binaryBytes: v2Script,
+        expectedSha256: sha256Hex(v2Script),
+        executor: link,
+      });
+      expect(dSlash2.outcome).toBe("deployed");
+      // Both v1 (rollback target) and v2 (live active) MUST still exist!
+      const v1Dir = bloodVersionDirOf(slashRoot, sha256Hex(v1Script));
+      const v2Dir = bloodVersionDirOf(slashRoot, sha256Hex(v2Script));
+      expect(existsSync(`${v1Dir}/yuki-server`)).toBe(true);
+      expect(existsSync(`${v2Dir}/yuki-server`)).toBe(true);
+
+      const dBackslash = await deployBloodRemoteBinary({
+        remoteRoot: backslashRoot,
+        binaryBytes: v1Script,
+        expectedSha256: sha256Hex(v1Script),
+        executor: link,
+      });
+      expect(dBackslash.outcome).toBe("deployed");
     },
     20_000,
   );
@@ -1329,6 +1469,208 @@ describe("Wave 6 N5: End-to-End Isolated SSH-Tunnel Simulation (remote-daemon + 
       const okShutdown = await bridge2.call("shutdown", {});
       expect(okShutdown.error).toBeUndefined();
       expect(okShutdown.result?.stopping).toBe(true);
+      expect(await waitPidGone(daemonPid, 3000)).toBe(true);
+    },
+    25_000,
+  );
+
+  bloodBinTest(
+    "closes all adversarial gaps: daemon.stop fencing/PTY guard, connGen=0 & spoofing, pty.resize dims, /dev/null & half-close & EPIPE bridge, umask 0000 parent 0700",
+    async () => {
+      const workDir = makeTempDir("yuki-n5-adv-");
+      const nestedParent = join(workDir, "fresh-parent");
+      const sockPath = join(nestedParent, "remote.sock");
+
+      // 1. Launch daemon under `umask 0000` -> newly created socket parent MUST be 0700, socket 0600.
+      const daemon = spawn(
+        "/bin/sh",
+        [
+          "-c",
+          'umask 0000; exec "$1" remote-daemon --socket "$2" --idle-ms 60000',
+          "_",
+          bloodServerBin,
+          sockPath,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      daemons.push(daemon);
+      await waitForSocket(sockPath);
+      expect(statSync(nestedParent).mode & 0o777).toBe(0o700);
+      expect(statSync(sockPath).mode & 0o777).toBe(0o600);
+
+      // 2. Establish b1(connGen=1), b2(connGen=2), and unhandshaked b0(connGen=0).
+      const b1 = new StdioBridgeClient(bloodServerBin, sockPath);
+      const b2 = new StdioBridgeClient(bloodServerBin, sockPath);
+      const b0 = new StdioBridgeClient(bloodServerBin, sockPath);
+      bridges.push(b1, b2, b0);
+      await Promise.all([b1.waitReady(), b2.waitReady(), b0.waitReady()]);
+
+      const h1 = await b1.call("hello", {});
+      const h2 = await b2.call("hello", {});
+      expect(h1.result?.connGen).toBe(1);
+      expect(h2.result?.connGen).toBe(2);
+      const daemonPid = Number(h2.result?.pid ?? 0);
+
+      // Spawn a live PTY on current owner b2(connGen=2).
+      const sp = await b2.call("pty.spawn", {
+        file: "/bin/sh",
+        args: ["-c", "sleep 10"],
+        cwd: workDir,
+      });
+      expect(sp.error).toBeUndefined();
+      const ptyId = asStr(sp.result?.ptyId);
+      const ptyPid = Number(sp.result?.pid ?? 0);
+      extraPids.add(ptyPid);
+
+      // Omitted dims on `pty.resize` MUST return BAD_REQUEST.
+      const badResize = await b2.call("pty.resize", { ptyId });
+      expect(badResize.error?.code).toBe(ErrorCode.bad_request);
+
+      // `daemon.stop({ ifIdle: true })` on b2 MUST refuse while PTY is active.
+      const stopIfIdle = await b2.call("daemon.stop", { ifIdle: true });
+      expect(stopIfIdle.error?.code).toBe(ErrorCode.busy);
+      expect(isPidAlive(daemonPid)).toBe(true);
+      expect(isPidAlive(ptyPid)).toBe(true);
+
+      // Stale b1(connGen=1) MUST be rejected on `daemon.stop`, `pty.spawn`, AND spoofed `{ connGen: 2 }`!
+      for (const [method, params] of [
+        ["daemon.stop", { force: true }],
+        ["daemon.stop", { force: true, connGen: 2 }],
+        ["shutdown", { force: true, connGen: 2 }],
+        ["pty.spawn", { file: "/bin/sh", args: ["-c", "true"], cwd: workDir }],
+        [
+          "pty.spawn",
+          { file: "/bin/sh", args: ["-c", "true"], cwd: workDir, connGen: 2 },
+        ],
+        ["pty.write", { ptyId, data: "spoof\n", connGen: 2 }],
+        ["pty.close", { ptyId, connGen: 2 }],
+      ] as const) {
+        const r = await b1.call(method, { ...params });
+        expect(r.error).toBeUndefined();
+        expect(r.result).toMatchObject({
+          kind: "rejected",
+          code: "stale_owner",
+        });
+      }
+
+      // Unhandshaked b0(connGen=0) MUST be rejected on `drain`, `shutdown`, `daemon.stop`, `pty.spawn`!
+      for (const [method, params] of [
+        ["drain", {}],
+        ["shutdown", { force: true }],
+        ["daemon.stop", { force: true }],
+        ["pty.spawn", { file: "/bin/sh", args: ["-c", "true"], cwd: workDir }],
+      ] as const) {
+        const r = await b0.call(method, { ...params });
+        expect(r.error).toBeUndefined();
+        expect(r.result).toMatchObject({
+          kind: "rejected",
+          code: "stale_owner",
+        });
+      }
+      expect(isPidAlive(daemonPid)).toBe(true);
+      expect(isPidAlive(ptyPid)).toBe(true);
+
+      // 3. `--stdio-bridge <sock> < /dev/null` MUST NOT hang and MUST exit 0 after sentinel!
+      const devNullRes = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+        readonly stdout: string;
+      }>((resolve) => {
+        const p = spawn(
+          bloodServerBin,
+          ["remote-daemon", "--stdio-bridge", sockPath],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let out = "";
+        p.stdout.on("data", (d: Buffer) => {
+          out += d.toString("utf8");
+        });
+        p.on("exit", (code, signal) => {
+          resolve({ code, signal, stdout: out });
+        });
+      });
+      expect(devNullRes.code).toBe(0);
+      expect(devNullRes.signal).toBeNull();
+      expect(devNullRes.stdout).toContain("YUKI-REMOTE v1 READY\n");
+
+      // 4. Half-closed stdin (`stdin.end(pingFrame)`) MUST receive complete `pong` reply and exit 0!
+      const pingFrame = encodeFrame(
+        FrameType.Regular,
+        1,
+        0,
+        Buffer.from(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 77,
+            method: "ping",
+            params: {},
+          }),
+          "utf8",
+        ),
+      );
+      const halfCloseRes = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+        readonly raw: Buffer;
+      }>((resolve) => {
+        const p = spawn(
+          bloodServerBin,
+          ["remote-daemon", "--stdio-bridge", sockPath],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        );
+        const chunks: Buffer[] = [];
+        p.stdout.on("data", (d: Buffer) => {
+          chunks.push(d);
+        });
+        p.stdin.end(pingFrame);
+        p.on("exit", (code, signal) => {
+          resolve({ code, signal, raw: Buffer.concat(chunks) });
+        });
+      });
+      expect(halfCloseRes.code).toBe(0);
+      expect(halfCloseRes.signal).toBeNull();
+      const sr = new SentinelReader();
+      const sentRes = sr.feed(halfCloseRes.raw);
+      expect(sentRes.kind).toBe("ready");
+      if (sentRes.kind !== "ready") {
+        throw new TypeError("Expected ready sentinel");
+      }
+      const dec = new FrameDecoder();
+      const replyFrames = dec.feed(sentRes.rest);
+      expect(replyFrames.length).toBeGreaterThanOrEqual(1);
+      const firstReply = replyFrames[0];
+      expect(firstReply).toBeDefined();
+      const pongObj: unknown =
+        firstReply === undefined ? null : parseJson(firstReply.payload);
+      expect(readProp(pongObj, "id")).toBe(77);
+      expect(readProp(readProp(pongObj, "result"), "pid")).toBe(daemonPid);
+
+      // 5. Closing stdout pipe while bridge writes MUST exit cleanly without `SIGPIPE`!
+      const epipeRes = await new Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }>((resolve) => {
+        const p = spawn(
+          bloodServerBin,
+          ["remote-daemon", "--stdio-bridge", sockPath],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        );
+        p.stdout.once("data", () => {
+          p.stdout.destroy();
+          p.stdin.write(pingFrame);
+        });
+        p.on("exit", (code, signal) => {
+          resolve({ code, signal });
+        });
+      });
+      expect(epipeRes.signal).toBeNull();
+
+      // Clean teardown via current owner b2(connGen=2).
+      await b2.call("pty.close", { ptyId });
+      expect(await waitPidGone(ptyPid, 3000)).toBe(true);
+      const finalStop = await b2.call("daemon.stop", { ifIdle: true });
+      expect(finalStop.error).toBeUndefined();
+      expect(finalStop.result?.stopping).toBe(true);
       expect(await waitPidGone(daemonPid, 3000)).toBe(true);
     },
     25_000,

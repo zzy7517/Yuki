@@ -204,7 +204,8 @@ priv fn remote_stale_owner_json(caller_gen: u64, owner_gen: u64) -> str {
 }
 
 /// Pure connection-generation ownership check (Postmortem 083).
-/// Returns `.Some((caller_gen, owner_gen))` when the request MUST be rejected as `stale_owner`.
+/// Rejects unhandshaked callers (`client_conn_gen == 0`), stale connections, AND explicit
+/// stale `connGen` params (a stale connection can NEVER spoof a newer `connGen` param).
 pub fn remote_check_stale_owner(
     client_conn_gen: u64,
     explicit_conn_gen: Option<u64>,
@@ -213,19 +214,18 @@ pub fn remote_check_stale_owner(
     if owner_conn_gen == 0 {
         return .None
     }
-    let caller_gen = match explicit_conn_gen {
-        .Some(g) => g,
-        .None => client_conn_gen,
+    if client_conn_gen != owner_conn_gen {
+        return .Some((client_conn_gen, owner_conn_gen))
     }
-    if caller_gen != owner_conn_gen {
-        .Some((caller_gen, owner_conn_gen))
-    } else {
-        .None
+    if explicit_conn_gen is .Some(g) && g != owner_conn_gen {
+        return .Some((g, owner_conn_gen))
     }
+    .None
 }
 
 /// Pure connection-generation monotonic check for attach/rebind/daemon-level ops.
-/// Rejects any caller generation strictly lower than `min_gen`.
+/// Rejects unhandshaked callers (`client_conn_gen == 0`), any connection strictly older
+/// than `min_gen`, AND any explicit `connGen` param strictly older than `min_gen`.
 pub fn remote_check_stale_min_gen(
     client_conn_gen: u64,
     explicit_conn_gen: Option<u64>,
@@ -234,17 +234,13 @@ pub fn remote_check_stale_min_gen(
     if min_gen == 0 {
         return .None
     }
-    let caller_gen = match explicit_conn_gen {
-        .Some(g) => g,
-        .None => client_conn_gen,
+    if client_conn_gen < min_gen {
+        return .Some((client_conn_gen, min_gen))
     }
-    if caller_gen > 0 && caller_gen < min_gen {
-        .Some((caller_gen, min_gen))
-    } else if explicit_conn_gen is .Some(g) && g < min_gen {
-        .Some((g, min_gen))
-    } else {
-        .None
+    if explicit_conn_gen is .Some(g) && g < min_gen {
+        return .Some((g, min_gen))
     }
+    .None
 }
 
 priv fn remote_explicit_conn_gen(params: std.json.Cursor) -> Option<u64> {
@@ -669,6 +665,19 @@ priv fn remote_parse_dim_or(params: std.json.Cursor, key: str, fallback: u16) ->
     }
 }
 
+priv fn remote_parse_dim_required(params: std.json.Cursor, key: str) -> Option<u16> {
+    match acp_json_opt_u64(params, key) {
+        .None => .None,
+        .Some(raw) => {
+            if raw > 65_535u64 {
+                .None
+            } else {
+                pty_validate_cell(raw.to_u32(), 1u32, 65_535u32)
+            }
+        },
+    }
+}
+
 priv fn remote_parse_str_array(params: std.json.Cursor, key: str) -> Vec<str> {
     let out: Vec<str> = []
     if acp_json_opt_field(params, key) is .Some(arr) {
@@ -693,6 +702,11 @@ priv fn remote_handle_pty_rpc(
     params: std.json.Cursor,
 ) needs { PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if method == "pty.spawn" {
+        let explicit_gen = remote_explicit_conn_gen(params)
+        if remote_check_stale_min_gen(client.conn_gen, explicit_gen, state.conn_gen) is .Some((cg, og)) {
+            remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
+            return
+        }
         if remote.draining {
             remote_send_error(
                 mut state,
@@ -909,11 +923,11 @@ priv fn remote_handle_pty_rpc(
     }
 
     if method == "pty.resize" {
-        let .Some(cols) = remote_parse_dim_or(params, "cols", 0u16) else {
+        let .Some(cols) = remote_parse_dim_required(params, "cols") else {
             remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid cols", .None)
             return
         }
-        let .Some(rows) = remote_parse_dim_or(params, "rows", 0u16) else {
+        let .Some(rows) = remote_parse_dim_required(params, "rows") else {
             remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid rows", .None)
             return
         }
@@ -1078,7 +1092,7 @@ priv fn remote_dispatch_json_frame(
         return
     }
 
-    if method == "shutdown" {
+    if method == "shutdown" || method == "daemon.stop" {
         let explicit_gen = remote_explicit_conn_gen(params)
         if remote_check_stale_min_gen(client.conn_gen, explicit_gen, state.conn_gen) is .Some((cg, og)) {
             remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
@@ -1120,7 +1134,7 @@ priv fn remote_dispatch_json_frame(
         w.end_object()
         remote_send_result(mut state, mut client, req_id, w.finish())
         state.stopping = true
-        state.stop_reason = "shutdown"
+        state.stop_reason = if method == "daemon.stop" { "request" } else { "shutdown" }
         return
     }
 
@@ -1405,8 +1419,9 @@ priv fn remote_run_server(
     std.sys.Random,
     std.sys.Signals,
 } fails { ServerError } {
-    broker_ensure_dirs(paths)?
+    std.sys.Process.ignore_sigpipe()
     remote_ensure_socket_parent(paths.socket_path)?
+    broker_ensure_dirs(paths)?
 
     // 1. Exclusive OS startup ownership lock (Postmortem 094).
     let lock = match broker_try_acquire_startup_lock(paths.startup_lock_file)? {
@@ -1803,8 +1818,7 @@ priv fn remote_write_stdout(data: [u8]) -> bool needs { std.sys.Stdio } {
         return true
     }
     try {
-        std.sys.Stdio.write_out(data)?
-        true
+        std.sys.Stdio.write_out_or_broken_pipe(data)?
     } catch {
         std.sys.IoError { .. } => false,
     }
@@ -1814,6 +1828,12 @@ priv fn remote_write_stdout_str(s: str) -> bool needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(s.len())
     b.push_str(s)
     remote_write_stdout(b.view_of())
+}
+
+priv fn remote_shutdown_uds_write(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.shutdown_write(f) ?? ()
+    let _ = std.os.into_raw(move f)
 }
 
 /// Thin SSH stdio-to-UDS forwarder (`yuki-server remote-daemon --stdio-bridge <socket>`).
@@ -1826,9 +1846,11 @@ priv fn remote_run_stdio_bridge(
     std.sys.Unix,
     std.sys.Net,
     std.sys.Poll,
+    std.sys.Process,
     std.sys.Signals,
     std.sys.Stdio,
 } {
+    std.sys.Process.ignore_sigpipe()
     let uds_fd = match try std.sys.Unix.connect(socket_path) {
         .Ok(fd) => fd,
         .Err(err) => {
@@ -1853,7 +1875,7 @@ priv fn remote_run_stdio_bridge(
     if !raw_mode {
         if !remote_write_stdout_str(REMOTE_SENTINEL_READY) {
             remote_close_fd(uds_raw)
-            return 1u8
+            return 0u8
         }
     }
 
@@ -1864,7 +1886,10 @@ priv fn remote_run_stdio_bridge(
             return 1u8
         },
     }
-    let stdin_watched = remote_watch(mut poll, 0i32, REMOTE_BRIDGE_TOKEN_STDIN, std.sys.Interest.of(.Readable))
+    // `epoll_ctl(ADD, 0)` returns `EPERM` when stdin is `/dev/null` or a regular file;
+    // record `stdin_pollable` so non-pollable stdin is read directly without hanging.
+    let stdin_pollable = remote_watch(mut poll, 0i32, REMOTE_BRIDGE_TOKEN_STDIN, std.sys.Interest.of(.Readable))
+    let stdin_watched = stdin_pollable
     let uds_watched = remote_watch(mut poll, uds_raw, REMOTE_BRIDGE_TOKEN_UDS, std.sys.Interest.of(.Readable))
     if !uds_watched {
         std.sys.Poll.close(mut poll) ?? ()
@@ -1887,15 +1912,57 @@ priv fn remote_run_stdio_bridge(
     let from_uds = std.bytes.Bytes.with_capacity(8192)
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
     let stdin_eof = false
+    let uds_write_shutdown = false
     let uds_want_write = false
     let exit_code: u8 = 0u8
 
     loop {
-        if stdin_eof && to_uds.len() == 0 {
-            break
+        // Non-pollable stdin (e.g. `/dev/null` or redirected regular file) never blocks on read.
+        if !stdin_pollable && !stdin_eof && to_uds.len() < REMOTE_BRIDGE_HIGH_WATER {
+            let got = try {
+                std.sys.Stdio.read_in_max(mut to_uds, REMOTE_READ_CHUNK)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got == 0 {
+                stdin_eof = true
+            }
         }
-        // Backpressure stdin when UDS send buffer is full.
-        if !stdin_eof {
+
+        // Flush any queued bytes to the UDS daemon before considering half-close.
+        if to_uds.len() > 0 {
+            let sent: RemoteIoStep = loop (at: u64 = 0) {
+                if at == to_uds.len() {
+                    break .Moved { n: at }
+                }
+                match remote_write_fd(uds_raw, to_uds, at) {
+                    .Moved { n } => continue(at + n),
+                    .Blocked => break .Moved { n: at },
+                    _ => break .Failed,
+                }
+            }
+            match sent {
+                .Moved { n } => {
+                    if n > 0 {
+                        to_uds.consume(n)
+                    }
+                },
+                _ => {
+                    exit_code = 1u8
+                    break
+                },
+            }
+        }
+
+        // On stdin EOF with all buffered bytes written, half-close the UDS write side (`SHUT_WR`)
+        // so the daemon finishes flushing any in-flight response before closing the socket.
+        if stdin_eof && to_uds.len() == 0 && !uds_write_shutdown {
+            remote_shutdown_uds_write(uds_raw)
+            uds_write_shutdown = true
+        }
+
+        // Backpressure pollable stdin when UDS send buffer is full.
+        if stdin_pollable && !stdin_eof {
             if stdin_watched && to_uds.len() >= REMOTE_BRIDGE_HIGH_WATER {
                 std.sys.Poll.deregister(mut poll, 0i32) ?? ()
                 stdin_watched = false
@@ -1917,9 +1984,10 @@ priv fn remote_run_stdio_bridge(
             uds_want_write = need_write
         }
 
+        let wait_ns = if !stdin_pollable && !stdin_eof { 1_000_000u64 } else { 50_000_000u64 }
         ready.clear()
         let waited_ok = try {
-            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000u64))?
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))?
             true
         } catch {
             err => err.is_interrupted(),
@@ -1964,7 +2032,6 @@ priv fn remote_run_stdio_bridge(
                         match remote_read_fd(uds_raw, mut from_uds) {
                             .Moved { n } if n > 0 => {
                                 if !remote_write_stdout(from_uds.view_of()) {
-                                    exit_code = 1u8
                                     stop_now = true
                                     break
                                 }
@@ -1996,31 +2063,6 @@ priv fn remote_run_stdio_bridge(
         }
         if stop_now {
             break
-        }
-
-        // Flush any bytes queued for the UDS daemon.
-        if to_uds.len() > 0 {
-            let sent: RemoteIoStep = loop (at: u64 = 0) {
-                if at == to_uds.len() {
-                    break .Moved { n: at }
-                }
-                match remote_write_fd(uds_raw, to_uds, at) {
-                    .Moved { n } => continue(at + n),
-                    .Blocked => break .Moved { n: at },
-                    _ => break .Failed,
-                }
-            }
-            match sent {
-                .Moved { n } => {
-                    if n > 0 {
-                        to_uds.consume(n)
-                    }
-                },
-                _ => {
-                    exit_code = 1u8
-                    break
-                },
-            }
         }
         continue
     }
@@ -2199,16 +2241,22 @@ pub fn remote_daemon_run_cli(
 
 // ---------------------------------------------------------------- Unit tests
 
-test "remote_daemon monotonic connGen fencing rejects stale owner callbacks (Postmortem 083)" {
-    // Owner is connGen=2: connGen=1 (either by client or explicit param) is rejected.
+test "remote_daemon monotonic connGen fencing rejects stale owner, unhandshaked, and spoofed callbacks (Postmortem 083)" {
+    // Owner is connGen=2: stale client, unhandshaked client (0), spoofed explicit param, and stale explicit param ALL rejected.
+    assert remote_check_stale_owner(0, .None, 2) == .Some((0u64, 2u64))
+    assert remote_check_stale_owner(0, .Some(2), 2) == .Some((0u64, 2u64))
     assert remote_check_stale_owner(1, .None, 2) == .Some((1u64, 2u64))
+    assert remote_check_stale_owner(1, .Some(2), 2) == .Some((1u64, 2u64))
     assert remote_check_stale_owner(2, .Some(1), 2) == .Some((1u64, 2u64))
     assert remote_check_stale_owner(2, .None, 2) == .None
     assert remote_check_stale_owner(2, .Some(2), 2) == .None
     assert remote_check_stale_owner(1, .None, 0) == .None
 
-    // Attach / daemon-level monotonic floor check: connGen < current is rejected, >= allowed.
+    // Attach / daemon-level monotonic floor check: unhandshaked (0), stale client, spoofed explicit param, or stale explicit param rejected.
+    assert remote_check_stale_min_gen(0, .None, 1) == .Some((0u64, 1u64))
+    assert remote_check_stale_min_gen(0, .Some(2), 2) == .Some((0u64, 2u64))
     assert remote_check_stale_min_gen(1, .None, 2) == .Some((1u64, 2u64))
+    assert remote_check_stale_min_gen(1, .Some(2), 2) == .Some((1u64, 2u64))
     assert remote_check_stale_min_gen(2, .Some(1), 2) == .Some((1u64, 2u64))
     assert remote_check_stale_min_gen(2, .None, 2) == .None
     assert remote_check_stale_min_gen(3, .None, 2) == .None
