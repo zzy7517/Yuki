@@ -1861,12 +1861,12 @@ export class Live {
     if (rows.length === 0 && requests.length === 0 && !remoteSeqAdvanced) {
       return;
     }
-    turn.rows.push(...rows);
     // Where the transcript stands for the store: through the record just folded when no message
     // is being written, and before the one being written otherwise. What went into that one is in
     // no row yet, so a host taking the session up again is to hear it from there: neither a piece
     // of it lost (the record skipped as folded), nor one folded twice.
     this.#onCommit(this, rows, turn.fold, cursorSeq, requests, turn.taskRunId);
+    turn.rows.push(...rows);
   }
 
   #dropHold(holdId: string, outcome: RunOutcome): void {

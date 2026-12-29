@@ -1,4 +1,4 @@
-import type { McpServer, Session } from "@botiverse/oar";
+import type { McpServer, Runtime, Session } from "@botiverse/oar";
 import type { SessionMcp } from "@yuki/machine-library/mcp/session";
 import { promptEvents } from "./prompt-events";
 import type { RemoteRuntimes, Taken } from "../ssh/runtimes";
@@ -45,7 +45,11 @@ export interface ResumeOptions {
 /** Resume a daemon-owned session without launching a second process. */
 export async function resumeStream(
   record: SessionRecord,
-  remote: RemoteRuntimes,
+  remote: {
+    get: (id: string) => Runtime | undefined;
+    servedOf: RemoteRuntimes["servedOf"];
+    resume: RemoteRuntimes["resume"];
+  },
   policy: {
     records: SessionStore;
     mcp: SessionMcp | undefined;
@@ -120,7 +124,10 @@ export async function resumeStream(
   if (!observing && !ended && !taken.underWay) {
     await policy.reconcile(taken.session);
   }
-  if (policy.closing()) {
+  if (
+    policy.closing() ||
+    policy.records.get(record.id)?.nativeId !== record.nativeId
+  ) {
     return { gone: true, why: "the owner of the session changed" };
   }
   if (taken.dead && !ended) {
