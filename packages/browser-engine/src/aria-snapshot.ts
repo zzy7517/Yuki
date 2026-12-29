@@ -224,21 +224,151 @@ function shouldEmitNode(node: RawAxNode, interactiveOnly: boolean): boolean {
   return true;
 }
 
+export const LINE_DELTA_LCS_CELL_LIMIT = 250_000;
+
+export interface LineDeltaResult {
+  readonly lines: string[];
+  readonly changed: boolean;
+}
+
+export interface InternedLinePair {
+  readonly prevIds: Uint32Array;
+  readonly currIds: Uint32Array;
+  readonly uniquePrevCount: number;
+}
+
+/**
+ * Maps exact-equal lines in `prevLines[prevStart..prevEnd)` to positive `u32` IDs (`1..U`),
+ * and resolves `currLines[currStart..currEnd)` against the same map (`0` for lines absent from
+ * `prev`, which can never match any `prevIds[i] >= 1`).
+ */
+export function internLineSlices(
+  prevLines: readonly string[],
+  prevStart: number,
+  prevEnd: number,
+  currLines: readonly string[],
+  currStart: number,
+  currEnd: number,
+): InternedLinePair {
+  const prevLen = prevEnd - prevStart;
+  const currLen = currEnd - currStart;
+  const prevIds = new Uint32Array(prevLen);
+  const currIds = new Uint32Array(currLen);
+  const byText = new Map<string, number>();
+  let nextId = 1;
+
+  for (let i = 0; i < prevLen; i += 1) {
+    const text = prevLines[prevStart + i] ?? "";
+    let id = byText.get(text);
+    if (id === undefined) {
+      id = nextId;
+      nextId += 1;
+      byText.set(text, id);
+    }
+    prevIds[i] = id;
+  }
+
+  for (let j = 0; j < currLen; j += 1) {
+    const text = currLines[currStart + j] ?? "";
+    currIds[j] = byText.get(text) ?? 0;
+  }
+
+  return {
+    prevIds,
+    currIds,
+    uniquePrevCount: nextId - 1,
+  };
+}
+
+/**
+ * Pure numeric LCS edit-script kernel over pre-interned integer line IDs.
+ *
+ * Writes tagged `u32` edit operations into `outOps` (length `>= prevIds.length + currIds.length`):
+ * - `(i << 1) | 0`: delete `prev[i]`
+ * - `(j << 1) | 1`: insert `curr[j]`
+ *
+ * When `m * n > cellLimit`, emits all deletes followed by all inserts to bound memory.
+ * On equal-length LCS ties (`dp[i + 1][j] >= dp[i][j + 1]`), deletion precedes insertion.
+ */
+export function computeLineDiffOps(
+  prevIds: Uint32Array,
+  currIds: Uint32Array,
+  outOps: Uint32Array,
+  cellLimit: number = LINE_DELTA_LCS_CELL_LIMIT,
+): number {
+  const m = prevIds.length;
+  const n = currIds.length;
+  let count = 0;
+
+  if (m * n > cellLimit) {
+    for (let i = 0; i < m; i += 1) {
+      outOps[count] = i * 2;
+      count += 1;
+    }
+    for (let j = 0; j < n; j += 1) {
+      outOps[count] = j * 2 + 1;
+      count += 1;
+    }
+    return count;
+  }
+
+  const stride = n + 1;
+  const dp = new Uint32Array((m + 1) * stride);
+  for (let i = m - 1; i >= 0; i -= 1) {
+    const prevId = prevIds[i];
+    const row = i * stride;
+    const nextRow = (i + 1) * stride;
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (prevId === currIds[j]) {
+        dp[row + j] = (dp[nextRow + j + 1] ?? 0) + 1;
+      } else {
+        const down = dp[nextRow + j] ?? 0;
+        const right = dp[row + j + 1] ?? 0;
+        dp[row + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (prevIds[i] === currIds[j]) {
+      i += 1;
+      j += 1;
+    } else if (
+      (dp[(i + 1) * stride + j] ?? 0) >= (dp[i * stride + (j + 1)] ?? 0)
+    ) {
+      outOps[count] = i * 2;
+      count += 1;
+      i += 1;
+    } else {
+      outOps[count] = j * 2 + 1;
+      count += 1;
+      j += 1;
+    }
+  }
+  while (i < m) {
+    outOps[count] = i * 2;
+    count += 1;
+    i += 1;
+  }
+  while (j < n) {
+    outOps[count] = j * 2 + 1;
+    count += 1;
+    j += 1;
+  }
+
+  return count;
+}
+
 /**
  * Computes an ordered line diff using trimmed-prefix/suffix LCS so both
  * insertions/deletions AND reorders are accurately represented.
  */
-function computeLineDelta(
+export function computeLineDelta(
   previousLines: readonly string[],
   currentLines: readonly string[],
-): { readonly lines: string[]; readonly changed: boolean } {
-  if (
-    previousLines.length === currentLines.length &&
-    previousLines.every((line, idx) => line === currentLines[idx])
-  ) {
-    return { lines: ["(no changes)"], changed: false };
-  }
-
+): LineDeltaResult {
   // Trim identical prefix & suffix for fast O(diff^2) LCS.
   let prefix = 0;
   const minLen = Math.min(previousLines.length, currentLines.length);
@@ -256,73 +386,59 @@ function computeLineDelta(
     currEnd -= 1;
   }
 
-  const prevSlice = previousLines.slice(prefix, prevEnd);
-  const currSlice = currentLines.slice(prefix, currEnd);
-  const m = prevSlice.length;
-  const n = currSlice.length;
+  const m = prevEnd - prefix;
+  const n = currEnd - prefix;
+  if (m === 0 && n === 0) {
+    return { lines: ["(no changes)"], changed: false };
+  }
 
-  // For very large changed regions, fall back to direct -/+ emission to bound memory.
-  if (m * n > 250_000) {
+  // For pure insertions/deletions or very large changed regions, emit directly without DP.
+  if (m === 0 || n === 0 || m * n > LINE_DELTA_LCS_CELL_LIMIT) {
     const out: string[] = [];
-    for (const line of prevSlice) {
-      out.push(`- ${line}`);
+    for (let i = prefix; i < prevEnd; i += 1) {
+      const removed = previousLines[i];
+      if (removed !== undefined) {
+        out.push(`- ${removed}`);
+      }
     }
-    for (const line of currSlice) {
-      out.push(`+ ${line}`);
+    for (let j = prefix; j < currEnd; j += 1) {
+      const added = currentLines[j];
+      if (added !== undefined) {
+        out.push(`+ ${added}`);
+      }
     }
     return { lines: out, changed: true };
   }
 
-  const stride = n + 1;
-  const dp = new Uint32Array((m + 1) * stride);
-  for (let i = m - 1; i >= 0; i -= 1) {
-    for (let j = n - 1; j >= 0; j -= 1) {
-      if (prevSlice[i] === currSlice[j]) {
-        dp[i * stride + j] = (dp[(i + 1) * stride + (j + 1)] ?? 0) + 1;
-      } else {
-        const down = dp[(i + 1) * stride + j] ?? 0;
-        const right = dp[i * stride + (j + 1)] ?? 0;
-        dp[i * stride + j] = down >= right ? down : right;
-      }
-    }
-  }
-
+  const { prevIds, currIds } = internLineSlices(
+    previousLines,
+    prefix,
+    prevEnd,
+    currentLines,
+    prefix,
+    currEnd,
+  );
+  const outOps = new Uint32Array(m + n);
+  const opCount = computeLineDiffOps(prevIds, currIds, outOps);
   const diffLines: string[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (prevSlice[i] === currSlice[j]) {
-      i += 1;
-      j += 1;
-    } else if (
-      (dp[(i + 1) * stride + j] ?? 0) >= (dp[i * stride + (j + 1)] ?? 0)
-    ) {
-      const removed = prevSlice[i];
+
+  for (let k = 0; k < opCount; k += 1) {
+    const op = outOps[k];
+    if (op === undefined) {
+      continue;
+    }
+    const index = Math.floor(op / 2);
+    if (op % 2 === 0) {
+      const removed = previousLines[prefix + index];
       if (removed !== undefined) {
         diffLines.push(`- ${removed}`);
       }
-      i += 1;
     } else {
-      const added = currSlice[j];
+      const added = currentLines[prefix + index];
       if (added !== undefined) {
         diffLines.push(`+ ${added}`);
       }
-      j += 1;
     }
-  }
-  while (i < m) {
-    const removed = prevSlice[i];
-    if (removed !== undefined) {
-      diffLines.push(`- ${removed}`);
-    }
-    i += 1;
-  }
-  while (j < n) {
-    const added = currSlice[j];
-    if (added !== undefined) {
-      diffLines.push(`+ ${added}`);
-    }
-    j += 1;
   }
 
   return { lines: diffLines, changed: true };

@@ -135,6 +135,79 @@ describe("ARIA YAML snapshot, @eN refs, budgets, and delta mode", () => {
     expect(limitedChars.truncated).toBe(true);
     expect(limitedChars.charCount).toBeLessThanOrEqual(128);
   });
+
+  it("computes deterministic ordered deltas on reordered and duplicated ARIA siblings", () => {
+    const baseTree = parseRawAxNodes([
+      {
+        nodeId: "1",
+        ignored: false,
+        role: { type: "role", value: "RootWebArea" },
+        name: { type: "computedString", value: "List" },
+        childIds: ["2", "3", "4"],
+      },
+      {
+        nodeId: "2",
+        ignored: false,
+        role: { type: "role", value: "StaticText" },
+        name: { type: "computedString", value: "Alpha" },
+        childIds: [],
+      },
+      {
+        nodeId: "3",
+        ignored: false,
+        role: { type: "role", value: "StaticText" },
+        name: { type: "computedString", value: "Beta" },
+        childIds: [],
+      },
+      {
+        nodeId: "4",
+        ignored: false,
+        role: { type: "role", value: "StaticText" },
+        name: { type: "computedString", value: "Alpha" },
+        childIds: [],
+      },
+    ]);
+    const reorderedTree = parseRawAxNodes([
+      {
+        nodeId: "1",
+        ignored: false,
+        role: { type: "role", value: "RootWebArea" },
+        name: { type: "computedString", value: "List" },
+        childIds: ["3", "4", "5"],
+      },
+      {
+        nodeId: "3",
+        ignored: false,
+        role: { type: "role", value: "StaticText" },
+        name: { type: "computedString", value: "Beta" },
+        childIds: [],
+      },
+      {
+        nodeId: "4",
+        ignored: false,
+        role: { type: "role", value: "StaticText" },
+        name: { type: "computedString", value: "Alpha" },
+        childIds: [],
+      },
+      {
+        nodeId: "5",
+        ignored: false,
+        role: { type: "role", value: "StaticText" },
+        name: { type: "computedString", value: "Beta" },
+        childIds: [],
+      },
+    ]);
+
+    const first = buildAriaSnapshot(baseTree);
+    const delta = buildAriaSnapshot(
+      reorderedTree,
+      { delta: true },
+      { previousLines: first.lines },
+    );
+    expect(delta.isDelta).toBe(true);
+    expect(delta.changed).toBe(true);
+    expect(delta.yaml).toBe('-   - text "Alpha"\n+   - text "Beta"');
+  });
 });
 
 describe("BrowserTab security, ring buffers, effects, and input", () => {
