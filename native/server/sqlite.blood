@@ -10,6 +10,11 @@ pub const SQLITE_OK: i32 = 0
 pub const SQLITE_ROW: i32 = 100
 pub const SQLITE_DONE: i32 = 101
 
+/// Shim-specific negative error codes returned by `c/sqlite_shim.c`.
+pub const SQLITE_ERR_TRAILING_SQL: i32 = -5
+pub const SQLITE_ERR_EMPTY_SQL: i32 = -6
+pub const SQLITE_ERR_NULL_COLUMN: i32 = -7
+
 shareable extern service SqliteFfi {
     fn init() -> i32 = "yuki_sqlite_init"
     fn version(mut out: [u8]) -> i32 = "yuki_sqlite_version"
@@ -20,10 +25,12 @@ shareable extern service SqliteFfi {
     fn prepare(db: u64, sql: [u8], @ptr mut out_stmt: [u64]) -> i32 = "yuki_sqlite_prepare"
     fn bind_int64(stmt: u64, idx: i32, val: i64) -> i32 = "yuki_sqlite_bind_int64"
     fn bind_text(stmt: u64, idx: i32, val: [u8]) -> i32 = "yuki_sqlite_bind_text"
+    fn bind_null(stmt: u64, idx: i32) -> i32 = "yuki_sqlite_bind_null"
     fn step(stmt: u64) -> i32 = "yuki_sqlite_step"
     fn reset(stmt: u64) -> i32 = "yuki_sqlite_reset"
     fn clear_bindings(stmt: u64) -> i32 = "yuki_sqlite_clear_bindings"
     fn finalize(stmt: u64) -> i32 = "yuki_sqlite_finalize"
+    fn column_is_null(stmt: u64, col: i32) -> i32 = "yuki_sqlite_column_is_null"
     fn column_int64(stmt: u64, col: i32) -> i64 = "yuki_sqlite_column_int64"
     fn column_bytes(stmt: u64, col: i32) -> i32 = "yuki_sqlite_column_bytes"
     fn column_text(stmt: u64, col: i32, mut out: [u8]) -> i32 = "yuki_sqlite_column_text"
@@ -115,7 +122,9 @@ pub fn SqliteDb.open(path: str, busy_timeout_ms: i32) -> SqliteDb needs { Sqlite
     db
 }
 
-/// Closes the SQLite connection, failing if SQLite reports an error (e.g. unfinalized statements).
+/// Closes the SQLite connection via `sqlite3_close_v2` (deallocating immediately when all
+/// statements are finalized, or deferring cleanup until outstanding statements finalize).
+/// Fails only if `sqlite3_close_v2` returns a non-`SQLITE_OK` error code.
 pub fn SqliteDb.close(move db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     let SqliteDb { raw } = move db
     let rc = SqliteFfi.close(raw)
@@ -149,11 +158,18 @@ pub fn SqliteDb.exec(db: SqliteDb, sql: str) needs { SqliteFfi } fails { ServerE
     }
 }
 
-/// Prepares a single parameterized SQL statement.
+/// Prepares a single parameterized SQL statement. Rejects empty/whitespace SQL and trailing
+/// multi-statement SQL (`pzTail`).
 pub fn SqliteDb.prepare(db: SqliteDb, sql: str) -> SqliteStmt needs { SqliteFfi } fails { ServerError } {
     let sbytes = str_to_bytes(sql)
     let out_stmt: Vec<u64> = [0]
     let rc = SqliteFfi.prepare(db.raw, sbytes.view_of(), mut out_stmt.slice_mut(0, 1))
+    if rc == SQLITE_ERR_EMPTY_SQL {
+        fail ServerError.Sqlite { code: rc, detail: "prepare rejected empty or whitespace-only SQL" }
+    }
+    if rc == SQLITE_ERR_TRAILING_SQL {
+        fail ServerError.Sqlite { code: rc, detail: "prepare rejected trailing multi-statement SQL" }
+    }
     if rc != SQLITE_OK || out_stmt[0] == 0 {
         let msg = read_errmsg_raw(db.raw)
         fail ServerError.Sqlite { code: rc, detail: "prepare failed: $msg" }
@@ -226,6 +242,13 @@ pub fn SqliteStmt.bind_text(stmt: SqliteStmt, idx: i32, val: str) needs { Sqlite
     }
 }
 
+pub fn SqliteStmt.bind_null(stmt: SqliteStmt, idx: i32) needs { SqliteFfi } fails { ServerError } {
+    let rc = SqliteFfi.bind_null(stmt.raw, idx)
+    if rc != SQLITE_OK {
+        fail ServerError.Sqlite { code: rc, detail: read_errmsg_raw(stmt.db_raw) }
+    }
+}
+
 pub fn SqliteStmt.step(stmt: SqliteStmt) -> StepResult needs { SqliteFfi } fails { ServerError } {
     let rc = SqliteFfi.step(stmt.raw)
     if rc == SQLITE_ROW {
@@ -248,14 +271,36 @@ pub fn SqliteStmt.reset(stmt: SqliteStmt) needs { SqliteFfi } fails { ServerErro
     }
 }
 
+pub fn SqliteStmt.column_is_null(stmt: SqliteStmt, col: i32) -> bool needs { SqliteFfi } fails { ServerError } {
+    let rc = SqliteFfi.column_is_null(stmt.raw, col)
+    if rc < 0 {
+        fail ServerError.Sqlite { code: rc, detail: "sqlite3_column_type failed" }
+    }
+    rc == 1
+}
+
 pub fn SqliteStmt.column_i64(stmt: SqliteStmt, col: i32) -> i64 needs { SqliteFfi } {
     SqliteFfi.column_int64(stmt.raw, col)
 }
 
-pub fn SqliteStmt.column_text(stmt: SqliteStmt, col: i32) -> str needs { SqliteFfi } fails { ServerError } {
+pub fn SqliteStmt.column_i64_opt(stmt: SqliteStmt, col: i32) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
+    if stmt.column_is_null(col)? {
+        .None
+    } else {
+        .Some(SqliteFfi.column_int64(stmt.raw, col))
+    }
+}
+
+pub fn SqliteStmt.column_text_opt(stmt: SqliteStmt, col: i32) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    if stmt.column_is_null(col)? {
+        return .None
+    }
     let needed = SqliteFfi.column_bytes(stmt.raw, col)
-    if needed <= 0 {
-        return ""
+    if needed < 0 {
+        fail ServerError.Sqlite { code: needed, detail: "sqlite3_column_bytes failed" }
+    }
+    if needed == 0 {
+        return .Some("")
     }
     let cap = needed.to_u64()
     let buf = std.bytes.Bytes.new()
@@ -266,10 +311,18 @@ pub fn SqliteStmt.column_text(stmt: SqliteStmt, col: i32) -> str needs { SqliteF
     }
     let len = if got.to_u64() > cap { cap } else { got.to_u64() }
     buf.truncate(len)
-    try {
+    let text = try {
         buf.into_str()?
     } catch {
-        std.Malformed { at } => fail ServerError.Sqlite { code: -5, detail: "invalid UTF-8 in SQLite text column at byte $at" },
+        std.Malformed { at } => fail ServerError.Sqlite { code: -8, detail: "invalid UTF-8 in SQLite text column at byte $at" },
+    }
+    .Some(text)
+}
+
+pub fn SqliteStmt.column_text(stmt: SqliteStmt, col: i32) -> str needs { SqliteFfi } fails { ServerError } {
+    match stmt.column_text_opt(col)? {
+        .Some(text) => text,
+        .None => fail ServerError.Sqlite { code: SQLITE_ERR_NULL_COLUMN, detail: "unexpected NULL in text column $col" },
     }
 }
 

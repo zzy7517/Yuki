@@ -5,11 +5,15 @@
  * - Loads the system SQLite shared library dynamically via POSIX dlopen/dlsym:
  *     * Linux:  libsqlite3.so.0 (fallback: libsqlite3.so)
  *     * macOS:  /usr/lib/libsqlite3.dylib (fallback: libsqlite3.dylib)
+ *   If a candidate opens via dlopen() but lacks any required symbol, dlclose()
+ *   is called and the loader falls back to the next candidate.
  * - Avoids compile-time dependency on sqlite3.h or unversioned libsqlite3.so
  *   (-devel / -dev packages), while keeping a flat C ABI boundary so N7 can
  *   later swap in a vendored sqlite3.c amalgamation without touching Blood code.
- * - Uses SQLITE_TRANSIENT for text/blob binds so Blood slice buffers never
- *   dangle past the FFI call.
+ * - Uses SQLITE_TRANSIENT for text binds so Blood slice buffers never dangle
+ *   past the FFI call.
+ * - Enforces single-statement prepare_v2 (rejecting trailing SQL via pzTail and
+ *   rejecting empty/whitespace SQL) and distinguishes SQL NULL from empty string.
  */
 
 #include <dlfcn.h>
@@ -24,12 +28,16 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 typedef void (*sqlite3_destructor_type)(void *);
 
 #define YUKI_SQLITE_TRANSIENT ((sqlite3_destructor_type)(intptr_t)-1)
+#define YUKI_SQLITE_TYPE_NULL 5
 
 /* Negative error codes reserved by this shim (SQLite codes are >= 0). */
 #define YUKI_SQLITE_ERR_UNAVAILABLE (-1)
 #define YUKI_SQLITE_ERR_BAD_ARG (-2)
 #define YUKI_SQLITE_ERR_OOM (-3)
 #define YUKI_SQLITE_ERR_EMBEDDED_NUL (-4)
+#define YUKI_SQLITE_ERR_TRAILING_SQL (-5)
+#define YUKI_SQLITE_ERR_EMPTY_SQL (-6)
+#define YUKI_SQLITE_ERR_NULL_COLUMN (-7)
 
 typedef const char *(*fn_libversion)(void);
 typedef int (*fn_open_v2)(const char *, sqlite3 **, int, const char *);
@@ -44,6 +52,8 @@ typedef int (*fn_clear_bindings)(sqlite3_stmt *);
 typedef int (*fn_finalize)(sqlite3_stmt *);
 typedef int (*fn_bind_int64)(sqlite3_stmt *, int, int64_t);
 typedef int (*fn_bind_text)(sqlite3_stmt *, int, const char *, int, sqlite3_destructor_type);
+typedef int (*fn_bind_null)(sqlite3_stmt *, int);
+typedef int (*fn_column_type)(sqlite3_stmt *, int);
 typedef int64_t (*fn_column_int64)(sqlite3_stmt *, int);
 typedef const unsigned char *(*fn_column_text)(sqlite3_stmt *, int);
 typedef int (*fn_column_bytes)(sqlite3_stmt *, int);
@@ -65,6 +75,8 @@ typedef struct {
     fn_finalize finalize;
     fn_bind_int64 bind_int64;
     fn_bind_text bind_text;
+    fn_bind_null bind_null;
+    fn_column_type column_type;
     fn_column_int64 column_int64;
     fn_column_text column_text;
     fn_column_bytes column_bytes;
@@ -76,6 +88,52 @@ static sqlite_api_t g_api;
 
 static void *load_sym(void *h, const char *name) {
     return dlsym(h, name);
+}
+
+static int try_load_candidate(const char *path) {
+    void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    if (h == NULL) {
+        return 0;
+    }
+
+    sqlite_api_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.handle = h;
+    tmp.libversion = (fn_libversion)load_sym(h, "sqlite3_libversion");
+    tmp.open_v2 = (fn_open_v2)load_sym(h, "sqlite3_open_v2");
+    tmp.close_v2 = (fn_close_v2)load_sym(h, "sqlite3_close_v2");
+    tmp.busy_timeout = (fn_busy_timeout)load_sym(h, "sqlite3_busy_timeout");
+    tmp.exec = (fn_exec)load_sym(h, "sqlite3_exec");
+    tmp.free = (fn_free)load_sym(h, "sqlite3_free");
+    tmp.prepare_v2 = (fn_prepare_v2)load_sym(h, "sqlite3_prepare_v2");
+    tmp.step = (fn_step)load_sym(h, "sqlite3_step");
+    tmp.reset = (fn_reset)load_sym(h, "sqlite3_reset");
+    tmp.clear_bindings = (fn_clear_bindings)load_sym(h, "sqlite3_clear_bindings");
+    tmp.finalize = (fn_finalize)load_sym(h, "sqlite3_finalize");
+    tmp.bind_int64 = (fn_bind_int64)load_sym(h, "sqlite3_bind_int64");
+    tmp.bind_text = (fn_bind_text)load_sym(h, "sqlite3_bind_text");
+    tmp.bind_null = (fn_bind_null)load_sym(h, "sqlite3_bind_null");
+    tmp.column_type = (fn_column_type)load_sym(h, "sqlite3_column_type");
+    tmp.column_int64 = (fn_column_int64)load_sym(h, "sqlite3_column_int64");
+    tmp.column_text = (fn_column_text)load_sym(h, "sqlite3_column_text");
+    tmp.column_bytes = (fn_column_bytes)load_sym(h, "sqlite3_column_bytes");
+    tmp.errmsg = (fn_errmsg)load_sym(h, "sqlite3_errmsg");
+
+    if (tmp.libversion && tmp.open_v2 && tmp.close_v2 &&
+        tmp.busy_timeout && tmp.exec && tmp.free &&
+        tmp.prepare_v2 && tmp.step && tmp.reset &&
+        tmp.clear_bindings && tmp.finalize &&
+        tmp.bind_int64 && tmp.bind_text && tmp.bind_null &&
+        tmp.column_type && tmp.column_int64 &&
+        tmp.column_text && tmp.column_bytes &&
+        tmp.errmsg) {
+        tmp.ready = 1;
+        g_api = tmp;
+        return 1;
+    }
+
+    (void)dlclose(h);
+    return 0;
 }
 
 static void init_sqlite_api_impl(void) {
@@ -92,47 +150,11 @@ static void init_sqlite_api_impl(void) {
         NULL
     };
 #endif
-    void *h = NULL;
+    memset(&g_api, 0, sizeof(g_api));
     for (size_t i = 0; candidates[i] != NULL; ++i) {
-        h = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
-        if (h != NULL) {
-            break;
+        if (try_load_candidate(candidates[i])) {
+            return;
         }
-    }
-    if (h == NULL) {
-        g_api.ready = 0;
-        return;
-    }
-
-    g_api.handle = h;
-    g_api.libversion = (fn_libversion)load_sym(h, "sqlite3_libversion");
-    g_api.open_v2 = (fn_open_v2)load_sym(h, "sqlite3_open_v2");
-    g_api.close_v2 = (fn_close_v2)load_sym(h, "sqlite3_close_v2");
-    g_api.busy_timeout = (fn_busy_timeout)load_sym(h, "sqlite3_busy_timeout");
-    g_api.exec = (fn_exec)load_sym(h, "sqlite3_exec");
-    g_api.free = (fn_free)load_sym(h, "sqlite3_free");
-    g_api.prepare_v2 = (fn_prepare_v2)load_sym(h, "sqlite3_prepare_v2");
-    g_api.step = (fn_step)load_sym(h, "sqlite3_step");
-    g_api.reset = (fn_reset)load_sym(h, "sqlite3_reset");
-    g_api.clear_bindings = (fn_clear_bindings)load_sym(h, "sqlite3_clear_bindings");
-    g_api.finalize = (fn_finalize)load_sym(h, "sqlite3_finalize");
-    g_api.bind_int64 = (fn_bind_int64)load_sym(h, "sqlite3_bind_int64");
-    g_api.bind_text = (fn_bind_text)load_sym(h, "sqlite3_bind_text");
-    g_api.column_int64 = (fn_column_int64)load_sym(h, "sqlite3_column_int64");
-    g_api.column_text = (fn_column_text)load_sym(h, "sqlite3_column_text");
-    g_api.column_bytes = (fn_column_bytes)load_sym(h, "sqlite3_column_bytes");
-    g_api.errmsg = (fn_errmsg)load_sym(h, "sqlite3_errmsg");
-
-    if (g_api.libversion && g_api.open_v2 && g_api.close_v2 &&
-        g_api.busy_timeout && g_api.exec && g_api.free &&
-        g_api.prepare_v2 && g_api.step && g_api.reset &&
-        g_api.clear_bindings && g_api.finalize &&
-        g_api.bind_int64 && g_api.bind_text &&
-        g_api.column_int64 && g_api.column_text && g_api.column_bytes &&
-        g_api.errmsg) {
-        g_api.ready = 1;
-    } else {
-        g_api.ready = 0;
     }
 }
 
@@ -176,6 +198,27 @@ static char *dup_cstr_checked(const uint8_t *ptr, size_t len, int32_t *err_out) 
     buf[len] = '\0';
     *err_out = 0;
     return buf;
+}
+
+static int is_ascii_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+}
+
+static int tail_has_extra_sql(const char *tail, const char *end) {
+    if (tail == NULL || tail >= end) {
+        return 0;
+    }
+    const char *p = tail;
+    while (p < end && is_ascii_ws(*p)) {
+        ++p;
+    }
+    if (p < end && *p == ';') {
+        ++p;
+        while (p < end && is_ascii_ws(*p)) {
+            ++p;
+        }
+    }
+    return p < end;
 }
 
 int32_t yuki_sqlite_init(void) {
@@ -312,12 +355,20 @@ int32_t yuki_sqlite_prepare(
     sqlite3 *db = (sqlite3 *)(uintptr_t)db_raw;
     sqlite3_stmt *stmt = NULL;
     const char *src = sql_len == 0 ? "" : (const char *)sql;
-    int rc = g_api.prepare_v2(db, src, (int)sql_len, &stmt, NULL);
+    const char *tail = NULL;
+    int rc = g_api.prepare_v2(db, src, (int)sql_len, &stmt, &tail);
     if (rc != 0) {
         if (stmt != NULL) {
             (void)g_api.finalize(stmt);
         }
         return (int32_t)rc;
+    }
+    if (stmt == NULL) {
+        return YUKI_SQLITE_ERR_EMPTY_SQL;
+    }
+    if (tail_has_extra_sql(tail, src + sql_len)) {
+        (void)g_api.finalize(stmt);
+        return YUKI_SQLITE_ERR_TRAILING_SQL;
     }
     *out_stmt = (uint64_t)(uintptr_t)stmt;
     return 0;
@@ -353,6 +404,16 @@ int32_t yuki_sqlite_bind_text(
         (int)val_len,
         YUKI_SQLITE_TRANSIENT
     );
+}
+
+int32_t yuki_sqlite_bind_null(uint64_t stmt_raw, int32_t idx) {
+    if (!ensure_api()) {
+        return YUKI_SQLITE_ERR_UNAVAILABLE;
+    }
+    if (stmt_raw == 0) {
+        return YUKI_SQLITE_ERR_BAD_ARG;
+    }
+    return (int32_t)g_api.bind_null((sqlite3_stmt *)(uintptr_t)stmt_raw, (int)idx);
 }
 
 int32_t yuki_sqlite_step(uint64_t stmt_raw) {
@@ -395,6 +456,17 @@ int32_t yuki_sqlite_finalize(uint64_t stmt_raw) {
     return (int32_t)g_api.finalize((sqlite3_stmt *)(uintptr_t)stmt_raw);
 }
 
+int32_t yuki_sqlite_column_is_null(uint64_t stmt_raw, int32_t col) {
+    if (!ensure_api()) {
+        return YUKI_SQLITE_ERR_UNAVAILABLE;
+    }
+    if (stmt_raw == 0) {
+        return YUKI_SQLITE_ERR_BAD_ARG;
+    }
+    int ty = g_api.column_type((sqlite3_stmt *)(uintptr_t)stmt_raw, (int)col);
+    return ty == YUKI_SQLITE_TYPE_NULL ? 1 : 0;
+}
+
 int64_t yuki_sqlite_column_int64(uint64_t stmt_raw, int32_t col) {
     if (!ensure_api() || stmt_raw == 0) {
         return 0;
@@ -403,10 +475,16 @@ int64_t yuki_sqlite_column_int64(uint64_t stmt_raw, int32_t col) {
 }
 
 int32_t yuki_sqlite_column_bytes(uint64_t stmt_raw, int32_t col) {
-    if (!ensure_api() || stmt_raw == 0) {
-        return 0;
+    if (!ensure_api()) {
+        return YUKI_SQLITE_ERR_UNAVAILABLE;
+    }
+    if (stmt_raw == 0) {
+        return YUKI_SQLITE_ERR_BAD_ARG;
     }
     sqlite3_stmt *stmt = (sqlite3_stmt *)(uintptr_t)stmt_raw;
+    if (g_api.column_type(stmt, (int)col) == YUKI_SQLITE_TYPE_NULL) {
+        return YUKI_SQLITE_ERR_NULL_COLUMN;
+    }
     (void)g_api.column_text(stmt, (int)col);
     return (int32_t)g_api.column_bytes(stmt, (int)col);
 }
@@ -424,6 +502,9 @@ int32_t yuki_sqlite_column_text(
         return YUKI_SQLITE_ERR_BAD_ARG;
     }
     sqlite3_stmt *stmt = (sqlite3_stmt *)(uintptr_t)stmt_raw;
+    if (g_api.column_type(stmt, (int)col) == YUKI_SQLITE_TYPE_NULL) {
+        return YUKI_SQLITE_ERR_NULL_COLUMN;
+    }
     const unsigned char *txt = g_api.column_text(stmt, (int)col);
     int len = g_api.column_bytes(stmt, (int)col);
     if (txt == NULL || len <= 0) {

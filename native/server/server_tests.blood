@@ -56,6 +56,33 @@ test "line frame codec handles CRLF and rejects oversized or embedded-newline fr
     buf.consume(c2)
     assert buf.is_empty()
 
+    // Exact max_line_bytes with split CRLF (`\r` arrives before `\n`) must NOT be falsely rejected.
+    let split_crlf = std.bytes.Bytes.new()
+    for _ in 0..32 {
+        split_crlf.push_byte('z')
+    }
+    split_crlf.push_byte('\r')
+    let split_part = decode_line_frame(split_crlf, 32)?
+    assert split_part is .Incomplete
+    split_crlf.push_byte('\n')
+    let split_done = decode_line_frame(split_crlf, 32)?
+    let .Ready { line: zline, consumed: zc } = split_done else { assert false; return }
+    assert zline.len() == 32 && zc == 34
+
+    // Non-CR 33rd byte without newline still fails immediately.
+    let over33 = std.bytes.Bytes.new()
+    for _ in 0..33 {
+        over33.push_byte('a')
+    }
+    let over33_err = try {
+        let _ = decode_line_frame(over33, 32)?
+        false
+    } catch {
+        ServerError.Framing { .. } => true,
+        _ => ?,
+    }
+    assert over33_err
+
     // Unterminated oversized buffer fails immediately.
     let over = std.bytes.Bytes.new()
     for _ in 0..40 {
@@ -112,6 +139,163 @@ test "unix domain socket 0600 mode, concurrent clients, framing caps, and clean 
         assert r.line_frames_handled == 2
         assert r.line_frames_rejected == 1
         assert r.sockets_unlinked
+    }
+}
+
+test "unix socket half-close drains unread frames before closing and rejects mismatched peer UID" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-hc")?
+        defer tmp.close_quiet()
+
+        // 1. Half-close test: write a frame and immediately call shutdown_write (EPOLLIN|EPOLLHUP).
+        let hc_sock = std.path.join(tmp.path(), "hc.sock")
+        let hc_ready: std.sync.Channel<Result<UnixShutdown, ServerError>> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move hc_ready) { move item => drop_ready_item(move item) }
+        let hc_stats = scope {
+            let srv = fork {
+                let cfg = UnixServerConfig {
+                    socket_path: hc_sock.clone(),
+                    backlog: 16,
+                    mode: 384,
+                    max_frame_bytes: 256,
+                    framing: .Binary,
+                }
+                let bound = match try bind_unix_server(move cfg) {
+                    .Ok((b, sh)) => {
+                        send_ready_item(hc_ready, .Ok(move sh))
+                        b
+                    },
+                    .Err(err) => {
+                        send_ready_item(hc_ready, .Err(err.clone()))
+                        fail err
+                    },
+                }
+                bound.serve()?
+            }
+            let ready = try {
+                hc_ready.recv()?
+            } catch {
+                _ => .Err(ServerError.Io { context: "hc.ready", detail: "server not ready" }),
+            }
+            let sh = match move ready {
+                .Ok(s) => s,
+                .Err(err) => {
+                    let _ = std.tasks.Task.join(move srv)
+                    fail err
+                },
+            }
+
+            let cli = fork {
+                let fd = unix_connect(hc_sock)?
+                defer std.sys.Net.close_quiet(move fd)
+                let msg = std.bytes.Bytes.new()
+                msg.push_str("half-close-payload")
+                unix_send_wire_frame(fd, FRAME_TYPE_REGULAR, 7, 0, msg.view_of(), 256)?
+                // Immediately half-close write end before reading reply!
+                try {
+                    std.sys.Net.shutdown_write(fd)?
+                } catch {
+                    err => fail io_err("hc.shutdown_write", err),
+                }
+                let inbox = std.bytes.Bytes.with_capacity(256)
+                let reply = unix_recv_wire_frame(fd, mut inbox, 256)?
+                let body = reply.payload.into_str_lossy()
+                if reply.id != 7 || reply.ack != 7 || body != "ack:half-close-payload" {
+                    fail ServerError.Assertion { detail: "half-close reply mismatch: '$body'" }
+                }
+                true
+            }
+            let rc = std.tasks.Task.join(move cli)
+            sh.request()
+            let rs = std.tasks.Task.join(move srv)
+            sh.close()
+            if rc is .Err(e) {
+                fail e
+            }
+            match rs {
+                .Ok(st) => st,
+                .Err(e) => fail e,
+            }
+        }
+        assert hc_stats.frames_handled == 1
+        assert hc_stats.peer_uid_verified == 1
+        assert hc_stats.peer_uid_rejected == 0
+
+        // 2. Peer UID mismatch test: require current_euid + 1 and verify client is rejected.
+        let euid = match std.os.current_euid() {
+            .Some(u) => u,
+            .None => 0u32,
+        }
+        let wrong_uid = if euid == 4_294_967_295u32 { 0u32 } else { euid + 1u32 }
+        let uid_sock = std.path.join(tmp.path(), "uid.sock")
+        let uid_ready: std.sync.Channel<Result<UnixShutdown, ServerError>> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move uid_ready) { move item => drop_ready_item(move item) }
+        let uid_stats = scope {
+            let srv = fork {
+                let cfg = UnixServerConfig {
+                    socket_path: uid_sock.clone(),
+                    backlog: 16,
+                    mode: 384,
+                    max_frame_bytes: 256,
+                    framing: .Binary,
+                    expected_peer_uid: .Some(wrong_uid),
+                }
+                let bound = match try bind_unix_server(move cfg) {
+                    .Ok((b, sh)) => {
+                        send_ready_item(uid_ready, .Ok(move sh))
+                        b
+                    },
+                    .Err(err) => {
+                        send_ready_item(uid_ready, .Err(err.clone()))
+                        fail err
+                    },
+                }
+                bound.serve()?
+            }
+            let ready = try {
+                uid_ready.recv()?
+            } catch {
+                _ => .Err(ServerError.Io { context: "uid.ready", detail: "server not ready" }),
+            }
+            let sh = match move ready {
+                .Ok(s) => s,
+                .Err(err) => {
+                    let _ = std.tasks.Task.join(move srv)
+                    fail err
+                },
+            }
+
+            let cli = fork {
+                let fd = unix_connect(uid_sock)?
+                defer std.sys.Net.close_quiet(move fd)
+                // Server must reject and close immediately without accepting frames.
+                let rx = std.bytes.Bytes.with_capacity(64)
+                let rejected = try {
+                    let n = std.sys.Net.recv_upto(fd, mut rx, 64)?
+                    n == 0
+                } catch {
+                    std.sys.IoError { .. } => true,
+                }
+                if !rejected {
+                    fail ServerError.Assertion { detail: "mismatched UID client was not closed" }
+                }
+                true
+            }
+            let rc = std.tasks.Task.join(move cli)
+            sh.request()
+            let rs = std.tasks.Task.join(move srv)
+            sh.close()
+            if rc is .Err(e) {
+                fail e
+            }
+            match rs {
+                .Ok(st) => st,
+                .Err(e) => fail e,
+            }
+        }
+        assert uid_stats.accepted == 0
+        assert uid_stats.peer_uid_verified == 0
+        assert uid_stats.peer_uid_rejected == 1
     }
 }
 

@@ -15,12 +15,14 @@ pub enum UnixFrameMode {
 }
 
 /// Configuration for a local AF_UNIX socket server (N1 LocalDaemon/Broker foundation).
+/// When `expected_peer_uid` is `.None`, the server enforces `peer.uid() == std.os.current_euid()`.
 pub struct UnixServerConfig {
     pub socket_path: str
     pub backlog: i32 = 64
     pub mode: u32 = 384 // 0o600
     pub max_frame_bytes: u64 = 65_536
     pub framing: UnixFrameMode = .Binary
+    pub expected_peer_uid: Option<u32> = .None
 }
 
 /// Observable metrics recorded over a `UnixServer` run.
@@ -31,11 +33,12 @@ pub struct UnixServerStats {
     pub frames_handled: u64
     pub frames_rejected: u64
     pub peer_uid_verified: u64
+    pub peer_uid_rejected: u64
     pub max_concurrent_conns: u64
 }
 
-/// Thread-safe handle used to request graceful shutdown of a running `UnixServer`.
-pub struct UnixShutdown {
+/// Thread-safe linear handle used to request graceful shutdown of a running `UnixServer`.
+pub linear struct UnixShutdown {
     priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
     priv waker: std.sys.Waker
 }
@@ -46,19 +49,22 @@ pub fn UnixShutdown.request(s: UnixShutdown) {
 }
 
 pub fn UnixShutdown.close(move s: UnixShutdown) {
-    std.sync.Shared.release_atomic(move s.stop_flag)
-    std.sys.Waker.release(move s.waker)
+    let UnixShutdown { stop_flag, waker } = move s
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sys.Waker.release(move waker)
 }
 
 priv struct ClientConn {
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
+    peer_eof: bool
 }
 
 priv fn ClientConn.new() -> ClientConn {
     ClientConn {
         inbox: std.bytes.Bytes.with_capacity(4096),
         outbox: std.bytes.Bytes.with_capacity(4096),
+        peer_eof: false,
     }
 }
 
@@ -150,6 +156,10 @@ priv fn flush_client(
     match sent {
         .Moved { n } => {
             conn.outbox.consume(n)
+            if conn.peer_eof && conn.outbox.len() == 0 {
+                // Half-closed peer has received all queued replies; close cleanly.
+                return false
+            }
             let interest = if conn.outbox.len() > 0 {
                 std.sys.Interest.of(.Writable)
             } else {
@@ -169,6 +179,10 @@ priv fn process_client_frames(
     max_frame_bytes: u64,
     mut stats: UnixServerStats,
 ) -> bool {
+    if conn.inbox.len() > WIRE_MAX_RETAINED_BYTES {
+        stats.frames_rejected += 1
+        return false
+    }
     loop {
         match framing {
             .Binary => {
@@ -271,9 +285,11 @@ priv fn process_client_frames(
 }
 
 /// Bound local AF_UNIX server ready to serve on a `std.sys.Poll` event loop.
-pub struct BoundUnixServer {
-    pub config: UnixServerConfig
-    pub socket_mode: u16
+/// Linear so every bound listener/poller/waker/socket must be consumed via `serve()`.
+pub linear struct BoundUnixServer {
+    priv config: UnixServerConfig
+    priv socket_mode: u16
+    priv expected_uid: u32
     priv listener_raw: i32
     priv poll: std.sys.Poller
     priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
@@ -285,6 +301,14 @@ pub struct BoundUnixServer {
 pub fn bind_unix_server(
     move config: UnixServerConfig,
 ) -> (BoundUnixServer, UnixShutdown) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { ServerError } {
+    let expected_uid = match config.expected_peer_uid {
+        .Some(uid) => uid,
+        .None => match std.os.current_euid() {
+            .Some(uid) => uid,
+            .None => fail ServerError.Io { context: "unix.current_euid", detail: "could not determine current euid" },
+        },
+    }
+
     let listener = try {
         std.sys.Unix.listen_with_mode(config.socket_path, config.backlog, config.mode)?
     } catch {
@@ -361,6 +385,7 @@ pub fn bind_unix_server(
     let bound = BoundUnixServer {
         config,
         socket_mode: perm_bits,
+        expected_uid,
         listener_raw,
         poll,
         stop_flag,
@@ -374,23 +399,33 @@ pub fn bind_unix_server(
 pub fn BoundUnixServer.serve(
     move s: BoundUnixServer,
 ) -> UnixServerStats needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { ServerError } {
+    let BoundUnixServer {
+        config,
+        socket_mode,
+        expected_uid,
+        listener_raw,
+        poll,
+        stop_flag,
+        waker,
+    } = move s
     let conns: Map<i32, ClientConn> = Map.new()
     let stats = UnixServerStats {
-        socket_mode: s.socket_mode,
+        socket_mode,
         accepted: 0,
         frames_handled: 0,
         frames_rejected: 0,
         peer_uid_verified: 0,
+        peer_uid_rejected: 0,
         max_concurrent_conns: 0,
     }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let loop_err: Option<ServerError> = loop {
-        let should_stop = s.stop_flag.with { a => a.load(std.sync.Ordering.SeqCst) }
+        let should_stop = stop_flag.with { a => a.load(std.sync.Ordering.SeqCst) }
         if should_stop {
             break .None
         }
         let waited: Option<ServerError> = try {
-            let _ = std.sys.Poll.wait(mut s.poll, mut ready, .Some(50_000_000u64))?
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000u64))?
             .None
         } catch {
             err => {
@@ -410,7 +445,7 @@ pub fn BoundUnixServer.serve(
                 // Re-check stop_flag at top of loop.
             } else if ev.token.raw == TOKEN_LISTENER {
                 loop {
-                    let l = std.os.from_raw(s.listener_raw)
+                    let l = std.os.from_raw(listener_raw)
                     let accepted: Option<std.os.Fd> = try {
                         .Some(std.sys.Net.accept_nonblocking(l)?)
                     } catch {
@@ -421,14 +456,17 @@ pub fn BoundUnixServer.serve(
                         .None => break,
                         .Some(client_fd) => {
                             let peer_ok = try {
-                                let _peer = std.sys.Unix.peer(client_fd)?
-                                true
+                                let peer = std.sys.Unix.peer(client_fd)?
+                                peer.uid() == expected_uid
                             } catch {
                                 std.sys.IoError { .. } => false,
                             }
-                            if peer_ok {
-                                stats.peer_uid_verified += 1
+                            if !peer_ok {
+                                stats.peer_uid_rejected += 1
+                                std.sys.Net.close_quiet(move client_fd)
+                                continue
                             }
+                            stats.peer_uid_verified += 1
                             let nb_ok = try {
                                 std.sys.Net.set_nonblocking(client_fd, true)?
                                 true
@@ -436,7 +474,7 @@ pub fn BoundUnixServer.serve(
                                 std.sys.IoError { .. } => false,
                             }
                             let cfd = std.os.into_raw(move client_fd)
-                            if nb_ok && watch_client(mut s.poll, cfd, std.sys.Interest.of(.Readable)) {
+                            if nb_ok && watch_client(mut poll, cfd, std.sys.Interest.of(.Readable)) {
                                 conns.insert(cfd, ClientConn.new())
                                 stats.accepted += 1
                                 if conns.len() > stats.max_concurrent_conns {
@@ -451,36 +489,57 @@ pub fn BoundUnixServer.serve(
                 }
             } else {
                 let cfd = (ev.token.raw - 1).to_i32()
-                if ev.hangup || ev.error {
+                if ev.error && !ev.readable {
                     let _ = conns.remove(cfd)
-                    std.sys.Poll.deregister(mut s.poll, cfd) ?? ()
+                    std.sys.Poll.deregister(mut poll, cfd) ?? ()
                     close_raw_socket(cfd)
                 } else if conns.remove(cfd) is .Some(conn) {
-                    let keep_open = if ev.writable {
-                        flush_client(mut s.poll, cfd, mut conn)
-                    } else {
-                        match read_raw_socket(cfd, mut conn.inbox) {
-                            .Moved { .. } => {
-                                let valid = process_client_frames(
-                                    mut conn,
-                                    s.config.framing,
-                                    s.config.max_frame_bytes,
-                                    mut stats,
-                                )
-                                if valid {
-                                    flush_client(mut s.poll, cfd, mut conn)
-                                } else {
-                                    false
-                                }
-                            },
-                            .Blocked => watch_client(mut s.poll, cfd, std.sys.Interest.of(.Readable)),
-                            _ => false,
+                    let keep_open = true
+                    // Drain readable bytes FIRST even when `ev.hangup` is set so half-closed
+                    // peers (`write` + immediate `shutdown(SHUT_WR)`) never lose unread frames.
+                    if ev.readable || (ev.hangup && !conn.peer_eof) {
+                        loop {
+                            match read_raw_socket(cfd, mut conn.inbox) {
+                                .Moved { .. } => {
+                                    let valid = process_client_frames(
+                                        mut conn,
+                                        config.framing,
+                                        config.max_frame_bytes,
+                                        mut stats,
+                                    )
+                                    if !valid {
+                                        keep_open = false
+                                        break
+                                    }
+                                    continue
+                                },
+                                .Blocked => break,
+                                .Ended => {
+                                    conn.peer_eof = true
+                                    break
+                                },
+                                .Failed => {
+                                    keep_open = false
+                                    break
+                                },
+                            }
                         }
+                    }
+                    // Handle writable / pending replies independently after draining input.
+                    if keep_open && (ev.writable || conn.outbox.len() > 0) {
+                        keep_open = flush_client(mut poll, cfd, mut conn)
+                    } else if keep_open && (conn.peer_eof || ev.hangup || ev.error) {
+                        keep_open = false
+                    } else if keep_open {
+                        keep_open = watch_client(mut poll, cfd, std.sys.Interest.of(.Readable))
+                    }
+                    if keep_open && ev.error {
+                        keep_open = false
                     }
                     if keep_open {
                         conns.insert(cfd, move conn)
                     } else {
-                        std.sys.Poll.deregister(mut s.poll, cfd) ?? ()
+                        std.sys.Poll.deregister(mut poll, cfd) ?? ()
                         close_raw_socket(cfd)
                     }
                 }
@@ -494,16 +553,16 @@ pub fn BoundUnixServer.serve(
     conns.for_each { fd, _ => fds_to_close.push(fd) }
     for fd in fds_to_close {
         let _ = conns.remove(fd)
-        std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
         close_raw_socket(fd)
     }
-    std.sys.Poll.close(mut s.poll) ?? ()
-    close_raw_socket(s.listener_raw)
-    std.sync.Shared.release_atomic(move s.stop_flag)
-    std.sys.Waker.release(move s.waker)
+    std.sys.Poll.close(mut poll) ?? ()
+    close_raw_socket(listener_raw)
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sys.Waker.release(move waker)
 
     let unlink_err: Option<ServerError> = try {
-        std.sys.Fs.remove(s.config.socket_path)?
+        std.sys.Fs.remove(config.socket_path)?
         .None
     } catch {
         err => .Some(io_err("unix.unlink", err)),

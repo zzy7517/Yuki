@@ -125,6 +125,90 @@ pub fn run_sqlite_probe(work_dir: str) -> SqliteProbeReport needs { SqliteFfi } 
         if !fk_rejected {
             fail ServerError.Assertion { detail: "expected foreign key constraint failure" }
         }
+
+        // Verify SQL NULL vs empty string distinction & single-statement prepare guards.
+        db.exec("CREATE TABLE nullable_probe (id INTEGER PRIMARY KEY, note TEXT, num INTEGER);")?
+        let nins = db.prepare("INSERT INTO nullable_probe (id, note, num) VALUES (?1, ?2, ?3);")?
+        let nins_err: Option<ServerError> = try {
+            nins.bind_i64(1, 1)?
+            nins.bind_null(2)?
+            nins.bind_null(3)?
+            let _ = nins.step()?
+            nins.reset()?
+            nins.bind_i64(1, 2)?
+            nins.bind_text(2, "")?
+            nins.bind_i64(3, 0)?
+            let _ = nins.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        nins.finalize()?
+        if nins_err is .Some(err) {
+            fail err
+        }
+
+        let nsel = db.prepare("SELECT note, num FROM nullable_probe ORDER BY id ASC;")?
+        let nsel_err: Option<ServerError> = try {
+            // Row 1: SQL NULL must return .None (not "") and column_text must reject NULL.
+            let _ = nsel.step()?
+            if !nsel.column_is_null(0)? || nsel.column_text_opt(0)? is .Some(_) {
+                fail ServerError.Assertion { detail: "expected NULL text column to return .None" }
+            }
+            if nsel.column_i64_opt(1)? is .Some(_) {
+                fail ServerError.Assertion { detail: "expected NULL integer column to return .None" }
+            }
+            let null_rejected = try {
+                let _ = nsel.column_text(0)?
+                false
+            } catch {
+                ServerError.Sqlite { code, .. } => code == SQLITE_ERR_NULL_COLUMN,
+                err => fail err,
+            }
+            if !null_rejected {
+                fail ServerError.Assertion { detail: "column_text did not reject SQL NULL" }
+            }
+            // Row 2: Empty string "" and integer 0 must return .Some("") and .Some(0).
+            let _ = nsel.step()?
+            if nsel.column_is_null(0)? || nsel.column_text(0)? != "" {
+                fail ServerError.Assertion { detail: "expected empty string text column to return \"\"" }
+            }
+            match nsel.column_i64_opt(1)? {
+                .Some(v) => if v != 0 { fail ServerError.Assertion { detail: "expected 0, got $v" } },
+                .None => fail ServerError.Assertion { detail: "expected .Some(0), got .None" },
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        nsel.finalize()?
+        if nsel_err is .Some(err) {
+            fail err
+        }
+
+        // prepare() must reject trailing multi-statement SQL and empty/whitespace SQL.
+        let multi_rejected = try {
+            let s = db.prepare("SELECT 1; SELECT 2;")?
+            s.finalize()?
+            false
+        } catch {
+            ServerError.Sqlite { code, .. } => code == SQLITE_ERR_TRAILING_SQL,
+            err => fail err,
+        }
+        if !multi_rejected {
+            fail ServerError.Assertion { detail: "prepare did not reject multi-statement SQL" }
+        }
+        let empty_rejected = try {
+            let s = db.prepare("   ")?
+            s.finalize()?
+            false
+        } catch {
+            ServerError.Sqlite { code, .. } => code == SQLITE_ERR_EMPTY_SQL,
+            err => fail err,
+        }
+        if !empty_rejected {
+            fail ServerError.Assertion { detail: "prepare did not reject empty SQL" }
+        }
         .None
     } catch {
         err => .Some(err),

@@ -7,6 +7,10 @@ pub const WIRE_HEADER_BYTES: u64 = 13
 /// Default maximum wire payload size (4 MiB, matching `packages/remote-protocol/src/frames.mjs`).
 pub const WIRE_MAX_PAYLOAD_BYTES: u64 = 4_194_304
 
+/// Maximum retained decoder input buffer (MAX_FRAME + HEADER + 1 MiB, matching `MAX_RETAINED` in
+/// `packages/remote-protocol/src/frames.mjs` and Contract A.1 in `docs/blood-n0-contracts.md`).
+pub const WIRE_MAX_RETAINED_BYTES: u64 = WIRE_MAX_PAYLOAD_BYTES + WIRE_HEADER_BYTES + 1_048_576
+
 pub const FRAME_TYPE_REGULAR: u8 = 1
 pub const FRAME_TYPE_HANDSHAKE: u8 = 2
 pub const FRAME_TYPE_KEEPALIVE: u8 = 9
@@ -101,12 +105,14 @@ pub fn encode_line_frame(mut out: std.bytes.Bytes, line: str, max_line_bytes: u6
 }
 
 /// Attempts to decode one LF/CRLF-delimited UTF-8 frame from `buf`, enforcing `max_line_bytes`
-/// even while a partial line is still buffering.
+/// even while a partial line is still buffering (allowing one trailing `\r` at `max_line_bytes`
+/// so a split CRLF line of exact length `max_line_bytes` waits for its `\n`).
 pub fn decode_line_frame(buf: std.bytes.Bytes, max_line_bytes: u64) -> LineDecode fails { ServerError } {
     let n = buf.len()
     let nl = std.bytes.find_byte(buf, 0, n, '\n')
     if nl == n {
-        if n > max_line_bytes {
+        let trailing_cr_at_cap = n == max_line_bytes + 1 && buf.byte(max_line_bytes) == '\r'
+        if n > max_line_bytes && !trailing_cr_at_cap {
             fail ServerError.Framing { detail: "unterminated line length $n exceeds cap $max_line_bytes" }
         }
         return .Incomplete

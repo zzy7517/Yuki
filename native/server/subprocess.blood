@@ -29,11 +29,9 @@ pub fn BoundedStderr.push(mut b: BoundedStderr, chunk: [u8]) {
     if chunk.len <= room {
         b.retained.push_bytes(chunk)
     } else {
-        let tmp = std.bytes.Bytes.with_capacity(room)
         for i in 0..room {
-            tmp.push_byte(chunk[i])
+            b.retained.push_byte(chunk[i])
         }
-        b.retained.push_bytes(tmp.view_of())
         b.truncated = true
     }
 }

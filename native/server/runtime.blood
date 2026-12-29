@@ -133,13 +133,18 @@ pub fn run_async_runtime_probe() -> AsyncRuntimeReport needs {
     timers.set(slot_cancelled, .Some(base_ns + 35_000_000u64))
     timers.set(slot_deadline, .Some(base_ns + 60_000_000u64))
 
-    // Trigger immediate I/O readiness on sock_b by writing from sock_a.
+    // Trigger immediate I/O readiness on sock_b by writing from sock_a (using `send_from`
+    // because `sock_a` is non-blocking).
     let writer = std.os.from_raw(fd_a)
     let write_err: Option<ServerError> = try {
         let ping = std.bytes.Bytes.new()
         ping.push_str("wake")
-        std.sys.Net.send(writer, ping.view_of())?
-        .None
+        let sent = std.sys.Net.send_from(writer, ping, 0)?
+        if sent < 4 {
+            .Some(ServerError.Io { context: "unix.pair_send", detail: "short non-blocking send: $sent" })
+        } else {
+            .None
+        }
     } catch {
         err => .Some(io_err("unix.pair_send", err)),
     }
