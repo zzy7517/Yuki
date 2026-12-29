@@ -832,6 +832,10 @@ priv fn driver_event_to_session_event(ev: DriverEvent, ring_seq: i64, now_ms: i6
                 percent: .None,
             }),
         },
+        .Signal { .. } | .SteerApplied { .. } => return .None,
+        .Metered { totals, .. } => .Usage {
+            tokens: .Some(totals), total: .None, cache_write_1h: .None, context: .None,
+        },
         .UsageReported { input, output, cache_read, cache_write } => .Usage {
             tokens: .Some(SessionTokenTotals {
                 input,
@@ -934,6 +938,7 @@ priv struct ApprovalNotifyPayload {
     kind: str
     call_id: str
     title: str
+    form: Option<str>
 }
 
 priv fn approval_request_notify_json(p: ApprovalNotifyPayload) -> str {
@@ -947,6 +952,7 @@ priv fn approval_request_notify_json(p: ApprovalNotifyPayload) -> str {
     w.field_str("kind", p.kind)
     w.field_str("callId", p.call_id)
     w.field_str("title", p.title)
+    if p.form is .Some(form) { w.field_raw("form",form) ?? () }
     w.end_object()
     w.finish()
 }
@@ -1301,6 +1307,41 @@ pub fn broker_ingest_driver_events(
         let at_ms = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
 
         match ev.payload {
+            .Signal { name, data } => {
+                let src = std.json.Cursor.new(data)
+                let snapshot: Option<std.json.Cursor> = if name == "session_metadata" {
+                    ext_field(src,"goal")
+                } else if name == "control_result" && ext_str(src,"operation") == "goal" && acp_json_bool_or(src,"ok",false) {
+                    match acp_json_opt_field(src,"result") {
+                        .Some(result) => ext_field(result,"goal"),
+                        .None => .None,
+                    }
+                } else { .None }
+                if snapshot is .Some(goal) && std.mem.take(mut session.engine) is .Some(eng) {
+                    session.goal = acp_json_opt_str(goal,"objective")
+                    eng.goal = session.goal.clone()
+                    eng.goal_status = acp_json_opt_str(goal,"status")
+                    eng.goal_token_budget = acp_json_opt_i64(goal,"tokenBudget")
+                    let w = std.json.Writer.with_capacity(196)
+                    w.begin_object()
+                    w.field_u64("connGen",conn_gen)
+                    w.field_str("sessionId",host_id)
+                    w.field_str("nativeId",session_id)
+                    w.field_raw("goal",broker_goal_json(eng.goal,eng.goal_status,eng.goal_token_budget)) ?? ()
+                    w.end_object()
+                    extra_notifies.push((conn_gen,"session.goalUpdated",w.finish()))
+                    session.engine = .Some(move eng)
+                }
+            },
+            .SteerApplied { turn_id, steer_id, text } => {
+                if std.mem.take(mut session.engine) is .Some(eng) {
+                    if eng.phase == .Running && eng.stopping_turn_id.is_none()
+                        && eng.active_turn_id == .Some(turn_id.clone()) {
+                        let _ = eng.submit_input(text,.DefaultSteer,steer_id,false,now_ms)
+                    }
+                    session.engine = .Some(move eng)
+                }
+            },
             .CommandsUpdated { commands } => {
                 if std.mem.take(mut session.engine) is .Some(eng) {
                     eng.context.set_commands(commands.view_of())
@@ -1457,7 +1498,7 @@ pub fn broker_ingest_driver_events(
             .ContextUsage { .. } | .ModelChanged { .. } => {
                 context_dirty = true
             },
-            .AppRequest { turn_id, request_id, kind, call_id, title, .. } => {
+            .AppRequest { turn_id, request_id, kind, call_id, title, raw_payload } => {
                 session.pending_requests.insert(request_id.clone(), rec_json)
                 let note = approval_request_notify_json(ApprovalNotifyPayload {
                     conn_gen,
@@ -1468,6 +1509,7 @@ pub fn broker_ingest_driver_events(
                     kind: kind.clone(),
                     call_id: call_id.clone(),
                     title: title.clone(),
+                    form: if kind == "input" { .Some(raw_payload.clone()) } else { .None },
                 })
                 approvals_to_notify.push((conn_gen, note))
             },

@@ -1,0 +1,253 @@
+namespace yuki_server
+
+pub struct AcpPending {
+    pub op: str
+    pub turn: str
+    pub token: str
+}
+
+pub fn acp_rpc(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+priv fn ext_required(c: std.json.Cursor, key: str) -> str fails { ServerError } {
+    let value = ext_str(c,key)
+    if value.is_empty() { fail ServerError.InvalidArg { detail: "missing $key" } }
+    value
+}
+
+priv fn ext_require(caps: DriverCapabilities, key: str) fails { ServerError } {
+    if !caps.features.contains(key) { fail ServerError.InvalidArg { detail: "unsupported capability: $key" } }
+}
+
+priv fn ext_goal(caps: DriverCapabilities, args: std.json.Cursor, prompt: bool) -> str fails { ServerError } {
+    let action = ext_required(args,"action")?
+    let list = if prompt { "promptActions" } else { "controlActions" }
+    ext_require(caps,"$list.$action")?
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    if prompt { w.field_u64("version",1) }
+    w.field_str("action",action)
+    if action == "set" { w.field_str("objective",ext_required(args,"objective")?) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn acp_prompt_suffix(metadata: str) -> str {
+    if metadata.is_empty() { "" } else { ",\"_meta\":{\"lody\":$metadata}" }
+}
+
+pub fn acp_prompt_params(native: str, text: str, metadata: str) -> str {
+    let sid = std.json.encode<str>(native)
+    let body = std.json.encode<str>(text)
+    let suffix = acp_prompt_suffix(metadata)
+    "{\"sessionId\":$sid,\"prompt\":[{\"type\":\"text\",\"text\":$body}]$suffix}"
+}
+
+pub fn acp_prompt_metadata(caps: DriverCapabilities, args: std.json.Cursor) -> str fails { ServerError } {
+    let meta = ""
+    if acp_json_opt_field(args,"goal") is .Some(goal) {
+        let action = ext_goal(caps,goal,true)?
+        meta = "{\"goalControl\":$action}"
+    }
+    meta
+}
+
+pub fn AcpSessionMachine.plan_control(
+    m: AcpSessionMachine, id: u64, op: str, args: std.json.Cursor,
+) -> (str,AcpPending) fails { ServerError } {
+    let caps = m.capabilities
+    let turn = ext_str(args,"turnId")
+    let token = "$id"
+    let method = ""
+    let sid = m.native_id
+    let w = std.json.Writer.with_capacity(196)
+    w.begin_object()
+    if op == "rateLimits" {
+        ext_require(caps,"queryLimits")?
+        if acp_json_bool_or(args,"currentSession",false) { w.field_str("sessionId",sid) }
+        for key in ["accountId","modelId"] {
+            if acp_json_opt_str(args,key) is .Some(value) { w.field_str(key,value) }
+        }
+        method = "_lody/rate_limits/get"
+    } else if op == "archive" || op == "unarchive" {
+        ext_require(caps,"sessionArchive")?
+        let target = ext_required(args,"nativeId")?
+        if target == sid { fail ServerError.InvalidArg { detail: "release session before archive" } }
+        w.field_str("sessionId",target)
+        method = "_lody/session/$op"
+    } else {
+        w.field_str("sessionId",sid)
+    }
+    if op == "steer" || op == "goal" || op == "cancelSubagent" {
+        if (op == "steer" || m.approval_gate.active_turn_id.is_some() || !turn.is_empty())
+            && (turn.is_empty() || m.approval_gate.active_turn_id != .Some(turn.clone())) {
+            fail ServerError.InvalidArg { detail: "control does not own active turn" }
+        }
+    }
+    if op == "steer" {
+        ext_require(caps,"steering")?
+        let text = ext_required(args,"input")?
+        if acp_json_opt_field(args,"options") is .Some(opts) && acp_json_opt_field(opts,"images") is .Some(images)
+            && ext_raw(images) != "[]" { fail ServerError.InvalidArg { detail: "text steering only" } }
+        token = "$turn/$id"
+        let encoded = std.json.encode<str>(token)
+        if caps.features.lookup("transport") == .Some("\"prompt\"") {
+            let params = acp_prompt_params(sid,text,"{\"steer\":{\"id\":$encoded}}")
+            return (acp_rpc(id,"session/prompt",params),AcpPending { op: op.clone(),turn,token })
+        }
+        w.field_str("steerId",token)
+        let body = std.json.encode<str>(text)
+        w.field_raw("prompt","[{\"type\":\"text\",\"text\":$body}]") ?? ()
+        method = "_lody/session/steer"
+    } else if op == "goal" {
+        let goal = ext_goal(caps,args,false)?
+        let fields = goal[1..goal.len() - 1]
+        let native = std.json.encode<str>(sid)
+        return (acp_rpc(id,"_lody/session/goal","{\"sessionId\":$native,$fields}"),AcpPending { op: op.clone(),turn,token })
+    } else if op == "history" {
+        ext_require(caps,"sessionHistory")?
+        method = "_lody/session/history/read"
+    } else if op == "listSubagents" {
+        ext_require(caps,"subagents.list")?
+        if acp_json_opt_bool(args,"activeOnly") is .Some(v) { w.field_bool("activeOnly",v) }
+        method = "_lody/subagents/list"
+    } else if op == "cancelSubagent" || op == "subagentOutput" {
+        let action = if op == "cancelSubagent" { "cancel" } else { "output" }
+        ext_require(caps,"subagents.$action")?
+        w.field_str("taskId",ext_required(args,"taskId")?)
+        if action == "cancel" {
+            if acp_json_opt_str(args,"reason") is .Some(s) { w.field_str("reason",s) }
+        } else if acp_json_opt_u64(args,"tail") is .Some(n) { w.field_u64("tail",n) }
+        method = "_lody/subagents/$action"
+    } else if op == "loadApp" || op == "readAppResource" || op == "callAppTool" {
+        ext_require(caps,"mcpApps")?
+        let call = ext_required(args,"toolCallId")?
+        if !m.apps.contains(call) { fail ServerError.InvalidArg { detail: "unknown app tool call" } }
+        w.field_str("toolCallId",call)
+        method = "_lody/mcp_apps/load"
+        if op == "readAppResource" {
+            w.field_str("uri",ext_required(args,"uri")?)
+            method = "_lody/mcp_apps/resource/read"
+        } else if op == "callAppTool" {
+            w.field_str("name",ext_required(args,"name")?)
+            if acp_json_opt_field(args,"arguments") is .Some(obj) {
+                if acp_json_kind_or_null(obj) != .Object { fail ServerError.InvalidArg { detail: "expected arguments object" } }
+                w.field_raw("arguments",ext_raw(obj)) ?? ()
+            }
+            method = "_lody/mcp_apps/tool/call"
+        }
+    } else if op == "planMode" {
+        ext_require(caps,"planMode")?
+        let .Some(value) = acp_json_opt_bool(args,"value") else { fail ServerError.InvalidArg { detail: "expected boolean" } }
+        w.field_str("configId","plan_mode")
+        w.field_bool("value",value)
+        method = "session/set_config_option"
+    }
+    if method.is_empty() { fail ServerError.InvalidArg { detail: "unknown driver operation" } }
+    w.end_object()
+    (acp_rpc(id,method,w.finish()),AcpPending { op: op.clone(),turn,token })
+}
+
+pub fn AcpSessionMachine.config_options(mut m: AcpSessionMachine, c: std.json.Cursor) {
+    let .Some(arr) = acp_json_opt_field(c,"configOptions") else { return }
+    let _ = m.capabilities.features.remove("planMode")
+    loop {
+        let .Some(option) = acp_json_next_elem(mut arr) else { break }
+        if ext_str(option,"id") == "plan_mode" && ext_str(option,"type") == "boolean"
+            && acp_json_opt_bool(option,"currentValue").is_some() {
+            m.capabilities.features.insert("planMode","true")
+        }
+    }
+}
+
+pub fn AcpSessionMachine.control_response(
+    mut m: AcpSessionMachine, pending: AcpPending, result: Option<str>, now: u64,
+) -> Vec<DriverEvent> {
+    let op = pending.op
+    let id = pending.token
+    let raw = result ?? "null"
+    let c = std.json.Cursor.new(raw)
+    if op == "steer" {
+        if !m.steers.contains(id) || m.approval_gate.active_turn_id != .Some(pending.turn.clone()) { return [] }
+        let prompt = m.capabilities.features.lookup("transport") == .Some("\"prompt\"")
+        let outcome = if prompt && acp_json_kind_or_null(c) == .Object { "accepted" } else { ext_str(c,"outcome") }
+        if outcome != "injected" && !(prompt && outcome == "accepted") {
+            let _ = m.steers.remove(id)
+            return [m.steer_event(pending.turn,id,"failed",now)]
+        }
+        return [m.steer_event(pending.turn,id,outcome,now)]
+    }
+    let valid = acp_json_kind_or_null(c) == .Object
+    if op == "rateLimits" { valid = ext_limits(c) }
+    if op == "goal" { valid = ext_goal_snapshot(c).is_some() }
+    if op == "subagentOutput" { valid = acp_json_opt_str(c,"output").is_some() }
+    if op == "listSubagents" || op == "readAppResource" || op == "callAppTool" {
+        let field = if op == "listSubagents" { "tasks" } else if op == "readAppResource" { "contents" } else { "content" }
+        valid = match acp_json_opt_field(c,field) { .Some(v) => acp_json_kind_or_null(v) == .Array, .None => false }
+    }
+    if op == "loadApp" { valid = ext_field(c,"app").is_some() && ext_field(c,"toolResult").is_some() && ext_field(c,"toolInput").is_some() }
+    if op == "planMode" { m.config_options(c) }
+    let w = std.json.Writer.with_capacity(196)
+    w.begin_object()
+    w.field_str("operation",op)
+    w.field_str("requestId",id)
+    if !pending.turn.is_empty() { w.field_str("turnId",pending.turn) }
+    w.field_bool("ok",valid)
+    if valid { w.field_raw("result",raw) ?? () }
+    w.end_object()
+    [m.signal("control_result",w.finish(),now)]
+}
+
+pub fn acp_open_options(c: std.json.Cursor) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    for key in ["originProjectPath","forkNativeId","forkTurnId","configOptionValues"] {
+        if acp_json_opt_field(c,key) is .Some(value) { w.field_raw(key,ext_raw(value)) ?? () }
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn acp_open_metadata(mut w: std.json.Writer, caps: DriverCapabilities, opts: std.json.Cursor, model: Option<str>) fails { ServerError } {
+    let meta = std.json.Writer.with_capacity(128)
+    meta.begin_object()
+    if ext_field(opts,"forkTurnId").is_some() {
+        ext_require(caps,"forkAtTurn")?
+        let _ = ext_required(opts,"forkNativeId")?
+        meta.key("forkAtTurn")
+        meta.begin_object()
+        meta.field_u64("version",1)
+        meta.field_str("turnId",ext_required(opts,"forkTurnId")?)
+        meta.end_object()
+    }
+    if ext_field(opts,"originProjectPath").is_some() {
+        ext_require(caps,"worktreeProject")?
+        meta.key("worktreeProject")
+        meta.begin_object()
+        meta.field_u64("version",1)
+        meta.field_str("originProjectPath",ext_required(opts,"originProjectPath")?)
+        meta.end_object()
+    }
+    if acp_json_opt_field(opts,"configOptionValues") is .Some(values) {
+        ext_require(caps,"sessionConfig")?
+        if acp_json_kind_or_null(values) != .Object { fail ServerError.InvalidArg { detail: "invalid config options" } }
+        let options = values
+        loop {
+            let .Some(entry) = (options.next_field() ?? .None) else { break }
+            let key = entry.key_str() ?? ""
+            if key.is_empty() || (acp_json_as_str_opt(entry.value).is_none() && acp_json_opt_bool(values,key).is_none()) {
+                fail ServerError.InvalidArg { detail: "expected string or boolean configuration" }
+            }
+        }
+        meta.key("sessionConfig")
+        meta.begin_object()
+        meta.field_u64("version",1)
+        if model is .Some(id) { meta.field_str("modelId",id) }
+        meta.field_raw("configOptionValues",ext_raw(values)) ?? ()
+        meta.end_object()
+    }
+    meta.end_object()
+    let data = meta.finish()
+    if data != "{}" { w.field_raw("_meta","{\"lody\":$data}") ?? () }
+}

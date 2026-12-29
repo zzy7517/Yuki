@@ -83,7 +83,7 @@ pub fn acp_json_next_elem(mut arr: std.json.Cursor) -> Option<std.json.Cursor> {
     }
 }
 
-priv fn acp_json_kind_or_null(c: std.json.Cursor) -> std.json.Kind {
+pub fn acp_json_kind_or_null(c: std.json.Cursor) -> std.json.Kind {
     try {
         c.kind()?
     } catch {
@@ -91,7 +91,7 @@ priv fn acp_json_kind_or_null(c: std.json.Cursor) -> std.json.Kind {
     }
 }
 
-priv fn acp_json_as_str_opt(c: std.json.Cursor) -> Option<str> {
+pub fn acp_json_as_str_opt(c: std.json.Cursor) -> Option<str> {
     try {
         .Some(c.as_str()?)
     } catch {
@@ -514,7 +514,7 @@ priv fn acp_bytes_to_str(slice: [u8]) -> str fails { ServerError } {
     }
 }
 
-priv fn acp_cursor_raw_str(c: std.json.Cursor) -> str fails { ServerError } {
+pub fn acp_cursor_raw_str(c: std.json.Cursor) -> str fails { ServerError } {
     let slice = try {
         c.raw()?
     } catch {
@@ -656,69 +656,9 @@ pub fn acp_encode_initialize(id: u64, protocol_version: u64) -> str {
     out.push_u64(id)
     out.push_str(",\"method\":\"initialize\",\"params\":{\"protocolVersion\":")
     out.push_u64(protocol_version)
-    out.push_str(",\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":true},\"clientInfo\":{\"name\":\"yuki-server\",\"version\":")
+    out.push_str(",\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":true,\"elicitation\":{\"form\":{}},\"_meta\":$ACP_CLIENT_META},\"clientInfo\":{\"name\":\"yuki-server\",\"version\":")
     out.push_str(std.json.encode<str>(SERVER_VERSION))
     out.push_str("}}}")
-    out.into_str_lossy()
-}
-
-/// Encodes ACP `session/new` request.
-pub fn acp_encode_session_new(id: u64, req: DriverOpenRequest) -> str {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    out.push_u64(id)
-    out.push_str(",\"method\":\"session/new\",\"params\":{\"cwd\":")
-    out.push_str(std.json.encode<str>(req.cwd))
-    out.push_str(",\"mcpServers\":[]")
-    if req.model is .Some(m) {
-        out.push_str(",\"model\":")
-        out.push_str(std.json.encode<str>(m))
-    }
-    if req.effort is .Some(e) {
-        out.push_str(",\"effort\":")
-        out.push_str(std.json.encode<str>(e))
-    }
-    if req.append_system_prompt is .Some(p) {
-        out.push_str(",\"appendSystemPrompt\":")
-        out.push_str(std.json.encode<str>(p))
-    }
-    if !req.additional_directories.is_empty() {
-        out.push_str(",\"additionalDirectories\":[")
-        for i in 0..req.additional_directories.len() {
-            if i > 0 {
-                out.push_byte(',')
-            }
-            out.push_str(std.json.encode<str>(req.additional_directories[i]))
-        }
-        out.push_byte(']')
-    }
-    out.push_str("}}")
-    out.into_str_lossy()
-}
-
-/// Encodes ACP `session/load` request (callers MUST verify `capabilities.resume` first).
-pub fn acp_encode_session_load(id: u64, native_session_id: str, cwd: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    out.push_u64(id)
-    out.push_str(",\"method\":\"session/load\",\"params\":{\"sessionId\":")
-    out.push_str(std.json.encode<str>(native_session_id))
-    out.push_str(",\"cwd\":")
-    out.push_str(std.json.encode<str>(cwd))
-    out.push_str(",\"mcpServers\":[]}}")
-    out.into_str_lossy()
-}
-
-/// Encodes ACP `session/prompt` request (text-only convenience wrapper).
-pub fn acp_encode_session_prompt(id: u64, native_session_id: str, text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(256 + text.len())
-    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    out.push_u64(id)
-    out.push_str(",\"method\":\"session/prompt\",\"params\":{\"sessionId\":")
-    out.push_str(std.json.encode<str>(native_session_id))
-    out.push_str(",\"prompt\":[{\"type\":\"text\",\"text\":")
-    out.push_str(std.json.encode<str>(text))
-    out.push_str("}]}}")
     out.into_str_lossy()
 }
 
@@ -757,9 +697,10 @@ pub fn acp_encode_session_prompt_blocks(
     text: str,
     images: [AcpImageBlock],
     image_support: DriverImageSupport,
+    meta: str,
 ) -> str fails { ServerError } {
     if images.len == 0 {
-        return acp_encode_session_prompt(id, native_session_id, text)
+        return acp_rpc(id,"session/prompt",acp_prompt_params(native_session_id,text,meta))
     }
     if image_support != .Supported {
         fail ServerError.InvalidArg {
@@ -795,7 +736,9 @@ pub fn acp_encode_session_prompt_blocks(
         out.push_byte('}')
         wrote += 1
     }
-    out.push_str("]}}")
+    out.push_byte(']')
+    if !meta.is_empty() { out.push_str(acp_prompt_suffix(meta)) }
+    out.push_str("}}")
     out.into_str_lossy()
 }
 
@@ -904,16 +847,11 @@ pub fn acp_parse_initialize_result(result_raw: str) -> DriverCapabilities fails 
         }
     }
 
-    let subagent_sem = DriverSubagentSemantics.Explicit
-    if acp_json_opt_field(doc, "agentInfo") is .Some(ai) {
-        if acp_json_opt_str(ai, "name") is .Some(agent_name) {
-            if agent_name.contains("antigravity") || agent_name.contains("vibe") {
-                subagent_sem = .NoTerminalEvent
-            }
-        }
+    let caps = DriverCapabilities.default_acp(version, load_session, images, move mcp_transports, .Explicit)
+    if acp_json_opt_field(doc, "agentCapabilities") is .Some(ac) {
+        acp_negotiate(mut caps, ac, ACP_CLIENT_META)
     }
-
-    DriverCapabilities.default_acp(version, load_session, images, move mcp_transports, subagent_sem)
+    caps
 }
 
 priv fn acp_clean_command_name(raw: str) -> Option<str> {
@@ -1225,7 +1163,13 @@ pub struct AcpSessionMachine {
     priv tool_inputs: Map<str, str>
     priv tool_progress: Map<str, str>
     priv tool_ended: Set<str>
-    priv early_notifications: Vec<str>
+    pub early_notifications: Vec<(str,str)>
+    pub meters: Map<str,AcpMeter>
+    pub meter_totals: SessionTokenTotals
+    pub runs: Set<str>
+    pub apps: Set<str>
+    pub forms: Map<str,str>
+    pub steers: Map<str,(str,str)>
 }
 
 pub fn AcpSessionMachine.new(session_id: str, move capabilities: DriverCapabilities) -> AcpSessionMachine {
@@ -1239,32 +1183,51 @@ pub fn AcpSessionMachine.new(session_id: str, move capabilities: DriverCapabilit
         tool_progress: Map.new(),
         tool_ended: Set.new(),
         early_notifications: Vec.new(),
+        meters: Map.new(), meter_totals: acp_empty_counts(),
+        runs: Set.new(), apps: Set.new(), steers: Map.new(), forms: Map.new(),
     }
 }
 
-/// Plans whether to open with `session/new` or `session/load`.
-/// Strictly refuses `session/load` unless the agent advertised `loadSession: true`.
+/// Open a fresh session, resume/load an existing one, or bind a new fork.
 pub fn AcpSessionMachine.plan_open_request(
-    m: AcpSessionMachine,
-    rpc_id: u64,
-    req: DriverOpenRequest,
+    m: AcpSessionMachine, rpc_id: u64, req: DriverOpenRequest,
 ) -> str fails { ServerError } {
-    match req.resume_native_id {
-        .Some(resume_id) => {
-            if resume_id.is_empty() {
-                fail ServerError.InvalidArg {
-                    detail: "resumeNativeId must not be empty",
-                }
-            }
-            if !m.capabilities.resume {
-                fail ServerError.InvalidArg {
-                    detail: "agent did not advertise loadSession capability; refusing session/load for '$resume_id'",
-                }
-            }
-            acp_encode_session_load(rpc_id, resume_id, req.cwd)
-        },
-        .None => acp_encode_session_new(rpc_id, req),
+    let opts = std.json.Cursor.new(req.open_options)
+    let method = "session/new"
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("cwd",req.cwd)
+    w.field_raw("mcpServers","[]") ?? ()
+    if acp_json_opt_str(opts,"forkNativeId") is .Some(source) {
+        if !m.capabilities.fork || source.is_empty() || req.resume_native_id.is_some() {
+            fail ServerError.InvalidArg { detail: "invalid or unsupported fork" }
+        }
+        method = "session/fork"
+        w.field_str("sessionId",source)
+    } else if req.resume_native_id is .Some(resume_id) {
+        if resume_id.is_empty() { fail ServerError.InvalidArg { detail: "resumeNativeId must not be empty" } }
+        if m.capabilities.features.contains("load") {
+            method = "session/load"
+        } else if m.capabilities.features.contains("resume") {
+            method = "session/resume"
+        } else {
+            fail ServerError.InvalidArg { detail: "agent did not advertise loadSession or resume" }
+        }
+        w.field_str("sessionId",resume_id)
+    } else {
+        if req.model is .Some(model) { w.field_str("model",model) }
+        if req.effort is .Some(effort) { w.field_str("effort",effort) }
+        if req.append_system_prompt is .Some(text) { w.field_str("appendSystemPrompt",text) }
+        if !req.additional_directories.is_empty() {
+            w.key("additionalDirectories")
+            w.begin_array()
+            for dir in req.additional_directories { w.str(dir) }
+            w.end_array()
+        }
     }
+    acp_open_metadata(mut w,m.capabilities,opts,req.model)?
+    w.end_object()
+    acp_rpc(rpc_id,method,w.finish())
 }
 
 pub fn AcpSessionMachine.bind_native_id(
@@ -1281,13 +1244,9 @@ pub fn AcpSessionMachine.bind_native_id(
     if move init_commands is .Some(icmds) {
         flushed.push(m.emit(.CommandsUpdated { commands: icmds }, now_ms))
     }
-    let buffered: Vec<str> = Vec.with_capacity(m.early_notifications.len())
-    for i in 0..m.early_notifications.len() {
-        buffered.push(m.early_notifications[i].clone())
-    }
-    m.early_notifications.clear()
-    for i in 0..buffered.len() {
-        let evs = m.handle_update_params(buffered[i], now_ms)?
+    let buffered = std.mem.replace(mut m.early_notifications, [])
+    for (method,raw) in move buffered {
+        let evs = m.on_notification(method,raw,now_ms)?
         for ev in move evs {
             flushed.push(move ev)
         }
@@ -1317,6 +1276,8 @@ pub fn AcpSessionMachine.begin_turn(
     now_ms: u64,
 ) -> Vec<DriverEvent> {
     let events: Vec<DriverEvent> = Vec.new()
+    m.forms = Map.new()
+    m.steers = Map.new()
     let cancelled = m.approval_gate.begin_turn(turn_id)
     for i in 0..cancelled.len() {
         events.push(m.emit(.AppRequestCancelled { request_id: cancelled[i].clone() }, now_ms))
@@ -1333,6 +1294,8 @@ pub fn AcpSessionMachine.finish_turn(
     now_ms: u64,
 ) -> Vec<DriverEvent> {
     let events: Vec<DriverEvent> = Vec.new()
+    m.forms = Map.new()
+    m.steers = Map.new()
     let cancelled = m.approval_gate.end_turn()
     for i in 0..cancelled.len() {
         events.push(m.emit(.AppRequestCancelled { request_id: cancelled[i].clone() }, now_ms))
@@ -1354,7 +1317,7 @@ pub fn AcpSessionMachine.handle_update_params(
     now_ms: u64,
 ) -> Vec<DriverEvent> fails { ServerError } {
     if m.native_id.is_empty() {
-        m.early_notifications.push(params_raw.clone())
+        m.early_notifications.push(("session/update",params_raw.clone()))
         return Vec.new()
     }
     let bytes = std.bytes.Bytes.with_capacity(params_raw.len())
@@ -1381,6 +1344,7 @@ pub fn AcpSessionMachine.handle_update_params(
     }
 
     let events: Vec<DriverEvent> = Vec.new()
+    m.project_metadata(update,now_ms,mut events)
     if kind == "agent_message_chunk" {
         if acp_json_opt_field(update, "content") is .Some(content) {
             if acp_extract_content_text(content) is .Some(txt) {
@@ -1597,7 +1561,9 @@ pub fn AcpSessionMachine.handle_update_params(
         let out_tok = acp_json_opt_i64(update, "outputTokens")
         let cr_tok = acp_json_opt_i64(update, "cacheReadTokens")
         let cw_tok = acp_json_opt_i64(update, "cacheWriteTokens")
-        if in_tok is .Some(_) || out_tok is .Some(_) {
+        if m.capabilities.features.contains("usage") && ext_field(update,"modelUsage").is_some() {
+            m.meter_usage(update,now_ms,mut events)
+        } else if !m.capabilities.features.contains("usage") && (in_tok.is_some() || out_tok.is_some()) {
             events.push(m.emit(.UsageReported {
                 input: in_tok ?? 0,
                 output: out_tok ?? 0,
@@ -1611,11 +1577,14 @@ pub fn AcpSessionMachine.handle_update_params(
         }
     } else if kind == "session_info_update" {
         if acp_json_opt_str(update, "title") is .Some(title) {
+            if m.capabilities.features.contains("sessionTitle") && ext_meta(update) is .Some(meta)
+                && ext_member(meta,"titleSource",["fallback","unset"]) { return events }
             if !title.is_empty() {
                 events.push(m.emit(.TitleUpdated { title }, now_ms))
             }
         }
     } else if kind == "config_option_update" {
+        m.config_options(update)
         if acp_json_opt_field(update, "configOptions") is .Some(arr_c) {
             let arr = arr_c
             loop {

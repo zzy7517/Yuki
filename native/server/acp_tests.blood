@@ -8,6 +8,7 @@ priv fn acp_test_base_req(host_id: str, cwd: str) -> DriverOpenRequest {
         additional_directories: ["/tmp/extra"],
         model: .Some("mock-model"),
         effort: .Some("high"),
+        open_options: "{}",
         resume_native_id: .None,
         append_system_prompt: .Some("system hint"),
         user_questions: true,
@@ -22,13 +23,13 @@ priv fn acp_test_base_req(host_id: str, cwd: str) -> DriverOpenRequest {
 }
 
 test "ACP handshake negotiates tri-state images, subagent semantics, and gates session/load" {
-    // 1. Unknown images (absent), loadSession=false, antigravity -> no_terminal_event.
+    // 1. Unknown images (absent), loadSession=false, agent name does not imply capabilities.
     let c1 = acp_parse_initialize_result(
         "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false},\"agentInfo\":{\"name\":\"antigravity-acp\"}}",
     )?
     assert c1.images == .Unknown
     assert !c1.resume
-    assert c1.subagent_terminal_semantics == .NoTerminalEvent
+    assert c1.subagent_terminal_semantics == .Explicit
     let m1 = AcpSessionMachine.new("h1", move c1)
     let resume_req = acp_test_base_req("h1", "/tmp")
     resume_req.resume_native_id = .Some("old-native-1")
@@ -449,7 +450,7 @@ test "ACP image blocks enforce strict promptCapabilities.image=true gating and i
 
     // Unknown and Unsupported MUST fail closed.
     let refused_unknown = try {
-        let _ = acp_encode_session_prompt_blocks(5, "s1", "describe", img_vec.view_of(), .Unknown)?
+        let _ = acp_encode_session_prompt_blocks(5, "s1", "describe", img_vec.view_of(), .Unknown, "")?
         false
     } catch {
         ServerError.InvalidArg { .. } => true,
@@ -458,7 +459,7 @@ test "ACP image blocks enforce strict promptCapabilities.image=true gating and i
     assert refused_unknown
 
     let refused_unsupported = try {
-        let _ = acp_encode_session_prompt_blocks(5, "s1", "describe", img_vec.view_of(), .Unsupported)?
+        let _ = acp_encode_session_prompt_blocks(5, "s1", "describe", img_vec.view_of(), .Unsupported, "")?
         false
     } catch {
         ServerError.InvalidArg { .. } => true,
@@ -467,19 +468,19 @@ test "ACP image blocks enforce strict promptCapabilities.image=true gating and i
     assert refused_unsupported
 
     // Supported encodes text + image content blocks.
-    let wire = acp_encode_session_prompt_blocks(5, "s1", "describe", img_vec.view_of(), .Supported)?
+    let wire = acp_encode_session_prompt_blocks(5, "s1", "describe", img_vec.view_of(), .Supported, "")?
     assert wire.contains("\"type\":\"text\",\"text\":\"describe\"")
     assert wire.contains("\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"")
 
     // Empty text with image omits empty text block and emits image block cleanly.
-    let img_only = acp_encode_session_prompt_blocks(6, "s1", "", img_vec.view_of(), .Supported)?
+    let img_only = acp_encode_session_prompt_blocks(6, "s1", "", img_vec.view_of(), .Supported, "")?
     assert !img_only.contains("\"type\":\"text\"")
     assert img_only.contains("\"type\":\"image\",\"mimeType\":\"image/png\"")
 
     // Malformed MIME or empty base64 data MUST fail closed even when Supported.
     let bad_mime_vec: Vec<AcpImageBlock> = [AcpImageBlock { mime_type: "text/plain", data: "abc" }]
     let bad_mime_refused = try {
-        let _ = acp_encode_session_prompt_blocks(7, "s1", "hi", bad_mime_vec.view_of(), .Supported)?
+        let _ = acp_encode_session_prompt_blocks(7, "s1", "hi", bad_mime_vec.view_of(), .Supported, "")?
         false
     } catch {
         ServerError.InvalidArg { .. } => true,
@@ -489,7 +490,7 @@ test "ACP image blocks enforce strict promptCapabilities.image=true gating and i
 
     let empty_data_vec: Vec<AcpImageBlock> = [AcpImageBlock { mime_type: "image/jpeg", data: "" }]
     let empty_data_refused = try {
-        let _ = acp_encode_session_prompt_blocks(8, "s1", "hi", empty_data_vec.view_of(), .Supported)?
+        let _ = acp_encode_session_prompt_blocks(8, "s1", "hi", empty_data_vec.view_of(), .Supported, "")?
         false
     } catch {
         ServerError.InvalidArg { .. } => true,
@@ -678,6 +679,7 @@ done
             "turn-img-refused",
             "see this",
             [AcpImageBlock { mime_type: "image/png", data: "AAAA" }],
+            std.json.Cursor.new("{}"),
         ) {
             .Ok(_) => false,
             .Err(ServerError.InvalidArg { .. }) => true,
@@ -806,6 +808,7 @@ done
             "turn-img-ok",
             "caption",
             [AcpImageBlock { mime_type: "image/png", data: "iVBORw0KGgo=" }],
+            std.json.Cursor.new("{}"),
         )
         if p2_res is .Err(err) {
             let (_, _) = AcpClient.cancel_and_reap(move cli2, mut reg, "aborted", 100)
@@ -902,4 +905,133 @@ read -r done
         assert timed_out
         assert reg.reserved_host_ids().is_empty()
     }
+}
+
+test "ACP Core requires bilateral v1 streams, independently gates queries and prompt steering" {
+    let ac = std.json.Cursor.new("{\"_meta\":{\"lody\":{\"subagentEvents\":{\"version\":1},\"promptSuggestions\":{\"version\":2},\"usage\":{\"version\":\"1\"},\"subagents\":{\"version\":1,\"lifecycle\":true,\"output\":true},\"steering\":{\"version\":1,\"transport\":\"prompt\",\"upstreamTurn\":\"handoff\",\"configPolicy\":\"apply\"}}}}")
+    let caps = acp_parse_initialize_result("{}")?
+    acp_negotiate(mut caps,ac,"{}")
+    assert !caps.features.contains("subagentEvents")
+    assert !caps.features.contains("promptSuggestions")
+    assert !caps.features.contains("usage")
+    assert !caps.features.contains("subagents.list")
+    assert !caps.stop_task
+    let m = AcpSessionMachine.new("host",move caps)
+    let _ = m.bind_native_id("n",.None,0)?
+    let args = std.json.Cursor.new("{\"taskId\":\"x\"}")
+    assert (try m.plan_control(3,"listSubagents",args)) is .Err(_)
+    let (output,_) = m.plan_control(4,"subagentOutput",args)?
+    assert output.contains("_lody/subagents/output")
+    let _ = m.begin_turn("one",1)
+    let steer = std.json.Cursor.new("{\"turnId\":\"one\",\"input\":\"extra\"}")
+    let (line,p) = m.plan_control(5,"steer",steer)?
+    assert line.contains("\"method\":\"session/prompt\"")
+    assert line.contains("\"steer\":{\"id\":\"one/5\"}")
+    m.steers.insert(p.token.clone(),("one","extra"))
+    let bad = m.on_notification("_lody/session/steer_applied","{\"sessionId\":\"other\",\"steerId\":\"one/5\"}",2)?
+    assert bad.is_empty()
+    let _ = m.finish_turn("one","completed",.None,3)
+    let _ = m.begin_turn("two",4)
+    assert m.control_response(p,.Some("{}"),5).is_empty()
+    assert m.on_notification("_lody/session/steer_applied","{\"sessionId\":\"n\",\"steerId\":\"one/5\"}",6)?.is_empty()
+    assert (try m.plan_control(6,"steer",steer)) is .Err(_)
+}
+
+test "ACP Core usage partitions scopes without adding embedded deltas or rebilling replay" {
+    let caps = acp_parse_initialize_result("{\"agentCapabilities\":{\"_meta\":{\"lody\":{\"usage\":{\"version\":1}}}}}")?
+    let m = AcpSessionMachine.new("h",move caps)
+    let _ = m.bind_native_id("s",.None,0)?
+    let method = "_lody/session/usage_update"
+    let rows = "{\"model\":{\"inputTokens\":20,\"outputTokens\":3,\"cacheReadInputTokens\":4,\"cacheCreationInputTokens\":2,\"reasoningOutputTokens\":5}}"
+    let first = "{\"sessionId\":\"s\",\"modelUsage\":$rows,\"delta\":{\"modelUsage\":$rows},\"_meta\":{\"lody\":{\"usageScopeId\":\"a\"}}}"
+    let batch = m.on_notification(method,first,2)?
+    assert batch.len() == 1
+    assert !batch[0].to_json().contains("costUSD")
+    assert m.on_notification(method,first,3)?.is_empty()
+    let other = "{\"sessionId\":\"s\",\"modelUsage\":$rows,\"_meta\":{\"lody\":{\"usageScopeId\":\"b\"}}}"
+    let batch2 = m.on_notification(method,other,4)?
+    assert batch2.len() == 1
+    let .Metered { totals, .. } = batch2[0].payload else { fail ServerError.InvalidArg { detail: "missing delta" } }
+    assert totals.input == 52 && totals.output == 6
+    assert totals.cache_read == .Some(8) && totals.reasoning == .Some(10)
+    assert m.on_notification(method,first,5)?.is_empty()
+}
+
+test "ACP Core distinguishes concurrent run ids and marks only observed live runs incomplete" {
+    let caps = acp_parse_initialize_result("{\"agentCapabilities\":{\"_meta\":{\"lody\":{\"subagentEvents\":{\"version\":1}}}}}")?
+    let m = AcpSessionMachine.new("h",move caps)
+    let _ = m.bind_native_id("n",.None,0)?
+    let method = "_lody/subagents/event"
+    for id in ["a","b"] {
+        let snap = "{\"version\":1,\"sessionId\":\"n\",\"runId\":\"$id\",\"type\":\"snapshot\",\"snapshot\":{\"state\":\"running\",\"support\":{\"stream\":[\"text\"],\"progress\":true,\"outputRead\":\"none\",\"cancel\":false}}}"
+        assert m.on_notification(method,snap,1)?.len() == 1
+    }
+    let lost: Vec<DriverEvent> = []
+    m.disconnect_runs(3,mut lost)
+    m.disconnect_runs(4,mut lost)
+    assert lost.len() == 2
+    assert lost[0].to_json().contains("\"state\":\"unknown\"")
+    assert lost[1].to_json().contains("\"outputIncomplete\":true")
+}
+
+test "ACP Core separates versioned controls, activity, native titles and task metadata" {
+    let features = "{\"compaction\":{\"version\":1},\"tasks\":{\"version\":1,\"scheduled\":true},\"sessionTitle\":{\"version\":1},\"sessionActivity\":{\"version\":1},\"goal\":{\"version\":1,\"actions\":[\"set\"]},\"steering\":{\"version\":2},\"rateLimits\":{\"version\":1}}"
+    let caps = acp_parse_initialize_result("{\"agentCapabilities\":{\"_meta\":{\"lody\":$features}}}")?
+    assert !caps.goal && !caps.steer && !caps.compact
+    let m = AcpSessionMachine.new("h",move caps)
+    let _ = m.bind_native_id("n",.None,0)?
+    assert (try m.plan_control(1,"rateLimits",std.json.Cursor.new("{}"))) is .Err(_)
+    let meta = "{\"activity\":{\"version\":1,\"kind\":\"retry\"},\"task\":{\"version\":1,\"taskId\":\"cron\",\"kind\":\"scheduled\",\"status\":\"pending\"},\"toolName\":\"CronCreate\",\"notice\":{\"level\":\"info\",\"message\":\"message\"},\"turnId\":\"native\",\"messagePhase\":\"commentary\"}"
+    let raw = "{\"sessionId\":\"n\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call\",\"_meta\":{\"lody\":$meta}}}"
+    let batch = m.on_notification("session/update",raw,1)?
+    let data = batch[0].to_json()
+    assert data.contains("nativeTurnId") && data.contains("retry") && data.contains("CronCreate")
+    assert data.contains("scheduled") && data.contains("notice") && data.contains("commentary")
+    let title = "{\"sessionId\":\"n\",\"update\":{\"sessionUpdate\":\"session_info_update\",\"title\":\"Title\",\"_meta\":{\"lody\":{\"titleSource\":\"explicit\",\"goal\":null}}}}"
+    let updates = m.on_notification("session/update",title,2)?
+    assert updates[0].to_json().contains("titleSource")
+    assert updates[0].to_json().contains("\"goal\":null")
+    let lost: Vec<DriverEvent> = []
+    m.disconnect_runs(3,mut lost)
+    assert lost[0].to_json().contains("\"state\":\"idle\"")
+}
+
+test "ACP request steering failure consumes steerId even when a late applied event arrives" {
+    let caps = acp_parse_initialize_result("{\"agentCapabilities\":{\"_meta\":{\"lody\":{\"steering\":{\"version\":1,\"transport\":\"request\",\"upstreamTurn\":\"same\",\"configPolicy\":\"active\"}}}}}")?
+    let m = AcpSessionMachine.new("h",move caps)
+    let _ = m.bind_native_id("s",.None,0)?
+    let _ = m.begin_turn("a",1)
+    let (_,p) = m.plan_control(5,"steer",std.json.Cursor.new("{\"turnId\":\"a\",\"input\":\"x\"}"))?
+    m.steers.insert(p.token.clone(),("a","x"))
+    let failed = m.control_response(p,.Some("{\"outcome\":\"failed\"}"),2)
+    assert failed[0].to_json().contains("failed")
+    assert m.on_notification("_lody/session/steer_applied","{\"sessionId\":\"s\",\"steerId\":\"a/5\"}",3)?.is_empty()
+}
+
+test "ACP resume and startup configuration have distinct gates and keep explicit model" {
+    let req = acp_test_base_req("host","/tmp")
+    req.resume_native_id = .Some("native")
+    req.open_options = "{\"configOptionValues\":{\"plan_mode\":true,\"model\":\"fallback\"}}"
+    let only_resume = acp_parse_initialize_result("{\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}")?
+    assert only_resume.resume
+    let plain = AcpSessionMachine.new("host",move only_resume)
+    assert (try plain.plan_open_request(2,req)) is .Err(_)
+    let caps = acp_parse_initialize_result("{\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}},\"_meta\":{\"lody\":{\"sessionConfig\":{\"version\":1}}}}}")?
+    let m = AcpSessionMachine.new("host",move caps)
+    let line = m.plan_open_request(2,req)?
+    assert line.contains("\"session/resume\"") && line.contains("\"modelId\":\"mock-model\"")
+    assert line.contains("\"plan_mode\":true")
+    req.open_options = "{\"configOptionValues\":{\"model\":4}}"
+    assert (try m.plan_open_request(3,req)) is .Err(_)
+}
+
+test "ACP streamed quota is a replacement snapshot independent of query support" {
+    let caps = acp_parse_initialize_result("{\"agentCapabilities\":{\"_meta\":{\"lody\":{\"rateLimits\":{\"version\":1}}}}}")?
+    let m = AcpSessionMachine.new("host",move caps)
+    let _ = m.bind_native_id("n",.None,0)?
+    assert (try m.plan_control(3,"rateLimits",std.json.Cursor.new("{}"))) is .Err(_)
+    let method = "_lody/rate_limits/update"
+    assert m.on_notification(method,"{\"rateLimits\":[]}",1)?.len() == 1
+    let bad = "{\"rateLimits\":[{\"scope\":{\"providerId\":\"p\"},\"limitId\":\"q\",\"windows\":[{\"usedPercent\":101,\"windowDurationSeconds\":null,\"resetsAtEpochSeconds\":null}]}]}"
+    assert m.on_notification(method,bad,2)?.is_empty()
 }

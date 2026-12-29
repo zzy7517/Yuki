@@ -524,6 +524,32 @@ describe.skipIf(process.platform === "win32")(
         );
         expect(existsSync(join(projectDir, "formal-denied.txt"))).toBe(false);
 
+        const form = await client1.call<ConversationResults["send"]>(
+          "conversations",
+          "send",
+          { conversationId: chat.id, text: "ask-for-selection" },
+        );
+        const formId = requirePresent(form.replies[0]?.id, "form reply");
+        const formRow = () =>
+          timelineOf(client1).find((row) => row.id === formId);
+        await until(
+          () => formRow()?.status === "waiting_for_input",
+          "form visible",
+        );
+        const row = requirePresent(formRow(), "form");
+        expect(JSON.stringify(row)).toContain("Note");
+        await client1.call("conversations", "answerAsk", {
+          conversationId: chat.id,
+          messageId: formId,
+          requestId: readAskRequestId(row),
+          answer: {
+            kind: "answered",
+            answers: { choice: { selected: ["b"] }, note: { text: "extra" } },
+          },
+        });
+        await until(() => formRow()?.status === "done", "form answered");
+        expect(JSON.stringify(formRow())).toContain("input-received");
+
         // 4. Formal Chat Mid-Turn Cancel via user-reachable `conversations.stop`!
         const sentCancel = await client1.call<ConversationResults["send"]>(
           "conversations",

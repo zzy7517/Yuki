@@ -55,6 +55,20 @@ function runServerCommand() {
         execFileSync(
           process.execPath,
           [
+            join(
+              root,
+              "apps/host/test/fixtures/acp-extensions/extensions.test.mjs",
+            ),
+          ],
+          {
+            cwd: root,
+            env: { ...env, YUKI_TEST_SERVER_BIN: bin },
+            stdio: "inherit",
+          },
+        );
+        execFileSync(
+          process.execPath,
+          [
             join(root, "node_modules/vitest/vitest.mjs"),
             "run",
             "apps/host/test/blood-",

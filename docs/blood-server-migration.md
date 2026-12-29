@@ -313,11 +313,13 @@ T02 负责 ACP 握手、能力协商、进程、输入输出和错误。T03 负�
 
 #### 实施与兼容性验证
 
-- [ ] 固定 [Core 0.4.0 参考提交](https://github.com/LodyAI/acp-extension-core/tree/9fc8d81d3bcda55a731d8ceea297b195f09b3109) 和各 Adapter 的实际版本。逐项记录扩展的声明方、版本、请求与回执、对应驱动事件和测试。用上游样例或脱敏录制帧做离线对照，升级时重放。
-- [ ] 先接通 Codex，再用 Claude 和纯标准 ACP Agent 验证同一客户端。分别测试双方支持、单方声明、无扩展和未知版本。按每项契约独立启用能力，未协商的扩展不发送。覆盖会话分叉、目标、压缩、额度和输入请求，按入口记录支持差异。
-- [ ] 子代理事件须双方声明 `subagentEvents`。用运行 ID 区分同一线程的不同执行，断流导致观测丢失时保留未知状态与输出不完整标记。列表、取消和读取输出各自协商。
-- [ ] 插话按协商的传输方式发送。用会话、轮次和 `steerId` 关联 `_lody/session/steer_applied`，区分请求已接收、实际注入和失败。换轮或重连后的迟到回执不得改变新一轮。见[驱动归属复盘](../postmortem/137-driver-turn-ownership.md)。
-- [ ] 用量按 `usageScopeId` 区分累计范围。`modelUsage` 已包含本次 `delta`，两者不能相加。向记账模块只交付一次增量，费用缺失保留未知。验证重复通知、重接和 Adapter 重启换范围，见[会话回放复盘](../postmortem/136-session-replay.md)。
+[Core 0.4.0 能力矩阵与复现步骤](acp-extensions.md)区分原版 Adapter 进程、模拟厂商 CLI、同帧差分和正式 Host 回归。范围重启用两个独立的上游累计器实例模拟。
+
+- [x] 固定 [Core 0.4.0 参考提交](https://github.com/LodyAI/acp-extension-core/tree/9fc8d81d3bcda55a731d8ceea297b195f09b3109) 和各 Adapter 的实际版本。逐项记录扩展的声明方、版本、请求与回执、对应驱动事件和测试。用上游样例或脱敏录制帧做离线对照，升级时重放。
+- [x] 先接通 Codex，再用 Claude 和纯标准 ACP Agent 验证同一客户端。分别测试双方支持、单方声明、无扩展和未知版本。按每项契约独立启用能力，未协商的扩展不发送。覆盖会话分叉、目标、压缩、额度和输入请求，按入口记录支持差异。
+- [x] 子代理事件须双方声明 `subagentEvents`。用运行 ID 区分同一线程的不同执行，断流导致观测丢失时保留未知状态与输出不完整标记。列表、取消和读取输出各自协商。
+- [x] 插话按协商的传输方式发送。用会话、轮次和 `steerId` 关联 `_lody/session/steer_applied`，区分请求已接收、实际注入和失败。换轮或重连后的迟到回执不得改变新一轮。见[驱动归属复盘](../postmortem/137-driver-turn-ownership.md)。
+- [x] 用量按 `usageScopeId` 区分累计范围。`modelUsage` 已包含本次 `delta`，两者不能相加。向记账模块只交付一次增量，费用缺失保留未知。验证重复通知、重接和 Adapter 重启换范围，见[会话回放复盘](../postmortem/136-session-replay.md)。
 - [ ] 分别在本机和 SSH 目标机核对 Adapter 命令、版本、运行依赖、凭据归属及退出回收。保留现有 SSH 两文件部署，单独验证远端 Adapter 的安装与发现。依赖缺失时报告具体缺项，不切回 OAR。
 
 #### 标准 ACP 实现选型

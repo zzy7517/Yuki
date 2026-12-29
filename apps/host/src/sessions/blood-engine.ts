@@ -56,6 +56,7 @@ export interface BloodApprovalRequest {
   readonly kind: string;
   readonly callId: string;
   readonly title: string;
+  readonly form?: ChatAsk | undefined;
 }
 
 export interface BloodSessionStartOptions {
@@ -90,6 +91,7 @@ export interface BloodTurnResult {
 
 export interface BloodPromptOptions {
   readonly turnId?: string | undefined;
+  readonly goalAction?: string | undefined;
   readonly taskRunId?: string | null | undefined;
   readonly onApproval?:
     | ((req: BloodApprovalRequest) => void | Promise<void>)
@@ -103,6 +105,7 @@ export interface BloodGoalState {
 }
 
 export interface BloodSessionCapabilities {
+  readonly features?: Readonly<Record<string, unknown>>;
   readonly steer: boolean;
   readonly queue: boolean;
   readonly withdraw: boolean;
@@ -588,6 +591,7 @@ function parseBloodApprovalRequest(
     turnId,
     requestId,
     kind: readStr(raw, "kind") ?? "approval",
+    form: inputForm(requestId, raw.form),
     callId: readStr(raw, "callId") ?? "",
     title: readStr(raw, "title") ?? "approval",
   };
@@ -641,6 +645,7 @@ function parseBloodCapabilities(raw: unknown): BloodSessionCapabilities {
     };
   }
   return {
+    ...(isPlainRecord(raw.features) ? { features: raw.features } : {}),
     steer: readBool(raw, "steer") === true,
     queue: readBool(raw, "queue") !== false,
     withdraw: readBool(raw, "withdraw") !== false,
@@ -914,7 +919,60 @@ interface TurnWaiter {
   readonly reject: (error: Error) => void;
 }
 
+/** The driver supplies a normalized form. Each field keeps its own answer key. */
+function inputForm(requestId: string, value: unknown): ChatAsk | undefined {
+  if (!isPlainRecord(value) || !isPlainRecord(value.requestedSchema)) {
+    return undefined;
+  }
+  const fields = value.requestedSchema.properties;
+  if (!isPlainRecord(fields)) {
+    return undefined;
+  }
+  const questions: ChatAsk["questions"] = [];
+  for (const [id, field] of Object.entries(fields)) {
+    if (!isPlainRecord(field)) {
+      return undefined;
+    }
+    const multiSelect = field.type === "array";
+    const choices =
+      multiSelect && isPlainRecord(field.items)
+        ? field.items.anyOf
+        : (field.oneOf ?? field.enum);
+    const options = [];
+    if (Array.isArray(choices)) {
+      for (const entry of choices) {
+        if (typeof entry === "string") {
+          options.push({ label: entry });
+        } else if (isPlainRecord(entry) && typeof entry.const === "string") {
+          const description = readStr(entry, "description");
+          options.push({
+            label: entry.const,
+            ...(description === null ? {} : { description }),
+          });
+        }
+      }
+    }
+    questions.push({
+      id,
+      header: readStr(field, "title") ?? id,
+      question:
+        readStr(field, "description") ?? readStr(value, "message") ?? id,
+      multiSelect,
+      options,
+      allowOther: options.length === 0,
+      secret:
+        (isPlainRecord(field.elicitation) &&
+          field.elicitation.secret === true) ||
+        field.format === "password",
+    });
+  }
+  return { requestId, questions };
+}
+
 function bloodApprovalToChatAsk(req: BloodApprovalRequest): ChatAsk {
+  if (req.form !== undefined) {
+    return req.form;
+  }
   return {
     requestId: req.requestId,
     questions: [
@@ -1697,6 +1755,7 @@ export class BloodSessionClient {
     launch: BloodSessionStartOptions,
     hooks?: {
       readonly turnId?: string | undefined;
+      readonly goalAction?: string | undefined;
       readonly taskRunId?: string | null | undefined;
       readonly go?: (() => boolean) | undefined;
       readonly onAsk?: ((ask: ChatAsk | null) => void) | undefined;
@@ -1769,6 +1828,7 @@ export class BloodSessionClient {
     try {
       const result = await this.prompt(active, promptText, {
         turnId: hooks?.turnId,
+        goalAction: hooks?.goalAction,
         taskRunId: hooks?.taskRunId,
         onApproval: hooks?.onApproval,
       });
@@ -1829,10 +1889,17 @@ export class BloodSessionClient {
     this.#onStateChange?.(record.id);
     try {
       const promptOpts: Record<string, unknown> = { turnId };
+      const args = {
+        input: text,
+        options: promptOpts,
+        ...(options.goalAction !== undefined
+          ? { goal: { action: options.goalAction, objective: text } }
+          : {}),
+      };
       const reply = await program.control({
         sessionId: nativeId,
         op: "prompt",
-        args: { input: text, options: promptOpts },
+        args,
       });
       if (reply.kind !== "accepted") {
         throw new Error(
@@ -1905,22 +1972,63 @@ export class BloodSessionClient {
         reason: `approval '${requestId}' is not pending`,
       };
     }
-    const decision = parseExplicitApprovalDecision(answer);
-    if (decision === null) {
-      return {
-        kind: "rejected",
+    let reply: Record<string, unknown> = { kind: "rejected" };
+    if (pending.kind === "input" && pending.form !== undefined) {
+      const program = this.#requireProgram();
+      const sessionId = this.#nativeIdOf(record);
+      if (sessionId === null || sessionId === "") {
+        throw new Error("Missing native session for input");
+      }
+      const content = new Map<string, string | readonly string[]>();
+      if (answer.kind === "answered") {
+        for (const field of pending.form.questions) {
+          const given = answer.answers[field.id];
+          const value = field.multiSelect
+            ? given?.selected
+            : (given?.selected?.[0] ?? given?.text);
+          if (value !== undefined) {
+            content.set(field.id, value);
+          }
+        }
+      }
+      const args = {
         requestId,
-        code: "error",
-        reason:
-          "explicit decision (allow_once, reject_once, or cancel) is required",
+        answer,
+        turnId: pending.turnId,
+        action: answer.kind === "answered" ? "accept" : "decline",
+        content: Object.fromEntries(content),
       };
+      const result: unknown = await program.control({
+        sessionId,
+        op: "answerQuestion",
+        args,
+      });
+      reply = isPlainRecord(result) ? result : { kind: "rejected" };
+      if (
+        reply.kind === "answered" &&
+        this.#pendingApprovals.get(record.id)?.get(requestId) === pending
+      ) {
+        this.#pendingApprovals.get(record.id)?.delete(requestId);
+        this.#onStateChange?.(record.id);
+      }
+    } else {
+      const decision = parseExplicitApprovalDecision(answer);
+      if (decision === null) {
+        return {
+          kind: "rejected",
+          requestId,
+          code: "error",
+          reason:
+            "explicit decision (allow_once, reject_once, or cancel) is required",
+        };
+      }
+      reply = await this.answerApproval(
+        record,
+        requestId,
+        pending.turnId,
+        decision,
+      );
     }
-    const reply = await this.answerApproval(
-      record,
-      requestId,
-      pending.turnId,
-      decision,
-    );
     if (readStr(reply, "kind") === "rejected") {
       const code = readStr(reply, "code");
       return {
@@ -2032,15 +2140,17 @@ export class BloodSessionClient {
     if (program === null || nativeId === null || !this.isManaged(record.id)) {
       return false;
     }
+    const args = {
+      input: text,
+      turnId: this.#running.get(record.id),
+      ...(attempt === undefined
+        ? {}
+        : { options: { inputId: attempt.inputId } }),
+    };
     const reply: unknown = await program.control({
       sessionId: nativeId,
       op: "steer",
-      args: {
-        input: text,
-        ...(attempt === undefined
-          ? {}
-          : { options: { inputId: attempt.inputId } }),
-      },
+      args,
     });
     const parsed = isPlainRecord(reply) ? reply : {};
     const kind = readStr(parsed, "kind");
@@ -2360,7 +2470,9 @@ export class BloodSessionClient {
   async goalCommand(
     record: SessionRecord,
     rest: string,
-  ): Promise<{ controlText: string } | { objective: string }> {
+  ): Promise<
+    { controlText: string } | { objective: string; goalAction?: string }
+  > {
     const trimmed = rest.trim();
     if (trimmed === "") {
       const current = await this.readGoal(record);
@@ -2370,6 +2482,29 @@ export class BloodSessionClient {
             ? "No active goal."
             : `Goal: ${current.objective}${current.status !== undefined ? ` (${current.status})` : ""}`,
       };
+    }
+    const features = this.capabilitiesOf(record.id)?.features;
+    if (features?.goal === true || features?.goalSnapshots === true) {
+      const word = trimmed.toLowerCase();
+      const action = ["pause", "resume", "clear"].includes(word) ? word : "set";
+      if (features[`promptActions.${action}`] === true) {
+        return { objective: trimmed, goalAction: action };
+      }
+      if (features[`controlActions.${action}`] === true && this.#program) {
+        const reply = await callExtensionRpc(this.#program, "session.control", {
+          sessionId: this.#nativeIdOf(record),
+          op: "goal",
+          args: {
+            action,
+            objective: trimmed,
+            turnId: this.#running.get(record.id),
+          },
+        });
+        if (isPlainRecord(reply) && reply.kind === "accepted") {
+          return { controlText: "Goal change requested." };
+        }
+      }
+      return { controlText: "Unsupported goal action." };
     }
     if (trimmed.toLowerCase() === "clear") {
       const cleared = await this.clearGoal(record);
@@ -2389,11 +2524,18 @@ export class BloodSessionClient {
       return false;
     }
     try {
-      const reply: unknown = await program.control({
-        sessionId: nativeId,
-        op: "stopTask",
-        args: { value: taskId },
-      });
+      const reply: unknown =
+        this.capabilitiesOf(record.id)?.features?.["subagents.cancel"] === true
+          ? await callExtensionRpc(program, "session.control", {
+              sessionId: nativeId,
+              op: "cancelSubagent",
+              args: { taskId, turnId: this.#running.get(record.id) },
+            })
+          : await program.control({
+              sessionId: nativeId,
+              op: "stopTask",
+              args: { value: taskId },
+            });
       const parsed = isPlainRecord(reply) ? reply : {};
       return readStr(parsed, "kind") === "accepted";
     } catch {
