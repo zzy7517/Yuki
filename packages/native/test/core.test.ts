@@ -4,6 +4,8 @@ import { join, resolve } from "node:path";
 import { crc32 } from "node:zlib";
 import { expect, it } from "vitest";
 import {
+  artifactLayout,
+  artifactPartPath,
   eventPayloads,
   cell,
   parseRemoteRefs,
@@ -18,6 +20,7 @@ import {
   rasterFrame,
   gitWorking,
   limitDiff,
+  trimIncompleteUtf8Length,
   unifiedDiff,
   readLines,
   scanMcpFrame,
@@ -352,4 +355,19 @@ it("parses large multi-batch remote ref sets and resolves workspace comparison &
       parsed.defaults,
     ),
   ).toMatchObject({ remote: "origin", remoteBranch: "main" });
+});
+
+it("keeps artifact UTF-8 tail and path scratch views valid across Wasm memory growth", () => {
+  const cut = Buffer.from("a中", "utf8").subarray(0, 3);
+  expect(trimIncompleteUtf8Length(cut)).toBe(1);
+  expect(artifactPartPath("src/app.tsx")).toBe(true);
+  // Trigger shared Wasm memory growth, then verify scratch views refresh cleanly.
+  gitStatus(`?? ${"雪".repeat(400_000)}\0`);
+  expect(trimIncompleteUtf8Length(cut)).toBe(1);
+  expect(artifactPartPath("src/app.tsx")).toBe(true);
+  expect(artifactPartPath("dir/CON.txt")).toBe(false);
+  expect(artifactLayout("index.html", ["caf\u00E9.js", "cafe\u0301.js"])).toBe(
+    "conflicting_paths",
+  );
+  expect(artifactLayout("app", ["app/main.js"])).toBe("file_as_folder");
 });

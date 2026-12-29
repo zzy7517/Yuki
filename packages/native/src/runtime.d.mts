@@ -243,3 +243,15 @@ export function selectFallbackNonTaskRemote(
   refs: ReadonlyMap<string, string>,
   taskBranchPrefix?: string,
 ): NativeRemoteCandidate | undefined;
+
+export type ArtifactLayoutError =
+  | "too_many_companions"
+  | "invalid_part_path"
+  | "conflicting_paths"
+  | "file_as_folder";
+export function trimIncompleteUtf8Length(bytes: Uint8Array): number;
+export function artifactPartPath(path: unknown): boolean;
+export function artifactLayout(
+  entry: string,
+  paths: readonly string[],
+): ArtifactLayoutError | null;

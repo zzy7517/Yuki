@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  decideClaimNextRun,
-  decideScheduleAfterRun,
-  decideScheduleStartup,
   nextRunAfterClaim,
-  resolveScheduleSlot,
   scheduleAfterRun,
   scheduleConcurrency,
   scheduleOnStartup,
@@ -317,117 +313,6 @@ describe("finishing against the latest definition", () => {
         { ...finish, trigger: "manual" },
       ),
     ).toEqual({
-      status: "active",
-      nextRunAt: due + day,
-    });
-  });
-});
-
-describe("pure schedule progression boundaries (cron-free)", () => {
-  it("classifies startup actions without invoking cron calculation", () => {
-    expect(
-      decideScheduleStartup(
-        { status: "paused", maxRuns: 1, nextRunAt: null },
-        1,
-        due,
-      ),
-    ).toBe("unchanged");
-    expect(
-      decideScheduleStartup(
-        { status: "active", maxRuns: 2, nextRunAt: due + day },
-        1,
-        due,
-      ),
-    ).toBe("unchanged");
-    expect(
-      decideScheduleStartup(
-        { status: "active", maxRuns: 2, nextRunAt: due + day },
-        2,
-        due,
-      ),
-    ).toBe("complete");
-    expect(
-      decideScheduleStartup(
-        { status: "active", maxRuns: 2, nextRunAt: due },
-        1,
-        due,
-      ),
-    ).toBe("advance");
-    expect(
-      decideScheduleStartup(
-        { status: "active", maxRuns: null, nextRunAt: null },
-        0,
-        due,
-      ),
-    ).toBe("advance");
-  });
-
-  it("decides claim next slot and after-run floor purely from scalar inputs", () => {
-    expect(decideClaimNextRun(2, 1, due + day, due + day, due)).toBeNull();
-    expect(decideClaimNextRun(3, 1, due + day, due + 2 * day, due)).toBe(
-      due + day,
-    );
-    expect(decideClaimNextRun(3, 1, due, due + day, due)).toBe(due + day);
-    expect(decideClaimNextRun(null, 0, null, due + day, due)).toBe(due + day);
-
-    expect(
-      decideScheduleAfterRun(
-        { status: "active", maxRuns: 2, nextRunAt: due },
-        {
-          trigger: "manual",
-          sameCadence: true,
-          completed: 2,
-          claimFloor: due + day,
-        },
-      ),
-    ).toEqual({ action: "keep" });
-    expect(
-      decideScheduleAfterRun(
-        { status: "active", maxRuns: 2, nextRunAt: due },
-        {
-          trigger: "schedule",
-          sameCadence: true,
-          completed: 2,
-          claimFloor: due + day,
-        },
-      ),
-    ).toEqual({ action: "complete" });
-    expect(
-      decideScheduleAfterRun(
-        { status: "active", maxRuns: 5, nextRunAt: due + 3 * day },
-        {
-          trigger: "schedule",
-          sameCadence: true,
-          completed: 2,
-          claimFloor: due + day,
-        },
-      ),
-    ).toEqual({ action: "advance", floor: due + day });
-    expect(
-      decideScheduleAfterRun(
-        { status: "active", maxRuns: 5, nextRunAt: due + 3 * day },
-        {
-          trigger: "schedule",
-          sameCadence: false,
-          completed: 2,
-          claimFloor: due + day,
-        },
-      ),
-    ).toEqual({ action: "advance", floor: due + 3 * day });
-
-    expect(resolveScheduleSlot(null, due + day)).toEqual({
-      status: "completed",
-      nextRunAt: null,
-    });
-    expect(resolveScheduleSlot(due + day, due + 2 * day)).toEqual({
-      status: "active",
-      nextRunAt: due + 2 * day,
-    });
-    expect(resolveScheduleSlot(due + 3 * day, due + 2 * day)).toEqual({
-      status: "active",
-      nextRunAt: due + 3 * day,
-    });
-    expect(resolveScheduleSlot(due + day, null)).toEqual({
       status: "active",
       nextRunAt: due + day,
     });

@@ -16,13 +16,6 @@ export type ScheduleTickDecision =
   | { action: "full" }
   | { action: "run"; scheduledFor: number };
 
-export type ScheduleStartupDecision = "unchanged" | "complete" | "advance";
-
-export type ScheduleAfterRunDecision =
-  | { action: "keep" }
-  | { action: "complete" }
-  | { action: "advance"; floor: number | null };
-
 export function scheduleConcurrency(limit?: number): number {
   return limit !== undefined && Number.isFinite(limit) && limit >= 1
     ? Math.floor(limit)
@@ -63,23 +56,6 @@ export function scheduleTick(
   return { action: "run", scheduledFor: plan.nextRunAt };
 }
 
-/** Pure claim-time slot choice once cron timestamps are computed by the host timezone engine. */
-export function decideClaimNextRun(
-  maxRuns: number | null,
-  completed: number,
-  nextAfterScheduled: number | null,
-  nextAfterNow: number | null,
-  now: number,
-): number | null {
-  if (maxRuns !== null && completed + 1 >= maxRuns) {
-    return null;
-  }
-  if (nextAfterScheduled !== null && nextAfterScheduled > now) {
-    return nextAfterScheduled;
-  }
-  return nextAfterNow;
-}
-
 /** Reserve the next slot before yielding. Missed slots never create catch-up runs. */
 export function nextRunAfterClaim(
   plan: Plan,
@@ -94,11 +70,15 @@ export function nextRunAfterClaim(
   return advanceCronRunPast(plan.cron, plan.timezone, next ?? now, now);
 }
 
-/** Pure resolution from a computed next cron slot and optional monotonic floor. */
-export function resolveScheduleSlot(
-  next: number | null,
+function advance(
+  plan: Plan,
+  completed: number,
+  now: number,
   floor: number | null,
 ): Progress {
+  const next = reachedLimit(plan, completed)
+    ? null
+    : computeNextCronRunAt(plan.cron, plan.timezone, now);
   if (next === null) {
     return { status: "completed", nextRunAt: null };
   }
@@ -108,68 +88,16 @@ export function resolveScheduleSlot(
   };
 }
 
-/** Pure startup recovery classification before any timezone/cron evaluation. */
-export function decideScheduleStartup(
-  plan: ProgressState,
-  completed: number,
-  now: number,
-): ScheduleStartupDecision {
-  if (plan.status !== "active") {
-    return "unchanged";
-  }
-  if (reachedLimit(plan, completed)) {
-    return "complete";
-  }
-  if (plan.nextRunAt === null || plan.nextRunAt <= now) {
-    return "advance";
-  }
-  return "unchanged";
-}
-
 /** Return only changes needed after downtime. An active plan at its limit retires even if its next slot is in the future. */
 export function scheduleOnStartup(
   plan: Plan,
   completed: number,
   now: number,
 ): Progress | undefined {
-  const decision = decideScheduleStartup(plan, completed, now);
-  if (decision === "unchanged") {
-    return undefined;
-  }
-  if (decision === "complete") {
-    return { status: "completed", nextRunAt: null };
-  }
-  return resolveScheduleSlot(
-    computeNextCronRunAt(plan.cron, plan.timezone, now),
-    null,
-  );
-}
-
-/** Pure completion decision before timezone/cron evaluation. */
-export function decideScheduleAfterRun(
-  latest: ProgressState,
-  {
-    trigger,
-    sameCadence,
-    completed,
-    claimFloor,
-  }: {
-    trigger: ScheduleRunTrigger;
-    sameCadence: boolean;
-    completed: number;
-    claimFloor: number | null;
-  },
-): ScheduleAfterRunDecision {
-  if (trigger === "manual" || latest.status !== "active") {
-    return { action: "keep" };
-  }
-  if (reachedLimit(latest, completed)) {
-    return { action: "complete" };
-  }
-  return {
-    action: "advance",
-    floor: sameCadence ? claimFloor : latest.nextRunAt,
-  };
+  const stale = plan.nextRunAt === null || plan.nextRunAt <= now;
+  return plan.status === "active" && (stale || reachedLimit(plan, completed))
+    ? advance(plan, completed, now, null)
+    : undefined;
 }
 
 /** Completion uses the current definition and the count including this automatic run.
@@ -190,22 +118,15 @@ export function scheduleAfterRun(
     claimFloor: number | null;
   },
 ): Progress {
-  const sameCadence =
-    latest.cron === claimed.cron && latest.timezone === claimed.timezone;
-  const decision = decideScheduleAfterRun(latest, {
-    trigger,
-    sameCadence,
-    completed,
-    claimFloor,
-  });
-  if (decision.action === "keep") {
+  if (trigger === "manual" || latest.status !== "active") {
     return { status: latest.status, nextRunAt: latest.nextRunAt };
   }
-  if (decision.action === "complete") {
-    return { status: "completed", nextRunAt: null };
-  }
-  return resolveScheduleSlot(
-    computeNextCronRunAt(latest.cron, latest.timezone, finishedAt),
-    decision.floor,
+  const sameCadence =
+    latest.cron === claimed.cron && latest.timezone === claimed.timezone;
+  return advance(
+    latest,
+    completed,
+    finishedAt,
+    sameCadence ? claimFloor : latest.nextRunAt,
   );
 }

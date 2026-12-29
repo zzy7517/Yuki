@@ -1,4 +1,4 @@
-import type { Event, RawEvent, Session, TaskStatus } from "@botiverse/oar";
+import type { Event, RawEvent, Session } from "@botiverse/oar";
 
 export const SESSION_WORK_ACTIVITY_WINDOW_MS = 60_000;
 export const SESSION_WORK_MAX_DESCRIPTION_CHARS = 4096;
@@ -7,23 +7,6 @@ export type SessionWorkTaskEvent = Extract<
   Event,
   { kind: "task_started" | "task_updated" }
 >;
-
-export type SessionWorkTransitionAction =
-  | "ignore"
-  | "mark_ambient"
-  | "start_active"
-  | "clear"
-  | "reopen_active";
-
-export interface SessionWorkTransitionInput {
-  readonly tracksWork: boolean;
-  readonly kind: "task_started" | "task_updated" | "task_ended" | "other";
-  readonly ambient: boolean;
-  readonly status: TaskStatus | undefined;
-  readonly background: boolean;
-  readonly isActive: boolean;
-  readonly isAmbient: boolean;
-}
 
 export interface SessionWorkStatusSnapshot {
   readonly kind: string;
@@ -34,34 +17,6 @@ export interface SessionWorkStatusSnapshot {
 /** Antigravity and Mistral Vibe ACP never forward child completion events (`noTerminalEvent`). */
 export function tracksSessionWorkRuntime(runtime: string): boolean {
   return runtime !== "antigravity" && runtime !== "vibe";
-}
-
-/** Pure transition decision for runtime task tracking (independent of transcript folding). */
-export function decideSessionWorkTransition(
-  input: SessionWorkTransitionInput,
-): SessionWorkTransitionAction {
-  if (!input.tracksWork || input.kind === "other") {
-    return "ignore";
-  }
-  if (input.kind === "task_started") {
-    return input.ambient ? "mark_ambient" : "start_active";
-  }
-  if (
-    input.kind === "task_ended" ||
-    input.status === "stopped" ||
-    input.status === "completed" ||
-    input.status === "failed"
-  ) {
-    return "clear";
-  }
-  if (
-    !input.isAmbient &&
-    (input.status !== undefined || input.background) &&
-    !input.isActive
-  ) {
-    return "reopen_active";
-  }
-  return "ignore";
 }
 
 /** Pure busy predicate given active task state, a session status snapshot, and caller clock. */
@@ -148,55 +103,41 @@ export class SessionWork {
       this.runtime === "codex"
         ? event.taskId
         : JSON.stringify([event.sessionId, ...event.agentPath, event.taskId]);
-    const action = decideSessionWorkTransition({
-      tracksWork: true,
-      kind: event.kind,
-      ambient: event.kind === "task_started" && event.ambient === true,
-      status: event.kind === "task_started" ? undefined : event.status,
-      background: event.kind === "task_updated" && event.background === true,
-      isActive: this.#active.has(key),
-      isAmbient: this.#ambient.has(key),
-    });
-    switch (action) {
-      case "mark_ambient": {
+    if (event.kind === "task_started") {
+      if (event.ambient === true) {
         this.#active.delete(key);
         this.#ambient.add(key);
-        break;
-      }
-      case "start_active": {
-        if (event.kind === "task_started") {
-          this.#ambient.delete(key);
-          const kept =
-            event.description !== undefined && event.description !== ""
-              ? {
-                  ...event,
-                  description: event.description.slice(
-                    0,
-                    SESSION_WORK_MAX_DESCRIPTION_CHARS,
-                  ),
-                }
-              : event;
-          this.#active.set(key, kept);
-          if (kept.childSessionId !== undefined && kept.childSessionId !== "") {
-            this.#threads.set(kept.childSessionId, kept);
-          }
-        }
-        break;
-      }
-      case "clear": {
-        this.#active.delete(key);
+      } else {
         this.#ambient.delete(key);
-        break;
-      }
-      case "reopen_active": {
-        if (event.kind === "task_updated") {
-          this.#active.set(key, start ?? event);
+        const kept =
+          event.description !== undefined && event.description !== ""
+            ? {
+                ...event,
+                description: event.description.slice(
+                  0,
+                  SESSION_WORK_MAX_DESCRIPTION_CHARS,
+                ),
+              }
+            : event;
+        this.#active.set(key, kept);
+        if (kept.childSessionId !== undefined && kept.childSessionId !== "") {
+          this.#threads.set(kept.childSessionId, kept);
         }
-        break;
       }
-      case "ignore": {
-        break;
-      }
+    } else if (
+      event.kind === "task_ended" ||
+      event.status === "stopped" ||
+      event.status === "completed" ||
+      event.status === "failed"
+    ) {
+      this.#active.delete(key);
+      this.#ambient.delete(key);
+    } else if (
+      !this.#ambient.has(key) &&
+      (event.status !== undefined || event.background === true) &&
+      !this.#active.has(key)
+    ) {
+      this.#active.set(key, start ?? event);
     }
     return event;
   }

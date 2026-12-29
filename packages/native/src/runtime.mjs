@@ -1,3 +1,4 @@
+import { createArtifactLayout } from "./artifact-layout.mjs";
 import { core } from "./core.gen.mjs";
 import { createMcpAria } from "./mcp-aria.mjs";
 import { factory } from "./wasm.mjs";
@@ -653,3 +654,6 @@ export const {
   resolveDefaultRemoteCandidate,
   selectFallbackNonTaskRemote,
 } = createWorkspace({ withText });
+
+export const { trimIncompleteUtf8Length, artifactPartPath, artifactLayout } =
+  createArtifactLayout({ shared, withBuffer, scratch, liveView });

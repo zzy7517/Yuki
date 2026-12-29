@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  decideSessionWorkTransition,
   isSessionStatusBusy,
   SESSION_WORK_ACTIVITY_WINDOW_MS,
   SESSION_WORK_MAX_DESCRIPTION_CHARS,
@@ -429,56 +428,11 @@ it("ingests task events from frame RawEvents and ignores non-frame records", () 
 });
 
 describe("pure session-work predicates and deterministic busy clock", () => {
-  it("evaluates runtime tracking eligibility and transition actions", () => {
+  it("evaluates runtime tracking eligibility", () => {
     expect(tracksSessionWorkRuntime("claude")).toBe(true);
     expect(tracksSessionWorkRuntime("codex")).toBe(true);
     expect(tracksSessionWorkRuntime("antigravity")).toBe(false);
     expect(tracksSessionWorkRuntime("vibe")).toBe(false);
-
-    expect(
-      decideSessionWorkTransition({
-        tracksWork: false,
-        kind: "task_started",
-        ambient: false,
-        status: undefined,
-        background: false,
-        isActive: false,
-        isAmbient: false,
-      }),
-    ).toBe("ignore");
-    expect(
-      decideSessionWorkTransition({
-        tracksWork: true,
-        kind: "task_started",
-        ambient: true,
-        status: undefined,
-        background: false,
-        isActive: true,
-        isAmbient: false,
-      }),
-    ).toBe("mark_ambient");
-    expect(
-      decideSessionWorkTransition({
-        tracksWork: true,
-        kind: "task_updated",
-        ambient: false,
-        status: "running",
-        background: false,
-        isActive: false,
-        isAmbient: false,
-      }),
-    ).toBe("reopen_active");
-    expect(
-      decideSessionWorkTransition({
-        tracksWork: true,
-        kind: "task_updated",
-        ambient: false,
-        status: "running",
-        background: false,
-        isActive: false,
-        isAmbient: true,
-      }),
-    ).toBe("ignore");
   });
 
   it("checks the 60s activity window deterministically at exact boundaries", () => {
