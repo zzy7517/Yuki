@@ -1,4 +1,5 @@
 import type { MessageView } from "./product";
+import { swarmDeliveryKinds, type SwarmDeliveryKind } from "./swarms";
 import { deliverySteps, type WorkspaceDeliveryStep } from "./task-workspace";
 
 /**
@@ -38,6 +39,15 @@ export type SystemNotice =
       taskNumbers: number[];
       body: string;
     }
+  | {
+      kind: "swarmDelivery";
+      swarmId: string;
+      swarmTitle: string;
+      deliveryKind: SwarmDeliveryKind;
+      postSeqs: number[];
+      from: string | null;
+      body: string;
+    }
   | { kind: "text"; text: string };
 
 const WORKER_HEADER_LINE_RE =
@@ -51,6 +61,56 @@ function positiveInt(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value > 0
     ? value
     : null;
+}
+
+function isUnknownArray(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value);
+}
+
+function parseSwarmDelivery(
+  data: Record<string, unknown>,
+  text: string,
+): Extract<SystemNotice, { kind: "swarmDelivery" }> | null {
+  const rawSwarmId = data.swarmId;
+  const rawSwarmTitle = data.swarmTitle;
+  const deliveryKind = swarmDeliveryKinds.find(
+    (value) => value === data.deliveryKind,
+  );
+  const rawPostSeqs = data.postSeqs;
+  if (
+    typeof rawSwarmId !== "string" ||
+    rawSwarmId.trim() === "" ||
+    typeof rawSwarmTitle !== "string" ||
+    deliveryKind === undefined ||
+    !isUnknownArray(rawPostSeqs)
+  ) {
+    return null;
+  }
+  const postSeqs: number[] = [];
+  for (const entry of rawPostSeqs) {
+    const seq = positiveInt(entry);
+    if (seq === null) {
+      return null;
+    }
+    postSeqs.push(seq);
+  }
+  const rawFrom = data.from;
+  let from: string | null = null;
+  if (rawFrom !== undefined && rawFrom !== null) {
+    if (typeof rawFrom !== "string") {
+      return null;
+    }
+    from = rawFrom !== "" ? rawFrom : null;
+  }
+  return {
+    kind: "swarmDelivery",
+    swarmId: rawSwarmId,
+    swarmTitle: rawSwarmTitle,
+    deliveryKind,
+    postSeqs,
+    from,
+    body: text.trim(),
+  };
 }
 
 function parseWorkerUpdate(
@@ -209,6 +269,12 @@ export function systemNoticeOf(
     event === "worker_batch"
   ) {
     return parseWorkerUpdate(event, message.data, message.text);
+  }
+  if (event === "swarm_delivery") {
+    const parsed = parseSwarmDelivery(message.data, message.text);
+    if (parsed !== null) {
+      return parsed;
+    }
   }
   return { kind: "text", text: message.text };
 }

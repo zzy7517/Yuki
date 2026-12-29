@@ -10,6 +10,7 @@ import {
   SKIPPED_DIRS,
   SKIPPED_PROJECT_DIRS,
   VCS_METADATA_DIRS,
+  workspaceImage,
 } from "../src";
 import {
   MAX_FILES,
@@ -19,14 +20,16 @@ import {
   workspaceFilesFs,
 } from "../src/project-files";
 import { validWorkspacePath, workspaceFile } from "../src/workspace-file";
-import { workspaceImage } from "../src/workspace-image";
 import {
   countFileLinesLocal,
   detectPullRequestProvider,
   diffBatchKey,
+  DIFF_LINES_MAX,
   isValidBranchRef,
+  LINE_CHARS_MAX,
   parseGhPullRequests,
   parseGlabMergeRequests,
+  parseRemoteRefs,
   selectAutomaticComparisonTarget,
   workspaceDiff,
   workspaceDiffBatch,
@@ -34,6 +37,14 @@ import {
   workspaceStatus,
   type WorkspaceOpsDeps,
 } from "../src/workspace-ops";
+import {
+  comparisonInputs,
+  compareWorkspace,
+} from "../src/workspace-comparison";
+import {
+  PARSE_REMOTE_REFS_GOLDEN,
+  TARGET_SELECTION_GOLDEN,
+} from "./fixtures/workspace-comparison-golden";
 
 it("ignores semantic task names in automatic comparisons, including remote HEAD", () => {
   const refs = new Map([
@@ -572,5 +583,370 @@ describe("shared @yuki/reposcan workspace subpath modules", () => {
       makeDeps(async () => ({ ok: false, stdout: "" })),
     );
     expect(failed).toEqual({ pullRequest: null });
+  });
+});
+
+const makeLocalDeps = (): WorkspaceOpsDeps => ({
+  async git(args, cwd, what) {
+    try {
+      const out = execFileSync("git", [...args], {
+        cwd,
+        encoding: "utf8",
+        env: gitEnv(process.env),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return { ok: true, stdout: out, said: "" };
+    } catch (error) {
+      const status =
+        typeof error === "object" && error !== null && "status" in error
+          ? String(error.status)
+          : "1";
+      const stderr =
+        typeof error === "object" &&
+        error !== null &&
+        "stderr" in error &&
+        typeof error.stderr === "string"
+          ? error.stderr.trim()
+          : "";
+      return {
+        ok: false,
+        stdout: "",
+        said: stderr || `${what} (exit ${status})`,
+      };
+    }
+  },
+});
+
+describe("shared golden workspace comparison & diff regressions (G1)", () => {
+  it("matches all shared parseRemoteRefs and target-selection priority golden vectors", () => {
+    for (const fixture of PARSE_REMOTE_REFS_GOLDEN) {
+      const parsed = parseRemoteRefs(fixture.stdout);
+      expect([...parsed.refs.entries()], fixture.name).toEqual(
+        fixture.expectedRefs,
+      );
+      expect([...parsed.defaults.entries()], fixture.name).toEqual(
+        fixture.expectedDefaults,
+      );
+    }
+    for (const fixture of TARGET_SELECTION_GOLDEN) {
+      expect(
+        selectAutomaticComparisonTarget(
+          {
+            refs: new Map(fixture.refs),
+            defaults: new Map(fixture.defaults),
+          },
+          fixture.options,
+        ),
+        fixture.name,
+      ).toBe(fixture.expectedAutomatic);
+    }
+  });
+
+  it("covers multiple remotes, unborn HEAD, initial commit, detached HEAD, deleted branch, Unicode renames, and Postmortem 076 byte limits", async () => {
+    const deps = makeLocalDeps();
+    const baseDir = tempDir("yuki-reposcan-golden-");
+
+    // 1. Unborn HEAD (no initial commit yet) with remote tracking ref present.
+    const unborn = join(baseDir, "unborn");
+    mkdirSync(unborn, { recursive: true });
+    git(unborn, "init", "-q", "-b", "main");
+    const seed = join(baseDir, "seed");
+    mkdirSync(seed, { recursive: true });
+    git(seed, "init", "-q", "-b", "main");
+    writeFileSync(join(seed, "seed.ts"), "export const seed = 1;\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "initial");
+    git(unborn, "remote", "add", "origin", seed);
+    git(unborn, "fetch", "-q", "origin");
+    git(unborn, "remote", "set-head", "origin", "main");
+    writeFileSync(join(unborn, "draft.ts"), "export const draft = 1;\n");
+    const unbornStatus = await workspaceStatus(
+      { root: unborn, scope: "g1" },
+      deps,
+    );
+    expect("status" in unbornStatus).toBe(true);
+    if ("status" in unbornStatus) {
+      expect(unbornStatus.status.branch).toBe("main");
+      expect(unbornStatus.status.comparison).toMatchObject({
+        target: "origin/main",
+        state: "unborn",
+      });
+      expect(unbornStatus.status.changes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            path: "draft.ts",
+            change: "untracked",
+            plus: 1,
+            minus: 0,
+          }),
+        ]),
+      );
+    }
+
+    // 2. Multiple remotes + initial commit + priority (saved > explicit > default > bound remote HEAD).
+    const upstream = join(baseDir, "upstream");
+    const origin = join(baseDir, "origin");
+    const work = join(baseDir, "work");
+    mkdirSync(origin, { recursive: true });
+    git(origin, "init", "-q", "-b", "main");
+    writeFileSync(join(origin, "base.ts"), "export const v = 0;\n");
+    git(origin, "add", ".");
+    git(origin, "commit", "-qm", "initial commit");
+    mkdirSync(upstream, { recursive: true });
+    git(upstream, "init", "-q", "-b", "develop");
+    writeFileSync(join(upstream, "upstream.ts"), "export const dev = 1;\n");
+    git(upstream, "add", ".");
+    git(upstream, "commit", "-qm", "upstream develop tip");
+    git(origin, "branch", "release/v2");
+    git(origin, "worktree", "add", "-qb", "topic", work);
+    git(work, "remote", "add", "origin", origin);
+    git(work, "remote", "add", "upstream", upstream);
+    git(work, "fetch", "-q", "origin");
+    git(work, "fetch", "-q", "upstream");
+    git(work, "remote", "set-head", "origin", "main");
+    git(work, "remote", "set-head", "upstream", "develop");
+
+    // Initial commit parity: topic at origin/main => merged with 0 ahead / 0 behind.
+    const initialReply = await workspaceStatus(
+      { root: work, scope: "g1" },
+      deps,
+    );
+    expect(
+      "status" in initialReply && initialReply.status.comparison,
+    ).toMatchObject({
+      target: "origin/main",
+      state: "merged",
+      ahead: 0,
+      behind: 0,
+    });
+
+    // Bound remote selects upstream/develop ahead of origin/HEAD.
+    const boundReply = await workspaceStatus(
+      { root: work, scope: "g1", remoteName: "upstream" },
+      deps,
+    );
+    expect(
+      "status" in boundReply && boundReply.status.comparison,
+    ).toMatchObject({
+      target: "upstream/develop",
+      state: "unrelated",
+    });
+
+    // Saved selection overrides defaultBranch and bound remote.
+    const savedReply = await workspaceStatus(
+      {
+        root: work,
+        scope: "g1",
+        remoteName: "upstream",
+        defaultBranch: "develop",
+        savedComparison: "origin/release/v2",
+      },
+      deps,
+    );
+    expect(
+      "status" in savedReply && savedReply.status.comparison,
+    ).toMatchObject({
+      target: "origin/release/v2",
+      custom: true,
+      state: "merged",
+    });
+
+    // 3. Deleted branch: local missing ref -> state: "missing"; deleted on remote -> refresh fails.
+    git(work, "update-ref", "-d", "refs/remotes/origin/release/v2");
+    const missingSaved = await workspaceStatus(
+      { root: work, scope: "g1", savedComparison: "origin/release/v2" },
+      deps,
+    );
+    expect(
+      "status" in missingSaved && missingSaved.status.comparison,
+    ).toMatchObject({
+      target: "origin/release/v2",
+      state: "missing",
+    });
+    git(origin, "branch", "-D", "release/v2");
+    const deletedRefresh = await workspaceStatus(
+      {
+        root: work,
+        scope: "g1",
+        savedComparison: "origin/release/v2",
+        refreshRemote: true,
+      },
+      deps,
+    );
+    expect(
+      "status" in deletedRefresh && deletedRefresh.status.comparison,
+    ).toMatchObject({
+      target: "origin/release/v2",
+      freshness: "failed",
+      state: "missing",
+    });
+
+    // 4. Unicode rename (committed) + detached HEAD.
+    git(work, "config", "core.quotePath", "true");
+    git(work, "config", "diff.noprefix", "true");
+    git(work, "config", "diff.mnemonicPrefix", "true");
+    mkdirSync(join(work, "目录"), { recursive: true });
+    const oldUnicode = "目录/旧文件-🌱.ts";
+    const newUnicode = "目录/新文件-🌳.ts";
+    writeFileSync(
+      join(work, oldUnicode),
+      "export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const x = 1;\n",
+    );
+    git(work, "add", ".");
+    git(work, "commit", "-qm", "add unicode");
+    git(work, "update-ref", "refs/remotes/origin/main", "HEAD");
+    git(work, "mv", oldUnicode, newUnicode);
+    writeFileSync(
+      join(work, newUnicode),
+      "export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const x = 2;\nexport const y = 3;\n",
+    );
+    git(work, "add", ".");
+    git(work, "commit", "-qm", "rename unicode");
+    git(work, "checkout", "-q", "--detach");
+
+    const detachedStatus = await workspaceStatus(
+      { root: work, scope: "g1" },
+      deps,
+    );
+    expect("status" in detachedStatus).toBe(true);
+    if (!("status" in detachedStatus)) {
+      return;
+    }
+    expect(detachedStatus.status.branch).toBeNull();
+    expect(detachedStatus.status.comparison).toMatchObject({
+      target: "origin/main",
+      state: "detached",
+      ahead: 1,
+      behind: 0,
+      committed: {
+        changes: [
+          {
+            path: newUnicode,
+            from: oldUnicode,
+            change: "renamed",
+            plus: 2,
+            minus: 1,
+          },
+        ],
+      },
+    });
+    const snapshot = detachedStatus.status.comparison?.committed?.snapshot;
+    expect(snapshot).toBeDefined();
+    if (snapshot === undefined) {
+      return;
+    }
+    const committedRename = await workspaceDiff(
+      { root: work, scope: "g1", path: newUnicode, committed: snapshot },
+      deps,
+    );
+    expect("diff" in committedRename && committedRename.diff).toMatchObject({
+      path: newUnicode,
+      from: oldUnicode,
+      change: "renamed",
+      plus: 2,
+      minus: 1,
+    });
+
+    // 5. Postmortem 076: oversized line count, long UTF-16 line, escaped JSON byte budget, and batch truncation.
+    const manyLines = "many-lines.txt";
+    writeFileSync(join(work, manyLines), "line\n".repeat(DIFF_LINES_MAX + 25));
+    const longLine = "long-line.txt";
+    writeFileSync(join(work, longLine), `${"x".repeat(LINE_CHARS_MAX + 50)}\n`);
+    const heavyEscape = "heavy-escape.txt";
+    writeFileSync(
+      join(work, heavyEscape),
+      `${"\u0001".repeat(800)}\n`.repeat(1000),
+    );
+    git(work, "add", manyLines, longLine, heavyEscape);
+
+    const manyDiff = await workspaceDiff(
+      { root: work, scope: "g1", path: manyLines },
+      deps,
+    );
+    expect("diff" in manyDiff && manyDiff.diff).toMatchObject({
+      truncated: true,
+      plus: DIFF_LINES_MAX,
+    });
+
+    const longDiff = await workspaceDiff(
+      { root: work, scope: "g1", path: longLine },
+      deps,
+    );
+    expect("diff" in longDiff && longDiff.diff).toMatchObject({
+      truncated: true,
+    });
+    if ("diff" in longDiff) {
+      expect(longDiff.diff.hunks[0]?.lines[0]?.text.length).toBe(
+        LINE_CHARS_MAX,
+      );
+    }
+
+    const escapedDiff = await workspaceDiff(
+      { root: work, scope: "g1", path: heavyEscape },
+      deps,
+    );
+    expect("diff" in escapedDiff && escapedDiff.diff.truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(escapedDiff))).toBeLessThanOrEqual(
+      1792 * 1024 + 64,
+    );
+
+    const batchReply = await workspaceDiffBatch(
+      {
+        root: work,
+        scope: "g1",
+        items: [{ path: heavyEscape }, { path: manyLines }, { path: longLine }],
+      },
+      deps,
+    );
+    expect("results" in batchReply).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(batchReply))).toBeLessThan(
+      2 * 1024 * 1024,
+    );
+    if ("results" in batchReply) {
+      expect(batchReply.results[diffBatchKey(heavyEscape)]).toMatchObject({
+        ok: true,
+        diff: { truncated: true },
+      });
+    }
+  });
+
+  it("ignores cross-namespace symrefs under refs/remotes/ during comparisonInputs + compareWorkspace", async () => {
+    const deps = makeLocalDeps();
+    const baseDir = tempDir("yuki-reposcan-cross-symref-");
+    const repo = join(baseDir, "repo");
+    mkdirSync(repo, { recursive: true });
+    git(repo, "init", "-q", "-b", "trunk");
+    writeFileSync(join(repo, "base.ts"), "export const v = 1;\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "base");
+    const baseOid = git(repo, "rev-parse", "HEAD");
+
+    git(repo, "checkout", "-q", "-b", "topic");
+    writeFileSync(join(repo, "feature.ts"), "export const f = 2;\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "topic work");
+    git(repo, "branch", "main", "HEAD");
+
+    // Seed an ordinary remote tracking branch `origin/trunk` at base, plus a cross-namespace
+    // symref `refs/remotes/origin/main -> refs/heads/main` that must NOT be misclassified as a remote branch.
+    git(repo, "update-ref", "refs/remotes/origin/trunk", baseOid);
+    git(repo, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main");
+
+    const req = { root: repo, scope: "g1" };
+    const [refsReply, headReply] = await comparisonInputs(req, deps);
+    const compared = await compareWorkspace(
+      { req, deps, refsReply, headReply },
+      "topic",
+      "cached",
+    );
+    expect(compared.comparison.branches).toEqual(["origin/trunk"]);
+    expect(compared.comparison).toMatchObject({
+      target: "origin/trunk",
+      state: "ahead",
+      ahead: 1,
+      behind: 0,
+    });
+    expect(compared.comparison.committed?.changes).toHaveLength(1);
+    expect(compared.comparison.committed?.changes[0]?.path).toBe("feature.ts");
   });
 });

@@ -482,11 +482,8 @@ export function useComposerSlash(options: {
     if (!entry || entry.kind !== "prompt" || entry.disabled) {
       return false;
     }
-    if (
-      !userNavigated() &&
-      current.trigger === "/" &&
-      RESERVED_BUILTIN_COMMANDS.has(current.query)
-    ) {
+    const reserved = RESERVED_BUILTIN_COMMANDS.has(current.query);
+    if (!userNavigated() && current.trigger === "/" && reserved) {
       return false;
     }
     return true;

@@ -93,7 +93,9 @@ export function useFreeChatList(props: ChatSelection): FreeChatList {
 
   const filtered = computed(() => {
     const key = query().trim().toLowerCase();
-    return key ? chats().filter((chat) => searchMatches(chat, key)) : chats();
+    return key !== ""
+      ? chats().filter((chat) => searchMatches(chat, key))
+      : chats();
   });
   const unread = (): number => chatUnreadTotal(chats());
   const runningCount = (): number =>

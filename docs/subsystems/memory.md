@@ -20,7 +20,7 @@
 
 普通聊天从 [Engine](../../apps/host/src/conversations/engine.ts) 组装提示词时读取：本地长期记忆（Mastra）与 SQLite 原始日志索引的 L0/L1 目录在同一存活会话内仅在 `fresh === true` 首轮注入一次（避免每轮重复注入），截断按换行保整行；EverOS 云端按当前用户消息每轮检索（普通项目单聊同样透传当前用户消息作为查询词）。当长期记忆与 SQLite 原始日志索引同时开启时，首轮提示词会并行拼接两者的受控注记（互不覆盖、无重复注入），非首轮仅保留 EverOS 的按轮检索以及 SQLite 对全局 Leader（个人 + 全部未归档项目与任务）和普通项目单聊（仅当前项目）的本地 0 Token 稀有词预检线索注入（[precheck.ts](../../apps/host/src/plugins/memory-log/precheck.ts)，任务 Worker 不启用，也不改变 Mastra / EverOS 的查询文字与隐私边界）；消息入队与同步各自独立执行，一方失败不阻断或污染另一方的状态。SQLite 记忆插件的 `formatPromptNote` 不再在组装提示词时自增 `hot_cache.hit_count`（防止旧条目饿死新缓存），排除当前 `conv:<conversationId>` 自身的 L1 摘要与当前执行任务仅含 `seq 1..1` 描述的冗余行回灌，对 L0 热缓存联查 `source_event_ids` 对应的原始事件日期，对 L1 会话目录优先提取自然语言消息（存量 `source = 'auto'` 目录在升级启动时自动一次性净化、保留 `llm` 精炼摘要；仅在无自然语言消息时回退至末尾事件）、按 `task_id` 合并同一任务的执行会话与任务活动记录、附带可读日期（`YYYY-MM-DD`）与项目名（`projectName`）并在 4000 字符行级预算内整行截断，并在稀有词预检命中时将最多 3 条高置信度历史线索（总预算 ≤ 400 tokens，含 `session_id`、时间、`seq` 与截断时的 `原文 N 字` 提示；默认排除当前触发消息与当前会话最近 10 条消息；无命中或预检异常时静默返回空）拼接在输出末尾。长期记忆注记头与记忆 MCP 工具提示词均附带时间锚点（相对日期锚定原始事件日期、不把过去计划或承诺视作已完成）与跨项目防串味（引用跨项目记录前先核对当前工作区文件）约束。任务在[发起新的一轮](../../apps/host/src/tasks/conversation.ts)时读取。已在运行的会话加入的补充消息不重新组装提示词。项目范围使用稳定的项目 ID，不跟随路径、模型或 SSH 机器。整理只处理文字，不送附件、工具输出、汇报、助手回复或历史聊天。超过 16000 字符、常见密钥格式和命令跳过。模式筛选无法保证识别所有秘密。
 
-全局 Leader 的 SQLite 预检会同时查个人和项目历史。如果查询中识别出域名、带扩展名的文件路径或数字任务编号（如 #450、TASK-450），候选记录必须包含其中至少一个完整标识符。HTTP(S) 链接可匹配历史里的裸域名。高频标识符只用来核对其他稀有词召回的记录。片段优先保留该标识符。时间等普通数字表达不强制匹配，普通项目单聊沿用原有预检规则。见[预检回归测试](../../apps/host/test/memory-log-plugin.test.ts)。
+全局 Leader 的 SQLite 预检会同时查个人和项目历史。回忆触发检测、词项与中文子词提取、强制标识符识别与边界匹配、Token 估算、重叠子词独立命中计数、候选排序、片段窗口截断与单批 Token 预算格式化均由 [terms.ts](../../apps/host/src/plugins/memory-log/terms.ts) 与 [precheck-rules.ts](../../apps/host/src/plugins/memory-log/precheck-rules.ts) 交由 [Blood](../../native/core/memory.blood) 执行；查询裁剪与链接改写、SQLite FTS5/LIKE 与权限范围隔离留在宿主。如果查询中识别出域名、带扩展名的文件路径或数字任务编号（如 #450、TASK-450），候选记录必须包含其中至少一个完整标识符。HTTP(S) 链接可匹配历史里的裸域名。高频标识符只用来核对其他稀有词召回的记录。片段优先保留该标识符。时间等普通数字表达不强制匹配，普通项目单聊沿用原有预检规则。见[预检回归测试](../../apps/host/test/memory-log-plugin.test.ts)与[纯规则测试](../../apps/host/test/memory-log-precheck-pure.test.ts)。
 
 ## SQLite 日志增量同步
 
@@ -73,6 +73,7 @@
 
 - `pnpm exec vitest run apps/host/test/leader-memory.test.ts`
 - `pnpm exec vitest run apps/host/test/memory-log-plugin.test.ts`
+- `pnpm exec vitest run apps/host/test/memory-log-precheck-pure.test.ts`
 - `pnpm exec vitest run apps/host/test/ssh-agents.test.ts -t "holds memory"`
 - `pnpm test:client test/leader-memory.test.tsx --release`
 - `pnpm test:client test/memory-panel.test.tsx --release`

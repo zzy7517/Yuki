@@ -21,6 +21,7 @@
     "@yuki/client-contracts": "*",
     "@yuki/host-core": "*",
     "@yuki/json": "*",
+    "@yuki/native": "*",
     "@yuki/reposcan": "*",
     "@yuki/runtimes": "*"
   }

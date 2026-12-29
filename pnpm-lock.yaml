@@ -461,6 +461,9 @@ importers:
       '@yuki/json':
         specifier: '*'
         version: link:../json
+      '@yuki/native':
+        specifier: '*'
+        version: link:../native
     devDependencies:
       '@types/node':
         specifier: ^24.10.0
@@ -588,6 +591,9 @@ importers:
       '@yuki/json':
         specifier: '*'
         version: link:../json
+      '@yuki/native':
+        specifier: '*'
+        version: link:../native
       '@yuki/reposcan':
         specifier: '*'
         version: link:../reposcan

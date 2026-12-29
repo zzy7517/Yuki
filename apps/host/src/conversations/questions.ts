@@ -10,13 +10,17 @@ import { Refusal } from "@yuki/host-core/wire";
 import { ENDED } from "./message-queries";
 import type { Conversations, MessageRecord, Timeline } from "./store";
 
-interface QuestionDeps {
+export interface QuestionDeps {
   timeline: Pick<Timeline, "get" | "setData" | "transition">;
   conversations: Pick<Conversations, "get">;
   sessions: Pick<Sessions, "answerQuestion">;
   sessionId(conversationId: string, agentId: string): string | undefined;
   changed(conversationIds: readonly string[]): void;
   onAsks: (() => void) | undefined;
+  onAnswered?: ((conversationId: string) => void) | undefined;
+  taskIdOfConversation?:
+    | ((conversationId: string) => string | undefined)
+    | undefined;
 }
 
 /** The chat and inbox answer the same runtime request. Only its reply owns the pending state. */
@@ -126,7 +130,9 @@ export class ConversationQuestions {
         sessionId,
         createdAt,
         revision,
-        taskId: this.deps.conversations.get(conversationId)?.taskId,
+        taskId:
+          this.deps.taskIdOfConversation?.(conversationId) ??
+          this.deps.conversations.get(conversationId)?.taskId,
       }),
     });
     this.deps.changed([conversationId]);
@@ -186,6 +192,7 @@ export class ConversationQuestions {
       throw new Refusal(outcome.code, outcome.reason);
     }
     this.#clearWaiting(messageId, requestId);
+    this.deps.onAnswered?.(conversationId);
     return true;
   }
 

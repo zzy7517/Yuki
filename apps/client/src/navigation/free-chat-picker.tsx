@@ -102,6 +102,29 @@ export function FreeChatPicker(input: {
           show(false);
           then();
         };
+        const renderGroupMenu = (target: ConversationSummary): JSX.Element => (
+          <If when={menu()?.id === target.id ? menu() : undefined}>
+            {(opened) => (
+              <GroupMenu
+                pinned={false}
+                group={target}
+                at={opened().at}
+                onClose={() => {
+                  menu.set(undefined);
+                }}
+                onRename={choose(() => {
+                  renaming.set(target.id);
+                })}
+                onArchive={choose(() => {
+                  archive(target);
+                })}
+                onResetContext={choose(() => {
+                  resetting.set(target.id);
+                })}
+              />
+            )}
+          </If>
+        );
         return (
           <GroupRow
             testID={`free-chat-${chat().id}`}
@@ -127,27 +150,7 @@ export function FreeChatPicker(input: {
               gesture: held,
             }}
           >
-            <If when={menu()?.id === chat().id ? menu() : undefined}>
-              {(opened) => (
-                <GroupMenu
-                  pinned={false}
-                  group={chat()}
-                  at={opened().at}
-                  onClose={() => {
-                    menu.set(undefined);
-                  }}
-                  onRename={choose(() => {
-                    renaming.set(chat().id);
-                  })}
-                  onArchive={choose(() => {
-                    archive(chat());
-                  })}
-                  onResetContext={choose(() => {
-                    resetting.set(chat().id);
-                  })}
-                />
-              )}
-            </If>
+            {renderGroupMenu(chat())}
           </GroupRow>
         );
       }}

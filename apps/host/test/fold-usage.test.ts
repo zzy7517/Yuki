@@ -3,12 +3,12 @@ import { restartingSessions } from "./fold-usage-sessions";
 import { describe, expect, it } from "vitest";
 import type { Event, TokenTotals, UsageReport } from "@botiverse/oar";
 import type { AssistantMessage } from "@yuki/client-contracts";
+import { Fold } from "../src/sessions/fold";
 import {
-  Fold,
   isCounterReset,
   parseChargedBaseline,
   usageBetween,
-} from "../src/sessions/fold";
+} from "../src/usage/counters";
 import { parseModelsDevApi, PriceCatalog } from "../src/usage/pricing";
 
 function usageEvent(

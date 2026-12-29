@@ -84,11 +84,15 @@ export class ReplyTurn {
       this.#runtime.state.deps.conversations.participants(conversation.id)
         .length,
     );
+    const swarmLocation = this.#runtime.state.deps.swarmLocation?.(
+      conversation.id,
+    );
     const directories = this.#runtime.context.directoriesOf(
       conversation,
       project,
     );
     if (
+      swarmLocation === undefined &&
       policy.workspace.kind !== "task_workspace" &&
       directories.length === 0
     ) {
@@ -101,18 +105,24 @@ export class ReplyTurn {
     try {
       const ws = policy.workspace;
       const location =
-        ws.kind === "task_workspace"
-          ? await this.#runtime.context.taskLocation(
-              ws.taskId,
-              ws.directoryId,
-              agent,
-            )
-          : await this.#runtime.context.location(
-              project,
-              directories,
-              policy.followsProjectDirectories,
-              agent,
-            );
+        swarmLocation !== undefined
+          ? {
+              cwd: swarmLocation.cwd,
+              additionalDirectories: [...swarmLocation.additionalDirectories],
+              note: swarmLocation.note,
+            }
+          : await (ws.kind === "task_workspace"
+              ? this.#runtime.context.taskLocation(
+                  ws.taskId,
+                  ws.directoryId,
+                  agent,
+                )
+              : this.#runtime.context.location(
+                  project,
+                  directories,
+                  policy.followsProjectDirectories,
+                  agent,
+                ));
       if (!this.#runtime.state.mayStart(replyId)) {
         return;
       }

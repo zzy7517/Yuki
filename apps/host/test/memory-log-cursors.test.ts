@@ -62,6 +62,12 @@ function fixture() {
     events(id: string) {
       return log.history.readWindow([scope], id, 1, 10)?.events;
     },
+    precheck(
+      query: string,
+      options?: Parameters<typeof log.directory.precheck>[2],
+    ) {
+      return log.directory.precheck([scope], query, options);
+    },
     restart() {
       log.close();
       log = new MemoryLogStore(index);
@@ -98,22 +104,60 @@ function oldIndex(f: ReturnType<typeof fixture>) {
 }
 
 describe("memory log source cursors", () => {
-  it("passes the persisted conversation scope to the memory policy before backfill", () => {
+  it("passes the persisted conversation scope to the memory policy before backfill and keeps free chats out of precheck", () => {
     const f = fixture();
     try {
       f.host.exec(
         "UPDATE conversation SET scope = 'free', task_id = NULL WHERE id = 'ca'",
       );
-      f.append("a", 1);
-      f.append("b", 1);
+      const entry = f.host.prepare(
+        "INSERT INTO session_entry(session_id,seq,entry_id,message,created_at) VALUES(?,?,?,?,?)",
+      );
+      entry.run(
+        "sa",
+        1,
+        "free-1",
+        JSON.stringify({
+          role: "toolResult",
+          toolName: "run_cmd",
+          content: [
+            { type: "text", text: "FreeScopeEntity_093 secret output" },
+          ],
+        }),
+        1,
+      );
+      entry.run(
+        "sb",
+        1,
+        "proj-1",
+        JSON.stringify({
+          role: "toolResult",
+          toolName: "run_cmd",
+          content: [
+            { type: "text", text: "ProjScopeEntity_093 visible output" },
+          ],
+        }),
+        1,
+      );
       const projectOnly: HostSyncResolvers["conversationScope"] = (row) =>
         row.scope === "free" ? undefined : scope;
       f.sync(projectOnly);
       expect(f.events("conv:ca") ?? []).toHaveLength(0);
       expect(f.events("conv:cb")).toHaveLength(1);
+      // Postmortem 093: free conversation carrying project_id must never surface in project precheck.
+      expect(f.precheck("FreeScopeEntity_093").clues).toHaveLength(0);
+      expect(f.precheck("ProjScopeEntity_093").clues).toHaveLength(1);
+
+      // Once promoted to project scope and synced, precheck surfaces it for other chats,
+      // while still excluding it when queried from conv:ca itself.
       f.host.exec("UPDATE conversation SET scope = 'project' WHERE id = 'ca'");
       f.sync(projectOnly);
       expect(f.events("conv:ca")).toHaveLength(1);
+      expect(f.precheck("FreeScopeEntity_093").clues).toHaveLength(1);
+      expect(
+        f.precheck("FreeScopeEntity_093", { currentSessionId: "conv:ca" })
+          .clues,
+      ).toHaveLength(0);
     } finally {
       f.close();
     }

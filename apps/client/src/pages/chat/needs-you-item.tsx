@@ -1,4 +1,5 @@
 import {
+  Badge,
   Button,
   colors,
   Icon,
@@ -174,9 +175,37 @@ export function NeedHeroCard(props: {
                 {info().title}
               </Label>
             </View>
-            <Label variant="caption" tone="muted" lines={1}>
-              {uiText("needsAssign", { agent: item.executor })}
-            </Label>
+            <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
+              <Label variant="caption" tone="muted" lines={1}>
+                {uiText("needsAssign", { agent: item.executor })}
+              </Label>
+              <If when={item.executionMode === "swarm"}>
+                <Badge
+                  testID="needs-draft-swarm-badge"
+                  size="caption"
+                  tone="neutral"
+                  icon="swarm"
+                  label={uiText("swarmModeBadge")}
+                />
+              </If>
+            </View>
+            <If when={info().preview}>
+              <View testID="needs-hero-preview">
+                <Label variant="small" tone="mutedInk" lines={3}>
+                  {info().preview}
+                </Label>
+              </View>
+            </If>
+          </View>
+        );
+      case "swarm":
+        return (
+          <View style={{ gap: space[4] }}>
+            <View testID="needs-hero-title">
+              <Label variant="small" weight={weight.strong} lines={2}>
+                {info().title}
+              </Label>
+            </View>
             <If when={info().preview}>
               <View testID="needs-hero-preview">
                 <Label variant="small" tone="mutedInk" lines={3}>
@@ -374,6 +403,25 @@ export function NeedHeroCard(props: {
               size={control.sm}
               label={uiText("needsReviewAndAnswer")}
               onPress={props.onOpenDrawer}
+            />
+          </View>
+        );
+      case "swarm":
+        return (
+          <View
+            style={{
+              ...footerDividerStyle(),
+              ...footerRowStyle(),
+              justifyContent: "flex-end",
+            }}
+          >
+            <Button
+              testID="needs-hero-swarm-board"
+              icon="swarm"
+              tone="primary"
+              size={control.sm}
+              label={uiText("swarmNeedsYouBoardAction")}
+              onPress={props.onOpenSource}
             />
           </View>
         );

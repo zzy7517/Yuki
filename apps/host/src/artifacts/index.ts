@@ -73,6 +73,11 @@ import {
   readAssetBytes,
 } from "./assets";
 import {
+  artifactLayout,
+  artifactPartPath,
+  trimIncompleteUtf8Length,
+} from "@yuki/native";
+import {
   componentLibraries,
   usesCompanionScripts,
   wrapArtifactComponent,
@@ -83,34 +88,48 @@ const ID_RE = /^[A-Za-z0-9_-]{1,64}$/u;
 const STAGING_TTL_MS = 24 * 60 * 60 * 1000;
 const DELETED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const TEXT_NUL_PROBE_BYTES = 8 * 1024;
+const MAX_COMPANIONS = 255;
+const MAX_VERSION_BYTES = 64 * 1024 * 1024;
 
 /** Trim any incomplete trailing UTF-8 multi-byte codepoint so slicing never emits U+FFFD. */
 export function trimIncompleteUtf8(buf: Buffer): Buffer {
-  if (buf.length === 0) {
-    return buf;
+  const length = trimIncompleteUtf8Length(buf);
+  return length === buf.length ? buf : buf.subarray(0, length);
+}
+
+/** One portable representation for stored names, HTTP resources and editor tabs. */
+function validatePartPath(path: unknown): void {
+  if (!artifactPartPath(path)) {
+    throw new Refusal("bad_path", "expected a safe relative artifact path");
   }
-  let i = buf.length - 1;
-  let continuations = 0;
-  while (
-    i > 0 &&
-    continuations < 3 &&
-    (buf.readUInt8(i) & 0b1100_0000) === 0b1000_0000
-  ) {
-    i -= 1;
-    continuations += 1;
+}
+
+/** Layout validation: companion count, safe relative companion paths, and case/NFC collisions. */
+export function validateLayout(
+  entry: string,
+  files: readonly Pick<ArtifactFile, "path">[],
+): void {
+  const error = artifactLayout(
+    entry,
+    files.map((file) => file.path),
+  );
+  if (error === null) {
+    return;
   }
-  const lead = buf.readUInt8(i);
-  let expected = 1;
-  if ((lead & 0b1000_0000) === 0) {
-    expected = 1;
-  } else if ((lead & 0b1110_0000) === 0b1100_0000) {
-    expected = 2;
-  } else if ((lead & 0b1111_0000) === 0b1110_0000) {
-    expected = 3;
-  } else if ((lead & 0b1111_1000) === 0b1111_0000) {
-    expected = 4;
+  switch (error) {
+    case "too_many_companions": {
+      throw new Refusal("artifact_too_large", "at most 255 companion files");
+    }
+    case "invalid_part_path": {
+      throw new Refusal("bad_path", "expected a safe relative artifact path");
+    }
+    case "conflicting_paths": {
+      throw new Refusal("bad_path", "conflicting artifact paths");
+    }
+    case "file_as_folder": {
+      throw new Refusal("bad_path", "a file cannot be a folder");
+    }
   }
-  return buf.length - i < expected ? buf.subarray(0, i) : buf;
 }
 
 function isForeignKeyError(error: unknown): boolean {
@@ -295,36 +314,8 @@ export interface ArtifactListFilter {
   access?: ArtifactAccessFilter | undefined;
 }
 
-const MAX_COMPANIONS = 255;
-const MAX_VERSION_BYTES = 64 * 1024 * 1024;
-
 function digest(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
-}
-
-/** One portable representation for stored names, HTTP resources and editor tabs. */
-function validatePartPath(path: string): void {
-  if (
-    typeof path !== "string" ||
-    Buffer.byteLength(path) > 512 ||
-    /[\p{Cc}<>:"\\|?*#%\p{Cs}]/u.test(path) ||
-    /^(?:_api|_blob|_libs|(?:artifacts|a)\/(?:_libs|_blob))(?:\/|$)/iu.test(
-      path,
-    ) ||
-    path
-      .split("/")
-      .some(
-        (part) =>
-          part === "" ||
-          part.startsWith(".") ||
-          part.trim() !== part ||
-          part.endsWith(".") ||
-          Buffer.byteLength(part) > 255 ||
-          /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(part),
-      )
-  ) {
-    throw new Refusal("bad_path", "expected a safe relative artifact path");
-  }
 }
 
 function partMime(path: string): string {
@@ -338,35 +329,6 @@ function partMime(path: string): string {
     return path.toLowerCase().endsWith("2") ? "font/woff2" : "font/woff";
   }
   return artifactAssetMime(path) ?? defaultArtifactContentType("file", path);
-}
-
-function validateLayout(entry: string, files: ArtifactFile[]): void {
-  if (files.length > MAX_COMPANIONS) {
-    throw new Refusal("artifact_too_large", "at most 255 companion files");
-  }
-  for (const file of files) {
-    validatePartPath(file.path);
-  }
-  const names = new Set<string>();
-  const folders = new Set<string>();
-  for (const path of [entry, ...files.map((file) => file.path)]) {
-    const name = path.normalize("NFC").toLowerCase();
-    if (names.has(name) || folders.has(name)) {
-      throw new Refusal("bad_path", "conflicting artifact paths");
-    }
-    for (
-      let index = name.indexOf("/");
-      index >= 0;
-      index = name.indexOf("/", index + 1)
-    ) {
-      const prefix = name.slice(0, index);
-      if (names.has(prefix)) {
-        throw new Refusal("bad_path", "a file cannot be a folder");
-      }
-      folders.add(prefix);
-    }
-    names.add(name);
-  }
 }
 
 function fileBytes(

@@ -69,6 +69,7 @@ export interface ConversationPolicyInput {
   id?: string | undefined;
   scope?: ConversationScope | undefined;
   taskId?: string | null | undefined;
+  swarmId?: string | null | undefined;
   workspaceTaskId?: string | null | undefined;
   workspaceDirectoryId?: string | null | undefined;
   directoryIds?: readonly string[] | undefined;
@@ -137,22 +138,34 @@ export function describeConversation(
     conversation.id !== undefined &&
     context.globalLeaderId === conversation.id;
 
-  const listed = scope !== "task";
-  const canUpdateMeta = scope !== "task";
+  const isSwarmWorker =
+    typeof conversation.swarmId === "string" && conversation.swarmId !== "";
+  const listed = scope !== "task" && !isSwarmWorker;
+  const canUpdateMeta = scope !== "task" && !isSwarmWorker;
   const canEditDirectories =
     scope === "project" &&
+    !isSwarmWorker &&
     (conversation.directAgentId === undefined ||
       conversation.directAgentId === null ||
       conversation.directAgentId === "");
   const canBeGlobalLeader =
-    scope === "free" && workspace.kind === "agent_home" && !archived && isGroup;
+    scope === "free" &&
+    !isSwarmWorker &&
+    workspace.kind === "agent_home" &&
+    !archived &&
+    isGroup;
   const canBindChannel =
+    !isSwarmWorker &&
     workspace.kind !== "task_execution" &&
     workspace.kind !== "task_workspace" &&
     !archived &&
     isGroup;
   const canFork =
-    scope !== "task" && !archived && isGroup && !isGlobalLeaderDoor;
+    scope !== "task" &&
+    !isSwarmWorker &&
+    !archived &&
+    isGroup &&
+    !isGlobalLeaderDoor;
 
   const mcpTools: ConversationMcpTools =
     workspace.kind === "task_execution"
@@ -162,7 +175,7 @@ export function describeConversation(
         : "conversation";
 
   let memoryMode: ConversationMemoryMode = "none";
-  if (!archived && project?.archived !== true) {
+  if (!archived && !isSwarmWorker && project?.archived !== true) {
     if (workspace.kind === "task_execution") {
       memoryMode = project?.kind === "project" ? "task_worker" : "none";
     } else if (workspace.kind === "task_workspace") {
@@ -186,8 +199,9 @@ export function describeConversation(
     canFork,
     mcpTools,
     memoryMode,
-    receivesSharedReports: scope === "project" && workspace.kind === "project",
-    migratesAgentHome: workspace.kind === "agent_home",
+    receivesSharedReports:
+      !isSwarmWorker && scope === "project" && workspace.kind === "project",
+    migratesAgentHome: !isSwarmWorker && workspace.kind === "agent_home",
     followsProjectDirectories:
       scope === "project" && Boolean(conversation.directAgentId),
   };
@@ -223,7 +237,7 @@ export function isSoloChat(
 }
 
 interface RecipientBinding {
-  directAgentId?: string;
+  directAgentId?: string | null | undefined;
   ownContext: boolean;
   stewardId: string | null;
 }
@@ -248,6 +262,7 @@ export function leaderOf(
   const type = chatType(conversation, project);
   if (type === "project") {
     return (conversation.directAgentId !== undefined &&
+      conversation.directAgentId !== null &&
       conversation.directAgentId !== "") ||
       conversation.ownContext
       ? directRecipient(conversation)

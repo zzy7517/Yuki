@@ -25,20 +25,15 @@ import { buildMemoryLogTools, MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
 export { MEMORY_LOG_MANIFEST, MEMORY_LOG_PLUGIN_ID } from "./manifest";
 export { MEMORY_LOG_TOOL_INSTRUCTIONS } from "./tools";
 export {
-  estimateTokens,
   extractPrecheckTerms,
   hasRecallCue,
+  preparePrecheckQuery,
 } from "./terms";
-export {
-  formatPrecheckClues,
-  runPrecheck,
-} from "./precheck";
+export { formatPrecheckClues } from "./precheck-rules";
+export { runPrecheck } from "./precheck";
 export type { ExtractedTerm } from "./terms";
-export type {
-  PrecheckClue,
-  PrecheckOptions,
-  PrecheckResult,
-} from "./precheck";
+export type { PrecheckOptions } from "./precheck";
+export type { PrecheckClue, PrecheckResult } from "./precheck-rules";
 export { MemoryLogStore } from "./store";
 export type {
   EventFullSliceResult,

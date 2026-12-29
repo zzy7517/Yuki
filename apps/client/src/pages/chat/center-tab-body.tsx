@@ -18,6 +18,7 @@ import type {
   CenterBrowserTab,
   CenterSessionTab,
   CenterSubagentTab,
+  CenterSwarmWorkerTab,
   CenterTabsController,
 } from "./center-tabs-state";
 import type { OpenReference } from "./workspace-links";
@@ -25,6 +26,10 @@ import type { OpenReference } from "./workspace-links";
 export function CenterTabBody(props: {
   controller: CenterTabsController;
   renderSession?: (tab: CenterSessionTab, active: () => boolean) => JSX.Element;
+  renderSwarmWorker?: (
+    tab: CenterSwarmWorkerTab,
+    active: () => boolean,
+  ) => JSX.Element;
   onOpenFile?: () => OpenReference | undefined;
   onOpenFileInCenter?: () => OpenReference | undefined;
   conversationId?: string | undefined;
@@ -95,6 +100,22 @@ export function CenterTabBody(props: {
             </If>
             <If when={tab().kind === "session" && Boolean(props.renderSession)}>
               {() => props.renderSession!(tab() as CenterSessionTab, active)}
+            </If>
+            <If
+              when={
+                tab().kind === "swarmWorker" && Boolean(props.renderSwarmWorker)
+              }
+            >
+              {() => {
+                const current = tab();
+                if (
+                  current.kind !== "swarmWorker" ||
+                  !props.renderSwarmWorker
+                ) {
+                  return null;
+                }
+                return props.renderSwarmWorker(current, active);
+              }}
             </If>
             <If when={tab().kind === "subagent"}>
               {() => (

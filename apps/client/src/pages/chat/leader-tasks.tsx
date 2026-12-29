@@ -19,6 +19,7 @@ import {
   Tooltip,
   type Layout,
   colors,
+  hint,
   Label,
   row,
   hoverFade,
@@ -33,7 +34,7 @@ import {
 } from "../../ui";
 import { createPressable } from "../../ui/behaviors";
 import { taskExecutorRuntime } from "../../services/task-facts";
-import { TaskPinMark } from "../tasks/priority-badge";
+import { TaskPinMark, TaskSwarmMark } from "../../components/task-marks";
 import {
   type ClassifiedLeaderTask,
   describeLeaderTaskState,
@@ -162,13 +163,28 @@ export function LeaderTasks(props: {
     const busy = busyTaskId() === task.id;
     switch (kind) {
       case "running":
-      case "starting":
+      case "starting": {
+        if (!hostOpen) {
+          return undefined;
+        }
+        if (task.executionMode === "swarm" && host.can("tasks.stop")) {
+          return {
+            label: uiText("swarmStopAll"),
+            danger: true,
+            busy,
+            run: () => {
+              runHostAction(task.id, async () => {
+                await host.call("tasks", "stop", { taskId: task.id });
+              });
+            },
+          };
+        }
+        const runId = task.runId;
         if (
-          !hostOpen ||
           !supportsInterrupt ||
-          task.runId === undefined ||
-          task.runId === null ||
-          task.runId === ""
+          runId === undefined ||
+          runId === null ||
+          runId === ""
         ) {
           return undefined;
         }
@@ -177,14 +193,15 @@ export function LeaderTasks(props: {
           danger: true,
           busy,
           run: () => {
-            runHostAction(task.id, () =>
-              host.call("tasks", "interrupt", {
+            runHostAction(task.id, async () => {
+              await host.call("tasks", "interrupt", {
                 taskId: task.id,
-                runId: task.runId!,
-              }),
-            );
+                runId,
+              });
+            });
           },
         };
+      }
       case "review":
         if (partitions().includesOtherStates) {
           return undefined;
@@ -517,6 +534,10 @@ export function LeaderTasks(props: {
                         >
                           {task().title}
                         </Label>
+                        <TaskSwarmMark
+                          executionMode={task().executionMode}
+                          testID={`leader-task-swarm-${task().id}`}
+                        />
                         <TaskPinMark
                           pinned={task().pinned}
                           testID={`leader-task-pin-mark-${task().id}`}
@@ -622,6 +643,7 @@ export function LeaderTasks(props: {
                         focusable={false}
                         accessibilityLabel={`${act.label} #${task().number}`}
                         accessibilityState={{ busy: act.busy }}
+                        tooltip={hint(act.label, c)}
                         onMouseEnter={() => {
                           actionHovered.set(true);
                         }}

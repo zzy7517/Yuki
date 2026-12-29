@@ -3,6 +3,7 @@ import type { AgentSnapshot } from "../agents";
 import { AgentFiles } from "../agent-files";
 import { MAX_IMAGES, type Attachments } from "../attachments";
 import type { Sessions } from "../sessions";
+import { SWARM_COORDINATOR_SKILL } from "../swarms";
 import { executorOf, type TaskRecord as Task } from "./store";
 
 /** A message prepared for the runtime. */
@@ -15,10 +16,13 @@ export interface Said {
 
 /** The tool schemas describe their arguments. Only the turn boundary
  * and the available way to ask a question belong in the initial brief. */
-function reporting(native: boolean): string {
+function reporting(native: boolean, swarm: boolean): string {
   const ask = native
     ? "Use the built-in question tool for decisions. The answer resumes this turn."
     : "For decisions, ask_user pauses the task until the user answers.";
+  if (swarm) {
+    return `Normal coordination turns keep this task in_progress while Swarm workers run. When all work is landed and verified, close the Swarm and move this task to in_review by calling swarm_post with "[done] <summary>" (no leading @mention) or calling finish_task once with your summary. ${ask}`;
+  }
   return `When the work is ready for review, call finish_task once with your summary. ${ask}`;
 }
 
@@ -136,6 +140,7 @@ export class TaskBriefing {
     options?: {
       sessionId?: string | null | undefined;
       images?: boolean | undefined;
+      swarmCoordinatorSkill?: boolean | undefined;
     },
   ): Promise<{ prompt: string; images: InputImage[] }> {
     // A continuing session already has its task and worktree instructions.
@@ -149,6 +154,13 @@ export class TaskBriefing {
       prompt =
         "Open get_task and answer the latest request on the task timeline.";
     }
+
+    const swarmSkill =
+      !reviewing &&
+      task.executionMode === "swarm" &&
+      options?.swarmCoordinatorSkill === true
+        ? `## Swarm Coordinator Mode\n\n${SWARM_COORDINATOR_SKILL}`
+        : undefined;
 
     let images: InputImage[] = [];
     if (!carriesOn && task.descriptionAttachments.length > 0) {
@@ -164,7 +176,12 @@ export class TaskBriefing {
       layers.length === 0
         ? undefined
         : `LayerFS workspaces: ${layers.join(", ")}. Do not run pnpm install or delete node_modules there. If dependencies change, test a copy of your changes in a temporary checkout on a regular filesystem.`;
-    prompt = [prompt, dependencyNotice, ...words.map((item) => item.text)]
+    prompt = [
+      prompt,
+      swarmSkill,
+      dependencyNotice,
+      ...words.map((item) => item.text),
+    ]
       .filter(Boolean)
       .join("\n\n");
     images = [...images, ...words.flatMap((item) => item.images ?? [])].slice(
@@ -222,7 +239,7 @@ export class TaskBriefing {
       task.layerMachineId !== undefined && task.layerMachineId !== ""
         ? `## Where you work\n\n${workIsAt(where)} is a private task directory. Keep the build and permanent installation outside this directory and all project checkouts. Ask the user before choosing either location.`
         : `## Where you work\n\n${workingInAll(where)}`,
-      `## Reporting\n\n${reporting(native)}\nDo not merge into main unless explicitly requested.`,
+      `## Reporting\n\n${reporting(native, task.executionMode === "swarm")}\nDo not merge into main unless explicitly requested.`,
     ]
       .filter((part) => part !== undefined)
       .join("\n\n");

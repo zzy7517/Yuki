@@ -44,6 +44,7 @@ import {
   isSoloChat,
   leaderOf,
 } from "../conversations/scope";
+import type { SwarmService } from "../swarms";
 import { type ConversationDrafts } from "../conversations/drafts";
 import { type Settings } from "../settings";
 import { type Store } from "@yuki/host-core/store";
@@ -94,6 +95,7 @@ interface ConversationWireDeps {
   showConversation: (id: string) => void;
   hideConversation: (id: string) => void;
   draftSummary: (chat: ConversationRecord) => ReturnType<Views["summary"]>;
+  swarms?: Pick<SwarmService, "syncMemberModel"> | undefined;
 }
 
 export function registerConversationWire({
@@ -126,8 +128,22 @@ export function registerConversationWire({
   showConversation,
   hideConversation,
   draftSummary,
+  swarms,
 }: ConversationWireDeps) {
-  // Membership, title and history of an execution chat belong to its task.
+  // Membership, title and history of an execution chat or Swarm worker belong to its task.
+  const nonTaskChat = (id: string): string => {
+    const chat = drafts.get(id)?.chat ?? engine.conversations.get(id);
+    if (
+      chat !== undefined &&
+      describeConversation(chat, projects.get(chat.projectId)).scope === "task"
+    ) {
+      throw new Refusal(
+        "task_chat",
+        "This conversation is managed by its task.",
+      );
+    }
+    return id;
+  };
   const editableChat = (id: string): string => {
     const chat = drafts.get(id)?.chat ?? engine.conversations.get(id);
     if (
@@ -736,7 +752,7 @@ export function registerConversationWire({
   );
   offs.push(
     op(wire, "conversations", "invite", (args) => {
-      const id = editableChat(args.string("conversationId"));
+      const id = nonTaskChat(args.string("conversationId"));
       const chat = engine.conversations.require(id);
       const project = projects.require(chat.projectId);
       const policy = describeConversation(chat, project);
@@ -744,6 +760,7 @@ export function registerConversationWire({
       const joining = one === undefined ? args.strings("agentIds") : [one];
       if (
         (chat.directAgentId !== undefined && chat.directAgentId !== "") ||
+        (chat.swarmId !== undefined && chat.swarmId !== "") ||
         policy.workspace.kind === "task_workspace"
       ) {
         throw new Refusal(
@@ -796,19 +813,24 @@ export function registerConversationWire({
   );
   offs.push(
     op(wire, "conversations", "setModelOverride", (args) => {
-      const id = editableChat(args.string("conversationId"));
+      const id = nonTaskChat(args.string("conversationId"));
       const chat = engine.conversations.require(id);
       const agent = agents.require(args.string("agentId"));
       const project = projects.require(chat.projectId);
+      const isSwarmWorker = chat.swarmId !== undefined && chat.swarmId !== "";
+      let recipient: string | null = null;
+      if (chat.directAgentId !== undefined && chat.directAgentId !== "") {
+        recipient = directRecipient(chat);
+      } else if (isSwarmWorker) {
+        recipient = chat.stewardId;
+      } else if (globalLeader()?.conversationId === id) {
+        recipient = globalLeader()?.agentId ?? null;
+      }
       if (
         agent.systemRole ||
         chat.archived ||
         project.archived ||
-        (chat.directAgentId !== undefined && chat.directAgentId !== ""
-          ? directRecipient(chat)
-          : globalLeader()?.conversationId === id
-            ? globalLeader()?.agentId
-            : undefined) !== agent.id
+        recipient !== agent.id
       ) {
         throw new Refusal(
           "leader_changed",
@@ -822,6 +844,9 @@ export function registerConversationWire({
         model ?? null,
         id,
       );
+      if (isSwarmWorker) {
+        swarms?.syncMemberModel(id, model ?? null);
+      }
       moved([id]);
       return { conversation: conversationNow(id) };
     }),
@@ -886,11 +911,17 @@ export function registerConversationWire({
   );
   offs.push(
     op(wire, "conversations", "setSteward", async (args) => {
-      const id = editableChat(args.string("conversationId"));
+      const id = nonTaskChat(args.string("conversationId"));
       const draft = drafts.get(id);
       const asked = draft?.chat ?? engine.conversations.require(id);
       const askedProject = projects.get(asked.projectId);
       const policy = describeConversation(asked, askedProject);
+      if (asked.swarmId !== undefined && asked.swarmId !== "") {
+        throw new Refusal(
+          "swarm_active",
+          "Cannot switch agent on a Swarm worker conversation.",
+        );
+      }
       // Legacy clients cannot supply the previous recipient required for a handoff.
       if (policy.scope === "project") {
         throw new Refusal(
@@ -1367,9 +1398,11 @@ export function registerConversationWire({
         }
       }
       engine.conversations.markRead(id, seq);
-      if (!taskChat) {
+      const isSwarmWorker =
+        conversation.swarmId !== undefined && conversation.swarmId !== "";
+      if (!taskChat && !isSwarmWorker) {
         pushChats();
-      } else if (seq > conversation.readSeq) {
+      } else if (taskChat && seq > conversation.readSeq) {
         wire.pushNow("taskChats");
       }
       wire.pushNow(`conversations.${id}`);

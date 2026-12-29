@@ -15,7 +15,7 @@ Node 和 Workers 中继用同一 Blood 模块判断邀请是否过期、已耗�
 3. 主机用 /v1/host/data/:connId 接入。connId 由主机 ID、点号和随机后缀组成，Worker 据此前缀选对象。引擎核对票据、控制连接代次、绝对截止时间和两端状态。通过后先返回 relay-hello，再[双向转发](../../packages/relay-core/src/splice.ts)。密文直接在套接字间传递，Wasm 只接收计数、时间和校验结果。
 4. 控制连接断开后保留活跃连接 30 秒。持正确恢复密钥且在期限内重连可接管原连接。超时或替换将断开旧连接。设备撤销同时关闭已识别的活跃连接与等待接入的连接。详见[复盘 122](../../postmortem/122-relay-pending-revoke.md)。
 
-主机以 4401 关闭数据连接时，[转发器](../../packages/relay-core/src/splice.ts)仅向客户端传递设备撤销、签名不符、配对码失效和握手摘要不符四种原因。其他关闭按普通断线处理，客户端提供的文本和 SSH 本地回退码不会经中继透传。见[关闭原因测试](../../packages/relay-core/test/splice.test.ts)。
+主机以 4401 关闭数据连接时，[转发器](../../packages/relay-core/src/splice.ts)通过 `resolveSpliceClose` 仅向客户端传递设备撤销、签名不符、配对码失效和握手摘要不符四种原因，并对未知 Blood 返回码失败关闭。其他关闭按普通断线处理，客户端提供的文本和 SSH 本地回退码不会经中继透传。见[关闭原因测试](../../packages/relay-core/test/splice.test.ts)及 Node/Workers 共享黄金向量测试（[relay-rules.test.ts](../../packages/relay-core/test/relay-rules.test.ts)、[worker.test.ts](../../apps/relay-cloudflare/test/worker.test.ts)）。
 
 ## 部署差异
 

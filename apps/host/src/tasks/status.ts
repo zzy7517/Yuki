@@ -47,25 +47,20 @@ export function startingStatus(
  * status a compile error until it is given a row.
  */
 interface Meaning {
-  /** Satisfies a dependency that only needs a review. */
-  reviewed: boolean;
   /** An executor may work a task in this status. */
   workable: boolean;
 }
 
 const MEANING: Record<BoardTaskStatus, Meaning> = {
-  backlog: { reviewed: false, workable: false },
-  todo: { reviewed: false, workable: true },
-  in_progress: { reviewed: false, workable: true },
-  in_review: { reviewed: true, workable: true },
-  later: { reviewed: false, workable: false },
-  done: { reviewed: true, workable: false },
-  blocked: { reviewed: false, workable: true },
-  cancelled: { reviewed: false, workable: false },
+  backlog: { workable: false },
+  todo: { workable: true },
+  in_progress: { workable: true },
+  in_review: { workable: true },
+  later: { workable: false },
+  done: { workable: false },
+  blocked: { workable: true },
+  cancelled: { workable: false },
 };
-
-export const reviewedOrDone = (status: BoardTaskStatus): boolean =>
-  MEANING[status].reviewed;
 
 /**
  * Whether a task in this status is one an executor works on. It answers two questions at once:

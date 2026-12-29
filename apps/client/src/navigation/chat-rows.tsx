@@ -73,6 +73,35 @@ export function createChatRows(state: ChatListState): ChatRows {
       const project = projects().get(projectId());
       return project ? { folder: true as const } : undefined;
     };
+    const renderGroupMenu = (target: ConversationSummary): JSX.Element => (
+      <If when={menu()?.id === target.id ? menu() : undefined}>
+        {(open) => (
+          <GroupMenu
+            pinned={pinned(target.id)}
+            history={historical(target)}
+            group={target}
+            at={open().at}
+            onClose={() => {
+              menu.set(undefined);
+            }}
+            onRename={choose(() => {
+              renaming.set(target.id);
+            })}
+            onArchive={choose(() => {
+              archive(target);
+            })}
+            onResetContext={choose(() => {
+              resetting.set(target.id);
+            })}
+            onDirectories={
+              hasFolders(target)
+                ? choose(() => props.onTopicDirectories?.(target.id))
+                : undefined
+            }
+          />
+        )}
+      </If>
+    );
     return (
       <GroupRow
         leaderWidth={pinned(group().id) ? leaderWidth() : undefined}
@@ -113,33 +142,7 @@ export function createChatRows(state: ChatListState): ChatRows {
           gesture: held,
         }}
       >
-        <If when={menu()?.id === group().id ? menu() : undefined}>
-          {(open) => (
-            <GroupMenu
-              pinned={pinned(group().id)}
-              history={historical(group())}
-              group={group()}
-              at={open().at}
-              onClose={() => {
-                menu.set(undefined);
-              }}
-              onRename={choose(() => {
-                renaming.set(group().id);
-              })}
-              onArchive={choose(() => {
-                archive(group());
-              })}
-              onResetContext={choose(() => {
-                resetting.set(group().id);
-              })}
-              onDirectories={
-                hasFolders(group())
-                  ? choose(() => props.onTopicDirectories?.(group().id))
-                  : undefined
-              }
-            />
-          )}
-        </If>
+        {renderGroupMenu(group())}
       </GroupRow>
     );
   };

@@ -15,15 +15,50 @@ on:
       - "apps/relay-cloudflare/**"
       - "apps/host/src/relay/**"
       - "packages/mcp-bridge/**"
+      - "packages/machine-library/src/mcp/**"
+      - "packages/browser-engine/src/aria-snapshot.ts"
+      - "packages/browser-engine/test/aria-line-delta.test.ts"
+      - "packages/browser-engine/test/aria-and-tab.test.ts"
       - "packages/reposcan/src/**"
       - "packages/reposcan/test/native-*.test.ts"
+      - "packages/reposcan/test/workspace-comparison-rules.test.ts"
       - "packages/reposcan/test/workspace-search.test.ts"
+      - "packages/reposcan/test/worktree.test.ts"
       - "packages/client-contracts/src/workspace-search.ts"
       - "packages/remote-protocol/**"
       - "apps/host/src/local-daemon/local-mcp-shim.mjs"
+      - "apps/host/src/artifacts/**"
+      - "apps/host/test/artifact-layout.test.ts"
+      - "apps/host/test/mcp-frame.test.ts"
       - "apps/host/src/media-header.ts"
+      - "apps/host/src/plugins/memory-log/**"
+      - "apps/host/test/memory-log-precheck-pure.test.ts"
+      - "apps/host/src/ssh/config.ts"
+      - "apps/host/src/ssh/connection.ts"
+      - "apps/host/src/ssh/connection-policy.ts"
+      - "apps/host/src/ssh/hosts.ts"
+      - "apps/host/test/ssh-config-lexer.test.ts"
+      - "apps/host/test/ssh-connection-policy.test.ts"
+      - "apps/host/test/ssh-hosts-unit.test.ts"
+      - "apps/host/src/tasks/board.ts"
+      - "apps/host/src/tasks/cleanup.ts"
+      - "apps/host/src/tasks/graph.ts"
+      - "apps/host/src/tasks/layerfs-reclaim.ts"
+      - "apps/host/src/tasks/runner.ts"
+      - "apps/host/src/tasks/status.ts"
+      - "apps/host/test/task-lifecycle-pure.test.ts"
+      - "apps/host/test/cleanup.test.ts"
+      - "apps/host/test/p6-module-boundaries.test.ts"
+      - "apps/host/test/p6-ssh-disconnect-replay.test.ts"
+      - "apps/host/src/sessions/fold.ts"
+      - "apps/host/src/sessions/live.ts"
+      - "apps/host/src/sessions/rejoin.ts"
+      - "apps/host/test/session-resilience.test.ts"
       - "apps/host/src/usage/**"
+      - "apps/host/test/fold-usage.test.ts"
       - "apps/host/test/native-*.test.ts"
+      - "apps/host/test/request-usage.test.ts"
+      - "apps/host/test/usage-counters.test.ts"
       - "apps/host/test/media-header.test.ts"
       - "apps/remote/test/protocol.test.ts"
       - "apps/remote/test/workspace-image.test.ts"
@@ -60,7 +95,13 @@ jobs:
       - name: Exercise Blood modules and platform bindings
         run: >-
           pnpm exec vitest run packages/native/test packages/mcp-bridge/test
-          packages/reposcan/test/native-scan.test.ts apps/host/test/native-pty.test.ts
+          apps/host/test/mcp-frame.test.ts
+          packages/browser-engine/test/aria-line-delta.test.ts
+          packages/browser-engine/test/aria-and-tab.test.ts
+          packages/reposcan/test/native-scan.test.ts
+          packages/reposcan/test/workspace-comparison-rules.test.ts
+          packages/reposcan/test/worktree.test.ts
+          apps/host/test/native-pty.test.ts
           apps/remote/test/native-sysmon.test.ts apps/remote/test/monitor.test.ts
           packages/reposcan/test/native-git.test.ts
           packages/reposcan/test/native-diff.test.ts
@@ -69,6 +110,19 @@ jobs:
           packages/remote-protocol/test/frames.test.ts
           apps/remote/test/protocol.test.ts
           apps/remote/test/workspace-image.test.ts
+          apps/host/test/artifact-layout.test.ts
+          apps/host/test/memory-log-precheck-pure.test.ts
+          apps/host/test/ssh-config-lexer.test.ts
+          apps/host/test/ssh-connection-policy.test.ts
+          apps/host/test/ssh-hosts-unit.test.ts
+          apps/host/test/task-lifecycle-pure.test.ts
+          apps/host/test/cleanup.test.ts
+          apps/host/test/session-resilience.test.ts
+          apps/host/test/p6-module-boundaries.test.ts
+          apps/host/test/p6-ssh-disconnect-replay.test.ts
           apps/host/test/native-usage.test.ts
+          apps/host/test/usage-counters.test.ts
+          apps/host/test/fold-usage.test.ts
+          apps/host/test/request-usage.test.ts
           apps/host/test/media-header.test.ts
           packages/relay-core/test apps/relay-cloudflare/test

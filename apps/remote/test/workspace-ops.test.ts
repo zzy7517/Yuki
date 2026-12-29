@@ -29,12 +29,23 @@ import { paths } from "../src/self";
 import {
   countFileLinesLocal,
   diffBatchKey,
+  parseRemoteRefs,
   selectAutomaticComparisonTarget,
   workspaceDiff,
   workspaceDiffBatch,
   workspaceStatus,
   type WorkspaceOpsDeps,
+  type WorkspaceStatusRequest,
 } from "@yuki/reposcan/workspace-ops";
+import { filterIgnoredFiles, rankAtRiskPaths } from "@yuki/native";
+import { keptForIgnoredFiles } from "@yuki/reposcan";
+import {
+  AT_RISK_RANK_GOLDEN,
+  IGNORED_FILTER_GOLDEN,
+  IGNORED_RETENTION_GOLDEN,
+  PARSE_REMOTE_REFS_GOLDEN,
+  TARGET_SELECTION_GOLDEN,
+} from "../../../packages/reposcan/test/fixtures/workspace-comparison-golden";
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync(
@@ -652,7 +663,7 @@ describe("daemon workspace RPC capabilities", () => {
     });
 
     // Wait for daemon socket to start listening.
-    let socket: ReturnType<typeof createConnection> | undefined;
+    let socket: ReturnType<typeof createConnection> | undefined = undefined;
     for (let i = 0; i < 40; i++) {
       try {
         socket = await new Promise((resolve, reject) => {
@@ -685,7 +696,7 @@ describe("daemon workspace RPC capabilities", () => {
       }
     });
     let nextId = 1;
-    const call = (method: string, params: Record<string, unknown>) =>
+    const call = async (method: string, params: Record<string, unknown>) =>
       new Promise<unknown>((resolve) => {
         const id = nextId++;
         pending.set(id, resolve);
@@ -851,5 +862,259 @@ describe("daemon workspace RPC capabilities", () => {
         { defaultBranch: "main" },
       ),
     ).toBeNull();
+  });
+
+  it("matches shared local/remote golden vectors and serves identical multi-remote, detached, deleted, Unicode-rename, and oversized-diff replies over daemon RPC", async () => {
+    for (const fixture of PARSE_REMOTE_REFS_GOLDEN) {
+      const parsed = parseRemoteRefs(fixture.stdout);
+      expect([...parsed.refs.entries()], fixture.name).toEqual(
+        fixture.expectedRefs,
+      );
+      expect([...parsed.defaults.entries()], fixture.name).toEqual(
+        fixture.expectedDefaults,
+      );
+    }
+    for (const fixture of TARGET_SELECTION_GOLDEN) {
+      expect(
+        selectAutomaticComparisonTarget(
+          {
+            refs: new Map(fixture.refs),
+            defaults: new Map(fixture.defaults),
+          },
+          fixture.options,
+        ),
+        fixture.name,
+      ).toBe(fixture.expectedAutomatic);
+    }
+    for (const fixture of IGNORED_FILTER_GOLDEN) {
+      expect(
+        filterIgnoredFiles(fixture.stdout, fixture.maxRows),
+        fixture.name,
+      ).toEqual({
+        rows: [...fixture.expectedRows],
+        truncated: fixture.expectedTruncated,
+      });
+    }
+    for (const fixture of AT_RISK_RANK_GOLDEN) {
+      expect(
+        rankAtRiskPaths(fixture.paths, fixture.sampleLimit),
+        fixture.name,
+      ).toEqual([...fixture.expected]);
+    }
+    for (const c of IGNORED_RETENTION_GOLDEN) {
+      expect(keptForIgnoredFiles(c.input), c.name).toBe(c.expected);
+    }
+
+    // Add a second remote `upstream` with its own HEAD (`develop`) and a same-name tag shadowing check.
+    const upstream = join(root, "upstream");
+    git(root, "init", "-q", "-b", "develop", upstream);
+    writeFileSync(join(upstream, "u.ts"), "export const u = 1;\n");
+    git(upstream, "add", ".");
+    git(upstream, "commit", "-qm", "upstream init");
+    git(work, "remote", "add", "upstream", upstream);
+    git(work, "fetch", "-q", "upstream");
+    git(work, "remote", "set-head", "upstream", "develop");
+
+    // Same-name tag `main` pointing to base commit.
+    git(work, "tag", "main");
+
+    // Shallow clone with incomplete history (depth=1) for local/remote parity.
+    const deepOrigin = join(root, "deep-origin");
+    const shallowRepo = join(root, "shallow-repo");
+    git(root, "init", "-q", "-b", "main", deepOrigin);
+    writeFileSync(join(deepOrigin, "f.txt"), "1\n");
+    git(deepOrigin, "add", ".");
+    git(deepOrigin, "commit", "-qm", "c1");
+    writeFileSync(join(deepOrigin, "f.txt"), "2\n");
+    git(deepOrigin, "commit", "-qam", "c2");
+    git(root, "clone", "-q", "--depth=1", `file://${deepOrigin}`, shallowRepo);
+    git(shallowRepo, "checkout", "-q", "-b", "shallow-topic");
+    writeFileSync(join(shallowRepo, "s.txt"), "s\n");
+    git(shallowRepo, "add", ".");
+    git(shallowRepo, "commit", "-qm", "shallow-commit");
+    // Advance origin beyond shallow boundary without fetching ancestor.
+    writeFileSync(join(deepOrigin, "f.txt"), "3\n");
+    git(deepOrigin, "commit", "-qam", "c3");
+    writeFileSync(join(deepOrigin, "f.txt"), "4\n");
+    git(deepOrigin, "commit", "-qam", "c4");
+    git(shallowRepo, "fetch", "-q", "--depth=1", "origin", "main");
+
+    // Unicode rename + heavy-escape oversized diff + detached HEAD.
+    git(work, "config", "core.quotePath", "true");
+    mkdirSync(join(work, "目录"), { recursive: true });
+    const oldUnicode = "目录/原名-🌱.ts";
+    const newUnicode = "目录/改名-🌳.ts";
+    writeFileSync(
+      join(work, oldUnicode),
+      "export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const n = 1;\n",
+    );
+    git(work, "add", ".");
+    git(work, "commit", "-qm", "add unicode");
+    git(work, "update-ref", "refs/remotes/origin/main", "HEAD");
+    git(work, "mv", oldUnicode, newUnicode);
+    writeFileSync(
+      join(work, newUnicode),
+      "export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const n = 2;\n",
+    );
+    git(work, "add", ".");
+    git(work, "commit", "-qm", "rename unicode");
+    git(work, "checkout", "-q", "--detach");
+    git(work, "config", "status.showUntrackedFiles", "no");
+    const hiddenFile = ".hidden-draft";
+    writeFileSync(join(work, hiddenFile), "hidden\ndraft\n");
+    const heavyFile = "oversized.txt";
+    writeFileSync(
+      join(work, heavyFile),
+      `${"\u0001".repeat(800)}\n`.repeat(900),
+    );
+
+    const home = join(root, "daemon-golden-home");
+    const at = paths(home);
+    const daemonPromise = runDaemon({
+      paths: at,
+      loginShell: false,
+      idleMs: 60_000,
+    });
+    let socket: ReturnType<typeof createConnection> | undefined = undefined;
+    for (let i = 0; i < 40; i++) {
+      try {
+        socket = await new Promise((resolve, reject) => {
+          const s = createConnection(at.socket);
+          s.once("connect", () => {
+            resolve(s);
+          });
+          s.once("error", reject);
+        });
+        break;
+      } catch {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 25);
+        });
+      }
+    }
+    expect(socket).toBeDefined();
+    const decoder = new FrameDecoder();
+    const pending = new Map<number, (result: unknown) => void>();
+    expectPresent(socket).on("data", (chunk: Buffer) => {
+      for (const frame of decodeAllFrames(decoder, chunk)) {
+        if (frame.type !== FrameType.Regular) {
+          continue;
+        }
+        const msg = parseJson(frame.payload);
+        if (!("method" in msg) && typeof msg.id === "number") {
+          pending.get(msg.id)?.(msg.result);
+          pending.delete(msg.id);
+        }
+      }
+    });
+    let nextId = 1;
+    const call = async (method: string, params: Record<string, unknown>) =>
+      new Promise<unknown>((resolve) => {
+        const id = nextId++;
+        pending.set(id, resolve);
+        expectPresent(socket).write(
+          encodeJson({ jsonrpc: "2.0", id, method, params }, id, 0),
+        );
+      });
+
+    try {
+      const localDeps = makeDeps();
+      const queries: readonly WorkspaceStatusRequest[] = [
+        { root: work, scope: "g1" },
+        { root: work, scope: "g1", remoteName: "upstream" },
+        { root: work, scope: "g1", savedComparison: "origin/deleted-branch" },
+        { root: shallowRepo, scope: "g1" },
+      ];
+      for (const params of queries) {
+        const localReply = await workspaceStatus(params, localDeps);
+        const remoteReply = await call("workspace.status", { ...params });
+        expect(remoteReply).toEqual(localReply);
+      }
+
+      const localShallow = await workspaceStatus(
+        { root: shallowRepo, scope: "g1" },
+        localDeps,
+      );
+      expect(
+        "status" in localShallow && localShallow.status.comparison,
+      ).toMatchObject({
+        target: "origin/main",
+        state: "unrelated",
+      });
+
+      const localHiddenDiff = await workspaceDiff(
+        { root: work, scope: "g1", path: hiddenFile },
+        localDeps,
+      );
+      const remoteHiddenDiff = await call("workspace.diff", {
+        root: work,
+        scope: "g1",
+        path: hiddenFile,
+      });
+      expect(remoteHiddenDiff).toEqual(localHiddenDiff);
+      expect("diff" in localHiddenDiff && localHiddenDiff.diff).toMatchObject({
+        path: hiddenFile,
+        change: "untracked",
+        plus: 2,
+        minus: 0,
+      });
+
+      const localDetached = await workspaceStatus(
+        { root: work, scope: "g1" },
+        localDeps,
+      );
+      expect("status" in localDetached).toBe(true);
+      if (!("status" in localDetached)) {
+        return;
+      }
+      expect(localDetached.status.branch).toBeNull();
+      expect(localDetached.status.comparison).toMatchObject({
+        target: "origin/main",
+        state: "detached",
+        committed: {
+          changes: [{ path: newUnicode, from: oldUnicode, change: "renamed" }],
+        },
+      });
+
+      const snapshot = expectPresent(
+        expectPresent(localDetached.status.comparison).committed,
+      ).snapshot;
+      const localRename = await workspaceDiff(
+        { root: work, scope: "g1", path: newUnicode, committed: snapshot },
+        localDeps,
+      );
+      const remoteRename = await call("workspace.diff", {
+        root: work,
+        scope: "g1",
+        path: newUnicode,
+        committed: snapshot,
+      });
+      expect(remoteRename).toEqual(localRename);
+
+      const localBatch = await workspaceDiffBatch(
+        {
+          root: work,
+          scope: "g1",
+          items: [{ path: heavyFile }, { path: newUnicode }],
+        },
+        localDeps,
+      );
+      const remoteBatch = await call("workspace.diffBatch", {
+        root: work,
+        scope: "g1",
+        items: [{ path: heavyFile }, { path: newUnicode }],
+      });
+      expect(remoteBatch).toEqual(localBatch);
+      expect(Buffer.byteLength(JSON.stringify(remoteBatch))).toBeLessThan(
+        2 * 1024 * 1024,
+      );
+      expect(() =>
+        encodeJson({ jsonrpc: "2.0", id: 99, result: remoteBatch }, 99, 0),
+      ).not.toThrow();
+    } finally {
+      await call("daemon.stop", { force: true });
+      expectPresent(socket).destroy();
+      await daemonPromise;
+    }
   });
 });

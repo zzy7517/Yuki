@@ -668,11 +668,12 @@ export function createConversationState(props: {
       return;
     }
     const current = previewingList() ? undefined : summary();
-    const seq = current
-      ? (live.messages.at(-1)?.seq ?? 0)
-      : capabilities().task
-        ? (lastUnreadReply(messages(), info()?.readSeq ?? 0) ?? 0)
-        : 0;
+    let seq = 0;
+    if (current) {
+      seq = live.messages.at(-1)?.seq ?? 0;
+    } else if (capabilities().task || props.access?.kind === "swarmWorker") {
+      seq = lastUnreadReply(messages(), info()?.readSeq ?? 0) ?? 0;
+    }
     if (
       !shouldMarkRead({
         active: lifecycle() === "active",

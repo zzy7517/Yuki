@@ -1,5 +1,12 @@
+import { createArtifactLayout } from "./artifact-layout.mjs";
 import { core } from "./core.gen.mjs";
+import { createMcpAria } from "./mcp-aria.mjs";
+import { createMemoryPrecheck } from "./memory.mjs";
+import { createSsh } from "./ssh.mjs";
+import { createTaskRules } from "./tasks.mjs";
+import { createUsageAdapters } from "./usage-counters.mjs";
 import { factory } from "./wasm.mjs";
+import { createWorkspace } from "./workspace.mjs";
 
 const instantiate = factory(core);
 const shared = instantiate();
@@ -99,26 +106,7 @@ export function searchLines(lines, query, symbols, visit) {
   });
 }
 
-// Each fixed slot is longer than every known tag. A truncated string
-// therefore cannot match a recognized prefix in Blood.
-function tagSlot() {
-  const ptr = allocate(shared, 16);
-  let previous = null;
-  const slot = liveView(() => Buffer.from(shared.memory.buffer, ptr, 16));
-  return {
-    ptr,
-    write(value) {
-      if (previous !== value) {
-        slot().write(value, "utf16le");
-        previous = value;
-      }
-      return Math.min(value.length, 8);
-    },
-  };
-}
-const usageValues = scratch(Float64Array, 23);
-const sourceTag = tagSlot();
-const statusTag = tagSlot();
+const usageValues = scratch(Float64Array, 3);
 
 export function usageTier(tiers, input, read, write) {
   tiers ??= [];
@@ -152,33 +140,12 @@ export function quoteUsage(tokens, rates, reported) {
   return { cost: out[0], cacheSavings: out[1], priceKnown: out[2] === 1 };
 }
 
-export function addUsage(totals, row, priced) {
-  const view = usageValues();
-  view.set(totals);
-  shared.yuki_usage(
-    view.byteOffset,
-    view.length,
-    row.input,
-    row.output,
-    row.cacheRead,
-    row.cacheWrite,
-    row.cacheWrite1h ?? 0,
-    row.reasoning ?? 0,
-    row.total,
-    priced.cost,
-    priced.providerCost,
-    priced.cacheSavings,
-    sourceTag.ptr,
-    sourceTag.write(row.source),
-    row.parent?.length ?? 0,
-    statusTag.ptr,
-    statusTag.write(row.status),
-    Number(row.reasoning !== null),
-    Number(priced.priceKnown),
-    Number(row.cacheReported),
-  );
-  totals.set(view);
-}
+export const { counterReset, counterDiff, aggregateUsageBatch } =
+  createUsageAdapters({
+    shared,
+    withBuffer,
+    scratch,
+  });
 
 export function sessionCounters(data, daemon, count) {
   const outLength = count * 4;
@@ -220,6 +187,14 @@ export function ptyStep(state, event, a = 0, b = 0) {
 export function cell(value, low, high) {
   return typeof value === "number" ? shared.yuki_cell(value, low, high) : 0;
 }
+
+export const { scanMcpFrame, diffLineIds } = createMcpAria({
+  shared,
+  withBuffer,
+  withChunk,
+  liveView,
+  scratch,
+});
 
 export function readLines(chunk, state, limit, consume) {
   const words = batchSize * 6;
@@ -579,6 +554,18 @@ function fitDiff(diff, items) {
   });
 }
 
+export const {
+  memoryEstimateTokens,
+  memoryHasRecallCue,
+  memoryFilterMandatoryIdentifiers,
+  memoryFindIdentifier,
+  memoryExtractTerms,
+  memoryBuildSnippet,
+  memoryFormatClues,
+  memoryCountIndependentHits,
+  memoryRankCandidates,
+} = createMemoryPrecheck({ shared, allocate, withBuffer, liveView });
+
 function mediaFormat(mime) {
   return withText(0, mime, "", (api, ptr) => api.yuki_format(ptr, mime.length));
 }
@@ -590,6 +577,27 @@ export function validMediaHeader(bytes, contentType) {
     return api.yuki_media(ptr, n, format) === 1;
   });
 }
+
+export const {
+  splitSshArguments,
+  parseSshConfigDirective,
+  parseSshIncludeDirective,
+  parseSshConfigBlocks,
+  parseSshGOutputRaw,
+  sshIsRetryableFailureKind,
+  sshNextLadderDelayMs,
+  sshAttemptFailure,
+  sshConnectionDrop,
+  sshClockRemainingMs,
+  sshReadyPoll,
+  sshStatusFlags,
+} = createSsh({
+  shared,
+  allocate,
+  withText,
+  liveView,
+  scratch,
+});
 
 export function rasterFrame(bytes, mime, crc32) {
   const format = mediaFormat(mime);
@@ -634,3 +642,44 @@ export function rasterFrame(bytes, mime, crc32) {
     }
   });
 }
+
+export const {
+  parseRemoteRefs,
+  selectAutomaticComparisonTarget,
+  splitRemoteShortName,
+  resolveDefaultRemoteCandidate,
+  selectFallbackNonTaskRemote,
+  classifyComparisonDecision,
+  classifyComparisonHead,
+  classifyMergeBaseOutput,
+  selectFetchRemote,
+  isValidBranchRef,
+  isValidRemoteFetchTarget,
+  isTaskBranchName,
+  classifyBaseSyncKind,
+  parseUpstreamTrackingRef,
+  classifyLocalBranchAncestry,
+  filterIgnoredFiles,
+  isRegenerableIgnoredEntry,
+  rankAtRiskPaths,
+  gitCleanupCounts,
+} = createWorkspace({ shared, withText });
+
+export const { trimIncompleteUtf8Length, artifactPartPath, artifactLayout } =
+  createArtifactLayout({ shared, withBuffer, scratch, liveView });
+
+export const {
+  taskQueuedDecision,
+  taskPendingDecision,
+  taskRecoveryDecision,
+  taskAwayDecision,
+  taskSettlementDecision,
+  workspaceCleanupVerdict,
+  workspaceManualVerdict,
+  taskGraphEdgeState,
+  taskGraphDerive,
+  taskGraphGate,
+  taskGraphGatePacked,
+  taskGraphPropagate,
+  taskGraphCheckMutation,
+} = createTaskRules({ shared, withBuffer, scratch });

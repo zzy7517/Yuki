@@ -1820,6 +1820,68 @@ describe("the daemon", { timeout: 90_000 }, () => {
     client.end();
   });
 
+  it("refuses remote worktree.remove when keepIgnoredFiles is true and an ignored file appears after inspect", async () => {
+    const one = await daemon();
+    const client = await Client.open(one.paths.socket);
+    const project = join(one.dir, "project");
+    repository(project);
+    writeFileSync(join(project, ".git", "info", "exclude"), ".env*\n");
+
+    const { path } = await client.ask<{ path: string }>("worktree.create", {
+      projectPath: project,
+      projectId: "p1",
+      number: 11,
+    });
+    expect(
+      await client.ask("worktree.inspect", {
+        projectPath: project,
+        path,
+      }),
+    ).toMatchObject({
+      state: "present",
+      changed: { staged: 0, unstaged: 0, untracked: 0 },
+      atRisk: { count: 0, complete: true },
+    });
+
+    // Create a gitignored .env.local after safety inspection and right before worktree.remove.
+    const envLocal = join(path, ".env.local");
+    writeFileSync(envLocal, "REMOTE_SECRET=keep\n");
+
+    expect(
+      await client.ask("worktree.remove", {
+        projectPath: project,
+        path,
+        keepIgnoredFiles: true,
+      }),
+    ).toEqual({ result: "kept", why: "ignored-files" });
+    expect(existsSync(path)).toBe(true);
+    expect(readFileSync(envLocal, "utf8")).toBe("REMOTE_SECRET=keep\n");
+
+    // Incomplete ignored-file scan (> 4 MiB file) also refuses removal when keepIgnoredFiles is true.
+    rmSync(envLocal);
+    const huge = Buffer.alloc(4 * 1024 * 1024 + 1, 0x42);
+    writeFileSync(join(project, ".env.huge"), huge);
+    writeFileSync(join(path, ".env.huge"), huge);
+    expect(
+      await client.ask("worktree.remove", {
+        projectPath: project,
+        path,
+        keepIgnoredFiles: true,
+      }),
+    ).toEqual({ result: "kept", why: "ignored-files" });
+    expect(existsSync(path)).toBe(true);
+
+    // Omitting keepIgnoredFiles preserves default removal behavior.
+    expect(
+      await client.ask("worktree.remove", {
+        projectPath: project,
+        path,
+      }),
+    ).toEqual({ result: "removed" });
+    expect(existsSync(path)).toBe(false);
+    client.end();
+  });
+
   it("owns a session through the connection's death: the turn goes on, and the host attaches to what it missed", async () => {
     const one = await daemon({ idleMs: 60_000 });
     const first = await Client.open(one.paths.socket);

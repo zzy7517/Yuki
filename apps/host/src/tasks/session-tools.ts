@@ -2,8 +2,12 @@ import { serveMcpTools, type HostTool } from "@botiverse/oar/mcp";
 import type { TaskDispatchTier } from "@yuki/client-contracts";
 import { ARTIFACT_TOOLS_INSTRUCTIONS } from "../artifacts/tools";
 import { SCHEDULE_TOOLS_INSTRUCTIONS } from "../schedules/tools";
+import { SWARM_TOOLS_INSTRUCTIONS } from "../swarms";
 import type { TaskToolServer } from "../sessions";
-import { DISPATCH_INSTRUCTIONS } from "./conversation-tools";
+import {
+  DISPATCH_INSTRUCTIONS,
+  GLOBAL_LEADER_SWARM_INSTRUCTIONS,
+} from "./conversation-tools";
 import type { LeaderRoundBudget } from "./leader-round-budget";
 import { TOOLS_SERVER } from "./tools";
 import { dispatchToolsFor } from "./worker-runtime";
@@ -18,6 +22,7 @@ interface SessionTools {
   extra: { tools: readonly HostTool[]; instructions?: string } | undefined;
   roundBudget: LeaderRoundBudget | undefined;
   worker: boolean;
+  swarmWorker?: boolean | undefined;
   artifacts: boolean;
 }
 
@@ -33,11 +38,21 @@ function instructionsFor(
     if (session.artifacts) {
       parts.push(ARTIFACT_TOOLS_INSTRUCTIONS);
     }
+  } else if (session.swarmWorker === true) {
+    if (session.artifacts && names.has("read_artifact")) {
+      parts.push(ARTIFACT_TOOLS_INSTRUCTIONS);
+    }
   } else {
     parts.push(DISPATCH_INSTRUCTIONS);
     if (names.has("manage_schedule")) {
       parts.push(SCHEDULE_TOOLS_INSTRUCTIONS);
     }
+    if (names.has("enable_task_swarm")) {
+      parts.push(GLOBAL_LEADER_SWARM_INSTRUCTIONS);
+    }
+  }
+  if (names.has("swarm_add")) {
+    parts.push(SWARM_TOOLS_INSTRUCTIONS);
   }
   if (tiers.length > 0 && names.has("draft_task")) {
     const guidance =

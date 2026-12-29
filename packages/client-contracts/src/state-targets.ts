@@ -59,6 +59,7 @@ import type {
   SkillView,
 } from "./skill-library";
 import type { SubscriptionMachine } from "./subscription-usage";
+import type { SwarmSummaryView } from "./swarms";
 import type {
   BoardTaskDetail,
   BoardTaskView,
@@ -112,6 +113,7 @@ export const STATE_TARGET_SECTIONS = {
   skills: ["list", "roots", "projects"],
   sshHosts: ["list", "prompt"],
   subscription: ["list"],
+  swarms: ["list"],
   taskChats: ["unread"],
   tasks: ["list", "archived", "settings"],
   usage: [
@@ -293,6 +295,9 @@ export interface StaticStateSectionPayloads {
   };
   subscription: {
     list: SubscriptionMachine[];
+  };
+  swarms: {
+    list: SwarmSummaryView[];
   };
   taskChats: {
     /** Unread execution replies by task ID. Zeroes and archived tasks are omitted. */

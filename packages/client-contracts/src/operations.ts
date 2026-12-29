@@ -73,6 +73,7 @@ import type {
   SubscriptionMachine,
   SubscriptionSource,
 } from "./subscription-usage";
+import type { SwarmArgs, SwarmResults } from "./swarms";
 import type { TaskResults, TaskDraftEdits, TaskFields } from "./task-requests";
 import type {
   TaskBugReviewSpec,
@@ -165,6 +166,7 @@ export interface OperationResults extends UnknownResults {
     refresh: SubscriptionMachine;
     setMagpie: SubscriptionMachine;
   };
+  swarms: SwarmResults;
   tasks: TaskResults;
   taskWorkspace: TaskWorkspaceResults;
   usage: {
@@ -245,6 +247,7 @@ export interface OperationArgs extends UnknownArgs {
   skills: SkillLibraryArgs;
   sshHosts: SshHostArgs;
   subscription: SubscriptionArgs;
+  swarms: SwarmArgs;
   tasks: TaskArgs;
   taskWorkspace: TaskWorkspaceArgs;
   upgrade: UpgradeArgs;
@@ -385,6 +388,10 @@ export interface TaskArgs {
   archive: { taskId: string; stopRuns?: boolean };
   skipBugReview: { taskId: string };
   interrupt: { taskId: string; runId: string };
+  /** Full stop: stops the task's executor/Coordinator and every active Swarm worker. */
+  stop: { taskId: string };
+  /** One-way switch of an eligible leaf task from single mode into Swarm mode. */
+  enableSwarm: { taskId: string };
   rerun: { taskId: string; clientMutationId?: string };
   /** One id or a list of them, and at least one. */
   unarchive: { taskId?: string; taskIds?: string[] };

@@ -12,10 +12,10 @@ import type {
   TaskResults,
 } from "@yuki/client-contracts";
 import { assert, describe, expect, it, vi } from "vitest";
+import { memoryEstimateTokens } from "@yuki/native";
 import { PERSONAL, projectScope } from "../src/memory";
 import { HostPluginManager } from "../src/plugins";
 import {
-  estimateTokens,
   extractPrecheckTerms,
   hasRecallCue,
   MEMORY_LOG_PLUGIN_ID,
@@ -2125,7 +2125,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(capped.clues.length).toBeLessThanOrEqual(3);
       expect(capped.clues.length).toBe(3);
       expect(capped.estimatedTokens).toBeLessThanOrEqual(400);
-      expect(estimateTokens(capped.text)).toBeLessThanOrEqual(400);
+      expect(memoryEstimateTokens(capped.text)).toBeLessThanOrEqual(400);
 
       const tightBudget = store.directory.precheck(
         ["project-a"],
@@ -2133,7 +2133,7 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
         { maxTokens: 130 },
       );
       expect(tightBudget.clues.length).toBeGreaterThanOrEqual(1);
-      expect(estimateTokens(tightBudget.text)).toBeLessThanOrEqual(130);
+      expect(memoryEstimateTokens(tightBudget.text)).toBeLessThanOrEqual(130);
 
       // J. formatPromptNote appends clues at end on hit, appends nothing on miss, and omits L0/L1 when includeDirectory=false
       store.cache.setHotCache("project-a", {
@@ -2199,6 +2199,219 @@ describe("MemoryLogStore (L2 + L1 + L0 + readOnly SQL)", () => {
       expect(store.directory.precheck(["project-a"], "ZephyrEngine").text).toBe(
         "",
       );
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces overlapping CJK sub-term non-double-counting and strict cross-project/deleted/current-conversation isolation over SQLite", () => {
+    const dir = tempDir("yuki-mem-precheck-iso-");
+    const store = new MemoryLogStore(join(dir, "memory-log.db"));
+    try {
+      const baseTs = Date.UTC(2026, 11, 21, 9, 0, 0);
+      store.journal.upsertSession({
+        id: "conv:pa-hist",
+        scope: "project-a",
+        title: "Alpha History",
+        startedAt: baseTs,
+      });
+      store.journal.upsertSession({
+        id: "conv:pb-hist",
+        scope: "project-b",
+        title: "Beta History",
+        startedAt: baseTs,
+      });
+      store.journal.upsertSession({
+        id: "conv:personal-hist",
+        scope: "personal",
+        title: "Personal Leader",
+        startedAt: baseTs,
+      });
+      store.journal.upsertSession({
+        id: "conv:pa-deleted",
+        scope: "project-a",
+        title: "Deleted Alpha",
+        startedAt: baseTs,
+        deleted: true,
+      });
+      store.journal.upsertSession({
+        id: "conv:pa-short-cur",
+        scope: "project-a",
+        title: "Short Current",
+        startedAt: baseTs + 5000,
+      });
+
+      // 3 events containing overlapping sub-windows of the 5-char CJK query "玄武限制器" (df = 3 <= 5).
+      // Top-level "玄武限制器" matches 0 rows, so fallback sub-terms ("玄武限制", "武限制器", "玄武限", "限制器")
+      // all match these 3 rows — overlapping spans must NOT double-count as >= 2 independent hits.
+      for (let i = 0; i < 3; i += 1) {
+        store.journal.appendEvent({
+          sessionId: "conv:pa-hist",
+          ts: baseTs + i * 1000,
+          role: "assistant",
+          kind: "assistant_msg",
+          content: `批次 ${i}: 玄武限制 和 武限制器 触发记录`,
+        });
+      }
+
+      // Cross-project, personal, deleted, and short-current-session ultra-rare entities
+      store.journal.appendEvent({
+        sessionId: "conv:pb-hist",
+        ts: baseTs + 10_000,
+        role: "assistant",
+        kind: "assistant_msg",
+        content: "CrossProjLeak_901 belongs only to project-b.",
+      });
+      store.journal.appendEvent({
+        sessionId: "conv:personal-hist",
+        ts: baseTs + 11_000,
+        role: "user",
+        kind: "user_msg",
+        content: "PersonalSecret_902 belongs only to personal scope.",
+      });
+      store.journal.appendEvent({
+        sessionId: "conv:pa-deleted",
+        ts: baseTs + 12_000,
+        role: "user",
+        kind: "user_msg",
+        content: "DeletedSessionMarker_903 must never surface.",
+      });
+      // Short active session (< excludeRecent messages): entire session must be excluded.
+      store.journal.appendEvent({
+        sessionId: "conv:pa-short-cur",
+        ts: baseTs + 13_000,
+        role: "user",
+        kind: "user_msg",
+        content: "ShortCurrentEntity_904 discussed earlier in short chat.",
+        sourceTable: "message",
+        sourceId: "m-short-1",
+      });
+      // Emoji + CLI command + quoted entity in project-a history
+      store.journal.appendEvent({
+        sessionId: "conv:pa-hist",
+        ts: baseTs + 14_000,
+        role: "assistant",
+        kind: "assistant_msg",
+        content: "Run `cargo nextest --profile ci` after 🚀 MirageRouter_905.",
+      });
+
+      // 1. Overlapping CJK sub-terms must NOT pass without a recall cue, and MUST pass with one.
+      expect(
+        store.directory.precheck(["project-a"], "玄武限制器").clues,
+      ).toHaveLength(0);
+      const withRecall = store.directory.precheck(
+        ["project-a"],
+        "上次提到的玄武限制器",
+      );
+      expect(withRecall.recallCueDetected).toBe(true);
+      expect(withRecall.clues.length).toBeGreaterThanOrEqual(1);
+
+      // 2. Project-a chat must NEVER see project-b, personal, or deleted project-a records.
+      expect(
+        store.directory.precheck(["project-a"], "CrossProjLeak_901").clues,
+      ).toHaveLength(0);
+      expect(
+        store.directory.precheck(["project-a"], "PersonalSecret_902").clues,
+      ).toHaveLength(0);
+      expect(
+        store.directory.precheck(["project-a"], "DeletedSessionMarker_903")
+          .clues,
+      ).toHaveLength(0);
+
+      // 3. Current short conversation (< 10 recent messages) excludes all of its own messages.
+      expect(
+        store.directory.precheck(["project-a"], "ShortCurrentEntity_904", {
+          currentSessionId: "conv:pa-short-cur",
+        }).clues,
+      ).toHaveLength(0);
+      // Same entity IS visible from a different conversation in the same project.
+      expect(
+        store.directory.precheck(["project-a"], "ShortCurrentEntity_904", {
+          currentSessionId: "conv:other-chat",
+        }).clues,
+      ).toHaveLength(1);
+
+      // 4. Emoji + quoted CLI command replay hits the exact historical event.
+      const emojiCli = store.directory.precheck(
+        ["project-a"],
+        "🚀 检查 `cargo nextest --profile ci` 和 MirageRouter_905",
+      );
+      expect(emojiCli.clues).toHaveLength(1);
+      expect(emojiCli.clues[0]?.snippet).toContain("MirageRouter_905");
+
+      // 5. End-to-end Global Leader URL rewrite + ZWJ emoji + candidate order, provenance & tight token budget.
+      store.journal.upsertSession({
+        id: "conv:pa-order-a",
+        scope: "project-a",
+        title: "Order A",
+        startedAt: baseTs + 20_000,
+      });
+      store.journal.upsertSession({
+        id: "conv:pa-order-b",
+        scope: "project-a",
+        title: "Order B",
+        startedAt: baseTs + 25_000,
+      });
+      store.journal.appendEvent({
+        sessionId: "conv:pa-order-a",
+        ts: baseTs + 21_000,
+        role: "assistant",
+        kind: "assistant_msg",
+        content: `${"前置排查说明 ".repeat(14)} fixed api.p5test.dev with QuantumGate_910 ${"补充日志详情 ".repeat(14)}`,
+      });
+      store.journal.appendEvent({
+        sessionId: "conv:pa-order-b",
+        ts: baseTs + 26_000,
+        role: "assistant",
+        kind: "assistant_msg",
+        content: `${"最新记录摘要 ".repeat(14)} verified api.p5test.dev with QuantumGate_910 and PhotonQueue_911 ${"后续观察说明 ".repeat(14)}`,
+      });
+      // Archived session with matching identifier must NEVER surface even for Global Leader.
+      store.journal.upsertSession({
+        id: "conv:pa-arch-910",
+        scope: "project-a",
+        title: "Archived 910",
+        archived: true,
+        startedAt: baseTs + 30_000,
+      });
+      store.journal.appendEvent({
+        sessionId: "conv:pa-arch-910",
+        ts: baseTs + 31_000,
+        role: "assistant",
+        kind: "assistant_msg",
+        content: "archived api.p5test.dev QuantumGate_910 PhotonQueue_911",
+      });
+
+      const leaderE2e = store.directory.precheck(
+        ["personal", "project-a"],
+        "👨‍👩‍👧‍👦 上次聊的 https://api.p5test.dev:8443/v2 和 QuantumGate_910 PhotonQueue_911",
+        { maxTokens: 160 },
+      );
+      expect(leaderE2e.recallCueDetected).toBe(true);
+      expect(leaderE2e.clues.map((c) => c.sessionId)).toEqual([
+        "conv:pa-order-b",
+        "conv:pa-order-a",
+      ]);
+      expect(leaderE2e.clues[0]?.focus).toBe("api.p5test.dev");
+      expect(leaderE2e.clues[0]?.snippet).toContain("api.p5test.dev");
+      expect(leaderE2e.clues[0]?.truncated).toBe(true);
+      expect(leaderE2e.clues[0]?.seq).toBe(1);
+      expect(leaderE2e.text).toContain("conv:pa-order-b");
+      expect(leaderE2e.text).not.toContain("conv:pa-arch-910");
+      expect(leaderE2e.estimatedTokens).toBeLessThanOrEqual(160);
+      expect(memoryEstimateTokens(leaderE2e.text)).toBe(
+        leaderE2e.estimatedTokens,
+      );
+
+      // Empty/impossible budget fails closed cleanly with zero clues.
+      expect(
+        store.directory.precheck(
+          ["personal", "project-a"],
+          "QuantumGate_910 https://api.p5test.dev",
+          { maxTokens: 10 },
+        ).clues,
+      ).toEqual([]);
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });

@@ -17,8 +17,8 @@ import {
   loadSshConfig,
   normalizeSshConfigAlias,
   parseSshGOutput,
-  type SshConfigHost,
   type ConfigWorld,
+  type SshConfigHost,
 } from "./config";
 import { SshRefused } from "./failure";
 import type { SshHostRecord } from "./record";

@@ -3,13 +3,17 @@ import { resolveAssignee } from "./assignee";
 import type { TaskToolServer } from "../sessions";
 import { serveReview, leaderBudget } from "./tool-roles";
 import { describeConversation } from "../conversations/scope";
+import { sessionArtifactTools } from "../artifacts/tools";
 import type { HostInfo } from "./discovery";
 import { taskTools } from "./tools";
+import { executorOf } from "./store";
 import {
   resolveTaskTurnOrchestration,
   resolveConversationTurnChainDepth,
 } from "./worker-messages";
 import { conversationTools } from "./conversation-tools";
+import { swarmTools } from "../swarms";
+import { isActiveSwarmTask } from "../swarms/task-policy";
 import { sqlNullableText } from "@yuki/host-core/store";
 
 export class ConversationTools {
@@ -131,6 +135,10 @@ export class ConversationTools {
         : describeConversation(
             conversation,
             this.#runtime.deps.projects.get(conversation.projectId),
+            {
+              globalLeaderId:
+                this.#runtime.deps.globalLeader?.()?.conversationId ?? null,
+            },
           );
     // Task-workspace free chats are isolated from task/coordination MCP tools: they must never
     // steer the running task, create new tasks, or change task status.
@@ -209,99 +217,171 @@ export class ConversationTools {
         ? {}
         : { globalLeader: this.#runtime.deps.globalLeader }),
     };
-    const tools =
-      taskId !== undefined && taskId !== ""
-        ? taskTools(
-            {
-              ...shared,
-              runner: this.#runtime.execution.runner,
-              questions: this.#runtime.execution.questions,
-              messageGuard: this.#runtime.dispatch.messageGuard,
-              turnOrchestration: (id, runId) =>
-                resolveTaskTurnOrchestration(
-                  {
-                    store: this.#runtime.deps.store,
-                    timeline: this.#runtime.deps.engine.timeline,
-                    runs: this.#runtime.records.runs,
-                    taskChatId: (tid) =>
-                      this.#runtime.deps.conversations.taskChatId(tid),
-                  },
-                  id,
-                  runId,
-                ),
-              replyMessageOf: (a, c) =>
-                this.#runtime.deps.engine.writingIn(c, a),
-              deliverToLeader: (input) => {
-                this.#runtime.execution.leaderReports.enqueue({
-                  ...input,
-                  agentId,
-                });
+    const swarms = this.#runtime.deps.swarms;
+    const isTaskSession = taskId !== undefined && taskId !== "";
+    const taskRecord = isTaskSession
+      ? this.#runtime.records.board.find(taskId)
+      : undefined;
+    const taskProject =
+      taskRecord?.projectId !== null && taskRecord?.projectId !== undefined
+        ? this.#runtime.deps.projects.get(taskRecord.projectId)
+        : undefined;
+    const isSwarmCoordinator =
+      isTaskSession &&
+      swarms !== undefined &&
+      conversation !== undefined &&
+      taskRecord !== undefined &&
+      isActiveSwarmTask(taskRecord) &&
+      !this.#runtime.records.board.isPlan(taskRecord.id) &&
+      !this.#runtime.records.board.isBugReviewTask(taskRecord.id) &&
+      taskProject !== undefined &&
+      !taskProject.archived &&
+      executorOf(taskRecord) === agentId;
+    const isSwarmWorker =
+      !isTaskSession &&
+      conversation !== undefined &&
+      conversation.swarmId !== undefined &&
+      conversation.swarmId !== "";
+    const isActiveSwarmWorker =
+      isSwarmWorker &&
+      swarms !== undefined &&
+      swarms.isSwarmWorkerConversation(conversation.id);
+
+    let baseTools: ReturnType<typeof taskTools> = [];
+    if (isTaskSession) {
+      const rawTaskTools = taskTools(
+        {
+          ...shared,
+          runner: this.#runtime.execution.runner,
+          questions: this.#runtime.execution.questions,
+          messageGuard: this.#runtime.dispatch.messageGuard,
+          turnOrchestration: (id, runId) =>
+            resolveTaskTurnOrchestration(
+              {
+                store: this.#runtime.deps.store,
+                timeline: this.#runtime.deps.engine.timeline,
+                runs: this.#runtime.records.runs,
+                taskChatId: (tid) =>
+                  this.#runtime.deps.conversations.taskChatId(tid),
               },
-              proposalConversation: (id, agent, projectId) =>
-                this.#proposalConversation(id, agent, projectId),
-            },
-            { agentId, taskId },
-          )
-        : conversationTools(
-            {
-              ...shared,
-              schedules: this.#runtime.requireServices().schedules,
-              now: this.#runtime.deps.now,
-              runner: this.#runtime.execution.runner,
-              sessionLocator: {
-                machineHome: (machineId) =>
-                  this.#runtime.deps.store.readValue(
-                    sqlNullableText,
-                    "SELECT home FROM machine WHERE id = ?",
-                    machineId,
-                  ) ?? null,
-                sessionOf: (sessionId) =>
-                  this.#runtime.deps.sessions.get(sessionId),
-                probeNativeFile:
-                  this.#runtime.deps.sessions.probeNativeFile.bind(
-                    this.#runtime.deps.sessions,
-                  ),
-                tempSessionCount: (id) =>
-                  Number(
-                    this.#runtime.deps.store.value(
-                      "SELECT COUNT(*) FROM conversation WHERE workspace_task_id = ?",
-                      id,
-                    ) ?? 0,
-                  ),
-              },
-              assigneeFits: this.#conversationAssigneeFits.bind(this),
-              inbox: this.#runtime.execution.inbox,
-              waitingOnUser: (taskIds) =>
-                this.#runtime.execution.inbox.waitingOnUser(taskIds),
-              ...(this.#runtime.deps.turnOf === undefined
-                ? {}
-                : { turnOf: this.#runtime.deps.turnOf }),
-              turnChainDepth: (a, c) =>
-                resolveConversationTurnChainDepth(
-                  {
-                    store: this.#runtime.deps.store,
-                    timeline: this.#runtime.deps.engine.timeline,
-                    turnOf: this.#runtime.deps.turnOf,
-                  },
-                  a,
-                  c,
-                ),
-              onLeaderReadFullTask: (detail) =>
-                this.#runtime.execution.leaderReports.onRead(detail),
-              collab: this.#runtime.requireServices().collaboration,
-            },
-            {
+              id,
+              runId,
+            ),
+          replyMessageOf: (a, c) => this.#runtime.deps.engine.writingIn(c, a),
+          deliverToLeader: (input) => {
+            this.#runtime.execution.leaderReports.enqueue({
+              ...input,
               agentId,
-              conversationId:
-                scope === undefined
-                  ? (conversationId ?? "")
-                  : (): string | null => scope.chat(),
-              ...(scope?.projectId === undefined
-                ? {}
-                : { projectId: scope.projectId }),
-              request: () => scope?.request() ?? null,
+            });
+          },
+          proposalConversation: (id, agent, projectId) =>
+            this.#proposalConversation(id, agent, projectId),
+        },
+        { agentId, taskId },
+      );
+      baseTools =
+        taskRecord?.executionMode === "swarm"
+          ? rawTaskTools.filter((tool) => tool.name !== "draft_task")
+          : rawTaskTools;
+    } else if (isSwarmWorker) {
+      // Swarm workers coordinate exclusively via `swarm_*` (and artifacts while active),
+      // never falling through to `conversationTools` even after being killed or retired.
+      baseTools = isActiveSwarmWorker
+        ? sessionArtifactTools(
+            {
+              ...shared,
+              runner: this.#runtime.execution.runner,
             },
-          );
+            {
+              role: "chat",
+              agentId,
+              conversation: () => conversation,
+              project: () =>
+                this.#runtime.deps.projects.get(conversation.projectId),
+              replyMessageOf: this.#runtime.deps.turnOf,
+            },
+          )
+        : [];
+    } else {
+      baseTools = conversationTools(
+        {
+          ...shared,
+          schedules: this.#runtime.requireServices().schedules,
+          now: this.#runtime.deps.now,
+          runner: this.#runtime.execution.runner,
+          sessionLocator: {
+            machineHome: (machineId) =>
+              this.#runtime.deps.store.readValue(
+                sqlNullableText,
+                "SELECT home FROM machine WHERE id = ?",
+                machineId,
+              ) ?? null,
+            sessionOf: (sessionId) =>
+              this.#runtime.deps.sessions.get(sessionId),
+            probeNativeFile: this.#runtime.deps.sessions.probeNativeFile.bind(
+              this.#runtime.deps.sessions,
+            ),
+            tempSessionCount: (id) =>
+              Number(
+                this.#runtime.deps.store.value(
+                  "SELECT COUNT(*) FROM conversation WHERE workspace_task_id = ?",
+                  id,
+                ) ?? 0,
+              ),
+          },
+          assigneeFits: this.#conversationAssigneeFits.bind(this),
+          inbox: this.#runtime.execution.inbox,
+          waitingOnUser: (taskIds) =>
+            this.#runtime.execution.inbox.waitingOnUser(taskIds),
+          ...(this.#runtime.deps.turnOf === undefined
+            ? {}
+            : { turnOf: this.#runtime.deps.turnOf }),
+          turnChainDepth: (a, c) =>
+            resolveConversationTurnChainDepth(
+              {
+                store: this.#runtime.deps.store,
+                timeline: this.#runtime.deps.engine.timeline,
+                turnOf: this.#runtime.deps.turnOf,
+              },
+              a,
+              c,
+            ),
+          onLeaderReadFullTask: (detail) =>
+            this.#runtime.execution.leaderReports.onRead(detail),
+          collab: this.#runtime.requireServices().collaboration,
+          enableSwarm: this.#runtime.enableTaskSwarm.bind(this.#runtime),
+        },
+        {
+          agentId,
+          conversationId:
+            scope === undefined
+              ? (conversationId ?? "")
+              : (): string | null => scope.chat(),
+          ...(scope?.projectId === undefined
+            ? {}
+            : { projectId: scope.projectId }),
+          request: () => scope?.request() ?? null,
+        },
+      );
+    }
+    const tools =
+      swarms !== undefined && (isSwarmCoordinator || isActiveSwarmWorker)
+        ? [
+            ...baseTools,
+            ...swarmTools(swarms, {
+              conversationId: conversationIdOf,
+              agentId,
+            }),
+          ]
+        : baseTools;
+    if (
+      isSwarmWorker &&
+      !isActiveSwarmWorker &&
+      tools.length === 0 &&
+      (extra?.tools.length ?? 0) === 0
+    ) {
+      return undefined;
+    }
     const roundBudget = leaderBudget(
       this.#runtime,
       agentId,
@@ -312,7 +392,8 @@ export class ConversationTools {
       tools,
       extra,
       roundBudget,
-      worker: Boolean(taskId),
+      worker: isTaskSession,
+      swarmWorker: isSwarmWorker,
       artifacts: this.#runtime.deps.artifacts !== undefined,
     });
     return server;

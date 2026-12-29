@@ -41,6 +41,10 @@ export function TaskDetailDialogs(props: {
     dismissCancel,
     confirmCancel,
     archive,
+    enableSwarmConfirm,
+    enablingSwarm,
+    enableSwarmError,
+    enableSwarmNow,
     change,
     mutate,
     phone,
@@ -215,6 +219,24 @@ export function TaskDetailDialogs(props: {
             onClose={dismissCancel}
           />
         )}
+      </If>
+      <If when={enableSwarmConfirm()}>
+        <ConfirmDialog
+          title={uiText("taskEnableSwarmConfirmTitle")}
+          description={uiText("taskEnableSwarmConfirmBody")}
+          confirmLabel={uiText("taskEnableSwarmConfirm")}
+          tone="primary"
+          phone={phone()}
+          busy={enablingSwarm()}
+          error={enableSwarmError()}
+          onConfirm={() => {
+            void enableSwarmNow();
+          }}
+          onClose={() => {
+            enableSwarmConfirm.set(false);
+            enableSwarmError.set("");
+          }}
+        />
       </If>
       <If when={archive()}>
         <Modal

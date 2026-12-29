@@ -1,12 +1,45 @@
 import type { Event, RawEvent, Session } from "@botiverse/oar";
 
+export const SESSION_WORK_ACTIVITY_WINDOW_MS = 60_000;
+export const SESSION_WORK_MAX_DESCRIPTION_CHARS = 4096;
+
+export type SessionWorkTaskEvent = Extract<
+  Event,
+  { kind: "task_started" | "task_updated" }
+>;
+
+export interface SessionWorkStatusSnapshot {
+  readonly kind: string;
+  readonly pendingPrompt?: unknown;
+  readonly activity?: { readonly lastEventAt: number } | undefined;
+}
+
+/** Antigravity and Mistral Vibe ACP never forward child completion events (`noTerminalEvent`). */
+export function tracksSessionWorkRuntime(runtime: string): boolean {
+  return runtime !== "antigravity" && runtime !== "vibe";
+}
+
+/** Pure busy predicate given active task state, a session status snapshot, and caller clock. */
+export function isSessionStatusBusy(
+  hasTasks: boolean,
+  status: SessionWorkStatusSnapshot,
+  now: number,
+): boolean {
+  if (hasTasks) {
+    return true;
+  }
+  return (
+    status.kind === "running" ||
+    status.pendingPrompt !== undefined ||
+    (status.activity !== undefined &&
+      now - status.activity.lastEventAt < SESSION_WORK_ACTIVITY_WINDOW_MS)
+  );
+}
+
 /** A parent turn ending does not end the runtime's own tasks. Keep
  * task metadata, independent of the transcript window or UI preview cap. */
 export class SessionWork {
-  readonly #active = new Map<
-    string,
-    Extract<Event, { kind: "task_started" | "task_updated" }>
-  >();
+  readonly #active = new Map<string, SessionWorkTaskEvent>();
   // Codex reopens a completed task from the child thread, then reports
   // completion on the parent. Keep the explicit link across those cycles.
   readonly #threads = new Map<
@@ -34,15 +67,14 @@ export class SessionWork {
   }
 
   /** Only seed work whose original record has fallen out of the replay. */
-  before(firstSeq: number) {
+  before(firstSeq: number): SessionWorkTaskEvent[] {
     return [...this.#active.values()].filter((event) => event.seq < firstSeq);
   }
 
   see(event: Event): Event {
-    // Antigravity and Mistral Vibe ACP never forward child completion events (`noTerminalEvent`).
-    // Holding their spawns in `#active` would pin `hasTasks` / `busy()` forever,
+    // Holding Antigravity/Vibe spawns in `#active` would pin `hasTasks` / `busy()` forever,
     // leaking idle CLI processes and blocking draining SessionBroker generations.
-    if (this.runtime === "antigravity" || this.runtime === "vibe") {
+    if (!tracksSessionWorkRuntime(this.runtime)) {
       return event;
     }
     if (
@@ -54,11 +86,11 @@ export class SessionWork {
     }
     const parent =
       (event.kind === "task_updated" || event.kind === "task_ended") &&
-      !event.agentPath.length
+      event.agentPath.length === 0
         ? this.#threads.get(event.sessionId)
         : undefined;
     const start = parent?.taskId === event.taskId ? parent : undefined;
-    if (start) {
+    if (start !== undefined) {
       event = {
         ...event,
         sessionId: start.sessionId,
@@ -79,7 +111,13 @@ export class SessionWork {
         this.#ambient.delete(key);
         const kept =
           event.description !== undefined && event.description !== ""
-            ? { ...event, description: event.description.slice(0, 4096) }
+            ? {
+                ...event,
+                description: event.description.slice(
+                  0,
+                  SESSION_WORK_MAX_DESCRIPTION_CHARS,
+                ),
+              }
             : event;
         this.#active.set(key, kept);
         if (kept.childSessionId !== undefined && kept.childSessionId !== "") {
@@ -108,18 +146,13 @@ export class SessionWork {
     return this.#active.size > 0;
   }
 
-  busy(session: Pick<Session, "status">): boolean {
+  busy(session: Pick<Session, "status">, now = Date.now()): boolean {
     if (this.hasTasks) {
       return true;
     }
     try {
       const { value } = session.status();
-      return (
-        value.kind === "running" ||
-        value.pendingPrompt !== undefined ||
-        (value.activity !== undefined &&
-          Date.now() - value.activity.lastEventAt < 60_000)
-      );
+      return isSessionStatusBusy(false, value, now);
     } catch {
       // A failed read is not permission to terminate a process.
       return true;

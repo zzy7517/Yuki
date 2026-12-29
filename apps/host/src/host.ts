@@ -59,7 +59,7 @@ import {
   Upgrader,
 } from "./upgrade";
 import { PriceCatalog } from "./usage/pricing";
-import type { Timings } from "./ssh/connection";
+import type { Timings } from "./ssh/connection-policy";
 import { remoteBundleRootOf } from "./ssh/deploy";
 import { SshHosts, type RemoteHostOptions } from "./ssh/hosts";
 import {
@@ -132,7 +132,7 @@ export interface HostOptions {
         resolveMs?: number | undefined;
         /** The time the SSH hosts read; a test moves it (how long a failure is remembered). */
         now?: (() => number) | undefined;
-        /** How long the connections wait, as a test shortens it (`ssh/connection.ts`'s `Timings`). */
+        /** How long the connections wait, as a test shortens it (`ssh/connection-policy.ts`'s `Timings`). */
         timings?: Partial<Timings> | undefined;
         /** How the remote program is put on machines and joined (`ssh/deploy.ts`); a test scripts it. */
         remote?: RemoteHostOptions | undefined;

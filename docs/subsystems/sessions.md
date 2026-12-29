@@ -14,12 +14,12 @@
 
 - [Sessions](../../apps/host/src/sessions/index.ts) 选择聊天或任务的会话实例，协调启动、重接与关闭。[SessionToolServers](../../apps/host/src/sessions/tool-servers.ts) 按本轮身份选择工具，启动取消和会话结束时释放已取得的服务。见[工具释放测试](../../apps/host/test/session-open.test.ts)。
 - [SessionViews](../../apps/host/src/sessions/views.ts) 向 Wire 发布会话和子会话详情，订阅时读取当前实例。[上下文报告](../../apps/host/src/sessions/context-report.ts) 合并主机与运行时读数，查询历史记录时不启动进程或工具服务。
-- [SessionStore](../../apps/host/src/sessions/store.ts) 读写[会话记录](../../apps/host/src/sessions/record.ts)、上下文、转录和用量。用量记账直接引用记录类型，无需依赖会话引擎入口。用途有 `chat`、`task`、`naming` 三种。原生会话 ID 和启动上下文在同一事务中保存，提交后才登记进程。每次提交把新增转录、请求账目、远端游标和计费基线写入同一个事务。历史按 `seq` 向前分页，旧条目保留原有 ID。见[旧库升级与分页测试](../../apps/host/test/session-store.test.ts)。
+- [SessionStore](../../apps/host/src/sessions/store.ts) 读写[会话记录](../../apps/host/src/sessions/record.ts)、上下文、转录和用量。调用 `charge` 与 `reconcileRequests` 前由会话侧按 [spokeIn](../../apps/host/src/sessions/spoke-in.ts) 解析归属并只传入归属字段，用量模块不依赖 `sessions/`；计数快照、差分与重置接口位于 [counters.ts](../../apps/host/src/usage/counters.ts)。用途有 `chat`、`task`、`naming` 三种。原生会话 ID 和启动上下文在同一事务中保存，提交后才登记进程。每次提交把新增转录、请求账目、远端游标和计费基线写入同一个事务。历史按 `seq` 向前分页，旧条目保留原有 ID。见[旧库升级与分页测试](../../apps/host/test/session-store.test.ts)。
 - [绑定参与者与会话](../../apps/host/src/conversations/participant-session.ts)时，接回已有会话保留 `participant.last_seq`，新建或替换独立会话时归零。旧版项目共用上下文切换实例时，取目标实例上次进度与清除上下文分界中较大的一项。旧会话迟到的退休操作只能解除仍指向它的绑定。见[会话存储测试](../../apps/host/test/session-store.test.ts)。
-- [SessionLauncher](../../apps/host/src/sessions/launch.ts) 根据安装能力组装启动选项，处理运行时拒绝的可选参数。[Live](../../apps/host/src/sessions/live.ts) 持有进程、当前轮、排队输入、事件订阅和空闲计时器。
+- [SessionLauncher](../../apps/host/src/sessions/launch.ts) 根据安装能力组装启动选项，处理运行时拒绝的可选参数。[Live](../../apps/host/src/sessions/live.ts) 持有进程、当前轮、排队输入、事件订阅和空闲计时器，并仅在原子提交成功后才把已提交行写入 `turn.rows`（防止 SQLite 事务回滚把未提交行泄漏进 `RunOutcome.rows`）。
 - [SessionLifecycle](../../apps/host/src/sessions/lifecycle.ts) 按会话 ID 合并同时发生的启动和重接。释放时核对实例身份，旧实例的迟到回调不会移除新实例。启动前登记归属，关闭时撤销对应的启动和重接请求。主机关闭时分离守护进程，释放本机直连进程。若运行时迟到返回，启动方回收直连进程并跳过注册。见[并发与关闭测试](../../apps/host/test/session-lifecycle.test.ts)和[启动取消及落库失败回归](../../apps/host/test/session-open.test.ts)。
-- [resumeStream](../../apps/host/src/sessions/rejoin.ts) 接回 Broker 或 SSH 上已有的进程，恢复工具桥和待答问题，并按游标决定哪些事件应参与重放。
-- 事件折进时间线：`apps/host/src/sessions/fold.ts`。
+- [resumeStream](../../apps/host/src/sessions/rejoin.ts) 接回 Broker 或 SSH 上已有的进程，恢复工具桥和待答问题，按游标决定哪些事件应参与重放，并在 `await reconcile` 之后复核持久化 `record.nativeId` 归属（堵住复盘 083 的异步切换窗口）。
+- 事件折进时间线：`apps/host/src/sessions/fold.ts`（经第二阶段 P0 实测评估，单写者 TypeScript 实现因避免 V8 UTF-16 ↔ Wasm 字符串/对象编组回退而保留为唯一实现，用量差分继续经 `usage/counters.ts` 委托给 `usage.blood`；见[韧性与边界回归测试](../../apps/host/test/session-resilience.test.ts)与[断线重接回放测试](../../apps/host/test/p6-ssh-disconnect-replay.test.ts)）。
 - 失败时给人看的那句话：`apps/host/src/sessions/failure.ts`。
 - 禁掉运行时自带的、会把问题问到没人的地方的工具：`disallowedToolsFor`（[launch.ts](../../apps/host/src/sessions/launch.ts)）。
 - [Engine](../../apps/host/src/conversations/engine.ts) 分别为聊天和项目协作维护[回合队列](../../apps/host/src/conversations/turn-queue.ts)。同一范围内同一成员的回合依次执行，不同成员可并行。上一轮失败会通知调用方，后续回合仍会启动。只有队尾结束才通知该成员的回合已排空。见[队列测试](../../apps/host/test/turn-queue.test.ts)。
@@ -142,7 +142,7 @@ SSH 重连从保留的记录重建待处理输入，任务状态观察也读取�
 
 ## 运行时用量
 
-[宿主价格目录](../../apps/host/src/usage/pricing.ts)按供应商、模型与自定义覆盖查价。[Blood](../../native/core/usage.blood) 按请求上下文选择阶梯价，计算成本和缓存节省，按来源、父会话和状态区分估算、子请求和失败，并为每个[用量分组](../../apps/host/src/usage/aggregate.ts)独立累计。正数且有限的供应商报价优先，推理量已包含在输出中。任务与会话保留“无报价”和“零费用”的区别。验证见[计价和分组测试](../../apps/host/test/native-usage.test.ts)。
+[宿主价格目录](../../apps/host/src/usage/pricing.ts)按供应商、模型与自定义覆盖查价。[Blood](../../native/core/usage.blood) 负责阶梯价与缓存节省计算、累计计数重置与差分（经 [counters.ts](../../apps/host/src/usage/counters.ts)），以及多行批量按[用量分组](../../apps/host/src/usage/aggregate.ts)独立累计，按来源、父会话和状态区分估算、子请求和失败。正数且有限的供应商报价优先，推理量已包含在输出中。任务与会话保留“无报价”和“零费用”的区别。验证见[计价和分组测试](../../apps/host/test/native-usage.test.ts)与[计数测试](../../apps/host/test/usage-counters.test.ts)。
 
 本机与 SSH 机器都使用 [codexRequests](../../packages/runtimes/src/native-usage.ts) 读取 Codex 原生日志。事件类型可写在载荷之后。响应按回合和输入、输出数量寻找对应计数，逐条核对可选的缓存和推理用量。累计计数的差额只在同一回合内扣减，压缩记录单独统计。见[解析测试](../../packages/runtimes/test/native-usage.test.ts)和[记账测试](../../apps/host/test/request-usage.test.ts)。
 

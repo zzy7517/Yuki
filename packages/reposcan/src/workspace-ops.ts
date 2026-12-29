@@ -54,10 +54,9 @@ export {
 export type * from "./workspace-types";
 export * from "./workspace-output";
 export {
-  automaticTarget,
   parseRemoteRefs,
   selectAutomaticComparisonTarget,
-} from "./workspace-comparison";
+} from "@yuki/native";
 export {
   COUNT_LINES_MAX,
   countFileLinesLocal,

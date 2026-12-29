@@ -249,7 +249,7 @@ function who(
 }
 
 /** Label for non-user agent/worker wakeup events so they never wear a privileged `system says:` prefix. */
-function wakeupLabel(row: MessageView): string | undefined {
+export function wakeupLabel(row: MessageView): string | undefined {
   const event = row.data.event;
   if (event === "worker_report") {
     return "Worker report";
@@ -262,6 +262,9 @@ function wakeupLabel(row: MessageView): string | undefined {
   }
   if (event === "agent_request_result") {
     return "Agent reply";
+  }
+  if (event === "swarm_delivery") {
+    return "Swarm board";
   }
   return undefined;
 }

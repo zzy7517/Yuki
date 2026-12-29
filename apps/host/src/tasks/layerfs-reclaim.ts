@@ -42,7 +42,9 @@ export interface ReclaimMachineAdapter {
 export interface ReclaimMachineContext {
   readonly machine: ReclaimMachineAdapter;
   readonly tasks: readonly TaskRecord[];
+  readonly getTasks?: () => readonly TaskRecord[];
   readonly claimed: readonly ClaimedLayerWorktree[];
+  readonly getClaimed?: () => readonly ClaimedLayerWorktree[];
   readonly inventory: WorktreeInventory | undefined;
   readonly stopAfterFreeingOne: boolean;
   readonly hasDirectory: (directoryId: string) => boolean;
@@ -113,15 +115,13 @@ export async function reclaimMachineLayerSlots(
   readonly rows: WorkspacesUnmountFinishedRow[];
   readonly touched: boolean;
 }> {
-  const { machine, tasks, claimed, inventory, stopAfterFreeingOne } = ctx;
+  const { machine, claimed, inventory, stopAfterFreeingOne } = ctx;
+  const liveTasks = (): readonly TaskRecord[] => ctx.getTasks?.() ?? ctx.tasks;
+  const liveClaimed = (): readonly ClaimedLayerWorktree[] =>
+    ctx.getClaimed?.() ?? ctx.claimed;
   const rows: WorkspacesUnmountFinishedRow[] = [];
   let touched = false;
   let freed = 0;
-
-  const claimedByPath = new Map<string, ClaimedLayerWorktree>();
-  for (const one of claimed) {
-    claimedByPath.set(one.path, one);
-  }
 
   const handledClaimed = new Set<string>();
   const handledSlotPaths = new Set<string>();
@@ -180,24 +180,49 @@ export async function reclaimMachineLayerSlots(
 
   const unmountClaimed = async (
     one: ClaimedLayerWorktree,
+    requireFinished: boolean,
   ): Promise<WorkspacesUnmountFinishedRow> => {
     const key = taskKey(one.task.id, one.directoryId);
-    if (ctx.running(one.task.id)) {
+    const current = liveClaimed().find(
+      (item) =>
+        item.task.id === one.task.id &&
+        item.directoryId === one.directoryId &&
+        item.path === one.path,
+    );
+    if (current === undefined) {
+      return skipRow(key, "not-mounted");
+    }
+    if (requireFinished && !isTaskFinished(current.task)) {
       return skipRow(key, "running");
     }
-    if (ctx.isTaking(one.task.id)) {
+    if (ctx.running(current.task.id)) {
+      return skipRow(key, "running");
+    }
+    if (ctx.isTaking(current.task.id)) {
       return skipRow(key, "busy");
     }
-    ctx.beginTake(one.task.id);
+    ctx.beginTake(current.task.id);
     try {
-      if (ctx.running(one.task.id)) {
+      const verified = liveClaimed().find(
+        (item) =>
+          item.task.id === current.task.id &&
+          item.directoryId === current.directoryId &&
+          item.path === current.path,
+      );
+      if (verified === undefined) {
+        return skipRow(key, "not-mounted");
+      }
+      if (
+        (requireFinished && !isTaskFinished(verified.task)) ||
+        ctx.running(verified.task.id)
+      ) {
         return skipRow(key, "running");
       }
-      return await unmountSlot(key, one.path, () => {
-        ctx.onUnmountedClaimed(one);
+      return await unmountSlot(key, verified.path, () => {
+        ctx.onUnmountedClaimed(verified);
       });
     } finally {
-      ctx.endTake(one.task.id);
+      ctx.endTake(current.task.id);
     }
   };
 
@@ -210,15 +235,31 @@ export async function reclaimMachineLayerSlots(
     if (!slot.ghost || slotOwnedByOtherHost(slot)) {
       continue;
     }
-    const owner =
-      slot.claimedPath !== undefined
-        ? claimedByPath.get(slot.claimedPath)
-        : undefined;
+    const owner = liveClaimed().find(
+      (item) =>
+        (slot.claimedPath !== undefined && item.path === slot.claimedPath) ||
+        (slot.path !== "" && item.path === slot.path),
+    );
     if (owner !== undefined) {
       const key = taskKey(owner.task.id, owner.directoryId);
       handledClaimed.add(key);
+      if (slot.path !== "") {
+        handledSlotPaths.add(slot.path);
+      }
+      // If this slot was not bound to this exact task when the inventory was captured, a task may
+      // have mounted and claimed the path since the scan; require it to be finished too.
+      const initiallyOwnedBySameTask =
+        slot.claimedPath !== undefined &&
+        claimed.some(
+          (item) =>
+            item.path === slot.claimedPath &&
+            item.task.id === owner.task.id &&
+            item.directoryId === owner.directoryId,
+        );
       rows.push(
-        slot.retained ? skipRow(key, "retained") : await unmountClaimed(owner),
+        slot.retained
+          ? skipRow(key, "retained")
+          : await unmountClaimed(owner, !initiallyOwnedBySameTask),
       );
     } else {
       if (slot.path !== "") {
@@ -242,7 +283,8 @@ export async function reclaimMachineLayerSlots(
   for (const slot of slotEntries) {
     if (
       handledSlotPaths.has(slot.path) ||
-      !isProvenHostOrphan(slot, tasks, ctx)
+      liveClaimed().some((item) => item.path === slot.path) ||
+      !isProvenHostOrphan(slot, liveTasks(), ctx)
     ) {
       continue;
     }
@@ -289,7 +331,7 @@ export async function reclaimMachineLayerSlots(
     rows.push(
       slot?.retained === true
         ? skipRow(key, "retained")
-        : await unmountClaimed(one),
+        : await unmountClaimed(one, true),
     );
     if (stopAfterFreeingOne && freed > 0) {
       break;

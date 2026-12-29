@@ -69,6 +69,9 @@ export function createConversationParticipants(
     return undefined;
   }
   const agentPicker = computed((): AgentPicker | undefined => {
+    if (props.access?.kind === "swarmWorker") {
+      return undefined;
+    }
     if (props.access?.kind === "task") {
       const taskProject = project();
       return {
@@ -76,7 +79,8 @@ export function createConversationParticipants(
         project: taskProject,
         allowSwitch:
           taskProject?.kind === "project" &&
-          host.can("conversations.switchTaskAgent"),
+          host.can("conversations.switchTaskAgent") &&
+          props.taskSession?.executionMode?.() !== "swarm",
       };
     }
     if (props.access?.kind === "temp") {
@@ -108,7 +112,11 @@ export function createConversationParticipants(
       : undefined;
   });
   const taskContext = computed((): TaskRoleContext | undefined => {
-    if (!props.access || props.access.kind === "temp") {
+    if (
+      !props.access ||
+      props.access.kind === "temp" ||
+      props.access.kind === "swarmWorker"
+    ) {
       return undefined;
     }
     const globalLeader = host.section<GlobalLeaderView | null>(

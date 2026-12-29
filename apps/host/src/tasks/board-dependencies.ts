@@ -9,6 +9,8 @@ import type { Conversations } from "../conversations/store";
 import type { Projects } from "../projects";
 import type { Agents } from "../agents";
 
+export type { MessageRecord } from "../conversations/store";
+
 export interface TaskBoardDeps {
   chats: Pick<
     TaskChats,

@@ -88,12 +88,15 @@ export async function composeReply(
           fresh,
         })
       : "";
+  const swarmMember = runtime.state.deps.swarmMemberContext?.(conversation.id);
   // What the project shares of other agents' task reports, for a turn that is told its words
-  // here: never for a slash command, which reaches the runtime as it was written.
+  // here: never for a slash command, which reaches the runtime as it was written, and never for
+  // swarm workers whose context comes strictly from the shared swarm board.
   const reports =
     runtime.state.deps.reports === undefined ||
     verbatim ||
-    !receivesSharedReports
+    !receivesSharedReports ||
+    swarmMember?.role === "worker"
       ? undefined
       : runtime.state.deps.reports.for(project, agent.id, {
           conversationId: conversation.id,

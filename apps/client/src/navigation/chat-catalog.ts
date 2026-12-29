@@ -8,7 +8,9 @@ import { computed } from "nsh";
 import { activityOf } from "./group-sort";
 import { groupAttention, memberWorking } from "./group-sections";
 import { uiText, useText } from "../i18n";
-import { useHost } from "../services/host";
+import { useFeatures } from "../services/features";
+import { follow, useHost } from "../services/host";
+import { swarmWorkerConversationIds } from "../services/swarms";
 import { type Layout } from "../ui";
 import {
   hasProjectChats,
@@ -46,6 +48,8 @@ export interface ChatCatalog {
 export function useChatCatalog(props: ChatSelection): ChatCatalog {
   const text = useText();
   const host = useHost();
+  const features = useFeatures();
+  follow(() => (features.swarms() ? "swarms" : undefined));
   const phone = (): boolean => props.layout === "phone";
   const projects = computed(
     () => new Map(host.projects().map((project) => [project.id, project])),
@@ -87,8 +91,18 @@ export function useChatCatalog(props: ChatSelection): ChatCatalog {
   const historical = (chat: ConversationSummary): boolean =>
     projectHistory(host, chat);
   const single = (): boolean => singleLeader(host);
+  const hiddenSwarmWorkers = computed(() =>
+    features.swarms()
+      ? swarmWorkerConversationIds(host.list("swarms"))
+      : new Set<string>(),
+  );
   function visible(group: ConversationSummary): boolean {
-    return !group.archived && group.kind === "group" && !pinned(group.id);
+    return (
+      !group.archived &&
+      group.kind === "group" &&
+      !pinned(group.id) &&
+      !hiddenSwarmWorkers().has(group.id)
+    );
   }
   const availableProject = (chat: ConversationSummary): boolean =>
     !deletedProjectIds().has(chatFolderId(chat, projects()));

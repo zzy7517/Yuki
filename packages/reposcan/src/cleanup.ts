@@ -41,6 +41,7 @@
  * repository is gone git cannot speak of at all: it is plain files under Yuki's own root, and
  * goes as those when the user insists (`removeDeadWorktree`), by the name of its directory alone.
  */
+import { gitCleanupCounts } from "@yuki/native";
 import { hasLayer, isBrokenMount, takeLayer } from "./layerfs";
 import { runCommand } from "./commands";
 import process from "node:process";
@@ -48,7 +49,12 @@ import { taskNumberIn } from "./branches";
 import { CLEANUP_STATUS_ARGS, cleanupBaseRef } from "./git";
 import { failed, taskBranchExists } from "./worktree-git";
 import { isDirectory } from "./worktree";
-import { atRiskFiles, type AtRiskFiles, type Ask } from "./ignored-files";
+import {
+  atRiskFiles,
+  keptForIgnoredFiles,
+  type AtRiskFiles,
+  type Ask,
+} from "./ignored-files";
 import type { GitRunner, TakingInput, WorktreeTaking } from "./worktree-types";
 
 export {
@@ -63,6 +69,7 @@ export {
   AT_RISK_SAMPLE,
   keptForIgnoredFiles,
 } from "./ignored-files";
+export { gitCleanupCounts as countChanges } from "@yuki/native";
 export type { TakingInput, WorktreeTaking } from "./worktree-types";
 
 /** How long `du` may take on one worktree before the scan continues without its size. */
@@ -184,7 +191,7 @@ export async function inspectWorktree(
     state: "present",
     branch: on === null || on.trim() === "" ? null : on.trim(),
     head: head === null ? null : head.trim(),
-    changed: status === null ? null : countChanges(status),
+    changed: status === null ? null : gitCleanupCounts(status),
     ahead,
     atRisk,
     sizeBytes: await sizing,
@@ -419,52 +426,23 @@ async function branchCheckedOutElsewhere(
   return listed.stdout.split("\n").some((line) => line.trim() === needle);
 }
 
-/**
- * What `git status --porcelain` says, counted: a change staged (its first mark), one not (its
- * second), and a file git does not track (`??`). A path with a newline in it is quoted by git, so
- * a line is still one entry.
- */
-export function countChanges(status: string): {
-  staged: number;
-  unstaged: number;
-  untracked: number;
-} {
-  let staged = 0;
-  let unstaged = 0;
-  let untracked = 0;
-  for (const line of status.split("\n")) {
-    if (line === "") {
-      continue;
-    }
-    const first = line.charAt(0);
-    const second = line.charAt(1);
-    if (first === "?") {
-      untracked += 1;
-    } else {
-      // `!` is a file ignored, when git is asked to list them (it is not here).
-      if (first !== "!" && first !== " ") {
-        staged += 1;
-      }
-      if (first !== "!" && second !== " ") {
-        unstaged += 1;
-      }
-    }
-  }
-  return { staged, unstaged, untracked };
-}
-
 /* ------------------------------------------------------------------ taking away */
 
 /**
  * Take a worktree away, as `TakingInput` asks: one with work not committed goes only when the
- * caller says to discard it, and the branch stays unless the caller asks for it and it has landed.
- * Nothing else is forced: git's own refusal (a locked worktree, a submodule) is the failure.
+ * caller says to discard it, one protected by `keepIgnoredFiles` stays when ignored files at risk
+ * exist or cannot be confirmed safe, and the branch stays unless the caller asks for it and it has
+ * landed. Nothing else is forced: git's own refusal (a locked worktree, a submodule) is the
+ * failure.
  */
 export async function takeAwayWorktree(
   runner: GitRunner,
   input: TakingInput,
 ): Promise<WorktreeTaking> {
   if (await isBrokenMount(input.path)) {
+    if (input.discardChanges === true && input.keepIgnoredFiles === true) {
+      return { result: "kept", why: "ignored-files" };
+    }
     const layer = await takeLayer(runner, input);
     if (layer) {
       return layer;
@@ -492,6 +470,24 @@ export async function takeAwayWorktree(
   const status = await ask(CLEANUP_STATUS_ARGS, input.path);
   if (status.trim() !== "" && input.discardChanges !== true) {
     return { result: "kept", why: "uncommitted" };
+  }
+  if (input.keepIgnoredFiles === true) {
+    const askIgnored: Ask = async (args, cwd, what) => {
+      const answer = await runner.ask(args, cwd, what);
+      return answer.ok ? answer.stdout : null;
+    };
+    try {
+      const atRisk = await atRiskFiles(
+        runner,
+        { path: input.path, checkout },
+        askIgnored,
+      );
+      if (keptForIgnoredFiles(atRisk)) {
+        return { result: "kept", why: "ignored-files" };
+      }
+    } catch {
+      return { result: "kept", why: "ignored-files" };
+    }
   }
   const layer = await takeLayer(runner, input);
   if (layer) {

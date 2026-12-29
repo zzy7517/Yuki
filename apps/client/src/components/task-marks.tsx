@@ -1,5 +1,17 @@
-import { Icon, hint, colors, type light, motion, passing, icon } from "../ui";
-import type { BoardTaskStatus } from "@yuki/client-contracts";
+import {
+  Badge,
+  Icon,
+  hint,
+  colors,
+  type light,
+  motion,
+  passing,
+  icon,
+} from "../ui";
+import type {
+  BoardTaskStatus,
+  TaskExecutionMode,
+} from "@yuki/client-contracts";
 import { effect, Image, signal, View, type JSX } from "nsh";
 import { uiText } from "../i18n";
 
@@ -179,6 +191,48 @@ export function TaskPinMark(props: {
           tone={props.selected === true ? "mutedInk" : "muted"}
         />
       </View>
+    </If>
+  );
+}
+
+/**
+ * Restrained Swarm execution mode mark shared across sidebar, overview, leader panel, cards,
+ * and task lists. Only renders when `executionMode === "swarm"`.
+ */
+export function TaskSwarmMark(props: {
+  executionMode?: TaskExecutionMode | undefined;
+  labeled?: boolean | undefined;
+  selected?: boolean | undefined;
+  testID?: string | undefined;
+}): JSX.Element {
+  const c = colors();
+  return (
+    <If when={props.executionMode === "swarm"}>
+      <If
+        when={props.labeled === true}
+        else={
+          <View
+            testID={props.testID}
+            accessibilityLabel={uiText("swarmModeBadge")}
+            tooltip={hint(uiText("swarmModeBadge"), c)}
+            style={{ flexShrink: 0 }}
+          >
+            <Icon
+              name="swarm"
+              size={icon.sm}
+              tone={props.selected === true ? "mutedInk" : "muted"}
+            />
+          </View>
+        }
+      >
+        <Badge
+          {...(props.testID !== undefined ? { testID: props.testID } : {})}
+          size="caption"
+          tone="neutral"
+          icon="swarm"
+          label={uiText("swarmModeBadge")}
+        />
+      </If>
     </If>
   );
 }

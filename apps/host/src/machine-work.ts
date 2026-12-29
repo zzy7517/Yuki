@@ -61,7 +61,7 @@ import {
   workspaceFilesFs,
   walkProjectFiles,
 } from "@yuki/reposcan/project-files";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, realpath, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { AskGit } from "./git";
 import type { MachineRecord } from "./machines";
@@ -69,6 +69,7 @@ import type { Places } from "./places";
 import type { ProjectRecord, Projects } from "./projects";
 import type { SshHostRecord, SshHosts } from "./ssh/hosts";
 import { shellQuote } from "./ssh/run";
+import { reportedPath, resolveShellRealpath } from "./ssh/shell-places";
 import { gitHere, prepareWorktree } from "./tasks/workspace";
 import { Refusal } from "@yuki/host-core/wire";
 
@@ -135,6 +136,11 @@ export interface Machine extends ArtifactWorkspace {
   git: AskGit;
   /** Take a path away with everything in it: what a rule that failed made, and nothing else. A path that is not there is nothing to say. */
   discard(path: string): Promise<void>;
+  /**
+   * Physical path of an existing directory on this machine with symlinks resolved, or `null` when
+   * the path is invalid, missing, not a directory, or cannot be verified (fail closed).
+   */
+  readonly realpath: (raw: string) => Promise<string | null>;
   /**
    * Where the directory at a path on this machine is, and whether git knows it: the root of the
    * work tree it is in stands in for a subdirectory, and a path that is not there is refused the
@@ -235,6 +241,22 @@ function here(deps: MachineDeps): Machine {
     // What a failed rule made goes, and a path that is not there is nothing to say (`force`).
     discard: async (path) => {
       await rm(path, { recursive: true, force: true }).catch(() => undefined);
+    },
+    realpath: async (raw) => {
+      if (raw.includes("\0")) {
+        return null;
+      }
+      const resolved = deps.places.rules.resolve(raw);
+      if (!resolved.ok) {
+        return null;
+      }
+      try {
+        const canonical = await realpath(resolved.path);
+        const info = await stat(canonical);
+        return info.isDirectory() ? canonical : null;
+      } catch {
+        return null;
+      }
     },
     directoryAt: async (raw) => {
       const path = await deps.places.directory(raw);
@@ -343,6 +365,34 @@ function there(
       await ssh
         .run(record, `rm -rf -- ${shellQuote(path)}`)
         .catch(() => undefined);
+    },
+    realpath: async (raw) => {
+      if (raw.includes("\0")) {
+        return null;
+      }
+      try {
+        const rules = await ssh.rules(record);
+        const resolved = rules.resolve(raw);
+        if (!resolved.ok) {
+          return null;
+        }
+        const info = await deps.places.place(machineId, {
+          op: "resolve",
+          path: resolved.path,
+        });
+        if (!info.exists || !info.directory) {
+          return null;
+        }
+        if (typeof info.realPath === "string" && info.realPath !== "") {
+          return reportedPath(info.realPath);
+        }
+        return await resolveShellRealpath(resolved.path, async (script) => {
+          const out = await ssh.run(record, script);
+          return out;
+        });
+      } catch {
+        return null;
+      }
     },
     directoryAt: async (raw) => {
       const found = await ssh.probe(machineId, raw);

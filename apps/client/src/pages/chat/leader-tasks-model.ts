@@ -189,6 +189,7 @@ export function classifyLeaderTask(
   task: BoardTaskView,
   questions: LeaderTaskQuestionIndex | undefined,
   archived = false,
+  activeSwarmTaskIds?: ReadonlySet<string>,
 ): ClassifiedLeaderTask {
   const base = archived ? { archived: true } : {};
   if (task.status === "done") {
@@ -230,12 +231,16 @@ export function classifyLeaderTask(
   if (task.status === "in_progress" && task.runStatus === "failed") {
     return { task, group: "attention", kind: "failed", rank: 3, ...base };
   }
-  if (task.status === "in_progress" && isExecutingRunStatus(task.runStatus)) {
+  if (
+    task.status === "in_progress" &&
+    (isExecutingRunStatus(task.runStatus) ||
+      activeSwarmTaskIds?.has(task.id) === true)
+  ) {
     return {
       task,
       group: "running",
       kind: task.runStatus === "starting" ? "starting" : "running",
-      rank: task.runStatus === "running" ? 0 : 1,
+      rank: task.runStatus === "starting" ? 1 : 0,
       ...base,
     };
   }
@@ -296,6 +301,8 @@ export function partitionLeaderTasks(params: {
   pendingInteractions: readonly InteractionView[];
   /** Needs You owns questions and actions. Keep the task’s actual run state here. */
   progressOnly?: boolean;
+  /** Swarm task IDs with active workers (keeps them in `running` even when Coordinator is idle). */
+  activeSwarmTaskIds?: ReadonlySet<string> | undefined;
 }): LeaderTaskPartitions {
   const questions =
     params.progressOnly === true
@@ -312,7 +319,12 @@ export function partitionLeaderTasks(params: {
       continue;
     }
     seen.add(task.id);
-    const entry = classifyLeaderTask(task, questions);
+    const entry = classifyLeaderTask(
+      task,
+      questions,
+      false,
+      params.activeSwarmTaskIds,
+    );
     if (entry.group === "attention") {
       attention.push(entry);
     } else if (entry.group === "running") {

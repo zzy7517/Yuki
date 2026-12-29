@@ -11,6 +11,8 @@ import type { AgentSnapshot } from "../agents";
 import type { TurnResources } from "./turn-resources";
 import type { Store } from "@yuki/host-core/store";
 
+export type { SwarmMemberContext, SwarmTurnLocation } from "./turn-resources";
+
 export interface SendInput {
   /** The chat this is said in. */
   conversationId?: string;
@@ -75,4 +77,10 @@ export interface EngineDeps extends TurnResources {
   now?: () => number;
   /** The inbox moved: a direct chat is waiting on a runtime question, or no longer is. */
   onAsks?: (() => void) | undefined;
+  /** A native runtime question in a conversation was answered (from either chat or Inbox). */
+  onAskAnswered?: ((conversationId: string) => void) | undefined;
+  /** Resolve an owning task ID for conversations whose native asks route to a task (e.g. Swarm workers). */
+  taskIdOfConversation?:
+    | ((conversationId: string) => string | undefined)
+    | undefined;
 }

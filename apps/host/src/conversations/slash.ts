@@ -69,7 +69,11 @@ export function pluginSlash(
   if (match === null) {
     return undefined;
   }
-  const name = match[1]!.toLowerCase();
+  const rawName = match[1];
+  if (rawName === undefined) {
+    return undefined;
+  }
+  const name = rawName.toLowerCase();
   if (!pluginSlashes.has(name)) {
     return undefined;
   }
@@ -90,10 +94,10 @@ export interface SlashEntry {
 }
 
 /**
- * Slash names a person can type: host plugin commands (highest precedence), then the
- * runtime's commands, then skills a person may invoke. A skill the runtime marked
- * `userInvocable: false` stays out. A name already offered is not listed twice.
- * Names are stored without a leading slash.
+ * Slash names a person can type: host plugin commands (highest precedence), then the runtime's
+ * commands, then skills a person may invoke. Reserved host built-ins (`/clear`, `/new`) are
+ * filtered out here. A skill the runtime marked `userInvocable: false` stays out. A name already
+ * offered is not listed twice. Names are stored without a leading slash.
  */
 export function slashCatalog(
   commands: readonly {
@@ -137,7 +141,9 @@ export function slashCatalog(
     add(command);
   }
   for (const command of commands) {
-    for (const alias of command.aliases ?? []) add({ ...command, name: alias });
+    for (const alias of command.aliases ?? []) {
+      add({ ...command, name: alias });
+    }
   }
   for (const skill of skills) {
     if (skill.enabled === false || skill.userInvocable === false) {
