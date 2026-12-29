@@ -268,6 +268,13 @@ describe("Swarm host isolation guards (memory-log, multi-dir bindings, removeDir
       expect(realpathSync(dirABound.path)).toBe(realpathSync(dirA));
     }
 
+    locations.set("unmatched", { cwd: join(world.dataDir, "unrelated") });
+    await expect(
+      bindings.resolve({ conversationId: "unmatched" }, undefined, {
+        probe: false,
+      }),
+    ).rejects.toThrow();
+
     // Create a hidden Swarm worker chat referencing both directories in `conversation_directory`,
     // then verify it NEVER blocks `projects.removeDirectory` for dirB.
     const workerChat = world.host.product.engine.conversations.create(

@@ -255,6 +255,7 @@ function summaryOf(snapshot: SwarmSnapshotView): SwarmSummaryView {
 type Scenario =
   | "leaf-switch"
   | "active-swarm"
+  | "no-stop"
   | "ineligible-done"
   | "ineligible-parent"
   | "no-enable-op"
@@ -263,7 +264,7 @@ type Scenario =
 function opsFor(scenario: Scenario) {
   const base = [
     op("conversations", "send"),
-    op("conversations", "stop"),
+    ...(scenario === "no-stop" ? [] : [op("conversations", "stop")]),
     op("conversations", "read"),
     op("conversations", "switchTaskAgent"),
     op("tasks", "update"),
@@ -278,7 +279,7 @@ function opsFor(scenario: Scenario) {
   return [
     ...base,
     op("tasks", "enableSwarm"),
-    op("tasks", "stop"),
+    ...(scenario === "no-stop" ? [] : [op("tasks", "stop")]),
     op("swarms", "list"),
     op("swarms", "get"),
     op("swarms", "post"),
@@ -288,7 +289,7 @@ function opsFor(scenario: Scenario) {
 }
 
 function initialTaskFor(scenario: Scenario): BoardTaskDetail {
-  if (scenario === "active-swarm") {
+  if (scenario === "active-swarm" || scenario === "no-stop") {
     return makeTaskDetail({ executionMode: "swarm", runStatus: null });
   }
   if (scenario === "ineligible-done") {
@@ -321,6 +322,7 @@ async function main() {
       : "desktop";
   const scenario: Scenario =
     storedScenario === "active-swarm" ||
+    storedScenario === "no-stop" ||
     storedScenario === "ineligible-done" ||
     storedScenario === "ineligible-parent" ||
     storedScenario === "no-enable-op" ||
@@ -335,7 +337,9 @@ async function main() {
     const subs = signal<string[]>([]);
     let taskState = initialTaskFor(scenario);
     let swarmSnapshot: SwarmSnapshotView | null =
-      scenario === "active-swarm" ? makeEagerSwarmSnapshot(true) : null;
+      scenario === "active-swarm" || scenario === "no-stop"
+        ? makeEagerSwarmSnapshot(true)
+        : null;
 
     const host = createHost({
       openSocket: (_address, events) => {

@@ -24,6 +24,7 @@ interface RecoveryDeps
     | "agents"
     | "projects"
     | "sessions"
+    | "swarmLocation"
     | "machines"
     | "changed"
     | "warn"
@@ -226,7 +227,13 @@ export class ReplyRecovery {
     const conversation = conversations.get(conversationId);
     const agent = agents.get(agentId);
     const session = sessions.get(sessionId);
-    if (!conversation || !agent || !session) {
+    if (
+      !conversation ||
+      !agent ||
+      !session ||
+      (conversation.swarmId !== undefined &&
+        this.deps.swarmLocation?.(conversationId)?.cwd !== session.cwd)
+    ) {
       this.#interrupt(replyId, "unavailable");
       return;
     }

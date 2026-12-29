@@ -285,6 +285,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0081-workspace-delivery",
         "0082-task-pull-requests",
         "0083-task-swarm-mode",
+        "0084-swarm-delivery",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

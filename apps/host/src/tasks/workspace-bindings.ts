@@ -80,6 +80,7 @@ export type BoundCheckout = Checkout & {
 export type Owner = string | { conversationId: string };
 
 interface Chat {
+  swarmId?: string | undefined;
   kind: string;
   taskId?: string;
   workspaceTaskId?: string;
@@ -329,6 +330,16 @@ export class WorkspaceBindings {
           primaryId: this.#deps.primaryId,
           machineOf: this.#deps.machineOf,
         });
+      }
+      // A missing worker binding must never turn into the project's first checkout.
+      if (
+        (chat.swarmId !== undefined && !hasSwarmCwd) ||
+        (hasSwarmCwd &&
+          (matchedSwarmDirId === undefined ||
+            this.#deps.swarmLocation?.(owner.conversationId)?.cwd !==
+              swarmLoc.cwd))
+      ) {
+        throw unavailableWorkspace();
       }
       const swarmTargetDirId = matchedSwarmDirId ?? chat.directoryIds[0];
       const id = directoryId ?? swarmTargetDirId;

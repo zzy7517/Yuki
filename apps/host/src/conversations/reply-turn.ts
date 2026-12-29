@@ -87,6 +87,10 @@ export class ReplyTurn {
     const swarmLocation = this.#runtime.state.deps.swarmLocation?.(
       conversation.id,
     );
+    if (conversation.swarmId !== undefined && swarmLocation === undefined) {
+      fail("swarm_inactive", "This worker no longer has an active workspace.");
+      return;
+    }
     const directories = this.#runtime.context.directoriesOf(
       conversation,
       project,

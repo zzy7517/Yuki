@@ -22,7 +22,12 @@ export function registerSwarmWire(
   service: SwarmService,
 ): () => void {
   const offs: (() => void)[] = [
-    publish(wire, "swarms", { list: () => service.list() }, { eager: true }),
+    publish(
+      wire,
+      "swarms",
+      { list: () => service.summaries() },
+      { eager: true },
+    ),
     op(wire, "swarms", "list", (args) => ({
       swarms: service.list(args.optionalInteger("limit")),
     })),

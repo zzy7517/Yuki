@@ -374,9 +374,19 @@ export class SetsunaSwarmAdapter implements SwarmRuntimeAdapter {
     this.#deps.tasks?.onSwarmReopened?.(taskId);
   }
 
-  canSwarm(conversationId: string): boolean {
+  canSwarm(
+    conversationId: string,
+    owner?: { taskId: string } | { swarmId: string },
+  ): boolean {
     const conv = this.#deps.conversations.get(conversationId);
-    if (conv === undefined || conv.archived) {
+    if (
+      conv === undefined ||
+      conv.archived ||
+      (owner !== undefined &&
+        ("taskId" in owner
+          ? conv.taskId !== owner.taskId
+          : conv.swarmId !== owner.swarmId))
+    ) {
       return false;
     }
     const project = this.#deps.projects.get(conv.projectId);

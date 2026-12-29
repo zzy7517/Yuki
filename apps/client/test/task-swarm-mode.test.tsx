@@ -10,6 +10,7 @@ async function openTaskFixture(options: {
   scenario:
     | "leaf-switch"
     | "active-swarm"
+    | "no-stop"
     | "ineligible-done"
     | "ineligible-parent"
     | "no-enable-op"
@@ -171,5 +172,12 @@ test("active Swarm task opens worker in swarmWorker central tab with branch/work
   await expectPresent(app.clock).runFor(100);
   expect(app.texts("id:rpc-calls")[0] ?? "").toContain("tasks.stop:t-1");
 
+  app.dispose();
+});
+
+test("an active swarm without a declared stop operation has no stop action", async () => {
+  const app = await openTaskFixture({ scenario: "no-stop" });
+  await app.waitFor("id:swarm-strip");
+  expect(app.shows("label:Stop swarm")).toBe(false);
   app.dispose();
 });

@@ -13,7 +13,7 @@ export class ConversationRecipients {
   constructor(
     private readonly deps: Pick<
       EngineDeps,
-      "agents" | "projects" | "globalLeader" | "machines"
+      "agents" | "projects" | "globalLeader" | "machines" | "swarmLocation"
     >,
     private readonly conversations: Pick<Conversations, "participants">,
   ) {}
@@ -30,6 +30,7 @@ export class ConversationRecipients {
     const project = this.deps.projects.get(conversation.projectId);
     const policy = describeConversation(conversation, project);
     const inProject =
+      conversation.swarmId === undefined &&
       scheduler === undefined &&
       project !== undefined &&
       policy.scope === "project";
@@ -79,6 +80,7 @@ export class ConversationRecipients {
           );
     const project = this.deps.projects.get(conversation.projectId);
     const inProject =
+      conversation.swarmId === undefined &&
       project !== undefined &&
       describeConversation(conversation, project).scope === "project";
     const routing = inProject
@@ -101,6 +103,15 @@ export class ConversationRecipients {
    * message and a rewind.
    */
   wakeThere(conversation: ConversationRecord): void {
+    if (
+      conversation.swarmId !== undefined &&
+      !this.deps.swarmLocation?.(conversation.id)
+    ) {
+      throw new Refusal(
+        "swarm_inactive",
+        "This worker no longer has an active workspace.",
+      );
+    }
     const machines = this.deps.machines;
     if (machines === undefined) {
       return;

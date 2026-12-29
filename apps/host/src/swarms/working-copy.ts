@@ -7,7 +7,7 @@ import type {
   MachinePlaceResults,
   SwarmWorkspaceStrategy,
 } from "@yuki/client-contracts";
-import { mkdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join, normalize, posix, resolve, sep, win32 } from "node:path";
 import type { Machine } from "../machine-work";
 import { SwarmError, type SwarmWorkingCopyResult } from "./types";
@@ -57,6 +57,7 @@ export interface SwarmWorkingCopyMachine {
   ) => Promise<MachinePlaceResults["mkdir"]>;
   readonly git: Machine["git"];
   readonly discard: Machine["discard"];
+  readonly directoryIdentity?: Machine["directoryIdentity"];
 }
 
 /** Resolves a machine ID to its working-copy operations (`MachineOf` satisfies this directly). */
@@ -464,7 +465,34 @@ export async function prepareSwarmWorkingCopy(
     ]);
   }
 
+  // Git accepts an existing empty directory. Reserve it ourselves so an unrelated
+  // directory at the same path never becomes ours just because a command failed.
+  const identity = async (): Promise<string | null> => {
+    if (!isPrimary) {
+      return machine.directoryIdentity?.(dest) ?? null;
+    }
+    const info = await lstat(dest, { bigint: true });
+    return info.isDirectory() ? `${info.dev}:${info.ino}` : null;
+  };
+  const reserve = async (): Promise<() => Promise<boolean>> => {
+    try {
+      await machine.place({
+        op: "mkdir",
+        parent: workParent,
+        name: input.memberName,
+      });
+      const owned = await identity();
+      if (owned === null) {
+        throw new Error("Cannot verify working copy directory");
+      }
+      return async () => (await identity().catch(() => null)) === owned;
+    } catch (error) {
+      throw new SwarmWorkingCopyError(400, "git_failed", errorMessage(error));
+    }
+  };
+
   if (workspace === "share") {
+    const stillOwned = await reserve();
     const addReply = await machine.git(
       ["worktree", "add", "-b", branch, "--", dest, "HEAD"],
       repoRoot,
@@ -472,6 +500,9 @@ export async function prepareSwarmWorkingCopy(
       SWARM_GIT_CREATE_TIMEOUT_MS,
     );
     if (!addReply.ok) {
+      if (await stillOwned()) {
+        await bestEffortDiscard(machine, dest);
+      }
       throw new SwarmWorkingCopyError(
         400,
         "git_failed",
@@ -479,15 +510,21 @@ export async function prepareSwarmWorkingCopy(
       );
     }
     const cleanup = async (): Promise<void> => {
+      if (!(await stillOwned())) {
+        return;
+      }
       try {
-        await machine.git(
+        const removed = await machine.git(
           ["worktree", "remove", "--force", "--", dest],
           repoRoot,
           "swarm worktree remove",
           SWARM_GIT_CREATE_TIMEOUT_MS,
         );
+        if (!removed.ok) {
+          return;
+        }
       } catch {
-        // Best-effort rollback of a newly created worktree.
+        return;
       }
       try {
         await machine.git(
@@ -536,6 +573,12 @@ export async function prepareSwarmWorkingCopy(
     );
   }
 
+  const stillOwned = await reserve();
+  const cleanup = async (): Promise<void> => {
+    if (await stillOwned()) {
+      await bestEffortDiscard(machine, dest);
+    }
+  };
   const cloneReply = await machine.git(
     ["clone", "--local", "--no-hardlinks", "--", repoRoot, dest],
     workParent,
@@ -543,6 +586,7 @@ export async function prepareSwarmWorkingCopy(
     SWARM_GIT_CREATE_TIMEOUT_MS,
   );
   if (!cloneReply.ok) {
+    await cleanup();
     throw new SwarmWorkingCopyError(
       400,
       "git_failed",
@@ -557,7 +601,7 @@ export async function prepareSwarmWorkingCopy(
     SWARM_GIT_CREATE_TIMEOUT_MS,
   );
   if (!checkoutReply.ok) {
-    await bestEffortDiscard(machine, dest);
+    await cleanup();
     throw new SwarmWorkingCopyError(
       400,
       "git_failed",
@@ -566,10 +610,6 @@ export async function prepareSwarmWorkingCopy(
         : `failed to create branch "${branch}"`,
     );
   }
-
-  const cleanup = async (): Promise<void> => {
-    await bestEffortDiscard(machine, dest);
-  };
 
   return {
     cwd: effectiveCwd,
