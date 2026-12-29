@@ -50,6 +50,8 @@ export interface Features {
   machineResources: () => boolean;
   /** Per-machine isolated account profiles for built-in runtimes (`runtimeProfiles.create`). */
   runtimeProfiles: () => boolean;
+  /** Swarm mode collaboration panels, status strips, and chat-list nesting (`swarms.get`). */
+  swarms: () => boolean;
 }
 
 export function useFeatures(): Features {
@@ -99,5 +101,8 @@ export function useFeatures(): Features {
     machineResources: () => host.can("machines.resources"),
     runtimeProfiles: () =>
       has("runtimeProfiles") || host.can("runtimeProfiles.create"),
+    // Explicitly gated on hello.ops (never `!everConnected()`), so pre-hello and legacy hosts
+    // never subscribe to `swarms` or render Swarm chrome.
+    swarms: () => host.can("swarms.get"),
   };
 }

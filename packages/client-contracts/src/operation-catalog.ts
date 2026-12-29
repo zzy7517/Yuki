@@ -286,6 +286,7 @@ export const OPERATION_ACTIONS = {
   ],
   /** Plan allowances a machine's own clients report; see `subscription-usage.ts`. */
   subscription: ["refresh", "setMagpie"],
+  swarms: ["list", "get", "post", "kill", "end"],
   tasks: [
     "usage",
     "create",

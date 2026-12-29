@@ -165,3 +165,64 @@ for (const [locale, singleHeading, batchHeading] of [
     },
   );
 }
+
+for (const [
+  locale,
+  introHeading,
+  wakeFromHeading,
+  wakeBatchHeading,
+  reviveHeading,
+  nudgeHeading,
+] of [
+  [
+    "en-US",
+    "Swarm brief",
+    "Swarm mention from web",
+    "2 swarm mentions",
+    "Swarm session resumed",
+    "Swarm follow-up",
+  ],
+  [
+    "zh-CN",
+    "蜂群简报",
+    "来自 web 的蜂群点名",
+    "2 条蜂群点名",
+    "蜂群会话已恢复",
+    "蜂群跟进提醒",
+  ],
+] as const) {
+  asyncTest(
+    `swarm_delivery renders all 4 delivery kinds as collapsed disclosure cards (${locale})`,
+    async () => {
+      const app = await open("./fixtures/swarm-panel.tsx", {
+        width: 1440,
+        height: 1400,
+        locale,
+        storage: { scenario: "notices" },
+      });
+      await app.waitFor("id:swarm-delivery-card-intro");
+      expect(app.shows("id:swarm-delivery-card-intro")).toBe(true);
+      expect(app.count("id:swarm-delivery-card-wake")).toBe(2);
+      expect(app.shows("id:swarm-delivery-card-revive")).toBe(true);
+      expect(app.shows("id:swarm-delivery-card-nudge")).toBe(true);
+
+      expect(app.shows(`text:${introHeading}`)).toBe(true);
+      expect(app.shows(`text:${wakeFromHeading}`)).toBe(true);
+      expect(app.shows(`text:${wakeBatchHeading}`)).toBe(true);
+      expect(app.shows(`text:${reviveHeading}`)).toBe(true);
+      expect(app.shows(`text:${nudgeHeading}`)).toBe(true);
+      expect(app.shows("id:swarm-delivery-body")).toBe(false);
+
+      await app.press("id:swarm-delivery-card-intro >> role:button");
+      await app.waitFor("id:swarm-delivery-body");
+      expect(app.shows("text:You own the token verifier audit.")).toBe(true);
+
+      await app.press("id:swarm-delivery-card-nudge >> role:button");
+      expect(
+        app.shows("text:No post since last wake; please report status."),
+      ).toBe(true);
+
+      app.dispose();
+    },
+  );
+}

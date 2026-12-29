@@ -6,7 +6,8 @@ import type { ConversationDraft } from "./drafts";
 import type { SendResult, MessageView } from "@yuki/client-contracts";
 import { Refusal } from "@yuki/host-core/wire";
 import { newId } from "@yuki/host-core/store";
-import { pluginSlash, runtimeSlash } from "./slash";
+import { canSwarmConversation } from "./scope";
+import { pluginSlash, runtimeSlash, swarmSlash } from "./slash";
 import type { MessageRecord } from "./store";
 
 function validBlock(pair: readonly number[]): boolean {
@@ -88,6 +89,25 @@ export class ConversationSender {
       );
     }
 
+    const sw = swarmSlash(text);
+    if (
+      sw !== undefined &&
+      !canSwarmConversation({
+        conversation,
+        project: this.#state.deps.projects.get(conversation.projectId),
+        globalLeaderId:
+          this.#state.deps.globalLeader?.()?.conversationId ?? null,
+        agentOf: (agentId) => this.#state.deps.agents.get(agentId),
+        store: this.#state.deps.store,
+        incomingChannel: input.channel,
+      })
+    ) {
+      throw new Refusal(
+        "swarm_not_allowed",
+        "Swarm mode is only available in a single-agent project or free chat.",
+      );
+    }
+
     const id = input.clientId ?? newId();
     const scheduler = this.#state.access.scheduleFor(conversation);
     // Every chat but an execution chat is one agent's to answer: a turn there is the runtime's own.
@@ -115,13 +135,19 @@ export class ConversationSender {
     // A slash command is the runtime's own when the message is one line with no file and names
     // nobody: a message that names agents is words to them, whoever else is here.
     const command =
-      solo && routing.named.length === 0 && files.length === 0
+      solo &&
+      sw === undefined &&
+      routing.named.length === 0 &&
+      files.length === 0
         ? runtimeSlash(text)
         : undefined;
     const planned = routing.targets.map((agentId) => ({
       agentId,
       join:
-        !input.channel && command === undefined && input.mode !== "queue"
+        !input.channel &&
+        command === undefined &&
+        sw === undefined &&
+        input.mode !== "queue"
           ? this.steering.joinable(conversation.id, agentId)
           : undefined,
     }));
@@ -164,6 +190,7 @@ export class ConversationSender {
             ? { clientId: id }
             : {}),
           ...(input.mode === "queue" ? { delivery: "queue" } : {}),
+          ...(sw === undefined ? {} : { swarmInvocation: true }),
           // Who on a chat platform wrote it, so the reply can be sent back there.
           ...(input.channel === undefined ? {} : { channel: input.channel }),
         },

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { readSlash } from "../src/conversations/inventory";
+import { SWARM_SLASH_ENTRY } from "../src/conversations/slash";
 import { sessionCommands } from "../src/sessions/commands";
 import { puppet, registryOf, World, type Say } from "./world";
 
@@ -297,7 +298,7 @@ describe("live ACP command discovery end-to-end", () => {
           "commands",
           { conversationId: conversation.id },
         ),
-      ).toEqual({ status: "unsupported", commands: [] });
+      ).toEqual({ status: "partial", commands: [SWARM_SLASH_ENTRY] });
 
       let emitFrame!: (native: Say) => void;
       p.play((emit, send) => {
@@ -339,6 +340,7 @@ describe("live ACP command discovery end-to-end", () => {
       const expected = {
         status: "ok",
         commands: [
+          SWARM_SLASH_ENTRY,
           {
             name: "plan",
             description: "Create a plan",
@@ -403,7 +405,7 @@ describe("live ACP command discovery end-to-end", () => {
           "commands",
           { conversationId: otherChat.id },
         ),
-      ).toEqual({ status: "unsupported", commands: [] });
+      ).toEqual({ status: "partial", commands: [SWARM_SLASH_ENTRY] });
 
       // Explicit empty available_commands_update clears the live session's menu.
       emitFrame({
@@ -420,7 +422,7 @@ describe("live ACP command discovery end-to-end", () => {
           "commands",
           { conversationId: conversation.id },
         ),
-      ).toEqual({ status: "ok", commands: [] });
+      ).toEqual({ status: "ok", commands: [SWARM_SLASH_ENTRY] });
     } finally {
       await one.stop();
     }

@@ -1,3 +1,7 @@
+import {
+  createConversationSwarm,
+  type ConversationSwarmController,
+} from "../../services/swarms";
 import type { ConversationProps } from "./conversation-props";
 import {
   createConversationSession,
@@ -31,6 +35,7 @@ interface ConversationController {
   tabs: ConversationWorkspace;
   questions: ConversationQuestions;
   actions: ConversationActions;
+  swarm: ConversationSwarmController;
 }
 
 export interface ConversationViewProps {
@@ -47,5 +52,18 @@ export function createConversationController(
   const participants = createConversationParticipants(session);
   const questions = createConversationQuestions(session, navigation, tabs);
   const actions = createConversationActions(session);
-  return { session, navigation, participants, tabs, questions, actions };
+  const swarm = createConversationSwarm({
+    host: session.host,
+    conversationId: () => props.id,
+    active: () => props.covered !== true,
+  });
+  return {
+    session,
+    navigation,
+    participants,
+    tabs,
+    questions,
+    actions,
+    swarm,
+  };
 }

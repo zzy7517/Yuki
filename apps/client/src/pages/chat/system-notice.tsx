@@ -43,6 +43,123 @@ export function isSystemNotice(message: MessageView): boolean {
 }
 
 type WorkerUpdateNotice = Extract<SystemNoticeModel, { kind: "workerUpdate" }>;
+type SwarmDeliveryNotice = Extract<
+  SystemNoticeModel,
+  { kind: "swarmDelivery" }
+>;
+
+const swarmDeliveryGlyph: Record<
+  SwarmDeliveryNotice["deliveryKind"],
+  "lines" | "clock" | "refresh" | "chat"
+> = {
+  intro: "lines",
+  nudge: "clock",
+  revive: "refresh",
+  wake: "chat",
+};
+
+function swarmDeliveryHeading(notice: SwarmDeliveryNotice): string {
+  if (notice.deliveryKind === "intro") {
+    return uiText("swarmDeliveryIntro");
+  }
+  if (notice.deliveryKind === "revive") {
+    return uiText("swarmDeliveryRevive");
+  }
+  if (notice.deliveryKind === "nudge") {
+    return uiText("swarmDeliveryNudge");
+  }
+  if (notice.postSeqs.length > 1) {
+    return uiText("swarmDeliveryWakeCount", {
+      count: notice.postSeqs.length,
+    });
+  }
+  if (notice.from !== null && notice.from !== "") {
+    return uiText("swarmDeliveryWakeFrom", { from: notice.from });
+  }
+  return uiText("swarmDeliveryWake");
+}
+
+function SwarmDeliveryCard(props: {
+  notice: () => SwarmDeliveryNotice;
+  phone: boolean;
+}): JSX.Element {
+  const c = colors();
+  const open = signal(false);
+  const heading = (): string => swarmDeliveryHeading(props.notice());
+  const subtitle = (): string => {
+    const current = props.notice();
+    const parts: string[] = [];
+    if (current.swarmTitle.trim() !== "") {
+      parts.push(current.swarmTitle.trim());
+    }
+    if (current.postSeqs.length > 0) {
+      parts.push(current.postSeqs.map((seq) => `#${String(seq)}`).join(", "));
+    }
+    return parts.join(" · ");
+  };
+  const label = (): string => {
+    const sub = subtitle();
+    return sub !== "" ? `${heading()} · ${sub}` : heading();
+  };
+  const glyph = (): "lines" | "clock" | "refresh" | "chat" =>
+    swarmDeliveryGlyph[props.notice().deliveryKind];
+  return (
+    <Card
+      testID={`swarm-delivery-card-${props.notice().deliveryKind}`}
+      style={{ alignSelf: "stretch" }}
+    >
+      <Disclosure.Root
+        open={open}
+        onOpenChange={(next) => {
+          open.set(next);
+        }}
+      >
+        <Disclosure.Trigger
+          label={label()}
+          style={{
+            minHeight: props.phone ? control.touch : undefined,
+            paddingHorizontal: space[12],
+            paddingVertical: space[8],
+            gap: space[8],
+          }}
+        >
+          <Icon name={glyph()} size={icon.sm} tone="muted" />
+          <Label
+            variant="small"
+            tone="muted"
+            lines={1}
+            style={{ flexShrink: 0 }}
+          >
+            {heading()}
+          </Label>
+          <If when={subtitle()}>
+            {(sub) => (
+              <Label variant="small" lines={1} style={{ flex: 1, minWidth: 0 }}>
+                {sub()}
+              </Label>
+            )}
+          </If>
+        </Disclosure.Trigger>
+        <Disclosure.Content>
+          <View
+            testID="swarm-delivery-body"
+            style={{
+              borderTopWidth: border.hair,
+              borderColor: c().border,
+              padding: space[12],
+            }}
+          >
+            <Markdown
+              value={props.notice().body}
+              variant="small"
+              compactHeadings
+            />
+          </View>
+        </Disclosure.Content>
+      </Disclosure.Root>
+    </Card>
+  );
+}
 
 function workerHeading(notice: WorkerUpdateNotice): string {
   if (notice.count > 1 || notice.updateKind === "mixed") {
@@ -177,8 +294,14 @@ export function SystemNotice(props: {
     const current = notice();
     return current.kind === "workerUpdate" ? current : undefined;
   };
+  const swarmDelivery = (): SwarmDeliveryNotice | undefined => {
+    const current = notice();
+    return current.kind === "swarmDelivery" ? current : undefined;
+  };
   const folded = (): boolean =>
-    event() !== undefined || workerUpdate() !== undefined;
+    event() !== undefined ||
+    workerUpdate() !== undefined ||
+    swarmDelivery() !== undefined;
   /** The member the notice is about, when it names one. */
   const about = (): string | undefined => {
     const current = notice();
@@ -240,6 +363,7 @@ export function SystemNotice(props: {
           },
         );
       case "workerUpdate":
+      case "swarmDelivery":
         return "";
     }
     return current.text;
@@ -334,7 +458,16 @@ export function SystemNotice(props: {
       <If
         when={event()}
         else={
-          <If when={workerUpdate()}>
+          <If
+            when={workerUpdate()}
+            else={
+              <If when={swarmDelivery()}>
+                {(delivery) => (
+                  <SwarmDeliveryCard notice={delivery} phone={props.phone} />
+                )}
+              </If>
+            }
+          >
             {(update) => (
               <WorkerUpdateCard notice={update} phone={props.phone} />
             )}

@@ -50,6 +50,7 @@ export * from "./skill-library";
 export * from "./state-targets";
 export * from "./provider-brands";
 export * from "./subscription-usage";
+export * from "./swarms";
 export * from "./system-notice";
 export * from "./task-order";
 export * from "./task-workspace";

@@ -3,12 +3,20 @@ import {
   type ConversationSummary,
   type GlobalLeaderView,
   type ProjectView,
+  type SwarmSummaryView,
 } from "@yuki/client-contracts";
 import { computed } from "nsh";
 import { activityOf } from "./group-sort";
 import { groupAttention, memberWorking } from "./group-sections";
 import { uiText, useText } from "../i18n";
-import { useHost } from "../services/host";
+import { useFeatures } from "../services/features";
+import { follow, useHost } from "../services/host";
+import {
+  buildSwarmNesting,
+  matchesSwarmQuery,
+  type NestedSwarmMember,
+  type SwarmNestingIndex,
+} from "../services/swarms";
 import { type Layout } from "../ui";
 import {
   hasProjectChats,
@@ -39,13 +47,23 @@ export interface ChatCatalog {
   historical: (chat: ConversationSummary) => boolean;
   createLabel: () => string;
   live: () => ConversationSummary[];
+  topLevelLive: () => ConversationSummary[];
   freeChatChoices: () => ConversationSummary[];
+  swarmNesting: () => SwarmNestingIndex;
+  swarmNestingFor: (
+    visibleChats: readonly ConversationSummary[],
+  ) => SwarmNestingIndex;
+  swarmChildren: (conversationId: string) => readonly NestedSwarmMember[];
+  swarmOf: (conversationId: string) => SwarmSummaryView | undefined;
+  matchesSwarm: (conversationId: string, lowerQuery: string) => boolean;
 }
 
 /** Shared live data for the chat tree, phone list and free chat picker. */
 export function useChatCatalog(props: ChatSelection): ChatCatalog {
   const text = useText();
   const host = useHost();
+  const features = useFeatures();
+  follow(() => (features.swarms() ? "swarms" : undefined));
   const phone = (): boolean => props.layout === "phone";
   const projects = computed(
     () => new Map(host.projects().map((project) => [project.id, project])),
@@ -96,6 +114,32 @@ export function useChatCatalog(props: ChatSelection): ChatCatalog {
     host
       .conversations()
       .filter((chat) => visible(chat) && availableProject(chat));
+  const swarmNestingFor = (
+    visibleChats: readonly ConversationSummary[],
+  ): SwarmNestingIndex =>
+    features.swarms()
+      ? buildSwarmNesting(host.list("swarms"), visibleChats)
+      : buildSwarmNesting([], []);
+  const swarmNesting = computed((): SwarmNestingIndex => {
+    const leaderChat = host.conversation(door());
+    const allVisible =
+      leaderChat && !leaderChat.archived ? [...live(), leaderChat] : live();
+    return swarmNestingFor(allVisible);
+  });
+  const topLevelLive = computed((): ConversationSummary[] => {
+    const nested = swarmNesting().nestedIds;
+    return nested.size === 0
+      ? live()
+      : live().filter((chat) => !nested.has(chat.id));
+  });
+  const swarmChildren = (
+    conversationId: string,
+  ): readonly NestedSwarmMember[] =>
+    swarmNesting().childrenOf.get(conversationId) ?? [];
+  const swarmOf = (conversationId: string): SwarmSummaryView | undefined =>
+    swarmNesting().swarmOfConversation.get(conversationId);
+  const matchesSwarm = (conversationId: string, lowerQuery: string): boolean =>
+    matchesSwarmQuery(swarmOf(conversationId), conversationId, lowerQuery);
   // A task workspace remains a picker destination even after its project is removed.
   const freeChatChoices = (): ConversationSummary[] =>
     host
@@ -122,6 +166,12 @@ export function useChatCatalog(props: ChatSelection): ChatCatalog {
     historical,
     createLabel,
     live,
+    topLevelLive,
     freeChatChoices,
+    swarmNesting,
+    swarmNestingFor,
+    swarmChildren,
+    swarmOf,
+    matchesSwarm,
   };
 }

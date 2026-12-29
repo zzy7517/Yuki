@@ -95,6 +95,7 @@ export class ConversationState {
         this.runs.current(chat, agent)?.sessionId,
       changed: deps.changed,
       onAsks: deps.onAsks,
+      onAnswered: deps.onAskAnswered,
     });
     this.runs = new ReplyRuns(deps, this.steers, this.questions);
   }

@@ -2,7 +2,10 @@ import type { TaskRuntime } from "./task-runtime";
 import { resolveAssignee } from "./assignee";
 import type { TaskToolServer } from "../sessions";
 import { serveReview, leaderBudget } from "./tool-roles";
-import { describeConversation } from "../conversations/scope";
+import {
+  canSwarmConversation,
+  describeConversation,
+} from "../conversations/scope";
 import type { HostInfo } from "./discovery";
 import { taskTools } from "./tools";
 import {
@@ -10,6 +13,7 @@ import {
   resolveConversationTurnChainDepth,
 } from "./worker-messages";
 import { conversationTools } from "./conversation-tools";
+import { swarmTools } from "../swarms";
 import { sqlNullableText } from "@yuki/host-core/store";
 
 export class ConversationTools {
@@ -131,6 +135,10 @@ export class ConversationTools {
         : describeConversation(
             conversation,
             this.#runtime.deps.projects.get(conversation.projectId),
+            {
+              globalLeaderId:
+                this.#runtime.deps.globalLeader?.()?.conversationId ?? null,
+            },
           );
     // Task-workspace free chats are isolated from task/coordination MCP tools: they must never
     // steer the running task, create new tasks, or change task status.
@@ -209,7 +217,7 @@ export class ConversationTools {
         ? {}
         : { globalLeader: this.#runtime.deps.globalLeader }),
     };
-    const tools =
+    const baseTools =
       taskId !== undefined && taskId !== ""
         ? taskTools(
             {
@@ -302,6 +310,27 @@ export class ConversationTools {
               request: () => scope?.request() ?? null,
             },
           );
+    const swarms = this.#runtime.deps.swarms;
+    const tools =
+      swarms !== undefined &&
+      conversation !== undefined &&
+      canSwarmConversation({
+        conversation,
+        project: this.#runtime.deps.projects.get(conversation.projectId),
+        globalLeaderId:
+          this.#runtime.deps.globalLeader?.()?.conversationId ?? null,
+        agentId,
+        agentOf: (id) => this.#runtime.deps.agents.get(id),
+        store: this.#runtime.deps.store,
+      })
+        ? [
+            ...baseTools,
+            ...swarmTools(swarms, {
+              conversationId: conversationIdOf,
+              agentId,
+            }),
+          ]
+        : baseTools;
     const roundBudget = leaderBudget(
       this.#runtime,
       agentId,

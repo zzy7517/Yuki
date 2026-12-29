@@ -5550,7 +5550,8 @@ describe("the host's tools", () => {
         input: expect.stringContaining("Hello there."),
         served: true,
       });
-      // A chat's tools: the task board's, and the ones for asking another agent (`collab/`).
+      // A chat's tools: the task board's, the ones for asking another agent (`collab/`), and
+      // swarm coordination tools (since this is an eligible single-agent project chat).
       // (The repository tool is the door's alone now: no chat of a project is served it.)
       expect(chatListed).toEqual([
         "answer_request",
@@ -5576,6 +5577,16 @@ describe("the host's tools", () => {
         "render_ui",
         "request_agent",
         "show_widget",
+        "swarm_add",
+        "swarm_channel",
+        "swarm_kill",
+        "swarm_model",
+        "swarm_plan",
+        "swarm_post",
+        "swarm_read",
+        "swarm_status",
+        "swarm_title",
+        "swarm_wait",
         "write_artifact",
       ]);
       expect(expectPresent(world.timeline(conversation.id).at(-1)).text).toBe(

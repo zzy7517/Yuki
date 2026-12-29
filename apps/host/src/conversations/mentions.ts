@@ -77,6 +77,7 @@ export class Mentions {
     conversation: ConversationRecord,
   ): void {
     if (
+      this.#state.deps.swarmMemberContext?.(conversation.id) !== undefined ||
       (conversation.directAgentId !== undefined &&
         conversation.directAgentId !== "") ||
       reply.status !== "done" ||

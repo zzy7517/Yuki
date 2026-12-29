@@ -82,6 +82,12 @@ import { registerConversationTargets } from "./conversations/targets";
 import { registerConversationWire } from "./conversations/wire";
 import { registerSessionWire } from "./sessions/wire";
 import { registerRustAccelerationOps } from "./rust-acceleration-ops";
+import {
+  registerSwarmWire,
+  SetsunaSwarmAdapter,
+  SwarmService,
+  type SwarmLocation,
+} from "./swarms";
 
 interface ProductDeps {
   store: Store;
@@ -148,6 +154,8 @@ export interface Product {
   sessions: Sessions;
   /** The task board: what a client reads and moves by hand, and what runs its tasks. */
   tasks: Tasks;
+  /** Multi-agent Swarm coordination service (shared board + independent member chats). */
+  swarms: SwarmService;
   /** User-configured recurring independent sessions landing in the Inbox. */
   schedules: HostSchedules;
   /** User-configured reusable prompt shortcuts triggered via `/` in composers. */
@@ -382,6 +390,95 @@ function assembleProduct(
   });
 
   offs.push(disposeMemory);
+  const places = new Places({
+    store,
+    wire,
+    projects,
+    machineId: primary.id,
+    home: deps.home,
+    os: deps.os,
+    warn: deps.warn,
+    ...(deps.git === undefined ? {} : { git: deps.git }),
+    ssh,
+  });
+  // The machines the rules of this file work on: this one, and every SSH host (`machine-work.ts`).
+  const machineDeps: MachineDeps = {
+    primary,
+    places,
+    projects,
+    git: deps.git ?? "git",
+    worktreesDir: deps.worktreesDir,
+    agentsHome: agents.home,
+    warn: deps.warn,
+    ssh,
+  };
+  const machineOf: MachineOf = (machineId) => machineAt(machineId, machineDeps);
+  const bindings = new RuntimeBindings(
+    agents,
+    settings,
+    machineOf,
+    listsMoved,
+    (profileId) => runtimeProfiles.get(profileId)?.label,
+  );
+
+  let engineRef: Engine | undefined = undefined;
+  const requireEngine = (): Engine => {
+    if (engineRef === undefined) {
+      throw new Error("Engine not initialized");
+    }
+    return engineRef;
+  };
+  const swarmAdapter = new SetsunaSwarmAdapter({
+    dataDir: deps.dataDir,
+    primary,
+    store,
+    engine: {
+      isLaneBusy: (conversationId, agentId): boolean =>
+        requireEngine().isLaneBusy(conversationId, agentId),
+      deliver: (
+        conversationId,
+        agentId,
+        row,
+        commitDelivery,
+      ): ReturnType<Engine["deliver"]> =>
+        requireEngine().deliver(conversationId, agentId, row, commitDelivery),
+      stop: async (conversationId): Promise<unknown> => {
+        const result = await requireEngine().stop(conversationId);
+        return result;
+      },
+      questions: {
+        pending: (): ReturnType<Engine["questions"]["pending"]> =>
+          requireEngine().questions.pending(),
+      },
+    },
+    conversations,
+    timeline,
+    agents,
+    projects,
+    sessions,
+    bindings,
+    machineOf,
+    globalLeader,
+    sshOnline: (machineId): boolean => ssh.online(machineId),
+    onConversationCreated: (conversationId): void => {
+      requireEngine().publishConversation(conversationId);
+    },
+    onConversationChanged: (conversationIds): void => {
+      moved(conversationIds);
+    },
+  });
+  const swarms = new SwarmService({
+    dataDir: deps.dataDir,
+    adapter: swarmAdapter,
+    warn: deps.warn,
+    ...clock,
+    ...(deps.timer === undefined ? {} : { timer: deps.timer }),
+  });
+  swarms.load();
+  offs.push(() => {
+    swarms.dispose();
+  });
+
   const engine = new Engine({
     conversations,
     timeline,
@@ -426,6 +523,9 @@ function assembleProduct(
     onAsks: (): void => {
       wire.pushNow("inbox");
     },
+    onAskAnswered: (conversationId): void => {
+      swarms.onNativeAskAnswered(conversationId);
+    },
     globalLeader,
     leaderInstructions,
     factsDelta: (who) => {
@@ -438,7 +538,35 @@ function assembleProduct(
       });
     },
     reports: sharedReports,
+    swarmLocation: (conversationId): SwarmLocation | undefined =>
+      swarms.locationOfConversation(conversationId),
+    swarmMemberContext: (
+      conversationId,
+    ):
+      | {
+          readonly role: "coordinator" | "worker";
+          readonly memberName: string;
+          readonly swarmId: string;
+          readonly swarmTitle: string;
+        }
+      | undefined => {
+      const hit = swarms.memberByConversation(conversationId);
+      return hit === undefined
+        ? undefined
+        : {
+            role: hit.member.role,
+            memberName: hit.member.name,
+            swarmId: hit.swarmId,
+            swarmTitle: hit.swarmTitle,
+          };
+    },
   });
+  engineRef = engine;
+  offs.push(
+    engine.onLaneSettled((conversationId): void => {
+      swarms.onLaneSettled(conversationId);
+    }),
+  );
   const sessionPluginTools = (context: {
     agentId: string;
     conversationId: SessionConversationId;
@@ -482,7 +610,8 @@ function assembleProduct(
     defaultAgent,
     hasAgent: (id) => !!agents.get(id),
     canBindChannel: (chat) =>
-      describeConversation(chat, projects.get(chat.projectId)).canBindChannel,
+      describeConversation(chat, projects.get(chat.projectId)).canBindChannel &&
+      !swarms.isSwarmConversation(chat.id),
     createDirect: (id, name) => {
       const home = agents.ensureHome(id);
       const record = conversations.create(
@@ -538,40 +667,10 @@ function assembleProduct(
       : { tidyTimeoutMs: deps.namingTimeoutMs }),
   });
   sessions.useChatTitles(titles);
-  const places = new Places({
-    store,
-    wire,
-    projects,
-    machineId: primary.id,
-    home: deps.home,
-    os: deps.os,
-    warn: deps.warn,
-    ...(deps.git === undefined ? {} : { git: deps.git }),
-    ssh,
-  });
-  // The machines the rules of this file work on: this one, and every SSH host (`machine-work.ts`).
-  const machineDeps: MachineDeps = {
-    primary,
-    places,
-    projects,
-    git: deps.git ?? "git",
-    worktreesDir: deps.worktreesDir,
-    agentsHome: agents.home,
-    warn: deps.warn,
-    ssh,
-  };
-  const machineOf: MachineOf = (machineId) => machineAt(machineId, machineDeps);
-
-  const bindings = new RuntimeBindings(
-    agents,
-    settings,
-    machineOf,
-    listsMoved,
-    (profileId) => runtimeProfiles.get(profileId)?.label,
-  );
   const pricing = deps.pricing ?? new PriceCatalog();
   const tasks = new Tasks({
     bindings,
+    swarms,
     conversationDrafts: drafts,
     hostRuntimes: async (machineId) =>
       machineId === primary.id
@@ -660,6 +759,8 @@ function assembleProduct(
     runtimes,
     ssh,
     tasks,
+    swarmLocation: (conversationId) =>
+      swarms.locationOfConversation(conversationId),
   });
   const views = new Views({
     conversations,
@@ -873,7 +974,9 @@ function assembleProduct(
     showConversation,
     hideConversation,
     draftSummary,
+    swarms,
   });
+  offs.push(registerSwarmWire(wire, swarms));
   registerSessionWire({
     sessions,
     engine,
@@ -936,6 +1039,7 @@ function assembleProduct(
         channels.done(reply);
       },
       onUserMessage(conversationId, messageId) {
+        swarms.onUserChatMessage(conversationId);
         memory.enqueue(messageId);
         void titles.afterUserMessage(conversationId, messageId);
         plugins.emitDomainEvent({
@@ -1124,6 +1228,7 @@ function assembleProduct(
     places,
     sessions,
     tasks,
+    swarms,
     schedules,
     prompts,
     usage,
@@ -1132,6 +1237,7 @@ function assembleProduct(
       collaboration.recover();
       schedules.recover();
       sessions.recoverNativeChildren();
+      swarms.recover();
     },
     interruptible: () =>
       interruptibleWork({

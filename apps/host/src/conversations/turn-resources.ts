@@ -7,6 +7,19 @@ import type { Artifacts } from "../artifacts";
 import type { LeaderFactsDigest } from "../tasks/leader-facts-delta";
 import type { SharedReports } from "../tasks/shared-reports";
 
+export interface SwarmTurnLocation {
+  readonly cwd: string;
+  readonly additionalDirectories: readonly string[];
+  readonly note: string;
+}
+
+export interface SwarmMemberContext {
+  readonly role: "coordinator" | "worker";
+  readonly memberName: string;
+  readonly swarmId: string;
+  readonly swarmTitle: string;
+}
+
 export interface TurnResources {
   memoryNote?: (
     conversationId: string,
@@ -73,4 +86,12 @@ export interface TurnResources {
    * turn of an agent of the project is told, as reference, in front of its words.
    */
   reports?: Pick<SharedReports, "for" | "told"> | undefined;
+  /** Working directory override for a Swarm member conversation (e.g. `share` or `branch` copy). */
+  swarmLocation?:
+    | ((conversationId: string) => SwarmTurnLocation | undefined)
+    | undefined;
+  /** Role and identity metadata when a conversation belongs to an active Swarm. */
+  swarmMemberContext?:
+    | ((conversationId: string) => SwarmMemberContext | undefined)
+    | undefined;
 }

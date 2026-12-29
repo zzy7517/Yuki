@@ -7,7 +7,7 @@ import type { Wire } from "@yuki/host-core/pipe/wire-service";
 import type { Settings } from "../settings";
 import type { PriceCatalog } from "../usage/pricing";
 import type { LeaderReportBatchConfig } from "./leader-report-batcher";
-import type { LeaderFactsDelta } from "./leader-facts-delta";
+import type { SwarmService } from "../swarms";
 
 export interface TaskServices {
   schedules: HostSchedules;
@@ -31,5 +31,9 @@ export interface TasksDeps extends TaskMachineHost, TaskConversationHost {
   /** Optional coalescing/rate-limit overrides for Worker reports delivered to the global Leader. */
   leaderReportBatch?: LeaderReportBatchConfig | undefined;
   /** Optional Leader facts delta store so `get_task` advances read cursors on full reads. */
-  factsDelta?: Pick<LeaderFactsDelta, "markTaskRead"> | undefined;
+  factsDelta?:
+    | { markTaskRead(conversationId: string, taskId: string): void }
+    | undefined;
+  /** Optional Swarm service for mounting authenticated `swarm_*` MCP tools on eligible chats. */
+  swarms?: SwarmService | undefined;
 }
