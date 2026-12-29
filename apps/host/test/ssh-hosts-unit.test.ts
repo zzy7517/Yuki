@@ -41,54 +41,58 @@ const shellReply = (body: string) => async () => ({
 describe("SSH shell place replies", () => {
   const rules = new PathRules("posix", "/home/dev");
 
-  it("checks a Git marker before treating a parent as the root without Git", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-markers-"));
-    const probe = async (script: string): Promise<SshRun> => ({
-      stdout: execFileSync("/bin/sh", ["-c", script], {
-        encoding: "utf8",
-        timeout: 2000,
-        env: { HOME: dir, PATH: dir },
-      }),
-      code: 0,
-      stderr: "",
-    });
-    try {
-      symlinkSync(
-        execFileSync("sh", ["-c", "command -v dirname"], {
+  // Runs `/bin/sh` with POSIX temp paths against `PathRules("posix")`.
+  it.skipIf(process.platform === "win32")(
+    "checks a Git marker before treating a parent as the root without Git",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "yuki-ssh-markers-"));
+      const probe = async (script: string): Promise<SshRun> => ({
+        stdout: execFileSync("/bin/sh", ["-c", script], {
           encoding: "utf8",
-        }).trim(),
-        join(dir, "dirname"),
-      );
-      const nested = join(dir, "nested");
-      mkdirSync(nested);
-      mkdirSync(join(dir, ".git"));
-      await expect(probeShellRepository(rules, nested, probe)).resolves.toEqual(
-        {
+          timeout: 2000,
+          env: { HOME: dir, PATH: dir },
+        }),
+        code: 0,
+        stderr: "",
+      });
+      try {
+        symlinkSync(
+          execFileSync("sh", ["-c", "command -v dirname"], {
+            encoding: "utf8",
+          }).trim(),
+          join(dir, "dirname"),
+        );
+        const nested = join(dir, "nested");
+        mkdirSync(nested);
+        mkdirSync(join(dir, ".git"));
+        await expect(
+          probeShellRepository(rules, nested, probe),
+        ).resolves.toEqual({
           root: nested,
           repository: false,
-        },
-      );
-      for (const name of ["refs", "objects"]) {
-        mkdirSync(join(dir, ".git", name));
-      }
-      writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
-      await expect(probeShellRepository(rules, nested, probe)).resolves.toEqual(
-        {
+        });
+        for (const name of ["refs", "objects"]) {
+          mkdirSync(join(dir, ".git", name));
+        }
+        writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+        await expect(
+          probeShellRepository(rules, nested, probe),
+        ).resolves.toEqual({
           root: dir,
           repository: true,
-        },
-      );
-      writeFileSync(join(nested, ".git"), "gitdir: ../.git\n");
-      await expect(probeShellRepository(rules, nested, probe)).resolves.toEqual(
-        {
+        });
+        writeFileSync(join(nested, ".git"), "gitdir: ../.git\n");
+        await expect(
+          probeShellRepository(rules, nested, probe),
+        ).resolves.toEqual({
           root: nested,
           repository: true,
-        },
-      );
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it.each([
     { code: 1, stdout: `${FENCE}\nn\n` },
