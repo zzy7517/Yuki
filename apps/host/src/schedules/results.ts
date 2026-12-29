@@ -15,12 +15,13 @@ type ResultDeps = Pick<
   | "primaryMachineId"
   | "inbox"
   | "engine"
-  | "wire"
   | "agents"
   | "projects"
   | "now"
   | "push"
->;
+> & {
+  readonly wire: Pick<ScheduleContext["wire"], "pushNow">;
+};
 
 export type FinishedRun = ScheduleRunView & {
   status: "succeeded" | "failed";

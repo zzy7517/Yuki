@@ -83,6 +83,9 @@ export class LocalSchedules {
   >();
   readonly #activeSessions = new Set<ActiveScheduleSession>();
   readonly #scheduledRuns = new Set<Promise<ScheduleRunView>>();
+  readonly #activeRuns = new Set<Promise<ScheduleRunView>>();
+  readonly #pendingCleanups = new Set<Promise<void>>();
+  #stopPromise: Promise<void> | undefined;
   #timer: ReturnType<typeof setInterval> | undefined;
   #stopped = false;
 
@@ -127,7 +130,18 @@ export class LocalSchedules {
     this.#stopped = true;
     clearInterval(this.#timer);
     this.#timer = undefined;
-    void stopScheduledSessions(this.#activeSessions);
+    this.#stopPromise ??= stopScheduledSessions(this.#activeSessions);
+  }
+
+  /** Stop active local runs and wait for Blood session disposal and worktree cleanup. */
+  async drain(): Promise<void> {
+    this.stop();
+    await this.#stopPromise;
+    await Promise.allSettled([
+      ...this.#scheduledRuns,
+      ...this.#activeRuns,
+      ...this.#pendingCleanups,
+    ]);
   }
 
   work(): ScheduleWork[] {
@@ -142,7 +156,11 @@ export class LocalSchedules {
   }
 
   async waitForIdle(): Promise<void> {
-    await Promise.allSettled(this.#scheduledRuns);
+    await Promise.allSettled([
+      ...this.#scheduledRuns,
+      ...this.#activeRuns,
+      ...this.#pendingCleanups,
+    ]);
   }
 
   revoke(id: string): void {
@@ -153,8 +171,13 @@ export class LocalSchedules {
     if (this.#claims.has(schedule.id)) {
       throw new Refusal("busy", "Schedule is already running");
     }
-    const run = await this.#run(schedule, "manual", this.#deps.now());
-    return run;
+    const run = this.#run(schedule, "manual", this.#deps.now());
+    this.#activeRuns.add(run);
+    try {
+      return await run;
+    } finally {
+      this.#activeRuns.delete(run);
+    }
   }
 
   #completedCount(schedule: ScheduleRecord): number {
@@ -283,6 +306,7 @@ export class LocalSchedules {
       profileId,
     );
     let workspace: Workspace | null = null;
+    let deferredRelease: Promise<void> | undefined = undefined;
     try {
       if (trigger === "schedule") {
         this.#deps.push();
@@ -338,7 +362,7 @@ export class LocalSchedules {
           error: "No runtime configured for this schedule",
         };
       } else {
-        outcome = await this.#prompt(
+        const result = await this.#prompt(
           {
             runId: id,
             schedule,
@@ -352,6 +376,8 @@ export class LocalSchedules {
           canStart,
           revokeSignal,
         );
+        outcome = result.outcome;
+        deferredRelease = result.deferredRelease;
       }
       if (!outcome) {
         this.#deps.store.discardPendingRun(id);
@@ -365,10 +391,35 @@ export class LocalSchedules {
       );
     } finally {
       this.#claims.delete(schedule.id);
-      if (workspace?.kind === "ready" && workspace.cleanup) {
-        await workspace.cleanup();
+      const cleanup =
+        workspace?.kind === "ready" ? workspace.cleanup : undefined;
+      if (deferredRelease !== undefined) {
+        this.#trackPendingCleanup(deferredRelease, cleanup);
+      } else if (cleanup !== undefined) {
+        await cleanup();
       }
     }
+  }
+
+  #trackPendingCleanup(
+    releaseDone: Promise<void>,
+    cleanup?: () => Promise<void>,
+  ): void {
+    const run = async (): Promise<void> => {
+      try {
+        await releaseDone;
+      } catch {
+        // Disposal errors are already swallowed by the Blood session consumer.
+      } finally {
+        try {
+          await cleanup?.();
+        } finally {
+          this.#pendingCleanups.delete(pending);
+        }
+      }
+    };
+    const pending = run();
+    this.#pendingCleanups.add(pending);
   }
 
   #target(
@@ -442,14 +493,18 @@ export class LocalSchedules {
     profileId: string | null,
     canStart: () => boolean,
     revokeSignal?: AbortSignal,
-  ): Promise<Outcome | null> {
+  ): Promise<{
+    readonly outcome: Outcome | null;
+    readonly deferredRelease?: Promise<void> | undefined;
+  }> {
     if (this.#deps.localRunner) {
-      return this.#deps.localRunner(request);
+      return { outcome: await this.#deps.localRunner(request) };
     }
     const { schedule, runtimeId } = request;
     const runBlood = bloodPromptRunnerFor(this.#deps, runtimeId, request.model);
     if (runBlood !== null) {
-      return runBlood({
+      let deferredRelease: Promise<void> | undefined = undefined;
+      const outcome = await runBlood({
         request,
         snapshotAgent,
         profileId,
@@ -457,7 +512,11 @@ export class LocalSchedules {
         stopped: () => this.#stopped,
         canStart,
         revokeSignal,
+        onDeferredRelease: (released) => {
+          deferredRelease = released;
+        },
       });
+      return { outcome, deferredRelease };
     }
     let env: ProfileEnvOverlay | undefined = undefined;
     if (profileId !== null) {
@@ -476,21 +535,27 @@ export class LocalSchedules {
         const prepared = await profiles.prepareLocal(profile);
         env = applyProfileEnvOverlay(undefined, prepared.env);
       } catch (error) {
-        return canStart() ? { output: null, error: errorMessage(error) } : null;
+        return {
+          outcome: canStart()
+            ? { output: null, error: errorMessage(error) }
+            : null,
+        };
       }
     }
     if (!canStart()) {
-      return null;
+      return { outcome: null };
     }
-    return runScheduledPrompt({
-      ...request,
-      prompt: schedule.prompt,
-      env,
-      runtime: this.#deps.runtimeOf(runtimeId),
-      runTimeoutMs: this.#deps.runTimeoutMs,
-      activeSessions: this.#activeSessions,
-      stopped: () => this.#stopped,
-      canStart,
-    });
+    return {
+      outcome: await runScheduledPrompt({
+        ...request,
+        prompt: schedule.prompt,
+        env,
+        runtime: this.#deps.runtimeOf(runtimeId),
+        runTimeoutMs: this.#deps.runTimeoutMs,
+        activeSessions: this.#activeSessions,
+        stopped: () => this.#stopped,
+        canStart,
+      }),
+    };
   }
 }

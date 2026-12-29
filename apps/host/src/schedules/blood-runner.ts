@@ -90,6 +90,7 @@ export interface BloodScheduleRunControl {
   readonly stopped: () => boolean;
   readonly canStart: () => boolean;
   readonly revokeSignal?: AbortSignal | undefined;
+  readonly onDeferredRelease?: ((released: Promise<void>) => void) | undefined;
 }
 
 interface BloodRunState {
@@ -98,6 +99,8 @@ interface BloodRunState {
   askedInteractive: boolean;
   revokedBeforePrompt: boolean;
   stoppedByHost: boolean;
+  timedOutWhileStarting: boolean;
+  releasePromise: Promise<void> | null;
 }
 
 function createRunState(): BloodRunState {
@@ -107,6 +110,8 @@ function createRunState(): BloodRunState {
     askedInteractive: false,
     revokedBeforePrompt: false,
     stoppedByHost: false,
+    timedOutWhileStarting: false,
+    releasePromise: null,
   };
 }
 
@@ -178,6 +183,7 @@ async function runBloodScheduledPrompt(
     stopped,
     canStart,
     revokeSignal,
+    onDeferredRelease,
   } = options;
 
   if (!canStart()) {
@@ -222,27 +228,35 @@ async function runBloodScheduledPrompt(
   const isStoppedByHost = (): boolean => state.stoppedByHost;
   let offApproval: (() => void) | undefined = undefined;
   let activeEntry: ActiveScheduleSession | null = null;
-  let disposing: Promise<void> | null = null;
+  let activeDispose: Promise<void> | null = null;
 
+  // Never cache a no-op when `startSession` has not registered the session as managed yet.
   const disposeBloodSession = async (): Promise<void> => {
-    disposing ??= (async (): Promise<void> => {
-      if (state.sessionId === null) {
-        return;
-      }
-      const record = sessions.get(state.sessionId);
-      if (
-        record !== undefined &&
-        sessions.blood.ready &&
-        sessions.blood.isManaged(state.sessionId)
-      ) {
-        try {
-          await sessions.blood.dispose(record);
-        } catch {
-          // Broker may already have detached or reaped the session.
-        }
+    if (activeDispose !== null) {
+      await activeDispose;
+      return;
+    }
+    if (state.sessionId === null) {
+      return;
+    }
+    const record = sessions.get(state.sessionId);
+    if (
+      record === undefined ||
+      !sessions.blood.ready ||
+      !sessions.blood.isManaged(state.sessionId)
+    ) {
+      return;
+    }
+    activeDispose = (async (): Promise<void> => {
+      try {
+        await sessions.blood.dispose(record);
+      } catch {
+        // Broker may already have detached or reaped the session.
+      } finally {
+        activeDispose = null;
       }
     })();
-    await disposing;
+    await activeDispose;
   };
 
   const hasPromptStartedOrFinished = (): boolean => {
@@ -323,6 +337,16 @@ async function runBloodScheduledPrompt(
       name: runName,
       timeoutMs,
       signal: controller.signal,
+      canStart: () => {
+        const ok = canStart();
+        if (!ok) {
+          state.revokedBeforePrompt = true;
+        }
+        return ok;
+      },
+      onRelease: (released) => {
+        state.releasePromise = released;
+      },
     });
     state.sessionId = findCreatedNamingSessionId(db, afterRowId, agent.id);
     if (state.sessionId !== null) {
@@ -379,6 +403,12 @@ async function runBloodScheduledPrompt(
       };
     }
     if (answer.timedOut) {
+      if (
+        state.sessionId !== null &&
+        sessions.blood.isStarting(state.sessionId)
+      ) {
+        state.timedOutWhileStarting = true;
+      }
       return {
         output: null,
         error: `Scheduled session timed out after ${formatTimeout(timeoutMs)}`,
@@ -439,6 +469,15 @@ async function runBloodScheduledPrompt(
     if (activeEntry !== null) {
       activeSessions.delete(activeEntry);
     }
-    await disposeBloodSession();
+    if (state.timedOutWhileStarting && state.releasePromise !== null) {
+      // Return promptly on timeout during `startSession`, while deferring worktree cleanup
+      // and host shutdown drain until the late-settling Blood session is disposed.
+      onDeferredRelease?.(state.releasePromise);
+    } else {
+      await disposeBloodSession();
+      if (state.releasePromise !== null) {
+        await state.releasePromise;
+      }
+    }
   }
 }

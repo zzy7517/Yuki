@@ -119,6 +119,13 @@ export class HostSchedules implements SchedulePlans {
     this.#local.stop();
   }
 
+  /** Stop schedules and wait for active local runs, Blood disposal, and worktree cleanup. */
+  async drain(): Promise<void> {
+    this.#unwatch();
+    this.#remote.stop();
+    await this.#local.drain();
+  }
+
   runningLocal(): { id: string; name: string }[] {
     return this.#local.running();
   }
@@ -349,10 +356,12 @@ export class HostSchedules implements SchedulePlans {
       ...(status === "active" ? { pausedAt: null } : {}),
       updatedAt: now,
     };
-    const transfer =
+    const targetChanged =
       latest.machineId !== patch.machineId ||
       latest.projectId !== patch.projectId ||
-      latest.directoryId !== patch.directoryId ||
+      latest.directoryId !== patch.directoryId;
+    const transfer =
+      targetChanged ||
       (executor !== undefined &&
         (latest.runtimeId !== executor.runtimeId ||
           latest.agentId !== executor.agentId));
@@ -381,6 +390,9 @@ export class HostSchedules implements SchedulePlans {
       (transfer || (latest.status === "active" && status === "completed"))
         ? await this.#protectPlan(id, "delete", write)
         : write();
+    if (targetChanged) {
+      this.#local.revoke(id);
+    }
     return this.#viewOf(await this.#publish(updated));
   }
 
@@ -478,6 +490,9 @@ export class HostSchedules implements SchedulePlans {
       return false;
     }
     const deleted = await this.#protectPlan(id, "delete", () => {
+      this.#db.afterCommit(() => {
+        this.#local.revoke(id);
+      });
       const removed = this.store.delete(id);
       if (current.machineId !== this.#deps.primaryMachineId) {
         this.store.forgetUnusedEndpoint(current.machineId);

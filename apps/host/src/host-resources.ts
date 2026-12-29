@@ -92,6 +92,12 @@ export class HostResources {
     await finish(() => this.relay?.stop(), "relay");
     await finish(() => this.upgrade?.halt());
 
+    // Drain active local scheduled runs (including Blood abort/dispose and worktree cleanup)
+    // while the Blood Broker socket and SQLite handle are still open.
+    await finish(async () => {
+      await product?.schedules.drain();
+    }, "schedules");
+
     // Withdraw held requests while the broker socket is still available. Mark remote turns
     // detached synchronously, disconnect, then close the MCP endpoints so calls can be replayed.
     await finish(() => product?.engine.withdrawQueuedHolds(), "host");

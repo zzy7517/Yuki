@@ -297,6 +297,10 @@ export class SessionContexts {
       /** Use the tool restrictions of a Leader with no host tools or questions. */
       restricted?: boolean;
       signal?: AbortSignal;
+      /** Optional pre-prompt readiness check evaluated right before dispatching the prompt. */
+      canStart?: () => boolean;
+      /** Receives a promise that settles once any opened live or Blood session is released. */
+      onRelease?: (released: Promise<void>) => void;
       /** The chat whose spending this is; null for a turn that belongs to no chat. */
       conversationId: string | null;
       /** Title requests use the agent's own directory. Structured output uses the selected project. */
@@ -361,15 +365,45 @@ export class SessionContexts {
       outputSchema: input.outputSchema,
       // Asked once the runtime session is open and before it is given the words: a turn whose time
       // ran out while its session was still being opened asks nothing of it.
-      go: () => !timedOut && input.signal?.aborted !== true,
+      go: () =>
+        !timedOut &&
+        input.signal?.aborted !== true &&
+        (input.canStart?.() ?? true),
     });
     // What is open for the turn is let go, as soon as there is something to let go of. It may be
     // nobody yet: a runtime session that was still being opened when the turn ran out of time.
-    const release = (): void => {
-      const live = this.#state.live.get(record.id);
-      if (live !== undefined) {
-        void this.#state.lifecycle.release(live);
+    let releasing: Promise<void> | null = null;
+    const release = async (): Promise<void> => {
+      if (releasing !== null) {
+        await releasing;
+        return;
       }
+      const live = this.#state.live.get(record.id);
+      const current = this.#state.records.get(record.id);
+      const needsBloodDispose =
+        current !== undefined &&
+        this.#state.blood.ready &&
+        this.#state.blood.isManaged(record.id);
+      if (live === undefined && !needsBloodDispose) {
+        return;
+      }
+      releasing = (async (): Promise<void> => {
+        try {
+          if (live !== undefined) {
+            await this.#state.lifecycle.release(live);
+          }
+          if (needsBloodDispose) {
+            try {
+              await this.#state.blood.dispose(current);
+            } catch {
+              // Broker may already have detached or disposed this naming session.
+            }
+          }
+        } finally {
+          releasing = null;
+        }
+      })();
+      await releasing;
     };
     try {
       const late = new Promise<void>((resolve) => {
@@ -413,24 +447,25 @@ export class SessionContexts {
       // Over as soon as it answered, or as soon as its time ran out: the row says so, and its
       // process is let go now rather than when it goes idle.
       this.#state.records.retire(record.id);
-      release();
+      void release();
       // The turn may still be ending, stopped, or an opening that outlasted its time: whatever it
       // leaves open is let go when it settles.
-      void releaseAfterTurn(running, release);
+      const released = releaseAfterTurn(running, release);
+      input.onRelease?.(released);
     }
   }
 }
 
 async function releaseAfterTurn(
   running: Promise<unknown>,
-  release: () => void,
+  release: () => Promise<void>,
 ): Promise<void> {
   try {
     await running;
   } catch {
     // The caller of the turn already observes failure.
   } finally {
-    release();
+    await release();
   }
 }
 

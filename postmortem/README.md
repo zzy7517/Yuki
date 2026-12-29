@@ -227,3 +227,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 176  | 2026-12-30 | [ACP 复用请求号时旧答案关闭新表单，多选项可能漏交](176-acp-form-identity.md)                                                           | Blood 会话审查    |
 | 177  | 2026-12-30 | [ACP 事件带出表单上下文和工具凭据，超长摘要丢失子代理终态](177-acp-public-events.md)                                                   | Blood 会话审查    |
 | 178  | 2026-12-30 | [ACP 把目标预算参数当成正文](178-acp-goal-budget.md)                                                                                   | Blood 会话审查    |
+| 179  | 2026-12-29 | [Blood 模式下定时任务绕过 Sessions/Blood 直调 OAR，导致所有 ACP 计划失败](179-host-schedules-blood-acp-routing.md)                     | Wave 5 T12 联调   |
