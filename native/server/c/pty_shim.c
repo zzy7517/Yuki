@@ -636,17 +636,17 @@ int32_t yuki_pty_try_wait(int32_t pid, int32_t *out_code, int32_t *out_sig) {
     return 1;
 }
 
+/*
+ * Signals ONLY the POSIX process group `-pid`.
+ * Never falls back to single-PID `kill(pid, sig)` on ESRCH, so a dissolved or
+ * non-existent process group can never hit an unrelated recycled process.
+ */
 int32_t yuki_pty_kill_group(int32_t pid, int32_t sig) {
     if (pid <= 1) {
         return -EINVAL;
     }
     if (kill(-(pid_t)pid, sig) == 0) {
         return 0;
-    }
-    if (errno == ESRCH) {
-        if (kill((pid_t)pid, sig) == 0 || errno == ESRCH) {
-            return 0;
-        }
     }
     return -errno;
 }

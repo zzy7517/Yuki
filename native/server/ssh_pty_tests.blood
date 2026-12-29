@@ -278,6 +278,112 @@ test "pty closes inherited non-CLOEXEC FDs across fork/execve" {
     }
 }
 
+test "pty line PID parser handles 1-byte chunking and emits zero signals on partial or malformed lines" {
+    // Feed banner + CRLF-terminated marker 1 byte at a time: MUST NOT emit any truncated PID
+    // mid-digits ("GC:1", "GC:12", "GC:123", "GC:1234", "GC:12345" before '\n').
+    let parser = PtyLinePidParser.new()
+    let stream = "welcome\r\nGC:12345\r\n"
+    let observed_pids: Vec<u32> = []
+    let single = std.bytes.Bytes.with_capacity(1)
+    for i in 0..stream.len() {
+        single.clear()
+        single.push_byte(stream.byte(i))
+        parser.push_bytes(single.view_of())
+        if parser.take_pid("GC:") is .Some(pid) {
+            observed_pids.push(pid)
+            // Must ONLY fire on the final '\n' byte, never earlier!
+            assert i == stream.len() - 1
+        }
+    }
+    assert observed_pids.len() == 1
+    assert observed_pids[0] == 12_345
+
+    // Unterminated EOF fragment, trailing garbage, empty, pid<=1 MUST all return None.
+    let bad_parser = PtyLinePidParser.new()
+    let bad_inputs = std.bytes.Bytes.new()
+    bad_inputs.push_str("GC:\nGC:0\nGC:1\nGC:123abc\nGC: 456\nGC:99999")
+    bad_parser.push_bytes(bad_inputs.view_of())
+    assert bad_parser.take_pid("GC:") is .None
+}
+
+test "pty signal planner verifies ownership and starttime via mock recorder before every signal" {
+    let leader = SysmonProcId { pid: 1000, starttime_ticks: 500 }
+    let member = SysmonProcId { pid: 12_345, starttime_ticks: 505 }
+
+    // 1. Verified live leader + verified session member -> emits exact KillGroup + KillPid.
+    let table_ok: Map<u32, SysmonProcEntry> = Map.new()
+    table_ok.insert(1000, SysmonProcEntry {
+        id: leader, ppid: 1, pgid: 1000, sid: 1000, cpu_ticks: 1, cpu_micros: 10_000, rss_bytes: 1024, pss_bytes: 0, has_pss: false,
+    })
+    table_ok.insert(12_345, SysmonProcEntry {
+        id: member, ppid: 1000, pgid: 1000, sid: 1000, cpu_ticks: 1, cpu_micros: 10_000, rss_bytes: 1024, pss_bytes: 0, has_pss: false,
+    })
+    let ok_actions = pty_plan_verified_signals(leader, false, [member], table_ok, 15)
+    assert ok_actions.len() == 2
+    assert ok_actions[0] == PtySignalAction.KillGroup { pgid: 1000, sig: 15 }
+    assert ok_actions[1] == PtySignalAction.KillPid { pid: 12_345, starttime_ticks: 505, sig: 15 }
+
+    // 2. Recycled leader PID (different starttime after wait) -> emits ZERO signals (refuses both group & member!).
+    let table_recycled_leader: Map<u32, SysmonProcEntry> = Map.new()
+    table_recycled_leader.insert(1000, SysmonProcEntry {
+        id: SysmonProcId { pid: 1000, starttime_ticks: 999 },
+        ppid: 1, pgid: 1000, sid: 1000, cpu_ticks: 1, cpu_micros: 10_000, rss_bytes: 1024, pss_bytes: 0, has_pss: false,
+    })
+    table_recycled_leader.insert(12_345, SysmonProcEntry {
+        id: member, ppid: 1000, pgid: 1000, sid: 1000, cpu_ticks: 1, cpu_micros: 10_000, rss_bytes: 1024, pss_bytes: 0, has_pss: false,
+    })
+    assert pty_plan_verified_signals(leader, true, [member], table_recycled_leader, 9).is_empty()
+
+    // 3. Recycled member PID (same pid, newer starttime) -> member is skipped, never signaled.
+    let table_recycled_member: Map<u32, SysmonProcEntry> = Map.new()
+    table_recycled_member.insert(12_345, SysmonProcEntry {
+        id: SysmonProcId { pid: 12_345, starttime_ticks: 888 },
+        ppid: 1, pgid: 1000, sid: 1000, cpu_ticks: 1, cpu_micros: 10_000, rss_bytes: 1024, pss_bytes: 0, has_pss: false,
+    })
+    assert pty_plan_verified_signals(leader, true, [member], table_recycled_member, 9).is_empty()
+
+    // 4. Unowned / detached process (different pgid and sid after leader exited) -> ZERO signals.
+    let table_unowned: Map<u32, SysmonProcEntry> = Map.new()
+    table_unowned.insert(12_345, SysmonProcEntry {
+        id: member, ppid: 1, pgid: 9999, sid: 9999, cpu_ticks: 1, cpu_micros: 10_000, rss_bytes: 1024, pss_bytes: 0, has_pss: false,
+    })
+    assert pty_plan_verified_signals(leader, true, [member], table_unowned, 9).is_empty()
+
+    // 5. Unknown leader identity (starttime == 0) -> refuses ALL signals.
+    assert pty_plan_verified_signals(SysmonProcId { pid: 1000, starttime_ticks: 0 }, false, [member], table_ok, 9).is_empty()
+}
+
+test "pty_kill_group never falls back to single-PID kill when process group returns ESRCH" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-no-fallback")?
+        defer tmp.close_quiet()
+        // Spawn a controlled child with `own_group: false`, so `-child.pid` is NOT a valid
+        // process group (`kill(-child.pid, SIGTERM)` returns ESRCH) while `child.pid` is alive.
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 30")
+        std.sys.in_dir(mut cmd, tmp.path())
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        let cpid = child.pid()
+        let rc = PtyFfi.kill_group(cpid.to_i32(), 15)
+        let still_alive = !pid_is_gone(cpid)
+        // Cleanly stop and reap our own controlled child.
+        child.abort()
+        let _ = wait_pid_gone(cpid, 1500)
+        // With the old single-PID fallback, rc was 0 and `still_alive` was false!
+        assert rc == -(std.os.ESRCH)
+        assert still_alive
+    }
+}
+
 test "pty cancel_and_close reaps background grandchild even after try_exit() reaps leader" {
     provide { std.sys.Host, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-exited-gc")?
@@ -289,54 +395,24 @@ test "pty cancel_and_close reaps background grandchild even after try_exit() rea
             80,
             24,
         )?
-        // Read grandchild PID from PTY output.
-        let out = std.bytes.Bytes.with_capacity(256)
-        let deadline = std.sys.Clock.now() + 3_000_000_000u64
-        let read_err: Option<ServerError> = try {
-            loop {
-                let s_now = out.clone().into_str_lossy()
-                if s_now.contains("GC:") && s_now.contains("\n") {
-                    break
-                }
-                if std.sys.Clock.now() >= deadline {
-                    break
-                }
-                match pty.read_within(mut out, 50)? {
-                    .Data { .. } | .Timeout => continue,
-                    .Eof => break,
-                }
-            }
-            .None
+        let leader = pty.proc_id()
+        // Read complete newline-terminated `GC:<pid>\n` line via PtyLinePidParser.
+        let gc_pid_opt = try {
+            pty_read_marker_pid(pty, "GC:", 3000)?
         } catch {
-            err => .Some(err),
+            err => {
+                let _ = pty.cancel_and_close()
+                fail err
+            },
         }
-        if read_err is .Some(err) {
-            let _ = pty.cancel_and_close()
-            fail err
-        }
-        let text = out.into_str_lossy()
-        let gc_pid: u32 = 0
-        let i: u64 = 0
-        while i + 3 < text.len() {
-            if text.byte(i) == 'G' && text.byte(i + 1) == 'C' && text.byte(i + 2) == ':' {
-                let ds = i + 3
-                let de = ds
-                while de < text.len() && text.byte(de) >= '0' && text.byte(de) <= '9' {
-                    de += 1
-                }
-                if de > ds {
-                    let parsed: Option<u64> = try {
-                        .Some(std.num.parse_u64(text[ds..de])?)
-                    } catch {
-                        std.Malformed { .. } | std.Overflow { .. } => .None,
-                    }
-                    if parsed is .Some(v) {
-                        gc_pid = v.to_u32()
-                        break
-                    }
-                }
+        let gc_pid: u32 = gc_pid_opt ?? 0u32
+        let gc_starttime: u64 = if gc_pid > 1 {
+            match sysmon_read_proc_stat(gc_pid) {
+                .Some(st) => st.id.starttime_ticks,
+                .None => 0u64,
             }
-            i += 1
+        } else {
+            0u64
         }
 
         // Wait until try_exit() reaps the leader FIRST (setting s.exited = true).
@@ -355,8 +431,13 @@ test "pty cancel_and_close reaps background grandchild even after try_exit() rea
         // cancel_and_close() MUST still discover and reap the surviving background grandchild.
         let rep = pty.cancel_and_close()
         let gc_gone = if gc_pid > 1 { wait_pid_gone(gc_pid, 1500) } else { false }
-        if gc_pid > 1 && !gc_gone {
-            std.sys.Process.kill(gc_pid.to_u64(), 9) ?? ()
+        if gc_pid > 1 && !gc_gone && gc_starttime > 0 {
+            // Verified cleanup ONLY if exact ownership + starttime still match.
+            if sysmon_read_proc_stat(gc_pid) is .Some(cur) {
+                if cur.id.starttime_ticks == gc_starttime && (cur.pgid == leader.pid || cur.sid == leader.pid) {
+                    std.sys.Process.kill(gc_pid.to_u64(), 9) ?? ()
+                }
+            }
         }
         assert gc_pid > 1
         assert exit_code == .Some(0)
