@@ -1,6 +1,7 @@
 // Run by the Blood migration test against its temporary Host database.
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { systemNoticeOf } from "@yuki/client-contracts";
 import { Store } from "@yuki/host-core/store";
 import { ConversationQueue } from "../../src/conversations/queue";
 import { Conversations, Timeline } from "../../src/conversations/store";
@@ -22,8 +23,15 @@ try {
   assert.ok(conversations.participant(reply.conversation_id, reply.agent_id));
   const wake = timeline.after(reply.conversation_id, 0)[0];
   assert.ok(wake);
-  assert.equal(wake.text, "real wake body");
-  assert.equal(wake.data.event, "swarm_delivery");
+  assert.deepEqual(systemNoticeOf(wake), {
+    kind: "swarmDelivery",
+    swarmId: "sw_0000000042",
+    swarmTitle: "Real Schema Swarm",
+    deliveryKind: "wake",
+    postSeqs: [2, 3],
+    from: "coordinator",
+    body: "real wake body",
+  });
   assert.equal(timeline.get(reply.id)?.replyToId, wake.id);
   assert.ok(queue.pending(reply.id));
   assert.ok(timeline.transition(reply.id, ["queued"], "working"));

@@ -297,19 +297,28 @@ pub fn swarm_pending_for(state: SwarmState, member_name: str) -> Vec<i64> {
     out
 }
 
-/// Postmortem 132 & 140 & Migration 0084: Atomically verify swarm membership/binding,
-/// pause/retired state, `stop_epoch`, and delivery cursor INSIDE a single SQLite transaction
-/// against the real Host schema (`conversation`, `message`, `conversation_input`, `swarm_delivery`),
-/// then insert the `swarm_delivery` system message, queue entry, and cursor upsert together.
-/// In-memory cursors advance ONLY after SQLite COMMIT succeeds.
-pub fn swarm_commit_delivery_tx_guarded(
+@derive(Copy, Eq)
+pub enum SwarmDeliveryKind {
+    Intro
+    Wake
+    Revive
+    Nudge
+}
+
+pub struct SwarmDelivery {
+    pub kind: SwarmDeliveryKind
+    pub text: str
+    pub post_seqs: Vec<i64>
+    pub sender: Option<str>
+}
+
+/// Commit the notice, queue entry and cursor together. Update memory only after COMMIT.
+pub fn swarm_commit_delivery_tx(
     db: SqliteDb,
     mut state: SwarmState,
     expected_stop_epoch: u64,
     member_name: str,
-    body: str,
-    woke_at: i64,
-    nudged_at: i64,
+    delivery: SwarmDelivery,
     inject_failure: bool,
 ) -> bool needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
     if state.paused || state.retired || state.stop_epoch != expected_stop_epoch {
@@ -335,9 +344,10 @@ pub fn swarm_commit_delivery_tx_guarded(
         return false
     }
     // Reject pre-stop suppressed or already-delivered cursors before touching SQLite.
-    let mem_last_read = state.members[idx].last_read_seq
-    let mem_nudged = state.members[idx].nudged_at
-    if woke_at <= mem_last_read && nudged_at <= mem_nudged {
+    let count = delivery.post_seqs.len()
+    let woke_at = if count == 0 { state.members[idx].woke_at } else { delivery.post_seqs[count - 1] }
+    let nudged_at = if delivery.kind == .Nudge { woke_at } else { state.members[idx].nudged_at }
+    if woke_at <= state.members[idx].last_read_seq && nudged_at <= state.members[idx].nudged_at {
         return false
     }
     let swarm_id = state.id.clone()
@@ -372,10 +382,23 @@ pub fn swarm_commit_delivery_tx_guarded(
             data.field_str("event", "swarm_delivery")
             data.field_str("swarmId", swarm_id)
             data.field_str("swarmTitle", state.title)
-            data.field_i64("wokeAt", woke_at)
-            data.field_i64("nudgedAt", nudged_at)
+            data.field_str("deliveryKind", match delivery.kind {
+                .Intro => "intro",
+                .Wake => "wake",
+                .Revive => "revive",
+                .Nudge => "nudge",
+            })
+            data.key("postSeqs")
+            data.begin_array()
+            for seq in delivery.post_seqs {
+                data.i64(seq)
+            }
+            data.end_array()
+            if delivery.sender is .Some(sender) {
+                data.field_str("from", sender)
+            }
             data.end_object()
-            conv_enqueue_system_tx(db, conv_id, worker, body, data.finish(), std.sys.Clock.wall().ns / 1_000_000)?
+            conv_enqueue_system_tx(db, conv_id, worker, delivery.text, data.finish(), std.sys.Clock.wall().ns / 1_000_000)?
 
             let cursor = db.prepare(
                 "INSERT INTO swarm_delivery (swarm_id, conversation_id, woke_at, nudged_at)
@@ -405,20 +428,6 @@ pub fn swarm_commit_delivery_tx_guarded(
         swarm_apply_delivery_mem(mut state.members[idx], woke_at, nudged_at)
     }
     committed
-}
-
-/// Convenience wrapper for `swarm_commit_delivery_tx_guarded` using `state.stop_epoch`.
-pub fn swarm_commit_delivery_tx(
-    db: SqliteDb,
-    mut state: SwarmState,
-    member_name: str,
-    body: str,
-    woke_at: i64,
-    nudged_at: i64,
-    inject_failure: bool,
-) -> bool needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
-    let epoch = state.stop_epoch
-    swarm_commit_delivery_tx_guarded(db, mut state, epoch, member_name, body, woke_at, nudged_at, inject_failure)?
 }
 
 /// Startup reconciliation (Postmortem 132 / 0084): merge SQLite `swarm_delivery` cursors with

@@ -1524,10 +1524,13 @@ pub fn task_run_n4_probe(
         fail ServerError.Assertion { detail: "stop-all pre/post boundary failed" }
     }
 
+    let delivery = SwarmDelivery {
+        kind: .Wake, text: "wake #2", post_seqs: pending_after, sender: .Some("you"),
+    }
     let rb_ok = try {
         // Stale stop_epoch is rejected with 0 writes before touching SQLite.
-        let stale_epoch_rejected = !swarm_commit_delivery_tx_guarded(db, mut sw, sw.stop_epoch + 99, "worker-a", "stale epoch", post_seq, 0, false)?
-        let rb = !swarm_commit_delivery_tx(db, mut sw, "worker-a", "wake #2", post_seq, 0, true)?
+        let stale_epoch_rejected = !swarm_commit_delivery_tx(db, mut sw, sw.stop_epoch + 99, "worker-a", delivery, false)?
+        let rb = !swarm_commit_delivery_tx(db, mut sw, sw.stop_epoch, "worker-a", delivery, true)?
         stale_epoch_rejected && rb
     } catch {
         err => {
@@ -1545,7 +1548,7 @@ pub fn task_run_n4_probe(
     }
 
     let cm_ok = try {
-        swarm_commit_delivery_tx(db, mut sw, "worker-a", "wake #2", post_seq, 0, false)?
+        swarm_commit_delivery_tx(db, mut sw, sw.stop_epoch, "worker-a", delivery, false)?
     } catch {
         err => {
             db.close_quiet()

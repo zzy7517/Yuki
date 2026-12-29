@@ -712,7 +712,8 @@ test "spec-review stale worker delivery" {
             posts: [],
         }
         db.exec("INSERT INTO agent(id) VALUES ('ag-wa'); INSERT INTO conversation(id, swarm_id) VALUES ('conv-wa','sw_A'); UPDATE conversation SET swarm_id=NULL WHERE id='conv-wa';")?
-        let committed = swarm_commit_delivery_tx(db, mut state, "worker-a", "no longer bound", 12, 1, false)?
+        let delivery = SwarmDelivery { kind: .Wake, text: "no longer bound", post_seqs: [12], sender: .None }
+        let committed = swarm_commit_delivery_tx(db, mut state, state.stop_epoch, "worker-a", delivery, false)?
         assert !committed
         assert db.query_i64("SELECT COUNT(*) FROM message;")? == 0
         assert db.query_i64("SELECT COUNT(*) FROM conversation_input;")? == 0
@@ -853,20 +854,23 @@ test "postmortem 140: real 0001..0084 Host migrations schema & same-tx swarm del
             posts: [],
         }
 
+        let wake = SwarmDelivery {
+            kind: .Wake, text: "real wake body", post_seqs: [2, 3], sender: .Some("coordinator"),
+        }
         // 1. Wrong-swarm worker rejected inside real migration schema with 0 rows written.
-        assert !swarm_commit_delivery_tx_guarded(db, mut sw, 2, "worker-wrong", "wrong swarm", 3, 0, false)?
+        assert !swarm_commit_delivery_tx(db, mut sw, 2, "worker-wrong", wake, false)?
         assert db.query_i64("SELECT COUNT(*) FROM message;")? == 0
         assert db.query_i64("SELECT COUNT(*) FROM conversation_input;")? == 0
 
         // 2. Paused swarm and stale stop_epoch both rejected with 0 rows written.
         sw.paused = true
-        assert !swarm_commit_delivery_tx_guarded(db, mut sw, 2, "worker-a", "paused wake", 3, 0, false)?
+        assert !swarm_commit_delivery_tx(db, mut sw, 2, "worker-a", wake, false)?
         sw.paused = false
-        assert !swarm_commit_delivery_tx_guarded(db, mut sw, 1, "worker-a", "stale epoch wake", 3, 0, false)?
+        assert !swarm_commit_delivery_tx(db, mut sw, 1, "worker-a", wake, false)?
         assert db.query_i64("SELECT COUNT(*) FROM message;")? == 0
 
         // 3. Injected rollback leaves message=0, conversation_input=0, swarm_delivery=0, last_seq=0.
-        assert !swarm_commit_delivery_tx_guarded(db, mut sw, 2, "worker-a", "rollback wake", 3, 0, true)?
+        assert !swarm_commit_delivery_tx(db, mut sw, 2, "worker-a", wake, true)?
         assert db.query_i64("SELECT last_seq FROM conversation WHERE id = 'conv-wa';")? == 0
         assert db.query_i64("SELECT COUNT(*) FROM message;")? == 0
         assert db.query_i64("SELECT COUNT(*) FROM conversation_input;")? == 0
@@ -874,7 +878,7 @@ test "postmortem 140: real 0001..0084 Host migrations schema & same-tx swarm del
 
         // Only a committed wake may introduce the worker as a participant.
         assert db.query_i64("SELECT count(*) FROM participant;")? == 0
-        assert swarm_commit_delivery_tx_guarded(db, mut sw, 2, "worker-a", "real wake body", 3, 0, false)?
+        assert swarm_commit_delivery_tx(db, mut sw, 2, "worker-a", wake, false)?
         assert db.query_i64("SELECT count(*) FROM participant WHERE conversation_id='conv-wa' AND agent_id='ag-a';")? == 1
         assert db.query_i64("SELECT last_seq FROM conversation WHERE id = 'conv-wa';")? == 2
         assert db.query_i64("SELECT COUNT(*) FROM conversation_input q
@@ -889,17 +893,19 @@ test "postmortem 140: real 0001..0084 Host migrations schema & same-tx swarm del
 
         // 5. Duplicate delivery at already-committed cursor (woke_at=3) is rejected without duplicate rows.
         sw.members[1].last_read_seq = 0
-        assert !swarm_commit_delivery_tx_guarded(db, mut sw, 2, "worker-a", "dup wake", 3, 0, false)?
+        assert !swarm_commit_delivery_tx(db, mut sw, 2, "worker-a", wake, false)?
         assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-wa';")? == 2
         assert db.query_i64("SELECT COUNT(*) FROM conversation_input WHERE conversation_id = 'conv-wa';")? == 1
 
         // A deleted worker must not acknowledge a newer post.
         db.exec("UPDATE agent SET deleted_at=200 WHERE id='ag-a';")?
-        assert !swarm_commit_delivery_tx_guarded(db, mut sw, 2, "worker-a", "stale agent", 5, 0, false)?
+        let next_wake = SwarmDelivery { kind: .Wake, text: "stale agent", post_seqs: [5], sender: .None }
+        assert !swarm_commit_delivery_tx(db, mut sw, 2, "worker-a", next_wake, false)?
         assert db.query_i64("SELECT woke_at FROM swarm_delivery WHERE conversation_id='conv-wa';")? == 3
 
         // 6. Coordinator delivery verifies task_id='t-42' in real schema and commits cleanly.
-        assert swarm_commit_delivery_tx_guarded(db, mut sw, 2, "coordinator", "coord wake", 4, 0, false)?
+        let coord_wake = SwarmDelivery { kind: .Wake, text: "coord wake", post_seqs: [4], sender: .None }
+        assert swarm_commit_delivery_tx(db, mut sw, 2, "coordinator", coord_wake, false)?
         assert db.query_i64("SELECT COUNT(*) FROM conversation_input WHERE conversation_id='conv-coord' AND reply_id IS NULL;")? == 1
         assert db.query_i64("SELECT last_seq FROM conversation WHERE id = 'conv-coord';")? == 1
         assert db.query_i64("SELECT woke_at FROM swarm_delivery WHERE swarm_id = 'sw_0000000042' AND conversation_id = 'conv-coord';")? == 4
