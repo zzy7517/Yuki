@@ -1,0 +1,1542 @@
+namespace yuki_server
+
+// ============================================================================
+// Browser Scenario A Companion, Scenario B Async Correlation, SSH Browser
+// Nodes (`ssh:<machineId>`), and Download Relay (`domain_browser_companion.blood`)
+//
+// Closes M-095 (Scenario A on-demand `browser-agent.mjs` bridge + Scenario B
+// async deferred Wire reply correlation), M-096 (SSH browser nodes, multi-alias,
+// capability gate, RPC routing & 6 notifications), and M-097 (download relay to
+// `domain_attachments_save`, popup child tabs, frame backpressure, console sync).
+// ============================================================================
+
+/// Companion process idle shutdown threshold (10 minutes in milliseconds).
+pub const DOMAIN_BROWSER_COMP_IDLE_MS: i64 = 600_000
+priv const DOMAIN_BROWSER_COMP_MAX_LINE_BYTES: u64 = 4_194_304
+priv const DOMAIN_BROWSER_COMP_STDERR_CAP: u64 = 4_096
+priv const DOMAIN_BROWSER_COMP_MAX_TIMEOUT_MS: u64 = 60_000
+priv const DOMAIN_BROWSER_SSH_PROBE_TIMEOUT_MS: u64 = 10_000
+priv const DOMAIN_BROWSER_SSH_OPEN_TIMEOUT_MS: u64 = 35_000
+priv const DOMAIN_BROWSER_SSH_NAV_TIMEOUT_MS: u64 = 35_000
+priv const DOMAIN_BROWSER_SSH_CMD_TIMEOUT_MS: u64 = 20_000
+priv const DOMAIN_BROWSER_SSH_STREAM_TIMEOUT_MS: u64 = 15_000
+priv const DOMAIN_BROWSER_MAX_WAIT_TIMEOUT_MS: u64 = 30_000
+
+// ============================================================================
+// Section 1: Scenario A On-Demand `browser-agent.mjs` Companion Bridge
+// ============================================================================
+
+pub enum DbrowCompFrame {
+    Ready { registration_json: str }
+    ResultOk { command_id: str, result_json: str }
+    ResultErr { command_id: str, error_code: str, error_message: str, error_json: str }
+    Event { event_json: str }
+    Fatal { message: str }
+}
+
+pub enum DbrowCompReply {
+    Ok { result_json: str }
+    Err { error_code: str, error_message: str, error_json: str }
+}
+
+/// On-demand supervisor for the local `browser-agent.mjs` 5-frame NDJSON stdio companion.
+/// Maintains 0 idle processes at startup, spawns lazily on demand, tears down after 10m idle
+/// with 0 active tabs, and cleanly sends `{"type":"shutdown"}` + reaps on shutdown.
+pub struct DomainBrowserCompanion {
+    pub command: str
+    pub base_args: Vec<str>
+    pub cwd: str
+    pub data_dir: str
+    pub next_cmd_seq: u64
+    pub child: Vec<std.sys.IoChild>
+    pub stdout_buf: std.bytes.Bytes
+    pub stderr_buf: BoundedStderr
+    pub buffered_events: Vec<str>
+    pub ready_registration_json: Option<str>
+    pub last_activity_ms: i64
+    pub active_tabs: u64
+    pub crash_count: u64
+    pub last_error: Option<str>
+}
+
+priv fn dbrow_file_is_sh_script(path: str) -> bool needs { std.sys.Fs } {
+    if host_ends_with(path, ".sh") {
+        return true
+    }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    if (try std.sys.Fs.read_into(path, mut buf)) is .Err(_) {
+        return false
+    }
+    let head_len = if buf.len() > 32u64 { 32u64 } else { buf.len() }
+    let head_b = std.bytes.Bytes.with_capacity(head_len)
+    for i in 0..head_len {
+        head_b.push_byte(buf.byte(i))
+    }
+    let head = head_b.into_str_lossy()
+    host_starts_with(head, "#!/bin/sh") || host_starts_with(head, "#!/usr/bin/env sh") || host_starts_with(head, "#!/bin/bash")
+}
+
+priv fn dbrow_is_existing_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind == .File || st.kind == .Symlink,
+        .Err(_) => false,
+    }
+}
+
+/// Resolves the Scenario A companion command & arguments, searching:
+/// 1. `YUKI_BROWSER_AGENT` env var override (if set & exists)
+/// 2. `<cwd>/packages/browser-engine/bin/browser-agent.mjs`
+/// 3. `<cwd>/apps/host/browser-agent.mjs`
+/// 4. `<data_dir>/packages/browser-engine/bin/browser-agent.mjs`
+/// 5. `<data_dir>/apps/host/browser-agent.mjs`
+pub fn domain_browser_resolve_companion_script(
+    cwd: str,
+    data_dir: str,
+) -> Option<(str, Vec<str>)> needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("YUKI_BROWSER_AGENT") is .Some(env_p) {
+        let trimmed = env_p.trim()
+        if !trimmed.is_empty() {
+            candidates.push(trimmed)
+        }
+    }
+    if !cwd.is_empty() {
+        candidates.push(std.path.join(std.path.join(std.path.join(cwd, "packages"), "browser-engine"), std.path.join("bin", "browser-agent.mjs")))
+        candidates.push(std.path.join(std.path.join(cwd, "apps"), std.path.join("host", "browser-agent.mjs")))
+    }
+    if !data_dir.is_empty() && data_dir != cwd {
+        candidates.push(std.path.join(std.path.join(std.path.join(data_dir, "packages"), "browser-engine"), std.path.join("bin", "browser-agent.mjs")))
+        candidates.push(std.path.join(std.path.join(data_dir, "apps"), std.path.join("host", "browser-agent.mjs")))
+    }
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        if dbrow_is_existing_file(p) {
+            if dbrow_file_is_sh_script(p) {
+                return .Some(("/bin/sh", [p.clone(), "--data-dir", data_dir.clone()]))
+            }
+            let node_bin = places_find_in_path("node") ?? "node"
+            return .Some((node_bin, [p.clone(), "--data-dir", data_dir.clone()]))
+        }
+    }
+    .None
+}
+
+pub fn domain_browser_companion_new(
+    command: str,
+    base_args: Vec<str>,
+    cwd: str,
+    data_dir: str,
+) -> DomainBrowserCompanion {
+    let args_copy: Vec<str> = Vec.with_capacity(base_args.len())
+    for i in 0..base_args.len() {
+        args_copy.push(base_args[i].clone())
+    }
+    DomainBrowserCompanion {
+        command: command.clone(),
+        base_args: args_copy,
+        cwd: cwd.clone(),
+        data_dir: data_dir.clone(),
+        next_cmd_seq: 1u64,
+        child: [],
+        stdout_buf: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: BoundedStderr.new(DOMAIN_BROWSER_COMP_STDERR_CAP),
+        buffered_events: [],
+        ready_registration_json: .None,
+        last_activity_ms: 0i64,
+        active_tabs: 0u64,
+        crash_count: 0u64,
+        last_error: .None,
+    }
+}
+
+pub fn domain_browser_companion_for_runtime(
+    rt: HostRuntimeState,
+) -> Option<DomainBrowserCompanion> needs { std.sys.Env, std.sys.Fs } {
+    let .Some((cmd, args)) = domain_browser_resolve_companion_script(rt.default_cwd, rt.subs.data_dir) else {
+        return .None
+    }
+    .Some(domain_browser_companion_new(cmd, args, rt.default_cwd, rt.subs.data_dir))
+}
+
+pub fn domain_browser_companion_is_running(comp: DomainBrowserCompanion) -> bool {
+    !comp.child.is_empty()
+}
+
+priv fn dbrow_comp_encode_command(command_id: str, command_json: str) -> str {
+    let w = std.json.Writer.with_capacity(command_json.len() + command_id.len() + 48)
+    w.begin_object()
+    w.field_str("type", "command")
+    w.field_str("commandId", command_id)
+    w.key("command")
+    w.raw(command_json) ?? ()
+    w.end_object()
+    w.finish()
+}
+
+priv fn dbrow_comp_parse_frame(line: str) -> Result<DbrowCompFrame, str> {
+    let b = host_str_bytes(if line.is_empty() { "{}" } else { line })
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc = host_json_parse_object(mut cur)?
+    let ftype = acp_json_opt_str(doc, "type") ?? ""
+    if ftype == "ready" {
+        let .Some(reg) = acp_json_opt_field(doc, "registration") else {
+            return .Err("ready frame missing registration")
+        }
+        return .Ok(.Ready { registration_json: dbrow_raw_str(reg)? })
+    }
+    if ftype == "result" {
+        let cmd_id = acp_json_opt_str(doc, "commandId") ?? ""
+        if cmd_id.is_empty() { return .Err("result frame missing commandId") }
+        let .Some(ok_flag) = acp_json_opt_bool(doc, "ok") else {
+            return .Err("result frame missing ok boolean")
+        }
+        if ok_flag {
+            let .Some(res) = acp_json_opt_field(doc, "result") else {
+                return .Err("ok result frame missing result")
+            }
+            return .Ok(.ResultOk { command_id: cmd_id, result_json: dbrow_raw_str(res)? })
+        }
+        let .Some(ef) = acp_json_opt_field(doc, "error") else {
+            return .Err("error result frame missing error")
+        }
+        let code = acp_json_opt_str(ef, "code") ?? "runtime_error"
+        let msg = acp_json_opt_str(ef, "message") ?? "companion command failed"
+        let err_raw = match dbrow_raw_str(ef) {
+            .Ok(r) => r,
+            .Err(_) => "{\"code\":\"runtime_error\",\"message\":\"companion command failed\"}",
+        }
+        return .Ok(.ResultErr { command_id: cmd_id, error_code: code, error_message: msg, error_json: err_raw })
+    }
+    if ftype == "event" {
+        let .Some(ev) = acp_json_opt_field(doc, "event") else {
+            return .Err("event frame missing event")
+        }
+        return .Ok(.Event { event_json: dbrow_raw_str(ev)? })
+    }
+    if ftype == "fatal" {
+        return .Ok(.Fatal { message: acp_json_opt_str(doc, "message") ?? "companion fatal error" })
+    }
+    .Err("unknown companion frame type '$ftype'")
+}
+
+priv fn dbrow_comp_drain_stderr(mut comp: DomainBrowserCompanion) {
+    if comp.child.is_empty() { return }
+    let scratch = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        scratch.clear()
+        let n = try { comp.child[0].read_stderr_within(mut scratch, 0)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        comp.stderr_buf.push(scratch.view_of())
+    }
+}
+
+priv fn dbrow_comp_abort(mut comp: DomainBrowserCompanion, reason: str) needs { std.sys.Process } {
+    while !comp.child.is_empty() {
+        let popped: Option<std.sys.IoChild> = try { .Some(comp.child.pop()?) } catch { std.NotFound => .None }
+        if move popped is .Some(c) { c.abort() }
+    }
+    comp.stdout_buf.clear()
+    comp.ready_registration_json = .None
+    comp.crash_count += 1u64
+    comp.last_error = .Some(reason.clone())
+}
+
+priv fn dbrow_comp_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let eff = if timeout_ms == 0u64 { 15_000u64 } else if timeout_ms > DOMAIN_BROWSER_COMP_MAX_TIMEOUT_MS { DOMAIN_BROWSER_COMP_MAX_TIMEOUT_MS } else { timeout_ms }
+    let now = std.sys.Clock.now()
+    let delta = eff * 1_000_000u64
+    if now > 18_446_744_073_709_551_615u64 - delta { 18_446_744_073_709_551_615u64 } else { now + delta }
+}
+
+priv fn dbrow_comp_read_line(
+    mut comp: DomainBrowserCompanion,
+    deadline_ns: u64,
+) -> str needs { std.sys.Clock } fails { ServerError } {
+    if comp.child.is_empty() {
+        fail ServerError.Process { detail: "browser companion process not running" }
+    }
+    loop {
+        match decode_line_frame(comp.stdout_buf, DOMAIN_BROWSER_COMP_MAX_LINE_BYTES)? {
+            .Ready { line, consumed } => {
+                comp.stdout_buf.consume(consumed)
+                if !line.trim().is_empty() { return line }
+                continue
+            },
+            .Incomplete => {
+                dbrow_comp_drain_stderr(mut comp)
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    fail ServerError.Timeout { context: "domain_browser_companion.read_stdout" }
+                }
+                let rem = deadline_ns - now
+                let step = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+                let got: i64 = try {
+                    comp.child[0].read_stdout_within(mut comp.stdout_buf, step)?.to_i64()
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                    err => fail io_err("domain_browser_companion.read_stdout", err),
+                }
+                if got == 0i64 {
+                    fail ServerError.Process { detail: "browser companion EOF (process exited)" }
+                }
+            },
+        }
+    }
+}
+
+pub fn domain_browser_companion_ensure_started(
+    mut comp: DomainBrowserCompanion,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> str needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if !comp.child.is_empty() {
+        if comp.ready_registration_json is .Some(reg) {
+            comp.last_activity_ms = now_ms
+            return reg.clone()
+        }
+    }
+    let cmd = std.sys.command(comp.command)
+    for i in 0..comp.base_args.len() {
+        std.sys.arg(mut cmd, comp.base_args[i])
+    }
+    if !comp.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, comp.cwd)
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+    } catch {
+        err => fail io_err("domain_browser_companion.spawn", err),
+    }
+    comp.stdout_buf.clear()
+    comp.child.push(move child)
+    errdefer { dbrow_comp_abort(mut comp, "companion failed during ready handshake") }
+
+    let deadline = dbrow_comp_deadline(timeout_ms)
+    loop {
+        let line = dbrow_comp_read_line(mut comp, deadline)?
+        let parsed = match dbrow_comp_parse_frame(line) {
+            .Ok(f) => f,
+            .Err(e) => fail ServerError.Framing { detail: e },
+        }
+        match parsed {
+            .Ready { registration_json } => {
+                comp.ready_registration_json = .Some(registration_json.clone())
+                comp.last_activity_ms = now_ms
+                return registration_json
+            },
+            .Event { event_json } => comp.buffered_events.push(event_json),
+            .Fatal { message } => fail ServerError.Process { detail: "browser companion fatal: $message" },
+            _ => (),
+        }
+    }
+}
+
+pub fn domain_browser_companion_roundtrip(
+    mut comp: DomainBrowserCompanion,
+    command_json: str,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> DbrowCompReply needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if comp.child.is_empty() {
+        let _ = domain_browser_companion_ensure_started(mut comp, timeout_ms, now_ms)?
+    }
+    let seq = comp.next_cmd_seq
+    comp.next_cmd_seq += 1u64
+    let command_id = "comp_$now_ms-$seq"
+    let frame = dbrow_comp_encode_command(command_id, command_json)
+    let wire = std.bytes.Bytes.with_capacity(frame.len() + 1u64)
+    encode_line_frame(mut wire, frame, DOMAIN_BROWSER_COMP_MAX_LINE_BYTES)?
+    try {
+        comp.child[0].write_all(wire.view_of())?
+    } catch {
+        err => {
+            dbrow_comp_abort(mut comp, "companion stdin write failed")
+            fail io_err("domain_browser_companion.write_stdin", err)
+        },
+    }
+    let deadline = dbrow_comp_deadline(timeout_ms)
+    loop {
+        let line = match try dbrow_comp_read_line(mut comp, deadline) {
+            .Ok(l) => l,
+            .Err(err) => {
+                dbrow_comp_abort(mut comp, err.format())
+                fail err
+            },
+        }
+        let parsed = match dbrow_comp_parse_frame(line) {
+            .Ok(f) => f,
+            .Err(_) => continue,
+        }
+        match parsed {
+            .ResultOk { command_id: got_id, result_json } => {
+                if got_id == command_id {
+                    comp.last_activity_ms = now_ms
+                    return .Ok { result_json }
+                }
+            },
+            .ResultErr { command_id: got_id, error_code, error_message, error_json } => {
+                if got_id == command_id {
+                    comp.last_activity_ms = now_ms
+                    return .Err { error_code, error_message, error_json }
+                }
+            },
+            .Event { event_json } => comp.buffered_events.push(event_json),
+            .Fatal { message } => {
+                dbrow_comp_abort(mut comp, message)
+                fail ServerError.Process { detail: "browser companion fatal: $message" }
+            },
+            .Ready { registration_json } => comp.ready_registration_json = .Some(registration_json),
+        }
+    }
+}
+
+pub fn domain_browser_companion_should_idle_reap(comp: DomainBrowserCompanion, now_ms: i64) -> bool {
+    domain_browser_companion_is_running(comp)
+        && comp.active_tabs == 0u64
+        && now_ms >= comp.last_activity_ms
+        && (now_ms - comp.last_activity_ms) >= DOMAIN_BROWSER_COMP_IDLE_MS
+}
+
+pub fn domain_browser_companion_shutdown(
+    mut comp: DomainBrowserCompanion,
+    grace_ms: u64,
+) needs { std.sys.Process, std.sys.Clock } {
+    if !domain_browser_companion_is_running(comp) {
+        return
+    }
+    let shutdown_wire = std.bytes.Bytes.with_capacity(24)
+    shutdown_wire.push_str("{\"type\":\"shutdown\"}\n")
+    let wrote = match try comp.child[0].write_all(shutdown_wire.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let _ = wrote
+    let wait_ns = if grace_ms > 5_000u64 { 5_000_000_000u64 } else { grace_ms * 1_000_000u64 }
+    let deadline = std.sys.Clock.now() + wait_ns
+    let scratch = std.bytes.Bytes.with_capacity(512)
+    while std.sys.Clock.now() < deadline {
+        scratch.clear()
+        let got: i64 = try {
+            comp.child[0].read_stdout_within(mut scratch, 25_000_000u64)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            std.sys.IoError { .. } => 0i64,
+        }
+        if got == 0i64 { break }
+    }
+    while !comp.child.is_empty() {
+        let popped: Option<std.sys.IoChild> = try { .Some(comp.child.pop()?) } catch { std.NotFound => .None }
+        if move popped is .Some(c) { c.abort() }
+    }
+    comp.stdout_buf.clear()
+    comp.ready_registration_json = .None
+    comp.active_tabs = 0u64
+}
+
+pub fn domain_browser_companion_close(
+    move comp: DomainBrowserCompanion,
+    grace_ms: u64,
+) needs { std.sys.Process, std.sys.Clock } {
+    domain_browser_companion_shutdown(mut comp, grace_ms)
+    let DomainBrowserCompanion { child, .. } = move comp
+    for c in move child { c.abort() }
+}
+
+/// Applies a companion/SSH `probe` JSON payload to `_domain_browser_nodes` for `node_id`.
+priv fn dbrow_apply_probe_to_node(
+    db: SqliteDb,
+    node_id: str,
+    probe_json: str,
+) needs { SqliteFfi } {
+    let pb = host_str_bytes(if probe_json.is_empty() { "{}" } else { probe_json })
+    let cur = std.json.Cursor.new(pb.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return }
+    let avail = acp_json_opt_bool(doc, "available") ?? true
+    let next_status = if avail { "ready" } else { "unavailable" }
+    let def_mode = acp_json_opt_str(doc, "defaultMode") ?? "managed"
+    let modes_json = match acp_json_opt_field(doc, "supportedModes") {
+        .Some(mf) => match dbrow_raw_str(mf) { .Ok(r) => r, .Err(_) => "[\"managed\",\"attach\"]" },
+        .None => "[\"managed\",\"attach\"]",
+    }
+    let bv = acp_json_opt_str(doc, "browserVersion")
+    let diag_json: Option<str> = match acp_json_opt_field(doc, "diagnostics") {
+        .Some(df) => match dbrow_raw_str(df) { .Ok(r) => .Some(r), .Err(_) => .None },
+        .None => .None,
+    }
+    let (cap_m, cap_a, cap_h, cap_p, cap_tabs, cap_frame) = match acp_json_opt_field(doc, "capabilities") {
+        .Some(cf) => (
+            acp_json_opt_bool(cf, "managed") ?? true,
+            acp_json_opt_bool(cf, "attach") ?? true,
+            acp_json_opt_bool(cf, "headless") ?? true,
+            acp_json_opt_bool(cf, "persistentProfiles") ?? true,
+            acp_json_opt_u64(cf, "maxTabs") ?? DOMAIN_BROWSER_MAX_TOTAL_TABS,
+            acp_json_opt_u64(cf, "maxFrameBytes") ?? DOMAIN_BROWSER_MAX_FRAME_BYTES,
+        ),
+        .None => (true, true, true, true, DOMAIN_BROWSER_MAX_TOTAL_TABS, DOMAIN_BROWSER_MAX_FRAME_BYTES),
+    }
+    let eff_frame = if cap_frame > DOMAIN_BROWSER_MAX_FRAME_BYTES { DOMAIN_BROWSER_MAX_FRAME_BYTES } else { cap_frame }
+    let updated_probe = match try {
+        let u = db.prepare(
+            "UPDATE _domain_browser_nodes
+             SET status = ?1, default_mode = ?2, supported_modes_json = ?3, browser_version = ?4,
+                 cap_managed = ?5, cap_attach = ?6, cap_headless = ?7, cap_persistent_profiles = ?8,
+                 cap_max_tabs = ?9, cap_max_frame_bytes = ?10, diagnostics_json = ?11
+             WHERE node_id = ?12;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_text(1, next_status)?
+        u.bind_text(2, def_mode)?
+        u.bind_text(3, modes_json)?
+        u.bind_opt_text(4, bv)?
+        u.bind_i64(5, if cap_m { 1 } else { 0 })?
+        u.bind_i64(6, if cap_a { 1 } else { 0 })?
+        u.bind_i64(7, if cap_h { 1 } else { 0 })?
+        u.bind_i64(8, if cap_p { 1 } else { 0 })?
+        u.bind_i64(9, cap_tabs.to_i64())?
+        u.bind_i64(10, eff_frame.to_i64())?
+        u.bind_opt_text(11, diag_json)?
+        u.bind_text(12, node_id)?
+        let _ = u.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let _ = updated_probe
+}
+
+pub fn domain_browser_companion_probe(
+    mut comp: DomainBrowserCompanion,
+    db: SqliteDb,
+    node_id: str,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let reply = match try domain_browser_companion_roundtrip(mut comp, "{\"kind\":\"probe\"}", timeout_ms, now_ms) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(("browser_unavailable", err.format())),
+    }
+    match reply {
+        .Ok { result_json } => {
+            dbrow_apply_probe_to_node(db, node_id, result_json)
+            .Ok(result_json)
+        },
+        .Err { error_code, error_message, .. } => .Err((error_code, error_message)),
+    }
+}
+
+// ============================================================================
+// Section 2: Download Relay Into `domain_attachments_save` (`M-097` / `W3A-8`)
+// ============================================================================
+
+priv fn dbrow_make_download_failed_event(
+    browser_id: str,
+    download_id: str,
+    filename: str,
+    url_opt: Option<str>,
+    message: str,
+    now_ms: i64,
+) -> HostWireOutboundEvent {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("kind", "download")
+    w.field_str("browserId", browser_id)
+    w.field_str("downloadId", download_id)
+    w.field_str("filename", filename)
+    if url_opt is .Some(u) && !u.is_empty() { w.field_str("url", u) }
+    w.field_str("state", "failed")
+    w.field_str("message", message)
+    w.end_object()
+    HostWireOutboundEvent {
+        target: dbrow_tab_target(browser_id),
+        name: "download",
+        data_json: w.finish(),
+        at_ms: now_ms,
+    }
+}
+
+/// Persists raw bytes of a completed browser download into `domain_attachments_save` (`W3A-8`)
+/// and constructs the relayed `download` event carrying the real host `attachment` descriptor.
+pub fn domain_browser_relay_completed_download_bytes(
+    db: SqliteDb,
+    data_dir: str,
+    tab: DbrowTab,
+    download_id: str,
+    filename: str,
+    url_opt: Option<str>,
+    bytes: [u8],
+    now_ms: i64,
+) -> HostWireOutboundEvent needs { SqliteFfi, std.sys.Fs } {
+    if bytes.len > DOMAIN_ATTACH_MAX_BYTES {
+        return dbrow_make_download_failed_event(
+            tab.browser_id,
+            download_id,
+            filename,
+            url_opt,
+            "Download exceeds maximum relay size ($DOMAIN_ATTACH_MAX_BYTES bytes)",
+            now_ms,
+        )
+    }
+    let save_res = domain_attachments_save(
+        db,
+        data_dir,
+        DomainAttachmentSaveInput {
+            owner_kind: tab.owner_kind.clone(),
+            owner_id: tab.owner_id.clone(),
+            attachment_id: .None,
+            name: filename.clone(),
+            content_type: .Some("application/octet-stream"),
+            persist_db: true,
+            now_ms,
+        },
+        bytes,
+    )
+    match save_res {
+        .Ok(att) => {
+            let att_json = domain_attachments_encode_view(att)
+            let w = std.json.Writer.with_capacity(att_json.len() + 256)
+            w.begin_object()
+            w.field_str("kind", "download")
+            w.field_str("browserId", tab.browser_id)
+            w.field_str("downloadId", download_id)
+            w.field_str("filename", att.name)
+            if url_opt is .Some(u) && !u.is_empty() { w.field_str("url", u) }
+            w.field_str("state", "completed")
+            w.field_i64("receivedBytes", att.size)
+            w.field_i64("totalBytes", att.size)
+            w.key("attachment")
+            w.raw(att_json) ?? ()
+            w.end_object()
+            HostWireOutboundEvent {
+                target: dbrow_tab_target(tab.browser_id),
+                name: "download",
+                data_json: w.finish(),
+                at_ms: now_ms,
+            }
+        },
+        .Err((msg, _)) => dbrow_make_download_failed_event(
+            tab.browser_id, download_id, filename, url_opt, msg, now_ms,
+        ),
+    }
+}
+
+priv fn dbrow_relay_download_from_companion(
+    mut comp: DomainBrowserCompanion,
+    db: SqliteDb,
+    data_dir: str,
+    tab: DbrowTab,
+    download_id: str,
+    filename: str,
+    url_opt: Option<str>,
+    now_ms: i64,
+) -> HostWireOutboundEvent needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let assembled = std.bytes.Bytes.new()
+    let offset: u64 = 0u64
+    let eof = false
+    while !eof {
+        let cw = std.json.Writer.with_capacity(256)
+        cw.begin_object()
+        cw.field_str("kind", "command")
+        cw.field_str("browserId", tab.browser_id)
+        cw.field_str("actor", "human")
+        cw.key("command")
+        cw.begin_object()
+        cw.field_str("kind", "readDownload")
+        cw.field_str("downloadId", download_id)
+        cw.field_u64("offset", offset)
+        cw.field_u64("maxBytes", DOMAIN_BROWSER_DOWNLOAD_CHUNK_BYTES)
+        cw.field_bool("discardOnEof", true)
+        cw.end_object()
+        cw.end_object()
+        let rep = match try domain_browser_companion_roundtrip(mut comp, cw.finish(), 15_000u64, now_ms) {
+            .Ok(r) => r,
+            .Err(err) => return dbrow_make_download_failed_event(tab.browser_id, download_id, filename, url_opt, err.format(), now_ms),
+        }
+        let chunk_json = match rep {
+            .Ok { result_json } => result_json,
+            .Err { error_message, .. } => return dbrow_make_download_failed_event(tab.browser_id, download_id, filename, url_opt, error_message, now_ms),
+        }
+        let cb = host_str_bytes(chunk_json)
+        let ccur = std.json.Cursor.new(cb.view_of())
+        let .Ok(cdoc) = host_json_parse_object(mut ccur) else {
+            return dbrow_make_download_failed_event(tab.browser_id, download_id, filename, url_opt, "Invalid download chunk response", now_ms)
+        }
+        let total_b = acp_json_opt_u64(cdoc, "totalBytes") ?? 0u64
+        if total_b > DOMAIN_ATTACH_MAX_BYTES {
+            let dw = std.json.Writer.with_capacity(128)
+            dw.begin_object()
+            dw.field_str("kind", "command")
+            dw.field_str("browserId", tab.browser_id)
+            dw.field_str("actor", "human")
+            dw.key("command")
+            dw.begin_object()
+            dw.field_str("kind", "discardDownload")
+            dw.field_str("downloadId", download_id)
+            dw.end_object()
+            dw.end_object()
+            let discarded = match try domain_browser_companion_roundtrip(mut comp, dw.finish(), 5_000u64, now_ms) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            let _ = discarded
+            return dbrow_make_download_failed_event(
+                tab.browser_id, download_id, filename, url_opt,
+                "Download exceeds maximum relay size ($DOMAIN_ATTACH_MAX_BYTES bytes)", now_ms,
+            )
+        }
+        let data_b64 = acp_json_opt_str(cdoc, "dataBase64") ?? ""
+        let part = match try host_base64_decode(data_b64) {
+            .Ok(b) => move b,
+            .Err(err) => return dbrow_make_download_failed_event(tab.browser_id, download_id, filename, url_opt, err.format(), now_ms),
+        }
+        if assembled.len() + part.len() > DOMAIN_ATTACH_MAX_BYTES {
+            return dbrow_make_download_failed_event(
+                tab.browser_id, download_id, filename, url_opt,
+                "Download exceeds maximum relay size ($DOMAIN_ATTACH_MAX_BYTES bytes)", now_ms,
+            )
+        }
+        if part.len() > 0u64 {
+            assembled.push_bytes(part.view_of())
+            offset += part.len()
+        }
+        let is_eof = acp_json_opt_bool(cdoc, "eof") ?? true
+        eof = is_eof || part.len() == 0u64
+    }
+    domain_browser_relay_completed_download_bytes(
+        db, data_dir, tab, download_id, filename, url_opt, assembled.view_of(), now_ms,
+    )
+}
+
+// ============================================================================
+// Section 3: Unified Node Event Ingestion (Companion / SSH / Popup / Console)
+// ============================================================================
+
+priv fn dbrow_find_parent_tab_for_popup(
+    db: SqliteDb,
+    node_id: str,
+    parent_bid_opt: Option<str>,
+    scope_opt: Option<str>,
+) -> Option<DbrowTab> needs { SqliteFfi } {
+    if parent_bid_opt is .Some(pbid) && !pbid.is_empty() {
+        if dbrow_get_tab(db, pbid) is .Some(t) && t.open && t.node_id == node_id {
+            return .Some(t)
+        }
+    }
+    if scope_opt is .Some(sc) && !sc.is_empty() {
+        let tabs = dbrow_list_open_tabs(db)
+        for i in 0..tabs.len() {
+            if tabs[i].node_id == node_id && tabs[i].scope == sc {
+                return .Some(dbrow_clone_tab(tabs[i]))
+            }
+        }
+    }
+    .None
+}
+
+/// Ingests one asynchronous node event JSON (`frame`, `state`, `dialog`, `selectPopup`,
+/// `download`, `closed`, `popup`, `console`) from Scenario A companion or SSH notifications.
+pub fn domain_browser_ingest_node_event(
+    db: SqliteDb,
+    node_id: str,
+    ev_raw: str,
+    data_dir: str,
+    now_ms: i64,
+    mut comps: Vec<DomainBrowserCompanion>,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<HostWireOutboundEvent> = []
+    let eb = host_str_bytes(if ev_raw.is_empty() { "{}" } else { ev_raw })
+    let cur = std.json.Cursor.new(eb.view_of())
+    let .Ok(ev_field) = host_json_parse_object(mut cur) else { return out }
+    let .Some(node) = dbrow_get_node(db, node_id) else { return out }
+    let ev_kind = acp_json_opt_str(ev_field, "kind") ?? ""
+
+    if ev_kind == "popup" || ev_kind == "opened" {
+        let child_bid = (acp_json_opt_str(ev_field, "browserId") ?? "").trim()
+        let parent_bid = acp_json_opt_str(ev_field, "parentBrowserId")
+        let scope_opt = acp_json_opt_str(ev_field, "scope")
+        let .Some(parent) = dbrow_find_parent_tab_for_popup(db, node_id, parent_bid, scope_opt) else {
+            return out
+        }
+        let st_opt = acp_json_opt_field(ev_field, "state")
+        let url = match st_opt {
+            .Some(sf) => acp_json_opt_str(sf, "url") ?? (acp_json_opt_str(ev_field, "url") ?? "about:blank"),
+            .None => acp_json_opt_str(ev_field, "url") ?? "about:blank",
+        }
+        let title = match st_opt {
+            .Some(sf) => acp_json_opt_str(sf, "title") ?? (acp_json_opt_str(ev_field, "title") ?? ""),
+            .None => acp_json_opt_str(ev_field, "title") ?? "",
+        }
+        let mode = acp_json_opt_str(ev_field, "mode") ?? parent.mode.clone()
+        let (pkind, pname) = match acp_json_opt_field(ev_field, "profile") {
+            .Some(pf) => {
+                let k = acp_json_opt_str(pf, "kind") ?? parent.profile_kind.clone()
+                let n = if k == "incognito" { "" } else { acp_json_opt_str(pf, "name") ?? parent.profile_name.clone() }
+                (k, n)
+            },
+            .None => (parent.profile_kind.clone(), parent.profile_name.clone()),
+        }
+        let vp = match st_opt {
+            .Some(sf) => match acp_json_opt_field(sf, "viewport") {
+                .Some(vf) => match dbrow_parse_viewport_obj(vf) { .Ok(v) => v, .Err(_) => dbrow_default_viewport() },
+                .None => dbrow_default_viewport(),
+            },
+            .None => dbrow_default_viewport(),
+        }
+        let started = acp_json_opt_i64(ev_field, "startedAt") ?? now_ms
+        let spec = DbrowPopupTabSpec { child_bid, url, title, mode, profile_kind: pkind, profile_name: pname, vp, started_at: started }
+        if dbrow_register_popup_tab(db, node, parent, spec, now_ms) is .Ok((_, evs)) {
+            for ev in move evs { out.push(move ev) }
+        }
+        return out
+    }
+
+    let bid = if ev_kind == "state" {
+        match acp_json_opt_field(ev_field, "state") {
+            .Some(sf) => acp_json_opt_str(sf, "browserId") ?? "",
+            .None => "",
+        }
+    } else {
+        acp_json_opt_str(ev_field, "browserId") ?? ""
+    }
+    if bid.is_empty() { return out }
+    let .Some(tab) = dbrow_get_tab(db, bid) else { return out }
+    if !tab.open || tab.node_id != node_id { return out }
+
+    if ev_kind == "frame" {
+        let viewer_id = (acp_json_opt_str(ev_field, "viewerId") ?? "").trim()
+        let jpeg = acp_json_opt_str(ev_field, "jpegBase64") ?? ""
+        let .Ok(seq) = dbrow_parse_strict_u64_field(ev_field, "seq") else { return out }
+        if viewer_id.is_empty() || !domain_browser_fits_frame_data(jpeg, node.cap_max_frame_bytes) {
+            return out
+        }
+        let (allow, v_conn_id) = dbrow_viewer_try_send_frame(db, bid, viewer_id, seq, now_ms)
+        if allow {
+            out.push(HostWireOutboundEvent {
+                conn_id: v_conn_id,
+                target: dbrow_tab_target(bid),
+                name: "frame",
+                data_json: ev_raw.clone(),
+                at_ms: now_ms,
+            })
+        } else if !comps.is_empty() {
+            // Auto-ack dropped frame so companion screencast never stalls.
+            let cw = std.json.Writer.with_capacity(128)
+            cw.begin_object()
+            cw.field_str("kind", "streamAck")
+            cw.field_str("browserId", bid)
+            cw.field_str("viewerId", viewer_id)
+            cw.field_u64("seq", seq)
+            cw.end_object()
+            let acked = match try domain_browser_companion_roundtrip(mut comps[0], cw.finish(), 5_000u64, now_ms) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            let _ = acked
+        }
+        return out
+    }
+    if ev_kind == "state" {
+        if acp_json_opt_field(ev_field, "state") is .Some(sf) {
+            if dbrow_merge_tab_state_cursor(db, tab, sf, now_ms) is .Ok(.Some(updated)) {
+                out.push(dbrow_make_state_event(updated, now_ms))
+            }
+        }
+        return out
+    }
+    if ev_kind == "dialog" || ev_kind == "selectPopup" {
+        out.push(HostWireOutboundEvent {
+            target: dbrow_tab_target(bid),
+            name: ev_kind.clone(),
+            data_json: ev_raw.clone(),
+            at_ms: now_ms,
+        })
+        return out
+    }
+    if ev_kind == "console" {
+        let lvl = acp_json_opt_str(ev_field, "level") ?? "log"
+        let txt = acp_json_opt_str(ev_field, "text") ?? ""
+        let ts = acp_json_opt_i64(ev_field, "timestamp") ?? now_ms
+        let u = acp_json_opt_str(ev_field, "url")
+        let ln = acp_json_opt_i64(ev_field, "lineNumber")
+        if dbrow_record_console_entry_ring(db, bid, lvl, txt, ts, u, ln) && lvl == "error" {
+            if dbrow_get_tab(db, bid) is .Some(updated) {
+                out.push(dbrow_make_state_event(updated, now_ms))
+            }
+        }
+        return out
+    }
+    if ev_kind == "download" {
+        let dl_id = (acp_json_opt_str(ev_field, "downloadId") ?? "").trim()
+        let filename = (acp_json_opt_str(ev_field, "filename") ?? "").trim()
+        let dl_state = acp_json_opt_str(ev_field, "state") ?? ""
+        let dl_url = acp_json_opt_str(ev_field, "url")
+        if dl_state == "completed" && !dl_id.is_empty() && !filename.is_empty() {
+            if !comps.is_empty() {
+                out.push(dbrow_relay_download_from_companion(mut comps[0], db, data_dir, tab, dl_id, filename, dl_url, now_ms))
+                return out
+            }
+        }
+        out.push(HostWireOutboundEvent {
+            target: dbrow_tab_target(bid),
+            name: "download",
+            data_json: ev_raw.clone(),
+            at_ms: now_ms,
+        })
+        return out
+    }
+    if ev_kind == "closed" {
+        let reason = acp_json_opt_str(ev_field, "reason") ?? "process_exited"
+        let msg = acp_json_opt_str(ev_field, "message")
+        let evs = dbrow_close_tab_internal(db, tab, reason, msg, now_ms, false)
+        for ev in move evs { out.push(move ev) }
+    }
+    out
+}
+
+pub fn domain_browser_companion_drain_events(
+    mut comp: DomainBrowserCompanion,
+    db: SqliteDb,
+    node_id: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw_events = std.mem.replace(mut comp.buffered_events, [])
+    let out: Vec<HostWireOutboundEvent> = []
+    let data_dir = comp.data_dir.clone()
+    let no_comp: Vec<DomainBrowserCompanion> = []
+    for i in 0..raw_events.len() {
+        let evs = domain_browser_ingest_node_event(db, node_id, raw_events[i], data_dir, now_ms, mut no_comp)
+        for ev in move evs { out.push(move ev) }
+    }
+    for c in move no_comp { domain_browser_companion_close(move c, 100u64) }
+    out
+}
+
+/// Companion-backed `open` for Scenario A local host node: lazily spawns `browser-agent.mjs`,
+/// sends `open`, binds real companion `browserId` + state into SQLite, and drains events.
+pub fn domain_browser_companion_open(
+    mut comp: DomainBrowserCompanion,
+    db: SqliteDb,
+    where: DomainWorkspaceWhere,
+    node: DbrowNode,
+    url: str,
+    mode: str,
+    attach_port_opt: Option<i64>,
+    profile_kind: str,
+    profile_name: str,
+    vp: DomainBrowserViewport,
+    now_ms: i64,
+) -> Result<(DbrowTab, Vec<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cw = std.json.Writer.with_capacity(256)
+    cw.begin_object()
+    cw.field_str("kind", "open")
+    cw.field_str("scope", where.scope)
+    cw.field_str("url", url)
+    cw.field_str("mode", mode)
+    if attach_port_opt is .Some(ap) { cw.field_i64("attachPort", ap) }
+    cw.key("profile")
+    cw.begin_object()
+    if profile_kind == "incognito" {
+        cw.field_str("kind", "incognito")
+    } else {
+        cw.field_str("kind", "named")
+        cw.field_str("name", profile_name)
+    }
+    cw.end_object()
+    cw.key("viewport")
+    dbrow_write_viewport(mut cw, vp)
+    cw.end_object()
+
+    let rep = match try domain_browser_companion_roundtrip(mut comp, cw.finish(), 35_000u64, now_ms) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(("browser_unavailable", err.format())),
+    }
+    let res_json = match rep {
+        .Ok { result_json } => result_json,
+        .Err { error_code, error_message, .. } => return .Err((error_code, error_message)),
+    }
+    let rb = host_str_bytes(res_json)
+    let rcur = std.json.Cursor.new(rb.view_of())
+    let .Ok(rdoc) = host_json_parse_object(mut rcur) else {
+        return .Err(("runtime_error", "Companion returned invalid open result"))
+    }
+    let bid = (acp_json_opt_str(rdoc, "browserId") ?? "").trim()
+    if bid.is_empty() {
+        return .Err(("runtime_error", "Companion open result missing browserId"))
+    }
+    if dbrow_get_tab(db, bid) is .Some(existing) && existing.open {
+        return .Err(("browser_policy_denied", "Browser tab id '$bid' is already registered"))
+    }
+    let eff_mode = acp_json_opt_str(rdoc, "mode") ?? mode
+    let started_at = acp_json_opt_i64(rdoc, "startedAt") ?? now_ms
+    let init_url = match acp_json_opt_field(rdoc, "state") {
+        .Some(sf) => acp_json_opt_str(sf, "url") ?? url,
+        .None => url,
+    }
+    let init_title = match acp_json_opt_field(rdoc, "state") {
+        .Some(sf) => acp_json_opt_str(sf, "title") ?? "",
+        .None => "",
+    }
+    if (try {
+        let ins = db.prepare(
+            "INSERT INTO _domain_browser_tabs
+                (browser_id, scope, owner_kind, owner_id, workspace_root, node_id, node_kind,
+                 node_label, machine_id, mode, profile_kind, profile_name, open, control,
+                 secret_taint, active_agent_ops, active_agent_label, url, title, loading,
+                 can_go_back, can_go_forward, console_error_count, vp_width, vp_height,
+                 vp_dpr_x10000, state_rev, started_at, updated_at, last_activity_at, last_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, 'idle', 0, 0, NULL,
+                     ?13, ?14, 0, 0, 0, 0, ?15, ?16, ?17, 1, ?18, ?19, ?19, 0);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, bid)?
+        ins.bind_text(2, where.scope)?
+        ins.bind_text(3, where.owner_kind)?
+        ins.bind_text(4, where.owner_id)?
+        ins.bind_text(5, where.path)?
+        ins.bind_text(6, node.node_id)?
+        ins.bind_text(7, node.kind)?
+        ins.bind_text(8, node.label)?
+        ins.bind_opt_text(9, node.machine_id)?
+        ins.bind_text(10, eff_mode)?
+        ins.bind_text(11, profile_kind)?
+        ins.bind_text(12, profile_name)?
+        ins.bind_text(13, init_url)?
+        ins.bind_text(14, init_title)?
+        ins.bind_i64(15, vp.width.to_i64())?
+        ins.bind_i64(16, vp.height.to_i64())?
+        ins.bind_i64(17, vp.dpr_x10000.to_i64())?
+        ins.bind_i64(18, started_at)?
+        ins.bind_i64(19, now_ms)?
+        let _ = ins.step()?
+    }) is .Err(err) {
+        return .Err(("db_error", err.format()))
+    }
+    comp.active_tabs += 1u64
+    let .Some(tab) = dbrow_get_tab(db, bid) else {
+        return .Err(("internal_error", "failed to load companion browser tab"))
+    }
+    if acp_json_opt_field(rdoc, "state") is .Some(sf) {
+        let _ = dbrow_merge_tab_state_cursor(db, tab, sf, now_ms)
+    }
+    let drained = domain_browser_companion_drain_events(mut comp, db, node.node_id, now_ms)
+    let fresh = dbrow_get_tab(db, bid) ?? tab
+    .Ok((fresh, move drained))
+}
+
+pub fn domain_browser_companion_command(
+    mut comp: DomainBrowserCompanion,
+    db: SqliteDb,
+    tab: DbrowTab,
+    inner_cmd_json: str,
+    actor: str,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> Result<(str, Vec<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cw = std.json.Writer.with_capacity(inner_cmd_json.len() + 128)
+    cw.begin_object()
+    cw.field_str("kind", "command")
+    cw.field_str("browserId", tab.browser_id)
+    cw.key("command")
+    cw.raw(inner_cmd_json) ?? ()
+    cw.field_str("actor", actor)
+    cw.end_object()
+    let rep = match try domain_browser_companion_roundtrip(mut comp, cw.finish(), timeout_ms, now_ms) {
+        .Ok(r) => r,
+        .Err(err) => return .Err(("browser_unavailable", err.format())),
+    }
+    let res_json = match rep {
+        .Ok { result_json } => result_json,
+        .Err { error_code, error_message, .. } => return .Err((error_code, error_message)),
+    }
+    let rb = host_str_bytes(res_json)
+    let rcur = std.json.Cursor.new(rb.view_of())
+    if host_json_parse_object(mut rcur) is .Ok(rdoc) {
+        if acp_json_opt_field(rdoc, "state") is .Some(sf) {
+            let _ = dbrow_merge_tab_state_cursor(db, tab, sf, now_ms)
+        }
+        if acp_json_opt_str(rdoc, "kind") == .Some("console") {
+            if acp_json_opt_field(rdoc, "entries") is .Some(earr) {
+                let _ = dbrow_sync_console_entries(db, tab.browser_id, earr, now_ms)
+            }
+        }
+    }
+    let drained = domain_browser_companion_drain_events(mut comp, db, tab.node_id, now_ms)
+    .Ok((res_json, move drained))
+}
+
+pub fn domain_browser_companion_close_tab(
+    mut comp: DomainBrowserCompanion,
+    db: SqliteDb,
+    tab: DbrowTab,
+    reason: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !comp.child.is_empty() {
+        let cw = std.json.Writer.with_capacity(128)
+        cw.begin_object()
+        cw.field_str("kind", "close")
+        cw.field_str("browserId", tab.browser_id)
+        cw.field_str("reason", reason)
+        cw.end_object()
+        let closed_ok = match try domain_browser_companion_roundtrip(mut comp, cw.finish(), 10_000u64, now_ms) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let _ = closed_ok
+        if comp.active_tabs > 0u64 { comp.active_tabs -= 1u64 }
+        return domain_browser_companion_drain_events(mut comp, db, tab.node_id, now_ms)
+    }
+    []
+}
+
+pub fn domain_browser_companion_tick_idle(
+    mut comp: DomainBrowserCompanion,
+    db: SqliteDb,
+    now_ms: i64,
+) -> (Vec<str>, bool, Vec<HostWireOutboundEvent>) needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let (reaped, events) = domain_browser_sweep_idle_tabs(db, now_ms)
+    for i in 0..reaped.len() {
+        if comp.active_tabs > 0u64 { comp.active_tabs -= 1u64 }
+    }
+    // Sync active host tab count from DB so idle reap fires accurately when 0 host tabs remain.
+    let open_tabs = dbrow_list_open_tabs(db)
+    let host_open: u64 = 0u64
+    for i in 0..open_tabs.len() {
+        if open_tabs[i].node_kind == "host" { host_open += 1u64 }
+    }
+    comp.active_tabs = host_open
+    let did_reap_proc = false
+    if domain_browser_companion_should_idle_reap(comp, now_ms) {
+        domain_browser_companion_shutdown(mut comp, 1_000u64)
+        did_reap_proc = true
+    }
+    (reaped, did_reap_proc, move events)
+}
+
+// ============================================================================
+// Section 4: SSH Browser RPCs, 6 Notifications & Unified Node Forwarding
+// ============================================================================
+
+/// Handles all 6 remote daemon SSH browser notifications:
+/// `browser.frame`, `browser.state`, `browser.selectPopup`, `browser.download`,
+/// `browser.closed`, `browser.opened`.
+pub fn domain_browser_handle_ssh_notification(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    node_id: str,
+    method: str,
+    params_json: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let kind_opt: Option<str> = if method == "browser.frame" { .Some("frame") }
+        else if method == "browser.state" { .Some("state") }
+        else if method == "browser.selectPopup" { .Some("selectPopup") }
+        else if method == "browser.download" { .Some("download") }
+        else if method == "browser.closed" { .Some("closed") }
+        else if method == "browser.opened" { .Some("opened") }
+        else { .None }
+    let .Some(kind) = kind_opt else { return [] }
+
+    // Inject `"kind"` wrapper if remote notification params omit it (remote daemon sends bare payload).
+    let pb = host_str_bytes(if params_json.is_empty() { "{}" } else { params_json })
+    let cur = std.json.Cursor.new(pb.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return [] }
+    let normalized = if acp_json_opt_str(doc, "kind").is_some() {
+        params_json.clone()
+    } else if kind == "state" && acp_json_opt_field(doc, "state").is_none() {
+        let w = std.json.Writer.with_capacity(params_json.len() + 48)
+        w.begin_object()
+        w.field_str("kind", "state")
+        w.key("state")
+        w.raw(params_json) ?? ()
+        w.end_object()
+        w.finish()
+    } else {
+        // Prepend `"kind":"<kind>",` into the JSON object.
+        let trimmed = params_json.trim()
+        if trimmed.len() >= 2u64 && trimmed.byte(0) == '{' {
+            let rest = host_str_slice(trimmed, 1u64, trimmed.len())
+            if rest.trim() == "}" {
+                "{\"kind\":\"$kind\"}"
+            } else {
+                "{\"kind\":\"$kind\",$rest"
+            }
+        } else {
+            params_json.clone()
+        }
+    }
+
+    // For `browser.download` with `state == "completed"`, pull chunks via SSH `readDownload` -> `domain_attachments_save`!
+    if kind == "download" && acp_json_opt_str(doc, "state") == .Some("completed") {
+        let bid = (acp_json_opt_str(doc, "browserId") ?? "").trim()
+        let dl_id = (acp_json_opt_str(doc, "downloadId") ?? "").trim()
+        let fname = (acp_json_opt_str(doc, "filename") ?? "").trim()
+        let dl_url = acp_json_opt_str(doc, "url")
+        if dbrow_get_tab(db, bid) is .Some(tab) && tab.open && tab.node_id == node_id {
+            if tab.machine_id is .Some(mid) {
+                return [dbrow_relay_download_from_ssh(db, rt, mid, tab, dl_id, fname, dl_url, now_ms)]
+            }
+        }
+    }
+
+    let no_comp: Vec<DomainBrowserCompanion> = []
+    let out = domain_browser_ingest_node_event(db, node_id, normalized, rt.subs.data_dir, now_ms, mut no_comp)
+    for c in move no_comp { domain_browser_companion_close(move c, 100u64) }
+    out
+}
+
+priv fn dbrow_relay_download_from_ssh(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    tab: DbrowTab,
+    download_id: str,
+    filename: str,
+    url_opt: Option<str>,
+    now_ms: i64,
+) -> HostWireOutboundEvent needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let assembled = std.bytes.Bytes.new()
+    let offset: u64 = 0u64
+    let eof = false
+    while !eof {
+        let pw = std.json.Writer.with_capacity(256)
+        pw.begin_object()
+        pw.field_str("browserId", tab.browser_id)
+        pw.field_str("actor", "human")
+        pw.key("command")
+        pw.begin_object()
+        pw.field_str("kind", "readDownload")
+        pw.field_str("downloadId", download_id)
+        pw.field_u64("offset", offset)
+        pw.field_u64("maxBytes", DOMAIN_BROWSER_DOWNLOAD_CHUNK_BYTES)
+        pw.field_bool("discardOnEof", true)
+        pw.end_object()
+        pw.end_object()
+        let res = domain_browser_ssh_rpc(db, rt, machine_id, "browser.command", pw.finish(), DOMAIN_BROWSER_SSH_CMD_TIMEOUT_MS, "browser.command", now_ms)
+        let (chunk_json, _) = match res {
+            .Ok(pair) => move pair,
+            .Err((_, msg)) => return dbrow_make_download_failed_event(tab.browser_id, download_id, filename, url_opt, msg, now_ms),
+        }
+        let cb = host_str_bytes(chunk_json)
+        let ccur = std.json.Cursor.new(cb.view_of())
+        let .Ok(cdoc) = host_json_parse_object(mut ccur) else {
+            return dbrow_make_download_failed_event(tab.browser_id, download_id, filename, url_opt, "Invalid SSH download chunk", now_ms)
+        }
+        let total_b = acp_json_opt_u64(cdoc, "totalBytes") ?? 0u64
+        if total_b > DOMAIN_ATTACH_MAX_BYTES {
+            let dw = std.json.Writer.with_capacity(128)
+            dw.begin_object()
+            dw.field_str("browserId", tab.browser_id)
+            dw.field_str("actor", "human")
+            dw.key("command")
+            dw.begin_object()
+            dw.field_str("kind", "discardDownload")
+            dw.field_str("downloadId", download_id)
+            dw.end_object()
+            dw.end_object()
+            let _ = domain_browser_ssh_rpc(db, rt, machine_id, "browser.command", dw.finish(), 5_000u64, "browser.command", now_ms)
+            return dbrow_make_download_failed_event(
+                tab.browser_id, download_id, filename, url_opt,
+                "Download exceeds maximum relay size ($DOMAIN_ATTACH_MAX_BYTES bytes)", now_ms,
+            )
+        }
+        let data_b64 = acp_json_opt_str(cdoc, "dataBase64") ?? ""
+        let part = match try host_base64_decode(data_b64) {
+            .Ok(b) => move b,
+            .Err(err) => return dbrow_make_download_failed_event(tab.browser_id, download_id, filename, url_opt, err.format(), now_ms),
+        }
+        if assembled.len() + part.len() > DOMAIN_ATTACH_MAX_BYTES {
+            return dbrow_make_download_failed_event(
+                tab.browser_id, download_id, filename, url_opt,
+                "Download exceeds maximum relay size ($DOMAIN_ATTACH_MAX_BYTES bytes)", now_ms,
+            )
+        }
+        if part.len() > 0u64 {
+            assembled.push_bytes(part.view_of())
+            offset += part.len()
+        }
+        let is_eof = acp_json_opt_bool(cdoc, "eof") ?? true
+        eof = is_eof || part.len() == 0u64
+    }
+    domain_browser_relay_completed_download_bytes(
+        db, rt.subs.data_dir, tab, download_id, filename, url_opt, assembled.view_of(), now_ms,
+    )
+}
+
+/// Executes one `browser.*` RPC over `host_ssh_client.blood`, verifies remote capability,
+/// translates remote error codes, and drains any piggybacked `browser.*` notifications.
+pub fn domain_browser_ssh_rpc(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+    require_cap: str,
+    now_ms: i64,
+) -> Result<(str, Vec<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => {
+            let eff_code = if code == "machine_offline" { "browser_unavailable" } else { code }
+            return .Err((eff_code, msg))
+        },
+    }
+    let (client, _) = move opened
+    if !require_cap.is_empty() && !client.has_capability(require_cap) {
+        client.close()
+        return .Err(("browser_unavailable", "SSH remote daemon on '$machine_id' lacks $require_cap capability"))
+    }
+    let rpc_res = client.rpc_call(method, params_json, timeout_ms)
+    let notifs = std.mem.replace(mut client.pending_notifications, [])
+    client.close()
+    let events: Vec<HostWireOutboundEvent> = []
+    let node_id = "ssh:$machine_id"
+    for n in move notifs {
+        if n is .BrowserEvent { method: nmethod, params_json: npjson } {
+            let evs = domain_browser_handle_ssh_notification(db, rt, node_id, nmethod, npjson, now_ms)
+            for ev in move evs { events.push(move ev) }
+        }
+    }
+    match rpc_res {
+        .Ok(raw) => .Ok((raw, move events)),
+        .Err(err) => .Err(domain_browser_translate_ssh_error(err.code, err.message)),
+    }
+}
+
+priv fn dbrow_ssh_probe_all_nodes(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let events: Vec<HostWireOutboundEvent> = []
+    let nodes = dbrow_list_nodes(db)
+    for i in 0..nodes.len() {
+        if nodes[i].kind == "ssh" && nodes[i].status != "offline" {
+            if nodes[i].machine_id is .Some(mid) {
+                if domain_browser_ssh_rpc(db, rt, mid, "browser.probe", "{}", DOMAIN_BROWSER_SSH_PROBE_TIMEOUT_MS, "browser.probe", now_ms) is .Ok((probe_j, evs)) {
+                    dbrow_apply_probe_to_node(db, nodes[i].node_id, probe_j)
+                    for ev in move evs { events.push(move ev) }
+                }
+            }
+        }
+    }
+    events
+}
+
+priv fn dbrow_ssh_open_tab(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    where: DomainWorkspaceWhere,
+    node: DbrowNode,
+    url: str,
+    mode: str,
+    attach_port_opt: Option<i64>,
+    profile_kind: str,
+    profile_name: str,
+    vp: DomainBrowserViewport,
+    now_ms: i64,
+) -> Result<(DbrowTab, Vec<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(mid) = node.machine_id else {
+        return .Err(("browser_unavailable", "SSH browser node missing machineId"))
+    }
+    let pw = std.json.Writer.with_capacity(256)
+    pw.begin_object()
+    pw.field_str("scope", where.scope)
+    if mid == where.machine_id { pw.field_str("workspaceRoot", where.path) }
+    pw.field_str("url", url)
+    pw.field_str("mode", mode)
+    if attach_port_opt is .Some(ap) { pw.field_i64("attachPort", ap) }
+    pw.key("profile")
+    pw.begin_object()
+    if profile_kind == "incognito" {
+        pw.field_str("kind", "incognito")
+    } else {
+        pw.field_str("kind", "named")
+        pw.field_str("name", profile_name)
+    }
+    pw.end_object()
+    pw.key("viewport")
+    dbrow_write_viewport(mut pw, vp)
+    pw.end_object()
+
+    let (res_j, ssh_evs) = domain_browser_ssh_rpc(db, rt, mid, "browser.open", pw.finish(), DOMAIN_BROWSER_SSH_OPEN_TIMEOUT_MS, "browser.open", now_ms)?
+    let rb = host_str_bytes(res_j)
+    let rcur = std.json.Cursor.new(rb.view_of())
+    let .Ok(rdoc) = host_json_parse_object(mut rcur) else {
+        return .Err(("runtime_error", "SSH remote daemon returned invalid browser.open reply"))
+    }
+    let bid = (acp_json_opt_str(rdoc, "browserId") ?? "").trim()
+    if bid.is_empty() {
+        return .Err(("runtime_error", "SSH browser.open reply missing browserId"))
+    }
+    if dbrow_get_tab(db, bid) is .Some(existing) && existing.open {
+        return .Err(("browser_policy_denied", "Browser tab id '$bid' is already registered"))
+    }
+    let eff_mode = acp_json_opt_str(rdoc, "mode") ?? mode
+    let started_at = acp_json_opt_i64(rdoc, "startedAt") ?? now_ms
+    let init_url = match acp_json_opt_field(rdoc, "state") {
+        .Some(sf) => acp_json_opt_str(sf, "url") ?? url,
+        .None => url,
+    }
+    if (try {
+        let ins = db.prepare(
+            "INSERT INTO _domain_browser_tabs
+                (browser_id, scope, owner_kind, owner_id, workspace_root, node_id, node_kind,
+                 node_label, machine_id, mode, profile_kind, profile_name, open, control,
+                 secret_taint, active_agent_ops, active_agent_label, url, title, loading,
+                 can_go_back, can_go_forward, console_error_count, vp_width, vp_height,
+                 vp_dpr_x10000, state_rev, started_at, updated_at, last_activity_at, last_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, 'idle', 0, 0, NULL,
+                     ?13, '', 0, 0, 0, 0, ?14, ?15, ?16, 1, ?17, ?18, ?18, 0);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, bid)?
+        ins.bind_text(2, where.scope)?
+        ins.bind_text(3, where.owner_kind)?
+        ins.bind_text(4, where.owner_id)?
+        ins.bind_text(5, where.path)?
+        ins.bind_text(6, node.node_id)?
+        ins.bind_text(7, node.kind)?
+        ins.bind_text(8, node.label)?
+        ins.bind_opt_text(9, node.machine_id)?
+        ins.bind_text(10, eff_mode)?
+        ins.bind_text(11, profile_kind)?
+        ins.bind_text(12, profile_name)?
+        ins.bind_text(13, init_url)?
+        ins.bind_i64(14, vp.width.to_i64())?
+        ins.bind_i64(15, vp.height.to_i64())?
+        ins.bind_i64(16, vp.dpr_x10000.to_i64())?
+        ins.bind_i64(17, started_at)?
+        ins.bind_i64(18, now_ms)?
+        let _ = ins.step()?
+    }) is .Err(err) {
+        return .Err(("db_error", err.format()))
+    }
+    let .Some(tab) = dbrow_get_tab(db, bid) else {
+        return .Err(("internal_error", "failed to load SSH browser tab"))
+    }
+    if acp_json_opt_field(rdoc, "state") is .Some(sf) {
+        let _ = dbrow_merge_tab_state_cursor(db, tab, sf, now_ms)
+    }
+    .Ok((dbrow_get_tab(db, bid) ?? tab, move ssh_evs))
+}
+
+priv fn dbrow_forward_stream_op(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    mut comps: Vec<DomainBrowserCompanion>,
+    tab: DbrowTab,
+    op_kind: str,
+    payload_json: str,
+    req_id: Option<str>,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Result<Vec<HostWireOutboundEvent>, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let events: Vec<HostWireOutboundEvent> = []
+    if tab.node_kind == "host" {
+        if !comps.is_empty() {
+            match try domain_browser_companion_roundtrip(mut comps[0], payload_json, 15_000u64, now_ms) {
+                .Ok(.Ok { .. }) => {
+                    let evs = domain_browser_companion_drain_events(mut comps[0], db, tab.node_id, now_ms)
+                    for ev in move evs { events.push(move ev) }
+                },
+                .Ok(.Err { error_code, error_message, .. }) => return .Err((error_code, error_message)),
+                .Err(err) => return .Err(("browser_unavailable", err.format())),
+            }
+        }
+        return .Ok(move events)
+    }
+    if tab.node_kind == "ssh" {
+        if tab.machine_id is .Some(mid) {
+            let rpc_method = "browser.$op_kind"
+            let (_, ssh_evs) = domain_browser_ssh_rpc(db, rt, mid, rpc_method, payload_json, DOMAIN_BROWSER_SSH_STREAM_TIMEOUT_MS, rpc_method, now_ms)?
+            for ev in move ssh_evs { events.push(move ev) }
+        }
+        return .Ok(move events)
+    }
+    if tab.node_kind == "client" && dbrow_get_node(db, tab.node_id).is_some() {
+        let (_, ev) = dbrow_record_reverse_cmd_ex(
+            db, tab.node_id, .None, .Some(tab.browser_id.clone()), op_kind, .None,
+            .Some(tab.scope.clone()), req_id, if req_id.is_some() { .Some(caller.conn_id) } else { .None },
+            payload_json, now_ms,
+        )
+        events.push(move ev)
+    }
+    .Ok(move events)
+}
+
+priv fn dbrow_forward_human_command(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    mut comps: Vec<DomainBrowserCompanion>,
+    tab: DbrowTab,
+    inner_cmd_json: str,
+    sub_kind: str,
+    req_id: Option<str>,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Result<(Option<str>, Vec<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let events: Vec<HostWireOutboundEvent> = []
+    if tab.node_kind == "host" {
+        if !comps.is_empty() {
+            let timeout = domain_browser_ssh_timeout_ms("browser.command", .Some(sub_kind.clone()), .None)
+            let (res_j, comp_evs) = domain_browser_companion_command(mut comps[0], db, tab, inner_cmd_json, "human", timeout, now_ms)?
+            for ev in move comp_evs { events.push(move ev) }
+            return .Ok((.Some(res_j), move events))
+        }
+        return .Ok((.None, move events))
+    }
+    if tab.node_kind == "ssh" {
+        let .Some(mid) = tab.machine_id else {
+            return .Err(("browser_unavailable", "SSH browser node missing machineId"))
+        }
+        let pw = std.json.Writer.with_capacity(inner_cmd_json.len() + 128)
+        pw.begin_object()
+        pw.field_str("browserId", tab.browser_id)
+        pw.key("command")
+        pw.raw(inner_cmd_json) ?? ()
+        pw.field_str("actor", "human")
+        pw.end_object()
+        let timeout = domain_browser_ssh_timeout_ms("browser.command", .Some(sub_kind.clone()), .None)
+        let (res_j, ssh_evs) = domain_browser_ssh_rpc(db, rt, mid, "browser.command", pw.finish(), timeout, "browser.command", now_ms)?
+        for ev in move ssh_evs { events.push(move ev) }
+        let rb = host_str_bytes(res_j)
+        let rcur = std.json.Cursor.new(rb.view_of())
+        if host_json_parse_object(mut rcur) is .Ok(rdoc) {
+            if acp_json_opt_field(rdoc, "state") is .Some(sf) {
+                let _ = dbrow_merge_tab_state_cursor(db, tab, sf, now_ms)
+            }
+            if sub_kind == "console" {
+                if acp_json_opt_field(rdoc, "entries") is .Some(earr) {
+                    let _ = dbrow_sync_console_entries(db, tab.browser_id, earr, now_ms)
+                }
+            }
+        }
+        return .Ok((.Some(res_j), move events))
+    }
+    if tab.node_kind == "client" && dbrow_get_node(db, tab.node_id).is_some() {
+        let rw = std.json.Writer.with_capacity(inner_cmd_json.len() + 128)
+        rw.begin_object()
+        rw.field_str("kind", "command")
+        rw.field_str("browserId", tab.browser_id)
+        rw.key("command")
+        rw.raw(inner_cmd_json) ?? ()
+        rw.field_str("actor", "human")
+        rw.end_object()
+        let (_, ev) = dbrow_record_reverse_cmd_ex(
+            db, tab.node_id, .None, .Some(tab.browser_id.clone()), "command", .Some(sub_kind.clone()),
+            .Some(tab.scope.clone()), req_id, if req_id.is_some() { .Some(caller.conn_id) } else { .None },
+            rw.finish(), now_ms,
+        )
+        events.push(move ev)
+    }
+    .Ok((.None, move events))
+}
