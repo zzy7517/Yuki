@@ -5635,6 +5635,16 @@ priv fn domain_conv_derive_title(raw_text: str) -> str {
     out.into_str_lossy().trim()
 }
 
+priv fn domain_conv_project_kind(db: SqliteDb, project_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare("SELECT kind FROM project WHERE id = ?1 LIMIT 1;")?
+    defer s.finalize_quiet()
+    s.bind_text(1, project_id)?
+    match s.step()? {
+        .Row => .Some(s.column_text(0)?),
+        .Done => .None,
+    }
+}
+
 priv fn domain_conv_handle_invite(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -5655,12 +5665,34 @@ priv fn domain_conv_handle_invite(
     if domain_conv_is_task_or_swarm(conv) {
         return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
     }
+    if conv.archived {
+        return .Err { message: "This conversation is archived.", problem_code: .Some("archived") }
+    }
     let is_direct = match conv.direct_agent_id {
         .Some(da) => !da.is_empty(),
         .None => false,
     }
     if is_direct || conv.workspace_task_id.is_some() {
         return .Err { message: "Single-agent chats cannot add participants.", problem_code: .Some("one_agent") }
+    }
+    let pkind = match try domain_conv_project_kind(db, conv.project_id) {
+        .Ok(k) => k ?? "",
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if pkind == "agent_home" {
+        return .Err { message: "An agent home chat belongs to its owner agent alone.", problem_code: .Some("not_your_home") }
+    }
+    let gl_opt = match try domain_conv_get_global_leader(db) {
+        .Ok(g) => g,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if gl_opt is .Some((gl_cid, _)) {
+        if gl_cid == cid {
+            return .Err {
+                message: "This chat is the global Leader's door.",
+                problem_code: .Some("global_leader_chat"),
+            }
+        }
     }
 
     let joining: Vec<str> = []
@@ -5682,15 +5714,22 @@ priv fn domain_conv_handle_invite(
     let tx_res: Result<Result<str, (str, str)>, ServerError> = try {
         db.exec("BEGIN IMMEDIATE;")?
         let inner: Result<Result<str, (str, str)>, ServerError> = try {
-            let missing_agent: Option<str> = .None
+            let bad_agent: Option<(str, str)> = .None
             for i in 0..joining.len() {
-                if domain_conv_get_agent(db, joining[i])?.is_none() {
-                    missing_agent = .Some(joining[i].clone())
-                    break
+                match domain_conv_get_agent(db, joining[i])? {
+                    .None => {
+                        bad_agent = .Some(("Unknown agent: ${joining[i]}", "unknown_agent"))
+                        break
+                    },
+                    .Some(ag) if ag.system_role.is_some() => {
+                        bad_agent = .Some(("Choose a regular agent.", "unknown_agent"))
+                        break
+                    },
+                    .Some(_) => (),
                 }
             }
-            match missing_agent {
-                .Some(mid) => .Ok(.Err(("Unknown agent: $mid", "unknown_agent"))),
+            match bad_agent {
+                .Some(err_pair) => .Ok(.Err(err_pair)),
                 .None => {
                     for i in 0..joining.len() {
                         let ins = db.prepare(
@@ -5775,42 +5814,86 @@ priv fn domain_conv_handle_remove(
     if domain_conv_is_task_or_swarm(conv) {
         return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
     }
+    if conv.archived {
+        return .Err { message: "This conversation is archived.", problem_code: .Some("archived") }
+    }
+    let gl_opt = match try domain_conv_get_global_leader(db) {
+        .Ok(g) => g,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if gl_opt is .Some((gl_cid, _)) {
+        if gl_cid == cid {
+            return .Err {
+                message: "This chat is the global Leader's door.",
+                problem_code: .Some("global_leader_chat"),
+            }
+        }
+    }
+    let is_direct = match conv.direct_agent_id {
+        .Some(da) => !da.is_empty(),
+        .None => false,
+    }
+    let pkind = match try domain_conv_project_kind(db, conv.project_id) {
+        .Ok(k) => k ?? "",
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if is_direct || conv.workspace_task_id.is_some() || pkind == "agent_home" {
+        return .Err { message: "Single-agent chats cannot remove their participant.", problem_code: .Some("one_agent") }
+    }
 
-    let tx_res: Result<str, ServerError> = try {
+    let tx_res: Result<Result<str, (str, str)>, ServerError> = try {
         db.exec("BEGIN IMMEDIATE;")?
-        let inner: Result<str, ServerError> = try {
-            // Historical project topics preserve past participants; non-project groups remove the member.
+        let inner: Result<Result<str, (str, str)>, ServerError> = try {
+            // Historical project topics preserve past participants; non-project groups remove the member
+            // only if at least one participant remains (`one_agent`).
             if conv.scope != "project" {
-                let d = db.prepare("DELETE FROM participant WHERE conversation_id = ?1 AND agent_id = ?2;")?
-                defer d.finalize_quiet()
-                d.bind_text(1, cid)?
-                d.bind_text(2, aid)?
-                let _ = d.step()?
-                if conv.steward_id == .Some(aid.clone()) {
-                    let u = db.prepare("UPDATE conversation SET steward_id = NULL, updated_at = ?1 WHERE id = ?2;")?
-                    defer u.finalize_quiet()
-                    u.bind_i64(1, now_ms)?
-                    u.bind_text(2, cid)?
-                    let _ = u.step()?
+                let members = domain_conv_participants(db, conv)?
+                let is_member = for i in 0..members.len() {
+                    if members[i].agent_id == aid { break true }
+                } else { false }
+                if is_member && members.len() <= 1u64 {
+                    .Ok(.Err(("A conversation needs at least one member.", "one_agent")))
                 } else {
-                    let u = db.prepare("UPDATE conversation SET updated_at = ?1 WHERE id = ?2;")?
-                    defer u.finalize_quiet()
-                    u.bind_i64(1, now_ms)?
-                    u.bind_text(2, cid)?
-                    let _ = u.step()?
+                    let d = db.prepare("DELETE FROM participant WHERE conversation_id = ?1 AND agent_id = ?2;")?
+                    defer d.finalize_quiet()
+                    d.bind_text(1, cid)?
+                    d.bind_text(2, aid)?
+                    let _ = d.step()?
+                    if conv.steward_id == .Some(aid.clone()) {
+                        let u = db.prepare("UPDATE conversation SET steward_id = NULL, updated_at = ?1 WHERE id = ?2;")?
+                        defer u.finalize_quiet()
+                        u.bind_i64(1, now_ms)?
+                        u.bind_text(2, cid)?
+                        let _ = u.step()?
+                    } else {
+                        let u = db.prepare("UPDATE conversation SET updated_at = ?1 WHERE id = ?2;")?
+                        defer u.finalize_quiet()
+                        u.bind_i64(1, now_ms)?
+                        u.bind_text(2, cid)?
+                        let _ = u.step()?
+                    }
+                    let .Some(fresh) = domain_conv_load_persisted(db, cid)? else {
+                        fail ServerError.InvalidArg { detail: "conversation vanished during remove" }
+                    }
+                    .Ok(.Ok(domain_conv_encode_summary(db, fresh)?))
                 }
+            } else {
+                let .Some(fresh) = domain_conv_load_persisted(db, cid)? else {
+                    fail ServerError.InvalidArg { detail: "conversation vanished during remove" }
+                }
+                .Ok(.Ok(domain_conv_encode_summary(db, fresh)?))
             }
-            let .Some(fresh) = domain_conv_load_persisted(db, cid)? else {
-                fail ServerError.InvalidArg { detail: "conversation vanished during remove" }
-            }
-            .Ok(domain_conv_encode_summary(db, fresh)?)
         } catch {
             err => .Err(err),
         }
         match move inner {
-            .Ok(summary) => {
+            .Ok(.Ok(summary)) => {
                 db.exec("COMMIT;")?
-                .Ok(summary)
+                .Ok(.Ok(summary))
+            },
+            .Ok(.Err(refusal)) => {
+                db.exec("ROLLBACK;") ?? ()
+                .Ok(.Err(refusal))
             },
             .Err(err) => {
                 db.exec("ROLLBACK;") ?? ()
@@ -5823,7 +5906,7 @@ priv fn domain_conv_handle_remove(
 
     let _ = rt
     match tx_res {
-        .Ok(summary) => {
+        .Ok(.Ok(summary)) => {
             let result_json = "{\"conversation\":$summary}"
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent {
@@ -5835,6 +5918,7 @@ priv fn domain_conv_handle_remove(
             ]
             .Ok { result_json, events: move evs }
         },
+        .Ok(.Err((msg, code))) => .Err { message: msg, problem_code: .Some(code) },
         .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 }
@@ -5849,22 +5933,33 @@ priv fn domain_conv_handle_set_steward(
     if cid.is_empty() {
         return .Err { message: "conversations.setSteward requires conversationId", problem_code: .Some("invalid_args") }
     }
-    let agent_id_opt: Option<str> = match acp_json_opt_field(doc, "agentId") {
-        .None => return .Err { message: "conversations.setSteward requires agentId (string or null)", problem_code: .Some("bad_args") },
-        .Some(f) => {
-            let k = acp_json_kind_or_null(f)
-            if k == .Null {
-                .None
-            } else {
-                match try f.as_str() {
-                    .Ok(s) => {
-                        let t = s.trim()
-                        if t.is_empty() { .None } else { .Some(t.clone()) }
-                    },
-                    .Err(_) => return .Err { message: "agentId must be a string or null", problem_code: .Some("bad_args") },
+    let agent_id_found = false
+    let agent_id_opt: Option<str> = .None
+    {
+        let scan = doc
+        loop {
+            let entry_opt = try { scan.next_field()? } catch { std.json.Bad { .. } => break }
+            let .Some(entry) = entry_opt else { break }
+            if (entry.key_str() ?? "") == "agentId" {
+                agent_id_found = true
+                let k = acp_json_kind_or_null(entry.value)
+                if k == .Null {
+                    agent_id_opt = .None
+                } else {
+                    match try entry.value.as_str() {
+                        .Ok(s) => {
+                            let t = s.trim()
+                            agent_id_opt = if t.is_empty() { .None } else { .Some(t.clone()) }
+                        },
+                        .Err(_) => return .Err { message: "agentId must be a string or null", problem_code: .Some("bad_args") },
+                    }
                 }
+                break
             }
-        },
+        }
+    }
+    if !agent_id_found {
+        return .Err { message: "conversations.setSteward requires agentId (string or null)", problem_code: .Some("bad_args") }
     }
 
     let conv_opt = match try domain_conv_load_any(db, cid) {
@@ -5894,27 +5989,38 @@ priv fn domain_conv_handle_set_steward(
     if conv.workspace_task_id.is_some() && agent_id_opt.is_none() {
         return .Err { message: "A task-workspace chat requires an agent.", problem_code: .Some("bad_args") }
     }
-    if conv.is_draft && agent_id_opt.is_none() {
+
+    // Check Global Leader protection unconditionally (including `agentId: null`!).
+    let gl_opt = match try domain_conv_get_global_leader(db) {
+        .Ok(g) => g,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if gl_opt is .Some((gl_cid, _)) {
+        if gl_cid == cid && conv.steward_id != agent_id_opt {
+            return .Err {
+                message: "This chat is the global Leader's door. Choose another door, or end it, before changing who it is with.",
+                problem_code: .Some("global_leader_chat"),
+            }
+        }
+    }
+
+    let pkind = match try domain_conv_project_kind(db, conv.project_id) {
+        .Ok(k) => k ?? "",
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let members = match try domain_conv_participants(db, conv) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let is_single_seat = conv.is_draft || members.len() <= 1u64 || pkind == "agent_home"
+    if agent_id_opt.is_none() && is_single_seat {
         return .Err {
             message: "a bot answers as its one agent; there is nobody else to name",
             problem_code: .Some("steward_required"),
         }
     }
 
-    // Check Global Leader protection.
     if agent_id_opt is .Some(new_aid) {
-        let gl_opt = match try domain_conv_get_global_leader(db) {
-            .Ok(g) => g,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        if gl_opt is .Some((gl_cid, _)) {
-            if gl_cid == cid && conv.steward_id != .Some(new_aid.clone()) {
-                return .Err {
-                    message: "This chat is the global Leader's door. Choose another door, or end it, before changing who it is with.",
-                    problem_code: .Some("global_leader_chat"),
-                }
-            }
-        }
         let ag_opt = match try domain_conv_get_agent(db, new_aid) {
             .Ok(a) => a,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -5924,6 +6030,18 @@ priv fn domain_conv_handle_set_steward(
         }
         if ag.system_role.is_some() {
             return .Err { message: "Choose a regular agent.", problem_code: .Some("unknown_agent") }
+        }
+        // In multi-member groups, steward MUST already be a participant (`steward_not_member`).
+        if !is_single_seat {
+            let is_member = for i in 0..members.len() {
+                if members[i].agent_id == new_aid { break true }
+            } else { false }
+            if !is_member {
+                return .Err {
+                    message: "Choose a member of this conversation.",
+                    problem_code: .Some("steward_not_member"),
+                }
+            }
         }
     }
 
@@ -5954,16 +6072,42 @@ priv fn domain_conv_handle_set_steward(
                 }
                 .Ok(domain_conv_encode_summary(db, fresh)?)
             } else {
-                if agent_id_opt is .Some(new_aid) {
-                    let ins = db.prepare(
-                        "INSERT OR IGNORE INTO participant (conversation_id, agent_id, last_seq, invited_at)
-                         VALUES (?1, ?2, 0, ?3);",
-                    )?
-                    defer ins.finalize_quiet()
-                    ins.bind_text(1, cid)?
-                    ins.bind_text(2, new_aid)?
-                    ins.bind_i64(3, now_ms)?
-                    let _ = ins.step()?
+                if is_single_seat {
+                    if agent_id_opt is .Some(new_aid) {
+                        // Replace the sole seat rather than accumulating a 2nd participant!
+                        let del_p = db.prepare("DELETE FROM participant WHERE conversation_id = ?1;")?
+                        defer del_p.finalize_quiet()
+                        del_p.bind_text(1, cid)?
+                        let _ = del_p.step()?
+                        let ins = db.prepare(
+                            "INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+                             VALUES (?1, ?2, 0, ?3);",
+                        )?
+                        defer ins.finalize_quiet()
+                        ins.bind_text(1, cid)?
+                        ins.bind_text(2, new_aid)?
+                        ins.bind_i64(3, now_ms)?
+                        let _ = ins.step()?
+                        if pkind == "agent_home" && conv.workspace_task_id.is_none() {
+                            if domain_conv_get_agent(db, new_aid)? is .Some(new_ag) {
+                                let (home_pid, home_did) = domain_conv_ensure_agent_home(db, rt.subs.data_dir, new_ag, now_ms)?
+                                let upd_home = db.prepare("UPDATE conversation SET project_id = ?1 WHERE id = ?2;")?
+                                defer upd_home.finalize_quiet()
+                                upd_home.bind_text(1, home_pid)?
+                                upd_home.bind_text(2, cid)?
+                                let _ = upd_home.step()?
+                                let del_cd = db.prepare("DELETE FROM conversation_directory WHERE conversation_id = ?1;")?
+                                defer del_cd.finalize_quiet()
+                                del_cd.bind_text(1, cid)?
+                                let _ = del_cd.step()?
+                                let ins_cd = db.prepare("INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?1, ?2, 0);")?
+                                defer ins_cd.finalize_quiet()
+                                ins_cd.bind_text(1, cid)?
+                                ins_cd.bind_text(2, home_did)?
+                                let _ = ins_cd.step()?
+                            }
+                        }
+                    }
                 }
                 let u = db.prepare("UPDATE conversation SET steward_id = ?1, updated_at = ?2 WHERE id = ?3;")?
                 defer u.finalize_quiet()
@@ -5996,7 +6140,6 @@ priv fn domain_conv_handle_set_steward(
         err => .Err(err),
     }
 
-    let _ = rt
     match tx_res {
         .Ok(summary) => {
             let result_json = "{\"conversation\":$summary}"
@@ -7299,6 +7442,96 @@ test "D19 P1 conversations membership, settings, archiveSettings, naming, replyS
         let .Some(.Ok { result_json: inv_list_j, .. }) = r_inv_list else { assert false; return }
         assert inv_list_j.contains("\"kind\":\"ok\"")
         assert inv_list_j.contains("\"view\":\"commands\"")
+
+        // 5. Security & group/single-seat/Global Leader invariants (regression tests)
+        // Cannot remove last remaining participant (`one_agent`)
+        let r_rm_last = domain_conversations_dispatch(
+            db, mut rt, "conversations", "remove",
+            "{\"conversationId\":\"c-grp\",\"agentId\":\"a1\"}",
+            caller, 1700i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_rm_last), .. }) = r_rm_last else { assert false; return }
+        assert c_rm_last == "one_agent"
+
+        // Cannot clear steward to null on a 1-member persisted chat (`steward_required`)
+        let r_st_null = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSteward",
+            "{\"conversationId\":\"c-solo\",\"agentId\":null}",
+            caller, 1710i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_st_null), .. }) = r_st_null else { assert false; return }
+        assert c_st_null == "steward_required"
+
+        // On 1-member free chat, setSteward replaces sole seat (stays 1 participant, not 2!)
+        let r_st_rep = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSteward",
+            "{\"conversationId\":\"c-solo\",\"agentId\":\"a2\"}",
+            caller, 1720i64,
+        )
+        assert r_st_rep is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM participant WHERE conversation_id = 'c-solo';")? == 1i64
+
+        // On 2-member group, setSteward rejects non-member (`steward_not_member`)
+        db.exec(
+            "INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a3', 'Carol', 'claude', 'm1', 100, 100),
+                      ('a-sys', 'Sys', 'claude', 'm1', 100, 100);
+             UPDATE agent SET system_role = 'helper' WHERE id = 'a-sys';",
+        )?
+        assert domain_conversations_dispatch(db, mut rt, "conversations", "invite", "{\"conversationId\":\"c-grp\",\"agentId\":\"a2\"}", caller, 1730i64) is .Some(.Ok { .. })
+        let r_st_nm = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSteward",
+            "{\"conversationId\":\"c-grp\",\"agentId\":\"a3\"}",
+            caller, 1740i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_st_nm), .. }) = r_st_nm else { assert false; return }
+        assert c_st_nm == "steward_not_member"
+
+        // invite rejects system_role agent
+        let r_inv_sys = domain_conversations_dispatch(
+            db, mut rt, "conversations", "invite",
+            "{\"conversationId\":\"c-grp\",\"agentId\":\"a-sys\"}",
+            caller, 1745i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_inv_sys), .. }) = r_inv_sys else { assert false; return }
+        assert c_inv_sys == "unknown_agent"
+
+        // Global Leader protection: invite, remove, and setSteward(null) ALL refused!
+        let r_gl = domain_conversations_dispatch(
+            db, mut rt, "conversations", "ensureGlobalLeader",
+            "{\"agentId\":\"a1\"}",
+            caller, 1750i64,
+        )
+        let .Some(.Ok { result_json: gl_j, .. }) = r_gl else { assert false; return }
+        let gl_b = domain_conv_str_bytes(gl_j)
+        let gl_c = std.json.Cursor.new(gl_b.view_of())
+        let .Ok(.Some(gl_doc)) = try gl_c.next_doc() else { assert false; return }
+        let .Some(gl_obj) = acp_json_opt_field(gl_doc, "globalLeader") else { assert false; return }
+        let gl_cid = acp_json_opt_str(gl_obj, "conversationId") ?? ""
+        assert !gl_cid.is_empty()
+
+        let r_gl_inv = domain_conversations_dispatch(
+            db, mut rt, "conversations", "invite",
+            "{\"conversationId\":${std.json.encode<str>(gl_cid)},\"agentId\":\"a2\"}",
+            caller, 1760i64,
+        )
+        assert r_gl_inv is .Some(.Err { .. })
+
+        let r_gl_rm = domain_conversations_dispatch(
+            db, mut rt, "conversations", "remove",
+            "{\"conversationId\":${std.json.encode<str>(gl_cid)},\"agentId\":\"a1\"}",
+            caller, 1765i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_gl_rm), .. }) = r_gl_rm else { assert false; return }
+        assert c_gl_rm == "global_leader_chat"
+
+        let r_gl_null = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setSteward",
+            "{\"conversationId\":${std.json.encode<str>(gl_cid)},\"agentId\":null}",
+            caller, 1770i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_gl_null), .. }) = r_gl_null else { assert false; return }
+        assert c_gl_null == "global_leader_chat"
     }
 }
 

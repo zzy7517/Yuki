@@ -1388,7 +1388,54 @@ priv fn dt_encode_run_starts(db: SqliteDb, task_id: str) -> str needs { SqliteFf
     w.finish()
 }
 
-/// Computes `TaskUsageView` JSON matching `packages/client-contracts/src/task-requests.ts`.
+priv fn dt_num_or_zero(raw: Option<str>) -> str {
+    let .Some(s) = raw else { return "0" }
+    let t = s.trim()
+    if t.is_empty() { return "0" }
+    t.clone()
+}
+
+priv fn dt_encode_token_totals(
+    mut out: std.bytes.Bytes,
+    t_in: i64,
+    t_out: i64,
+    t_cr: i64,
+    t_cw: i64,
+    t_reas: Option<i64>,
+    t_tot: i64,
+    t_reqs: i64,
+    t_priced: i64,
+    t_unpriced: i64,
+    cost_text: str,
+) {
+    out.push_str("{\"input\":")
+    out.push_i64(t_in)
+    out.push_str(",\"output\":")
+    out.push_i64(t_out)
+    out.push_str(",\"cacheRead\":")
+    out.push_i64(t_cr)
+    out.push_str(",\"cacheWrite\":")
+    out.push_i64(t_cw)
+    out.push_str(",\"reasoning\":")
+    match t_reas { .Some(v) => out.push_i64(v), .None => out.push_str("null") }
+    out.push_str(",\"total\":")
+    out.push_i64(t_tot)
+    out.push_str(",\"requests\":")
+    out.push_i64(t_reqs)
+    out.push_str(",\"cost\":")
+    if t_priced > 0 {
+        out.push_str(cost_text)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"unpriced\":")
+    out.push_i64(t_unpriced)
+    out.push_byte('}')
+}
+
+/// Computes `TaskUsageView` JSON matching `packages/client-contracts/src/task-requests.ts`
+/// with Postmortem 200 provider-cost priority (explicit `0.0` authoritative over catalog `cost`),
+/// `cost`/`unpriced`, and per-model breakdowns on both runs and top-level `models`.
 pub fn domain_tasks_compute_usage_json(
     db: SqliteDb,
     task_id: str,
@@ -1413,17 +1460,8 @@ pub fn domain_tasks_compute_usage_json(
         task_ids.push(task_id.clone())
     }
 
-    let total_in: i64 = 0
-    let total_out: i64 = 0
-    let total_cr: i64 = 0
-    let total_cw: i64 = 0
-    let total_reas: i64 = 0
-    let has_reas = false
-    let total_tok: i64 = 0
-    let total_reqs: i64 = 0
     let total_runs: i64 = 0
     let runs_without_data: i64 = 0
-
     let run_items: Vec<str> = []
     for ti in 0..task_ids.len() {
         let tid = task_ids[ti]
@@ -1450,7 +1488,20 @@ pub fn domain_tasks_compute_usage_json(
             let us = db.prepare(
                 "SELECT COUNT(*), COALESCE(SUM(input),0), COALESCE(SUM(output),0),
                         COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
-                        SUM(reasoning), COALESCE(SUM(total),0)
+                        SUM(reasoning), COALESCE(SUM(total),0),
+                        SUM(CASE
+                            WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                              OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                            THEN 1 ELSE 0 END),
+                        SUM(CASE
+                            WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                              OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                            THEN 0 ELSE 1 END),
+                        CAST(COALESCE(SUM(CASE
+                            WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
+                            WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
+                            ELSE 0.0
+                        END), 0.0) AS TEXT)
                  FROM usage WHERE task_run_id = ?1;",
             )?
             defer us.finalize_quiet()
@@ -1463,6 +1514,9 @@ pub fn domain_tasks_compute_usage_json(
             let r_reas: Option<i64> = .None
             let r_tot: i64 = 0
             let r_reqs: i64 = 0
+            let r_priced: i64 = 0
+            let r_unpriced: i64 = 0
+            let r_cost_text = "0"
             if us.step()? is .Row {
                 r_reqs = us.column_i64(0)
                 if r_reqs > 0 {
@@ -1473,22 +1527,72 @@ pub fn domain_tasks_compute_usage_json(
                     r_cw = us.column_i64(4)
                     r_reas = us.column_i64_opt(5)?
                     r_tot = us.column_i64(6)
-                    total_in += r_in
-                    total_out += r_out
-                    total_cr += r_cr
-                    total_cw += r_cw
-                    if r_reas is .Some(rv) {
-                        total_reas += rv
-                        has_reas = true
-                    }
-                    total_tok += r_tot
-                    total_reqs += r_reqs
+                    r_priced = us.column_i64(7)
+                    r_unpriced = us.column_i64(8)
+                    r_cost_text = dt_num_or_zero(us.column_text_opt(9)?)
                 }
             }
             if !r_has_data {
                 runs_without_data += 1
             }
-            let rw = std.bytes.Bytes.with_capacity(224)
+
+            // Per-model breakdown for this run (most tokens first).
+            let rmodels = std.bytes.Bytes.with_capacity(128)
+            rmodels.push_byte('[')
+            if r_has_data {
+                let rms = db.prepare(
+                    "SELECT COALESCE(provider, ''), COALESCE(model, ''),
+                            COUNT(*), COALESCE(SUM(input),0), COALESCE(SUM(output),0),
+                            COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
+                            SUM(reasoning), COALESCE(SUM(total),0),
+                            SUM(CASE
+                                WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                                  OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                                THEN 1 ELSE 0 END),
+                            SUM(CASE
+                                WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                                  OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                                THEN 0 ELSE 1 END),
+                            CAST(COALESCE(SUM(CASE
+                                WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
+                                WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
+                                ELSE 0.0
+                            END), 0.0) AS TEXT)
+                     FROM usage
+                     WHERE task_run_id = ?1
+                     GROUP BY COALESCE(provider, ''), COALESCE(model, '')
+                     ORDER BY COALESCE(SUM(total), 0) DESC, COALESCE(provider, '') ASC, COALESCE(model, '') ASC;",
+                )?
+                defer rms.finalize_quiet()
+                rms.bind_text(1, rid)?
+                let rm_idx: u64 = 0
+                while rms.step()? is .Row {
+                    if rm_idx > 0u64 { rmodels.push_byte(',') }
+                    rmodels.push_str("{\"provider\":")
+                    rmodels.push_str(std.json.encode<str>(rms.column_text(0)?))
+                    rmodels.push_str(",\"model\":")
+                    rmodels.push_str(std.json.encode<str>(rms.column_text(1)?))
+                    rmodels.push_str(",\"tokens\":")
+                    dt_encode_token_totals(
+                        mut rmodels,
+                        rms.column_i64(3),
+                        rms.column_i64(4),
+                        rms.column_i64(5),
+                        rms.column_i64(6),
+                        rms.column_i64_opt(7)?,
+                        rms.column_i64(8),
+                        rms.column_i64(2),
+                        rms.column_i64(9),
+                        rms.column_i64(10),
+                        dt_num_or_zero(rms.column_text_opt(11)?),
+                    )
+                    rmodels.push_byte('}')
+                    rm_idx += 1u64
+                }
+            }
+            rmodels.push_byte(']')
+
+            let rw = std.bytes.Bytes.with_capacity(288)
             rw.push_str("{\"runId\":")
             rw.push_str(std.json.encode<str>(rid))
             rw.push_str(",\"taskId\":")
@@ -1505,30 +1609,152 @@ pub fn domain_tasks_compute_usage_json(
             match rfinished { .Some(v) => rw.push_i64(v), .None => rw.push_str("null") }
             rw.push_str(",\"tokens\":")
             if r_has_data {
-                rw.push_str("{\"input\":")
-                rw.push_i64(r_in)
-                rw.push_str(",\"output\":")
-                rw.push_i64(r_out)
-                rw.push_str(",\"cacheRead\":")
-                rw.push_i64(r_cr)
-                rw.push_str(",\"cacheWrite\":")
-                rw.push_i64(r_cw)
-                rw.push_str(",\"reasoning\":")
-                match r_reas { .Some(v) => rw.push_i64(v), .None => rw.push_str("null") }
-                rw.push_str(",\"total\":")
-                rw.push_i64(r_tot)
-                rw.push_str(",\"requests\":")
-                rw.push_i64(r_reqs)
-                rw.push_byte('}')
+                dt_encode_token_totals(
+                    mut rw,
+                    r_in,
+                    r_out,
+                    r_cr,
+                    r_cw,
+                    r_reas,
+                    r_tot,
+                    r_reqs,
+                    r_priced,
+                    r_unpriced,
+                    r_cost_text,
+                )
             } else {
                 rw.push_str("null")
             }
-            rw.push_str(",\"models\":[]}")
+            rw.push_str(",\"models\":")
+            rw.push_bytes(rmodels.view_of())
+            rw.push_byte('}')
             run_items.push(rw.into_str_lossy())
         }
     }
 
-    let out = std.bytes.Bytes.with_capacity(384)
+    // Aggregate totals and per-model breakdown directly in SQLite (PM 200 priority, zero Blood float ops).
+    let cte = if include_subtasks {
+        "WITH RECURSIVE tree(id) AS (
+           SELECT id FROM task WHERE id = ?1
+           UNION
+           SELECT t.id FROM task t JOIN tree ON t.parent_id = tree.id
+         )"
+    } else {
+        "WITH tree(id) AS (SELECT ?1)"
+    }
+
+    let total_reqs: i64 = 0
+    let total_in: i64 = 0
+    let total_out: i64 = 0
+    let total_cr: i64 = 0
+    let total_cw: i64 = 0
+    let total_reas: Option<i64> = .None
+    let total_tok: i64 = 0
+    let total_priced: i64 = 0
+    let total_unpriced: i64 = 0
+    let total_cost_text = "0"
+    {
+        let tot_s = db.prepare(
+            "$cte
+             SELECT COUNT(*), COALESCE(SUM(u.input),0), COALESCE(SUM(u.output),0),
+                    COALESCE(SUM(u.cache_read),0), COALESCE(SUM(u.cache_write),0),
+                    SUM(u.reasoning), COALESCE(SUM(u.total),0),
+                    SUM(CASE
+                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
+                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
+                        THEN 1 ELSE 0 END),
+                    SUM(CASE
+                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
+                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
+                        THEN 0 ELSE 1 END),
+                    CAST(COALESCE(SUM(CASE
+                        WHEN u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308 THEN u.provider_cost
+                        WHEN u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308 THEN u.cost
+                        ELSE 0.0
+                    END), 0.0) AS TEXT)
+             FROM usage u
+             JOIN task_run r ON r.id = u.task_run_id
+             WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL;",
+        )?
+        defer tot_s.finalize_quiet()
+        tot_s.bind_text(1, task_id)?
+        if tot_s.step()? is .Row {
+            total_reqs = tot_s.column_i64(0)
+            if total_reqs > 0 {
+                total_in = tot_s.column_i64(1)
+                total_out = tot_s.column_i64(2)
+                total_cr = tot_s.column_i64(3)
+                total_cw = tot_s.column_i64(4)
+                total_reas = tot_s.column_i64_opt(5)?
+                total_tok = tot_s.column_i64(6)
+                total_priced = tot_s.column_i64(7)
+                total_unpriced = tot_s.column_i64(8)
+                total_cost_text = dt_num_or_zero(tot_s.column_text_opt(9)?)
+            }
+        }
+    }
+
+    let top_models = std.bytes.Bytes.with_capacity(192)
+    top_models.push_byte('[')
+    if total_reqs > 0 {
+        let ms = db.prepare(
+            "$cte
+             SELECT COALESCE(u.provider, ''), COALESCE(u.model, ''),
+                    COUNT(*), COUNT(DISTINCT u.task_run_id),
+                    COALESCE(SUM(u.input),0), COALESCE(SUM(u.output),0),
+                    COALESCE(SUM(u.cache_read),0), COALESCE(SUM(u.cache_write),0),
+                    SUM(u.reasoning), COALESCE(SUM(u.total),0),
+                    SUM(CASE
+                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
+                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
+                        THEN 1 ELSE 0 END),
+                    SUM(CASE
+                        WHEN (u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308)
+                          OR (u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308)
+                        THEN 0 ELSE 1 END),
+                    CAST(COALESCE(SUM(CASE
+                        WHEN u.provider_cost IS NOT NULL AND typeof(u.provider_cost) IN ('integer','real') AND u.provider_cost >= 0 AND u.provider_cost < 1e308 THEN u.provider_cost
+                        WHEN u.price_known = 1 AND u.cost IS NOT NULL AND typeof(u.cost) IN ('integer','real') AND u.cost >= 0 AND u.cost < 1e308 THEN u.cost
+                        ELSE 0.0
+                    END), 0.0) AS TEXT)
+             FROM usage u
+             JOIN task_run r ON r.id = u.task_run_id
+             WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL
+             GROUP BY COALESCE(u.provider, ''), COALESCE(u.model, '')
+             ORDER BY COALESCE(SUM(u.total), 0) DESC, COALESCE(u.provider, '') ASC, COALESCE(u.model, '') ASC;",
+        )?
+        defer ms.finalize_quiet()
+        ms.bind_text(1, task_id)?
+        let mi: u64 = 0
+        while ms.step()? is .Row {
+            if mi > 0u64 { top_models.push_byte(',') }
+            top_models.push_str("{\"provider\":")
+            top_models.push_str(std.json.encode<str>(ms.column_text(0)?))
+            top_models.push_str(",\"model\":")
+            top_models.push_str(std.json.encode<str>(ms.column_text(1)?))
+            top_models.push_str(",\"tokens\":")
+            dt_encode_token_totals(
+                mut top_models,
+                ms.column_i64(4),
+                ms.column_i64(5),
+                ms.column_i64(6),
+                ms.column_i64(7),
+                ms.column_i64_opt(8)?,
+                ms.column_i64(9),
+                ms.column_i64(2),
+                ms.column_i64(10),
+                ms.column_i64(11),
+                dt_num_or_zero(ms.column_text_opt(12)?),
+            )
+            top_models.push_str(",\"runs\":")
+            top_models.push_i64(ms.column_i64(3))
+            top_models.push_str(",\"runsWithoutData\":0}")
+            mi += 1u64
+        }
+    }
+    top_models.push_byte(']')
+
+    let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"taskId\":")
     out.push_str(std.json.encode<str>(task_id))
     out.push_str(",\"includesSubtasks\":")
@@ -1540,21 +1766,19 @@ pub fn domain_tasks_compute_usage_json(
     }
     out.push_str("],\"totals\":{\"tokens\":")
     if total_reqs > 0 {
-        out.push_str("{\"input\":")
-        out.push_i64(total_in)
-        out.push_str(",\"output\":")
-        out.push_i64(total_out)
-        out.push_str(",\"cacheRead\":")
-        out.push_i64(total_cr)
-        out.push_str(",\"cacheWrite\":")
-        out.push_i64(total_cw)
-        out.push_str(",\"reasoning\":")
-        if has_reas { out.push_i64(total_reas) } else { out.push_str("null") }
-        out.push_str(",\"total\":")
-        out.push_i64(total_tok)
-        out.push_str(",\"requests\":")
-        out.push_i64(total_reqs)
-        out.push_byte('}')
+        dt_encode_token_totals(
+            mut out,
+            total_in,
+            total_out,
+            total_cr,
+            total_cw,
+            total_reas,
+            total_tok,
+            total_reqs,
+            total_priced,
+            total_unpriced,
+            total_cost_text,
+        )
     } else {
         out.push_str("null")
     }
@@ -1562,7 +1786,9 @@ pub fn domain_tasks_compute_usage_json(
     out.push_i64(total_runs)
     out.push_str(",\"runsWithoutData\":")
     out.push_i64(runs_without_data)
-    out.push_str("},\"models\":[],\"runs\":[")
+    out.push_str("},\"models\":")
+    out.push_bytes(top_models.view_of())
+    out.push_str(",\"runs\":[")
     for i in 0..run_items.len() {
         if i > 0 { out.push_byte(',') }
         out.push_str(run_items[i])
@@ -5199,7 +5425,17 @@ test "D20 P1 tasks linkPullRequest, skipBugReview, link, usage, attachment, and 
         let .Some(.Ok { result_json: ul_json, .. }) = r_unlink else { assert false; return }
         assert ul_json.contains("\"conversationId\":null")
 
-        // 4. tasks.usage returns TaskUsageView
+        // 4. tasks.usage enforces PM 200 provider_cost priority (incl. 0.0), cost/unpriced, and per-model breakdown
+        db.exec(
+            "INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, cwd, created_at, updated_at)
+               VALUES ('s-t1', 'a1', NULL, 'p1', 'claude', '/tmp/wt-t1', 100, 100);
+             INSERT INTO task_run (id, task_id, session_id, status, created_at, started_at)
+               VALUES ('run-1', 't1', 's-t1', 'completed', 200, 200);
+             INSERT INTO usage (at, session_id, agent_id, task_run_id, provider, model, input, output, cache_read, cache_write, total, cost, provider_cost, price_known, status)
+               VALUES (210, 's-t1', 'a1', 'run-1', 'anthropic', 'claude-sonnet', 100, 50, 0, 0, 150, 9.99, 1.25, 1, 'ok'),
+                      (220, 's-t1', 'a1', 'run-1', 'anthropic', 'claude-sonnet', 200, 100, 0, 0, 300, 5.0, 0.0, 1, 'ok'),
+                      (230, 's-t1', 'a1', 'run-1', 'openai', 'gpt-5', 40, 20, 0, 0, 60, 10.0, NULL, 0, 'ok');",
+        )?
         let r_usage = domain_tasks_dispatch(
             db, mut rt, "tasks", "usage",
             "{\"taskId\":\"t1\",\"includeSubtasks\":true}",
@@ -5208,6 +5444,11 @@ test "D20 P1 tasks linkPullRequest, skipBugReview, link, usage, attachment, and 
         let .Some(.Ok { result_json: u_json, .. }) = r_usage else { assert false; return }
         assert u_json.contains("\"taskId\":\"t1\"")
         assert u_json.contains("\"includesSubtasks\":true")
+        assert u_json.contains("\"cost\":1.25")
+        assert u_json.contains("\"unpriced\":1")
+        assert u_json.contains("\"model\":\"claude-sonnet\"")
+        assert u_json.contains("\"model\":\"gpt-5\"")
+        assert !u_json.contains("\"models\":[]")
 
         // 5. tasks.attach -> tasks.attachment reads back base64 payload
         let r_att_up = domain_tasks_dispatch(

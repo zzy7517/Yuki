@@ -128,16 +128,68 @@ priv fn ch_replace_all(haystack: str, needle: str, replacement: str) -> str {
     out.into_str_lossy()
 }
 
-/// Scrubs any secret token or app key from error strings before projecting `ChannelView`.
+priv fn ch_hex_char(nibble: u8, upper: bool) -> u8 {
+    if nibble < 10u8 {
+        '0' + nibble
+    } else if upper {
+        'A' + (nibble - 10u8)
+    } else {
+        'a' + (nibble - 10u8)
+    }
+}
+
+priv fn ch_is_uri_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '!'
+        || b == '~'
+        || b == '*'
+        || b == '\''
+        || b == '('
+        || b == ')'
+}
+
+/// Percent-encodes a secret matching JavaScript `encodeURIComponent` (upper or lower hex).
+priv fn ch_url_encode_component(raw: str, upper: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if ch_is_uri_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(ch_hex_char((b >> 4u8) & 0x0Fu8, upper))
+            out.push_byte(ch_hex_char(b & 0x0Fu8, upper))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ch_scrub_one_secret(msg: str, secret: str) -> str {
+    if secret.is_empty() {
+        return msg.clone()
+    }
+    let s1 = ch_replace_all(msg, secret, "[redacted]")
+    let enc_up = ch_url_encode_component(secret, true)
+    let s2 = if enc_up != secret { ch_replace_all(s1, enc_up, "[redacted]") } else { s1 }
+    let enc_lo = ch_url_encode_component(secret, false)
+    if enc_lo != secret && enc_lo != enc_up {
+        ch_replace_all(s2, enc_lo, "[redacted]")
+    } else {
+        s2
+    }
+}
+
+/// Scrubs literal and URL-encoded forms of `token` and `app_key` from error strings before projecting `ChannelView`.
 priv fn ch_scrub_secret(msg_opt: Option<str>, token: str, app_key: Option<str>) -> Option<str> {
     let .Some(msg) = msg_opt else { return .None }
-    let scrubbed = if !token.is_empty() {
-        ch_replace_all(msg, token, "[redacted]")
-    } else {
-        msg.clone()
-    }
+    let scrubbed = ch_scrub_one_secret(msg, token)
     let scrubbed2 = match app_key {
-        .Some(ak) if !ak.is_empty() => ch_replace_all(scrubbed, ak, "[redacted]"),
+        .Some(ak) if !ak.is_empty() => ch_scrub_one_secret(scrubbed, ak),
         _ => scrubbed,
     }
     .Some(scrubbed2)
@@ -1428,6 +1480,26 @@ test "D24 channels CRUD, secret redaction, atomic confirmPair/rejectPair, and st
         let .Some(.Ok { result_json: upd_json, .. }) = r_upd else { assert false; return }
         assert upd_json.contains("\"name\":\"RenamedBot\"")
         assert upd_json.contains("\"mirror\":false")
+
+        // Verify URL-encoded token forms (e.g. Telegram `123456:ABC-DEF` -> `123456%3AABC-DEF` / `%3a`) are scrubbed!
+        let r_tg = domain_channels_dispatch(
+            db, mut rt, "channels", "add",
+            "{\"platform\":\"telegram\",\"name\":\"TgBot\",\"token\":\"123456:ABC-DEF\",\"allowedSenders\":[\"u1\"],\"conversationId\":\"c1\",\"enabled\":true}",
+            caller, 3450i64,
+        )
+        assert r_tg is .Some(.Ok { .. })
+        let tg_id = db.query_text("SELECT id FROM channel WHERE platform = 'telegram' LIMIT 1;")?
+        let tg_err = db.prepare(
+            "UPDATE channel SET last_error = 'GET https://api.telegram.org/bot123456%3AABC-DEF/getUpdates failed', reply_error = 'retry 123456%3aABC-DEF' WHERE id = ?1;",
+        )?
+        defer tg_err.finalize_quiet()
+        tg_err.bind_text(1, tg_id)?
+        let _ = tg_err.step()?
+        let .Some(snap_tg) = domain_channels_project_state(db, rt, "channels", false, 3500i64) else { assert false; return }
+        assert !snap_tg.sections[0].json.contains("123456:ABC-DEF")
+        assert !snap_tg.sections[0].json.contains("123456%3AABC-DEF")
+        assert !snap_tg.sections[0].json.contains("123456%3aABC-DEF")
+        assert snap_tg.sections[0].json.contains("[redacted]")
 
         let r_rem = domain_channels_dispatch(
             db, mut rt, "channels", "remove",

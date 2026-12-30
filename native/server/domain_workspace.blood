@@ -5134,8 +5134,24 @@ priv fn dws_read_git_head_sha(path: str) -> Option<str> needs { std.sys.Env, std
     }
 }
 
+priv fn dws_is_safe_git_ref_arg(s: str) -> bool {
+    if s.is_empty() || s.byte(0) == '-' {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    true
+}
+
 priv fn dws_read_git_remote_info(path: str, remote_name: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
-    match try ws_git_run(path, ["remote", "get-url", remote_name.clone()], DWS_GIT_TIMEOUT_MS) {
+    if !dws_is_safe_git_ref_arg(remote_name) {
+        return .None
+    }
+    match try ws_git_run(path, ["remote", "get-url", "--", remote_name.clone()], DWS_GIT_TIMEOUT_MS) {
         .Ok(r) if r.ok => dws_extract_repo_from_remote(r.stdout.into_str_lossy()),
         _ => .None,
     }
@@ -5239,8 +5255,8 @@ priv fn dws_handle_pull_request_details(
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
     let branch = (acp_json_opt_str(doc, "branch") ?? "").trim()
-    if branch.is_empty() {
-        return .Err { message: "taskWorkspace.pullRequestDetails requires branch", problem_code: .Some("bad_args") }
+    if !dws_is_safe_git_ref_arg(branch) {
+        return .Err { message: "taskWorkspace.pullRequestDetails requires a valid branch", problem_code: .Some("bad_args") }
     }
     if !where.is_git {
         return .Ok { result_json: "{\"details\":null,\"error\":\"branch_changed\"}", events: [] }
@@ -5436,7 +5452,31 @@ priv fn dws_observe_delivery(
     })
 }
 
+priv fn dws_delivery_allowed_actions(obs: DwsDeliveryObs) -> Vec<str> {
+    let is_checking = match obs.grant_phase {
+        .Some(p) => p == "checking",
+        .None => false,
+    }
+    if is_checking {
+        return ["pause"]
+    }
+    if obs.dirty {
+        return []
+    }
+    match obs.pr {
+        .Some(pr) => {
+            if pr.state == "open" || pr.state == "draft" {
+                ["push", "start"]
+            } else {
+                []
+            }
+        },
+        .None => ["create", "draft"],
+    }
+}
+
 priv fn dws_encode_delivery_view(obs: DwsDeliveryObs) -> str {
+    let allowed = dws_delivery_allowed_actions(obs)
     let w = std.json.Writer.with_capacity(384)
     w.begin_object()
     if !obs.repo.is_empty() {
@@ -5457,7 +5497,7 @@ priv fn dws_encode_delivery_view(obs: DwsDeliveryObs) -> str {
         w.field_str("base", obs.base)
         w.key("actions")
         w.begin_array()
-        w.str("pause")
+        for i in 0..allowed.len() { w.str(allowed[i]) }
         w.end_array()
         let ph = match obs.grant_step {
             .Some(st) => dws_delivery_step_phase(st),
@@ -5474,20 +5514,7 @@ priv fn dws_encode_delivery_view(obs: DwsDeliveryObs) -> str {
         w.field_str("base", obs.base)
         w.key("actions")
         w.begin_array()
-        if !obs.dirty {
-            match obs.pr {
-                .Some(pr) => {
-                    if pr.state == "open" || pr.state == "draft" {
-                        w.str("push")
-                        w.str("start")
-                    }
-                },
-                .None => {
-                    w.str("create")
-                    w.str("draft")
-                },
-            }
-        }
+        for i in 0..allowed.len() { w.str(allowed[i]) }
         w.end_array()
         if obs.dirty {
             w.field_str("reason", "dirty")
@@ -5516,8 +5543,8 @@ priv fn dws_handle_delivery(
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
     let branch = (acp_json_opt_str(doc, "branch") ?? "").trim()
-    if branch.is_empty() {
-        return .Err { message: "taskWorkspace.delivery requires branch", problem_code: .Some("bad_args") }
+    if !dws_is_safe_git_ref_arg(branch) {
+        return .Err { message: "taskWorkspace.delivery requires a valid branch", problem_code: .Some("bad_args") }
     }
     let obs = match dws_observe_delivery(db, where, branch) {
         .Ok(o) => o,
@@ -5544,8 +5571,8 @@ priv fn dws_handle_request_delivery(
     }
     let token = (acp_json_opt_str(doc, "token") ?? "").trim()
     let branch = (acp_json_opt_str(doc, "branch") ?? "").trim()
-    if token.is_empty() || branch.is_empty() {
-        return .Err { message: "taskWorkspace.requestDelivery requires branch and token", problem_code: .Some("bad_args") }
+    if token.is_empty() || !dws_is_safe_git_ref_arg(branch) {
+        return .Err { message: "taskWorkspace.requestDelivery requires valid branch and token", problem_code: .Some("bad_args") }
     }
     let where = match domain_workspace_where(db, rt, doc) {
         .Ok(w) => w,
@@ -5562,6 +5589,18 @@ priv fn dws_handle_request_delivery(
     }
     let expected_token = if is_checking { obs.grant_id ?? obs.token } else { obs.token }
     if token != expected_token {
+        return .Err {
+            message: "PR or workspace changed. Refresh before continuing.",
+            problem_code: .Some("stale_delivery"),
+        }
+    }
+
+    // Strictly enforce that requested `action` is permitted by the current observed `view.actions`!
+    let allowed = dws_delivery_allowed_actions(obs)
+    let action_permitted = for i in 0..allowed.len() {
+        if allowed[i] == action { break true }
+    } else { false }
+    if !action_permitted {
         return .Err {
             message: "PR or workspace changed. Refresh before continuing.",
             problem_code: .Some("stale_delivery"),
@@ -6251,6 +6290,72 @@ test "D15 P1 taskWorkspace pullRequest, pullRequestDetails, delivery, and reques
         )
         let .Some(.Ok { result_json: pause_json, .. }) = r_pause else { assert false; return }
         assert pause_json.contains("\"phase\":\"paused\"")
+
+        // 5. Security & action-set enforcement regressions:
+        // (a) Leading '-' branch rejected (`bad_args`)
+        let r_dash_br = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "delivery",
+            "{\"taskId\":\"t1\",\"branch\":\"--upload-pack=evil\"}",
+            caller, 1400i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_db), .. }) = r_dash_br else { assert false; return }
+        assert c_db == "bad_args"
+
+        // (b) Re-enter checking state, then attempt `push` while `actions == ["pause"]` -> MUST refuse `stale_delivery`!
+        let r_del2 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "delivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\"}",
+            caller, 1410i64,
+        )
+        let .Some(.Ok { result_json: del2_j, .. }) = r_del2 else { assert false; return }
+        let d2b = dws_str_bytes(del2_j)
+        let d2c = std.json.Cursor.new(d2b.view_of())
+        let .Ok(.Some(d2doc)) = try d2c.next_doc() else { assert false; return }
+        let tok2 = acp_json_opt_str(d2doc, "token") ?? ""
+        let r_req2 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"push\",\"token\":${std.json.encode<str>(tok2)}}",
+            caller, 1420i64,
+        )
+        let .Some(.Ok { result_json: req2_j, .. }) = r_req2 else { assert false; return }
+        let r2b = dws_str_bytes(req2_j)
+        let r2c = std.json.Cursor.new(r2b.view_of())
+        let .Ok(.Some(r2doc)) = try r2c.next_doc() else { assert false; return }
+        let gtok2 = acp_json_opt_str(r2doc, "token") ?? ""
+
+        let r_overwrite = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"push\",\"token\":${std.json.encode<str>(gtok2)}}",
+            caller, 1430i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_ow), .. }) = r_overwrite else { assert false; return }
+        assert c_ow == "stale_delivery"
+
+        // (c) Merged PR (`actions == []`) refuses `push` with valid observed token (`stale_delivery`)!
+        let _ = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"pause\",\"token\":${std.json.encode<str>(gtok2)}}",
+            caller, 1440i64,
+        )
+        db.exec("UPDATE open_pull_request SET state = 'MERGED' WHERE id = 'acme/demo#17';")?
+        let r_del_m = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "delivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\"}",
+            caller, 1450i64,
+        )
+        let .Some(.Ok { result_json: delm_j, .. }) = r_del_m else { assert false; return }
+        assert delm_j.contains("\"actions\":[]")
+        let dmb = dws_str_bytes(delm_j)
+        let dmc = std.json.Cursor.new(dmb.view_of())
+        let .Ok(.Some(dmdoc)) = try dmc.next_doc() else { assert false; return }
+        let tokm = acp_json_opt_str(dmdoc, "token") ?? ""
+        let r_push_merged = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"push\",\"token\":${std.json.encode<str>(tokm)}}",
+            caller, 1460i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_pm), .. }) = r_push_merged else { assert false; return }
+        assert c_pm == "stale_delivery"
     }
 }
 

@@ -21,6 +21,8 @@ namespace yuki_server
 
 priv const DOMAIN_SESSION_TRANSCRIPT_WINDOW: i64 = 200
 priv const DOMAIN_SESSION_INLINE_IMAGE_CHARS: u64 = 200_000
+priv const DOMAIN_SESSION_VOYAGE_MAX_ENTRIES: i64 = 10_000
+priv const DOMAIN_SESSION_VOYAGE_MAX_BYTES: u64 = 16_777_216
 
 // ============================================================================
 // Standard Module Export Interface (Wave 11B)
@@ -2106,63 +2108,78 @@ priv fn domain_sess_handle_fork(
         aw.end_array()
         let agents_json = aw.finish()
 
-        db.exec("INSERT INTO _conv_id_seq DEFAULT VALUES;")?
-        let seq = db.query_i64("SELECT last_insert_rowid();")?
-        let child_id = "conv-fork-$now_ms-$seq"
+        db.exec("BEGIN IMMEDIATE;")?
+        let inner: Result<str, ServerError> = try {
+            db.exec("INSERT INTO _conv_id_seq DEFAULT VALUES;")?
+            let seq = db.query_i64("SELECT last_insert_rowid();")?
+            let child_id = "conv-fork-$now_ms-$seq"
 
-        let eff_scope = if ctx.workspace_task_id.is_some() { "free" } else { ctx.conv_scope }
-        let eff_direct: Option<str> = if ctx.workspace_task_id.is_none() && eff_scope == "project" {
-            .Some(ctx.rec.agent_id.clone())
-        } else {
-            .None
-        }
-        let name_src = if name.is_empty() { "agent" } else { "user" }
-        let ins = db.prepare(
-            "INSERT INTO _conv_drafts (
-                id, project_id, name, name_source, scope, steward_id, direct_agent_id,
-                own_context, workspace_task_id, workspace_directory_id,
-                directory_ids_json, agent_ids_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?12);",
-        )?
-        defer ins.finalize_quiet()
-        ins.bind_text(1, child_id)?
-        ins.bind_text(2, ctx.project_id)?
-        ins.bind_text(3, name)?
-        ins.bind_text(4, name_src)?
-        ins.bind_text(5, eff_scope)?
-        ins.bind_text(6, ctx.rec.agent_id)?
-        match eff_direct {
-            .Some(da) => ins.bind_text(7, da)?,
-            .None => ins.bind_null(7)?,
-        }
-        match ctx.workspace_task_id {
-            .Some(wt) => ins.bind_text(8, wt)?,
-            .None => ins.bind_null(8)?,
-        }
-        match ctx.workspace_directory_id {
-            .Some(wd) => ins.bind_text(9, wd)?,
-            .None => ins.bind_null(9)?,
-        }
-        ins.bind_text(10, dirs_json)?
-        ins.bind_text(11, agents_json)?
-        ins.bind_i64(12, now_ms)?
-        let _ = ins.step()?
+            let eff_scope = if ctx.workspace_task_id.is_some() { "free" } else { ctx.conv_scope }
+            let eff_direct: Option<str> = if ctx.workspace_task_id.is_none() && eff_scope == "project" {
+                .Some(ctx.rec.agent_id.clone())
+            } else {
+                .None
+            }
+            let name_src = if name.is_empty() { "agent" } else { "user" }
+            let ins = db.prepare(
+                "INSERT INTO _conv_drafts (
+                    id, project_id, name, name_source, scope, steward_id, direct_agent_id,
+                    own_context, workspace_task_id, workspace_directory_id,
+                    directory_ids_json, agent_ids_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?12);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, child_id)?
+            ins.bind_text(2, ctx.project_id)?
+            ins.bind_text(3, name)?
+            ins.bind_text(4, name_src)?
+            ins.bind_text(5, eff_scope)?
+            ins.bind_text(6, ctx.rec.agent_id)?
+            match eff_direct {
+                .Some(da) => ins.bind_text(7, da)?,
+                .None => ins.bind_null(7)?,
+            }
+            match ctx.workspace_task_id {
+                .Some(wt) => ins.bind_text(8, wt)?,
+                .None => ins.bind_null(8)?,
+            }
+            match ctx.workspace_directory_id {
+                .Some(wd) => ins.bind_text(9, wd)?,
+                .None => ins.bind_null(9)?,
+            }
+            ins.bind_text(10, dirs_json)?
+            ins.bind_text(11, agents_json)?
+            ins.bind_i64(12, now_ms)?
+            let _ = ins.step()?
 
-        let fm = db.prepare(
-            "INSERT INTO _conv_fork_meta (conversation_id, source_session_id, fork_from, fork_through, cwd)
-             VALUES (?1, ?2, ?3, ?4, ?5);",
-        )?
-        defer fm.finalize_quiet()
-        fm.bind_text(1, child_id)?
-        fm.bind_text(2, ctx.rec.id)?
-        fm.bind_text(3, native_id)?
-        match fork_through {
-            .Some(ft) => fm.bind_text(4, ft)?,
-            .None => fm.bind_null(4)?,
+            let fm = db.prepare(
+                "INSERT INTO _conv_fork_meta (conversation_id, source_session_id, fork_from, fork_through, cwd)
+                 VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?
+            defer fm.finalize_quiet()
+            fm.bind_text(1, child_id)?
+            fm.bind_text(2, ctx.rec.id)?
+            fm.bind_text(3, native_id)?
+            match fork_through {
+                .Some(ft) => fm.bind_text(4, ft)?,
+                .None => fm.bind_null(4)?,
+            }
+            fm.bind_text(5, ctx.rec.cwd)?
+            let _ = fm.step()?
+            .Ok(child_id)
+        } catch {
+            err => .Err(err),
         }
-        fm.bind_text(5, ctx.rec.cwd)?
-        let _ = fm.step()?
-        .Ok(child_id)
+        match move inner {
+            .Ok(cid) => {
+                db.exec("COMMIT;")?
+                .Ok(cid)
+            },
+            .Err(err) => {
+                db.exec("ROLLBACK;") ?? ()
+                fail err.clone()
+            },
+        }
     } catch {
         err => .Err(err),
     }
@@ -2208,25 +2225,32 @@ priv fn domain_sess_handle_export_voyage(
         }
     }
 
-    // Collect persisted session entries and redact secrets via `mem_redact_secrets` (PM 142/150/157).
-    let entries_res: Result<Vec<(i64, str, str)>, ServerError> = try {
+    // Collect bounded persisted session entries and redact secrets via `mem_redact_secrets` (PM 142/150/157).
+    let entries_res: Result<(Vec<(i64, str, str)>, bool), ServerError> = try {
         let stmt = db.prepare(
-            "SELECT seq, COALESCE(entry_id, ''), message FROM session_entry WHERE session_id = ?1 ORDER BY seq ASC;",
+            "SELECT seq, COALESCE(entry_id, ''), message FROM session_entry
+             WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?2;",
         )?
         defer stmt.finalize_quiet()
         stmt.bind_text(1, ctx.rec.id)?
+        stmt.bind_i64(2, DOMAIN_SESSION_VOYAGE_MAX_ENTRIES + 1i64)?
         let out: Vec<(i64, str, str)> = []
+        let has_more = false
         while stmt.step()? is .Row {
+            if out.len().to_i64() >= DOMAIN_SESSION_VOYAGE_MAX_ENTRIES {
+                has_more = true
+                break
+            }
             let seq = stmt.column_i64(0)
             let entry_id = stmt.column_text(1)?
             let message = stmt.column_text(2)?
             out.push((seq, entry_id, message))
         }
-        .Ok(out)
+        .Ok((out, has_more))
     } catch {
         err => .Err(err),
     }
-    let entries = match entries_res {
+    let (entries, hit_entry_cap) = match entries_res {
         .Ok(e) => e,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
@@ -2256,6 +2280,8 @@ priv fn domain_sess_handle_export_voyage(
     content.push_str(hw.finish())
     content.push_byte('\n')
 
+    let written_count: i64 = 0
+    let truncated = hit_entry_cap
     for i in 0..entries.len() {
         let (seq, entry_id, message) = entries[i]
         let red = mem_redact_secrets(message)
@@ -2267,11 +2293,21 @@ priv fn domain_sess_handle_export_voyage(
         rw.field_str("message", red.text)
         rw.field_bool("redacted", red.redacted)
         rw.end_object()
-        content.push_str(rw.finish())
+        let line = rw.finish()
+        if content.len() + line.len() + 64u64 > DOMAIN_SESSION_VOYAGE_MAX_BYTES {
+            truncated = true
+            break
+        }
+        content.push_str(line)
         content.push_byte('\n')
+        written_count += 1
     }
 
-    content.push_str("{\"type\":\"footer\",\"reason\":\"snapshot\"}\n")
+    if truncated {
+        content.push_str("{\"type\":\"footer\",\"reason\":\"snapshot\",\"truncated\":true}\n")
+    } else {
+        content.push_str("{\"type\":\"footer\",\"reason\":\"snapshot\"}\n")
+    }
 
     if (try std.sys.Fs.make_dir_all(capture_dir)) is .Err(ioe) {
         return .Err { message: "failed to create voyage capture dir: ${ioe.kind.message()}", problem_code: .Some("io_error") }
@@ -2283,7 +2319,7 @@ priv fn domain_sess_handle_export_voyage(
     let w = std.json.Writer.with_capacity(128 + out_path.len())
     w.begin_object()
     w.field_str("path", out_path)
-    w.field_i64("count", entries.len().to_i64())
+    w.field_i64("count", written_count)
     w.end_object()
     .Ok { result_json: w.finish(), events: [] }
 }
@@ -2504,6 +2540,9 @@ test "D13 P1 sessions nativeActions, fork, exportVoyage redaction, and structure
         assert fork_json.contains("\"name\":\"Forked Branch\"")
         assert fork_json.contains("\"draft\":true")
         assert fork_json.contains("\"conversationId\":\"conv-fork-")
+        // Verify both _conv_drafts and _conv_fork_meta rows committed atomically
+        assert db.query_i64("SELECT COUNT(*) FROM _conv_drafts WHERE id LIKE 'conv-fork-%';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM _conv_fork_meta WHERE source_session_id = 's1';")? == 1i64
 
         // 3. exportVoyage requires confirmed=true, writes secret-redacted JSONL
         let r_unconf = domain_sessions_dispatch(
