@@ -1,0 +1,721 @@
+namespace yuki_server
+
+// ============================================================================
+// W13-02 Unit & Process-Level Tests (`adapter_bundle.blood`)
+//
+// Temp dirs only; NEVER touches ~/.yuki; NO global node/npm/Adapter on PATH.
+// ============================================================================
+
+priv fn abt_write_exec(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path) ?? ()
+    let os_p = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_p, .CreateNew, 493u32)? // 0o755
+    defer std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
+}
+
+priv fn abt_make_profile_home(data_dir: str, runtime: str, profile_id: str) -> str needs { std.sys.Fs } {
+    let base = std.path.join(data_dir, "agent-profiles")
+    std.sys.Fs.create_dir_mode(base, 448u32) ?? ()
+    let rt_dir = std.path.join(base, runtime)
+    std.sys.Fs.create_dir_mode(rt_dir, 448u32) ?? ()
+    let prof_dir = std.path.join(rt_dir, profile_id)
+    std.sys.Fs.create_dir_mode(prof_dir, 448u32) ?? ()
+    let home_dir = std.path.join(prof_dir, "home")
+    std.sys.Fs.create_dir_mode(home_dir, 448u32) ?? ()
+    home_dir
+}
+
+priv fn abt_make_fake_node(path: str, version_str: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Minimal POSIX shell stand-in for bundled node binary (zero global node required!).
+    // On `--version`, prints version_str; otherwise executes the first script argument via /bin/sh.
+    let script = "#!/bin/sh\nif [ \"$$1\" = \"--version\" ]; then\n  printf '%s\\n' '$version_str'\n  exit 0\nfi\nexec /bin/sh \"$$@\"\n"
+    abt_write_exec(path, script)?
+}
+
+priv fn abt_make_acp_adapter_script(reply_text: str, crash_on_prompt: bool) -> str {
+    if crash_on_prompt {
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *'\"initialize\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}' ;;\n    *'\"session/new\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"bundled-crash-1\"}}' ;;\n    *'\"session/prompt\"'*) exit 42 ;;\n  esac\ndone\n"
+    } else {
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *'\"initialize\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}' ;;\n    *'\"session/new\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"bundled-nat-1\"}}' ;;\n    *'\"session/prompt\"'*)\n      printf '%s\\n' \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"method\\\":\\\"session/update\\\",\\\"params\\\":{\\\"sessionId\\\":\\\"bundled-nat-1\\\",\\\"update\\\":{\\\"sessionUpdate\\\":\\\"agent_message_chunk\\\",\\\"content\\\":{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"$reply_text:home=$${CODEX_HOME:-none}:key=$${OPENAI_API_KEY:-none}:ld=$${LD_PRELOAD:-none}\\\"}}}}\"\n      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}'\n      ;;\n  esac\ndone\n"
+    }
+}
+
+priv fn abt_manifest_json(
+    runtime: str,
+    pkg: str,
+    version: str,
+    commit: str,
+    entry_rel: str,
+    artifact_sha: str,
+) -> str {
+    let lock_sha = host_sha256_str("pnpm-lock-v9-$runtime-$version")
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_u64("schemaVersion", 1)
+    w.field_str("runtime", runtime)
+    w.field_str("packageName", pkg)
+    w.field_str("version", version)
+    w.field_str("upstreamCommit", commit)
+    w.field_str("lockfileSha256", lock_sha)
+    w.field_str("entrypoint", entry_rel)
+    w.field_str("artifactSha256", artifact_sha)
+    w.field_str("license", "Apache-2.0")
+    w.field_str("attribution", "LodyAI ($pkg) + Lody acp-extension-core 0.4.0 (MIT)")
+    w.field_u64("minNodeMajor", 20)
+    w.end_object()
+    w.finish()
+}
+
+priv fn abt_base_req(
+    runtime: str,
+    cwd: str,
+    data_dir: str,
+    move deployment: AdapterDeploymentTarget,
+) -> AdapterLaunchRequest {
+    AdapterLaunchRequest {
+        machine_id: "primary",
+        platform: server_platform(),
+        arch: broker_arch_str(),
+        runtime_id: runtime.clone(),
+        launch_kind: .Chat,
+        role: .Standard,
+        session_id: "sess-w13-02",
+        data_dir: data_dir.clone(),
+        profile_id: .None,
+        profile_home_override: .None,
+        cwd: cwd.clone(),
+        additional_dirs: [],
+        model: .None,
+        effort: .None,
+        system_prompt: .None,
+        tools: [],
+        explicit_command: .None,
+        explicit_args: [],
+        vendor_cli_path: .None,
+        blood_server_bin: .None,
+        resume_native_id: .None,
+        inherited_env: ["PATH=/nonexistent/no-global-node"],
+        deployment,
+        verify_node_version: true,
+        allow_leader_asks: false,
+        leader_verified_override: false,
+    }
+}
+
+test "W13-02 catalog maps all 17 built-in runtimes and custom acp.<slug> with zero OAR" {
+    let all = adapter_catalog_all()
+    assert all.len() == 17
+    assert all[0].id == "claude" && all[0].transport == .BundledLodyAdapter && all[0].can_lead && all[0].lody_extensions
+    assert all[1].id == "codex" && all[1].transport == .BundledLodyAdapter && all[1].can_lead && all[1].lody_extensions
+    assert all[2].id == "opencode" && all[2].transport == .NativeAcpDirect && !all[2].lody_extensions
+    assert all[3].id == "pi" && all[3].transport == .Unsupported && all[3].unsupported_reason.is_some()
+    assert all[4].id == "antigravity" && all[4].transport == .NativeAcpDirect && all[4].can_lead
+    assert all[5].id == "grok" && all[5].transport == .NativeAcpDirect
+    assert all[8].id == "vibe" && all[8].transport == .NativeAcpDirect
+    assert all[10].id == "codebuddy" && all[10].transport == .NativeAcpDirect
+    assert all[11].id == "devin" && all[11].transport == .NativeAcpDirect
+    assert all[14].id == "kimi" && all[14].transport == .NativeAcpDirect
+
+    // Every Unsupported runtime MUST explain why.
+    for i in 0..all.len() {
+        if all[i].transport == .Unsupported {
+            assert all[i].unsupported_reason.is_some()
+        }
+    }
+
+    let .Some(custom) = adapter_catalog_lookup("acp.my-custom-agent") else { assert false; return }
+    assert custom.transport == .CustomAcp
+    assert !custom.can_lead
+    assert adapter_catalog_lookup("acp").is_some()
+    assert adapter_catalog_lookup("not-a-runtime").is_none()
+}
+
+test "W13-02 manifest validation rejects wrong digest, wrong version, symlink, missing license, and credential leak" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-02-man")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let bundle_dir = std.path.join(root, "bundle")
+        let codex_dir = std.path.join(bundle_dir, "codex")
+        let node_dir = std.path.join(bundle_dir, "node/bin")
+        std.sys.Fs.make_dir_all(codex_dir)?
+        std.sys.Fs.make_dir_all(node_dir)?
+        abt_make_fake_node(std.path.join(node_dir, "node"), "v24.22.3")?
+
+        let entry_content = abt_make_acp_adapter_script("ok", false)
+        let entry_path = std.path.join(codex_dir, "index.js")
+        std.sys.write_text(entry_path, entry_content)?
+        let good_sha = host_sha256_str(entry_content)
+        let good_manifest = abt_manifest_json(
+            "codex", ADAPTER_CODEX_PACKAGE, ADAPTER_CODEX_VERSION, ADAPTER_CODEX_COMMIT, "index.js", good_sha,
+        )
+        std.sys.write_text(std.path.join(codex_dir, "manifest.json"), good_manifest)?
+
+        // 1. Valid bundle succeeds.
+        let ok_res = adapter_locate_bundle(
+            "codex",
+            .ExplicitBundleDir { bundle_dir: bundle_dir.clone(), node_bin: .None, blood_server_bin: .None },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            true,
+        )
+        assert ok_res is .Ok(.BundledReady { .. })
+
+        // 2. Tamper 1 byte of entrypoint -> DigestMismatch!
+        std.sys.write_text(entry_path, "$entry_content\n// tampered")?
+        let bad_sha = adapter_locate_bundle(
+            "codex",
+            .ExplicitBundleDir { bundle_dir: bundle_dir.clone(), node_bin: .None, blood_server_bin: .None },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            true,
+        )
+        assert bad_sha is .Err(.DigestMismatch { .. })
+        std.sys.write_text(entry_path, entry_content)?
+
+        // 3. Wrong version in manifest -> VersionMismatch!
+        let bad_ver = abt_manifest_json(
+            "codex", ADAPTER_CODEX_PACKAGE, "0.9.9", ADAPTER_CODEX_COMMIT, "index.js", good_sha,
+        )
+        assert adapter_parse_manifest_json(bad_ver, "codex", .Some(ADAPTER_CODEX_VERSION), .Some(ADAPTER_CODEX_COMMIT))
+            is .Err(.VersionMismatch { .. })
+
+        // 4. Credential literal or apiKey field in manifest -> CredentialLeakBlocked!
+        let leak_manifest = "{\"schemaVersion\":1,\"runtime\":\"codex\",\"apiKey\":\"sk-proj-leaked\"}"
+        assert adapter_parse_manifest_json(leak_manifest, "codex", .None, .None)
+            is .Err(.CredentialLeakBlocked { .. })
+
+        // 5. Symlink entrypoint -> SymlinkBlocked!
+        let outside = std.path.join(root, "outside.js")
+        std.sys.write_text(outside, entry_content)?
+        std.sys.Fs.remove(entry_path)?
+        std.sys.Fs.symlink(outside, entry_path)?
+        let sym_res = adapter_locate_bundle(
+            "codex",
+            .ExplicitBundleDir { bundle_dir: bundle_dir.clone(), node_bin: .None, blood_server_bin: .None },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            true,
+        )
+        assert sym_res is .Err(.SymlinkBlocked { .. })
+
+        // 6. Incompatible JS runtime major version (< 20) -> IncompatibleJsRuntime!
+        std.sys.Fs.remove(entry_path)?
+        std.sys.write_text(entry_path, entry_content)?
+        let old_node = std.path.join(root, "old-node")
+        abt_make_fake_node(old_node, "v16.20.2")?
+        let old_res = adapter_locate_bundle(
+            "codex",
+            .ExplicitBundleDir { bundle_dir: bundle_dir.clone(), node_bin: .Some(old_node), blood_server_bin: .None },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            true,
+        )
+        assert old_res is .Err(.IncompatibleJsRuntime { .. })
+
+        // 7. Missing bundle dir -> MissingBundle!
+        let missing_res = adapter_locate_bundle(
+            "codex",
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "absent"), node_bin: .None, blood_server_bin: .None },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            true,
+        )
+        assert missing_res is .Err(.MissingBundle { .. })
+    }
+}
+
+test "W13-02 deployment layouts: DesktopBundle, StandaloneLinuxService, SshRemoteCache, and 2-file legacy fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-02-dep")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let script = abt_make_acp_adapter_script("hi", false)
+        let sha = host_sha256_str(script)
+        let claude_manifest = abt_manifest_json(
+            "claude", ADAPTER_CLAUDE_PACKAGE, ADAPTER_CLAUDE_VERSION, ADAPTER_CLAUDE_COMMIT, "dist/index.js", sha,
+        )
+
+        // 1. Desktop bundle layout (`Contents/Resources/host/node/arm64/bin/node` + `host/adapters/claude/...`)
+        let res_dir = std.path.join(root, "Yuki.app/Contents/Resources")
+        std.sys.Fs.make_dir_all(std.path.join(res_dir, "host/node/arm64/bin"))?
+        std.sys.Fs.make_dir_all(std.path.join(res_dir, "host/adapters/claude/dist"))?
+        abt_make_fake_node(std.path.join(res_dir, "host/node/arm64/bin/node"), "v24.22.3")?
+        std.sys.write_text(std.path.join(res_dir, "host/adapters/claude/dist/index.js"), script)?
+        std.sys.write_text(std.path.join(res_dir, "host/adapters/claude/manifest.json"), claude_manifest)?
+        let desk = adapter_locate_bundle(
+            "claude",
+            .DesktopBundle { resources_dir: res_dir, arch: "aarch64" },
+            .Some(ADAPTER_CLAUDE_VERSION),
+            .Some(ADAPTER_CLAUDE_COMMIT),
+            true,
+        )
+        assert desk is .Ok(.BundledReady { .. })
+
+        // 2. Standalone Linux service layout (`<service>/node/x64/bin/node` + `<service>/adapters/claude/...`)
+        let svc_dir = std.path.join(root, "linux-svc")
+        std.sys.Fs.make_dir_all(std.path.join(svc_dir, "node/x64/bin"))?
+        std.sys.Fs.make_dir_all(std.path.join(svc_dir, "adapters/claude/dist"))?
+        abt_make_fake_node(std.path.join(svc_dir, "node/x64/bin/node"), "v24.22.3")?
+        std.sys.write_text(std.path.join(svc_dir, "adapters/claude/dist/index.js"), script)?
+        std.sys.write_text(std.path.join(svc_dir, "adapters/claude/manifest.json"), claude_manifest)?
+        let svc = adapter_locate_bundle(
+            "claude",
+            .StandaloneLinuxService { service_root: svc_dir, arch: "x86_64" },
+            .Some(ADAPTER_CLAUDE_VERSION),
+            .Some(ADAPTER_CLAUDE_COMMIT),
+            true,
+        )
+        assert svc is .Ok(.BundledReady { .. })
+
+        // 3. SSH remote cache versioned layout (`<cache>/node/linux-x64/bin/node` + `<cache>/adapters/claude/0.79.0/...`)
+        let cache_dir = std.path.join(root, "ssh-cache")
+        std.sys.Fs.make_dir_all(std.path.join(cache_dir, "node/linux-x64/bin"))?
+        std.sys.Fs.make_dir_all(std.path.join(cache_dir, "adapters/claude/0.79.0/dist"))?
+        abt_make_fake_node(std.path.join(cache_dir, "node/linux-x64/bin/node"), "v24.22.3")?
+        std.sys.write_text(std.path.join(cache_dir, "adapters/claude/0.79.0/dist/index.js"), script)?
+        std.sys.write_text(std.path.join(cache_dir, "adapters/claude/0.79.0/manifest.json"), claude_manifest)?
+        let ssh_ok = adapter_locate_bundle(
+            "claude",
+            .SshRemoteCache { cache_root: cache_dir, platform: "linux", arch: "x64", legacy_remote_dir: .None },
+            .Some(ADAPTER_CLAUDE_VERSION),
+            .Some(ADAPTER_CLAUDE_COMMIT),
+            true,
+        )
+        assert ssh_ok is .Ok(.BundledReady { .. })
+
+        // 4. SSH remote cache with missing native bundle -> verified 2-file legacy fallback!
+        let legacy_dir = std.path.join(root, "legacy-remote")
+        std.sys.Fs.make_dir_all(legacy_dir)?
+        let prog_src = "/* yuki-remote legacy */ console.log('ok');\n"
+        let relay_src = "/* yuki-remote-relay legacy */ console.log('relay');\n"
+        let prog_sha = host_sha256_str(prog_src)
+        let relay_sha = host_sha256_str(relay_src)
+        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote.cjs"), prog_src)?
+        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote-relay.cjs"), relay_src)?
+        let meta = "{\"file\":\"apps/remote/dist/yuki-remote.cjs\",\"sha256\":\"$prog_sha\",\"relay\":{\"file\":\"apps/remote/dist/yuki-remote-relay.cjs\",\"sha256\":\"$relay_sha\"}}"
+        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote.meta.json"), meta)?
+        let ssh_legacy = adapter_locate_bundle(
+            "codex",
+            .SshRemoteCache {
+                cache_root: std.path.join(root, "empty-cache"),
+                platform: "linux",
+                arch: "x64",
+                legacy_remote_dir: .Some(legacy_dir.clone()),
+            },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            true,
+        )
+        assert ssh_legacy is .Ok(.LegacyTwoFileFallback { .. })
+
+        // Tamper legacy file -> DigestMismatch!
+        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote.cjs"), "tampered")?
+        let ssh_bad_legacy = adapter_locate_bundle(
+            "codex",
+            .SshRemoteCache {
+                cache_root: std.path.join(root, "empty-cache"),
+                platform: "linux",
+                arch: "x64",
+                legacy_remote_dir: .Some(legacy_dir),
+            },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            true,
+        )
+        assert ssh_bad_legacy is .Err(.DigestMismatch { .. })
+    }
+}
+
+test "W13-02 unified builder: Chat/Task/Schedule/Reconnect, Native ACP direct, PM 196 Leader, and credential guards" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-02-uni")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let work_dir = std.path.join(root, "work")
+        let extra_dir = std.path.join(root, "extra")
+        let data_dir = std.path.join(root, "data")
+        let cli_dir = std.path.join(root, "cli")
+        std.sys.Fs.make_dir_all(work_dir)?
+        std.sys.Fs.make_dir_all(extra_dir)?
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.make_dir_all(cli_dir)?
+
+        // Private 0700 isolated profile home
+        let prof_home = abt_make_profile_home(data_dir, "codex", "prof-a")
+
+        // Fake executables (zero global node/npm/adapter on PATH)
+        let fake_codex = std.path.join(cli_dir, "codex")
+        let fake_claude = std.path.join(cli_dir, "claude")
+        let fake_opencode = std.path.join(cli_dir, "opencode")
+        let fake_blood = std.path.join(cli_dir, "yuki-server")
+        abt_write_exec(fake_codex, "#!/bin/sh\nexit 0\n")?
+        abt_write_exec(fake_claude, "#!/bin/sh\nexit 0\n")?
+        abt_write_exec(fake_opencode, "#!/bin/sh\nexit 0\n")?
+        abt_write_exec(fake_blood, "#!/bin/sh\nexit 0\n")?
+
+        // 1. Native ACP Direct (`opencode`): NO bundled JS runtime needed, NO double-wrapping!
+        let oc_req = abt_base_req(
+            "opencode", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "no-bundle"), node_bin: .None, blood_server_bin: .None },
+        )
+        oc_req.vendor_cli_path = .Some(fake_opencode.clone())
+        oc_req.launch_kind = .Task
+        oc_req.additional_dirs = [work_dir.clone(), extra_dir.clone(), extra_dir.clone()]
+        oc_req.model = .Some("opencode:fast")
+        oc_req.effort = .Some("high")
+        let .Ok(oc_cfg) = adapter_build_launch_config(move oc_req) else { assert false; return }
+        assert oc_cfg.transport == .NativeAcpDirect
+        assert oc_cfg.executable == fake_opencode
+        assert oc_cfg.argv.len() == 1 && oc_cfg.argv[0] == "acp"
+        assert oc_cfg.js_runtime_path.is_none()
+        assert !oc_cfg.lody_extensions
+        assert oc_cfg.additional_dirs.len() == 1 && oc_cfg.additional_dirs[0] == extra_dir
+        assert oc_cfg.model == .Some("fast")
+        assert oc_cfg.effort == .Some("high")
+
+        // 2. Reconnect requires non-empty resume_native_id; succeeds when present!
+        let rec_missing = abt_base_req(
+            "opencode", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "no-bundle"), node_bin: .None, blood_server_bin: .None },
+        )
+        rec_missing.launch_kind = .Reconnect
+        rec_missing.vendor_cli_path = .Some(fake_opencode.clone())
+        assert adapter_build_launch_config(move rec_missing) is .Err(.InvalidLaunchConfig { .. })
+
+        let rec_ok_req = abt_base_req(
+            "opencode", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "no-bundle"), node_bin: .None, blood_server_bin: .None },
+        )
+        rec_ok_req.launch_kind = .Reconnect
+        rec_ok_req.resume_native_id = .Some("nat-resume-99")
+        rec_ok_req.vendor_cli_path = .Some(fake_opencode.clone())
+        let .Ok(rec_cfg) = adapter_build_launch_config(move rec_ok_req) else { assert false; return }
+        let rec_open = rec_cfg.to_driver_open_request("sess-rec")
+        assert rec_open.resume_native_id == .Some("nat-resume-99")
+
+        // 3. Restricted Leader (PM 196) — Codex & Claude use `yuki-server leader-acp`, strip forbidden MCP!
+        let lead_codex = abt_base_req(
+            "codex", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "no-bundle"), node_bin: .None, blood_server_bin: .Some(fake_blood.clone()) },
+        )
+        lead_codex.role = .RestrictedLeader
+        lead_codex.profile_id = .Some("prof-a")
+        lead_codex.vendor_cli_path = .Some(fake_codex.clone())
+        lead_codex.inherited_env = [
+            "PATH=/nonexistent",
+            "OPENAI_API_KEY=sk-proj-must-not-leak",
+            "ANTHROPIC_API_KEY=sk-ant-must-not-leak",
+            "LD_PRELOAD=/tmp/evil.so",
+            "NODE_OPTIONS=--require=/tmp/evil.js",
+        ]
+        lead_codex.tools = [
+            AdapterMcpToolSpec { name: "yuki", command: "/bin/true", args: [] },
+            AdapterMcpToolSpec { name: "yuki-browser", command: "/bin/true", args: [] },
+            AdapterMcpToolSpec { name: "user-shell", command: "/bin/true", args: [] },
+        ]
+        let .Ok(lc_cfg) = adapter_build_launch_config(move lead_codex) else { assert false; return }
+        assert lc_cfg.restricted && lc_cfg.leader_enforcement_verified
+        assert lc_cfg.executable == fake_blood
+        assert lc_cfg.argv[0] == "leader-acp" && lc_cfg.argv[1] == "codex" && lc_cfg.argv[2] == fake_codex
+        assert lc_cfg.tools.len() == 1 && lc_cfg.tools[0].name == "yuki"
+        assert lc_cfg.has_profile_env
+        // Check zero credential leakage in env_pairs, argv, and diagnostic JSON!
+        let diag = lc_cfg.to_diagnostic_json()
+        assert !diag.contains("sk-proj-must-not-leak")
+        assert !diag.contains("sk-ant-must-not-leak")
+        assert !diag.contains(prof_home)
+        for i in 0..lc_cfg.env_pairs.len() {
+            assert !lc_cfg.env_pairs[i].starts_with("OPENAI_API_KEY=")
+            assert !lc_cfg.env_pairs[i].starts_with("ANTHROPIC_API_KEY=")
+            assert !lc_cfg.env_pairs[i].starts_with("LD_PRELOAD=")
+            assert !lc_cfg.env_pairs[i].starts_with("NODE_OPTIONS=")
+        }
+        let has_codex_home = for i in 0..lc_cfg.env_pairs.len() {
+            if lc_cfg.env_pairs[i] == "CODEX_HOME=$prof_home" { break true }
+        } else { false }
+        let has_leader_marker = for i in 0..lc_cfg.env_pairs.len() {
+            if lc_cfg.env_pairs[i] == "YUKI_LEADER=1" { break true }
+        } else { false }
+        assert has_codex_home && has_leader_marker
+
+        // 4. Restricted Leader on Claude produces `--restricted` + `--allowedTools mcp__yuki`.
+        let lead_claude = abt_base_req(
+            "claude", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "no-bundle"), node_bin: .None, blood_server_bin: .Some(fake_blood.clone()) },
+        )
+        lead_claude.role = .RestrictedLeader
+        lead_claude.vendor_cli_path = .Some(fake_claude)
+        let .Ok(lcl_cfg) = adapter_build_launch_config(move lead_claude) else { assert false; return }
+        let has_restricted_flag = for i in 0..lcl_cfg.argv.len() {
+            if lcl_cfg.argv[i] == "--restricted" { break true }
+        } else { false }
+        assert has_restricted_flag && lcl_cfg.restricted && lcl_cfg.leader_enforcement_verified
+
+        // 5. Unsupported Leader runtime (`opencode`) & unverified Antigravity Leader fail closed!
+        let lead_oc = abt_base_req(
+            "opencode", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "no-bundle"), node_bin: .None, blood_server_bin: .None },
+        )
+        lead_oc.role = .RestrictedLeader
+        assert adapter_build_launch_config(move lead_oc) is .Err(.LeaderUnsupported { .. })
+
+        let lead_agy = abt_base_req(
+            "antigravity", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "no-bundle"), node_bin: .None, blood_server_bin: .None },
+        )
+        lead_agy.role = .RestrictedLeader
+        assert adapter_build_launch_config(move lead_agy) is .Err(.LeaderUnverified { .. })
+
+        // 6. Credentials in argv -> CredentialLeakBlocked!
+        let leak_req = abt_base_req(
+            "acp.custom", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "no-bundle"), node_bin: .None, blood_server_bin: .None },
+        )
+        leak_req.explicit_command = .Some(fake_opencode.clone())
+        leak_req.explicit_args = ["--api-key=sk-ant-should-be-blocked"]
+        assert adapter_build_launch_config(move leak_req) is .Err(.CredentialLeakBlocked { .. })
+
+        // 7. Symlink profile home -> IsolationError!
+        let sym_prof = std.path.join(root, "prof-symlink")
+        std.sys.Fs.symlink(prof_home, sym_prof)?
+        let sym_req = abt_base_req(
+            "codex", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "no-bundle"), node_bin: .None, blood_server_bin: .Some(fake_blood) },
+        )
+        sym_req.role = .RestrictedLeader
+        sym_req.vendor_cli_path = .Some(fake_codex)
+        sym_req.profile_home_override = .Some("$sym_prof/")
+        assert adapter_build_launch_config(move sym_req) is .Err(.IsolationError { .. })
+    }
+}
+
+test "W13-02 isolated process execution via AcpClient.spawn (normal chat, schedule, and adapter process exit)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-02-run")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let work_dir = std.path.join(root, "work")
+        let bundle_dir = std.path.join(root, "bundle")
+        let codex_dir = std.path.join(bundle_dir, "codex")
+        let node_dir = std.path.join(bundle_dir, "node/bin")
+        let data_dir = std.path.join(root, "data")
+        std.sys.Fs.make_dir_all(work_dir)?
+        std.sys.Fs.make_dir_all(codex_dir)?
+        std.sys.Fs.make_dir_all(node_dir)?
+        std.sys.Fs.make_dir_all(data_dir)?
+        let prof_home = abt_make_profile_home(data_dir, "codex", "prof-iso")
+
+        let fake_codex = std.path.join(root, "codex-cli")
+        abt_write_exec(fake_codex, "#!/bin/sh\nexit 0\n")?
+        abt_make_fake_node(std.path.join(node_dir, "node"), "v24.22.3")?
+
+        let adapter_src = abt_make_acp_adapter_script("bundled-reply", false)
+        let entry_path = std.path.join(codex_dir, "index.js")
+        std.sys.write_text(entry_path, adapter_src)?
+        let manifest = abt_manifest_json(
+            "codex", ADAPTER_CODEX_PACKAGE, ADAPTER_CODEX_VERSION, ADAPTER_CODEX_COMMIT, "index.js", host_sha256_str(adapter_src),
+        )
+        std.sys.write_text(std.path.join(codex_dir, "manifest.json"), manifest)?
+
+        // 1. Spawn real bundled adapter with NO global node/npm/Adapter on PATH & poisoned ambient env!
+        let req = abt_base_req(
+            "codex", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir: bundle_dir.clone(), node_bin: .None, blood_server_bin: .None },
+        )
+        req.launch_kind = .Schedule
+        req.profile_id = .Some("prof-iso")
+        req.vendor_cli_path = .Some(fake_codex.clone())
+        req.inherited_env = [
+            "PATH=/nonexistent/isolated-empty",
+            "OPENAI_API_KEY=sk-proj-ambient-poison",
+            "LD_PRELOAD=/tmp/poison.so",
+        ]
+        let .Ok(cfg) = adapter_build_launch_config(move req) else { assert false; return }
+        assert cfg.transport == .BundledLodyAdapter
+        assert cfg.lody_extensions
+        assert cfg.bundle_version == .Some(ADAPTER_CODEX_VERSION)
+        let open_req = cfg.to_driver_open_request("sess-iso-chat")
+        assert !open_req.user_questions // Schedule disables interactive userQuestions!
+
+        let reg = DriverRegistry.new()
+        let (client, _) = AcpClient.spawn(mut reg, open_req, cfg.executable, cfg.argv, 5000u64)?
+        let evs = match try client.start_prompt("turn-1", "hello") {
+            .Ok(v) => move v,
+            .Err(_) => {
+                let _ = client.cancel_and_reap(mut reg, "prompt_err", 200u64)
+                assert false
+                return
+            },
+        }
+        let got_text = ""
+        let ended = false
+        for ev in move evs {
+            if ev.payload is .TextDelta { text } { got_text = text.clone() }
+            if ev.payload is .TurnEnded { status, .. } && status == "completed" { ended = true }
+        }
+        let polls: u64 = 0
+        while !ended && polls < 200 {
+            let more = client.poll_events(10u64)
+            for ev in move more {
+                if ev.payload is .TextDelta { text } { got_text = text.clone() }
+                if ev.payload is .TurnEnded { status, .. } && status == "completed" { ended = true }
+            }
+            polls += 1
+        }
+        let (receipt, _) = client.cancel_and_reap(mut reg, "done", 200u64)
+        assert ended
+        assert !receipt.orphan_risk
+        assert got_text == "bundled-reply:home=$prof_home:key=none:ld=none"
+
+        // 2. Adapter process crash mid-turn (exit 42) -> Exited event + clean reap!
+        let crash_src = abt_make_acp_adapter_script("crash", true)
+        std.sys.write_text(entry_path, crash_src)?
+        let crash_man = abt_manifest_json(
+            "codex", ADAPTER_CODEX_PACKAGE, ADAPTER_CODEX_VERSION, ADAPTER_CODEX_COMMIT, "index.js", host_sha256_str(crash_src),
+        )
+        std.sys.write_text(std.path.join(codex_dir, "manifest.json"), crash_man)?
+
+        let creq = abt_base_req(
+            "codex", work_dir, data_dir,
+            .ExplicitBundleDir { bundle_dir, node_bin: .None, blood_server_bin: .None },
+        )
+        creq.vendor_cli_path = .Some(fake_codex)
+        let .Ok(ccfg) = adapter_build_launch_config(move creq) else { assert false; return }
+        let copen = ccfg.to_driver_open_request("sess-iso-crash")
+        let (cclient, _) = AcpClient.spawn(mut reg, copen, ccfg.executable, ccfg.argv, 5000u64)?
+        let _ = try cclient.start_prompt("turn-crash", "boom")
+        let saw_exit = false
+        let cpolls: u64 = 0
+        while !saw_exit && cpolls < 200 {
+            let more = cclient.poll_events(10u64)
+            for ev in move more {
+                if ev.payload is .Exited { .. } { saw_exit = true }
+            }
+            if cclient.exited { saw_exit = true }
+            cpolls += 1
+        }
+        let (creceipt, _) = cclient.cancel_and_reap(mut reg, "crashed", 200u64)
+        assert saw_exit
+        assert !creceipt.orphan_risk
+    }
+}
+
+test "W13-02 verifier regressions: symlinked dataDir ancestor, symlinked manifest.json on SSH, CODEX_PATH parity, nested credential scan" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-02-reg")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // 1. Symlinked parent ABOVE data_dir (e.g. macOS /var -> /private/var) MUST succeed,
+        //    while a symlink INSIDE agent-profiles/... or at profile_home_override MUST fail closed!
+        let real_parent = std.path.join(root, "real-parent")
+        let real_data = std.path.join(real_parent, "data")
+        let real_work = std.path.join(real_parent, "work")
+        std.sys.Fs.make_dir_all(real_data)?
+        std.sys.Fs.make_dir_all(real_work)?
+        let _ = abt_make_profile_home(real_data, "codex", "prof-sym-ok")
+        let sym_parent = std.path.join(root, "sym-parent")
+        std.sys.Fs.symlink(real_parent, sym_parent)?
+        let via_sym_data = std.path.join(sym_parent, "data")
+        let fake_codex = std.path.join(root, "ext-codex")
+        let fake_blood = std.path.join(root, "yuki-server")
+        abt_write_exec(fake_codex, "#!/bin/sh\nexit 0\n")?
+        abt_write_exec(fake_blood, "#!/bin/sh\nexit 0\n")?
+
+        let ok_req = abt_base_req(
+            "codex", real_work, via_sym_data,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "nb"), node_bin: .None, blood_server_bin: .Some(fake_blood.clone()) },
+        )
+        ok_req.role = .RestrictedLeader
+        ok_req.profile_id = .Some("prof-sym-ok")
+        ok_req.inherited_env = ["PATH=", "CODEX_PATH=$fake_codex"]
+        let .Ok(ok_cfg) = adapter_build_launch_config(move ok_req) else { assert false; return }
+        assert ok_cfg.has_profile_env && ok_cfg.vendor_cli_path == .Some(fake_codex.clone())
+
+        // profile_home_override under a symlinked ancestor (grandparent symlink, real parent & leaf) succeeds.
+        let custom_dir = std.path.join(real_parent, "custom/leaf")
+        std.sys.Fs.make_dir_all(custom_dir)?
+        let via_sym_custom = std.path.join(sym_parent, "custom/leaf")
+        let ov_ok = abt_base_req(
+            "codex", real_work, via_sym_data,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "nb"), node_bin: .None, blood_server_bin: .Some(fake_blood.clone()) },
+        )
+        ov_ok.role = .RestrictedLeader
+        ov_ok.vendor_cli_path = .Some(fake_codex.clone())
+        ov_ok.profile_home_override = .Some(via_sym_custom)
+        assert adapter_build_launch_config(move ov_ok) is .Ok(_)
+
+        // Symlink INSIDE managed profile path (`.../home`) MUST still fail with IsolationError!
+        let bad_home = std.path.join(domain_runtime_profiles_dir(real_data, "codex", "prof-sym-ok"), "home")
+        let alt_target = std.path.join(root, "alt-home")
+        std.sys.Fs.make_dir_all(alt_target)?
+        std.sys.Fs.remove_tree(bad_home)?
+        std.sys.Fs.symlink(alt_target, bad_home)?
+        let bad_prof = abt_base_req(
+            "codex", real_work, via_sym_data,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "nb"), node_bin: .None, blood_server_bin: .Some(fake_blood) },
+        )
+        bad_prof.role = .RestrictedLeader
+        bad_prof.profile_id = .Some("prof-sym-ok")
+        bad_prof.vendor_cli_path = .Some(fake_codex)
+        assert adapter_build_launch_config(move bad_prof) is .Err(.IsolationError { .. })
+
+        // 2. Symlinked `manifest.json` MUST return SymlinkBlocked (NEVER MissingBundle or LegacyTwoFileFallback!).
+        let outside_dir = std.path.join(root, "outside")
+        let entry_src = abt_make_acp_adapter_script("ok", false)
+        std.sys.Fs.make_dir_all(outside_dir)?
+        let outside_man = std.path.join(outside_dir, "manifest.json")
+        std.sys.write_text(
+            outside_man,
+            abt_manifest_json("codex", ADAPTER_CODEX_PACKAGE, ADAPTER_CODEX_VERSION, ADAPTER_CODEX_COMMIT, "index.js", host_sha256_str(entry_src)),
+        )?
+        let exp_dir = std.path.join(root, "exp-sym")
+        let exp_codex = std.path.join(exp_dir, "codex")
+        std.sys.Fs.make_dir_all(exp_codex)?
+        std.sys.Fs.symlink(outside_man, std.path.join(exp_codex, "manifest.json"))?
+        let exp_res = adapter_locate_bundle(
+            "codex",
+            .ExplicitBundleDir { bundle_dir: exp_dir, node_bin: .None, blood_server_bin: .None },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            false,
+        )
+        assert exp_res is .Err(.SymlinkBlocked { .. })
+
+        // Same symlinked manifest on SshRemoteCache with valid legacy_remote_dir MUST NOT downgrade to LegacyTwoFileFallback!
+        let ssh_cache = std.path.join(root, "ssh-sym")
+        let ssh_codex = std.path.join(ssh_cache, "adapters/codex/${ADAPTER_CODEX_VERSION}")
+        std.sys.Fs.make_dir_all(ssh_codex)?
+        std.sys.Fs.symlink(outside_man, std.path.join(ssh_codex, "manifest.json"))?
+        let legacy_dir = std.path.join(root, "legacy-ok")
+        std.sys.Fs.make_dir_all(legacy_dir)?
+        let p_src = "/* prog */\n"
+        let r_src = "/* relay */\n"
+        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote.cjs"), p_src)?
+        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote-relay.cjs"), r_src)?
+        std.sys.write_text(
+            std.path.join(legacy_dir, "yuki-remote.meta.json"),
+            "{\"file\":\"apps/remote/dist/yuki-remote.cjs\",\"sha256\":\"${host_sha256_str(p_src)}\",\"relay\":{\"file\":\"apps/remote/dist/yuki-remote-relay.cjs\",\"sha256\":\"${host_sha256_str(r_src)}\"}}",
+        )?
+        let ssh_sym_res = adapter_locate_bundle(
+            "codex",
+            .SshRemoteCache { cache_root: ssh_cache, platform: "linux", arch: "x64", legacy_remote_dir: .Some(legacy_dir) },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            false,
+        )
+        assert ssh_sym_res is .Err(.SymlinkBlocked { .. })
+
+        // 3. Nested credential keys in objects & arrays AND CODEX_ACCESS_TOKEN / CLAUDE_CODE_OAUTH_REFRESH_TOKEN literals MUST be rejected!
+        let nested_obj = "{\"schemaVersion\":1,\"runtime\":\"codex\",\"meta\":{\"nested\":{\"apiKey\":\"plain\"}}}"
+        assert adapter_parse_manifest_json(nested_obj, "codex", .None, .None) is .Err(.CredentialLeakBlocked { .. })
+        let nested_arr = "{\"schemaVersion\":1,\"runtime\":\"codex\",\"items\":[{\"token\":\"plain\"}]}"
+        assert adapter_parse_manifest_json(nested_arr, "codex", .None, .None) is .Err(.CredentialLeakBlocked { .. })
+        let lit_codex = "{\"schemaVersion\":1,\"runtime\":\"codex\",\"note\":\"CODEX_ACCESS_TOKEN=abc\"}"
+        assert adapter_parse_manifest_json(lit_codex, "codex", .None, .None) is .Err(.CredentialLeakBlocked { .. })
+        let lit_claude = "{\"schemaVersion\":1,\"runtime\":\"codex\",\"note\":\"CLAUDE_CODE_OAUTH_REFRESH_TOKEN=xyz\"}"
+        assert adapter_parse_manifest_json(lit_claude, "codex", .None, .None) is .Err(.CredentialLeakBlocked { .. })
+    }
+}
