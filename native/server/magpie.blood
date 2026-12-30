@@ -211,8 +211,15 @@ priv fn magpie_begin(
         if rt.subs.magpie_probes[i].mid == mid { break .Some(i) }
     } else { .None }
     if existing_idx is .Some(idx) {
+        if rt.subs.magpie_probes[idx].enabled != enabled {
+            return .Busy
+        }
         if selector.is_some() {
-            if rt.subs.magpie_probes[idx].selector.is_some() && rt.subs.magpie_probes[idx].selector != selector {
+            let already_committed = rt.subs.magpie_probes[idx].mode == .RemoteDaemonRpc
+                || rt.subs.magpie_probes[idx].post
+            if (already_committed || rt.subs.magpie_probes[idx].selector.is_some())
+                && rt.subs.magpie_probes[idx].selector != selector
+            {
                 return .Busy
             }
             rt.subs.magpie_probes[idx].selector = selector.clone()

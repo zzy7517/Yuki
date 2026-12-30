@@ -695,14 +695,14 @@ priv fn dsub_handle_set_magpie(
     if save_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    if !enabled {
-        for job in move std.mem.take(mut rt.subs.magpie_probes) {
-            if job.mid == machine_id {
-                job.child.abort()
-            } else {
-                rt.subs.magpie_probes.push(move job)
-            }
+    for job in move std.mem.take(mut rt.subs.magpie_probes) {
+        if job.mid == machine_id {
+            job.child.abort()
+        } else {
+            rt.subs.magpie_probes.push(move job)
         }
+    }
+    if !enabled {
         cache.magpie_accounts = []
         cache.magpie_unread = false
         if (try dsub_save_cache(db, machine_id, cache, now_ms)) is .Err(err) {

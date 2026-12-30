@@ -269,3 +269,129 @@ test "remote_quota: remote metadata parsing, offline isolated profile error, and
         assert !off_json.contains("\"Grok\"")
     }
 }
+
+test "remote_quota: targeted refresh on in-flight passive RemoteDaemonRpc returns Busy and setMagpie(true) aborts in-flight disabled probe" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rem-quota-conc")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_797_577_200_000i64)
+        let now = 1_797_577_200_000i64
+
+        let _ = domain_ssh_dispatch(db, mut rt, "sshHosts", "add", "{\"host\":\"conc-a.invalid\"}", caller, now)
+        let _ = domain_ssh_dispatch(db, mut rt, "sshHosts", "add", "{\"host\":\"conc-b.invalid\"}", caller, now + 1)
+        let hosts = dssh_list_hosts(db)?
+        assert hosts.len() == 2
+        let mid_a = hosts[0].machine_id
+        let mid_b = hosts[1].machine_id
+
+        // 1. In-flight passive RemoteDaemonRpc probe (selector == None, enabled == true):
+        //    targeted refresh MUST return .Busy without mutating selector, and enabled mismatch MUST return .Busy!
+        let card = dsub_idle_reading("magpie", .Some("card_1"), .Some("Grok"))
+        card.status = "ok"
+        card.via_magpie = true
+        let cache = DsubMachineCache {
+            magpie_detected: true,
+            magpie_unread: false,
+            readings: [],
+            magpie_accounts: [card],
+        }
+        let dummy1 = std.sys.spawn_io(std.sys.command("/bin/true"), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+        rt.subs.magpie_probes.push(MagpieProbe {
+            mid: mid_a.clone(),
+            mode: .RemoteDaemonRpc,
+            connection_at: .Some(now),
+            enabled: true,
+            bridge_ready: false,
+            file: "",
+            port: 0,
+            selector: .None,
+            post: false,
+            force: false,
+            targets: [],
+            child: move dummy1,
+            output: std.bytes.Bytes.new(),
+            deadline: std.sys.Clock.now() + 5_000_000_000u64,
+        })
+
+        let empty_t1: Vec<DsubReading> = []
+        let targeted = magpie_begin(
+            db, mut rt, mid_a, false, mut cache, true, .Some("magpie"), .Some("card_1"), mut empty_t1, true, now + 100,
+        )
+        assert targeted is .Busy
+        assert rt.subs.magpie_probes[0].selector.is_none()
+
+        let empty_t2: Vec<DsubReading> = []
+        let mismatched = magpie_begin(
+            db, mut rt, mid_a, false, mut cache, false, .None, .None, mut empty_t2, false, now + 100,
+        )
+        assert mismatched is .Busy
+
+        // 2. setMagpie(enabled: true) MUST abort an in-flight enabled:false probe for mid_a
+        //    while preserving unrelated machine mid_b's probe.
+        for job in move std.mem.take(mut rt.subs.magpie_probes) { job.child.abort() }
+        let dummy_a = std.sys.spawn_io(std.sys.command("/bin/true"), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+        rt.subs.magpie_probes.push(MagpieProbe {
+            mid: mid_a.clone(),
+            mode: .RemoteDaemonRpc,
+            connection_at: .Some(now),
+            enabled: false,
+            bridge_ready: false,
+            file: "",
+            port: 0,
+            selector: .None,
+            post: false,
+            force: false,
+            targets: [],
+            child: move dummy_a,
+            output: std.bytes.Bytes.new(),
+            deadline: std.sys.Clock.now() + 5_000_000_000u64,
+        })
+        let dummy_b = std.sys.spawn_io(std.sys.command("/bin/true"), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+        rt.subs.magpie_probes.push(MagpieProbe {
+            mid: mid_b.clone(),
+            mode: .RemoteDaemonRpc,
+            connection_at: .Some(now),
+            enabled: true,
+            bridge_ready: false,
+            file: "",
+            port: 0,
+            selector: .None,
+            post: false,
+            force: false,
+            targets: [],
+            child: move dummy_b,
+            output: std.bytes.Bytes.new(),
+            deadline: std.sys.Clock.now() + 5_000_000_000u64,
+        })
+        let _ = host_db_set_setting(
+            db,
+            dsub_cache_setting_key(mid_a),
+            "{\"magpieDetected\":true,\"magpieUnread\":false,\"readings\":[],\"magpieAccounts\":[]}",
+            now + 200,
+        )?
+        let on_res = domain_subscription_dispatch(
+            db,
+            mut rt,
+            "subscription",
+            "setMagpie",
+            "{\"machineId\":\"$mid_a\",\"enabled\":true}",
+            caller,
+            now + 300,
+        )
+        let .Some(.Ok { result_json: on_json, .. }) = on_res else { assert false; return }
+        assert on_json.contains("\"useMagpie\":true")
+        assert rt.subs.magpie_probes.len() == 1
+        assert rt.subs.magpie_probes[0].mid == mid_b
+    }
+}
