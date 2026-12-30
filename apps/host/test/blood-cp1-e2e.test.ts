@@ -3,12 +3,11 @@
  * Real Yuki Host (`Sessions` + `SessionStore` + `SessionViews` + real SQLite)
  * <-> `LocalDaemon` (`backend: "blood"`)
  * <-> Real compiled native Blood `yuki-server broker` (`session.engineV1` + `session.commitBatchV1`)
- * <-> Real Blood Native ACP (`mock-acp-agent.mjs`) & on-demand Node OAR (`oar-adapter.ts`).
+ * <-> Real Blood Native ACP (`mock-acp-agent.mjs`).
  *
  * Headless only; isolated temp dirs; NEVER touches `~/.yuki`.
  */
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { expectPresent } from "../../../test/expect-present";
@@ -26,15 +25,9 @@ import {
   Cp1Sandbox,
   insertSessionRow,
   mockAcpAgentPath,
-  oarAdapterPath,
   readProp,
   waitPidGone,
-  writeOfflineOarRuntime,
 } from "./blood-cp1-harness";
-
-const tsxLoader = new URL(
-  `file://${createRequire(import.meta.url).resolve("tsx")}`,
-).href;
 
 function forbidLegacy(): never {
   throw new Error(
@@ -109,9 +102,9 @@ describe.skipIf(process.platform === "win32")(
         );
         expect(host.sessions.blood.ready).toBe(true);
 
-        // Pure ACP run: ZERO Node.js OAR adapter spawned!
+        // Pure Blood ACP broker: no legacy OAR adapter field exists on daemon.status.
         const statusBefore = await program.request("daemon.status", {});
-        expect(readProp(statusBefore, "oarAdapterPid")).toBeNull();
+        expect(readProp(statusBefore, "oarAdapterPid")).toBeUndefined();
 
         // --- Part A: Chat session via REAL production `Sessions.run()` ---
         // Approved tool writes 1 file; denied tool writes 0 files.
@@ -300,9 +293,9 @@ describe.skipIf(process.platform === "win32")(
         await host.sessions.blood.dispose(cancelRec);
         expect(await waitPidGone(agentPid, 2500)).toBe(true);
 
-        // Verify OAR adapter was STILL never spawned during the entire ACP run!
+        // Verify broker status remains pure Blood ACP throughout the run.
         const statusAfter = await program.request("daemon.status", {});
-        expect(readProp(statusAfter, "oarAdapterPid")).toBeNull();
+        expect(readProp(statusAfter, "oarAdapterPid")).toBeUndefined();
         expect(capturedReqId).not.toBe("");
         expect(capturedTurnId).toBe("turn-cancel-1");
 
@@ -593,102 +586,124 @@ describe.skipIf(process.platform === "win32")(
     );
 
     bloodTest(
-      "4. OAR Isolation: lazy-spawns on-demand oar-adapter.ts alongside active ACP session; SIGKILLing OAR adapter leaves active ACP session untouched and completing cleanly",
+      "4. Sibling ACP Isolation: SIGKILLing one Blood ACP subprocess leaves a sibling active Blood ACP session untouched and completing cleanly, and legacy driverProtocol='oar' fails closed",
       async () => {
         expect(existsSync(bloodServerBin)).toBe(true);
-        const dir = sandbox.makeTempDir("yuki-cp1-oar-iso-");
+        const dir = sandbox.makeTempDir("yuki-cp1-acp-iso-");
         const workDir = join(dir, "work");
-        const oarRoot = join(dir, "oar-root");
         mkdirSync(workDir, { recursive: true });
-        mkdirSync(oarRoot, { recursive: true });
-        const dbPath = join(dir, "oar-iso.sqlite");
-        const oarMod = writeOfflineOarRuntime(dir);
+        const dbPath = join(dir, "acp-iso.sqlite");
 
-        const host = sandbox.openHost(dir, dbPath, "fp-cp1-oar");
+        const host = sandbox.openHost(dir, dbPath, "fp-cp1-iso");
         const program = await host.daemon.ensureConnected();
         sandbox.trackPid(program.hello.pid);
 
-        // 1. Start ACP session FIRST -> OAR adapter MUST NOT be spawned yet (`oarAdapterPid === null`).
-        const acpRec = insertSessionRow(host.store, {
-          id: "sess-cp1-iso-acp",
+        // 0. Legacy driverProtocol: "oar" MUST be rejected fail-closed.
+        await expect(
+          program.request("session.start", {
+            hostId: "sess-legacy-oar-rejected",
+            runtimeId: "codex",
+            installation: null,
+            options: { cwd: workDir },
+            blood: { driverProtocol: "oar" },
+          }),
+        ).rejects.toThrow(
+          /legacy OAR driver removed; use Blood ACP or external Lody adapter/u,
+        );
+
+        // 1. Start Survivor Blood ACP session.
+        const survivorRec = insertSessionRow(host.store, {
+          id: "sess-cp1-iso-acp-survivor",
           agentId: "agent-acp",
           runtime: "acp.mock",
           cwd: workDir,
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const acpStart = await host.sessions.blood.drivers.start(acpRec, {
-          driverProtocol: "acp",
-          acpCommand: process.execPath,
-          acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-iso-1"],
-        });
-        sandbox.trackPid(acpStart.childPid);
-        const statusBeforeOar = await program.request("daemon.status", {});
-        expect(readProp(statusBeforeOar, "oarAdapterPid")).toBeNull();
+        const survivorStart = await host.sessions.blood.drivers.start(
+          survivorRec,
+          {
+            driverProtocol: "acp",
+            acpCommand: process.execPath,
+            acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-iso-survivor"],
+          },
+        );
+        expect(survivorStart.driverKind).toBe("acp");
+        const survivorPid = survivorStart.childPid ?? 0;
+        expect(survivorPid).toBeGreaterThan(0);
+        sandbox.trackPid(survivorPid);
 
-        // 2. Now start OAR session -> Blood Broker lazily spawns `oar-adapter.ts`!
-        const oarRec = insertSessionRow(host.store, {
-          id: "sess-cp1-iso-oar",
-          agentId: "agent-oar",
-          runtime: "oar-mock",
+        // 2. Start isolated sibling Blood ACP session in its own subprocess.
+        const siblingRec = insertSessionRow(host.store, {
+          id: "sess-cp1-iso-acp-sibling",
+          agentId: "agent-acp-sibling",
+          runtime: "acp.mock",
           cwd: workDir,
           purpose: "chat",
           conversationId: "conv-chat-1",
         });
-        const oarStart = await host.sessions.blood.drivers.start(oarRec, {
-          driverProtocol: "oar",
-          oarCommand: process.execPath,
-          oarArgs: [
-            "--import",
-            tsxLoader,
-            oarAdapterPath,
-            "--root",
-            oarRoot,
-            "--with-runtimes",
-            oarMod,
-            "--no-login-shell",
-          ],
-        });
-        expect(oarStart.driverKind).toBe("oar");
-        const oarPid = oarStart.oarAdapterPid ?? 0;
-        expect(oarPid).toBeGreaterThan(0);
-        sandbox.trackPid(oarPid);
+        const siblingStart = await host.sessions.blood.drivers.start(
+          siblingRec,
+          {
+            driverProtocol: "acp",
+            acpCommand: process.execPath,
+            acpArgs: [mockAcpAgentPath, "--session-id", "acp-cp1-iso-sibling"],
+          },
+        );
+        expect(siblingStart.driverKind).toBe("acp");
+        const siblingPid = siblingStart.childPid ?? 0;
+        expect(siblingPid).toBeGreaterThan(0);
+        expect(siblingPid).not.toBe(survivorPid);
+        sandbox.trackPid(siblingPid);
 
-        // Verify OAR session works end-to-end through Blood SessionEngine -> SQLite.
-        const oarTurn = await host.sessions.blood.prompt(oarRec, "hello-oar", {
-          turnId: "turn-oar-1",
-        });
-        expect(oarTurn.end.status).toBe("completed");
-        const oarSaved = expectPresent(host.sessions.get(oarRec.id));
-        const oarTranscript = host.sessions.transcript(oarSaved);
-        expect(JSON.stringify(oarTranscript.messages)).toContain(
-          "oar-reply:hello-oar",
+        // Verify sibling ACP session works end-to-end through Blood SessionEngine -> SQLite.
+        const siblingTurn = await host.sessions.blood.prompt(
+          siblingRec,
+          "hello-sibling",
+          { turnId: "turn-sibling-1" },
+        );
+        expect(siblingTurn.end.status).toBe("completed");
+        const siblingSaved = expectPresent(host.sessions.get(siblingRec.id));
+        const siblingTranscript = host.sessions.transcript(siblingSaved);
+        expect(JSON.stringify(siblingTranscript.messages)).toContain(
+          "echo:hello-sibling",
         );
 
-        // 3. Start a live turn on the ACP session AND SIGKILL the OAR adapter mid-turn!
-        const acpTurnPromise = host.sessions.blood.prompt(
-          acpRec,
-          "delayed-turn:250:200:50:acp-survived-oar-sigkill",
+        // 3. Start a live turn on the survivor ACP session AND SIGKILL the sibling ACP subprocess mid-turn!
+        const survivorTurnPromise = host.sessions.blood.prompt(
+          survivorRec,
+          "delayed-turn:250:200:50:acp-survived-sibling-sigkill",
           { turnId: "turn-acp-survive" },
         );
-        process.kill(oarPid, "SIGKILL");
-        expect(await waitPidGone(oarPid, 2500)).toBe(true);
+        process.kill(siblingPid, "SIGKILL");
+        expect(await waitPidGone(siblingPid, 2500)).toBe(true);
 
-        // Active ACP session MUST finish cleanly, untouched by OAR adapter's death!
-        const acpTurn = await acpTurnPromise;
-        expect(acpTurn.end.status).toBe("completed");
-        const acpSaved = expectPresent(host.sessions.get(acpRec.id));
-        const acpTranscript = host.sessions.transcript(acpSaved);
-        const acpText = JSON.stringify(acpTranscript.messages);
-        expect(acpText).toContain("acp-survived-oar-sigkill");
+        // Active survivor ACP session MUST finish cleanly, untouched by sibling subprocess death!
+        const survivorTurn = await survivorTurnPromise;
+        expect(survivorTurn.end.status).toBe("completed");
+        const survivorSaved = expectPresent(host.sessions.get(survivorRec.id));
+        const survivorTranscript = host.sessions.transcript(survivorSaved);
+        const survivorText = JSON.stringify(survivorTranscript.messages);
+        expect(survivorText).toContain("acp-survived-sibling-sigkill");
 
-        // Broker reports OAR adapter gone (`oarAdapterPid === null`) while ACP session is still live!
+        // Broker reports sibling session dead while survivor ACP session remains live!
         await vi.waitFor(async () => {
           const st = await program.request("daemon.status", {});
-          expect(readProp(st, "oarAdapterPid")).toBeNull();
+          const rawSessions = readProp(st, "sessions");
+          const sessList: readonly unknown[] = Array.isArray(rawSessions)
+            ? rawSessions
+            : [];
+          const sibStatus = sessList.find(
+            (s) => readProp(s, "sessionId") === siblingStart.nativeId,
+          );
+          const survStatus = sessList.find(
+            (s) => readProp(s, "sessionId") === survivorStart.nativeId,
+          );
+          expect(readProp(sibStatus, "live")).toBe(false);
+          expect(readProp(survStatus, "live")).toBe(true);
         });
 
-        await host.sessions.blood.dispose(acpRec);
+        await host.sessions.blood.dispose(survivorRec);
       },
       30_000,
     );

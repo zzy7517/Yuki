@@ -326,13 +326,11 @@ export class LocalDaemon {
   #dialing: Promise<RemoteProgram> | null = null;
   #connecting: Promise<RemoteProgram> | null = null;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  readonly #dataDir: string;
   #needsReattach = false;
   #closing = false;
 
   constructor(deps: LocalDaemonDeps) {
     this.machineId = deps.primaryId;
-    this.#dataDir = deps.dataDir;
     this.#options = deps.options ?? {};
     this.#backend = resolveBrokerBackend(this.#options);
     this.#warn = deps.warn;
@@ -380,7 +378,7 @@ export class LocalDaemon {
     return this.#backend.kind;
   }
 
-  /** Whether this Blood-backed local daemon can host `runtime` natively via ACP or on-demand OAR. */
+  /** Whether this Blood-backed local daemon can host `runtime` natively via Blood ACP / Lody adapters. */
   supportsBloodRuntime(runtime: string): boolean {
     if (this.#backend.kind !== "blood") {
       return false;
@@ -401,7 +399,7 @@ export class LocalDaemon {
     ) {
       return true;
     }
-    return this.#options.withRuntimes !== undefined && runtime !== "";
+    return false;
   }
 
   /**
@@ -420,12 +418,13 @@ export class LocalDaemon {
    * Async production Blood `session.engineV1` launch resolver:
    * - Routes Lody vendor adapters (`codex` -> `acp-extension-codex`, `claude` -> `acp-extension-claude`),
    *   Tier-1 native ACP CLIs (`opencode`, `antigravity`, `grok`, `vibe`, `codebuddy`, `devin`, `kimi`),
-   *   and `acp.<slug>` directly through Blood ACP Client (`runtime-adapters.ts`, zero OAR) when
-   *   installed or configured.
+   *   and `acp.<slug>` directly through Blood ACP Client (`runtime-adapters.ts`) when installed or
+   *   configured.
    * - Preserves `CODEX_HOME`/`CLAUDE_CONFIG_DIR`/`GROK_HOME` account isolation & fail-closed Leader
    *   restriction enforcement; in `"acp"` mode missing adapters throw `AdapterDependencyError`
    *   with `fallbackToOar: false`.
-   * - Leaves unmigrated Tier-2/3 runtimes or uninstalled `"auto"` adapters on `bloodLaunchFor`.
+   * - Falls back to `bloodLaunchFor` only for explicit custom `acp` / `acp.*` commands (returning
+   *   `null` when no Blood ACP command is configured).
    */
   async resolveBloodLaunch(
     record: {
@@ -444,7 +443,7 @@ export class LocalDaemon {
       readonly leaderEnforcement?: "unverified" | "verified" | undefined;
     },
   ): Promise<{
-    readonly driverProtocol: "acp" | "oar";
+    readonly driverProtocol: "acp";
     readonly acpCommand?: string;
     readonly acpArgs?: readonly string[];
     readonly hasProfileEnv?: boolean;
@@ -452,8 +451,6 @@ export class LocalDaemon {
     readonly restricted?: boolean;
     readonly leaderEnforcement?: "unverified" | "verified";
     readonly timeoutMs?: number;
-    readonly oarCommand?: string;
-    readonly oarArgs?: readonly string[];
     readonly model?: string;
     readonly effort?: string;
   } | null> {
@@ -513,8 +510,8 @@ export class LocalDaemon {
   /**
    * Resolves production Blood `session.engineV1` launch options for a primary-machine session:
    * - `acp` / `acp.*` runtimes launch Blood Native ACP (`acp_client.blood`, zero Node.js spawned).
-   * - Standard OAR runtimes launch the lazily-spawned on-demand `oar-adapter.ts` subprocess.
-   * Returns `null` when running on the Node broker or when the agent belongs to an SSH machine.
+   * Returns `null` when running on the Node broker, when the agent belongs to an SSH machine,
+   * or when no Blood ACP command is configured for the runtime.
    */
   bloodLaunchFor(
     record: {
@@ -528,11 +525,9 @@ export class LocalDaemon {
       readonly model: string | null;
     },
   ): {
-    readonly driverProtocol: "acp" | "oar";
+    readonly driverProtocol: "acp";
     readonly acpCommand?: string;
     readonly acpArgs?: readonly string[];
-    readonly oarCommand?: string;
-    readonly oarArgs?: readonly string[];
     readonly model?: string;
     readonly effort?: string;
   } | null {
@@ -566,27 +561,7 @@ export class LocalDaemon {
         ...overrides,
       };
     }
-    const oarAdapterPath = join(
-      dirname(createRequire(import.meta.url).resolve("@yuki/remote/daemon")),
-      "oar-adapter.ts",
-    );
-    const oarArgs = [
-      "--import",
-      tsxLoader,
-      oarAdapterPath,
-      "--root",
-      this.#dataDir, // Same agent-profiles directory as RuntimeProfiles.prepareLocal.
-      ...(this.#options.withRuntimes === undefined
-        ? []
-        : ["--with-runtimes", this.#options.withRuntimes]),
-      ...(this.#options.loginShell === true ? [] : ["--no-login-shell"]),
-    ];
-    return {
-      driverProtocol: "oar",
-      oarCommand: process.execPath,
-      oarArgs,
-      ...overrides,
-    };
+    return null;
   }
 
   /** Active draining legacy generations currently held until their sessions finish. */

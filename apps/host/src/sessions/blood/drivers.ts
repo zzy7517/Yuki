@@ -25,14 +25,12 @@ export function isUnknownSession(error: unknown): error is RemoteRefusal {
 
 const BLOOD_DRIVER_CONFIG = "session.driverConfigV1";
 export interface BloodSessionStartOptions {
-  readonly driverProtocol?: "acp" | "oar" | undefined;
+  readonly driverProtocol?: "acp" | undefined;
   readonly acpCommand?: string | undefined;
   readonly acpArgs?: readonly string[] | undefined;
   readonly hasProfileEnv?: boolean | undefined;
   readonly envPairs?: readonly string[] | undefined;
   readonly leaderEnforcement?: "unverified" | "verified" | undefined;
-  readonly oarCommand?: string | undefined;
-  readonly oarArgs?: readonly string[] | undefined;
   readonly model?: string | undefined;
   readonly modelOverride?: string | null;
   readonly effort?: string | undefined;
@@ -47,7 +45,6 @@ export interface BloodSessionStartResult {
   readonly lastSeq: number;
   readonly driverKind: string;
   readonly childPid: number | null;
-  readonly oarAdapterPid: number | null;
 }
 
 interface TaskBridge {
@@ -212,7 +209,7 @@ export class BloodDrivers {
     );
   }
 
-  /** Start a Blood-backed ACP or on-demand OAR session and persist its launch metadata. */
+  /** Start a Blood-backed ACP session and persist its launch metadata. */
   async start(
     record: SessionRecord,
     options: BloodSessionStartOptions,
@@ -316,20 +313,11 @@ export class BloodDrivers {
           ...(options.leaderEnforcement === undefined
             ? {}
             : { leaderEnforcement: options.leaderEnforcement }),
-          ...(options.oarCommand === undefined
-            ? {}
-            : { oarCommand: options.oarCommand }),
-          ...(options.oarArgs === undefined
-            ? {}
-            : { oarArgs: options.oarArgs }),
           ...(options.resumeNativeId === undefined
             ? {}
             : { resumeNativeId: options.resumeNativeId }),
           ...(options.restricted === true ? { restricted: true } : {}),
-          // Resuming OAR opens a new stream whose ring starts at zero.
-          ...(options.driverProtocol === "oar" ||
-          record.remoteSeq === null ||
-          options.resumeNativeId === undefined
+          ...(record.remoteSeq === null || options.resumeNativeId === undefined
             ? {}
             : { persistedRemoteSeq: record.remoteSeq }),
           ...(options.timeoutMs === undefined
@@ -387,7 +375,6 @@ export class BloodDrivers {
         lastSeq,
         driverKind: readStr(rawStarted, "driverKind") ?? "acp",
         childPid: readNum(rawStarted, "childPid"),
-        oarAdapterPid: readNum(rawStarted, "oarAdapterPid"),
       };
     } catch (error) {
       await bridge?.close();

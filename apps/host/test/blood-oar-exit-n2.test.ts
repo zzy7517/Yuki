@@ -5,7 +5,7 @@
  * - Lody Vendor Adapters (`codex` -> `acp-extension-codex`, `claude` -> `acp-extension-claude`)
  *   backed by the offline `acp-extensions/agent.mjs` peer (`52edc06c`)
  * - Tier-1 Native ACP CLIs (`opencode` -> `opencode acp`)
- * directly through Blood Broker + Blood ACP Client with `@botiverse/oar` and `oar-adapter.ts`
+ * directly through Blood Broker + Blood ACP Client with legacy TS session fallback
  * completely uncalled/poisoned; that account switching (`profileId` A -> B) isolates
  * `CODEX_HOME` / `CLAUDE_CONFIG_DIR` with zero credential bleed; that Leader `restricted: true`
  * enforces `"yuki"`-only MCP and fails closed when unverified; and that missing adapter binaries
@@ -395,7 +395,7 @@ describe.skipIf(process.platform === "win32")(
     }, 60_000);
 
     bloodTest(
-      "formal startHost() routes codex (acp-extension-codex -> 52edc06c agent.mjs), claude (acp-extension-claude), and Tier-1 opencode through Blood Broker + Blood ACP Client with OAR & oar-adapter.ts completely uncalled/poisoned",
+      "formal startHost() routes codex (acp-extension-codex -> 52edc06c agent.mjs), claude (acp-extension-claude), and Tier-1 opencode through Blood Broker + Blood ACP Client with legacy fallback completely uncalled/poisoned",
       async () => {
         const dir = mkdtempSync(join(tmpdir(), "yuki-w6-oar-exit-"));
         const binDir = join(dir, "bin");
@@ -469,12 +469,10 @@ describe.skipIf(process.platform === "win32")(
         vi.spyOn(Live.prototype, "prompt").mockImplementation(
           forbidOarOrLegacy("Live.prompt"),
         );
-        // `bloodLaunchFor` is the ONLY constructor for `oar-adapter.ts` args — poison it!
+        // `bloodLaunchFor` is only for custom `acp` fallback — poison it so adapter routing must succeed directly!
         const oarLaunchSpy = vi
           .spyOn(localDaemon, "bloodLaunchFor")
-          .mockImplementation(
-            forbidOarOrLegacy("LocalDaemon.bloodLaunchFor (oar-adapter.ts)"),
-          );
+          .mockImplementation(forbidOarOrLegacy("LocalDaemon.bloodLaunchFor"));
         const startResults: BloodSessionStartResult[] = [];
         const origStartSession = sessions.blood.drivers.start.bind(
           sessions.blood.drivers,
@@ -555,25 +553,21 @@ describe.skipIf(process.platform === "win32")(
         await runFormalChat("claude", "claude rejected-follow-up", "retried");
         await runFormalChat("opencode", "hello-opencode", "hello-opencode");
 
-        // Verify ZERO `oar-adapter.ts` launches and ALL 3 ran on Blood ACP (`oarAdapterPid === null`)!
+        // Verify ZERO legacy fallback launches and ALL 3 ran on Blood ACP!
         expect(oarLaunchSpy).not.toHaveBeenCalled();
         expect(startSessionSpy).toHaveBeenCalledTimes(3);
         for (const call of startSessionSpy.mock.calls) {
           const opts = call[1];
           expect(opts.driverProtocol).toBe("acp");
-          expect(opts.oarCommand).toBeUndefined();
-          expect(opts.oarArgs).toBeUndefined();
         }
         expect(startResults.map((r) => r.driverKind)).toEqual([
           "acp",
           "acp",
           "acp",
         ]);
-        expect(startResults.map((r) => r.oarAdapterPid)).toEqual([
-          null,
-          null,
-          null,
-        ]);
+        expect(
+          startResults.every((r) => r.childPid !== null && r.childPid > 0),
+        ).toBe(true);
         expect(startResults[0]?.nativeId).toBe("native");
         expect(startResults[1]?.nativeId).toBe("native");
       },
@@ -874,7 +868,7 @@ echo "acp-extension-codex 1.12.0"
         ).toEqual([...expectedMissing]);
       }
 
-      // 2. Formal `startHost()` with missing adapters NEVER calls `bloodLaunchFor` (`oar-adapter.ts`).
+      // 2. Formal `startHost()` with missing adapters NEVER calls `bloodLaunchFor`.
       if (existsSync(bloodServerBin)) {
         const host = await startHost({
           dataDir: join(dir, "data"),

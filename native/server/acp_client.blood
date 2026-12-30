@@ -1073,7 +1073,7 @@ priv fn acp_parse_open_params(params_raw: str) -> (DriverOpenRequest, str, Vec<s
 
     if acp_json_opt_str(doc, "protocol") is .Some(proto) {
         if proto == DriverProtocol.Oar.as_str() {
-            fail ServerError.InvalidArg { detail: "oar protocol must be served by on-demand oar-adapter" }
+            fail ServerError.InvalidArg { detail: "legacy OAR protocol removed; use Blood ACP" }
         }
     }
 
@@ -1287,8 +1287,13 @@ pub fn acp_run_cli(
         match move active_client {
             .Some(cli) => {
                 let evs = cli.poll_events(poll_wait_ms)
-                active_client = .Some(move cli)
                 acp_cli_emit_events(evs)
+                if cli.exited {
+                    let _ = cli.cancel_and_reap(mut registry, "exited", 50u64)
+                    active_client = .None
+                } else {
+                    active_client = .Some(move cli)
+                }
             },
             .None => {
                 active_client = .None

@@ -1,7 +1,7 @@
 /*
  * Wave 6 Track 4 (`w6-n7-host-full-surface`):
  * Full-Surface Standalone Blood Host (`yuki-server host`) E2E Suite
- * ZERO Node Host, ZERO `@botiverse/oar`!
+ * ZERO Node Host, ZERO legacy OAR!
  *
  * Boots ONE compiled `yuki-server host` process and drives EVERY embedded
  * Blood domain engine over real RFC 6455 WebSocket Wire:

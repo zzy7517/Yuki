@@ -1,6 +1,6 @@
 /*
  * Wave 5 Track 6 (w5-n7-host-wire-api):
- * Standalone Blood Host (`yuki-server host`) E2E Suite — ZERO Node Host, ZERO `@botiverse/oar`!
+ * Standalone Blood Host (`yuki-server host`) E2E Suite — ZERO Node Host, ZERO legacy OAR!
  *
  * Verifies:
  * 1. Fail-closed Bearer token auth gate on HTTP + WebSocket `/ws` & `/wire` (`/up` open).

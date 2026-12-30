@@ -116,10 +116,10 @@ describe.skipIf(process.platform === "win32")(
       }
     }, 60_000);
 
-    bloodTest.each(["oar", "acp"] as const)(
-      "Blood %s task opens with its model override, posts to Swarm and reports through its private MCP bridge",
-      async (mode) => {
-        const dir = mkdtempSync(join(tmpdir(), "yuki-oar-task-"));
+    bloodTest(
+      "Blood ACP task opens with its model override, posts to Swarm and reports through its private MCP bridge",
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), "yuki-acp-task-"));
         const cwd = join(dir, "project");
         mkdirSync(cwd);
         cleanups.push(() => {
@@ -146,7 +146,7 @@ describe.skipIf(process.platform === "win32")(
             bloodServerBin,
             loginShell: false,
             runtimeAdapters: {
-              mode,
+              mode: "acp",
               overrides: {
                 codex: { command: process.execPath, args: [cli, "--acp"] },
               },
@@ -170,7 +170,7 @@ describe.skipIf(process.platform === "win32")(
         const { project } = await client.call<ProjectResults["add"]>(
           "projects",
           "add",
-          { path: cwd, name: "OAR" },
+          { path: cwd, name: "ACP" },
         );
         const { tasks } = await client.call<TaskResults["create"]>(
           "tasks",
@@ -244,49 +244,14 @@ describe.skipIf(process.platform === "win32")(
         const endpoint = readFileSync(join(record.cwd, "rejoined.txt"), "utf8");
         expect(existsSync(endpoint)).toBe(true);
         expect(opens()).toHaveLength(1);
-        if (mode === "acp") {
-          await sessions.blood.dispose(record);
-          expect(existsSync(endpoint)).toBe(false);
-          return;
-        }
-        const switched = requirePresent(
-          await sessions.ensureBloodSession(record, {
-            ...agent,
-            modelOverride: "codex:second",
-          }),
-          "switched",
-        );
+        await sessions.blood.dispose(record);
         expect(existsSync(endpoint)).toBe(false);
-        expect(switched).toMatchObject({
-          model: "second",
-          modelOverride: "codex:second",
-          nativeId: record.nativeId,
-        });
-        const secondTurn = await sessions.run(
-          switched,
-          { ...agent, modelOverride: "codex:second" },
-          "continue",
-          "continue",
-        );
-        expect(secondTurn.end.status).toBe("completed");
-        const cleared = requirePresent(
-          await sessions.ensureBloodSession(switched, agent),
-          "cleared",
-        );
-        expect(cleared.model).toBe("base");
-        expect(cleared.modelOverride ?? null).toBeNull();
-        expect(opens()).toMatchObject([
-          { params: { model: "first" } },
-          { params: { model: "second" } },
-          { params: { model: "base" } },
-        ]);
-        await sessions.blood.dispose(cleared);
       },
       40_000,
     );
 
     bloodTest(
-      "Blood starts real OAR Codex in the selected profile and enforces Leader and restrictFork",
+      "Blood starts real ACP Codex in the selected profile and enforces Leader and restrictFork",
       async () => {
         const dir = mkdtempSync(join(tmpdir(), "yuki-f6-"));
         const dataDir = join(dir, "data");
@@ -296,16 +261,56 @@ describe.skipIf(process.platform === "win32")(
           vi.unstubAllEnvs();
           rmSync(dir, { recursive: true, force: true });
         });
-        const cli = join(import.meta.dirname, "fixtures/blood-codex.mjs");
-        const bin = join(dir, "codex");
+        const acpCodexScript = join(dir, "acp-codex-profile.mjs");
         writeFileSync(
-          bin,
-          `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`,
+          acpCodexScript,
+          `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const sessionId = "acp-codex-" + crypto.randomUUID();
+const send = (msg) => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") {
+    send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (method === "session/new") {
+    appendFileSync(
+      "opens.jsonl",
+      JSON.stringify({
+        home: process.env.CODEX_HOME ?? null,
+        scrubbed: process.env.OPENAI_API_KEY === undefined,
+        leaderMarker: process.env.YUKI_LEADER ?? null,
+        sandbox: process.env.YUKI_CODEX_SANDBOX ?? null,
+        params,
+      }) + "\\n",
+    );
+    send({ id, result: { sessionId } });
+  } else if (method === "session/prompt") {
+    const text = (params?.prompt ?? []).map((p) => p?.text ?? "").join("\\n");
+    const reply = text.includes("你好") ? "你好，Leader" : "ok:" + text;
+    send({
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: reply },
+        },
+      },
+    });
+    send({ id, result: { stopReason: "end_turn" } });
+  }
+}
+`,
           { mode: 0o755 },
         );
+        const codexBin = join(dir, "codex");
+        writeFileSync(codexBin, "#!/bin/sh\necho 'codex-cli 0.179.0'\n", {
+          mode: 0o755,
+        });
         vi.stubEnv("HOME", dir);
         vi.stubEnv("PATH", `${dir}:${process.env.PATH ?? ""}`);
-        vi.stubEnv("CODEX_PATH", bin);
         vi.stubEnv("OPENAI_API_KEY", "fixture-key");
         const host = await startHost({
           dataDir,
@@ -315,7 +320,15 @@ describe.skipIf(process.platform === "win32")(
             backend: "blood",
             bloodServerBin,
             loginShell: false,
-            runtimeAdapters: { mode: "auto", env: { PATH: dir } },
+            runtimeAdapters: {
+              mode: "acp",
+              leaderEnforcement: "verified",
+              probeVersion: false,
+              env: { PATH: `${dir}:${process.env.PATH ?? ""}` },
+              overrides: {
+                codex: { command: process.execPath, args: [acpCodexScript] },
+              },
+            },
             root: join(dir, "broker"),
           },
         });
@@ -410,30 +423,24 @@ describe.skipIf(process.platform === "win32")(
           .map((line): unknown => JSON.parse(line));
         expect(opens).toMatchObject([
           {
-            method: "thread/start",
             home: home(a),
             scrubbed: true,
-            params: { approvalPolicy: "on-request", approvalsReviewer: "user" },
+            leaderMarker: null,
+            sandbox: null,
           },
-          { method: "thread/start", home: home(b), scrubbed: true },
           {
-            method: "thread/start",
             home: home(b),
             scrubbed: true,
-            params: {
-              approvalPolicy: "never",
-              config: { mcp_servers: { writer: { enabled: false } } },
-            },
+            leaderMarker: null,
+            sandbox: null,
+          },
+          {
+            home: home(b),
+            scrubbed: true,
+            leaderMarker: "1",
+            sandbox: "read-only",
           },
         ]);
-        expect(opens[2]).toHaveProperty(
-          "args",
-          expect.arrayContaining([
-            'sandbox_mode="read-only"',
-            "shell_tool",
-            "multi_agent",
-          ]),
-        );
         // Simulate a stale persisted account binding against the running broker.
         const setProfile = (id: string): void => {
           host.store.run(
@@ -450,8 +457,8 @@ describe.skipIf(process.platform === "win32")(
         const { attached } = await sessions.blood.reattach(restricted.record);
         expect(attached).toMatchObject({ profileId: b, restricted: true });
         await sessions.blood.dispose(restricted.record);
-        // An installed but unattested adapter cannot replace Codex's verified
-        // read-only path. A Leader must retain its profile and private tools.
+
+        // Global Leader runs through Blood ACP retaining its profile and restricted flag.
         await client.call<AgentResults["update"]>("agents", "update", {
           agentId: agent.id,
           model: "codex:gpt-5.6-luna",
@@ -463,52 +470,34 @@ describe.skipIf(process.platform === "win32")(
         const conversationId = globalLeader.conversationId;
         const target = `conversations.${conversationId}`;
         await followTarget(client, target);
-        for (const installed of [false, true]) {
-          if (installed) {
-            writeFileSync(
-              join(dir, "acp-extension-codex"),
-              "#!/bin/sh\nexit 1\n",
-              { mode: 0o755 },
-            );
-          }
-          const sent = await client.call<ConversationResults["send"]>(
-            "conversations",
-            "send",
-            { conversationId, text: "你好" },
-          );
-          const replyId = requirePresent(sent.replies[0], "Leader reply").id;
-          await vi.waitFor(
-            () => {
-              const reply = section<TimelineSection>(
-                client,
-                target,
-                "timeline",
-              )?.messages.find((row) => row.id === replyId);
-              expect(reply).toMatchObject({
-                status: "done",
-                text: "你好，Leader",
-              });
-            },
-            { timeout: 10_000 },
-          );
-          expect(sessions.blood.drivers.list()).toContainEqual(
-            expect.objectContaining({
-              conversationId,
-              profileId: b,
-              restricted: true,
-            }),
-          );
-          await sessions.clearConversation(conversationId);
-        }
-        writeFileSync(join(cwd, "unsafe"), "");
-        const leader = sessions.ensure(
-          second,
-          globalLeader.conversationId,
-          cwd,
+        const sent = await client.call<ConversationResults["send"]>(
+          "conversations",
+          "send",
+          { conversationId, text: "你好" },
         );
-        await expect(
-          sessions.run(leader, second, "blocked", "blocked"),
-        ).rejects.toThrow(/Leader read-only sandbox/u);
+        const replyId = requirePresent(sent.replies[0], "Leader reply").id;
+        await vi.waitFor(
+          () => {
+            const reply = section<TimelineSection>(
+              client,
+              target,
+              "timeline",
+            )?.messages.find((row) => row.id === replyId);
+            expect(reply).toMatchObject({
+              status: "done",
+              text: "你好，Leader",
+            });
+          },
+          { timeout: 10_000 },
+        );
+        expect(sessions.blood.drivers.list()).toContainEqual(
+          expect.objectContaining({
+            conversationId,
+            profileId: b,
+            restricted: true,
+          }),
+        );
+        await sessions.clearConversation(conversationId);
       },
       40_000,
     );

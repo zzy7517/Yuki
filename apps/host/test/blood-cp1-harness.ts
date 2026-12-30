@@ -8,7 +8,7 @@ import {
 } from "@yuki/host-core/pipe/wire-service";
 import { Store } from "@yuki/host-core/store";
 import { offered } from "@yuki/runtimes";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
@@ -32,9 +32,9 @@ export const mockAcpAgentPath = join(
   repoRoot,
   "apps/host/test/fixtures/mock-acp-agent.mjs",
 );
-export const oarAdapterPath = join(
+export const acpExtensionsAgentPath = join(
   repoRoot,
-  "apps/remote/src/daemon/oar-adapter.ts",
+  "apps/host/test/fixtures/acp-extensions/agent.mjs",
 );
 
 export function readProp(target: unknown, key: string): unknown {
@@ -75,77 +75,6 @@ export async function waitPidGone(
     });
   }
   return !isPidAlive(pid);
-}
-
-export function writeOfflineOarRuntime(dir: string): string {
-  const modulePath = join(dir, "offline-oar-cp1.cjs");
-  const source = `"use strict";
-module.exports = async function offlineOarCp1({ oar, kernel: kernelNs }) {
-  const { defineRuntime } = oar;
-  const { createSessionKernel, sealSession } = kernelNs;
-  const rt = defineRuntime({
-    id: "oar-mock",
-    brand: { name: "Offline OAR CP1", icon: null },
-    execution: "in-process",
-    placement: "isolated",
-    credentials: {
-      scope: "single_account",
-      management: "native",
-      signInPaste: "code",
-      usageDirectoryEnv: "CLAUDE_CONFIG_DIR",
-      env: [],
-      stores: [],
-    },
-    installation: async () => ({
-      kind: "available",
-      via: "executable",
-      command: "offline-oar-cp1",
-    }),
-    session: async (_inst, _options, context) => {
-      const kernel = createSessionKernel();
-      kernel.opened(context ?? { requested: "auto", placement: "isolated" });
-      const base = {
-        id: kernel.sessionId,
-        capabilities: { queue: { durable: false }, attribution: "none", images: true },
-        prompt: async (input) =>
-          kernel.control({ kind: "prompt", input }, () => {
-            queueMicrotask(() => {
-              kernel.frame({
-                type: "mock",
-                native: {},
-                events: [
-                  { kind: "text_delta", text: "oar-reply:" + input },
-                  { kind: "turn_ended", outcome: { kind: "completed" } },
-                ],
-              });
-            });
-            return { kind: "accepted" };
-          }),
-        queue: async (input) =>
-          kernel.control({ kind: "queue", input }, () => ({
-            kind: "rejected",
-            code: "unsupported",
-            reason: "unused",
-          })),
-        abort: async () =>
-          kernel.control({ kind: "abort" }, () => ({ kind: "accepted" })),
-        dispose: async () => {
-          await kernel.dispose(async (req) => {
-            kernel.respond(req.id, { kind: "accepted" });
-          });
-        },
-        rawEvents: (obs, cur) => kernel.rawEvents(obs, cur),
-        records: () => kernel.records(),
-        graph: () => kernel.graph(),
-      };
-      return sealSession(base);
-    },
-  });
-  return [rt];
-};
-`;
-  writeFileSync(modulePath, source, "utf8");
-  return modulePath;
 }
 
 export interface HostHarness {
@@ -206,10 +135,10 @@ export class Cp1Sandbox {
       );
       store.run(
         "INSERT OR IGNORE INTO agent (id, name, runtime, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-        "agent-oar",
-        "OAR Agent",
-        "oar-mock",
-        "oar-model",
+        "agent-acp-sibling",
+        "Blood ACP Sibling Agent",
+        "acp.mock",
+        "mock-model",
         now,
         now,
       );
@@ -318,7 +247,7 @@ export class Cp1Sandbox {
       agentOf: (id) => ({
         id,
         name: id,
-        runtime: id === "agent-oar" ? "oar-mock" : "acp.mock",
+        runtime: "acp.mock",
         model: "mock-model",
         instructions: "",
         persona: "",

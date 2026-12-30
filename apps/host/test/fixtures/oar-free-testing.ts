@@ -2,7 +2,7 @@
  * Zero-OAR Yuki test harness: self-contained scripted runtime, structural
  * session/runtime contract types, and refusal fixtures.
  *
- * Keeps zero imports from `@botiverse/oar` and zero workspace imports so
+ * Keeps zero external runtime imports and zero workspace imports so
  * `apps/host/test`, `apps/remote/test`, and `packages/runtimes/test` can all
  * import it cleanly without cross-package resolution or merge conflicts.
  */
@@ -1483,7 +1483,7 @@ interface HeldInput {
 /**
  * Zero-OAR scripted runtime for tests: produces a full `Session` record stream,
  * query folds, steer/queue/withdraw/abort/dispose controls, background tasks,
- * and clean exit semantics with no external binary, login, or `@botiverse/oar`.
+ * and clean exit semantics with no external binary, login, or legacy OAR dependency.
  */
 export function scriptedRuntime(
   options: ScriptedRuntimeOptions,

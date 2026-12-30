@@ -50,26 +50,20 @@ pub struct BrokerPendingAcpOpen {
 /// Linear owner of all live external driver subprocesses managed by `yuki-server broker`:
 /// - Unbounded dynamic list of concurrent Blood Native ACP CLI processes (zero Node.js!)
 /// - Unbounded dynamic list of in-flight non-blocking ACP `session.start` handshakes
-/// - One lazily-spawned on-demand Node.js OAR adapter process (created ONLY when an OAR session starts)
 /// Blood's linear type system guarantees every live child process group is reaped on shutdown.
 pub struct BrokerDrivers {
     priv acp: Vec<BrokerLiveAcp>
     priv pending_acp: Vec<BrokerPendingAcpOpen>
-    pub oar_adapter: Option<BrokerOarAdapter>
 }
 
 pub fn BrokerDrivers.new() -> BrokerDrivers {
     BrokerDrivers {
         acp: [],
         pending_acp: [],
-        oar_adapter: .None,
     }
 }
 
 pub fn BrokerDrivers.has_live(d: BrokerDrivers) -> bool {
-    if d.oar_adapter is .Some(oa) && oa.alive {
-        return true
-    }
     !d.acp.is_empty() || !d.pending_acp.is_empty()
 }
 
@@ -126,7 +120,7 @@ pub fn BrokerDrivers.shutdown_all(
     move d: BrokerDrivers,
     mut registry: DriverRegistry,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let BrokerDrivers { acp, pending_acp, oar_adapter } = move d
+    let BrokerDrivers { acp, pending_acp } = move d
     for entry in move acp {
         let cli = unwrap_live_acp(move entry)
         let _ = cli.cancel_and_reap(mut registry, "disposed", 150u64)
@@ -135,445 +129,6 @@ pub fn BrokerDrivers.shutdown_all(
         let BrokerPendingAcpOpen { meta: _, opening } = move pend
         opening.abort(mut registry)
     }
-    match move oar_adapter {
-        .Some(oa) => oa.shutdown(),
-        .None => (),
-    }
-}
-
-/// On-demand Node.js OAR adapter subprocess (`apps/remote/src/daemon/oar-adapter.ts`),
-/// lazily spawned ONLY when an OAR runtime session is requested.
-/// If killed or crashed, ONLY sessions with `driver_kind == .Oar` are marked dead;
-/// active `.Acp` sessions remain completely untouched.
-pub struct BrokerOarAdapter {
-    pub pid: u32
-    pub alive: bool
-    priv child: std.sys.IoChild
-    priv stdout_buf: std.bytes.Bytes
-    priv stderr_buf: AcpRedactedStderr
-    priv next_rpc_id: u64
-    priv pending_events: Vec<DriverEvent>
-}
-
-priv fn oar_drain_stderr(mut child: std.sys.IoChild, mut stderr_buf: AcpRedactedStderr) {
-    let scratch = std.bytes.Bytes.with_capacity(2048)
-    loop {
-        scratch.clear()
-        let n = try {
-            child.read_stderr_within(mut scratch, 0u64)?
-        } catch {
-            std.sys.IoError { .. } => 0u64,
-        }
-        if n == 0 {
-            break
-        }
-        stderr_buf.push(scratch.view_of())
-        continue
-    }
-}
-
-priv fn oar_write_line(mut child: std.sys.IoChild, line: str) fails { ServerError } {
-    let wire = std.bytes.Bytes.with_capacity(line.len() + 1)
-    encode_line_frame(mut wire, line, ACP_MAX_LINE_BYTES)?
-    try {
-        child.write_all(wire.view_of())?
-    } catch {
-        err => fail io_err("oar.write_stdin", err),
-    }
-}
-
-/// Parses a `driver.event` notification `params` object emitted by `oar-adapter.ts`.
-pub fn oar_parse_driver_event(params_raw: str) -> Option<DriverEvent> {
-    let bytes = std.bytes.Bytes.with_capacity(params_raw.len())
-    bytes.push_str(params_raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
-    let doc_opt = try {
-        cur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => return .None,
-    }
-    let .Some(doc) = doc_opt else { return .None }
-    let session_id = acp_json_opt_str(doc, "sessionId") ?? ""
-    let native_id = acp_json_opt_str(doc, "nativeId") ?? ""
-    let seq = acp_json_u64_or(doc, "seq", 0u64)
-    let received_at_ms = acp_json_u64_or(doc, "receivedAtMs", 0u64)
-    let .Some(payload_c) = acp_json_opt_field(doc, "payload") else { return .None }
-    let .Some(kind) = acp_json_opt_str(payload_c, "kind") else { return .None }
-
-    let payload: DriverEventPayload = if kind == "turn_started" {
-        .TurnStarted { turn_id: acp_json_opt_str(payload_c, "turnId") ?? "" }
-    } else if kind == "text_delta" {
-        .TextDelta { text: acp_json_opt_str(payload_c, "text") ?? "" }
-    } else if kind == "thinking_delta" {
-        .ThinkingDelta { text: acp_json_opt_str(payload_c, "text") ?? "" }
-    } else if kind == "model_changed" {
-        .ModelChanged { model: acp_json_opt_str(payload_c, "model") ?? "" }
-    } else if kind == "context_usage" {
-        .ContextUsage {
-            used: acp_json_u64_or(payload_c, "used", 0u64),
-            size: acp_json_u64_or(payload_c, "size", 0u64),
-        }
-    } else if kind == "usage_reported" {
-        .UsageReported {
-            input: acp_json_opt_i64(payload_c, "input") ?? 0,
-            output: acp_json_opt_i64(payload_c, "output") ?? 0,
-            cache_read: acp_json_opt_i64(payload_c, "cacheRead"),
-            cache_write: acp_json_opt_i64(payload_c, "cacheWrite"),
-        }
-    } else if kind == "tool_call_started" {
-        .ToolCallStarted {
-            call_id: acp_json_opt_str(payload_c, "callId") ?? "",
-            name: acp_json_opt_str(payload_c, "name") ?? "tool",
-            raw_input: acp_json_opt_str(payload_c, "rawInput") ?? "",
-        }
-    } else if kind == "tool_call_input" {
-        .ToolCallInput {
-            call_id: acp_json_opt_str(payload_c, "callId") ?? "",
-            delta: acp_json_opt_str(payload_c, "delta") ?? "",
-        }
-    } else if kind == "tool_call_finished" {
-        .ToolCallFinished {
-            call_id: acp_json_opt_str(payload_c, "callId") ?? "",
-            result: acp_json_opt_str(payload_c, "result") ?? "",
-            is_error: acp_json_bool_or(payload_c, "isError", false),
-        }
-    } else if kind == "app_request" {
-        .AppRequest {
-            turn_id: acp_json_opt_str(payload_c, "turnId") ?? "",
-            request_id: acp_json_opt_str(payload_c, "requestId") ?? "",
-            kind: acp_json_opt_str(payload_c, "requestKind") ?? "approval",
-            call_id: acp_json_opt_str(payload_c, "callId") ?? "",
-            title: acp_json_opt_str(payload_c, "title") ?? "approval",
-            raw_payload: acp_json_opt_str(payload_c, "rawPayload") ?? "{}",
-        }
-    } else if kind == "app_request_cancelled" {
-        .AppRequestCancelled {
-            request_id: acp_json_opt_str(payload_c, "requestId") ?? "",
-        }
-    } else if kind == "app_answered" {
-        .AppAnswered {
-            request_id: acp_json_opt_str(payload_c, "requestId") ?? "",
-            outcome: acp_json_opt_str(payload_c, "outcome") ?? "",
-        }
-    } else if kind == "turn_ended" {
-        .TurnEnded {
-            turn_id: acp_json_opt_str(payload_c, "turnId") ?? "",
-            status: acp_json_opt_str(payload_c, "status") ?? "completed",
-            error: acp_json_opt_str(payload_c, "error"),
-        }
-    } else if kind == "commands_updated" {
-        let cmds: Vec<str> = []
-        if acp_json_opt_field(payload_c, "commands") is .Some(arr_c) {
-            let arr = arr_c
-            loop {
-                let .Some(el) = acp_json_next_elem(mut arr) else { break }
-                let s_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
-                if s_opt is .Some(s) {
-                    cmds.push(s)
-                }
-                continue
-            }
-        }
-        .CommandsUpdated { commands: cmds }
-    } else if kind == "title_updated" {
-        .TitleUpdated { title: acp_json_opt_str(payload_c, "title") ?? "" }
-    } else if kind == "exited" {
-        let code_u8: Option<u8> = match acp_json_opt_u64(payload_c, "code") {
-            .Some(c) => .Some(c.to_u8()),
-            .None => .None,
-        }
-        let sig_i32: Option<i32> = match acp_json_opt_i64(payload_c, "signal") {
-            .Some(s) => .Some(s.to_i32()),
-            .None => .None,
-        }
-        .Exited {
-            code: code_u8,
-            signal: sig_i32,
-            reason: acp_json_opt_str(payload_c, "reason") ?? "exited",
-        }
-    } else {
-        return .None
-    }
-
-    .Some(DriverEvent {
-        session_id,
-        native_id,
-        seq,
-        received_at_ms,
-        payload,
-    })
-}
-
-pub fn BrokerOarAdapter.spawn(
-    command: str,
-    args: Vec<str>,
-    cwd: str,
-) -> BrokerOarAdapter needs { std.sys.Process } fails { ServerError } {
-    let cmd = std.sys.command(command)
-    for i in 0..args.len() {
-        std.sys.arg(mut cmd, args[i])
-    }
-    if !cwd.is_empty() {
-        std.sys.in_dir(mut cmd, cwd)
-    }
-    let spawn_opts = std.sys.SpawnOptions {
-        stdin: .Pipe,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: false,
-    }
-    let child = try {
-        std.sys.spawn_io(cmd, spawn_opts)?
-    } catch {
-        err => fail io_err("oar.spawn", err),
-    }
-    let pid = child.pid()
-    BrokerOarAdapter {
-        pid,
-        alive: true,
-        child,
-        stdout_buf: std.bytes.Bytes.with_capacity(4096),
-        stderr_buf: AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES),
-        next_rpc_id: 1,
-        pending_events: [],
-    }
-}
-
-/// Calls one synchronous JSON-RPC 2.0 method on the on-demand OAR adapter,
-/// buffering any interleaved `driver.event` notifications so nothing is lost.
-pub fn BrokerOarAdapter.call_rpc(
-    mut adapter: BrokerOarAdapter,
-    method: str,
-    params_json: str,
-    timeout_ms: u64,
-) -> Result<str, BrokerRpcError> needs { std.sys.Clock } {
-    if !adapter.alive {
-        return .Err(BrokerRpcError {
-            code: BROKER_ERR_RUNTIME_ERROR,
-            message: "OAR adapter is not running",
-            data_json: .None,
-        })
-    }
-    let rpc_id = adapter.next_rpc_id
-    adapter.next_rpc_id += 1
-    let rpc_id_str = "$rpc_id"
-    let req_line = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"method\":${std.json.encode<str>(method)},\"params\":$params_json}"
-    let write_ok = try {
-        oar_write_line(mut adapter.child, req_line)?
-        true
-    } catch {
-        ServerError.Io { .. }
-        | ServerError.Framing { .. }
-        | ServerError.Process { .. }
-        | ServerError.Timeout { .. }
-        | ServerError.Cancelled { .. }
-        | ServerError.InvalidArg { .. }
-        | ServerError.Assertion { .. }
-        | ServerError.Sqlite { .. } => false,
-    }
-    if !write_ok {
-        adapter.alive = false
-        return .Err(BrokerRpcError {
-            code: BROKER_ERR_RUNTIME_ERROR,
-            message: "failed writing to OAR adapter",
-            data_json: .None,
-        })
-    }
-
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    loop {
-        oar_drain_stderr(mut adapter.child, mut adapter.stderr_buf)
-        let decoded = try {
-            decode_line_frame(adapter.stdout_buf, ACP_MAX_LINE_BYTES)?
-        } catch {
-            ServerError.Framing { detail } => {
-                adapter.stdout_buf.clear()
-                return .Err(BrokerRpcError {
-                    code: BROKER_ERR_RUNTIME_ERROR,
-                    message: "OAR adapter framing error: $detail",
-                    data_json: .None,
-                })
-            },
-            err => {
-                adapter.stdout_buf.clear()
-                return .Err(BrokerRpcError {
-                    code: BROKER_ERR_RUNTIME_ERROR,
-                    message: "OAR adapter decode error: ${err.format()}",
-                    data_json: .None,
-                })
-            },
-        }
-        if decoded is .Ready { line, consumed } {
-            adapter.stdout_buf.consume(consumed)
-            let parsed: Option<AcpIncomingFrame> = try {
-                .Some(acp_parse_frame(line)?)
-            } catch {
-                ServerError.Framing { .. }
-                | ServerError.Io { .. }
-                | ServerError.Process { .. }
-                | ServerError.Timeout { .. }
-                | ServerError.Cancelled { .. }
-                | ServerError.InvalidArg { .. }
-                | ServerError.Assertion { .. }
-                | ServerError.Sqlite { .. } => .None,
-            }
-            match parsed {
-                .Some(.Notification { method: nmethod, params_raw }) => {
-                    if nmethod == "driver.event" {
-                        if oar_parse_driver_event(params_raw) is .Some(ev) {
-                            adapter.pending_events.push(move ev)
-                        }
-                    }
-                    continue
-                },
-                .Some(.Response { id_raw, result_raw, error_code, error_message, error_data_raw }) => {
-                    if id_raw == rpc_id_str {
-                        if error_code.is_some() || error_message.is_some() {
-                            return .Err(BrokerRpcError {
-                                code: error_code ?? BROKER_ERR_RUNTIME_ERROR,
-                                message: error_message ?? "OAR adapter error",
-                                data_json: error_data_raw,
-                            })
-                        }
-                        return .Ok(result_raw ?? "{}")
-                    }
-                    continue
-                },
-                _ => continue,
-            }
-        }
-        let now = std.sys.Clock.now()
-        if now >= deadline {
-            return .Err(BrokerRpcError {
-                code: BROKER_ERR_RUNTIME_ERROR,
-                message: "timed out waiting for OAR adapter response to $method",
-                data_json: .None,
-            })
-        }
-        let remaining = deadline - now
-        let step = if remaining > 25_000_000u64 { 25_000_000u64 } else { remaining }
-        let got: i64 = try {
-            adapter.child.read_stdout_within(mut adapter.stdout_buf, step)?.to_i64()
-        } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => -1,
-            std.sys.IoError { .. } => 0,
-        }
-        if got == 0 {
-            adapter.alive = false
-            return .Err(BrokerRpcError {
-                code: BROKER_ERR_RUNTIME_ERROR,
-                message: "OAR adapter exited unexpectedly",
-                data_json: .None,
-            })
-        }
-        continue
-    }
-}
-
-/// Non-blocking poll of OAR adapter stdout for incoming `driver.event` notifications.
-/// Detects EOF (including external SIGKILL) and marks `adapter.alive = false`.
-pub fn BrokerOarAdapter.poll_events(
-    mut adapter: BrokerOarAdapter,
-    wait_ms: u64,
-) -> Vec<DriverEvent> {
-    let out: Vec<DriverEvent> = std.mem.take(mut adapter.pending_events)
-    if !adapter.alive {
-        return out
-    }
-    oar_drain_stderr(mut adapter.child, mut adapter.stderr_buf)
-    let got: i64 = try {
-        adapter.child.read_stdout_within(mut adapter.stdout_buf, wait_ms * 1_000_000u64)?.to_i64()
-    } catch {
-        std.sys.IoError { kind: .TimedOut, .. } => -1,
-        std.sys.IoError { .. } => 0,
-    }
-    oar_drain_stderr(mut adapter.child, mut adapter.stderr_buf)
-
-    loop {
-        let decoded = try {
-            decode_line_frame(adapter.stdout_buf, ACP_MAX_LINE_BYTES)?
-        } catch {
-            ServerError.Framing { .. }
-            | ServerError.Io { .. }
-            | ServerError.Process { .. }
-            | ServerError.Timeout { .. }
-            | ServerError.Cancelled { .. }
-            | ServerError.InvalidArg { .. }
-            | ServerError.Assertion { .. }
-            | ServerError.Sqlite { .. } => {
-                adapter.stdout_buf.clear()
-                break
-            },
-        }
-        let .Ready { line, consumed } = decoded else { break }
-        adapter.stdout_buf.consume(consumed)
-        let parsed: Option<AcpIncomingFrame> = try {
-            .Some(acp_parse_frame(line)?)
-        } catch {
-            ServerError.Framing { .. }
-            | ServerError.Io { .. }
-            | ServerError.Process { .. }
-            | ServerError.Timeout { .. }
-            | ServerError.Cancelled { .. }
-            | ServerError.InvalidArg { .. }
-            | ServerError.Assertion { .. }
-            | ServerError.Sqlite { .. } => .None,
-        }
-        if parsed is .Some(.Notification { method, params_raw }) && method == "driver.event" {
-            if oar_parse_driver_event(params_raw) is .Some(ev) {
-                out.push(move ev)
-            }
-        }
-        continue
-    }
-
-    if got == 0 {
-        adapter.alive = false
-        let _ = try {
-            adapter.child.wait_within(100_000_000u64)?
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-    }
-    out
-}
-
-/// Cleanly shuts down and reaps the on-demand OAR adapter process group.
-pub fn BrokerOarAdapter.shutdown(move adapter: BrokerOarAdapter) needs { std.sys.Process, std.sys.Clock } {
-    let BrokerOarAdapter {
-        pid,
-        alive,
-        child,
-        stdout_buf: _,
-        stderr_buf: _,
-        next_rpc_id: _,
-        pending_events: _,
-    } = move adapter
-    if alive {
-        let _ = try {
-            oar_write_line(mut child, "{\"jsonrpc\":\"2.0\",\"id\":999999,\"method\":\"driver.shutdown\",\"params\":{}}")?
-            true
-        } catch {
-            ServerError.Io { .. }
-            | ServerError.Framing { .. }
-            | ServerError.Process { .. }
-            | ServerError.Timeout { .. }
-            | ServerError.Cancelled { .. }
-            | ServerError.InvalidArg { .. }
-            | ServerError.Assertion { .. }
-            | ServerError.Sqlite { .. } => false,
-        }
-        child.close_stdin()
-        let _ = try {
-            child.wait_within(200_000_000u64)?
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-    }
-    child.abort()
-    let _ = wait_pid_gone(pid, 1000)
 }
 
 // ============================================================================
@@ -1324,7 +879,7 @@ priv fn broker_control_receipt(
     (conn_gen,"session.controlResult",w.finish())
 }
 
-/// Feeds a batch of real `DriverEvent`s (from Blood ACP or on-demand OAR adapter) into:
+/// Feeds a batch of real `DriverEvent`s from Blood ACP into:
 /// 1. `BrokerRing` (monotonic `session.record` WAL + replay ring)
 /// 2. Blood `SessionEngine` (`session_state.blood` + `session_fold.blood` + `session_children.blood` + `session_context.blood`)
 /// 3. Host notifications (`session.approvalRequest`, `session.commitBatch`, `session.contextUpdated`,
@@ -1358,7 +913,7 @@ pub fn broker_ingest_driver_events(
     for i in 0..events.len() {
         let ev = events[i]
         // ACP timestamps measure elapsed time. Use the broker's epoch clock for all
-        // durable copies (ring, transcript and usage), preserving OAR's wall time.
+        // durable copies (ring, transcript and usage), preserving the driver's wall time.
         if session.driver_kind == .Acp {
             ev.received_at_ms = now_ms.to_u64()
         }
@@ -1400,6 +955,15 @@ pub fn broker_ingest_driver_events(
                     extra_notifies.push(broker_control_receipt(conn_gen,host_id,session_id,BrokerControlReceipt {
                         turn: ext_str(src,"turnId"),op: "cancelSubagent",id: ext_str(src,"requestId"),outcome,
                     }))
+                }
+                if name == "session_metadata"
+                    && acp_json_opt_field(src,"activity") is .Some(act)
+                    && ext_str(act,"kind") == "context_compaction" {
+                    if std.mem.take(mut session.engine) is .Some(eng) {
+                        let _ = eng.context.compact_now(at_ms)
+                        session.engine = .Some(move eng)
+                        context_dirty = true
+                    }
                 }
                 let snapshot: Option<std.json.Cursor> = if name == "session_metadata" {
                     ext_field(src,"goal")
@@ -1781,30 +1345,8 @@ pub fn broker_handle_commit_ack(
     (accepted, outcome_label, cleared_final)
 }
 
-/// Parses an OAR JSON-RPC reply body and accepts ONLY explicit acceptance (`accepted == true`,
-/// `kind == "accepted"`, or `kind == "compacted"`). Any rejection or invalid JSON returns `.Err((code, reason))`.
-pub fn broker_oar_reply_accepted(raw: str) -> Result<(), (str, str)> {
-    let rb = std.bytes.Bytes.with_capacity(raw.len())
-    rb.push_str(raw)
-    let rc = std.json.Cursor.new(rb.view_of())
-    let doc_opt = try { rc.next_doc()? } catch { std.json.Bad { .. } => .None }
-    let .Some(doc) = doc_opt else {
-        return .Err(("runtime_error", "invalid OAR JSON response"))
-    }
-    if acp_json_bool_or(doc, "accepted", false) {
-        return .Ok(())
-    }
-    let kind = acp_json_opt_str(doc, "kind") ?? ""
-    if kind == "accepted" || kind == "compacted" {
-        return .Ok(())
-    }
-    let code = acp_json_opt_str(doc, "code") ?? "rejected"
-    let reason = acp_json_opt_str(doc, "reason") ?? "driver rejected control request"
-    .Err((code, reason))
-}
-
 /// Dispatches either a specific unstarted hold (`target_hold_id = .Some(id)`) or the next
-/// unstarted hold (`target_hold_id = .None`) to the real ACP/OAR driver subprocess.
+/// unstarted hold (`target_hold_id = .None`) to the real Blood ACP driver subprocess.
 /// The error carries the reason and whether the failed input was removed.
 pub fn broker_dispatch_hold(
     mut state: BrokerState,
@@ -1812,7 +1354,7 @@ pub fn broker_dispatch_hold(
     mut client: BrokerClient,
     session_id: str,
     target_hold_id: Option<str>,
-) -> Result<(str, str), (str, bool)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Result<(str, str), (str, bool)> needs { std.sys.Fs, std.sys.Clock } {
     let .Some(session) = state.sessions.remove(session_id) else {
         return .Err(("session not found", false))
     }
@@ -1868,28 +1410,7 @@ pub fn broker_dispatch_hold(
             .Err(err) => .Some(err.format()),
         }
     } else {
-        let pw = std.json.Writer.with_capacity(hold_text.len() + 128)
-        pw.begin_object()
-        pw.field_str("sessionId", host_id)
-        pw.field_str("turnId", turn_id)
-        pw.field_str("text", hold_text)
-        pw.end_object()
-        let oar_res: Result<str, BrokerRpcError> = match std.mem.replace(mut drivers.oar_adapter, .None) {
-            .Some(oa) => {
-                let r = oa.call_rpc("driver.prompt", pw.finish(), 15_000u64)
-                let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
-                match move old { .Some(x) => x.shutdown(), .None => () }
-                r
-            },
-            .None => .Err(BrokerRpcError { code: BROKER_ERR_RUNTIME_ERROR, message: "OAR adapter closed", data_json: .None }),
-        }
-        match oar_res {
-            .Ok(raw) => match broker_oar_reply_accepted(raw) {
-                .Ok(()) => .None,
-                .Err((_, reason)) => .Some(reason),
-            },
-            .Err(err) => .Some(err.message),
-        }
+        .Some("legacy OAR driver removed; use Blood ACP or external Lody adapter")
     }
     if dispatch_err is .Some(err_msg) {
         let removed = false
@@ -1954,7 +1475,7 @@ pub fn broker_dispatch_next_hold(
     mut drivers: BrokerDrivers,
     mut client: BrokerClient,
     session_id: str,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock } {
     // A rejected prompt has no future commitAck. Advance only after removing it.
     loop {
         match broker_dispatch_hold(mut state, mut drivers, mut client, session_id, .None) {
@@ -1965,9 +1486,8 @@ pub fn broker_dispatch_next_hold(
 }
 
 /// Non-blockingly advances all pending ACP `session.start` handshakes and polls all live
-/// Blood ACP clients and (if spawned) the on-demand OAR adapter.
-/// Handles OAR adapter crash/SIGKILL isolation: ONLY OAR sessions are marked dead; active ACP
-/// sessions remain untouched and continue to completion.
+/// Blood ACP clients. Each ACP session owns an isolated subprocess so crashing or killing
+/// one ACP subprocess leaves all sibling ACP sessions completely unaffected.
 pub fn broker_poll_live_drivers(
     mut state: BrokerState,
     mut drivers: BrokerDrivers,
@@ -2016,95 +1536,5 @@ pub fn broker_poll_live_drivers(
     for ci in 0..collected_acp.len() {
         let (sid, evs) = collected_acp[ci]
         broker_ingest_driver_events(mut state, sid, evs)
-    }
-
-    // 2. Poll the on-demand Node OAR adapter (if lazily spawned).
-    if std.mem.replace(mut drivers.oar_adapter, .None) is .Some(oa) {
-        let oar_evs = oa.poll_events(0u64)
-        let still_alive = oa.alive
-        if still_alive {
-            let old = std.mem.replace(mut drivers.oar_adapter, .Some(move oa))
-            match move old { .Some(x) => x.shutdown(), .None => () }
-        } else {
-            state.oar_adapter_pid = .None
-            oa.shutdown()
-        }
-
-        // Route any events received before EOF.
-        for ev in move oar_evs {
-            let target_sid = ev.native_id.clone()
-            let batch: Vec<DriverEvent> = [move ev]
-            broker_ingest_driver_events(mut state, target_sid, batch)
-        }
-
-        // If OAR adapter died (e.g. SIGKILL), fail ONLY OAR-backed sessions!
-        // Active ACP sessions are NEVER touched!
-        if !still_alive {
-            let now_ms = broker_now_ms()
-            let all_sids = state.sessions.keys()
-            for i in 0..all_sids.len() {
-                let sid = all_sids[i]
-                let is_live_oar = match state.sessions.get_view(sid) {
-                    .Some(s) => !s.dead && s.driver_kind == .Oar,
-                    .None => false,
-                }
-                if is_live_oar {
-                    let host_id = match state.sessions.get_view(sid) {
-                        .Some(s) => s.host_id.clone(),
-                        .None => "",
-                    }
-                    let _ = state.driver_registry.release(host_id)
-                    let exit_ev = DriverEvent {
-                        session_id: host_id,
-                        native_id: sid.clone(),
-                        seq: 0,
-                        received_at_ms: now_ms.to_u64(),
-                        payload: .Exited {
-                            code: .None,
-                            signal: .Some(9),
-                            reason: "oar_adapter_exited",
-                        },
-                    }
-                    broker_ingest_driver_events(mut state, sid, [exit_ev])
-                }
-            }
-        }
-    }
-}
-
-/// Ensures the on-demand OAR adapter subprocess is running, lazily spawning it on first OAR request.
-pub fn broker_ensure_oar_adapter(
-    mut state: BrokerState,
-    mut drivers: BrokerDrivers,
-    oar_command: str,
-    oar_args: Vec<str>,
-    cwd: str,
-) -> Result<(), BrokerRpcError> needs { std.sys.Process, std.sys.Clock } {
-    if drivers.oar_adapter is .Some(oa) && oa.alive {
-        return .Ok(())
-    }
-    if std.mem.replace(mut drivers.oar_adapter, .None) is .Some(dead_oa) {
-        state.oar_adapter_pid = .None
-        dead_oa.shutdown()
-    }
-    if oar_command.is_empty() {
-        return .Err(BrokerRpcError {
-            code: BROKER_ERR_RUNTIME_ERROR,
-            message: "OAR adapter command not configured",
-            data_json: .None,
-        })
-    }
-    try {
-        let adapter = BrokerOarAdapter.spawn(oar_command, oar_args, cwd)?
-        state.oar_adapter_pid = .Some(adapter.pid)
-        let old = std.mem.replace(mut drivers.oar_adapter, .Some(move adapter))
-        match move old { .Some(x) => x.shutdown(), .None => () }
-        .Ok(())
-    } catch {
-        err => .Err(BrokerRpcError {
-            code: BROKER_ERR_RUNTIME_ERROR,
-            message: "failed to spawn on-demand OAR adapter: ${err.format()}",
-            data_json: .None,
-        }),
     }
 }

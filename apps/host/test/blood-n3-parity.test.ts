@@ -1065,447 +1065,172 @@ describe.skipIf(process.platform === "win32")(
           promptTexts.some((t) => t.includes("withdrawn-input-never-sent")),
         ).toBe(false);
 
-        // 4. Full-capability OAR driver (`steer: true, compact: true, stopTask: true, goal: true`):
-        //    EVERY control RPC MUST reach the live OAR driver subprocess (verified via oar-calls.jsonl)!
-        const steerDir = join(dir, "steer-oar");
-        mkdirSync(steerDir, { recursive: true });
-        const oarCallsLog = join(steerDir, "oar-driver-calls.jsonl");
-        const steerOarMod = join(steerDir, "steer-oar-runtime.cjs");
-        writeFileSync(
-          steerOarMod,
-          `"use strict";
-const fs = require("node:fs");
-const CALLS_LOG = ${JSON.stringify(oarCallsLog)};
-function logCall(entry) {
-  fs.appendFileSync(CALLS_LOG, JSON.stringify(entry) + "\\n");
-}
-module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
-  const { defineRuntime } = oar;
-  const { createSessionKernel, sealSession } = kernelNs;
-  const rt = defineRuntime({
-    id: "oar-steer",
-    brand: { name: "Offline OAR Full", icon: null },
-    execution: "in-process",
-    placement: "isolated",
-    credentials: {
-      scope: "single_account",
-      management: "native",
-      signInPaste: "code",
-      usageDirectoryEnv: "CLAUDE_CONFIG_DIR",
-      env: [],
-      stores: [],
-    },
-    installation: async () => ({
-      kind: "available",
-      via: "executable",
-      command: "offline-oar-steer",
-    }),
-    session: async (_inst, _options, context) => {
-      const kernel = createSessionKernel();
-      kernel.opened(context ?? { requested: "auto", placement: "isolated" });
-      let currentGoal = null;
-      function reportGoal(type) {
-        kernel.frame({
-          type,
-          native: { goal: currentGoal },
-          events: [{ kind: "goal_changed", goal: currentGoal }],
-        });
-      }
-      const base = {
-        id: kernel.sessionId,
-        capabilities: { queue: { durable: false }, attribution: "none", images: false },
-        steer: async (input) =>
-          kernel.control({ kind: "steer", input }, () => {
-            logCall({ op: "steer", input });
-            return { kind: "accepted" };
-          }),
-        compact: async () => {
-          logCall({ op: "compact" });
-          const req = kernel.request("compact");
-          const resp = kernel.respond(req.id, { kind: "accepted" });
-          return { kind: "compacted", request: req, response: resp };
-        },
-        stopTask: async (taskId) =>
-          kernel.control({ kind: "stopTask", taskId }, () => {
-            logCall({ op: "stopTask", taskId });
-            return { kind: "accepted" };
-          }),
-        goal: {
-          set: async (opts) =>
-            kernel.control({ kind: "goal_set", options: opts }, () => {
-              logCall({ op: "goalSet", options: opts });
-              if (opts.objective === "refused goal") {
-                return { kind: "rejected", code: "runtime_refused", reason: "goal refused" };
-              }
-              currentGoal = { status: "active", ...opts };
-              reportGoal("thread/goal/set");
-              return { kind: "accepted" };
-            }),
-          read: async () =>
-            kernel.control({ kind: "goal_read" }, () => {
-              if (currentGoal?.objective === "Ship N3 Parity" && currentGoal.status === "active") {
-                currentGoal = { ...currentGoal, status: "blocked" };
-              }
-              reportGoal("thread/goal/get");
-              logCall({ op: "goalRead", goal: currentGoal });
-              return { kind: "accepted" };
-            }),
-          clear: async () =>
-            kernel.control({ kind: "goal_clear" }, () => {
-              currentGoal = null;
-              reportGoal("thread/goal/clear");
-              logCall({ op: "goalClear" });
-              return { kind: "accepted" };
-            }),
-        },
-        prompt: async (input) =>
-          kernel.control({ kind: "prompt", input }, () => {
-            logCall({ op: "prompt", input });
-            if (String(input).includes("reject-hold-prompt")) {
-              return {
-                kind: "rejected",
-                code: "busy",
-                reason: "simulated driver prompt rejection",
-              };
-            }
-            const delayMs = String(input).includes("initial-steer-turn") ? 350 : 60;
-            setTimeout(() => {
-              kernel.frame({
-                type: "mock",
-                native: {},
-                events: [{ kind: "text_delta", text: "steer-base:" + input }],
-              });
-            }, 25);
-            setTimeout(() => {
-              kernel.frame({
-                type: "mock",
-                native: {},
-                events: [{ kind: "turn_ended", outcome: { kind: "completed" } }],
-              });
-            }, delayMs);
-            return { kind: "accepted" };
-          }),
-        queue: async (input) =>
-          kernel.control({ kind: "queue", input }, () => ({
-            kind: "rejected",
-            code: "unsupported",
-            reason: "unused",
-          })),
-        abort: async () =>
-          kernel.control({ kind: "abort" }, () => ({
-            kind: "rejected", code: "runtime_refused", reason: "cannot stop now",
-          })),
-        dispose: async () => {
-          await kernel.dispose(async (req) => {
-            kernel.respond(req.id, { kind: "accepted" });
-          });
-        },
-        rawEvents: (obs, cur) => kernel.rawEvents(obs, cur),
-        records: () => kernel.records(),
-        graph: () => kernel.graph(),
-      };
-      return sealSession(base);
-    },
-  });
-  return [rt];
-};
-`,
-        );
-        const hostTsxLoader = join(
+        // 4. Full-capability Blood Lody ACP extension agent (`52edc06c` acp-extensions/agent.mjs):
+        //    proves real Lody ACP steer, context compaction, stopTask, and goal parity with ZERO OAR!
+        const lodyAgentPath = join(
           repoRoot,
-          "apps/host/node_modules/tsx/dist/loader.mjs",
-        );
-        const tsxLoader = `file://${existsSync(hostTsxLoader) ? hostTsxLoader : join(repoRoot, "node_modules/tsx/dist/loader.mjs")}`;
-        const oarAdapterPath = join(
-          repoRoot,
-          "apps/remote/src/daemon/oar-adapter.ts",
+          "apps/host/test/fixtures/acp-extensions/agent.mjs",
         );
         const { conversation: steerChat } = await client.call<
           ConversationResults["create"]
         >("conversations", "create", {
           projectId: project.id,
-          name: "SteerChat",
+          name: "LodySteerChat",
           agentIds: [agent.id],
         });
-        const steerAgent = { ...agent, runtime: "oar-steer" };
-        const steerRec = sessions.ensure(steerAgent, steerChat.id, projectDir);
-        const oarLaunch = {
-          driverProtocol: "oar" as const,
-          oarCommand: process.execPath,
-          oarArgs: [
-            "--import",
-            tsxLoader,
-            oarAdapterPath,
-            "--root",
-            steerDir,
-            "--with-runtimes",
-            steerOarMod,
-            "--no-login-shell",
-          ],
+        const lodyAgent = { ...agent, runtime: "acp.lody" };
+        const lodyRec = sessions.ensure(lodyAgent, steerChat.id, projectDir);
+        const lodyLaunch = {
+          driverProtocol: "acp" as const,
+          acpCommand: process.execPath,
+          acpArgs: [lodyAgentPath],
         };
-        const oarStart = await sessions.blood.drivers.start(
-          steerRec,
-          oarLaunch,
+        const lodyStart = await sessions.blood.drivers.start(
+          lodyRec,
+          lodyLaunch,
         );
-        const oarCaps = requirePresent(
-          sessions.blood.drivers.capabilitiesOf(steerRec.id),
-          "oar caps",
+        expect(lodyStart.driverKind).toBe("acp");
+        const lodyCaps = requirePresent(
+          sessions.blood.drivers.capabilitiesOf(lodyRec.id),
+          "lody acp caps",
         );
-        expect(oarCaps.steer).toBe(true);
-        expect(oarCaps.compact).toBe(true);
-        expect(oarCaps.stopTask).toBe(true);
-        expect(oarCaps.goal).toBe(true);
+        expect(lodyCaps.steer).toBe(true);
+        expect(lodyCaps.stopTask).toBe(true);
+        expect(lodyCaps.goal).toBe(true);
+        expect(lodyCaps.features?.compaction).toBe(true);
+        expect(lodyCaps.features?.steering).toBe(true);
+        expect(lodyCaps.features?.["subagents.cancel"]).toBe(true);
 
         // Verify `session.attach` and `session.members` match `session.start` 100%!
-        const oarMembers = await rawBrokerRequest(
+        const lodyMembers = await rawBrokerRequest(
           brokerProg,
           "session.members",
-          { sessionId: oarStart.nativeId },
+          { sessionId: lodyStart.nativeId },
         );
-        expect(oarMembers).toMatchObject({
+        expect(lodyMembers).toMatchObject({
           capabilities: {
             steer: true,
-            compact: true,
             stopTask: true,
             goal: true,
           },
         });
-        const oarAttach = await brokerProg.request("session.attach", {
-          sessionId: oarStart.nativeId,
-          hostId: steerRec.id,
-          runtimeId: "oar-steer",
-          afterSeq: oarStart.lastSeq,
+        const lodyAttach = await brokerProg.request("session.attach", {
+          sessionId: lodyStart.nativeId,
+          hostId: lodyRec.id,
+          runtimeId: "acp.lody",
+          afterSeq: lodyStart.lastSeq,
         });
-        expect(oarAttach).toMatchObject({
+        expect(lodyAttach).toMatchObject({
           capabilities: {
             steer: true,
-            compact: true,
             stopTask: true,
             goal: true,
           },
           members: {
             steer: true,
-            compact: true,
             stopTask: true,
             goal: true,
           },
         });
 
-        // Queue both inputs before the timed turn so a slow machine cannot bypass auto-dispatch.
-        const heldReject = await sessions.blood.holds.enqueue(
-          steerRec,
-          "reject-hold-prompt",
-          "hold-oar-reject",
-          { holdOnly: true },
+        // 4a. Real Lody ACP `/goal set` prompt routing + `context_compaction` activity invalidation +
+        //     mid-turn `/goal pause`, `stopTask` (`_lody/subagents/cancel`), and `steer` (`_lody/session/steer`)!
+        const setCmd = await sessions.blood.controls.goalCommand(
+          lodyRec,
+          "work",
         );
-        let nextStarted = false;
-        const next = await sessions.blood.holds.enqueue(
-          steerRec,
-          "after-rejected-hold",
-          "hold-oar-next",
-          {
-            holdOnly: true,
-            onStart: () => {
-              nextStarted = true;
-            },
-          },
-        );
+        expect(setCmd).toEqual({ objective: "work", goalAction: "set" });
+        await expect(
+          sessions.blood.controls.goalCommand(lodyRec, "--tokens 100 invalid"),
+        ).rejects.toThrow(/token budgets/u);
 
-        // 4a. Real mid-turn `steer` + `sendHeld` steered branch + rejected queued hold (`session.heldFailed`)!
-        const steerTurn = sessions.blood.prompt(steerRec, "initial-steer-turn");
+        const lodyTurn = sessions.blood.prompt(lodyRec, "work", {
+          goalAction: "set",
+        });
         await until(
-          () => sessions.blood.isRunning(steerRec.id),
-          "steer-capable turn running",
+          () =>
+            sessions.blood.isRunning(lodyRec.id) &&
+            sessions.blood.controls.goalOf(lodyRec.id)?.objective === "work",
+          "Lody ACP turn running with active goal & compaction metadata",
           5000,
         );
-        expect(await sessions.blood.cancel(steerRec)).toMatchObject({
-          kind: "rejected",
-          reason: "cannot stop now",
-        });
-        expect(
-          await sessions.steer(steerRec.id, "mid-turn-steer-injection"),
-        ).toBe(true);
 
-        const heldToSteer = await sessions.enqueue(
-          steerRec.id,
-          "held-steer-injection",
-          "hold-oar-steer",
-          { chat: steerChat.id },
-        );
-        expect(heldToSteer).toBeDefined();
-        expect(await sessions.sendHeld(steerRec.id, "hold-oar-steer")).toBe(
-          "steered",
-        );
-        const heldSteerOut = await requirePresent(heldToSteer, "heldToSteer")
-          .done;
-        expect(heldSteerOut.end.status).toBe("aborted");
-
-        const steerDone = await steerTurn;
-        expect(steerDone.end.status).toBe("completed");
-        const rejectedOutcome = await requirePresent(heldReject, "heldReject")
-          .done;
-        expect(rejectedOutcome.end.status).toBe("failed");
+        // Context compaction emitted by Lody ACP (`activity.kind = context_compaction`) invalidates Blood context!
         await until(
-          () => nextStarted,
-          "hold after driver rejection starts",
+          () => sessions.get(lodyRec.id)?.context?.reason === "compacted",
+          "Lody ACP context_compaction projected into SQLite",
           5000,
         );
-        const nextOutcome = await requirePresent(next, "next").done;
-        expect(nextOutcome.end.status).toBe("completed");
-
-        // 4b. Idle `sendHeld` on OAR dispatches real `driver.prompt` & completes cleanly!
-        let oarIdleStarted = false;
-        const heldOarIdle = await sessions.blood.holds.enqueue(
-          steerRec,
-          "idle-oar-sendheld",
-          "hold-oar-idle",
-          {
-            holdOnly: true,
-            onStart: () => {
-              oarIdleStarted = true;
-            },
-          },
-        );
-        expect(heldOarIdle).toBeDefined();
-        expect(await sessions.sendHeld(steerRec.id, "hold-oar-idle")).toBe(
-          "prompted",
-        );
-        const oarIdleOut = await requirePresent(heldOarIdle, "heldOarIdle")
-          .done;
-        expect(oarIdleStarted).toBe(true);
-        expect(oarIdleOut.end.status).toBe("completed");
-
-        // 4c. Real Goals (`setGoal`/`readGoal`/`clearGoal` + `/goal`) forwarded to OAR driver!
-        const setRes = await client.call<{ set: boolean }>(
-          "sessions",
-          "setGoal",
-          {
-            session: steerRec.id,
-            objective: "Ship N3 Parity",
-            status: "active",
-            tokenBudget: 50_000,
-          },
-        );
-        expect(setRes.set).toBe(true);
-        expect(await sessions.blood.controls.readGoal(steerRec)).toEqual({
-          objective: "Ship N3 Parity",
-          status: "blocked",
-          tokenBudget: 50_000,
-        });
-        await expect(
-          sessions.blood.controls.goalCommand(steerRec, "refused goal"),
-        ).rejects.toThrow("goal refused");
-        await expect(
-          sessions.blood.controls.goalCommand(steerRec, "pause"),
-        ).resolves.toHaveProperty("controlText");
-        expect(await sessions.blood.controls.readGoal(steerRec)).toEqual({
-          objective: "Ship N3 Parity",
-          status: "paused",
-          tokenBudget: 50_000,
-        });
-        expect(sessions.blood.controls.goalOf(steerRec.id)?.objective).toBe(
-          "Ship N3 Parity",
-        );
-        await expect(
-          sessions.blood.controls.goalCommand(steerRec, "resume"),
-        ).resolves.toHaveProperty("controlText");
-        expect(sessions.blood.controls.goalOf(steerRec.id)).toEqual({
-          objective: "Ship N3 Parity",
-          status: "active",
-          tokenBudget: 50_000,
-        });
-        await expect(
-          sessions.blood.controls.goalCommand(steerRec, "--tokens 0 invalid"),
-        ).rejects.toThrow("positive integer");
-        const clearRes = await client.call<{ cleared: boolean }>(
-          "sessions",
-          "clearGoal",
-          { session: steerRec.id },
-        );
-        expect(clearRes.cleared).toBe(true);
-        expect(await sessions.blood.controls.readGoal(steerRec)).toBeNull();
-        const goalReadEmpty = await sessions.blood.controls.goalCommand(
-          steerRec,
-          "",
-        );
-        expect(
-          "controlText" in goalReadEmpty ? goalReadEmpty.controlText : "",
-        ).toContain("No active goal");
-        const goalSetCmd = await sessions.blood.controls.goalCommand(
-          steerRec,
-          "--tokens 123 Finish Blood N3",
-        );
-        expect("objective" in goalSetCmd ? goalSetCmd.objective : "").toBe(
-          "Finish Blood N3",
-        );
-        const readAfterCmd = await sessions.blood.controls.readGoal(steerRec);
-        expect(readAfterCmd?.objective).toBe("Finish Blood N3");
-        expect(readAfterCmd?.tokenBudget).toBe(123);
-
-        // 4d. Real `compact` forwarded to OAR driver -> invalidates Blood context with `compacted`!
-        const compactRes = await sessions.blood.compact(
-          requirePresent(sessions.get(steerRec.id), "steer saved"),
-          oarLaunch,
-        );
-        expect(compactRes.end.status).toBe("completed");
         const ctxAfterCompact = requirePresent(
-          sessions.get(steerRec.id)?.context,
+          sessions.get(lodyRec.id)?.context,
           "compacted context",
         );
         expect(ctxAfterCompact.reason).toBe("compacted");
         expect(ctxAfterCompact.used).toBeNull();
         expect(ctxAfterCompact.compactedAt).toBeGreaterThan(0);
 
-        // 4e. Real `stopTask` forwarded to OAR driver!
-        const oarStopRes = await client.call<{ stopped: boolean }>(
+        // Mid-turn goal read + pause control routed through `_lody/session/goal`!
+        expect(await sessions.blood.controls.readGoal(lodyRec)).toEqual({
+          objective: "work",
+          status: "active",
+        });
+        expect(
+          await sessions.blood.controls.goalCommand(lodyRec, "pause"),
+        ).toHaveProperty("controlText", "Goal change requested.");
+        await until(
+          () => sessions.blood.controls.goalOf(lodyRec.id)?.status === "paused",
+          "Lody ACP goal paused",
+          5000,
+        );
+        expect(await sessions.blood.controls.readGoal(lodyRec)).toEqual({
+          objective: "work",
+          status: "paused",
+        });
+
+        // Mid-turn `stopTask` routed through `_lody/subagents/cancel`!
+        const lodyStopRes = await client.call<{ stopped: boolean }>(
           "sessions",
           "stopTask",
-          { session: steerRec.id, taskId: "oar-bg-1" },
+          { session: lodyRec.id, taskId: "lody-bg-1" },
         );
-        expect(oarStopRes.stopped).toBe(true);
+        expect(lodyStopRes.stopped).toBe(true);
 
-        // Verify ALL driver calls ACTUALLY reached the live OAR subprocess (zero fake in-memory success)!
-        const oarCalls = readJsonLines(oarCallsLog);
+        // Mid-turn `steer` routed through `_lody/session/steer` -> `_lody/session/steer_applied`!
         expect(
-          oarCalls.filter((c) => c.op === "prompt").map((c) => c.input),
-        ).toEqual([
-          "initial-steer-turn",
-          "reject-hold-prompt",
-          "after-rejected-hold",
-          "idle-oar-sendheld",
-        ]);
-        expect(
-          oarCalls.some(
-            (c) => c.op === "steer" && c.input === "mid-turn-steer-injection",
-          ),
+          await sessions.steer(lodyRec.id, "mid-turn-lody-steer-injection"),
         ).toBe(true);
-        expect(
-          oarCalls.some(
-            (c) => c.op === "steer" && c.input === "held-steer-injection",
-          ),
-        ).toBe(true);
-        expect(
-          oarCalls.some(
-            (c) => c.op === "prompt" && c.input === "idle-oar-sendheld",
-          ),
-        ).toBe(true);
-        expect(oarCalls.some((c) => c.op === "compact")).toBe(true);
-        expect(
-          oarCalls.some((c) => c.op === "stopTask" && c.taskId === "oar-bg-1"),
-        ).toBe(true);
-        expect(oarCalls.some((c) => c.op === "goalSet")).toBe(true);
-        expect(oarCalls.some((c) => c.op === "goalRead")).toBe(true);
-        expect(oarCalls.some((c) => c.op === "goalClear")).toBe(true);
+        const lodyDone = await lodyTurn;
+        expect(lodyDone.end.status).toBe("completed");
 
-        const steerSaved = requirePresent(
-          sessions.get(steerRec.id),
-          "steer rec",
+        // 4b. Idle `sendHeld` on Lody ACP dispatches real prompt & completes cleanly!
+        let lodyIdleStarted = false;
+        const heldLodyIdle = await sessions.blood.holds.enqueue(
+          lodyRec,
+          "late",
+          "hold-lody-idle",
+          {
+            holdOnly: true,
+            onStart: () => {
+              lodyIdleStarted = true;
+            },
+          },
         );
-        const steerTranscript = JSON.stringify(
-          sessions.transcript(steerSaved).messages,
+        expect(heldLodyIdle).toBeDefined();
+        expect(await sessions.sendHeld(lodyRec.id, "hold-lody-idle")).toBe(
+          "prompted",
         );
-        expect(steerTranscript).toContain("mid-turn-steer-injection");
-        expect(steerTranscript).toContain("held-steer-injection");
+        const lodyIdleOut = await requirePresent(heldLodyIdle, "heldLodyIdle")
+          .done;
+        expect(lodyIdleStarted).toBe(true);
+        expect(lodyIdleOut.end.status).toBe("completed");
+
+        const lodySaved = requirePresent(sessions.get(lodyRec.id), "lody rec");
+        const lodyTranscript = JSON.stringify(
+          sessions.transcript(lodySaved).messages,
+        );
+        expect(lodyTranscript).toContain("mid-turn-lody-steer-injection");
+
+        await sessions.blood.dispose(lodyRec);
       },
       60_000,
     );
@@ -2909,16 +2634,55 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
 
         poisonLegacyTsSessionPaths();
 
-        const cli = join(import.meta.dirname, "fixtures/blood-codex.mjs");
-        const bin = join(dir, "codex");
+        const acpCodexScript = join(dir, "acp-codex-iso.mjs");
         writeFileSync(
-          bin,
-          `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`,
+          acpCodexScript,
+          `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const sessionId = "acp-iso-" + crypto.randomUUID();
+const send = (msg) => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+for await (const line of createInterface({ input: process.stdin })) {
+  if (!line.trim()) continue;
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") {
+    send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (method === "session/new") {
+    appendFileSync(
+      "opens.jsonl",
+      JSON.stringify({
+        home: process.env.CODEX_HOME ?? null,
+        scrubbed: process.env.OPENAI_API_KEY === undefined,
+        leaderMarker: process.env.YUKI_LEADER ?? null,
+        sandbox: process.env.YUKI_CODEX_SANDBOX ?? null,
+        params,
+      }) + "\\n",
+    );
+    send({ id, result: { sessionId } });
+  } else if (method === "session/prompt") {
+    const text = (params?.prompt ?? []).map((p) => p?.text ?? "").join("\\n");
+    send({
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "ok:" + text },
+        },
+      },
+    });
+    send({ id, result: { stopReason: "end_turn" } });
+  }
+}
+`,
           { mode: 0o755 },
         );
+        const codexBin = join(dir, "codex");
+        writeFileSync(codexBin, "#!/bin/sh\necho 'codex-cli 0.179.0'\n", {
+          mode: 0o755,
+        });
         vi.stubEnv("HOME", dir);
         vi.stubEnv("PATH", `${dir}:${process.env.PATH ?? ""}`);
-        vi.stubEnv("CODEX_PATH", bin);
         vi.stubEnv("OPENAI_API_KEY", "fixture-key");
 
         const host = await startHost({
@@ -2929,6 +2693,15 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
             backend: "blood",
             bloodServerBin,
             loginShell: false,
+            runtimeAdapters: {
+              mode: "acp",
+              leaderEnforcement: "verified",
+              probeVersion: false,
+              env: { PATH: `${dir}:${process.env.PATH ?? ""}` },
+              overrides: {
+                codex: { command: process.execPath, args: [acpCodexScript] },
+              },
+            },
             root: join(dir, "broker"),
             fingerprint: "fp-n3-iso",
           },
@@ -2993,7 +2766,7 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         expect(rB.end.status).toBe("completed");
         expect(rB.record.nativeId).not.toBe(nativeA);
 
-        // 3. Restricted / Leader isolation (`restrictFork: true`) -> opens read-only sandbox + never-escalate!
+        // 3. Restricted / Leader isolation (`restrictFork: true`) -> opens read-only sandbox + leader marker!
         const rRestricted = await sessions.run(
           rB.record,
           agentB,
@@ -3004,16 +2777,23 @@ module.exports = async function offlineOarFull({ oar, kernel: kernelNs }) {
         expect(rRestricted.end.status).toBe("completed");
         expect(sessions.blood.drivers.isRestricted(rec.id)).toBe(true);
 
-        // Verify distinct isolated HOME directories and Leader read-only sandbox in opens.jsonl!
+        // Verify distinct isolated HOME directories, scrubbed credentials, and Leader sandbox in opens.jsonl!
         const opens = readJsonLines(join(cwd, "opens.jsonl"));
         expect(opens).toHaveLength(3);
         expect(opens[0]?.home).toBe(
           join(dataDir, "agent-profiles", "codex", profA.id, "home"),
         );
+        expect(opens[0]?.scrubbed).toBe(true);
         expect(opens[1]?.home).toBe(
           join(dataDir, "agent-profiles", "codex", profB.id, "home"),
         );
-        expect(opens[2]?.params).toMatchObject({ approvalPolicy: "never" });
+        expect(opens[1]?.scrubbed).toBe(true);
+        expect(opens[2]).toMatchObject({
+          home: join(dataDir, "agent-profiles", "codex", profB.id, "home"),
+          scrubbed: true,
+          leaderMarker: "1",
+          sandbox: "read-only",
+        });
 
         // 4. Native ACP MUST fail-closed on `restricted: true` and `profileId` (Postmortem 151).
         const acpScript = writeN3AcpAgent(dir);

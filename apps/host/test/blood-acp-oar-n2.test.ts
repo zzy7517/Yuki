@@ -1,4 +1,4 @@
-import { UnsupportedOptionError, type Seat } from "@yuki/runtimes";
+import { AgentProfileStore } from "@yuki/runtimes";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import {
@@ -10,61 +10,15 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { sanitizeSecretText } from "../src/redact";
 import {
-  createOarAdapter,
-  redactAdapterSecrets,
-} from "../../remote/src/daemon/oar-adapter";
-import {
-  createSessionKernel,
-  sealSession,
-  type SessionKernel,
-} from "../src/sessions/session-kernel";
-
-type Runtime = Seat["runtime"];
-
-const unsupportedInventory = async (): Promise<
-  Extract<
-    Awaited<ReturnType<Runtime["skills"]>>,
-    { readonly kind: "unsupported" }
-  >
-> => ({
-  kind: "unsupported",
-  code: "transport_unavailable",
-  reason: "offline test runtime does not expose inventory",
-});
-
-function makeOfflineTestRuntime(spec: {
-  readonly id: string;
-  readonly brandName: string;
-  readonly credentials?: Runtime["credentials"];
-  readonly session: Runtime["session"];
-}): Runtime {
-  const build = (placement: Runtime["placement"]): Runtime => ({
-    id: spec.id,
-    brand: { name: spec.brandName, icon: null },
-    execution: "in_process",
-    placement,
-    withPlacement: build,
-    skills: unsupportedInventory,
-    commands: unsupportedInventory,
-    mcpServers: unsupportedInventory,
-    tools: unsupportedInventory,
-    ...(spec.credentials === undefined
-      ? {}
-      : { credentials: spec.credentials }),
-    installation: async () => ({
-      kind: "available",
-      via: "executable",
-      command: `offline-${spec.id}`,
-    }),
-    session: spec.session,
-  });
-  return build("isolated");
-}
+  AdapterDependencyError,
+  buildIsolatedAdapterEnv,
+  resolveAdapterLaunchPlan,
+} from "../src/runtime-adapters";
 
 const repoRoot = resolvePath(import.meta.dirname, "../../..");
 const bloodServerBin =
@@ -81,10 +35,10 @@ const mockAcpAgentPath = join(
   repoRoot,
   "apps/host/test/fixtures/mock-acp-agent.mjs",
 );
-const oarAdapterPath = join(repoRoot, "apps/remote/src/daemon/oar-adapter.ts");
-const tsxLoader = new URL(
-  `file://${createRequire(import.meta.url).resolve("tsx")}`,
-).href;
+const acpExtensionsAgentPath = join(
+  repoRoot,
+  "apps/host/test/fixtures/acp-extensions/agent.mjs",
+);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -337,227 +291,82 @@ async function waitPidGone(pid: number, timeoutMs = 2000): Promise<boolean> {
 }
 
 /**
- * Writes an offline CommonJS OAR runtime module (`--with-runtimes`) built on OAR's official
- * `defineRuntime` + `createSessionKernel` + `sealSession` SPI supporting host approvals, file
- * creation on approval (0 files on denial), and clean mid-turn abort/cancel.
+ * Writes an offline ACP agent script that supports:
+ * - `dump-env`: echoes `process.env` as JSON in `agent_message_chunk`
+ * - `fail-secret`: emits stderr secrets & JSON-RPC error, then keeps serving later prompts
+ * - `exit-now`: exits spontaneously so the caller can prove dead-session reopen
+ * - `--slow-init-pid <file>`: writes its PID and stalls before replying to `initialize`
  */
-async function writeOfflineOarRuntimeModule(dir: string): Promise<string> {
-  const modulePath = join(dir, "offline-oar-runtime.cjs");
-  const source = `"use strict";
-const { writeFileSync } = require("node:fs");
-const { join } = require("node:path");
+async function writeEnvAndRecoveryAcpAgent(dir: string): Promise<string> {
+  const scriptPath = join(dir, "env-recovery-acp-agent.mjs");
+  const source = `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
 
-module.exports = async function offlineOar({ oar, kernel: kernelNs }) {
-  const { defineRuntime, UnsupportedOptionError } = oar;
-  const { createSessionKernel, sealSession } = kernelNs;
+const argv = process.argv.slice(2);
+const slowPidIdx = argv.indexOf("--slow-init-pid");
+const slowPidFile = slowPidIdx !== -1 ? argv[slowPidIdx + 1] : undefined;
+const sid = "env-rec-" + process.pid;
 
-  const makeRuntime = (id, refuseEnv) =>
-    defineRuntime({
-      id,
-      brand: { name: "Offline OAR " + id, icon: null },
-      execution: "in-process",
-      placement: "isolated",
-      credentials: {
-        scope: "single_account",
-        management: "native",
-        signInPaste: "code",
-        usageDirectoryEnv: "CLAUDE_CONFIG_DIR",
-        env: [],
-        stores: [],
-      },
-      installation: async () => ({
-        kind: "available",
-        via: "executable",
-        command: "offline-oar-" + id,
-      }),
-      session: async (_inst, options, context) => {
-        if (refuseEnv && options.env !== undefined) {
-          throw new UnsupportedOptionError("env", "runtime refuses env");
-        }
-        const kernel = createSessionKernel();
-        kernel.opened(context ?? { requested: "auto", placement: "isolated" });
-        const pending = new Map();
-        const resolved = new Set();
-        let activeAbort = null;
-        let nextReq = 1;
-        const cwd = options.cwd;
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+const sendUpdate = (update) =>
+  send({ method: "session/update", params: { sessionId: sid, update } });
 
-        const base = {
-          id: kernel.sessionId,
-          capabilities: {
-            queue: { durable: false },
-            attribution: "none",
-            images: true,
-          },
-          prompt: async (input) =>
-            kernel.control({ kind: "prompt", input }, () => {
-              if (input === "dump-env") {
-                queueMicrotask(() => {
-                  kernel.frame({
-                    type: "mock",
-                    native: {},
-                    events: [
-                      {
-                        kind: "text_delta",
-                        text: JSON.stringify(options.env ?? {}),
-                      },
-                      { kind: "turn_ended", outcome: { kind: "completed" } },
-                    ],
-                  });
-                });
-                return { kind: "accepted" };
-              }
-              if (input.startsWith("create-file:")) {
-                const filename = input.slice("create-file:".length).trim();
-                const callId = "oar-tc-" + nextReq++;
-                queueMicrotask(() => {
-                  kernel.frame({
-                    type: "mock",
-                    native: {},
-                    events: [
-                      {
-                        kind: "tool_call_started",
-                        callId,
-                        tool: "write_file",
-                        input: JSON.stringify({ filename }),
-                      },
-                    ],
-                  });
-                  const appReq = kernel.request("toApp", {
-                    kind: "native", type: "approval",
-                    native: { toolCallId: callId, filename },
-                  });
-                  const decisionPromise = new Promise((resolveDecision) => {
-                    pending.set(appReq.id, resolveDecision);
-                    activeAbort = () => {
-                      pending.delete(appReq.id);
-                      resolved.add(appReq.id);
-                      resolveDecision({ kind: "cancel" });
-                    };
-                  });
-                  void decisionPromise.then((decision) => {
-                    activeAbort = null;
-                    if (decision.kind === "allow_once") {
-                      writeFileSync(
-                        join(cwd, filename),
-                        "oar-approved:" + filename + "\\n",
-                      );
-                      kernel.frame({
-                        type: "mock",
-                        native: {},
-                        events: [
-                          {
-                            kind: "tool_call_ended",
-                            callId,
-                            result: "ok",
-                            content: [{ type: "text", text: "created " + filename }],
-                          },
-                          { kind: "text_delta", text: "created:" + filename },
-                          { kind: "turn_ended", outcome: { kind: "completed" } },
-                        ],
-                      });
-                    } else if (decision.kind === "cancel") {
-                      kernel.frame({
-                        type: "mock",
-                        native: {},
-                        events: [
-                          { kind: "tool_call_ended", callId, result: "failed" },
-                          { kind: "turn_ended", outcome: { kind: "aborted" } },
-                        ],
-                      });
-                    } else {
-                      kernel.frame({
-                        type: "mock",
-                        native: {},
-                        events: [
-                          { kind: "tool_call_ended", callId, result: "failed" },
-                          { kind: "text_delta", text: "denied:" + filename },
-                          { kind: "turn_ended", outcome: { kind: "completed" } },
-                        ],
-                      });
-                    }
-                  });
-                });
-                return { kind: "accepted" };
-              }
-              queueMicrotask(() => {
-                kernel.frame({
-                  type: "mock",
-                  native: {},
-                  events: [
-                    { kind: "text_delta", text: "oar:" + input },
-                    { kind: "turn_ended", outcome: { kind: "completed" } },
-                  ],
-                });
-              });
-              return { kind: "accepted" };
-            }),
-          queue: async (input) =>
-            kernel.control({ kind: "queue", input }, () => ({
-              kind: "rejected",
-              code: "unsupported",
-              reason: "unused",
-            })),
-          answerApproval: async (requestId, decision) => {
-            if (resolved.has(requestId)) {
-              return {
-                kind: "rejected",
-                requestId,
-                code: "already_resolved",
-                reason: "already resolved",
-              };
-            }
-            const resolveFn = pending.get(requestId);
-            if (resolveFn === undefined) {
-              return {
-                kind: "rejected",
-                requestId,
-                code: "unknown_request",
-                reason: "unknown request",
-              };
-            }
-            pending.delete(requestId);
-            resolved.add(requestId);
-            const rec = kernel.respond(requestId, {
-              kind: "answered",
-              native: decision,
-            });
-            resolveFn(decision);
-            return {
-              kind: "answered",
-              requestId,
-              seq: rec.seq,
-              response: rec,
-            };
-          },
-          abort: async () =>
-            kernel.control({ kind: "abort" }, () => {
-              if (activeAbort !== null) {
-                activeAbort();
-              }
-              return { kind: "accepted" };
-            }),
-          dispose: async () => {
-            await kernel.dispose(async (req) => {
-              if (activeAbort !== null) {
-                activeAbort();
-              }
-              kernel.respond(req.id, { kind: "accepted" });
-            });
-          },
-          rawEvents: (obs, cur) => kernel.rawEvents(obs, cur),
-          records: () => kernel.records(),
-          graph: () => kernel.graph(),
-        };
-        return sealSession(base);
-      },
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    if (slowPidFile) {
+      writeFileSync(slowPidFile, String(process.pid) + "\\n");
+      setTimeout(() => {
+        send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      }, 30_000);
+      return;
+    }
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ id: msg.id, result: { sessionId: sid } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = (msg.params?.prompt ?? []).map((b) => b?.text ?? "").join("\\n").trim();
+    if (text === "dump-env") {
+      sendUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: JSON.stringify(process.env) },
+      });
+      send({ id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (text === "fail-secret") {
+      process.stderr.write(
+        "upstream failed with Bearer tok~secret123456789 and https://u:pass99@host/x\\n",
+      );
+      send({
+        id: msg.id,
+        error: {
+          code: -32005,
+          message: "upstream failed with Bearer tok~secret123456789 and https://u:pass99@host/x",
+        },
+      });
+      return;
+    }
+    if (text === "exit-now") {
+      process.exit(0);
+    }
+    sendUpdate({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "ok:" + text },
     });
-
-  return [makeRuntime("oar-mock", false)];
-};
+    send({ id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
 `;
-  await writeFile(modulePath, source, "utf8");
-  return modulePath;
+  await writeFile(scriptPath, source, "utf8");
+  return scriptPath;
 }
 
 const tempDirs: string[] = [];
@@ -572,7 +381,7 @@ afterEach(async () => {
   }
 });
 
-describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
+describe("Wave 1 N2: Blood Native ACP Client + Lody Adapter", () => {
   test("Blood yuki-server acp-run drives mock-acp-agent end-to-end: approval creates 1 file, denial creates 0 files, handles fragmented/invalid/out-of-order/stale/duplicate approvals, and redacts stderr", async () => {
     const binStat = await stat(bloodServerBin);
     expect(binStat.isFile()).toBe(true);
@@ -829,614 +638,406 @@ describe("Wave 1 N2: Blood Native ACP Client + On-Demand OAR Adapter", () => {
     await client.shutdown();
   });
 
-  test("On-demand Node oar-adapter runs tool approval/denial/cancel and killing it leaves an active Blood ACP session unaffected", async () => {
-    const scratch = await mkdtemp(join(tmpdir(), "yuki-n2-oar-"));
+  test("Sibling Blood Native ACP + Lody Adapter runs tool approval/denial/cancel, rejects legacy OAR protocol, and SIGKILLing one ACP subprocess leaves another active Blood ACP session unaffected", async () => {
+    const scratch = await mkdtemp(join(tmpdir(), "yuki-n2-acp-iso-"));
     tempDirs.push(scratch);
-    const oarRoot = join(scratch, "oar-root");
-    const oarWork = join(scratch, "oar-work");
-    const acpWork = join(scratch, "acp-work");
-    await mkdir(oarWork, { recursive: true });
-    await mkdir(acpWork, { recursive: true });
+    const siblingWork = join(scratch, "sibling-work");
+    const survivorWork = join(scratch, "survivor-work");
+    await mkdir(siblingWork, { recursive: true });
+    await mkdir(survivorWork, { recursive: true });
 
-    const runtimeModule = await writeOfflineOarRuntimeModule(scratch);
+    const survivorClient = new ContractBClient(bloodServerBin, ["acp-run"]);
+    liveClients.push(survivorClient);
 
-    const acpClient = new ContractBClient(bloodServerBin, ["acp-run"]);
-    liveClients.push(acpClient);
-    const acpOpen = await acpClient.call("driver.open", {
-      hostId: "host-acp-survivor",
-      runtimeId: "acp.mock",
-      cwd: acpWork,
+    // Fail-closed rejection of legacy OAR protocol on Blood ACP CLI.
+    const rejectedOar = await survivorClient.call("driver.open", {
+      protocol: "oar",
+      hostId: "host-legacy-oar",
+      runtimeId: "codex",
+      cwd: survivorWork,
       command: process.execPath,
       args: [mockAcpAgentPath],
     });
-    expect(acpOpen.error).toBeUndefined();
-
-    const oarClient = new ContractBClient(process.execPath, [
-      "--import",
-      tsxLoader,
-      oarAdapterPath,
-      "--root",
-      oarRoot,
-      "--with-runtimes",
-      runtimeModule,
-      "--no-login-shell",
-    ]);
-    liveClients.push(oarClient);
-
-    const oarOpen = await oarClient.call("driver.open", {
-      hostId: "host-oar-1",
-      runtimeId: "oar-mock",
-      options: {
-        cwd: oarWork,
-        approvals: "host",
-        env: { USER_GIVEN_VAR: "from-given" },
-      },
-    });
-    expect(oarOpen.error).toBeUndefined();
-    expect(oarOpen.result?.sessionId).toBe("host-oar-1");
-    expect(asRecordOrEmpty(oarOpen.result?.capabilities).protocol).toBe("oar");
-
-    await oarClient.call("driver.prompt", {
-      sessionId: "host-oar-1",
-      turnId: "turn-env",
-      text: "dump-env",
-    });
-    const envEv = await oarClient.waitForEvent(
-      (ev) => ev.payload.kind === "text_delta",
-    );
-    const parsedEnv: unknown = JSON.parse(asString(envEv.payload.text));
-    expect(asRecordOrEmpty(parsedEnv).USER_GIVEN_VAR).toBe("from-given");
-    await oarClient.waitForEvent(
-      (ev) =>
-        ev.payload.kind === "turn_ended" && ev.payload.turnId === "turn-env",
+    expect(rejectedOar.error?.code).toBe(-32_602);
+    expect(rejectedOar.error?.message).toContain(
+      "legacy OAR protocol removed; use Blood ACP",
     );
 
-    await oarClient.call("driver.prompt", {
-      sessionId: "host-oar-1",
-      turnId: "turn-oar-approve",
-      text: "create-file:oar-approved.txt",
+    const survivorOpen = await survivorClient.call("driver.open", {
+      hostId: "host-acp-survivor",
+      runtimeId: "acp.mock",
+      cwd: survivorWork,
+      command: process.execPath,
+      args: [mockAcpAgentPath, "--session-id", "acp-survivor-1"],
     });
-    const oarReq1 = await oarClient.waitForEvent(
+    expect(survivorOpen.error).toBeUndefined();
+
+    const siblingClient = new ContractBClient(bloodServerBin, ["acp-run"]);
+    liveClients.push(siblingClient);
+    const siblingOpen = await siblingClient.call("driver.open", {
+      hostId: "host-acp-sibling",
+      runtimeId: "acp.mock",
+      cwd: siblingWork,
+      command: process.execPath,
+      args: [mockAcpAgentPath, "--session-id", "acp-sibling-1"],
+    });
+    expect(siblingOpen.error).toBeUndefined();
+    expect(siblingOpen.result?.sessionId).toBe("host-acp-sibling");
+    const siblingChildPid = Number(siblingOpen.result?.pid ?? 0);
+    expect(siblingChildPid).toBeGreaterThan(0);
+
+    // Tool approval creates 1 file; duplicate approval is rejected as stale.
+    await siblingClient.call("driver.prompt", {
+      sessionId: "host-acp-sibling",
+      turnId: "turn-sib-approve",
+      text: "create-file:sibling-approved.txt",
+    });
+    const sibReq1 = await siblingClient.waitForEvent(
       (ev) =>
         ev.payload.kind === "app_request" &&
-        ev.payload.turnId === "turn-oar-approve",
+        ev.payload.turnId === "turn-sib-approve",
     );
-    const oarReqId1 = asString(oarReq1.payload.requestId);
-    const oarAns1 = await oarClient.call("driver.answerApproval", {
-      sessionId: "host-oar-1",
-      turnId: "turn-oar-approve",
-      requestId: oarReqId1,
+    const sibReqId1 = asString(sibReq1.payload.requestId);
+    const sibAns1 = await siblingClient.call("driver.answerApproval", {
+      sessionId: "host-acp-sibling",
+      turnId: "turn-sib-approve",
+      requestId: sibReqId1,
       decision: "allow_once",
     });
-    expect(oarAns1.result?.kind).toBe("answered");
+    expect(sibAns1.result?.kind).toBe("answered");
 
-    const oarDup = await oarClient.call("driver.answerApproval", {
-      sessionId: "host-oar-1",
-      turnId: "turn-oar-approve",
-      requestId: oarReqId1,
+    const sibDup = await siblingClient.call("driver.answerApproval", {
+      sessionId: "host-acp-sibling",
+      turnId: "turn-sib-approve",
+      requestId: sibReqId1,
       decision: "allow_once",
     });
-    expect(oarDup.result?.kind).toBe("rejected");
-    expect(oarDup.result?.code).toBe("stale_approval");
+    expect(sibDup.result?.kind).toBe("rejected");
+    expect(sibDup.result?.code).toBe("stale_approval");
 
-    await oarClient.waitForEvent(
+    await siblingClient.waitForEvent(
       (ev) =>
         ev.payload.kind === "turn_ended" &&
-        ev.payload.turnId === "turn-oar-approve",
+        ev.payload.turnId === "turn-sib-approve",
     );
-    expect(await readdir(oarWork)).toEqual(["oar-approved.txt"]);
+    expect(await readdir(siblingWork)).toEqual(["sibling-approved.txt"]);
 
-    await oarClient.call("driver.prompt", {
-      sessionId: "host-oar-1",
-      turnId: "turn-oar-deny",
-      text: "create-file:oar-denied.txt",
+    // Tool denial writes 0 files.
+    await siblingClient.call("driver.prompt", {
+      sessionId: "host-acp-sibling",
+      turnId: "turn-sib-deny",
+      text: "create-file:sibling-denied.txt",
     });
-    const oarReq2 = await oarClient.waitForEvent(
+    const sibReq2 = await siblingClient.waitForEvent(
       (ev) =>
         ev.payload.kind === "app_request" &&
-        ev.payload.turnId === "turn-oar-deny",
+        ev.payload.turnId === "turn-sib-deny",
     );
-    const oarAns2 = await oarClient.call("driver.answerApproval", {
-      sessionId: "host-oar-1",
-      turnId: "turn-oar-deny",
-      requestId: asString(oarReq2.payload.requestId),
+    const sibAns2 = await siblingClient.call("driver.answerApproval", {
+      sessionId: "host-acp-sibling",
+      turnId: "turn-sib-deny",
+      requestId: asString(sibReq2.payload.requestId),
       decision: "reject_once",
     });
-    expect(oarAns2.result?.kind).toBe("answered");
-    await oarClient.waitForEvent(
+    expect(sibAns2.result?.kind).toBe("answered");
+    await siblingClient.waitForEvent(
       (ev) =>
         ev.payload.kind === "turn_ended" &&
-        ev.payload.turnId === "turn-oar-deny",
+        ev.payload.turnId === "turn-sib-deny",
     );
-    expect(await readdir(oarWork)).toEqual(["oar-approved.txt"]);
+    expect(await readdir(siblingWork)).toEqual(["sibling-approved.txt"]);
 
-    await oarClient.call("driver.prompt", {
-      sessionId: "host-oar-1",
-      turnId: "turn-oar-cancel",
-      text: "create-file:oar-cancelled.txt",
+    // Mid-turn cancel rejects stale turnId and clears pending approvals on matching turnId.
+    await siblingClient.call("driver.prompt", {
+      sessionId: "host-acp-sibling",
+      turnId: "turn-sib-cancel",
+      text: "create-file:sibling-cancelled.txt",
     });
-    await oarClient.waitForEvent(
+    await siblingClient.waitForEvent(
       (ev) =>
         ev.payload.kind === "app_request" &&
-        ev.payload.turnId === "turn-oar-cancel",
+        ev.payload.turnId === "turn-sib-cancel",
     );
     for (const abort of [false, true]) {
-      const stale = await oarClient.call("driver.cancel", {
-        sessionId: "host-oar-1",
+      const stale = await siblingClient.call("driver.cancel", {
+        sessionId: "host-acp-sibling",
         turnId: "previous-turn",
         abort,
       });
       expect(stale.error?.code).toBe(-32_008);
     }
-    const oarCancel = await oarClient.call("driver.cancel", {
-      sessionId: "host-oar-1",
-      turnId: "turn-oar-cancel",
+    const sibCancel = await siblingClient.call("driver.cancel", {
+      sessionId: "host-acp-sibling",
+      turnId: "turn-sib-cancel",
       abort: false,
     });
-    expect(oarCancel.result?.pendingApprovalsCleared).toBe(1);
-    await oarClient.waitForEvent(
+    expect(sibCancel.result?.pendingApprovalsCleared).toBe(1);
+    await siblingClient.waitForEvent(
       (ev) =>
         ev.payload.kind === "turn_ended" &&
-        ev.payload.turnId === "turn-oar-cancel" &&
+        ev.payload.turnId === "turn-sib-cancel" &&
         ev.payload.status === "aborted",
     );
-    expect(await readdir(oarWork)).toEqual(["oar-approved.txt"]);
+    expect(await readdir(siblingWork)).toEqual(["sibling-approved.txt"]);
 
-    // CRASH ISOLATION: hard-kill (SIGKILL) the on-demand Node OAR adapter process
-    // and verify the active Blood ACP session continues completely unaffected.
-    const oarExit = new Promise<void>((resolve) => {
-      oarClient.proc.once("exit", () => {
-        resolve();
-      });
-    });
-    oarClient.proc.kill("SIGKILL");
-    await oarExit;
+    // CRASH ISOLATION: hard-kill (SIGKILL) the sibling ACP subprocess and verify
+    // the active survivor Blood ACP session continues completely unaffected.
+    process.kill(siblingChildPid, "SIGKILL");
+    expect(await waitPidGone(siblingChildPid, 2500)).toBe(true);
+    await siblingClient.waitForEvent((ev) => ev.payload.kind === "exited");
 
-    await acpClient.call("driver.prompt", {
+    await survivorClient.call("driver.prompt", {
       sessionId: "host-acp-survivor",
-      turnId: "turn-after-oar-kill",
+      turnId: "turn-after-sibling-kill",
       text: "create-file:survived.txt",
     });
-    const acpReq = await acpClient.waitForEvent(
+    const survReq = await survivorClient.waitForEvent(
       (ev) =>
         ev.payload.kind === "app_request" &&
-        ev.payload.turnId === "turn-after-oar-kill",
+        ev.payload.turnId === "turn-after-sibling-kill",
     );
-    const acpAns = await acpClient.call("driver.answerApproval", {
+    const survAns = await survivorClient.call("driver.answerApproval", {
       sessionId: "host-acp-survivor",
-      turnId: "turn-after-oar-kill",
-      requestId: asString(acpReq.payload.requestId),
+      turnId: "turn-after-sibling-kill",
+      requestId: asString(survReq.payload.requestId),
       decision: "allow_once",
     });
-    expect(acpAns.result?.kind).toBe("answered");
-    await acpClient.waitForEvent(
+    expect(survAns.result?.kind).toBe("answered");
+    await survivorClient.waitForEvent(
       (ev) =>
         ev.payload.kind === "turn_ended" &&
-        ev.payload.turnId === "turn-after-oar-kill",
+        ev.payload.turnId === "turn-after-sibling-kill",
     );
-    expect(await readdir(acpWork)).toEqual(["survived.txt"]);
+    expect(await readdir(survivorWork)).toEqual(["survived.txt"]);
 
-    await acpClient.shutdown();
-  });
-
-  it("oar-adapter preserves 0700 account profile isolation, env layering (login < given < profileEnv), and profileEnv non-downgrade", async () => {
-    const scratch = await mkdtemp(join(tmpdir(), "yuki-n2-oar-profile-"));
-    tempDirs.push(scratch);
-    const adapterRoot = join(scratch, "adapter-root");
-    const workDir = join(scratch, "work");
-    await mkdir(workDir, { recursive: true });
-
-    const observedEnv: Record<string, unknown>[] = [];
-    const makeProfileRuntime = (id: string, refuseEnv: boolean): Runtime =>
-      makeOfflineTestRuntime({
-        id,
-        brandName: `Offline ${id}`,
-        credentials: {
-          scope: "single_account",
-          management: "native",
-          signInPaste: "code",
-          usageDirectoryEnv: "CLAUDE_CONFIG_DIR",
-          env: [],
-          stores: [],
-        },
-        session: async (_inst, options, context) => {
-          if (refuseEnv && options.env !== undefined) {
-            throw new UnsupportedOptionError("env", "runtime refuses env");
-          }
-          observedEnv.push(options.env ?? {});
-          const k = createSessionKernel();
-          const openReq = k.request("toRuntime", {
-            kind: "open",
-            placement: context?.requested ?? "auto",
-          });
-          k.respond(openReq.id, {
-            kind: "opened",
-            placement: context?.placement ?? "isolated",
-          });
-          return sealSession({
-            id: k.sessionId,
-            capabilities: {
-              queue: { durable: false },
-              attribution: "none",
-              images: false,
-            },
-            prompt: async (input) => {
-              const req = k.request("toRuntime", { kind: "prompt", input });
-              k.frame({
-                type: "mock",
-                native: {},
-                events: [
-                  { kind: "turn_ended", outcome: { kind: "completed" } },
-                ],
-              });
-              return {
-                request: req,
-                response: k.respond(req.id, { kind: "accepted" }),
-              };
-            },
-            queue: async (input) => {
-              const req = k.request("toRuntime", { kind: "queue", input });
-              return {
-                request: req,
-                response: k.respond(req.id, {
-                  kind: "rejected",
-                  code: "unsupported",
-                  reason: "unused",
-                }),
-              };
-            },
-            abort: async () => {
-              const req = k.request("toRuntime", { kind: "abort" });
-              return {
-                request: req,
-                response: k.respond(req.id, { kind: "accepted" }),
-              };
-            },
-            dispose: async () => {
-              const req = k.request("toRuntime", { kind: "dispose" });
-              k.respond(req.id, { kind: "accepted" });
-            },
-            rawEvents: (obs, cur) => k.rawEvents(obs, cur),
-            records: () => k.records(),
-            graph: () => k.graph(),
-          });
-        },
-      });
-
-    const claudeRt = makeProfileRuntime("claude", false);
-    const codexRt = makeProfileRuntime("codex", true);
-
-    const adapter = await createOarAdapter({
-      root: adapterRoot,
-      registry: {
-        get: (id) => {
-          if (id === "claude") {
-            return claudeRt;
-          }
-          return id === "codex" ? codexRt : undefined;
-        },
-        list: () => [claudeRt, codexRt],
-      },
-      login: {
-        status: "captured",
-        shell: "/bin/sh",
-        ms: 1,
-        timedOut: false,
-        changed: ["LAYER_ORDER", "LOGIN_ONLY"],
-        pathSegments: [],
-        overlay: {
-          LAYER_ORDER: "from-login",
-          LOGIN_ONLY: "yes",
-          CLAUDE_CONFIG_DIR: "/should-be-overridden-by-profile",
-        },
-        env: { HOME: scratch },
-      },
+    // Also verify Lody ACP extension peer opens cleanly through Blood Native ACP.
+    const lodyClient = new ContractBClient(bloodServerBin, ["acp-run"]);
+    liveClients.push(lodyClient);
+    const lodyOpen = await lodyClient.call("driver.open", {
+      hostId: "host-lody-peer",
+      runtimeId: "codex",
+      cwd: survivorWork,
+      command: process.execPath,
+      args: [acpExtensionsAgentPath],
     });
+    expect(lodyOpen.error).toBeUndefined();
+    const lodyCaps = asRecordOrEmpty(lodyOpen.result?.capabilities);
+    expect(lodyCaps.steer).toBe(true);
+    expect(lodyCaps.stopTask).toBe(true);
+    expect(lodyCaps.goal).toBe(true);
 
-    try {
-      const profileId = crypto.randomUUID();
-      const opened = await adapter.handleRequest("driver.open", {
-        hostId: "host-prof-1",
-        runtimeId: "claude",
-        profile: { id: profileId, sharedHostAssets: false },
-        options: {
-          cwd: workDir,
-          env: {
-            LAYER_ORDER: "from-given",
-            CLAUDE_CONFIG_DIR: "/should-also-be-overridden-by-profile",
-          },
-        },
-      });
-      expect(opened.sessionId).toBe("host-prof-1");
-
-      const profileHome = join(
-        adapterRoot,
-        "agent-profiles",
-        "claude",
-        profileId,
-        "home",
-      );
-      const profileStat = await stat(profileHome);
-      expect(profileStat.mode & 0o777).toBe(0o700);
-
-      expect(observedEnv[0]?.LOGIN_ONLY).toBe("yes");
-      expect(observedEnv[0]?.LAYER_ORDER).toBe("from-given");
-      expect(observedEnv[0]?.CLAUDE_CONFIG_DIR).toBe(profileHome);
-
-      await expect(
-        adapter.handleRequest("driver.open", {
-          hostId: "host-prof-1",
-          runtimeId: "claude",
-          options: { cwd: workDir },
-        }),
-      ).rejects.toMatchObject({ shape: { code: -32_006 } });
-
-      await expect(
-        adapter.handleRequest("driver.open", {
-          hostId: "host-prof-refuse",
-          runtimeId: "codex",
-          profile: { id: crypto.randomUUID(), sharedHostAssets: false },
-          options: { cwd: workDir },
-        }),
-      ).rejects.toThrow(/env/iu);
-    } finally {
-      await adapter.close();
-    }
+    await lodyClient.shutdown();
+    await siblingClient.shutdown();
+    await survivorClient.shutdown();
   });
 
-  it("oar-adapter handles shutdown-during-open, dead-session reopen, prompt throw recovery, and secret redaction", async () => {
-    const scratch = await mkdtemp(join(tmpdir(), "yuki-n2-oar-races-"));
+  test("Blood Native ACP + Lody Adapter preserves 0700 account profile isolation, env layering (inherited < extraEnv < profileEnv), and profileEnv non-downgrade", async () => {
+    const scratch = await mkdtemp(join(tmpdir(), "yuki-n2-acp-profile-"));
     tempDirs.push(scratch);
     const workDir = join(scratch, "work");
     await mkdir(workDir, { recursive: true });
+    const envAgent = await writeEnvAndRecoveryAcpAgent(scratch);
 
-    // 1. Prompt throw unlocks activeTurnId, redacts secrets in error & rawPayload, and allows dead-session reopen.
-    let disposedCount = 0;
-    let promptCalls = 0;
-    const kernels: SessionKernel[] = [];
-    const releaseDispose = Promise.withResolvers<void>();
-    const flakyRt = makeOfflineTestRuntime({
-      id: "flaky-oar",
-      brandName: "Flaky OAR",
-      session: async (_inst, _options, context) => {
-        const k = createSessionKernel();
-        const openReq = k.request("toRuntime", {
-          kind: "open",
-          placement: context?.requested ?? "auto",
-        });
-        k.respond(openReq.id, {
-          kind: "opened",
-          placement: context?.placement ?? "isolated",
-        });
-        kernels.push(k);
-        return sealSession({
-          id: k.sessionId,
-          capabilities: {
-            queue: { durable: false },
-            attribution: "none",
-            images: false,
-          },
-          prompt: async (input) => {
-            promptCalls++;
-            if (input === "throw-secret") {
-              throw new Error(
-                "upstream failed with Bearer tok~secret123 and https://u:pass99@host/x",
-              );
-            }
-            const req = k.request("toRuntime", { kind: "prompt", input });
-            k.request("toApp", {
-              kind: "native",
-              type: "approval",
-              native: { header: "Authorization: Bearer app_req_secret_77" },
-            });
-            k.frame({
-              type: "mock",
-              native: {},
-              events: [
-                { kind: "text_delta", text: `ok:${input}` },
-                { kind: "turn_ended", outcome: { kind: "completed" } },
-              ],
-            });
-            return {
-              request: req,
-              response: k.respond(req.id, { kind: "accepted" }),
-            };
-          },
-          queue: async (input) => {
-            const req = k.request("toRuntime", { kind: "queue", input });
-            return {
-              request: req,
-              response: k.respond(req.id, {
-                kind: "rejected",
-                code: "unsupported",
-                reason: "unused",
-              }),
-            };
-          },
-          abort: async () => {
-            const req = k.request("toRuntime", { kind: "abort" });
-            return {
-              request: req,
-              response: k.respond(req.id, { kind: "accepted" }),
-            };
-          },
-          dispose: async () => {
-            disposedCount++;
-            const req = k.request("toRuntime", { kind: "dispose" });
-            if (k === kernels[0]) {
-              await releaseDispose.promise;
-            }
-            k.respond(req.id, { kind: "accepted" });
-          },
-          rawEvents: (obs, cur) => k.rawEvents(obs, cur),
-          records: () => k.records(),
-          graph: () => k.graph(),
-        });
+    // 1. Real 0700 isolated profile directory via AgentProfileStore.
+    const profileStore = new AgentProfileStore(join(scratch, "agent-profiles"));
+    const profileId = crypto.randomUUID();
+    const prepared = await profileStore.prepare("claude", profileId, {
+      sharedHostAssets: false,
+    });
+    const profileStat = await stat(prepared.home);
+    expect(profileStat.mode & 0o777).toBe(0o700);
+
+    // 2. Env layering: inherited < extraEnv < profileEnv (profileEnv cannot be overridden or leaked).
+    const isolated = await buildIsolatedAdapterEnv("claude", prepared.home, {
+      inherited: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        LAYER_ORDER: "from-login",
+        LOGIN_ONLY: "yes",
+        CLAUDE_CONFIG_DIR: "/should-be-overridden-by-profile",
+        ANTHROPIC_API_KEY: "ambient-must-be-scrubbed",
+        LD_PRELOAD: "/tmp/evil.so",
+      },
+      extraEnv: {
+        LAYER_ORDER: "from-given",
+        CLAUDE_CONFIG_DIR: "/should-also-be-overridden-by-profile",
+        NODE_OPTIONS: "--require=/tmp/evil.js",
       },
     });
+    expect(isolated.env.LOGIN_ONLY).toBe("yes");
+    expect(isolated.env.LAYER_ORDER).toBe("from-given");
+    expect(isolated.env.CLAUDE_CONFIG_DIR).toBe(prepared.home);
+    expect(isolated.env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(isolated.env.LD_PRELOAD).toBeUndefined();
+    expect(isolated.env.NODE_OPTIONS).toBeUndefined();
 
-    const adapterEvents: Record<string, unknown>[] = [];
-    const adapter1 = await createOarAdapter({
-      root: join(scratch, "root-1"),
-      loginShell: false,
-      registry: {
-        get: (id) => (id === "flaky-oar" ? flakyRt : undefined),
-        list: () => [flakyRt],
-      },
-      onEvent: (ev) => {
-        adapterEvents.push(ev.payload);
-      },
+    // 3. Real Blood ACP child process inherits the exact layered profile envPairs.
+    const client = new ContractBClient(bloodServerBin, ["acp-run"]);
+    liveClients.push(client);
+    const opened = await client.call("driver.open", {
+      hostId: "host-prof-1",
+      runtimeId: "claude",
+      cwd: workDir,
+      command: process.execPath,
+      args: [envAgent],
+      hasProfileEnv: true,
+      envPairs: isolated.envPairs,
     });
+    expect(opened.error).toBeUndefined();
 
-    try {
-      await adapter1.handleRequest("driver.open", {
-        hostId: "host-flaky",
-        runtimeId: "flaky-oar",
-        options: { cwd: workDir },
-      });
-      await expect(
-        adapter1.handleRequest("driver.prompt", {
-          sessionId: "host-flaky",
-          turnId: "turn-throw",
-          text: "throw-secret",
-        }),
-      ).rejects.toThrow(/Bearer \[REDACTED\]/u);
-
-      // Failed turn error emitted to observers must be redacted and activeTurnId must be unlocked.
-      const failedEnd = adapterEvents.find(
-        (p) => p.kind === "turn_ended" && p.turnId === "turn-throw",
-      );
-      expect(failedEnd?.status).toBe("failed");
-      expect(asString(failedEnd?.error)).not.toContain("tok~secret123");
-      expect(asString(failedEnd?.error)).not.toContain("pass99");
-
-      // Next prompt on the SAME session succeeds (proving activeTurnId was NOT stuck!).
-      const nextOk = await adapter1.handleRequest("driver.prompt", {
-        sessionId: "host-flaky",
-        turnId: "turn-recover",
-        text: "recovered",
-      });
-      expect(nextOk.accepted).toBe(true);
-      expect(promptCalls).toBe(2);
-
-      // Approval rawPayload must redact embedded Bearer tokens.
-      const appReq = adapterEvents.find((p) => p.kind === "app_request");
-      expect(asString(appReq?.rawPayload)).not.toContain("app_req_secret_77");
-      expect(asString(appReq?.rawPayload)).toContain("[REDACTED]");
-
-      // Mark first session spontaneously exited (dead === true), then re-open same hostId cleanly.
-      kernels[0]?.respond("", { kind: "exited", code: 0, reason: "done" });
-      const oldDispose = adapter1.handleRequest("driver.dispose", {
-        sessionId: "host-flaky",
-      });
-      const reopened = await adapter1.handleRequest("driver.open", {
-        hostId: "host-flaky",
-        runtimeId: "flaky-oar",
-        options: { cwd: workDir },
-      });
-      expect(reopened.sessionId).toBe("host-flaky");
-      releaseDispose.resolve();
-      await oldDispose;
-      expect(await adapter1.handleRequest("driver.status", {})).toMatchObject({
-        reservedHostIds: ["host-flaky"],
-      });
-    } finally {
-      releaseDispose.resolve();
-      await adapter1.close();
-    }
-
-    // 2. Shutdown-during-open MUST dispose the late-opened session without leaking.
-    const openEntered = Promise.withResolvers<void>();
-    const openRelease = Promise.withResolvers<void>();
-    let lateDisposed = false;
-    const slowOpenRt = makeOfflineTestRuntime({
-      id: "slow-open",
-      brandName: "Slow Open",
-      session: async (_inst, _options, context) => {
-        openEntered.resolve();
-        await openRelease.promise;
-        const k = createSessionKernel();
-        const openReq = k.request("toRuntime", {
-          kind: "open",
-          placement: context?.requested ?? "auto",
-        });
-        k.respond(openReq.id, {
-          kind: "opened",
-          placement: context?.placement ?? "isolated",
-        });
-        return sealSession({
-          id: k.sessionId,
-          capabilities: {
-            queue: { durable: false },
-            attribution: "none",
-            images: false,
-          },
-          prompt: async (input) => {
-            const req = k.request("toRuntime", { kind: "prompt", input });
-            return {
-              request: req,
-              response: k.respond(req.id, { kind: "accepted" }),
-            };
-          },
-          queue: async (input) => {
-            const req = k.request("toRuntime", { kind: "queue", input });
-            return {
-              request: req,
-              response: k.respond(req.id, {
-                kind: "rejected",
-                code: "unsupported",
-                reason: "unused",
-              }),
-            };
-          },
-          abort: async () => {
-            const req = k.request("toRuntime", { kind: "abort" });
-            return {
-              request: req,
-              response: k.respond(req.id, { kind: "accepted" }),
-            };
-          },
-          dispose: async () => {
-            lateDisposed = true;
-            const req = k.request("toRuntime", { kind: "dispose" });
-            k.respond(req.id, { kind: "accepted" });
-          },
-          rawEvents: (obs, cur) => k.rawEvents(obs, cur),
-          records: () => k.records(),
-          graph: () => k.graph(),
-        });
-      },
+    await client.call("driver.prompt", {
+      sessionId: "host-prof-1",
+      turnId: "turn-env",
+      text: "dump-env",
     });
+    const envEv = await client.waitForEvent(
+      (ev) => ev.payload.kind === "text_delta",
+    );
+    const observedEnv = asRecordOrEmpty(
+      JSON.parse(asString(envEv.payload.text)),
+    );
+    expect(observedEnv.LOGIN_ONLY).toBe("yes");
+    expect(observedEnv.LAYER_ORDER).toBe("from-given");
+    expect(observedEnv.CLAUDE_CONFIG_DIR).toBe(prepared.home);
+    expect(observedEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(observedEnv.LD_PRELOAD).toBeUndefined();
+    expect(observedEnv.NODE_OPTIONS).toBeUndefined();
+    await client.waitForEvent(
+      (ev) =>
+        ev.payload.kind === "turn_ended" && ev.payload.turnId === "turn-env",
+    );
 
-    const adapter2 = await createOarAdapter({
-      root: join(scratch, "root-2"),
-      loginShell: false,
-      registry: {
-        get: (id) => (id === "slow-open" ? slowOpenRt : undefined),
-        list: () => [slowOpenRt],
-      },
+    // 4. Duplicate hostId fails closed with -32006.
+    const dup = await client.call("driver.open", {
+      hostId: "host-prof-1",
+      runtimeId: "claude",
+      cwd: workDir,
+      command: process.execPath,
+      args: [envAgent],
     });
+    expect(dup.error?.code).toBe(-32_006);
 
-    const openPromise = adapter2.handleRequest("driver.open", {
+    // 5. Non-downgrade: non-isolated runtime or missing profile home throws AdapterDependencyError (never downgrades to host env).
+    await expect(
+      resolveAdapterLaunchPlan("opencode", {
+        profileHome: prepared.home,
+        probeVersion: false,
+      }),
+    ).rejects.toBeInstanceOf(AdapterDependencyError);
+    await expect(
+      buildIsolatedAdapterEnv("codex", join(scratch, "does-not-exist")),
+    ).rejects.toMatchObject({ code: "isolation_error", fallbackToOar: false });
+
+    await client.shutdown();
+  });
+
+  test("Blood Native ACP handles shutdown-during-open, dead-session reopen, prompt error recovery, and secret redaction", async () => {
+    const scratch = await mkdtemp(join(tmpdir(), "yuki-n2-acp-races-"));
+    tempDirs.push(scratch);
+    const workDir = join(scratch, "work");
+    await mkdir(workDir, { recursive: true });
+    const envAgent = await writeEnvAndRecoveryAcpAgent(scratch);
+
+    // 1. Prompt error unlocks activeTurnId, redacts stderr secrets, and allows dead-session reopen.
+    const client1 = new ContractBClient(bloodServerBin, ["acp-run"]);
+    liveClients.push(client1);
+    const open1 = await client1.call("driver.open", {
+      hostId: "host-flaky",
+      runtimeId: "acp.mock",
+      cwd: workDir,
+      command: process.execPath,
+      args: [envAgent],
+    });
+    expect(open1.error).toBeUndefined();
+
+    const failPrompt = await client1.call("driver.prompt", {
+      sessionId: "host-flaky",
+      turnId: "turn-fail",
+      text: "fail-secret",
+    });
+    expect(failPrompt.result?.accepted).toBe(true);
+    const failedEnd = await client1.waitForEvent(
+      (ev) =>
+        ev.payload.kind === "turn_ended" && ev.payload.turnId === "turn-fail",
+    );
+    expect(failedEnd.payload.status).toBe("failed");
+
+    // Next prompt on the SAME session succeeds (proving activeTurnId was unlocked!).
+    const recoverPrompt = await client1.call("driver.prompt", {
+      sessionId: "host-flaky",
+      turnId: "turn-recover",
+      text: "recovered",
+    });
+    expect(recoverPrompt.result?.accepted).toBe(true);
+    const recText = await client1.waitForEvent(
+      (ev) =>
+        ev.payload.kind === "text_delta" && ev.payload.text === "ok:recovered",
+    );
+    expect(recText.payload.text).toBe("ok:recovered");
+    await client1.waitForEvent(
+      (ev) =>
+        ev.payload.kind === "turn_ended" &&
+        ev.payload.turnId === "turn-recover",
+    );
+
+    // Blood ACP stderr ring redacts Bearer & URL credentials.
+    const stderrRes = await client1.call("driver.stderr", {
+      sessionId: "host-flaky",
+    });
+    const stderrText = asString(stderrRes.result?.text);
+    expect(stderrText).not.toContain("tok~secret123456789");
+    expect(stderrText).not.toContain("pass99");
+    expect(stderrText).toContain("[REDACTED]");
+
+    // Spontaneous child exit -> dead session can reopen the SAME hostId cleanly.
+    await client1.call("driver.prompt", {
+      sessionId: "host-flaky",
+      turnId: "turn-exit",
+      text: "exit-now",
+    });
+    await client1.waitForEvent((ev) => ev.payload.kind === "exited");
+
+    const reopened = await client1.call("driver.open", {
+      hostId: "host-flaky",
+      runtimeId: "acp.mock",
+      cwd: workDir,
+      command: process.execPath,
+      args: [envAgent],
+    });
+    expect(reopened.error).toBeUndefined();
+    expect(reopened.result?.sessionId).toBe("host-flaky");
+    const statusAfterReopen = await client1.call("driver.status", {});
+    expect(statusAfterReopen.result?.reservedHostIds).toEqual(["host-flaky"]);
+    await client1.shutdown();
+
+    // 2. Timeout / shutdown-during-open MUST abort and reap the slow ACP child with 0 orphan processes.
+    const slowPidFile = join(scratch, "slow-init.pid");
+    const client2 = new ContractBClient(bloodServerBin, ["acp-run"]);
+    liveClients.push(client2);
+    const openResp = await client2.call("driver.open", {
       hostId: "host-slow-open",
-      runtimeId: "slow-open",
-      options: { cwd: workDir },
+      runtimeId: "acp.mock",
+      cwd: workDir,
+      command: process.execPath,
+      args: [envAgent, "--slow-init-pid", slowPidFile],
+      timeoutMs: 400,
     });
-    await openEntered.promise;
-    await adapter2.close();
-    openRelease.resolve();
-    await expect(openPromise).rejects.toThrow(/stopping/iu);
-    expect(lateDisposed).toBe(true);
-    expect(disposedCount).toBeGreaterThanOrEqual(1);
+    expect(openResp.error).toBeDefined();
+    expect(existsSync(slowPidFile)).toBe(true);
+    const slowPidContent = await readFile(slowPidFile, "utf8");
+    const slowPid = Number(slowPidContent.trim());
+    expect(slowPid).toBeGreaterThan(0);
+    expect(await waitPidGone(slowPid, 2500)).toBe(true);
+    const statusAfterTimeout = await client2.call("driver.status", {});
+    expect(statusAfterTimeout.result?.reservedHostIds).toEqual([]);
+    await client2.shutdown();
 
-    // Verify helper redacts PEM, URL creds, Proxy-Authorization, X-Api-Key, and Bearer ~ tail.
-    const clean = redactAdapterSecrets(
-      "https://bob:pw123@h/p\n-----BEGIN PRIVATE KEY-----\nSECRET_KEY\n-----END PRIVATE KEY-----\nProxy-Authorization: Basic abc\nX-Api-Key: k999\nBearer a~b",
+    // 3. Verify Host secret redaction helper scrubs PEM, URL creds, API keys, and Bearer tokens.
+    const clean = sanitizeSecretText(
+      "https://bob:pw123@h/p\n-----BEGIN PRIVATE KEY-----\nSECRET_KEY\n-----END PRIVATE KEY-----\nX-Api-Key: sk-proj-mocksecret123456\nBearer tok~secret123456789",
     );
     expect(clean).not.toContain("pw123");
     expect(clean).not.toContain("SECRET_KEY");
-    expect(clean).not.toContain("Basic abc");
-    expect(clean).not.toContain("k999");
-    expect(clean).not.toContain("a~b");
+    expect(clean).not.toContain("sk-proj-mocksecret123456");
+    expect(clean).not.toContain("tok~secret123456789");
   });
 });

@@ -1446,3 +1446,52 @@ test "broker ACP session.acpEnvV1 gates profile env and verified Leader enforcem
         }
     }
 }
+
+test "broker session.start rejects legacy driverProtocol oar fail-closed" {
+    provide { std.sys.Host, PtyFfi } {
+        if !(std.os.target() is .Linux) { return }
+        let tmp = std.r#test.TempDir.with_prefix("yb-no-oar")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-no-oar")
+        let state = BrokerState.new(move cfg, move paths, 1234, broker_now_ms(), std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        let client = BrokerClient.new(1, 73, broker_now_ms())
+        client.kind = "host"
+        state.clients.insert(73, move client)
+        let cwd_j = std.json.encode<str>(tmp.path())
+        test_dispatch_with_drivers(mut state, mut drivers, 73, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{}}")
+        if state.clients.remove(73) is .Some(c) {
+            let _ = test_drain_outbox_safe(mut c)
+            state.clients.insert(73, move c)
+        }
+
+        test_dispatch_with_drivers(
+            mut state,
+            mut drivers,
+            73,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-oar-1\",\"runtimeId\":\"codex\",\"options\":{\"cwd\":$cwd_j,\"driverProtocol\":\"oar\"}}}",
+        )
+        test_dispatch_with_drivers(
+            mut state,
+            mut drivers,
+            73,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-oar-2\",\"runtimeId\":\"codex\",\"options\":{\"cwd\":$cwd_j},\"blood\":{\"driverProtocol\":\"oar\"}}}",
+        )
+        if state.clients.remove(73) is .Some(c) {
+            let frames = test_drain_outbox_safe(mut c)
+            assert frames.len() == 2
+            for fi in 0..2 {
+                assert test_frame_has_error_code(frames[fi], BROKER_ERR_BAD_REQUEST)
+                let b = std.bytes.Bytes.with_capacity(frames[fi].payload.len())
+                b.push_bytes(frames[fi].payload.view_of())
+                let txt = b.to_str() ?? ""
+                assert txt.contains("legacy OAR driver removed; use Blood ACP or external Lody adapter")
+            }
+            state.clients.insert(73, move c)
+        }
+        assert state.sessions.is_empty()
+        drivers.shutdown_all(mut state.driver_registry)
+    }
+}
