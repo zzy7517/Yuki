@@ -2575,6 +2575,26 @@ priv fn dssh_rollback_current_symlink(
     }
 }
 
+/// Removes a broken first-time `<remote_root>/versions/current` symlink under `deploy.lock`
+/// when no previous good generation existed and post-promote daemon start / `hello` failed.
+priv fn dssh_remove_broken_current_symlink(
+    ssh_bin: str,
+    base_args: Vec<str>,
+    remote_root: str,
+) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let q_root = ssh_shell_quote(remote_root)
+    let script = "ROOT=$q_root; ( flock -x 9; rm -f \"$$ROOT/versions/current\" && printf 'YUKI_UNLINK_OK\\n' ) 9>\"$$ROOT/deploy.lock\""
+    let cmd = std.sys.command(ssh_bin)
+    for i in 0..base_args.len() {
+        std.sys.arg(mut cmd, base_args[i])
+    }
+    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
+    match dssh_run_captured(cmd, DSSH_TEST_TIMEOUT_MS) {
+        .Ok((code, stdout, _, timed_out)) => !timed_out && code == 0 && stdout.contains("YUKI_UNLINK_OK"),
+        .Err(_) => false,
+    }
+}
+
 /// Ensures the detached Blood `remote-daemon` is listening on `socket_path` without
 /// interrupting an already-running daemon (preserving live sessions/PTYs across disconnect).
 priv fn dssh_ensure_remote_daemon_started(
@@ -3205,6 +3225,55 @@ priv fn dssh_handle_connect(
         }
     }
 
+    // Fail closed when Blood native binary deployment was configured (`deploy_bin_opt.is_some()`)
+    // and remote-daemon start / framed `hello` failed even after any rollback attempt: NEVER
+    // fabricate `connected`/`online` with `daemonPid=0`!
+    if deploy_bin_opt.is_some() && channel is .BloodNative { .. } && remote_hello_opt.is_none() {
+        if promoted_from_prev.is_none() {
+            let _ = dssh_remove_broken_current_symlink(ssh_bin, base_args, remote_root)
+        }
+        if (try domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            my_gen,
+            DsshConnectionEvent {
+                status: "error",
+                stage: .None,
+                failure: .Some(DsshFailure {
+                    kind: "other",
+                    text: "Remote Blood daemon failed to start or answer framed hello after deployment.",
+                    next: "Check the deployed remote binary and retry connecting.",
+                }),
+                remote: .None,
+                attempts: cur.attempts + 1i64,
+                kept: false,
+                machine_status: .Some("offline"),
+                machine_home: .None,
+                machine_os: .None,
+                pin_fingerprint: .None,
+                log_line: "post-deploy remote-daemon start/hello failed; connection refused (fail-closed)",
+            },
+            now_ms,
+        )) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let refreshed_fail = match try dssh_get_host(db, host_id) {
+            .Ok(.Some(h)) => h,
+            _ => rec,
+        }
+        let view = match try dssh_encode_host_view(db, refreshed_fail) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok {
+            result_json: "{\"host\":$view}",
+            events: [
+                HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms },
+            ],
+        }
+    }
+
     let (final_remote_info, remote_pid, remote_conn_gen, remote_caps): (Option<DsshRemoteInfo>, u64, u64, Vec<str>) =
         match remote_hello_opt {
             .Some(rh) => {
@@ -3348,8 +3417,7 @@ pub fn domain_ssh_terminal_launch(
         .Ok(c) => c,
         .Err(err) => return .Err(("db_error", err.format())),
     }
-    let online = conn.status == "connected" || (conn.kept && (conn.status == "connecting" || conn.status == "reconnecting"))
-    if !online {
+    if conn.status != "connected" {
         return .Err(("no_terminal", "SSH host '${rec.host}' is not connected (status: ${conn.status})"))
     }
     let .Some(ssh_bin) = places_find_in_path("ssh") else {

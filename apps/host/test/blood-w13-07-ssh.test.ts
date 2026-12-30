@@ -928,6 +928,75 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       const stopRes = await bridgeStop.call("shutdown", { force: true });
       expect(stopRes.result).toMatchObject({ stopping: true });
       await waitForCondition(() => !isPidAlive(daemonPid), "daemon exit");
+
+      // 10. Fail-closed first-time deploy: when NO previous `versions/current` exists and a
+      //     `--version`-only stub fails remote-daemon start / framed `hello`, `sshHosts.connect`
+      //     MUST fail closed (`status: "error"`, `machine.status: "offline"`) and clean up the
+      //     broken `versions/current` symlink rather than fabricating `connected`/`online`.
+      client4.close();
+      await host4.stop();
+      const freshRemoteRoot = join(rootDir, "remote-fresh-fail");
+      const freshDataDir = join(rootDir, "host-data-fresh-fail");
+      mkdirSync(freshDataDir, { recursive: true, mode: 0o700 });
+      const host5 = await launchStandaloneBloodHost({
+        dataDir: freshDataDir,
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+        env: {
+          HOME: rootDir,
+          PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          YUKI_SSH_CONFIG_DIR: sshCfgDir,
+          YUKI_SSH_REMOTE_ROOT: freshRemoteRoot,
+          YUKI_SSH_IDENTITY_FILE: identityFile,
+          YUKI_SSH_BLOOD_BIN: versionOnlyStub,
+        },
+      });
+      hosts.push(host5);
+      const client5 = connectRealWire(host5.wsUrl);
+      clients.push(client5);
+      await client5.greeted;
+      const freshAdd = await client5.wire.call("sshHosts", "add", {
+        label: "fresh-fail-box",
+        host: "fresh-fail.invalid",
+        user: "dev",
+        port: 22,
+      });
+      const freshHostId =
+        isRecord(freshAdd) && isRecord(freshAdd.host)
+          ? asStr(freshAdd.host.id)
+          : "";
+      expect(freshHostId).not.toBe("");
+      const freshConn = await client5.wire.call("sshHosts", "connect", {
+        hostId: freshHostId,
+      });
+      const freshHostObj =
+        isRecord(freshConn) && isRecord(freshConn.host) ? freshConn.host : null;
+      expect(freshHostObj).not.toBeNull();
+      expect(
+        freshHostObj && isRecord(freshHostObj.connection)
+          ? freshHostObj.connection.status
+          : null,
+      ).toBe("error");
+      const freshMachineId = freshHostObj ? asStr(freshHostObj.machineId) : "";
+      const freshDb = openDatabase(join(freshDataDir, "yuki.sqlite"));
+      try {
+        const machRow = freshDb
+          .prepare("SELECT status FROM machine WHERE id = ?")
+          .get(freshMachineId);
+        expect(isRecord(machRow) ? machRow.status : null).toBe("offline");
+      } finally {
+        freshDb.close();
+      }
+      expect(existsSync(join(freshRemoteRoot, "versions", "current"))).toBe(
+        false,
+      );
+      const freshDet = await client5.wire.call("sshHosts", "details", {
+        hostId: freshHostId,
+      });
+      expect(isRecord(freshDet) ? String(freshDet.log) : "").toContain(
+        "fail-closed",
+      );
+
       expect(
         readFileSync(join(controlDir, "invocations.log"), "utf8"),
       ).toContain("StrictHostKeyChecking=yes");
@@ -1004,6 +1073,23 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       });
       expect(lateStart.error?.message).toContain("sealed_run_token");
 
+      // Sealed `runToken` MUST also be rejected even without `dispatchKey` or with a different `dispatchKey`!
+      const lateStartNoKey = await bridge1.call("session.start", {
+        hostId: "host-sealed-2",
+        runtimeId: "blood-echo",
+        runToken: "rt-seal-99",
+        hostOwner: "mac-primary",
+      });
+      expect(lateStartNoKey.error?.message).toContain("sealed_run_token");
+      const lateStartDiffKey = await bridge1.call("session.start", {
+        hostId: "host-sealed-3",
+        runtimeId: "blood-echo",
+        dispatchKey: "dk-different",
+        runToken: "rt-seal-99",
+        hostOwner: "mac-primary",
+      });
+      expect(lateStartDiffKey.error?.message).toContain("sealed_run_token");
+
       // 4. Open-only session (no input delivered) MUST NOT report Running!
       const openOnly = await bridge1.call("session.start", {
         hostId: "host-open-only",
@@ -1059,6 +1145,107 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       expect(["Running", "Finished"]).toContain(goodOwner.result?.status);
       expect(goodOwner.result).toMatchObject({
         sessionId,
+        verified: true,
+        sealed: false,
+      });
+
+      // 5b. Ambiguous prompt delivery (control call on live session that does not advance seq/running)
+      //     MUST record `delivery_uncertain` -> `queryDispatch` returns `Unknown`, NEVER `NotAccepted`!
+      const ambigRes = await bridge1.call("session.control", {
+        sessionId,
+        op: "prompt",
+        dispatchKey: "dk-ambig",
+        runToken: "rt-ambig-1",
+        hostOwner: "mac-primary",
+        args: {},
+      });
+      expect(ambigRes.error).toBeDefined();
+      const qAmbig = await bridge1.call("session.queryDispatch", {
+        dispatchKey: "dk-ambig",
+        runToken: "rt-ambig-1",
+        hostOwner: "mac-primary",
+      });
+      expect(qAmbig.error).toBeUndefined();
+      expect(qAmbig.result).toMatchObject({
+        status: "Unknown",
+        reason: "delivery_uncertain",
+        sealed: false,
+        verified: false,
+      });
+
+      // 5c. In-flight turn (`stayRunning: true`) -> `Running`; then `abort` -> `Finished` with
+      //     `outcome: "aborted"` (NEVER hardcoded `"completed"`), and starting Turn 2 on the same
+      //     session MUST keep Turn 1 `Finished`/`aborted` (NEVER falsely flipping Turn 1 to `Running`).
+      const abortSess = await bridge1.call("session.start", {
+        hostId: "host-abort-1",
+        runtimeId: "blood-echo",
+        hostOwner: "mac-primary",
+      });
+      expect(abortSess.error).toBeUndefined();
+      const abortSid = asStr(abortSess.result?.sessionId);
+      const abortPrompt = await bridge1.call("session.control", {
+        sessionId: abortSid,
+        op: "prompt",
+        dispatchKey: "dk-abort-1",
+        runToken: "rt-abort-1",
+        hostOwner: "mac-primary",
+        args: { input: "abort me", options: { stayRunning: true } },
+      });
+      expect(abortPrompt.error).toBeUndefined();
+      const qBeforeAbort = await bridge1.call("session.queryDispatch", {
+        dispatchKey: "dk-abort-1",
+        runToken: "rt-abort-1",
+        hostOwner: "mac-primary",
+      });
+      expect(qBeforeAbort.result).toMatchObject({
+        status: "Running",
+        verified: true,
+        sealed: false,
+      });
+      const abortCtrl = await bridge1.call("session.control", {
+        sessionId: abortSid,
+        op: "abort",
+      });
+      expect(abortCtrl.error).toBeUndefined();
+      const qAbort = await bridge1.call("session.queryDispatch", {
+        dispatchKey: "dk-abort-1",
+        runToken: "rt-abort-1",
+        hostOwner: "mac-primary",
+      });
+      expect(qAbort.error).toBeUndefined();
+      expect(qAbort.result).toMatchObject({
+        status: "Finished",
+        outcome: "aborted",
+        verified: true,
+        sealed: false,
+      });
+      const turn2Prompt = await bridge1.call("session.control", {
+        sessionId: abortSid,
+        op: "prompt",
+        dispatchKey: "dk-turn2-1",
+        runToken: "rt-turn2-1",
+        hostOwner: "mac-primary",
+        args: { input: "second turn", options: { stayRunning: true } },
+      });
+      expect(turn2Prompt.error).toBeUndefined();
+      const qAbortAfterTurn2 = await bridge1.call("session.queryDispatch", {
+        dispatchKey: "dk-abort-1",
+        runToken: "rt-abort-1",
+        hostOwner: "mac-primary",
+      });
+      expect(qAbortAfterTurn2.result).toMatchObject({
+        status: "Finished",
+        outcome: "aborted",
+        verified: true,
+        sealed: false,
+      });
+      const qTurn2 = await bridge1.call("session.queryDispatch", {
+        dispatchKey: "dk-turn2-1",
+        runToken: "rt-turn2-1",
+        hostOwner: "mac-primary",
+      });
+      expect(qTurn2.result).toMatchObject({
+        status: "Running",
         verified: true,
         sealed: false,
       });
