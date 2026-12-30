@@ -254,3 +254,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 203  | 2026-12-30 | [独立桥接服务先建表会阻断主机启动，旧设备库备份遗漏 WAL](203-device-store-bootstrap-and-archive.md)                                    | Wave 11A 复审     |
 | 204  | 2026-12-30 | [订阅后列表停在首帧，发送队列满时还会漏掉更新](204-wire-subscription-baseline.md)                                                      | Wave 11A 复审     |
 | 205  | 2026-12-30 | [SQLite 只读检查释放其他连接的锁并改写主库](205-sqlite-reader-locks-and-wal.md)                                                        | Wave 11A 复审     |
+| 206  | 2026-12-30 | [只读设备从 HTTP 看到无权调用的操作](206-http-capability-scope.md)                                                                     | Wave 11A 复审     |

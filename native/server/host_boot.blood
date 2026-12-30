@@ -1359,7 +1359,7 @@ priv fn host_dispatch_http(
     method: str,
     path: str,
     body: str,
-    auth_scopes: Option<Vec<str>>,
+    caller: CallerContext,
     cors_origin: Option<str>,
     mut out: std.bytes.Bytes,
     mut out_events: Vec<HostWireOutboundEvent>,
@@ -1472,7 +1472,7 @@ priv fn host_dispatch_http(
         host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
         return
     }
-    if host_api_try_http(db, mut rt, method, path, body, auth_scopes, mut out_events) is .Some((code, reason, payload)) {
+    if host_api_try_http(db, mut rt, method, path, body, caller, mut out_events) is .Some((code, reason, payload)) {
         host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
         return
     }
@@ -2032,15 +2032,8 @@ priv fn host_try_handle_http(
         }
     }
     let body_text = body_bytes.into_str_lossy()
-    let req_scopes: Option<Vec<str>> = match conn.auth_scopes {
-        .Some(s) => {
-            let copy: Vec<str> = Vec.with_capacity(s.len())
-            for i in 0..s.len() { copy.push(s[i].clone()) }
-            .Some(copy)
-        },
-        .None => .None,
-    }
-    host_dispatch_http(db, mut rt, meta, method, path, body_text, req_scopes, cors_origin, mut conn.outbox, mut out_events)
+    let caller = host_conn_caller_context(conn, std.sys.Clock.wall().ns / 1_000_000i64)
+    host_dispatch_http(db, mut rt, meta, method, path, body_text, caller, cors_origin, mut conn.outbox, mut out_events)
     conn.handled = true
     true
 }

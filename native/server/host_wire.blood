@@ -990,7 +990,7 @@ pub fn host_wire_decode_client_frame(raw: str) -> HostWireInFrame fails { Server
     fail ServerError.Framing { detail: "bad frame: unknown op '$op'" }
 }
 
-priv fn host_wire_write_ops_array(mut out: std.bytes.Bytes, ops: Vec<HostWireOpDesc>) {
+pub fn host_wire_write_ops_array(mut out: std.bytes.Bytes, ops: Vec<HostWireOpDesc>) {
     out.push_byte('[')
     for i in 0..ops.len() {
         if i > 0 {

@@ -967,8 +967,6 @@ describe.skipIf(!hasBloodBin)(
       const fullStateTargets = Object.keys(master.state().targets);
       expect(fullOps.length).toBeGreaterThanOrEqual(MIN_CANONICAL_BLOOD_OPS);
 
-      // Issue a read-only scoped device token (at 0a373505 via `pairing.createInvite` / `pairing.redeem`).
-      // Skip only if neither legacy pairing nor canonical relay scoped token minting is advertised.
       expect(master.wire.can("pairing.createInvite")).toBe(true);
       const scopes = ["read", "artifacts.read"];
       const inviteRes = await master.wire.call("pairing", "createInvite", {
@@ -1043,6 +1041,17 @@ describe.skipIf(!hasBloodBin)(
       //    - NEVER drops any authorized op or target.
       //    - NEVER exposes any op/target outside the host's full catalog.
       const scopedOps = scoped.state().ops;
+      const response = await fetch(`${host.baseUrl}/api/v1/ops`, {
+        headers: { Authorization: `Bearer ${String(scopedToken)}` },
+      });
+      expect(response.status).toBe(200);
+      const catalog: unknown = await response.json();
+      if (!isRecord(catalog) || !Array.isArray(catalog.ops)) {
+        throw new Error("Missing HTTP capability catalog");
+      }
+      expect(
+        catalog.ops.map((op: unknown) => (isRecord(op) ? op.name : null)),
+      ).toEqual(scopedOps);
       const scopedTargets = Object.keys(scoped.state().targets);
       const audit = auditScopedHello(
         fullOps,

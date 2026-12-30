@@ -2339,28 +2339,16 @@ pub fn host_api_try_http(
     method: str,
     path: str,
     body: str,
-    auth_scopes: Option<Vec<str>>,
+    caller: CallerContext,
     mut out_events: Vec<HostWireOutboundEvent>,
 ) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if method == "GET" && path == "/api/v1/ops" {
-        let ops = host_api_ops()
         let out = std.bytes.Bytes.with_capacity(1024)
         out.push_str("{\"protocolVersion\":")
         out.push_i64(HOST_WIRE_PROTOCOL_VERSION)
-        out.push_str(",\"ops\":[")
-        for i in 0..ops.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str("{\"name\":")
-            out.push_str(std.json.encode<str>(ops[i].name))
-            out.push_str(",\"target\":")
-            out.push_str(std.json.encode<str>(ops[i].target))
-            out.push_str(",\"action\":")
-            out.push_str(std.json.encode<str>(ops[i].action))
-            out.push_str(",\"description\":")
-            out.push_str(std.json.encode<str>(ops[i].description))
-            out.push_byte('}')
-        }
-        out.push_str("]}")
+        out.push_str(",\"ops\":")
+        host_wire_write_ops_array(mut out, rt.wire.catalog.effective_ops(caller))
+        out.push_byte('}')
         return .Some((200u16, "OK", out.into_str_lossy()))
     }
     let route: Option<(str, str)> = if method == "GET" && path == "/api/v1/agents" {
@@ -2405,16 +2393,14 @@ pub fn host_api_try_http(
         .None
     }
     let .Some((target, action)) = route else { return .None }
-    if auth_scopes is .Some(scopes) {
-        if !(target == "pairing" && action == "redeem") && !host_scopes_permit_op(scopes, target, action) {
-            let w = std.json.Writer.with_capacity(128)
-            w.begin_object()
-            w.field_bool("ok", false)
-            w.field_str("error", "device token scope does not permit $target.$action")
-            w.field_str("code", "insufficient_scope")
-            w.end_object()
-            return .Some((403u16, "Forbidden", w.finish()))
-        }
+    if !(target == "pairing" && action == "redeem") && !caller_permits_op(caller, target, action) {
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_bool("ok", false)
+        w.field_str("error", "device token scope does not permit $target.$action")
+        w.field_str("code", "insufficient_scope")
+        w.end_object()
+        return .Some((403u16, "Forbidden", w.finish()))
     }
     let args = if method == "GET" { "{}" } else { body }
     match host_api_dispatch_call(db, mut rt, target, action, args) {
