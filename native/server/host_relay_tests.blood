@@ -517,7 +517,7 @@ test "device_store CRUD, Node-created default metadata, bearer prefix guard, and
         defer db.close_quiet()
         let _ = host_apply_migrations(db, host_load_migrations("")?)?
 
-        // 1. Node-created paired_device row (NO setting('paired_device.meta.<id>')) defaults cleanly!
+        // 1. Node-created paired_device row (NO paired_device_meta row) defaults cleanly!
         db.exec(
             "INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
              VALUES ('dev_node_legacy', 'Old Node Phone', 'EdPubKeyNode123', 1000, 1500, NULL);",
@@ -641,6 +641,11 @@ test "device_store CRUD, Node-created default metadata, bearer prefix guard, and
         assert device_store_revoke(db, "dev_bearer_01", 40_001)?
         assert device_store_lookup_by_bearer_hash(db, tok_hash, 40_002).is_none()
 
+        // Verify 0085 normalized tables are populated and `setting` has zero structured device/invite rows!
+        assert yuki_db_check_zero_legacy_device_settings(db)?
+        assert db.query_i64("SELECT COUNT(*) FROM paired_device_meta;")? == 2
+        assert db.query_i64("SELECT COUNT(*) FROM pairing_invite;")? == 1
+
         let all = device_store_list_all(db)?
         assert all.len() == 3
     }
@@ -668,8 +673,8 @@ test "consolidate_legacy_device_dbs enforces all 5 merge rules, 0600 backup arch
                ('dev_rev_in_yuki', 'Revoked Phone', 'EdKeyRevYuki', 300, 350, 400);",
         )?
         yuki_db.exec(
-            "INSERT INTO setting (key, value, updated_at) VALUES
-               ('paired_device.meta.dev_intersect', '{\"scopes\":[\"projects.read\",\"tasks.list\",\"tasks.create\"],\"transport\":\"bearer\",\"tokenHash\":\"aaa111\",\"expiresAt\":null,\"inviteId\":null}', 1000);",
+            "INSERT INTO paired_device_meta (device_id, scopes_json, transport, token_hash, expires_at, invite_id, updated_at) VALUES
+               ('dev_intersect', '[\"projects.read\",\"tasks.list\",\"tasks.create\"]', 'bearer', 'aaa111', NULL, NULL, 1000);",
         )?
 
         // Seed legacy relay-devices.sqlite:
@@ -1095,8 +1100,8 @@ test "verifier-4 regressions: symlink refusal, disjoint empty scopes fail-closed
              VALUES ('dev_disjoint', 'Disjoint', 'bearer-sha256:$disjoint_tok_hash', 1000, 1100, NULL);",
         )?
         yuki_db.exec(
-            "INSERT INTO setting (key, value, updated_at)
-             VALUES ('paired_device.meta.dev_disjoint', '{\"scopes\":[\"a\",\"b\"],\"transport\":\"bearer\",\"tokenHash\":\"$disjoint_tok_hash\",\"expiresAt\":null,\"inviteId\":null}', 1000);",
+            "INSERT INTO paired_device_meta (device_id, scopes_json, transport, token_hash, expires_at, invite_id, updated_at)
+             VALUES ('dev_disjoint', '[\"a\",\"b\"]', 'bearer', '$disjoint_tok_hash', NULL, NULL, 1000);",
         )?
 
         // 3. Synthetic `"bearer-sha256:"` row with MISSING setting meta MUST fail closed (never escalate to `["*"]`).
@@ -1148,4 +1153,98 @@ test "verifier-4 regressions: symlink refusal, disjoint empty scopes fail-closed
         assert !device_store_is_ed25519_pubkey("bearer-sha256:$nometa_tok_hash")
         assert device_store_is_ed25519_pubkey("EdKeyValid123")
     }
+}
+
+test "0085 relay/device tables: live_state, pending_invite/revoke, revoke_pairing, and paired_device_meta FK cascade" {
+    provide { SqliteFfi, std.sys.Host } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-0085-rel")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_500_000_000i64
+
+        // 1. `relay_live_state` singleton write/read/overwrite.
+        assert host_relay_read_live_state(db).is_none()
+        relay_persist_live_state(db, true, "wss://relay.example.test", 4i64, "hostid_123456789", ["dev_a", "dev_b"], now)
+        let .Some(ls1) = host_relay_read_live_state(db) else { assert false; return }
+        assert ls1.connected && ls1.url == "wss://relay.example.test" && ls1.relay_epoch == 4i64
+        assert ls1.relay_host_id == "hostid_123456789"
+        assert ls1.connected_device_ids.len() == 2 && ls1.connected_device_ids[0] == "dev_a" && ls1.connected_device_ids[1] == "dev_b"
+
+        relay_persist_live_state(db, false, "wss://relay.example.test", 4i64, "hostid_123456789", [], now + 10)
+        let .Some(ls2) = host_relay_read_live_state(db) else { assert false; return }
+        assert !ls2.connected && ls2.connected_device_ids.is_empty()
+        assert db.query_i64("SELECT COUNT(*) FROM relay_live_state;")? == 1
+
+        // 2. `relay_pending_invite` & `relay_pending_revoke` queue + delete round-trip.
+        host_relay_queue_pending_invite(db, "req_0085_1", "ihash_0085_1", "pnonce_0085_1", now + 60_000, 3i64, ["client"], now)?
+        assert host_sql_exists_1(db, "SELECT 1 FROM relay_pending_invite WHERE req_id = ?1;", "req_0085_1")?
+        relay_delete_pending_invite(db, "req_0085_1")
+        assert !host_sql_exists_1(db, "SELECT 1 FROM relay_pending_invite WHERE req_id = ?1;", "req_0085_1")?
+
+        host_relay_queue_pending_revoke(db, "dev_0085_rev", "revreq_0085_1", now)?
+        assert host_sql_exists_1(db, "SELECT 1 FROM relay_pending_revoke WHERE device_id = ?1;", "dev_0085_rev")?
+        relay_delete_pending_revoke(db, "dev_0085_rev")
+        assert !host_sql_exists_1(db, "SELECT 1 FROM relay_pending_revoke WHERE device_id = ?1;", "dev_0085_rev")?
+
+        // 3. `device_store_revoke_pairing` updates both `pairing_invite` and `paired_device` atomically.
+        device_store_create_invite(
+            db,
+            UnifiedPairingInvite {
+                invite_id: "inv_0085_rev",
+                invite_hash: host_sha256_str("inv-0085-secret"),
+                label: "Revoke Test",
+                scopes: ["read"],
+                max_uses: 2,
+                uses_left: 2,
+                expires_at: now + 60_000,
+                revoked_at: .None,
+                redeemed_at: .None,
+                redeemed_device_id: .None,
+                created_at: now,
+            },
+            now,
+        )?
+        let _ = device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_0085_cascade",
+                device_name: "Cascade Phone",
+                pub_key: "EdKeyCascade0085AAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            now,
+        )?
+        let (inv_rev, dev_rev) = device_store_revoke_pairing(db, .Some("inv_0085_rev"), .Some("dev_0085_cascade"), now + 50)?
+        assert inv_rev && dev_rev
+        let invs = device_store_list_invites(db)?
+        assert invs.len() == 1 && invs[0].revoked_at == .Some(now + 50) && invs[0].uses_left == 0
+
+        // 4. `paired_device_meta` FK `ON DELETE CASCADE` removes metadata row when parent `paired_device` is deleted.
+        assert host_sql_exists_1(db, "SELECT 1 FROM paired_device_meta WHERE device_id = ?1;", "dev_0085_cascade")?
+        host_sql_exec_1_text(db, "DELETE FROM paired_device WHERE id = ?1;", "dev_0085_cascade")?
+        assert !host_sql_exists_1(db, "SELECT 1 FROM paired_device_meta WHERE device_id = ?1;", "dev_0085_cascade")?
+
+        assert yuki_db_check_zero_legacy_device_settings(db)?
+    }
+}
+
+priv fn yuki_db_check_zero_legacy_device_settings(db: SqliteDb) -> bool needs { SqliteFfi } fails { ServerError } {
+    db.query_i64(
+        "SELECT COUNT(*) FROM setting
+         WHERE key LIKE 'paired_device.meta.%'
+            OR key LIKE 'pairing.invite.%'
+            OR key = 'relay.live_state'
+            OR key LIKE 'relay.pending_invite.%'
+            OR key LIKE 'relay.pending_revoke.%'
+            OR key LIKE 'devbox.autosetup.%'
+            OR key LIKE 'devbox.ticket.%';",
+    )? == 0
 }
