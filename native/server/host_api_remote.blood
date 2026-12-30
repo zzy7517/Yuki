@@ -313,6 +313,132 @@ priv fn api_remote_parse_driver_event_json(
     .Some(DriverEvent { session_id: sid, native_id: nid, seq, received_at_ms: ts, payload })
 }
 
+priv fn api_remote_apply_notification_to_bridge(
+    mut bridge: HostRemoteBridge,
+    notif: SshRemoteNotification,
+    host_session_id: str,
+    mut events: Vec<DriverEvent>,
+) needs { std.sys.Clock } {
+    match notif {
+        .SessionRecord { session_id, seq, record_json } => {
+            if !bridge.remote_native_id.is_empty() && !session_id.is_empty() && session_id != bridge.remote_native_id {
+                return
+            }
+            bridge.ack_count += 1u32
+            if seq > bridge.last_remote_seq {
+                bridge.last_remote_seq = seq
+            }
+            let rb = host_str_bytes(if record_json.is_empty() { "{}" } else { record_json })
+            let rcur = std.json.Cursor.new(rb.view_of())
+            let .Ok(.Some(rec)) = (try rcur.next_doc()) else { return }
+            let rkind = acp_json_opt_str(rec, "kind") ?? ""
+            if rkind == "frame" {
+                let .Some(body) = acp_json_opt_field(rec, "body") else { return }
+                if (acp_json_opt_str(body, "type") ?? "") == "blood/driver_event" {
+                    if acp_json_opt_field(body, "events") is .Some(arr) {
+                        let iter = arr
+                        loop {
+                            let .Some(elem) = acp_json_next_elem(mut iter) else { break }
+                            if api_remote_parse_driver_event_json(elem, host_session_id, bridge.remote_native_id) is .Some(ev) {
+                                events.push(move ev)
+                            }
+                            continue
+                        }
+                    }
+                }
+            } else if rkind == "response" {
+                let req_id = acp_json_opt_str(rec, "requestId") ?? ""
+                if acp_json_opt_field(rec, "body") is .Some(body) && (acp_json_opt_str(body, "kind") ?? "") == "answered" {
+                    events.push(DriverEvent {
+                        session_id: host_session_id.clone(),
+                        native_id: bridge.remote_native_id.clone(),
+                        seq: 0u64,
+                        received_at_ms: host_now_ms().to_u64(),
+                        payload: .AppAnswered {
+                            request_id: req_id,
+                            outcome: acp_json_opt_str(body, "outcome") ?? "answered",
+                        },
+                    })
+                }
+            }
+        },
+        .SessionGap { session_id, earliest_seq, .. } => {
+            if !bridge.remote_native_id.is_empty() && !session_id.is_empty() && session_id != bridge.remote_native_id {
+                return
+            }
+            if earliest_seq > 0i64 && (earliest_seq - 1i64) > bridge.last_remote_seq {
+                bridge.last_remote_seq = earliest_seq - 1i64
+            }
+        },
+        .SessionApprovalRequest { params_json } => {
+            let pb = host_str_bytes(if params_json.is_empty() { "{}" } else { params_json })
+            let pcur = std.json.Cursor.new(pb.view_of())
+            let .Ok(.Some(pdoc)) = (try pcur.next_doc()) else { return }
+            let raw_payload = match acp_json_opt_field(pdoc, "form") {
+                .Some(fc) => match try acp_cursor_raw_str(fc) { .Ok(s) => s, .Err(_) => "{}" },
+                .None => "{}",
+            }
+            events.push(DriverEvent {
+                session_id: host_session_id.clone(),
+                native_id: bridge.remote_native_id.clone(),
+                seq: 0u64,
+                received_at_ms: host_now_ms().to_u64(),
+                payload: .AppRequest {
+                    turn_id: acp_json_opt_str(pdoc, "turnId") ?? "",
+                    request_id: acp_json_opt_str(pdoc, "requestId") ?? "",
+                    kind: acp_json_opt_str(pdoc, "kind") ?? "permission",
+                    call_id: acp_json_opt_str(pdoc, "callId") ?? "",
+                    title: acp_json_opt_str(pdoc, "title") ?? "",
+                    raw_payload,
+                },
+            })
+        },
+        .SessionCommitBatch { batch_seq, turn_id, to_remote_seq, is_final } => {
+            let to_seq = if to_remote_seq >= 0i64 { to_remote_seq } else { bridge.last_remote_seq }
+            if batch_seq > 0u64 {
+                if is_final {
+                    bridge.pending_final_batch_seq = .Some(batch_seq)
+                    bridge.pending_final_turn_id = .Some(turn_id.clone())
+                    bridge.pending_final_to_seq = to_seq
+                } else {
+                    api_remote_send_commit_ack_now(mut bridge, host_session_id, turn_id, batch_seq, to_seq, batch_seq.to_i64())
+                }
+            }
+        },
+        .SessionControlResult { op, outcome, turn_id, id, .. } => {
+            if op == "steer" && outcome == "rejected" {
+                let sw = std.json.Writer.with_capacity(128)
+                sw.begin_object()
+                sw.field_str("turnId", turn_id)
+                sw.field_str("steerId", id)
+                sw.field_str("outcome", "rejected")
+                sw.end_object()
+                events.push(DriverEvent {
+                    session_id: host_session_id.clone(),
+                    native_id: bridge.remote_native_id.clone(),
+                    seq: 0u64,
+                    received_at_ms: host_now_ms().to_u64(),
+                    payload: .Signal { name: "steer_receipt", data: sw.finish() },
+                })
+            }
+        },
+        .SessionClosed { reason, .. } => {
+            bridge.exited = true
+            events.push(DriverEvent {
+                session_id: host_session_id.clone(),
+                native_id: bridge.remote_native_id.clone(),
+                seq: 0u64,
+                received_at_ms: host_now_ms().to_u64(),
+                payload: .Exited { code: .None, signal: .None, reason: reason.clone() },
+            })
+        },
+        .DaemonStopping { .. } => {
+            bridge.exited = true
+        },
+        _ => (),
+    }
+}
+
 priv fn api_remote_handle_notification(
     mut bridge: HostRemoteBridge,
     method: str,
@@ -320,113 +446,9 @@ priv fn api_remote_handle_notification(
     host_session_id: str,
     mut events: Vec<DriverEvent>,
 ) needs { std.sys.Clock } {
-    if method == "session.record" {
-        if !bridge.remote_native_id.is_empty() {
-            if acp_json_opt_str(params, "sessionId") is .Some(rec_sid) && rec_sid != bridge.remote_native_id {
-                return
-            }
-        }
-        bridge.ack_count += 1u32
-        if acp_json_opt_i64(params, "seq") is .Some(s) && s > bridge.last_remote_seq {
-            bridge.last_remote_seq = s
-        }
-        let .Some(rec) = acp_json_opt_field(params, "record") else { return }
-        let rkind = acp_json_opt_str(rec, "kind") ?? ""
-        if rkind == "frame" {
-            let .Some(body) = acp_json_opt_field(rec, "body") else { return }
-            if (acp_json_opt_str(body, "type") ?? "") == "blood/driver_event" {
-                if acp_json_opt_field(body, "events") is .Some(arr) {
-                    let iter = arr
-                    loop {
-                        let .Some(elem) = acp_json_next_elem(mut iter) else { break }
-                        if api_remote_parse_driver_event_json(elem, host_session_id, bridge.remote_native_id) is .Some(ev) {
-                            events.push(move ev)
-                        }
-                        continue
-                    }
-                }
-            }
-        } else if rkind == "response" {
-            let req_id = acp_json_opt_str(rec, "requestId") ?? ""
-            if acp_json_opt_field(rec, "body") is .Some(body) && (acp_json_opt_str(body, "kind") ?? "") == "answered" {
-                events.push(DriverEvent {
-                    session_id: host_session_id.clone(),
-                    native_id: bridge.remote_native_id.clone(),
-                    seq: 0u64,
-                    received_at_ms: host_now_ms().to_u64(),
-                    payload: .AppAnswered {
-                        request_id: req_id,
-                        outcome: acp_json_opt_str(body, "outcome") ?? "answered",
-                    },
-                })
-            }
-        }
-        return
-    }
-    if method == "session.approvalRequest" {
-        let turn_id = acp_json_opt_str(params, "turnId") ?? ""
-        let request_id = acp_json_opt_str(params, "requestId") ?? ""
-        let kind = acp_json_opt_str(params, "kind") ?? "permission"
-        let call_id = acp_json_opt_str(params, "callId") ?? ""
-        let title = acp_json_opt_str(params, "title") ?? ""
-        let raw_payload = match acp_json_opt_field(params, "form") {
-            .Some(fc) => match try acp_cursor_raw_str(fc) { .Ok(s) => s, .Err(_) => "{}" },
-            .None => "{}",
-        }
-        events.push(DriverEvent {
-            session_id: host_session_id.clone(),
-            native_id: bridge.remote_native_id.clone(),
-            seq: 0u64,
-            received_at_ms: host_now_ms().to_u64(),
-            payload: .AppRequest { turn_id, request_id, kind, call_id, title, raw_payload },
-        })
-        return
-    }
-    if method == "session.commitBatch" {
-        let batch_seq = acp_json_opt_u64(params, "batchSeq") ?? 0u64
-        let turn_id = acp_json_opt_str(params, "turnId") ?? ""
-        let to_seq = acp_json_opt_i64(params, "toRemoteSeq") ?? bridge.last_remote_seq
-        let is_final = acp_json_bool_or(params, "final", false)
-        if batch_seq > 0u64 {
-            if is_final {
-                bridge.pending_final_batch_seq = .Some(batch_seq)
-                bridge.pending_final_turn_id = .Some(turn_id)
-                bridge.pending_final_to_seq = to_seq
-            } else {
-                // Acknowledge intermediate non-final batches so remote Fold never stalls before final batch.
-                api_remote_send_commit_ack_now(mut bridge, host_session_id, turn_id, batch_seq, to_seq, batch_seq.to_i64())
-            }
-        }
-        return
-    }
-    if method == "session.controlResult" {
-        if (acp_json_opt_str(params, "op") ?? "") == "steer" && (acp_json_opt_str(params, "outcome") ?? "") == "rejected" {
-            let sw = std.json.Writer.with_capacity(128)
-            sw.begin_object()
-            sw.field_str("turnId", acp_json_opt_str(params, "turnId") ?? "")
-            sw.field_str("steerId", acp_json_opt_str(params, "id") ?? "")
-            sw.field_str("outcome", "rejected")
-            sw.end_object()
-            events.push(DriverEvent {
-                session_id: host_session_id.clone(),
-                native_id: bridge.remote_native_id.clone(),
-                seq: 0u64,
-                received_at_ms: host_now_ms().to_u64(),
-                payload: .Signal { name: "steer_receipt", data: sw.finish() },
-            })
-        }
-        return
-    }
-    if method == "session.closed" {
-        bridge.exited = true
-        events.push(DriverEvent {
-            session_id: host_session_id.clone(),
-            native_id: bridge.remote_native_id.clone(),
-            seq: 0u64,
-            received_at_ms: host_now_ms().to_u64(),
-            payload: .Exited { code: .None, signal: .None, reason: acp_json_opt_str(params, "reason") ?? "closed" },
-        })
-    }
+    let params_json = match try acp_cursor_raw_str(params) { .Ok(s) => s, .Err(_) => "{}" }
+    let notif = ssh_decode_notification(method, params_json)
+    api_remote_apply_notification_to_bridge(mut bridge, notif, host_session_id, mut events)
 }
 
 priv fn api_remote_rpc_call(
@@ -534,135 +556,59 @@ priv fn api_remote_rpc_call(
     }
 }
 
-priv fn api_remote_spawn_bridge_once(
-    spec: HostRemoteSshSpec,
-) -> Option<HostRemoteBridge> needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
-    let q_bin = ssh_shell_quote(spec.binary_path)
-    let q_sock = ssh_shell_quote(spec.socket_path)
-    let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
-    let cmd = std.sys.command(spec.ssh_bin)
-    for i in 0..spec.base_args.len() {
-        std.sys.arg(mut cmd, spec.base_args[i])
-    }
-    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(bridge_script)}")
-    let spawn_opts = std.sys.SpawnOptions {
-        stdin: .Pipe,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: false,
-    }
-    let child = match try std.sys.spawn_io(cmd, spawn_opts) {
-        .Ok(c) => move c,
-        .Err(err) => fail ServerError.Process { detail: "failed to spawn ssh stdio-bridge: ${err.kind.message()}" },
-    }
-    let child_pid = child.pid()
-    let stdout_buf = std.bytes.Bytes.with_capacity(4096)
-    let stderr_buf = AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES)
-    let deadline = std.sys.Clock.now() + 10_000_000_000u64
-    let scratch = std.bytes.Bytes.with_capacity(2048)
-
-    // Read sentinel line (`YUKI-REMOTE v1 READY\n` or `YUKI-REMOTE v1 REFUSED ...`).
-    let sentinel_opt: Option<str> = loop {
-        api_remote_drain_stderr(mut child, mut stderr_buf)
-        let view = stdout_buf.view_of()
-        let nl: Option<u64> = .None
-        for i in 0..view.len {
-            if view[i] == '\n' {
-                nl = .Some(i)
-                break
-            }
-        }
-        if nl is .Some(pos) {
-            let line_b = std.bytes.Bytes.with_capacity(pos)
-            for i in 0..pos { line_b.push_byte(view[i]) }
-            stdout_buf.consume(pos + 1u64)
-            break .Some(line_b.into_str_lossy())
-        }
-        let now_ns = std.sys.Clock.now()
-        if now_ns >= deadline {
-            break .None
-        }
-        let rem = deadline - now_ns
-        let slice = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
-        scratch.clear()
-        let got: i64 = try {
-            child.read_stdout_within(mut scratch, slice)?.to_i64()
-        } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
-            std.sys.IoError { .. } => 0i64,
-        }
-        if got == 0i64 {
-            break .None
-        }
-        if got > 0i64 {
-            stdout_buf.push_bytes(scratch.view_of())
-        }
-        continue
-    }
-    let .Some(sentinel_line) = sentinel_opt else {
-        child.abort()
-        let _ = wait_pid_gone(child_pid, 500)
-        let err_tail = stderr_buf.redacted_text()
-        fail ServerError.Process {
-            detail: if err_tail.is_empty() { "remote stdio-bridge did not emit sentinel line" } else { "remote stdio-bridge failed: $err_tail" },
-        }
-    }
-    if !sentinel_line.starts_with("YUKI-REMOTE v1 READY") {
-        child.abort()
-        let _ = wait_pid_gone(child_pid, 500)
-        if sentinel_line.contains("no-daemon") {
-            return .None
-        }
-        fail ServerError.Process { detail: "remote stdio-bridge refused: $sentinel_line" }
-    }
-
-    let bridge = HostRemoteBridge {
-        machine_id: spec.machine_id.clone(),
-        ssh_host_id: spec.ssh_host_id.clone(),
-        owner_host_id: spec.owner_host_id.clone(),
-        ssh_conn_gen: spec.ssh_conn_gen,
-        remote_conn_gen: 0u64,
-        remote_native_id: "",
-        remote_caps: [],
-        capabilities: DriverCapabilities.default_acp("$ACP_CLIENT_PROTOCOL_VERSION", false, .Unsupported, [], .Explicit),
+priv fn api_remote_client_to_bridge(
+    move client: SshRemoteClient,
+    remote_native_id: str,
+    move capabilities: DriverCapabilities,
+    last_remote_seq: i64,
+    pending_final_batch_seq: Option<u64>,
+    pending_final_turn_id: Option<str>,
+    pending_final_to_seq: i64,
+) -> HostRemoteBridge {
+    let SshRemoteClient {
+        machine_id, ssh_host_id, owner_host_id, ssh_conn_gen, hello, child_pid, child,
+        stdout_buf, stderr_buf, next_rpc_id, next_frame_id, ack_count, ended_reason, ..
+    } = move client
+    HostRemoteBridge {
+        machine_id,
+        ssh_host_id,
+        owner_host_id,
+        ssh_conn_gen,
+        remote_conn_gen: hello.conn_gen,
+        remote_native_id: remote_native_id.clone(),
+        remote_caps: hello.capabilities,
+        capabilities,
         child_pid,
         child,
         stdout_buf,
         stderr_buf,
-        next_rpc_id: 1i64,
-        next_frame_id: 1u32,
-        ack_count: 0u32,
-        last_remote_seq: -1i64,
-        pending_final_batch_seq: .None,
-        pending_final_turn_id: .None,
-        pending_final_to_seq: -1i64,
+        next_rpc_id,
+        next_frame_id,
+        ack_count,
+        last_remote_seq,
+        pending_final_batch_seq,
+        pending_final_turn_id: match pending_final_turn_id { .Some(t) => .Some(t.clone()), .None => .None },
+        pending_final_to_seq,
         pending_events: [],
-        exited: false,
+        exited: ended_reason.is_some(),
     }
-    let ignored_evs: Vec<DriverEvent> = []
-    let hello_raw = match api_remote_rpc_call(mut bridge, "hello", "{}", "", 8_000u64, mut ignored_evs) {
-        .Ok(r) => r,
-        .Err((_, msg, _)) => {
-            let _ = api_remote_bridge_reap(move bridge, "", .None, "host_shutdown")
-            fail ServerError.Process { detail: "remote daemon hello failed: $msg" }
-        },
+}
+
+priv fn api_remote_spawn_bridge_once(
+    spec: HostRemoteSshSpec,
+) -> Option<HostRemoteBridge> needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
+    match ssh_client_open_bridge(spec, .None, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS)? {
+        .Some(client) => .Some(api_remote_client_to_bridge(
+            move client,
+            "",
+            move DriverCapabilities.default_acp("$ACP_CLIENT_PROTOCOL_VERSION", false, .Unsupported, [], .Explicit),
+            -1i64,
+            .None,
+            .None,
+            -1i64,
+        )),
+        .None => .None,
     }
-    let hb = host_str_bytes(if hello_raw.is_empty() { "{}" } else { hello_raw })
-    let hcur = std.json.Cursor.new(hb.view_of())
-    if (try hcur.next_doc()) is .Ok(.Some(hdoc)) {
-        bridge.remote_conn_gen = acp_json_opt_u64(hdoc, "connGen") ?? 1u64
-        if acp_json_opt_field(hdoc, "capabilities") is .Some(arr) {
-            let iter = arr
-            loop {
-                let .Some(el) = acp_json_next_elem(mut iter) else { break }
-                if acp_json_as_str_opt(el) is .Some(s) { bridge.remote_caps.push(s) }
-                continue
-            }
-        }
-    }
-    .Some(move bridge)
 }
 
 priv fn api_remote_ensure_daemon_started(
@@ -757,22 +703,6 @@ priv fn api_remote_ensure_daemon_started(
         .Err(err_tail)
     } else {
         .Err("remote daemon start failed (code=$code)")
-    }
-}
-
-priv fn api_remote_spawn_bridge(
-    spec: HostRemoteSshSpec,
-) -> HostRemoteBridge needs { std.sys.Process, std.sys.Clock } fails { ServerError } {
-    if api_remote_spawn_bridge_once(spec)? is .Some(b) {
-        return move b
-    }
-    // `no-daemon` sentinel: start detached remote-daemon once and retry bridge.
-    if api_remote_ensure_daemon_started(spec) is .Err(msg) {
-        fail ServerError.Process { detail: "remote daemon unavailable: $msg" }
-    }
-    match api_remote_spawn_bridge_once(spec)? {
-        .Some(b) => move b,
-        .None => fail ServerError.Process { detail: "remote daemon still unavailable after start" },
     }
 }
 
@@ -1108,41 +1038,25 @@ priv fn api_remote_build_answer_input_params(bridge: HostRemoteBridge, form_args
 }
 
 /// Live ADR-0013 remote daemon verification for `domain_schedules.blood`:
-/// resolves `ExecutionTarget` (fail-closed on offline / identity mismatch), performs a real
-/// `hello` + `status` framed RPC over SSH against `yuki-server remote-daemon`, verifies
-/// `session.queryDispatch` capability, and reports `(ssh_conn_gen, has_in_flight_schedule_run)`.
+/// delegates to `ssh_remote_machine_rpc` (verifying `ExecutionTarget`, `hello`,
+/// `session.queryDispatch` capability, and `status` RPC over `SshRemoteClient`).
 pub fn host_api_verify_remote_daemon_live(
     db: SqliteDb,
     rt: HostRuntimeState,
     machine_id: str,
     schedule_id: Option<str>,
 ) -> Result<(u64, bool), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let target = match try execution_resolve_target(db, machine_id, .None, rt.writer_epoch) {
-        .Ok(t) => t,
-        .Err(err) => return .Err(("db_error", err.format())),
-    }
-    let (owner_host_id, ssh_conn_gen) = match target {
-        .RemoteSsh { owner_host_id, ssh_conn_gen, .. } => (owner_host_id, ssh_conn_gen),
-        other => return .Err(api_target_unavailable_msg(other)),
-    }
-    let spec = match api_resolve_remote_ssh_spec(db, rt, machine_id, owner_host_id, ssh_conn_gen) {
-        .Ok(s) => s,
+    let (_, ssh_conn_gen) = match ssh_remote_machine_rpc(
+        db,
+        rt,
+        machine_id,
+        "status",
+        "{}",
+        8_000u64,
+        .Some("session.queryDispatch"),
+    ) {
+        .Ok(r) => r,
         .Err(e) => return .Err(e),
-    }
-    let bridge = match try api_remote_spawn_bridge_once(spec) {
-        .Ok(.Some(b)) => move b,
-        .Ok(.None) => return .Err(("machine_offline", "remote daemon is not running on '$machine_id'")),
-        .Err(err) => return .Err(("machine_offline", "remote daemon unreachable on '$machine_id': ${err.format()}")),
-    }
-    if !remote_supports_query_dispatch(bridge.remote_caps) {
-        let _ = api_remote_bridge_reap(move bridge, "", .None, "host_shutdown")
-        return .Err(("remote_upgrade_required", "remote daemon on '$machine_id' lacks session.queryDispatch capability"))
-    }
-    let ignored_evs: Vec<DriverEvent> = []
-    let status_res = api_remote_rpc_call(mut bridge, "status", "{}", "", 8_000u64, mut ignored_evs)
-    let _ = api_remote_bridge_reap(move bridge, "", .None, "host_shutdown")
-    if status_res is .Err((_, msg, _)) {
-        return .Err(("machine_offline", "remote daemon status check failed on '$machine_id': $msg"))
     }
     let in_flight = false
     if schedule_id is .Some(sid) && !sid.is_empty() {
@@ -1150,7 +1064,7 @@ pub fn host_api_verify_remote_daemon_live(
             in_flight = true
         }
     }
-    .Ok((spec.ssh_conn_gen, in_flight))
+    .Ok((ssh_conn_gen, in_flight))
 }
 
 priv struct RemoteLaunchPlan {
@@ -1267,6 +1181,102 @@ priv fn api_resolve_remote_launch(
     .Err("runtime '$runtime' is not configured for remote machine '${spec.machine_id}'. Next step: install or configure '$runtime' on remote machine '${spec.machine_id}'.")
 }
 
+priv fn api_remote_dispatch_client_notifs(
+    db: SqliteDb,
+    mut client: SshRemoteClient,
+    mut session_map: SshRemoteSessionMap,
+    mut mcp_bridge: SshMcpBridge,
+    move notifs: Vec<SshRemoteNotification>,
+    host_session_id: str,
+    mut last_remote_seq: i64,
+    mut pending_final_batch_seq: Option<u64>,
+    mut pending_final_turn_id: Option<str>,
+    mut pending_final_to_seq: i64,
+    mut events: Vec<DriverEvent>,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Net, std.sys.Clock } {
+    for n in move notifs {
+        match move n {
+            .SessionRecord { session_id, seq, record_json } => {
+                if seq > last_remote_seq { last_remote_seq = seq }
+                let _ = client.record_session_seq(mut session_map, session_id, seq)
+                let rb = host_str_bytes(if record_json.is_empty() { "{}" } else { record_json })
+                let rcur = std.json.Cursor.new(rb.view_of())
+                if (try rcur.next_doc()) is .Ok(.Some(rec)) {
+                    let rkind = acp_json_opt_str(rec, "kind") ?? ""
+                    if rkind == "frame" {
+                        if acp_json_opt_field(rec, "body") is .Some(body) && (acp_json_opt_str(body, "type") ?? "") == "blood/driver_event" {
+                            if acp_json_opt_field(body, "events") is .Some(arr) {
+                                let iter = arr
+                                loop {
+                                    let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                                    if api_remote_parse_driver_event_json(el, host_session_id, session_id) is .Some(ev) {
+                                        events.push(move ev)
+                                    }
+                                    continue
+                                }
+                            }
+                        }
+                    } else if rkind == "response" {
+                        let req_id = acp_json_opt_str(rec, "requestId") ?? ""
+                        if acp_json_opt_field(rec, "body") is .Some(body) && (acp_json_opt_str(body, "kind") ?? "") == "answered" {
+                            events.push(DriverEvent {
+                                session_id: host_session_id.clone(),
+                                native_id: session_id.clone(),
+                                seq: 0u64,
+                                received_at_ms: host_now_ms().to_u64(),
+                                payload: .AppAnswered {
+                                    request_id: req_id,
+                                    outcome: acp_json_opt_str(body, "outcome") ?? "answered",
+                                },
+                            })
+                        }
+                    }
+                }
+            },
+            .SessionCommitBatch { batch_seq, turn_id, to_remote_seq, is_final } => {
+                let to_seq = if to_remote_seq >= 0i64 { to_remote_seq } else { last_remote_seq }
+                if batch_seq > 0u64 {
+                    if is_final {
+                        pending_final_batch_seq = .Some(batch_seq)
+                        pending_final_turn_id = .Some(turn_id)
+                        pending_final_to_seq = to_seq
+                    } else {
+                        let aw = std.json.Writer.with_capacity(256)
+                        aw.begin_object()
+                        aw.field_u64("connGen", client.hello.conn_gen)
+                        aw.field_str("sessionId", host_session_id)
+                        aw.field_str("turnId", turn_id)
+                        aw.field_u64("batchSeq", batch_seq)
+                        aw.field_bool("ok", true)
+                        aw.field_i64("committedRemoteSeq", to_seq)
+                        aw.field_i64("committedEntrySeq", batch_seq.to_i64())
+                        aw.end_object()
+                        client.notify("session.commitAck", aw.finish())
+                    }
+                }
+            },
+            .McpOpen { bridge_id, name, url, session_id } => {
+                let replies = mcp_bridge.handle_notification(db, .McpOpen { bridge_id, name, url, session_id }, now_ms)
+                for i in 0..replies.len() { client.notify(replies[i].0, replies[i].1) }
+            },
+            .McpWrite { bridge_id, data } => {
+                let replies = mcp_bridge.handle_notification(db, .McpWrite { bridge_id, data }, now_ms)
+                for i in 0..replies.len() { client.notify(replies[i].0, replies[i].1) }
+            },
+            .McpClose { bridge_id, reason } => {
+                let replies = mcp_bridge.handle_notification(db, .McpClose { bridge_id, reason }, now_ms)
+                for i in 0..replies.len() { client.notify(replies[i].0, replies[i].1) }
+            },
+            .McpHostLost { bridge_id, session_id, reason } => {
+                let replies = mcp_bridge.handle_notification(db, .McpHostLost { bridge_id, session_id, reason }, now_ms)
+                for i in 0..replies.len() { client.notify(replies[i].0, replies[i].1) }
+            },
+            _ => (),
+        }
+    }
+}
+
 priv fn api_open_remote_session(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1279,7 +1289,7 @@ priv fn api_open_remote_session(
     schedule_id: Option<str>,
     schedule_run_id: Option<str>,
     now_ms: i64,
-) -> (HostLiveSession, Vec<DriverEvent>) needs { std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> (HostLiveSession, Vec<DriverEvent>) needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     if row.last_seq > 0 && row.native_id.is_none() {
         fail ServerError.InvalidArg { detail: "cannot resume session without native id" }
     }
@@ -1329,67 +1339,147 @@ priv fn api_open_remote_session(
     let has_profile_env = launch_plan.has_profile_env
     let restricted = launch_plan.restricted
 
-    let bridge = api_remote_spawn_bridge(spec)?
-    let init_events: Vec<DriverEvent> = []
-    let attached_ok = false
-    let native_id = ""
-    let remote_caps_parsed = DriverCapabilities.default_acp("$ACP_CLIENT_PROTOCOL_VERSION", false, .Unsupported, [], .Explicit)
-
-    // If session already has a `native_id`, try `session.attach` first so live remote sessions
-    // survive local reconnects/restarts without respawning (PM 208).
-    if row.native_id is .Some(existing_nid) && !existing_nid.is_empty() {
-        let hist_evs: Vec<DriverEvent> = []
-        let att_attempt = {
-            let aw = std.json.Writer.with_capacity(256)
-            aw.begin_object()
-            aw.field_str("sessionId", existing_nid)
-            aw.field_i64("afterSeq", row.remote_seq ?? -1i64)
-            aw.field_str("hostId", row.id)
-            aw.field_str("runtimeId", row.runtime)
-            aw.end_object()
-            api_remote_rpc_call(mut bridge, "session.attach", aw.finish(), row.id, 10_000u64, mut hist_evs)
-        }
-        let att_final = match att_attempt {
-            .Err((_, msg, _)) if msg.contains("past the end") => {
-                let aw2 = std.json.Writer.with_capacity(256)
-                aw2.begin_object()
-                aw2.field_str("sessionId", existing_nid)
-                aw2.field_i64("afterSeq", -1i64)
-                aw2.field_str("hostId", row.id)
-                aw2.field_str("runtimeId", row.runtime)
-                aw2.end_object()
-                api_remote_rpc_call(mut bridge, "session.attach", aw2.finish(), row.id, 10_000u64, mut hist_evs)
-            },
-            other => other,
-        }
-        if att_final is .Ok(att_raw) {
-            let ab = host_str_bytes(if att_raw.is_empty() { "{}" } else { att_raw })
-            let acur = std.json.Cursor.new(ab.view_of())
-            if (try acur.next_doc()) is .Ok(.Some(adoc)) && !acp_json_bool_or(adoc, "dead", true) {
-                attached_ok = true
-                native_id = existing_nid.clone()
-                remote_caps_parsed = api_remote_parse_caps(adoc)
-                // If an earlier aborted/finished turn still had an unacked final commitBatch,
-                // acknowledge it now so the new prompt isn't blocked by stale `pending_final_end`.
-                if bridge.pending_final_batch_seq is .Some(bseq) {
-                    let ack_tid = bridge.pending_final_turn_id ?? ""
-                    let ack_rseq = if bridge.pending_final_to_seq >= 0i64 { bridge.pending_final_to_seq } else { bridge.last_remote_seq }
-                    bridge.remote_native_id = existing_nid.clone()
-                    api_remote_send_commit_ack_now(mut bridge, row.id, ack_tid, bseq, ack_rseq, row.remote_seq ?? 0i64)
-                    bridge.pending_final_batch_seq = .None
-                    bridge.pending_final_turn_id = .None
+    // Optional staged remote transfers / MCP bridge config carried in `ssh_host_runtime.remote_meta_json`.
+    let expected_sha: Option<str> = .None
+    let mcp_bridge = SshMcpBridge.new()
+    let registered_bridge_id: Option<str> = .None
+    let _ = ssh_mcp_idempotency_sweep(db, now_ms, SSH_MCP_IDEMPOTENCY_TTL_MS)
+    if api_ssh_read_remote_meta(db, spec.ssh_host_id) is .Some(meta_raw) {
+        let mb = host_str_bytes(meta_raw)
+        let mc = std.json.Cursor.new(mb.view_of())
+        if (try mc.next_doc()) is .Ok(.Some(md)) {
+            expected_sha = acp_json_opt_str(md, "expectedSha256")
+            if acp_json_opt_str(md, "pendingLayerPackageDir") is .Some(ldir)
+                && acp_json_opt_str(md, "pendingLayerPackageDigest") is .Some(ldig) {
+                let _ = ssh_send_layer_package(spec, ldir, ldig, SSH_TRANSFER_TIMEOUT_MS)
+            }
+            if acp_json_opt_str(md, "stageAttachmentLocalPath") is .Some(ap)
+                && acp_json_opt_str(md, "stageAttachmentName") is .Some(an) {
+                let abuf = std.bytes.Bytes.new()
+                if (try std.sys.Fs.read_into(ap, mut abuf)) is .Ok(_) && abuf.len() > 0u64 {
+                    let _ = ssh_put_bytes(spec, ["attachments", an], abuf.view_of(), SSH_TRANSFER_TIMEOUT_MS)
                 }
+            }
+            if acp_json_opt_str(md, "mcpBridgeId") is .Some(bid)
+                && acp_json_opt_str(md, "mcpBridgeUrl") is .Some(burl)
+                && !bid.is_empty() && !burl.is_empty() {
+                mcp_bridge.register(bid, "yuki", burl, [], row.id)
+                registered_bridge_id = .Some(bid)
             }
         }
     }
 
+    let client = match ssh_client_open_bridge(spec, expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS)? {
+        .Some(c) => move c,
+        .None => {
+            if api_remote_ensure_daemon_started(spec) is .Err(msg) {
+                fail ServerError.Process { detail: "remote daemon unavailable: $msg" }
+            }
+            match ssh_client_open_bridge(spec, expected_sha, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS)? {
+                .Some(c2) => move c2,
+                .None => fail ServerError.Process { detail: "remote daemon still unavailable after start" },
+            }
+        },
+    }
+
+    let session_map = SshRemoteSessionMap.new()
+    client.take_session_ownership(mut session_map)
+    let replay = SshSessionReplay.new(client.client_id)
+    replay.attach_client(client.client_id)
+    let thin = SshThinRuntime.new(remote.machine_id, row.runtime, client.hello.capabilities)
+    if thin.requires_profile_upgrade(has_profile_env && client.has_capability("runtime.inventory")) {
+        if registered_bridge_id is .Some(bid) {
+            if mcp_bridge.close_bridge(bid, "profile_upgrade_required") is .Some((cm, cp)) {
+                client.notify(cm, cp)
+            }
+        }
+        mcp_bridge.forget_session(row.id)
+        client.close()
+        fail ServerError.InvalidArg { detail: "remote_upgrade_required: remote daemon lacks runtime.profilePrepare capability" }
+    }
+    if client.has_capability("runtime.inventory") {
+        let _ = ssh_thin_runtime_query(mut client, mut thin, .Inventory, "{}", false, now_ms)
+    }
+
+    let init_events: Vec<DriverEvent> = []
+    let attached_ok = false
+    let native_id = ""
+    let last_remote_seq = -1i64
+    let pending_final_batch_seq: Option<u64> = .None
+    let pending_final_turn_id: Option<str> = .None
+    let pending_final_to_seq = -1i64
+    let remote_caps_parsed = DriverCapabilities.default_acp("$ACP_CLIENT_PROTOCOL_VERSION", false, .Unsupported, [], .Explicit)
+    let claim_bridges = registered_bridge_id.is_some()
+
+    // If session already has a `native_id`, attach via `SshSessionReplay` so live remote
+    // sessions survive local reconnects/restarts with `session.gap` recovery (PM 083 & PM 208).
+    if row.native_id is .Some(existing_nid) && !existing_nid.is_empty() {
+        match ssh_replay_attach_session(
+            mut client,
+            mut replay,
+            existing_nid,
+            SshReplayAttachOpts {
+                host_id: row.id.clone(),
+                runtime_id: row.runtime.clone(),
+                after_seq_hint: row.remote_seq ?? -1i64,
+                claim_bridges,
+                restart: false,
+            },
+        ) {
+            .Ok((att_raw, replayed_notifs)) => {
+                api_remote_dispatch_client_notifs(
+                    db, mut client, mut session_map, mut mcp_bridge, move replayed_notifs, row.id,
+                    mut last_remote_seq, mut pending_final_batch_seq, mut pending_final_turn_id, mut pending_final_to_seq,
+                    mut init_events, now_ms,
+                )
+                let ab = host_str_bytes(if att_raw.is_empty() { "{}" } else { att_raw })
+                let acur = std.json.Cursor.new(ab.view_of())
+                if (try acur.next_doc()) is .Ok(.Some(adoc)) && !acp_json_bool_or(adoc, "dead", true) {
+                    attached_ok = true
+                    native_id = existing_nid.clone()
+                    remote_caps_parsed = api_remote_parse_caps(adoc)
+                    let _ = client.adopt_session(mut session_map, native_id, row.id, false, .None)
+                    if (try replay.mirrors.get(native_id)) is .Ok(mir) {
+                        let _ = mir.replay_after(row.remote_seq ?? -1i64)
+                        if !dispatch_key.is_empty() { let _ = mir.pair(dispatch_key) }
+                    }
+                    if claim_bridges {
+                        let (cm, cp) = mcp_bridge.build_claim(native_id)
+                        client.notify(cm, cp)
+                    }
+                    if pending_final_batch_seq is .Some(bseq) {
+                        let ack_tid = pending_final_turn_id ?? ""
+                        let ack_rseq = if pending_final_to_seq >= 0i64 { pending_final_to_seq } else { last_remote_seq }
+                        let aw = std.json.Writer.with_capacity(256)
+                        aw.begin_object()
+                        aw.field_u64("connGen", client.hello.conn_gen)
+                        aw.field_str("sessionId", row.id)
+                        aw.field_str("nativeId", native_id)
+                        aw.field_str("turnId", ack_tid)
+                        aw.field_u64("batchSeq", bseq)
+                        aw.field_bool("ok", true)
+                        aw.field_i64("committedRemoteSeq", ack_rseq)
+                        aw.field_i64("committedEntrySeq", row.remote_seq ?? 0i64)
+                        aw.end_object()
+                        client.notify("session.commitAck", aw.finish())
+                        pending_final_batch_seq = .None
+                        pending_final_turn_id = .None
+                    }
+                } else {
+                    client.forget_session(mut session_map, existing_nid)
+                }
+            },
+            .Err(_) => {
+                client.forget_session(mut session_map, existing_nid)
+            },
+        }
+    }
+
     if !attached_ok {
-        // Reset bridge cursor/commit state from any failed/dead `session.attach` attempt so
-        // records from the prior dead session never contaminate the freshly started session.
-        bridge.last_remote_seq = -1i64
-        bridge.pending_final_batch_seq = .None
-        bridge.pending_final_turn_id = .None
-        bridge.pending_final_to_seq = -1i64
+        last_remote_seq = -1i64
+        pending_final_batch_seq = .None
+        pending_final_turn_id = .None
+        pending_final_to_seq = -1i64
         let sw = std.json.Writer.with_capacity(512)
         sw.begin_object()
         sw.field_str("hostId", row.id)
@@ -1415,73 +1505,117 @@ priv fn api_open_remote_session(
             sw.key("blood")
             sw.begin_object()
             if has_profile_env { sw.field_bool("hasProfileEnv", true) }
-            if !env_pairs.is_empty() {
-                host_json_write_str_array(mut sw, "envPairs", env_pairs)
-            }
+            if !env_pairs.is_empty() { host_json_write_str_array(mut sw, "envPairs", env_pairs) }
             sw.end_object()
         }
         sw.end_object()
-        match api_remote_rpc_call(mut bridge, "session.start", sw.finish(), row.id, 15_000u64, mut init_events) {
+        match client.rpc_call("session.start", sw.finish(), 15_000u64) {
             .Ok(start_raw) => {
+                let start_notifs = client.poll_notifications(0u64)
+                api_remote_dispatch_client_notifs(
+                    db, mut client, mut session_map, mut mcp_bridge, move start_notifs, row.id,
+                    mut last_remote_seq, mut pending_final_batch_seq, mut pending_final_turn_id, mut pending_final_to_seq,
+                    mut init_events, now_ms,
+                )
                 let sb = host_str_bytes(if start_raw.is_empty() { "{}" } else { start_raw })
                 let scur = std.json.Cursor.new(sb.view_of())
                 let .Some(sdoc) = (try { scur.next_doc()? } catch { std.json.Bad { .. } => .None }) else {
-                    let _ = api_remote_bridge_reap(move bridge, row.id, .None, "host_shutdown")
+                    mcp_bridge.forget_session(row.id)
+                    client.close()
                     fail ServerError.Framing { detail: "malformed remote session.start reply" }
                 }
                 native_id = acp_json_opt_str(sdoc, "sessionId") ?? ""
                 remote_caps_parsed = api_remote_parse_caps(sdoc)
+                if !native_id.is_empty() {
+                    let _ = client.adopt_session(mut session_map, native_id, row.id, false, .None)
+                }
             },
-            .Err((code, msg, data_opt)) => {
+            .Err(err) => {
                 let recovered = false
-                if code == BROKER_ERR_ALREADY_EXISTS {
-                    if data_opt is .Some(djson) {
-                        let dbuf = host_str_bytes(if djson.is_empty() { "{}" } else { djson })
-                        let dcur = std.json.Cursor.new(dbuf.view_of())
-                        if (try dcur.next_doc()) is .Ok(.Some(ddoc)) {
-                            if acp_json_opt_str(ddoc, "sessionId") is .Some(exist_sid) && !exist_sid.is_empty() {
-                                let aw = std.json.Writer.with_capacity(256)
-                                aw.begin_object()
-                                aw.field_str("sessionId", exist_sid)
-                                aw.field_i64("afterSeq", row.remote_seq ?? -1i64)
-                                aw.field_str("hostId", row.id)
-                                aw.field_str("runtimeId", row.runtime)
-                                aw.end_object()
-                                let hist_evs2: Vec<DriverEvent> = []
-                                if api_remote_rpc_call(mut bridge, "session.attach", aw.finish(), row.id, 10_000u64, mut hist_evs2) is .Ok(att_raw) {
-                                    let ab = host_str_bytes(if att_raw.is_empty() { "{}" } else { att_raw })
-                                    let acur = std.json.Cursor.new(ab.view_of())
-                                    if (try acur.next_doc()) is .Ok(.Some(adoc)) {
-                                        native_id = exist_sid
-                                        remote_caps_parsed = api_remote_parse_caps(adoc)
-                                        if bridge.pending_final_batch_seq is .Some(bseq) {
-                                            let ack_tid = bridge.pending_final_turn_id ?? ""
-                                            let ack_rseq = if bridge.pending_final_to_seq >= 0i64 { bridge.pending_final_to_seq } else { bridge.last_remote_seq }
-                                            bridge.remote_native_id = native_id.clone()
-                                            api_remote_send_commit_ack_now(mut bridge, row.id, ack_tid, bseq, ack_rseq, row.remote_seq ?? 0i64)
-                                            bridge.pending_final_batch_seq = .None
-                                            bridge.pending_final_turn_id = .None
-                                        }
-                                        recovered = true
-                                    }
+                if ssh_parse_already_exists(SshRemoteRpcError {
+                    code: err.code,
+                    message: err.message.clone(),
+                    data_json: match err.data_json { .Some(d) => .Some(d.clone()), .None => .None },
+                }) is .Some(ae_info) {
+                    let exist_sid = ae_info.session_id.clone()
+                    let takeover_ok = if ae_info.restricted.is_some() || ae_info.runtime_id.is_some() {
+                        ssh_validate_already_exists_takeover(ae_info, restricted, row.runtime, row.cwd, profile_id) is .Ok(_)
+                    } else {
+                        !restricted
+                    }
+                    if takeover_ok {
+                        if ssh_replay_attach_session(
+                            mut client,
+                            mut replay,
+                            exist_sid,
+                            SshReplayAttachOpts {
+                                host_id: row.id.clone(),
+                                runtime_id: row.runtime.clone(),
+                                after_seq_hint: row.remote_seq ?? -1i64,
+                                claim_bridges,
+                                restart: true,
+                            },
+                        ) is .Ok((att_raw, replayed_notifs)) {
+                            api_remote_dispatch_client_notifs(
+                                db, mut client, mut session_map, mut mcp_bridge, move replayed_notifs, row.id,
+                                mut last_remote_seq, mut pending_final_batch_seq, mut pending_final_turn_id, mut pending_final_to_seq,
+                                mut init_events, now_ms,
+                            )
+                            let ab = host_str_bytes(if att_raw.is_empty() { "{}" } else { att_raw })
+                            let acur = std.json.Cursor.new(ab.view_of())
+                            if (try acur.next_doc()) is .Ok(.Some(adoc)) {
+                                native_id = exist_sid
+                                remote_caps_parsed = api_remote_parse_caps(adoc)
+                                let _ = client.adopt_session(mut session_map, native_id, row.id, false, .None)
+                                if claim_bridges {
+                                    let (cm, cp) = mcp_bridge.build_claim(native_id)
+                                    client.notify(cm, cp)
                                 }
+                                if pending_final_batch_seq is .Some(bseq) {
+                                    let ack_tid = pending_final_turn_id ?? ""
+                                    let ack_rseq = if pending_final_to_seq >= 0i64 { pending_final_to_seq } else { last_remote_seq }
+                                    let aw = std.json.Writer.with_capacity(256)
+                                    aw.begin_object()
+                                    aw.field_u64("connGen", client.hello.conn_gen)
+                                    aw.field_str("sessionId", row.id)
+                                    aw.field_str("nativeId", native_id)
+                                    aw.field_str("turnId", ack_tid)
+                                    aw.field_u64("batchSeq", bseq)
+                                    aw.field_bool("ok", true)
+                                    aw.field_i64("committedRemoteSeq", ack_rseq)
+                                    aw.field_i64("committedEntrySeq", row.remote_seq ?? 0i64)
+                                    aw.end_object()
+                                    client.notify("session.commitAck", aw.finish())
+                                    pending_final_batch_seq = .None
+                                    pending_final_turn_id = .None
+                                }
+                                recovered = true
                             }
                         }
                     }
                 }
                 if !recovered {
-                    let _ = api_remote_bridge_reap(move bridge, row.id, .None, "host_shutdown")
-                    fail ServerError.Process { detail: "remote session.start failed: $msg" }
+                    mcp_bridge.forget_session(row.id)
+                    client.close()
+                    fail ServerError.Process { detail: "remote session.start failed: ${err.message}" }
                 }
             },
         }
     }
-    if native_id.is_empty() {
-        let _ = api_remote_bridge_reap(move bridge, row.id, .None, "host_shutdown")
-        fail ServerError.Framing { detail: "remote session returned empty sessionId" }
+    if native_id.is_empty() || client.is_ended() {
+        mcp_bridge.forget_session(row.id)
+        client.close()
+        fail ServerError.Framing { detail: "remote session returned empty sessionId or bridge closed" }
     }
-    bridge.remote_native_id = native_id.clone()
-    bridge.capabilities = move remote_caps_parsed
+    let bridge = api_remote_client_to_bridge(
+        move client,
+        native_id,
+        move remote_caps_parsed,
+        last_remote_seq,
+        pending_final_batch_seq,
+        pending_final_turn_id,
+        pending_final_to_seq,
+    )
     if (try host_db_update_session_native_id(db, row.id, native_id, now_ms)) is .Err(err) {
         let _ = api_remote_bridge_reap(move bridge, row.id, .None, "host_shutdown")
         fail err

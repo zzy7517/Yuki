@@ -1,0 +1,529 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3A Track 5 (`M-018`) Revert-Fails Tests:
+// Persistent Framed `RemoteProgram` Client, `ack` Flow Control, Keepalive,
+// `Mirror` (`#seqOffset` & resync), `SessionReplay` (`session.gap` + PM 083),
+// `ThinRuntime` Proxy, Host `McpBridge` (`mcp.{open,write,claim,close,hostLost}`
+// + SQLite `mcp_tool_idempotency`), `putBytes`, and `sendLayerPackage`.
+//
+// Isolated `TempDir` only; NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3a5_write_exec_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
+    let p = std.path.join(dir, name)
+    let b = host_str_bytes(body)
+    try {
+        std.sys.Fs.write_atomic(p, b.view_of())?
+    } catch {
+        err => fail ServerError.Io { context: "w3a5_write_exec_script", detail: err.kind.message() },
+    }
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "755")
+    std.sys.arg(mut cmd, p)
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => fail ServerError.Process { detail: err.kind.message() },
+    }
+    try { let _ = child.wait()? } catch { err => fail ServerError.Process { detail: err.kind.message() } }
+    p
+}
+
+priv fn w3a5_mock_daemon_py() -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("#!/usr/bin/env python3\n")
+    b.push_str("import json, struct, sys\n")
+    b.push_str("SHA = 'a' * 64\n")
+    b.push_str("inv_calls = 0\n")
+    b.push_str("attach_calls = 0\n")
+    b.push_str("sys.stdout.buffer.write(b'Welcome to devbox MOTD\\r\\nLast login: today\\nYUKI-REMOTE v1 READY\\n')\n")
+    b.push_str("sys.stdout.buffer.flush()\n")
+    b.push_str("fid = 1\n")
+    b.push_str("def send_frame(kind, payload_bytes, ack=0):\n")
+    b.push_str("    global fid\n")
+    b.push_str("    hdr = struct.pack('>BIII', kind, fid, ack, len(payload_bytes))\n")
+    b.push_str("    fid += 1\n")
+    b.push_str("    sys.stdout.buffer.write(hdr + payload_bytes)\n")
+    b.push_str("    sys.stdout.buffer.flush()\n")
+    b.push_str("def send_json(obj):\n")
+    b.push_str("    send_frame(1, json.dumps(obj, separators=(',', ':')).encode('utf-8'))\n")
+    b.push_str("def read_exact(n):\n")
+    b.push_str("    buf = bytearray()\n")
+    b.push_str("    while len(buf) < n:\n")
+    b.push_str("        chunk = sys.stdin.buffer.read(n - len(buf))\n")
+    b.push_str("        if not chunk: return None\n")
+    b.push_str("        buf.extend(chunk)\n")
+    b.push_str("    return bytes(buf)\n")
+    b.push_str("while True:\n")
+    b.push_str("    hdr = read_exact(13)\n")
+    b.push_str("    if hdr is None: break\n")
+    b.push_str("    kind, in_id, in_ack, length = struct.unpack('>BIII', hdr)\n")
+    b.push_str("    body = read_exact(length) if length > 0 else b''\n")
+    b.push_str("    if body is None: break\n")
+    b.push_str("    if kind == 9:\n")
+    b.push_str("        send_frame(9, b'', in_ack)\n")
+    b.push_str("        continue\n")
+    b.push_str("    msg = json.loads(body.decode('utf-8'))\n")
+    b.push_str("    mid = msg.get('id')\n")
+    b.push_str("    method = msg.get('method', '')\n")
+    b.push_str("    params = msg.get('params', {})\n")
+    b.push_str("    if mid is None:\n")
+    b.push_str("        continue\n")
+    b.push_str("    if method == 'hello':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
+    b.push_str("            'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood-0.0.25',\n")
+    b.push_str("            'platform':'linux','arch':'x64','libc':'glibc','pid':4242,'connGen':7,\n")
+    b.push_str("            'home':'/home/dev','runtimes':['codex'],'capabilities':[\n")
+    b.push_str("                'hello','status','places.serve','machine.resources','session.attach',\n")
+    b.push_str("                'runtime.inventory','runtime.models','runtime.commands','runtime.profilePrepare'\n")
+    b.push_str("            ]\n")
+    b.push_str("        }})\n")
+    b.push_str("    elif method == 'places.serve':\n")
+    b.push_str("        for s in (0, 1, 2):\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','method':'session.record','params':{\n")
+    b.push_str("                'sessionId':'sess-1','seq':s,'record':{\n")
+    b.push_str("                    'sessionId':'sess-1','seq':s,'kind':'frame','agentPath':[],'receivedAt':1000+s,\n")
+    b.push_str("                    'body':{'type':'blood/driver_event','events':[]}\n")
+    b.push_str("                }\n")
+    b.push_str("            }})\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'seenAck':in_ack}})\n")
+    b.push_str("    elif method == 'machine.resources':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'seenAck':in_ack,'cpu':12}})\n")
+    b.push_str("    elif method == 'runtime.inventory':\n")
+    b.push_str("        inv_calls += 1\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
+    b.push_str("            'brand':{'name':'Codex Remote','icon':None},'execution':'process',\n")
+    b.push_str("            'capabilities':{'steer':True},'calls':inv_calls\n")
+    b.push_str("        }})\n")
+    b.push_str("    elif method == 'runtime.models':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'models':['gpt-5-codex']}})\n")
+    b.push_str("    elif method == 'runtime.commands':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'ok','items':[{'name':'/compact'}]}})\n")
+    b.push_str("    elif method == 'runtime.skills':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32004,'message':'skills unavailable'}})\n")
+    b.push_str("    elif method == 'session.attach':\n")
+    b.push_str("        attach_calls += 1\n")
+    b.push_str("        after_seq = params.get('afterSeq', -1)\n")
+    b.push_str("        if after_seq < 9:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32001,'message':'gap','data':{'earliestSeq':10,'lastSeq':11}}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            for s in (10, 11):\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','method':'session.record','params':{\n")
+    b.push_str("                    'sessionId':'sess-gap','seq':s,'record':{\n")
+    b.push_str("                        'sessionId':'sess-gap','seq':s,'kind':'frame','agentPath':[],'receivedAt':2000+s,\n")
+    b.push_str("                        'body':{'type':'blood/driver_event','events':[]}\n")
+    b.push_str("                    }\n")
+    b.push_str("                }})\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'sess-gap','hostId':'h1','fromSeq':9,'toSeq':11,'dead':False,'attachCalls':attach_calls}})\n")
+    b.push_str("    else:\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32008,'message':'unknown method'}})\n")
+    b.into_str_lossy()
+}
+
+test "W3A-5 SentinelReader handles MOTD preamble, no-daemon refusal, preamble cap, and hello sha256 validation" {
+    // 1. MOTD lines skipped, trailing frame bytes preserved in buffer.
+    let r = SshSentinelReader.new()
+    let buf = host_str_bytes("MOTD line 1\r\nMOTD line 2\nYUKI-REMOTE v1 READY\nFRAME_BYTES")
+    match r.feed(mut buf) {
+        .Ready { preamble } => {
+            assert preamble == "MOTD line 1\nMOTD line 2\n"
+            assert buf.into_str_lossy() == "FRAME_BYTES"
+        },
+        _ => assert false,
+    }
+
+    // 2. `no-daemon` vs generic refusal distinction.
+    let r2 = SshSentinelReader.new()
+    let buf2 = host_str_bytes("YUKI-REMOTE v1 REFUSED no-daemon ECONNREFUSED\n")
+    assert match r2.feed(mut buf2) { .NoDaemon { said, .. } => said == "no-daemon ECONNREFUSED", _ => false }
+
+    let r3 = SshSentinelReader.new()
+    let buf3 = host_str_bytes("YUKI-REMOTE v1 REFUSED bad_socket\n")
+    assert match r3.feed(mut buf3) { .Refused { said, .. } => said == "bad_socket", _ => false }
+
+    // 3. `hello` validation enforces protocol == 1 and expected 64-hex sha256.
+    let good_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let bad_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let good_hello = "{\"protocol\":1,\"sha256\":\"$good_sha\",\"connGen\":4,\"capabilities\":[\"hello\",\"places.serve\"]}"
+    assert match ssh_parse_and_validate_hello(good_hello, .Some(good_sha.clone())) {
+        .Ok(h) => h.protocol == 1u64 && h.sha256 == good_sha && h.conn_gen == 4u64 && h.capabilities.len() == 2u64,
+        .Err(_) => false,
+    }
+    assert ssh_parse_and_validate_hello(good_hello, .Some(bad_sha)) is .Err(_)
+    assert ssh_parse_and_validate_hello("{\"protocol\":2,\"sha256\":\"$good_sha\"}", .Some(good_sha.clone())) is .Err(_)
+    assert ssh_parse_and_validate_hello("{\"protocol\":1,\"sha256\":\"not-hex\"}", .Some(good_sha)) is .Err(_)
+}
+
+test "W3A-5 persistent SshRemoteClient framing, ack flow control, keepalive, SessionReplay gap recovery & ThinRuntime" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a5-rpc")?
+        defer tmp.close_quiet()
+
+        let mock_py = w3a5_write_exec_script(tmp.path(), "mock_daemon.py", w3a5_mock_daemon_py())?
+        let mock_ssh = w3a5_write_exec_script(tmp.path(), "mock_ssh.sh", "#!/bin/sh\nexec \"$mock_py\"\n")?
+        let good_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let spec = HostRemoteSshSpec {
+            machine_id: "mach-1",
+            ssh_host_id: "ssh-1",
+            owner_host_id: "primary",
+            ssh_conn_gen: 1u64,
+            ssh_bin: mock_ssh,
+            base_args: [],
+            remote_root: tmp.path(),
+            socket_path: std.path.join(tmp.path(), "agent.sock"),
+            binary_path: mock_py,
+            remote_home: .Some(tmp.path()),
+        }
+
+        // 1. Open persistent framed bridge with MOTD preamble + sha256 verification.
+        let opened_opt = ssh_client_open_bridge(spec, .Some(good_sha), 10u64, 5_000u64)?
+        let .Some(client) = move opened_opt else { assert false; return }
+        assert client.hello.protocol == 1u64
+        assert client.hello.conn_gen == 7u64
+        assert client.has_capability("places.serve")
+        assert !client.notes.is_empty()
+
+        // 2. Interleaved `session.record` notifications increment `ack_count` and are preserved;
+        //    next RPC stamps `ack == 3` in the 13-byte binary wire header!
+        let r1 = match client.rpc_call("places.serve", "{}", 5_000u64) {
+            .Ok(raw) => raw,
+            .Err(_) => { client.close(); assert false; return },
+        }
+        assert r1.contains("\"seenAck\":0")
+        assert client.ack_count == 3u32
+        let drained = client.poll_notifications(0u64)
+        assert drained.len() == 3u64
+
+        let r2 = match client.rpc_call("machine.resources", "{}", 5_000u64) {
+            .Ok(raw) => raw,
+            .Err(_) => { client.close(); assert false; return },
+        }
+        assert r2.contains("\"seenAck\":3")
+
+        // 3. `SessionReplay` catches `BROKER_ERR_GAP (-32001)`, calls `Mirror.resync(10)`,
+        //    retries `session.attach(afterSeq: 9)`, and replays records 10 & 11 cleanly!
+        let replay = SshSessionReplay.new(client.client_id)
+        let _ = replay.on_record(client.client_id, "sess-gap", 0i64, "frame", .None, .None, "{}")
+        let _ = replay.on_record(client.client_id, "sess-gap", 1i64, "frame", .None, .None, "{}")
+        let att_res = ssh_replay_attach_session(
+            mut client,
+            mut replay,
+            "sess-gap",
+            SshReplayAttachOpts {
+                host_id: "h1",
+                runtime_id: "codex",
+                after_seq_hint: 1i64,
+                claim_bridges: false,
+                restart: false,
+            },
+        )
+        match att_res {
+            .Ok((att_raw, notifs)) => {
+                assert att_raw.contains("\"attachCalls\":2")
+                assert notifs.len() == 2u64
+            },
+            .Err(_) => { client.close(); assert false; return },
+        }
+        if (try replay.mirrors.get("sess-gap")) is .Ok(mir) {
+            assert mir.shifted
+            assert mir.seq_offset == 8i64
+            assert mir.last_seq == 11i64
+            let after1 = mir.replay_after(1i64)
+            assert after1.len() == 2u64
+            assert after1[0].seq == 10i64
+            assert after1[1].seq == 11i64
+        } else {
+            client.close()
+            assert false
+            return
+        }
+
+        // 4. `ThinRuntime` proxy: inventory caching (TTL) + models + commands + catalog unsupported fallback.
+        let thin = SshThinRuntime.new("mach-1", "codex", client.hello.capabilities)
+        assert !thin.requires_profile_upgrade(true)
+        let old_thin = SshThinRuntime.new("mach-1", "codex", ["hello"])
+        assert old_thin.requires_profile_upgrade(true)
+
+        let inv1 = match ssh_thin_runtime_query(mut client, mut thin, .Inventory, "{}", false, 10_000i64) {
+            .Ok(s) => s,
+            .Err(_) => { client.close(); assert false; return },
+        }
+        assert inv1.contains("\"calls\":1")
+        assert thin.brand_name == "Codex Remote"
+        assert thin.execution == .Some("process")
+        // Second call within 60s TTL serves cache (calls stays 1).
+        let inv2 = match ssh_thin_runtime_query(mut client, mut thin, .Inventory, "{}", false, 20_000i64) {
+            .Ok(s) => s,
+            .Err(_) => { client.close(); assert false; return },
+        }
+        assert inv2.contains("\"calls\":1")
+        // Fresh call bypasses cache (calls becomes 2).
+        let inv3 = match ssh_thin_runtime_query(mut client, mut thin, .Inventory, "{}", true, 20_000i64) {
+            .Ok(s) => s,
+            .Err(_) => { client.close(); assert false; return },
+        }
+        assert inv3.contains("\"calls\":2")
+
+        assert match ssh_thin_runtime_query(mut client, mut thin, .Models, "{}", false, 20_000i64) {
+            .Ok(m) => m.contains("gpt-5-codex"),
+            .Err(_) => false,
+        }
+        assert match ssh_thin_runtime_query(mut client, mut thin, .Commands, "{}", false, 20_000i64) {
+            .Ok(c) => c.contains("/compact"),
+            .Err(_) => false,
+        }
+        // Failed catalog method degrades to `transport_unavailable`.
+        assert match ssh_thin_runtime_query(mut client, mut thin, .Skills, "{}", false, 20_000i64) {
+            .Ok(sk) => sk.contains("\"kind\":\"unsupported\"") && sk.contains("transport_unavailable"),
+            .Err(_) => false,
+        }
+
+        // 5. Keepalive sends frame on interval and ends client when silent > timeout_ms.
+        let now_ns = std.sys.Clock.now()
+        assert client.tick_keepalive(now_ns + 6_000_000_000u64)
+        assert !client.tick_keepalive(now_ns + 30_000_000_000u64)
+        assert client.is_ended()
+
+        // 6. PM 083: `SshRemoteSessionMap` ownership fencing rejects stale client writes.
+        let smap = SshRemoteSessionMap.new()
+        smap.owner_client_id = 99u64
+        assert !client.record_session_seq(mut smap, "sess-1", 50i64)
+        assert !client.adopt_session(mut smap, "sess-1", "h1", false, .None)
+
+        client.close()
+    }
+}
+
+test "W3A-5 Mirror #seqOffset, pair(), SessionReplay PM 083 stale-attempt fencing & already_exists takeover rules" {
+    // 1. Mirror deduplication, gap detection, resync #seqOffset, shifted replay_after & pair().
+    let m = SshSessionMirror.new("s1", .None)
+    assert match m.apply(0i64, "request", .Some("req-1"), .None, "{\"op\":\"prompt\"}") { .Ok(true) => true, _ => false }
+    assert match m.apply(0i64, "request", .Some("req-1"), .None, "{}") { .Ok(false) => true, _ => false }
+    assert match m.apply(1i64, "response", .None, .Some("req-1"), "{\"ok\":true}") { .Ok(true) => true, _ => false }
+    // Hole at seq 5 triggers SshGapError.
+    assert match m.apply(5i64, "frame", .None, .None, "{}") {
+        .Err(g) => g.after_seq == 1i64 && g.earliest_seq == .Some(5i64),
+        _ => false,
+    }
+    // Resync at earliestSeq=5 sets seq_offset = 5 - 2 = 3, ignores pre-first seq 4, applies 5 & 6.
+    m.resync(5i64)
+    assert m.seq_offset == 3i64
+    assert m.shifted
+    assert match m.apply(4i64, "frame", .None, .None, "{}") { .Ok(false) => true, _ => false }
+    assert match m.apply(5i64, "frame", .None, .None, "{\"n\":5}") { .Ok(true) => true, _ => false }
+    assert match m.apply(6i64, "frame", .None, .None, "{\"n\":6}") { .Ok(true) => true, _ => false }
+    assert m.last_seq == 6i64
+    let r_after = m.replay_after(1i64)
+    assert r_after.len() == 2u64
+    assert r_after[0].seq == 5i64
+    assert r_after[1].seq == 6i64
+    assert m.pair("req-1").is_some()
+    assert m.pair("req-missing").is_none()
+
+    // 2. PM 083: Stale client's failed replay CANNOT delete newer client's mirror!
+    let rp = SshSessionReplay.new(1u64)
+    let g1 = match rp.begin_resume(1u64, "s-live", false) { .Ok(g) => g, .Err(_) => { assert false; return } }
+    rp.attach_client(2u64)
+    let g2 = match rp.begin_resume(2u64, "s-live", false) { .Ok(g) => g, .Err(_) => { assert false; return } }
+    assert rp.on_record(2u64, "s-live", 0i64, "frame", .None, .None, "{}")
+    // Client 1 fails late -> MUST be ignored!
+    rp.fail_resume(1u64, "s-live", g1)
+    assert rp.complete_attach(1u64, "s-live", g1) is .Err(_)
+    assert rp.is_active(2u64, "s-live", g2)
+    assert match rp.complete_attach(2u64, "s-live", g2) { .Ok(seq) => seq == 0i64, .Err(_) => false }
+
+    // 3. `already_exists` Leader/profile takeover security rules.
+    let err_leader = SshRemoteRpcError {
+        code: BROKER_ERR_ALREADY_EXISTS,
+        message: "already exists",
+        data_json: .Some("{\"sessionId\":\"s-ex\",\"restricted\":true,\"runtimeId\":\"codex\",\"cwd\":\"/repo\",\"profileId\":\"p1\"}"),
+    }
+    let .Some(info) = ssh_parse_already_exists(err_leader) else { assert false; return }
+    assert ssh_validate_already_exists_takeover(info, true, "codex", "/repo", .Some("p1")) is .Ok(_)
+    // Non-leader MUST reject taking over restricted Leader process!
+    assert ssh_validate_already_exists_takeover(info, false, "codex", "/repo", .Some("p1")) is .Err(_)
+    // Wrong cwd or profile MUST fail closed!
+    assert ssh_validate_already_exists_takeover(info, true, "codex", "/other", .Some("p1")) is .Err(_)
+    assert ssh_validate_already_exists_takeover(info, true, "codex", "/repo", .Some("p2")) is .Err(_)
+}
+
+test "W3A-5 McpBridge forwarding, canonical JSON idempotency cache, shim_epoch bump & hostLost/claim/close" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a5-mcp")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        // 1. Canonical JSON key sorting & idempotency key invariants.
+        assert ssh_canonical_json("{\"b\":1,\"a\":{\"y\":2,\"x\":3}}") == .Ok("{\"a\":{\"x\":3,\"y\":2},\"b\":1}")
+        let line_a = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{\"b\":2,\"a\":1}}}"
+        let line_b = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"arguments\":{\"a\":1,\"b\":2},\"name\":\"ping\"}}"
+        let line_str_id = "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{\"a\":1,\"b\":2}}}"
+        let k_a = ssh_mcp_tool_idempotency_key("br-1", 0u64, line_a)
+        let k_b = ssh_mcp_tool_idempotency_key("br-1", 0u64, line_b)
+        let k_str = ssh_mcp_tool_idempotency_key("br-1", 0u64, line_str_id)
+        let k_ep1 = ssh_mcp_tool_idempotency_key("br-1", 1u64, line_a)
+        assert k_a.is_some()
+        assert k_a == k_b
+        assert k_a != k_str
+        assert k_a != k_ep1
+        assert ssh_mcp_tool_idempotency_key("br-1", 0u64, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").is_none()
+
+        // 2. Start an ephemeral loopback HTTP MCP server in python3 to test real forwarding + caching.
+        let count_file = std.path.join(tmp.path(), "hits.txt")
+        let port_file = std.path.join(tmp.path(), "port.txt")
+        let py = std.bytes.Bytes.with_capacity(1024)
+        py.push_str("#!/usr/bin/env python3\n")
+        py.push_str("import http.server, json\n")
+        py.push_str("hits = 0\n")
+        py.push_str("class H(http.server.BaseHTTPRequestHandler):\n")
+        py.push_str("    def log_message(self, *a): pass\n")
+        py.push_str("    def do_POST(self):\n")
+        py.push_str("        global hits\n")
+        py.push_str("        hits += 1\n")
+        py.push_str("        with open('$count_file', 'w') as f: f.write(str(hits))\n")
+        py.push_str("        n = int(self.headers.get('Content-Length', '0'))\n")
+        py.push_str("        req = json.loads(self.rfile.read(n).decode('utf-8'))\n")
+        py.push_str("        resp = json.dumps({'jsonrpc':'2.0','id':req.get('id'),'result':{'hits':hits}}, separators=(',', ':')).encode('utf-8')\n")
+        py.push_str("        self.send_response(200)\n")
+        py.push_str("        self.send_header('Content-Type', 'application/json')\n")
+        py.push_str("        self.send_header('mcp-session-id', 'mcp-sess-' + str(hits))\n")
+        py.push_str("        self.send_header('Content-Length', str(len(resp)))\n")
+        py.push_str("        self.end_headers()\n")
+        py.push_str("        self.wfile.write(resp)\n")
+        py.push_str("srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n")
+        py.push_str("with open('$port_file', 'w') as f: f.write(str(srv.server_address[1]))\n")
+        py.push_str("srv.serve_forever()\n")
+        let srv_py = w3a5_write_exec_script(tmp.path(), "mcp_srv.py", py.into_str_lossy())?
+        let srv_cmd = std.sys.command(srv_py)
+        let srv_child = std.sys.spawn_io(srv_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+        let srv_pid = srv_child.pid()
+        defer { srv_child.abort(); let _ = wait_pid_gone(srv_pid, 500) }
+
+        let port_str = ""
+        let wait_end = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < wait_end {
+            let pb = std.bytes.Bytes.new()
+            if (try std.sys.Fs.read_into(port_file, mut pb)) is .Ok(_) && pb.len() > 0u64 {
+                port_str = pb.into_str_lossy().trim()
+                break
+            }
+            let _ = wait_pid_gone(0u32, 20)
+        }
+        assert !port_str.is_empty()
+        let url = "http://127.0.0.1:$port_str/mcp"
+
+        let mb = SshMcpBridge.new()
+        let now: i64 = 1_770_000_000_000
+
+        // Unknown bridge returns JSON-RPC error -32003 (never silence!).
+        let unk = mb.handle_from_remote(db, "missing-br", line_a, now)
+        assert unk.len() == 1u64
+        assert unk[0].0 == "mcp.write"
+        assert unk[0].1.contains("-32003")
+
+        // Register via `mcp.open`, forward first call (hits=1), replay second call from SQLite cache (hits stays 1!).
+        let _ = mb.handle_notification(db, .McpOpen { bridge_id: "br-1", name: "yuki", url, session_id: "sess-1" }, now)
+        let r1 = mb.handle_notification(db, .McpWrite { bridge_id: "br-1", data: line_a.clone() }, now)
+        assert r1.len() == 1u64 && r1[0].1.contains("\\\"hits\\\":1")
+
+        let r2 = mb.handle_notification(db, .McpWrite { bridge_id: "br-1", data: line_b }, now + 100i64)
+        assert r2.len() == 1u64 && r2[0].1.contains("\\\"hits\\\":1")
+
+        // `mcp.close` (`shim_gone`) bumps `shim_epoch` -> next call bypasses old shim cache (hits=2)!
+        let _ = mb.handle_notification(db, .McpClose { bridge_id: "br-1", reason: "shim_exited" }, now + 200i64)
+        let r3 = mb.handle_notification(db, .McpWrite { bridge_id: "br-1", data: line_a }, now + 300i64)
+        assert r3.len() == 1u64 && r3[0].1.contains("\\\"hits\\\":2")
+
+        // `mcp.hostLost`, `mcp.claim`, `mcp.close`, and SQLite sweep.
+        let _ = mb.handle_notification(db, .McpHostLost { bridge_id: "br-1", session_id: "sess-1", reason: "disconnect" }, now + 400i64)
+        let (cm, cp) = mb.build_claim("sess-1")
+        assert cm == "mcp.claim" && cp.contains("sess-1")
+        assert mb.close_bridge("br-1", "done").is_some()
+        assert mb.close_bridge("br-1", "done").is_none()
+        assert ssh_mcp_idempotency_sweep(db, now + SSH_MCP_IDEMPOTENCY_TTL_MS + 10_000i64, SSH_MCP_IDEMPOTENCY_TTL_MS) >= 2i64
+    }
+}
+
+test "W3A-5 remote putBytes (0600 atomic rename + same-size skip) & sendLayerPackage (SHA-256 verified)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a5-xfer")?
+        defer tmp.close_quiet()
+
+        // 1. Unit checks on fence parsing, path confinement & transfer script safety.
+        assert ssh_after_fence("banner\n@@yuki@@\nabc\n/path/x\n") == .Some(["abc", "/path/x"])
+        assert ssh_after_fence("no fence here\n").is_none()
+        assert ssh_remote_path(["attachments", "file.bin"]) == .Ok("\"$$HOME/.yuki-remote/attachments/file.bin\"")
+        assert ssh_remote_path(["..", "escape"]) is .Err(_)
+        assert ssh_remote_path(["a;rm -rf /"]) is .Err(_)
+        assert ssh_build_transfer_script("\"$$HOME/.yuki-remote/a\"", 5u64, "bad-hash", "st1") is .Err(_)
+
+        // 2. Real end-to-end transfer using an isolated mock `ssh` executing the remote `sh -c`
+        //    with `HOME=<tmp>/remote_home` (NEVER touches real `$HOME` or `~/.ssh`!).
+        let rem_home = std.path.join(tmp.path(), "remote_home")
+        let pkg_dir = std.path.join(tmp.path(), "pkgs")
+        std.sys.Fs.make_dir_all(rem_home)?
+        std.sys.Fs.make_dir_all(pkg_dir)?
+
+        let q_home = ssh_shell_quote(rem_home)
+        let mock_ssh = w3a5_write_exec_script(
+            tmp.path(),
+            "mock_ssh_xfer.sh",
+            "#!/bin/sh\nexport HOME=$q_home\neval \"$$1\"\n",
+        )?
+        let spec = HostRemoteSshSpec {
+            machine_id: "mach-xfer",
+            ssh_host_id: "ssh-xfer",
+            owner_host_id: "primary",
+            ssh_conn_gen: 1u64,
+            ssh_bin: mock_ssh,
+            base_args: [],
+            remote_root: std.path.join(rem_home, ".yuki-remote"),
+            socket_path: std.path.join(rem_home, ".yuki-remote/blood/agent.sock"),
+            binary_path: "yuki-server",
+            remote_home: .Some(rem_home.clone()),
+        }
+
+        // `putBytes` uploads attachment atomically with 0600 temp+rename + SHA-256 verification.
+        let payload = host_str_bytes("hello remote attachment bytes 12345")
+        let uploaded_path = match ssh_put_bytes(spec, ["attachments", "att-1.txt"], payload.view_of(), 10_000u64) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert uploaded_path == std.path.join(rem_home, ".yuki-remote/attachments/att-1.txt")
+        let read_back = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(uploaded_path, mut read_back)?
+        assert read_back.into_str_lossy() == "hello remote attachment bytes 12345"
+
+        // Second `putBytes` with same byte length hits same-size fast-path and returns same path.
+        assert ssh_put_bytes(spec, ["attachments", "att-1.txt"], payload.view_of(), 10_000u64) == .Ok(uploaded_path)
+
+        // `sendLayerPackage` validates digest, verifies local SHA-256, and uploads to tools/layerfs/<digest>.tar.gz.
+        let layer_bytes = host_str_bytes("fake-gzip-tar-layerfs-archive-content")
+        let layer_sha = host_sha256_hex(layer_bytes.view_of())
+        let local_pkg = std.path.join(pkg_dir, "$layer_sha.tar.gz")
+        std.sys.Fs.write_atomic(local_pkg, layer_bytes.view_of())?
+        let remote_pkg = match ssh_send_layer_package(spec, pkg_dir, layer_sha, 10_000u64) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert remote_pkg == std.path.join(rem_home, ".yuki-remote/tools/layerfs/$layer_sha.tar.gz")
+        let pkg_back = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(remote_pkg, mut pkg_back)?
+        assert host_sha256_hex(pkg_back.view_of()) == layer_sha
+
+        // Invalid digest & tampered local archive fail closed!
+        assert ssh_send_layer_package(spec, pkg_dir, "not-a-sha256", 10_000u64) is .Err(_)
+        let wrong_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        std.sys.Fs.write_atomic(std.path.join(pkg_dir, "$wrong_sha.tar.gz"), host_str_bytes("corrupted").view_of())?
+        assert ssh_send_layer_package(spec, pkg_dir, wrong_sha, 10_000u64) is .Err(_)
+    }
+}
