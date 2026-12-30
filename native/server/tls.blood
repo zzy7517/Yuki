@@ -1,0 +1,460 @@
+namespace yuki_server
+
+// ============================================================================
+// Zero-Header dlopen OpenSSL 3 TLS Client Wrapper (`native/server/tls.blood`)
+// ============================================================================
+//
+// Wraps `native/server/c/tls_shim.c` with strict security invariants:
+// - Zero compile-time OpenSSL link dependency (`DT_NEEDED` stays `[libc.so.6]`,
+//   macOS `otool -L` stays `[/usr/lib/libSystem.B.dylib]`).
+// - Always enforces `SSL_VERIFY_PEER` + SNI + RFC 6125 hostname (or IP SAN)
+//   verification + TLS >= 1.2 (`TLS1_2_VERSION = 0x0303`).
+// - Optional `YUKI_TLS_CA_FILE` (or explicit `ca_file`) for isolated loopback
+//   tests or custom enterprise roots — NEVER disables certificate verification.
+// - Provides `TlsFfi` locally inside each wrapper so callers (`host_relay.blood`,
+//   `host_boot.blood`, `main.blood`) require zero effect-signature churn.
+
+/// Non-blocking status codes returned by `c/tls_shim.c`.
+pub const TLS_OK: i32 = 0
+pub const TLS_WANT_READ: i32 = 1
+pub const TLS_WANT_WRITE: i32 = 2
+pub const TLS_EOF: i32 = 3
+
+/// Negative error codes returned by `c/tls_shim.c`.
+pub const TLS_ERR_UNAVAILABLE: i32 = -1
+pub const TLS_ERR_CA_LOAD: i32 = -4
+pub const TLS_ERR_VERIFY: i32 = -6
+
+shareable extern service TlsFfi {
+    fn init() -> i32 = "yuki_tls_init"
+    fn version(mut out: [u8]) -> i32 = "yuki_tls_version"
+    fn client_new(fd: i32, host: [u8], ca_file: [u8], @ptr mut out_conn: [u64]) -> i32 = "yuki_tls_client_new"
+    fn handshake(conn: u64) -> i32 = "yuki_tls_handshake"
+    fn read(conn: u64, mut buf: [u8], @ptr mut out_n: [u32]) -> i32 = "yuki_tls_read"
+    fn write(conn: u64, buf: [u8], @ptr mut out_n: [u32]) -> i32 = "yuki_tls_write"
+    fn last_error(conn: u64, mut out: [u8]) -> i32 = "yuki_tls_last_error"
+    fn close(conn: u64) -> i32 = "yuki_tls_close"
+}
+
+/// Non-blocking TLS handshake step outcome.
+@derive(Copy, Eq)
+pub enum TlsHandshakeStep {
+    Ready
+    WantRead
+    WantWrite
+}
+
+/// Non-blocking TLS read step outcome.
+@derive(Copy, Eq)
+pub enum TlsReadStep {
+    Moved { n: u64 }
+    WantRead
+    WantWrite
+    Eof
+    Failed
+}
+
+/// Non-blocking TLS write step outcome.
+@derive(Copy, Eq)
+pub enum TlsWriteStep {
+    Moved { n: u64 }
+    WantRead
+    WantWrite
+    Eof
+    Failed
+}
+
+priv fn tls_str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+/// Returns `true` when OpenSSL 3 (`libssl.so.3` / `libssl.3.dylib` / `YUKI_TLS_LIB`)
+/// is dynamically loadable and exposes all required TLS 1.2+ verification symbols.
+pub fn tls_is_available() -> bool needs { TlsFfi } {
+    TlsFfi.init() == TLS_OK
+}
+
+/// Reads the last OpenSSL error message captured on a raw TLS handle.
+pub fn tls_last_error_raw(conn: u64) -> str needs { TlsFfi } {
+    if conn == 0 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.resize(256, 0)
+    let n = TlsFfi.last_error(conn, mut buf.slice_mut(0, 256))
+    if n <= 0 {
+        return ""
+    }
+    let len = if n.to_u64() > 256 { 256 } else { n.to_u64() }
+    buf.truncate(len)
+    buf.into_str_lossy()
+}
+
+/// Creates a verified TLS 1.2+ client session bound to an existing connected TCP `fd`.
+/// Caller retains ownership of `fd` and MUST call `tls_close_raw(conn)` before closing `fd`.
+/// Pass `ca_file = ""` to use `YUKI_TLS_CA_FILE` (if set) or system default trust roots.
+pub fn tls_client_new_raw(fd: i32, host: str, ca_file: str) -> u64 needs { TlsFfi } fails { ServerError } {
+    let hbytes = tls_str_bytes(host)
+    let cbytes = tls_str_bytes(ca_file)
+    let out_conn: Vec<u64> = [0u64]
+    let rc = TlsFfi.client_new(fd, hbytes.view_of(), cbytes.view_of(), mut out_conn.slice_mut(0, 1))
+    if rc == TLS_OK && out_conn[0] != 0 {
+        return out_conn[0]
+    }
+    if rc == TLS_ERR_UNAVAILABLE {
+        fail ServerError.InvalidArg {
+            detail: "wss:// TLS transport unavailable: failed to load OpenSSL 3 (libssl.so.3 / libssl.3.dylib or YUKI_TLS_LIB)",
+        }
+    }
+    if rc == TLS_ERR_CA_LOAD {
+        fail ServerError.Io {
+            context: "tls.ca_load",
+            detail: "failed to load TLS CA trust store (check YUKI_TLS_CA_FILE or system certificates)",
+        }
+    }
+    fail ServerError.Io {
+        context: "tls.client_new",
+        detail: "failed to initialize TLS client for '$host' (code $rc)",
+    }
+}
+
+/// Advances a non-blocking TLS client handshake (enforcing peer cert & hostname verification).
+pub fn tls_handshake_raw(conn: u64) -> TlsHandshakeStep needs { TlsFfi } fails { ServerError } {
+    let rc = TlsFfi.handshake(conn)
+    if rc == TLS_OK {
+        return .Ready
+    }
+    if rc == TLS_WANT_READ {
+        return .WantRead
+    }
+    if rc == TLS_WANT_WRITE {
+        return .WantWrite
+    }
+    let detail = tls_last_error_raw(conn)
+    let msg = if !detail.is_empty() {
+        detail
+    } else if rc == TLS_ERR_VERIFY {
+        "TLS peer certificate verification failed"
+    } else {
+        "TLS handshake failed (code $rc)"
+    }
+    fail ServerError.Io { context: "tls.handshake", detail: msg }
+}
+
+/// Reads up to `max_bytes` plaintext bytes from a non-blocking TLS session into `into`.
+pub fn tls_read_into_raw(conn: u64, mut into: std.bytes.Bytes, max_bytes: u64) -> TlsReadStep needs { TlsFfi } {
+    if conn == 0 || max_bytes == 0 {
+        return .Failed
+    }
+    let chunk = std.bytes.Bytes.new()
+    chunk.resize(max_bytes, 0)
+    let out_n: Vec<u32> = [0u32]
+    let rc = TlsFfi.read(conn, mut chunk.slice_mut(0, max_bytes), mut out_n.slice_mut(0, 1))
+    if rc == TLS_OK {
+        let got = out_n[0].to_u64()
+        let take = if got > max_bytes { max_bytes } else { got }
+        if take > 0 {
+            into.push_bytes(chunk.view_range(0, take))
+        }
+        return .Moved { n: take }
+    }
+    if rc == TLS_WANT_READ {
+        return .WantRead
+    }
+    if rc == TLS_WANT_WRITE {
+        return .WantWrite
+    }
+    if rc == TLS_EOF {
+        return .Eof
+    }
+    .Failed
+}
+
+/// Writes plaintext bytes starting at `from` in `tx` into a non-blocking TLS session.
+pub fn tls_write_from_raw(conn: u64, tx: std.bytes.Bytes, from: u64) -> TlsWriteStep needs { TlsFfi } {
+    if conn == 0 {
+        return .Failed
+    }
+    if from >= tx.len() {
+        return .Moved { n: 0u64 }
+    }
+    let view_slice = tx.view_range(from, tx.len())
+    let out_n: Vec<u32> = [0u32]
+    let rc = TlsFfi.write(conn, view_slice, mut out_n.slice_mut(0, 1))
+    if rc == TLS_OK {
+        return .Moved { n: out_n[0].to_u64() }
+    }
+    if rc == TLS_WANT_WRITE {
+        return .WantWrite
+    }
+    if rc == TLS_WANT_READ {
+        return .WantRead
+    }
+    if rc == TLS_EOF {
+        return .Eof
+    }
+    .Failed
+}
+
+/// Sends a best-effort TLS `close_notify` and frees `SSL` / `SSL_CTX` handles.
+/// Does NOT close the underlying socket FD.
+pub fn tls_close_raw(conn: u64) needs { TlsFfi } {
+    if conn == 0 {
+        return
+    }
+    let _ = TlsFfi.close(conn)
+}
+
+// ============================================================================
+// Unit Tests (zero ~/.yuki touches, zero sleeps, loopback self-signed CA TLS)
+// ============================================================================
+
+test "tls_is_available and tls_client_new_raw argument & CA validation" {
+    provide { std.sys.Host, TlsFfi } {
+        let avail = tls_is_available()
+        if !avail {
+            // Even when OpenSSL 3 is absent, tls_client_new_raw MUST fail closed cleanly.
+            assert (try tls_client_new_raw(0, "localhost", "")) is .Err(_)
+            return
+        }
+        let vbuf = std.bytes.Bytes.new()
+        vbuf.resize(128, 0)
+        assert TlsFfi.version(mut vbuf.slice_mut(0, 128)) > 0
+        // Invalid FD, empty host, and unreadable CA file MUST fail closed.
+        assert (try tls_client_new_raw(-1, "localhost", "")) is .Err(_)
+        assert (try tls_client_new_raw(0, "", "")) is .Err(_)
+        assert (try tls_client_new_raw(0, "localhost", "/nonexistent/yuki-missing-ca.pem")) is .Err(_)
+    }
+}
+
+test "tls loopback verified-CA wss:// handshake succeeds and untrusted cert / hostname mismatch fail closed" {
+    provide { std.sys.Host, TlsFfi } {
+        if !tls_is_available() {
+            return
+        }
+        let has_openssl = try {
+            let c = std.sys.command("openssl")
+            std.sys.arg(mut c, "version")
+            let _ = std.sys.Process.run(c)?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+        }
+        let has_node = try {
+            let c = std.sys.command("node")
+            std.sys.arg(mut c, "--version")
+            let _ = std.sys.Process.run(c)?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => false,
+        }
+        if !has_openssl || !has_node {
+            return
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("ys-tls")?
+        defer tmp.close_quiet()
+
+        let ca_key = std.path.join(tmp.path(), "ca.key")
+        let ca_crt = std.path.join(tmp.path(), "ca.crt")
+        let wrong_ca_key = std.path.join(tmp.path(), "wrong-ca.key")
+        let wrong_ca_crt = std.path.join(tmp.path(), "wrong-ca.crt")
+        let srv_key = std.path.join(tmp.path(), "srv.key")
+        let srv_csr = std.path.join(tmp.path(), "srv.csr")
+        let srv_crt = std.path.join(tmp.path(), "srv.crt")
+        let ext_file = std.path.join(tmp.path(), "srv.ext")
+
+        let ext_bytes = tls_str_bytes("subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
+        std.sys.Fs.write_atomic(ext_file, ext_bytes.view_of())?
+
+        // Generate isolated test CA + untrusted CA + signed server cert for localhost & 127.0.0.1.
+        let openssl_cmds: Vec<Vec<str>> = [
+            ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key.clone(), "-out", ca_crt.clone(), "-days", "1", "-subj", "/CN=Yuki Test Root CA"],
+            ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", wrong_ca_key.clone(), "-out", wrong_ca_crt.clone(), "-days", "1", "-subj", "/CN=Yuki Untrusted CA"],
+            ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", srv_key.clone(), "-out", srv_csr.clone(), "-subj", "/CN=localhost"],
+            ["x509", "-req", "-in", srv_csr.clone(), "-CA", ca_crt.clone(), "-CAkey", ca_key.clone(), "-CAcreateserial", "-out", srv_crt.clone(), "-days", "1", "-extfile", ext_file.clone()],
+        ]
+        for ci in 0..openssl_cmds.len() {
+            let oc = std.sys.command("openssl")
+            let oargs = openssl_cmds[ci]
+            for ai in 0..oargs.len() {
+                std.sys.arg(mut oc, oargs[ai])
+            }
+            let _ = std.sys.Process.run(oc)?
+        }
+
+        // Launch a minimal Node TLS 1.2+ loopback WS-101 server on ephemeral port 0
+        // and wait deterministically on its stdout `READY:<port>` line (zero sleeps!).
+        let srv_js = std.path.join(tmp.path(), "tls-server.mjs")
+        let js_src = "import tls from 'node:tls'; import fs from 'node:fs'; import crypto from 'node:crypto';\nconst srv = tls.createServer({ key: fs.readFileSync(process.argv[2]), cert: fs.readFileSync(process.argv[3]), minVersion: 'TLSv1.2' }, (sock) => {\n  let buf = '';\n  sock.on('data', (chunk) => {\n    buf += chunk.toString('utf8');\n    const idx = buf.indexOf('\\r\\n\\r\\n');\n    if (idx !== -1) {\n      const hdrs = buf.slice(0, idx);\n      const m = /Sec-WebSocket-Key:\\s*([^\\r\\n]+)/i.exec(hdrs);\n      const accept = m ? crypto.createHash('sha1').update(m[1].trim() + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64') : '';\n      sock.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept + '\\r\\n\\r\\n');\n      sock.end();\n    }\n  });\n  sock.on('error', () => {});\n});\nsrv.on('tlsClientError', () => {});\nsrv.listen(0, '127.0.0.1', () => { const a = srv.address(); process.stdout.write('READY:' + String(a.port) + '\\n'); });\nsetTimeout(() => process.exit(0), 15000);\n"
+        let js_bytes = tls_str_bytes(js_src)
+        std.sys.Fs.write_atomic(srv_js, js_bytes.view_of())?
+
+        let cmd = std.sys.command("node")
+        std.sys.arg(mut cmd, srv_js)
+        std.sys.arg(mut cmd, srv_key)
+        std.sys.arg(mut cmd, srv_crt)
+        let child = std.sys.spawn_io(cmd, piped_own_group_options())?
+        defer child.abort()
+
+        let out_buf = std.bytes.Bytes.with_capacity(128)
+        let err_buf = BoundedStderr.new(256)
+        let ready_line = read_child_line(mut child, mut out_buf, mut err_buf, 128, 5000)?
+        assert ready_line.starts_with("READY:")
+        let port = std.num.parse_u64(ready_line[6..ready_line.len()])?.to_u16()
+        assert port > 0u16
+
+        // Run all 4 TLS verification cases through the exact same non-blocking Poll + TLS loop:
+        //   0: Verified CA + DNS "localhost"        -> MUST succeed + complete WS 101 over TLS
+        //   1: Verified CA + IP literal "127.0.0.1" -> MUST succeed (IP SAN, no SNI)
+        //   2: Untrusted CA + DNS "localhost"       -> MUST fail closed during TLS handshake
+        //   3: Verified CA + wrong DNS "evil.example.com" -> MUST fail closed (RFC 6125)
+        let cases: Vec<(str, str, bool, bool)> = [
+            ("localhost", ca_crt.clone(), true, true),
+            ("127.0.0.1", ca_crt.clone(), true, false),
+            ("localhost", wrong_ca_crt.clone(), false, false),
+            ("evil.example.com", ca_crt.clone(), false, false),
+        ]
+
+        for idx in 0..cases.len() {
+            let (host, ca_path, expect_ok, run_ws_upgrade) = cases[idx]
+            let started = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))?
+            let fd = match move started {
+                .Connected { fd: f } => {
+                    let nb_ok = try {
+                        std.sys.Net.set_nonblocking(f, true)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    let raw = std.os.into_raw(move f)
+                    assert nb_ok
+                    raw
+                },
+                .InProgress { fd: f } => {
+                    let raw = std.os.into_raw(move f)
+                    let cpoll = std.sys.Poll.open()?
+                    defer std.sys.Poll.close(mut cpoll) ?? ()
+                    let _ = std.sys.Poll.register(mut cpoll, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable)) ?? ()
+                    let cready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                    let _ = std.sys.Poll.wait(mut cpoll, mut cready, .Some(3_000_000_000u64))?
+                    let cf = std.os.from_raw(raw)
+                    let fin_ok = try {
+                        std.sys.Net.connect_finish(cf)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    let _ = std.os.into_raw(move cf)
+                    assert fin_ok
+                    raw
+                },
+            }
+            let conn = tls_client_new_raw(fd, host, ca_path)?
+            defer {
+                tls_close_raw(conn)
+                let f = std.os.from_raw(fd)
+                std.sys.Net.close_quiet(move f)
+            }
+
+            let poll = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poll) ?? ()
+            let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+            let deadline = std.sys.Clock.wall().ns / 1_000_000i64 + 3000
+            let hs_ok = loop {
+                match try tls_handshake_raw(conn) {
+                    .Ok(.Ready) => break true,
+                    .Ok(.WantRead) => {
+                        let tok = std.sys.Token { raw: 1u64 }
+                        std.sys.Poll.modify(mut poll, fd, tok, std.sys.Interest.of(.Readable)) ?? (
+                            std.sys.Poll.register(mut poll, fd, tok, std.sys.Interest.of(.Readable)) ?? ()
+                        )
+                    },
+                    .Ok(.WantWrite) => {
+                        let tok = std.sys.Token { raw: 1u64 }
+                        std.sys.Poll.modify(mut poll, fd, tok, std.sys.Interest.of(.Writable)) ?? (
+                            std.sys.Poll.register(mut poll, fd, tok, std.sys.Interest.of(.Writable)) ?? ()
+                        )
+                    },
+                    .Err(_) => break false,
+                }
+                if std.sys.Clock.wall().ns / 1_000_000i64 >= deadline {
+                    break false
+                }
+                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(200_000_000u64)) ?? 0
+            }
+            assert hs_ok == expect_ok
+
+            if run_ws_upgrade {
+                let (req_bytes, expected_accept) = host_ws_client_build_upgrade_request("/ws", "localhost:$port", [])?
+                let sent: u64 = 0
+                while sent < req_bytes.len() {
+                    match tls_write_from_raw(conn, req_bytes, sent) {
+                        .Moved { n } => sent += n,
+                        .WantRead => {
+                            let tok = std.sys.Token { raw: 1u64 }
+                            std.sys.Poll.modify(mut poll, fd, tok, std.sys.Interest.of(.Readable)) ?? (
+                                std.sys.Poll.register(mut poll, fd, tok, std.sys.Interest.of(.Readable)) ?? ()
+                            )
+                            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(200_000_000u64)) ?? 0
+                        },
+                        .WantWrite => {
+                            let tok = std.sys.Token { raw: 1u64 }
+                            std.sys.Poll.modify(mut poll, fd, tok, std.sys.Interest.of(.Writable)) ?? (
+                                std.sys.Poll.register(mut poll, fd, tok, std.sys.Interest.of(.Writable)) ?? ()
+                            )
+                            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(200_000_000u64)) ?? 0
+                        },
+                        .Eof | .Failed => {
+                            assert false
+                            break
+                        },
+                    }
+                    assert std.sys.Clock.wall().ns / 1_000_000i64 < deadline
+                }
+
+                let inbox = std.bytes.Bytes.with_capacity(512)
+                let upgraded = false
+                while std.sys.Clock.wall().ns / 1_000_000i64 < deadline {
+                    match tls_read_into_raw(conn, mut inbox, 512u64) {
+                        .Moved { .. } => {
+                            match host_ws_client_check_response(inbox, expected_accept) {
+                                .Ready { .. } => {
+                                    upgraded = true
+                                    break
+                                },
+                                .Incomplete => continue,
+                                .Failed { .. } => {
+                                    assert false
+                                    break
+                                },
+                            }
+                        },
+                        .WantRead => {
+                            let tok = std.sys.Token { raw: 1u64 }
+                            std.sys.Poll.modify(mut poll, fd, tok, std.sys.Interest.of(.Readable)) ?? (
+                                std.sys.Poll.register(mut poll, fd, tok, std.sys.Interest.of(.Readable)) ?? ()
+                            )
+                            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(200_000_000u64)) ?? 0
+                        },
+                        .WantWrite => {
+                            let tok = std.sys.Token { raw: 1u64 }
+                            std.sys.Poll.modify(mut poll, fd, tok, std.sys.Interest.of(.Writable)) ?? (
+                                std.sys.Poll.register(mut poll, fd, tok, std.sys.Interest.of(.Writable)) ?? ()
+                            )
+                            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(200_000_000u64)) ?? 0
+                        },
+                        .Eof => break,
+                        .Failed => {
+                            assert false
+                            break
+                        },
+                    }
+                }
+                assert upgraded
+            }
+        }
+    }
+}

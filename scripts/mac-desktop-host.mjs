@@ -5,6 +5,8 @@
  *
  * Layout inside Yuki.app/Contents/Resources:
  *   nsh/yuki-bootstrap         launcher the client starts
+ *   host/bin/yuki-server       optional Universal (arm64 + x86_64) Blood server
+ *   host/bin/libsqlite3.dylib  optional Universal SQLite >= 3.51.3 beside yuki-server
  *   host/node/<arch>/          official Node 24.22.3 for that Mac architecture
  *   host/runtime/              deployed @yuki/host tree, run by that Node
  *   host/apps/remote/dist/     prebuilt @yuki/remote bundle for SSH deploys
@@ -47,6 +49,7 @@ const UNIVERSAL_MACH_O_MAGICS = new Map([
 
 export const NODE_VERSION = "24.22.3";
 export const NODE_DIST = `https://nodejs.org/dist/v${NODE_VERSION}`;
+export const UNIVERSAL_MACOS_ARCHES = ["arm64", "x86_64"];
 
 /** Official Darwin archives of the pinned Node, checked against SHASUMS256.txt. */
 export const DARWIN_NODE = {
@@ -72,9 +75,13 @@ const SHA256_HEX = /^[0-9a-f]{64}$/u;
 
 export function hostLayout(resources) {
   const host = join(resources, "host");
+  const bin = join(host, "bin");
   return {
     launcher: join(resources, "nsh", "yuki-bootstrap"),
     host,
+    bin,
+    bloodServer: join(bin, "yuki-server"),
+    bloodSqlite: join(bin, "libsqlite3.dylib"),
     runtime: join(host, "runtime"),
     remoteDist: join(host, "apps", "remote", "dist"),
     node: (arch) => join(host, "node", arch, "bin", "node"),
@@ -449,7 +456,154 @@ export function assertEmbeddedRemote(hostDir) {
   }
 }
 
-export async function embedDesktopHost({ root, bundle, cacheDir }) {
+/**
+ * Verify via `lipo -verify_arch` that a Mach-O binary carries every required
+ * Universal macOS architecture slice (`arm64` and `x86_64` by default).
+ */
+export function verifyUniversalBinary(
+  binaryPath,
+  { exec = run, arches = UNIVERSAL_MACOS_ARCHES } = {},
+) {
+  if (!existsSync(binaryPath)) {
+    throw new Error(`Universal Mach-O binary is missing: ${binaryPath}`);
+  }
+  if (!isMachOFile(binaryPath)) {
+    throw new Error(`File is not a valid Mach-O binary: ${binaryPath}`);
+  }
+  exec("lipo", [binaryPath, "-verify_arch", ...arches]);
+}
+
+/**
+ * Combine thin architecture slices (`arm64`, `x86_64`) into a Universal Mach-O
+ * binary using `lipo -create` and immediately verify all slices.
+ */
+export function createUniversalBinary(
+  inputs,
+  outputPath,
+  { exec = run, arches = UNIVERSAL_MACOS_ARCHES } = {},
+) {
+  if (!Array.isArray(inputs) || inputs.length < 2) {
+    throw new Error(
+      "createUniversalBinary requires at least two thin Mach-O inputs",
+    );
+  }
+  for (const input of inputs) {
+    if (!existsSync(input) || !isMachOFile(input)) {
+      throw new Error(`Invalid Mach-O slice input: ${String(input)}`);
+    }
+  }
+  mkdirSync(resolve(outputPath, ".."), { recursive: true });
+  exec("lipo", ["-create", ...inputs, "-output", outputPath]);
+  verifyUniversalBinary(outputPath, { exec, arches });
+  return outputPath;
+}
+
+/**
+ * Bundle Universal `yuki-server` and optional sibling Universal `libsqlite3.dylib`
+ * into `Contents/Resources/host/bin/`. Keeps the existing Node 24 rollback runtime
+ * untouched (`YUKI_HOST_BACKEND=node`).
+ */
+export function embedBloodBinaries({
+  resources,
+  bloodServer,
+  bloodSqlite,
+  verifyUniversal = true,
+  exec = run,
+}) {
+  if (!bloodServer && !bloodSqlite) {
+    return { bundled: false, bloodServer: null, bloodSqlite: null };
+  }
+  if (!bloodServer) {
+    throw new Error("Cannot bundle libsqlite3.dylib without yuki-server");
+  }
+  if (!existsSync(bloodServer) || !isMachOFile(bloodServer)) {
+    throw new Error(
+      `Blood server binary is missing or not a Mach-O file: ${bloodServer}`,
+    );
+  }
+  if (bloodSqlite && (!existsSync(bloodSqlite) || !isMachOFile(bloodSqlite))) {
+    throw new Error(
+      `Blood libsqlite3.dylib is missing or not a Mach-O file: ${bloodSqlite}`,
+    );
+  }
+  if (verifyUniversal) {
+    verifyUniversalBinary(bloodServer, { exec });
+    if (bloodSqlite) {
+      verifyUniversalBinary(bloodSqlite, { exec });
+    }
+  }
+  const layout = hostLayout(resources);
+  mkdirSync(layout.bin, { recursive: true });
+  copyFileSync(bloodServer, layout.bloodServer);
+  chmodSync(layout.bloodServer, 0o755);
+  let bundledSqlite = null;
+  if (bloodSqlite) {
+    copyFileSync(bloodSqlite, layout.bloodSqlite);
+    chmodSync(layout.bloodSqlite, 0o755);
+    bundledSqlite = layout.bloodSqlite;
+  }
+  return {
+    bundled: true,
+    bloodServer: layout.bloodServer,
+    bloodSqlite: bundledSqlite,
+  };
+}
+
+/**
+ * Validate `Contents/Resources/host/bin/{yuki-server,libsqlite3.dylib}` when
+ * bundled (or fail closed if `requireBlood` is set and missing).
+ */
+export function assertEmbeddedBloodBinaries(
+  bundle,
+  { requireBlood = false, verifyUniversal = false, exec = run } = {},
+) {
+  const layout = hostLayout(join(bundle, "Contents", "Resources"));
+  const hasServer = existsSync(layout.bloodServer);
+  const hasSqlite = existsSync(layout.bloodSqlite);
+  if (!hasServer && !hasSqlite) {
+    if (requireBlood) {
+      throw new Error(`Packaged host is missing ${layout.bloodServer}`);
+    }
+    return { bundled: false, bloodServer: null, bloodSqlite: null };
+  }
+  if (hasSqlite && !hasServer) {
+    throw new Error(
+      `Packaged host has ${layout.bloodSqlite} without ${layout.bloodServer}`,
+    );
+  }
+  if (!isMachOFile(layout.bloodServer)) {
+    throw new Error(
+      `Packaged yuki-server is not a valid Mach-O binary: ${layout.bloodServer}`,
+    );
+  }
+  accessSync(layout.bloodServer, constants.X_OK);
+  if (hasSqlite && !isMachOFile(layout.bloodSqlite)) {
+    throw new Error(
+      `Packaged libsqlite3.dylib is not a valid Mach-O binary: ${layout.bloodSqlite}`,
+    );
+  }
+  if (verifyUniversal) {
+    verifyUniversalBinary(layout.bloodServer, { exec });
+    if (hasSqlite) {
+      verifyUniversalBinary(layout.bloodSqlite, { exec });
+    }
+  }
+  return {
+    bundled: true,
+    bloodServer: layout.bloodServer,
+    bloodSqlite: hasSqlite ? layout.bloodSqlite : null,
+  };
+}
+
+export async function embedDesktopHost({
+  root,
+  bundle,
+  cacheDir,
+  bloodServer,
+  bloodSqlite,
+  verifyUniversal = true,
+  exec = run,
+}) {
   const resources = join(bundle, "Contents", "Resources");
   const layout = hostLayout(resources);
   mkdirSync(join(resources, "nsh"), { recursive: true });
@@ -474,12 +628,19 @@ export async function embedDesktopHost({ root, bundle, cacheDir }) {
   }
   deployHost(root, layout.runtime);
   buildEmbeddedRemote(root, layout.remoteDist);
+  embedBloodBinaries({
+    resources,
+    bloodServer,
+    bloodSqlite,
+    verifyUniversal,
+    exec,
+  });
   writeFileSync(layout.launcher, launcherScript());
   chmodSync(layout.launcher, 0o755);
   return layout;
 }
 
-export function assertEmbedded(bundle) {
+export function assertEmbedded(bundle, options = {}) {
   const layout = hostLayout(join(bundle, "Contents", "Resources"));
   for (const path of [
     layout.launcher,
@@ -494,5 +655,6 @@ export function assertEmbedded(bundle) {
   }
   assertUniversalRuntime(layout.runtime);
   assertEmbeddedRemote(layout.host);
+  assertEmbeddedBloodBinaries(bundle, options);
   return layout;
 }

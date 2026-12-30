@@ -80,6 +80,7 @@ priv fn run_probe_suite(
 priv fn dispatch(args: Vec<str>) -> u8 needs {
     SqliteFfi,
     PtyFfi,
+    TlsFfi,
     std.tasks.Tasks,
     std.sys.Env,
     std.sys.Clock,
@@ -295,7 +296,7 @@ pub fn main() -> u8 needs {
     std.sys.Signals,
     std.sys.Stdio,
 } {
-    provide { SqliteFfi, PtyFfi, std.tasks.PoolTasks } {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.tasks.PoolTasks } {
         dispatch(std.os.args())
     }
 }

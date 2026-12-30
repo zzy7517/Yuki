@@ -2319,6 +2319,7 @@ pub fn host_boot_server(
 ) -> u8 needs {
     SqliteFfi,
     PtyFfi,
+    TlsFfi,
     std.tasks.Tasks,
     std.sys.Fs,
     std.sys.Unix,
@@ -2333,7 +2334,8 @@ pub fn host_boot_server(
     std.sys.Stdio,
 } fails { ServerError } {
     if config.relay_url is .Some(raw_relay_url) {
-        let _ = host_relay_parse_url(raw_relay_url)?
+        let parsed_relay = host_relay_parse_url(raw_relay_url)?
+        host_relay_require_tls_if_needed(parsed_relay)?
     }
     let (bind_addr, is_loopback, bind_host, display_host) = host_parse_bind_addr(config.host, config.port)?
     if !is_loopback && config.auth_token.is_none() && config.token_file.is_none() {
@@ -3091,6 +3093,7 @@ pub fn host_run_cli(
 ) -> u8 needs {
     SqliteFfi,
     PtyFfi,
+    TlsFfi,
     std.tasks.Tasks,
     std.sys.Fs,
     std.sys.Unix,

@@ -6,9 +6,11 @@ namespace yuki_server
 //
 // Implements:
 // - RFC 6455 compliant WebSocket client handshake & masked-frame sender /
-//   unmasked-frame receiver over TCP (`ws://`).
-// - Fail-closed rejection of `wss://` (and `https://`) pending a native TLS
-//   library per `docs/blood-server-migration.md` ("成熟的 TLS 与密码库").
+//   unmasked-frame receiver over TCP (`ws://`) and OpenSSL 3 TLS (`wss://` via
+//   zero-header `dlopen` `tls.blood` / `c/tls_shim.c`).
+// - Fail-closed rejection of `wss://` (and `https://`) whenever OpenSSL 3 TLS
+//   is unavailable or peer certificate / hostname verification fails — NEVER
+//   silently downgrades `wss://` to cleartext `ws://`.
 // - Persistent `0600` host identity (`relay-keypair.json`, format-compatible
 //   with `apps/host/src/relay/keypair.ts` PKCS#8 X25519 + Ed25519).
 // - Real Yuki Relay host control plane (`host-hello` -> `host-challenge` ->
@@ -977,23 +979,26 @@ pub fn HostRelayE2eeSession.decrypt(
 }
 
 // ============================================================================
-// URL Parsing (`wss://` Fail-Closed Boundary) & Reconnect Backoff
+// URL Parsing (`ws://` and Verified `wss://` TLS) & Reconnect Backoff
 // ============================================================================
 
-/// Parsed `ws://` URL components.
+/// Parsed `ws://` or `wss://` URL components.
 pub struct HostRelayUrl {
     pub host: str
     pub port: u16
+    pub use_tls: bool
     pub path_prefix: str
     pub origin: str
     pub host_header: str
 }
 
-/// Parses a WebSocket URL for the native Blood TCP WebSocket client.
+/// Parses a WebSocket URL for the native Blood TCP/TLS WebSocket client.
 ///
-/// Security boundary (`docs/blood-server-migration.md`):
-/// "成熟的 TLS 与密码库" is an explicitly retained boundary. `wss://` (and `https://`)
-/// MUST fail closed with a clear diagnostic rather than silently downgrading to cleartext `ws://`.
+/// Security boundary:
+/// - `wss://` (and `https://`) uses OpenSSL 3 via zero-header `dlopen` (`tls.blood`)
+///   with mandatory `SSL_VERIFY_PEER`, SNI / IP SAN verification, and TLS >= 1.2.
+/// - If OpenSSL 3 (`libssl.so.3` / `libssl.3.dylib` or `YUKI_TLS_LIB`) is unavailable,
+///   `wss://` MUST fail closed with a clear TLS diagnostic and NEVER downgrade to `ws://`.
 pub fn host_relay_parse_url(raw: str) -> HostRelayUrl fails { ServerError } {
     let trimmed = raw.trim()
     if trimmed.is_empty() || relay_has_crlf_or_nul(trimmed) {
@@ -1005,18 +1010,20 @@ pub fn host_relay_parse_url(raw: str) -> HostRelayUrl fails { ServerError } {
             fail ServerError.InvalidArg { detail: "relay URL contains whitespace or fragment" }
         }
     }
-    if relay_starts_with_ci(trimmed, "wss://") || relay_starts_with_ci(trimmed, "https://") {
-        fail ServerError.InvalidArg {
-            detail: "wss:// TLS termination is not implemented in native Blood (retained TLS boundary per docs/blood-server-migration.md); terminate TLS via an external proxy/tunnel and dial loopback ws://",
-        }
-    }
-    let rest = if relay_starts_with_ci(trimmed, "ws://") {
+    let use_tls = false
+    let rest = if relay_starts_with_ci(trimmed, "wss://") {
+        use_tls = true
+        relay_sub(trimmed, 6, trimmed.len())
+    } else if relay_starts_with_ci(trimmed, "https://") {
+        use_tls = true
+        relay_sub(trimmed, 8, trimmed.len())
+    } else if relay_starts_with_ci(trimmed, "ws://") {
         relay_sub(trimmed, 5, trimmed.len())
     } else if relay_starts_with_ci(trimmed, "http://") {
         relay_sub(trimmed, 7, trimmed.len())
     } else {
         fail ServerError.InvalidArg {
-            detail: "unsupported relay URL scheme (expected ws://; wss:// requires external TLS termination)",
+            detail: "unsupported relay URL scheme (expected ws:// or wss://)",
         }
     }
     if rest.is_empty() {
@@ -1061,7 +1068,8 @@ pub fn host_relay_parse_url(raw: str) -> HostRelayUrl fails { ServerError } {
     }
 
     let host = ""
-    let port: u16 = 80u16
+    let default_port: u16 = if use_tls { 443u16 } else { 80u16 }
+    let port: u16 = default_port
     let has_port = false
     let is_v6 = false
     if authority.byte(0) == '[' {
@@ -1123,15 +1131,27 @@ pub fn host_relay_parse_url(raw: str) -> HostRelayUrl fails { ServerError } {
     if host.is_empty() {
         fail ServerError.InvalidArg { detail: "relay URL missing host" }
     }
+    let scheme = if use_tls { "wss" } else { "ws" }
     let host_fmt = if is_v6 { "[$host]" } else { host.clone() }
-    let host_header = if has_port && port != 80u16 { "$host_fmt:$port" } else { host_fmt.clone() }
-    let origin = if has_port && port != 80u16 { "ws://$host_fmt:$port" } else { "ws://$host_fmt" }
+    let host_header = if has_port && port != default_port { "$host_fmt:$port" } else { host_fmt.clone() }
+    let origin = if has_port && port != default_port { "$scheme://$host_fmt:$port" } else { "$scheme://$host_fmt" }
     HostRelayUrl {
         host,
         port,
+        use_tls,
         path_prefix: raw_path,
         origin,
         host_header,
+    }
+}
+
+/// Fails closed when a parsed `wss://` relay URL is requested without an available
+/// OpenSSL 3 library (NEVER downgrades `wss://` to cleartext `ws://`).
+pub fn host_relay_require_tls_if_needed(url: HostRelayUrl) needs { TlsFfi } fails { ServerError } {
+    if url.use_tls && !tls_is_available() {
+        fail ServerError.InvalidArg {
+            detail: "wss:// TLS transport unavailable (OpenSSL 3 libssl.so.3 / libssl.3.dylib or YUKI_TLS_LIB could not be loaded); refusing to downgrade wss:// to cleartext ws://",
+        }
     }
 }
 
@@ -1933,6 +1953,7 @@ priv fn host_relay_pending_install_matches(
 @derive(Copy, Eq)
 priv enum RelaySockStage {
     TcpConnecting
+    TlsHandshaking
     WsHandshaking
     Open
     Closing
@@ -1957,6 +1978,13 @@ priv fn relay_step_of_io(err: std.sys.IoError) -> RelayIoStep {
 priv fn relay_close_fd(fd: i32) needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     std.sys.Net.close_quiet(move f)
+}
+
+priv fn relay_close_sock(fd: i32, tls_handle: u64) needs { TlsFfi, std.sys.Net } {
+    if tls_handle != 0 {
+        tls_close_raw(tls_handle)
+    }
+    relay_close_fd(fd)
 }
 
 priv fn relay_watch_token(
@@ -2040,8 +2068,145 @@ priv fn relay_flush_outbox(fd: i32, mut outbox: std.bytes.Bytes) -> bool needs {
     }
 }
 
+priv fn relay_read_sock(
+    fd: i32,
+    tls_handle: u64,
+    mut into: std.bytes.Bytes,
+    mut tls_want_read: bool,
+    mut tls_want_write: bool,
+) -> RelayIoStep needs { TlsFfi, std.sys.Net } {
+    if tls_handle == 0 {
+        return relay_read_fd(fd, mut into)
+    }
+    match tls_read_into_raw(tls_handle, mut into, HOST_RELAY_READ_CHUNK) {
+        .Moved { n } => {
+            tls_want_read = false
+            tls_want_write = false
+            .Moved { n }
+        },
+        .WantRead => {
+            tls_want_read = true
+            tls_want_write = false
+            .Blocked
+        },
+        .WantWrite => {
+            tls_want_read = false
+            tls_want_write = true
+            .Blocked
+        },
+        .Eof => .Ended,
+        .Failed => .Failed,
+    }
+}
+
+priv fn relay_flush_sock(
+    fd: i32,
+    tls_handle: u64,
+    mut outbox: std.bytes.Bytes,
+    mut tls_want_read: bool,
+    mut tls_want_write: bool,
+) -> bool needs { TlsFfi, std.sys.Net } {
+    if tls_handle == 0 {
+        return relay_flush_outbox(fd, mut outbox)
+    }
+    let at: u64 = 0
+    while at < outbox.len() {
+        match tls_write_from_raw(tls_handle, outbox, at) {
+            .Moved { n } => {
+                tls_want_read = false
+                tls_want_write = false
+                at += n
+                if n == 0 {
+                    break
+                }
+            },
+            .WantWrite => {
+                tls_want_read = false
+                tls_want_write = true
+                break
+            },
+            .WantRead => {
+                tls_want_read = true
+                tls_want_write = false
+                break
+            },
+            .Eof | .Failed => return false,
+        }
+    }
+    outbox.consume(at)
+    true
+}
+
+priv fn relay_begin_or_step_tls(
+    fd: i32,
+    host: str,
+    mut tls_handle: u64,
+    mut stage: RelaySockStage,
+    mut tls_want_read: bool,
+    mut tls_want_write: bool,
+    mut outbox: std.bytes.Bytes,
+) -> bool needs { TlsFfi, std.sys.Net } {
+    if tls_handle == 0 {
+        let h = match try tls_client_new_raw(fd, host, "") {
+            .Ok(conn) => conn,
+            .Err(_) => return false,
+        }
+        tls_handle = h
+        stage = .TlsHandshaking
+    }
+    match try tls_handshake_raw(tls_handle) {
+        .Ok(.Ready) => {
+            stage = .WsHandshaking
+            tls_want_read = false
+            tls_want_write = false
+            relay_flush_sock(fd, tls_handle, mut outbox, mut tls_want_read, mut tls_want_write)
+        },
+        .Ok(.WantRead) => {
+            stage = .TlsHandshaking
+            tls_want_read = true
+            tls_want_write = false
+            true
+        },
+        .Ok(.WantWrite) => {
+            stage = .TlsHandshaking
+            tls_want_read = false
+            tls_want_write = true
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn relay_watch_sock(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    stage: RelaySockStage,
+    outbox_len: u64,
+    tls_want_read: bool,
+    tls_want_write: bool,
+) -> bool needs { std.sys.Poll } {
+    let want_w = if stage == .TcpConnecting {
+        true
+    } else if stage == .TlsHandshaking {
+        tls_want_write
+    } else {
+        outbox_len > 0 || tls_want_write
+    }
+    let want_r = if stage == .TcpConnecting {
+        false
+    } else if stage == .TlsHandshaking {
+        tls_want_read
+    } else {
+        stage != .Closing || tls_want_read
+    }
+    relay_watch_fd(mut poll, fd, want_w, want_r)
+}
+
 priv struct RelayControlSock {
     fd: i32
+    tls_handle: u64
+    tls_want_read: bool
+    tls_want_write: bool
     stage: RelaySockStage
     expected_accept: str
     inbox: std.bytes.Bytes
@@ -2079,6 +2244,9 @@ priv struct PendingInviteFile {
 priv struct RelayDataLeg {
     conn_id: str
     data_fd: i32
+    data_tls_handle: u64
+    data_tls_want_read: bool
+    data_tls_want_write: bool
     data_stage: RelaySockStage
     data_expected_accept: str
     data_inbox: std.bytes.Bytes
@@ -2175,10 +2343,10 @@ priv fn relay_close_leg_fds(
     move leg: RelayDataLeg,
     mut upstream_to_leg: Map<i32, i32>,
     mut pending_installs: Map<str, PendingPairInstall>,
-) needs { std.sys.Poll, std.sys.Net } {
+) needs { TlsFfi, std.sys.Poll, std.sys.Net } {
     relay_purge_pending_for_leg(mut pending_installs, leg.data_fd, leg.conn_id)
     std.sys.Poll.deregister(mut poll, leg.data_fd) ?? ()
-    relay_close_fd(leg.data_fd)
+    relay_close_sock(leg.data_fd, leg.data_tls_handle)
     if leg.upstream_fd >= 0 {
         let _ = upstream_to_leg.remove(leg.upstream_fd)
         std.sys.Poll.deregister(mut poll, leg.upstream_fd) ?? ()
@@ -2198,10 +2366,10 @@ priv fn relay_drop_control_and_schedule_reconnect(
     mut next_connect_at_ms: i64,
     tick_ms: i64,
     reconnect_base_ms: u64,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
+) needs { TlsFfi, std.sys.Poll, std.sys.Net, std.sys.Random } {
     last_close_code = cs.close_code
     std.sys.Poll.deregister(mut poll, cs.fd) ?? ()
-    relay_close_fd(cs.fd)
+    relay_close_sock(cs.fd, cs.tls_handle)
     // Fail any pending installs waiting on the closed control socket.
     let pkeys = pending_installs.keys()
     for pk_i in 0..pkeys.len() {
@@ -2377,6 +2545,7 @@ pub fn host_relay_run_bridge(
     move snapshot_slot: Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>> = .None,
 ) -> u8 needs {
     SqliteFfi,
+    TlsFfi,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -2397,7 +2566,11 @@ pub fn host_relay_run_bridge(
         }
     }
     let relay_parsed = host_relay_parse_url(config.relay_url)?
+    host_relay_require_tls_if_needed(relay_parsed)?
     let host_parsed = host_relay_parse_url(config.host_ws_url)?
+    if host_parsed.use_tls {
+        fail ServerError.InvalidArg { detail: "--host-ws must use loopback ws:// URL" }
+    }
     let host_ws_path = if host_parsed.path_prefix.is_empty() { "/ws" } else { host_parsed.path_prefix.clone() }
     let relay_addr = host_relay_resolve_addr(relay_parsed.host, relay_parsed.port)?
     let host_addr = host_relay_resolve_addr(host_parsed.host, host_parsed.port)?
@@ -2509,6 +2682,9 @@ pub fn host_relay_run_bridge(
                 .Ok((cfd, cstage, caccept, cout)) => {
                     let cs = RelayControlSock {
                         fd: cfd,
+                        tls_handle: 0u64,
+                        tls_want_read: false,
+                        tls_want_write: false,
                         stage: cstage,
                         expected_accept: caccept,
                         inbox: std.bytes.Bytes.with_capacity(4096),
@@ -2522,16 +2698,33 @@ pub fn host_relay_run_bridge(
                         close_code: 0u16,
                     }
                     let flush_ok = if cs.stage == .WsHandshaking {
-                        relay_flush_outbox(cs.fd, mut cs.outbox)
+                        if relay_parsed.use_tls {
+                            relay_begin_or_step_tls(
+                                cs.fd,
+                                relay_parsed.host,
+                                mut cs.tls_handle,
+                                mut cs.stage,
+                                mut cs.tls_want_read,
+                                mut cs.tls_want_write,
+                                mut cs.outbox,
+                            )
+                        } else {
+                            relay_flush_outbox(cs.fd, mut cs.outbox)
+                        }
                     } else {
                         true
                     }
-                    let want_w = cs.stage == .TcpConnecting || cs.outbox.len() > 0
-                    let want_r = cs.stage != .TcpConnecting
-                    if flush_ok && relay_watch_fd(mut poll, cs.fd, want_w, want_r) {
+                    if flush_ok && relay_watch_sock(
+                        mut poll,
+                        cs.fd,
+                        cs.stage,
+                        cs.outbox.len(),
+                        cs.tls_want_read,
+                        cs.tls_want_write,
+                    ) {
                         ctrl.push(move cs)
                     } else {
-                        relay_close_fd(cs.fd)
+                        relay_close_sock(cs.fd, cs.tls_handle)
                         reconnect_attempts += 1u32
                         let jit = relay_jitter_or_half()
                         let delay = host_relay_backoff_ms(reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
@@ -2610,18 +2803,50 @@ pub fn host_relay_run_bridge(
                     if keep && cs.stage == .TcpConnecting {
                         if ev.writable {
                             if relay_finish_tcp_connect(cs.fd) {
-                                cs.stage = .WsHandshaking
-                                keep = relay_flush_outbox(cs.fd, mut cs.outbox)
+                                if relay_parsed.use_tls {
+                                    keep = relay_begin_or_step_tls(
+                                        cs.fd,
+                                        relay_parsed.host,
+                                        mut cs.tls_handle,
+                                        mut cs.stage,
+                                        mut cs.tls_want_read,
+                                        mut cs.tls_want_write,
+                                        mut cs.outbox,
+                                    )
+                                } else {
+                                    cs.stage = .WsHandshaking
+                                    keep = relay_flush_outbox(cs.fd, mut cs.outbox)
+                                }
                             } else {
                                 keep = false
                             }
                         } else if ev.error || ev.hangup {
                             keep = false
                         }
+                    } else if keep && cs.stage == .TlsHandshaking {
+                        if ev.readable || ev.writable {
+                            keep = relay_begin_or_step_tls(
+                                cs.fd,
+                                relay_parsed.host,
+                                mut cs.tls_handle,
+                                mut cs.stage,
+                                mut cs.tls_want_read,
+                                mut cs.tls_want_write,
+                                mut cs.outbox,
+                            )
+                        } else if ev.error || ev.hangup {
+                            keep = false
+                        }
                     }
-                    if keep && cs.stage != .TcpConnecting && (ev.readable || ev.hangup) {
+                    if keep && cs.stage != .TcpConnecting && cs.stage != .TlsHandshaking && (ev.readable || ev.hangup) {
                         loop {
-                            match relay_read_fd(cs.fd, mut cs.inbox) {
+                            match relay_read_sock(
+                                cs.fd,
+                                cs.tls_handle,
+                                mut cs.inbox,
+                                mut cs.tls_want_read,
+                                mut cs.tls_want_write,
+                            ) {
                                 .Moved { n } => {
                                     if n > 0 {
                                         cs.last_heard_ms = tick_ms
@@ -2974,13 +3199,26 @@ pub fn host_relay_run_bridge(
                                                                             }
                                                                         }
                                                                         if keep_leg {
-                                                                            keep_leg = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                                                                            keep_leg = relay_flush_sock(
+                                                                                leg.data_fd,
+                                                                                leg.data_tls_handle,
+                                                                                mut leg.data_outbox,
+                                                                                mut leg.data_tls_want_read,
+                                                                                mut leg.data_tls_want_write,
+                                                                            )
                                                                         }
                                                                         if keep_leg {
-                                                                            let want_w = leg.data_outbox.len() > 0
+                                                                            let want_w = leg.data_outbox.len() > 0 || leg.data_tls_want_write
                                                                             if leg.data_stage == .Closing && !want_w {
                                                                                 relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
-                                                                            } else if relay_watch_fd(mut poll, leg.data_fd, want_w, leg.data_stage != .Closing) {
+                                                                            } else if relay_watch_sock(
+                                                                                mut poll,
+                                                                                leg.data_fd,
+                                                                                leg.data_stage,
+                                                                                leg.data_outbox.len(),
+                                                                                leg.data_tls_want_read,
+                                                                                leg.data_tls_want_write,
+                                                                            ) {
                                                                                 legs.insert(leg.data_fd, move leg)
                                                                             } else {
                                                                                 relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
@@ -3007,7 +3245,13 @@ pub fn host_relay_run_bridge(
                                                                                 }
                                                                                 if is_rev_leg {
                                                                                     relay_fail_leg(mut rleg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
-                                                                                    let _ = relay_flush_outbox(rleg.data_fd, mut rleg.data_outbox)
+                                                                                    let _ = relay_flush_sock(
+                                                                                        rleg.data_fd,
+                                                                                        rleg.data_tls_handle,
+                                                                                        mut rleg.data_outbox,
+                                                                                        mut rleg.data_tls_want_read,
+                                                                                        mut rleg.data_tls_want_write,
+                                                                                    )
                                                                                     relay_close_leg_fds(mut poll, move rleg, mut upstream_to_leg, mut pending_installs)
                                                                                 } else {
                                                                                     legs.insert(rfd, move rleg)
@@ -3053,6 +3297,9 @@ pub fn host_relay_run_bridge(
                                                                                         let leg = RelayDataLeg {
                                                                                             conn_id: conn_id.clone(),
                                                                                             data_fd: dfd,
+                                                                                            data_tls_handle: 0u64,
+                                                                                            data_tls_want_read: false,
+                                                                                            data_tls_want_write: false,
                                                                                             data_stage: dstage,
                                                                                             data_expected_accept: daccept,
                                                                                             data_inbox: std.bytes.Bytes.with_capacity(4096),
@@ -3072,16 +3319,33 @@ pub fn host_relay_run_bridge(
                                                                                             early_wire_frames: [],
                                                                                         }
                                                                                         let dfl_ok = if leg.data_stage == .WsHandshaking {
-                                                                                            relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                                                                                            if relay_parsed.use_tls {
+                                                                                                relay_begin_or_step_tls(
+                                                                                                    leg.data_fd,
+                                                                                                    relay_parsed.host,
+                                                                                                    mut leg.data_tls_handle,
+                                                                                                    mut leg.data_stage,
+                                                                                                    mut leg.data_tls_want_read,
+                                                                                                    mut leg.data_tls_want_write,
+                                                                                                    mut leg.data_outbox,
+                                                                                                )
+                                                                                            } else {
+                                                                                                relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                                                                                            }
                                                                                         } else {
                                                                                             true
                                                                                         }
-                                                                                        let dw = leg.data_stage == .TcpConnecting || leg.data_outbox.len() > 0
-                                                                                        let dr = leg.data_stage != .TcpConnecting
-                                                                                        if dfl_ok && relay_watch_fd(mut poll, leg.data_fd, dw, dr) {
+                                                                                        if dfl_ok && relay_watch_sock(
+                                                                                            mut poll,
+                                                                                            leg.data_fd,
+                                                                                            leg.data_stage,
+                                                                                            leg.data_outbox.len(),
+                                                                                            leg.data_tls_want_read,
+                                                                                            leg.data_tls_want_write,
+                                                                                        ) {
                                                                                             legs.insert(leg.data_fd, move leg)
                                                                                         } else {
-                                                                                            relay_close_fd(leg.data_fd)
+                                                                                            relay_close_sock(leg.data_fd, leg.data_tls_handle)
                                                                                         }
                                                                                     }
                                                                                 }
@@ -3110,16 +3374,27 @@ pub fn host_relay_run_bridge(
                             }
                         }
                     }
-                    if keep && cs.stage != .TcpConnecting && cs.outbox.len() > 0 {
-                        keep = relay_flush_outbox(cs.fd, mut cs.outbox)
+                    if keep && cs.stage != .TcpConnecting && cs.stage != .TlsHandshaking && cs.outbox.len() > 0 {
+                        keep = relay_flush_sock(
+                            cs.fd,
+                            cs.tls_handle,
+                            mut cs.outbox,
+                            mut cs.tls_want_read,
+                            mut cs.tls_want_write,
+                        )
                     }
                     if keep && cs.stage == .Closing && cs.outbox.len() == 0 {
                         keep = false
                     }
                     if keep {
-                        let want_w = cs.stage == .TcpConnecting || cs.outbox.len() > 0
-                        let want_r = cs.stage != .TcpConnecting && cs.stage != .Closing
-                        keep = relay_watch_fd(mut poll, cs.fd, want_w, want_r)
+                        keep = relay_watch_sock(
+                            mut poll,
+                            cs.fd,
+                            cs.stage,
+                            cs.outbox.len(),
+                            cs.tls_want_read,
+                            cs.tls_want_write,
+                        )
                     }
                     if keep {
                         ctrl.push(move cs)
@@ -3162,18 +3437,50 @@ pub fn host_relay_run_bridge(
                 if keep && leg.data_stage == .TcpConnecting {
                     if ev.writable {
                         if relay_finish_tcp_connect(leg.data_fd) {
-                            leg.data_stage = .WsHandshaking
-                            keep = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                            if relay_parsed.use_tls {
+                                keep = relay_begin_or_step_tls(
+                                    leg.data_fd,
+                                    relay_parsed.host,
+                                    mut leg.data_tls_handle,
+                                    mut leg.data_stage,
+                                    mut leg.data_tls_want_read,
+                                    mut leg.data_tls_want_write,
+                                    mut leg.data_outbox,
+                                )
+                            } else {
+                                leg.data_stage = .WsHandshaking
+                                keep = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                            }
                         } else {
                             keep = false
                         }
                     } else if ev.error || ev.hangup {
                         keep = false
                     }
+                } else if keep && leg.data_stage == .TlsHandshaking {
+                    if ev.readable || ev.writable {
+                        keep = relay_begin_or_step_tls(
+                            leg.data_fd,
+                            relay_parsed.host,
+                            mut leg.data_tls_handle,
+                            mut leg.data_stage,
+                            mut leg.data_tls_want_read,
+                            mut leg.data_tls_want_write,
+                            mut leg.data_outbox,
+                        )
+                    } else if ev.error || ev.hangup {
+                        keep = false
+                    }
                 }
-                if keep && leg.data_stage != .TcpConnecting && (ev.readable || ev.hangup) {
+                if keep && leg.data_stage != .TcpConnecting && leg.data_stage != .TlsHandshaking && (ev.readable || ev.hangup) {
                     loop {
-                        match relay_read_fd(leg.data_fd, mut leg.data_inbox) {
+                        match relay_read_sock(
+                            leg.data_fd,
+                            leg.data_tls_handle,
+                            mut leg.data_inbox,
+                            mut leg.data_tls_want_read,
+                            mut leg.data_tls_want_write,
+                        ) {
                             .Moved { .. } => {
                                 if leg.data_stage == .WsHandshaking {
                                     match host_ws_client_check_response(leg.data_inbox, leg.data_expected_accept) {
@@ -3268,8 +3575,21 @@ pub fn host_relay_run_bridge(
                                                                         cw.field_i64("expiresAt", exp_at)
                                                                         cw.end_object()
                                                                         if host_ws_client_queue_text(mut ctrl[0].outbox, cw.finish(), config.max_outbox_bytes) {
-                                                                            let _ = relay_flush_outbox(ctrl[0].fd, mut ctrl[0].outbox)
-                                                                            let _ = relay_watch_fd(mut poll, ctrl[0].fd, ctrl[0].outbox.len() > 0, true)
+                                                                            let _ = relay_flush_sock(
+                                                                                ctrl[0].fd,
+                                                                                ctrl[0].tls_handle,
+                                                                                mut ctrl[0].outbox,
+                                                                                mut ctrl[0].tls_want_read,
+                                                                                mut ctrl[0].tls_want_write,
+                                                                            )
+                                                                            let _ = relay_watch_sock(
+                                                                                mut poll,
+                                                                                ctrl[0].fd,
+                                                                                ctrl[0].stage,
+                                                                                ctrl[0].outbox.len(),
+                                                                                ctrl[0].tls_want_read,
+                                                                                ctrl[0].tls_want_write,
+                                                                            )
                                                                             pending_installs.insert(req_id.clone(), PendingPairInstall {
                                                                                 req_id,
                                                                                 leg_fd: leg.data_fd,
@@ -3354,8 +3674,21 @@ pub fn host_relay_run_bridge(
                                                                     cw.field_str("connId", leg.conn_id)
                                                                     cw.end_object()
                                                                     if host_ws_client_queue_text(mut ctrl[0].outbox, cw.finish(), config.max_outbox_bytes) {
-                                                                        let _ = relay_flush_outbox(ctrl[0].fd, mut ctrl[0].outbox)
-                                                                        let _ = relay_watch_fd(mut poll, ctrl[0].fd, ctrl[0].outbox.len() > 0, true)
+                                                                        let _ = relay_flush_sock(
+                                                                            ctrl[0].fd,
+                                                                            ctrl[0].tls_handle,
+                                                                            mut ctrl[0].outbox,
+                                                                            mut ctrl[0].tls_want_read,
+                                                                            mut ctrl[0].tls_want_write,
+                                                                        )
+                                                                        let _ = relay_watch_sock(
+                                                                            mut poll,
+                                                                            ctrl[0].fd,
+                                                                            ctrl[0].stage,
+                                                                            ctrl[0].outbox.len(),
+                                                                            ctrl[0].tls_want_read,
+                                                                            ctrl[0].tls_want_write,
+                                                                        )
                                                                         let clean_name = device_name.trim()
                                                                         leg.auth_in_flight = true
                                                                         pending_installs.insert(install_req_id.clone(), PendingPairInstall {
@@ -3502,16 +3835,27 @@ pub fn host_relay_run_bridge(
                         }
                     }
                 }
-                if keep && leg.data_stage != .TcpConnecting && leg.data_outbox.len() > 0 {
-                    keep = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                if keep && leg.data_stage != .TcpConnecting && leg.data_stage != .TlsHandshaking && leg.data_outbox.len() > 0 {
+                    keep = relay_flush_sock(
+                        leg.data_fd,
+                        leg.data_tls_handle,
+                        mut leg.data_outbox,
+                        mut leg.data_tls_want_read,
+                        mut leg.data_tls_want_write,
+                    )
                 }
                 if keep && leg.data_stage == .Closing && leg.data_outbox.len() == 0 {
                     keep = false
                 }
                 if keep {
-                    let dw = leg.data_stage == .TcpConnecting || leg.data_outbox.len() > 0
-                    let dr = leg.data_stage != .TcpConnecting && leg.data_stage != .Closing
-                    keep = relay_watch_fd(mut poll, leg.data_fd, dw, dr)
+                    keep = relay_watch_sock(
+                        mut poll,
+                        leg.data_fd,
+                        leg.data_stage,
+                        leg.data_outbox.len(),
+                        leg.data_tls_want_read,
+                        leg.data_tls_want_write,
+                    )
                 }
                 if keep {
                     legs.insert(leg.data_fd, move leg)
@@ -3623,8 +3967,14 @@ pub fn host_relay_run_bridge(
                     if keep && leg.upstream_stage != .TcpConnecting && leg.upstream_outbox.len() > 0 {
                         keep = relay_flush_outbox(leg.upstream_fd, mut leg.upstream_outbox)
                     }
-                    if keep && leg.data_outbox.len() > 0 {
-                        keep = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                    if keep && leg.data_stage != .TcpConnecting && leg.data_stage != .TlsHandshaking && leg.data_outbox.len() > 0 {
+                        keep = relay_flush_sock(
+                            leg.data_fd,
+                            leg.data_tls_handle,
+                            mut leg.data_outbox,
+                            mut leg.data_tls_want_read,
+                            mut leg.data_tls_want_write,
+                        )
                     }
                     if keep && leg.data_stage == .Closing && leg.data_outbox.len() == 0 {
                         keep = false
@@ -3632,10 +3982,15 @@ pub fn host_relay_run_bridge(
                     if keep {
                         let uw = leg.upstream_stage == .TcpConnecting || leg.upstream_outbox.len() > 0
                         let ur = leg.upstream_stage != .TcpConnecting
-                        let dw = leg.data_stage == .TcpConnecting || leg.data_outbox.len() > 0
-                        let dr = leg.data_stage != .TcpConnecting && leg.data_stage != .Closing
                         keep = relay_watch_fd(mut poll, leg.upstream_fd, uw, ur)
-                            && relay_watch_fd(mut poll, leg.data_fd, dw, dr)
+                            && relay_watch_sock(
+                                mut poll,
+                                leg.data_fd,
+                                leg.data_stage,
+                                leg.data_outbox.len(),
+                                leg.data_tls_want_read,
+                                leg.data_tls_want_write,
+                            )
                     }
                     if keep {
                         legs.insert(leg.data_fd, move leg)
@@ -3670,8 +4025,21 @@ pub fn host_relay_run_bridge(
                         pw.field_i64("ts", tick_ms)
                         pw.end_object()
                         if host_ws_client_queue_text(mut ctrl[0].outbox, pw.finish(), config.max_outbox_bytes) {
-                            let _ = relay_flush_outbox(ctrl[0].fd, mut ctrl[0].outbox)
-                            let _ = relay_watch_fd(mut poll, ctrl[0].fd, ctrl[0].outbox.len() > 0, true)
+                            let _ = relay_flush_sock(
+                                ctrl[0].fd,
+                                ctrl[0].tls_handle,
+                                mut ctrl[0].outbox,
+                                mut ctrl[0].tls_want_read,
+                                mut ctrl[0].tls_want_write,
+                            )
+                            let _ = relay_watch_sock(
+                                mut poll,
+                                ctrl[0].fd,
+                                ctrl[0].stage,
+                                ctrl[0].outbox.len(),
+                                ctrl[0].tls_want_read,
+                                ctrl[0].tls_want_write,
+                            )
                         }
                     },
                     .DropHandshakeTimeout | .DropSilentTimeout => {
@@ -3686,7 +4054,13 @@ pub fn host_relay_run_bridge(
                             if cs.stage == .Open {
                                 let reason = if action == .DropSilentTimeout { "relay_silent" } else { "handshake_timeout" }
                                 host_ws_client_encode_close(mut cs.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), reason)
-                                let _ = relay_flush_outbox(cs.fd, mut cs.outbox)
+                                let _ = relay_flush_sock(
+                                    cs.fd,
+                                    cs.tls_handle,
+                                    mut cs.outbox,
+                                    mut cs.tls_want_read,
+                                    mut cs.tls_want_write,
+                                )
                             }
                             relay_drop_control_and_schedule_reconnect(
                                 mut poll,
@@ -3714,7 +4088,13 @@ pub fn host_relay_run_bridge(
                     let age = if tick_ms > leg.opened_at_ms { (tick_ms - leg.opened_at_ms).to_u64() } else { 0u64 }
                     if !leg.authenticated && age >= HOST_RELAY_CHALLENGE_TIMEOUT_MS {
                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "e2ee_auth_timeout")
-                        let _ = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                        let _ = relay_flush_sock(
+                            leg.data_fd,
+                            leg.data_tls_handle,
+                            mut leg.data_outbox,
+                            mut leg.data_tls_want_read,
+                            mut leg.data_tls_want_write,
+                        )
                         relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
                     } else {
                         legs.insert(lfd, move leg)
@@ -3729,17 +4109,29 @@ pub fn host_relay_run_bridge(
     if ctrl.len() > 0 {
         if ctrl[0].stage == .Open {
             host_ws_client_encode_close(mut ctrl[0].outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
-            let _ = relay_flush_outbox(ctrl[0].fd, mut ctrl[0].outbox)
+            let _ = relay_flush_sock(
+                ctrl[0].fd,
+                ctrl[0].tls_handle,
+                mut ctrl[0].outbox,
+                mut ctrl[0].tls_want_read,
+                mut ctrl[0].tls_want_write,
+            )
         }
         std.sys.Poll.deregister(mut poll, ctrl[0].fd) ?? ()
-        relay_close_fd(ctrl[0].fd)
+        relay_close_sock(ctrl[0].fd, ctrl[0].tls_handle)
     }
     let lf = legs.keys()
     for i in 0..lf.len() {
         if legs.remove(lf[i]) is .Some(leg) {
             if leg.data_stage == .Open {
                 host_ws_client_encode_close(mut leg.data_outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
-                let _ = relay_flush_outbox(leg.data_fd, mut leg.data_outbox)
+                let _ = relay_flush_sock(
+                    leg.data_fd,
+                    leg.data_tls_handle,
+                    mut leg.data_outbox,
+                    mut leg.data_tls_want_read,
+                    mut leg.data_tls_want_write,
+                )
             }
             if leg.upstream_fd >= 0 && leg.upstream_stage == .Open {
                 host_ws_client_encode_close(mut leg.upstream_outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
@@ -3775,6 +4167,7 @@ pub fn host_relay_run_cli(
     args: Vec<str>,
 ) -> u8 needs {
     SqliteFfi,
+    TlsFfi,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,

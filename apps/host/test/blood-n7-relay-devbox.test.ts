@@ -47,7 +47,7 @@ import {
   type E2eeReady,
 } from "@yuki/relay-contract";
 import { startRelayServer, type RelayServer } from "@yuki/relay/server";
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -60,7 +60,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, request as httpRequest, type Server } from "node:http";
+import { createConnection } from "node:net";
 import { DatabaseSync } from "node:sqlite";
+import { createServer as createTlsServer } from "node:tls";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import { readOffer } from "../src/devbox/offer";
@@ -386,10 +388,14 @@ describe.skipIf(process.platform === "win32")(
       return dir;
     }
 
-    function spawnServer(args: readonly string[]): SpawnedProc {
+    function spawnServer(
+      args: readonly string[],
+      extraEnv?: Readonly<Record<string, string>>,
+    ): SpawnedProc {
       const child = spawn(bloodServerBin, [...args], {
         cwd: repoRoot,
-        env: bloodEnv(),
+        env:
+          extraEnv === undefined ? bloodEnv() : { ...bloodEnv(), ...extraEnv },
         stdio: ["ignore", "pipe", "pipe"],
       });
       children.push(child);
@@ -691,19 +697,23 @@ describe.skipIf(process.platform === "win32")(
 
     const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
 
-    test("1. relay-bridge fails closed on wss:// (retained TLS boundary) and rejects bad join-secret without logging secrets", async () => {
+    test("1. relay-bridge fails closed on wss:// when TLS unavailable, verifies real loopback wss:// with CA (and rejects untrusted CA), and rejects bad join-secret without logging secrets", async () => {
       const workDir = makeTempDir("yuki-w10-wss-");
 
-      // 1a. wss:// MUST fail closed with clear TLS boundary diagnostic.
-      const wssProc = spawnServer([
-        "relay-bridge",
-        "--relay",
-        "wss://relay.example.com",
-        "--data-dir",
-        workDir,
-        "--host-ws",
-        "ws://127.0.0.1:9999/ws",
-      ]);
+      // 1a. wss:// MUST fail closed with clear TLS boundary diagnostic when OpenSSL 3 cannot be loaded
+      // (explicit YUKI_TLS_LIB override is strictly fail-closed and NEVER downgrades to ws://).
+      const wssProc = spawnServer(
+        [
+          "relay-bridge",
+          "--relay",
+          "wss://relay.example.com",
+          "--data-dir",
+          workDir,
+          "--host-ws",
+          "ws://127.0.0.1:9999/ws",
+        ],
+        { YUKI_TLS_LIB: "/nonexistent/yuki-missing-libssl.so.3" },
+      );
       const wssExit = await wssProc.exited;
       expect(wssExit.code).toBe(1);
       expect(wssProc.output()).toMatch(/wss:\/\/.*TLS/iu);
@@ -742,6 +752,213 @@ describe.skipIf(process.platform === "win32")(
       expect(await bridge.exited).toEqual({ code: 0, signal: null });
       expect(bridge.output()).not.toContain(wrongSecret);
       expect(bridge.output()).not.toContain(realSecret);
+
+      // 1c. Real loopback wss:// TLS 1.2+ handshake against real apps/relay behind a loopback TLS terminator:
+      //     - Untrusted CA MUST be rejected (relay.hosts() remains 0, zero silent downgrade).
+      //     - Verified CA (YUKI_TLS_CA_FILE) MUST complete TLS + Relay control handshake (relay.hosts() === 1).
+      let hasOpenssl = false;
+      try {
+        execFileSync("openssl", ["version"], { stdio: "ignore" });
+        hasOpenssl = true;
+      } catch {
+        hasOpenssl = false;
+      }
+      if (hasOpenssl) {
+        const tlsDir = makeTempDir("yuki-s5-wss-tls-");
+        const caKey = `${tlsDir}/ca.key`;
+        const caCrt = `${tlsDir}/ca.crt`;
+        const wrongCaKey = `${tlsDir}/wrong-ca.key`;
+        const wrongCaCrt = `${tlsDir}/wrong-ca.crt`;
+        const srvKey = `${tlsDir}/srv.key`;
+        const srvCsr = `${tlsDir}/srv.csr`;
+        const srvCrt = `${tlsDir}/srv.crt`;
+        const extPath = `${tlsDir}/srv.ext`;
+        writeFileSync(
+          extPath,
+          "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+          "utf8",
+        );
+        execFileSync(
+          "openssl",
+          [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            caKey,
+            "-out",
+            caCrt,
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Yuki W12 Test CA",
+          ],
+          { stdio: "ignore" },
+        );
+        execFileSync(
+          "openssl",
+          [
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            wrongCaKey,
+            "-out",
+            wrongCaCrt,
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Yuki W12 Untrusted CA",
+          ],
+          { stdio: "ignore" },
+        );
+        execFileSync(
+          "openssl",
+          [
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            srvKey,
+            "-out",
+            srvCsr,
+            "-subj",
+            "/CN=localhost",
+          ],
+          { stdio: "ignore" },
+        );
+        execFileSync(
+          "openssl",
+          [
+            "x509",
+            "-req",
+            "-in",
+            srvCsr,
+            "-CA",
+            caCrt,
+            "-CAkey",
+            caKey,
+            "-CAcreateserial",
+            "-out",
+            srvCrt,
+            "-days",
+            "1",
+            "-extfile",
+            extPath,
+          ],
+          { stdio: "ignore" },
+        );
+
+        const tlsProxy = createTlsServer(
+          {
+            key: readFileSync(srvKey),
+            cert: readFileSync(srvCrt),
+            minVersion: "TLSv1.2",
+          },
+          (tlsSock) => {
+            const upstream = createConnection({
+              host: "127.0.0.1",
+              port: relay.port,
+            });
+            tlsSock.pipe(upstream);
+            upstream.pipe(tlsSock);
+            tlsSock.on("error", () => {
+              upstream.destroy();
+            });
+            upstream.on("error", () => {
+              tlsSock.destroy();
+            });
+          },
+        );
+        tlsProxy.on("tlsClientError", () => undefined);
+        const tlsPort = await new Promise<number>((resolve, reject) => {
+          tlsProxy.once("error", reject);
+          tlsProxy.listen(0, "127.0.0.1", () => {
+            const addr = tlsProxy.address();
+            if (addr !== null && typeof addr === "object") {
+              resolve(addr.port);
+            } else {
+              reject(new Error("failed to bind loopback TLS proxy"));
+            }
+          });
+        });
+
+        try {
+          // Untrusted CA MUST fail closed (never connects to relay).
+          const untrustedDir = makeTempDir("yuki-s5-wss-untrusted-");
+          const badBridge = spawnServer(
+            [
+              "relay-bridge",
+              "--relay",
+              `wss://127.0.0.1:${String(tlsPort)}`,
+              "--relay-join-secret",
+              realSecret,
+              "--data-dir",
+              untrustedDir,
+              "--host-ws",
+              "ws://127.0.0.1:9999/ws",
+              "--reconnect-base-ms",
+              "100",
+            ],
+            { YUKI_TLS_CA_FILE: wrongCaCrt },
+          );
+          await sleep(400);
+          expect(relay.hosts()).toBe(0);
+          badBridge.child.kill("SIGTERM");
+          expect(await badBridge.exited).toEqual({ code: 0, signal: null });
+
+          // Verified CA MUST succeed end-to-end over wss://!
+          const trustedDir = makeTempDir("yuki-s5-wss-trusted-");
+          const tlsReadyFile = `${trustedDir}/tls-ready.json`;
+          const goodBridge = spawnServer(
+            [
+              "relay-bridge",
+              "--relay",
+              `wss://127.0.0.1:${String(tlsPort)}`,
+              "--relay-join-secret",
+              realSecret,
+              "--data-dir",
+              trustedDir,
+              "--host-ws",
+              "ws://127.0.0.1:9999/ws",
+              "--ready-file",
+              tlsReadyFile,
+              "--reconnect-base-ms",
+              "50",
+            ],
+            { YUKI_TLS_CA_FILE: caCrt },
+          );
+          await vi.waitFor(
+            () => {
+              if (goodBridge.child.exitCode !== null) {
+                throw new Error(
+                  `wss relay-bridge exited early (${String(goodBridge.child.exitCode)}): ${goodBridge.output()}`,
+                );
+              }
+              expect(existsSync(tlsReadyFile)).toBe(true);
+            },
+            { timeout: 10_000, interval: 25 },
+          );
+          const tlsReady = parseJsonRecord(readFileSync(tlsReadyFile, "utf8"));
+          expect(tlsReady.ready).toBe(true);
+          expect(tlsReady.relayUrl).toBe(`wss://127.0.0.1:${String(tlsPort)}`);
+          expect(relay.hosts()).toBe(1);
+
+          goodBridge.child.kill("SIGTERM");
+          expect(await goodBridge.exited).toEqual({ code: 0, signal: null });
+        } finally {
+          await new Promise<void>((resolve) => {
+            tlsProxy.close(() => {
+              resolve();
+            });
+          });
+        }
+      }
     });
 
     test("2. relay-bridge E2E: real apps/relay + yuki-server host + E2EE v1 pairing, Wire hello/RPC, device reconnect, bad-sig refusal, relay drop/reconnect, and clean SIGTERM shutdown", async () => {

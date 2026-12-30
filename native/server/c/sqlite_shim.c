@@ -2,35 +2,41 @@
  * Minimal zero-header SQLite 3 FFI shim for Yuki's native Blood server.
  *
  * Design:
- * - Loads the system SQLite shared library dynamically via POSIX dlopen/dlsym:
+ * - Default (dynamic mode, `#ifndef YUKI_SQLITE_STATIC`):
+ *   Loads the system SQLite shared library dynamically via POSIX dlopen/dlsym:
  *     * Linux:  libsqlite3.so.0 (fallback: libsqlite3.so)
  *     * macOS:  Homebrew sqlite (/opt/homebrew, /usr/local), then /usr/lib/libsqlite3.dylib
  *   after checking YUKI_SQLITE_LIB (fail-closed) and a bundled sibling library
  *   beside the resolved executable.
  *   If a candidate opens via dlopen() but lacks any required symbol, dlclose()
  *   is called and the loader falls back to the next candidate.
+ * - Static musl mode (`#ifdef YUKI_SQLITE_STATIC`):
+ *   Binds directly to statically linked `sqlite3_*` amalgamation symbols with
+ *   zero `dlopen`/`dlsym` dependency (for Alpine/musl static builds per S5 §5.1),
+ *   preserving the exact 3-branch `yuki_sqlite_open_readonly` and C authorizer.
  * - Avoids compile-time dependency on sqlite3.h or unversioned libsqlite3.so
- *   (-devel / -dev packages), while keeping a flat C ABI boundary so N7 can
- *   later swap in a vendored sqlite3.c amalgamation without touching Blood code.
+ *   (-devel / -dev packages), while keeping a flat C ABI boundary.
  * - Uses SQLITE_TRANSIENT for text binds so Blood slice buffers never dangle
  *   past the FFI call.
  * - Enforces single-statement prepare_v2 (rejecting trailing SQL via pzTail and
  *   rejecting empty/whitespace SQL) and distinguishes SQL NULL from empty string.
  */
 
+#ifndef YUKI_SQLITE_STATIC
 #include <dlfcn.h>
+#include <pthread.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+#endif
 #include <errno.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
 
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
@@ -132,6 +138,8 @@ typedef struct {
     fn_errmsg errmsg;
     fn_set_authorizer set_authorizer;
 } sqlite_api_t;
+
+#ifndef YUKI_SQLITE_STATIC
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static sqlite_api_t g_api;
@@ -295,6 +303,71 @@ static int ensure_api(void) {
     pthread_once(&g_init_once, init_sqlite_api_impl);
     return g_api.ready;
 }
+
+#else /* YUKI_SQLITE_STATIC */
+
+/*
+ * Direct-linked SQLite 3 prototypes for Alpine/musl static builds (`-DYUKI_SQLITE_STATIC=1`
+ * compiled alongside vendored `sqlite3.c` amalgamation >= 3.51.3). Preserves the exact
+ * 3-branch `yuki_sqlite_open_readonly` and C `sqlite3_set_authorizer` with zero `dlopen`.
+ */
+extern const char *sqlite3_libversion(void);
+extern int sqlite3_libversion_number(void);
+extern int sqlite3_open_v2(const char *, sqlite3 **, int, const char *);
+extern int sqlite3_file_control(sqlite3 *, const char *, int, void *);
+extern int sqlite3_db_config(sqlite3 *, int, ...);
+extern int sqlite3_close_v2(sqlite3 *);
+extern int sqlite3_busy_timeout(sqlite3 *, int);
+extern int sqlite3_exec(sqlite3 *, const char *, int (*)(void *, int, char **, char **), void *, char **);
+extern void sqlite3_free(void *);
+extern int sqlite3_prepare_v2(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
+extern int sqlite3_step(sqlite3_stmt *);
+extern int sqlite3_reset(sqlite3_stmt *);
+extern int sqlite3_clear_bindings(sqlite3_stmt *);
+extern int sqlite3_finalize(sqlite3_stmt *);
+extern int sqlite3_bind_int64(sqlite3_stmt *, int, int64_t);
+extern int sqlite3_bind_text(sqlite3_stmt *, int, const char *, int, sqlite3_destructor_type);
+extern int sqlite3_bind_null(sqlite3_stmt *, int);
+extern int sqlite3_column_type(sqlite3_stmt *, int);
+extern int64_t sqlite3_column_int64(sqlite3_stmt *, int);
+extern const unsigned char *sqlite3_column_text(sqlite3_stmt *, int);
+extern int sqlite3_column_bytes(sqlite3_stmt *, int);
+extern const char *sqlite3_errmsg(sqlite3 *);
+extern int sqlite3_set_authorizer(sqlite3 *, sqlite3_auth_callback, void *);
+
+static const sqlite_api_t g_api = {
+    NULL,
+    1,
+    sqlite3_libversion,
+    sqlite3_libversion_number,
+    sqlite3_open_v2,
+    sqlite3_file_control,
+    sqlite3_db_config,
+    sqlite3_close_v2,
+    sqlite3_busy_timeout,
+    sqlite3_exec,
+    sqlite3_free,
+    sqlite3_prepare_v2,
+    sqlite3_step,
+    sqlite3_reset,
+    sqlite3_clear_bindings,
+    sqlite3_finalize,
+    sqlite3_bind_int64,
+    sqlite3_bind_text,
+    sqlite3_bind_null,
+    sqlite3_column_type,
+    sqlite3_column_int64,
+    sqlite3_column_text,
+    sqlite3_column_bytes,
+    sqlite3_errmsg,
+    sqlite3_set_authorizer,
+};
+
+static int ensure_api(void) {
+    return 1;
+}
+
+#endif /* YUKI_SQLITE_STATIC */
 
 static int32_t copy_cstr_out(const char *src, uint8_t *dst, size_t dst_cap) {
     if (src == NULL) {

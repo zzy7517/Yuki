@@ -4,43 +4,64 @@ namespace yuki_server
 // Unit Tests for `host_relay.blood` and `host_devbox.blood`
 // ============================================================================
 
-test "host_relay_parse_url accepts ws:// IPv4/IPv6/host and fails closed on wss:// TLS boundary" {
-    let u1 = host_relay_parse_url("ws://127.0.0.1:8799/")?
-    assert u1.host == "127.0.0.1"
-    assert u1.port == 8799u16
-    assert u1.path_prefix == ""
-    assert u1.origin == "ws://127.0.0.1:8799"
-    assert u1.host_header == "127.0.0.1:8799"
+test "host_relay_parse_url accepts ws:// and verified wss:// (or fails closed when TLS unavailable)" {
+    provide { TlsFfi } {
+        let u1 = host_relay_parse_url("ws://127.0.0.1:8799/")?
+        assert u1.host == "127.0.0.1"
+        assert u1.port == 8799u16
+        assert !u1.use_tls
+        assert u1.path_prefix == ""
+        assert u1.origin == "ws://127.0.0.1:8799"
+        assert u1.host_header == "127.0.0.1:8799"
+        host_relay_require_tls_if_needed(u1)?
 
-    let u2 = host_relay_parse_url("ws://[::1]:9000/prefix/")?
-    assert u2.host == "::1"
-    assert u2.port == 9000u16
-    assert u2.path_prefix == "/prefix"
-    assert u2.origin == "ws://[::1]:9000"
-    assert u2.host_header == "[::1]:9000"
+        let u2 = host_relay_parse_url("ws://[::1]:9000/prefix/")?
+        assert u2.host == "::1"
+        assert u2.port == 9000u16
+        assert !u2.use_tls
+        assert u2.path_prefix == "/prefix"
+        assert u2.origin == "ws://[::1]:9000"
+        assert u2.host_header == "[::1]:9000"
 
-    let u3 = host_relay_parse_url("http://localhost:80/ws")?
-    assert u3.host == "localhost"
-    assert u3.port == 80u16
-    assert u3.path_prefix == "/ws"
-    assert u3.origin == "ws://localhost"
+        let u3 = host_relay_parse_url("http://localhost:80/ws")?
+        assert u3.host == "localhost"
+        assert u3.port == 80u16
+        assert !u3.use_tls
+        assert u3.path_prefix == "/ws"
+        assert u3.origin == "ws://localhost"
 
-    // wss:// and https:// MUST fail closed with clear TLS boundary diagnostic.
-    let wss_err: str = match try host_relay_parse_url("wss://relay.example.com") {
-        .Ok(_) => "",
-        .Err(ServerError.InvalidArg { detail }) => detail,
-        .Err(_) => "",
+        // wss:// and https:// parse with use_tls=true; host_relay_require_tls_if_needed
+        // enforces OpenSSL 3 availability and NEVER downgrades wss:// to ws://.
+        let u4 = host_relay_parse_url("wss://relay.example.com")?
+        assert u4.host == "relay.example.com"
+        assert u4.port == 443u16
+        assert u4.use_tls
+        assert u4.origin == "wss://relay.example.com"
+        assert u4.host_header == "relay.example.com"
+
+        let u5 = host_relay_parse_url("https://relay.example.com:8443/r/")?
+        assert u5.host == "relay.example.com"
+        assert u5.port == 8443u16
+        assert u5.use_tls
+        assert u5.path_prefix == "/r"
+        assert u5.origin == "wss://relay.example.com:8443"
+        assert u5.host_header == "relay.example.com:8443"
+
+        if tls_is_available() {
+            host_relay_require_tls_if_needed(u4)?
+            host_relay_require_tls_if_needed(u5)?
+        } else {
+            assert (try host_relay_require_tls_if_needed(u4)) is .Err(ServerError.InvalidArg { .. })
+            assert (try host_relay_require_tls_if_needed(u5)) is .Err(ServerError.InvalidArg { .. })
+        }
+
+        // Userinfo, CRLF injection, fragments, and unknown schemes are rejected.
+        assert (try host_relay_parse_url("ws://user:secret@127.0.0.1:8799")) is .Err(_)
+        assert (try host_relay_parse_url("wss://user:secret@relay.example.com")) is .Err(_)
+        assert (try host_relay_parse_url("ws://127.0.0.1:8799/a\r\nX-Inject: 1")) is .Err(_)
+        assert (try host_relay_parse_url("ws://127.0.0.1:8799/#frag")) is .Err(_)
+        assert (try host_relay_parse_url("ftp://127.0.0.1:21")) is .Err(_)
     }
-    assert !wss_err.is_empty()
-
-    let https_rejected = (try host_relay_parse_url("https://relay.example.com")) is .Err(_)
-    assert https_rejected
-
-    // Userinfo, CRLF injection, fragments, and unknown schemes are rejected.
-    assert (try host_relay_parse_url("ws://user:secret@127.0.0.1:8799")) is .Err(_)
-    assert (try host_relay_parse_url("ws://127.0.0.1:8799/a\r\nX-Inject: 1")) is .Err(_)
-    assert (try host_relay_parse_url("ws://127.0.0.1:8799/#frag")) is .Err(_)
-    assert (try host_relay_parse_url("ftp://127.0.0.1:21")) is .Err(_)
 }
 
 test "RFC 6455 client handshake build and response verification" {
@@ -927,7 +948,7 @@ test "in-process host_devbox_serve respects stop_flag without opening Signals" {
 }
 
 test "in-process host_relay_run_bridge respects stop_flag without opening Signals and publishes RelayLiveSnapshot" {
-    provide { SqliteFfi, std.sys.Host } {
+    provide { SqliteFfi, TlsFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-rel-inproc")?
         defer tmp.close_quiet()
 

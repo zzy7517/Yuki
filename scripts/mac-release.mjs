@@ -137,8 +137,33 @@ function ensureOwnerWritable(filePath) {
 }
 
 /**
- * Re-sign `Yuki.app` from the inside out after embedding Node and `@yuki/host`,
- * preserving any entitlements `nsh package` attached to the outer app bundle.
+ * Resolve optional prebuilt Universal (`arm64` + `x86_64`) Blood server & SQLite
+ * artifacts from the environment for `Yuki.app/Contents/Resources/host/bin/`.
+ */
+export function resolveBloodUniversalInputs(env = process.env) {
+  const rawBin = env.YUKI_BLOOD_UNIVERSAL_BIN?.trim();
+  const rawSqlite = env.YUKI_BLOOD_UNIVERSAL_SQLITE?.trim();
+  const bloodServer = rawBin ? resolve(rawBin) : undefined;
+  const bloodSqlite = rawSqlite ? resolve(rawSqlite) : undefined;
+  if (bloodSqlite && !bloodServer) {
+    throw new Error(
+      "YUKI_BLOOD_UNIVERSAL_SQLITE requires YUKI_BLOOD_UNIVERSAL_BIN",
+    );
+  }
+  return { bloodServer, bloodSqlite };
+}
+
+/**
+ * Re-sign `Yuki.app` from the inside out after embedding Node, `@yuki/host`,
+ * and optional Universal Blood binaries (`host/bin/yuki-server`,
+ * `host/bin/libsqlite3.dylib`), preserving any entitlements `nsh package`
+ * attached to the outer app bundle.
+ *
+ * Security invariant (S5 §5.3): `NODE_RUNTIME_ENTITLEMENTS` (JIT / unsigned
+ * executable memory / disable-library-validation) is STRICTLY scoped to
+ * `host/node/{arm64,x64}/bin/node`. Native AOT `yuki-server` and
+ * `libsqlite3.dylib` are signed with Hardened Runtime (`--options runtime
+ * --timestamp`) and ZERO JIT or library-validation relaxation entitlements.
  */
 export function resignBundle({
   bundle,
@@ -149,6 +174,10 @@ export function resignBundle({
   const resources = join(bundle, "Contents", "Resources");
   const layout = hostLayout(resources);
   const nodeBinaries = new Set([layout.node("arm64"), layout.node("x64")]);
+  const zeroJitBloodBinaries = new Set([
+    layout.bloodServer,
+    layout.bloodSqlite,
+  ]);
   const embedded = findMachOBinaries(resources);
   if (embedded.length === 0) {
     throw new Error(`No embedded Mach-O binaries found under ${resources}`);
@@ -169,7 +198,7 @@ export function resignBundle({
     const args = ["--force"];
     if (identity) {
       args.push("--options", "runtime", "--timestamp");
-      if (nodeBinaries.has(binary)) {
+      if (nodeBinaries.has(binary) && !zeroJitBloodBinaries.has(binary)) {
         args.push("--entitlements", nodeEntitlementsPath);
       }
     }
@@ -273,12 +302,21 @@ async function main() {
       "arm64",
       "x86_64",
     );
+    const { bloodServer, bloodSqlite } = resolveBloodUniversalInputs();
+    const runArray = (cmd, args) => run(cmd, ...args);
     await embedDesktopHost({
       root,
       bundle,
       cacheDir: join(temp, "yuki-node-runtime"),
+      bloodServer,
+      bloodSqlite,
+      verifyUniversal: true,
+      exec: runArray,
     });
-    const layout = assertEmbedded(bundle);
+    const layout = assertEmbedded(bundle, {
+      verifyUniversal: true,
+      exec: runArray,
+    });
     resignBundle({ bundle, identity, entitlementsDir: dir });
     run("codesign", "--verify", "--deep", "--strict", bundle);
     checkHostEntry(layout.node(process.arch), layout.runtime, dir);

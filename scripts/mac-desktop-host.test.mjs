@@ -23,18 +23,23 @@ import {
   DARWIN_NODE,
   NODE_VERSION,
   REMOTE_BUNDLE_FILES,
+  UNIVERSAL_MACOS_ARCHES,
+  assertBloodRuntime,
   assertEmbedded,
+  assertEmbeddedBloodBinaries,
   assertEmbeddedRemote,
   assertUniversalRuntime,
-  assertBloodRuntime,
   buildEmbeddedRemote,
   checkHostEntry,
+  createUniversalBinary,
   deployHostArgs,
+  embedBloodBinaries,
   findMachOBinaries,
   hostLayout,
   isMachOHeader,
   launcherScript,
   verifyArchive,
+  verifyUniversalBinary,
 } from "./mac-desktop-host.mjs";
 
 const MACH_O_64_LE = Buffer.from("cffaedfe00000000", "hex");
@@ -82,6 +87,15 @@ test("places the launcher beside the nsh bundle and Node beside the host", () =>
   assert.equal(
     layout.remoteDist,
     "/App/Contents/Resources/host/apps/remote/dist",
+  );
+  assert.equal(layout.bin, "/App/Contents/Resources/host/bin");
+  assert.equal(
+    layout.bloodServer,
+    "/App/Contents/Resources/host/bin/yuki-server",
+  );
+  assert.equal(
+    layout.bloodSqlite,
+    "/App/Contents/Resources/host/bin/libsqlite3.dylib",
   );
 });
 
@@ -727,4 +741,212 @@ test("checks the embedded Wasm and both PTY prebuilds before signing", (t) => {
     writeFileSync(join(bin, "spawn-helper"), "helper", { mode: 0o755 });
   }
   assertBloodRuntime(dir);
+});
+
+test("bundles Universal yuki-server + libsqlite3.dylib into host/bin and verifies arm64 + x86_64 via lipo", async (t) => {
+  const { resolveBloodUniversalInputs } = await import("./mac-release.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "yuki-blood-universal-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const srcDir = join(dir, "src");
+  const bundle = join(dir, "Yuki.app");
+  const resources = join(bundle, "Contents", "Resources");
+  mkdirSync(srcDir, { recursive: true });
+
+  const arm64Slice = join(srcDir, "yuki-server-arm64");
+  const x64Slice = join(srcDir, "yuki-server-x64");
+  const universalServer = join(srcDir, "yuki-server");
+  const universalSqlite = join(srcDir, "libsqlite3.dylib");
+  const notMachO = join(srcDir, "not-macho.txt");
+  writeFileSync(arm64Slice, MACH_O_64_LE);
+  writeFileSync(x64Slice, MACH_O_64_LE);
+  writeFileSync(universalSqlite, MACH_O_FAT);
+  writeFileSync(notMachO, "#!/bin/sh\n");
+
+  const lipoCalls = [];
+  const fakeLipo = (cmd, args) => {
+    lipoCalls.push({ cmd, args });
+    if (args[0] === "-create") {
+      const outIdx = args.indexOf("-output");
+      writeFileSync(args[outIdx + 1], MACH_O_FAT);
+    }
+  };
+
+  createUniversalBinary([arm64Slice, x64Slice], universalServer, {
+    exec: fakeLipo,
+  });
+  assert.equal(lipoCalls.length, 2);
+  assert.deepEqual(lipoCalls[0], {
+    cmd: "lipo",
+    args: ["-create", arm64Slice, x64Slice, "-output", universalServer],
+  });
+  assert.deepEqual(lipoCalls[1], {
+    cmd: "lipo",
+    args: [universalServer, "-verify_arch", ...UNIVERSAL_MACOS_ARCHES],
+  });
+
+  // Rejects non-Mach-O or missing binary before calling lipo.
+  assert.throws(
+    () => verifyUniversalBinary(notMachO, { exec: fakeLipo }),
+    /not a valid Mach-O/u,
+  );
+  assert.throws(
+    () =>
+      embedBloodBinaries({
+        resources,
+        bloodSqlite: universalSqlite,
+        exec: fakeLipo,
+      }),
+    /without yuki-server/u,
+  );
+
+  // Bundles both Universal yuki-server and libsqlite3.dylib into host/bin.
+  lipoCalls.length = 0;
+  const embedded = embedBloodBinaries({
+    resources,
+    bloodServer: universalServer,
+    bloodSqlite: universalSqlite,
+    verifyUniversal: true,
+    exec: fakeLipo,
+  });
+  const layout = hostLayout(resources);
+  assert.equal(embedded.bundled, true);
+  assert.equal(embedded.bloodServer, layout.bloodServer);
+  assert.equal(embedded.bloodSqlite, layout.bloodSqlite);
+  assert.deepEqual(
+    lipoCalls.map((c) => c.args),
+    [
+      [universalServer, "-verify_arch", "arm64", "x86_64"],
+      [universalSqlite, "-verify_arch", "arm64", "x86_64"],
+    ],
+  );
+
+  // Validation passes with verifyUniversal and rejects orphan libsqlite3.dylib.
+  lipoCalls.length = 0;
+  const checked = assertEmbeddedBloodBinaries(bundle, {
+    requireBlood: true,
+    verifyUniversal: true,
+    exec: fakeLipo,
+  });
+  assert.equal(checked.bundled, true);
+  assert.deepEqual(
+    lipoCalls.map((c) => c.args),
+    [
+      [layout.bloodServer, "-verify_arch", "arm64", "x86_64"],
+      [layout.bloodSqlite, "-verify_arch", "arm64", "x86_64"],
+    ],
+  );
+
+  rmSync(layout.bloodServer);
+  assert.throws(
+    () => assertEmbeddedBloodBinaries(bundle),
+    /without.*yuki-server/u,
+  );
+  rmSync(layout.bloodSqlite);
+  assert.equal(assertEmbeddedBloodBinaries(bundle).bundled, false);
+  assert.throws(
+    () => assertEmbeddedBloodBinaries(bundle, { requireBlood: true }),
+    /missing.*yuki-server/u,
+  );
+
+  // resolveBloodUniversalInputs enforces pairing & resolves paths.
+  assert.deepEqual(resolveBloodUniversalInputs({}), {
+    bloodServer: undefined,
+    bloodSqlite: undefined,
+  });
+  assert.throws(
+    () =>
+      resolveBloodUniversalInputs({
+        YUKI_BLOOD_UNIVERSAL_SQLITE: universalSqlite,
+      }),
+    /requires YUKI_BLOOD_UNIVERSAL_BIN/u,
+  );
+  assert.deepEqual(
+    resolveBloodUniversalInputs({
+      YUKI_BLOOD_UNIVERSAL_BIN: universalServer,
+      YUKI_BLOOD_UNIVERSAL_SQLITE: universalSqlite,
+    }),
+    {
+      bloodServer: resolve(universalServer),
+      bloodSqlite: resolve(universalSqlite),
+    },
+  );
+});
+
+test("resignBundle signs yuki-server and libsqlite3.dylib with Hardened Runtime and ZERO JIT entitlements while keeping Node rollback runtime entitlements isolated", async (t) => {
+  const { NODE_RUNTIME_ENTITLEMENTS, resignBundle } = await import(
+    "./mac-release.mjs"
+  );
+  const dir = mkdtempSync(join(tmpdir(), "yuki-resign-blood-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const bundle = join(dir, "Yuki.app");
+  const resources = join(bundle, "Contents", "Resources");
+  const entDir = join(dir, "entitlements");
+  mkdirSync(entDir, { recursive: true });
+
+  const layout = hostLayout(resources);
+  for (const [file, bytes] of [
+    [layout.node("arm64"), MACH_O_64_LE],
+    [layout.node("x64"), MACH_O_64_LE],
+    [layout.bloodServer, MACH_O_FAT],
+    [layout.bloodSqlite, MACH_O_FAT],
+  ]) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, bytes, { mode: 0o555 });
+  }
+
+  const calls = [];
+  const fakeExec = (cmd, ...args) => {
+    calls.push({ cmd, args });
+  };
+  const devId = "Developer ID Application: Yuki Test (TEAM123456)";
+  resignBundle({
+    bundle,
+    identity: devId,
+    entitlementsDir: entDir,
+    exec: fakeExec,
+  });
+
+  // 4 embedded Mach-O binaries + 1 outer Yuki.app bundle = 5 codesign invocations,
+  // with outer bundle signed LAST (inside-out signing).
+  assert.equal(calls.length, 5);
+  assert.equal(calls.at(-1).args.at(-1), bundle);
+
+  const byTarget = new Map(calls.map((c) => [c.args.at(-1), c.args]));
+
+  // Both embedded Node 24 binaries retain NODE_RUNTIME_ENTITLEMENTS for rollback / worker use.
+  for (const arch of ["arm64", "x64"]) {
+    const nodeArgs = byTarget.get(layout.node(arch));
+    assert.ok(nodeArgs, `expected codesign for node ${arch}`);
+    assert.ok(nodeArgs.includes("--options") && nodeArgs.includes("runtime"));
+    assert.ok(nodeArgs.includes("--timestamp"));
+    const entIdx = nodeArgs.indexOf("--entitlements");
+    assert.notEqual(entIdx, -1, `node ${arch} must keep Node entitlements`);
+    const plist = readFileSync(nodeArgs[entIdx + 1], "utf8");
+    assert.equal(plist, NODE_RUNTIME_ENTITLEMENTS);
+  }
+
+  // Native Blood yuki-server and libsqlite3.dylib MUST have Hardened Runtime + timestamp
+  // and ZERO entitlements (no allow-jit, no allow-unsigned-executable-memory, no disable-library-validation)!
+  for (const bloodTarget of [layout.bloodServer, layout.bloodSqlite]) {
+    const bloodArgs = byTarget.get(bloodTarget);
+    assert.ok(bloodArgs, `expected codesign for ${bloodTarget}`);
+    assert.deepEqual(bloodArgs, [
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--sign",
+      devId,
+      bloodTarget,
+    ]);
+    assert.equal(
+      bloodArgs.includes("--entitlements"),
+      false,
+      `${bloodTarget} must NOT receive JIT or disable-library-validation entitlements`,
+    );
+  }
 });
