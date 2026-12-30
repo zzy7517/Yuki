@@ -181,6 +181,8 @@ test "W3A-3 M-008 dual-gen detached broker drain, expectedLaunch reject, ring re
             .Err(msg) => { assert false; let _ = msg; return },
         }
         assert conn1.fingerprint == "fp-cur"
+        // Fix #1: non-session.record RPC/handshake frames must NEVER advance `ack_count`.
+        assert conn1.ack_count == 0u32
         host_broker_detach(move conn1)
 
         // Reconnect proves detach did NOT kill the detached broker!
@@ -188,10 +190,11 @@ test "W3A-3 M-008 dual-gen detached broker drain, expectedLaunch reject, ring re
             .Ok(c) => move c,
             .Err(msg) => { assert false; let _ = msg; return },
         }
-        // Verify `session.attach` rejects unknown session cleanly.
+        // Verify `session.attach` rejects unknown session cleanly, still without advancing `ack_count`.
         let replay: Vec<DriverEvent> = []
         let att_err = host_broker_session_attach(mut conn2, "nonexistent-sid", -1i64, "h1", "claude", .None, false, mut replay)
         assert att_err is .Err(_)
+        assert conn2.ack_count == 0u32
 
         // Cleanly stop `fp-cur` so zero detached processes leak out of the test.
         let stop_res = host_broker_daemon_stop_if_idle(mut conn2)
@@ -695,5 +698,111 @@ done
         // The ephemeral `purpose='naming'` session must be retired immediately after oneshot completes.
         assert db.query_i64("SELECT COUNT(*) FROM session WHERE purpose='naming' AND retired=1;")? == 1i64
         assert db.query_i64("SELECT COUNT(*) FROM session WHERE purpose='naming' AND retired=0;")? == 0i64
+    }
+}
+
+test "W3A-3 #967 regressions: conv mark_told, codex delta reconcile, Antigravity live tool input, multi-step usage, replay turn filter" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a3-967-reg")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a3_seed_db(db)?
+
+        // Regression #2: `host_session_mark_conv_told` advances session_seen & participant.last_seq to conversation.last_seq.
+        db.exec("UPDATE conversation SET last_seq = 42 WHERE id = 'conv-a';")?
+        host_session_mark_conv_told(db, "sess-c1", "conv-a")
+        assert host_db_session_seen_get(db, "sess-c1", "conv-a")? == 42i64
+        assert db.query_i64("SELECT last_seq FROM participant WHERE conversation_id='conv-a' AND agent_id='ag-claude';")? == 42i64
+
+        // Regression #3: Codex cumulative reconciliation inserts ONLY positive deltas and never double-counts across timestamps.
+        let tot1 = SessionTokenTotals { input: 500i64, output: 120i64, cache_read: .Some(100i64), cache_write: .Some(20i64), reasoning: .Some(15i64) }
+        assert host_session_reconcile_codex_totals(db, "sess-x1", "nat-x1", tot1, 1000i64)? == 1u64
+        // Re-running with identical cumulative totals at a later timestamp MUST insert 0 rows!
+        assert host_session_reconcile_codex_totals(db, "sess-x1", "nat-x1", tot1, 2000i64)? == 0u64
+        // Advancing cumulative totals inserts ONLY the positive delta (250/50/60/10/5).
+        let tot2 = SessionTokenTotals { input: 750i64, output: 170i64, cache_read: .Some(160i64), cache_write: .Some(30i64), reasoning: .Some(20i64) }
+        assert host_session_reconcile_codex_totals(db, "sess-x1", "nat-x1", tot2, 3000i64)? == 1u64
+        assert db.query_i64("SELECT SUM(input) FROM usage WHERE session_id='sess-x1';")? == 750i64
+        assert db.query_i64("SELECT SUM(output) FROM usage WHERE session_id='sess-x1';")? == 170i64
+        assert db.query_i64("SELECT SUM(cache_read) FROM usage WHERE session_id='sess-x1';")? == 160i64
+        assert db.query_i64("SELECT SUM(cache_write) FROM usage WHERE session_id='sess-x1';")? == 30i64
+
+        // Regression #4: Live `SessionEngine.on_driver_event` preserves `raw_input` on `.ToolCallFinished` for Antigravity children.
+        let ag_eng = w3a3_make_engine("sess-ag", "nat-ag", "antigravity", 1000i64)
+        let _ = ag_eng.begin_turn(.Some("t-ag"), .Some("Spawn and kill child"), 1000i64)
+        let _ = ag_eng.on_driver_event(DriverEvent {
+            session_id: "sess-ag", native_id: "nat-ag", seq: 1u64, received_at_ms: 1010u64,
+            payload: .ToolCallStarted {
+                call_id: "call-spawn", name: "invoke_subagent",
+                raw_input: "{\"Role\":\"reviewer\",\"Model\":\"gemini-2.5-pro\"}",
+            },
+        }, 1010i64)
+        let (_, dirty1, _, _) = ag_eng.on_driver_event(DriverEvent {
+            session_id: "sess-ag", native_id: "nat-ag", seq: 2u64, received_at_ms: 1020u64,
+            payload: .ToolCallFinished {
+                call_id: "call-spawn", result: "{\"conversationId\":\"ag-child-99\"}", is_error: false,
+            },
+        }, 1020i64)
+        assert dirty1
+        assert ag_eng.children.active_count() == 1u64
+        let rows_ag = ag_eng.children.export_persist_rows()
+        assert rows_ag.len() == 1u64
+        assert rows_ag[0].name == "reviewer"
+        assert rows_ag[0].model == .Some("gemini-2.5-pro")
+
+        let _ = ag_eng.on_driver_event(DriverEvent {
+            session_id: "sess-ag", native_id: "nat-ag", seq: 3u64, received_at_ms: 1030u64,
+            payload: .ToolCallStarted {
+                call_id: "call-kill", name: "manage_subagents",
+                raw_input: "{\"Action\":\"kill\",\"ConversationIds\":[\"ag-child-99\"]}",
+            },
+        }, 1030i64)
+        let (_, dirty2, _, _) = ag_eng.on_driver_event(DriverEvent {
+            session_id: "sess-ag", native_id: "nat-ag", seq: 4u64, received_at_ms: 1040u64,
+            payload: .ToolCallFinished { call_id: "call-kill", result: "{}", is_error: false },
+        }, 1040i64)
+        assert dirty2
+        assert ag_eng.children.active_count() == 0u64
+
+        // Regression #5: Multi-step `UsageReported` inside one turn accumulates step 1 + step 2 accurately
+        // even when step 2 < step 1!
+        let u_eng = w3a3_make_engine("sess-c1", "nat-c1", "claude", 2000i64)
+        let _ = u_eng.begin_turn(.Some("t-multi"), .Some("Two steps"), 2000i64)
+        let _ = u_eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 1u64, received_at_ms: 2010u64,
+            payload: .UsageReported { input: 100i64, output: 40i64, cache_read: .Some(200i64), cache_write: .None },
+        }, 2010i64)
+        let _ = u_eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 2u64, received_at_ms: 2020u64,
+            payload: .UsageReported { input: 80i64, output: 30i64, cache_read: .Some(150i64), cache_write: .None },
+        }, 2020i64)
+        let .Some(ubatch) = u_eng.finish_turn(SessionRunEnd.completed(), 2030i64) else { assert false; return }
+        assert ubatch.usage_deltas.len() == 2u64
+        let sum_in: i64 = 0i64
+        let sum_out: i64 = 0i64
+        let sum_cr: i64 = 0i64
+        for d in ubatch.usage_deltas {
+            sum_in += d.usage.input
+            sum_out += d.usage.output
+            sum_cr += d.usage.cache_read
+        }
+        assert sum_in == 180i64
+        assert sum_out == 70i64
+        assert sum_cr == 350i64
+        assert sum_in + sum_cr == 530i64
+
+        // Regression #6: `host_broker_filter_replay_for_turn` slices strictly from matching `.TurnStarted`.
+        let raw_replay: Vec<DriverEvent> = [
+            DriverEvent { session_id: "s1", native_id: "n1", seq: 1u64, received_at_ms: 1u64, payload: .TurnStarted { turn_id: "t-old" } },
+            DriverEvent { session_id: "s1", native_id: "n1", seq: 2u64, received_at_ms: 2u64, payload: .TextDelta { text: "old text" } },
+            DriverEvent { session_id: "s1", native_id: "n1", seq: 3u64, received_at_ms: 3u64, payload: .TurnEnded { turn_id: "t-old", status: "completed", error: .None } },
+            DriverEvent { session_id: "s1", native_id: "n1", seq: 4u64, received_at_ms: 4u64, payload: .TurnStarted { turn_id: "t-cur" } },
+            DriverEvent { session_id: "s1", native_id: "n1", seq: 5u64, received_at_ms: 5u64, payload: .TextDelta { text: "cur text" } },
+        ]
+        let filtered = host_broker_filter_replay_for_turn(move raw_replay, "t-cur")
+        assert filtered.len() == 2u64
+        assert filtered[0].seq == 4u64
+        assert filtered[1].seq == 5u64
     }
 }

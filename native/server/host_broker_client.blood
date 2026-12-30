@@ -518,7 +518,6 @@ pub fn host_broker_rpc_call(
                     if frame.kind != FRAME_TYPE_REGULAR && frame.kind != FRAME_TYPE_HANDSHAKE {
                         continue
                     }
-                    conn.ack_count += 1u32
                     let cur = std.json.Cursor.new(frame.payload.view_of())
                     let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else { continue }
                     if acp_json_opt_str(doc, "method") is .Some(nmethod) && !nmethod.is_empty() {
@@ -580,7 +579,7 @@ pub fn host_broker_poll_events(
             .Err(_) => { conn.closed = true; break },
         }
     }
-    let recvd_regular: u64 = 0u64
+    let prev_ack = conn.ack_count
     loop {
         let dec = match try decode_wire_frame(conn.inbox, WIRE_MAX_PAYLOAD_BYTES) {
             .Ok(d) => move d,
@@ -596,8 +595,6 @@ pub fn host_broker_poll_events(
                     continue
                 }
                 if frame.kind != FRAME_TYPE_REGULAR { continue }
-                conn.ack_count += 1u32
-                recvd_regular += 1u64
                 let cur = std.json.Cursor.new(frame.payload.view_of())
                 let .Some(doc) = (try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }) else { continue }
                 if acp_json_opt_str(doc, "method") is .Some(nmethod) && !nmethod.is_empty() {
@@ -608,7 +605,7 @@ pub fn host_broker_poll_events(
             },
         }
     }
-    if recvd_regular > 0u64 && !conn.closed {
+    if conn.ack_count > prev_ack && !conn.closed {
         let empty = std.bytes.Bytes.new()
         let _ = broker_cli_send_frame(mut conn, FRAME_TYPE_KEEPALIVE, empty.view_of())
     }
@@ -1339,8 +1336,9 @@ pub fn host_broker_reattach_local_dispatches(
             inline_instructions: .None, is_draining_gen: gen_fp != rt.local_broker.fingerprint,
         }
         if !replay_evs.is_empty() {
+            let filtered_evs = host_broker_filter_replay_for_turn(move replay_evs, rec.run_ref.turn_id)
             api_process_driver_events(
-                db, mut live, .Some(fence), rt.writer_epoch, move replay_evs, now_ms,
+                db, mut live, .Some(fence), rt.writer_epoch, move filtered_evs, now_ms,
                 mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
             )
         }
@@ -1348,4 +1346,25 @@ pub fn host_broker_reattach_local_dispatches(
         attached_count += 1u64
     }
     attached_count
+}
+
+/// Filters replayed `BrokerRing` events so earlier turns before `target_tid`'s `.TurnStarted`
+/// never bleed into the recovered turn when `from_seq` resets to `-1`.
+pub fn host_broker_filter_replay_for_turn(
+    move replay_evs: Vec<DriverEvent>,
+    target_tid: str,
+) -> Vec<DriverEvent> {
+    let start_idx: u64 = 0u64
+    for ei in 0..replay_evs.len() {
+        if replay_evs[ei].payload is .TurnStarted { turn_id } && turn_id == target_tid {
+            start_idx = ei
+        }
+    }
+    let out: Vec<DriverEvent> = []
+    let idx: u64 = 0u64
+    for ev in move replay_evs {
+        if idx >= start_idx { out.push(move ev) }
+        idx += 1u64
+    }
+    out
 }

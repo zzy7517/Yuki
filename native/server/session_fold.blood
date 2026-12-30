@@ -363,6 +363,7 @@ priv struct FoldOpenMessage {
 priv struct FoldPendingCall {
     raw_name: str
     name: str
+    input_json: str
     children: Vec<SessionChildFoldStep>
 }
 
@@ -926,12 +927,13 @@ priv fn Fold.call_started(mut f: Fold, call_id: str, tool: str, input: Option<st
     msg.content.push(.ToolCall {
         id: call_id.clone(),
         name: norm_name.clone(),
-        arguments_json: norm_args,
+        arguments_json: norm_args.clone(),
     })
     f.open = .Some(FoldOpenMessage { open_id: om.open_id, message: move msg, native_id: om.native_id })
     f.pending_calls.insert(call_id.clone(), FoldPendingCall {
         raw_name: tool.clone(),
         name: norm_name,
+        input_json: norm_args,
         children: [],
     })
 }
@@ -951,12 +953,13 @@ priv fn Fold.call_input(mut f: Fold, call_id: str, input: str) {
             msg.content[i] = .ToolCall {
                 id: call_id.clone(),
                 name: norm_name.clone(),
-                arguments_json: norm_args,
+                arguments_json: norm_args.clone(),
             }
             if f.pending_calls.remove(call_id) is .Some(pc) {
                 f.pending_calls.insert(call_id.clone(), FoldPendingCall {
                     raw_name: pc.raw_name,
                     name: norm_name,
+                    input_json: norm_args,
                     children: pc.children,
                 })
             }
@@ -1124,6 +1127,7 @@ priv fn Fold.see_child_step(mut f: Fold, event: SessionEvent) {
     f.pending_calls.insert(parent_call_id, FoldPendingCall {
         raw_name: pc.raw_name,
         name: pc.name,
+        input_json: pc.input_json,
         children: move steps,
     })
 }
@@ -1548,12 +1552,14 @@ pub fn Fold.on_disconnect_unacked(mut f: Fold) {
     }
 }
 
-pub fn Fold.pending_call_name(f: Fold, call_id: str) -> Option<str> {
+pub fn Fold.pending_call_info(f: Fold, call_id: str) -> Option<(str, str)> {
     match f.pending_calls.get_view(call_id) {
-        .Some(c) => .Some(c.name.clone()),
+        .Some(c) => .Some((c.name.clone(), c.input_json.clone())),
         .None => .None,
     }
 }
+
+pub fn Fold.live_charged_root(f: Fold) -> Option<SessionTokenTotals> { f.charged_root }
 
 pub fn Fold.push_assistant_image(mut f: Fold, mime_type: str, data: str, at_ms: i64) {
     let cur = std.mem.take(mut f.open)
@@ -1578,10 +1584,7 @@ pub fn Fold.push_assistant_image(mut f: Fold, mime_type: str, data: str, at_ms: 
     f.open = .Some(move open_msg)
 }
 
-// ============================================================================
 // Canonical SQLite Serialization Helpers (`sessions/store.ts` & `counters.ts`)
-// ============================================================================
-
 priv fn fold_write_token_totals_json(mut w: std.json.Writer, t: SessionTokenTotals) {
     w.begin_object()
     w.field_i64("input", t.input)

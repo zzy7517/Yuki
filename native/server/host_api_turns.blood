@@ -40,9 +40,6 @@ priv fn api_flush_commit(
     let commit_err_opt: Option<str> = .None
     match outcome {
         .Ok(.StaleFence { .. }) => {
-            if sess.conversation_id is .Some(scid) && entry_seq > 0 {
-                if (try host_db_session_mark_told(db, sess.session_id, scid, entry_seq)) is .Err(_) { () }
-            }
             sess.pending_commit = .None
             sess.pending_dispatch_key = .None
             sess.pending_fence = .None
@@ -66,6 +63,7 @@ priv fn api_flush_commit(
             entry_seq = cr.entry_seq
             remote_seq = cr.remote_seq
             usage_seq = cr.usage_seq
+            if sess.conversation_id is .Some(scid) { host_session_mark_conv_told(db, sess.session_id, scid) }
             let b_ack = std.mem.replace(mut sess.backend, .Closed)
             match move b_ack {
                 .Broker { conn, gen_fp, native_id, capabilities } => {

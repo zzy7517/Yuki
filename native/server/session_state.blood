@@ -1297,13 +1297,13 @@ pub fn SessionEngine.on_driver_event(
             (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
         },
         .ToolCallFinished { call_id, result, is_error } => {
-            let tname = match eng.fold {
-                .Some(f) => f.pending_call_name(call_id) ?? "",
-                .None => "",
+            let (tname, tinput) = match eng.fold {
+                .Some(f) => f.pending_call_info(call_id) ?? ("", "{}"),
+                .None => ("", "{}"),
             }
             if !tname.is_empty() && eng.children.observe_acp_tool(AcpToolObserveEvent {
                 root_session_id: root_nid.clone(), tool_name: tname, call_id: call_id.clone(),
-                raw_input: "{}", raw_output: result.clone(), is_finished: true, is_error, seq, at_ms,
+                raw_input: tinput, raw_output: result.clone(), is_finished: true, is_error, seq, at_ms,
             }) {
                 children_dirty = true
             }
@@ -1342,9 +1342,16 @@ pub fn SessionEngine.on_driver_event(
         .UsageReported { input, output, cache_read, cache_write } => {
             let cr = cache_read ?? 0i64
             let cw = cache_write ?? 0i64
-            let prev_root: Option<SessionTokenTotals> = match eng.charged_baseline {
-                .Some(b) => b.root,
+            let live_root: Option<SessionTokenTotals> = match eng.fold {
+                .Some(f) => f.live_charged_root(),
                 .None => .None,
+            }
+            let prev_root: Option<SessionTokenTotals> = match live_root {
+                .Some(r) => .Some(r),
+                .None => match eng.charged_baseline {
+                    .Some(b) => b.root,
+                    .None => .None,
+                },
             }
             let base_in = match prev_root { .Some(r) => r.input, .None => 0i64 }
             let base_out = match prev_root { .Some(r) => r.output, .None => 0i64 }

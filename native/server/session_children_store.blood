@@ -1231,8 +1231,96 @@ pub fn host_session_hydrate_context_from_db(
     }
 }
 
+/// Advances `session_seen` and `participant.last_seq` to the conversation's current `last_seq`
+/// after a chat turn commits cleanly.
+pub fn host_session_mark_conv_told(
+    db: SqliteDb,
+    session_id: str,
+    conversation_id: str,
+) needs { SqliteFfi } {
+    let conv_seq = match try host_sql_query_opt_i64_1(
+        db, "SELECT last_seq FROM conversation WHERE id = ?1 LIMIT 1;", conversation_id,
+    ) {
+        .Ok(.Some(s)) if s > 0i64 => s,
+        _ => return,
+    }
+    if (try host_db_session_mark_told(db, session_id, conversation_id, conv_seq)) is .Err(_) { () }
+}
+
+/// Reconciles cumulative Codex native usage totals against already-persisted `usage` rows for
+/// `(session_id, native_id)`, inserting ONLY the positive delta with a deterministic watermark key
+/// so repeated calls never double-count or over-bill.
+pub fn host_session_reconcile_codex_totals(
+    db: SqliteDb,
+    session_id: str,
+    native_id: str,
+    totals: SessionTokenTotals,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let .Some(srow) = host_db_get_session(db, session_id)? else { return 0u64 }
+    let prev_in: i64 = 0i64
+    let prev_out: i64 = 0i64
+    let prev_cr: i64 = 0i64
+    let prev_cw: i64 = 0i64
+    let prev_r: i64 = 0i64
+    {
+        let q = db.prepare(
+            "SELECT COALESCE(SUM(input),0), COALESCE(SUM(output),0),
+                    COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
+                    COALESCE(SUM(COALESCE(reasoning,0)),0)
+             FROM usage WHERE session_id = ?1 AND native_root = ?2;",
+        )?
+        defer q.finalize_quiet()
+        q.bind_text(1, session_id)?
+        q.bind_text(2, native_id)?
+        if q.step()? is .Row {
+            prev_in = q.column_i64(0)
+            prev_out = q.column_i64(1)
+            prev_cr = q.column_i64(2)
+            prev_cw = q.column_i64(3)
+            prev_r = q.column_i64(4)
+        }
+    }
+    let cr_tot = totals.cache_read ?? 0i64
+    let cw_tot = totals.cache_write ?? 0i64
+    let r_tot = totals.reasoning ?? 0i64
+    let d_in = if totals.input > prev_in { totals.input - prev_in } else { 0i64 }
+    let d_out = if totals.output > prev_out { totals.output - prev_out } else { 0i64 }
+    let d_cr = if cr_tot > prev_cr { cr_tot - prev_cr } else { 0i64 }
+    let d_cw = if cw_tot > prev_cw { cw_tot - prev_cw } else { 0i64 }
+    let d_r = if r_tot > prev_r { r_tot - prev_r } else { 0i64 }
+    if d_in == 0i64 && d_out == 0i64 && d_cr == 0i64 && d_cw == 0i64 && d_r == 0i64 {
+        return 0u64
+    }
+    let wm_key = "codex-native:$native_id:${totals.input}:${totals.output}:$cr_tot:$cw_tot:$r_tot"
+    let deltas: Vec<SessionUsageDelta> = [SessionUsageDelta {
+        idempotency_key: wm_key.clone(),
+        turn_id: wm_key,
+        seq: 0i64,
+        index: 0u64,
+        model: srow.model.clone() ?? "codex",
+        provider_cost: .None,
+        usage: SessionUsageCounts {
+            input: d_in,
+            output: d_out,
+            cache_read: d_cr,
+            cache_write: d_cw,
+            reasoning: if totals.reasoning.is_some() { .Some(d_r) } else { .None },
+            total_tokens: d_in + d_out,
+        },
+        cache_reported: totals.cache_read.is_some() || totals.cache_write.is_some(),
+        cache_write_1h: .None,
+        aggregate: false,
+        thread: "root",
+        parent: .None,
+        span_id: .None,
+        at_ms: now_ms,
+    }]
+    host_db_reconcile_codex_usage(db, srow, .None, deltas, now_ms)?
+}
+
 /// Reconciles Codex `session.nativeUsage` from a detached broker into `session.native_session_file`
-/// and `session.charged_usage` (`accounting.ts`).
+/// and `usage` (`accounting.ts`).
 pub fn host_session_reconcile_codex_broker(
     db: SqliteDb,
     mut conn: HostBrokerConnection,
@@ -1248,31 +1336,6 @@ pub fn host_session_reconcile_codex_broker(
         if (try host_db_save_native_file(db, session_id, native_id, fpath, now_ms)) is .Err(_) { () }
     }
     if totals_opt is .Some(totals) {
-        if (try host_db_get_session(db, session_id)) is .Ok(.Some(srow)) {
-            let deltas: Vec<SessionUsageDelta> = [SessionUsageDelta {
-                idempotency_key: "codex-native:$native_id:$now_ms",
-                turn_id: "codex-native-$now_ms",
-                seq: 0i64,
-                index: 0u64,
-                model: srow.model.clone() ?? "codex",
-                provider_cost: .None,
-                usage: SessionUsageCounts {
-                    input: totals.input,
-                    output: totals.output,
-                    cache_read: totals.cache_read ?? 0i64,
-                    cache_write: totals.cache_write ?? 0i64,
-                    reasoning: totals.reasoning,
-                    total_tokens: totals.input + totals.output,
-                },
-                cache_reported: totals.cache_read.is_some() || totals.cache_write.is_some(),
-                cache_write_1h: .None,
-                aggregate: false,
-                thread: "root",
-                parent: .None,
-                span_id: .None,
-                at_ms: now_ms,
-            }]
-            if (try host_db_reconcile_codex_usage(db, srow, .None, deltas, now_ms)) is .Err(_) { () }
-        }
+        if (try host_session_reconcile_codex_totals(db, session_id, native_id, totals, now_ms)) is .Err(_) { () }
     }
 }
