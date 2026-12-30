@@ -583,14 +583,17 @@ pub fn domain_channels_deliver(
     match ch_platform_send(state.endpoints, ch.platform, ch.token, outbound) {
         .Ok(()) => {
             let rec_res: Result<bool, str> = try {
-                let _ = domain_channels_claim_outbound_tx(db, ch.id, cid, reply_id, now_ms)?
-                if expected_files != actual_files {
-                    ch_set_reply_error_tx(db, ch.id, .Some("Some attachments could not be sent"), now_ms)?
-                }
-                if ch_count_unclaimed_done_replies(db, ch.id)? == 0i64 {
-                    let _ = domain_channels_reconcile_outbound_tx(db, ch.id, now_ms)?
-                }
-                .Ok(true)
+                let recorded = db.with_transaction() {
+                    let _ = domain_channels_claim_outbound_tx(db, ch.id, cid, reply_id, now_ms)?
+                    if expected_files != actual_files {
+                        ch_set_reply_error_tx(db, ch.id, .Some("Some attachments could not be sent"), now_ms)?
+                    }
+                    if ch_count_unclaimed_done_replies(db, ch.id)? == 0i64 {
+                        let _ = domain_channels_reconcile_outbound_tx(db, ch.id, now_ms)?
+                    }
+                    true
+                }?
+                .Ok(recorded)
             } catch { err => .Err(err.format()) }
             let _ = state.delivery_retry_after.remove(reply_id)
             ch_mark_dirty(mut out_dirty, "channels")
@@ -608,7 +611,8 @@ pub fn domain_channels_deliver(
 
 /// Processes one inbound message from any platform connector (`service.ts::#accept`):
 /// 2-tuple fingerprint dedup, pairing capture (`pairing: bool`), auto-`createDirect`,
-/// inbound attachment bridge (`domain_attachments_save`), and ADR-0004 bounce-back.
+/// inbound attachment bridge (`domain_attachments_save`), ADR-0004 bounce-back, and
+/// appends newly queued `reply_id`s to `out_reply_ids` so `rt.pending_replies` wakes the agent.
 pub fn domain_channels_accept_inbound(
     db: SqliteDb,
     mut state: ChannelRuntimeState,
@@ -618,6 +622,7 @@ pub fn domain_channels_accept_inbound(
     now_ms: i64,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
+    mut out_reply_ids: Vec<str>,
 ) -> Result<(), str> needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let ch = match try ch_db_get(db, channel_id) {
         .Ok(.Some(c)) => c,
@@ -820,7 +825,8 @@ pub fn domain_channels_accept_inbound(
 
     match outcome {
         .AlreadyExists => (),
-        .Inserted { .. } => {
+        .Inserted { reply_id } => {
+            out_reply_ids.push(reply_id)
             ch_mark_dirty(mut out_dirty, "channels")
             ch_mark_dirty(mut out_dirty, "conversations.$target_cid")
             out_events.push(HostWireOutboundEvent {
@@ -911,7 +917,8 @@ priv fn ch_verify_and_mark_connected(
 }
 
 /// Non-blocking tick advancing all 4 external channel connectors, backoff retries,
-/// inbound message ingestion, and outbound turn hooks (`working`/`deliver`/`done`).
+/// inbound message ingestion (returning newly queued `reply_id`s in `out_reply_ids`),
+/// and outbound turn hooks (`working`/`deliver`/`done`).
 pub fn domain_channels_poll(
     db: SqliteDb,
     mut state: ChannelRuntimeState,
@@ -919,6 +926,7 @@ pub fn domain_channels_poll(
     now_ms: i64,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
+    mut out_reply_ids: Vec<str>,
 ) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let rows = match try ch_db_list(db) {
         .Ok(r) => r,
@@ -1101,7 +1109,7 @@ pub fn domain_channels_poll(
         let target_unavail = for m_i in 0..msgs.len() {
             let msg = msgs[m_i]
             let mcur = msg.cursor.clone()
-            match domain_channels_accept_inbound(db, mut state, data_dir, cid, msg, now_ms, mut out_events, mut out_dirty) {
+            match domain_channels_accept_inbound(db, mut state, data_dir, cid, msg, now_ms, mut out_events, mut out_dirty, mut out_reply_ids) {
                 .Ok(()) => {
                     if !mcur.is_empty() { let _ = ch_set_cursor_quiet(db, cid, mcur, now_ms) }
                 },

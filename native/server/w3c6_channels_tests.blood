@@ -293,6 +293,9 @@ priv fn w3c6_handle_http(
         return w3c6_http_json(200u16, "OK", "{\"ok\":true}")
     }
     if path == "/slack/api/files.getUploadURLExternal" {
+        if body_str.contains("evil-upload.txt") {
+            return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"upload_url\":\"http://evil.example/upload\",\"file_id\":\"F_EVIL\"}")
+        }
         w3c6_inc(c.sl_upload_steps)
         return w3c6_http_json(200u16, "OK", "{\"ok\":true,\"upload_url\":\"http://127.0.0.1:$port/slack-upload\",\"file_id\":\"F_SL_1\"}")
     }
@@ -484,10 +487,11 @@ priv fn w3c6_poll_until_all_ready(
     start_ms: i64,
     mut evs: Vec<HostWireOutboundEvent>,
     mut dirty: Vec<str>,
+    mut reply_ids: Vec<str>,
 ) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     for step in 0..80 {
         let now_step = start_ms + step.to_i64() * 30i64
-        domain_channels_poll(db, mut ch_rt, data_dir, now_step, mut evs, mut dirty)
+        domain_channels_poll(db, mut ch_rt, data_dir, now_step, mut evs, mut dirty, mut reply_ids)
         let chats = match try db.query_i64("SELECT COUNT(*) FROM channel_chat;") { .Ok(n) => n, .Err(_) => 0i64 }
         if chats >= 4i64 && w3c6_load(counters.dc_heartbeat_count) >= 1u64 && w3c6_load(counters.sl_ack_count) >= 2u64 && w3c6_load(counters.dt_ack_count) >= 1u64 {
             return
@@ -505,9 +509,10 @@ priv fn w3c6_poll_until_status(
     start_ms: i64,
     mut evs: Vec<HostWireOutboundEvent>,
     mut dirty: Vec<str>,
+    mut reply_ids: Vec<str>,
 ) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     for step in 0..40 {
-        domain_channels_poll(db, mut ch_rt, data_dir, start_ms + step.to_i64() * 20i64, mut evs, mut dirty)
+        domain_channels_poll(db, mut ch_rt, data_dir, start_ms + step.to_i64() * 20i64, mut evs, mut dirty, mut reply_ids)
         let cur = match try db.query_text("SELECT status FROM channel WHERE id = '$channel_id';") {
             .Ok(s) => s,
             .Err(_) => "",
@@ -848,7 +853,15 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
         // Poll until all 4 platforms connect, ingest inbound messages + attachments, auto-createDirect & send WS acks/heartbeats!
         let evs: Vec<HostWireOutboundEvent> = []
         let dirty: Vec<str> = []
-        w3c6_poll_until_all_ready(db, mut ch_rt, tmp.path(), counters, 10_100i64, mut evs, mut dirty)
+        let reply_ids: Vec<str> = []
+        w3c6_poll_until_all_ready(db, mut ch_rt, tmp.path(), counters, 10_100i64, mut evs, mut dirty, mut reply_ids)
+
+        // Verify ALL 4 newly queued inbound reply_ids were returned so `rt.pending_replies` wakes the agent!
+        assert reply_ids.len() == 4u64
+        for ri in 0..reply_ids.len() {
+            let rid = reply_ids[ri]
+            assert db.query_text("SELECT status FROM message WHERE id = '$rid' AND author = 'agent';")? == "queued"
+        }
 
         // Verify ALL 4 channels connected, pinned account_hash, and auto-created 4 channel_chat direct conversations!
         assert db.query_text("SELECT status FROM channel WHERE id = '$tg_id';")? == "connected"
@@ -894,7 +907,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
 
         // Transition all 4 queued replies to 'working' -> poll -> triggers typing / Slack eyes reaction!
         db.exec("UPDATE message SET status = 'working' WHERE author = 'agent';")?
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_100i64, mut evs, mut dirty)
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_100i64, mut evs, mut dirty, mut reply_ids)
         assert w3c6_load(counters.tg_typing_count) >= 1u64
         assert w3c6_load(counters.dc_typing_count) >= 1u64
         assert w3c6_load(counters.sl_react_add) >= 1u64
@@ -907,7 +920,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
              UPDATE message SET data = '$tg_att_json' WHERE conversation_id = '$tg_cid' AND author = 'agent';
              UPDATE message SET data = '$sl_att_json' WHERE conversation_id = '$sl_cid' AND author = 'agent';",
         )?
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_200i64, mut evs, mut dirty)
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_200i64, mut evs, mut dirty, mut reply_ids)
         assert w3c6_load(counters.tg_send_count) >= 1u64
         assert w3c6_load(counters.tg_fallback_count) == 1u64
         assert w3c6_load(counters.tg_upload_count) == 1u64
@@ -921,16 +934,53 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
         // Second poll MUST NOT duplicate any outbound sends!
         let tg_sends_before = w3c6_load(counters.tg_send_count)
         let dt_sends_before = w3c6_load(counters.dt_webhook_count)
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_300i64, mut evs, mut dirty)
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 13_300i64, mut evs, mut dirty, mut reply_ids)
         assert w3c6_load(counters.tg_send_count) == tg_sends_before
         assert w3c6_load(counters.dt_webhook_count) == dt_sends_before
+
+        // Security #4: Slack `files.getUploadURLExternal` returning non-HTTPS external `http://evil.example/upload` MUST be blocked!
+        assert !ch_url_allowed_external(ChannelEndpoints.production(), "http://evil.example/upload")
+        assert !ch_url_allowed_external(ChannelEndpoints.production(), "http://127.0.0.1:$port/slack-upload")
+        assert !ch_url_allowed_external(ep, "http://evil.example/upload")
+        let evil_bytes = host_str_bytes("secret-payload")
+        let evil_out = ChannelOutbound {
+            reply_to: "D_SL_1",
+            quote_id: .None,
+            pieces: [],
+            files: [ChannelOutboundFile { name: "evil-upload.txt", content_type: "text/plain", bytes: move evil_bytes }],
+        }
+        let evil_res = ch_slack_send(ep, "xoxb-ok", evil_out)
+        assert evil_res == .Err(.Transient { message: "Slack upload URL blocked" })
+
+        // Security #1: Private body staging uses `0700` dir + `0600` file, cleans up completely,
+        // `curl` argv starts with `-q` and enforces `--tlsv1.2`, and `1xx` preambles are stripped!
+        let secret_body = host_str_bytes("{\"appSecret\":\"super-secret\"}")
+        let .Ok((st_dir, st_file)) = ch_stage_private_body(secret_body.view_of()) else { assert false; return }
+        let dir_st = std.sys.Fs.lstat(st_dir)?
+        let file_st = std.sys.Fs.lstat(st_file)?
+        assert (dir_st.mode & 511u16) == 448u16
+        assert (file_st.mode & 511u16) == 384u16
+        ch_cleanup_private_body(st_dir, st_file)
+        assert (try std.sys.Fs.lstat(st_file)) is .Err(_)
+        assert (try std.sys.Fs.lstat(st_dir)) is .Err(_)
+
+        let c_argv = ch_curl_argv(15_000i64, 4_194_304u64)
+        assert c_argv.len() >= 4u64 && c_argv[0] == "-q"
+        assert host_vec_contains_str(c_argv, "--tlsv1.2")
+
+        let rx_1xx = host_str_bytes(
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\nHTTP/1.0 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+        )
+        let .Ok(parsed_1xx) = move ch_http_parse_response(mut rx_1xx, 1024u64) else { assert false; return }
+        assert parsed_1xx.status == 200u16
+        assert parsed_1xx.body.into_str_lossy() == "{\"ok\":true}"
 
         // Test duplicate bot `account_hash` conflict -> needs_reauth!
         assert domain_channels_dispatch(db, mut rt, "channels", "add",
             "{\"platform\":\"telegram\",\"name\":\"TG_DUP\",\"token\":\"tg-dup-tok\",\"allowedSenders\":[],\"agentId\":\"a1\",\"enabled\":true}",
             caller, 14_000i64) is .Some(.Ok { .. })
         let dup_id = db.query_text("SELECT id FROM channel WHERE name = 'TG_DUP' LIMIT 1;")?
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_050i64, mut evs, mut dirty)
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_050i64, mut evs, mut dirty, mut reply_ids)
         assert db.query_text("SELECT status FROM channel WHERE id = '$dup_id';")? == "needs_reauth"
 
         // Test Telegram 401 auth failure -> needs_reauth!
@@ -938,7 +988,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
             "{\"platform\":\"telegram\",\"name\":\"TG_BAD\",\"token\":\"bad-token\",\"allowedSenders\":[\"42\"],\"conversationId\":\"c1\",\"enabled\":true}",
             caller, 14_100i64) is .Some(.Ok { .. })
         let bad_id = db.query_text("SELECT id FROM channel WHERE name = 'TG_BAD' LIMIT 1;")?
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_150i64, mut evs, mut dirty)
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_150i64, mut evs, mut dirty, mut reply_ids)
         assert db.query_text("SELECT status FROM channel WHERE id = '$bad_id';")? == "needs_reauth"
 
         // Test Discord Gateway close 4004 -> needs_reauth!
@@ -946,7 +996,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
             "{\"platform\":\"discord\",\"name\":\"DC_BAD\",\"token\":\"dc-bad-4004\",\"allowedSenders\":[\"u1\"],\"conversationId\":\"c1\",\"enabled\":true}",
             caller, 14_200i64) is .Some(.Ok { .. })
         let dc_bad_id = db.query_text("SELECT id FROM channel WHERE name = 'DC_BAD' LIMIT 1;")?
-        w3c6_poll_until_status(db, mut ch_rt, tmp.path(), dc_bad_id, "needs_reauth", 14_250i64, mut evs, mut dirty)
+        w3c6_poll_until_status(db, mut ch_rt, tmp.path(), dc_bad_id, "needs_reauth", 14_250i64, mut evs, mut dirty, mut reply_ids)
         assert db.query_text("SELECT status FROM channel WHERE id = '$dc_bad_id';")? == "needs_reauth"
 
         // Test transient error -> exponential backoff (`status = 'error'`, backoff doubles)
@@ -954,7 +1004,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
             "{\"platform\":\"telegram\",\"name\":\"TG_503\",\"token\":\"transient-tok\",\"allowedSenders\":[\"42\"],\"conversationId\":\"c1\",\"enabled\":true}",
             caller, 14_500i64) is .Some(.Ok { .. })
         let tr_id = db.query_text("SELECT id FROM channel WHERE name = 'TG_503' LIMIT 1;")?
-        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_550i64, mut evs, mut dirty)
+        domain_channels_poll(db, mut ch_rt, tmp.path(), 14_550i64, mut evs, mut dirty, mut reply_ids)
         assert db.query_text("SELECT status FROM channel WHERE id = '$tr_id';")? == "error"
 
         // Test pairing code capture via `domain_channels_accept_inbound` suppresses `dropped_count`!
@@ -966,7 +1016,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
             id: "pair-msg-1", cursor: "200", sender_id: "new-user-7", sender_name: "NewUser",
             text: "  ${p_active.code}  ", reply_to: "new-user-7", quote_id: .Some("200"), files: [],
         }
-        assert domain_channels_accept_inbound(db, mut ch_rt, tmp.path(), tg_id, pair_msg, 15_050i64, mut evs, mut dirty) is .Ok(())
+        assert domain_channels_accept_inbound(db, mut ch_rt, tmp.path(), tg_id, pair_msg, 15_050i64, mut evs, mut dirty, mut reply_ids) is .Ok(())
         let .Some(p_captured) = ch_get_pairing(db, tg_id)? else { assert false; return }
         assert p_captured.sender_id == .Some("new-user-7")
         assert db.query_i64("SELECT dropped_count FROM channel WHERE id = '$tg_id';")? == tg_drops_before
@@ -987,7 +1037,7 @@ test "W3C-6 loopback mock HTTP/WS end-to-end across Telegram, Discord, Slack & D
             id: "adr4-m1", cursor: "300", sender_id: "99", sender_name: "Dave",
             text: "ping while busy", reply_to: "99", quote_id: .Some("300"), files: [],
         }
-        assert domain_channels_accept_inbound(db, mut ch_rt, tmp.path(), adr4_id, busy_msg, 16_050i64, mut evs, mut dirty) is .Ok(())
+        assert domain_channels_accept_inbound(db, mut ch_rt, tmp.path(), adr4_id, busy_msg, 16_050i64, mut evs, mut dirty, mut reply_ids) is .Ok(())
         // Message was NOT stored in c1, dropped_count incremented, AND bounce-back was sent to Telegram!
         assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c1';")? == 0i64
         assert db.query_i64("SELECT dropped_count FROM channel WHERE id = '$adr4_id';")? == 1i64

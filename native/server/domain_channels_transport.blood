@@ -290,7 +290,44 @@ priv fn ch_decode_chunked_bytes(raw: [u8], max_bytes: u64) -> Result<std.bytes.B
     }
 }
 
-priv fn ch_http_parse_response(rx: std.bytes.Bytes, max_bytes: u64) -> Result<ChHttpRawResponse, str> {
+priv fn ch_is_http_1xx_line(rx: std.bytes.Bytes) -> bool {
+    let n = rx.len()
+    if n < 10u64 { return false }
+    if rx.byte(0u64) != 'H' || rx.byte(1u64) != 'T' || rx.byte(2u64) != 'T' || rx.byte(3u64) != 'P' || rx.byte(4u64) != '/' {
+        return false
+    }
+    let i: u64 = 5u64
+    let ver_start = i
+    while i < n && ((rx.byte(i) >= '0' && rx.byte(i) <= '9') || rx.byte(i) == '.') {
+        i += 1u64
+    }
+    if i == ver_start || i >= n || rx.byte(i) != ' ' { return false }
+    while i < n && rx.byte(i) == ' ' { i += 1u64 }
+    if i + 3u64 > n { return false }
+    let d0 = rx.byte(i)
+    let d1 = rx.byte(i + 1u64)
+    let d2 = rx.byte(i + 2u64)
+    if d0 != '1' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' { return false }
+    if i + 3u64 < n {
+        let after = rx.byte(i + 3u64)
+        if after != ' ' && after != '\r' && after != '\n' { return false }
+    }
+    true
+}
+
+/// Strips any leading HTTP `1xx` informational response header blocks (`100 Continue`,
+/// `102 Processing`, `103 Early Hints`, etc.) before parsing the final response.
+pub fn ch_strip_http_1xx_preambles(mut rx: std.bytes.Bytes) {
+    while ch_is_http_1xx_line(rx) {
+        match relay_find_hdr_end(rx) {
+            .Some(hdr_end) => rx.consume(hdr_end + 4u64),
+            .None => break,
+        }
+    }
+}
+
+pub fn ch_http_parse_response(mut rx: std.bytes.Bytes, max_bytes: u64) -> Result<ChHttpRawResponse, str> {
+    ch_strip_http_1xx_preambles(mut rx)
     let .Some(sep) = relay_find_hdr_end(rx) else {
         return .Err("malformed HTTP response")
     }
@@ -363,7 +400,62 @@ priv fn ch_curl_escape(val: str) -> str {
     out.into_str_lossy()
 }
 
-/// Verified TLS/DNS HTTPS request via `curl --config -` (secrets stay on stdin, NEVER in argv).
+/// Stages an outbound request body inside a private `0700` temp directory with a `0600`
+/// `O_CREAT|O_EXCL` file so secrets (e.g. DingTalk `appSecret`, user payloads) are never world-readable.
+pub fn ch_stage_private_body(body: [u8]) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Random } {
+    let rid = match try host_random_id("ch-", 12u64) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("failed generating staging id"),
+    }
+    let dir = "/tmp/yuki-$rid"
+    if (try std.sys.Fs.create_dir_mode(dir, 448u32)) is .Err(_) {
+        return .Err("failed creating private staging directory")
+    }
+    let fpath = "$dir/body"
+    let os_path = std.path.OsPath.from_str(fpath)
+    let write_res: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(os_path, .CreateNew, 384u32)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        std.sys.Fs.write_all(fd, body)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if write_res is .Err(_) {
+        ch_cleanup_private_body(dir, fpath)
+        return .Err("failed writing private staged body")
+    }
+    .Ok((dir, fpath))
+}
+
+/// Removes a private staged request body and its enclosing `0700` directory.
+pub fn ch_cleanup_private_body(dir: str, fpath: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(fpath) ?? ()
+    std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+/// Builds the hardened `curl` argument list (`-q` first to disable `~/.curlrc`, `--tlsv1.2` floor,
+/// `--config -` so URLs/headers/secrets stay strictly on stdin and NEVER appear in argv).
+pub fn ch_curl_argv(timeout_ms: i64, max_resp_bytes: u64) -> Vec<str> {
+    let eff_ms = if timeout_ms > 0i64 { timeout_ms } else { 15_000i64 }
+    let sec = (eff_ms + 999i64) / 1000i64
+    let sec_clamped = if sec > 0i64 { sec } else { 1i64 }
+    [
+        "-q",
+        "-sS",
+        "--http1.1",
+        "--tlsv1.2",
+        "--max-time",
+        "$sec_clamped",
+        "--max-filesize",
+        "$max_resp_bytes",
+        "-i",
+        "--config",
+        "-",
+    ]
+}
+
+/// Verified TLS/DNS HTTPS request via `curl -q --tlsv1.2 --config -` (secrets stay on stdin / `0600` staged file, NEVER in argv).
 priv fn ch_http_via_curl(
     url: str,
     method: str,
@@ -373,19 +465,17 @@ priv fn ch_http_via_curl(
     timeout_ms: i64,
 ) -> Result<ChHttpRawResponse, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let eff_ms = if timeout_ms > 0i64 { timeout_ms } else { 15_000i64 }
-    let sec = (eff_ms + 999i64) / 1000i64
-    let tmp_body: Option<str> = .None
-    if body.len > 0u64 {
-        let rid = match try host_random_id("b-", 8u64) { .Ok(v) => v, .Err(_) => "req" }
-        let fname = "/tmp/yuki-ch-req-$rid"
-        if (try std.sys.Fs.write_atomic(fname, body)) is .Err(_) {
-            return .Err("failed staging request body")
+    let staged: Option<(str, str)> = if body.len > 0u64 {
+        match ch_stage_private_body(body) {
+            .Ok(pair) => .Some(pair),
+            .Err(msg) => return .Err(msg),
         }
-        tmp_body = .Some(fname)
+    } else {
+        .None
     }
     defer {
-        if tmp_body is .Some(p) {
-            std.sys.Fs.remove(p) ?? ()
+        if staged is .Some((sdir, spath)) {
+            ch_cleanup_private_body(sdir, spath)
         }
     }
 
@@ -399,20 +489,15 @@ priv fn ch_http_via_curl(
             cfg.push_str("header = \"${ch_curl_escape("$k: $v")}\"\n")
         }
     }
-    if tmp_body is .Some(p) {
-        cfg.push_str("data-binary = \"@${ch_curl_escape(p)}\"\n")
+    if staged is .Some((_, spath)) {
+        cfg.push_str("data-binary = \"@${ch_curl_escape(spath)}\"\n")
     }
 
     let cmd = std.sys.command("curl")
-    std.sys.arg(mut cmd, "-sS")
-    std.sys.arg(mut cmd, "--http1.1")
-    std.sys.arg(mut cmd, "--max-time")
-    std.sys.arg(mut cmd, "${if sec > 0i64 { sec } else { 1i64 }}")
-    std.sys.arg(mut cmd, "--max-filesize")
-    std.sys.arg(mut cmd, "$max_resp_bytes")
-    std.sys.arg(mut cmd, "-i")
-    std.sys.arg(mut cmd, "--config")
-    std.sys.arg(mut cmd, "-")
+    let argv = ch_curl_argv(eff_ms, max_resp_bytes)
+    for i in 0..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
 
     let child = match try std.sys.spawn_io(cmd, piped_own_group_options()) {
         .Ok(c) => move c,
@@ -444,19 +529,7 @@ priv fn ch_http_via_curl(
         rx.push_bytes(scratch.view_of())
         if rx.len() > max_total { return .Err("response too large") }
     }
-    // Strip any leading `HTTP/1.1 100 Continue\r\n\r\n` preamble.
-    while rx.len() >= 12u64 {
-        let pfx = std.bytes.Bytes.with_capacity(12u64)
-        pfx.push_bytes(rx.view_range(0u64, 12u64))
-        if pfx.into_str_lossy() == "HTTP/1.1 100" {
-            if relay_find_hdr_end(rx) is .Some(end100) {
-                rx.consume(end100 + 4u64)
-                continue
-            }
-        }
-        break
-    }
-    ch_http_parse_response(rx, max_resp_bytes)
+    ch_http_parse_response(mut rx, max_resp_bytes)
 }
 
 pub fn ch_http_exchange(
@@ -531,7 +604,7 @@ pub fn ch_http_exchange(
             .Err { .. } => return .Err("read failed"),
         }
     }
-    ch_http_parse_response(rx, max_resp_bytes)
+    ch_http_parse_response(mut rx, max_resp_bytes)
 }
 
 priv fn ch_http_told_auth(body_str: str, token: str) -> bool {

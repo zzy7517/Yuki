@@ -707,6 +707,9 @@ pub fn ch_slack_send(
         if upload_url.is_empty() || file_id.is_empty() {
             return .Err(.Transient { message: "Slack did not take the file" })
         }
+        if !ch_url_allowed_external(ep, upload_url) {
+            return .Err(.Transient { message: "Slack upload URL blocked" })
+        }
 
         let ct = if file.content_type.is_empty() { "application/octet-stream" } else { file.content_type.clone() }
         match move ch_http_exchange(upload_url, "POST", [("Content-Type", ct)], file.bytes.view_of(), 65_536u64, ep.http_timeout_ms) {

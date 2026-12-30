@@ -1337,7 +1337,7 @@ pub fn domain_channels_ops() -> Vec<HostWireOpDesc> {
 
 priv fn ch_maybe_sync_runtime(
     db: SqliteDb,
-    data_dir: str,
+    mut rt: HostRuntimeState,
     now_ms: i64,
     mut events: Vec<HostWireOutboundEvent>,
 ) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
@@ -1353,7 +1353,11 @@ priv fn ch_maybe_sync_runtime(
     let .Some(ep) = move ep_opt else { return }
     let rt_state = ChannelRuntimeState.new(move ep)
     let dirty: Vec<str> = []
-    domain_channels_poll(db, mut rt_state, data_dir, now_ms, mut events, mut dirty)
+    let reply_ids: Vec<str> = []
+    domain_channels_poll(db, mut rt_state, rt.subs.data_dir, now_ms, mut events, mut dirty, mut reply_ids)
+    for i in 0..reply_ids.len() {
+        rt.pending_replies.push(reply_ids[i].clone())
+    }
     domain_channels_stop_all(move rt_state)
 }
 
@@ -1405,7 +1409,7 @@ pub fn domain_channels_dispatch(
     }
     match move res {
         .Ok { result_json, events } => {
-            ch_maybe_sync_runtime(db, rt.subs.data_dir, now_ms, mut events)
+            ch_maybe_sync_runtime(db, mut rt, now_ms, mut events)
             .Some(.Ok { result_json, events: move events })
         },
         .Err { message, problem_code } => .Some(.Err { message, problem_code }),
