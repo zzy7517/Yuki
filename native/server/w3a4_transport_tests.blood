@@ -332,6 +332,30 @@ test "W3A4 M-011: event_ring records offline events for reconnect replay and Fra
         }
         assert saw_coalesced_patch
         assert rt.wire.due_paced_targets(due_ns).is_empty()
+
+        // 5. Backpressure safety: a slow/backpressured subscriber (`outbox >= WIRE_OUTBOX_SOFT_HIGH_BYTES`)
+        //    skipping projection MUST NOT clear the shared `rt.wire.event_ring` for `"tasks"`!
+        let slow_conn = conns.remove(srv_fd).get()?
+        for _ in 0u64..WIRE_OUTBOX_SOFT_HIGH_BYTES {
+            slow_conn.outbox.push_byte('x')
+        }
+        conns.insert(srv_fd, move slow_conn)
+        let before_ring_len = rt.wire.event_ring.tail("tasks", .None).len()
+        assert before_ring_len >= 4u64
+        host_fanout_events(db, mut poll, mut rt, mut conns, [], ["tasks"], false, WIRE_OUTBOX_HARD_CAP_BYTES, due_ns + 10_000_000u64, 6800i64)
+        let after_ring_len = rt.wire.event_ring.tail("tasks", .None).len()
+        assert after_ring_len == before_ring_len
+
+        // Conversely, a genuinely missing dynamic target projected on a healthy client DOES clear its ring.
+        let healthy_conn = conns.remove(srv_fd).get()?
+        healthy_conn.outbox.clear()
+        let _ = rt.wire.event_ring.push("tasks.gone-id", "task:deleted", "{}", 6900i64, true)
+        assert rt.wire.event_ring.tail("tasks.gone-id", .None).len() == 1u64
+        let _ = rt.wire.subscribe(1u64, "tasks.gone-id", .None, false, .Some(WireTargetSnapshot.from_pairs([("task", "{}")])), due_ns + 20_000_000u64)
+        let _ = rt.wire.conn_take_outbox(1u64)
+        conns.insert(srv_fd, move healthy_conn)
+        host_fanout_events(db, mut poll, mut rt, mut conns, [], ["tasks.gone-id"], false, WIRE_OUTBOX_HARD_CAP_BYTES, due_ns + 30_000_000u64, 6910i64)
+        assert rt.wire.event_ring.tail("tasks.gone-id", .None).is_empty()
     }
 }
 

@@ -1136,9 +1136,13 @@ priv fn host_flush_due_paced_targets(
                 let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
                 snapshots.insert(cache_key.clone(), move proj)
             }
-            let snap_opt: Option<WireTargetSnapshot> = match snapshots.lookup(cache_key) {
-                .Some(.Some(s)) => .Some(s.clone_snap()),
-                _ => .None,
+            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.lookup(cache_key) {
+                .Some(.Some(s)) => (.Some(s.clone_snap()), false),
+                .Some(.None) => (.None, true),
+                .None => (.None, false),
+            }
+            if target_missing {
+                rt.wire.event_ring.clear_target(target)
             }
             let before = conn.outbox.len()
             rt.wire.swap_outbox(cid, mut conn.outbox)
@@ -1402,11 +1406,12 @@ priv fn host_fanout_events(
                                 let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
                                 snapshots.insert(cache_key.clone(), move proj)
                             }
-                            let snap_opt: Option<WireTargetSnapshot> = match snapshots.lookup(cache_key) {
-                                .Some(.Some(s)) => .Some(s.clone_snap()),
-                                _ => .None,
+                            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.lookup(cache_key) {
+                                .Some(.Some(s)) => (.Some(s.clone_snap()), false),
+                                .Some(.None) => (.None, true),
+                                .None => (.None, false),
                             }
-                            if snap_opt.is_none() {
+                            if target_missing {
                                 rt.wire.event_ring.clear_target(target)
                             }
                             let before = conn.outbox.len()
@@ -1434,9 +1439,13 @@ priv fn host_fanout_events(
                                 let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
                                 snapshots.insert(cache_key.clone(), move proj)
                             }
-                            let snap_opt: Option<WireTargetSnapshot> = match snapshots.lookup(cache_key) {
-                                .Some(.Some(s)) => .Some(s.clone_snap()),
-                                _ => .None,
+                            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.lookup(cache_key) {
+                                .Some(.Some(s)) => (.Some(s.clone_snap()), false),
+                                .Some(.None) => (.None, true),
+                                .None => (.None, false),
+                            }
+                            if target_missing {
+                                rt.wire.event_ring.clear_target(target)
                             }
                             let before = conn.outbox.len()
                             rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
