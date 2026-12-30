@@ -89,6 +89,7 @@ exec ${JSON.stringify(process.execPath)} -e '
 const rl = require("node:readline").createInterface({ input: process.stdin });
 const args = process.argv.slice(1);
 const features = {};
+let resumed = false;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--disable" && args[i + 1]) features[args[i + 1]] = false;
 }
@@ -100,8 +101,9 @@ rl.on("line", (line) => {
     send({ id: msg.id, result: { userAgent: "codex/0.179.0" } });
   } else if (msg.method === "config/read") {
     send({ id: msg.id, result: { config: { features, mcp_servers: { forbidden_user_mcp: {} } } } });
-  } else if (msg.method === "thread/start") {
-    const readOnly = args.includes("sandbox_mode=\\"read-only\\"") && process.env.FORCE_UNSAFE_SANDBOX !== "1";
+  } else if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    resumed = msg.method === "thread/resume" && msg.params.threadId === "leader-thread-1" && msg.params.excludeTurns === true;
+    const readOnly = args.includes("sandbox_mode=\\"read-only\\"") && msg.params.sandbox === "read-only" && process.env.FORCE_UNSAFE_SANDBOX !== "1";
     const userDisabled = msg.params?.config?.mcp_servers?.forbidden_user_mcp?.enabled === false;
     send({
       id: msg.id,
@@ -120,7 +122,7 @@ rl.on("line", (line) => {
     send({ method: "error", params: { ...params, turnId: "stale" } });
     send({ method: "error", params: { ...params, willRetry: true } });
     if (input.includes("simulate-disconnect")) return send({ method: "error", params });
-    send({ method: "item/agentMessage/delta", params: { threadId: "leader-thread-1", turnId: "lt-1", delta: "leader-codex-ok" } });
+    send({ method: "item/agentMessage/delta", params: { threadId: "leader-thread-1", turnId: "lt-1", delta: resumed ? "leader-resumed" : "leader-codex-ok" } });
     send({ method: "turn/completed", params: { threadId: "leader-thread-1", turn: { id: "lt-1", status: "completed" } } });
   }
 });
@@ -909,9 +911,10 @@ done
         return state.includes("leader-codex-ok");
       }, "restricted Leader reply");
 
-      for (const [text, reason] of [
-        ["simulate-disconnect", "Codex could not connect"],
-        ["simulate-exit", "The agent exited"],
+      for (const [text, status, expected] of [
+        ["simulate-disconnect", "failed", "Codex could not connect"],
+        ["simulate-exit", "failed", "The agent exited"],
+        ["after disconnect", "done", "leader-resumed"],
       ] as const) {
         await client.wire.call("conversations", "send", {
           conversationId,
@@ -923,12 +926,14 @@ done
             return false;
           }
           const reply: unknown = timeline.messages.at(-1);
+          if (!isRecord(reply) || reply.author !== "agent") {
+            return false;
+          }
+          expect(reply.text).not.toContain("advertise loadSession");
           return (
-            isRecord(reply) &&
-            reply.status === "failed" &&
-            String(reply.text).includes(reason)
+            reply.status === status && String(reply.text).includes(expected)
           );
-        }, reason);
+        }, expected);
         expect(JSON.stringify(client.state().targets[target])).not.toContain(
           "private failure text",
         );
@@ -1046,17 +1051,24 @@ rl.on("line", (line) => {
         "Expected only the private yuki bridge",
       );
 
-      // 2. Rejects unconfirmed / writable Codex sandbox receipt!
-      const unsafeOpen = await runner.call("driver.open", {
-        hostId: "leader-unsafe-sandbox",
-        runtimeId: "codex",
-        cwd: workDir,
-        command: bloodServerBin,
-        args: codexLeaderArgs,
-        restricted: true,
-        envPairs: [`PATH=${binDir}`, "FORCE_UNSAFE_SANDBOX=1"],
-      });
-      expect(unsafeOpen.error).toBeDefined();
+      // 2. A resumed thread must match both the stored id and the sandbox policy.
+      for (const [resumeNativeId, unsafe, reason] of [
+        [undefined, "1", "read-only sandbox"],
+        ["leader-thread-1", "1", "read-only sandbox"],
+        ["other-thread", "0", "mismatched thread"],
+      ] as const) {
+        const response = await runner.call("driver.open", {
+          hostId: `leader-refused-${resumeNativeId ?? "new"}`,
+          runtimeId: "codex",
+          cwd: workDir,
+          command: bloodServerBin,
+          args: codexLeaderArgs,
+          restricted: true,
+          resumeNativeId,
+          envPairs: [`PATH=${binDir}`, `FORCE_UNSAFE_SANDBOX=${unsafe}`],
+        });
+        expect(response.error?.message).toContain(reason);
+      }
 
       // 3. Accepts restricted Codex Leader with confirmed read-only sandbox!
       const okLeader = await runner.call("driver.open", {

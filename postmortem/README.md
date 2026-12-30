@@ -278,3 +278,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 227  | 2026-12-30 | [浏览目录时权限错误显示为原始 WireError](227-places-directory-permission.md)                                                           | #460              |
 | 228  | 2026-12-30 | [底栏无法读取随包 Codex 和 Claude 的订阅额度](228-subscription-bundled-adapter.md)                                                     | #460              |
 | 229  | 2026-12-30 | [Codex 断网重试时 Leader 一直显示工作中](229-leader-codex-network-retry.md)                                                            | #460              |
+| 230  | 2026-12-30 | [Codex Leader 进程退出后原聊天无法继续](230-leader-resume-thread.md)                                                                   | #460              |

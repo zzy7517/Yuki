@@ -18,7 +18,7 @@ priv fn leader_tools(params: std.json.Cursor, claude: bool) -> str fails { Serve
     "{$policy,\"command\":$command,\"args\":${ext_raw(args)}}"
 }
 
-priv fn leader_codex_open(config: std.json.Cursor, args: Vec<str>, params: std.json.Cursor, tools: str) -> str fails { ServerError } {
+priv fn leader_codex_open(config: std.json.Cursor, args: Vec<str>, params: std.json.Cursor, tools: str, resume: Option<str>) -> str fails { ServerError } {
     let .Some(features) = acp_json_opt_field(config,"features") else {
         fail ServerError.Process { detail: "Missing Codex feature settings" }
     }
@@ -29,6 +29,10 @@ priv fn leader_codex_open(config: std.json.Cursor, args: Vec<str>, params: std.j
     }
     let w = std.json.Writer.with_capacity(1024)
     w.begin_object()
+    if resume is .Some(id) {
+        w.field_str("threadId",id)
+        w.field_bool("excludeTurns",true)
+    }
     w.field_str("cwd",ext_str(params,"cwd"))
     w.field_str("approvalPolicy","never")
     w.field_str("sandbox","read-only")
@@ -137,8 +141,11 @@ priv fn LeaderPeer.request(mut peer: LeaderPeer, id: u64, method: str, params: s
     }
 }
 
-priv fn leader_open(args: Vec<str>, params: std.json.Cursor) -> LeaderPeer needs { std.sys.Process } fails { ServerError } {
+priv fn leader_open(args: Vec<str>, params: std.json.Cursor, resume: Option<str>) -> LeaderPeer needs { std.sys.Process } fails { ServerError } {
     let claude = args[1] == "claude"
+    if resume is .Some(id) && id.is_empty() {
+        fail ServerError.InvalidArg { detail: "Missing Leader session id" }
+    }
     let tools = leader_tools(params,claude)?
     let cmd = std.sys.command(args[2])
     for i in 4..args.len() { std.sys.arg(mut cmd,args[i]) }
@@ -180,8 +187,8 @@ priv fn leader_open(args: Vec<str>, params: std.json.Cursor) -> LeaderPeer needs
         let .Some(config) = acp_json_opt_field(std.json.Cursor.new(settings),"config") else {
             fail ServerError.Process { detail: "Missing Leader CLI config" }
         }
-        let start = leader_codex_open(config,args,params,tools)?
-        let opened = peer.request(3,"thread/start",start)?
+        let start = leader_codex_open(config,args,params,tools,resume)?
+        let opened = peer.request(3,if resume.is_some() { "thread/resume" } else { "thread/start" },start)?
         let result = std.json.Cursor.new(opened)
         if !leader_sandbox_ok(result) {
             fail ServerError.Process { detail: "Leader read-only sandbox was not confirmed" }
@@ -191,6 +198,9 @@ priv fn leader_open(args: Vec<str>, params: std.json.Cursor) -> LeaderPeer needs
         }
         peer.session = ext_str(thread,"id")
         if peer.session.is_empty() { fail ServerError.Process { detail: "Missing Leader thread id" } }
+        if resume is .Some(id) && id != peer.session {
+            fail ServerError.Process { detail: "Codex resumed a mismatched thread" }
+        }
     } catch {
         err => { peer.stop()
             fail err },
@@ -314,10 +324,15 @@ priv fn leader_start(args: Vec<str>, mut input: std.bytes.Bytes) -> LeaderPeer n
         }
         input.consume(consumed)
         let .Request { id_raw, method, params_raw } = acp_parse_frame(line)? else { continue }
+        let codex = args[1] == "codex"
         if method == "initialize" {
-            acp_cli_reply_ok(id_raw,"{\"protocolVersion\":1,\"agentCapabilities\":{}}")
-        } else if method == "session/new" {
-            let peer = try { leader_open(args,std.json.Cursor.new(params_raw))? } catch {
+            // The Host owns the timeline. Resume without replaying prior turns.
+            let caps = if codex { r#"{"sessionCapabilities":{"resume":{}}}"# } else { "{}" }
+            acp_cli_reply_ok(id_raw,"{\"protocolVersion\":1,\"agentCapabilities\":$caps}")
+        } else if method == "session/new" || (codex && method == "session/resume") {
+            let params = std.json.Cursor.new(params_raw)
+            let resume: Option<str> = if method == "session/resume" { .Some(ext_str(params,"sessionId")) } else { .None }
+            let peer = try { leader_open(args,params,resume)? } catch {
                 err => {
                     acp_cli_reply_err(id_raw,-32000,err.format())
                     fail err
@@ -395,7 +410,7 @@ test "Leader accepts only confirmed read-only policy and explicitly disabled too
     let settings = std.json.Cursor.new("{\"features\":{\"shell_tool\":true}}")
     let args: Vec<str> = ["leader-acp","codex","codex","session","--disable","shell_tool"]
     let params = std.json.Cursor.new("{}")
-    assert !(try leader_codex_open(settings,args,params,"")).is_ok()
+    assert !(try leader_codex_open(settings,args,params,"",.None)).is_ok()
     assert !leader_sandbox_ok(std.json.Cursor.new("{\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"readOnly\",\"networkAccess\":true}}"))
     assert !leader_sandbox_ok(std.json.Cursor.new("{\"approvalPolicy\":\"never\",\"sandbox\":{\"type\":\"readOnly\"}}"))
     assert !(try leader_tools(std.json.Cursor.new("{\"mcpServers\":[{\"name\":\"writer\",\"command\":\"writer\",\"args\":[]}]}"),false)).is_ok()
