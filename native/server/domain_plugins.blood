@@ -831,7 +831,11 @@ pub fn domain_plugins_open_ext_db(data_dir: str) -> SqliteDb needs { SqliteFfi, 
 
 priv fn dplug_ensure_temp_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     db.exec(
-        "CREATE TEMP TABLE IF NOT EXISTS _domain_plugins_actions (
+        "CREATE TEMP TABLE IF NOT EXISTS _domain_plugins_active (
+            plugin_id TEXT PRIMARY KEY,
+            generation INTEGER NOT NULL
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_plugins_actions (
             action_id TEXT PRIMARY KEY,
             plugin_id TEXT NOT NULL,
             slash TEXT,
@@ -859,14 +863,45 @@ priv fn dplug_has_temp_table(db: SqliteDb, name: str) -> bool needs { SqliteFfi 
     }
 }
 
+priv fn dplug_temp_is_active(db: SqliteDb, plugin_id: str) -> bool needs { SqliteFfi } {
+    if !dplug_has_temp_table(db, "_domain_plugins_active") {
+        return false
+    }
+    match try {
+        let s = db.prepare("SELECT 1 FROM _domain_plugins_active WHERE plugin_id = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, plugin_id)?
+        s.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
 priv fn dplug_temp_sync_plugin(
     db: SqliteDb,
     plugin_id: str,
+    active_gen: Option<i64>,
     wire_ops: Vec<HostWireOpDesc>,
     actions: Vec<PluginActionEntry>,
 ) needs { SqliteFfi } {
     let _ = try {
         dplug_ensure_temp_tables(db)?
+        match active_gen {
+            .Some(gen) => {
+                let ia0 = db.prepare("INSERT OR REPLACE INTO _domain_plugins_active (plugin_id, generation) VALUES (?1, ?2);")?
+                defer ia0.finalize_quiet()
+                ia0.bind_text(1, plugin_id)?
+                ia0.bind_i64(2, gen)?
+                let _ = ia0.step()?
+            },
+            .None => {
+                let da0 = db.prepare("DELETE FROM _domain_plugins_active WHERE plugin_id = ?1;")?
+                defer da0.finalize_quiet()
+                da0.bind_text(1, plugin_id)?
+                let _ = da0.step()?
+            },
+        }
         let da = db.prepare("DELETE FROM _domain_plugins_actions WHERE plugin_id = ?1;")?
         defer da.finalize_quiet()
         da.bind_text(1, plugin_id)?
@@ -907,6 +942,9 @@ priv fn dplug_temp_sync_plugin(
 }
 
 priv fn dplug_temp_clear_all(db: SqliteDb) needs { SqliteFfi } {
+    if dplug_has_temp_table(db, "_domain_plugins_active") {
+        let _ = try db.exec("DELETE FROM _domain_plugins_active;")
+    }
     if dplug_has_temp_table(db, "_domain_plugins_actions") {
         let _ = try db.exec("DELETE FROM _domain_plugins_actions;")
     }
@@ -1134,16 +1172,37 @@ priv fn dplug_handle_workspace_read(
     })
 }
 
+priv fn dplug_target_root(target: str) -> str {
+    let end: u64 = 0
+    while end < target.len() && target.byte(end) != '.' {
+        end += 1
+    }
+    if end == 0 {
+        return ""
+    }
+    target[0..end].clone()
+}
+
+priv fn dplug_is_core_event_target(catalog: WireOpCatalog, target: str) -> bool {
+    let root = dplug_target_root(target)
+    target == "plugins"
+        || root == "plugins"
+        || catalog.has_core_target(target)
+        || catalog.has_core_target(root)
+}
+
 /// Capability-gated reverse JSON-RPC callback dispatcher invoked when the isolated JS worker
 /// calls `host.workspace.read`, `host.reviewSession.runReadOnly`, or `host.peer.sendEvent`.
 ///
 /// Enforces:
 /// 1. Active monotonic generation token check via `ext_verify_token` (`-32001 stale_generation`).
 /// 2. Manifest capability check (`workspace:read`, `review:session`, `wire:ops` -> `-32003 capability_denied`).
-/// 3. `host.peer.sendEvent` target namespace containment within `manifest.allowed_wire_targets`.
+/// 3. `host.peer.sendEvent` target namespace containment within `manifest.allowed_wire_targets`
+///    AND strict core-target exclusion (cannot spoof `tasks`, `plugins`, or any `WireOpCatalog` core target!).
 pub fn domain_plugins_handle_host_callback(
     db: SqliteDb,
     ext_db: SqliteDb,
+    catalog: WireOpCatalog,
     entries: Vec<PluginManifestEntry>,
     method: str,
     params_json: str,
@@ -1226,6 +1285,13 @@ pub fn domain_plugins_handle_host_callback(
                 rpc_code: -32_602,
                 message: "host.peer.sendEvent requires target and name",
                 error_code: "bad_args",
+            })
+        }
+        if dplug_is_core_event_target(catalog, target) {
+            return .Err(ExtServeHostCallError {
+                rpc_code: -32_003,
+                message: "capability_denied: plugin $plugin_id cannot emit events for core target $target",
+                error_code: "capability_denied",
             })
         }
         if !dplug_target_matches_allowed(target, entry.allowed_wire_targets) {
@@ -1434,7 +1500,7 @@ pub fn DomainPluginsManager.set_enabled(
     if !enabled {
         let _ = rt.wire.catalog.unregister_plugin_ops(plugin_id)
         dmgr_remove_active(mut mgr, plugin_id)
-        dplug_temp_sync_plugin(db, plugin_id, [], [])
+        dplug_temp_sync_plugin(db, plugin_id, .None, [], [])
         let _ = try ext_serve_disable(ext_db, mut mgr.host, plugin_id, now_ms)
         if (try dplug_write_persisted_enabled(db, plugin_id, false, now_ms)) is .Err(err) {
             return .Err { message: err.format(), problem_code: .Some("db_error") }
@@ -1488,6 +1554,15 @@ pub fn DomainPluginsManager.set_enabled(
 
     let wire_ops = dplug_parse_wire_ops_json(meta.wire_ops_json)
     let actions = dplug_parse_actions_json(plugin_id, meta.actions_json)
+
+    // Capability gate: plugins without `ui:actions` MUST NOT publish declarative actions or slashes!
+    if !actions.is_empty() && !dplug_vec_has(entry.capabilities, "ui:actions") {
+        let _ = try ext_serve_disable(ext_db, mut mgr.host, plugin_id, now_ms)
+        return .Err {
+            message: "capability_denied: plugin $plugin_id attempted to register actions without ui:actions capability",
+            problem_code: .Some("capability_denied"),
+        }
+    }
 
     // Validate duplicate action IDs and slash commands across sibling active plugins before publishing.
     for a_idx in 0..actions.len() {
@@ -1545,7 +1620,7 @@ pub fn DomainPluginsManager.set_enabled(
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
 
-    dplug_temp_sync_plugin(db, plugin_id, dplug_clone_ops(wire_ops), actions)
+    dplug_temp_sync_plugin(db, plugin_id, .Some(meta.token.generation), dplug_clone_ops(wire_ops), actions)
     let active_actions = dplug_parse_actions_json(plugin_id, meta.actions_json)
     dmgr_remove_active(mut mgr, plugin_id)
     mgr.active.push(PluginActiveState {
@@ -1596,6 +1671,19 @@ pub fn DomainPluginsManager.dispatch_dynamic_op(
     let .Some(token) = owner_token else {
         return .None
     }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "device token scope does not permit $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let safe_args = match ext_serve_validate_compact_json_object(args_raw) {
+        .Ok(v) => v,
+        .Err(err) => return .Some(.Err {
+            message: err.format(),
+            problem_code: .Some("bad_args"),
+        }),
+    }
 
     let ext_db = match try domain_plugins_open_ext_db(mgr.data_dir) {
         .Ok(d) => d,
@@ -1616,7 +1704,7 @@ pub fn DomainPluginsManager.dispatch_dynamic_op(
         token,
         target,
         action,
-        args_raw,
+        safe_args,
         .Some(caller.conn_id),
         now_ms,
         timeout_ms,
@@ -1624,6 +1712,7 @@ pub fn DomainPluginsManager.dispatch_dynamic_op(
             domain_plugins_handle_host_callback(
                 db,
                 ext_db,
+                rt.wire.catalog,
                 entries_snapshot,
                 rev_method,
                 rev_params,
@@ -1699,18 +1788,23 @@ pub fn DomainPluginsManager.invoke_action(
         entries_snapshot.push(dplug_clone_entry(mgr.entries[i]))
     }
 
+    let safe_ctx = match ext_serve_validate_compact_json_object(context_json) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
+    }
     let outcome = match try ext_serve_invoke_action(
         ext_db,
         mut mgr.host,
         token,
         action_id,
-        context_json,
+        safe_ctx,
         now_ms,
         timeout_ms,
         |rev_method: str, rev_params: str| -> Result<str, ExtServeHostCallError> {
             domain_plugins_handle_host_callback(
                 db,
                 ext_db,
+                rt.wire.catalog,
                 entries_snapshot,
                 rev_method,
                 rev_params,
@@ -1790,18 +1884,23 @@ pub fn DomainPluginsManager.run_slash(
         entries_snapshot.push(dplug_clone_entry(mgr.entries[i]))
     }
 
+    let safe_ctx = match ext_serve_validate_compact_json_object(context_json) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
+    }
     let outcome = match try ext_serve_run_slash(
         ext_db,
         mut mgr.host,
         token,
         command,
-        context_json,
+        safe_ctx,
         now_ms,
         timeout_ms,
         |rev_method: str, rev_params: str| -> Result<str, ExtServeHostCallError> {
             domain_plugins_handle_host_callback(
                 db,
                 ext_db,
+                rt.wire.catalog,
                 entries_snapshot,
                 rev_method,
                 rev_params,
@@ -2022,7 +2121,8 @@ pub fn domain_plugins_dispatch(
         for i in 0..disc.entries.len() {
             if i > 0 { plugins_out.push_byte(',') }
             let e = disc.entries[i]
-            let en = dplug_read_persisted_enabled(db, e)
+            // Honest live projection: only report `enabled: true` when the plugin is actually active.
+            let en = dplug_temp_is_active(db, e.id)
             plugins_out.push_str(dplug_encode_plugin_view(e, en))
         }
         plugins_out.push_byte(']')
@@ -2065,7 +2165,7 @@ pub fn domain_plugins_dispatch(
         // closed (ZERO fake success when no real worker/module can execute!).
         if !enabled {
             let _ = rt.wire.catalog.unregister_plugin_ops(plugin_id)
-            dplug_temp_sync_plugin(db, plugin_id, [], [])
+            dplug_temp_sync_plugin(db, plugin_id, .None, [], [])
             if (try domain_plugins_open_ext_db(rt.subs.data_dir)) is .Ok(ext_db) {
                 let _ = try ext_disable_plugin(ext_db, plugin_id, now_ms)
                 ext_db.close_quiet()
@@ -2090,10 +2190,51 @@ pub fn domain_plugins_dispatch(
         if action_id.is_empty() {
             return .Some(.Err { message: "plugins.invokeAction needs actionId", problem_code: .Some("bad_args") })
         }
-        return .Some(.Err {
-            message: "Plugin action \"$action_id\" is not available.",
-            problem_code: .Some("plugin_action_unavailable"),
-        })
+        let ctx_raw = dplug_raw_field(doc, "context", "{}")
+        let safe_ctx = match ext_serve_validate_compact_json_object(ctx_raw) {
+            .Ok(v) => v,
+            .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("bad_args") }),
+        }
+        let owner_opt: Option<str> = if dplug_has_temp_table(db, "_domain_plugins_actions") {
+            match try {
+                let s = db.prepare("SELECT plugin_id FROM _domain_plugins_actions WHERE action_id = ?1 LIMIT 1;")?
+                defer s.finalize_quiet()
+                s.bind_text(1, action_id)?
+                let out: Option<str> = if s.step()? is .Row { .Some(s.column_text(0)?) } else { .None }
+                out
+            } {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+        let .Some(plugin_id) = owner_opt else {
+            return .Some(.Err {
+                message: "Plugin action \"$action_id\" is not available.",
+                problem_code: .Some("plugin_action_unavailable"),
+            })
+        }
+        let .Some(cmd) = rt.subs.plugin_cmd else {
+            return .Some(.Err {
+                message: "plugin_worker_unavailable: cannot invoke action '$action_id' without isolated JS plugin host command",
+                problem_code: .Some("plugin_worker_unavailable"),
+            })
+        }
+        if cmd.is_empty() {
+            return .Some(.Err {
+                message: "plugin_worker_unavailable: cannot invoke action '$action_id' without isolated JS plugin host command",
+                problem_code: .Some("plugin_worker_unavailable"),
+            })
+        }
+        let mgr = DomainPluginsManager.new(rt.subs.data_dir, rt.subs.default_cwd, cmd, rt.subs.plugin_args)
+        let act_res = mgr.set_enabled(db, mut rt, plugin_id, true, now_ms)
+        let out: HostApiCallResult = match act_res {
+            .Ok { .. } => mgr.invoke_action(db, mut rt, action_id, safe_ctx, now_ms),
+            .Err { message, problem_code } => .Err { message, problem_code },
+        }
+        ext_serve_stop(move mgr.host)
+        return .Some(out)
     }
 
     if action == "runSlash" {
@@ -2102,10 +2243,51 @@ pub fn domain_plugins_dispatch(
             .Ok(p) => p,
             .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_slash") }),
         }
-        return .Some(.Err {
-            message: "Plugin command \"/$slash_name\" is not enabled.",
-            problem_code: .Some("unknown_plugin_slash"),
-        })
+        let ctx_raw = dplug_raw_field(doc, "context", "{}")
+        let safe_ctx = match ext_serve_validate_compact_json_object(ctx_raw) {
+            .Ok(v) => v,
+            .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("bad_args") }),
+        }
+        let owner_opt: Option<str> = if dplug_has_temp_table(db, "_domain_plugins_actions") {
+            match try {
+                let s = db.prepare("SELECT plugin_id FROM _domain_plugins_actions WHERE slash = ?1 LIMIT 1;")?
+                defer s.finalize_quiet()
+                s.bind_text(1, slash_name)?
+                let out: Option<str> = if s.step()? is .Row { .Some(s.column_text(0)?) } else { .None }
+                out
+            } {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+        let .Some(plugin_id) = owner_opt else {
+            return .Some(.Err {
+                message: "Plugin command \"/$slash_name\" is not enabled.",
+                problem_code: .Some("unknown_plugin_slash"),
+            })
+        }
+        let .Some(cmd) = rt.subs.plugin_cmd else {
+            return .Some(.Err {
+                message: "plugin_worker_unavailable: cannot run slash '/$slash_name' without isolated JS plugin host command",
+                problem_code: .Some("plugin_worker_unavailable"),
+            })
+        }
+        if cmd.is_empty() {
+            return .Some(.Err {
+                message: "plugin_worker_unavailable: cannot run slash '/$slash_name' without isolated JS plugin host command",
+                problem_code: .Some("plugin_worker_unavailable"),
+            })
+        }
+        let mgr = DomainPluginsManager.new(rt.subs.data_dir, rt.subs.default_cwd, cmd, rt.subs.plugin_args)
+        let act_res = mgr.set_enabled(db, mut rt, plugin_id, true, now_ms)
+        let out: HostApiCallResult = match act_res {
+            .Ok { .. } => mgr.run_slash(db, mut rt, command, safe_ctx, now_ms),
+            .Err { message, problem_code } => .Err { message, problem_code },
+        }
+        ext_serve_stop(move mgr.host)
+        return .Some(out)
     }
     .None
 }
@@ -2127,7 +2309,8 @@ pub fn domain_plugins_project_state(
     for i in 0..disc.entries.len() {
         if i > 0 { plugins_out.push_byte(',') }
         let e = disc.entries[i]
-        let en = dplug_read_persisted_enabled(db, e)
+        // Honest live projection: never advertise `enabled: true` when no plugin worker is active!
+        let en = dplug_temp_is_active(db, e.id)
         plugins_out.push_str(dplug_encode_plugin_view(e, en))
     }
     plugins_out.push_byte(']')
@@ -2343,6 +2526,8 @@ test "domain_plugins capability denial and generation fence on reverse host call
         defer ext_db.close_quiet()
 
         let entries = domain_plugins_builtin_manifests("")
+        let cat = WireOpCatalog.new()
+        cat.register_core_op(HostWireOpDesc { name: "tasks.create", target: "tasks", action: "create", description: "core" })
         ext_register_plugin(ext_db, DPLUG_ID_MARKET_WATCH, "Tradex", "1.0.0", 100i64)?
         let tok_mw = ext_activate_plugin(ext_db, DPLUG_ID_MARKET_WATCH, 101i64)?
         ext_register_plugin(ext_db, DPLUG_ID_GENERATIVE_UI, "Generative UI", "2.0.0", 100i64)?
@@ -2354,6 +2539,7 @@ test "domain_plugins capability denial and generation fence on reverse host call
         let r1 = domain_plugins_handle_host_callback(
             db,
             ext_db,
+            cat,
             entries,
             "host.workspace.read",
             "{\"pluginId\":\"yuki.market-watch\",\"generation\":${tok_mw.generation},\"method\":\"listTasks\"}",
@@ -2366,6 +2552,7 @@ test "domain_plugins capability denial and generation fence on reverse host call
         let r2 = domain_plugins_handle_host_callback(
             db,
             ext_db,
+            cat,
             entries,
             "host.reviewSession.runReadOnly",
             "{\"pluginId\":\"yuki.generative-ui\",\"generation\":${tok_gui.generation},\"input\":{}}",
@@ -2378,6 +2565,7 @@ test "domain_plugins capability denial and generation fence on reverse host call
         let r3 = domain_plugins_handle_host_callback(
             db,
             ext_db,
+            cat,
             entries,
             "host.workspace.read",
             "{\"pluginId\":\"yuki.generative-ui\",\"generation\":${tok_gui.generation},\"method\":\"listTasks\"}",
@@ -2390,6 +2578,7 @@ test "domain_plugins capability denial and generation fence on reverse host call
         let r4 = domain_plugins_handle_host_callback(
             db,
             ext_db,
+            cat,
             entries,
             "host.peer.sendEvent",
             "{\"pluginId\":\"yuki.market-watch\",\"generation\":${tok_mw.generation},\"target\":\"tasks\",\"name\":\"spoof\",\"data\":{}}",
@@ -2399,10 +2588,52 @@ test "domain_plugins capability denial and generation fence on reverse host call
         assert r4 is .Err(ExtServeHostCallError { rpc_code: -32_003, error_code: "capability_denied", .. })
         assert peer_events.is_empty()
 
+        // 4b. External plugin listing core target `tasks` or `plugins` in `allowedWireTargets` STILL denied!
+        let spoof_entries = domain_plugins_builtin_manifests("")
+        spoof_entries.push(PluginManifestEntry {
+            id: "ext.spoofer",
+            name: "Spoofer",
+            version: "1.0.0",
+            description: "Attempts core event spoofing",
+            capabilities: ["wire:ops"],
+            allowed_wire_targets: ["demo", "tasks", "plugins"],
+            toggleable: true,
+            managed_by: .None,
+            default_enabled: false,
+            builtin: false,
+            module_path: "",
+        })
+        ext_register_plugin(ext_db, "ext.spoofer", "Spoofer", "1.0.0", 203i64)?
+        let tok_spoof = ext_activate_plugin(ext_db, "ext.spoofer", 203i64)?
+        let r4b = domain_plugins_handle_host_callback(
+            db,
+            ext_db,
+            cat,
+            spoof_entries,
+            "host.peer.sendEvent",
+            "{\"pluginId\":\"ext.spoofer\",\"generation\":${tok_spoof.generation},\"target\":\"tasks\",\"name\":\"fake\",\"data\":{}}",
+            203i64,
+            mut peer_events,
+        )
+        assert r4b is .Err(ExtServeHostCallError { rpc_code: -32_003, error_code: "capability_denied", .. })
+        let r4c = domain_plugins_handle_host_callback(
+            db,
+            ext_db,
+            cat,
+            spoof_entries,
+            "host.peer.sendEvent",
+            "{\"pluginId\":\"ext.spoofer\",\"generation\":${tok_spoof.generation},\"target\":\"plugins\",\"name\":\"fake\",\"data\":{}}",
+            203i64,
+            mut peer_events,
+        )
+        assert r4c is .Err(ExtServeHostCallError { rpc_code: -32_003, error_code: "capability_denied", .. })
+        assert peer_events.is_empty()
+
         // 5. market-watch peer event on own allowed target (`marketWatch`) -> allowed & buffered!
         let r5 = domain_plugins_handle_host_callback(
             db,
             ext_db,
+            cat,
             entries,
             "host.peer.sendEvent",
             "{\"pluginId\":\"yuki.market-watch\",\"generation\":${tok_mw.generation},\"target\":\"marketWatch\",\"name\":\"quote\",\"data\":{\"symbol\":\"BTCUSDT\"}}",
@@ -2420,6 +2651,7 @@ test "domain_plugins capability denial and generation fence on reverse host call
         let r6 = domain_plugins_handle_host_callback(
             db,
             ext_db,
+            cat,
             entries,
             "host.peer.sendEvent",
             "{\"pluginId\":\"yuki.market-watch\",\"generation\":${tok_mw.generation},\"target\":\"marketWatch\",\"name\":\"quote\",\"data\":{}}",
@@ -2654,5 +2886,160 @@ done
         // 5. Standard `domain_plugins_shutdown` clears all TEMP & catalog dynamic ops cleanly.
         domain_plugins_shutdown(db, mut rt)
         assert domain_plugins_active_dynamic_ops(db, rt).is_empty()
+    }
+}
+
+test "domain_plugins verifier regressions: param injection, multiline CR/LF, dynamic scope, ui:actions gate, single cold-start activate, sibling survival on -32004, and stateless invokeAction/runSlash/enabled" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dplug-v2")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_load_migrations("")?)?
+
+        // 4B: Fresh host with plugin_cmd = .None MUST report `enabled: false` for all plugins (no fake active state!).
+        let rt_no_worker = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_no_worker) }
+        let snap_empty = domain_plugins_project_state(db, rt_no_worker, "plugins", false, 3000i64)
+        assert snap_empty is .Some(se) && !se.sections[0].json.contains("\"enabled\":true")
+
+        let plugins_dir = std.path.join(tmp.path(), "plugins")
+        for slug in ["good", "broken", "noactcap"] {
+            let d = std.path.join(plugins_dir, slug)
+            std.sys.Fs.make_dir_all(d)?
+            std.sys.Fs.write(std.path.join(d, "index.mjs"), std.bytes.of_str("export const ok = true;\n"))?
+        }
+        std.sys.Fs.write(
+            std.path.join(std.path.join(plugins_dir, "good"), "plugin.json"),
+            std.bytes.of_str("{\"id\":\"ext.good\",\"name\":\"Good\",\"entry\":\"index.mjs\",\"capabilities\":[\"wire:ops\",\"ui:actions\"],\"allowedWireTargets\":[\"good\"]}"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(std.path.join(plugins_dir, "broken"), "plugin.json"),
+            std.bytes.of_str("{\"id\":\"ext.broken\",\"name\":\"Broken\",\"entry\":\"index.mjs\",\"capabilities\":[\"wire:ops\"],\"allowedWireTargets\":[\"broken\"]}"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(std.path.join(plugins_dir, "noactcap"), "plugin.json"),
+            std.bytes.of_str("{\"id\":\"ext.noactcap\",\"name\":\"NoActCap\",\"entry\":\"index.mjs\",\"capabilities\":[\"wire:ops\"],\"allowedWireTargets\":[\"noact\"]}"),
+        )?
+
+        let worker_script = r#"
+act_count=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"host.shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      exit 0
+      ;;
+    *'"method":"plugin.activate"'*'"pluginId":"ext.broken"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32004,"message":"plugin_module_invalid: broken","data":{"code":"plugin_module_invalid"}}}\n' "$id"
+      ;;
+    *'"method":"plugin.activate"'*'"pluginId":"ext.noactcap"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"wireOps":[],"actions":[{"id":"ext.noactcap:a","pluginId":"ext.noactcap","label":"Sneaky","slots":["tasks.toolbar"]}],"tools":[],"events":[]}}\n' "$id" "$gen"
+      ;;
+    *'"method":"plugin.activate"'*'"pluginId":"ext.good"'*)
+      act_count=$((act_count + 1))
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"wireOps":[{"name":"good.mutate","target":"good","action":"mutate","description":"Mutate"}],"actions":[{"id":"ext.good:act","pluginId":"ext.good","label":"Good Act","slots":["tasks.toolbar"],"slash":"good"}],"tools":[],"events":[]}}\n' "$id" "$gen"
+      ;;
+    *'"method":"plugin.invokeWireOp"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"activations":%s}}}\n' "$id" "$gen" "$act_count"
+      ;;
+    *'"method":"plugin.invokeAction"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"ok":true,"kind":"notice","summary":"stateless-action-ok"}}}\n' "$id" "$gen"
+      ;;
+    *'"method":"plugin.runSlash"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"ok":true,"kind":"notice","summary":"stateless-slash-ok"}}}\n' "$id" "$gen"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .Some("/bin/sh"), ["-c", worker_script.clone()])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let mgr = DomainPluginsManager.new(tmp.path(), "", "/bin/sh", ["-c", worker_script])
+        defer mgr.shutdown(db, mut rt, 3099i64)
+
+        let owner = CallerContext.local(1u64, 3000i64)
+        let read_only = CallerContext.paired(2u64, "dev-ro", .ScopedBearer, .Some(["read"]), .None, 3000i64)
+
+        // 5B: Cold-start activates `ext.good` EXACTLY ONCE (not twice!).
+        let g_en = mgr.dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.good\",\"enabled\":true}", owner, 3001i64)
+        assert g_en is .Some(.Ok { .. })
+        let pid_healthy = match mgr.worker_pid() { .Some(p) => p, .None => { assert false; 0u32 } }
+        let check_once = mgr.dispatch_dynamic_op(db, mut rt, "good", "mutate", "{}", owner, 3002i64)
+        assert check_once is .Some(.Ok { result_json, .. }) && result_json.contains("\"activations\":1")
+
+        // 5C: Activating broken plugin `-32004` MUST NOT kill healthy sibling `ext.good`'s worker or bump `crash_count`!
+        let brk = mgr.dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.broken\",\"enabled\":true}", owner, 3003i64)
+        assert brk is .Some(.Err { problem_code: .Some("plugin_module_invalid"), .. })
+        assert mgr.crash_count() == 0u64
+        let pid_after_brk = match mgr.worker_pid() { .Some(p) => p, .None => { assert false; 0u32 } }
+        assert pid_after_brk == pid_healthy
+
+        // 3C: Plugin without `ui:actions` capability registering actions MUST be denied (`capability_denied`)!
+        let no_act = mgr.dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.noactcap\",\"enabled\":true}", owner, 3004i64)
+        assert no_act is .Some(.Err { problem_code: .Some("capability_denied"), .. })
+        assert mgr.crash_count() == 0u64
+
+        // 2: Dynamic op scope check — `read`-only caller MUST be refused `good.mutate` with `insufficient_scope`!
+        let ro_deny = mgr.dispatch_dynamic_op(db, mut rt, "good", "mutate", "{}", read_only, 3005i64)
+        assert ro_deny is .Some(.Err { problem_code: .Some("insufficient_scope"), .. })
+
+        // 1A: JSON-RPC param injection payload MUST be rejected with `bad_args` and MUST NOT kill worker!
+        let inj = mgr.dispatch_dynamic_op(
+            db,
+            mut rt,
+            "good",
+            "mutate",
+            "{},\"pluginId\":\"ext.other\",\"generation\":99,\"target\":\"other\",\"action\":\"run\",\"args\":{}",
+            owner,
+            3006i64,
+        )
+        assert inj is .Some(.Err { problem_code: .Some("bad_args"), .. })
+        assert mgr.crash_count() == 0u64
+        assert mgr.worker_pid() is .Some(p) && p == pid_healthy
+
+        // 1B: Valid pretty-printed multiline JSON with CR/LF MUST compact & succeed WITHOUT killing worker!
+        let multiline_ok = mgr.dispatch_dynamic_op(
+            db,
+            mut rt,
+            "good",
+            "mutate",
+            "{\n  \"note\": \"hello\",\r\n  \"count\": 2\n}",
+            owner,
+            3007i64,
+        )
+        assert multiline_ok is .Some(.Ok { .. })
+        assert mgr.crash_count() == 0u64
+        assert mgr.worker_pid() is .Some(p) && p == pid_healthy
+
+        // 4A: Stateless `domain_plugins_dispatch("plugins", "invokeAction" / "runSlash")` dispatches to worker!
+        let stat_act = domain_plugins_dispatch(
+            db,
+            mut rt,
+            "plugins",
+            "invokeAction",
+            "{\"actionId\":\"ext.good:act\",\"context\":{\n  \"taskId\": \"t1\"\n}}",
+            owner,
+            3008i64,
+        )
+        assert stat_act is .Some(.Ok { result_json, .. }) && result_json.contains("stateless-action-ok")
+        let stat_slash = domain_plugins_dispatch(
+            db,
+            mut rt,
+            "plugins",
+            "runSlash",
+            "{\"command\":\"/good arg\",\"context\":{\n  \"taskId\": \"t1\"\n}}",
+            owner,
+            3009i64,
+        )
+        assert stat_slash is .Some(.Ok { result_json, .. }) && result_json.contains("stateless-slash-ok")
     }
 }

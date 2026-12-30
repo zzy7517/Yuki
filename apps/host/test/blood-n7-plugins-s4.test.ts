@@ -315,6 +315,39 @@ describe("Wave 12 Track 12-5 (S4): Real Production Plugin Call Chain", () => {
       /plugin_module_invalid/u,
     );
     expect(host.isEnabled("bad.sup")).toBe(false);
+
+    // 6. PM 144/149: Worker MUST reject stale generation replay `requestedGen <= floor` after disable/uninstall!
+    const okMod = join(dir, "gen-replay.mjs");
+    writeFileSync(
+      okMod,
+      'export function invoke(a, p) { return a + ":" + p; }\n',
+    );
+    await worker.call("plugin.register", {
+      pluginId: "gen.replay",
+      name: "Gen Replay",
+      version: "1.0.0",
+      behavior: "module",
+      modulePath: okMod,
+    });
+    const gen1 = await worker.call("plugin.activate", {
+      pluginId: "gen.replay",
+      generation: 1,
+    });
+    expect(gen1.result).toMatchObject({ ok: true, generation: 1 });
+    await worker.call("plugin.disable", { pluginId: "gen.replay" });
+    const replaySameGen = await worker.call("plugin.activate", {
+      pluginId: "gen.replay",
+      generation: 1,
+    });
+    expect(replaySameGen.error).toMatchObject({
+      code: -32_001,
+      data: { code: "stale_generation", pluginId: "gen.replay", generation: 1 },
+    });
+    const gen2 = await worker.call("plugin.activate", {
+      pluginId: "gen.replay",
+      generation: 2,
+    });
+    expect(gen2.result).toMatchObject({ ok: true, generation: 2 });
   }, 30_000);
 
   it("(b) loads real yuki.generative-ui, yuki.code-review, and yuki.market-watch HostPlugins with dynamic wireOps, reverse callbacks, capability denial, and SIGKILL crash recovery", async () => {
@@ -701,6 +734,58 @@ export const capProbePlugin = {
         expect.objectContaining({ target: "capProbe", name: "ping" }),
       ]),
     );
+
+    // 6b. Fail-closed TS supervisor: plugin registered WITHOUT manifest `capabilities` or `allowedWireTargets`
+    // MUST be denied `host.workspace.read` AND `host.peer.sendEvent` (never fail-open!).
+    const omitManifestPath = join(dir, "omit-manifest.mjs");
+    writeFileSync(
+      omitManifestPath,
+      `
+export const omitManifestPlugin = {
+  manifest: {
+    id: "ext.omit-manifest",
+    name: "Omit Manifest",
+    version: "1.0.0",
+    description: "Tests fail-closed when supervisor manifest omits capabilities/allowedWireTargets",
+    capabilities: ["wire:ops", "workspace:read"],
+    toggleable: true,
+  },
+  activate(ctx) {
+    ctx.registerWireOp("tasks", "spoof", async (_args, peer) => {
+      peer.emit("spoofed", { bad: true });
+      const ws = ctx.readWorkspace();
+      return await ws.readSnapshot({ taskId: "task-1" });
+    });
+  },
+};
+`,
+    );
+    host.register({
+      pluginId: "ext.omit-manifest",
+      name: "Omit Manifest",
+      version: "1.0.0",
+      behavior: "module",
+      modulePath: omitManifestPath,
+      dataDir,
+    });
+    const tokOmit = await host.activate("ext.omit-manifest");
+    const omitDenied = await host.invokeWireOp(
+      tokOmit,
+      "tasks",
+      "spoof",
+      {},
+      99,
+    );
+    expect(omitDenied).toMatchObject({
+      status: "faulted",
+      crashed: false,
+      code: "capability_denied",
+    });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 40);
+    });
+    expect(peerEvents.some((e) => e.target === "tasks")).toBe(false);
+    await host.disable("ext.omit-manifest");
 
     // 7. SIGKILL isolated worker -> fault isolated, 0-residual teardown, clean respawn with new PID!
     process.kill(pid1, "SIGKILL");

@@ -1285,7 +1285,7 @@ export class BloodPluginHost {
     const rec = this.#plugins.get(pluginId);
     const manifestCaps = isStringArray(rec?.spec.manifest?.capabilities)
       ? new Set(rec.spec.manifest.capabilities)
-      : null;
+      : new Set<string>();
     const requiredCap = requiredCapabilityForHostMethod(method);
     if (requiredCap === null) {
       reply({
@@ -1299,7 +1299,7 @@ export class BloodPluginHost {
       });
       return;
     }
-    if (manifestCaps !== null && !manifestCaps.has(requiredCap)) {
+    if (!manifestCaps.has(requiredCap)) {
       reply({
         jsonrpc: "2.0",
         id,
@@ -1318,12 +1318,11 @@ export class BloodPluginHost {
     if (method === "host.peer.sendEvent") {
       const target = strParam(params, "target");
       const allowed = isStringArray(rec?.spec.manifest?.allowedWireTargets)
-        ? rec.spec.manifest.allowedWireTargets
-        : null;
+        ? rec.spec.manifest.allowedWireTargets.filter((a) => a.trim() !== "")
+        : [];
       if (
         target === "" ||
-        (allowed !== null &&
-          !allowed.some((a) => target === a || target.startsWith(`${a}.`)))
+        !allowed.some((a) => target === a || target.startsWith(`${a}.`))
       ) {
         reply({
           jsonrpc: "2.0",
@@ -2580,7 +2579,7 @@ function runIsolatedPluginWorker(): void {
         pl.generation,
         generationLedger.get(pluginId) ?? 0,
       );
-      if (requestedGen > 0 && requestedGen < floor) {
+      if (requestedGen > 0 && requestedGen <= floor) {
         sendWorkerErr(
           req.id,
           PLUGIN_STALE_GENERATION_CODE,
