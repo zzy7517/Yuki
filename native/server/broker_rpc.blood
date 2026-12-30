@@ -2828,7 +2828,16 @@ priv fn broker_handle_session_control(
     if op == "prompt" {
         if dispatch_key_opt is .Some(dkey) && !dkey.is_empty() {
             let existing_res: Option<str> = match state.dispatches.get_view(dkey) {
-                .Some(rec) if rec.delivered => .Some(rec.accepted_result_json.clone()),
+                .Some(rec) if rec.delivered => {
+                    if rec.session_id != session_id || rec.host_id != session.host_id || run_token_opt != .Some(rec.run_token.clone()) {
+                        state.sessions.insert(session_id.clone(), move session)
+                        broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                            code: BROKER_ERR_BAD_REQUEST, message: "dispatch identity mismatch", data_json: .None,
+                        })
+                        return
+                    }
+                    .Some(rec.accepted_result_json.clone())
+                },
                 _ => .None,
             }
             if existing_res is .Some(prev_json) {
@@ -4427,9 +4436,11 @@ priv fn broker_handle_query_dispatch(
     }
     let result: DispatchQueryResult = match state.dispatches.get_view(dispatch_key) {
         .None => {
+            // A restarted broker has lost its history. Fence late input without authorizing a retry.
             state.sealed_run_tokens.insert(run_token.clone())
-            .NotAccepted { sealed_token: run_token }
+            .Unknown { reason: "dispatch_record_missing" }
         },
+        .Some(rec) if rec.run_token != run_token => .Unknown { reason: "dispatch token mismatch" },
         .Some(rec) if !rec.delivered => {
             state.sealed_run_tokens.insert(run_token.clone())
             .NotAccepted { sealed_token: run_token }

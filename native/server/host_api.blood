@@ -735,7 +735,11 @@ pub fn host_api_reconcile_delivered_dispatches(
                     buf.push_str(raw)
                     let cur = std.json.Cursor.new(buf.view_of())
                     match try cur.next_doc() {
-                        .Ok(.Some(doc)) => dispatch_query_result_from_json(doc),
+                        .Ok(.Some(doc)) => match dispatch_query_result_from_json(doc) {
+                            .NotAccepted { sealed_token } if sealed_token != rec.run_token =>
+                                .Unknown { reason: "dispatch token mismatch" },
+                            result => move result,
+                        },
                         _ => .Unknown { reason: "malformed queryDispatch response" },
                     }
                 },

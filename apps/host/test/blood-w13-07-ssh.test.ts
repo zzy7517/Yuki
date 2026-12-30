@@ -1053,17 +1053,15 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
         verified: false,
       });
 
-      // 3. Verified absent dispatch -> not_accepted + seals runToken so late delivery is rejected!
-      const notAcc = await bridge1.call("session.queryDispatch", {
+      // A new daemon cannot rule out delivery by its predecessor.
+      const missing = await bridge1.call("session.queryDispatch", {
         dispatchKey: "dk-absent",
         runToken: "rt-seal-99",
         hostOwner: "mac-primary",
       });
-      expect(notAcc.result).toMatchObject({
-        status: "not_accepted",
-        sealedToken: "rt-seal-99",
-        sealed: true,
-        verified: true,
+      expect(missing.result).toMatchObject({
+        status: "unknown",
+        verified: false,
       });
       const lateStart = await bridge1.call("session.start", {
         hostId: "host-sealed-1",

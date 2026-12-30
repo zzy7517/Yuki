@@ -2773,7 +2773,7 @@ pub fn domain_ssh_query_remote_dispatch(
     host_id: Option<str>,
 ) -> RemoteDispatchQueryResult needs { std.sys.Process, std.sys.Clock } {
     if !remote_supports_query_dispatch(remote_caps) {
-        return remote_parse_query_dispatch_response(remote_caps, false, "", .None)
+        return remote_parse_query_dispatch_response(remote_caps, false, "", .None, dispatch_key, run_token)
     }
     let hello_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
     let qw = std.json.Writer.with_capacity(256)
@@ -2803,7 +2803,7 @@ pub fn domain_ssh_query_remote_dispatch(
         DSSH_TEST_TIMEOUT_MS,
     ) {
         .Ok(r) => r,
-        .Err(_) => return remote_parse_query_dispatch_response(remote_caps, false, "", .None),
+        .Err(_) => return remote_parse_query_dispatch_response(remote_caps, false, "", .None, dispatch_key, run_token),
     }
     for i in 0..replies.len() {
         let rb = dssh_str_bytes(replies[i])
@@ -2815,17 +2815,17 @@ pub fn domain_ssh_query_remote_dispatch(
         }
         if acp_json_opt_field(doc, "error") is .Some(err_obj) {
             let err_code = acp_json_opt_i64(err_obj, "code")
-            return remote_parse_query_dispatch_response(remote_caps, false, "", err_code)
+            return remote_parse_query_dispatch_response(remote_caps, false, "", err_code, dispatch_key, run_token)
         }
         if acp_json_opt_field(doc, "result") is .Some(res_obj) {
             let raw_res = match try acp_cursor_raw_str(res_obj) {
                 .Ok(s) => s,
                 .Err(_) => "",
             }
-            return remote_parse_query_dispatch_response(remote_caps, true, raw_res, .None)
+            return remote_parse_query_dispatch_response(remote_caps, true, raw_res, .None, dispatch_key, run_token)
         }
     }
-    remote_parse_query_dispatch_response(remote_caps, false, "", .None)
+    remote_parse_query_dispatch_response(remote_caps, false, "", .None, dispatch_key, run_token)
 }
 
 priv fn dssh_encode_str_vec(items: Vec<str>) -> str {

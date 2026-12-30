@@ -293,7 +293,7 @@ test "W13-00 #4: broker session.queryDispatch advertises V1 cap, open alone NEVE
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-q1\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-q1\"}}}",
         )?
 
-        // 3. Query BEFORE prompt delivery MUST return `not_accepted` (NEVER `running`!) and seal `tok-open-only`.
+        // A session alone cannot prove that an untracked input was never sent.
         let q1_frames = ec_test_dispatch_frame(
             mut state,
             mut c1,
@@ -303,8 +303,7 @@ test "W13-00 #4: broker session.queryDispatch advertises V1 cap, open alone NEVE
             assert false
             return
         }
-        assert q1_raw.contains("\"status\":\"not_accepted\"")
-        assert q1_raw.contains("\"sealedToken\":\"tok-open-only\"")
+        assert q1_raw.contains("\"status\":\"unknown\"")
 
         // 4. Attempting prompt delivery with sealed `tok-open-only` MUST be rejected!
         let sealed_frames = ec_test_dispatch_frame(
@@ -359,6 +358,12 @@ test "W13-00 #4: broker session.queryDispatch advertises V1 cap, open alone NEVE
             },
             _ => assert false,
         }
+
+        let wrong = ec_test_dispatch_frame(
+            mut state, mut c2,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live-1\",\"runToken\":\"another-token\",\"hostId\":\"h-q1\"}}",
+        )?
+        assert (ec_test_find_reply_json(wrong, 13i64) ?? "").contains("\"status\":\"unknown\"")
 
         // 6. Query with mismatched hostId returns `unknown` -> HoldUnknown (ZERO auto-resend!).
         let q3_frames = ec_test_dispatch_frame(
@@ -689,6 +694,10 @@ test "W13-00 #9: ExecutionTarget separates TemporarilyOffline vs IdentityMismatc
         assert plans.len() == 1u64
         assert plans[0].0 == rem_dk
         assert plans[0].1 is .HoldUnknown { .. }
+        let responses: Map<str, str> = Map.new()
+        responses.insert(rem_dk.clone(), "{\"status\":\"not_accepted\",\"sealedToken\":\"old-attempt\"}")
+        let stale = host_api_reconcile_delivered_dispatches(db, [BROKER_CAP_QUERY_DISPATCH_V1], responses)?
+        assert stale[0].1 is .HoldUnknown { .. }
     }
 }
 
