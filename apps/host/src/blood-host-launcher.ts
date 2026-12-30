@@ -114,10 +114,6 @@ function isDirectory(path: string): boolean {
   }
 }
 
-function defaultMigrationsDir(): string {
-  return resolvePath(import.meta.dirname, "migrations");
-}
-
 function siblingSqliteLib(
   binaryPath: string,
   platform: NodeJS.Platform,
@@ -363,15 +359,12 @@ function buildHostArgs(
   options: StandaloneBloodHostOptions,
   readyFile?: string,
 ): string[] {
-  const args = [
-    "host",
-    "--data-dir",
-    resolvePath(options.dataDir),
-    "--migrations-dir",
-    resolvePath(nonEmpty(options.migrationsDir) ?? defaultMigrationsDir()),
-    "--port",
-    String(options.port ?? 0),
-  ];
+  const args = ["host", "--data-dir", resolvePath(options.dataDir)];
+  const migrationsDir = nonEmpty(options.migrationsDir);
+  if (migrationsDir !== undefined) {
+    args.push("--migrations-dir", resolvePath(migrationsDir));
+  }
+  args.push("--port", String(options.port ?? 0));
   const host = nonEmpty(options.host);
   if (host !== undefined && host !== "127.0.0.1") {
     args.push("--host", host);
@@ -532,13 +525,21 @@ export async function launchStandaloneBloodHost(
     validatePositiveInt(options.shutdownTimeoutMs, "shutdownTimeoutMs") ??
     DEFAULT_SHUTDOWN_TIMEOUT_MS;
 
-  const migrationsDir = resolvePath(
-    nonEmpty(options.migrationsDir) ?? defaultMigrationsDir(),
-  );
-  if (!isDirectory(migrationsDir)) {
-    throw new Error(
-      `Blood standalone host migrationsDir does not exist: ${migrationsDir}`,
-    );
+  let migrationsDir: string | undefined = undefined;
+  if (options.migrationsDir !== undefined) {
+    const rawMigrationsDir = nonEmpty(options.migrationsDir);
+    if (rawMigrationsDir === undefined) {
+      throw new Error(
+        "migrationsDir must be a non-empty directory path when specified",
+      );
+    }
+    const resolvedMigrationsDir = resolvePath(rawMigrationsDir);
+    if (!isDirectory(resolvedMigrationsDir)) {
+      throw new Error(
+        `Blood standalone host migrationsDir does not exist: ${resolvedMigrationsDir}`,
+      );
+    }
+    migrationsDir = resolvedMigrationsDir;
   }
 
   const ownsReadyFile = options.readyFile === undefined;

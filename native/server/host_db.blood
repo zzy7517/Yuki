@@ -315,10 +315,34 @@ priv fn host_maybe_load_library_migrations(
 }
 
 /// Loads, validates, hashes (SHA-256), and sorts all product SQL migrations from `migrations_dir`.
+/// When `migrations_dir` is empty or whitespace, loads the compile-time embedded 84 migrations
+/// (`host_embedded_migrations()`) after verifying count and canonical SHA-256 digest.
 /// Matches `apps/host/src/db.ts` byte-for-byte.
 pub fn host_load_migrations(
     migrations_dir: str,
 ) -> Vec<HostMigration> needs { std.sys.Fs } fails { ServerError } {
+    if migrations_dir.trim().is_empty() {
+        let embedded = host_embedded_migrations()
+        if embedded.len() != EMBEDDED_MIGRATIONS_COUNT {
+            fail ServerError.Assertion {
+                detail: "embedded migrations count mismatch: expected $EMBEDDED_MIGRATIONS_COUNT, got ${embedded.len()}",
+            }
+        }
+        let rows: Vec<HostAppliedRow> = Vec.with_capacity(embedded.len())
+        for i in 0..embedded.len() {
+            rows.push(HostAppliedRow {
+                id: embedded[i].id.clone(),
+                checksum: embedded[i].checksum.clone(),
+            })
+        }
+        let actual_digest = host_compute_migrations_digest(rows)
+        if actual_digest != EMBEDDED_MIGRATIONS_DIGEST {
+            fail ServerError.Assertion {
+                detail: "embedded migrations digest mismatch: expected $EMBEDDED_MIGRATIONS_DIGEST, got $actual_digest",
+            }
+        }
+        return embedded
+    }
     let entries = try {
         std.sys.Fs.list(migrations_dir)?
     } catch {

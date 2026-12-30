@@ -30,6 +30,7 @@ import {
   resolveHostBackend,
   type StandaloneBloodHostHandle,
 } from "../src/blood-host-launcher";
+import { openDatabase } from "../src/db";
 import { redactRecord } from "../src/sessions/oar-helpers";
 import { createSessionKernel } from "../src/sessions/session-kernel";
 
@@ -341,8 +342,6 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         "host",
         "--data-dir",
         dir,
-        "--migrations-dir",
-        migrationsDir,
         "--port",
         "0",
         ...(detectedWebDir === undefined ? [] : ["--web-dir", detectedWebDir]),
@@ -719,6 +718,254 @@ liveDescribe(
       expect(existsSync(host.readyFile)).toBe(false);
       expect(process.listenerCount("SIGTERM")).toBe(beforeTerm);
       expect(process.listenerCount("SIGINT")).toBe(beforeInt);
+    }, 30_000);
+
+    it("Wave 11A kernel: boots standalone WITHOUT --migrations-dir, advances host.writer_epoch + clean_handoff, supports ?defer=, state snapshot, target:missing (no at), and scoped hello.ops", async () => {
+      const dataDir = makeTempDir("yuki-w11a-embedded-");
+      const sqliteLib = resolveTestSqliteLib();
+      const masterToken = "w11a-master-token-for-kernel-regression-test-01234";
+
+      // 1. Boot cleanly WITHOUT `--migrations-dir` (using compile-time embedded 84 migrations!).
+      const host = await launchStandaloneBloodHost({
+        dataDir,
+        port: 0,
+        authToken: masterToken,
+        bloodServerBin,
+        sqliteLib,
+      });
+      handles.push(host);
+
+      // 2. Connect with `?defer=tasks` -> `hello.state` omits `tasks`, retains `agents`,
+      //    `subscribe("tasks")` returns v1 state snapshot, `subscribe("personas")` returns
+      //    `target:missing` (strictly NO `at` field) while retaining the subscription.
+      const frames: Record<string, unknown>[] = [];
+      const ws = new WebSocket(`${host.wsUrl}?defer=tasks`, {
+        headers: { authorization: `Bearer ${masterToken}` },
+      });
+      const waitFrame = async (
+        pred: (f: Record<string, unknown>) => boolean,
+        label: string,
+        fromIdx = 0,
+      ): Promise<Record<string, unknown>> => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          for (let i = fromIdx; i < frames.length; i += 1) {
+            const f = frames[i];
+            if (f !== undefined && pred(f)) {
+              return f;
+            }
+          }
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 15);
+          });
+        }
+        throw new Error(`timed out waiting for ${label}`);
+      };
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", () => {
+            resolve();
+          });
+          ws.once("error", reject);
+        });
+        ws.on("message", (data) => {
+          let buf: Buffer = Buffer.alloc(0);
+          if (Buffer.isBuffer(data)) {
+            buf = data;
+          } else if (Array.isArray(data)) {
+            buf = Buffer.concat(data);
+          } else {
+            buf = Buffer.from(data);
+          }
+          const parsed: unknown = JSON.parse(buf.toString("utf8"));
+          if (isRecord(parsed)) {
+            frames.push(parsed);
+          }
+        });
+
+        ws.send(
+          JSON.stringify({ op: "hello", protocolVersion: PROTOCOL_VERSION }),
+        );
+        const hello = await waitFrame((f) => f.type === "hello", "hello frame");
+        const state = isRecord(hello.state) ? hello.state : {};
+        expect(Object.hasOwn(state, "agents")).toBe(true);
+        expect(Object.hasOwn(state, "tasks")).toBe(false);
+
+        const markSnap = frames.length;
+        ws.send(JSON.stringify({ op: "subscribe", target: "tasks" }));
+        const taskSnap = await waitFrame(
+          (f) => f.type === "state" && f.target === "tasks",
+          "tasks v1 snapshot",
+          markSnap,
+        );
+        expect(taskSnap.version).toBe(1);
+        expect(isRecord(taskSnap.snapshot)).toBe(true);
+
+        const markMiss = frames.length;
+        ws.send(JSON.stringify({ op: "subscribe", target: "personas" }));
+        const missingEv = await waitFrame(
+          (f) =>
+            f.type === "event" &&
+            f.target === "personas" &&
+            f.name === "target:missing",
+          "personas target:missing",
+          markMiss,
+        );
+        expect(missingEv).toEqual({
+          type: "event",
+          target: "personas",
+          name: "target:missing",
+          data: null,
+        });
+        expect("at" in missingEv).toBe(false);
+
+        // 3. Mint a scoped read-only device token and verify `hello.ops` is filtered via CallerContext.
+        const markInv = frames.length;
+        ws.send(
+          JSON.stringify({
+            op: "call",
+            requestId: "req-inv",
+            target: "pairing",
+            action: "createInvite",
+            args: {
+              label: "W11A Reader",
+              ttlMs: 60_000,
+              maxUses: 1,
+              scopes: ["read"],
+            },
+          }),
+        );
+        const invRep = await waitFrame(
+          (f) => f.type === "reply" && f.requestId === "req-inv",
+          "invite reply",
+          markInv,
+        );
+        const inviteToken =
+          isRecord(invRep.result) &&
+          typeof invRep.result.inviteToken === "string"
+            ? invRep.result.inviteToken
+            : "";
+        expect(inviteToken).not.toBe("");
+
+        const markRed = frames.length;
+        ws.send(
+          JSON.stringify({
+            op: "call",
+            requestId: "req-red",
+            target: "pairing",
+            action: "redeem",
+            args: {
+              inviteToken,
+              deviceId: "dev-w11a-reader",
+              deviceName: "W11A Reader",
+              pubKey: "ed25519:w11a-reader",
+            },
+          }),
+        );
+        const redRep = await waitFrame(
+          (f) => f.type === "reply" && f.requestId === "req-red",
+          "redeem reply",
+          markRed,
+        );
+        const deviceToken =
+          isRecord(redRep.result) &&
+          typeof redRep.result.deviceToken === "string"
+            ? redRep.result.deviceToken
+            : "";
+        expect(deviceToken).not.toBe("");
+
+        const scopedHello = await new Promise<Record<string, unknown>>(
+          (resolve, reject) => {
+            const sws = new WebSocket(host.wsUrl, {
+              headers: { authorization: `Bearer ${deviceToken}` },
+            });
+            const timer = setTimeout(() => {
+              sws.close();
+              reject(new Error("timed out waiting for scoped hello"));
+            }, 5000);
+            sws.once("error", (err) => {
+              clearTimeout(timer);
+              reject(err);
+            });
+            sws.once("open", () => {
+              sws.send(
+                JSON.stringify({
+                  op: "hello",
+                  protocolVersion: PROTOCOL_VERSION,
+                }),
+              );
+            });
+            sws.on("message", (data) => {
+              let buf: Buffer = Buffer.alloc(0);
+              if (Buffer.isBuffer(data)) {
+                buf = data;
+              } else if (Array.isArray(data)) {
+                buf = Buffer.concat(data);
+              } else {
+                buf = Buffer.from(data);
+              }
+              const parsed: unknown = JSON.parse(buf.toString("utf8"));
+              if (isRecord(parsed) && parsed.type === "hello") {
+                clearTimeout(timer);
+                sws.close();
+                resolve(parsed);
+              }
+            });
+          },
+        );
+        const scopedOps = Array.isArray(scopedHello.ops)
+          ? scopedHello.ops.map((e) =>
+              isRecord(e) && typeof e.name === "string" ? e.name : "",
+            )
+          : [];
+        expect(scopedOps).toContain("artifacts.list");
+        expect(scopedOps).not.toContain("agents.create");
+        expect(scopedOps).not.toContain("plugins.status");
+        expect(scopedOps).not.toContain("pairing.createInvite");
+      } finally {
+        ws.close();
+      }
+
+      // 4. Clean SIGTERM shutdown -> verify `host.writer_epoch == "1"`,
+      //    `host.clean_handoff_epoch == "1"`, and `yuki-server db-check` WITHOUT `--migrations-dir`!
+      const exit = await host.stop();
+      expect(exit.code).toBe(0);
+
+      const dbPath = join(dataDir, "yuki.sqlite");
+      const db = openDatabase(dbPath);
+      try {
+        const readSetting = (key: string): string | undefined => {
+          const row = db
+            .prepare("SELECT value FROM setting WHERE key = ?;")
+            .get(key);
+          return isRecord(row) && typeof row.value === "string"
+            ? row.value
+            : undefined;
+        };
+        expect(readSetting("host.writer_epoch")).toBe("1");
+        expect(readSetting("host.clean_handoff_epoch")).toBe("1");
+      } finally {
+        db.close();
+      }
+
+      const dbCheck = spawnSync(bloodServerBin, ["db-check", "--db", dbPath], {
+        cwd: dataDir,
+        env: {
+          ...process.env,
+          ...(sqliteLib === undefined ? {} : { YUKI_SQLITE_LIB: sqliteLib }),
+        },
+        encoding: "utf8",
+      });
+      expect(dbCheck.status, dbCheck.stderr).toBe(0);
+      const dbCheckJson: unknown = JSON.parse(dbCheck.stdout.trim());
+      expect(dbCheckJson).toMatchObject({
+        ok: true,
+        integrityOk: true,
+        foreignKeysOk: true,
+        migrationsValid: true,
+        migrations: 84,
+      });
     }, 30_000);
   },
 );

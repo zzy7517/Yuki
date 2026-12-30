@@ -52,6 +52,7 @@ priv struct HostHttpConn {
     ws_closing: bool
     ws_frag: HostWsFragmenter
     ws_subs: Map<str, str>
+    ws_deferred: Vec<str>
     auth_device_id: Option<str>
     auth_scopes: Option<Vec<str>>
     last_activity_ns: u64
@@ -69,10 +70,64 @@ priv fn HostHttpConn.new(conn_id: u64, now_ns: u64) -> HostHttpConn {
         ws_closing: false,
         ws_frag: HostWsFragmenter.new(),
         ws_subs: Map.new(),
+        ws_deferred: [],
         auth_device_id: .None,
         auth_scopes: .None,
         last_activity_ns: now_ns,
     }
+}
+
+priv fn host_conn_caller_context(conn: HostHttpConn, now_ms: i64) -> CallerContext {
+    match conn.auth_device_id {
+        .Some(dev_id) => CallerContext.paired(
+            conn.conn_id,
+            dev_id,
+            .ScopedBearer,
+            conn.auth_scopes,
+            .None,
+            now_ms,
+        ),
+        .None => CallerContext.local(conn.conn_id, now_ms),
+    }
+}
+
+priv fn host_boot_verify_device_token(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    candidate_token: str,
+    now_ms: i64,
+) -> Option<(str, Vec<str>)> needs { SqliteFfi, std.sys.Fs } {
+    if host_subsystems_verify_device_token(db, mut subs, candidate_token, now_ms) is .Some(found) {
+        return .Some(found)
+    }
+    let cand_hash = host_sha256_str(candidate_token)
+    if device_store_lookup_by_bearer_hash(db, cand_hash, now_ms) is .Some(dev) {
+        match try device_store_touch_last_seen(db, dev.id, now_ms) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        return .Some((dev.id, dev.scopes))
+    }
+    .None
+}
+
+priv fn host_boot_is_device_still_active(
+    db: SqliteDb,
+    mut subs: HostSubsystemsState,
+    device_id: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Fs } {
+    if host_subsystems_is_device_still_active(db, mut subs, device_id, now_ms) {
+        return true
+    }
+    let dev_opt: Option<UnifiedPairedDevice> = match try device_store_get(db, device_id) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    if dev_opt is .Some(dev) && dev.token_hash.is_some() {
+        return device_store_is_active(db, device_id, now_ms)
+    }
+    false
 }
 
 priv struct HostHttpMeta {
@@ -1521,9 +1576,9 @@ priv fn host_ws_handle_text(
     }
 
     if !conn.ws_negotiated {
+        let hello_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
         if conn.auth_device_id is .Some(dev_id) {
-            let check_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-            if !host_subsystems_is_device_still_active(db, mut rt.subs, dev_id, check_now_ms) {
+            if !host_boot_is_device_still_active(db, mut rt.subs, dev_id, hello_now_ms) {
                 host_api_drop_conn_invokes(mut rt, conn.conn_id)
                 let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error("device_revoked"), max_out)
                 host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
@@ -1533,7 +1588,13 @@ priv fn host_ws_handle_text(
         }
         match parsed {
             .Hello { protocol_version } if protocol_version == HOST_WIRE_PROTOCOL_VERSION => {
-                let state_json = match try host_api_initial_state_json(db) {
+                let caller = host_conn_caller_context(conn, hello_now_ms)
+                let state_res = if conn.auth_scopes.is_none() && conn.ws_deferred.is_empty() {
+                    try host_api_initial_state_json(db)
+                } else {
+                    try host_api_initial_state_json_filtered(db, caller, conn.ws_deferred)
+                }
+                let state_json = match state_res {
                     .Ok(s) => s,
                     .Err(err) => {
                         let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error(err.format()), max_out)
@@ -1543,7 +1604,18 @@ priv fn host_ws_handle_text(
                     },
                 }
                 conn.ws_negotiated = true
-                let ops = host_api_ops()
+                let all_ops = host_api_ops()
+                let ops: Vec<HostWireOpDesc> = if conn.auth_scopes.is_some() {
+                    let filtered: Vec<HostWireOpDesc> = Vec.with_capacity(all_ops.len())
+                    for op in move all_ops {
+                        if caller_permits_op(caller, op.target, op.action) {
+                            filtered.push(move op)
+                        }
+                    }
+                    filtered
+                } else {
+                    move all_ops
+                }
                 let hello = host_wire_encode_hello(ops, state_json)
                 // Allow the one-time initial `hello` catalog + state snapshot up to at least 64 KiB
                 // when the outbox is empty, while every subsequent frame enforces `max_out` strictly.
@@ -1566,7 +1638,7 @@ priv fn host_ws_handle_text(
     // Enforce live device revocation on EVERY post-handshake frame (Ping, Subscribe, Unsubscribe, Call).
     if conn.auth_device_id is .Some(dev_id) {
         let check_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-        if !host_subsystems_is_device_still_active(db, mut rt.subs, dev_id, check_now_ms) {
+        if !host_boot_is_device_still_active(db, mut rt.subs, dev_id, check_now_ms) {
             host_api_drop_conn_invokes(mut rt, conn.conn_id)
             match parsed {
                 .Call { request_id: .Some(rid), .. } => {
@@ -1594,7 +1666,7 @@ priv fn host_ws_handle_text(
         .Ping => {
             host_ws_queue_text(mut conn.outbox, host_wire_encode_pong(), max_out)
         },
-        .Subscribe { target, filter } => {
+        .Subscribe { target, filter, compact: _ } => {
             if conn.auth_scopes is .Some(scopes) {
                 if target != "*" && !host_subsystems_check_event_scope(scopes, target) {
                     return host_ws_queue_text(
@@ -1604,8 +1676,27 @@ priv fn host_ws_handle_text(
                     )
                 }
             }
-            conn.ws_subs.insert(target, filter ?? "")
-            true
+            conn.ws_subs.insert(target.clone(), filter ?? "")
+            if target == "*" {
+                return true
+            }
+            match try host_api_target_snapshot_parts(db, target) {
+                .Ok(.Some((sections_json, revisions_json))) => {
+                    let snap_frame = host_wire_encode_state_snapshot(target, 1i64, sections_json, revisions_json)
+                    let snap_cap = if conn.outbox.len() == 0 && max_out < 65_536u64 {
+                        65_536u64
+                    } else {
+                        max_out
+                    }
+                    host_ws_queue_text(mut conn.outbox, snap_frame, snap_cap)
+                },
+                .Ok(.None) => {
+                    host_ws_queue_text(mut conn.outbox, host_wire_encode_target_missing(target), max_out)
+                },
+                .Err(err) => {
+                    host_ws_queue_text(mut conn.outbox, host_wire_encode_error(err.format()), max_out)
+                },
+            }
         },
         .Unsubscribe { target } => {
             let _ = conn.ws_subs.remove(target)
@@ -1915,7 +2006,7 @@ priv fn host_try_handle_http(
         let auth_ok = match host_extract_request_token(headers_text) {
             .Some(cand) => {
                 let auth_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-                match host_subsystems_verify_device_token(db, mut rt.subs, cand, auth_now_ms) {
+                match host_boot_verify_device_token(db, mut rt.subs, cand, auth_now_ms) {
                     .Some((dev_id, scopes)) => {
                         conn.auth_device_id = .Some(dev_id)
                         conn.auth_scopes = .Some(scopes)
@@ -1947,6 +2038,11 @@ priv fn host_try_handle_http(
             host_ws_write_upgrade_response(mut conn.outbox, accept_key)
             conn.mode = .WebSocket
             conn.ws_negotiated = false
+            conn.ws_deferred = if query.is_empty() {
+                []
+            } else {
+                wire_parse_defer_targets("$path?$query")
+            }
             return host_process_ws_frames(db, mut rt, meta, conn_fd, mut conn, mut out_events)
         },
         .BadRequest { detail } => {
@@ -2131,7 +2227,7 @@ priv fn host_fanout_events(
             let keep = true
             if conn.mode == .WebSocket && conn.ws_negotiated && !conn.ws_closing {
                 let revoked_now = match conn.auth_device_id {
-                    .Some(dev_id) => !host_subsystems_is_device_still_active(db, mut rt.subs, dev_id, wall_ms),
+                    .Some(dev_id) => !host_boot_is_device_still_active(db, mut rt.subs, dev_id, wall_ms),
                     .None => false,
                 }
                 if revoked_now {
@@ -2366,9 +2462,25 @@ pub fn host_boot_server(
         },
     }
 
+    // Advance monotonic single-writer epoch (`S1`) and consolidate any legacy sidecar
+    // paired-device DBs into `yuki.sqlite` (`F5`, fail closed on corrupt legacy DB!).
+    let boot_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let writer_epoch = match try host_tx_advance_writer_epoch(db, boot_now_ms) {
+        .Ok(ep) => ep,
+        .Err(err) => {
+            db.close_quiet()
+            lock.release()
+            fail err
+        },
+    }
+    if (try consolidate_legacy_device_dbs(db, config.data_dir, boot_now_ms)) is .Err(err) {
+        db.close_quiet()
+        lock.release()
+        fail err
+    }
+
     // Sweep any orphaned `'running'` schedule/task runs left behind by a prior SIGKILL/crash
     // now that we exclusively own `host.lock`, so schedules/tasks never stay permanently wedged.
-    let boot_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
     if (try host_db_sweep_orphaned_runs(db, "host_restarted", boot_now_ms)) is .Err(err) {
         db.close_quiet()
         lock.release()
@@ -2668,7 +2780,7 @@ pub fn host_boot_server(
                     let keep_c = true
                     if c.conn_id == rep.conn_id && c.mode == .WebSocket && c.ws_negotiated && !c.ws_closing {
                         let revoked_c = match c.auth_device_id {
-                            .Some(dev_id) => !host_subsystems_is_device_still_active(db, mut runtime.subs, dev_id, rep_wall_ms),
+                            .Some(dev_id) => !host_boot_is_device_still_active(db, mut runtime.subs, dev_id, rep_wall_ms),
                             .None => false,
                         }
                         if revoked_c {
@@ -2738,6 +2850,9 @@ pub fn host_boot_server(
     // Settle any in-flight schedule/task runs whose ACP children were just reaped on shutdown.
     let stop_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
     if (try host_db_sweep_orphaned_runs(db, "host_shutdown", stop_now_ms)) is .Err(err) {
+        if commit_err.is_none() { commit_err = .Some(err) }
+    }
+    if (try host_tx_mark_clean_handoff(db, writer_epoch, stop_now_ms)) is .Err(err) {
         if commit_err.is_none() { commit_err = .Some(err) }
     }
 
@@ -3007,9 +3122,6 @@ pub fn host_run_cli(
         if data_dir.is_empty() {
             fail ServerError.InvalidArg { detail: "requires --data-dir <dir>" }
         }
-        if migrations_dir.is_empty() {
-            fail ServerError.InvalidArg { detail: "requires --migrations-dir <dir>" }
-        }
         if !has_port {
             fail ServerError.InvalidArg { detail: "requires --port <0|port>" }
         }
@@ -3100,9 +3212,6 @@ pub fn host_db_check_cli(
         }
         if db_path.is_empty() {
             fail ServerError.InvalidArg { detail: "requires --db <path>" }
-        }
-        if migrations_dir.is_empty() {
-            fail ServerError.InvalidArg { detail: "requires --migrations-dir <dir>" }
         }
         .None
     } catch {

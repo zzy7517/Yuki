@@ -243,8 +243,6 @@ describe.skipIf(process.platform === "win32")(
         "host",
         "--data-dir",
         dir,
-        "--migrations-dir",
-        migrationsDir,
         "--port",
         "9876",
         "--host",

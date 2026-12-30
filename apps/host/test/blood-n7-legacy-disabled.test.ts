@@ -592,8 +592,6 @@ registerHooks({
           "host",
           "--data-dir",
           dir,
-          "--migrations-dir",
-          migrationsDir,
           "--port",
           "0",
           ...(detectedWebDir === undefined

@@ -1977,8 +1977,10 @@ describe.skipIf(process.platform === "win32")(
         expect(statSync(bak).mode & 0o777).toBe(0o600);
       }
 
-      // Loud pubkey conflict quarantine warning must have been emitted!
-      expect(devbox.output()).toContain("device_pubkey_conflict_quarantined");
+      // Loud pubkey conflict quarantine warning must have been emitted by the consolidating boot!
+      expect(`${host.proc.output()}\n${devbox.output()}`).toContain(
+        "device_pubkey_conflict_quarantined",
+      );
 
       // Also start `relay-bridge` sharing the exact same `dataDir` (idempotent rerun).
       const relayReadyFile = `${dataDir}/relay-ready.json`;

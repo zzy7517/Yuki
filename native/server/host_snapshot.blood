@@ -2,23 +2,25 @@ namespace yuki_server
 
 // Revisions identify the serialized sections the client actually receives.
 // An edit can change a value without changing the number of rows.
-priv fn snapshot_target(mut out: std.bytes.Bytes, target: str, sections: Vec<(str, str)>) {
-    if out.len() > 1 { out.push_byte(',') }
-    out.push_str("\"$target\":{\"sections\":{")
+priv fn snapshot_encode_parts(sections: Vec<(str, str)>) -> (str, str) {
+    let sec = std.bytes.Bytes.with_capacity(256)
+    sec.push_byte('{')
+    let rev = std.bytes.Bytes.with_capacity(128)
+    rev.push_byte('{')
     for i in 0..sections.len() {
-        if i > 0 { out.push_byte(',') }
+        if i > 0 {
+            sec.push_byte(',')
+            rev.push_byte(',')
+        }
         let (key, json) = sections[i]
-        out.push_str("\"$key\":")
-        out.push_str(json)
-    }
-    out.push_str("},\"revisions\":{")
-    for i in 0..sections.len() {
-        if i > 0 { out.push_byte(',') }
-        let (key, json) = sections[i]
+        sec.push_str("\"$key\":")
+        sec.push_str(json)
         let revision = host_sha256_str(json)
-        out.push_str("\"$key\":\"$revision\"")
+        rev.push_str("\"$key\":\"$revision\"")
     }
-    out.push_str("}}")
+    sec.push_byte('}')
+    rev.push_byte('}')
+    (sec.into_str_lossy(), rev.into_str_lossy())
 }
 
 priv fn snapshot_array(rows: Vec<str>) -> str {
@@ -62,67 +64,122 @@ priv fn snapshot_board(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerEr
     )?
 }
 
-pub fn host_api_initial_state_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+/// Returns `(sections_json, revisions_json)` for one known state snapshot target,
+/// or `.None` if `target` is unknown/not currently present.
+pub fn host_api_target_snapshot_parts(
+    db: SqliteDb,
+    target: str,
+) -> Option<(str, str)> needs { SqliteFfi } fails { ServerError } {
+    if target == "agents" {
+        let default_agent = host_db_get_default_agent(db)?
+        let agents: Vec<str> = []
+        for a in host_db_list_agents(db)? { agents.push(host_client_encode_agent(a, default_agent)) }
+        let default_id = match default_agent {
+            .Some(id) => std.json.encode<str>(id),
+            .None => "null",
+        }
+        return .Some(snapshot_encode_parts([("list", snapshot_array(agents)), ("defaultAgentId", default_id)]))
+    }
+    if target == "projects" {
+        let projects: Vec<str> = []
+        for p in host_db_list_projects(db)? { projects.push(host_client_encode_project(p)) }
+        return .Some(snapshot_encode_parts([("list", snapshot_array(projects))]))
+    }
+    if target == "conversations" {
+        let conversations: Vec<str> = []
+        for c in host_db_list_conversations(db, .None)? { conversations.push(host_client_encode_conversation(c)) }
+        return .Some(snapshot_encode_parts([("list", snapshot_array(conversations))]))
+    }
+    if target == "tasks" {
+        return .Some(snapshot_encode_parts([("list", snapshot_board(db)?)]))
+    }
+    if target == "machines" {
+        let machines: Vec<str> = []
+        let rows = host_db_list_machines(db)?
+        if rows.is_empty() || rows[0].kind != "primary" {
+            machines.push(host_client_encode_machine(HostMachineRow {
+                id: "primary", kind: "primary", name: "local", status: "online",
+                fingerprint: .None, home: .None, os: .None, created_at: 0, last_seen_at: .None,
+                ssh_host: .None, ssh_port: .None, ssh_username: .None, ssh_label: .None,
+                ssh_source: .None, ssh_last_test_at: .None, ssh_last_test_ok: .None,
+            }))
+        }
+        for m in rows { machines.push(host_client_encode_machine(m)) }
+        return .Some(snapshot_encode_parts([("list", snapshot_array(machines))]))
+    }
+    if target == "runtimes" {
+        let runtimes: Vec<str> = []
+        for runtime in host_client_runtime_catalog_static() {
+            runtimes.push(host_client_encode_runtime(runtime, .None, .None))
+        }
+        return .Some(snapshot_encode_parts([("items", snapshot_array(runtimes))]))
+    }
+    if target == "usage" {
+        let usage = host_db_usage_summary(db, HostUsageFilter {
+            since: .None, until: .None, session_id: .None, agent_id: .None, conversation_id: .None,
+            task_id: .None, provider: .None, model: .None, status: .None,
+        })?
+        return .Some(snapshot_encode_parts([("summary", host_client_encode_usage_summary(usage))]))
+    }
+    if target == "settings" {
+        let items: Vec<str> = []
+        let values = std.json.Writer.with_capacity(256)
+        values.begin_object()
+        for setting in host_db_list_settings(db)? {
+            let entry = std.json.Writer.with_capacity(96)
+            entry.begin_object()
+            entry.field_str("key", setting.key)
+            entry.field_str("value", setting.value)
+            entry.field_i64("updatedAt", setting.updated_at)
+            entry.end_object()
+            items.push(entry.finish())
+            values.field_str(setting.key, setting.value)
+        }
+        values.end_object()
+        return .Some(snapshot_encode_parts([("items", snapshot_array(items)), ("values", values.finish())]))
+    }
+    .None
+}
+
+/// Builds eager `hello.state` JSON filtered by both `?defer=<targets>` and `caller` scopes.
+pub fn host_api_initial_state_json_filtered(
+    db: SqliteDb,
+    caller: CallerContext,
+    deferred: Vec<str>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let eager_targets = [
+        "agents",
+        "projects",
+        "conversations",
+        "tasks",
+        "machines",
+        "runtimes",
+        "usage",
+        "settings",
+    ]
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_byte('{')
-    let default_agent = host_db_get_default_agent(db)?
-    let agents: Vec<str> = []
-    for a in host_db_list_agents(db)? { agents.push(host_client_encode_agent(a, default_agent)) }
-    let default_id = match default_agent {
-        .Some(id) => std.json.encode<str>(id),
-        .None => "null",
+    for i in 0..eager_targets.len() {
+        let target = eager_targets[i]
+        if wire_is_target_deferred(deferred, target) {
+            continue
+        }
+        if !caller_permits_target_read(caller, target) {
+            continue
+        }
+        if host_api_target_snapshot_parts(db, target)? is .Some((sections_json, revisions_json)) {
+            if out.len() > 1 { out.push_byte(',') }
+            out.push_str("\"$target\":{\"sections\":")
+            out.push_str(sections_json)
+            out.push_str(",\"revisions\":")
+            out.push_str(revisions_json)
+            out.push_byte('}')
+        }
     }
-    snapshot_target(mut out, "agents", [("list", snapshot_array(agents)), ("defaultAgentId", default_id)])
-
-    let projects: Vec<str> = []
-    for p in host_db_list_projects(db)? { projects.push(host_client_encode_project(p)) }
-    snapshot_target(mut out, "projects", [("list", snapshot_array(projects))])
-
-    let conversations: Vec<str> = []
-    for c in host_db_list_conversations(db, .None)? { conversations.push(host_client_encode_conversation(c)) }
-    snapshot_target(mut out, "conversations", [("list", snapshot_array(conversations))])
-    snapshot_target(mut out, "tasks", [("list", snapshot_board(db)?)])
-
-    let machines: Vec<str> = []
-    let rows = host_db_list_machines(db)?
-    if rows.is_empty() || rows[0].kind != "primary" {
-        machines.push(host_client_encode_machine(HostMachineRow {
-            id: "primary", kind: "primary", name: "local", status: "online",
-            fingerprint: .None, home: .None, os: .None, created_at: 0, last_seen_at: .None,
-            ssh_host: .None, ssh_port: .None, ssh_username: .None, ssh_label: .None,
-            ssh_source: .None, ssh_last_test_at: .None, ssh_last_test_ok: .None,
-        }))
-    }
-    for m in rows { machines.push(host_client_encode_machine(m)) }
-    snapshot_target(mut out, "machines", [("list", snapshot_array(machines))])
-
-    let runtimes: Vec<str> = []
-    for runtime in host_client_runtime_catalog_static() {
-        runtimes.push(host_client_encode_runtime(runtime, .None, .None))
-    }
-    snapshot_target(mut out, "runtimes", [("items", snapshot_array(runtimes))])
-
-    let usage = host_db_usage_summary(db, HostUsageFilter {
-        since: .None, until: .None, session_id: .None, agent_id: .None, conversation_id: .None,
-        task_id: .None, provider: .None, model: .None, status: .None,
-    })?
-    snapshot_target(mut out, "usage", [("summary", host_client_encode_usage_summary(usage))])
-
-    let items: Vec<str> = []
-    let values = std.json.Writer.with_capacity(256)
-    values.begin_object()
-    for setting in host_db_list_settings(db)? {
-        let entry = std.json.Writer.with_capacity(96)
-        entry.begin_object()
-        entry.field_str("key", setting.key)
-        entry.field_str("value", setting.value)
-        entry.field_i64("updatedAt", setting.updated_at)
-        entry.end_object()
-        items.push(entry.finish())
-        values.field_str(setting.key, setting.value)
-    }
-    values.end_object()
-    snapshot_target(mut out, "settings", [("items", snapshot_array(items)), ("values", values.finish())])
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+pub fn host_api_initial_state_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    host_api_initial_state_json_filtered(db, CallerContext.local(0u64, 0i64), [])?
 }
