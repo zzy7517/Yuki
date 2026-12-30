@@ -90,6 +90,7 @@ priv struct RemoteQuotaJob {
 priv struct RemotePendingStartMeta {
     host_id: str
     owner_conn_gen: u64
+    started_at_ms: i64
     dispatch_key: Option<str>
     run_token: Option<str>
     host_owner: Option<str>
@@ -147,10 +148,26 @@ priv fn remote_reconcile_pending_starts(mut remote: RemoteDaemonExt, state: Brok
     let pending_hids = remote.pending_starts.keys()
     for i in 0..pending_hids.len() {
         let hid = pending_hids[i]
+        let meta_started_at_ms = match remote.pending_starts.get_view(hid) {
+            .Some(m) => m.started_at_ms,
+            .None => 0i64,
+        }
         let published_sid: Option<str> = .None
         state.sessions.for_each { sid, s =>
             if published_sid is .None && s.host_id == hid && !s.dead {
                 published_sid = .Some(sid.clone())
+            }
+        }
+        if published_sid is .None {
+            state.sessions.for_each { sid, s =>
+                if published_sid is .None
+                    && s.host_id == hid
+                    && s.dead
+                    && s.started_at_ms >= meta_started_at_ms
+                    && remote.session_owner_gens.lookup(sid).is_none()
+                {
+                    published_sid = .Some(sid.clone())
+                }
             }
         }
         if published_sid is .Some(sid) {

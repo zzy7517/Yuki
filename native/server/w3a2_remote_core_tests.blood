@@ -751,3 +751,282 @@ test "M-007: bare 0:: cgroup, statvfs disk, loadAvg1m, 1s CPU window guard, cgro
         assert push_str.contains("\"disk\":")
     }
 }
+
+test "M-003 regression: probe hello keeps conn_gen=0, cannot control host session, and disconnect does not poison live engine" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a2-probe-reg")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-probe-reg")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        let remote = remote_new_ext()
+        defer {
+            remote_shutdown_all_ptys(move remote)
+            drivers.shutdown_all(mut state.driver_registry)
+        }
+
+        let cli_host = BrokerClient.new(1u64, 10i32, now_ms)
+        let cli_probe = BrokerClient.new(2u64, 11i32, now_ms)
+
+        // 1. Host hello -> connGen 1; open session with live Blood engine attached to connGen 1.
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli_host, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?
+        assert state.conn_gen == 1
+        assert cli_host.conn_gen == 1
+        let _ = w3a2_dispatch_and_pop(
+            mut state,
+            mut drivers,
+            mut remote,
+            mut cli_host,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-live\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-live-eng\"}}}",
+        )?
+        // Mark `in_flight_final = true` on the live session so `broker_on_client_disconnected` would clear it if poisoned.
+        if state.sessions.remove("s-live-eng") is .Some(s) {
+            s.in_flight_final = true
+            let eng = SessionEngine.new(SessionEngineConfig {
+                identity: SessionIdentity {
+                    session_id: "h-live",
+                    native_id: "s-live-eng",
+                    runtime: "blood-echo",
+                    conn_gen: 1u64,
+                    instance_id: 1u64,
+                },
+                purpose: .Chat,
+                restricted: false,
+                capabilities: SessionCapabilities {
+                    steer: false,
+                    queue: false,
+                    withdraw: false,
+                    stop_task: false,
+                    resume: false,
+                    images: .Some(false),
+                    subagent_no_terminal: false,
+                },
+                model: "default",
+                scope: .Solo,
+                persisted_committed_seq: .None,
+                persisted_baseline: .None,
+                charged_unknown: false,
+                now_ms,
+            })
+            s.engine = .Some(move eng)
+            state.sessions.insert("s-live-eng", move s)
+        }
+
+        // 2. Read-only probe hello reports current connGen=1 in JSON but MUST keep cli_probe.conn_gen == 0.
+        let probe_res = w3a2_dispatch_and_pop(
+            mut state,
+            mut drivers,
+            mut remote,
+            mut cli_probe,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"hello\",\"params\":{\"readOnly\":true,\"probe\":true}}",
+        )?
+        assert probe_res.contains("\"connGen\":1")
+        assert state.conn_gen == 1
+        assert cli_probe.conn_gen == 0
+
+        // 3. Probe MUST NOT have write authority over host's session.
+        let probe_ctrl = w3a2_dispatch_and_pop(
+            mut state,
+            mut drivers,
+            mut remote,
+            mut cli_probe,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-live-eng\",\"op\":\"input\",\"args\":{\"text\":\"unauthorized\"}}}",
+        )?
+        assert probe_ctrl.contains("\"kind\":\"rejected\"")
+        assert probe_ctrl.contains("\"code\":\"stale_owner\"")
+
+        // 4. Probe disconnect MUST NOT trigger `on_host_disconnect` or clear `in_flight_final` on host's live session.
+        broker_on_client_disconnected(mut state, cli_probe.id, cli_probe.conn_gen)
+        if state.sessions.get_view("s-live-eng") is .Some(sv) {
+            assert sv.in_flight_final
+        } else {
+            assert false
+        }
+    }
+}
+
+test "M-002 regression: isolated profile ACP session.start and accountUsage never leak ambient/login credentials" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let overlay: Map<str, str> = Map.new()
+        overlay.insert("PATH", "/opt/login-tools/bin")
+        overlay.insert("OPENAI_API_KEY", "sk-leaked-from-login-shell")
+        overlay.insert("ANTHROPIC_AUTH_TOKEN", "anth-leaked-from-login-shell")
+        let fake_login = LoginShellCapture {
+            status: "captured",
+            shell: "/bin/bash",
+            ms: 12,
+            timed_out: false,
+            changed: ["ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "PATH"],
+            path_segments: ["/opt/login-tools/bin"],
+            problem: .None,
+            overlay: move overlay,
+            env: Map.new(),
+        }
+
+        // 1. `hasProfileEnv: true` with empty `envPairs` MUST NOT be rewritten (so broker rejects it fail-closed).
+        let empty_iso_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-iso-empty\",\"runtimeId\":\"acp\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\",\"hasProfileEnv\":true,\"envPairs\":[]}}}"
+        assert login_env_inject_acp_session_start(host_str_bytes(empty_iso_req).view_of(), fake_login).is_none()
+
+        // Verify full dispatch through remote_daemon rejects empty isolated profile envPairs.
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a2-iso-reg")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-iso-reg")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        let remote = remote_new_ext()
+        defer {
+            remote_shutdown_all_ptys(move remote)
+            drivers.shutdown_all(mut state.driver_registry)
+        }
+        remote.login_env = fake_login.clone()
+        let cli = BrokerClient.new(1u64, 10i32, now_ms)
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?
+        let reject_res = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, empty_iso_req)?
+        assert reject_res.contains("\"error\"")
+        assert reject_res.contains("hasProfileEnv requires non-empty envPairs")
+
+        // 2. Isolated profile with explicit allowlist `envPairs` ONLY merges `PATH` and NEVER injects credentials.
+        let iso_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-iso-ok\",\"runtimeId\":\"acp\",\"profileId\":\"prof-1\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\",\"hasProfileEnv\":true,\"envPairs\":[\"CODEX_HOME=/isolated/home\",\"PATH=/usr/bin\"]}}}"
+        let .Some(rewritten) = login_env_inject_acp_session_start(host_str_bytes(iso_req).view_of(), fake_login) else {
+            assert false
+            return
+        }
+        let rw_str = rewritten.into_str_lossy()
+        assert rw_str.contains("CODEX_HOME=/isolated/home")
+        assert rw_str.contains("PATH=/opt/login-tools/bin:/usr/bin")
+        assert !rw_str.contains("OPENAI_API_KEY")
+        assert !rw_str.contains("ANTHROPIC_AUTH_TOKEN")
+        assert !rw_str.contains("sk-leaked-from-login-shell")
+
+        // 3. `login_env_overlay_path_only` (used by isolated `runtime.accountUsage`) keeps strict allowlist + PATH only.
+        let allowlist: Vec<str> = ["CODEX_HOME=/iso/codex", "HOME=/iso/home", "PATH=/usr/bin"]
+        let iso_env = login_env_overlay_path_only(allowlist, fake_login)
+        assert iso_env.len() == 3
+        assert host_vec_contains_str(iso_env, "CODEX_HOME=/iso/codex")
+        assert host_vec_contains_str(iso_env, "HOME=/iso/home")
+        assert host_vec_contains_str(iso_env, "PATH=/opt/login-tools/bin:/usr/bin")
+        assert !host_vec_contains_str(iso_env, "OPENAI_API_KEY=sk-leaked-from-login-shell")
+        assert !host_vec_contains_str(iso_env, "ANTHROPIC_AUTH_TOKEN=anth-leaked-from-login-shell")
+    }
+}
+
+test "M-004 regression: async ACP immediate-exit race still reconciles pending_starts into session_owner_gens and dispatches" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a2-dead-race")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-m004-race")
+        let now_ms = 5000i64
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        let remote = remote_new_ext()
+        defer {
+            remote_shutdown_all_ptys(move remote)
+            drivers.shutdown_all(mut state.driver_registry)
+        }
+
+        // Seed an older dead session with the same host_id (started BEFORE the new pending start).
+        let old_ring = BrokerRing.new(1024, .None, 0, 1024)
+        let old_s = BrokerSession {
+            session_id: "s-old-dead",
+            host_id: "h-fast-exit",
+            runtime_id: "acp",
+            driver_kind: .Acp,
+            cwd: .None,
+            profile_id: .None,
+            restricted: false,
+            additional_directories: [],
+            rust_signature: "",
+            started_at_ms: 4000i64,
+            next_seq: 1,
+            next_req_seq: 1,
+            ring: move old_ring,
+            ops: [],
+            pending_requests: Map.new(),
+            gaps: Map.new(),
+            running: false,
+            goal: .None,
+            dead: true,
+            died_at_ms: .Some(4100i64),
+            reason: .Some("exit"),
+            quiet_since_ms: .None,
+            read_to: -1,
+            acp_child: .None,
+            engine: .None,
+            pending_final_end: .None,
+            in_flight_final: false,
+        }
+        state.sessions.insert("s-old-dead", move old_s)
+
+        // Seed a newly published ACP session that exited immediately in Step 1 (`s.dead == true`, `started_at_ms >= 5000`).
+        let fast_ring = BrokerRing.new(1024, .None, 0, 1024)
+        let fast_s = BrokerSession {
+            session_id: "s-fast-dead",
+            host_id: "h-fast-exit",
+            runtime_id: "acp",
+            driver_kind: .Acp,
+            cwd: .None,
+            profile_id: .None,
+            restricted: false,
+            additional_directories: [],
+            rust_signature: "",
+            started_at_ms: 5010i64,
+            next_seq: 1,
+            next_req_seq: 1,
+            ring: move fast_ring,
+            ops: [],
+            pending_requests: Map.new(),
+            gaps: Map.new(),
+            running: false,
+            goal: .None,
+            dead: true,
+            died_at_ms: .Some(5015i64),
+            reason: .Some("exit"),
+            quiet_since_ms: .None,
+            read_to: -1,
+            acp_child: .None,
+            engine: .None,
+            pending_final_end: .None,
+            in_flight_final: false,
+        }
+        state.sessions.insert("s-fast-dead", move fast_s)
+
+        // `starting_host_ids` is already cleared because `broker_complete_pending_acp_open` finished in Step 0.
+        remote.pending_starts.insert(
+            "h-fast-exit",
+            RemotePendingStartMeta {
+                host_id: "h-fast-exit",
+                owner_conn_gen: 3u64,
+                started_at_ms: 5000i64,
+                dispatch_key: .Some("dk-fast-exit"),
+                run_token: .Some("rt-fast-exit"),
+                host_owner: .Some("ho-fast"),
+            },
+        )
+
+        remote_reconcile_pending_starts(mut remote, state)
+        assert remote.pending_starts.is_empty()
+        assert remote.session_owner_gens.lookup("s-fast-dead") == .Some(3u64)
+        assert remote.session_owner_gens.lookup("s-old-dead").is_none()
+
+        let cli = BrokerClient.new(1u64, 10i32, now_ms)
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?
+        let q_res = w3a2_dispatch_and_pop(
+            mut state,
+            mut drivers,
+            mut remote,
+            mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-fast-exit\",\"runToken\":\"rt-fast-exit\",\"hostOwner\":\"ho-fast\"}}",
+        )?
+        assert q_res.contains("\"status\":\"not_accepted\"")
+        assert q_res.contains("\"sessionId\":\"s-fast-dead\"")
+        assert !q_res.contains("dispatch_record_missing")
+    }
+}

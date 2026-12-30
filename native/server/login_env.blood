@@ -672,7 +672,70 @@ pub fn login_env_build_child_env_pairs(
     out
 }
 
+/// Merges ONLY the login-shell `PATH` (if captured) onto an isolated/allowlisted `existing_pairs`
+/// vector without injecting any ambient process env or non-PATH login-shell variables/credentials.
+pub fn login_env_overlay_path_only(
+    existing_pairs: Vec<str>,
+    login: LoginShellCapture,
+) -> Vec<str> {
+    let .Some(login_path) = login.overlay.lookup("PATH") else {
+        let copy: Vec<str> = Vec.with_capacity(existing_pairs.len())
+        for i in 0..existing_pairs.len() {
+            copy.push(existing_pairs[i].clone())
+        }
+        return copy
+    }
+    if login_path.is_empty() {
+        let copy: Vec<str> = Vec.with_capacity(existing_pairs.len())
+        for i in 0..existing_pairs.len() {
+            copy.push(existing_pairs[i].clone())
+        }
+        return copy
+    }
+    let segs: Vec<str> = []
+    if !login.path_segments.is_empty() {
+        for i in 0..login.path_segments.len() {
+            segs.push(login.path_segments[i].clone())
+        }
+    } else {
+        let pos: u64 = 0
+        while pos < login_path.len() {
+            let end = pos
+            while end < login_path.len() && login_path.byte(end) != ':' {
+                end += 1
+            }
+            if end > pos {
+                segs.push(host_str_slice(login_path, pos, end))
+            }
+            pos = end + 1
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(existing_pairs.len() + 1)
+    let saw_path = false
+    for i in 0..existing_pairs.len() {
+        let pair = existing_pairs[i]
+        if host_str_find_byte(pair, '=', 0u64) is .Some(eq) && eq > 0 {
+            let k = host_str_slice(pair, 0u64, eq)
+            if k == "PATH" {
+                let existing_path = host_str_slice(pair, eq + 1u64, pair.len())
+                let merged_path = login_env_merge_path(segs, .Some(existing_path), ":")
+                out.push("PATH=$merged_path")
+                saw_path = true
+                continue
+            }
+        }
+        out.push(pair.clone())
+    }
+    if !saw_path {
+        out.push("PATH=$login_path")
+    }
+    out
+}
+
 /// Overlays `login.overlay` BELOW explicit `blood.envPairs` on ACP `session.start` requests.
+/// For isolated profiles (`blood.hasProfileEnv == true` or `profileId`/`profile` present),
+/// NEVER injects ambient or non-PATH login-shell variables (and returns `.None` if `envPairs`
+/// is empty so the broker's fail-closed `hasProfileEnv` guard still rejects it).
 /// Returns `.None` if no rewrite is needed (empty overlay, non-ACP session, or malformed `envPairs`).
 pub fn login_env_inject_acp_session_start(
     payload: [u8],
@@ -686,14 +749,22 @@ pub fn login_env_inject_acp_session_start(
     let runtime_id = acp_json_opt_str(params, "runtimeId") ?? ""
     let driver_proto: Option<str> = .None
     let has_acp_cmd = false
+    let is_isolated_profile = acp_json_opt_str(params, "profileId").is_some()
+        || acp_json_opt_field(params, "profile").is_some()
     if acp_json_opt_field(params, "options") is .Some(opts) {
         if acp_json_opt_str(opts, "driverProtocol") is .Some(dp) { driver_proto = .Some(dp) }
         if acp_json_opt_str(opts, "acpCommand").is_some() { has_acp_cmd = true }
+        if acp_json_opt_str(opts, "profileId").is_some() || acp_json_opt_field(opts, "profile").is_some() {
+            is_isolated_profile = true
+        }
     }
     let existing_pairs: Vec<str> = []
     if acp_json_opt_field(params, "blood") is .Some(bopts) {
         if acp_json_opt_str(bopts, "driverProtocol") is .Some(dp) { driver_proto = .Some(dp) }
         if acp_json_opt_str(bopts, "acpCommand").is_some() { has_acp_cmd = true }
+        if acp_json_bool_or(bopts, "hasProfileEnv", false) {
+            is_isolated_profile = true
+        }
         if acp_json_opt_field(bopts, "envPairs") is .Some(ep) {
             let ep_cur = ep
             let is_arr = try { ep_cur.kind()? is .Array } catch { std.json.Bad { .. } => false }
@@ -713,7 +784,17 @@ pub fn login_env_inject_acp_session_start(
         return .None
     }
 
-    let merged_pairs = login_env_build_child_env_pairs(login_env_current_map(), login, existing_pairs, true)
+    let merged_pairs = if is_isolated_profile {
+        if existing_pairs.is_empty() {
+            return .None
+        }
+        if login.overlay.lookup("PATH").is_none() {
+            return .None
+        }
+        login_env_overlay_path_only(existing_pairs, login)
+    } else {
+        login_env_build_child_env_pairs(login_env_current_map(), login, existing_pairs, true)
+    }
     let w = std.json.Writer.with_capacity(payload.len + merged_pairs.len() * 24 + 128)
     w.begin_object()
     let top_iter = std.json.Cursor.new(payload)

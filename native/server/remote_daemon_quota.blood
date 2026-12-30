@@ -169,11 +169,13 @@ priv fn remote_handle_account_usage(
     if profile_id is .Some(pid) {
         match dsub_verify_isolated_profile(state.config.root, runtime_id, pid) {
             .Ok(profile_env) => {
+                // Isolated profiles strictly preserve `dsub_verify_isolated_profile`'s allowlist
+                // and only merge login-shell `PATH` (never ambient or login-shell credentials).
                 env = if remote.login_env.overlay.is_empty() {
                     move profile_env
                 } else {
                     domain_upgrade_strip_supervisor_env(
-                        login_env_build_child_env_pairs(login_env_current_map(), remote.login_env, profile_env, false),
+                        login_env_overlay_path_only(profile_env, remote.login_env),
                     )
                 }
             },
