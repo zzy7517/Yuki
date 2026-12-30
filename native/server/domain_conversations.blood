@@ -200,7 +200,7 @@ pub fn domain_conversations_dispatch(
     }
 
     if action == "ensureGlobalLeader" { return .Some(domain_conv_handle_ensure_global_leader(db, rt, doc, now_ms)) }
-    if action == "switchGlobalLeader" { return .Some(domain_conv_handle_switch_global_leader(db, rt, doc, now_ms)) }
+    if action == "switchGlobalLeader" { return .Some(domain_conv_handle_switch_global_leader(db, mut rt, doc, now_ms)) }
     if action == "setLeaderInstructions" { return .Some(domain_conv_handle_set_leader_instructions(db, doc, now_ms)) }
     if action == "setLeaderProfile" { return .Some(domain_conv_handle_set_leader_profile(db, doc, now_ms)) }
     if action == "create" { return .Some(domain_conv_handle_create(db, rt, doc, now_ms)) }
@@ -210,7 +210,7 @@ pub fn domain_conversations_dispatch(
     if action == "deleteArchived" { return .Some(domain_conv_handle_delete_archived(db, rt, doc, now_ms)) }
     if action == "send" { return .Some(domain_conv_handle_send(db, mut rt, doc, args_raw, caller, now_ms)) }
     if action == "stop" { return .Some(domain_conv_handle_stop(db, mut rt, doc, now_ms)) }
-    if action == "answerAsk" { return .Some(domain_conv_handle_answer_ask(db, doc, now_ms)) }
+    if action == "answerAsk" { return .Some(domain_conv_handle_answer_ask(db, mut rt, doc, now_ms)) }
     if action == "retry" { return .Some(domain_conv_handle_retry(db, mut rt, doc, now_ms)) }
     if action == "rewind" { return .Some(domain_conv_handle_rewind(db, mut rt, doc, now_ms)) }
     if action == "retract" { return .Some(domain_conv_handle_retract(db, doc, now_ms)) }
@@ -224,8 +224,8 @@ pub fn domain_conversations_dispatch(
     if action == "resetContext" { return .Some(domain_conv_handle_reset_context(db, mut rt, doc, now_ms)) }
     if action == "commands" { return .Some(domain_conv_handle_commands(db, doc)) }
     if action == "setModelOverride" { return .Some(domain_conv_handle_set_model_override(db, rt, doc, now_ms)) }
-    if action == "switchProjectAgent" { return .Some(domain_conv_handle_switch_project_agent(db, rt, doc, now_ms)) }
-    if action == "switchTaskAgent" { return .Some(domain_conv_handle_switch_task_agent(db, rt, doc, now_ms)) }
+    if action == "switchProjectAgent" { return .Some(domain_conv_handle_switch_project_agent(db, mut rt, doc, now_ms)) }
+    if action == "switchTaskAgent" { return .Some(domain_conv_handle_switch_task_agent(db, mut rt, doc, now_ms)) }
     if action == "attach" { return .Some(domain_conv_handle_attach(db, rt, doc, now_ms)) }
     if action == "unattach" { return .Some(domain_conv_handle_unattach(db, rt, doc)) }
     if action == "attachment" { return .Some(domain_conv_handle_attachment(db, rt, doc)) }
@@ -2114,6 +2114,22 @@ priv fn domain_conv_has_in_flight_messages(
     stmt.step()? is .Row
 }
 
+priv fn domain_conv_has_active_background_children(
+    db: SqliteDb,
+    cid: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT 1 FROM session_native_child nc
+         JOIN session s ON s.id = nc.session_id
+         WHERE s.conversation_id = ?1 AND s.retired = 0
+           AND nc.status = 'running' AND nc.no_terminal_event = 0
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, cid)?
+    stmt.step()? is .Row
+}
+
 priv fn domain_conv_is_busy(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -2122,6 +2138,7 @@ priv fn domain_conv_is_busy(
     host_api_has_active_turn_for_conversation(rt, cid)
         || host_api_has_pending_commit_for_conversation(rt, cid)
         || domain_conv_has_in_flight_messages(db, cid)?
+        || domain_conv_has_active_background_children(db, cid)?
 }
 
 // ============================================================================
@@ -2254,12 +2271,44 @@ priv fn domain_conv_handle_ensure_global_leader(
     }
 }
 
+/// Pure pre-TX idle check across all live sessions for `cid` (ZERO mutation, ZERO reap).
+priv fn domain_conv_can_switch_runtime_live(
+    rt: HostRuntimeState,
+    cid: str,
+    new_runtime: str,
+) -> bool {
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].conversation_id is .Some(scid) && scid == cid {
+            if rt.sessions[i].engine.can_switch_runtime(new_runtime) != .Ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Post-COMMIT runtime switch finalizer: switches live engines and reaps idle sessions
+/// ONLY AFTER the SQLite transaction has durably committed.
+priv fn domain_conv_finalize_runtime_switch_live(
+    mut rt: HostRuntimeState,
+    cid: str,
+    new_runtime: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].conversation_id is .Some(scid) && scid == cid {
+            let _ = rt.sessions[i].engine.switch_runtime(new_runtime, "", "", now_ms)
+        }
+    }
+    let _ = host_api_reap_sessions_for_conversation(mut rt, cid, "runtime_switch")
+}
+
 priv fn domain_conv_handle_switch_global_leader(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     let prev_aid = acp_json_opt_str(doc, "previousAgentId") ?? ""
     let next_aid = acp_json_opt_str(doc, "agentId") ?? ""
@@ -2302,13 +2351,16 @@ priv fn domain_conv_handle_switch_global_leader(
     if next_agent.system_role.is_some() {
         return .Err { message: "Choose an ordinary agent for the Leader chat.", problem_code: .Some("global_leader_required") }
     }
+    if !domain_conv_can_switch_runtime_live(rt, cid, next_agent.runtime) {
+        return .Err { message: "Finish the active reply before switching the Leader.", problem_code: .Some("leader_busy") }
+    }
 
     if (try {
         db.exec("BEGIN IMMEDIATE")?
         errdefer { db.exec("ROLLBACK") ?? () }
         let (home_pid, home_did) = domain_conv_ensure_agent_home(db, rt.subs.data_dir, next_agent, now_ms)?
         let upd = db.prepare(
-            "UPDATE conversation SET project_id = ?1, steward_id = ?2, updated_at = ?3 WHERE id = ?4;",
+            "UPDATE conversation SET project_id = ?1, steward_id = ?2, model_override = NULL, updated_at = ?3 WHERE id = ?4;",
         )?
         defer upd.finalize_quiet()
         upd.bind_text(1, home_pid)?
@@ -2354,6 +2406,7 @@ priv fn domain_conv_handle_switch_global_leader(
     }) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    domain_conv_finalize_runtime_switch_live(mut rt, cid, next_agent.runtime, now_ms)
     let result_json = "{\"globalLeader\":{\"conversationId\":${std.json.encode<str>(cid)},\"agentId\":${std.json.encode<str>(next_aid)}}}"
     .Ok {
         result_json: result_json.clone(),
@@ -3399,6 +3452,8 @@ priv fn domain_conv_handle_send(
     let into_opt = acp_json_opt_str(doc, "into")
     let client_id_opt = acp_json_opt_str(doc, "clientId")
     let client_mut_id_opt = acp_json_opt_str(doc, "clientMutationId")
+    let channel_cur_opt = acp_json_opt_field(doc, "channel")
+    let collab_cur_opt = acp_json_opt_field(doc, "collabRequest")
     let attachment_ids = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "attachments"))
     let blocks_json_opt = match domain_conv_parse_blocks_json(doc) {
         .Ok(b) => b,
@@ -3442,7 +3497,60 @@ priv fn domain_conv_handle_send(
                 },
             }
         }
-        if client_id_opt is .Some(client_id) && !client_id.is_empty() {
+        let eff_client_id_opt: Option<str> = client_id_opt
+        let channel_mark_json_opt: Option<str> = .None
+        if channel_cur_opt is .Some(ch_cur) && acp_json_kind_or_null(ch_cur) == .Object {
+            let ch_id = (acp_json_opt_str(ch_cur, "channelId") ?? "").trim()
+            let ch_plat = (acp_json_opt_str(ch_cur, "platform") ?? "").trim()
+            let ch_sender = (acp_json_opt_str(ch_cur, "senderId") ?? "").trim()
+            let ch_ext_id = (acp_json_opt_str(ch_cur, "messageId") ?? "").trim()
+            let ch_reply_to = acp_json_opt_str(ch_cur, "replyTo") ?? ""
+            match domain_channels_admit_inbound_tx(db, ChannelInboundAdmitInput {
+                channel_id: ch_id.clone(),
+                platform: ch_plat.clone(),
+                sender_id: ch_sender.clone(),
+                external_message_id: ch_ext_id.clone(),
+                conversation_id: cid.clone(),
+            }, now_ms)? {
+                .Admit { client_id: ch_client_id, .. } => {
+                    if eff_client_id_opt is .None {
+                        eff_client_id_opt = .Some(ch_client_id)
+                    }
+                    let cw = std.json.Writer.with_capacity(192)
+                    cw.begin_object()
+                    cw.field_str("channelId", ch_id)
+                    if !ch_plat.is_empty() { cw.field_str("platform", ch_plat) }
+                    cw.field_str("senderId", ch_sender)
+                    cw.field_str("messageId", ch_ext_id)
+                    if !ch_reply_to.is_empty() { cw.field_str("replyTo", ch_reply_to) }
+                    cw.end_object()
+                    channel_mark_json_opt = .Some(cw.finish())
+                },
+                .DuplicateRejected { .. } => {
+                    db.exec("ROLLBACK") ?? ()
+                    return .Err {
+                        message: "This channel message was previously rejected.",
+                        problem_code: .Some("channel_rejected"),
+                    }
+                },
+                .Unauthorized { .. } => {
+                    // Commit durable `channel_rejection` + `dropped_count` so message is NEVER replayed!
+                    db.exec("COMMIT")?
+                    return .Err {
+                        message: "Sender is not authorized on this channel.",
+                        problem_code: .Some("channel_unauthorized"),
+                    }
+                },
+                .ChannelUnavailable { reason } => {
+                    db.exec("ROLLBACK") ?? ()
+                    return .Err {
+                        message: reason,
+                        problem_code: .Some("channel_unavailable"),
+                    }
+                },
+            }
+        }
+        if eff_client_id_opt is .Some(client_id) && !client_id.is_empty() {
             if domain_conv_find_by_client_id(db, cid, client_id)? is .Some(existing_msg) {
                 let replayed = domain_conv_reconstruct_send_result(db, existing_msg)?
                 if mut_dedup_pending is .Some((dkey, phash)) {
@@ -3539,7 +3647,7 @@ priv fn domain_conv_handle_send(
         let targets: Vec<str> = if !mentions.is_empty() {
             mentions
         } else if recipient is .Some(r) && !r.is_empty() {
-            [r]
+            [r.clone()]
         } else {
             let parts = domain_conv_participants(db, conv)?
             if parts.len() == 1u64 { [parts[0].agent_id.clone()] } else { [] }
@@ -3615,9 +3723,13 @@ priv fn domain_conv_handle_send(
                 d_out.push_str(std.json.encode<str>(into_id))
             }
         }
-        if client_id_opt is .Some(client_id) && !client_id.is_empty() {
+        if eff_client_id_opt is .Some(client_id) && !client_id.is_empty() {
             d_out.push_str(",\"clientId\":")
             d_out.push_str(std.json.encode<str>(client_id))
+        }
+        if channel_mark_json_opt is .Some(cmj) {
+            d_out.push_str(",\"channel\":")
+            d_out.push_str(cmj)
         }
         if blocks_json_opt is .Some(bj) {
             d_out.push_str(",\"blocks\":")
@@ -3732,6 +3844,28 @@ priv fn domain_conv_handle_send(
         upd_c.bind_i64(3, now_ms)?
         upd_c.bind_text(4, cid)?
         let _ = upd_c.step()?
+
+        if collab_cur_opt is .Some(ccur) && acp_json_kind_or_null(ccur) == .Object {
+            let c_kind = acp_json_opt_str(ccur, "kind") ?? "consult"
+            let c_to_agent = acp_json_opt_str(ccur, "toAgentId") ?? ""
+            let c_from_agent = acp_json_opt_str(ccur, "fromAgentId") ?? (match recipient { .Some(r) => r.clone(), .None => "" })
+            let c_to_proj = acp_json_opt_str(ccur, "toProjectId")
+            let c_depth = acp_json_opt_i64(ccur, "depth") ?? 0i64
+            let c_dedup = acp_json_opt_str(ccur, "dedupKey")
+            let c_from_reply = acp_json_opt_str(ccur, "fromReplyId")
+            let _ = domain_collab_submit_request_tx(db, CollabSubmitInput {
+                kind: c_kind,
+                text: text.clone(),
+                depth: c_depth,
+                from_agent_id: c_from_agent,
+                from_project_id: .Some(conv.project_id.clone()),
+                from_conversation_id: .Some(cid.clone()),
+                from_reply_id: c_from_reply,
+                to_agent_id: c_to_agent,
+                to_project_id: c_to_proj,
+                dedup_key: c_dedup,
+            }, now_ms)?
+        }
 
         let user_row = DomainMessageRow {
             id: user_msg_id,
@@ -3884,6 +4018,7 @@ priv fn domain_conv_handle_stop(
 
 priv fn domain_conv_handle_answer_ask(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
@@ -3911,46 +4046,182 @@ priv fn domain_conv_handle_answer_ask(
             return .Err { message: "an answer is a choice, some text, or a decline", problem_code: .Some("bad_answer") }
         }
     }
-
-    let msg_opt = match try domain_conv_load_message(db, mid) {
-        .Ok(m) => m,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    let .Some(msg) = msg_opt else {
-        return .Ok { result_json: "{\"answered\":false}", events: [] }
-    }
-    if msg.conversation_id != cid || msg.status != "waiting_for_input" {
-        return .Ok { result_json: "{\"answered\":false}", events: [] }
-    }
-    let b = domain_conv_str_bytes(msg.data_json)
-    let cur = std.json.Cursor.new(b.view_of())
-    let pending_req_id = match try cur.next_doc() {
-        .Ok(.Some(d)) => match acp_json_opt_field(d, "ask") {
-            .Some(ask_obj) => acp_json_opt_str(ask_obj, "requestId") ?? "",
-            .None => "",
-        },
-        _ => "",
-    }
-    if pending_req_id != req_id {
-        return .Ok { result_json: "{\"answered\":false}", events: [] }
+    // PM 180: reject approval-decision payloads smuggled into a form answer without touching active asks.
+    if acp_json_opt_field(ans_cur, "decision").is_some() {
+        return .Err { message: "approval decision cannot answer an input form", problem_code: .Some("bad_answer") }
     }
 
-    if (try {
+    // Optional 5-tuple fencing arguments `(connGen, sessionId, turnId, requestId, requestKind)`.
+    let opt_conn_gen = acp_json_opt_u64(doc, "connGen")
+    let opt_session_id = acp_json_opt_str(doc, "sessionId")
+    let opt_turn_id = acp_json_opt_str(doc, "turnId")
+    let incoming_kind = acp_json_opt_str(doc, "requestKind")
+        ?? acp_json_opt_str(doc, "kind")
+        ?? "input_form"
+
+    let answered = match try {
+        db.exec("BEGIN IMMEDIATE;")?
+        errdefer { db.exec("ROLLBACK;") ?? () }
+
+        let .Some(msg) = domain_conv_load_message(db, mid)? else {
+            db.exec("ROLLBACK;") ?? ()
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        if msg.conversation_id != cid || msg.status != "waiting_for_input" {
+            db.exec("ROLLBACK;") ?? ()
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        let b = domain_conv_str_bytes(msg.data_json)
+        let cur = std.json.Cursor.new(b.view_of())
+        let ask_opt: Option<std.json.Cursor> = match try cur.next_doc() {
+            .Ok(.Some(d)) => acp_json_opt_field(d, "ask"),
+            _ => .None,
+        }
+        let .Some(ask_obj) = ask_opt else {
+            db.exec("ROLLBACK;") ?? ()
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        let pending_req_id = acp_json_opt_str(ask_obj, "requestId") ?? ""
+        let pending_kind = acp_json_opt_str(ask_obj, "requestKind")
+            ?? acp_json_opt_str(ask_obj, "kind")
+            ?? "input_form"
+        let pending_session_id = acp_json_opt_str(ask_obj, "sessionId")
+        let pending_turn_id = acp_json_opt_str(ask_obj, "turnId") ?? mid.clone()
+        let pending_conn_gen = acp_json_opt_u64(ask_obj, "connGen")
+
+        // 1) `req_id` + 2) `request_kind` (PM 180: wrong kind NEVER closes active request!)
+        if pending_req_id != req_id || !session_approval_kind_matches(pending_kind, incoming_kind) {
+            db.exec("ROLLBACK;") ?? ()
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+        // 3) `turn_id` fencing
+        if opt_turn_id is .Some(tid) && !tid.is_empty() && tid != pending_turn_id {
+            db.exec("ROLLBACK;") ?? ()
+            return .Ok { result_json: "{\"answered\":false}", events: [] }
+        }
+
+        // Resolve expected `session_id` from ask metadata or bound participant row.
+        let part_session_id: Option<str> = match msg.agent_id {
+            .Some(aid) => {
+                let ps = db.prepare(
+                    "SELECT session_id FROM participant WHERE conversation_id = ?1 AND agent_id = ?2 LIMIT 1;",
+                )?
+                defer ps.finalize_quiet()
+                ps.bind_text(1, cid)?
+                ps.bind_text(2, aid)?
+                match ps.step()? {
+                    .Row => ps.column_text_opt(0)?,
+                    .Done => .None,
+                }
+            },
+            .None => .None,
+        }
+        let expected_session_id = match pending_session_id {
+            .Some(s) if !s.is_empty() => s,
+            _ => part_session_id ?? "",
+        }
+        // 4) `session_id` fencing
+        if opt_session_id is .Some(sid) && !sid.is_empty() {
+            if expected_session_id.is_empty() || sid != expected_session_id {
+                db.exec("ROLLBACK;") ?? ()
+                return .Ok { result_json: "{\"answered\":false}", events: [] }
+            }
+        }
+
+        // 5) `conn_gen` fencing + pure pre-COMMIT live `SessionEngine` validation (PM 180).
+        //    When a live session exists in `rt.sessions`, its `live_gen` is authoritative so a
+        //    reattached owner (`live_gen >= pending_conn_gen`) can answer while stale `connGen < live_gen`
+        //    is rejected. In-memory `pending_approvals` is consumed ONLY AFTER SQLite `COMMIT` succeeds!
+        let live_match_idx: Option<u64> = for i in 0..rt.sessions.len() {
+            let matches_sess = (!expected_session_id.is_empty() && rt.sessions[i].session_id == expected_session_id)
+                || (rt.sessions[i].conversation_id is .Some(scid) && scid == cid)
+            if matches_sess {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+
+        let live_consume_fence: Option<(u64, SessionApprovalReplyFence)> = .None
+        if live_match_idx is .Some(idx) {
+            let live_gen = rt.sessions[idx].conn_gen
+            if live_gen > 0u64 {
+                if opt_conn_gen is .Some(icg) && icg != live_gen {
+                    db.exec("ROLLBACK;") ?? ()
+                    return .Ok { result_json: "{\"answered\":false}", events: [] }
+                }
+                if pending_conn_gen is .Some(pcg) && pcg > live_gen {
+                    db.exec("ROLLBACK;") ?? ()
+                    return .Ok { result_json: "{\"answered\":false}", events: [] }
+                }
+            } else if pending_conn_gen is .Some(pcg) && pcg > 0u64 {
+                if opt_conn_gen is .Some(icg) && icg != pcg {
+                    db.exec("ROLLBACK;") ?? ()
+                    return .Ok { result_json: "{\"answered\":false}", events: [] }
+                }
+            }
+            if rt.sessions[idx].engine.pending_approvals.contains(req_id) {
+                let eff_gen = opt_conn_gen ?? live_gen
+                let eff_sid = rt.sessions[idx].session_id.clone()
+                let eff_tid = opt_turn_id ?? (rt.sessions[idx].active_turn_id.clone() ?? pending_turn_id.clone())
+                let fence = SessionApprovalReplyFence {
+                    conn_gen: eff_gen,
+                    session_id: eff_sid,
+                    turn_id: eff_tid,
+                    request_id: req_id.clone(),
+                    request_kind: incoming_kind.clone(),
+                }
+                // Pure read-only check BEFORE SQLite UPDATE/COMMIT!
+                let verdict = rt.sessions[idx].engine.check_approval_fenced(fence)
+                if !(verdict is .Accepted { .. }) {
+                    db.exec("ROLLBACK;") ?? ()
+                    return .Ok { result_json: "{\"answered\":false}", events: [] }
+                }
+                live_consume_fence = .Some((idx, move fence))
+            }
+        } else if pending_conn_gen is .Some(pcg) && pcg > 0u64 {
+            if opt_conn_gen is .Some(icg) && icg != pcg {
+                db.exec("ROLLBACK;") ?? ()
+                return .Ok { result_json: "{\"answered\":false}", events: [] }
+            }
+        }
+
+        // Atomic guarded consumption so duplicate concurrent replies cannot both succeed.
         let u = db.prepare(
             "UPDATE message
              SET status = 'working',
                  data = json_remove(data, '$.ask'),
                  revision = revision + 1,
                  updated_at = ?1
-             WHERE id = ?2 AND status = 'waiting_for_input';",
+             WHERE id = ?2
+               AND conversation_id = ?3
+               AND status = 'waiting_for_input'
+               AND json_extract(data, '$.ask.requestId') = ?4;",
         )?
         defer u.finalize_quiet()
         u.bind_i64(1, now_ms)?
         u.bind_text(2, mid)?
+        u.bind_text(3, cid)?
+        u.bind_text(4, req_id)?
         let _ = u.step()?
-        ()
-    }) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
+        let changed = db.query_i64("SELECT changes();")?
+        if changed != 1i64 {
+            db.exec("ROLLBACK;") ?? ()
+            false
+        } else {
+            db.exec("COMMIT;")?
+            // Consume in-memory pending approval ONLY AFTER durable SQLite COMMIT succeeded!
+            if live_consume_fence is .Some((idx, fence)) {
+                let _ = rt.sessions[idx].engine.resolve_approval_fenced(fence)
+            }
+            true
+        }
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !answered {
+        return .Ok { result_json: "{\"answered\":false}", events: [] }
     }
     .Ok {
         result_json: "{\"answered\":true}",
@@ -5167,10 +5438,10 @@ priv fn domain_conv_handle_set_model_override(
 
 priv fn domain_conv_handle_switch_project_agent(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     let prev_aid = acp_json_opt_str(doc, "previousAgentId") ?? ""
     let next_aid = acp_json_opt_str(doc, "agentId") ?? ""
@@ -5247,19 +5518,25 @@ priv fn domain_conv_handle_switch_project_agent(
         .Ok(b) => b,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if busy {
+    if busy || !domain_conv_can_switch_runtime_live(rt, cid, next_agent.runtime) {
         return .Err { message: "Finish the active reply before switching agents.", problem_code: .Some("leader_busy") }
     }
 
     if (try {
         db.exec("BEGIN IMMEDIATE")?
         errdefer { db.exec("ROLLBACK") ?? () }
-        let u = db.prepare("UPDATE conversation SET steward_id = ?1, own_context = 1, updated_at = ?2 WHERE id = ?3;")?
+        let u = db.prepare("UPDATE conversation SET steward_id = ?1, own_context = 1, model_override = NULL, updated_at = ?2 WHERE id = ?3;")?
         defer u.finalize_quiet()
         u.bind_text(1, next_aid)?
         u.bind_i64(2, now_ms)?
         u.bind_text(3, cid)?
         let _ = u.step()?
+
+        let ret_s = db.prepare("UPDATE session SET retired = 1, updated_at = ?1 WHERE conversation_id = ?2 AND purpose = 'chat' AND retired = 0;")?
+        defer ret_s.finalize_quiet()
+        ret_s.bind_i64(1, now_ms)?
+        ret_s.bind_text(2, cid)?
+        let _ = ret_s.step()?
 
         let ip = db.prepare(
             "INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?1, ?2, NULL, 0, ?3);",
@@ -5274,6 +5551,7 @@ priv fn domain_conv_handle_switch_project_agent(
     }) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    domain_conv_finalize_runtime_switch_live(mut rt, cid, next_agent.runtime, now_ms)
     let updated = match try domain_conv_load_persisted(db, cid) {
         .Ok(.Some(u)) => u,
         _ => conv,
@@ -5290,10 +5568,10 @@ priv fn domain_conv_handle_switch_project_agent(
 
 priv fn domain_conv_handle_switch_task_agent(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cid = acp_json_opt_str(doc, "conversationId") ?? ""
     let prev_aid = acp_json_opt_str(doc, "previousAgentId") ?? ""
     let next_aid = acp_json_opt_str(doc, "agentId") ?? ""
@@ -5369,6 +5647,9 @@ priv fn domain_conv_handle_switch_task_agent(
     if next_agent.system_role.is_some() {
         return .Err { message: "Choose a project agent.", problem_code: .Some("unknown_agent") }
     }
+    if prev_aid != next_aid && !domain_conv_can_switch_runtime_live(rt, cid, next_agent.runtime) {
+        return .Err { message: "Finish the pending work before switching agents.", problem_code: .Some("leader_busy") }
+    }
 
     let has_model_field = acp_json_opt_field(doc, "modelOverride").is_some()
     let model_opt: Option<str> = match acp_json_opt_str(doc, "modelOverride") {
@@ -5417,6 +5698,9 @@ priv fn domain_conv_handle_switch_task_agent(
             ()
         }) is .Err(err) {
             return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        if prev_aid != next_aid {
+            domain_conv_finalize_runtime_switch_live(mut rt, cid, next_agent.runtime, now_ms)
         }
     }
     let json = "{\"taskId\":${std.json.encode<str>(tid)}}"

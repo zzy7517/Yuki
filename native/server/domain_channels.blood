@@ -25,6 +25,227 @@ namespace yuki_server
 // ============================================================================
 
 priv const CH_PAIRING_TTL_MS: i64 = 900_000
+pub const CH_OUTBOUND_DEDUP_PREFIX: str = "channel.outbound."
+
+/// Input for admitting one inbound channel message with rejection-replay & clientId dedup.
+@derive(Eq)
+pub struct ChannelInboundAdmitInput {
+    pub channel_id: str
+    pub platform: str
+    pub sender_id: str
+    pub external_message_id: str
+    pub conversation_id: str
+}
+
+/// Verdict for inbound channel admission (`channel_rejection` + `allowed_senders` + `clientId`).
+@derive(Eq)
+pub enum ChannelInboundAdmitVerdict {
+    Admit { client_id: str, fingerprint: str }
+    DuplicateRejected { fingerprint: str }
+    Unauthorized { fingerprint: str }
+    ChannelUnavailable { reason: str }
+}
+
+/// Verdict for outbound channel mirror claim (`setting('channel.outbound.<ch>.<hash>')`).
+@derive(Eq)
+pub enum ChannelOutboundClaimVerdict {
+    Deliver { delivery_key: str }
+    Deduplicated { delivery_key: str }
+    NotMirrored
+}
+
+priv fn ch_inbound_fingerprint(input: ChannelInboundAdmitInput, channel_id: str, platform: str) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_array()
+    w.str(channel_id)
+    w.str(platform)
+    w.str(input.sender_id)
+    w.str(input.external_message_id)
+    w.end_array()
+    host_sha256_str(w.finish())
+}
+
+priv fn ch_outbound_setting_key(channel_id: str, reply_message_id: str) -> str {
+    let h = host_sha256_str("$channel_id\0$reply_message_id")
+    "$CH_OUTBOUND_DEDUP_PREFIX$channel_id.$h"
+}
+
+/// Validates and deduplicates one inbound channel message inside the caller's write transaction:
+/// 1. Checks `channel_rejection(channel_id, fingerprint)` FIRST — a rejected message is NEVER
+///    replayed even if its sender is later added to `allowed_senders` (migration 0035 invariant).
+/// 2. Verifies channel exists, is enabled, and sender is in `allowed_senders`; unauthorized
+///    senders are persisted to `channel_rejection` and increment `dropped_count`.
+/// 3. Updates `channel.last_message_at` and returns deterministic `client_id = "ch:<ch>:<extId>"`
+///    so `(conversation_id, clientId)` guarantees zero duplicate messages on reconnect/retry.
+pub fn domain_channels_admit_inbound_tx(
+    db: SqliteDb,
+    input: ChannelInboundAdmitInput,
+    now_ms: i64,
+) -> ChannelInboundAdmitVerdict needs { SqliteFfi } fails { ServerError } {
+    if input.channel_id.is_empty() || input.sender_id.is_empty() || input.external_message_id.is_empty() {
+        return .ChannelUnavailable { reason: "channel inbound message requires channelId, senderId, and messageId" }
+    }
+    let .Some(ch) = ch_db_get(db, input.channel_id)? else {
+        return .ChannelUnavailable { reason: "channel not found" }
+    }
+    if !ch.enabled {
+        return .ChannelUnavailable { reason: "channel is disabled" }
+    }
+    let plat = if input.platform.is_empty() { ch.platform.clone() } else { input.platform.clone() }
+    let fp = ch_inbound_fingerprint(input, ch.id, plat)
+
+    // 1. Rejection replay guard (NEVER replay a previously rejected message even if sender is now allowed!).
+    let rej_stmt = db.prepare(
+        "SELECT 1 FROM channel_rejection WHERE channel_id = ?1 AND fingerprint = ?2 LIMIT 1;",
+    )?
+    defer rej_stmt.finalize_quiet()
+    rej_stmt.bind_text(1, ch.id)?
+    rej_stmt.bind_text(2, fp)?
+    if rej_stmt.step()? is .Row {
+        return .DuplicateRejected { fingerprint: fp }
+    }
+
+    // 2. Sender authorization check.
+    let senders = ch_parse_senders_json(ch.allowed_senders_json)
+    let allowed = for i in 0..senders.len() {
+        if senders[i] == input.sender_id { break true }
+    } else { false }
+    if !allowed {
+        let ins_rej = db.prepare(
+            "INSERT OR IGNORE INTO channel_rejection (channel_id, fingerprint) VALUES (?1, ?2);",
+        )?
+        defer ins_rej.finalize_quiet()
+        ins_rej.bind_text(1, ch.id)?
+        ins_rej.bind_text(2, fp)?
+        let _ = ins_rej.step()?
+        let upd_drop = db.prepare(
+            "UPDATE channel SET dropped_count = dropped_count + 1, updated_at = ?1 WHERE id = ?2;",
+        )?
+        defer upd_drop.finalize_quiet()
+        upd_drop.bind_i64(1, now_ms)?
+        upd_drop.bind_text(2, ch.id)?
+        let _ = upd_drop.step()?
+        return .Unauthorized { fingerprint: fp }
+    }
+
+    // 3. Verify conversation binding (legacy fixed conversation or agent-bound `channel_chat`).
+    let bound_ok = if ch.agent_id.is_some() {
+        let bc = db.prepare(
+            "SELECT 1 FROM channel_chat WHERE channel_id = ?1 AND sender_id = ?2 AND conversation_id = ?3 LIMIT 1;",
+        )?
+        defer bc.finalize_quiet()
+        bc.bind_text(1, ch.id)?
+        bc.bind_text(2, input.sender_id)?
+        bc.bind_text(3, input.conversation_id)?
+        bc.step()? is .Row
+    } else {
+        ch.conversation_id == input.conversation_id
+    }
+    if !bound_ok {
+        return .ChannelUnavailable { reason: "conversation is not bound to this channel" }
+    }
+
+    let upd_heard = db.prepare(
+        "UPDATE channel SET last_message_at = ?1, updated_at = ?1 WHERE id = ?2;",
+    )?
+    defer upd_heard.finalize_quiet()
+    upd_heard.bind_i64(1, now_ms)?
+    upd_heard.bind_text(2, ch.id)?
+    let _ = upd_heard.step()?
+
+    let client_id = "ch:${ch.id}:${input.external_message_id}"
+    .Admit { client_id, fingerprint: fp }
+}
+
+/// Atomically claims one outbound mirrored reply delivery for `(channel_id, reply_message_id)`.
+/// Persists a zero-DDL-drift dedup record in `setting('channel.outbound.<channel>.<hash>')` so
+/// reconnects, restarts, or re-enabling a channel NEVER deliver the same reply twice.
+pub fn domain_channels_claim_outbound_tx(
+    db: SqliteDb,
+    channel_id: str,
+    conversation_id: str,
+    reply_message_id: str,
+    now_ms: i64,
+) -> ChannelOutboundClaimVerdict needs { SqliteFfi } fails { ServerError } {
+    if channel_id.is_empty() || conversation_id.is_empty() || reply_message_id.is_empty() {
+        return .NotMirrored
+    }
+    let .Some(ch) = ch_db_get(db, channel_id)? else {
+        return .NotMirrored
+    }
+    if !ch.enabled || !ch.mirror {
+        return .NotMirrored
+    }
+    let bound = if ch.agent_id.is_some() {
+        let s = db.prepare(
+            "SELECT 1 FROM channel_chat WHERE channel_id = ?1 AND conversation_id = ?2 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, ch.id)?
+        s.bind_text(2, conversation_id)?
+        s.step()? is .Row
+    } else {
+        ch.conversation_id == conversation_id
+    }
+    if !bound {
+        return .NotMirrored
+    }
+
+    let dkey = ch_outbound_setting_key(ch.id, reply_message_id)
+    if host_db_get_setting(db, dkey)?.is_some() {
+        return .Deduplicated { delivery_key: dkey }
+    }
+
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("channelId", ch.id)
+    w.field_str("conversationId", conversation_id)
+    w.field_str("replyMessageId", reply_message_id)
+    w.field_i64("deliveredAt", now_ms)
+    w.end_object()
+    let _ = host_db_set_setting(db, dkey, w.finish(), now_ms)?
+
+    let upd = db.prepare(
+        "UPDATE channel SET last_reply_at = ?1, reply_error = NULL, updated_at = ?1 WHERE id = ?2;",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_i64(1, now_ms)?
+    upd.bind_text(2, ch.id)?
+    let _ = upd.step()?
+
+    .Deliver { delivery_key: dkey }
+}
+
+/// Reconciles completed marked replies on `channel_id` inside the caller's write transaction,
+/// claiming each undelivered reply exactly once and returning count of newly claimed deliveries.
+pub fn domain_channels_reconcile_outbound_tx(
+    db: SqliteDb,
+    channel_id: str,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT r.id, r.conversation_id
+         FROM message r
+         JOIN message u ON u.id = r.root_message_id
+         WHERE r.author = 'agent' AND r.status = 'done'
+           AND json_extract(u.data, '$.channel.channelId') = ?1
+         ORDER BY r.seq ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, channel_id)?
+    let pairs: Vec<(str, str)> = []
+    while stmt.step()? is .Row {
+        pairs.push((stmt.column_text(0)?, stmt.column_text(1)?))
+    }
+    let delivered: u64 = 0
+    for i in 0..pairs.len() {
+        let (rid, cid) = pairs[i]
+        if domain_channels_claim_outbound_tx(db, channel_id, cid, rid, now_ms)? is .Deliver { .. } {
+            delivered += 1u64
+        }
+    }
+    delivered
+}
 
 priv struct ChannelDbRow {
     id: str
@@ -889,6 +1110,9 @@ priv fn ch_handle_update_inner(
             upd.bind_i64(11, now_ms)?
             upd.bind_text(12, current.id)?
             let _ = upd.step()?
+            if next_enabled {
+                let _ = domain_channels_reconcile_outbound_tx(db, current.id, now_ms)?
+            }
             let .Some(updated) = ch_db_get(db, current.id)? else {
                 fail ServerError.InvalidArg { detail: "channel vanished during update" }
             }
@@ -1002,6 +1226,10 @@ priv fn ch_handle_remove(
                 .Ok(false)
             } else {
                 ch_delete_pairing(db, channel_id)?
+                let del_out = db.prepare("DELETE FROM setting WHERE key LIKE ?1;")?
+                defer del_out.finalize_quiet()
+                del_out.bind_text(1, "$CH_OUTBOUND_DEDUP_PREFIX$channel_id.%")?
+                let _ = del_out.step()?
                 let stmt = db.prepare("DELETE FROM channel WHERE id = ?1;")?
                 defer stmt.finalize_quiet()
                 stmt.bind_text(1, channel_id)?
