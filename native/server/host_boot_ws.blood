@@ -7,11 +7,27 @@ namespace yuki_server
 
 priv const HOST_WS_DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000
 priv const HOST_WS_MAX_IDLE_TIMEOUT_MS: u64 = 86_400_000
+pub const HOST_WS_HANDSHAKE_TIMEOUT_MS: u64 = 15_000
+priv const HOST_WS_ORDERED_BURST_LIMIT: u64 = 16
 
 @derive(Copy, Eq)
 priv enum HostConnMode {
     Http
     WebSocket
+}
+
+@derive(Copy, Eq)
+priv enum HostHttpHandleStep {
+    Keep
+    Close
+    AdoptedDevbox
+}
+
+priv enum HostWsOrderedFrame {
+    Subscribe { target: str, filter: Option<str>, compact: bool }
+    Unsubscribe { target: str }
+    Native { kind: str, action: str, data_raw: Option<str> }
+    Call { target: str, action: str, args_raw: str, request_id: Option<str> }
 }
 
 priv struct HostHttpConn {
@@ -23,8 +39,10 @@ priv struct HostHttpConn {
     peer_eof: bool
     ws_negotiated: bool
     ws_closing: bool
+    ws_upgraded_at_ns: u64
     ws_frag: HostWsFragmenter
     ws_deferred: Vec<str>
+    ordered_queue: Vec<HostWsOrderedFrame>
     model_replies: Vec<(str, str)>
     quota_replies: Vec<(str, str)>
     auth_device_id: Option<str>
@@ -42,8 +60,10 @@ priv fn host_http_conn_new(conn_id: u64, now_ns: u64) -> HostHttpConn {
         peer_eof: false,
         ws_negotiated: false,
         ws_closing: false,
+        ws_upgraded_at_ns: 0u64,
         ws_frag: HostWsFragmenter.new(),
         ws_deferred: [],
+        ordered_queue: [],
         model_replies: [],
         quota_replies: [],
         auth_device_id: .None,
@@ -163,12 +183,264 @@ priv fn host_watch_client(
     host_watch_token(mut poll, fd, fd.to_u64() + 1, interest)
 }
 
+/// Returns `true` when `(target, action)` executes on the unordered fast lane
+/// (`M-015`: `browserFrameAck`, `browserHost.*`, `taskWorkspace.terminal*`, read/oneshot ops),
+/// bypassing per-connection FIFO queueing behind slower ordered mutations.
+pub fn host_ws_is_unordered_op(target: str, action: str) -> bool {
+    if host_registry_is_unordered(target, action) {
+        return true
+    }
+    if target == "taskWorkspace" {
+        return action == "terminalOpen"
+            || action == "terminalAttach"
+            || action == "terminalInput"
+            || action == "terminalResize"
+            || action == "terminalClose"
+            || action == "status"
+            || action == "diff"
+            || action == "diffBatch"
+            || action == "file"
+            || action == "tree"
+            || action == "gitLog"
+            || action == "gitBranches"
+            || action == "pullRequest"
+            || action == "pullRequestDiff"
+            || action == "pullRequestDetails"
+    }
+    if target == "agents" {
+        return action == "runtimes" || action == "library" || action == "runtimeAccount" || action == "resolveRuntime" || action == "list"
+    }
+    if target == "conversations" {
+        return action == "read" || action == "history" || action == "oneshot" || action == "suggestions" || action == "attachment" || action == "search" || action == "list"
+    }
+    if target == "sessions" {
+        return action == "history" || action == "image" || action == "breakdown" || action == "resources" || action == "nativeFile" || action == "nativeActions" || action == "structuredOutput"
+    }
+    if target == "places" {
+        return action == "list" || action == "browse" || action == "search" || action == "repos" || action == "capabilities" || action == "gitInfo" || action == "recent"
+    }
+    if target == "projects" {
+        return action == "list" || action == "files" || action == "listRemoteBranches" || action == "discoverCheckouts" || action == "scanNested"
+    }
+    if target == "artifacts" {
+        return action == "list" || action == "get" || action == "versions" || action == "readText" || action == "readChunk" || action == "resource"
+    }
+    if target == "tasks" || target == "workspaces" {
+        return action == "list" || action == "get" || action == "hasWorktree" || action == "archiveInfo" || action == "checkDelete" || action == "previewCleanup"
+    }
+    if target == "memory" {
+        return action == "status" || action == "search" || action == "stats" || action == "get"
+    }
+    if target == "usage" {
+        return action == "summary" || action == "costFor"
+    }
+    if target == "machines" {
+        return action == "resources"
+    }
+    if target == "sshHosts" {
+        return action == "configHosts" || action == "sessions" || action == "resources" || action == "diagnose" || action == "test"
+    }
+    if target == "schedules" {
+        return action == "list" || action == "runs"
+    }
+    if target == "subscription" || target == "upgrade" {
+        return action == "status" || action == "check"
+    }
+    if target == "attachments" {
+        return action == "readChunk"
+    }
+    if target == "prompts" || target == "plugins" || target == "channels" || target == "collaboration" || target == "relay" {
+        return action == "list" || action == "status" || action == "devices"
+    }
+    false
+}
+
+priv fn host_ws_target_action_params(target: str, action: str) -> str {
+    let w = std.json.Writer.with_capacity(64 + target.len() + action.len())
+    w.begin_object()
+    w.field_str("target", target)
+    w.field_str("action", action)
+    w.end_object()
+    w.finish()
+}
+
+priv fn host_ws_execute_call(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    meta: HostHttpMeta,
+    mut conn: HostHttpConn,
+    target: str,
+    action: str,
+    args_raw: str,
+    request_id: Option<str>,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let max_out = meta.ws_max_outbox_bytes
+    let call_now_ms = host_now_ms()
+    let call_caller = host_conn_caller_context(conn, call_now_ms)
+    if !caller_permits_op(call_caller, target, action) {
+        let msg = "device token scope does not permit $target.$action"
+        if request_id is .Some(rid) {
+            let reply = host_wire_encode_reply_err_with_params(
+                rid,
+                msg,
+                .Some("insufficient_scope"),
+                .Some(host_ws_target_action_params(target, action)),
+            )
+            return host_ws_queue_text(mut conn.outbox, reply, max_out)
+        }
+        return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(msg), max_out)
+    }
+    match host_registry_dispatch(db, mut rt, target, action, args_raw, call_caller, call_now_ms) {
+        .Ok { result_json, events } => {
+            if target == "agents" && action == "runtimes" && !rt.subs.model_probes.is_empty() {
+                let args = std.json.Cursor.new(args_raw)
+                let filter = ext_str(args, "runtime").trim()
+                if !acp_json_bool_or(args, "ids", false) && model_pending(rt.subs, filter) {
+                    if request_id is .Some(rid) {
+                        if conn.model_replies.len() >= 128 { return false }
+                        conn.model_replies.push((filter, rid.clone()))
+                    }
+                    return true
+                }
+            }
+            if target == "subscription" && (action == "refresh" || action == "setMagpie") {
+                let mid = ext_str(std.json.Cursor.new(result_json), "machineId")
+                if dsub_pending(rt.subs, mid) {
+                    if request_id is .Some(rid) {
+                        if conn.quota_replies.len() >= 128 { return false }
+                        conn.quota_replies.push((mid, rid.clone()))
+                    }
+                    return true
+                }
+            }
+            let dirty_list = host_registry_dirty_targets_for_call(target, action, events)
+            for di in 0..dirty_list.len() {
+                if !host_vec_contains_str(out_dirty, dirty_list[di]) {
+                    out_dirty.push(dirty_list[di].clone())
+                }
+            }
+            let dyn_prefixes = host_registry_dynamic_prefixes_for_call(target, action)
+            for pi in 0..dyn_prefixes.len() {
+                let matched = rt.wire.subscribed_targets_with_prefix(dyn_prefixes[pi])
+                for mi in 0..matched.len() {
+                    if !host_vec_contains_str(out_dirty, matched[mi]) {
+                        out_dirty.push(matched[mi].clone())
+                    }
+                }
+            }
+            for ev in move events {
+                out_events.push(move ev)
+            }
+            if request_id is .Some(rid) {
+                let reply = host_wire_encode_reply_ok(rid, result_json)
+                return host_ws_queue_text(mut conn.outbox, reply, max_out)
+            }
+            true
+        },
+        .Err { message, problem_code } => {
+            if request_id is .Some(rid) {
+                let (code_opt, params_opt) = host_wire_split_problem(problem_code)
+                let eff_params: Option<str> = match params_opt {
+                    .Some(p) => .Some(p),
+                    .None => match code_opt {
+                        .Some("unknown_op") | .Some("insufficient_scope") => .Some(host_ws_target_action_params(target, action)),
+                        _ => .None,
+                    },
+                }
+                let reply = host_wire_encode_reply_err_with_params(rid, message, code_opt, eff_params)
+                return host_ws_queue_text(mut conn.outbox, reply, max_out)
+            }
+            host_ws_queue_text(mut conn.outbox, host_wire_encode_error(message), max_out)
+        },
+    }
+}
+
+priv fn host_ws_execute_ordered_frame(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    meta: HostHttpMeta,
+    mut conn: HostHttpConn,
+    frame: HostWsOrderedFrame,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let max_out = meta.ws_max_outbox_bytes
+    match frame {
+        .Subscribe { target, filter, compact } => {
+            let sub_now_ms = host_now_ms()
+            let caller = host_conn_caller_context(conn, sub_now_ms)
+            if !caller_permits_target_read(caller, target) {
+                return host_ws_queue_text(mut conn.outbox, host_wire_encode_error("insufficient_scope: cannot subscribe to $target"), max_out)
+            }
+            let snap: Option<WireTargetSnapshot> = if conn.outbox.len() >= WIRE_OUTBOX_SOFT_HIGH_BYTES {
+                .None
+            } else {
+                host_api_target_snapshot(db, rt, target, compact, sub_now_ms)
+            }
+            let cap = if conn.outbox.len() == 0 && max_out < 262_144u64 { 262_144u64 } else { max_out }
+            rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
+            let result = rt.wire.subscribe(conn.conn_id, target, filter, compact, snap, std.sys.Clock.now())
+            rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
+            !(result is .HardCapOverflow) && conn.outbox.len() <= cap
+        },
+        .Unsubscribe { target } => {
+            rt.wire.unsubscribe(conn.conn_id, target)
+            true
+        },
+        .Native { kind, action, data_raw } => {
+            let data_json = host_wire_encode_native_data(kind, data_raw)
+            out_events.push(HostWireOutboundEvent {
+                target: "native",
+                name: action.clone(),
+                data_json,
+                at_ms: host_now_ms(),
+            })
+            true
+        },
+        .Call { target, action, args_raw, request_id } => {
+            host_ws_execute_call(db, mut rt, meta, mut conn, target, action, args_raw, request_id, mut out_events, mut out_dirty)
+        },
+    }
+}
+
+priv fn host_ws_drain_ordered_queue(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    meta: HostHttpMeta,
+    mut conn: HostHttpConn,
+    limit: u64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if conn.ordered_queue.is_empty() || conn.ws_closing {
+        return true
+    }
+    let queue = std.mem.take(mut conn.ordered_queue)
+    let count: u64 = 0
+    let ok = true
+    for item in move queue {
+        if !ok || conn.ws_closing {
+            break
+        }
+        if count >= limit {
+            conn.ordered_queue.push(move item)
+            continue
+        }
+        count += 1
+        ok = host_ws_execute_ordered_frame(db, mut rt, meta, mut conn, item, mut out_events, mut out_dirty)
+    }
+    ok
+}
+
 priv fn host_ws_handle_text(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     meta: HostHttpMeta,
     mut conn: HostHttpConn,
     text: str,
+    defer_ordered: bool,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
 ) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
@@ -204,8 +476,6 @@ priv fn host_ws_handle_text(
                 rt.wire.register_conn(conn.conn_id, caller, conn.ws_deferred)
                 let ops = host_registry_effective_ops(db, rt, caller)
                 let hello = host_wire_encode_hello(ops, state_json)
-                // Allow the one-time initial `hello` catalog + state snapshot up to at least 256 KiB
-                // when the outbox is empty, while every subsequent frame enforces `max_out` strictly.
                 let hello_cap = if conn.outbox.len() == 0 && max_out < 262_144u64 {
                     262_144u64
                 } else {
@@ -222,17 +492,20 @@ priv fn host_ws_handle_text(
         }
     }
 
-    // Enforce live device revocation on EVERY post-handshake frame (Ping, Subscribe, Unsubscribe, Call).
+    // Enforce live device revocation on EVERY post-handshake frame (Ping, Subscribe, Unsubscribe, Native, Call).
     if conn.auth_device_id is .Some(dev_id) {
         let check_now_ms = host_now_ms()
         if !host_boot_is_device_still_active(db, dev_id, check_now_ms) {
             conn.outbox.clear()
+            conn.ordered_queue.clear()
             match parsed {
                 .Call { request_id: .Some(rid), .. } => {
-                    let reply = host_wire_encode_reply_err(
+                    let dev_params = "{\"deviceId\":${std.json.encode<str>(dev_id)}}"
+                    let reply = host_wire_encode_reply_err_with_params(
                         rid,
                         "paired device '$dev_id' has been revoked",
                         .Some("device_revoked"),
+                        .Some(dev_params),
                     )
                     let _ = host_ws_queue_text(mut conn.outbox, reply, max_out)
                 },
@@ -253,94 +526,41 @@ priv fn host_ws_handle_text(
         .Ping => {
             host_ws_queue_text(mut conn.outbox, host_wire_encode_pong(), max_out)
         },
+        .Call { target, action, args_raw, request_id } if host_ws_is_unordered_op(target, action) => {
+            // Unordered fast lane: executes immediately without waiting behind `ordered_queue`!
+            host_ws_execute_call(db, mut rt, meta, mut conn, target, action, args_raw, request_id, mut out_events, mut out_dirty)
+        },
         .Subscribe { target, filter, compact } => {
-            let sub_now_ms = host_now_ms()
-            let caller = host_conn_caller_context(conn, sub_now_ms)
-            if !caller_permits_target_read(caller, target) {
-                return host_ws_queue_text(mut conn.outbox, host_wire_encode_error("insufficient_scope: cannot subscribe to $target"), max_out)
+            let item = HostWsOrderedFrame.Subscribe { target, filter, compact }
+            if defer_ordered || !conn.ordered_queue.is_empty() {
+                conn.ordered_queue.push(move item)
+                return true
             }
-            let snap: Option<WireTargetSnapshot> = if conn.outbox.len() >= WIRE_OUTBOX_SOFT_HIGH_BYTES {
-                .None // The engine queues only the target until the socket drains.
-            } else {
-                host_api_target_snapshot(db, rt, target, compact, sub_now_ms)
-            }
-            let cap = if conn.outbox.len() == 0 && max_out < 262_144u64 { 262_144u64 } else { max_out }
-            rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
-            let result = rt.wire.subscribe(conn.conn_id, target, filter, compact, snap, std.sys.Clock.now())
-            rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
-            !(result is .HardCapOverflow) && conn.outbox.len() <= cap
+            host_ws_execute_ordered_frame(db, mut rt, meta, mut conn, item, mut out_events, mut out_dirty)
         },
         .Unsubscribe { target } => {
-            rt.wire.unsubscribe(conn.conn_id, target)
-            true
+            let item = HostWsOrderedFrame.Unsubscribe { target }
+            if defer_ordered || !conn.ordered_queue.is_empty() {
+                conn.ordered_queue.push(move item)
+                return true
+            }
+            host_ws_execute_ordered_frame(db, mut rt, meta, mut conn, item, mut out_events, mut out_dirty)
+        },
+        .Native { kind, action, data_raw } => {
+            let item = HostWsOrderedFrame.Native { kind, action, data_raw }
+            if defer_ordered || !conn.ordered_queue.is_empty() {
+                conn.ordered_queue.push(move item)
+                return true
+            }
+            host_ws_execute_ordered_frame(db, mut rt, meta, mut conn, item, mut out_events, mut out_dirty)
         },
         .Call { target, action, args_raw, request_id } => {
-            let call_now_ms = host_now_ms()
-            let call_caller = host_conn_caller_context(conn, call_now_ms)
-            if !caller_permits_op(call_caller, target, action) {
-                let msg = "device token scope does not permit $target.$action"
-                if request_id is .Some(rid) {
-                    let reply = host_wire_encode_reply_err(rid, msg, .Some("insufficient_scope"))
-                    return host_ws_queue_text(mut conn.outbox, reply, max_out)
-                }
-                return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(msg), max_out)
+            let item = HostWsOrderedFrame.Call { target, action, args_raw, request_id }
+            if defer_ordered || !conn.ordered_queue.is_empty() {
+                conn.ordered_queue.push(move item)
+                return true
             }
-            let _unordered_lane = host_registry_is_unordered(target, action)
-            match host_registry_dispatch(db, mut rt, target, action, args_raw, call_caller, call_now_ms) {
-                .Ok { result_json, events } => {
-                    if target == "agents" && action == "runtimes" && !rt.subs.model_probes.is_empty() {
-                        let args = std.json.Cursor.new(args_raw)
-                        let filter = ext_str(args, "runtime").trim()
-                        if !acp_json_bool_or(args, "ids", false) && model_pending(rt.subs, filter) {
-                            if request_id is .Some(rid) {
-                                if conn.model_replies.len() >= 128 { return false }
-                                conn.model_replies.push((filter, rid.clone()))
-                            }
-                            return true
-                        }
-                    }
-                    if target == "subscription" && (action == "refresh" || action == "setMagpie") {
-                        let mid = ext_str(std.json.Cursor.new(result_json), "machineId")
-                        if dsub_pending(rt.subs, mid) {
-                            if request_id is .Some(rid) {
-                                if conn.quota_replies.len() >= 128 { return false }
-                                conn.quota_replies.push((mid, rid.clone()))
-                            }
-                            return true
-                        }
-                    }
-                    let dirty_list = host_registry_dirty_targets_for_call(target, action, events)
-                    for di in 0..dirty_list.len() {
-                        if !host_vec_contains_str(out_dirty, dirty_list[di]) {
-                            out_dirty.push(dirty_list[di].clone())
-                        }
-                    }
-                    let dyn_prefixes = host_registry_dynamic_prefixes_for_call(target, action)
-                    for pi in 0..dyn_prefixes.len() {
-                        let matched = rt.wire.subscribed_targets_with_prefix(dyn_prefixes[pi])
-                        for mi in 0..matched.len() {
-                            if !host_vec_contains_str(out_dirty, matched[mi]) {
-                                out_dirty.push(matched[mi].clone())
-                            }
-                        }
-                    }
-                    for ev in move events {
-                        out_events.push(move ev)
-                    }
-                    if request_id is .Some(rid) {
-                        let reply = host_wire_encode_reply_ok(rid, result_json)
-                        return host_ws_queue_text(mut conn.outbox, reply, max_out)
-                    }
-                    true
-                },
-                .Err { message, problem_code } => {
-                    if request_id is .Some(rid) {
-                        let reply = host_wire_encode_reply_err(rid, message, problem_code)
-                        return host_ws_queue_text(mut conn.outbox, reply, max_out)
-                    }
-                    host_ws_queue_text(mut conn.outbox, host_wire_encode_error(message), max_out)
-                },
-            }
+            host_ws_execute_ordered_frame(db, mut rt, meta, mut conn, item, mut out_events, mut out_dirty)
         },
     }
 }
@@ -353,12 +573,15 @@ priv fn host_process_ws_frames(
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
 ) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    // Pass 1: decode all complete frames currently in `inbox`. Fast-lane frames (`Ping` and
+    // unordered ops) execute immediately; ordered frames append strictly FIFO to `ordered_queue`
+    // so pipelined fast-lane ops never stall behind ordered work.
     loop {
         if conn.ws_closing {
             return true
         }
         match host_ws_decode_frame(conn.inbox, meta.ws_max_frame_bytes) {
-            .Incomplete => return true,
+            .Incomplete => break,
             .Error { close_code, reason } => {
                 host_ws_encode_close(mut conn.outbox, close_code, reason)
                 conn.ws_closing = true
@@ -370,7 +593,6 @@ priv fn host_process_ws_frames(
                     .NeedMore => continue,
                     .Ping { payload: p } => {
                         if !host_ws_queue_pong(mut conn.outbox, p.view_of(), meta.ws_max_outbox_bytes) {
-                            // Slow-client Pong flood exceeded outbox backpressure cap -> drop cleanly.
                             return false
                         }
                         continue
@@ -387,8 +609,8 @@ priv fn host_process_ws_frames(
                         return true
                     },
                     .Text { text } => {
-                        if !host_ws_handle_text(db, mut rt, meta, mut conn, text, mut out_events, mut out_dirty) {
-                            // Slow-client outbox cap exceeded -> drop connection cleanly.
+                        let defer_ord = conn.ws_negotiated
+                        if !host_ws_handle_text(db, mut rt, meta, mut conn, text, defer_ord, mut out_events, mut out_dirty) {
                             return false
                         }
                         continue
@@ -397,21 +619,31 @@ priv fn host_process_ws_frames(
             },
         }
     }
+    // Pass 2: drain ordered frames in strict FIFO arrival order.
+    host_ws_drain_ordered_queue(db, mut rt, meta, mut conn, HOST_WS_ORDERED_BURST_LIMIT, mut out_events, mut out_dirty)
 }
 
 priv fn host_try_handle_http(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     meta: HostHttpMeta,
+    cfd: i32,
+    now_ns: u64,
+    mut poll: std.sys.Poller,
+    mut devbox_tunnels: Vec<HostDevboxTunnel>,
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> HostHttpHandleStep needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll } {
     if conn.mode == .WebSocket {
-        return host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events, mut out_dirty)
+        return if host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events, mut out_dirty) {
+            .Keep
+        } else {
+            .Close
+        }
     }
     if conn.handled {
-        return true
+        return .Keep
     }
     if conn.inbox.len() > HOST_HTTP_MAX_REQ_BYTES {
         host_write_http_response(
@@ -423,10 +655,10 @@ priv fn host_try_handle_http(
             .None,
         )
         conn.handled = true
-        return true
+        return .Keep
     }
     let hdr_end = match host_find_header_end(conn.inbox) {
-        .None => return true,
+        .None => return .Keep,
         .Some(pos) => pos,
     }
     let body_start = hdr_end + 4
@@ -445,10 +677,10 @@ priv fn host_try_handle_http(
                 .None,
             )
             conn.handled = true
-            return true
+            return .Keep
         },
     }
-    // Validate HTTP headers BEFORE origin, cookie trade, auth, or WebSocket upgrade
+    // Validate HTTP headers BEFORE origin, devbox tunnel, cookie trade, auth, or WebSocket upgrade
     // so duplicate Host / Authorization / X-Yuki-Token / Content-Length or Transfer-Encoding are rejected uniformly.
     let (content_len, authorization) = match host_validate_headers(headers_text) {
         .Ok { content_len, authorization } => (content_len, authorization),
@@ -462,7 +694,7 @@ priv fn host_try_handle_http(
                 .None,
             )
             conn.handled = true
-            return true
+            return .Keep
         },
         .NotImplemented { detail } => {
             host_write_http_response(
@@ -474,26 +706,47 @@ priv fn host_try_handle_http(
                 .None,
             )
             conn.handled = true
-            return true
+            return .Keep
         },
     }
+
+    // Dedicated loopback `/devbox/<pairedHostId>` SSH tunnel capability (`M-013`, `serve.ts:209`).
+    // Validated via `devbox_ticket` bearer grant BEFORE regular host auth!
+    let req_info = HostHttpRequestInfo {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        headers_text: headers_text.clone(),
+    }
+    if host_starts_with(path, "/devbox/") {
+        let head_len = conn.inbox.len() - body_start
+        if host_devbox_try_upgrade(
+            db, rt, meta, cfd, req_info, head_len, now_ns, mut poll, mut devbox_tunnels,
+        ) {
+            return .AdoptedDevbox
+        }
+        return .Close
+    }
+
     let origin_check = host_check_origin(headers_text, meta)
     let origin_forbidden = origin_check is .Forbidden
     let cors_origin: Option<str> = match origin_check {
         .Allowed { origin } => .Some(origin.clone()),
         _ => .None,
     }
-    if origin_forbidden && path != "/up" {
+    // Restrict `403 origin_forbidden` strictly to WebSocket upgrades `/ws` & `/wire` (`M-016`, `access.ts:231`).
+    // Plain HTTP routes with a foreign Origin succeed without CORS headers (`cors_origin == .None`).
+    if origin_forbidden && (path == "/ws" || path == "/wire") {
         host_write_http_response(
             mut conn.outbox,
             403u16,
             "Forbidden",
             "application/json; charset=utf-8",
-            host_json_error("origin not allowed"),
+            host_json_error("origin_forbidden"),
             .None,
         )
         conn.handled = true
-        return true
+        return .Keep
     }
     if method == "OPTIONS" {
         if cors_origin is .Some(origin) {
@@ -509,7 +762,7 @@ priv fn host_try_handle_http(
             )
         }
         conn.handled = true
-        return true
+        return .Keep
     }
 
     // Browser `/?token=...` one-shot cookie exchange (matches `apps/host/src/access.ts`).
@@ -533,7 +786,7 @@ priv fn host_try_handle_http(
                     cors_origin,
                 )
                 conn.handled = true
-                return true
+                return .Keep
             }
             let offered_ok = true
             for i in 0..offered_tokens.len() {
@@ -555,7 +808,7 @@ priv fn host_try_handle_http(
                     cors_origin,
                 )
                 conn.handled = true
-                return true
+                return .Keep
             }
             host_write_cookie_trade_redirect(
                 mut conn.outbox,
@@ -566,16 +819,10 @@ priv fn host_try_handle_http(
                 cors_origin,
             )
             conn.handled = true
-            return true
+            return .Keep
         }
     }
 
-    // Fail-closed Bearer / cookie token gate BEFORE routing or WebSocket upgrade (matches access.ts):
-    // - `host_auth_check` admits `/up` and valid master token (or loopback dev mode when `.None`).
-    // - `/manifest.webmanifest` is public so browsers can read PWA manifest without credentials.
-    // - `POST /api/v1/pairing/redeem` is explicitly public (rate-limited, single-use invite check inside handler).
-    // - Valid `yuki_session` / `__Secure-yuki_session` cookie matches master cookie hash in constant time.
-    // - Otherwise, fall back to constant-time verification of active scoped device tokens in the unified device store.
     let is_public_redeem = method == "POST" && path == "/api/v1/pairing/redeem"
     let is_public_manifest = (method == "GET" || method == "HEAD") && path == "/manifest.webmanifest"
     let cookie_ok = match meta.auth_token {
@@ -611,7 +858,7 @@ priv fn host_try_handle_http(
                 cors_origin,
             )
             conn.handled = true
-            return true
+            return .Keep
         }
     }
 
@@ -622,12 +869,17 @@ priv fn host_try_handle_http(
             host_ws_write_upgrade_response(mut conn.outbox, accept_key)
             conn.mode = .WebSocket
             conn.ws_negotiated = false
+            conn.ws_upgraded_at_ns = now_ns
             conn.ws_deferred = if query.is_empty() {
                 []
             } else {
                 wire_parse_defer_targets("$path?$query")
             }
-            return host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events, mut out_dirty)
+            return if host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events, mut out_dirty) {
+                .Keep
+            } else {
+                .Close
+            }
         },
         .BadRequest { detail } => {
             host_write_http_response(
@@ -639,13 +891,11 @@ priv fn host_try_handle_http(
                 cors_origin,
             )
             conn.handled = true
-            return true
+            return .Keep
         },
         .NotUpgrade => (),
     }
 
-    // These handover probes bypass normal product routing. Disable them unless explicitly
-    // enabled by the isolated test harness and authenticated on this request.
     if host_starts_with(path, "/api/n7/")
         && (meta.probe_token.len() < 32 || authorization != "Bearer ${meta.probe_token}")
     {
@@ -658,7 +908,7 @@ priv fn host_try_handle_http(
             cors_origin,
         )
         conn.handled = true
-        return true
+        return .Keep
     }
     if content_len > HOST_HTTP_MAX_REQ_BYTES || body_start > HOST_HTTP_MAX_REQ_BYTES - content_len {
         host_write_http_response(
@@ -670,10 +920,10 @@ priv fn host_try_handle_http(
             cors_origin,
         )
         conn.handled = true
-        return true
+        return .Keep
     }
     if conn.inbox.len() < body_start + content_len {
-        return true
+        return .Keep
     }
     let body_bytes = std.bytes.Bytes.with_capacity(content_len)
     if content_len > 0 {
@@ -688,14 +938,14 @@ priv fn host_try_handle_http(
                 cors_origin,
             )
             conn.handled = true
-            return true
+            return .Keep
         }
     }
     let body_text = body_bytes.into_str_lossy()
     let caller = host_conn_caller_context(conn, host_now_ms())
-    host_dispatch_http(db, mut rt, meta, method, path, body_text, caller, cors_origin, mut conn.outbox, mut out_events)
+    host_dispatch_http(db, mut rt, meta, req_info, body_text, caller, cors_origin, mut conn.outbox, mut out_events)
     conn.handled = true
-    true
+    .Keep
 }
 
 priv fn host_flush_conn(
@@ -811,6 +1061,205 @@ priv fn host_resume_state(
     result.is_some() && conn.outbox.len() <= max_out
 }
 
+priv fn host_ws_event_is_paced_delta(ev: HostWireOutboundEvent) -> bool {
+    let n = ev.name
+    n == "chat:delta"
+        || n == "chat:thinking"
+        || n == "chat:text"
+        || n == "chat:tool_delta"
+        || n == "delta"
+        || n == "data"
+        || n == "output"
+        || n == "frame"
+        || n == "progress"
+        || n == "stream"
+        || host_starts_with(n, "delta:")
+        || host_starts_with(n, "stream:")
+        || host_starts_with(n, "chunk:")
+        || host_ends_with(n, ":delta")
+        || host_ends_with(n, ":chunk")
+        || host_ends_with(n, ":progress")
+        || host_ends_with(n, ":tick")
+}
+
+priv fn host_ws_resolve_browser_cmd_owner(db: SqliteDb, target: str) -> Option<u64> needs { SqliteFfi } {
+    let prefix = "browserHost.commands."
+    if !host_starts_with(target, prefix) || !dbrow_has_tables(db) {
+        return .None
+    }
+    let node_id = host_str_slice(target, prefix.len(), target.len())
+    if node_id.is_empty() {
+        return .None
+    }
+    match try host_sql_query_opt_i64_1(
+        db,
+        "SELECT owner_conn_id FROM _domain_browser_nodes WHERE node_id = ?1 LIMIT 1;",
+        node_id,
+    ) {
+        .Ok(.Some(oid)) if oid > 0i64 => .Some(oid.to_u64()),
+        _ => .None,
+    }
+}
+
+/// Flushes any `FramePacer`-deferred subscriptions whose quiet window expired at `now_ns` (`M-011`).
+priv fn host_flush_due_paced_targets(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    mut rt: HostRuntimeState,
+    mut conns: Map<i32, HostHttpConn>,
+    max_outbox: u64,
+    now_ns: u64,
+    wall_ms: i64,
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+    let due = rt.wire.due_paced_targets(now_ns)
+    if due.is_empty() || conns.is_empty() {
+        return
+    }
+    let cid_to_fd: Map<u64, i32> = Map.new()
+    let all_fds = conns.keys()
+    for i in 0..all_fds.len() {
+        let fd = all_fds[i]
+        if conns.lookup(fd) is .Some(c) {
+            cid_to_fd.insert(c.conn_id, fd)
+        }
+    }
+    let snapshots: Map<str, Option<WireTargetSnapshot>> = Map.new()
+    for i in 0..due.len() {
+        let (cid, target) = due[i]
+        let .Some(fd) = cid_to_fd.lookup(cid) else { continue }
+        let .Some(conn) = conns.remove(fd) else { continue }
+        let keep = true
+        if conn.mode == .WebSocket && conn.ws_negotiated && !conn.ws_closing {
+            let compact = rt.wire.conn_sub_compact(cid, target)
+            let cache_key = if compact { "1:$target" } else { "0:$target" }
+            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && snapshots.lookup(cache_key).is_none() {
+                let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
+                snapshots.insert(cache_key.clone(), move proj)
+            }
+            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.lookup(cache_key) {
+                .Some(.Some(s)) => (.Some(s.clone_snap()), false),
+                .Some(.None) => (.None, true),
+                .None => (.None, false),
+            }
+            if target_missing {
+                rt.wire.event_ring.clear_target(target)
+            }
+            let before = conn.outbox.len()
+            rt.wire.swap_outbox(cid, mut conn.outbox)
+            let res = rt.wire.flush_paced_target(cid, target, snap_opt, now_ns)
+            rt.wire.swap_outbox(cid, mut conn.outbox)
+            if res is .HardCapOverflow || conn.outbox.len() > max_outbox {
+                keep = false
+            } else if conn.outbox.len() > before {
+                let before_out = conn.outbox.len()
+                keep = host_flush_conn(db, mut rt, now_ns, wall_ms, max_outbox, mut poll, fd, mut conn)
+                if conn.outbox.len() < before_out {
+                    conn.last_activity_ns = now_ns
+                }
+            }
+        }
+        if keep {
+            conns.insert(fd, move conn)
+        } else {
+            let drop_evs: Vec<HostWireOutboundEvent> = []
+            host_close_conn(db, mut poll, mut rt, fd, conn.conn_id, wall_ms, mut drop_evs)
+        }
+    }
+}
+
+/// Pumps any leftover ordered WS frames queued behind a fast-lane burst (`M-015`).
+priv fn host_pump_ordered_ws(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    mut rt: HostRuntimeState,
+    meta: HostHttpMeta,
+    mut conns: Map<i32, HostHttpConn>,
+    now_ns: u64,
+    wall_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+    let any_remaining = false
+    let fds = conns.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let .Some(conn) = conns.remove(fd) else { continue }
+        let keep = true
+        if conn.mode == .WebSocket && conn.ws_negotiated && !conn.ws_closing && !conn.ordered_queue.is_empty() {
+            let before = conn.outbox.len()
+            keep = host_ws_drain_ordered_queue(db, mut rt, meta, mut conn, HOST_WS_ORDERED_BURST_LIMIT, mut out_events, mut out_dirty)
+            if keep && conn.outbox.len() > before {
+                let before_out = conn.outbox.len()
+                keep = host_flush_conn(db, mut rt, now_ns, wall_ms, meta.ws_max_outbox_bytes, mut poll, fd, mut conn)
+                if conn.outbox.len() < before_out {
+                    conn.last_activity_ns = now_ns
+                }
+            }
+            if keep && !conn.ordered_queue.is_empty() {
+                any_remaining = true
+            }
+        }
+        if keep {
+            conns.insert(fd, move conn)
+        } else {
+            host_close_conn(db, mut poll, mut rt, fd, conn.conn_id, wall_ms, mut out_events)
+        }
+    }
+    any_remaining
+}
+
+/// Enforces 15s WebSocket handshake `protocol_mismatch` (`1002`, `M-015`) and idle connection timeouts.
+priv fn host_sweep_conns(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    mut rt: HostRuntimeState,
+    mut conns: Map<i32, HostHttpConn>,
+    http_timeout_ns: u64,
+    ws_timeout_ns: u64,
+    ws_handshake_timeout_ns: u64,
+    max_outbox: u64,
+    sweep_now: u64,
+    wall_ms: i64,
+) needs { SqliteFfi, PtyFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+    if conns.is_empty() {
+        return
+    }
+    let cur_fds = conns.keys()
+    for k in 0..cur_fds.len() {
+        let fd = cur_fds[k]
+        let .Some(c) = conns.remove(fd) else { continue }
+        // 15s unnegotiated WebSocket handshake deadline (`connection.ts:76-81`, `serve.ts:132-135`).
+        if c.mode == .WebSocket
+            && !c.ws_negotiated
+            && !c.ws_closing
+            && ws_handshake_timeout_ns > 0u64
+            && sweep_now >= c.ws_upgraded_at_ns
+            && (sweep_now - c.ws_upgraded_at_ns) >= ws_handshake_timeout_ns
+        {
+            let _ = host_ws_queue_text(mut c.outbox, host_wire_encode_protocol_mismatch(), max_outbox)
+            host_ws_encode_close(mut c.outbox, HOST_WS_CLOSE_PROTOCOL_ERROR, "protocol_mismatch")
+            c.ws_closing = true
+            if host_flush_conn(db, mut rt, sweep_now, wall_ms, max_outbox, mut poll, fd, mut c) {
+                conns.insert(fd, move c)
+            } else {
+                let drop_evs: Vec<HostWireOutboundEvent> = []
+                host_close_conn(db, mut poll, mut rt, fd, c.conn_id, wall_ms, mut drop_evs)
+            }
+            continue
+        }
+        let limit_ns = if c.mode == .WebSocket { ws_timeout_ns } else { http_timeout_ns }
+        if limit_ns > 0 && sweep_now >= c.last_activity_ns && (sweep_now - c.last_activity_ns) >= limit_ns {
+            let drop_evs: Vec<HostWireOutboundEvent> = []
+            host_close_conn(db, mut poll, mut rt, fd, c.conn_id, wall_ms, mut drop_evs)
+            if !drop_evs.is_empty() {
+                host_fanout_events(db, mut poll, mut rt, mut conns, drop_evs, [], false, max_outbox, sweep_now, wall_ms)
+            }
+        } else {
+            conns.insert(fd, move c)
+        }
+    }
+}
+
 priv fn host_fanout_events(
     db: SqliteDb,
     mut poll: std.sys.Poller,
@@ -823,14 +1272,55 @@ priv fn host_fanout_events(
     now_ns: u64,
     wall_ms: i64,
 ) needs { SqliteFfi, PtyFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+    // 1. Resolve unicast owners (`ev.conn_id` or `browserHost.commands.<nodeId>` owner) and record
+    //    every broadcast event in `rt.wire.event_ring` EVEN when 0 clients are connected (`M-011`)
+    //    so reconnecting clients replay missed ring events cleanly!
+    let prepared: Vec<HostWireOutboundEvent> = Vec.with_capacity(events.len())
+    let dirty = DirtySet.new()
+    for i in 0..events.len() {
+        let ev = events[i]
+        let eff_conn_id: Option<u64> = match ev.conn_id {
+            .Some(cid) => .Some(cid),
+            .None => host_ws_resolve_browser_cmd_owner(db, ev.target),
+        }
+        if eff_conn_id.is_some() {
+            // Unicast event: NEVER push into shared `event_ring`.
+            prepared.push(HostWireOutboundEvent {
+                conn_id: eff_conn_id,
+                target: ev.target.clone(),
+                name: ev.name.clone(),
+                data_json: ev.data_json.clone(),
+                at_ms: ev.at_ms,
+            })
+        } else if ev.target == "native" {
+            // `op: "native"` global broadcast: delivered to all negotiated clients.
+            prepared.push(HostWireOutboundEvent {
+                conn_id: .None,
+                target: ev.target.clone(),
+                name: ev.name.clone(),
+                data_json: ev.data_json.clone(),
+                at_ms: ev.at_ms,
+            })
+        } else {
+            let rec = rt.wire.event_ring.push(ev.target, ev.name, ev.data_json, ev.at_ms, true)
+            if host_ws_event_is_paced_delta(ev) {
+                dirty.mark_paced(ev.target)
+            } else {
+                dirty.mark_immediate(ev.target)
+            }
+            prepared.push(HostWireOutboundEvent {
+                conn_id: .None,
+                target: rec.target,
+                name: rec.name,
+                data_json: rec.data_json,
+                at_ms: rec.at_ms,
+            })
+        }
+    }
+    for dt in dirty_targets { dirty.mark_immediate(dt) }
     if conns.len() == 0 {
         return
     }
-    // Coalesce duplicate targets across events and explicit mutation dirty targets,
-    // sharing each projection for this batch across its subscribers.
-    let dirty = DirtySet.new()
-    for ev in events { dirty.mark_immediate(ev.target) }
-    for dt in dirty_targets { dirty.mark_immediate(dt) }
     let snapshots: Map<str, Option<WireTargetSnapshot>> = Map.new()
     let fds = conns.keys()
     for i in 0..fds.len() {
@@ -884,11 +1374,22 @@ priv fn host_fanout_events(
                             queued_any = true
                         }
                     }
-                    for j in 0..events.len() {
-                        let ev = events[j]
-                        if ev.conn_id is .Some(recipient) && recipient != conn.conn_id { continue }
-                        if rt.wire.matches_event(conn.conn_id, ev.target, ev.name) {
-                            let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
+                    for j in 0..prepared.len() {
+                        let ev = prepared[j]
+                        let deliver = match ev.conn_id {
+                            .Some(recipient) => recipient == conn.conn_id,
+                            .None => if ev.target == "native" {
+                                true
+                            } else {
+                                rt.wire.matches_event(conn.conn_id, ev.target, ev.name)
+                            },
+                        }
+                        if deliver {
+                            let frame = if ev.target == "native" && ev.conn_id.is_none() {
+                                host_wire_encode_event_no_at(ev.target, ev.name, ev.data_json)
+                            } else {
+                                host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
+                            }
                             if !host_ws_queue_text(mut conn.outbox, frame, max_outbox) {
                                 keep = false
                                 break
@@ -905,13 +1406,50 @@ priv fn host_fanout_events(
                                 let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
                                 snapshots.insert(cache_key.clone(), move proj)
                             }
-                            let snap_opt: Option<WireTargetSnapshot> = match snapshots.lookup(cache_key) {
-                                .Some(.Some(s)) => .Some(s.clone_snap()),
-                                _ => .None,
+                            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.lookup(cache_key) {
+                                .Some(.Some(s)) => (.Some(s.clone_snap()), false),
+                                .Some(.None) => (.None, true),
+                                .None => (.None, false),
+                            }
+                            if target_missing {
+                                rt.wire.event_ring.clear_target(target)
                             }
                             let before = conn.outbox.len()
                             rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
-                            let res = rt.wire.flush_paced_target(conn.conn_id, target, snap_opt, now_ns)
+                            let res = rt.wire.on_conn_target_dirty(conn.conn_id, target, snap_opt, true, now_ns)
+                            rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
+                            if res is .HardCapOverflow || conn.outbox.len() > max_outbox {
+                                keep = false
+                                break
+                            }
+                            queued_any = queued_any || conn.outbox.len() > before
+                        }
+                    }
+                    if keep {
+                        for target in dirty.paced {
+                            if !rt.wire.conn_is_subscribed(conn.conn_id, target) { continue }
+                            if rt.wire.conn_should_pace(conn.conn_id, target, now_ns) {
+                                // Inside FramePacer quiet window: arm timer without projecting snapshot!
+                                let _ = rt.wire.on_conn_target_dirty(conn.conn_id, target, .None, false, now_ns)
+                                continue
+                            }
+                            let compact = rt.wire.conn_sub_compact(conn.conn_id, target)
+                            let cache_key = if compact { "1:$target" } else { "0:$target" }
+                            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && snapshots.lookup(cache_key).is_none() {
+                                let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
+                                snapshots.insert(cache_key.clone(), move proj)
+                            }
+                            let (snap_opt, target_missing): (Option<WireTargetSnapshot>, bool) = match snapshots.lookup(cache_key) {
+                                .Some(.Some(s)) => (.Some(s.clone_snap()), false),
+                                .Some(.None) => (.None, true),
+                                .None => (.None, false),
+                            }
+                            if target_missing {
+                                rt.wire.event_ring.clear_target(target)
+                            }
+                            let before = conn.outbox.len()
+                            rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
+                            let res = rt.wire.on_conn_target_dirty(conn.conn_id, target, snap_opt, false, now_ns)
                             rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
                             if res is .HardCapOverflow || conn.outbox.len() > max_outbox {
                                 keep = false
