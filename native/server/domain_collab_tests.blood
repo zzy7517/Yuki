@@ -959,9 +959,9 @@ test "D19 verifier #688 P1/P2 regressions: UTF-8 preview/unread, held queue guar
 // ---- Tests from native/server/domain_inbox.blood ----
 
 
-test "domain_inbox_ops exports exact 3 P0 canonical inbox ops" {
+test "domain_inbox_ops exports exact 11 canonical inbox ops" {
     let ops = domain_inbox_ops()
-    assert ops.len() == 3
+    assert ops.len() == 11
     assert ops[0].name == "inbox.review"
     assert ops[1].name == "inbox.answer"
     assert ops[2].name == "inbox.markRead"
@@ -1323,9 +1323,9 @@ test "D04 domain_relay_devbox: all 8 P0 ops, state target, unified yuki.sqlite s
 // ---- Tests from native/server/domain_sessions.blood ----
 
 
-test "D13 domain_sessions_ops exports exact 11 canonical ops" {
+test "D13 domain_sessions_ops exports exact 15 canonical ops" {
     let ops = domain_sessions_ops()
-    assert ops.len() == 11u64
+    assert ops.len() == 15u64
     let expected = [
         "sessions.resync",
         "sessions.nativeChildDetail",

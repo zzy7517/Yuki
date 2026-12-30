@@ -768,7 +768,7 @@ priv fn remote_flush_all_clients(
     mut ws_state: RemoteWsState,
     mut sched_ext: RemoteSchedState,
     mut brw_ext: RemoteBrwState,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process } {
     let fds = state.clients.keys()
     for i in 0..fds.len() {
         let fd = fds[i]

@@ -619,9 +619,9 @@ test "domain_places: capabilities, resolve, list, remember, clone, cancelClone a
 // ---- Tests from native/server/domain_workspace.blood ----
 
 
-test "D15 workspace ops catalog exposes exact 19 canonical ops" {
+test "D15 workspace ops catalog exposes exact 22 canonical ops" {
     let ops = domain_workspace_ops()
-    assert ops.len() == 19
+    assert ops.len() == 22
     let names: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         names.insert(ops[i].name.clone(), true)

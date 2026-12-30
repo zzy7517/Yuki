@@ -621,9 +621,9 @@ pub fn host_registry_dynamic_prefixes_for_call(target: str, action: str) -> Vec<
 // Unit Tests (isolated temp dir, ZERO `~/.yuki` touches)
 // ============================================================================
 
-test "host_registry_ops exposes exact 292 unique canonical static ops with target.action names" {
+test "host_registry_ops exposes exact 311 unique canonical static ops with target.action names" {
     let ops = host_registry_ops()
-    assert ops.len() == 292u64
+    assert ops.len() == 311u64
     let seen: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         let op = ops[i]

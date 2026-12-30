@@ -337,6 +337,21 @@ describe.skipIf(!hasBloodBin)(
       const ctxFile = join(controlDir, "acp-ctx.json");
       const wrapperPath = join(binDir, "acp-wrapper.mjs");
       writeRemoteProofAcpWrapper(wrapperPath, markerLog);
+      // Offline deterministic `codex` shim for remote daemon `schedules.runNow` (`M-034`/`M-074`) so tests never hit the network.
+      writeFileSync(
+        join(binDir, "codex"),
+        `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(markerLog)}, JSON.stringify({
+  remoteExec: process.env.YUKI_TEST_REMOTE_EXEC === "1",
+  cwd: process.cwd(),
+  pid: process.pid,
+}) + "\\n");
+const prompt = process.argv[2] === "exec" ? (process.argv[3] ?? "") : (process.argv[2] ?? "");
+process.stdout.write("echo:" + prompt + "\\n");
+`,
+        { mode: 0o700 },
+      );
 
       const sqliteLib = resolveTestSqliteLib();
       const baseEnv: NodeJS.ProcessEnv = {
@@ -427,8 +442,8 @@ describe.skipIf(!hasBloodBin)(
         remotePids.add(remoteDaemonPid);
         expect(isPidAlive(remoteDaemonPid)).toBe(true);
 
-        // 2. Create remote project, remote agent, and open remote project chat.
-        const projRes = await wireCall(client1, "projects", "create", {
+        // 2. Add remote project, remote agent, and open remote project chat.
+        const projRes = await wireCall(client1, "projects", "add", {
           name: "DevboxProject",
           machineId: remoteMachineId,
           path: remoteRepo,
@@ -560,10 +575,12 @@ describe.skipIf(!hasBloodBin)(
           conversationId: convId,
           messageId: slowReplyId,
         });
-        expect(
-          db.prepare("SELECT status FROM message WHERE id=?").get(slowReplyId)
-            ?.status,
-        ).toBe("stopped");
+        await waitUntil(
+          () =>
+            db.prepare("SELECT status FROM message WHERE id=?").get(slowReplyId)
+              ?.status === "stopped",
+          "remote slow turn settles to stopped after graceful cancel",
+        );
 
         // 5. Tool approval (`conversations.answerAsk`) over remote SSH!
         const apprSend = await wireCall(client1, "conversations", "send", {
@@ -617,6 +634,7 @@ describe.skipIf(!hasBloodBin)(
         // 6. Remote Task end-to-end execution over SSH!
         const taskCreate = await wireCall(client1, "tasks", "create", {
           projectId: remoteProjectId,
+          status: "backlog",
           tasks: [
             {
               projectId: remoteProjectId,
@@ -655,15 +673,14 @@ describe.skipIf(!hasBloodBin)(
         remoteSchedId = strOf(schedCreate.schedule, "id");
         expect(remoteSchedId).not.toBe("");
         await wireCall(client1, "schedules", "runNow", { id: remoteSchedId });
-        await waitUntil(
-          () =>
-            db
-              .prepare(
-                "SELECT status, output FROM schedule_run WHERE schedule_id=? ORDER BY started_at DESC LIMIT 1",
-              )
-              .get(remoteSchedId)?.status === "completed",
-          "remote schedule run completes",
-        );
+        await waitUntil(() => {
+          const st = db
+            .prepare(
+              "SELECT status, output FROM schedule_run WHERE schedule_id=? ORDER BY started_at DESC LIMIT 1",
+            )
+            .get(remoteSchedId)?.status;
+          return st === "succeeded" || st === "completed";
+        }, "remote schedule run completes");
         expect(
           db
             .prepare(

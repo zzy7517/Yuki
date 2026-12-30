@@ -479,11 +479,11 @@ describe.skipIf(!hasBloodBin)(
       );
       expect(transcriptStr).not.toContain("BBBBBBBBBBBBBBBBBBBB");
 
-      // Full oversized image is still retrievable via `sessions.image`.
+      // Full oversized image is still retrievable via `sessions.image` (raw content[1] index per M-052).
       const fullImg = await wireCall(client2, "sessions", "image", {
         session: sessionId,
         entryId: "entry-big-img",
-        index: 0,
+        index: 1,
       });
       expect(fullImg.mimeType).toBe("image/png");
       expect(typeof fullImg.data === "string" ? fullImg.data.length : 0).toBe(
@@ -647,14 +647,21 @@ describe.skipIf(!hasBloodBin)(
             )
             .get(convId),
         ).toEqual({ steward_id: ag2Id, model_override: null });
-        // Full prior history preserved!
+        // Full prior history preserved (+ M-058 `agent_switched` system notice row)!
         expect(
           db1
             .prepare(
-              "SELECT COUNT(*) AS n FROM message WHERE conversation_id=?",
+              "SELECT COUNT(*) AS n FROM message WHERE conversation_id=? AND kind != 'system'",
             )
             .get(convId)?.n,
         ).toBe(2);
+        expect(
+          db1
+            .prepare(
+              "SELECT COUNT(*) AS n FROM message WHERE conversation_id=? AND kind = 'system' AND data LIKE '%agent_switched%'",
+            )
+            .get(convId)?.n,
+        ).toBe(1);
 
         // 2. Channel inbound & outbound deduplication via real Wire ops!
         const chAdd = await wireCall(client1, "channels", "add", {
@@ -747,7 +754,8 @@ describe.skipIf(!hasBloodBin)(
             : "";
         expect(msg2Id).toBe(msg1Id);
 
-        // Re-enabling channel reconciles outbound mirror ONCE (zero duplicate setting rows)!
+        // M-100: re-enabling an unconnected channel never fabricates `channel_outbound_dedup` rows
+        // before verified platform delivery!
         await wireCall(client1, "channels", "setEnabled", {
           channelId,
           enabled: true,
@@ -762,7 +770,7 @@ describe.skipIf(!hasBloodBin)(
               "SELECT COUNT(*) AS n FROM channel_outbound_dedup WHERE channel_id = ?",
             )
             .get(channelId)?.n,
-        ).toBe(1);
+        ).toBe(0);
 
         // 3. Collaboration inbound dedup + single outbound cancellation delivery!
         const collabSend1 = await wireCall(client1, "conversations", "send", {
@@ -810,7 +818,7 @@ describe.skipIf(!hasBloodBin)(
         expect(
           db1
             .prepare(
-              "SELECT COUNT(*) AS n FROM message WHERE conversation_id=? AND kind='system'",
+              "SELECT COUNT(*) AS n FROM message WHERE conversation_id=? AND kind='system' AND data NOT LIKE '%agent_switched%'",
             )
             .get(convId)?.n,
         ).toBe(1);

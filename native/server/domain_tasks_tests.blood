@@ -4,9 +4,9 @@ namespace yuki_server
 // Wave 12 P1 Unit Tests (`D20 Tasks` P1) — isolated TempDir, ZERO ~/.yuki
 // ============================================================================
 
-test "D20 P1 domain_tasks_ops exports exact 24 active ops including 6 P1 ops" {
+test "D20 P1 domain_tasks_ops exports exact 25 active ops including P1 and Mega-Wave ops" {
     let ops = domain_tasks_ops()
-    assert ops.len() == 24u64
+    assert ops.len() == 25u64
     let seen: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         assert ops[i].target == "tasks"

@@ -442,7 +442,7 @@ describe.skipIf(process.platform === "win32")(
       const advertisedOps = arrayField(hello, "ops").map((entry) =>
         stringField(asRecord(entry, "op"), "name"),
       );
-      expect(advertisedOps).toHaveLength(292);
+      expect(advertisedOps).toHaveLength(311);
       expect(advertisedOps.filter((op) => !ALL_CANONICAL_OPS.has(op))).toEqual(
         [],
       );
@@ -501,6 +501,7 @@ describe.skipIf(process.platform === "win32")(
       // 3. Tasks, Dependencies, Swarms
       const tasksRes = await client.callOk("tasks", "create", {
         projectId: projAId,
+        status: "backlog",
         tasks: [
           {
             projectId: projAId,
@@ -1029,6 +1030,7 @@ describe.skipIf(process.platform === "win32")(
           name: "due-slot",
           prompt: "delayed-turn:10:15:5:due-ok",
           cron: "0 0 1 1 *",
+          runtimeId: "codex",
           maxRuns: 1,
         });
         const s1 = stringField(
@@ -1040,6 +1042,7 @@ describe.skipIf(process.platform === "win32")(
           name: "offline-slot",
           prompt: "delayed-turn:10:15:5:remote-no",
           cron: "0 0 1 1 *",
+          runtimeId: "codex",
         });
         const s2 = stringField(
           recordField(recordField(s2Res, "result"), "schedule"),

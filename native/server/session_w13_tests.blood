@@ -396,7 +396,8 @@ test "W13-04 idle runtime switching preserves history and refuses while turn is 
         assert db.query_text("SELECT steward_id FROM conversation WHERE id = 'conv-1';")? == "ag-claude"
         assert db.query_i64("SELECT COUNT(*) FROM conversation WHERE id = 'conv-1' AND model_override IS NULL;")? == 1i64
         assert db.query_i64("SELECT retired FROM session WHERE id = 'sess-1';")? == 1i64
-        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-1';")? == 2i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-1' AND kind != 'system';")? == 2i64
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'conv-1' AND kind = 'system' AND data LIKE '%agent_switched%';")? == 1i64
     }
 }
 
@@ -759,9 +760,9 @@ test "W13-04 PM180 5-tuple approval matching, pending approval across restart, a
 // Wave 12 P1 Unit Tests (`D13 Sessions` P1) — isolated TempDir, ZERO ~/.yuki
 // ============================================================================
 
-test "D13 P1 domain_sessions_ops exports exact 11 active ops including 4 P1 ops" {
+test "D13 P1 domain_sessions_ops exports exact 15 active ops including P1 and Mega-Wave ops" {
     let ops = domain_sessions_ops()
-    assert ops.len() == 11u64
+    assert ops.len() == 15u64
     let seen: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         assert ops[i].target == "sessions"

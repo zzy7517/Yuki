@@ -273,9 +273,10 @@ describe.skipIf(!hasBloodBin)(
       });
       const projectId = strOf(projRes.project, "id");
 
-      // 1. Create upstream tasks A, B, E and downstream tasks C (depends on A+B, with bugReview) & D (depends on E).
+      // 1. Create upstream tasks A, B, E (in backlog so manual status transitions drive the DAG) and downstream tasks C & D.
       const upCreate = await checkedCall(client, "tasks", "create", {
         projectId,
+        status: "backlog",
         tasks: [
           { title: "Upstream A", description: "task-a", assignee: agentId },
           { title: "Upstream B", description: "task-b", assignee: agentId },
@@ -409,14 +410,14 @@ describe.skipIf(!hasBloodBin)(
           }),
         ).rejects.toThrow(/cancelled|dependency/iu);
 
-        // Remove cancelled dep E -> D unblocks back to todo!
+        // Remove cancelled dep E -> D unblocks back to todo (and M-065 auto-queues its run, so status is todo or in_progress)!
         await checkedCall(client, "tasks", "removeDependency", {
           taskId: taskD,
           dependsOn: taskE,
         });
-        expect(
+        expect(["todo", "in_progress"]).toContain(
           db.prepare("SELECT status FROM task WHERE id=?").get(taskD)?.status,
-        ).toBe("todo");
+        );
 
         // 4. Human reply (`inbox.answer`) on pending question + Bug Review skip releasing parent to `in_review`!
         db.exec(
@@ -429,16 +430,26 @@ describe.skipIf(!hasBloodBin)(
           response: { kind: "selection", selections: ["Yes"] },
         });
         expect(ansRes.answered).toBe(true);
-        expect(
-          db.prepare("SELECT status FROM task WHERE id=?").get(taskC)?.status,
-        ).toBe("in_progress");
+        // M-072: `inbox.answer` wakes taskC with a continuation run; wait for it to finish before testing bug-review guard.
+        await waitUntil(
+          () =>
+            Number(
+              db
+                .prepare(
+                  "SELECT COUNT(*) AS n FROM task_run WHERE task_id=? AND status='completed'",
+                )
+                .get(taskC)?.n ?? 0,
+            ) === 2,
+          "inbox.answer continuation run on C completes",
+        );
 
         // Simulate active bug review awaiting submission with snapshot lock:
         // 1. tasks.rerun MUST be refused (`review_guarded`) while snapshot_json is held,
         // 2. tasks.skipBugReview directly clears snapshot_json, cancels review, releases parent -> `in_review`,
         // 3. Subsequent tasks.rerun succeeds cleanly (no permanent review_guarded brick)!
         db.exec(
-          `UPDATE task_bug_review SET phase = 'reviewing', round = 1, submission = 'Implemented C', snapshot_json = '{"head":"abc"}' WHERE task_id = '${taskC}';`,
+          `UPDATE task SET status = 'in_progress' WHERE id = '${taskC}';
+           UPDATE task_bug_review SET phase = 'reviewing', round = 1, submission = 'Implemented C', snapshot_json = '{"head":"abc"}' WHERE task_id = '${taskC}';`,
         );
         await expect(
           client.wire.call("tasks", "rerun", {
@@ -474,7 +485,7 @@ describe.skipIf(!hasBloodBin)(
                   "SELECT COUNT(*) AS n FROM task_run WHERE task_id=? AND status='completed'",
                 )
                 .get(taskC)?.n ?? 0,
-            ) === 2,
+            ) === 3,
           "post-skip rerun on C completes",
         );
 
@@ -491,6 +502,7 @@ describe.skipIf(!hasBloodBin)(
         const childCreate = await checkedCall(client, "tasks", "create", {
           projectId,
           parent: taskD,
+          status: "backlog",
           tasks: [
             { title: "Child of D", description: "subtask", assignee: agentId },
           ],
@@ -836,9 +848,10 @@ describe.skipIf(!hasBloodBin)(
       clients.push(client);
       await client.greeted;
 
-      // Create task and schedule targeting the UUID primary project.
+      // Create task (in backlog so explicit tasks.rerun drives execution) and schedule targeting the UUID primary project.
       const taskRes = await checkedCall(client, "tasks", "create", {
         projectId: "proj-uuid-1",
+        status: "backlog",
         tasks: [
           {
             title: "UUID Primary Task",

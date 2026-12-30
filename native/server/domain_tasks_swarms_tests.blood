@@ -85,7 +85,7 @@ test "domain_artifacts: all 14 ops, state targets, PM 153 immutability, NFD & pa
         defer db.close_quiet()
         let _ = host_apply_migrations(db, host_embedded_migrations())?
 
-        assert domain_artifacts_ops().len() == 28
+        assert domain_artifacts_ops().len() == 29
 
         let ws_dir = std.path.join(tmp.path(), "workspace")
         std.sys.Fs.make_dir_all(ws_dir)?
@@ -814,13 +814,14 @@ test "D23 domain_schedules: all 7 P0 ops, state projection, PM 199 archived refu
 // ---- Tests from native/server/domain_swarms.blood ----
 
 
-test "domain_swarms_ops exports exact 4 P0 canonical swarms ops" {
+test "domain_swarms_ops exports exact 5 canonical swarms ops" {
     let ops = domain_swarms_ops()
-    assert ops.len() == 4
-    assert ops[0].name == "swarms.get"
-    assert ops[1].name == "swarms.post"
-    assert ops[2].name == "swarms.kill"
-    assert ops[3].name == "swarms.end"
+    assert ops.len() == 5
+    assert ops[0].name == "swarms.list"
+    assert ops[1].name == "swarms.get"
+    assert ops[2].name == "swarms.post"
+    assert ops[3].name == "swarms.kill"
+    assert ops[4].name == "swarms.end"
 }
 
 
@@ -1061,9 +1062,9 @@ test "domain_swarms get/etag, post, kill, end, PM 132 fence & swarms state proje
 // ---- Tests from native/server/domain_tasks.blood ----
 
 
-test "domain_tasks_ops exports exact 24 canonical tasks ops" {
+test "domain_tasks_ops exports exact 25 canonical tasks ops" {
     let ops = domain_tasks_ops()
-    assert ops.len() == 24
+    assert ops.len() == 25
     let names = [
         "tasks.create", "tasks.createSubtask", "tasks.confirmDraft", "tasks.discardDraft",
         "tasks.update", "tasks.delete", "tasks.interrupt", "tasks.stop", "tasks.rerun",
@@ -1456,9 +1457,9 @@ test "domain_tasks PM 198 cascade cancel, rerun, interrupt, stop, enableSwarm, c
 // ---- Tests from native/server/domain_terminal.blood ----
 
 
-test "D16 terminal ops catalog exposes exact 5 canonical P0 ops" {
+test "D16 terminal ops catalog exposes exact 6 canonical ops" {
     let ops = domain_terminal_ops()
-    assert ops.len() == 5
+    assert ops.len() == 6
     let names: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         names.insert(ops[i].name.clone(), true)

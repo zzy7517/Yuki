@@ -550,7 +550,7 @@ priv fn ds_handle_get(
         }
         let probe = domain_swarms_probe_member(db, rt, state, m.name, now_ms)
         let started_recently = m.started_at > 0 && now_ms - m.started_at < SWARM_START_GRACE_MS
-        let raw_st = swarm_state_of(m, .Some(probe.clone()), started_recently)
+        let raw_st = if state.paused { "stopped" } else { swarm_state_of(m, .Some(probe.clone()), started_recently) }
         if state.members[mi].running && !swarm_is_active_probe(.Some(probe.clone())) && raw_st != "working" {
             state.members[mi].running = false
             if state.members[mi].stopped_at.is_none() { state.members[mi].stopped_at = .Some(now_ms) }

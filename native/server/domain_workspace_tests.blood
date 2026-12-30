@@ -4,9 +4,9 @@ namespace yuki_server
 // Wave 12 P1 Real-Git & Temp-DB Unit Tests (`D15 Workspace` P1, ZERO `~/.yuki`!)
 // ============================================================================
 
-test "D15 P1 domain_workspace_ops exports exact 19 canonical non-browser ops (15 taskWorkspace + 4 workspaces)" {
+test "D15 P1 domain_workspace_ops exports exact 22 canonical non-browser ops" {
     let ops = domain_workspace_ops()
-    assert ops.len() == 19u64
+    assert ops.len() == 22u64
     let seen: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         seen.insert(ops[i].name.clone(), true)

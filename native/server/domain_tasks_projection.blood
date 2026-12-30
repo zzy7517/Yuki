@@ -25,35 +25,67 @@ priv fn dt_handle_list(db: SqliteDb, doc: std.json.Cursor) -> HostApiCallResult 
 
 priv fn dt_encode_wait_periods_json(db: SqliteDb, task_id: str) -> str needs { SqliteFfi } fails { ServerError } {
     let s = db.prepare(
-        "SELECT kind, data, created_at FROM task_activity
-         WHERE task_id = ?1 AND kind IN ('question', 'answer', 'status')
-         ORDER BY created_at ASC, rowid ASC;",
+        "SELECT data, created_at FROM task_activity
+         WHERE task_id = ?1 AND kind = 'status'
+         ORDER BY rowid ASC;",
     )?
     defer s.finalize_quiet()
     s.bind_text(1, task_id)?
-    let open_start: Option<i64> = .None
-    let w = std.json.Writer.with_capacity(64)
-    w.begin_array()
+    let p_status: Vec<str> = []
+    let p_start: Vec<i64> = []
+    let p_end: Vec<Option<i64>> = []
     while s.step()? is .Row {
-        let k = s.column_text(0)?
-        let d = s.column_text(1)?
-        let ts = s.column_i64(2)
-        if k == "question" || (k == "status" && (d.contains("\"to\":\"in_review\"") || d.contains("\"to\":\"blocked\""))) {
-            if open_start.is_none() { open_start = .Some(ts) }
-        } else if k == "answer" || (k == "status" && d.contains("\"to\":\"in_progress\"")) {
-            if open_start is .Some(st) {
-                w.begin_object()
-                w.field_i64("start", st)
-                w.field_i64("end", ts)
-                w.end_object()
-                open_start = .None
-            }
+        let d = s.column_text(0)?
+        let ts = s.column_i64(1)
+        let b = host_str_bytes(d)
+        let cur = std.json.Cursor.new(b.view_of())
+        let parsed: Option<(str, str)> = match host_json_parse_object(mut cur) {
+            .Ok(obj) => match (acp_json_opt_str(obj, "from"), acp_json_opt_str(obj, "to")) {
+                (.Some(f), .Some(t)) if !f.is_empty() && !t.is_empty() => .Some((f, t)),
+                _ => .None,
+            },
+            .Err(_) => .None,
+        }
+        match parsed {
+            .None => {
+                p_status.clear()
+                p_start.clear()
+                p_end.clear()
+            },
+            .Some((from_s, to_s)) => {
+                if from_s == "done" || from_s == "cancelled" {
+                    p_status.clear()
+                    p_start.clear()
+                    p_end.clear()
+                } else if !p_status.is_empty() {
+                    let last = p_status.len() - 1u64
+                    if p_end[last].is_none() {
+                        if from_s == p_status[last] {
+                            p_end[last] = .Some(ts)
+                        } else {
+                            p_status.clear()
+                            p_start.clear()
+                            p_end.clear()
+                        }
+                    }
+                }
+                if to_s == "in_review" || to_s == "later" {
+                    p_status.push(to_s)
+                    p_start.push(ts)
+                    p_end.push(.None)
+                }
+            },
         }
     }
-    if open_start is .Some(st) {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_array()
+    for i in 0..p_status.len() {
         w.begin_object()
-        w.field_i64("start", st)
-        w.field_null("end")
+        w.field_str("status", p_status[i])
+        w.field_i64("start", p_start[i])
+        if p_end[i] is .Some(e) {
+            w.field_i64("end", e)
+        }
         w.end_object()
     }
     w.end_array()

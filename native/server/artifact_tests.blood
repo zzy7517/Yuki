@@ -721,9 +721,9 @@ test "domain_artifacts_p1: S3 openBrowser isolated loopback preview listener, pr
 // & non-loopback peer rejection), and lan!
 // ============================================================================
 
-test "domain_artifacts_p1: 28 total ops, KV CRUD/bounds/PM008, createFromTemplate, resource, runtime, page, data, storage, comments" {
+test "domain_artifacts_p1: 29 total ops, KV CRUD/bounds/PM008, createFromTemplate, resource, runtime, page, data, storage, comments" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
-        assert domain_artifacts_ops().len() == 28u64
+        assert domain_artifacts_ops().len() == 29u64
         let tmp = std.r#test.TempDir.with_prefix("ys-dom-art-p1")?
         defer tmp.close_quiet()
         let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?

@@ -1275,6 +1275,7 @@ esac
       const firstDirective = "delayed-turn:120:250:60:devbox-offline-mac-v1";
       const createTaskRes = await phone.call("tasks", "create", {
         projectId,
+        status: "backlog",
         tasks: [
           {
             projectId,

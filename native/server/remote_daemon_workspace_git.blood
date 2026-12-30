@@ -173,7 +173,7 @@ pub fn remote_ws_serve_workspace_op(
             }
             let rel = files[fi]
             if !rws_valid_workspace_path(rel) { continue }
-            match dws_snapshot_file(where, rel, false) {
+            match dws_snapshot_file(where, rel, false, false) {
                 .Ok(snap) => {
                     if snap.kind == "text" && snap.truncated { truncated = true }
                     if snap.kind != "text" { continue }
@@ -222,7 +222,8 @@ pub fn remote_ws_serve_workspace_op(
 
     // 3. Read file mode
     let .Some(save_cur) = acp_json_opt_field(op_cur, "save") else {
-        return match dws_snapshot_file(where, rel_path, true) {
+        let want_image = acp_json_bool_or(op_cur, "image", false)
+        return match dws_snapshot_file(where, rel_path, true, want_image) {
             .Ok(snap) => "{\"file\":${dws_encode_file_view(snap)}}",
             .Err((code, _)) => rws_encode_error(code, .None),
         }
@@ -231,7 +232,7 @@ pub fn remote_ws_serve_workspace_op(
     // 4. Atomic save mode with optimistic concurrency version token
     let .Some(save_ver) = acp_json_opt_str(save_cur, "version") else { return "{\"error\":\"read_only\"}" }
     let .Some(save_text) = acp_json_opt_str(save_cur, "text") else { return "{\"error\":\"read_only\"}" }
-    let base = match dws_snapshot_file(where, rel_path, true) {
+    let base = match dws_snapshot_file(where, rel_path, true, false) {
         .Ok(s) => s,
         .Err((code, _)) => return rws_encode_error(code, .None),
     }
@@ -280,7 +281,7 @@ pub fn remote_ws_serve_workspace_op(
         return "{\"error\":\"file_io\"}"
     }
     // Re-check optimistic edit version right before atomic rename.
-    let recheck = match dws_snapshot_file(where, rel_path, true) {
+    let recheck = match dws_snapshot_file(where, rel_path, true, false) {
         .Ok(s) => s,
         .Err(_) => {
             std.sys.Fs.remove(temp) ?? ()
@@ -295,7 +296,7 @@ pub fn remote_ws_serve_workspace_op(
         std.sys.Fs.remove(temp) ?? ()
         return "{\"error\":\"file_io\"}"
     }
-    match dws_snapshot_file(where, rel_path, true) {
+    match dws_snapshot_file(where, rel_path, true, false) {
         .Ok(after) => "{\"file\":${dws_encode_file_view(after)}}",
         .Err(_) => "{\"error\":\"file_changed\"}",
     }
@@ -756,7 +757,7 @@ priv fn rws_single_diff_json(
             minus: 0,
         }))
     }
-    let snap = match dws_snapshot_file(where, rel_path, false) {
+    let snap = match dws_snapshot_file(where, rel_path, false, false) {
         .Ok(s) => s,
         .Err((code, _)) => return .Err((if code == "no_workspace" || code == "bad_path" { code } else { "file_io" }, .None)),
     }
@@ -1574,7 +1575,10 @@ priv fn rws_handle_pull_request_details(
         .Ok(r) if r.ok => r.stdout.into_str_lossy().trim().clone(),
         _ => "",
     }
-    let repo_opt = dws_read_git_remote_info(root, remote_name)
+    let repo_opt: Option<str> = match dws_read_git_remote_url(root, remote_name) {
+        .Some(u) => dws_extract_repo_from_remote(u),
+        .None => .None,
+    }
     let is_lab = dws_contains_substr(host_ascii_lower(remote_url), "gitlab")
     let raw_opt = if is_lab {
         rws_run_cli_json(

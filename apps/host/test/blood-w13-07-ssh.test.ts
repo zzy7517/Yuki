@@ -1513,11 +1513,11 @@ exit 255
       writeFileSync(join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
       mkdirSync(join(repo, "src"));
       const folder = { machineId, path: join(repo, "src") };
-      // The picker proceeds with projects.add only for an unsupported scan.
+      // M-048: remote `projects.scanNested` delegates to SSH daemon (`repos.scan`), failing closed when offline.
       await expect(
         wire.call("projects", "scanNested", folder),
       ).rejects.toMatchObject({
-        problem: { code: "unsupported" },
+        problem: { code: "machine_offline" },
       });
       const added = await wire.call("projects", "add", folder);
       expect(added).toMatchObject({
@@ -1549,8 +1549,14 @@ exit 255
         project: { machineId: "primary", path: repo },
       });
       const missing = join(remoteHome, "missing");
+      // M-048: `projects.create` is primary-only (`unknown_machine`); `projects.add` validates remote paths (`not_found`).
       await expect(
         wire.call("projects", "create", { machineId, path: missing }),
+      ).rejects.toMatchObject({
+        problem: { code: "unknown_machine" },
+      });
+      await expect(
+        wire.call("projects", "add", { machineId, path: missing }),
       ).rejects.toMatchObject({
         problem: { code: "not_found" },
       });

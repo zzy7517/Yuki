@@ -1759,7 +1759,7 @@ pub fn host_api_dispatch_ready(
     {
         let queued = db.prepare(
             "SELECT r.id,r.task_id FROM task_run r JOIN task t ON r.task_id=t.id
-             WHERE r.status='queued' AND r.role='executor' AND r.waits_for_deps=1 AND r.continues_run_id IS NULL
+             WHERE r.status='queued' AND r.role='executor'
                AND NOT EXISTS (SELECT 1 FROM task_run active WHERE active.task_id=t.id AND active.status IN ('running','starting'))
                AND NOT EXISTS (SELECT 1 FROM task_run older WHERE older.task_id=t.id AND older.status='queued' AND older.rowid<r.rowid)
              ORDER BY r.created_at,r.id;",

@@ -506,8 +506,8 @@ test "W13-06 Req 4: owner-only coordinator actions reject paired devices & prese
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
         defer { let _ = host_api_shutdown_all(db, move rt) }
 
-        // Canonical client Wire op catalog MUST stay exact 4 P0 ops.
-        assert domain_swarms_ops().len() == 4
+        // Canonical client Wire op catalog exports exact 5 ops (4 P0 + swarms.list).
+        assert domain_swarms_ops().len() == 5
 
         let paired = CallerContext.paired(2u64, "dev-phone-1", .ScopedBearer, .Some(["swarms.get", "swarms.post"]), .None, 4000)
         for act in ["bindCoordinator", "add", "memberPost", "status", "stopAll", "dispatchWakes"] {
