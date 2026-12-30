@@ -1208,3 +1208,289 @@ pub fn task_recheck_layerfs_ghost(
         },
     }
 }
+
+/// Phase of an attached Bug Review (`task_bug_review.phase`).
+@derive(Copy, Eq)
+pub enum TaskBugReviewPhase {
+    Idle
+    Reviewing
+    WaitingFix
+    Passed
+    Escalated
+    Cancelled
+}
+
+pub fn TaskBugReviewPhase.as_str(p: TaskBugReviewPhase) -> str {
+    match p {
+        .Idle => "idle",
+        .Reviewing => "reviewing",
+        .WaitingFix => "waiting_fix",
+        .Passed => "passed",
+        .Escalated => "escalated",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn task_bug_review_phase_from_str(raw: str) -> TaskBugReviewPhase {
+    if raw == "reviewing" {
+        .Reviewing
+    } else if raw == "waiting_fix" {
+        .WaitingFix
+    } else if raw == "passed" {
+        .Passed
+    } else if raw == "escalated" {
+        .Escalated
+    } else if raw == "cancelled" {
+        .Cancelled
+    } else {
+        .Idle
+    }
+}
+
+/// Lifecycle event applied to a task's Bug Review gate.
+@derive(Copy, Eq)
+pub enum TaskBugReviewEvent {
+    Submit
+    VerdictClean
+    VerdictNeedsFix
+    Skip
+    ParentAccepted
+    ParentCancelled
+    HumanPreemptOrRerun
+}
+
+/// Named state snapshot for `task_bug_review_transition` (eliminating transposable bools).
+@derive(Copy)
+pub struct TaskBugReviewState {
+    pub phase: TaskBugReviewPhase
+    pub round: i64
+    pub max_rounds: i64
+    pub has_submission: bool
+    pub snapshot_locked: bool
+}
+
+/// Pure transition outcome for `task_bug_review_transition`.
+pub struct TaskBugReviewTransition {
+    pub allowed: bool
+    pub next_phase: TaskBugReviewPhase
+    pub next_round: i64
+    pub parent_next_status: Option<str>
+    pub review_task_next_status: Option<str>
+    pub clear_submission: bool
+    pub clear_previous: bool
+    pub reset_verdict: bool
+}
+
+/// Single source of truth for Bug Review gate state transitions (ADR / `docs/subsystems/tasks.md`):
+/// - `Submit`: advances `idle`/`waiting_fix` -> `reviewing` (`round + 1`) while `round < max_rounds`
+///   and workspace snapshot is unlocked, or escalates to `in_review` when max rounds are reached.
+/// - `VerdictClean`: settles `reviewing` -> `passed`, review subtask `done`, parent `in_review`.
+/// - `VerdictNeedsFix`: moves `reviewing` -> `waiting_fix` (below max rounds) or `escalated` (at max).
+/// - `Skip`: cancels `idle`/`reviewing`/`waiting_fix`; if `reviewing` had a pending submission,
+///   moves parent to `in_review` so human review proceeds cleanly.
+/// - `ParentAccepted`: settles an `escalated` review subtask to `done` while keeping `escalated`.
+/// - `ParentCancelled`: cancels review and review subtask.
+/// - `HumanPreemptOrRerun`: resets non-cancelled review back to `idle` round `0` for the fresh run.
+pub fn task_bug_review_transition(
+    st: TaskBugReviewState,
+    ev: TaskBugReviewEvent,
+) -> TaskBugReviewTransition {
+    let phase = st.phase
+    let round = st.round
+    let cap = if st.max_rounds < 1 { 1 } else if st.max_rounds > 2 { 2 } else { st.max_rounds }
+    let has_submission = st.has_submission
+    let snapshot_locked = st.snapshot_locked
+    let stay = TaskBugReviewTransition {
+        allowed: false,
+        next_phase: phase,
+        next_round: round,
+        parent_next_status: .None,
+        review_task_next_status: .None,
+        clear_submission: false,
+        clear_previous: false,
+        reset_verdict: false,
+    }
+    match ev {
+        .Submit => {
+            if snapshot_locked || (phase != .Idle && phase != .WaitingFix) {
+                return stay
+            }
+            if round >= cap {
+                return TaskBugReviewTransition {
+                    allowed: true,
+                    next_phase: .Escalated,
+                    next_round: round,
+                    parent_next_status: .Some("in_review"),
+                    review_task_next_status: .Some("in_review"),
+                    clear_submission: true,
+                    clear_previous: false,
+                    reset_verdict: false,
+                }
+            }
+            TaskBugReviewTransition {
+                allowed: true,
+                next_phase: .Reviewing,
+                next_round: round + 1,
+                parent_next_status: .Some("in_progress"),
+                review_task_next_status: .Some("in_progress"),
+                clear_submission: false,
+                clear_previous: false,
+                reset_verdict: true,
+            }
+        },
+        .VerdictClean => {
+            if phase != .Reviewing { return stay }
+            TaskBugReviewTransition {
+                allowed: true,
+                next_phase: .Passed,
+                next_round: round,
+                parent_next_status: .Some("in_review"),
+                review_task_next_status: .Some("done"),
+                clear_submission: true,
+                clear_previous: false,
+                reset_verdict: false,
+            }
+        },
+        .VerdictNeedsFix => {
+            if phase != .Reviewing { return stay }
+            if round < cap {
+                TaskBugReviewTransition {
+                    allowed: true,
+                    next_phase: .WaitingFix,
+                    next_round: round,
+                    parent_next_status: .Some("in_progress"),
+                    review_task_next_status: .Some("todo"),
+                    clear_submission: true,
+                    clear_previous: false,
+                    reset_verdict: false,
+                }
+            } else {
+                TaskBugReviewTransition {
+                    allowed: true,
+                    next_phase: .Escalated,
+                    next_round: round,
+                    parent_next_status: .Some("in_review"),
+                    review_task_next_status: .Some("in_review"),
+                    clear_submission: true,
+                    clear_previous: false,
+                    reset_verdict: false,
+                }
+            }
+        },
+        .Skip => {
+            if phase != .Idle && phase != .Reviewing && phase != .WaitingFix {
+                return stay
+            }
+            let release_parent: Option<str> = if phase == .Reviewing && has_submission {
+                .Some("in_review")
+            } else {
+                .None
+            }
+            TaskBugReviewTransition {
+                allowed: true,
+                next_phase: .Cancelled,
+                next_round: round,
+                parent_next_status: release_parent,
+                review_task_next_status: .Some("cancelled"),
+                clear_submission: phase != .Reviewing,
+                clear_previous: true,
+                reset_verdict: false,
+            }
+        },
+        .ParentAccepted => {
+            if phase == .Escalated {
+                TaskBugReviewTransition {
+                    allowed: true,
+                    next_phase: .Escalated,
+                    next_round: round,
+                    parent_next_status: .None,
+                    review_task_next_status: .Some("done"),
+                    clear_submission: true,
+                    clear_previous: false,
+                    reset_verdict: false,
+                }
+            } else {
+                stay
+            }
+        },
+        .ParentCancelled => {
+            if phase == .Cancelled || phase == .Passed { return stay }
+            TaskBugReviewTransition {
+                allowed: true,
+                next_phase: .Cancelled,
+                next_round: round,
+                parent_next_status: .None,
+                review_task_next_status: .Some("cancelled"),
+                clear_submission: true,
+                clear_previous: true,
+                reset_verdict: false,
+            }
+        },
+        .HumanPreemptOrRerun => {
+            if phase == .Cancelled || phase == .Idle { return stay }
+            TaskBugReviewTransition {
+                allowed: true,
+                next_phase: .Idle,
+                next_round: 0,
+                parent_next_status: .None,
+                review_task_next_status: .Some("todo"),
+                clear_submission: true,
+                clear_previous: true,
+                reset_verdict: true,
+            }
+        },
+    }
+}
+
+/// Returns `true` iff `machine_id` refers to the local primary machine (supporting both literal
+/// `"primary"` and UUID `machine.kind == 'primary'` IDs from upgraded Node DBs).
+pub fn task_is_primary_machine(machine_id: str, primary_machine_id: str) -> bool {
+    machine_id.is_empty() || machine_id == "primary" || machine_id == primary_machine_id
+}
+
+/// Input parameters for PM 208 + PM 131 restart recovery & active-run ownership checks.
+/// `run_status`: 0=queued, 1=starting, 2=running, 3=completed, 4=failed, 5=interrupted.
+pub struct TaskRecoveryInput {
+    pub run_status: u32
+    pub run_machine_id: str
+    pub task_machine_id: str
+    pub primary_machine_id: str
+    pub cleanup_taking: bool
+    pub review_snapshot_locked: bool
+}
+
+/// Deterministic recovery / dispatch safety action for a persisted `task_run`.
+@derive(Copy, Eq)
+pub enum TaskRecoveryAction {
+    PreserveRemoteRunning
+    MarkLocalInterrupted
+    HoldBusy
+    KeepQueuedOnce
+    AlreadyTerminal
+}
+
+/// PM 208 + PM 131 run recovery & occupancy verdict:
+/// - Prefers `run_machine_id`, falling back to `task_machine_id`, then `"primary"`.
+/// - Preserves remote `starting`/`running` runs across Host restarts (NEVER interrupts or duplicates!).
+/// - Marks orphaned local `starting`/`running` runs interrupted (ZERO auto-resend!).
+/// - Holds queued runs when cleanup lock or review snapshot guard is active (ZERO concurrent cleanup!).
+pub fn task_restart_recovery_action(inp: TaskRecoveryInput) -> TaskRecoveryAction {
+    let eff_mid = if !inp.run_machine_id.is_empty() {
+        inp.run_machine_id
+    } else if !inp.task_machine_id.is_empty() {
+        inp.task_machine_id
+    } else {
+        "primary"
+    }
+    let is_local = task_is_primary_machine(eff_mid, inp.primary_machine_id)
+    if inp.run_status == TASK_RUN_STARTING || inp.run_status == TASK_RUN_RUNNING {
+        return if is_local { .MarkLocalInterrupted } else { .PreserveRemoteRunning }
+    }
+    if inp.run_status == 0u32 {
+        if inp.cleanup_taking || inp.review_snapshot_locked {
+            return .HoldBusy
+        }
+        return .KeepQueuedOnce
+    }
+    .AlreadyTerminal
+}

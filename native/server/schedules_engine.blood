@@ -602,11 +602,24 @@ priv fn sched_vec_has(items: [str], needle: str) -> bool {
     false
 }
 
+/// Returns `true` iff `machine_id` refers to the local primary machine (supporting both literal
+/// `"primary"` and UUID `machine.kind == 'primary'` IDs from upgraded Node DBs).
+pub fn sched_is_primary_machine(machine_id: str, primary_machine_id: str) -> bool {
+    machine_id.is_empty() || machine_id == "primary" || machine_id == primary_machine_id
+}
+
+/// Returns `true` iff `a` and `b` denote the same machine, treating `"primary"` and
+/// `primary_machine_id` as equivalent local primary identifiers.
+pub fn sched_same_machine(a: str, b: str, primary_machine_id: str) -> bool {
+    if a == b { return true }
+    sched_is_primary_machine(a, primary_machine_id) && sched_is_primary_machine(b, primary_machine_id)
+}
+
 /// ADR-0013 Fail-Closed Remote Schedule Guard:
 /// Rejects project archive/delete, account delete, or schedule pause/delete whenever ANY affected
 /// remote machine is offline, connection-generation drifted, missing `schedules.bind`/`schedules.guard`
 /// capability, concurrently guarded, or has in-flight work on delete. NEVER queues deferred changes.
-/// Unrelated local-only work (`machine_id == primary_machine_id`) succeeds without SSH.
+/// Unrelated local-only work (`sched_is_primary_machine`) succeeds without SSH.
 pub fn sched_evaluate_guard(
     op: SchedGuardOp,
     primary_machine_id: str,
@@ -619,12 +632,12 @@ pub fn sched_evaluate_guard(
     let target_machines: Vec<str> = []
     for i in 0..affected_plans.len() {
         let mid = affected_plans[i].machine_id
-        if mid != primary_machine_id && !sched_vec_has(target_machines.slice(0, target_machines.len()), mid) {
+        if !sched_is_primary_machine(mid, primary_machine_id) && !sched_vec_has(target_machines.slice(0, target_machines.len()), mid) {
             target_machines.push(mid.clone())
         }
     }
     if target_profile_machine is .Some(pmid) {
-        if pmid != primary_machine_id && !sched_vec_has(target_machines.slice(0, target_machines.len()), pmid) {
+        if !sched_is_primary_machine(pmid, primary_machine_id) && !sched_vec_has(target_machines.slice(0, target_machines.len()), pmid) {
             target_machines.push(pmid.clone())
         }
     }
@@ -733,6 +746,179 @@ pub fn sched_evaluate_guard(
     }
 
     .Allowed { verified_machines: verified, local_only: false }
+}
+
+/// Snapshot captured at schedule claim time, checked against live state right before dispatch (PM 179).
+pub struct SchedPreStartClaim {
+    pub schedule_id: str
+    pub trigger: SchedTrigger
+    pub project_id: str
+    pub directory_id: str
+    pub machine_id: str
+    pub agent_id: Option<str>
+}
+
+/// Live schedule & binding state re-read right before opening/sending a scheduled turn (PM 179).
+pub struct SchedPreStartSnapshot {
+    pub status: SchedStatus
+    pub project_id: str
+    pub directory_id: str
+    pub machine_id: str
+    pub agent_id: Option<str>
+    pub project_active: bool
+    pub agent_active: bool
+    pub has_other_running_run: bool
+}
+
+/// Pre-start re-verification outcome (PM 179 + ADR-0013).
+pub enum SchedPreStartVerdict {
+    Proceed
+    Abort { code: str, reason: str }
+}
+
+/// PM 179 + ADR-0013 pre-start re-check executed immediately before dispatching a schedule run:
+/// - Aborts if the schedule was deleted, completed, or (for automatic triggers) paused.
+/// - Aborts if the project was archived/deleted, bound agent was deleted, or target/executor changed.
+/// - Aborts if another run for the same schedule is already in flight.
+/// - For remote schedules, verifies remote `DispatchQueryResult` FIRST and fails closed on
+///   `.None` / `.Unknown` / `.Running` / `.Finished` — ONLY `.NotAccepted { sealed_token }`
+///   with a non-empty sealed token may proceed to dispatch!
+pub fn sched_prestart_recheck(
+    claim: SchedPreStartClaim,
+    live_opt: Option<SchedPreStartSnapshot>,
+    primary_machine_id: str,
+    remote_query: Option<DispatchQueryResult>,
+) -> SchedPreStartVerdict {
+    let .Some(live) = live_opt else {
+        return .Abort {
+            code: "unknown_schedule",
+            reason: "Schedule '${claim.schedule_id}' was deleted before dispatch",
+        }
+    }
+    if !live.project_active {
+        return .Abort {
+            code: "project_archived",
+            reason: "Schedule project is archived or deleted",
+        }
+    }
+    if !live.agent_active {
+        return .Abort {
+            code: "bad_state",
+            reason: "Choose an active agent before running this schedule",
+        }
+    }
+    if live.status == .Completed {
+        return .Abort {
+            code: "bad_state",
+            reason: "Schedule is already completed",
+        }
+    }
+    if live.status == .Paused && claim.trigger == .Schedule {
+        return .Abort {
+            code: "schedule_paused",
+            reason: "Schedule was paused before dispatch",
+        }
+    }
+    let same_agent = match (claim.agent_id, live.agent_id) {
+        (.Some(a), .Some(b)) => a == b,
+        (.None, .None) => true,
+        _ => false,
+    }
+    if live.project_id != claim.project_id
+        || live.directory_id != claim.directory_id
+        || !sched_same_machine(live.machine_id, claim.machine_id, primary_machine_id)
+        || !same_agent
+    {
+        return .Abort {
+            code: "version_conflict",
+            reason: "Schedule target or executor changed before dispatch",
+        }
+    }
+    if live.has_other_running_run {
+        return .Abort {
+            code: "busy",
+            reason: "Schedule is already running",
+        }
+    }
+    if !sched_is_primary_machine(live.machine_id, primary_machine_id) {
+        return match remote_query {
+            .Some(.NotAccepted { sealed_token }) if !sealed_token.is_empty() => .Proceed,
+            .Some(.Running { .. }) => .Abort {
+                code: "busy",
+                reason: "Remote schedule run is already running; attach instead of re-dispatching",
+            },
+            .Some(.Finished { .. }) => .Abort {
+                code: "busy",
+                reason: "Remote schedule run already finished; drain receipt instead of re-dispatching",
+            },
+            .Some(.Unknown { reason }) => .Abort {
+                code: "machine_offline",
+                reason: "Remote schedule outcome unknown ($reason); refusing unverified dispatch",
+            },
+            _ => .Abort {
+                code: "machine_offline",
+                reason: "Remote schedule state could not be verified; refusing unverified dispatch",
+            },
+        }
+    }
+    .Proceed
+}
+
+/// ADR-0013 combined target + remote dispatch verification + guard evaluation for remote schedule
+/// mutations (`create`, `update`, `pause`, `resume`, `delete`, `runNow`).
+/// Always fails closed (`queued_for_later: false`) when target is offline, identity-mismatched,
+/// or remote dispatch state is `Unknown`.
+pub fn sched_verify_remote_mutation(
+    op: SchedGuardOp,
+    target: ExecutionTarget,
+    primary_machine_id: str,
+    affected_plans: [SchedPlan],
+    remotes: [SchedRemoteMachine],
+    expected_gens: [SchedConnExpectation],
+    remote_query: DispatchQueryResult,
+) -> SchedGuardVerdict {
+    match target {
+        .LocalBroker { .. } => .Allowed { verified_machines: [], local_only: true },
+        .IdentityMismatch { machine_id, .. } => .Refused {
+            code: "machine_identity_mismatch",
+            machine_id: machine_id.clone(),
+            reason: "SSH host identity mismatch on '$machine_id'; refusing remote schedule mutation",
+            queued_for_later: false,
+        },
+        .TemporarilyOffline { machine_id, reason } => .Refused {
+            code: "machine_offline",
+            machine_id: machine_id.clone(),
+            reason: reason.clone(),
+            queued_for_later: false,
+        },
+        .RemoteSsh { machine_id, .. } => {
+            let is_destructive = op == .DeleteProject || op == .DeleteAccount || op == .DeleteSchedule
+            match remote_query {
+                .Unknown { reason } => return .Refused {
+                    code: "machine_offline",
+                    machine_id: machine_id.clone(),
+                    reason: "remote schedule state unknown ($reason); reconnect to verify before mutating",
+                    queued_for_later: false,
+                },
+                .Running { .. } if is_destructive => return .Refused {
+                    code: "busy",
+                    machine_id: machine_id.clone(),
+                    reason: "remote schedule run is currently in flight; wait for completion before deleting",
+                    queued_for_later: false,
+                },
+                _ => (),
+            }
+            sched_evaluate_guard(
+                op,
+                primary_machine_id,
+                affected_plans,
+                .None,
+                .None,
+                remotes,
+                expected_gens,
+            )
+        },
+    }
 }
 
 /// Daemon-side schedule definition persisted on the remote machine and mutated by `schedules.guard`.

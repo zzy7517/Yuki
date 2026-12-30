@@ -505,7 +505,214 @@ pub fn domain_tasks_log_activity(
     id
 }
 
-/// Deepest-first plan-parent status propagation reusing `task_graph_propagate` (`tasks_engine.blood`).
+priv fn dt_primary_machine_id(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT id FROM machine WHERE kind = 'primary' ORDER BY created_at ASC LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    match stmt.step()? {
+        .Row => stmt.column_text(0)?,
+        .Done => "primary",
+    }
+}
+
+priv fn dt_same_machine(a: str, b: str, primary_id: str) -> bool {
+    if a == b { return true }
+    task_is_primary_machine(a, primary_id) && task_is_primary_machine(b, primary_id)
+}
+
+priv fn dt_run_status_to_u32(raw: str) -> u32 {
+    if raw == "queued" { return 0u32 }
+    if raw == "starting" { return TASK_RUN_STARTING }
+    if raw == "running" { return TASK_RUN_RUNNING }
+    if raw == "completed" { return TASK_RUN_COMPLETED }
+    if raw == "failed" { return TASK_RUN_FAILED }
+    TASK_RUN_INTERRUPTED
+}
+
+priv fn dt_has_review_snapshot_lock(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare("SELECT 1 FROM task_bug_review WHERE task_id = ?1 AND snapshot_json IS NOT NULL LIMIT 1;")?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    s.step()? is .Row
+}
+
+priv fn dt_check_open_runs_for_task(
+    db: SqliteDb,
+    task_id: str,
+    cleanup_taking: bool,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let primary_id = dt_primary_machine_id(db)?
+    let snap_locked = dt_has_review_snapshot_lock(db, task_id)?
+    let s = db.prepare(
+        "SELECT r.status, COALESCE(r.machine_id, ''), COALESCE(t.machine_id, '')
+         FROM task_run r JOIN task t ON t.id = r.task_id
+         WHERE r.task_id = ?1 AND r.status IN ('queued', 'starting', 'running');",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    while s.step()? is .Row {
+        let act = task_restart_recovery_action(TaskRecoveryInput {
+            run_status: dt_run_status_to_u32(s.column_text(0)?),
+            run_machine_id: s.column_text(1)?,
+            task_machine_id: s.column_text(2)?,
+            primary_machine_id: primary_id.clone(),
+            cleanup_taking,
+            review_snapshot_locked: snap_locked,
+        })
+        match act {
+            .PreserveRemoteRunning => return .Some("remote_running"),
+            .MarkLocalInterrupted => return .Some("local_running"),
+            .HoldBusy => return .Some("hold_busy"),
+            .KeepQueuedOnce => return .Some("queued"),
+            .AlreadyTerminal => (),
+        }
+    }
+    .None
+}
+
+/// Synchronizes downstream task dependency gates inside the caller's active transaction:
+/// - Broken gate (cancelled upstream): interrupts queued `waits_for_deps=1` runs and moves
+///   active (`todo`/`in_progress`) task to `blocked` (`reason: "dependency_cancelled"`).
+/// - Waiting gate: marks queued `waits_for_deps=1` runs with `queue_reason = 'waiting_deps'`.
+/// - Resolved gate: clears `queue_reason = NULL` so `host_api_dispatch_ready` auto-wakes it,
+///   and unblocks tasks that were auto-blocked solely by `dependency_cancelled`.
+priv fn dt_sync_downstream_deps_tx(
+    db: SqliteDb,
+    now_ms: i64,
+) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let dep_tasks_stmt = db.prepare(
+        "SELECT t.id, t.status, t.archived_at
+         FROM task t
+         WHERE t.archived_at IS NULL AND t.status NOT IN ('done', 'cancelled')
+           AND (
+             EXISTS (SELECT 1 FROM task_dependency d WHERE d.task_id = t.id)
+             OR EXISTS (SELECT 1 FROM task_run r WHERE r.task_id = t.id AND r.status = 'queued' AND r.waits_for_deps = 1 AND r.queue_reason = 'waiting_deps')
+             OR t.status = 'blocked'
+           )
+         ORDER BY t.number ASC;",
+    )?
+    defer dep_tasks_stmt.finalize_quiet()
+    let candidates: Vec<(str, str, bool)> = []
+    while dep_tasks_stmt.step()? is .Row {
+        let tid = dep_tasks_stmt.column_text(0)?
+        let st = dep_tasks_stmt.column_text(1)?
+        let arch = dep_tasks_stmt.column_i64_opt(2)?.is_some()
+        candidates.push((tid, st, arch))
+    }
+
+    let changed: Vec<str> = []
+    for i in 0..candidates.len() {
+        let (tid, status, archived) = candidates[i]
+        if archived || status == "done" || status == "cancelled" { continue }
+        let gate = host_task_gate(db, tid)?
+        if gate.code == TASK_GATE_BROKEN {
+            // Interrupt any queued run waiting on deps.
+            let qrs = db.prepare(
+                "SELECT id FROM task_run WHERE task_id = ?1 AND status = 'queued' AND waits_for_deps = 1;",
+            )?
+            defer qrs.finalize_quiet()
+            qrs.bind_text(1, tid)?
+            let qids: Vec<str> = []
+            while qrs.step()? is .Row { qids.push(qrs.column_text(0)?) }
+            let did_change = false
+            for qi in 0..qids.len() {
+                let ru = db.prepare(
+                    "UPDATE task_run SET status = 'interrupted', queue_reason = NULL,
+                     error = 'Dependency cancelled', finished_at = ?1, last_event_at = ?1, reported = 1
+                     WHERE id = ?2 AND status = 'queued';",
+                )?
+                defer ru.finalize_quiet()
+                ru.bind_i64(1, now_ms)?
+                ru.bind_text(2, qids[qi])?
+                let _ = ru.step()?
+                if db.query_i64("SELECT changes();")? > 0 {
+                    did_change = true
+                    let _ = domain_tasks_log_activity(
+                        db, tid, .Some(qids[qi].clone()), "run_interrupted", "system", .None,
+                        .Some("Dependency cancelled"), "{}", .None, now_ms,
+                    )?
+                }
+            }
+            if status == "todo" || status == "in_progress" {
+                let ut = db.prepare("UPDATE task SET status = 'blocked', updated_at = ?1 WHERE id = ?2;")?
+                defer ut.finalize_quiet()
+                ut.bind_i64(1, now_ms)?
+                ut.bind_text(2, tid)?
+                let _ = ut.step()?
+                let sdata = "{\"from\":${std.json.encode<str>(status)},\"to\":\"blocked\",\"reason\":\"dependency_cancelled\"}"
+                let _ = domain_tasks_log_activity(db, tid, .None, "status", "system", .None, .None, sdata, .None, now_ms)?
+                if !gate.broken_by.is_empty() {
+                    if host_db_get_task(db, gate.broken_by[0])? is .Some(bt) {
+                        let dw = std.json.Writer.with_capacity(160)
+                        dw.begin_object()
+                        dw.field_str("action", "blocked")
+                        dw.field_str("taskId", bt.id)
+                        dw.field_i64("number", bt.number)
+                        dw.field_str("title", bt.title)
+                        dw.field_bool("requireDone", false)
+                        dw.end_object()
+                        let _ = domain_tasks_log_activity(db, tid, .None, "dependency", "system", .None, .None, dw.finish(), .None, now_ms)?
+                    }
+                }
+                did_change = true
+            }
+            if did_change { changed.push(tid.clone()) }
+        } else if gate.code == TASK_GATE_WAITING {
+            let uw = db.prepare(
+                "UPDATE task_run SET queue_reason = 'waiting_deps'
+                 WHERE task_id = ?1 AND status = 'queued' AND waits_for_deps = 1 AND queue_reason IS NULL;",
+            )?
+            defer uw.finalize_quiet()
+            uw.bind_text(1, tid)?
+            let _ = uw.step()?
+            if db.query_i64("SELECT changes();")? > 0 {
+                changed.push(tid.clone())
+            }
+        } else {
+            // TASK_GATE_RESOLVED: wake any queued run that was waiting on deps!
+            let did_change = false
+            let uc = db.prepare(
+                "UPDATE task_run SET queue_reason = NULL
+                 WHERE task_id = ?1 AND status = 'queued' AND waits_for_deps = 1 AND queue_reason = 'waiting_deps';",
+            )?
+            defer uc.finalize_quiet()
+            uc.bind_text(1, tid)?
+            let _ = uc.step()?
+            if db.query_i64("SELECT changes();")? > 0 {
+                did_change = true
+            }
+            if status == "blocked" {
+                let last_st = db.prepare(
+                    "SELECT data FROM task_activity WHERE task_id = ?1 AND kind = 'status' ORDER BY created_at DESC, rowid DESC LIMIT 1;",
+                )?
+                defer last_st.finalize_quiet()
+                last_st.bind_text(1, tid)?
+                if last_st.step()? is .Row {
+                    let raw = last_st.column_text(0)?
+                    if raw.contains("\"dependency_cancelled\"") {
+                        let ut = db.prepare("UPDATE task SET status = 'todo', updated_at = ?1 WHERE id = ?2;")?
+                        defer ut.finalize_quiet()
+                        ut.bind_i64(1, now_ms)?
+                        ut.bind_text(2, tid)?
+                        let _ = ut.step()?
+                        let sdata = "{\"from\":\"blocked\",\"to\":\"todo\",\"reason\":\"dependency_unblocked\"}"
+                        let _ = domain_tasks_log_activity(db, tid, .None, "status", "system", .None, .None, sdata, .None, now_ms)?
+                        let _ = domain_tasks_log_activity(
+                            db, tid, .None, "dependency", "system", .None, .None,
+                            "{\"action\":\"unblocked\",\"taskId\":null,\"number\":null,\"title\":\"\",\"requireDone\":false}",
+                            .None, now_ms,
+                        )?
+                        did_change = true
+                    }
+                }
+            }
+            if did_change { changed.push(tid.clone()) }
+        }
+    }
+    changed
+}
+
+/// Deepest-first plan-parent status propagation reusing `task_graph_propagate` (`tasks_engine.blood`)
+/// followed by downstream dependency gate synchronization (`dt_sync_downstream_deps_tx`).
 pub fn domain_tasks_propagate_parents_tx(
     db: SqliteDb,
     now_ms: i64,
@@ -525,50 +732,54 @@ pub fn domain_tasks_propagate_parents_tx(
         statuses.push(dt_status_to_u32(stmt.column_text(2)?))
         rwc.push(if stmt.column_i64(3) != 0 { 1u32 } else { 0u32 })
     }
-    let n = ids.len()
-    if n == 0 { return [] }
-    let parents: Vec<u32> = Vec.with_capacity(n)
-    for i in 0..n {
-        let p = match parent_strs[i] {
-            .Some(pid) => idx_by_id.lookup(pid) ?? TASK_NO_PARENT,
-            .None => TASK_NO_PARENT,
-        }
-        parents.push(p)
-    }
-    let out_moves: Vec<u32> = Vec.with_capacity(n * 3)
-    for _ in 0..(n * 3) { out_moves.push(0u32) }
-    let moved_count = task_graph_propagate(
-        parents.slice(0, n),
-        statuses.slice(0, n),
-        rwc.slice(0, n),
-        mut out_moves.slice_mut(0, n * 3),
-    )
-    if moved_count == TASK_INVALID_U32 || moved_count == 0 {
-        return []
-    }
     let changed_ids: Vec<str> = []
-    for k in 0..moved_count.to_u64() {
-        let node_idx = out_moves[k * 3].to_u64()
-        let next_code = out_moves[k * 3 + 1]
-        let reason_code = out_moves[k * 3 + 2]
-        let tid = ids[node_idx]
-        let from_st = dt_u32_to_status(statuses[node_idx])
-        let to_st = dt_u32_to_status(next_code)
-        let reason = if reason_code == 1 { "all_cancelled" } else { "subtasks" }
-        let upd = db.prepare("UPDATE task SET status = ?1, updated_at = CASE WHEN ?1 IN ('later','done','cancelled') THEN updated_at ELSE ?2 END WHERE id = ?3;")?
-        defer upd.finalize_quiet()
-        upd.bind_text(1, to_st)?
-        upd.bind_i64(2, now_ms)?
-        upd.bind_text(3, tid)?
-        let _ = upd.step()?
-        let w = std.json.Writer.with_capacity(96)
-        w.begin_object()
-        w.field_str("from", from_st)
-        w.field_str("to", to_st)
-        w.field_str("reason", reason)
-        w.end_object()
-        let _ = domain_tasks_log_activity(db, tid, .None, "status", "system", .None, .None, w.finish(), .None, now_ms)?
-        changed_ids.push(tid.clone())
+    let n = ids.len()
+    if n > 0 {
+        let parents: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let p = match parent_strs[i] {
+                .Some(pid) => idx_by_id.lookup(pid) ?? TASK_NO_PARENT,
+                .None => TASK_NO_PARENT,
+            }
+            parents.push(p)
+        }
+        let out_moves: Vec<u32> = Vec.with_capacity(n * 3)
+        for _ in 0..(n * 3) { out_moves.push(0u32) }
+        let moved_count = task_graph_propagate(
+            parents.slice(0, n),
+            statuses.slice(0, n),
+            rwc.slice(0, n),
+            mut out_moves.slice_mut(0, n * 3),
+        )
+        if moved_count != TASK_INVALID_U32 && moved_count > 0 {
+            for k in 0..moved_count.to_u64() {
+                let node_idx = out_moves[k * 3].to_u64()
+                let next_code = out_moves[k * 3 + 1]
+                let reason_code = out_moves[k * 3 + 2]
+                let tid = ids[node_idx]
+                let from_st = dt_u32_to_status(statuses[node_idx])
+                let to_st = dt_u32_to_status(next_code)
+                let reason = if reason_code == 1 { "all_cancelled" } else { "subtasks" }
+                let upd = db.prepare("UPDATE task SET status = ?1, updated_at = CASE WHEN ?1 IN ('later','done','cancelled') THEN updated_at ELSE ?2 END WHERE id = ?3;")?
+                defer upd.finalize_quiet()
+                upd.bind_text(1, to_st)?
+                upd.bind_i64(2, now_ms)?
+                upd.bind_text(3, tid)?
+                let _ = upd.step()?
+                let w = std.json.Writer.with_capacity(96)
+                w.begin_object()
+                w.field_str("from", from_st)
+                w.field_str("to", to_st)
+                w.field_str("reason", reason)
+                w.end_object()
+                let _ = domain_tasks_log_activity(db, tid, .None, "status", "system", .None, .None, w.finish(), .None, now_ms)?
+                changed_ids.push(tid.clone())
+            }
+        }
+    }
+    let dep_changed = dt_sync_downstream_deps_tx(db, now_ms)?
+    for di in 0..dep_changed.len() {
+        changed_ids.push(dep_changed[di].clone())
     }
     changed_ids
 }
@@ -899,6 +1110,98 @@ priv fn dt_execution_conversation_id(db: SqliteDb, task_id: str) -> Option<str> 
     }
 }
 
+priv fn dt_encode_bug_review_for_task(
+    db: SqliteDb,
+    task_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT b.spec_json, b.resolved_agent_id, b.conversation_id, b.review_task_id,
+                (SELECT rt.number FROM task rt WHERE rt.id = b.review_task_id LIMIT 1),
+                b.phase, b.round, b.max_rounds, b.last_verdict, b.last_summary,
+                b.last_findings_json, b.fixed_count, b.warning
+         FROM task_bug_review b WHERE b.task_id = ?1 LIMIT 1;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    if s.step()? is .Done { return .None }
+    let spec_raw = s.column_text(0)?
+    let spec_json = if !spec_raw.is_empty() && spec_raw.byte(0) == '{' { spec_raw } else { "{\"enabled\":true}" }
+    let agent_id = s.column_text(1)?
+    let conv_id = s.column_text_opt(2)?
+    let rev_tid = s.column_text_opt(3)?
+    let rev_tnum = s.column_i64_opt(4)?
+    let phase = task_bug_review_phase_from_str(s.column_text(5)?).as_str()
+    let round = s.column_i64(6)
+    let max_rounds = s.column_i64(7)
+    let verdict = s.column_text_opt(8)?
+    let summary = s.column_text_opt(9)?
+    let findings_raw = s.column_text(10)?
+    let findings_json = if !findings_raw.is_empty() && findings_raw.byte(0) == '[' { findings_raw } else { "[]" }
+    let fixed_count = s.column_i64(11)
+    let warning = s.column_text_opt(12)?
+
+    let out = std.bytes.Bytes.with_capacity(256 + spec_json.len() + findings_json.len())
+    out.push_str("{\"spec\":")
+    out.push_str(spec_json)
+    out.push_str(",\"agentId\":")
+    out.push_str(std.json.encode<str>(agent_id))
+    out.push_str(",\"conversationId\":")
+    match conv_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    if rev_tid is .Some(rtid) {
+        out.push_str(",\"reviewTaskId\":")
+        out.push_str(std.json.encode<str>(rtid))
+        out.push_str(",\"reviewTaskNumber\":")
+        match rev_tnum { .Some(n) => out.push_i64(n), .None => out.push_str("null") }
+    }
+    out.push_str(",\"phase\":")
+    out.push_str(std.json.encode<str>(phase))
+    out.push_str(",\"round\":")
+    out.push_i64(round)
+    out.push_str(",\"maxRounds\":")
+    out.push_i64(max_rounds)
+    out.push_str(",\"verdict\":")
+    match verdict { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"summary\":")
+    match summary { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_str(",\"findings\":")
+    out.push_str(findings_json)
+    out.push_str(",\"fixedCount\":")
+    out.push_i64(fixed_count)
+    out.push_str(",\"warning\":")
+    match warning { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
+priv fn dt_encode_bug_review_target(
+    db: SqliteDb,
+    review_task_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT b.task_id, t.number, t.title
+         FROM task_bug_review b JOIN task t ON t.id = b.task_id
+         WHERE b.review_task_id = ?1 LIMIT 1;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, review_task_id)?
+    if s.step()? is .Done { return .None }
+    let parent_tid = s.column_text(0)?
+    let pnum = s.column_i64(1)
+    let ptitle = s.column_text(2)?
+    let .Some(rev_json) = dt_encode_bug_review_for_task(db, parent_tid)? else { return .None }
+    let out = std.bytes.Bytes.with_capacity(128 + rev_json.len())
+    out.push_str("{\"taskId\":")
+    out.push_str(std.json.encode<str>(parent_tid))
+    out.push_str(",\"number\":")
+    out.push_i64(pnum)
+    out.push_str(",\"title\":")
+    out.push_str(std.json.encode<str>(ptitle))
+    out.push_str(",\"review\":")
+    out.push_str(rev_json)
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
 /// Encodes a full `BoardTaskDetail` JSON object matching `packages/client-contracts/src/tasks.ts`.
 pub fn domain_tasks_encode_detail(
     db: SqliteDb,
@@ -1176,6 +1479,8 @@ pub fn domain_tasks_encode_detail(
     let has_question = q_stmt.step()? is .Row
 
     let exec_conv_id = dt_execution_conversation_id(db, id)?
+    let bug_review_json = dt_encode_bug_review_for_task(db, id)?
+    let bug_review_target_json = dt_encode_bug_review_target(db, id)?
     let next_action = domain_tasks_derive_next_action(status, latest_run_status, has_question, wait_jsons.len().to_i64())
 
     let out = std.bytes.Bytes.with_capacity(768 + description.len())
@@ -1257,6 +1562,14 @@ pub fn domain_tasks_encode_detail(
             out.push_str(std.json.encode<str>(pr_urls[i]))
         }
         out.push_byte(']')
+    }
+    if bug_review_json is .Some(brj) {
+        out.push_str(",\"bugReview\":")
+        out.push_str(brj)
+    }
+    if bug_review_target_json is .Some(brtj) {
+        out.push_str(",\"bugReviewTarget\":")
+        out.push_str(brtj)
     }
     out.push_str(",\"runId\":")
     match latest_run_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
@@ -1941,6 +2254,9 @@ priv struct DtNewTaskSpec {
     under: Option<i64>
     after: Vec<i64>
     depends_on: Vec<DtNewTaskDep>
+    bug_review_enabled: bool
+    bug_review_assignee: Option<str>
+    bug_review_max_rounds: i64
 }
 
 priv fn dt_parse_new_tasks(doc: std.json.Cursor) -> Result<Vec<DtNewTaskSpec>, str> {
@@ -2019,6 +2335,28 @@ priv fn dt_parse_new_tasks(doc: std.json.Cursor) -> Result<Vec<DtNewTaskSpec>, s
                 continue
             }
         }
+        let bug_review_enabled = false
+        let bug_review_assignee: Option<str> = .None
+        let bug_review_max_rounds: i64 = 2i64
+        if acp_json_opt_field(item, "bugReview") is .Some(brc) {
+            let brk = match try brc.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Err("invalid 'bugReview'"),
+            }
+            if brk == .Object {
+                if acp_json_bool_or(brc, "enabled", false) {
+                    bug_review_enabled = true
+                    bug_review_assignee = match dt_opt_str_checked(brc, "assignee")? {
+                        .Some(a) if !a.trim().is_empty() => .Some(a.trim()),
+                        _ => .None,
+                    }
+                    let mr = dt_opt_i64_checked(brc, "maxRounds")? ?? 2i64
+                    bug_review_max_rounds = if mr < 1 { 1i64 } else if mr > 2 { 2i64 } else { mr }
+                }
+            } else if brk != .Null {
+                return .Err("'bugReview' must be an object or null")
+            }
+        }
         out.push(DtNewTaskSpec {
             title: title_raw,
             description: desc,
@@ -2029,6 +2367,9 @@ priv fn dt_parse_new_tasks(doc: std.json.Cursor) -> Result<Vec<DtNewTaskSpec>, s
             under,
             after,
             depends_on: deps,
+            bug_review_enabled,
+            bug_review_assignee,
+            bug_review_max_rounds,
         })
         continue
     }
@@ -2352,6 +2693,7 @@ priv fn dt_handle_create(
             },
         }
 
+        let primary_mid = dt_primary_machine_id(db)?
         let dir_ids = requested_dirs.clone()
         let machine_id = machine_opt.clone()
         let workspace_mode = "local"
@@ -2394,7 +2736,7 @@ priv fn dt_handle_create(
                     return .Err(("unknown_directory", "Directory does not belong to this project"))
                 }
                 let mid = chosen.column_text(0)?
-                if machine_id.is_some() && (machine_id ?? "") != mid {
+                if machine_id.is_some() && !dt_same_machine(machine_id ?? "", mid, primary_mid) {
                     return .Err(("machine_mismatch", "Task directory is on another machine"))
                 }
                 machine_id = .Some(mid)
@@ -2488,6 +2830,29 @@ priv fn dt_handle_create(
 
             if resolved_project_id.is_some() && !dir_ids.is_empty() {
                 dt_create_execution_chat_tx(db, tid)?
+            }
+            if sp.bug_review_enabled {
+                let rev_agent = match sp.bug_review_assignee {
+                    .Some(ref_a) => dt_resolve_agent_id(db, ref_a)? ?? assignee_id.clone(),
+                    .None => assignee_id.clone(),
+                }
+                let brw = std.json.Writer.with_capacity(96)
+                brw.begin_object()
+                brw.field_bool("enabled", true)
+                brw.field_str("assignee", rev_agent)
+                brw.field_i64("maxRounds", sp.bug_review_max_rounds)
+                brw.end_object()
+                let br_ins = db.prepare(
+                    "INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, updated_at)
+                     VALUES (?1, ?2, ?3, 'idle', 0, ?4, ?5);",
+                )?
+                defer br_ins.finalize_quiet()
+                br_ins.bind_text(1, tid)?
+                br_ins.bind_text(2, brw.finish())?
+                br_ins.bind_text(3, rev_agent)?
+                br_ins.bind_i64(4, sp.bug_review_max_rounds)?
+                br_ins.bind_i64(5, now_ms)?
+                let _ = br_ins.step()?
             }
             let created_data = "{\"status\":${std.json.encode<str>(status_val)}}"
             let _ = domain_tasks_log_activity(db, tid, .None, "created", "user", .None, .None, created_data, .None, now_ms)?
@@ -3108,11 +3473,88 @@ priv fn dt_handle_discard_draft(
     }
 }
 
+priv fn dt_apply_bug_review_event_tx(
+    db: SqliteDb,
+    task_id: str,
+    ev: TaskBugReviewEvent,
+    now_ms: i64,
+) -> Option<(str, Option<str>)> needs { SqliteFfi } fails { ServerError } {
+    let bs = db.prepare(
+        "SELECT task_id, review_task_id, phase, round, max_rounds, submission, snapshot_json
+         FROM task_bug_review WHERE task_id = ?1 LIMIT 1;",
+    )?
+    defer bs.finalize_quiet()
+    bs.bind_text(1, task_id)?
+    if bs.step()? is .Done { return .None }
+    let parent_tid = bs.column_text(0)?
+    let rev_tid_opt = bs.column_text_opt(1)?
+    let phase = task_bug_review_phase_from_str(bs.column_text(2)?)
+    let round = bs.column_i64(3)
+    let max_rounds = bs.column_i64(4)
+    let has_sub = bs.column_text_opt(5)?.is_some()
+    let snap_locked = bs.column_text_opt(6)?.is_some()
+    let tr = task_bug_review_transition(
+        TaskBugReviewState {
+            phase,
+            round,
+            max_rounds,
+            has_submission: has_sub,
+            snapshot_locked: snap_locked,
+        },
+        ev,
+    )
+    if !tr.allowed { return .None }
+
+    let upd = db.prepare(
+        "UPDATE task_bug_review
+         SET phase = ?1,
+             round = ?2,
+             submission = CASE WHEN ?3 = 1 THEN NULL ELSE submission END,
+             previous_json = CASE WHEN ?4 = 1 THEN NULL ELSE previous_json END,
+             last_verdict = CASE WHEN ?5 = 1 THEN NULL ELSE last_verdict END,
+             updated_at = ?6
+         WHERE task_id = ?7;",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_text(1, tr.next_phase.as_str())?
+    upd.bind_i64(2, tr.next_round)?
+    upd.bind_i64(3, if tr.clear_submission { 1i64 } else { 0i64 })?
+    upd.bind_i64(4, if tr.clear_previous { 1i64 } else { 0i64 })?
+    upd.bind_i64(5, if tr.reset_verdict { 1i64 } else { 0i64 })?
+    upd.bind_i64(6, now_ms)?
+    upd.bind_text(7, parent_tid)?
+    let _ = upd.step()?
+
+    if tr.parent_next_status is .Some(p_st) {
+        let up = db.prepare("UPDATE task SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'in_progress';")?
+        defer up.finalize_quiet()
+        up.bind_text(1, p_st)?
+        up.bind_i64(2, now_ms)?
+        up.bind_text(3, parent_tid)?
+        let _ = up.step()?
+        if db.query_i64("SELECT changes();")? > 0 {
+            let sdata = "{\"from\":\"in_progress\",\"to\":${std.json.encode<str>(p_st)},\"reason\":\"bug_review\"}"
+            let _ = domain_tasks_log_activity(db, parent_tid, .None, "status", "system", .None, .None, sdata, .None, now_ms)?
+        }
+    }
+    if tr.review_task_next_status is .Some(r_st) {
+        if rev_tid_opt is .Some(rtid) {
+            let ur = db.prepare("UPDATE task SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status NOT IN ('done', 'cancelled');")?
+            defer ur.finalize_quiet()
+            ur.bind_text(1, r_st)?
+            ur.bind_i64(2, now_ms)?
+            ur.bind_text(3, rtid)?
+            let _ = ur.step()?
+        }
+    }
+    .Some((parent_tid, rev_tid_opt))
+}
+
 priv enum DtCancelTxResult {
     NotFound
     SubtasksChanged
     CommitPending(str)
-    Committed { ids: Vec<str>, details: Vec<str> }
+    Committed { ids: Vec<str>, details: Vec<str>, extra_changed: Vec<(str, str)> }
 }
 
 priv fn dt_handle_update(
@@ -3251,10 +3693,18 @@ priv fn dt_handle_update(
                 }
                 dt_cancel_pending_questions_tx(db, cid, now_ms)?
                 dt_archive_inbox_for_task_tx(db, cid)?
+                let _ = dt_apply_bug_review_event_tx(db, cid, .ParentCancelled, now_ms)?
                 details.push(domain_tasks_encode_detail(db, cid)? ?? "{}")
             }
-            let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
-            .Committed { ids: move ids, details: move details }
+            let extra_ids = domain_tasks_propagate_parents_tx(db, now_ms)?
+            let extra_changed: Vec<(str, str)> = []
+            for ei in 0..extra_ids.len() {
+                let eid = extra_ids[ei]
+                if domain_tasks_encode_detail(db, eid)? is .Some(ed) {
+                    extra_changed.push((eid.clone(), ed))
+                }
+            }
+            .Committed { ids: move ids, details: move details, extra_changed: move extra_changed }
         }
         return match cancel_res {
             .Ok(.SubtasksChanged) => .Err {
@@ -3266,7 +3716,7 @@ priv fn dt_handle_update(
                 problem_code: .Some("commit_pending"),
             },
             .Ok(.NotFound) => .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
-            .Ok(.Committed { ids, details }) => {
+            .Ok(.Committed { ids, details, extra_changed }) => {
                 // Reap live ACP sessions AND stop/retire any active Swarm + worker conversations
                 // ONLY after SQLite COMMIT succeeded (PM 198 + PM 132)!
                 let evs: Vec<HostWireOutboundEvent> = []
@@ -3279,13 +3729,18 @@ priv fn dt_handle_update(
                     evs.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: details[i].clone(), at_ms: now_ms })
                     evs.push(HostWireOutboundEvent { target: "tasks.$cid", name: "task:updated", data_json: details[i].clone(), at_ms: now_ms })
                 }
+                for ei in 0..extra_changed.len() {
+                    let (eid, ed) = extra_changed[ei]
+                    evs.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: ed.clone(), at_ms: now_ms })
+                    evs.push(HostWireOutboundEvent { target: "tasks.$eid", name: "task:updated", data_json: ed.clone(), at_ms: now_ms })
+                }
                 .Ok { result_json: "{\"task\":${details[0]}}", events: move evs }
             },
             .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
         }
     }
 
-    let upd_res: Result<str, ServerError> = try db.with_transaction() {
+    let upd_res: Result<(str, Vec<(str, str)>), ServerError> = try db.with_transaction() {
         let _ = host_db_update_task(db, update_inp)?
         if title_opt.is_some() && next_title != existing.title {
             let tdata = "{\"from\":${std.json.encode<str>(existing.title)},\"to\":${std.json.encode<str>(next_title)}}"
@@ -3320,23 +3775,36 @@ priv fn dt_handle_update(
             }
             let _ = domain_tasks_log_activity(db, tid, .None, "description", "user", .None, .None, "{}", .None, now_ms)?
         }
+        let extra_changed: Vec<(str, str)> = []
         if status_opt.is_some() && next_status != existing.status {
             let sdata = "{\"from\":${std.json.encode<str>(existing.status)},\"to\":${std.json.encode<str>(next_status)}}"
             let _ = domain_tasks_log_activity(db, tid, .None, "status", "user", .None, .None, sdata, .None, now_ms)?
             if next_status == "done" {
                 dt_cancel_pending_questions_tx(db, tid, now_ms)?
                 dt_archive_inbox_for_task_tx(db, tid)?
+                let _ = dt_apply_bug_review_event_tx(db, tid, .ParentAccepted, now_ms)?
             }
-            let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
+            let extra_ids = domain_tasks_propagate_parents_tx(db, now_ms)?
+            for ei in 0..extra_ids.len() {
+                let eid = extra_ids[ei]
+                if domain_tasks_encode_detail(db, eid)? is .Some(ed) {
+                    extra_changed.push((eid.clone(), ed))
+                }
+            }
         }
-        domain_tasks_encode_detail(db, tid)? ?? "{}"
+        (domain_tasks_encode_detail(db, tid)? ?? "{}", move extra_changed)
     }
     match upd_res {
-        .Ok(detail) => {
+        .Ok((detail, extra_changed)) => {
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
                 HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
             ]
+            for ei in 0..extra_changed.len() {
+                let (eid, ed) = extra_changed[ei]
+                evs.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: ed.clone(), at_ms: now_ms })
+                evs.push(HostWireOutboundEvent { target: "tasks.$eid", name: "task:updated", data_json: ed.clone(), at_ms: now_ms })
+            }
             .Ok { result_json: "{\"task\":$detail}", events: move evs }
         },
         .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -3371,9 +3839,10 @@ priv fn dt_handle_delete(
     if host_api_has_active_turn_for_task(rt, tid) {
         return .Err { message: "task '$tid' has an active live session; stop or cancel it first", problem_code: .Some("task_busy") }
     }
-    match try host_task_running(db, tid) {
-        .Ok(true) => return .Err { message: "task '$tid' has an open task run; stop or cancel it first", problem_code: .Some("task_busy") },
-        .Ok(false) => (),
+    match try dt_check_open_runs_for_task(db, tid, rt.subs.cleanup_lock.is_taking(tid)) {
+        .Ok(.Some("remote_running")) => return .Err { message: "task '$tid' has a remote running execution; wait or stop it first", problem_code: .Some("task_busy") },
+        .Ok(.Some(_)) => return .Err { message: "task '$tid' has an open task run; stop or cancel it first", problem_code: .Some("task_busy") },
+        .Ok(.None) => (),
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let del_res: Result<bool, ServerError> = try db.with_transaction() {
@@ -3550,6 +4019,7 @@ priv fn dt_handle_stop(
 
 priv fn dt_handle_rerun(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     args_raw: str,
     caller: CallerContext,
@@ -3585,6 +4055,10 @@ priv fn dt_handle_rerun(
         let .Some(tid) = domain_tasks_find_id(db, tid_raw)? else {
             return .Err(("not_found", "task '$tid_raw' not found"))
         }
+        // PM 131: NEVER dispatch a fresh run concurrently while cleanup lock is held!
+        if rt.subs.cleanup_lock.is_taking(tid) {
+            return .Err(("cleanup_locked", "task '$tid' is currently locked for cleanup"))
+        }
         let ts = db.prepare(
             "SELECT status, assignee_agent, created_by_agent, machine_id, archived_at, runs_with_children
              FROM task WHERE id = ?1 LIMIT 1;",
@@ -3610,7 +4084,11 @@ priv fn dt_handle_rerun(
         if child_cnt > 0 && !rwc {
             return .Err(("plan_task", "plan parent takes its status from subtasks and cannot be rerun directly"))
         }
-        if host_task_running(db, tid)? {
+        if dt_has_review_snapshot_lock(db, tid)? {
+            return .Err(("review_guarded", "task '$tid' is awaiting bug review workspace verification"))
+        }
+        // PM 208: preserve remote running runs (refuse duplicate dispatch with `task_busy`).
+        if dt_check_open_runs_for_task(db, tid, false)? is .Some(_) {
             return .Err(("task_busy", "task '$tid' already has an open run"))
         }
         let gate = host_task_gate(db, tid)?
@@ -3630,8 +4108,9 @@ priv fn dt_handle_rerun(
             let _ = domain_tasks_log_activity(db, tid, .None, "status", "user", .None, .None, sdata, .None, now_ms)?
         }
 
-        // Fresh rerun cancels pending questions from previous run
+        // Fresh rerun cancels pending questions from previous run and resets non-cancelled bug review
         dt_cancel_pending_questions_tx(db, tid, now_ms)?
+        let _ = dt_apply_bug_review_event_tx(db, tid, .HumanPreemptOrRerun, now_ms)?
 
         let run_id = dt_unique_id(db, "run", now_ms)?
         let ri = db.prepare(
@@ -3877,6 +4356,7 @@ priv fn dt_handle_add_dependency(
             w.end_object()
             let _ = domain_tasks_log_activity(db, tid, .None, "dependency", "user", .None, .None, w.finish(), .None, now_ms)?
         }
+        let _ = dt_sync_downstream_deps_tx(db, now_ms)?
         domain_tasks_encode_detail(db, tid)? ?? "{}"
     }
     let detail = match detail_res {
@@ -3937,6 +4417,7 @@ priv fn dt_handle_remove_dependency(
                 w.end_object()
                 let _ = domain_tasks_log_activity(db, tid, .None, "dependency", "user", .None, .None, w.finish(), .None, now_ms)?
             }
+            let _ = dt_sync_downstream_deps_tx(db, now_ms)?
         }
         domain_tasks_encode_detail(db, tid)? ?? "{}"
     }
@@ -4146,6 +4627,9 @@ priv fn dt_handle_archive(
 
         for i in 0..sub_ids.len() {
             let sid = sub_ids[i]
+            if rt.subs.cleanup_lock.is_taking(sid) {
+                return .Err(("cleanup_locked", "task '$sid' is currently locked for cleanup"))
+            }
             if host_api_has_pending_commit_for_task(rt, sid) {
                 return .Err(("commit_pending", "task '$sid' has a pending turn commit"))
             }
@@ -4959,9 +5443,10 @@ priv fn dt_handle_link_pull_request(
 
 priv fn dt_handle_skip_bug_review(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let tid_raw = match dt_opt_str_checked(doc, "taskId") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => "",
@@ -4976,9 +5461,9 @@ priv fn dt_handle_skip_bug_review(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    let tx_res: Result<Result<str, (str, str)>, ServerError> = try {
+    let tx_res: Result<Result<(str, str), (str, str)>, ServerError> = try {
         db.exec("BEGIN IMMEDIATE;")?
-        let inner: Result<Result<str, (str, str)>, ServerError> = try {
+        let inner: Result<Result<(str, str), (str, str)>, ServerError> = try {
             // Accept either the parent task id or the bug-review subtask id.
             let bs = db.prepare(
                 "SELECT task_id, review_task_id FROM task_bug_review
@@ -4992,46 +5477,27 @@ priv fn dt_handle_skip_bug_review(
                 .Row => {
                     let parent_tid = bs.column_text(0)?
                     let review_tid_opt = bs.column_text_opt(1)?
-                    let upd = db.prepare(
-                        "UPDATE task_bug_review
-                         SET phase = 'cancelled',
-                             previous_json = NULL,
-                             submission = CASE WHEN phase = 'reviewing' THEN submission ELSE NULL END,
-                             updated_at = ?1
-                         WHERE task_id = ?2 AND phase IN ('idle', 'reviewing', 'waiting_fix');",
-                    )?
-                    defer upd.finalize_quiet()
-                    upd.bind_i64(1, now_ms)?
-                    upd.bind_text(2, parent_tid)?
-                    let _ = upd.step()?
-                    if db.query_i64("SELECT changes();")? == 0 {
-                        .Ok(.Err(("No pending Bug Review", "no_bug_review")))
-                    } else {
-                        let run_tid = review_tid_opt ?? parent_tid.clone()
-                        let ir = db.prepare(
-                            "UPDATE task_run
-                             SET status = 'interrupted', finished_at = ?1, error = 'Bug Review skipped.'
-                             WHERE task_id = ?2 AND role = 'bug_review' AND status IN ('queued', 'starting', 'running');",
-                        )?
-                        defer ir.finalize_quiet()
-                        ir.bind_i64(1, now_ms)?
-                        ir.bind_text(2, run_tid)?
-                        let _ = ir.step()?
-
-                        if review_tid_opt is .Some(rtid) {
-                            let st_upd = db.prepare(
-                                "UPDATE task SET status = 'cancelled', updated_at = ?1 WHERE id = ?2 AND status NOT IN ('done', 'cancelled');",
+                    match dt_apply_bug_review_event_tx(db, parent_tid, .Skip, now_ms)? {
+                        .None => .Ok(.Err(("No pending Bug Review", "no_bug_review"))),
+                        .Some(_) => {
+                            let run_tid = review_tid_opt ?? parent_tid.clone()
+                            let ir = db.prepare(
+                                "UPDATE task_run
+                                 SET status = 'interrupted', finished_at = ?1, error = 'Bug Review skipped.'
+                                 WHERE task_id = ?2 AND role = 'bug_review' AND status IN ('queued', 'starting', 'running');",
                             )?
-                            defer st_upd.finalize_quiet()
-                            st_upd.bind_i64(1, now_ms)?
-                            st_upd.bind_text(2, rtid)?
-                            let _ = st_upd.step()?
-                        }
-                        let _ = domain_tasks_log_activity(db, parent_tid, .None, "run_interrupted", "user", .None, .Some("Bug Review skipped."), "{\"action\":\"skipped\"}", .None, now_ms)?
-                        match domain_tasks_encode_detail(db, req_tid)? {
-                            .Some(detail) => .Ok(.Ok(detail)),
-                            .None => .Ok(.Err(("task '$req_tid' not found", "not_found"))),
-                        }
+                            defer ir.finalize_quiet()
+                            ir.bind_i64(1, now_ms)?
+                            ir.bind_text(2, run_tid)?
+                            let _ = ir.step()?
+
+                            let _ = domain_tasks_log_activity(db, parent_tid, .None, "run_interrupted", "user", .None, .Some("Bug Review skipped."), "{\"action\":\"skipped\"}", .None, now_ms)?
+                            let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
+                            match domain_tasks_encode_detail(db, req_tid)? {
+                                .Some(detail) => .Ok(.Ok((detail, run_tid))),
+                                .None => .Ok(.Err(("task '$req_tid' not found", "not_found"))),
+                            }
+                        },
                     }
                 },
             }
@@ -5039,9 +5505,9 @@ priv fn dt_handle_skip_bug_review(
             err => .Err(err),
         }
         match move inner {
-            .Ok(.Ok(detail)) => {
+            .Ok(.Ok(pair)) => {
                 db.exec("COMMIT;")?
-                .Ok(.Ok(detail))
+                .Ok(.Ok(pair))
             },
             .Ok(.Err(refusal)) => {
                 db.exec("ROLLBACK;") ?? ()
@@ -5057,7 +5523,8 @@ priv fn dt_handle_skip_bug_review(
     }
 
     match tx_res {
-        .Ok(.Ok(detail)) => {
+        .Ok(.Ok((detail, run_tid))) => {
+            let _ = host_api_reap_sessions_for_task(mut rt, run_tid, "bug_review_skipped")
             let result_json = "{\"task\":$detail}"
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent {
@@ -5413,7 +5880,7 @@ pub fn domain_tasks_dispatch(
     if action == "delete" { return .Some(dt_handle_delete(db, mut rt, doc, now_ms)) }
     if action == "interrupt" { return .Some(dt_handle_interrupt(db, mut rt, doc, now_ms)) }
     if action == "stop" { return .Some(dt_handle_stop(db, mut rt, doc, now_ms)) }
-    if action == "rerun" { return .Some(dt_handle_rerun(db, doc, args_raw, caller, now_ms)) }
+    if action == "rerun" { return .Some(dt_handle_rerun(db, mut rt, doc, args_raw, caller, now_ms)) }
     if action == "enableSwarm" { return .Some(dt_handle_enable_swarm(db, mut rt, doc, now_ms)) }
     if action == "addDependency" { return .Some(dt_handle_add_dependency(db, doc, now_ms)) }
     if action == "removeDependency" { return .Some(dt_handle_remove_dependency(db, doc, now_ms)) }
@@ -5424,7 +5891,7 @@ pub fn domain_tasks_dispatch(
     if action == "attach" { return .Some(dt_handle_attach(db, rt, doc, now_ms)) }
     if action == "unattach" { return .Some(dt_handle_unattach(db, rt, doc)) }
     if action == "linkPullRequest" { return .Some(dt_handle_link_pull_request(db, doc, now_ms)) }
-    if action == "skipBugReview" { return .Some(dt_handle_skip_bug_review(db, doc, now_ms)) }
+    if action == "skipBugReview" { return .Some(dt_handle_skip_bug_review(db, mut rt, doc, now_ms)) }
     if action == "link" { return .Some(dt_handle_link(db, doc, now_ms)) }
     if action == "usage" { return .Some(dt_handle_usage(db, doc)) }
     if action == "attachment" { return .Some(dt_handle_attachment(db, rt, doc)) }

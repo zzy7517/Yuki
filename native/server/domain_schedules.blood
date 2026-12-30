@@ -151,13 +151,13 @@ pub fn domain_schedules_dispatch(
         return .Some(dsched_handle_update(db, doc, now_ms))
     }
     if action == "pause" {
-        return .Some(dsched_handle_pause(db, doc, now_ms))
+        return .Some(dsched_handle_pause(db, mut rt, doc, now_ms))
     }
     if action == "resume" {
         return .Some(dsched_handle_resume(db, doc, now_ms))
     }
     if action == "delete" {
-        return .Some(dsched_handle_delete(db, doc, now_ms))
+        return .Some(dsched_handle_delete(db, mut rt, doc, now_ms))
     }
     if action == "runNow" {
         return .Some(dsched_handle_run_now(db, mut rt, doc, now_ms))
@@ -594,9 +594,10 @@ priv fn dsched_resolve_cwd(db: SqliteDb, project_id: str, directory_id: str) -> 
     ""
 }
 
-/// ADR-0013 fail-closed remote schedule guard using `schedules_engine.blood::sched_evaluate_guard`.
-/// Refuses mutating/running remote machine schedules when the remote machine has no verified online
-/// connection generation (`machine_offline`, `queued_for_later: false`).
+/// ADR-0013 fail-closed remote schedule guard using `execution_resolve_target` +
+/// `schedules_engine.blood::sched_verify_remote_mutation`.
+/// Supports UUID `machine.kind == 'primary'` local machines and fails closed (`queued_for_later: false`)
+/// whenever a remote machine is offline, identity-mismatched, or has `DispatchQueryResult.Unknown`.
 priv fn dsched_guard_remote(
     db: SqliteDb,
     op: SchedGuardOp,
@@ -606,8 +607,12 @@ priv fn dsched_guard_remote(
         .Ok(id) => id,
         .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
     }
-    if target.machine_id == primary_id {
+    if sched_is_primary_machine(target.machine_id, primary_id) {
         return .None
+    }
+    let exec_target = match try execution_resolve_target(db, target.machine_id, .None, 1i64) {
+        .Ok(t) => t,
+        .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
     }
     let status_enum = if target.status_str == "paused" {
         SchedStatus.Paused
@@ -632,14 +637,14 @@ priv fn dsched_guard_remote(
     }]
     let remotes: Vec<SchedRemoteMachine> = []
     let expected_gens: Vec<SchedConnExpectation> = []
-    match sched_evaluate_guard(
+    match sched_verify_remote_mutation(
         op,
+        exec_target,
         primary_id,
         plans.slice(0, plans.len()),
-        .None,
-        .None,
         remotes.slice(0, remotes.len()),
         expected_gens.slice(0, expected_gens.len()),
+        DispatchQueryResult.Unknown { reason: "no verified remote schedules.guard session" },
     ) {
         .Allowed { .. } => .None,
         .Refused { code, reason, .. } => .Some(.Err {
@@ -651,6 +656,7 @@ priv fn dsched_guard_remote(
 
 priv fn dsched_resolve_executor(
     db: SqliteDb,
+    project_id: str,
     machine_id: str,
     agent_id_opt: Option<str>,
     runtime_id_opt: Option<str>,
@@ -719,7 +725,7 @@ priv fn dsched_resolve_executor(
                     .Err(_) => .None,
                 }
                 let ag_machine = ag_machine_opt ?? primary_id
-                if ag_machine != machine_id {
+                if !sched_same_machine(ag_machine, machine_id, primary_id) {
                     return .Err(.Err {
                         message: "Choose an agent on the project's machine",
                         problem_code: .Some("agent_other_machine"),
@@ -745,6 +751,47 @@ priv fn dsched_resolve_executor(
                 ))
             },
             .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        }
+    }
+
+    // When explicit agentId is omitted, reuse the project's most recent same-machine task
+    // executor (or matching runtime agent on the same machine) if available.
+    if rid_clean is .None && !project_id.is_empty() {
+        let ts = match try db.prepare(
+            "SELECT a.id, a.runtime, COALESCE(t.model_override, a.model), a.thinking_level, a.machine_id
+             FROM task t
+             JOIN agent a ON a.id = t.assignee_agent
+             WHERE t.project_id = ?1 AND a.deleted_at IS NULL AND a.system_role IS NULL
+             ORDER BY t.updated_at DESC, t.number DESC
+             LIMIT 8;",
+        ) {
+            .Ok(s) => s,
+            .Err(_) => return .Ok((.None, .None, model_clean, think_clean)),
+        }
+        defer ts.finalize_quiet()
+        if (try ts.bind_text(1, project_id)) is .Ok(_) {
+            while (try ts.step()) is .Ok(.Row) {
+                let ag_mid_opt: Option<str> = match try ts.column_text_opt(4) {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+                let same_host = match ag_mid_opt {
+                    .Some(v) => sched_same_machine(v, machine_id, primary_id),
+                    .None => sched_same_machine(primary_id, machine_id, primary_id),
+                }
+                if same_host {
+                    let t_aid = match try ts.column_text(0) { .Ok(v) => v, .Err(_) => continue }
+                    let t_rt = match try ts.column_text(1) { .Ok(v) => v, .Err(_) => continue }
+                    let t_model: Option<str> = match try ts.column_text_opt(2) { .Ok(v) => v, .Err(_) => .None }
+                    let t_think: Option<str> = match try ts.column_text_opt(3) { .Ok(v) => v, .Err(_) => .None }
+                    return .Ok((
+                        .Some(t_aid),
+                        .Some(t_rt),
+                        match model_clean { .Some(m) => .Some(m), .None => t_model },
+                        match think_clean { .Some(t) => .Some(t), .None => t_think },
+                    ))
+                }
+            }
         }
     }
 
@@ -793,6 +840,10 @@ priv fn dsched_count_completed_runs(db: SqliteDb, schedule_id: str) -> i64 needs
     }
 }
 
+priv fn dsched_wire_run_status(raw: str) -> str {
+    if raw == "completed" { "succeeded" } else { raw.clone() }
+}
+
 priv fn dsched_last_run_status(db: SqliteDb, schedule_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
         "SELECT status FROM schedule_run WHERE schedule_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1;",
@@ -800,7 +851,7 @@ priv fn dsched_last_run_status(db: SqliteDb, schedule_id: str) -> Option<str> ne
     defer stmt.finalize_quiet()
     stmt.bind_text(1, schedule_id)?
     match stmt.step()? {
-        .Row => .Some(stmt.column_text(0)?),
+        .Row => .Some(dsched_wire_run_status(stmt.column_text(0)?)),
         .Done => .None,
     }
 }
@@ -867,7 +918,7 @@ priv fn dsched_encode_run_view(r: DschedRunRecord) -> str {
         .Some(v) => w.field_i64("finishedAt", v),
         .None => w.field_null("finishedAt"),
     }
-    w.field_str("status", r.status)
+    w.field_str("status", dsched_wire_run_status(r.status))
     match r.conversation_id {
         .Some(v) => w.field_str("conversationId", v),
         .None => w.field_null("conversationId"),
@@ -1110,9 +1161,10 @@ priv fn dsched_handle_create(
         return err
     }
 
-    // Resolve executor.
+    // Resolve executor (reusing project task/agent machine & runtime config when omitted).
     let (agent_id, runtime_id, model, thinking_level) = match dsched_resolve_executor(
         db,
+        target.project_id,
         target.machine_id,
         agent_id_in,
         runtime_id_in,
@@ -1353,6 +1405,7 @@ priv fn dsched_handle_update(
 
     let (next_agent, next_rt, next_model, next_think) = match dsched_resolve_executor(
         db,
+        if clearing_agent { "" } else { target.project_id.clone() },
         target.machine_id,
         next_agent_in,
         next_rt_in,
@@ -1466,8 +1519,35 @@ priv fn dsched_handle_update(
     }
 }
 
+priv fn dsched_purge_pending(mut rt: HostRuntimeState, schedule_id: str) -> Vec<str> {
+    let kept: Vec<(str, str)> = []
+    let purged: Vec<str> = []
+    let prev = std.mem.replace(mut rt.pending_schedules, [])
+    for pair in move prev {
+        let (sid, rid) = pair
+        if sid == schedule_id {
+            purged.push(rid)
+        } else {
+            kept.push((sid, rid))
+        }
+    }
+    rt.pending_schedules = move kept
+    purged
+}
+
+priv fn dsched_status_enum(raw: str) -> SchedStatus {
+    if raw == "paused" {
+        .Paused
+    } else if raw == "completed" {
+        .Completed
+    } else {
+        .Active
+    }
+}
+
 priv fn dsched_handle_pause(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
@@ -1494,6 +1574,8 @@ priv fn dsched_handle_pause(
     }) is .Some(err) {
         return err
     }
+    // PM 179: cancel any unstarted queued dispatch for this schedule before it opens a session.
+    let purged_run_ids = dsched_purge_pending(mut rt, id)
     if current.status == "paused" {
         let view_json = match try dsched_encode_view(db, current) {
             .Ok(v) => v,
@@ -1512,6 +1594,16 @@ priv fn dsched_handle_pause(
             stmt.bind_i64(1, now_ms)?
             stmt.bind_text(2, id)?
             let _ = stmt.step()?
+            // PM 179: revoke any unstarted pre-dispatch automatic run that was purged from pending queue.
+            for pi in 0..purged_run_ids.len() {
+                let del_r = db.prepare(
+                    "DELETE FROM schedule_run WHERE id = ?1 AND schedule_id = ?2 AND status = 'running' AND conversation_id IS NULL;",
+                )?
+                defer del_r.finalize_quiet()
+                del_r.bind_text(1, purged_run_ids[pi])?
+                del_r.bind_text(2, id)?
+                let _ = del_r.step()?
+            }
             match dsched_get(db, id)? {
                 .Some(r) => r,
                 .None => fail ServerError.Assertion { detail: "schedule missing after pause" },
@@ -1639,11 +1731,12 @@ priv enum DschedDeleteTxOutcome {
 
 priv enum DschedRunNowTxOutcome {
     Started { sched: DschedRecord, run: DschedRunRecord }
-    Busy
+    Aborted { code: str, reason: str }
 }
 
 priv fn dsched_handle_delete(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
@@ -1686,7 +1779,10 @@ priv fn dsched_handle_delete(
         })?
     }
     let deleted = match del_res {
-        .Ok(.Deleted) => true,
+        .Ok(.Deleted) => {
+            let _ = dsched_purge_pending(mut rt, id)
+            true
+        },
         .Ok(.NotFound) => false,
         .Ok(.Busy) => return .Err {
             message: "Schedule '$id' has a run in progress; wait for completion before deleting",
@@ -1751,11 +1847,44 @@ priv fn dsched_handle_run_now(
     let run_id = dsched_new_id("srun", now_ms)
     let cwd = dsched_resolve_cwd(db, current.project_id, current.directory_id)
     let cwd_opt: Option<str> = if cwd.is_empty() { .None } else { .Some(cwd) }
-    // Atomic in-flight overlap check + run insert inside a single `BEGIN IMMEDIATE` transaction (no TOCTOU).
+    let claim = SchedPreStartClaim {
+        schedule_id: current.id.clone(),
+        trigger: .Manual,
+        project_id: current.project_id.clone(),
+        directory_id: current.directory_id.clone(),
+        machine_id: current.machine_id.clone(),
+        agent_id: dsched_clone_opt_str(current.agent_id),
+    }
+    // Atomic PM 179 pre-start re-check + overlap check + run insert inside a single
+    // `BEGIN IMMEDIATE` transaction (no TOCTOU between delete/retarget/pause and dispatch).
     let tx_res: Result<DschedRunNowTxOutcome, ServerError> = try {
         db.with_transaction({ =>
-            if dsched_has_running_run(db, id)? {
-                return .Busy
+            let primary_id = dsched_primary_machine_id(db)?
+            let live_opt: Option<SchedPreStartSnapshot> = match dsched_get_visible(db, id)? {
+                .Some(live_rec) => {
+                    let proj_active = dsched_check_project_active(db, live_rec.project_id).is_none()
+                    let agent_active = dsched_check_agent_active(db, live_rec.agent_id, "running").is_none()
+                    let busy_now = dsched_has_running_run(db, id)?
+                    .Some(SchedPreStartSnapshot {
+                        status: dsched_status_enum(live_rec.status),
+                        project_id: live_rec.project_id,
+                        directory_id: live_rec.directory_id,
+                        machine_id: live_rec.machine_id,
+                        agent_id: live_rec.agent_id,
+                        project_active: proj_active,
+                        agent_active: agent_active,
+                        has_other_running_run: busy_now,
+                    })
+                },
+                .None => .None,
+            }
+            let remote_q: Option<DispatchQueryResult> = if sched_is_primary_machine(claim.machine_id, primary_id) {
+                .None
+            } else {
+                .Some(DispatchQueryResult.Unknown { reason: "remote schedule runNow unverified" })
+            }
+            if sched_prestart_recheck(claim, live_opt, primary_id, remote_q) is .Abort { code, reason } {
+                return .Aborted { code, reason }
             }
             let ins = db.prepare(
                 "INSERT INTO schedule_run (
@@ -1805,7 +1934,7 @@ priv fn dsched_handle_run_now(
     }
     let (updated_sched, run_rec) = match tx_res {
         .Ok(.Started { sched, run }) => (sched, run),
-        .Ok(.Busy) => return .Err { message: "Schedule is already running", problem_code: .Some("busy") },
+        .Ok(.Aborted { code, reason }) => return .Err { message: reason, problem_code: .Some(code) },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     rt.pending_schedules.push((id.clone(), run_id))
