@@ -1,0 +1,1512 @@
+namespace yuki_server
+
+// ============================================================================
+// M-089: Real Isolated Loopback & Private-IPv4 LAN Artifact Preview Servers
+//
+// Reference TS sources:
+//   - `apps/host/src/artifacts/lan.ts`
+//   - `apps/host/src/artifacts/shell.ts`
+//   - `apps/host/src/artifacts/pwa.ts`
+//   - `apps/host/src/artifacts/preview.ts`
+//
+// NEVER mounted on Yuki's main Origin!
+// - Local browser viewer: `http://127.0.0.1:<port>/s/<48hex>/` -> iframe `/p/<48hex>/<v>/`
+//   with PWA `app.webmanifest`, `app-sw.js`, `icon-192.png`, `icon-512.png`, and `.browser.json` resume.
+// - LAN viewer: `http://<rfc1918-ipv4>:<port>/s/<48hex>/` -> iframe `/p/<48hex>/<v>/`
+//   with bridge-interface filtering and isolated guest comments (`visitors.json`).
+// ============================================================================
+
+priv const ART_PREV_LIMIT: u64 = 256
+priv const ART_PREV_GUEST_BYTES: u64 = 2 * 1024 * 1024
+priv const ART_PREV_BROWSER_JSON_MAX: u64 = 128 * 1024
+priv const ART_PREV_MAX_HEADER_BYTES: u64 = 16_384
+priv const ART_PREV_MAX_COMMENT_BODY_BYTES: u64 = 16_384
+priv const ART_PREV_MAX_COMMENT_CHARS: u64 = 2_000
+priv const ART_PREV_MAX_GUEST_ROWS: u64 = 1_000
+priv const ART_PREV_MAX_WRITES_PER_MIN: u64 = 30
+priv const ART_PREV_LOOPBACK: str = "127.0.0.1"
+
+// ============================================================================
+// 1. Bridge Interface Filtering & Private IPv4 Discovery (`lan.ts`)
+// ============================================================================
+
+/// Parses a dotted IPv4 address string into host-order `u32` bits.
+pub fn art_prev_parse_ipv4_bits(ip: str) -> Option<u32> {
+    let parts: Vec<u32> = []
+    let start: u64 = 0
+    for i in 0..(ip.len() + 1) {
+        if i == ip.len() || ip.byte(i) == '.' {
+            let slen = i - start
+            if slen == 0u64 || slen > 3u64 { return .None }
+            let seg = host_str_slice(ip, start, i)
+            if slen > 1u64 && seg.byte(0) == '0' { return .None }
+            let val: u32 = 0u32
+            for j in 0..seg.len() {
+                let c = seg.byte(j)
+                if c < '0' || c > '9' { return .None }
+                val = val * 10u32 + (c - '0').to_u32()
+            }
+            if val > 255u32 { return .None }
+            parts.push(val)
+            start = i + 1
+        }
+    }
+    if parts.len() != 4u64 { return .None }
+    .Some((parts[0] << 24u32) | (parts[1] << 16u32) | (parts[2] << 8u32) | parts[3])
+}
+
+/// Returns `true` iff `ip` is a valid RFC 1918 private IPv4 string (`10/8`, `172.16/12`, `192.168/16`).
+pub fn art_prev_is_private_ipv4_str(ip: str) -> bool {
+    match art_prev_parse_ipv4_bits(ip) {
+        .Some(bits) => domain_artifacts_is_private_ipv4_bits(bits),
+        .None => false,
+    }
+}
+
+/// Filters virtual/container/hypervisor bridge interfaces matching `lan.ts`'s `bridge` regex:
+/// `^(docker|veth|virbr|vmnet|vboxnet|vEthernet|VirtualBox|VMware|podman|cni|flannel|lxcbr|lxdbr|incusbr|br-[0-9a-f]{12}|bridge\d{3})` (CI).
+pub fn art_prev_is_bridge_iface(name: str) -> bool {
+    let lower = host_ascii_lower(name.trim())
+    if lower.is_empty() { return false }
+    if host_starts_with(lower, "docker")
+        || host_starts_with(lower, "veth")
+        || host_starts_with(lower, "virbr")
+        || host_starts_with(lower, "vmnet")
+        || host_starts_with(lower, "vboxnet")
+        || host_starts_with(lower, "vethernet")
+        || host_starts_with(lower, "virtualbox")
+        || host_starts_with(lower, "vmware")
+        || host_starts_with(lower, "podman")
+        || host_starts_with(lower, "cni")
+        || host_starts_with(lower, "flannel")
+        || host_starts_with(lower, "lxcbr")
+        || host_starts_with(lower, "lxdbr")
+        || host_starts_with(lower, "incusbr")
+    {
+        return true
+    }
+    if lower.len() >= 15u64 && host_starts_with(lower, "br-") {
+        let hex12 = for i in 3u64..15u64 {
+            let c = lower.byte(i)
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { break false }
+        } else { true }
+        if hex12 { return true }
+    }
+    if lower.len() >= 9u64 && host_starts_with(lower, "bridge") {
+        let d3 = for i in 6u64..9u64 {
+            let c = lower.byte(i)
+            if !(c >= '0' && c <= '9') { break false }
+        } else { true }
+        if d3 { return true }
+    }
+    false
+}
+
+/// Picks the first non-bridge RFC 1918 private IPv4 from `(iface_name, ip)` candidates.
+pub fn art_prev_pick_lan_ipv4_from(candidates: Vec<(str, str)>) -> Option<str> {
+    for i in 0..candidates.len() {
+        let (iface, ip) = candidates[i]
+        if art_prev_is_bridge_iface(iface) { continue }
+        if art_prev_is_private_ipv4_str(ip) {
+            return .Some(ip.clone())
+        }
+    }
+    .None
+}
+
+priv fn art_prev_parse_ip_addr_out(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let line_end = host_str_find_byte(text, '\n', pos) ?? n
+        let line = host_str_slice(text, pos, line_end).trim()
+        pos = line_end + 1
+        if line.is_empty() { continue }
+        let .Some(c1) = host_str_find_byte(line, ':', 0u64) else { continue }
+        let rest1 = host_str_slice(line, c1 + 1, line.len()).trim()
+        let sp = host_str_find_byte(rest1, ' ', 0u64) ?? rest1.len()
+        let iface = host_str_slice(rest1, 0u64, sp)
+        if art_svg_find_substr(line, " inet ", 0u64) is .Some(inet_pos) {
+            let after = host_str_slice(line, inet_pos + 6, line.len()).trim()
+            let end_ip = for k in 0..after.len() {
+                let c = after.byte(k)
+                if c == '/' || c == ' ' { break k }
+            } else { after.len() }
+            let ip = host_str_slice(after, 0u64, end_ip)
+            out.push((iface, ip))
+        }
+    }
+    out
+}
+
+/// Discovers a non-bridge RFC 1918 private IPv4 address on this machine.
+pub fn art_prev_pick_lan_ipv4() -> Option<str> needs { std.sys.Net, std.sys.Process } {
+    if std.os.linux() {
+        let cmd = std.sys.command("ip")
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "-4")
+        std.sys.arg(mut cmd, "addr")
+        std.sys.arg(mut cmd, "show")
+        std.sys.timeout(mut cmd, 2_000_000_000u64)
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+            if out.status is .Code { code: 0u8 } {
+                let parsed = art_prev_parse_ip_addr_out(out.stdout)
+                if art_prev_pick_lan_ipv4_from(parsed) is .Some(ip) {
+                    return .Some(ip)
+                }
+            }
+        }
+    }
+    match domain_artifacts_find_lan_ipv4() {
+        .Some(ip) => .Some(ip.text()),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// 2. PWA Manifest, Offline Service Worker, and Pure-Blood PNG Icons (`pwa.ts`)
+// ============================================================================
+
+priv fn art_prev_first_n_chars(s: str, max_chars: u64) -> str {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < s.len() && count < max_chars {
+        let dec = std.text.decode_char(s, i)
+        i += if dec.len > 0u64 { dec.len } else { 1u64 }
+        count += 1
+    }
+    host_str_slice(s, 0u64, i)
+}
+
+/// Builds `app.webmanifest` JSON matching `apps/host/src/artifacts/pwa.ts`.
+pub fn art_pwa_manifest(title: str, home: str) -> str {
+    let short_name = art_prev_first_n_chars(title, 24u64)
+    let w = std.json.Writer.with_capacity(384 + title.len() * 2 + home.len() * 4)
+    w.begin_object()
+    w.field_str("id", home)
+    w.field_str("name", title)
+    w.field_str("short_name", short_name)
+    w.field_str("start_url", home)
+    w.field_str("scope", home)
+    w.field_str("display", "standalone")
+    w.field_str("background_color", "#ffffff")
+    w.key("icons")
+    w.begin_array()
+    let szs: Vec<u64> = [192u64, 512u64]
+    for i in 0..szs.len() {
+        let sz = szs[i]
+        w.begin_object()
+        w.field_str("src", "${home}icon-$sz.png")
+        w.field_str("sizes", "${sz}x${sz}")
+        w.field_str("type", "image/png")
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub const ART_PWA_WORKER_JS: str = "\nself.addEventListener(\"install\", event => event.waitUntil(self.skipWaiting()));\nself.addEventListener(\"activate\", event => event.waitUntil(self.clients.claim()));\nself.addEventListener(\"fetch\", event => {\n  const request = event.request;\n  if (request.destination !== \"document\" || request.mode !== \"navigate\") return;\n  event.respondWith(fetch(request).catch(() => new Response(\n    \"<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5><title>Yuki</title>Open Yuki to view this app. The page will retry automatically.\",\n    {status:503, headers:{\"Content-Type\":\"text/html; charset=utf-8\",\"Cache-Control\":\"no-store\"}}\n  )));\n});"
+
+priv fn art_png_push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn art_png_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for i in 0..data.len {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn art_png_zlib_stored(raw: [u8]) -> std.bytes.Bytes {
+    // RFC 1950 zlib header (CMF=0x78, FLG=0x01) + RFC 1951 uncompressed DEFLATE blocks + Adler-32.
+    let n = raw.len
+    let num_blocks = if n == 0u64 { 1u64 } else { (n + 65_534u64) / 65_535u64 }
+    let out = std.bytes.Bytes.with_capacity(n + num_blocks * 5u64 + 8u64)
+    out.push_byte(0x78u8)
+    out.push_byte(0x01u8)
+    let pos: u64 = 0
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    loop {
+        let rem = n - pos
+        let blk: u64 = if rem > 65_535u64 { 65_535u64 } else { rem }
+        let is_final = (pos + blk) >= n
+        out.push_byte(if is_final { 0x01u8 } else { 0x00u8 })
+        let len16 = blk.to_u32()
+        let nlen16 = len16 ^ 0xFFFFu32
+        out.push_byte((len16 & 0xFFu32).to_u8())
+        out.push_byte(((len16 >> 8u32) & 0xFFu32).to_u8())
+        out.push_byte((nlen16 & 0xFFu32).to_u8())
+        out.push_byte(((nlen16 >> 8u32) & 0xFFu32).to_u8())
+        for i in 0..blk {
+            let b = raw[pos + i]
+            out.push_byte(b)
+            s1 = (s1 + b.to_u32()) % 65_521u32
+            s2 = (s2 + s1) % 65_521u32
+        }
+        pos += blk
+        if is_final { break }
+    }
+    let adler = (s2 << 16u32) | s1
+    art_png_push_u32_be(mut out, adler)
+    move out
+}
+
+priv fn art_png_push_chunk(mut out: std.bytes.Bytes, ctype: str, data: [u8]) {
+    art_png_push_u32_be(mut out, data.len.to_u32())
+    let body = std.bytes.Bytes.with_capacity(4u64 + data.len)
+    body.push_str(ctype)
+    body.push_bytes(data)
+    let crc = art_png_crc32(body.view_of())
+    out.push_bytes(body.view_of())
+    art_png_push_u32_be(mut out, crc)
+}
+
+/// Generates a real valid grayscale PNG app icon (`icon-192.png` or `icon-512.png`, matching `pwa.ts`).
+pub fn art_pwa_icon(name: str) -> Option<std.bytes.Bytes> {
+    let size: u64 = if name == "icon-192.png" {
+        192u64
+    } else if name == "icon-512.png" {
+        512u64
+    } else {
+        return .None
+    }
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    art_png_push_u32_be(mut ihdr, size.to_u32())
+    art_png_push_u32_be(mut ihdr, size.to_u32())
+    ihdr.push_byte(8u8) // bit depth = 8
+    ihdr.push_byte(0u8) // color type = grayscale
+    ihdr.push_byte(0u8) // compression = deflate
+    ihdr.push_byte(0u8) // filter = adaptive
+    ihdr.push_byte(0u8) // interlace = none
+
+    let raw_img = std.bytes.Bytes.with_capacity((size + 1u64) * size)
+    let unit = size / 16u64
+    for y in 0..size {
+        raw_img.push_byte(0u8) // filter byte = None
+        let row = y / unit
+        for x in 0..size {
+            let col = x / unit
+            let page = col >= 3u64 && col < 13u64 && row >= 2u64 && row < 14u64 && (col + 16u64) < (row + 24u64)
+            let text_row = row == 6u64 || row == 8u64 || row == 10u64
+            let text_max = if row == 10u64 { 9u64 } else { 11u64 }
+            let is_text = text_row && col >= 5u64 && col < text_max
+            raw_img.push_byte(if page && !is_text { 250u8 } else { 25u8 })
+        }
+    }
+    let idat = art_png_zlib_stored(raw_img.view_of())
+    let empty_end = std.bytes.Bytes.new()
+    let png = std.bytes.Bytes.with_capacity(idat.len() + 64u64)
+    png.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    art_png_push_chunk(mut png, "IHDR", ihdr.view_of())
+    art_png_push_chunk(mut png, "IDAT", idat.view_of())
+    art_png_push_chunk(mut png, "IEND", empty_end.view_of())
+    .Some(move png)
+}
+
+// ============================================================================
+// 3. Isolated Viewer Shell (Nonce CSP + zh/en i18n) & Read-Only Page (`shell.ts`, `preview.ts`)
+// ============================================================================
+
+priv const ART_SHELL_STYLE: str = "\n:root{color-scheme:light dark;font:14px system-ui,sans-serif}\n*{box-sizing:border-box}\nbody{margin:0;display:flex;flex-direction:column;height:100dvh}\nheader,form{display:flex;gap:12px;padding:10px 16px;align-items:center}\nheader{border-bottom:1px solid color-mix(in srgb,CanvasText 16%,transparent)}\nstrong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-right:auto}\nspan{opacity:.65}\nbutton,input{font:inherit;border:1px solid color-mix(in srgb,CanvasText 28%,transparent);border-radius:6px;padding:6px 10px}\nbutton{cursor:pointer;white-space:nowrap}\niframe{width:100%;border:0;flex:1;min-height:0;background:white}\naside{border-top:1px solid color-mix(in srgb,CanvasText 16%,transparent);max-height:40vh;overflow:auto}\np{margin:12px 16px;overflow-wrap:anywhere}\ninput{min-width:0;flex:1}\n"
+
+priv const ART_SHELL_INSTALL_JS: str = "\nif (\"serviceWorker\" in navigator) navigator.serviceWorker.register(\"./app-sw.js\").catch(()=>{});\nconst button = document.querySelector(\"button\");\naddEventListener(\"beforeinstallprompt\", event => {\n  event.preventDefault();\n  button.hidden = false;\n  button.onclick = () => {\n    button.hidden = true;\n    button.onclick = null;\n    event.prompt();\n  };\n});\naddEventListener(\"appinstalled\", () => button.hidden = true);\n"
+
+priv const ART_SHELL_GUEST_JS: str = "\nconst panel = document.querySelector(\"aside\"), list = document.querySelector(\"section\");\nconst form = document.querySelector(\"form\"), input = form.querySelector(\"input\");\nconst status = document.querySelector(\"output\");\nasync function comments(post) {\n  const version = Number(panel.dataset.version);\n  try {\n    const response = await fetch(\"./comments\", post ? {\n      method: \"POST\", headers: {\"Content-Type\":\"application/json\"},\n      body: JSON.stringify({body:input.value, version})\n    } : {});\n    if (!response.ok) throw new Error();\n    const rows = await response.json();\n    if (post) input.value = \"\";\n    list.replaceChildren(...rows.map(row => {\n      const p = document.createElement(\"p\");\n      p.textContent = row.body;\n      return p;\n    }));\n    status.textContent = \"\";\n  } catch {\n    status.textContent = status.dataset.failed;\n  }\n}\ndocument.querySelector(\"button\").onclick = () => {\n  panel.hidden = !panel.hidden;\n  if (!panel.hidden) comments(false);\n};\nform.onsubmit = async event => {\n  event.preventDefault();\n  const send = form.querySelector(\"button\");\n  if (!input.value.trim() || send.disabled) return;\n  send.disabled = true;\n  await comments(true);\n  send.disabled = false;\n};\n"
+
+/// Renders the isolated viewer shell HTML + strict nonce CSP (`viewerShell` in `shell.ts`).
+priv fn art_viewer_shell(
+    title: str,
+    version: i64,
+    page_url: str,
+    is_lan: bool,
+    zh: bool,
+) -> (str, str) needs { std.sys.Random } {
+    let rand_buf = std.bytes.Bytes.with_capacity(18)
+    for _ in 0u64..18u64 { rand_buf.push_byte(0u8) }
+    let nonce_raw = match try std.sys.Random.bytes(18u64) {
+        .Ok(v) => {
+            let b = std.bytes.Bytes.with_capacity(v.len())
+            for i in 0..v.len() { b.push_byte(v[i]) }
+            move b
+        },
+        .Err(_) => move rand_buf,
+    }
+    let nonce = host_base64_encode(nonce_raw.view_of())
+    let safe = art_dom_escape_html_text(title)
+    let extra_csp = if is_lan {
+        "connect-src 'self'"
+    } else {
+        "img-src 'self'; manifest-src 'self'; worker-src 'self'"
+    }
+    let policy = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; script-src 'nonce-$nonce'; style-src 'nonce-$nonce'; frame-src $page_url; $extra_csp"
+    let lang = if zh { "zh" } else { "en" }
+    let comment_lbl = if zh { "访客留言" } else { "Guest comments" }
+    let install_lbl = if zh { "安装应用" } else { "Install app" }
+    let iframe_title = if zh { "只读预览" } else { "Read-only preview" }
+    let placeholder = if zh { "仅链接访客可见" } else { "Shared with other guests" }
+    let post_lbl = if zh { "留言" } else { "Post" }
+    let failed_lbl = if zh { "无法更新留言，请刷新页面。" } else { "Could not update comments. Reload the page." }
+    let head_pwa = if is_lan {
+        ""
+    } else {
+        "<link rel=\"manifest\" href=\"./app.webmanifest\"><link rel=\"icon\" href=\"./icon-192.png\">"
+    }
+    let header_btn = if is_lan {
+        "<button>$comment_lbl</button>"
+    } else {
+        "<button hidden>$install_lbl</button>"
+    }
+    let aside_html = if is_lan {
+        "<aside hidden data-version=\"$version\">\n<form><input required maxlength=\"2000\" autocomplete=\"off\" aria-label=\"$comment_lbl\" placeholder=\"$placeholder\">\n<button>$post_lbl</button></form>\n<output data-failed=\"$failed_lbl\"></output>\n<section></section></aside>"
+    } else {
+        ""
+    }
+    let script_body = if is_lan { ART_SHELL_GUEST_JS } else { ART_SHELL_INSTALL_JS }
+    let html = "<!doctype html>\n<html lang=\"$lang\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"referrer\" content=\"no-referrer\"><title>$safe</title>\n$head_pwa\n<style nonce=\"$nonce\">$ART_SHELL_STYLE</style></head><body>\n<header><strong>$safe</strong><span>v$version</span>\n$header_btn\n</header>\n<iframe title=\"$iframe_title\" sandbox=\"allow-scripts allow-forms\" referrerpolicy=\"no-referrer\" allow=\"camera 'none'; microphone 'none'; geolocation 'none'; display-capture 'none'\" src=\"$page_url\"></iframe>\n$aside_html\n<script nonce=\"$nonce\">$script_body</script></body></html>"
+    (html, policy)
+}
+
+priv fn art_prev_rewrite_virtual_prefixes(html: str, base_url: str) -> str {
+    // Rewrites `(^|[\s"'(=`])/(?:(?:artifacts|a)/)?(_libs|_blob)/` -> `$1${base_url}$2/`
+    let out = std.bytes.Bytes.with_capacity(html.len() + 64)
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        let c = html.byte(i)
+        let boundary = i == 0u64 || {
+            let p = html.byte(i - 1)
+            p == ' ' || p == '\t' || p == '\r' || p == '\n'
+                || p == '"' || p == '\'' || p == '(' || p == '=' || p == '`'
+        }
+        if c == '/' && boundary {
+            let rest = host_str_slice(html, i + 1, n)
+            let matched_len: Option<(u64, str)> = if host_starts_with(rest, "artifacts/_libs/") {
+                .Some((17u64, "_libs/"))
+            } else if host_starts_with(rest, "artifacts/_blob/") {
+                .Some((17u64, "_blob/"))
+            } else if host_starts_with(rest, "a/_libs/") {
+                .Some((9u64, "_libs/"))
+            } else if host_starts_with(rest, "a/_blob/") {
+                .Some((9u64, "_blob/"))
+            } else if host_starts_with(rest, "_libs/") {
+                .Some((7u64, "_libs/"))
+            } else if host_starts_with(rest, "_blob/") {
+                .Some((7u64, "_blob/"))
+            } else {
+                .None
+            }
+            if matched_len is .Some((mlen, kind_seg)) {
+                out.push_str(base_url)
+                out.push_str(kind_seg)
+                i += mlen
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Builds the sandboxed read-only preview HTML document + CSP (`readOnlyPage` in `preview.ts`).
+pub fn art_read_only_page(html: str, base_url: str, embedded: bool) -> (str, str) {
+    let content = art_prev_rewrite_virtual_prefixes(html, base_url)
+    let fa = if embedded { "frame-ancestors 'self'" } else { "frame-ancestors 'none'" }
+    let policy = "default-src 'none'; base-uri $base_url; form-action 'none'; $fa; frame-src 'none'; sandbox allow-scripts allow-forms; object-src 'none'; worker-src 'none'; script-src 'unsafe-inline' $base_url; style-src 'unsafe-inline' $base_url; font-src data: $base_url; img-src data: blob: $base_url; media-src data: blob: $base_url; connect-src $base_url"
+    let full = "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><link rel=\"icon\" href=\"data:,\"><base href=\"$base_url\"><script>Object.defineProperty(window,\"claude\",{value:Object.freeze({use:async()=>null})})</script>$content"
+    (full, policy)
+}
+
+// ============================================================================
+// 4. Isolated Loopback & LAN Preview Server (`ArtSharingViewer` / `ArtSharingManager`)
+// ============================================================================
+
+pub struct ArtShareGrant {
+    pub id: str
+    pub shell: str
+    pub session: str
+    pub pages: Map<i64, str>
+    pub writes: Vec<i64>
+}
+
+pub struct ArtSharingViewer {
+    pub listener_fd: i32
+    pub host: str
+    pub port: u16
+    pub data_dir: str
+    pub is_lan: bool
+    pub grants: Vec<ArtShareGrant>
+    pub script_cache: ArtScriptCache
+}
+
+pub fn ArtSharingViewer.origin(v: ArtSharingViewer) -> str {
+    "http://${v.host}:${v.port}"
+}
+
+priv fn art_prev_new_token() -> Result<str, (str, str)> needs { std.sys.Random } {
+    match try host_random_id("", 24u64) {
+        .Ok(t) => .Ok(t),
+        .Err(err) => .Err((err.format(), "io_error")),
+    }
+}
+
+priv fn art_prev_bind_viewer(
+    host: str,
+    requested_port: u16,
+    data_dir: str,
+    is_lan: bool,
+) -> Result<ArtSharingViewer, (str, str)> needs { std.sys.Net } {
+    let addr = if host == ART_PREV_LOOPBACK {
+        std.sys.SocketAddr.localhost(requested_port)
+    } else {
+        match try std.sys.SocketAddr.parse_ip(host, requested_port) {
+            .Ok(a) => a,
+            .Err(_) => return .Err(("invalid bind address: $host", "lan_unavailable")),
+        }
+    }
+    let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            let emsg = err.kind.message()
+            if requested_port != 0u16 || art_dom_str_contains_ci(emsg, "in use") {
+                return .Err(("address in use", "addr_in_use"))
+            }
+            return .Err(("preview listen failed: $emsg", "io_error"))
+        },
+    }
+    let bound_port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err(("preview local_port failed: ${err.kind.message()}", "io_error"))
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(("preview set_nonblocking failed: ${err.kind.message()}", "io_error"))
+    }
+    .Ok(ArtSharingViewer {
+        listener_fd: std.os.into_raw(move listener),
+        host: host.clone(),
+        port: bound_port,
+        data_dir: data_dir.clone(),
+        is_lan,
+        grants: [],
+        script_cache: ArtScriptCache.new(),
+    })
+}
+
+/// Cleanly closes a live `ArtSharingViewer` TCP listener.
+pub fn art_prev_viewer_close(mut viewer: ArtSharingViewer) needs { std.sys.Net } {
+    if viewer.listener_fd >= 0 {
+        let fd = std.os.from_raw(viewer.listener_fd)
+        std.sys.Net.close_quiet(move fd)
+        viewer.listener_fd = -1
+    }
+    viewer.grants = []
+}
+
+priv fn art_prev_is_proxy_hdr(lower_name: str) -> bool {
+    lower_name == "forwarded"
+        || host_starts_with(lower_name, "x-forwarded")
+        || host_starts_with(lower_name, "x-original-")
+        || lower_name == "x-real-ip"
+        || lower_name == "via"
+        || host_starts_with(lower_name, "cf-")
+        || lower_name == "cdn-loop"
+        || lower_name == "true-client-ip"
+        || lower_name == "fly-client-ip"
+        || host_starts_with(lower_name, "tailscale-")
+        || host_starts_with(lower_name, "x-proxy-")
+        || host_starts_with(lower_name, "x-tunnel-")
+}
+
+priv fn art_prev_http_404() -> std.bytes.Bytes {
+    host_str_bytes("HTTP/1.1 404 Not Found\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+priv fn art_prev_http_status(status: u16, reason: str) -> std.bytes.Bytes {
+    host_str_bytes("HTTP/1.1 $status $reason\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+priv fn art_prev_http_reply(
+    content_type: str,
+    csp: str,
+    extra_headers: str,
+    body: [u8],
+    is_head: bool,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(384 + extra_headers.len() + (if is_head { 0u64 } else { body.len }))
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Security-Policy: ")
+    out.push_str(csp)
+    out.push_str("\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nX-Robots-Tag: noindex\r\n")
+    out.push_str(extra_headers)
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len)
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    if !is_head {
+        out.push_bytes(body)
+    }
+    move out
+}
+
+// ---- `.browser.json` Persistence & Resume (`lan.ts`) ----
+
+pub fn art_prev_browser_json_path(data_dir: str) -> str {
+    std.path.join(std.path.join(data_dir, "artifacts"), ".browser.json")
+}
+
+priv fn art_prev_read_safe_json(path: str, max_bytes: u64) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let dir = match try std.path.parent(path) { .Ok(d) => d, .Err(_) => "" }
+    if dir.is_empty() { return .Err("invalid directory") }
+    match try std.sys.Fs.lstat(dir) {
+        .Ok(st) if st.kind is .Dir => (),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(.None),
+        _ => return .Err("invalid directory"),
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if !(st.kind is .File) || st.len > max_bytes { return .Err("invalid json file") }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(.None),
+        .Err(_) => return .Err("unreadable json file"),
+    }
+    let rb = try std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)
+    match move rb {
+        .Ok(b) => {
+            let owned = std.bytes.Bytes.with_capacity(b.len())
+            owned.push_bytes(b.view_of())
+            .Ok(.Some(owned.into_str_lossy()))
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Ok(.None),
+        .Err(_) => .Err("unreadable json file"),
+    }
+}
+
+priv fn art_prev_write_safe_json(path: str, content: str, max_bytes: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    if content.len() > max_bytes { return .Err("json exceeds limit") }
+    let dir = match try std.path.parent(path) { .Ok(d) => d, .Err(_) => "" }
+    if dir.is_empty() { return .Err("invalid directory") }
+    match try std.sys.Fs.lstat(dir) {
+        .Ok(st) if st.kind is .Dir => (),
+        _ => return .Err("invalid directory"),
+    }
+    let salt = match try host_random_id("", 12u64) { .Ok(s) => s, .Err(_) => "tmp" }
+    let tmp = "$path.$salt.tmp"
+    let b = host_str_bytes(content)
+    if (try host_publish_new(tmp, b.view_of())) is .Err(_) {
+        return .Err("write tmp failed")
+    }
+    if (try std.sys.Fs.rename(tmp, path)) is .Err(_) {
+        match try std.sys.Fs.remove(tmp) { .Ok(_) | .Err(_) => () }
+        return .Err("rename failed")
+    }
+    .Ok(())
+}
+
+pub fn art_prev_save_browser_json(viewer: ArtSharingViewer) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    let arts_root = std.path.join(viewer.data_dir, "artifacts")
+    if art_dom_ensure_real_dir(arts_root) is .Err(_) { return .Err("invalid artifacts dir") }
+    let w = std.json.Writer.with_capacity(128 + viewer.grants.len() * 96)
+    w.begin_object()
+    w.field_u64("port", viewer.port.to_u64())
+    w.key("links")
+    w.begin_array()
+    for i in 0..viewer.grants.len() {
+        w.begin_object()
+        w.field_str("id", viewer.grants[i].id)
+        w.field_str("shell", viewer.grants[i].shell)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    art_prev_write_safe_json(art_prev_browser_json_path(viewer.data_dir), w.finish(), ART_PREV_BROWSER_JSON_MAX)
+}
+
+/// Resumes `.browser.json` into a live loopback `ArtSharingViewer`, rotating every shell token
+/// and binding an ephemeral port if the saved port returns `EADDRINUSE` (`lan.ts:#resume`).
+pub fn art_prev_resume_local(
+    db: SqliteDb,
+    data_dir: str,
+) -> Result<Option<ArtSharingViewer>, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let raw_opt = match art_prev_read_safe_json(art_prev_browser_json_path(data_dir), ART_PREV_BROWSER_JSON_MAX) {
+        .Ok(o) => o,
+        .Err(e) => return .Err((e, "unreadable")),
+    }
+    let .Some(raw) = raw_opt else { return .Ok(.None) }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(("invalid .browser.json", "unreadable")),
+    }
+    let saved_port = acp_json_opt_i64(doc, "port") ?? 0i64
+    if saved_port < 1024i64 || saved_port > 65_535i64 {
+        return .Err(("invalid saved port", "unreadable"))
+    }
+    let .Some(links_c) = acp_json_opt_field(doc, "links") else {
+        return .Err(("missing links", "unreadable"))
+    }
+    if acp_json_kind_or_null(links_c) != .Array {
+        return .Err(("invalid links", "unreadable"))
+    }
+    let grants: Vec<ArtShareGrant> = []
+    let larr = links_c
+    let link_count: u64 = 0
+    loop {
+        let .Some(el) = acp_json_next_elem(mut larr) else { break }
+        link_count += 1
+        if link_count > ART_PREV_LIMIT {
+            return .Err(("too many links", "unreadable"))
+        }
+        let id = acp_json_opt_str(el, "id") ?? ""
+        let shell = acp_json_opt_str(el, "shell") ?? ""
+        if id.is_empty() || !art_dom_is_hex_len(shell, 48u64) {
+            return .Err(("invalid link entry", "unreadable"))
+        }
+        if (try art_dom_db_get(db, id, false)) is .Ok(.Some(row)) && row.kind == "html" {
+            let sess = match art_prev_new_token() { .Ok(t) => t, .Err(e) => return .Err(e) }
+            grants.push(ArtShareGrant { id, shell, session: sess, pages: Map.new(), writes: [] })
+        }
+    }
+    if grants.is_empty() { return .Ok(.None) }
+
+    let bound_res = art_prev_bind_viewer(ART_PREV_LOOPBACK, saved_port.to_u16(), data_dir, false)
+    match move bound_res {
+        .Ok(v) => {
+            let owned = ArtSharingViewer {
+                listener_fd: v.listener_fd,
+                host: v.host.clone(),
+                port: v.port,
+                data_dir: v.data_dir.clone(),
+                is_lan: v.is_lan,
+                grants,
+                script_cache: ArtScriptCache.new(),
+            }
+            .Ok(.Some(move owned))
+        },
+        .Err((_, "addr_in_use")) => {
+            // Different process owns old port -> NEVER reuse old shell tokens!
+            let viewer = match art_prev_bind_viewer(ART_PREV_LOOPBACK, 0u16, data_dir, false) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            for i in 0..grants.len() {
+                let fresh = match art_prev_new_token() {
+                    .Ok(t) => t,
+                    .Err(e) => {
+                        art_prev_viewer_close(mut viewer)
+                        return .Err(e)
+                    },
+                }
+                grants[i].shell = fresh
+            }
+            viewer.grants = grants
+            if art_prev_save_browser_json(viewer) is .Err(e) {
+                art_prev_viewer_close(mut viewer)
+                return .Err((e, "io_error"))
+            }
+            .Ok(.Some(move viewer))
+        },
+        .Err((m, c)) => .Err((m.clone(), c.clone())),
+    }
+}
+
+// ---- LAN Guest Comments (`visitors.json` in `lan.ts`) ----
+
+priv struct ArtGuestCommentRow {
+    session: str
+    version: i64
+    body: str
+    created_at: i64
+}
+
+priv fn art_prev_utf16_len(s: str) -> u64 {
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        units += if dec.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        i += if dec.len > 0u64 { dec.len } else { 1u64 }
+    }
+    units
+}
+
+priv fn art_prev_handle_guest_comments(
+    db: SqliteDb,
+    data_dir: str,
+    mut share: ArtShareGrant,
+    version: i64,
+    post_body_opt: Option<str>,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let art_dir = std.path.join(std.path.join(data_dir, "artifacts"), share.id)
+    let path = std.path.join(art_dir, "visitors.json")
+    let raw_opt = match art_prev_read_safe_json(path, ART_PREV_GUEST_BYTES) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let rows: Vec<ArtGuestCommentRow> = []
+    if raw_opt is .Some(raw) {
+        let b = host_str_bytes(raw)
+        let cur = std.json.Cursor.new(b.view_of())
+        let arr_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(arr_c) = arr_opt else { return .None }
+        if acp_json_kind_or_null(arr_c) != .Array { return .None }
+        let arr = arr_c
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            if acp_json_kind_or_null(el) != .Object { return .None }
+            let .Some(sess) = acp_json_opt_str(el, "session") else { return .None }
+            let .Some(body) = acp_json_opt_str(el, "body") else { return .None }
+            let .Some(ver) = acp_json_opt_i64(el, "version") else { return .None }
+            let ca = acp_json_opt_i64(el, "createdAt") ?? 0i64
+            rows.push(ArtGuestCommentRow { session: sess, version: ver, body, created_at: ca })
+        }
+    }
+
+    if post_body_opt is .Some(raw_post) {
+        if raw_post.len() > ART_PREV_MAX_COMMENT_BODY_BYTES { return .None }
+        let pb = host_str_bytes(raw_post)
+        let pc = std.json.Cursor.new(pb.view_of())
+        let pdoc = match host_json_parse_object(mut pc) { .Ok(d) => d, .Err(_) => return .None }
+        let pver = acp_json_opt_i64(pdoc, "version") ?? -1i64
+        let pbody_raw = acp_json_opt_str(pdoc, "body") ?? ""
+        let pbody = pbody_raw.trim().clone()
+        if pver != version || pbody.is_empty() || art_prev_utf16_len(pbody_raw) > ART_PREV_MAX_COMMENT_CHARS {
+            return .None
+        }
+        // Sliding-window 30 writes / 60s & 1000 rows max
+        let recent: Vec<i64> = []
+        let cut = now_ms - 60_000i64
+        for i in 0..share.writes.len() {
+            if share.writes[i] > cut { recent.push(share.writes[i]) }
+        }
+        if recent.len() >= ART_PREV_MAX_WRITES_PER_MIN || rows.len() >= ART_PREV_MAX_GUEST_ROWS {
+            return .None
+        }
+        // Re-verify artifact is still active and on this version
+        match try art_dom_db_get(db, share.id, false) {
+            .Ok(.Some(a)) if a.current_version == version => (),
+            _ => return .None,
+        }
+        recent.push(now_ms)
+        share.writes = recent
+        rows.push(ArtGuestCommentRow {
+            session: share.session.clone(),
+            version,
+            body: pbody,
+            created_at: now_ms,
+        })
+        let enc = std.json.Writer.with_capacity(128 + rows.len() * 128)
+        enc.begin_array()
+        for i in 0..rows.len() {
+            enc.begin_object()
+            enc.field_str("session", rows[i].session)
+            enc.field_i64("version", rows[i].version)
+            enc.field_str("body", rows[i].body)
+            enc.field_i64("createdAt", rows[i].created_at)
+            enc.end_object()
+        }
+        enc.end_array()
+        if art_prev_write_safe_json(path, enc.finish(), ART_PREV_GUEST_BYTES) is .Err(_) {
+            return .None
+        }
+    }
+
+    // Return ONLY this share's session + version in reverse order!
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_array()
+    let idx = rows.len()
+    while idx > 0u64 {
+        idx -= 1
+        if rows[idx].session == share.session && rows[idx].version == version {
+            w.begin_object()
+            w.field_str("body", rows[idx].body)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    .Some(w.finish())
+}
+
+// ---- HTTP Request Handler for `/s/<48hex>/` & `/p/<48hex>/<v>/` ----
+
+priv fn art_prev_resolve_resource_bytes(
+    db: SqliteDb,
+    mut viewer: ArtSharingViewer,
+    artifact_id: str,
+    version: i64,
+    path: str,
+) -> Option<(std.bytes.Bytes, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    // 1. Virtual `_libs/*`
+    let lib_opt: Option<str> = if host_starts_with(path, "_libs/") {
+        .Some(host_str_slice(path, 6u64, path.len()))
+    } else if host_starts_with(path, "artifacts/_libs/") {
+        .Some(host_str_slice(path, 16u64, path.len()))
+    } else if host_starts_with(path, "a/_libs/") {
+        .Some(host_str_slice(path, 8u64, path.len()))
+    } else {
+        .None
+    }
+    if lib_opt is .Some(lname) {
+        return domain_artifacts_load_lib_http(lname, viewer.data_dir)
+    }
+
+    // 2. Virtual `_blob/*`
+    let blob_opt: Option<str> = if host_starts_with(path, "_blob/") {
+        .Some(host_str_slice(path, 6u64, path.len()))
+    } else if host_starts_with(path, "artifacts/_blob/") {
+        .Some(host_str_slice(path, 16u64, path.len()))
+    } else {
+        .None
+    }
+    if blob_opt is .Some(bid) {
+        if !art_dom_is_hex_len(bid, 32u64) { return .None }
+        let ct_res: Result<Option<str>, ServerError> = try {
+            let s = db.prepare("SELECT content_type FROM artifact_asset WHERE artifact_id = ?1 AND id = ?2 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, artifact_id)?
+            s.bind_text(2, bid)?
+            let r: Option<str> = match s.step()? { .Row => .Some(s.column_text(0)?), .Done => .None }
+            r
+        }
+        let ct_opt: Option<str> = match ct_res {
+            .Ok(c) => c,
+            .Err(_) => .None,
+        }
+        let .Some(ct) = ct_opt else { return .None }
+        let rel = "artifacts/$artifact_id/assets/$bid"
+        return match art_dom_read_safe_file(viewer.data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
+            .Ok(b) => .Some((move b, ct)),
+            .Err(_) => .None,
+        }
+    }
+
+    // 3. Immutable version entry or companion file (with JSX/TSX/TS compilation!)
+    if !art_dom_valid_part_path(path) { return .None }
+    let v = match try art_dom_db_get_version(db, artifact_id, version) {
+        .Ok(.Some(vr)) => vr,
+        _ => return .None,
+    }
+    let comps = art_dom_parse_companions(v.files_json)
+    let ct_opt: Option<str> = if path == v.filename {
+        .Some(v.content_type.clone())
+    } else {
+        let found: Option<str> = .None
+        for i in 0..comps.len() {
+            if comps[i].path == path { found = .Some(comps[i].content_type.clone()); break }
+        }
+        found
+    }
+    let .Some(ct) = ct_opt else { return .None }
+    let rel = "artifacts/$artifact_id/v${v.version}/$path"
+    let raw_bytes = match art_dom_read_safe_file(viewer.data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
+        .Ok(b) => move b,
+        .Err(_) => return .None,
+    }
+    if art_is_compiled_script_path(path) {
+        let src = raw_bytes.into_str_lossy()
+        let comp_sources: Vec<(str, str)> = []
+        if art_uses_companion_scripts(src) {
+            for i in 0..comps.len() {
+                let cp = comps[i].path
+                if cp != path && (art_is_script_or_module_path(cp) || host_ascii_lower(cp).ends_with(".json")) {
+                    if art_dom_read_safe_file(viewer.data_dir, "artifacts/$artifact_id/v${v.version}/$cp", ART_DOM_MAX_TEXT_BYTES) is .Ok(cb) {
+                        comp_sources.push((cp.clone(), cb.into_str_lossy()))
+                    }
+                }
+            }
+        }
+        return match art_compile_script(path, src, comp_sources, mut viewer.script_cache) {
+            .Ok(compiled) => .Some((host_str_bytes(compiled), "text/javascript; charset=utf-8")),
+            .Err(_) => .None,
+        }
+    }
+    .Some((move raw_bytes, ct))
+}
+
+priv fn art_prev_parse_query_v(query: str) -> Option<i64> {
+    if query.is_empty() { return .None }
+    let start: u64 = 0
+    for i in 0..(query.len() + 1) {
+        if i == query.len() || query.byte(i) == '&' {
+            let pair = host_str_slice(query, start, i)
+            start = i + 1
+            if host_starts_with(pair, "v=") {
+                let val_s = host_str_slice(pair, 2u64, pair.len())
+                if val_s.is_empty() { return .Some(-1i64) }
+                let num: i64 = 0
+                for j in 0..val_s.len() {
+                    let c = val_s.byte(j)
+                    if c < '0' || c > '9' { return .Some(-1i64) }
+                    num = num * 10i64 + (c - '0').to_i64()
+                }
+                return .Some(num)
+            }
+        }
+    }
+    .None
+}
+
+priv fn art_prev_accepts_zh(accept_lang: str) -> bool {
+    let t = host_ascii_lower(accept_lang.trim())
+    if !host_starts_with(t, "zh") { return false }
+    if t.len() == 2u64 { return true }
+    let c2 = t.byte(2)
+    !((c2 >= 'a' && c2 <= 'z') || (c2 >= '0' && c2 <= '9') || c2 == '_')
+}
+
+/// Evaluates one raw HTTP/1.1 request against `viewer` implementing the complete `lan.ts`
+/// security model (`/s/<48hex>/` shell + PWA + guest comments, `/p/<48hex>/<v>/` sandboxed page & resources).
+pub fn art_prev_handle_http(
+    db: SqliteDb,
+    mut viewer: ArtSharingViewer,
+    req_bytes: [u8],
+    peer_ip_bits: u32,
+    now_ms: i64,
+) -> std.bytes.Bytes needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if req_bytes.len == 0u64 { return art_prev_http_status(400u16, "Bad Request") }
+    let head_end_opt: Option<u64> = for i in 0..req_bytes.len {
+        if i + 4u64 <= req_bytes.len
+            && req_bytes[i] == 13u8 && req_bytes[i + 1] == 10u8
+            && req_bytes[i + 2] == 13u8 && req_bytes[i + 3] == 10u8
+        {
+            break .Some(i)
+        }
+    } else { .None }
+    let .Some(head_end) = head_end_opt else {
+        if req_bytes.len >= ART_PREV_MAX_HEADER_BYTES {
+            return art_prev_http_status(431u16, "Request Header Fields Too Large")
+        }
+        return art_prev_http_status(400u16, "Bad Request")
+    }
+    if head_end > ART_PREV_MAX_HEADER_BYTES {
+        return art_prev_http_status(431u16, "Request Header Fields Too Large")
+    }
+
+    let hb = std.bytes.Bytes.with_capacity(head_end)
+    for i in 0..head_end { hb.push_byte(req_bytes[i]) }
+    let head_str = hb.into_str_lossy()
+
+    let body_start = head_end + 4u64
+    let body_len = req_bytes.len - body_start
+    if body_len > ART_PREV_MAX_COMMENT_BODY_BYTES {
+        return art_prev_http_404()
+    }
+    let body_str = if body_len > 0u64 {
+        let bb = std.bytes.Bytes.with_capacity(body_len)
+        for i in body_start..req_bytes.len { bb.push_byte(req_bytes[i]) }
+        bb.into_str_lossy()
+    } else {
+        ""
+    }
+
+    // Parse request line
+    let line_end = art_svg_find_substr(head_str, "\r\n", 0u64) ?? head_str.len()
+    let req_line = host_str_slice(head_str, 0u64, line_end)
+    for i in 0..req_line.len() {
+        let c = req_line.byte(i)
+        if c == 13u8 || c == 10u8 || c == 0u8 { return art_prev_http_status(400u16, "Bad Request") }
+    }
+    let .Some(s1) = host_str_find_byte(req_line, ' ', 0u64) else { return art_prev_http_status(400u16, "Bad Request") }
+    let .Some(s2) = host_str_find_byte(req_line, ' ', s1 + 1) else { return art_prev_http_status(400u16, "Bad Request") }
+    let method = host_str_slice(req_line, 0u64, s1)
+    let raw_url = host_str_slice(req_line, s1 + 1, s2)
+    let is_page = host_starts_with(raw_url, "/p/")
+
+    // Peer check (`lan ? privateIPv4(peer) : peer == 127.0.0.1`)
+    let peer_ok = if viewer.is_lan {
+        domain_artifacts_is_private_ipv4_bits(peer_ip_bits)
+    } else {
+        peer_ip_bits == 0x7F00_0001u32
+    }
+    if !peer_ok { return art_prev_http_404() }
+
+    // Scan headers
+    let origin_expected = viewer.origin()
+    let host_expected = "${viewer.host}:${viewer.port}"
+    let host_count: u64 = 0
+    let host_val = ""
+    let origin_count: u64 = 0
+    let origin_val: Option<str> = .None
+    let sec_fetch_site = ""
+    let content_type_hdr = ""
+    let accept_lang = ""
+    let pos = if line_end + 2u64 <= head_str.len() { line_end + 2u64 } else { head_str.len() }
+    while pos < head_str.len() {
+        let next_rn = art_svg_find_substr(head_str, "\r\n", pos) ?? head_str.len()
+        let hline = host_str_slice(head_str, pos, next_rn)
+        pos = if next_rn + 2u64 <= head_str.len() { next_rn + 2u64 } else { head_str.len() }
+        if hline.is_empty() { continue }
+        for i in 0..hline.len() {
+            let hc = hline.byte(i)
+            if hc == 13u8 || hc == 10u8 || hc == 0u8 { return art_prev_http_status(400u16, "Bad Request") }
+        }
+        let .Some(ci) = host_str_find_byte(hline, ':', 0u64) else { return art_prev_http_status(400u16, "Bad Request") }
+        let hname = host_ascii_lower(host_str_slice(hline, 0u64, ci).trim())
+        let hval = host_str_slice(hline, ci + 1, hline.len()).trim()
+        if art_prev_is_proxy_hdr(hname) { return art_prev_http_404() }
+        if hname == "host" { host_count += 1; host_val = hval }
+        else if hname == "origin" { origin_count += 1; origin_val = .Some(hval) }
+        else if hname == "sec-fetch-site" { sec_fetch_site = hval }
+        else if hname == "content-type" { content_type_hdr = host_ascii_lower(hval) }
+        else if hname == "accept-language" { accept_lang = hval }
+    }
+    if host_count != 1u64 || host_val != host_expected || origin_count > 1u64 {
+        return art_prev_http_404()
+    }
+    let req_allowed = if method == "GET" || method == "HEAD" {
+        match origin_val {
+            .None => true,
+            .Some(ov) => ov == origin_expected || (is_page && ov == "null"),
+        }
+    } else if method == "POST" {
+        let ct_json = content_type_hdr == "application/json" || host_starts_with(content_type_hdr, "application/json;")
+        let sfs_ok = sec_fetch_site.is_empty() || sec_fetch_site == "same-origin"
+        viewer.is_lan && !is_page && origin_val == .Some(origin_expected.clone()) && sfs_ok && ct_json
+    } else {
+        false
+    }
+    if !req_allowed { return art_prev_http_404() }
+
+    // Parse `/<s|p>/<48hex>/<rest>[?<query>]`
+    let (path_only, query_only) = match host_str_find_byte(raw_url, '?', 0u64) {
+        .Some(qi) => {
+            let qpart = host_str_slice(raw_url, qi + 1, raw_url.len())
+            let qend = host_str_find_byte(qpart, '#', 0u64) ?? qpart.len()
+            (host_str_slice(raw_url, 0u64, qi), host_str_slice(qpart, 0u64, qend))
+        },
+        .None => {
+            let hend = host_str_find_byte(raw_url, '#', 0u64) ?? raw_url.len()
+            (host_str_slice(raw_url, 0u64, hend), "")
+        },
+    }
+    if path_only.len() < 52u64 { return art_prev_http_404() }
+    let route_kind = host_str_slice(path_only, 0u64, 3u64)
+    if route_kind != "/s/" && route_kind != "/p/" { return art_prev_http_404() }
+    let key = host_str_slice(path_only, 3u64, 51u64)
+    if !art_dom_is_hex_len(key, 48u64) || path_only.byte(51) != '/' {
+        return art_prev_http_404()
+    }
+    let rest = host_str_slice(path_only, 52u64, path_only.len())
+
+    // For `/p/<48hex>/<v>/<file>`, extract version + file path
+    let page_ver_opt: Option<i64> = .None
+    let page_file = ""
+    if is_page {
+        let .Some(sl) = host_str_find_byte(rest, '/', 0u64) else { return art_prev_http_404() }
+        if sl == 0u64 { return art_prev_http_404() }
+        let v_s = host_str_slice(rest, 0u64, sl)
+        let v_num: i64 = 0
+        for i in 0..v_s.len() {
+            let c = v_s.byte(i)
+            if c < '0' || c > '9' { return art_prev_http_404() }
+            v_num = v_num * 10i64 + (c - '0').to_i64()
+        }
+        page_ver_opt = .Some(v_num)
+        page_file = host_str_slice(rest, sl + 1, rest.len())
+    }
+    let asked_ver: Option<i64> = if is_page {
+        page_ver_opt
+    } else if !viewer.is_lan {
+        art_prev_parse_query_v(query_only)
+    } else {
+        .None
+    }
+
+    // Locate grant
+    let grant_idx_opt: Option<u64> = for i in 0..viewer.grants.len() {
+        let g = viewer.grants[i]
+        let hit = if is_page {
+            match asked_ver {
+                .Some(av) => g.pages.get_view(av) == .Some(key),
+                .None => false,
+            }
+        } else {
+            g.shell == key
+        }
+        if hit { break .Some(i) }
+    } else { .None }
+    let .Some(g_idx) = grant_idx_opt else { return art_prev_http_404() }
+
+    let share_id = viewer.grants[g_idx].id.clone()
+    let a = match try art_dom_db_get(db, share_id, false) {
+        .Ok(.Some(r)) => r,
+        _ => return art_prev_http_404(),
+    }
+    let version = asked_ver ?? a.current_version
+    if version < 1i64 || (viewer.is_lan && version != a.current_version) {
+        return art_prev_http_404()
+    }
+    let ver_row = match try art_dom_db_get_version(db, share_id, version) {
+        .Ok(.Some(vr)) => vr,
+        _ => return art_prev_http_404(),
+    }
+    let is_head = method == "HEAD"
+
+    // `/p/<48hex>/<v>/<file>` -> sandboxed document or resource
+    if is_page {
+        let .Some(decoded_file) = art_svg_url_decode(page_file) else { return art_prev_http_404() }
+        if decoded_file.is_empty() {
+            let rel = "artifacts/$share_id/v${ver_row.version}/${ver_row.filename}"
+            let bytes = match art_dom_read_safe_file(viewer.data_dir, rel, ART_DOM_MAX_TEXT_BYTES) {
+                .Ok(b) => move b,
+                .Err(_) => return art_prev_http_404(),
+            }
+            let (html, policy) = art_read_only_page(bytes.into_str_lossy(), "${viewer.origin()}/p/$key/$version/", true)
+            return art_prev_http_reply("text/html; charset=utf-8", policy, "", host_str_bytes(html).view_of(), is_head)
+        }
+        let .Some((rbytes, rct)) = art_prev_resolve_resource_bytes(db, mut viewer, share_id, version, decoded_file) else {
+            return art_prev_http_404()
+        }
+        return art_prev_http_reply(rct, "default-src 'none'; sandbox", "Access-Control-Allow-Origin: *\r\n", rbytes.view_of(), is_head)
+    }
+
+    // `/s/<48hex>/<rest>` -> shell, LAN guest comments, or local PWA assets
+    if viewer.is_lan && rest == "comments" {
+        let post_opt: Option<str> = if method == "POST" { .Some(body_str) } else { .None }
+        let ddir = viewer.data_dir.clone()
+        let .Some(json) = art_prev_handle_guest_comments(db, ddir, mut viewer.grants[g_idx], version, post_opt, now_ms) else {
+            return art_prev_http_404()
+        }
+        return art_prev_http_reply("application/json; charset=utf-8", "default-src 'none'; sandbox", "X-Frame-Options: DENY\r\n", host_str_bytes(json).view_of(), is_head)
+    }
+    if method == "POST" { return art_prev_http_404() }
+
+    let home = "/s/${viewer.grants[g_idx].shell}/"
+    if rest.is_empty() {
+        if viewer.is_lan {
+            let existing_tok = viewer.grants[g_idx].pages.get_view(version)
+            let next_pages: Map<i64, str> = Map.new()
+            if existing_tok is .Some(t) { next_pages.insert(version, t.to_owned()) }
+            viewer.grants[g_idx].pages = next_pages
+        }
+        let page_tok = match viewer.grants[g_idx].pages.get_view(version) {
+            .Some(t) => t.to_owned(),
+            .None => {
+                let fresh = match art_prev_new_token() { .Ok(t) => t, .Err(_) => return art_prev_http_404() }
+                viewer.grants[g_idx].pages.insert(version, fresh.clone())
+                fresh
+            },
+        }
+        let zh = art_prev_accepts_zh(accept_lang)
+        let (shell_html, shell_csp) = art_viewer_shell(
+            a.title,
+            version,
+            "${viewer.origin()}/p/$page_tok/$version/",
+            viewer.is_lan,
+            zh,
+        )
+        return art_prev_http_reply("text/html; charset=utf-8", shell_csp, "X-Frame-Options: DENY\r\n", host_str_bytes(shell_html).view_of(), is_head)
+    }
+
+    if viewer.is_lan { return art_prev_http_404() }
+    if rest == "app.webmanifest" {
+        let mf = art_pwa_manifest(a.title, home)
+        return art_prev_http_reply("application/manifest+json", "default-src 'none'; sandbox", "X-Frame-Options: DENY\r\n", host_str_bytes(mf).view_of(), is_head)
+    }
+    if rest == "app-sw.js" {
+        return art_prev_http_reply(
+            "text/javascript; charset=utf-8",
+            "default-src 'none'; connect-src 'self'",
+            "X-Frame-Options: DENY\r\nService-Worker-Allowed: $home\r\n",
+            host_str_bytes(ART_PWA_WORKER_JS).view_of(),
+            is_head,
+        )
+    }
+    if art_pwa_icon(rest) is .Some(png) {
+        return art_prev_http_reply("image/png", "default-src 'none'; sandbox", "X-Frame-Options: DENY\r\n", png.view_of(), is_head)
+    }
+    art_prev_http_404()
+}
+
+/// Accepts and serves one HTTP/1.1 request on a live `ArtSharingViewer` TCP socket.
+pub fn art_prev_serve_one(
+    db: SqliteDb,
+    mut viewer: ArtSharingViewer,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if viewer.listener_fd < 0 { return false }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let client_fd: i32 = -1
+    loop {
+        let lfd = std.os.from_raw(viewer.listener_fd)
+        let acc_res = try std.sys.Net.accept_nonblocking(lfd)
+        let _ = std.os.into_raw(move lfd)
+        match move acc_res {
+            .Ok(c) => {
+                client_fd = std.os.into_raw(move c)
+                break
+            },
+            .Err(_) => (),
+        }
+        if std.sys.Clock.now() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    if client_fd < 0 { return false }
+    let client = std.os.from_raw(client_fd)
+    defer std.sys.Net.close_quiet(move client)
+
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let read_dl = std.sys.Clock.now() + 2_000_000_000u64
+    let expected_total: Option<u64> = .None
+    let max_read = ART_PREV_MAX_HEADER_BYTES + ART_PREV_MAX_COMMENT_BODY_BYTES + 64u64
+    loop {
+        if rx.len() >= max_read { break }
+        if expected_total is .Some(et) && rx.len() >= et { break }
+        let n = match try std.sys.Net.recv_upto(client, mut rx, max_read - rx.len()) {
+            .Ok(c) => c,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if std.sys.Clock.now() >= read_dl { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            },
+            .Err(_) => break,
+        }
+        if n == 0u64 { break }
+        if expected_total.is_none() {
+            let v = rx.view_of()
+            let hend: Option<u64> = for i in 0..v.len {
+                if i + 4u64 <= v.len && v[i] == 13u8 && v[i + 1] == 10u8 && v[i + 2] == 13u8 && v[i + 3] == 10u8 {
+                    break .Some(i)
+                }
+            } else { .None }
+            if hend is .Some(he) {
+                let hb = std.bytes.Bytes.with_capacity(he)
+                for k in 0..he { hb.push_byte(v[k]) }
+                let hs = host_ascii_lower(hb.into_str_lossy())
+                let cl: u64 = if art_svg_find_substr(hs, "\r\ncontent-length:", 0u64) is .Some(ci) {
+                    let s = ci + 17u64
+                    let e = art_svg_find_substr(hs, "\r\n", s) ?? hs.len()
+                    let val = host_str_slice(hs, s, e).trim()
+                    try { std.num.parse_u64(val)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                } else {
+                    0u64
+                }
+                if cl > ART_PREV_MAX_COMMENT_BODY_BYTES {
+                    expected_total = .Some(he + 4u64 + ART_PREV_MAX_COMMENT_BODY_BYTES + 1u64)
+                    break
+                }
+                expected_total = .Some(he + 4u64 + cl)
+            }
+        }
+    }
+
+    let peer_bits = if viewer.is_lan {
+        art_prev_parse_ipv4_bits(viewer.host) ?? 0x0A00_0001u32
+    } else {
+        0x7F00_0001u32
+    }
+    let resp = art_prev_handle_http(db, mut viewer, rx.view_of(), peer_bits, now_ms)
+    match try std.sys.Net.send(client, resp.view_of()) { .Ok(_) | .Err(_) => () }
+    true
+}
+
+/// High-level manager owning both the isolated loopback viewer and the LAN viewer (`ArtifactSharing`).
+pub struct ArtSharingManager {
+    pub data_dir: str
+    pub local: Option<ArtSharingViewer>
+    pub lan: Option<ArtSharingViewer>
+}
+
+pub fn ArtSharingManager.new(data_dir: str) -> ArtSharingManager {
+    ArtSharingManager { data_dir: data_dir.clone(), local: .None, lan: .None }
+}
+
+pub fn art_sharing_open_browser(
+    db: SqliteDb,
+    mut mgr: ArtSharingManager,
+    artifact_id: str,
+    version_opt: Option<i64>,
+) -> Result<str, HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let a = match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(r)) if r.kind == "html" => r,
+        .Ok(_) => return .Err(.Err { message: "Preview unavailable", problem_code: .Some("not_found") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let ver = version_opt ?? a.current_version
+    match try art_dom_db_get_version(db, artifact_id, ver) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return .Err(.Err { message: "Preview unavailable", problem_code: .Some("not_found") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+
+    let viewer = match move mgr.local {
+        .Some(v) => move v,
+        .None => {
+            mgr.local = .None
+            match art_prev_resume_local(db, mgr.data_dir) {
+                .Ok(.Some(rv)) => move rv,
+                .Ok(.None) | .Err(_) => match art_prev_bind_viewer(ART_PREV_LOOPBACK, 0u16, mgr.data_dir, false) {
+                    .Ok(nv) => move nv,
+                    .Err((m, c)) => return .Err(.Err { message: m, problem_code: .Some(c) }),
+                },
+            }
+        },
+    }
+
+    let existing_shell: Option<str> = for i in 0..viewer.grants.len() {
+        if viewer.grants[i].id == artifact_id { break .Some(viewer.grants[i].shell.clone()) }
+    } else { .None }
+    let shell = match existing_shell {
+        .Some(s) => s,
+        .None => {
+            if viewer.grants.len() >= ART_PREV_LIMIT {
+                mgr.local = .Some(move viewer)
+                return .Err(.Err { message: "Preview unavailable", problem_code: .Some("not_found") })
+            }
+            let sh = match art_prev_new_token() {
+                .Ok(t) => t,
+                .Err((m, c)) => { mgr.local = .Some(move viewer); return .Err(.Err { message: m, problem_code: .Some(c) }) },
+            }
+            let ss = match art_prev_new_token() {
+                .Ok(t) => t,
+                .Err((m, c)) => { mgr.local = .Some(move viewer); return .Err(.Err { message: m, problem_code: .Some(c) }) },
+            }
+            viewer.grants.push(ArtShareGrant { id: artifact_id.clone(), shell: sh.clone(), session: ss, pages: Map.new(), writes: [] })
+            if art_prev_save_browser_json(viewer) is .Err(e) {
+                let _: Option<ArtShareGrant> = try { Option.Some(viewer.grants.pop()?) } catch { std.NotFound { .. } => .None }
+                mgr.local = .Some(move viewer)
+                return .Err(.Err { message: e, problem_code: .Some("io_error") })
+            }
+            sh
+        },
+    }
+    let q = match version_opt { .Some(v) => "?v=$v", .None => "" }
+    let url = "${viewer.origin()}/s/$shell/$q"
+    mgr.local = .Some(move viewer)
+    .Ok(url)
+}
+
+pub fn art_sharing_lan(
+    db: SqliteDb,
+    mut mgr: ArtSharingManager,
+    artifact_id: str,
+    action: str,
+    lan_ip_override: Option<str>,
+    lan_port_override: Option<u16>,
+) -> Result<Option<str>, HostApiCallResult> needs { SqliteFfi, std.sys.Net, std.sys.Process, std.sys.Random } {
+    if action != "status" && action != "start" && action != "stop" {
+        return .Err(.Err { message: "Unknown LAN action", problem_code: .Some("bad_args") })
+    }
+    if action == "stop" {
+        match move mgr.lan {
+            .Some(lv) => {
+                let next: Vec<ArtShareGrant> = []
+                for g in move lv.grants {
+                    if g.id != artifact_id { next.push(move g) }
+                }
+                lv.grants = next
+                if lv.grants.is_empty() {
+                    art_prev_viewer_close(mut lv)
+                    mgr.lan = .None
+                } else {
+                    mgr.lan = .Some(move lv)
+                }
+            },
+            .None => { mgr.lan = .None },
+        }
+        return .Ok(.None)
+    }
+    if action == "status" {
+        let out_url: Option<str> = .None
+        match move mgr.lan {
+            .Some(lv) => {
+                for i in 0..lv.grants.len() {
+                    if lv.grants[i].id == artifact_id {
+                        out_url = .Some("${lv.origin()}/s/${lv.grants[i].shell}/")
+                        break
+                    }
+                }
+                mgr.lan = .Some(move lv)
+            },
+            .None => { mgr.lan = .None },
+        }
+        return .Ok(out_url)
+    }
+    // action == "start"
+    match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(r)) if r.kind == "html" => (),
+        .Ok(_) => return .Err(.Err { message: "Preview unavailable", problem_code: .Some("not_found") }),
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let lv = match move mgr.lan {
+        .Some(v) => move v,
+        .None => {
+            mgr.lan = .None
+            let ip_opt: Option<str> = match lan_ip_override {
+                .Some(ip) if !ip.is_empty() => .Some(ip.clone()),
+                _ => art_prev_pick_lan_ipv4(),
+            }
+            let .Some(ip) = ip_opt else {
+                return .Err(.Err { message: "No private IPv4 interface is available", problem_code: .Some("lan_unavailable") })
+            }
+            let port = lan_port_override ?? 0u16
+            match art_prev_bind_viewer(ip, port, mgr.data_dir, true) {
+                .Ok(nv) => move nv,
+                .Err((m, c)) => return .Err(.Err { message: m, problem_code: .Some(c) }),
+            }
+        },
+    }
+    let existing: Option<str> = for i in 0..lv.grants.len() {
+        if lv.grants[i].id == artifact_id { break .Some(lv.grants[i].shell.clone()) }
+    } else { .None }
+    let shell = match existing {
+        .Some(s) => s,
+        .None => {
+            if lv.grants.len() >= ART_PREV_LIMIT {
+                mgr.lan = .Some(move lv)
+                return .Err(.Err { message: "Preview unavailable", problem_code: .Some("not_found") })
+            }
+            let sh = match art_prev_new_token() {
+                .Ok(t) => t,
+                .Err((m, c)) => { mgr.lan = .Some(move lv); return .Err(.Err { message: m, problem_code: .Some(c) }) },
+            }
+            let ss = match art_prev_new_token() {
+                .Ok(t) => t,
+                .Err((m, c)) => { mgr.lan = .Some(move lv); return .Err(.Err { message: m, problem_code: .Some(c) }) },
+            }
+            lv.grants.push(ArtShareGrant { id: artifact_id.clone(), shell: sh.clone(), session: ss, pages: Map.new(), writes: [] })
+            sh
+        },
+    }
+    let url = "${lv.origin()}/s/$shell/"
+    mgr.lan = .Some(move lv)
+    .Ok(.Some(url))
+}
+
+pub fn art_sharing_close(mut mgr: ArtSharingManager) needs { std.sys.Net } {
+    match move mgr.local {
+        .Some(lv) => {
+            art_prev_viewer_close(mut lv)
+            mgr.local = .None
+        },
+        .None => { mgr.local = .None },
+    }
+    match move mgr.lan {
+        .Some(nv) => {
+            art_prev_viewer_close(mut nv)
+            mgr.lan = .None
+        },
+        .None => { mgr.lan = .None },
+    }
+}

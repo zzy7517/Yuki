@@ -1,0 +1,999 @@
+namespace yuki_server
+
+// ============================================================================
+// Mega-Wave Track 13 (`w3c-4-artifacts`) Revert-Fails Test Suite
+// Covers M-089, M-090, M-091, M-092, M-093 in isolated TempDirs (zero ~/.yuki).
+// ============================================================================
+
+priv fn w3c4_http_exchange(port: u16, req_str: str) -> std.bytes.Bytes needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) {
+        .Ok(f) => move f,
+        .Err(_) => return std.bytes.Bytes.new(),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let tx = host_str_bytes(req_str)
+    match try std.sys.Net.send(fd, tx.view_of()) { .Ok(_) | .Err(_) => () }
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        let n = match try std.sys.Net.recv_upto(fd, mut rx, 8192u64) {
+            .Ok(c) => c,
+            .Err(_) => break,
+        }
+        if n == 0u64 { break }
+    }
+    move rx
+}
+
+priv fn w3c4_extract_first_match(haystack: str, prefix: str, delim: u8) -> Option<str> {
+    let .Some(s) = art_svg_find_substr(haystack, prefix, 0u64) else { return .None }
+    let start = s + prefix.len()
+    let .Some(e) = host_str_find_byte(haystack, delim, start) else { return .None }
+    .Some(host_str_slice(haystack, start, e))
+}
+
+priv fn w3c4_http_body_bytes(raw: [u8]) -> [u8] {
+    for i in 0..raw.len {
+        if i + 4u64 <= raw.len && raw[i] == 13u8 && raw[i + 1] == 10u8 && raw[i + 2] == 13u8 && raw[i + 3] == 10u8 {
+            return raw[(i + 4u64)..raw.len]
+        }
+    }
+    raw[0..0]
+}
+
+priv fn w3c4_make_minimal_png_b64() -> str {
+    // Real valid 1x1 PNG (matches 8-byte PNG signature + IHDR + IDAT + IEND)
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+}
+
+priv fn w3c4_mcp_unwrap(res_opt: Option<HostMcpToolCallResult>) -> (bool, str) {
+    let .Some(r) = res_opt else { return (true, "") }
+    let b = host_str_bytes(r.content_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let txt = match try cur.next_doc() {
+        .Ok(.Some(arr)) => {
+            let a = arr
+            match acp_json_next_elem(mut a) {
+                .Some(el) => acp_json_opt_str(el, "text") ?? r.content_json.clone(),
+                .None => r.content_json.clone(),
+            }
+        },
+        _ => r.content_json.clone(),
+    }
+    (r.is_error, txt)
+}
+
+// ----------------------------------------------------------------------------
+// M-089: Real Loopback & Private-IPv4 LAN Preview Servers, Shell CSP + i18n,
+// PWA Manifest/SW/PNG Icons, `.browser.json` Resume & EADDRINUSE Rotation,
+// Bridge Interface Filtering, Host/Origin/Proxy Guards, LAN Guest Comments
+// ----------------------------------------------------------------------------
+
+test "w3c4 M-089: bridge-interface filtering skips docker/veth/br/bridge and picks private IPv4" {
+    let candidates: Vec<(str, str)> = [
+        ("lo", "127.0.0.1"),
+        ("docker0", "172.17.0.1"),
+        ("br-0123456789ab", "172.18.0.1"),
+        ("veth9a8b7c", "10.0.0.2"),
+        ("bridge100", "192.168.64.1"),
+        ("virbr0", "192.168.122.1"),
+        ("cni0", "10.244.0.1"),
+        ("tailscale0", "100.64.0.5"),
+        ("eth1", "8.8.8.8"),
+        ("eth2", "169.254.1.10"),
+        ("eth0", "192.168.1.42"),
+        ("wlan0", "10.0.0.9"),
+    ]
+    let picked = art_prev_pick_lan_ipv4_from(candidates)
+    assert picked == .Some("192.168.1.42")
+    assert art_prev_is_bridge_iface("docker0")
+    assert art_prev_is_bridge_iface("br-deadbeef1234")
+    assert art_prev_is_bridge_iface("veth1234")
+    assert art_prev_is_bridge_iface("bridge100")
+    assert !art_prev_is_bridge_iface("eth0")
+    assert !art_prev_is_bridge_iface("en0")
+    assert !art_prev_is_bridge_iface("br-short")
+    let only_bridges: Vec<(str, str)> = [
+        ("docker0", "172.17.0.1"),
+        ("veth1", "10.1.2.3"),
+    ]
+    assert art_prev_pick_lan_ipv4_from(only_bridges).is_none()
+}
+
+test "w3c4 M-089: real loopback viewer serves /s shell, /p page, PWA icons, security rejections, and .browser.json resume + EADDRINUSE token rotation" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c4-m089")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let created = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Live Preview\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html><title>Live</title><script src=\\\"_libs/react.js\\\"></script><script src=\\\"app.tsx\\\"></script><main>Hello Loopback</main>\",\"files\":[{\"path\":\"app.tsx\",\"content\":\"const n: number = 1; export default function App() { return <div>{n}</div>; }\"}]}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: cjson, .. }) = created else { assert false; return }
+        let aid = std.json.Value.parse(cjson)?.get("artifact")?.get("id")?.as_str() ?? ""
+        assert !aid.is_empty()
+
+        let mgr = ArtSharingManager.new(tmp.path())
+        let .Ok(url) = art_sharing_open_browser(db, mut mgr, aid, .None) else { assert false; return }
+        assert url.starts_with("http://127.0.0.1:")
+        let .Some(shell_tok) = w3c4_extract_first_match(url, "/s/", '/') else { assert false; return }
+        assert art_dom_is_hex_len(shell_tok, 48u64)
+
+        let .Some(lv) = move mgr.local else { assert false; return }
+        mgr.local = .None
+        let port = lv.port
+        assert port > 0u16
+
+        // 1. GET /s/<48hex>/ (English + Chinese i18n, nonce CSP, X-Frame-Options: DENY)
+        let shell_en = ""
+        scope {
+            let cli = fork {
+                w3c4_http_exchange(port, "GET /s/$shell_tok/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAccept-Language: en-US\r\nConnection: close\r\n\r\n").into_str_lossy()
+            }
+            assert art_prev_serve_one(db, mut lv, 2000u64, 1001i64)
+            shell_en = cli.join_ok()
+        }
+        assert shell_en.starts_with("HTTP/1.1 200 OK")
+        assert art_dom_str_contains_ci(shell_en, "Content-Security-Policy:")
+        assert art_dom_str_contains_ci(shell_en, "script-src 'nonce-")
+        assert art_dom_str_contains_ci(shell_en, "X-Frame-Options: DENY")
+        assert art_dom_str_contains_ci(shell_en, "Read-only preview")
+        assert art_dom_str_contains_ci(shell_en, "app.webmanifest")
+
+        let .Some(page_tok) = w3c4_extract_first_match(shell_en, "/p/", '/') else { assert false; return }
+        assert art_dom_is_hex_len(page_tok, 48u64)
+
+        let shell_zh = ""
+        scope {
+            let cli = fork {
+                w3c4_http_exchange(port, "GET /s/$shell_tok/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAccept-Language: zh-CN,zh;q=0.9\r\nConnection: close\r\n\r\n").into_str_lossy()
+            }
+            assert art_prev_serve_one(db, mut lv, 2000u64, 1002i64)
+            shell_zh = cli.join_ok()
+        }
+        assert art_dom_str_contains_ci(shell_zh, "只读预览")
+
+        // 2. GET /p/<48hex>/1/ serves sandboxed read-only HTML + compiled /p/<48hex>/1/app.tsx!
+        let page_resp = ""
+        scope {
+            let cli = fork {
+                w3c4_http_exchange(port, "GET /p/$page_tok/1/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n").into_str_lossy()
+            }
+            assert art_prev_serve_one(db, mut lv, 2000u64, 1003i64)
+            page_resp = cli.join_ok()
+        }
+        assert page_resp.starts_with("HTTP/1.1 200 OK")
+        assert art_dom_str_contains_ci(page_resp, "sandbox allow-scripts")
+        assert art_dom_str_contains_ci(page_resp, "Hello Loopback")
+
+        let tsx_resp = ""
+        scope {
+            let cli = fork {
+                w3c4_http_exchange(port, "GET /p/$page_tok/1/app.tsx HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n").into_str_lossy()
+            }
+            assert art_prev_serve_one(db, mut lv, 2000u64, 1004i64)
+            tsx_resp = cli.join_ok()
+        }
+        assert tsx_resp.starts_with("HTTP/1.1 200 OK")
+        assert art_dom_str_contains_ci(tsx_resp, "text/javascript")
+        assert art_dom_str_contains_ci(tsx_resp, "React.createElement")
+
+        // 3. PWA manifest, SW, and real PNG icons (192x192 & 512x512)
+        let mf_resp = ""
+        scope {
+            let cli = fork {
+                w3c4_http_exchange(port, "GET /s/$shell_tok/app.webmanifest HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n").into_str_lossy()
+            }
+            assert art_prev_serve_one(db, mut lv, 2000u64, 1005i64)
+            mf_resp = cli.join_ok()
+        }
+        assert mf_resp.starts_with("HTTP/1.1 200 OK")
+        assert art_dom_str_contains_ci(mf_resp, "application/manifest+json")
+        assert art_dom_str_contains_ci(mf_resp, "icon-192.png")
+
+        let sw_resp = ""
+        scope {
+            let cli = fork {
+                w3c4_http_exchange(port, "GET /s/$shell_tok/app-sw.js HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n").into_str_lossy()
+            }
+            assert art_prev_serve_one(db, mut lv, 2000u64, 1006i64)
+            sw_resp = cli.join_ok()
+        }
+        assert sw_resp.starts_with("HTTP/1.1 200 OK")
+        assert art_dom_str_contains_ci(sw_resp, "Service-Worker-Allowed: /s/$shell_tok/")
+
+        let icon_raw = std.bytes.Bytes.new()
+        scope {
+            let cli = fork {
+                w3c4_http_exchange(port, "GET /s/$shell_tok/icon-192.png HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            }
+            assert art_prev_serve_one(db, mut lv, 2000u64, 1007i64)
+            icon_raw = cli.join_ok()
+        }
+        let png_body = w3c4_http_body_bytes(icon_raw.view_of())
+        assert png_body.len > 64u64
+        // Valid 8-byte PNG signature + IHDR chunk!
+        assert png_body[0] == 137u8 && png_body[1] == 80u8 && png_body[2] == 78u8 && png_body[3] == 71u8
+        assert png_body[12] == 'I' && png_body[13] == 'H' && png_body[14] == 'D' && png_body[15] == 'R'
+        // Width == 192 (0x000000C0)
+        assert png_body[18] == 0u8 && png_body[19] == 192u8
+
+        // 4. Security guards (fail-closed 404 per lan.ts): proxy header, mismatched Host, bad Origin, non-loopback peer
+        let bad_xff = art_prev_handle_http(db, mut lv, host_str_bytes("GET /s/$shell_tok/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n").view_of(), 0x7F00_0001u32, 1008i64).into_str_lossy()
+        assert bad_xff.starts_with("HTTP/1.1 404")
+        let bad_host = art_prev_handle_http(db, mut lv, host_str_bytes("GET /s/$shell_tok/ HTTP/1.1\r\nHost: evil.example:$port\r\n\r\n").view_of(), 0x7F00_0001u32, 1008i64).into_str_lossy()
+        assert bad_host.starts_with("HTTP/1.1 404")
+        let bad_origin = art_prev_handle_http(db, mut lv, host_str_bytes("GET /s/$shell_tok/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://evil.example\r\n\r\n").view_of(), 0x7F00_0001u32, 1008i64).into_str_lossy()
+        assert bad_origin.starts_with("HTTP/1.1 404")
+        let bad_peer = art_prev_handle_http(db, mut lv, host_str_bytes("GET /s/$shell_tok/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n").view_of(), 0x0A00_0005u32, 1008i64).into_str_lossy()
+        assert bad_peer.starts_with("HTTP/1.1 404")
+        let bad_trav = art_prev_handle_http(db, mut lv, host_str_bytes("GET /p/$page_tok/1/../../yuki.sqlite HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n").view_of(), 0x7F00_0001u32, 1008i64).into_str_lossy()
+        assert bad_trav.starts_with("HTTP/1.1 404")
+
+        // 5. `.browser.json` resume: close & resume on SAME free port keeps SAME shell token!
+        art_prev_viewer_close(mut lv)
+        let resumed1 = art_prev_resume_local(db, tmp.path())
+        let .Ok(.Some(rv1)) = move resumed1 else { assert false; return }
+        assert rv1.port == port
+        assert rv1.grants.len() == 1u64 && rv1.grants[0].shell == shell_tok
+        art_prev_viewer_close(mut rv1)
+
+        // 6. `.browser.json` EADDRINUSE: occupy saved port with another listener -> MUST rotate shell token!
+        let blocker = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move blocker)
+        let resumed2 = art_prev_resume_local(db, tmp.path())
+        let .Ok(.Some(rv2)) = move resumed2 else { assert false; return }
+        assert rv2.port != port
+        assert rv2.grants.len() == 1u64 && rv2.grants[0].shell != shell_tok
+        assert art_dom_is_hex_len(rv2.grants[0].shell, 48u64)
+        art_prev_viewer_close(mut rv2)
+    }
+}
+
+test "w3c4 M-089: LAN guest comments isolate from owner comments, store in visitors.json, and enforce 30/min limit" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c4-lan-cmt")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let created = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"LAN Doc\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html><p>LAN</p>\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: cjson, .. }) = created else { assert false; return }
+        let aid = std.json.Value.parse(cjson)?.get("artifact")?.get("id")?.as_str() ?? ""
+
+        // Add an OWNER comment (must NEVER leak to LAN guests!)
+        let _ = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "comments",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"add\":{\"anchor\":{\"selector\":\"p\",\"tag\":\"p\",\"excerpt\":\"LAN\",\"x\":0.1,\"y\":0.2},\"body\":\"OWNER SECRET NOTE\"}}",
+            caller, 1001i64,
+        )
+
+        let lan_viewer = ArtSharingViewer {
+            listener_fd: -1,
+            host: "192.168.1.50",
+            port: 44123u16,
+            data_dir: tmp.path().clone(),
+            is_lan: true,
+            grants: [ArtShareGrant {
+                id: aid.clone(),
+                shell: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                session: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                pages: Map.new(),
+                writes: [],
+            }],
+            script_cache: ArtScriptCache.new(),
+        }
+
+        // GET comments returns empty array (owner secret NEVER leaked!)
+        let get0 = art_prev_handle_http(
+            db, mut lan_viewer,
+            host_str_bytes("GET /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\n\r\n").view_of(),
+            0xC0A8_0105u32, 2000i64,
+        ).into_str_lossy()
+        assert get0.starts_with("HTTP/1.1 200 OK")
+        assert !art_dom_str_contains_ci(get0, "OWNER SECRET NOTE")
+        assert art_dom_str_contains_ci(get0, "[]")
+
+        // POST without Origin or with Sec-Fetch-Site: cross-site MUST be rejected (404)!
+        let body1 = "{\"body\":\"Guest hello 1\",\"version\":1}"
+        let no_orig = art_prev_handle_http(
+            db, mut lan_viewer,
+            host_str_bytes("POST /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\nContent-Type: application/json\r\nContent-Length: ${body1.len()}\r\n\r\n$body1").view_of(),
+            0xC0A8_0105u32, 2001i64,
+        ).into_str_lossy()
+        assert no_orig.starts_with("HTTP/1.1 404")
+        let bad_sfs = art_prev_handle_http(
+            db, mut lan_viewer,
+            host_str_bytes("POST /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\nOrigin: http://192.168.1.50:44123\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: ${body1.len()}\r\n\r\n$body1").view_of(),
+            0xC0A8_0105u32, 2001i64,
+        ).into_str_lossy()
+        assert bad_sfs.starts_with("HTTP/1.1 404")
+
+        // POST guest comment with matching Origin writes to `<id>/visitors.json` and returns newest-first
+        let post1 = art_prev_handle_http(
+            db, mut lan_viewer,
+            host_str_bytes("POST /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\nOrigin: http://192.168.1.50:44123\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: ${body1.len()}\r\n\r\n$body1").view_of(),
+            0xC0A8_0105u32, 2001i64,
+        ).into_str_lossy()
+        assert post1.starts_with("HTTP/1.1 200 OK")
+        assert art_dom_str_contains_ci(post1, "Guest hello 1")
+        assert !art_dom_str_contains_ci(post1, "OWNER SECRET NOTE")
+        let vis_path = std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), aid), "visitors.json")
+        assert (try std.sys.Fs.lstat(vis_path)).is_ok()
+
+        // Non-private peer rejected on LAN viewer (fail-closed 404)
+        let pub_peer = art_prev_handle_http(
+            db, mut lan_viewer,
+            host_str_bytes("GET /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\n\r\n").view_of(),
+            0x0808_0808u32, 2002i64,
+        ).into_str_lossy()
+        assert pub_peer.starts_with("HTTP/1.1 404")
+
+        // 30/min write rate limit: 29 more succeed, 31st returns 404 (denied)
+        for i in 0u64..29u64 {
+            let b = "{\"body\":\"msg $i\",\"version\":1}"
+            let r = art_prev_handle_http(
+                db, mut lan_viewer,
+                host_str_bytes("POST /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\nOrigin: http://192.168.1.50:44123\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\n\r\n$b").view_of(),
+                0xC0A8_0105u32, 2010i64 + i.to_i64(),
+            ).into_str_lossy()
+            assert r.starts_with("HTTP/1.1 200 OK")
+        }
+        let b31 = "{\"body\":\"overflow\",\"version\":1}"
+        let r31 = art_prev_handle_http(
+            db, mut lan_viewer,
+            host_str_bytes("POST /s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/comments HTTP/1.1\r\nHost: 192.168.1.50:44123\r\nOrigin: http://192.168.1.50:44123\r\nContent-Type: application/json\r\nContent-Length: ${b31.len()}\r\n\r\n$b31").view_of(),
+            0xC0A8_0105u32, 2050i64,
+        ).into_str_lossy()
+        assert r31.starts_with("HTTP/1.1 404")
+    }
+}
+
+// ----------------------------------------------------------------------------
+// M-090: 8 Real HTML Templates, 24 Offline `_libs/*`, JSX/TSX/TS Compiler
+// ----------------------------------------------------------------------------
+
+test "w3c4 M-090: all 8 real HTML templates load with single-pass substitution and safe JS/HTML escaping" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c4-m090-tpl")?
+        defer tmp.close_quiet()
+        let types: Vec<str> = ["docs", "slides", "motion", "design", "sheets", "data", "whiteboard", "3d"]
+        let tricky_title = "My {{DESC}} </script><b>App</b>"
+        for i in 0..types.len() {
+            let t = types[i]
+            let res = art_load_template(t, .Some(tricky_title.clone()), tmp.path())
+            let .Ok((title, html, caps_json)) = res else { assert false; return }
+            assert title == tricky_title
+            assert html.len() > 200u64
+            // Single-pass guarantee: `{{DESC}}` inside title must NOT be expanded to description!
+            assert art_dom_str_contains_ci(html, "My {{DESC}} &lt;/script&gt;&lt;b&gt;App&lt;/b&gt;")
+            // No raw `</script>` breakouts from `{{TITLE_JS}}`
+            assert !art_dom_str_contains_ci(html, "\"My {{DESC}} </script>")
+            if t == "3d" {
+                assert caps_json == "[]"
+            } else {
+                assert art_dom_str_contains_ci(caps_json, "\"db\"")
+            }
+        }
+    }
+}
+
+test "w3c4 M-090: offline _libs/* serves all 24 assets with gzip inflate, fonts.css base64 inlining, marked_safe, jsx_runner, twind.install" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c4-m090-libs")?
+        defer tmp.close_quiet()
+
+        // 1. Gzipped JS inflated (`react.js`)
+        let .Some((react_b, react_ct)) = domain_artifacts_load_lib_http("react.js", tmp.path()) else { assert false; return }
+        assert react_ct == "text/javascript; charset=utf-8"
+        assert react_b.len() > 5000u64
+
+        // 2. `fonts.css` inlines base64 woff2 data URIs
+        let .Some((fonts_b, fonts_ct)) = domain_artifacts_load_lib_http("fonts.css", tmp.path()) else { assert false; return }
+        assert fonts_ct == "text/css; charset=utf-8"
+        let fonts_css = fonts_b.into_str_lossy()
+        assert art_dom_str_contains_ci(fonts_css, "data:font/woff2;base64,")
+        assert !art_dom_str_contains_ci(fonts_css, "/artifacts/_libs/inter.woff2")
+
+        // 3. `marked.js`, `jsx.js`, `tailwind.js` append runtime shims
+        let .Some((marked_b, _)) = domain_artifacts_load_lib_http("marked.js", tmp.path()) else { assert false; return }
+        assert marked_b.len() > 10000u64
+
+        let .Some((jsx_b, _)) = domain_artifacts_load_lib_http("jsx.js", tmp.path()) else { assert false; return }
+        assert jsx_b.len() > 50000u64
+
+        let .Some((tw_b, _)) = domain_artifacts_load_lib_http("tailwind.js", tmp.path()) else { assert false; return }
+        assert art_dom_str_contains_ci(tw_b.into_str_lossy(), "twind.install()")
+
+        // 4. Unknown library rejected
+        assert domain_artifacts_load_lib_http("evil.js", tmp.path()).is_none()
+        assert !art_is_library_name("../etc/passwd")
+    }
+}
+
+test "w3c4 M-090: JSX/TSX/TS compiler strips types, compiles JSX, bundles companion modules, caches LRU, and wraps components" {
+    let cache = ArtScriptCache.new()
+    let tsx_src = "import { helper } from './util.ts';\ninterface Props { name: string }\nexport default function App(p: Props): JSX.Element { return <div className=\"hi\">{helper(p.name)}</div>; }\n"
+    let comp_files: Vec<(str, str)> = [("util.ts", "export function helper(x: string): string { return x.toUpperCase(); }")]
+    let .Ok(out1) = art_compile_script("App.tsx", tsx_src, comp_files, mut cache) else { assert false; return }
+    assert art_dom_str_contains_ci(out1, "React.createElement(\"div\"")
+    assert art_dom_str_contains_ci(out1, "__yukiArtifactApp")
+    assert art_dom_str_contains_ci(out1, "util.ts")
+    assert !art_dom_str_contains_ci(out1, "interface Props")
+    assert cache.order.len() == 1u64
+
+    // Second compile hits LRU cache without growing entries
+    let .Ok(out2) = art_compile_script("App.tsx", tsx_src, comp_files, mut cache) else { assert false; return }
+    assert out1 == out2
+    assert cache.order.len() == 1u64
+
+    // Wrapper HTML & wrappedComponentPath roundtrip + library auto-detection
+    let wrapped = art_wrap_component("App.tsx", .Some("import { LineChart } from 'recharts'; export default function App() { return <div/>; }"), [])
+    assert art_dom_str_contains_ci(wrapped, "_libs/recharts.js")
+    assert art_dom_str_contains_ci(wrapped, "_libs/jsx.js")
+    assert art_wrapped_component_path(wrapped) == .Some("App.tsx")
+}
+
+// ----------------------------------------------------------------------------
+// M-091: 5 Artifact MCP Tools on HostMcpServer, Role/Citation ACL,
+// applyEdits, source_path + Git Provenance, Binary Read, verifyArtifactHtml
+// ----------------------------------------------------------------------------
+
+test "w3c4 M-091: 5 artifact MCP tools register on HostMcpServer, enforce role/citation ACL, applyEdits, source_path, verify, and data" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c4-m091")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        // 1. Verify all 5 tools register on HostMcpServer & appear in JSON-RPC tools/list
+        let srv = HostMcpServer.new("yuki", .Yuki, .Some(ART_MCP_TOOLS_INSTRUCTIONS), "test-session")?
+        domain_artifacts_register_mcp_tools(mut srv)?
+        let tool_names = srv.visible_tool_names()
+        assert host_vec_contains_str(tool_names, "write_artifact")
+        assert host_vec_contains_str(tool_names, "read_artifact")
+        assert host_vec_contains_str(tool_names, "list_artifacts")
+        assert host_vec_contains_str(tool_names, "check_artifact")
+        assert host_vec_contains_str(tool_names, "artifact_data")
+
+        // Seed machine, project, archived project, tasks, and conversations
+        db.exec("INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 1);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES ('p-act', 'primary', 'Active', 'project', 0, 1, 1);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES ('p-arc', 'primary', 'Archived', 'project', 1, 1, 1);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES ('p-home', 'primary', 'Home', 'agent_home', 0, 1, 1);")?
+        db.exec("INSERT INTO task (id, project_id, number, title, description, status, workspace_mode, created_at, updated_at) VALUES ('t-1', 'p-act', 1, 'Task 1', '', 'in_progress', 'local', 1, 1);")?
+        db.exec("INSERT INTO task (id, project_id, number, title, description, status, workspace_mode, created_at, updated_at) VALUES ('t-2', 'p-act', 2, 'Task 2', '', 'done', 'local', 1, 1);")?
+        db.exec("INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES ('c-1', 'p-act', 'group', 'Conv 1', 'project', 1, 1);")?
+        db.exec("INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES ('c-2', 'p-home', 'group', 'Conv 2', 'free', 1, 1);")?
+
+        // Create workspace file for `source_path`
+        let ws = std.path.join(tmp.path(), "ws")
+        std.sys.Fs.create_dir_mode(ws, HOST_DIR_MODE)?
+        std.sys.Fs.write_atomic(std.path.join(ws, "report.md"), host_str_bytes("# Workspace Report\nLine 2\n").view_of())?
+
+        let worker_ctx = ArtMcpContext {
+            role: "worker",
+            agent_id: "ag-worker-1",
+            project_id: .Some("p-act"),
+            task_id: .Some("t-1"),
+            conversation_id: .Some("c-1"),
+            reply_message_id: .None,
+            run_id: .None,
+            workspace_root: .Some(ws.clone()),
+            workspace_machine_id: .Some("primary"),
+            agent_machine_id: "primary",
+            primary_machine_id: "primary",
+        }
+
+        // 2. `write_artifact` inline HTML with bugs for `check_artifact`
+        let (w_err, w_text) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "write_artifact",
+            "{\"title\":\"Dashboard\",\"kind\":\"html\",\"content\":\"<!doctype html><div><script src=\\\"_libs/no-such.js\\\"></script><script src=\\\"missing.js\\\"></script><img src=\\\"_blob/00000000000000000000000000000000\\\"><a href=\\\"https://evil.example/x\\\">x</a><script>claude.use('assets')</script><script type=\\\"application/json\\\">{bad}</script>\",\"capabilities\":[\"db\"]}",
+            1000i64,
+        ))
+        assert !w_err
+        assert art_dom_str_contains_ci(w_text, "art-")
+        let .Some(aid_s) = art_svg_find_substr(w_text, "art-", 0u64) else { assert false; return }
+        let aid_e = aid_s
+        while aid_e < w_text.len() && (w_text.byte(aid_e) != ' ' && w_text.byte(aid_e) != '\n' && w_text.byte(aid_e) != ')') { aid_e += 1 }
+        let aid = host_str_slice(w_text, aid_s, aid_e)
+
+        // 3. `check_artifact` (verify) catches all 7 static issue classes!
+        let (chk_err, chk_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "check_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(aid)},\"action\":\"verify\"}",
+            1001i64,
+        ))
+        assert !chk_err
+        assert art_dom_str_contains_ci(chk_txt, "missing_library")
+        assert art_dom_str_contains_ci(chk_txt, "missing_file")
+        assert art_dom_str_contains_ci(chk_txt, "missing_asset")
+        assert art_dom_str_contains_ci(chk_txt, "external_url")
+        assert art_dom_str_contains_ci(chk_txt, "undeclared_capability")
+        assert art_dom_str_contains_ci(chk_txt, "invalid_json_script")
+        assert art_dom_str_contains_ci(chk_txt, "unbalanced_tag")
+        assert art_dom_str_contains_ci(chk_txt, "\"ok\":false")
+
+        // 4. `write_artifact` with `edits` (`applyEdits`) fixes HTML -> v2!
+        let (edit_err, edit_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "write_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(aid)},\"expected_version\":1,\"edits\":[{\"old_str\":\"<script src=\\\"_libs/no-such.js\\\"></script>\",\"new_str\":\"<script src=\\\"_libs/react.js\\\"></script>\"}]}",
+            1002i64,
+        ))
+        assert !edit_err
+        assert art_dom_str_contains_ci(edit_txt, "v2")
+
+        // 5. `write_artifact` with `source_path` reads workspace file & blocks traversal
+        let (sp_ok_err, _) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "write_artifact",
+            "{\"title\":\"From WS\",\"kind\":\"markdown\",\"source_path\":\"report.md\"}",
+            1003i64,
+        ))
+        assert !sp_ok_err
+        let (sp_bad_err, _) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "write_artifact",
+            "{\"title\":\"Escape\",\"kind\":\"markdown\",\"source_path\":\"../yuki.sqlite\"}",
+            1004i64,
+        ))
+        assert sp_bad_err
+
+        // 6. `read_artifact` content framing + `list_artifacts` + `artifact_data`
+        let (rd_err, rd_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "read_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(aid)},\"detail\":\"content\",\"start_line\":1,\"max_lines\":10}",
+            1005i64,
+        ))
+        assert !rd_err
+        assert art_dom_str_contains_ci(rd_txt, "[layer: artifact_content")
+        assert art_dom_str_contains_ci(rd_txt, "_libs/react.js")
+
+        let (ls_err, ls_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "list_artifacts",
+            "{\"scope\":\"current\"}",
+            1006i64,
+        ))
+        assert !ls_err
+        assert art_dom_str_contains_ci(ls_txt, aid)
+
+        let (dd_err, _) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "artifact_data",
+            "{\"artifact_id\":${std.json.encode<str>(aid)},\"action\":\"set\",\"path\":\"items/i1\",\"data\":{\"v\":42}}",
+            1007i64,
+        ))
+        assert !dd_err
+        let (ddg_err, ddg_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "artifact_data",
+            "{\"artifact_id\":${std.json.encode<str>(aid)},\"action\":\"get\",\"path\":\"items/i1\"}",
+            1008i64,
+        ))
+        assert !ddg_err && art_dom_str_contains_ci(ddg_txt, "42")
+
+        // 7. Role & citation ACL: reviewer cannot overwrite worker's artifact; unrelated chat denied unless cited!
+        let reviewer_ctx = ArtMcpContext {
+            role: "reviewer",
+            agent_id: "ag-rev-1",
+            project_id: .Some("p-act"),
+            task_id: .Some("t-1"),
+            conversation_id: .Some("c-1"),
+            reply_message_id: .None,
+            run_id: .None,
+            workspace_root: .None,
+            workspace_machine_id: .None,
+            agent_machine_id: "primary",
+            primary_machine_id: "primary",
+        }
+        let (rev_err, _) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), reviewer_ctx, "write_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(aid)},\"content\":\"<!doctype html>hijack\"}",
+            1009i64,
+        ))
+        assert rev_err
+
+        let other_chat = ArtMcpContext {
+            role: "chat",
+            agent_id: "ag-chat-2",
+            project_id: .None,
+            task_id: .None,
+            conversation_id: .Some("c-2"),
+            reply_message_id: .None,
+            run_id: .None,
+            workspace_root: .None,
+            workspace_machine_id: .None,
+            agent_machine_id: "primary",
+            primary_machine_id: "primary",
+        }
+        let (denied_err, _) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), other_chat, "read_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(aid)}}",
+            1010i64,
+        ))
+        assert denied_err
+        // Cite `aid` in conversation `c-2` -> now readable!
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, data, created_at, updated_at) VALUES ('m-cite', 'c-2', 1, 'message', 'user', 'check this', 'done', '{\"artifacts\":[{\"artifactId\":\"$aid\"}]}', 1011, 1011);")?
+        let (granted_err, _) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), other_chat, "read_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(aid)}}",
+            1012i64,
+        ))
+        assert !granted_err
+
+        // 8. Archived project artifact is denied even to worker & global_leader!
+        let (arc_id, _, _, _) = match art_dom_write(
+            db, tmp.path(),
+            ArtDomWriteSpec {
+                artifact_id: .None, expected_version: .None, title: .Some("Archived Secret"),
+                kind: .Some("markdown"), filename: .Some("sec.md"), content_type: .None,
+                bytes: host_str_bytes("secret"), has_entry_bytes: true, files: [], summary: "",
+                project_id: .Some("p-arc"), task_id: .None, conversation_id: .None, message_id: .None,
+                copy_companions_from: .None,
+            },
+            1013i64,
+        ) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let (arc_denied, _) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "read_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(arc_id.id)}}",
+            1014i64,
+        ))
+        assert arc_denied
+
+        // 9. Binary image artifact materializes to `<data_dir>/tmp/artifact-reads/...` on `read_artifact`!
+        let png_b = host_base64_decode(w3c4_make_minimal_png_b64())?
+        std.sys.Fs.write_atomic(std.path.join(ws, "pic.png"), png_b.view_of())?
+        let (img_err, img_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "write_artifact",
+            "{\"title\":\"Pic\",\"kind\":\"image\",\"source_path\":\"pic.png\"}",
+            1015i64,
+        ))
+        assert !img_err
+        let .Some(img_s) = art_svg_find_substr(img_txt, "art-", 0u64) else { assert false; return }
+        let img_e = img_s
+        while img_e < img_txt.len() && img_txt.byte(img_e) != ' ' && img_txt.byte(img_e) != '\n' && img_txt.byte(img_e) != ')' { img_e += 1 }
+        let img_id = host_str_slice(img_txt, img_s, img_e)
+        let (rd_img_err, rd_img_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), worker_ctx, "read_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(img_id)},\"detail\":\"content\"}",
+            1016i64,
+        ))
+        assert !rd_img_err && art_dom_str_contains_ci(rd_img_txt, "artifact-reads")
+    }
+}
+
+// ----------------------------------------------------------------------------
+// M-092: `artifacts.versions`, Remote SSH Fail-Closed, `<id>/state.json` &
+// `<id>/data.db` Dual-Read Compat, Hard-Link `st.nlink >= 2`, Full Runtime,
+// 22-Type MIME + Magic Header + XML SVG Sanitizer, `artifacts.page` Multi-File
+// ----------------------------------------------------------------------------
+
+test "w3c4 M-092: versions op, remote SSH fail-closed, dual-read state.json/data.db/data.sqlite, nlink>=2, full runtime, MIME/SVG sanitizer, page multi-file & rate limit" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c4-m092")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. Create HTML artifact with capabilities & companion file
+        let created = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Compat App\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html><script src=\\\"app.js\\\"></script>\",\"files\":[{\"path\":\"app.js\",\"content\":\"console.log(1)\"}],\"capabilities\":[\"db\",\"assets\",\"artifact\",\"comments\"]}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: cjson, .. }) = created else { assert false; return }
+        let aid = std.json.Value.parse(cjson)?.get("artifact")?.get("id")?.as_str() ?? ""
+
+        // 2. Hard-link `st.nlink >= 2` compatibility on immutable version files!
+        let v1_js = std.path.join(std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), aid), "v1"), "app.js")
+        let link_copy = std.path.join(tmp.path(), "hardlink_app.js")
+        let ln_cmd = std.sys.command("ln")
+        std.sys.arg(mut ln_cmd, v1_js)
+        std.sys.arg(mut ln_cmd, link_copy)
+        let _ = std.sys.Process.run_status(ln_cmd)?
+        let st_hl = std.sys.Fs.lstat(v1_js)?
+        assert st_hl.nlink >= 2u64
+        let read_hl = art_dom_read_safe_file(tmp.path(), "artifacts/$aid/v1/app.js", ART_DOM_MAX_TEXT_BYTES)
+        assert read_hl.is_ok()
+
+        // 3. `artifacts.versions` op returns version history
+        let vers_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "versions",
+            "{\"artifactId\":${std.json.encode<str>(aid)}}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: vjson, .. }) = vers_res else { assert false; return }
+        assert art_dom_str_contains_ci(vjson, "\"version\":1")
+
+        // 4. Full canonical `artifactRuntime` script
+        let rt_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "runtime",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1}",
+            caller, 1002i64,
+        )
+        let .Some(.Ok { result_json: rt_json, .. }) = rt_res else { assert false; return }
+        assert art_dom_str_contains_ci(rt_json, "onSnapshot")
+        assert art_dom_str_contains_ci(rt_json, "writeBatch")
+        assert art_dom_str_contains_ci(rt_json, "runTransaction")
+        assert art_dom_str_contains_ci(rt_json, "MutationObserver")
+
+        // 5. `assets.put`: 22-type MIME allowlist, 12-type magic header, XML SVG sanitizer
+        // 5a. Valid PNG succeeds
+        let png_put = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "page",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"call\":{\"capability\":\"assets\",\"request\":{\"action\":\"put\",\"filename\":\"dot.png\",\"contentType\":\"image/png\",\"contentBase64\":\"${w3c4_make_minimal_png_b64()}\"}}}",
+            caller, 1003i64,
+        )
+        assert png_put is .Some(.Ok { .. })
+
+        // 5b. Spoofed PNG magic header rejected!
+        let spoof_put = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "page",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"call\":{\"capability\":\"assets\",\"request\":{\"action\":\"put\",\"filename\":\"bad.png\",\"contentType\":\"image/png\",\"contentBase64\":\"bm90LWEtcG5n\"}}}",
+            caller, 1004i64,
+        )
+        assert spoof_put is .Some(.Err { .. })
+
+        // 5c. Disallowed MIME (`text/html`) rejected!
+        let html_put = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "page",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"call\":{\"capability\":\"assets\",\"request\":{\"action\":\"put\",\"filename\":\"x.html\",\"contentType\":\"text/html\",\"contentBase64\":\"PGgxPmg8L2gxPg==\"}}}",
+            caller, 1005i64,
+        )
+        assert html_put is .Some(.Err { .. })
+
+        // 5d. SVG sanitizer strips `<script>`, `<foreignObject>`, `<a>` (`javascript:`), `onload`, while keeping passive `<rect>`!
+        let dirty_svg = "<svg viewBox=\"0 0 10 10\" onload=\"alert(1)\"><script>evil()</script><foreignObject><div>x</div></foreignObject><a href=\"javascript:alert(1)\"><circle r=\"1\"/></a><rect width=\"10\" height=\"10\" fill=\"red\"/></svg>"
+        let .Ok(clean_svg_b) = art_svg_sanitize(host_str_bytes(dirty_svg).view_of()) else { assert false; return }
+        let clean_svg = clean_svg_b.into_str_lossy()
+        assert art_dom_str_contains_ci(clean_svg, "xmlns=\"http://www.w3.org/2000/svg\"")
+        assert art_dom_str_contains_ci(clean_svg, "<rect")
+        assert !art_dom_str_contains_ci(clean_svg, "script")
+        assert !art_dom_str_contains_ci(clean_svg, "foreignObject")
+        assert !art_dom_str_contains_ci(clean_svg, "onload")
+        assert !art_dom_str_contains_ci(clean_svg, "javascript:")
+        assert art_svg_sanitize(host_str_bytes("<!DOCTYPE svg><svg/>").view_of()).is_err()
+
+        // 6. Dual-read compat: legacy `<id>/data.sqlite` readable for BOTH KV & Doc DB!
+        let c2 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Legacy DB\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html>legacy\",\"capabilities\":[\"db\"]}",
+            caller, 1010i64,
+        )
+        let .Some(.Ok { result_json: c2json, .. }) = c2 else { assert false; return }
+        let aid2 = std.json.Value.parse(c2json)?.get("artifact")?.get("id")?.as_str() ?? ""
+        let leg_path = std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), aid2), "data.sqlite")
+        {
+            let ldb = SqliteDb.open(leg_path, 5000)?
+            defer ldb.close_quiet()
+            ldb.exec("CREATE TABLE kv_entries (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?
+            ldb.exec("INSERT INTO kv_entries (key, value) VALUES ('legacyKey', '\"from-sqlite\"');")?
+            ldb.exec("CREATE TABLE metadata (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);")?
+            ldb.exec("INSERT INTO metadata (id, revision) VALUES (1, 7);")?
+            ldb.exec("CREATE TABLE documents (path TEXT PRIMARY KEY, collection TEXT NOT NULL, body TEXT NOT NULL, size INTEGER NOT NULL, revision INTEGER NOT NULL) STRICT;")?
+            ldb.exec("INSERT INTO documents VALUES ('notes/n1', 'notes', '{\"hi\":1}', 8, 7);")?
+        }
+
+        let kv_leg = domain_artifacts_dispatch(db, mut rt, "artifacts", "kvGet", "{\"artifactId\":${std.json.encode<str>(aid2)},\"key\":\"legacyKey\"}", caller, 1011i64)
+        let .Some(.Ok { result_json: kvl_json, .. }) = kv_leg else { assert false; return }
+        assert art_dom_str_contains_ci(kvl_json, "from-sqlite")
+
+        let db_leg = domain_artifacts_dispatch(db, mut rt, "artifacts", "data", "{\"artifactId\":${std.json.encode<str>(aid2)},\"request\":{\"action\":\"get\",\"path\":\"notes/n1\"}}", caller, 1012i64)
+        let .Some(.Ok { result_json: dbl_json, .. }) = db_leg else { assert false; return }
+        assert art_dom_str_contains_ci(dbl_json, "\"hi\":1")
+
+        // 7. `artifacts.page` multi-file `files` publishes v2 with `'system'` actor!
+        let pg = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "page",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"call\":{\"capability\":\"artifact\",\"request\":{\"files\":[{\"path\":\"app.js\",\"content\":\"console.log(2)\"}],\"summary\":\"Self edit\"}}}",
+            caller, 1020i64,
+        )
+        let .Some(.Ok { result_json: pg_json, .. }) = pg else { assert false; return }
+        assert art_dom_str_contains_ci(pg_json, "\"version\":2")
+        let v2_row = art_dom_db_get_version(db, aid, 2i64)?
+        let .Some(v2) = v2_row else { assert false; return }
+        assert v2.created_by_kind == "system"
+
+        // 7b. `artifacts.page` 20/s rate limit enforced (21st write within 1s -> `rate_limited`)
+        let rl_hit = for ri in 0u64..22u64 {
+            let rr = domain_artifacts_dispatch(
+                db, mut rt, "artifacts", "page",
+                "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"call\":{\"capability\":\"db\",\"request\":{\"action\":\"set\",\"path\":\"rl/k$ri\",\"data\":{\"i\":$ri}}}}",
+                caller, 5000i64 + ri.to_i64(),
+            )
+            if rr is .Some(.Err { problem_code: .Some("rate_limited"), .. }) {
+                break true
+            }
+        } else {
+            false
+        }
+        assert rl_hit
+
+        // 8. Remote SSH `exportToWorkspace` fails closed with `machine_offline`
+        db.exec("INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 1);")?
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-rem', 'ssh', 'Remote', 'offline', 1);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES ('p-rem', 'm-rem', 'RemProj', 'project', 0, 1, 1);")?
+        db.exec("INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('d-rem', 'm-rem', '/remote/ws', 0, 1, 1);")?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-rem', 'd-rem', 0);")?
+        db.exec("INSERT INTO task (id, project_id, number, title, description, status, workspace_mode, created_at, updated_at) VALUES ('t-rem', 'p-rem', 9, 'Remote Task', '', 'in_progress', 'local', 1, 1);")?
+        let rem_exp = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "exportToWorkspace",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"path\":\"out.html\",\"target\":{\"taskId\":\"t-rem\"}}",
+            caller, 1025i64,
+        )
+        assert rem_exp is .Some(.Err { problem_code: .Some("machine_offline"), .. })
+    }
+}
+
+// ----------------------------------------------------------------------------
+// M-093: 4s Long-Poll `watch` + Query Validation, `packageOf` TSX Auto-Wrap,
+// `archived_at` Clear, `source_machine_id = NULL`, `'artifact'` Task Activity,
+// `kvBytes=2` & No `updated_at` Bump, List Clamp, `bad_title`, UTF-16 Comments,
+// `meta.json` Sidecar, Truncated `widget_code` Transcript Fallback
+// ----------------------------------------------------------------------------
+
+test "w3c4 M-093: watch long-poll wakeup, query validation, packageOf TSX wrap, archived_at reset, task activity, kvBytes=2, bad_title, UTF-16 comments, meta.json, widget fallback" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c4-m093")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec("INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 1);")?
+        db.exec("INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('ag-1', 'Agent1', 'claude', 1, 1);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES ('p1', 'primary', 'P1', 'project', 0, 1, 1);")?
+        db.exec("INSERT INTO task (id, project_id, number, title, description, status, workspace_mode, created_at, updated_at) VALUES ('t1', 'p1', 1, 'T1', '', 'in_progress', 'local', 1, 1);")?
+        db.exec("INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES ('c1', 'p1', 'group', 'C1', 'project', 1, 1);")?
+
+        // 1. `bad_title` on empty title
+        let empty_t = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"   \",\"kind\":\"markdown\",\"content\":\"hello\"}",
+            caller, 1000i64,
+        )
+        assert empty_t is .Some(.Err { problem_code: .Some("bad_title"), .. })
+
+        // 2. `packageOf` TSX entry auto-wraps into `index.html`, writes `meta.json`, records `'artifact'` task_activity, leaves `source_machine_id = NULL`!
+        let tsx_c = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Counter\",\"kind\":\"html\",\"filename\":\"Counter.tsx\",\"content\":\"export default function App() { return <div>1</div>; }\",\"projectId\":\"p1\",\"taskId\":\"t1\",\"capabilities\":[\"db\"]}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: tsx_json, .. }) = tsx_c else { assert false; return }
+        let aid = std.json.Value.parse(tsx_json)?.get("artifact")?.get("id")?.as_str() ?? ""
+        let v1_opt = art_dom_db_get_version(db, aid, 1i64)?
+        let .Some(v1) = v1_opt else { assert false; return }
+        assert v1.filename == "index.html"
+        assert art_dom_str_contains_ci(v1.files_json, "Counter.tsx")
+        assert db.query_i64("SELECT COUNT(*) FROM artifact WHERE id = '$aid' AND source_machine_id IS NULL;")? == 1i64
+
+        // `meta.json` sidecar written
+        let meta_p = std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), aid), "meta.json")
+        assert (try std.sys.Fs.lstat(meta_p)).is_ok()
+
+        // `'artifact'` task_activity row recorded!
+        let act_cnt = db.query_i64("SELECT COUNT(*) FROM task_activity WHERE task_id = 't1' AND kind = 'artifact';")?
+        assert act_cnt == 1i64
+
+        // 3. `archived_at` cleared on updating an existing artifact!
+        db.exec("UPDATE artifact SET archived_at = 5000 WHERE id = '$aid';")?
+        let up_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":1,\"files\":[{\"path\":\"Counter.tsx\",\"content\":\"import { LineChart } from 'recharts'; export default function App() { return <div>2</div>; }\"}]}",
+            caller, 2000i64,
+        )
+        assert up_res is .Some(.Ok { .. })
+        let row_after = art_dom_db_get(db, aid, false)?
+        let .Some(ra) = row_after else { assert false; return }
+        assert ra.archived_at.is_none()
+        // Auto-refreshed index.html now includes `recharts.js`!
+        let v2_html = art_dom_read_safe_file(tmp.path(), "artifacts/$aid/v2/index.html", ART_DOM_MAX_TEXT_BYTES)
+        let .Ok(v2_hb) = move v2_html else { assert false; return }
+        assert art_dom_str_contains_ci(v2_hb.into_str_lossy(), "_libs/recharts.js")
+
+        // 4. KV writes do NOT bump `updated_at`, and `kvClear` reports `kvBytes: 2` (`"{}"`)!
+        let before_upd = ra.updated_at
+        let kv_set = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvSet",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"k\",\"value\":123}",
+            caller, 9999i64,
+        )
+        assert kv_set is .Some(.Ok { .. })
+        let kv_clr = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvClear",
+            "{\"artifactId\":${std.json.encode<str>(aid)}}",
+            caller, 10000i64,
+        )
+        let .Some(.Ok { result_json: clr_j, .. }) = kv_clr else { assert false; return }
+        assert clr_j == "{\"kvBytes\":2}"
+        let .Some(ra2) = art_dom_db_get(db, aid, false)? else { assert false; return }
+        assert ra2.updated_at == before_upd
+
+        // 5. Query validation (`in` empty rejected, ordered `>` on bool rejected) + concurrent `watch` wakeup!
+        let bad_in = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"request\":{\"action\":\"query\",\"path\":\"c\",\"where\":[{\"field\":\"x\",\"op\":\"in\",\"value\":[]}]}}",
+            caller, 10001i64,
+        )
+        assert bad_in is .Some(.Err { problem_code: .Some("bad_args"), .. })
+
+        let bad_ord = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"request\":{\"action\":\"query\",\"path\":\"c\",\"where\":[{\"field\":\"x\",\"op\":\">\",\"value\":true}]}}",
+            caller, 10002i64,
+        )
+        assert bad_ord is .Some(.Err { problem_code: .Some("bad_args"), .. })
+
+        // Seed rev 1 in data.db, then concurrently bump to rev 2 while `art_dom_db_watch_wait` polls!
+        let _ = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"request\":{\"action\":\"set\",\"path\":\"items/a\",\"data\":{\"v\":1}}}",
+            caller, 10003i64,
+        )
+        let ddir = tmp.path().clone()
+        let aid_w = aid.clone()
+        let watched_rev: i64 = 0
+        assert art_dom_db_watch_wait(ddir, aid_w, 1i64, 50u64, 32u64) is .Err((_, "rate_limited"))
+        scope {
+            let writer = fork {
+                let wreq_b = host_str_bytes("{\"action\":\"set\",\"path\":\"items/b\",\"data\":{\"v\":2}}")
+                let wcur = std.json.Cursor.new(wreq_b.view_of())
+                if (try wcur.next_doc()) is .Ok(.Some(wd)) {
+                    let _ = art_dom_db_exec_request(ddir, aid_w, wd, false)
+                }
+            }
+            let wres = art_dom_db_watch_wait(ddir, aid_w, 1i64, 2000u64, 0u64)
+            let _ = writer.join_ok()
+            let .Ok(rev) = wres else { assert false; return }
+            watched_rev = rev
+        }
+        assert watched_rev >= 2i64
+
+        // 6. UTF-16 comment length & stored anchor re-validation!
+        assert art_prev_utf16_len("😀") == 2u64
+        db.exec("INSERT INTO artifact_comment (id, artifact_id, version, anchor, body, created_at) VALUES ('cmt-bad', '$aid', 1, '{\"selector\":\"<script>\",\"tag\":\"BAD\",\"excerpt\":\"\",\"x\":9,\"y\":0}', 'bad', 1);")?
+        let bad_cmt = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "comments",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1}",
+            caller, 10005i64,
+        )
+        assert bad_cmt is .Some(.Err { .. })
+
+        // 7. Truncated `widget_code` triggers transcript fallback matching `mcp__yuki__show_widget`!
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, text, status, data, created_at, updated_at) VALUES ('m-w1', 'c1', 1, 'message', 'agent', 'ok', 'done', '{\"activity\":[{\"id\":\"blk-1\",\"input\":{\"widget_code\":\"<div>… (900 characters)\",\"title\":\"Chart\"}}]}', 1, 1);")?
+        db.exec("INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, created_at, updated_at) VALUES ('s-w1', 'ag-1', 'c1', 'claude', '/tmp/p1', 1, 1);")?
+        db.exec("INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES ('s-w1', 1, 'e-1', '{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"blk-1\",\"name\":\"mcp__yuki__show_widget\",\"arguments\":{\"widget_code\":\"<!doctype html><h1>Full Widget From Transcript</h1>\",\"title\":\"Chart Full\"}}]}', 1);")?
+        let w_fb = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "createFromWidget",
+            "{\"conversationId\":\"c1\",\"messageId\":\"m-w1\",\"blockId\":\"blk-1\"}",
+            caller, 10010i64,
+        )
+        let .Some(.Ok { result_json: wf_j, .. }) = w_fb else { assert false; return }
+        let wf_val = std.json.Value.parse(wf_j)?
+        let wf_id = wf_val.get("artifact")?.get("id")?.as_str() ?? ""
+        let wf_fn = wf_val.get("version")?.get("filename")?.as_str() ?? ""
+        let wf_b = art_dom_read_safe_file(tmp.path(), "artifacts/$wf_id/v1/$wf_fn", ART_DOM_MAX_TEXT_BYTES)
+        let .Ok(wf_bytes) = move wf_b else { assert false; return }
+        assert art_dom_str_contains_ci(wf_bytes.into_str_lossy(), "Full Widget From Transcript")
+    }
+}

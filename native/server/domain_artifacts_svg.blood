@@ -1,0 +1,1785 @@
+namespace yuki_server
+
+// ============================================================================
+// Artifact Media Validation, Strict XML SVG Sanitizer, Offline Templates &
+// 24 `_libs/*` Loader, JSX/TSX/TS/ESM Compiler, and Static HTML Verifier
+// (`M-090`, `M-091`, `M-092`)
+//
+// Reference TS sources:
+//   - `apps/host/src/artifacts/asset-format.ts`
+//   - `apps/host/src/artifacts/svg.ts`
+//   - `apps/host/src/artifacts/templates/index.ts` + `templates/*.html`
+//   - `apps/host/src/artifacts/libs.ts` + `libs/*`
+//   - `apps/host/src/artifacts/jsx.ts`
+//   - `apps/host/src/artifacts/check.ts` (`verifyArtifactHtml`)
+// ============================================================================
+
+priv const ART_JSX_MAX_INPUT: u64 = 32 * 1024 * 1024
+priv const ART_JSX_MAX_OUTPUT: u64 = 8 * 1024 * 1024
+priv const ART_JSX_MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024
+priv const ART_JSX_MAX_CACHE_ENTRIES: u64 = 256
+priv const ART_SVG_MAX_DEPTH: u64 = 128
+priv const ART_VERIFY_MAX_ISSUES: u64 = 32
+priv const ART_VERIFY_MAX_DETAIL: u64 = 256
+
+// ============================================================================
+// 1. 22-Type Asset MIME Allowlist & `art_checked_asset` (`asset-format.ts`)
+// ============================================================================
+
+/// Maps a filename's extension to one of the 22 allowed artifact asset MIME types.
+pub fn art_asset_mime(filename: str) -> Option<str> {
+    let lower = host_ascii_lower(filename)
+    if lower.ends_with(".png") { return .Some("image/png") }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return .Some("image/jpeg") }
+    if lower.ends_with(".gif") { return .Some("image/gif") }
+    if lower.ends_with(".avif") { return .Some("image/avif") }
+    if lower.ends_with(".webp") { return .Some("image/webp") }
+    if lower.ends_with(".svg") { return .Some("image/svg+xml") }
+    if lower.ends_with(".mp4") { return .Some("video/mp4") }
+    if lower.ends_with(".webm") { return .Some("video/webm") }
+    if lower.ends_with(".mp3") { return .Some("audio/mpeg") }
+    if lower.ends_with(".wav") { return .Some("audio/wav") }
+    if lower.ends_with(".ogg") || lower.ends_with(".opus") { return .Some("audio/ogg") }
+    if lower.ends_with(".m4a") { return .Some("audio/mp4") }
+    if lower.ends_with(".aac") { return .Some("audio/aac") }
+    if lower.ends_with(".flac") { return .Some("audio/flac") }
+    if lower.ends_with(".pdf") { return .Some("application/pdf") }
+    if lower.ends_with(".csv") { return .Some("text/csv") }
+    if lower.ends_with(".md") || lower.ends_with(".markdown") { return .Some("text/markdown") }
+    if lower.ends_with(".json") { return .Some("application/json") }
+    if lower.ends_with(".txt") { return .Some("text/plain") }
+    .None
+}
+
+/// Returns `true` iff `content_type` is in the strict 22-extension asset MIME allowlist.
+pub fn art_is_allowed_asset_mime(content_type: str) -> bool {
+    content_type == "image/png"
+        || content_type == "image/jpeg"
+        || content_type == "image/gif"
+        || content_type == "image/avif"
+        || content_type == "image/webp"
+        || content_type == "image/svg+xml"
+        || content_type == "video/mp4"
+        || content_type == "video/webm"
+        || content_type == "audio/mpeg"
+        || content_type == "audio/wav"
+        || content_type == "audio/ogg"
+        || content_type == "audio/mp4"
+        || content_type == "audio/aac"
+        || content_type == "audio/flac"
+        || content_type == "application/pdf"
+        || content_type == "text/csv"
+        || content_type == "text/markdown"
+        || content_type == "application/json"
+        || content_type == "text/plain"
+}
+
+/// Decodes base64 with pre-decode and post-decode size bounds matching `decodeArtifactBase64`.
+pub fn art_decode_base64_bounded(encoded: str, limit: u64) -> Result<std.bytes.Bytes, (str, str)> {
+    let max_b64 = ((limit + 2u64) / 3u64) * 4u64 + 4u64
+    if encoded.len() > max_b64 {
+        return .Err(("encoded file exceeds size limit", "artifact_too_large"))
+    }
+    let decoded = match try host_base64_decode(encoded) {
+        .Ok(b) => move b,
+        .Err(_) => return .Err(("file must be canonical base64", "bad_args")),
+    }
+    if decoded.len() > limit {
+        return .Err(("encoded file exceeds size limit", "artifact_too_large"))
+    }
+    .Ok(move decoded)
+}
+
+/// Validates and sanitizes an artifact asset payload against the 22-type MIME allowlist,
+/// 2 MiB text/SVG cap, non-empty check, UTF-8/JSON validity, 12-type binary magic header
+/// (`domain_attachments_valid_media_header`), and strict XML SVG sanitizer (`art_svg_sanitize`).
+pub fn art_checked_asset(content_type: str, encoded: str) -> Result<std.bytes.Bytes, (str, str)> {
+    if !art_is_allowed_asset_mime(content_type) {
+        return .Err(("unsupported asset MIME type", "bad_asset_type"))
+    }
+    let is_text = host_starts_with(content_type, "text/") || content_type == "application/json"
+    let limit = if is_text || content_type == "image/svg+xml" {
+        ART_DOM_MAX_TEXT_BYTES
+    } else {
+        ART_DOM_MAX_BINARY_BYTES
+    }
+    let bytes = match art_decode_base64_bounded(encoded, limit) {
+        .Ok(b) => move b,
+        .Err(e) => return .Err(e),
+    }
+    if bytes.len() == 0u64 {
+        return .Err(("empty asset", "bad_asset"))
+    }
+    if content_type == "image/svg+xml" {
+        let cleaned = match art_svg_sanitize(bytes.view_of()) {
+            .Ok(c) => move c,
+            .Err(e) => return .Err(e),
+        }
+        if cleaned.len() > limit {
+            return .Err(("SVG exceeds size limit", "artifact_too_large"))
+        }
+        return .Ok(move cleaned)
+    }
+    if is_text {
+        let view = bytes.view_of()
+        if !host_is_valid_utf8(view) {
+            return .Err(("expected UTF-8 text", "bad_asset"))
+        }
+        for i in 0..view.len {
+            if view[i] == 0u8 {
+                return .Err(("expected UTF-8 text", "bad_asset"))
+            }
+        }
+        if content_type == "application/json" {
+            let cur = std.json.Cursor.new(view)
+            let ok = try {
+                let first = cur.next_doc()?
+                if first.is_none() {
+                    false
+                } else {
+                    let second = cur.next_doc()?
+                    second.is_none()
+                }
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if !ok {
+                return .Err(("expected valid JSON", "bad_asset"))
+            }
+        }
+        return .Ok(move bytes)
+    }
+    if !domain_attachments_valid_media_header(content_type, bytes.view_of()) {
+        return .Err(("asset bytes do not match MIME type", "bad_asset_type"))
+    }
+    .Ok(move bytes)
+}
+
+// ============================================================================
+// 2. Strict XML SVG Sanitizer (`apps/host/src/artifacts/svg.ts`)
+// ============================================================================
+
+priv fn art_svg_is_allowed_element(name: str) -> bool {
+    name == "svg" || name == "g" || name == "defs" || name == "desc" || name == "title"
+        || name == "symbol" || name == "use" || name == "clipPath" || name == "mask"
+        || name == "path" || name == "rect" || name == "circle" || name == "ellipse"
+        || name == "line" || name == "polygon" || name == "polyline" || name == "text"
+        || name == "tspan" || name == "textPath" || name == "linearGradient"
+        || name == "radialGradient" || name == "stop" || name == "pattern" || name == "marker"
+}
+
+priv fn art_svg_is_allowed_plain_attr(name: str) -> bool {
+    name == "id" || name == "viewBox" || name == "width" || name == "height"
+        || name == "preserveAspectRatio" || name == "transform" || name == "opacity"
+        || name == "x" || name == "y" || name == "dx" || name == "dy"
+        || name == "x1" || name == "x2" || name == "y1" || name == "y2"
+        || name == "cx" || name == "cy" || name == "r" || name == "rx" || name == "ry"
+        || name == "fx" || name == "fy" || name == "d" || name == "points"
+        || name == "pathLength" || name == "startOffset" || name == "fill-rule"
+        || name == "fill-opacity" || name == "stroke-width" || name == "stroke-opacity"
+        || name == "stroke-linecap" || name == "stroke-linejoin" || name == "stroke-dasharray"
+        || name == "stroke-dashoffset" || name == "stroke-miterlimit" || name == "vector-effect"
+        || name == "offset" || name == "stop-opacity" || name == "gradientUnits"
+        || name == "gradientTransform" || name == "spreadMethod" || name == "patternUnits"
+        || name == "patternContentUnits" || name == "patternTransform" || name == "maskUnits"
+        || name == "maskContentUnits" || name == "clipPathUnits" || name == "clip-rule"
+        || name == "font-family" || name == "font-weight" || name == "font-size"
+        || name == "text-anchor" || name == "dominant-baseline" || name == "markerWidth"
+        || name == "markerHeight" || name == "orient" || name == "refX" || name == "refY"
+        || name == "markerUnits"
+}
+
+priv fn art_svg_is_paint_attr(name: str) -> bool {
+    name == "fill" || name == "stroke" || name == "stop-color" || name == "color"
+}
+
+priv fn art_svg_is_ref_attr(name: str) -> bool {
+    name == "clip-path" || name == "mask" || name == "marker-start" || name == "marker-mid" || name == "marker-end"
+}
+
+priv fn art_svg_is_frag_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '_' || c == '.' || c == '-'
+}
+
+priv fn art_svg_is_local_frag(val: str) -> bool {
+    if val.len() < 2u64 || val.byte(0) != '#' { return false }
+    for i in 1..val.len() {
+        if !art_svg_is_frag_char(val.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn art_svg_is_url_frag(val: str) -> bool {
+    if val.len() < 7u64 || !host_starts_with(val, "url(#") || val.byte(val.len() - 1) != ')' {
+        return false
+    }
+    for i in 5..(val.len() - 1) {
+        if !art_svg_is_frag_char(val.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn art_svg_is_simple_paint(val: str) -> bool {
+    if val.is_empty() { return false }
+    if val.byte(0) == '#' {
+        let n = val.len() - 1
+        if n < 3u64 || n > 8u64 { return false }
+        for i in 1..val.len() {
+            let c = val.byte(i)
+            let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+            if !ok { return false }
+        }
+        return true
+    }
+    let all_alpha = for i in 0..val.len() {
+        let c = val.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { break false }
+    } else { true }
+    if all_alpha { return true }
+    let lower = host_ascii_lower(val)
+    let prefix_len: u64 = if host_starts_with(lower, "rgba(") || host_starts_with(lower, "hsla(") {
+        5u64
+    } else if host_starts_with(lower, "rgb(") || host_starts_with(lower, "hsl(") {
+        4u64
+    } else {
+        return false
+    }
+    if lower.byte(lower.len() - 1) != ')' || lower.len() <= prefix_len + 1u64 { return false }
+    for i in prefix_len..(lower.len() - 1) {
+        let c = lower.byte(i)
+        let ok = (c >= '0' && c <= '9') || c == '.' || c == ',' || c == '%'
+            || c == ' ' || c == '+' || c == '/' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn art_svg_has_url_call_ci(val: str) -> bool {
+    let lower = host_ascii_lower(val)
+    let n = lower.len()
+    if n < 4u64 { return false }
+    let i: u64 = 0
+    while i + 3u64 < n {
+        if lower.byte(i) == 'u' && lower.byte(i + 1) == 'r' && lower.byte(i + 2) == 'l' {
+            let j = i + 3
+            while j < n && (lower.byte(j) == ' ' || lower.byte(j) == '\t' || lower.byte(j) == '\r' || lower.byte(j) == '\n') {
+                j += 1
+            }
+            if j < n && lower.byte(j) == '(' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn art_svg_attr_allowed(name: str, val: str) -> bool {
+    if name == "href" {
+        return art_svg_is_local_frag(val)
+    }
+    if art_svg_is_ref_attr(name) || art_svg_is_paint_attr(name) {
+        return art_svg_is_url_frag(val) || (art_svg_is_paint_attr(name) && art_svg_is_simple_paint(val))
+    }
+    if !art_svg_is_allowed_plain_attr(name) { return false }
+    for i in 0..val.len() {
+        let c = val.byte(i)
+        if c == ':' || c == '\\' || c == '/' { return false }
+    }
+    !art_svg_has_url_call_ci(val)
+}
+
+priv fn art_svg_push_escaped_xml(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else { out.push_byte(c) }
+    }
+}
+
+priv fn art_svg_is_xml_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn art_svg_is_name_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':'
+}
+
+priv fn art_svg_is_name_char(c: u8) -> bool {
+    art_svg_is_name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.'
+}
+
+priv fn art_svg_decode_xml_entities(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let c = raw.byte(i)
+        if c != '&' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let semi = match host_str_find_byte(raw, ';', i + 1) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        let ent = host_str_slice(raw, i + 1, semi)
+        if ent == "amp" { out.push_byte('&') }
+        else if ent == "lt" { out.push_byte('<') }
+        else if ent == "gt" { out.push_byte('>') }
+        else if ent == "quot" { out.push_byte('"') }
+        else if ent == "apos" { out.push_byte('\'') }
+        else if ent.len() >= 2u64 && ent.byte(0) == '#' {
+            let cp: u32 = 0u32
+            if ent.byte(1) == 'x' || ent.byte(1) == 'X' {
+                if ent.len() < 3u64 || ent.len() > 8u64 { return .None }
+                for k in 2..ent.len() {
+                    let h = ent.byte(k)
+                    let d: u32 = if h >= '0' && h <= '9' { (h - '0').to_u32() }
+                        else if h >= 'a' && h <= 'f' { (h - 'a' + 10u8).to_u32() }
+                        else if h >= 'A' && h <= 'F' { (h - 'A' + 10u8).to_u32() }
+                        else { return .None }
+                    cp = cp * 16u32 + d
+                }
+            } else {
+                if ent.len() > 8u64 { return .None }
+                for k in 1..ent.len() {
+                    let h = ent.byte(k)
+                    if h < '0' || h > '9' { return .None }
+                    cp = cp * 10u32 + (h - '0').to_u32()
+                }
+            }
+            if cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                return .None
+            }
+            if cp < 0x80u32 {
+                out.push_byte(cp.to_u8())
+            } else if cp < 0x800u32 {
+                out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            } else if cp < 0x10000u32 {
+                out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+                out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            } else {
+                out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+                out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+            }
+        } else {
+            return .None
+        }
+        i = semi + 1
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn art_svg_find_substr(s: str, needle: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0u64 { return .Some(from) }
+    if from + m > n { return .None }
+    let lim = n - m + 1u64
+    for i in from..lim {
+        let ok = for j in 0..m {
+            if s.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+/// Strict XML SVG sanitizer matching `apps/host/src/artifacts/svg.ts`.
+/// Parses well-formed XML, rejects DOCTYPE/malformed XML/multiple roots, strips
+/// disallowed tags (`<script>`, `<foreignObject>`, `<style>`, etc.) and their subtrees,
+/// strips event handlers (`on*`) and `javascript:`/`url(...)` injections, and re-serializes
+/// a clean passive SVG with `xmlns="http://www.w3.org/2000/svg"`.
+pub fn art_svg_sanitize(bytes: [u8]) -> Result<std.bytes.Bytes, (str, str)> {
+    let bad = ("expected a single well-formed SVG document", "bad_asset")
+    if !host_is_valid_utf8(bytes) { return .Err(bad) }
+    for i in 0..bytes.len {
+        if bytes[i] == 0u8 { return .Err(bad) }
+    }
+    let tb = std.bytes.Bytes.with_capacity(bytes.len)
+    tb.push_bytes(bytes)
+    let src = tb.into_str_lossy()
+    let n = src.len()
+    let pos: u64 = 0
+    // Skip optional UTF-8 BOM.
+    if n >= 3u64 && src.byte(0) == 0xEFu8 && src.byte(1) == 0xBBu8 && src.byte(2) == 0xBFu8 {
+        pos = 3u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n + 64)
+    let stack: Vec<str> = []
+    let seen_root = false
+    let skip: u64 = 0
+
+    while pos < n {
+        if src.byte(pos) != '<' {
+            let next_lt = host_str_find_byte(src, '<', pos) ?? n
+            let raw_txt = host_str_slice(src, pos, next_lt)
+            pos = next_lt
+            if stack.is_empty() {
+                for k in 0..raw_txt.len() {
+                    if !art_svg_is_xml_ws(raw_txt.byte(k)) { return .Err(bad) }
+                }
+                continue
+            }
+            if host_str_contains_byte(raw_txt, '>') {
+                if art_svg_find_substr(raw_txt, "]]>", 0u64).is_some() { return .Err(bad) }
+            }
+            let .Some(decoded) = art_svg_decode_xml_entities(raw_txt) else { return .Err(bad) }
+            if skip == 0u64 {
+                art_svg_push_escaped_xml(mut out, decoded)
+            }
+            continue
+        }
+
+        // Starts with '<'
+        if pos + 1u64 >= n { return .Err(bad) }
+        let c1 = src.byte(pos + 1)
+
+        // Comment: <!-- ... -->
+        if pos + 4u64 <= n && host_str_slice(src, pos, pos + 4) == "<!--" {
+            let .Some(end_c) = art_svg_find_substr(src, "-->", pos + 4) else { return .Err(bad) }
+            let body = host_str_slice(src, pos + 4, end_c)
+            if art_svg_find_substr(body, "--", 0u64).is_some() { return .Err(bad) }
+            pos = end_c + 3
+            continue
+        }
+
+        // CDATA: <![CDATA[ ... ]]>
+        if pos + 9u64 <= n && host_str_slice(src, pos, pos + 9) == "<![CDATA[" {
+            if stack.is_empty() { return .Err(bad) }
+            let .Some(end_cd) = art_svg_find_substr(src, "]]>", pos + 9) else { return .Err(bad) }
+            if skip == 0u64 {
+                art_svg_push_escaped_xml(mut out, host_str_slice(src, pos + 9, end_cd))
+            }
+            pos = end_cd + 3
+            continue
+        }
+
+        // Reject DOCTYPE / ENTITY / any other <!...> declaration
+        if c1 == '!' {
+            return .Err(bad)
+        }
+
+        // Processing instruction <?xml ...?>
+        if c1 == '?' {
+            let .Some(end_pi) = art_svg_find_substr(src, "?>", pos + 2) else { return .Err(bad) }
+            pos = end_pi + 2
+            continue
+        }
+
+        // Closing tag: </name>
+        if c1 == '/' {
+            pos += 2
+            let name_start = pos
+            if pos >= n || !art_svg_is_name_start(src.byte(pos)) { return .Err(bad) }
+            while pos < n && art_svg_is_name_char(src.byte(pos)) { pos += 1 }
+            let tag_name = host_str_slice(src, name_start, pos)
+            while pos < n && art_svg_is_xml_ws(src.byte(pos)) { pos += 1 }
+            if pos >= n || src.byte(pos) != '>' { return .Err(bad) }
+            pos += 1
+            if stack.is_empty() { return .Err(bad) }
+            let top = stack[stack.len() - 1].clone()
+            match try stack.pop() { .Ok(_) | .Err(_) => () }
+            if top != tag_name { return .Err(bad) }
+            if skip > 0u64 {
+                skip -= 1
+            } else {
+                out.push_str("</")
+                out.push_str(tag_name)
+                out.push_byte('>')
+            }
+            continue
+        }
+
+        // Opening or self-closing tag: <name attrs... [/]>
+        pos += 1
+        let name_start = pos
+        if pos >= n || !art_svg_is_name_start(src.byte(pos)) { return .Err(bad) }
+        while pos < n && art_svg_is_name_char(src.byte(pos)) { pos += 1 }
+        let tag_name = host_str_slice(src, name_start, pos)
+
+        let attrs: Vec<(str, str)> = []
+        let seen_attrs: Vec<str> = []
+        let has_href = false
+        let self_closing = false
+
+        loop {
+            let ws_before = false
+            while pos < n && art_svg_is_xml_ws(src.byte(pos)) {
+                ws_before = true
+                pos += 1
+            }
+            if pos >= n { return .Err(bad) }
+            let ch = src.byte(pos)
+            if ch == '>' {
+                pos += 1
+                break
+            }
+            if ch == '/' {
+                if pos + 1u64 >= n || src.byte(pos + 1) != '>' { return .Err(bad) }
+                self_closing = true
+                pos += 2
+                break
+            }
+            if !ws_before || !art_svg_is_name_start(ch) { return .Err(bad) }
+            let a_start = pos
+            while pos < n && art_svg_is_name_char(src.byte(pos)) { pos += 1 }
+            let a_name = host_str_slice(src, a_start, pos)
+            if host_vec_contains_str(seen_attrs, a_name) { return .Err(bad) }
+            seen_attrs.push(a_name.clone())
+            while pos < n && art_svg_is_xml_ws(src.byte(pos)) { pos += 1 }
+            if pos >= n || src.byte(pos) != '=' { return .Err(bad) }
+            pos += 1
+            while pos < n && art_svg_is_xml_ws(src.byte(pos)) { pos += 1 }
+            if pos >= n { return .Err(bad) }
+            let quote = src.byte(pos)
+            if quote != '"' && quote != '\'' { return .Err(bad) }
+            pos += 1
+            let v_start = pos
+            while pos < n && src.byte(pos) != quote {
+                if src.byte(pos) == '<' { return .Err(bad) }
+                pos += 1
+            }
+            if pos >= n { return .Err(bad) }
+            let raw_val = host_str_slice(src, v_start, pos)
+            pos += 1
+            let .Some(val_dec) = art_svg_decode_xml_entities(raw_val) else { return .Err(bad) }
+            if a_name == "href" { has_href = true }
+            attrs.push((a_name, val_dec))
+        }
+
+        let depth_before = stack.len()
+        if depth_before == 0u64 {
+            if seen_root || tag_name != "svg" { return .Err(bad) }
+            seen_root = true
+        }
+        let depth_now = depth_before + 1u64
+        if depth_now > ART_SVG_MAX_DEPTH { return .Err(bad) }
+
+        let emit_tag = skip == 0u64 && art_svg_is_allowed_element(tag_name)
+        if !emit_tag {
+            if !self_closing {
+                stack.push(tag_name)
+                skip += 1
+            }
+            continue
+        }
+
+        out.push_byte('<')
+        out.push_str(tag_name)
+        if depth_now == 1u64 {
+            out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"")
+        }
+        for ai in 0..attrs.len() {
+            let (ak, av) = attrs[ai]
+            if ak == "xlink:href" && has_href { continue }
+            let mapped = if ak == "xlink:href" { "href" } else { ak }
+            if art_svg_attr_allowed(mapped, av) {
+                out.push_byte(' ')
+                out.push_str(mapped)
+                out.push_str("=\"")
+                art_svg_push_escaped_xml(mut out, av)
+                out.push_byte('"')
+            }
+        }
+        out.push_byte('>')
+        if self_closing {
+            out.push_str("</")
+            out.push_str(tag_name)
+            out.push_byte('>')
+        } else {
+            stack.push(tag_name)
+        }
+    }
+
+    if !seen_root || !stack.is_empty() {
+        return .Err(bad)
+    }
+    .Ok(move out)
+}
+
+// ============================================================================
+// 3. All 8 Real HTML Templates (`templates/index.ts` + `templates/*.html`)
+// ============================================================================
+
+priv struct ArtAssetRootSpec {
+    rel_native: str
+    rel_ts: str
+    env_key: str
+}
+
+priv fn art_asset_search_roots(data_dir: str, spec: ArtAssetRootSpec) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var(spec.env_key) is .Some(v) && !v.is_empty() {
+        out.push(v)
+    }
+    let bases: Vec<str> = [".", "..", "../.."]
+    if !data_dir.is_empty() {
+        bases.push(data_dir.clone())
+        let p1 = match try std.path.parent(data_dir) { .Ok(d) => d, .Err(_) => "" }
+        if !p1.is_empty() && p1 != data_dir { bases.push(p1.clone()) }
+    }
+    if std.sys.Env.var("PWD") is .Some(cwd) && !cwd.is_empty() {
+        bases.push(cwd.clone())
+        let c1 = match try std.path.parent(cwd) { .Ok(d) => d, .Err(_) => "" }
+        if !c1.is_empty() && c1 != cwd {
+            bases.push(c1.clone())
+            let c2 = match try std.path.parent(c1) { .Ok(d) => d, .Err(_) => "" }
+            if !c2.is_empty() && c2 != c1 { bases.push(c2.clone()) }
+        }
+    }
+    for i in 0..bases.len() {
+        out.push(std.path.join(bases[i], spec.rel_native))
+    }
+    for i in 0..bases.len() {
+        out.push(std.path.join(bases[i], spec.rel_ts))
+    }
+    out
+}
+
+priv fn art_substitute_template_single_pass(raw: str, title: str, desc: str) -> str {
+    let html_title = art_dom_escape_html_text(title)
+    let html_desc = art_dom_escape_html_text(desc)
+    let js_title = art_dom_escape_js_str(title)
+    let js_desc = art_dom_escape_js_str(desc)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + title.len() * 2 + desc.len() * 2 + 32)
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw.byte(i) == '{' && i + 1u64 < n && raw.byte(i + 1) == '{' {
+            if i + 9u64 <= n && host_str_slice(raw, i, i + 9) == "{{TITLE}}" {
+                out.push_str(html_title)
+                i += 9
+                continue
+            }
+            if i + 8u64 <= n && host_str_slice(raw, i, i + 8) == "{{DESC}}" {
+                out.push_str(html_desc)
+                i += 8
+                continue
+            }
+            if i + 12u64 <= n && host_str_slice(raw, i, i + 12) == "{{TITLE_JS}}" {
+                out.push_str(js_title)
+                i += 12
+                continue
+            }
+            if i + 11u64 <= n && host_str_slice(raw, i, i + 11) == "{{DESC_JS}}" {
+                out.push_str(js_desc)
+                i += 11
+                continue
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Loads one of the 8 real starter HTML templates (`docs`, `slides`, `motion`, `design`,
+/// `sheets`, `data`, `whiteboard`, `3d`) from `native/server/assets/artifacts-templates/`
+/// then `apps/host/src/artifacts/templates/`, applying single-pass placeholder substitution.
+pub fn art_load_template(
+    tpl_type: str,
+    requested_title: Option<str>,
+    data_dir: str,
+) -> Result<(str, str, str), (str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some((def_title, def_desc, caps_json)) = art_dom_template_meta(tpl_type) else {
+        return .Err(("Unknown artifact template", "bad_args"))
+    }
+    let title = match requested_title {
+        .Some(t) if !t.trim().is_empty() => t.trim().clone(),
+        _ => def_title.clone(),
+    }
+    let roots = art_asset_search_roots(
+        data_dir,
+        ArtAssetRootSpec {
+            rel_native: "native/server/assets/artifacts-templates",
+            rel_ts: "apps/host/src/artifacts/templates",
+            env_key: "YUKI_ARTIFACTS_TEMPLATES_DIR",
+        },
+    )
+    let raw_opt: Option<str> = .None
+    for i in 0..roots.len() {
+        let p = std.path.join(roots[i], "$tpl_type.html")
+        if (try std.sys.Fs.read_regular_bounded_nofollow(p, ART_DOM_MAX_TEXT_BYTES)) is .Ok(b) {
+            raw_opt = .Some(b.into_str_lossy())
+            break
+        }
+    }
+    let .Some(raw) = raw_opt else {
+        return .Err(("Artifact template file not found: $tpl_type.html", "not_found"))
+    }
+    let html = art_substitute_template_single_pass(raw, title, def_desc)
+    .Ok((title, html, caps_json))
+}
+
+// ============================================================================
+// 4. All 24 Offline `_libs/*` Assets (`apps/host/src/artifacts/libs.ts`)
+// ============================================================================
+
+/// Returns `true` iff `name` is in the bundled offline `_libs/*` manifest.
+pub fn art_is_library_name(name: str) -> bool {
+    name == "inter.woff2"
+        || name == "dm-sans.woff2"
+        || name == "space-grotesk.woff2"
+        || name == "fonts.css"
+        || name == "chart.js"
+        || name == "d3.js"
+        || name == "grid.js"
+        || name == "grid.css"
+        || name == "jsx.js"
+        || name == "katex.js"
+        || name == "katex.css"
+        || name == "lucide.js"
+        || name == "lodash.js"
+        || name == "marked.js"
+        || name == "mermaid.js"
+        || name == "papaparse.js"
+        || name == "pele.js"
+        || name == "react.js"
+        || name == "react-dom.js"
+        || name == "recharts.js"
+        || name == "tailwind.js"
+        || name == "three.js"
+        || name == "three-188.js"
+}
+
+priv fn art_replace_once(haystack: str, needle: str, repl: str) -> str {
+    let .Some(pos) = art_svg_find_substr(haystack, needle, 0u64) else {
+        return haystack.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(haystack.len() - needle.len() + repl.len())
+    for k in 0..pos { out.push_byte(haystack.byte(k)) }
+    out.push_str(repl)
+    for k in (pos + needle.len())..haystack.len() { out.push_byte(haystack.byte(k)) }
+    out.into_str_lossy()
+}
+
+/// Loads a bundled offline library from `native/server/assets/artifacts-libs/` then
+/// `apps/host/src/artifacts/libs/`, inflating `.gz`, inlining `.woff2` into `fonts.css`,
+/// and appending `marked_safe.js`, `jsx_runner.js`, and `twind.install()`.
+/// Exported for both `artifacts.resource` and `host_boot_http` (`/artifacts/_libs/<name>`).
+pub fn domain_artifacts_load_lib_http(
+    name: str,
+    data_dir: str,
+) -> Option<(std.bytes.Bytes, str)> needs { std.sys.Env, std.sys.Fs } {
+    if !art_is_library_name(name) { return .None }
+    let roots = art_asset_search_roots(
+        data_dir,
+        ArtAssetRootSpec {
+            rel_native: "native/server/assets/artifacts-libs",
+            rel_ts: "apps/host/src/artifacts/libs",
+            env_key: "YUKI_ARTIFACTS_LIBS_DIR",
+        },
+    )
+    let dir_opt: Option<str> = .None
+    for i in 0..roots.len() {
+        let d = roots[i]
+        let has_plain = (try std.sys.Fs.lstat(std.path.join(d, name))) is .Ok(_)
+        let has_gz = (try std.sys.Fs.lstat(std.path.join(d, "$name.gz"))) is .Ok(_)
+        if has_plain || has_gz {
+            dir_opt = .Some(d.clone())
+            break
+        }
+    }
+    let .Some(dir) = dir_opt else { return .None }
+
+    if host_ends_with(name, ".woff2") {
+        let raw = match try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, name), 8_388_608u64) {
+            .Ok(b) => move b,
+            .Err(_) => return .None,
+        }
+        return .Some((move raw, "font/woff2"))
+    }
+    let ct = if host_ends_with(name, ".css") { "text/css; charset=utf-8" } else { "text/javascript; charset=utf-8" }
+    if name == "fonts.css" {
+        let raw = match try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, "fonts.css"), 1_048_576u64) {
+            .Ok(b) => move b,
+            .Err(_) => return .None,
+        }
+        let css = raw.into_str_lossy()
+        let fonts: Vec<str> = ["inter.woff2", "dm-sans.woff2", "space-grotesk.woff2"]
+        for fi in 0..fonts.len() {
+            let fnm = fonts[fi]
+            if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, fnm), 4_194_304u64)) is .Ok(fb) {
+                let b64 = host_base64_encode(fb.view_of())
+                css = art_replace_once(css, "/artifacts/_libs/$fnm", "data:font/woff2;base64,$b64")
+            }
+        }
+        return .Some((host_str_bytes(css), ct))
+    }
+
+    let gz_path = std.path.join(dir, "$name.gz")
+    let out = match try std.sys.Fs.read_regular_bounded_nofollow(gz_path, 16_777_216u64) {
+        .Ok(gz) => {
+            let inflated = match try std.compress.gzip.decompress(gz.view_of(), 33_554_432u64) {
+                .Ok(v) => move v,
+                .Err(_) => return .None,
+            }
+            let buf = std.bytes.Bytes.with_capacity(inflated.len() + 8192u64)
+            for k in 0..inflated.len() { buf.push_byte(inflated[k]) }
+            move buf
+        },
+        .Err(_) => match try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, name), 33_554_432u64) {
+            .Ok(b) => move b,
+            .Err(_) => return .None,
+        },
+    }
+    let helper_opt: Option<str> = if name == "marked.js" {
+        .Some("marked_safe.js")
+    } else if name == "jsx.js" {
+        .Some("jsx_runner.js")
+    } else {
+        .None
+    }
+    if helper_opt is .Some(hname) {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, hname), 1_048_576u64)) is .Ok(hb) {
+            out.push_byte('\n')
+            out.push_bytes(hb.view_of())
+        }
+    }
+    if name == "tailwind.js" {
+        out.push_str("\nif (document.body) twind.install();")
+    }
+    .Some((move out, ct))
+}
+
+// ============================================================================
+// 5. JSX / TSX / TS / ESM Compiler, LRU Cache & `wrapArtifactComponent` (`jsx.ts`)
+// ============================================================================
+
+/// Content-addressed LRU cache for compiled artifact scripts (max 256 entries / 32 MiB).
+pub struct ArtScriptCache {
+    pub order: Vec<str>
+    pub codes: Map<str, str>
+    pub total_bytes: u64
+}
+
+pub fn ArtScriptCache.new() -> ArtScriptCache {
+    ArtScriptCache { order: [], codes: Map.new(), total_bytes: 0u64 }
+}
+
+priv fn art_jsx_cache_get(mut cache: ArtScriptCache, key: str) -> Option<str> {
+    let val = match cache.codes.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => return .None,
+    }
+    // Move key to MRU tail.
+    let next: Vec<str> = Vec.with_capacity(cache.order.len())
+    for i in 0..cache.order.len() {
+        if cache.order[i] != key { next.push(cache.order[i].clone()) }
+    }
+    next.push(key.clone())
+    cache.order = next
+    .Some(val)
+}
+
+priv fn art_jsx_cache_put(mut cache: ArtScriptCache, key: str, code: str) {
+    let sz = code.len()
+    if cache.codes.get_view(key) is .Some(old) {
+        if cache.total_bytes >= old.len() { cache.total_bytes -= old.len() } else { cache.total_bytes = 0u64 }
+        let next: Vec<str> = []
+        for i in 0..cache.order.len() {
+            if cache.order[i] != key { next.push(cache.order[i].clone()) }
+        }
+        cache.order = next
+    }
+    while !cache.order.is_empty() && (cache.order.len() >= ART_JSX_MAX_CACHE_ENTRIES || cache.total_bytes + sz > ART_JSX_MAX_CACHE_BYTES) {
+        let oldest = cache.order[0].clone()
+        let rest: Vec<str> = Vec.with_capacity(cache.order.len() - 1)
+        for i in 1..cache.order.len() { rest.push(cache.order[i].clone()) }
+        cache.order = rest
+        if cache.codes.remove(oldest) is .Some(evicted) {
+            if cache.total_bytes >= evicted.len() { cache.total_bytes -= evicted.len() } else { cache.total_bytes = 0u64 }
+        }
+    }
+    cache.order.push(key.clone())
+    cache.codes.insert(key.clone(), code.clone())
+    cache.total_bytes += sz
+}
+
+pub fn art_is_compiled_script_path(path: str) -> bool {
+    let l = host_ascii_lower(path)
+    (l.ends_with(".jsx") || l.ends_with(".tsx") || l.ends_with(".ts")) && !l.ends_with(".d.ts")
+}
+
+pub fn art_is_script_or_module_path(path: str) -> bool {
+    let l = host_ascii_lower(path)
+    if l.ends_with(".d.ts") { return false }
+    l.ends_with(".js") || l.ends_with(".mjs") || l.ends_with(".jsx") || l.ends_with(".tsx") || l.ends_with(".ts")
+}
+
+/// Detects relative `./` or `../` `import` / `from` / `require` specifiers matching `usesCompanionScripts`.
+pub fn art_uses_companion_scripts(source: str) -> bool {
+    let n = source.len()
+    let i: u64 = 0
+    while i < n {
+        let hit_kw: Option<u64> = if i + 4u64 <= n && host_str_slice(source, i, i + 4) == "from" {
+            .Some(i + 4)
+        } else if i + 6u64 <= n && host_str_slice(source, i, i + 6) == "import" {
+            .Some(i + 6)
+        } else if i + 7u64 <= n && host_str_slice(source, i, i + 7) == "require" {
+            .Some(i + 7)
+        } else {
+            .None
+        }
+        if hit_kw is .Some(after) {
+            let j = after
+            while j < n && (source.byte(j) == ' ' || source.byte(j) == '\t' || source.byte(j) == '\r' || source.byte(j) == '\n') {
+                j += 1
+            }
+            if j < n && source.byte(j) == '(' {
+                j += 1
+                while j < n && (source.byte(j) == ' ' || source.byte(j) == '\t' || source.byte(j) == '\r' || source.byte(j) == '\n') {
+                    j += 1
+                }
+            }
+            if j + 1u64 < n && (source.byte(j) == '\'' || source.byte(j) == '"') && source.byte(j + 1) == '.' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn art_has_quoted(source: str, pkg: str) -> bool {
+    art_svg_find_substr(source, "\"$pkg\"", 0u64).is_some()
+        || art_svg_find_substr(source, "'$pkg'", 0u64).is_some()
+}
+
+priv fn art_has_ident_prefix(source: str, token: str) -> bool {
+    let n = source.len()
+    let m = token.len()
+    let pos: u64 = 0
+    while pos + m <= n {
+        let .Some(idx) = art_svg_find_substr(source, token, pos) else { break }
+        let prev_ok = idx == 0u64 || !art_jsx_is_ident_char(source.byte(idx - 1))
+        if prev_ok { return true }
+        pos = idx + 1
+    }
+    false
+}
+
+/// Detects optional offline libraries referenced by a React/TSX component (`componentLibraries`).
+pub fn art_component_libraries(source: str, initial: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..initial.len() {
+        if !host_vec_contains_str(names, initial[i]) { names.push(initial[i].clone()) }
+    }
+    let checks: Vec<(str, bool)> = [
+        ("d3.js", art_has_quoted(source, "d3") || art_has_ident_prefix(source, "d3.")),
+        ("three-188.js", art_has_quoted(source, "three") || art_has_ident_prefix(source, "THREE.")),
+        ("chart.js", art_has_quoted(source, "chart.js") || art_has_quoted(source, "chart.js/auto") || art_has_ident_prefix(source, "new Chart(")),
+        ("katex.js", art_has_quoted(source, "katex") || art_has_ident_prefix(source, "katex.")),
+        ("marked.js", art_has_quoted(source, "marked")),
+        ("mermaid.js", art_has_quoted(source, "mermaid")),
+        ("papaparse.js", art_has_quoted(source, "papaparse")),
+        ("recharts.js", art_has_quoted(source, "recharts")),
+        ("lodash.js", art_has_quoted(source, "lodash")),
+        ("pele.js", art_has_quoted(source, "pele")),
+    ]
+    for i in 0..checks.len() {
+        let (lname, hit) = checks[i]
+        if hit && !host_vec_contains_str(names, lname) {
+            names.push(lname.clone())
+        }
+    }
+    names
+}
+
+priv fn art_encode_uri_component(seg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(seg.len() + 8)
+    for i in 0..seg.len() {
+        let c = seg.byte(i)
+        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '!' || c == '~'
+            || c == '*' || c == '\'' || c == '(' || c == ')'
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(host_hex_nibble((c >> 4u8) & 0x0Fu8))
+            out.push_byte(host_hex_nibble(c & 0x0Fu8))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn art_encode_script_url_path(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 8)
+    let start: u64 = 0
+    for i in 0..(path.len() + 1) {
+        if i == path.len() || path.byte(i) == '/' {
+            if start > 0u64 { out.push_byte('/') }
+            out.push_str(art_encode_uri_component(host_str_slice(path, start, i)))
+            start = i + 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Wraps a React `.jsx`/`.tsx` component path in the canonical offline HTML harness (`wrapArtifactComponent`).
+pub fn art_wrap_component(path: str, source_opt: Option<str>, explicit_libs: Vec<str>) -> str {
+    let script = art_encode_script_url_path(path)
+    let deps = match source_opt {
+        .Some(src) => art_component_libraries(src, explicit_libs),
+        .None => explicit_libs,
+    }
+    let ordered_extras: Vec<str> = [
+        "d3.js", "three-188.js", "chart.js", "katex.js", "marked.js",
+        "mermaid.js", "papaparse.js", "recharts.js", "lodash.js", "pele.js",
+    ]
+    let names: Vec<str> = ["tailwind.js", "react.js", "react-dom.js", "lucide.js", "jsx.js"]
+    for i in 0..ordered_extras.len() {
+        if host_vec_contains_str(deps, ordered_extras[i]) {
+            names.push(ordered_extras[i].clone())
+        }
+    }
+    let scripts = std.bytes.Bytes.with_capacity(256)
+    for i in 0..names.len() {
+        if i > 0u64 { scripts.push_byte('\n') }
+        scripts.push_str("<script src=\"/artifacts/_libs/")
+        scripts.push_str(names[i])
+        scripts.push_str("\"></script>")
+    }
+    let katex_link = if host_vec_contains_str(names, "katex.js") {
+        "<link rel=\"stylesheet\" href=\"/artifacts/_libs/katex.css\">"
+    } else {
+        ""
+    }
+    let scripts_str = scripts.into_str_lossy()
+    "<!doctype html>\n<html lang=\"en\"><head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>React</title>\n<link rel=\"stylesheet\" href=\"/artifacts/_libs/fonts.css\">\n$katex_link\n$scripts_str\n<style>body{margin:0;font-family:Inter,system-ui,sans-serif}</style>\n</head><body>\n<div id=\"artifact-app\"></div>\n<script src=\"$script\"></script>\n<script>\n(() => {\n  const App = window.__yukiArtifactModule?.default ?? window.__yukiArtifactModule?.App ?? window.__yukiArtifactApp;\n  const root = document.getElementById(\"artifact-app\");\n  if (!App) {\n    root.textContent = \"Export a default component or define App.\";\n    return;\n  }\n  class ErrorBoundary extends React.Component {\n    static getDerivedStateFromError(error) { return { message: String(error) }; }\n    render() {\n      return this.state?.message\n        ? React.createElement(\"pre\", { style: { whiteSpace: \"pre-wrap\" } }, this.state.message)\n        : this.props.children;\n    }\n  }\n  ReactDOM.createRoot(root).render(React.createElement(ErrorBoundary, null, React.createElement(App)));\n})();\n</script>\n</body></html>"
+}
+
+/// Checks if `html` is an unmodified generated wrapper from `art_wrap_component` and returns its component path.
+pub fn art_wrapped_component_path(html: str) -> Option<str> {
+    let needle = "<div id=\"artifact-app\"></div>\n<script src=\""
+    let .Some(pos) = art_svg_find_substr(html, needle, 0u64) else { return .None }
+    let start = pos + needle.len()
+    let .Some(end) = art_svg_find_substr(html, "\"></script>", start) else { return .None }
+    let raw_script = host_str_slice(html, start, end)
+    let lower_s = host_ascii_lower(raw_script)
+    if !lower_s.ends_with(".jsx") && !lower_s.ends_with(".tsx") { return .None }
+    let decoded = art_svg_url_decode(raw_script) ?? { return .None }
+    let extras: Vec<str> = [
+        "d3.js", "three-188.js", "chart.js", "katex.js", "marked.js",
+        "mermaid.js", "papaparse.js", "recharts.js", "lodash.js", "pele.js",
+    ]
+    let prev: Vec<str> = []
+    for i in 0..extras.len() {
+        let marker = "src=\"/artifacts/_libs/${extras[i]}\""
+        if art_svg_find_substr(html, marker, 0u64).is_some() {
+            prev.push(extras[i].clone())
+        }
+    }
+    if html == art_wrap_component(decoded, .None, prev) {
+        .Some(decoded)
+    } else {
+        .None
+    }
+}
+
+priv fn art_svg_url_decode(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '%' {
+            if i + 2u64 >= raw.len() { return .None }
+            let h1 = raw.byte(i + 1)
+            let h2 = raw.byte(i + 2)
+            let hi: u8 = if h1 >= '0' && h1 <= '9' { h1 - '0' }
+                else if h1 >= 'a' && h1 <= 'f' { h1 - 'a' + 10u8 }
+                else if h1 >= 'A' && h1 <= 'F' { h1 - 'A' + 10u8 }
+                else { return .None }
+            let lo: u8 = if h2 >= '0' && h2 <= '9' { h2 - '0' }
+                else if h2 >= 'a' && h2 <= 'f' { h2 - 'a' + 10u8 }
+                else if h2 >= 'A' && h2 <= 'F' { h2 - 'A' + 10u8 }
+                else { return .None }
+            let dec = (hi << 4u8) | lo
+            if dec == 0u8 { return .None }
+            out.push_byte(dec)
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+// ---- Native Blood JSX/TSX/TS/ESM -> CJS Transformer ----
+
+priv fn art_jsx_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+priv fn art_jsx_is_ident_char(c: u8) -> bool {
+    art_jsx_is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn art_jsx_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn art_jsx_skip_ws(src: str, start: u64) -> u64 {
+    let i = start
+    while i < src.len() && art_jsx_is_ws(src.byte(i)) { i += 1 }
+    i
+}
+
+priv fn art_jsx_skip_string(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let q = src.byte(start)
+    let i = start + 1
+    while i < n {
+        let c = src.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == q { return i + 1 }
+        i += 1
+    }
+    n
+}
+
+priv fn art_jsx_skip_balanced(src: str, start: u64, open_c: u8, close_c: u8) -> u64 {
+    let n = src.len()
+    let depth: u64 = 0
+    let i = start
+    while i < n {
+        let c = src.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            i = art_jsx_skip_string(src, i)
+            continue
+        }
+        if c == '/' && i + 1u64 < n && src.byte(i + 1) == '/' {
+            i = host_str_find_byte(src, '\n', i + 2) ?? n
+            continue
+        }
+        if c == '/' && i + 1u64 < n && src.byte(i + 1) == '*' {
+            i = match art_svg_find_substr(src, "*/", i + 2) { .Some(e) => e + 2, .None => n }
+            continue
+        }
+        if c == open_c { depth += 1 }
+        else if c == close_c {
+            if depth <= 1u64 { return i + 1 }
+            depth -= 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn art_jsx_transform_esm_line(line: str, mut exports_tail: Vec<str>) -> Option<str> {
+    let t = line.trim()
+    if t.is_empty() { return .None }
+    // Strip `import type ...` and `export type ...` and `export interface ...`
+    if host_starts_with(t, "import type ") || host_starts_with(t, "export type ") {
+        return .Some("")
+    }
+    // `import "mod"` or `import 'mod'`
+    if host_starts_with(t, "import ") {
+        let rest = host_str_slice(t, 7u64, t.len()).trim()
+        if !rest.is_empty() && (rest.byte(0) == '"' || rest.byte(0) == '\'') {
+            let qend = art_jsx_skip_string(rest, 0u64)
+            let spec = host_str_slice(rest, 0u64, qend)
+            return .Some("require($spec);")
+        }
+        if art_svg_find_substr(rest, " from ", 0u64) is .Some(fpos) {
+            let clause = host_str_slice(rest, 0u64, fpos).trim()
+            let after_from = host_str_slice(rest, fpos + 6u64, rest.len()).trim()
+            let qend = if !after_from.is_empty() && (after_from.byte(0) == '"' || after_from.byte(0) == '\'') {
+                art_jsx_skip_string(after_from, 0u64)
+            } else {
+                after_from.len()
+            }
+            let spec = host_str_slice(after_from, 0u64, qend)
+            if host_starts_with(clause, "* as ") {
+                let ns = host_str_slice(clause, 5u64, clause.len()).trim()
+                return .Some("const $ns = require($spec);")
+            }
+            if clause.byte(0) == '{' {
+                let mapped = art_jsx_rewrite_named_binding(clause)
+                return .Some("const $mapped = require($spec);")
+            }
+            // Default + optional named: `React, { useState }`
+            if host_str_find_byte(clause, ',', 0u64) is .Some(cpos) {
+                let def_id = host_str_slice(clause, 0u64, cpos).trim()
+                let named_part = host_str_slice(clause, cpos + 1u64, clause.len()).trim()
+                let mapped = art_jsx_rewrite_named_binding(named_part)
+                return .Some("const __m_$def_id = require($spec); const $def_id = __m_$def_id && __m_$def_id.default ? __m_$def_id.default : __m_$def_id; const $mapped = __m_$def_id;")
+            }
+            return .Some("const __m_$clause = require($spec); const $clause = __m_$clause && __m_$clause.default ? __m_$clause.default : __m_$clause;")
+        }
+    }
+    if host_starts_with(t, "export default ") {
+        let rest = host_str_slice(t, 15u64, t.len()).trim()
+        if host_starts_with(rest, "function ") || host_starts_with(rest, "async function ") || host_starts_with(rest, "class ") {
+            let kw_end: u64 = if host_starts_with(rest, "async function ") { 15u64 }
+                else if host_starts_with(rest, "function ") { 9u64 }
+                else { 6u64 }
+            let ns = art_jsx_skip_ws(rest, kw_end)
+            let ne = ns
+            while ne < rest.len() && art_jsx_is_ident_char(rest.byte(ne)) { ne += 1 }
+            if ne > ns {
+                let fname = host_str_slice(rest, ns, ne)
+                exports_tail.push("exports.default = $fname;")
+                return .Some(rest)
+            }
+        }
+        return .Some("exports.default = $rest")
+    }
+    if host_starts_with(t, "export function ") || host_starts_with(t, "export async function ") || host_starts_with(t, "export class ") {
+        let rest = host_str_slice(t, 7u64, t.len())
+        let kw_end: u64 = if host_starts_with(rest, "async function ") { 15u64 }
+            else if host_starts_with(rest, "function ") { 9u64 }
+            else { 6u64 }
+        let ns = art_jsx_skip_ws(rest, kw_end)
+        let ne = ns
+        while ne < rest.len() && art_jsx_is_ident_char(rest.byte(ne)) { ne += 1 }
+        if ne > ns {
+            let fname = host_str_slice(rest, ns, ne)
+            exports_tail.push("exports.$fname = $fname;")
+            return .Some(rest)
+        }
+    }
+    if host_starts_with(t, "export const ") || host_starts_with(t, "export let ") || host_starts_with(t, "export var ") {
+        let rest = host_str_slice(t, 7u64, t.len())
+        let kw_end: u64 = if host_starts_with(rest, "const ") { 6u64 } else { 4u64 }
+        let ns = art_jsx_skip_ws(rest, kw_end)
+        let ne = ns
+        while ne < rest.len() && art_jsx_is_ident_char(rest.byte(ne)) { ne += 1 }
+        if ne > ns {
+            let vname = host_str_slice(rest, ns, ne)
+            exports_tail.push("exports.$vname = $vname;")
+            return .Some(rest)
+        }
+    }
+    if host_starts_with(t, "export {") {
+        let close = host_str_find_byte(t, '}', 8u64) ?? t.len()
+        let inner = host_str_slice(t, 8u64, close)
+        let out = std.bytes.Bytes.with_capacity(inner.len() * 2 + 16)
+        let start: u64 = 0
+        for k in 0..(inner.len() + 1) {
+            if k == inner.len() || inner.byte(k) == ',' {
+                let item = host_str_slice(inner, start, k).trim()
+                start = k + 1
+                if item.is_empty() { continue }
+                if art_svg_find_substr(item, " as ", 0u64) is .Some(ap) {
+                    let lhs = host_str_slice(item, 0u64, ap).trim()
+                    let rhs = host_str_slice(item, ap + 4u64, item.len()).trim()
+                    out.push_str("exports.$rhs = $lhs; ")
+                } else {
+                    out.push_str("exports.$item = $item; ")
+                }
+            }
+        }
+        return .Some(out.into_str_lossy())
+    }
+    .None
+}
+
+priv fn art_jsx_rewrite_named_binding(clause: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(clause.len() + 8)
+    let n = clause.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 4u64 <= n && host_str_slice(clause, i, i + 4) == " as " {
+            out.push_str(": ")
+            i += 4
+            continue
+        }
+        out.push_byte(clause.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn art_jsx_strip_ts_decls(src: str) -> str {
+    // Strip top-level `interface Foo { ... }`, `export interface Foo { ... }`, and `type Foo = ...;`
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let line_start = i
+        let j = art_jsx_skip_ws(src, i)
+        if (j + 10u64 <= n && host_str_slice(src, j, j + 10) == "interface ")
+            || (j + 17u64 <= n && host_str_slice(src, j, j + 17) == "export interface ")
+        {
+            if host_str_find_byte(src, '{', j) is .Some(bopen) {
+                i = art_jsx_skip_balanced(src, bopen, '{', '}')
+                out.push_byte('\n')
+                continue
+            }
+        }
+        if (j + 5u64 <= n && host_str_slice(src, j, j + 5) == "type ")
+            || (j + 12u64 <= n && host_str_slice(src, j, j + 12) == "export type ")
+        {
+            let k = j + (if host_str_slice(src, j, j + 5) == "type " { 5u64 } else { 12u64 })
+            while k < n && art_jsx_is_ident_char(src.byte(k)) { k += 1 }
+            let k2 = art_jsx_skip_ws(src, k)
+            if k2 < n && (src.byte(k2) == '=' || src.byte(k2) == '<') {
+                let semi = k2
+                while semi < n && src.byte(semi) != ';' && src.byte(semi) != '\n' {
+                    if src.byte(semi) == '{' {
+                        semi = art_jsx_skip_balanced(src, semi, '{', '}')
+                        continue
+                    }
+                    semi += 1
+                }
+                i = if semi < n { semi + 1 } else { n }
+                out.push_byte('\n')
+                continue
+            }
+        }
+        let nl = host_str_find_byte(src, '\n', line_start) ?? n
+        let end = if nl < n { nl + 1 } else { n }
+        out.push_str(host_str_slice(src, line_start, end))
+        i = end
+    }
+    out.into_str_lossy()
+}
+
+priv fn art_jsx_skip_ts_type_expr(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = art_jsx_skip_ws(src, start)
+    let angle: u64 = 0
+    while i < n {
+        let c = src.byte(i)
+        if c == '<' { angle += 1; i += 1; continue }
+        if c == '>' && angle > 0u64 { angle -= 1; i += 1; continue }
+        if c == '(' { i = art_jsx_skip_balanced(src, i, '(', ')'); continue }
+        if c == '[' { i = art_jsx_skip_balanced(src, i, '[', ']'); continue }
+        if c == '{' {
+            if angle == 0u64 {
+                // Could be function body `{` if preceded by space or `)`
+                let prev = i
+                while prev > start && art_jsx_is_ws(src.byte(prev - 1)) { prev -= 1 }
+                if prev > start && src.byte(prev - 1) != '|' && src.byte(prev - 1) != '&' && src.byte(prev - 1) != ':' {
+                    break
+                }
+            }
+            i = art_jsx_skip_balanced(src, i, '{', '}')
+            continue
+        }
+        if angle == 0u64 && (c == ',' || c == ')' || c == '=' || c == ';' || c == '\n') {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn art_jsx_strip_param_types(src: str) -> str {
+    // Strip common inline TS annotations in function params/returns & `const x: Type =`
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let n = src.len()
+    let i: u64 = 0
+    let paren_depth: u64 = 0
+    while i < n {
+        let c = src.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            let e = art_jsx_skip_string(src, i)
+            out.push_str(host_str_slice(src, i, e))
+            i = e
+            continue
+        }
+        if c == '/' && i + 1u64 < n && src.byte(i + 1) == '/' {
+            let e = host_str_find_byte(src, '\n', i + 2) ?? n
+            out.push_str(host_str_slice(src, i, e))
+            i = e
+            continue
+        }
+        if c == '/' && i + 1u64 < n && src.byte(i + 1) == '*' {
+            let e = match art_svg_find_substr(src, "*/", i + 2) { .Some(p) => p + 2, .None => n }
+            out.push_str(host_str_slice(src, i, e))
+            i = e
+            continue
+        }
+        if c == '(' { paren_depth += 1; out.push_byte(c); i += 1; continue }
+        if c == ')' {
+            if paren_depth > 0u64 { paren_depth -= 1 }
+            out.push_byte(c)
+            i += 1
+            // Return type annotation after `): Type {` or `): Type =>`
+            let j = art_jsx_skip_ws(src, i)
+            if j < n && src.byte(j) == ':' {
+                let after_t = art_jsx_skip_ts_type_expr(src, j + 1)
+                let after_ws = art_jsx_skip_ws(src, after_t)
+                if after_ws < n && (src.byte(after_ws) == '{' || (after_ws + 1u64 < n && src.byte(after_ws) == '=' && src.byte(after_ws + 1) == '>')) {
+                    out.push_byte(' ')
+                    i = after_ws
+                }
+            }
+            continue
+        }
+        // `as Type` assertion (outside object literals)
+        if c == ' ' && i + 4u64 < n && host_str_slice(src, i, i + 4) == " as " {
+            let after_t = art_jsx_skip_ts_type_expr(src, i + 4)
+            i = after_t
+            continue
+        }
+        // Optional parameter `foo?: Type` inside parameter list
+        if paren_depth > 0u64 && c == '?' && i + 1u64 < n && src.byte(i + 1) == ':' {
+            let after_t = art_jsx_skip_ts_type_expr(src, i + 2)
+            i = after_t
+            continue
+        }
+        // Typed parameter `(a: number)` when inside `(` and NOT ternary/object literal
+        if paren_depth > 0u64 && c == ':' && i > 0u64 && art_jsx_is_ident_char(src.byte(i - 1)) {
+            let after_t = art_jsx_skip_ts_type_expr(src, i + 1)
+            let aw = art_jsx_skip_ws(src, after_t)
+            if aw < n && (src.byte(aw) == ',' || src.byte(aw) == ')' || src.byte(aw) == '=') {
+                i = aw
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn art_jsx_can_start_here(prev_non_ws: u8, prev_word: str) -> bool {
+    prev_non_ws == 0u8 || prev_non_ws == '(' || prev_non_ws == '[' || prev_non_ws == '{'
+        || prev_non_ws == ',' || prev_non_ws == '=' || prev_non_ws == '?' || prev_non_ws == ':'
+        || prev_non_ws == ';' || prev_non_ws == '!' || prev_non_ws == '&' || prev_non_ws == '|'
+        || prev_non_ws == '>'
+        || prev_word == "return" || prev_word == "case" || prev_word == "default"
+        || prev_word == "throw" || prev_word == "yield" || prev_word == "await"
+}
+
+priv fn art_jsx_parse_element(src: str, start: u64, depth: u64) -> Option<(str, u64)> {
+    let n = src.len()
+    if depth > 64u64 || start >= n || src.byte(start) != '<' { return .None }
+    let i = start + 1
+    if i >= n { return .None }
+
+    // Fragment: <> ... </>
+    let is_fragment = src.byte(i) == '>'
+    let tag_expr = ""
+    let tag_raw = ""
+    let props_parts: Vec<str> = []
+    let self_closing = false
+
+    if is_fragment {
+        tag_expr = "React.Fragment"
+        i += 1
+    } else {
+        if !art_jsx_is_ident_start(src.byte(i)) { return .None }
+        let ts = i
+        while i < n && (art_jsx_is_ident_char(src.byte(i)) || src.byte(i) == '.' || src.byte(i) == '-') {
+            i += 1
+        }
+        tag_raw = host_str_slice(src, ts, i)
+        let first_ch = tag_raw.byte(0)
+        let is_intrinsic = first_ch >= 'a' && first_ch <= 'z' && !host_str_contains_byte(tag_raw, '.')
+        tag_expr = if is_intrinsic { std.json.encode<str>(tag_raw) } else { tag_raw.clone() }
+
+        // Parse attributes until `>` or `/>`
+        loop {
+            i = art_jsx_skip_ws(src, i)
+            if i >= n { return .None }
+            let ch = src.byte(i)
+            if ch == '>' {
+                i += 1
+                break
+            }
+            if ch == '/' {
+                if i + 1u64 >= n || src.byte(i + 1) != '>' { return .None }
+                self_closing = true
+                i += 2
+                break
+            }
+            if ch == '{' {
+                let end_b = art_jsx_skip_balanced(src, i, '{', '}')
+                let inner = host_str_slice(src, i + 1, if end_b > i + 1 { end_b - 1 } else { end_b }).trim()
+                if host_starts_with(inner, "...") {
+                    let spread_expr = art_jsx_transform_expr(host_str_slice(inner, 3u64, inner.len()).trim(), depth + 1)
+                    props_parts.push("...($spread_expr)")
+                }
+                i = end_b
+                continue
+            }
+            if !art_jsx_is_ident_start(ch) { return .None }
+            let an_s = i
+            while i < n && (art_jsx_is_ident_char(src.byte(i)) || src.byte(i) == '-' || src.byte(i) == ':') {
+                i += 1
+            }
+            let aname = host_str_slice(src, an_s, i)
+            let k_enc = std.json.encode<str>(aname)
+            i = art_jsx_skip_ws(src, i)
+            if i < n && src.byte(i) == '=' {
+                i = art_jsx_skip_ws(src, i + 1)
+                if i >= n { return .None }
+                let vc = src.byte(i)
+                if vc == '"' || vc == '\'' {
+                    let ve = art_jsx_skip_string(src, i)
+                    let raw_lit = host_str_slice(src, i + 1, if ve > i + 1 { ve - 1 } else { ve })
+                    props_parts.push("$k_enc: ${std.json.encode<str>(raw_lit)}")
+                    i = ve
+                } else if vc == '{' {
+                    let ve = art_jsx_skip_balanced(src, i, '{', '}')
+                    let expr_raw = host_str_slice(src, i + 1, if ve > i + 1 { ve - 1 } else { ve })
+                    let expr_js = art_jsx_transform_expr(expr_raw, depth + 1)
+                    props_parts.push("$k_enc: ($expr_js)")
+                    i = ve
+                } else {
+                    return .None
+                }
+            } else {
+                props_parts.push("$k_enc: true")
+            }
+        }
+    }
+
+    let props_expr = if props_parts.is_empty() {
+        "null"
+    } else {
+        let pb = std.bytes.Bytes.with_capacity(64)
+        pb.push_str("{ ")
+        for pi in 0..props_parts.len() {
+            if pi > 0u64 { pb.push_str(", ") }
+            pb.push_str(props_parts[pi])
+        }
+        pb.push_str(" }")
+        pb.into_str_lossy()
+    }
+
+    if self_closing {
+        return .Some(("React.createElement($tag_expr, $props_expr)", i))
+    }
+
+    // Parse children until matching `</tag_raw>` or `</>`
+    let children: Vec<str> = []
+    while i < n {
+        let ch = src.byte(i)
+        if ch == '<' && i + 1u64 < n && src.byte(i + 1) == '/' {
+            let cs = i + 2
+            let ce = cs
+            while ce < n && src.byte(ce) != '>' { ce += 1 }
+            if ce >= n { return .None }
+            let close_name = host_str_slice(src, cs, ce).trim()
+            if (is_fragment && !close_name.is_empty()) || (!is_fragment && close_name != tag_raw) {
+                return .None
+            }
+            i = ce + 1
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("React.createElement(")
+            out.push_str(tag_expr)
+            out.push_str(", ")
+            out.push_str(props_expr)
+            for ci in 0..children.len() {
+                out.push_str(", ")
+                out.push_str(children[ci])
+            }
+            out.push_byte(')')
+            return .Some((out.into_str_lossy(), i))
+        }
+        if ch == '<' {
+            let .Some((child_js, next_i)) = art_jsx_parse_element(src, i, depth + 1) else {
+                return .None
+            }
+            children.push(child_js)
+            i = next_i
+            continue
+        }
+        if ch == '{' {
+            let end_b = art_jsx_skip_balanced(src, i, '{', '}')
+            let inner = host_str_slice(src, i + 1, if end_b > i + 1 { end_b - 1 } else { end_b }).trim()
+            if !inner.is_empty() && !host_starts_with(inner, "/*") {
+                children.push(art_jsx_transform_expr(inner, depth + 1))
+            }
+            i = end_b
+            continue
+        }
+        // Plain JSX text node up to `<` or `{`
+        let ts = i
+        while i < n && src.byte(i) != '<' && src.byte(i) != '{' { i += 1 }
+        let raw_t = host_str_slice(src, ts, i)
+        if !raw_t.trim().is_empty() {
+            children.push(std.json.encode<str>(raw_t))
+        }
+    }
+    .None
+}
+
+priv fn art_jsx_transform_expr(src: str, depth: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let n = src.len()
+    let i: u64 = 0
+    let prev_non_ws: u8 = 0u8
+    let prev_word = ""
+    while i < n {
+        let c = src.byte(i)
+        if c == '\'' || c == '"' || c == '`' {
+            let e = art_jsx_skip_string(src, i)
+            out.push_str(host_str_slice(src, i, e))
+            prev_non_ws = c
+            prev_word = ""
+            i = e
+            continue
+        }
+        if c == '/' && i + 1u64 < n && src.byte(i + 1) == '/' {
+            let e = host_str_find_byte(src, '\n', i + 2) ?? n
+            out.push_str(host_str_slice(src, i, e))
+            i = e
+            continue
+        }
+        if c == '/' && i + 1u64 < n && src.byte(i + 1) == '*' {
+            let e = match art_svg_find_substr(src, "*/", i + 2) { .Some(p) => p + 2, .None => n }
+            out.push_str(host_str_slice(src, i, e))
+            i = e
+            continue
+        }
+        if c == '<' && art_jsx_can_start_here(prev_non_ws, prev_word) {
+            if art_jsx_parse_element(src, i, depth) is .Some((jsx_js, next_i)) {
+                out.push_str(jsx_js)
+                prev_non_ws = ')'
+                prev_word = ""
+                i = next_i
+                continue
+            }
+        }
+        if art_jsx_is_ident_start(c) {
+            let ws = i
+            while i < n && art_jsx_is_ident_char(src.byte(i)) { i += 1 }
+            let w = host_str_slice(src, ws, i)
+            out.push_str(w)
+            prev_non_ws = w.byte(w.len() - 1)
+            prev_word = w
+            continue
+        }
+        if !art_jsx_is_ws(c) {
+            prev_non_ws = c
+            prev_word = ""
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn art_jsx_transform_one_module(path: str, source: str) -> str {
+    let lower = host_ascii_lower(path)
+    if lower.ends_with(".json") {
+        return "module.exports = $source;"
+    }
+    let work = if lower.ends_with(".ts") || lower.ends_with(".tsx") {
+        art_jsx_strip_param_types(art_jsx_strip_ts_decls(source))
+    } else {
+        source.clone()
+    }
+    // Transform ESM import/export lines.
+    let lines = art_dom_split_lines(work)
+    let exports_tail: Vec<str> = []
+    let esm_buf = std.bytes.Bytes.with_capacity(work.len() + 128)
+    for li in 0..lines.len() {
+        let ln = lines[li]
+        match art_jsx_transform_esm_line(ln, mut exports_tail) {
+            .Some(repl) => {
+                esm_buf.push_str(repl)
+                esm_buf.push_byte('\n')
+            },
+            .None => {
+                esm_buf.push_str(ln)
+                esm_buf.push_byte('\n')
+            },
+        }
+    }
+    for ei in 0..exports_tail.len() {
+        esm_buf.push_str(exports_tail[ei])
+        esm_buf.push_byte('\n')
+    }
+    let after_esm = esm_buf.into_str_lossy()
+    if lower.ends_with(".jsx") || lower.ends_with(".tsx") {
+        art_jsx_transform_expr(after_esm, 0u64)
+    } else {
+        after_esm
+    }
+}
+
+priv const ART_JSX_MODULE_LOADER: str = "const libraries = new Map([[\"react\",\"React\"],[\"react-dom\",\"ReactDOM\"],[\"react-dom/client\",\"ReactDOM\"],[\"lucide\",\"lucide\"],[\"lucide-react\",\"LucideReact\"],[\"chart.js\",\"Chart\"],[\"chart.js/auto\",\"Chart\"],[\"d3\",\"d3\"],[\"three\",\"THREE\"],[\"katex\",\"katex\"],[\"marked\",\"marked\"],[\"mermaid\",\"mermaid\"],[\"recharts\",\"Recharts\"],[\"papaparse\",\"Papa\"],[\"lodash\",\"_\"],[\"pele\",\"pele\"]]);\nconst modules = Object.create(null);\nconst loaded = new Map();\nfunction requireFrom(parent, name) {\n  if (libraries.has(name)) {\n    const api = globalThis[libraries.get(name)];\n    if (!api) throw new Error(\"Add the offline library to the HTML entry: \" + name);\n    return name === \"lucide-react\" ? Object.create(api) : api;\n  }\n  if (name.startsWith(\"./\") || name.startsWith(\"../\")) {\n    const path = parent.split(\"/\");\n    path.pop();\n    for (const segment of name.split(\"/\")) {\n      if (segment === \"\" || segment === \".\") continue;\n      if (segment !== \"..\") path.push(segment);\n      else if (!path.length) throw new Error(\"Invalid artifact import\");\n      else path.pop();\n    }\n    const base = path.join(\"/\");\n    if (base.endsWith(\".css\")) throw new Error(\"Use a <link rel=stylesheet> in the HTML entry for CSS files\");\n    for (const suffix of [\"\", \".ts\", \".tsx\", \".js\", \".jsx\", \".json\", \"/index.ts\", \"/index.tsx\", \"/index.js\", \"/index.jsx\"]) {\n      if (modules[base + suffix]) return load(base + suffix);\n    }\n  }\n  throw new Error(\"Unknown artifact import: \" + name);\n}\nfunction load(name) {\n  if (loaded.has(name)) return loaded.get(name).exports;\n  const mod = {exports:{}};\n  loaded.set(name,mod);\n  try {\n    modules[name](mod,mod.exports,specifier => requireFrom(name,specifier));\n    return mod.exports;\n  } catch (error) {\n    loaded.delete(name);\n    throw error;\n  }\n}\n"
+
+/// Compiles a `.jsx`/`.tsx`/`.ts`/`.js`/`.mjs` entry + companion modules into a sandboxed
+/// CJS bundle with SHA-256 LRU caching (`compileArtifactScript` in `jsx.ts`).
+pub fn art_compile_script(
+    path: str,
+    source: str,
+    companions: Vec<(str, str)>,
+    mut cache: ArtScriptCache,
+) -> Result<str, (str, str)> {
+    if !art_is_script_or_module_path(path) {
+        return .Err(("Expected a JavaScript, JSX, TSX or TypeScript source file", "bad_path"))
+    }
+    if companions.len() > 256u64 {
+        return .Err(("Too many companion files", "artifact_too_large"))
+    }
+    let files: Vec<(str, str)> = []
+    for i in 0..companions.len() {
+        let (cn, cs) = companions[i]
+        if cn != path { files.push((cn.clone(), cs.clone())) }
+    }
+    files.push((path.clone(), source.clone()))
+
+    let key_buf = std.bytes.Bytes.with_capacity(256)
+    key_buf.push_str(std.json.encode<str>(path))
+    let total_in: u64 = 0
+    for i in 0..files.len() {
+        let (fnm, fsrc) = files[i]
+        let sz = fsrc.len()
+        total_in += sz
+        if sz > ART_DOM_MAX_TEXT_BYTES || total_in > ART_JSX_MAX_INPUT {
+            return .Err(("Scripts are limited to 2 MiB each and 32 MiB per build", "artifact_too_large"))
+        }
+        key_buf.push_str(std.json.encode<str>(fnm))
+        key_buf.push_byte(':')
+        key_buf.push_u64(sz)
+        key_buf.push_byte(':')
+        key_buf.push_str(host_sha256_hex(host_str_bytes(fsrc).view_of()))
+        key_buf.push_byte('\n')
+    }
+    let cache_key = host_sha256_hex(key_buf.view_of())
+    if art_jsx_cache_get(mut cache, cache_key) is .Some(hit) {
+        return .Ok(hit)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(source.len() + ART_JSX_MODULE_LOADER.len() + 256)
+    out.push_str("(() => {\n")
+    out.push_str(ART_JSX_MODULE_LOADER)
+    let total_out: u64 = 0
+    for i in 0..files.len() {
+        let (fnm, fsrc) = files[i]
+        let compiled = art_jsx_transform_one_module(fnm, fsrc)
+        total_out += compiled.len()
+        if total_out > ART_JSX_MAX_OUTPUT {
+            return .Err(("Compiled script must fit within 8 MiB", "artifact_too_large"))
+        }
+        out.push_str("modules[")
+        out.push_str(std.json.encode<str>(fnm))
+        out.push_str("] = function(module, exports, require) {\n")
+        out.push_str(compiled)
+        let fl = host_ascii_lower(fnm)
+        if fnm == path && (fl.ends_with(".jsx") || fl.ends_with(".tsx")) {
+            out.push_str("\nif(typeof App!=='undefined')globalThis.__yukiArtifactApp=App;")
+        }
+        out.push_str("\n};\n")
+    }
+    out.push_str("globalThis.__yukiArtifactModule = load(")
+    out.push_str(std.json.encode<str>(path))
+    out.push_str(");\n})();")
+    let code = out.into_str_lossy()
+    art_jsx_cache_put(mut cache, cache_key, code)
+    .Ok(code)
+}

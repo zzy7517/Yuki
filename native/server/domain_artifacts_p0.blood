@@ -9,8 +9,8 @@ priv fn art_dom_handle_list(db: SqliteDb, doc: std.json.Cursor) -> HostApiCallRe
     if kind_opt is .Some(k) && !art_dom_is_kind(k) {
         return .Err { message: "unknown artifact kind: $k", problem_code: .Some("bad_kind") }
     }
-    let raw_limit = acp_json_opt_i64(doc, "limit") ?? 200i64
-    let limit = if raw_limit < 1i64 { 1i64 } else if raw_limit > 500i64 { 500i64 } else { raw_limit }
+    let raw_limit = acp_json_opt_i64(doc, "limit") ?? 100i64
+    let limit = if raw_limit < 1i64 { 1i64 } else if raw_limit > 200i64 { 200i64 } else { raw_limit }
     let include_archived = acp_json_opt_bool(doc, "includeArchived") ?? false
 
     let rows = match try art_dom_list_summaries(
@@ -58,6 +58,30 @@ priv fn art_dom_handle_get(db: SqliteDb, doc: std.json.Cursor) -> HostApiCallRes
     .Ok { result_json: "{\"artifact\":$detail_json}", events: [] }
 }
 
+priv fn art_dom_handle_versions(db: SqliteDb, doc: std.json.Cursor) -> HostApiCallResult needs { SqliteFfi } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    if artifact_id.is_empty() || !art_dom_is_safe_id(artifact_id) {
+        return .Err { message: "artifacts.versions requires artifactId", problem_code: .Some("bad_args") }
+    }
+    match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return .Err { message: "no such artifact: $artifact_id", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let versions = match try art_dom_db_versions(db, artifact_id) {
+        .Ok(vs) => vs,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + versions.len() * 256)
+    out.push_str("{\"versions\":[")
+    for i in 0..versions.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(art_dom_encode_version(versions[i]))
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
 priv fn art_dom_handle_read_text(
     db: SqliteDb,
     data_dir: str,
@@ -79,12 +103,12 @@ priv fn art_dom_handle_read_text(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let rel = "artifacts/$artifact_id/v${v.version}/${v.filename}"
-    let bytes = match art_dom_read_safe_file(data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
+    let bytes = match art_dom_read_safe_prefix(data_dir, rel, ART_DOM_MAX_TEXT_BYTES + 1u64) {
         .Ok(b) => move b,
         .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
     }
     let binary = art_dom_is_binary_payload(a.kind, v.content_type, bytes.view_of())
-    let truncated = !binary && bytes.len() > ART_DOM_MAX_TEXT_BYTES
+    let truncated = !binary && (bytes.len() > ART_DOM_MAX_TEXT_BYTES || v.size > ART_DOM_MAX_TEXT_BYTES.to_i64())
     let text = if binary {
         ""
     } else if truncated {
@@ -253,11 +277,37 @@ priv fn art_dom_handle_create(
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
     let content_opt = acp_json_opt_str(doc, "content")
     let b64_opt = acp_json_opt_str(doc, "contentBase64")
+    let files_field = acp_json_opt_field(doc, "files")
+    let has_files = match files_field {
+        .Some(fc) => acp_json_kind_or_null(fc) != .Null,
+        .None => false,
+    }
     if content_opt.is_some() && b64_opt.is_some() {
         return .Err { message: "provide either content or contentBase64, not both", problem_code: .Some("bad_args") }
     }
-    if content_opt.is_none() && b64_opt.is_none() {
-        return .Err { message: "artifacts.create requires content or contentBase64", problem_code: .Some("bad_args") }
+    if content_opt.is_none() && b64_opt.is_none() && !has_files {
+        return .Err { message: "artifacts.create requires content, contentBase64, or files", problem_code: .Some("bad_args") }
+    }
+    let parsed_files: Vec<ArtDomFileChange> = if has_files {
+        let .Some(fc) = files_field else { return .Err { message: "invalid files", problem_code: .Some("bad_args") } }
+        match art_mcp_parse_file_changes(fc) {
+            .Ok(fl) => fl,
+            .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+        }
+    } else {
+        []
+    }
+    let caps_json_opt: Option<str> = match acp_json_opt_field(doc, "capabilities") {
+        .Some(cc) if acp_json_kind_or_null(cc) != .Null => {
+            if acp_json_kind_or_null(cc) != .Array {
+                return .Err { message: "capabilities must be an array", problem_code: .Some("bad_args") }
+            }
+            match try acp_cursor_raw_str(cc) {
+                .Ok(s) => .Some(s),
+                .Err(_) => return .Err { message: "invalid capabilities", problem_code: .Some("bad_args") },
+            }
+        },
+        _ => .None,
     }
     let kind_opt = acp_json_opt_str(doc, "kind")
     if kind_opt is .Some(k) && !art_dom_is_kind(k) {
@@ -267,26 +317,31 @@ priv fn art_dom_handle_create(
         .Some(k) if art_dom_is_text_kind(k) => ART_DOM_MAX_TEXT_BYTES,
         _ => ART_DOM_MAX_BINARY_BYTES,
     }
-    let bytes = match b64_opt {
-        .Some(b64) => {
-            let max_b64 = ((max_bytes + 2) / 3) * 4 + 4
-            if b64.len() > max_b64 {
-                return .Err { message: "artifact exceeds maximum size", problem_code: .Some("artifact_too_large") }
-            }
-            match try host_base64_decode(b64) {
-                .Ok(b) => move b,
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
-            }
-        },
-        .None => {
-            let txt = content_opt ?? ""
-            if txt.len() > max_bytes {
-                return .Err { message: "artifact exceeds maximum size", problem_code: .Some("artifact_too_large") }
-            }
-            let buf = std.bytes.Bytes.with_capacity(txt.len())
-            buf.push_str(txt)
-            move buf
-        },
+    let has_entry_bytes = content_opt.is_some() || b64_opt.is_some()
+    let bytes = if !has_entry_bytes {
+        std.bytes.Bytes.new()
+    } else {
+        match b64_opt {
+            .Some(b64) => {
+                let max_b64 = ((max_bytes + 2) / 3) * 4 + 4
+                if b64.len() > max_b64 {
+                    return .Err { message: "artifact exceeds maximum size", problem_code: .Some("artifact_too_large") }
+                }
+                match try host_base64_decode(b64) {
+                    .Ok(b) => move b,
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
+                }
+            },
+            .None => {
+                let txt = content_opt ?? ""
+                if txt.len() > max_bytes {
+                    return .Err { message: "artifact exceeds maximum size", problem_code: .Some("artifact_too_large") }
+                }
+                let buf = std.bytes.Bytes.with_capacity(txt.len())
+                buf.push_str(txt)
+                move buf
+            },
+        }
     }
 
     let (row, versions, ver, unchanged) = match art_dom_write(
@@ -300,17 +355,23 @@ priv fn art_dom_handle_create(
             filename: acp_json_opt_str(doc, "filename"),
             content_type: acp_json_opt_str(doc, "contentType"),
             bytes: move bytes,
+            has_entry_bytes,
+            files: parsed_files,
             summary: acp_json_opt_str(doc, "summary") ?? "",
             project_id: acp_json_opt_str(doc, "projectId"),
             task_id: acp_json_opt_str(doc, "taskId"),
             conversation_id: acp_json_opt_str(doc, "conversationId"),
             message_id: acp_json_opt_str(doc, "originMessageId"),
             copy_companions_from: .None,
+            capabilities_json: caps_json_opt,
         },
         now_ms,
     ) {
         .Ok(res) => res,
         .Err(err_res) => return err_res,
+    }
+    if !unchanged && row.task_id is .Some(tid) {
+        art_dom_record_task_artifact_activity(db, tid, "user", .None, .None, row, ver, now_ms)
     }
     let detail_json = art_dom_encode_detail(row, versions)
     let ver_json = art_dom_encode_version(ver)
@@ -323,6 +384,9 @@ priv fn art_dom_handle_create(
         HostWireOutboundEvent { target: "artifacts", name: "artifact:updated", data_json: result_json.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "artifacts.${row.id}", name: "artifact:updated", data_json: result_json.clone(), at_ms: now_ms },
     ]
+    if row.task_id is .Some(tid) {
+        evs.push(HostWireOutboundEvent { target: "tasks.$tid", name: "artifact:updated", data_json: result_json.clone(), at_ms: now_ms })
+    }
     .Ok { result_json, events: move evs }
 }
 
@@ -451,7 +515,7 @@ priv fn art_dom_handle_create_from_message(
             summary,
             project_id: proj_id,
             task_id,
-            conversation_id: .Some(conversation_id),
+            conversation_id: .Some(conversation_id.clone()),
             message_id: .Some(message_id.clone()),
             copy_companions_from: .None,
         },
@@ -461,13 +525,20 @@ priv fn art_dom_handle_create_from_message(
         .Err(err_res) => return err_res,
     }
     art_dom_attach_message_ref(db, message_id, row, ver, now_ms)
+    if row.task_id is .Some(tid) {
+        art_dom_record_task_artifact_activity(db, tid, "user", .None, .None, row, ver, now_ms)
+    }
     let detail_json = art_dom_encode_detail(row, versions)
     let ver_json = art_dom_encode_version(ver)
     let result_json = "{\"artifact\":$detail_json,\"version\":$ver_json}"
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "artifacts", name: "artifact:created", data_json: result_json.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "artifacts.${row.id}", name: "artifact:created", data_json: result_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "conversations.$conversation_id", name: "artifact:created", data_json: result_json.clone(), at_ms: now_ms },
     ]
+    if row.task_id is .Some(tid) {
+        evs.push(HostWireOutboundEvent { target: "tasks.$tid", name: "artifact:created", data_json: result_json.clone(), at_ms: now_ms })
+    }
     .Ok { result_json, events: move evs }
 }
 
@@ -536,7 +607,7 @@ priv fn art_dom_handle_create_from_widget(
             summary: "Saved from widget",
             project_id: proj_id,
             task_id,
-            conversation_id: .Some(conversation_id),
+            conversation_id: .Some(conversation_id.clone()),
             message_id: .Some(message_id.clone()),
             copy_companions_from: .None,
         },
@@ -546,21 +617,29 @@ priv fn art_dom_handle_create_from_widget(
         .Err(err_res) => return err_res,
     }
     art_dom_attach_message_ref(db, message_id, row, ver, now_ms)
+    if row.task_id is .Some(tid) {
+        art_dom_record_task_artifact_activity(db, tid, "user", .None, .None, row, ver, now_ms)
+    }
     let detail_json = art_dom_encode_detail(row, versions)
     let ver_json = art_dom_encode_version(ver)
     let result_json = "{\"artifact\":$detail_json,\"version\":$ver_json}"
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "artifacts", name: "artifact:created", data_json: result_json.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "artifacts.${row.id}", name: "artifact:created", data_json: result_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "conversations.$conversation_id", name: "artifact:created", data_json: result_json.clone(), at_ms: now_ms },
     ]
+    if row.task_id is .Some(tid) {
+        evs.push(HostWireOutboundEvent { target: "tasks.$tid", name: "artifact:created", data_json: result_json.clone(), at_ms: now_ms })
+    }
     .Ok { result_json, events: move evs }
 }
 
 priv fn art_dom_handle_update_meta(
     db: SqliteDb,
+    data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
     if artifact_id.is_empty() {
         return .Err { message: "artifacts.updateMeta requires artifactId", problem_code: .Some("bad_args") }
@@ -574,7 +653,7 @@ priv fn art_dom_handle_update_meta(
         .Some(t) => {
             let trimmed = t.trim()
             if trimmed.is_empty() {
-                return .Err { message: "title must not be empty", problem_code: .Some("bad_args") }
+                return .Err { message: "an artifact needs a non-empty title", problem_code: .Some("bad_title") }
             }
             trimmed.clone()
         },
@@ -616,11 +695,15 @@ priv fn art_dom_handle_update_meta(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let detail_json = art_dom_encode_detail(updated, versions)
+    art_dom_write_meta_sidecar(data_dir, updated.id, detail_json)
     let result_json = "{\"artifact\":$detail_json}"
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "artifacts", name: "artifact:updated", data_json: result_json.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "artifacts.$artifact_id", name: "artifact:updated", data_json: result_json.clone(), at_ms: now_ms },
     ]
+    if updated.task_id is .Some(tid) {
+        evs.push(HostWireOutboundEvent { target: "tasks.$tid", name: "artifact:updated", data_json: result_json.clone(), at_ms: now_ms })
+    }
     .Ok { result_json, events: move evs }
 }
 
@@ -629,15 +712,17 @@ priv fn art_dom_handle_delete(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
     let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
     if artifact_id.is_empty() {
         return .Err { message: "artifacts.delete requires artifactId", problem_code: .Some("bad_args") }
     }
-    let existed = match try art_dom_db_get(db, artifact_id, false) {
-        .Ok(r) => r.is_some(),
+    let existing_row = match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    let existed = existing_row.is_some()
+    let linked_task_id: Option<str> = match existing_row { .Some(r) => r.task_id, .None => .None }
     if existed {
         let res: Result<(), ServerError> = try {
             let s = db.prepare(
@@ -658,13 +743,18 @@ priv fn art_dom_handle_delete(
         // Revoke any active isolated preview / LAN capability grants for the deleted artifact.
         art_dom_revoke_grant(data_dir, art_dom_browser_state_path(data_dir), artifact_id)
         art_dom_revoke_grant(data_dir, art_dom_lan_state_path(data_dir), artifact_id)
+        art_dom_revoke_browser_json_grant(data_dir, artifact_id)
     }
     let result_json = if existed { "{\"deleted\":true}" } else { "{\"deleted\":false}" }
     let evs: Vec<HostWireOutboundEvent> = if existed {
-        [
+        let list: Vec<HostWireOutboundEvent> = [
             HostWireOutboundEvent { target: "artifacts", name: "artifact:deleted", data_json: "{\"artifactId\":${std.json.encode<str>(artifact_id)}}", at_ms: now_ms },
             HostWireOutboundEvent { target: "artifacts.$artifact_id", name: "artifact:deleted", data_json: "{\"artifactId\":${std.json.encode<str>(artifact_id)}}", at_ms: now_ms },
         ]
+        if linked_task_id is .Some(tid) {
+            list.push(HostWireOutboundEvent { target: "tasks.$tid", name: "artifact:deleted", data_json: "{\"artifactId\":${std.json.encode<str>(artifact_id)}}", at_ms: now_ms })
+        }
+        move list
     } else {
         []
     }
@@ -715,6 +805,9 @@ priv fn art_dom_handle_restore(
         HostWireOutboundEvent { target: "artifacts", name: "artifact:restored", data_json: result_json.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "artifacts.$artifact_id", name: "artifact:restored", data_json: result_json.clone(), at_ms: now_ms },
     ]
+    if restored.task_id is .Some(tid) {
+        evs.push(HostWireOutboundEvent { target: "tasks.$tid", name: "artifact:restored", data_json: result_json.clone(), at_ms: now_ms })
+    }
     .Ok { result_json, events: move evs }
 }
 
@@ -749,7 +842,7 @@ priv fn art_dom_handle_restore_version(
         .Some(s) if !s.trim().is_empty() => s.trim().clone(),
         _ => "Restored from v$target_ver",
     }
-    let (row, versions, new_ver, _) = match art_dom_write(
+    let (row, versions, new_ver, unchanged) = match art_dom_write(
         db,
         data_dir,
         ArtDomWriteSpec {
@@ -772,6 +865,9 @@ priv fn art_dom_handle_restore_version(
         .Ok(res) => res,
         .Err(err_res) => return err_res,
     }
+    if !unchanged && row.task_id is .Some(tid) {
+        art_dom_record_task_artifact_activity(db, tid, "user", .None, .None, row, new_ver, now_ms)
+    }
     let detail_json = art_dom_encode_detail(row, versions)
     let ver_json = art_dom_encode_version(new_ver)
     let result_json = "{\"artifact\":$detail_json,\"version\":$ver_json}"
@@ -779,6 +875,9 @@ priv fn art_dom_handle_restore_version(
         HostWireOutboundEvent { target: "artifacts", name: "artifact:updated", data_json: result_json.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "artifacts.${row.id}", name: "artifact:updated", data_json: result_json.clone(), at_ms: now_ms },
     ]
+    if row.task_id is .Some(tid) {
+        evs.push(HostWireOutboundEvent { target: "tasks.$tid", name: "artifact:updated", data_json: result_json.clone(), at_ms: now_ms })
+    }
     .Ok { result_json, events: move evs }
 }
 
@@ -844,9 +943,10 @@ priv fn art_dom_handle_diff(
 
 priv fn art_dom_handle_export_to_workspace(
     db: SqliteDb,
+    rt: HostRuntimeState,
     data_dir: str,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
     let rel_path = acp_json_opt_str(doc, "path") ?? ""
     let overwrite = acp_json_opt_bool(doc, "overwrite") ?? false
@@ -890,11 +990,11 @@ priv fn art_dom_handle_export_to_workspace(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    let ws_root_opt = match try art_dom_resolve_workspace_root(db, tid_opt, cid_opt, did_opt) {
+    let ws_info_opt = match try art_dom_resolve_workspace_checkout(db, tid_opt, cid_opt, did_opt) {
         .Ok(p) => p,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let .Some(ws_root) = ws_root_opt else {
+    let .Some((ws_root, machine_id, is_local)) = ws_info_opt else {
         return .Err { message: "workspace directory not found for target", problem_code: .Some("not_found") }
     }
 
@@ -902,6 +1002,10 @@ priv fn art_dom_handle_export_to_workspace(
     let bytes = match art_dom_read_safe_file(data_dir, src_rel, ART_DOM_MAX_BINARY_BYTES) {
         .Ok(b) => move b,
         .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+
+    if !is_local {
+        return art_dom_remote_write_workspace(db, rt, machine_id, ws_root, rel_path, bytes.view_of(), overwrite)
     }
 
     let dest_full = match art_dom_resolve_safe_path(ws_root, rel_path, true) {
@@ -944,5 +1048,298 @@ priv fn art_dom_handle_export_to_workspace(
     w.field_u64("size", bytes.len())
     w.end_object()
     .Ok { result_json: w.finish(), events: [] }
+}
+
+/// Routes remote SSH `exportToWorkspace` via `host_ssh_client.blood` (`artifact.writeWorkspace`).
+priv fn art_dom_remote_write_workspace(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    root: str,
+    rel_path: str,
+    bytes: [u8],
+    overwrite: bool,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let spec = match api_resolve_remote_ssh_spec(db, rt, machine_id, "host-artifacts", 0u64) {
+        .Ok(s) => s,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let client_opt = match try ssh_client_open_bridge(spec, .None, spec.ssh_conn_gen, SSH_REMOTE_SENTINEL_MS) {
+        .Ok(c) => move c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("machine_offline") },
+    }
+    let .Some(client) = move client_opt else {
+        return .Err { message: "remote SSH bridge unavailable", problem_code: .Some("machine_offline") }
+    }
+    let w = std.json.Writer.with_capacity(256 + ((bytes.len + 2) / 3) * 4)
+    w.begin_object()
+    w.field_str("root", root)
+    w.field_str("path", rel_path)
+    w.field_str("dataBase64", host_base64_encode(bytes))
+    w.field_bool("overwrite", overwrite)
+    w.end_object()
+    let rpc_res = client.rpc_call("artifact.writeWorkspace", w.finish(), 45_000u64)
+    client.close()
+    match rpc_res {
+        .Ok(json) => .Ok { result_json: json, events: [] },
+        .Err(e) => .Err {
+            message: e.message,
+            problem_code: .Some(if e.code == -32_601i64 { "unsupported" } else { "file_io" }),
+        },
+    }
+}
+
+/// Validates a JSON number token is strictly in `[0, 1]` (or `(0, 1]` if `positive_only`)
+/// using pure integer/byte parsing — ZERO float/libm instructions!
+priv fn art_dom_valid_unit_number_raw(raw: [u8], positive_only: bool) -> Option<str> {
+    if raw.len == 0u64 || raw.len > 32u64 { return .None }
+    let first = raw[0]
+    if first == '-' { return .None }
+    let dot_pos: Option<u64> = .None
+    for i in 0..raw.len {
+        let c = raw[i]
+        if c == '.' {
+            if dot_pos.is_some() || i == 0u64 || i + 1u64 >= raw.len { return .None }
+            dot_pos = .Some(i)
+        } else if c < '0' || c > '9' {
+            return .None
+        }
+    }
+    let int_end = match dot_pos { .Some(dp) => dp, .None => raw.len }
+    if int_end == 0u64 { return .None }
+    let int_val: u64 = 0
+    for i in 0..int_end {
+        if int_val > 1u64 { return .None }
+        int_val = int_val * 10u64 + (raw[i] - '0').to_u64()
+    }
+    if int_val > 1u64 { return .None }
+    let frac_nonzero = false
+    if dot_pos is .Some(dp) {
+        for i in (dp + 1u64)..raw.len {
+            if raw[i] != '0' { frac_nonzero = true }
+        }
+    }
+    if int_val == 1u64 && frac_nonzero { return .None }
+    if positive_only && int_val == 0u64 && !frac_nonzero { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    out.push_bytes(raw)
+    .Some(out.into_str_lossy())
+}
+
+priv fn art_dom_has_disallowed_anchor_chars(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let cp = dec.c
+        if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+            || cp == 0x200Bu32
+            || (cp >= 0x2028u32 && cp <= 0x202Eu32)
+            || (cp >= 0x2066u32 && cp <= 0x2069u32)
+            || cp == 0xFEFFu32
+        {
+            return true
+        }
+        i += if dec.len > 0 { dec.len } else { 1u64 }
+    }
+    false
+}
+
+priv fn art_dom_valid_anchor_tag(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 64 { return false }
+    let first = tag.byte(0)
+    if first < 'a' || first > 'z' { return false }
+    for i in 1..tag.len() {
+        let c = tag.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn art_dom_validate_and_encode_anchor(cur: std.json.Cursor) -> Option<str> {
+    if acp_json_kind_or_null(cur) != .Object { return .None }
+    let selector = acp_json_opt_str(cur, "selector") ?? ""
+    let tag = acp_json_opt_str(cur, "tag") ?? ""
+    let .Some(excerpt) = acp_json_opt_str(cur, "excerpt") else { return .None }
+    if selector.trim().is_empty() || selector.len() > 1024 || excerpt.len() > 512 { return .None }
+    for i in 0..selector.len() {
+        let c = selector.byte(i)
+        if c == '<' || c == '`' { return .None }
+    }
+    if !art_dom_valid_anchor_tag(tag) { return .None }
+    if art_dom_has_disallowed_anchor_chars(selector) || art_dom_has_disallowed_anchor_chars(excerpt) {
+        return .None
+    }
+    let .Some(x_c) = acp_json_opt_field(cur, "x") else { return .None }
+    let .Some(y_c) = acp_json_opt_field(cur, "y") else { return .None }
+    let x_raw = match try x_c.raw() { .Ok(r) => r, .Err(_) => return .None }
+    let y_raw = match try y_c.raw() { .Ok(r) => r, .Err(_) => return .None }
+    let .Some(x_s) = art_dom_valid_unit_number_raw(x_raw, false) else { return .None }
+    let .Some(y_s) = art_dom_valid_unit_number_raw(y_raw, false) else { return .None }
+
+    let w_opt = acp_json_opt_field(cur, "width")
+    let h_opt = acp_json_opt_field(cur, "height")
+    let wh_pair: Option<(str, str)> = match (w_opt, h_opt) {
+        (.None, .None) => .None,
+        (.Some(wc), .Some(hc)) => {
+            let wr = match try wc.raw() { .Ok(r) => r, .Err(_) => return .None }
+            let hr = match try hc.raw() { .Ok(r) => r, .Err(_) => return .None }
+            let .Some(ws) = art_dom_valid_unit_number_raw(wr, true) else { return .None }
+            let .Some(hs) = art_dom_valid_unit_number_raw(hr, true) else { return .None }
+            .Some((ws, hs))
+        },
+        _ => return .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(128 + selector.len() + excerpt.len())
+    out.push_str("{\"selector\":")
+    out.push_str(std.json.encode<str>(selector))
+    out.push_str(",\"tag\":")
+    out.push_str(std.json.encode<str>(tag))
+    out.push_str(",\"excerpt\":")
+    out.push_str(std.json.encode<str>(excerpt))
+    out.push_str(",\"x\":")
+    out.push_str(x_s)
+    out.push_str(",\"y\":")
+    out.push_str(y_s)
+    if wh_pair is .Some((ws, hs)) {
+        out.push_str(",\"width\":")
+        out.push_str(ws)
+        out.push_str(",\"height\":")
+        out.push_str(hs)
+    }
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
+priv fn art_dom_query_comments_json(
+    db: SqliteDb,
+    artifact_id: str,
+    version: i64,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT id, anchor, body, created_at FROM artifact_comment
+         WHERE artifact_id = ?1 AND version = ?2
+         ORDER BY created_at ASC, rowid ASC LIMIT ?3;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, artifact_id)?
+    s.bind_i64(2, version)?
+    s.bind_i64(3, ART_DOM_MAX_COMMENTS_PER_VER)?
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"comments\":[")
+    let first = true
+    while s.step()? is .Row {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"id\":")
+        out.push_str(std.json.encode<str>(s.column_text(0)?))
+        out.push_str(",\"artifactId\":")
+        out.push_str(std.json.encode<str>(artifact_id))
+        out.push_str(",\"version\":")
+        out.push_i64(version)
+        let anchor_raw = s.column_text(1)?
+        let ab = host_str_bytes(anchor_raw)
+        let ac = std.json.Cursor.new(ab.view_of())
+        let a_valid = match try ac.next_doc() {
+            .Ok(.Some(adoc)) => art_dom_validate_and_encode_anchor(adoc).is_some(),
+            _ => false,
+        }
+        if !a_valid {
+            fail ServerError.InvalidArg { detail: "unreadable: Invalid stored annotation" }
+        }
+        out.push_str(",\"anchor\":")
+        out.push_str(anchor_raw)
+        out.push_str(",\"body\":")
+        out.push_str(std.json.encode<str>(s.column_text(2)?))
+        out.push_str(",\"createdAt\":")
+        out.push_i64(s.column_i64(3))
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn art_dom_handle_comments(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    let ver_opt = acp_json_opt_i64(doc, "version")
+    let version = ver_opt ?? 0i64
+    if !art_dom_is_safe_id(artifact_id) || version < 1i64 {
+        return .Err { message: "Expected an artifact ID and version", problem_code: .Some("bad_args") }
+    }
+    if art_dom_effective_caps(db, artifact_id, version) is .Err(e) { return e }
+
+    if acp_json_opt_field(doc, "add") is .Some(add_cur) && acp_json_kind_or_null(add_cur) != .Null {
+        if acp_json_kind_or_null(add_cur) != .Object {
+            return .Err { message: "Expected a visual anchor and 1-4096 characters of feedback", problem_code: .Some("bad_args") }
+        }
+        let .Some(anc_cur) = acp_json_opt_field(add_cur, "anchor") else {
+            return .Err { message: "Expected a visual anchor and 1-4096 characters of feedback", problem_code: .Some("bad_args") }
+        }
+        let .Some(anc_json) = art_dom_validate_and_encode_anchor(anc_cur) else {
+            return .Err { message: "Expected a visual anchor and 1-4096 characters of feedback", problem_code: .Some("bad_args") }
+        }
+        let body = (acp_json_opt_str(add_cur, "body") ?? "").trim().clone()
+        let has_nul = for i in 0..body.len() { if body.byte(i) == 0u8 { break true } } else { false }
+        if body.is_empty() || art_prev_utf16_len(body) > ART_DOM_COMMENT_MAX_BODY || has_nul {
+            return .Err { message: "Expected a visual anchor and 1-4096 characters of feedback", problem_code: .Some("bad_args") }
+        }
+        let cid = match try host_random_id("", 16u64) {
+            .Ok(h) => "cmt-$h",
+            .Err(_) => "cmt-$now_ms",
+        }
+        let ins_res: Result<(), ServerError> = try {
+            db.with_transaction() {
+                let cnt = db.prepare("SELECT COUNT(*) FROM artifact_comment WHERE artifact_id = ?1 AND version = ?2;")?
+                defer cnt.finalize_quiet()
+                cnt.bind_text(1, artifact_id)?
+                cnt.bind_i64(2, version)?
+                if cnt.step()? is .Row && cnt.column_i64(0) >= ART_DOM_MAX_COMMENTS_PER_VER {
+                    fail ServerError.InvalidArg { detail: "comment_limit" }
+                }
+                let ins = db.prepare(
+                    "INSERT INTO artifact_comment (id, artifact_id, version, anchor, body, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+                )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, cid)?
+                ins.bind_text(2, artifact_id)?
+                ins.bind_i64(3, version)?
+                ins.bind_text(4, anc_json)?
+                ins.bind_text(5, body)?
+                ins.bind_i64(6, now_ms)?
+                let _ = ins.step()?
+            }?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if ins_res is .Err(err) {
+            let msg = err.format()
+            let code = if art_dom_str_contains_ci(msg, "comment_limit") { "comment_limit" } else { "db_error" }
+            return .Err { message: msg, problem_code: .Some(code) }
+        }
+    }
+
+    match try art_dom_query_comments_json(db, artifact_id, version) {
+        .Ok(j) => .Ok { result_json: j, events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+/// Best-effort sidecar `meta.json` writer matching `Artifacts.#writeMetaSnapshot`.
+pub fn art_dom_write_meta_sidecar(data_dir: str, artifact_id: str, detail_json: str) needs { std.sys.Fs } {
+    if !art_dom_is_safe_id(artifact_id) { return }
+    let art_dir = std.path.join(std.path.join(data_dir, "artifacts"), artifact_id)
+    if art_dom_ensure_real_dir(art_dir) is .Err(_) { return }
+    let meta_path = std.path.join(art_dir, "meta.json")
+    let b = std.bytes.Bytes.with_capacity(detail_json.len() + 2)
+    b.push_str(detail_json)
+    b.push_byte('\n')
+    match try std.sys.Fs.write_atomic(meta_path, b.view_of()) { .Ok(_) | .Err(_) => () }
 }
 

@@ -572,7 +572,7 @@ test "domain_artifacts_p1: S3 openBrowser isolated loopback preview listener, pr
         let .Some(.Ok { result_json: cjson, .. }) = created else { assert false; return }
         let aid = std.json.Value.parse(cjson)?.get("artifact")?.get("id")?.as_str() ?? ""
 
-        // 1. Wire `artifacts.openBrowser` returns capability URL on 127.0.0.1 with 48-hex token
+        // 1. Wire `artifacts.openBrowser` returns capability URL on 127.0.0.1 with 48-hex shell token (`/s/<48hex>/`)
         let ob = domain_artifacts_dispatch(
             db, mut rt, "artifacts", "openBrowser",
             "{\"artifactId\":${std.json.encode<str>(aid)}}",
@@ -581,7 +581,7 @@ test "domain_artifacts_p1: S3 openBrowser isolated loopback preview listener, pr
         let .Some(.Ok { result_json: ob_json, .. }) = ob else { assert false; return }
         let ob_url = std.json.Value.parse(ob_json)?.get("url")?.as_str() ?? ""
         assert ob_url.starts_with("http://127.0.0.1:")
-        assert art_dom_str_contains_ci(ob_url, "/p/")
+        assert art_dom_str_contains_ci(ob_url, "/s/")
 
         // 2. Real live TCP loopback preview listener (`domain_artifacts_preview_start` + `serve_one`)!
         let start_res = domain_artifacts_preview_start(db, tmp.path(), aid, .Some(1i64))
@@ -842,7 +842,7 @@ test "domain_artifacts_p1: 28 total ops, KV CRUD/bounds/PM008, createFromTemplat
             caller, 1020i64,
         )
         let .Some(.Ok { result_json: kvd_json, .. }) = kvd else { assert false; return }
-        assert kvd_json == "{\"kvBytes\":0}"
+        assert kvd_json == "{\"kvBytes\":2}"
 
         let kvc = domain_artifacts_dispatch(
             db, mut rt, "artifacts", "kvClear",
@@ -850,7 +850,7 @@ test "domain_artifacts_p1: 28 total ops, KV CRUD/bounds/PM008, createFromTemplat
             caller, 1021i64,
         )
         let .Some(.Ok { result_json: kvc_json, .. }) = kvc else { assert false; return }
-        assert kvc_json == "{\"kvBytes\":0}"
+        assert kvc_json == "{\"kvBytes\":2}"
 
         // 3. artifacts.runtime + artifacts.resource
         let run_res = domain_artifacts_dispatch(
