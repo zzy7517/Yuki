@@ -16,6 +16,8 @@ Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项�
 
 [独立 Blood 主机](../../native/server/host_api.blood)在聊天和任务复用会话前核对项目、对话、任务、用途和智能体。重启后按已保存的原生 ID 恢复 ACP 上下文，恢复失败返回 `resume_failed`。[SQLite 事务](../../native/server/host_db.blood)回滚时，主机在内存保留该轮，下一次输入前先补交原批次。补交失败返回 `commit_pending`，游标和累计用量停在上次成功提交的位置。关机时再尝试一次，仍失败则报告错误。见[独立主机回归](../../apps/host/test/blood-n7-standalone-e2e.test.ts)。
 
+Codex 的原生线程保存在当前 CLI 使用的目录中。切换账号或 `CODEX_HOME` 后，[Leader 驱动](../../native/server/leader_acp.blood)只在 Codex 明确报告原线程缺失时提示切回原环境或使用 `/new`。新上下文由用户主动开启，聊天记录保留，失败的消息不会自动重发。
+
 ## 事实来源
 
 - [Sessions](../../apps/host/src/sessions/index.ts) 选择聊天或任务的会话实例，协调启动、重接与关闭。[SessionToolServers](../../apps/host/src/sessions/tool-servers.ts) 按本轮身份选择工具，启动取消和会话结束时释放已取得的服务。见[工具释放测试](../../apps/host/test/session-open.test.ts)。

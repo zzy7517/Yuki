@@ -135,6 +135,14 @@ priv fn LeaderPeer.request(mut peer: LeaderPeer, id: u64, method: str, params: s
         let msg = std.json.Cursor.new(line)
         if acp_json_opt_u64(msg,"id") != .Some(id) || !ext_str(msg,"method").is_empty() { continue }
         let .Some(result) = acp_json_opt_field(msg,"result") else {
+            // A different CODEX_HOME can hide a valid thread. Never silently replace it.
+            if method == "thread/resume" && acp_json_opt_field(msg,"error") is .Some(err) {
+                let thread = ext_str(std.json.Cursor.new(params),"threadId")
+                if acp_json_opt_i64(err,"code") == .Some(-32600i64)
+                    && ext_str(err,"message") == "no rollout found for thread id $thread" {
+                    fail ServerError.Process { detail: "Codex cannot find this thread in the current profile. Switch back to the original profile or send /new to start a fresh context and keep the chat history." }
+                }
+            }
             fail ServerError.Process { detail: "Leader CLI rejected $method" }
         }
         return ext_raw(result)

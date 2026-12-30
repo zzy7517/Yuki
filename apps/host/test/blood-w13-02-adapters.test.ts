@@ -102,6 +102,9 @@ rl.on("line", (line) => {
   } else if (msg.method === "config/read") {
     send({ id: msg.id, result: { config: { features, mcp_servers: { forbidden_user_mcp: {} } } } });
   } else if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    if (msg.method === "thread/resume" && require("node:fs").existsSync(${JSON.stringify(join(binDir, "missing-thread"))})) {
+      return send({ id: msg.id, error: { code: -32600, message: "no rollout found for thread id " + msg.params.threadId } });
+    }
     resumed = msg.method === "thread/resume" && msg.params.threadId === "leader-thread-1" && msg.params.excludeTurns === true;
     const readOnly = args.includes("sandbox_mode=\\"read-only\\"") && msg.params.sandbox === "read-only" && process.env.FORCE_UNSAFE_SANDBOX !== "1";
     const userDisabled = msg.params?.config?.mcp_servers?.forbidden_user_mcp?.enabled === false;
@@ -911,11 +914,7 @@ done
         return state.includes("leader-codex-ok");
       }, "restricted Leader reply");
 
-      for (const [text, status, expected] of [
-        ["simulate-disconnect", "failed", "Codex could not connect"],
-        ["simulate-exit", "failed", "The agent exited"],
-        ["after disconnect", "done", "leader-resumed"],
-      ] as const) {
+      async function send(text: string, status: string, expected: string) {
         await client.wire.call("conversations", "send", {
           conversationId,
           text,
@@ -926,18 +925,42 @@ done
             return false;
           }
           const reply: unknown = timeline.messages.at(-1);
+          const source: unknown = timeline.messages.at(-2);
+          if (!isRecord(source) || source.text !== text) {
+            return false;
+          }
           if (!isRecord(reply) || reply.author !== "agent") {
             return false;
           }
           expect(reply.text).not.toContain("advertise loadSession");
-          return (
-            reply.status === status && String(reply.text).includes(expected)
-          );
+          if (reply.status !== status) {
+            return false;
+          }
+          expect(reply.text).toContain(expected);
+          return true;
         }, expected);
         expect(JSON.stringify(client.state().targets[target])).not.toContain(
           "private failure text",
         );
       }
+      await send("simulate-disconnect", "failed", "Codex could not connect");
+      await send("simulate-exit", "failed", "The agent exited");
+      await send("after disconnect", "done", "leader-resumed");
+
+      // Switching CODEX_HOME can leave Yuki with a valid ID but no local thread.
+      await send("simulate-exit", "failed", "The agent exited");
+      writeFileSync(join(binDir, "missing-thread"), "");
+      await send("missing thread", "failed", "/new");
+      expect(JSON.stringify(client.state().targets[target])).not.toContain(
+        "no rollout found for thread id",
+      );
+      await client.wire.call("conversations", "resetContext", {
+        conversationId,
+      });
+      await send("fresh context", "done", "leader-codex-ok");
+      expect(JSON.stringify(client.state().targets[target])).toContain(
+        "leader-resumed",
+      );
     }, 15_000);
 
     it("preserves PM 196 restricted Leader permission checks for Codex and Claude via yuki-server leader-acp (isolated PATH, no YUKI_ACP_COMMAND)", async () => {

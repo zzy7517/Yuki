@@ -281,3 +281,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 230  | 2026-12-30 | [Codex Leader 进程退出后原聊天无法继续](230-leader-resume-thread.md)                                                                   | #460              |
 | 231  | 2026-12-30 | [聊天发送后短暂显示重复气泡](231-chat-outbox-duplicate.md)                                                                             | #460              |
 | 232  | 2026-12-30 | [手动 SSH 连接失败后一直显示重连](232-ssh-manual-connect.md)                                                                           | #460              |
+| 233  | 2026-12-30 | [切换 Codex 目录后 Leader 无法恢复原线程](233-leader-missing-thread.md)                                                                | #460              |
