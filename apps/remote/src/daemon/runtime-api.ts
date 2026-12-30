@@ -7,12 +7,23 @@ import {
   UnsupportedOptionError,
   utcInstantFromDate,
   withdrawHeld,
+  type CompactionOptions,
+  type CompactionOutcome,
   type ControlOutcome,
   type ControlResult,
   type Seat,
 } from "@yuki/runtimes";
 
 export type Runtime = Seat["runtime"];
+
+export type PluginAdapterSession = Omit<
+  Parameters<typeof sealSession>[0],
+  "compact"
+> & {
+  readonly compact?: (
+    options?: CompactionOptions,
+  ) => Promise<CompactionOutcome | ControlResult>;
+};
 
 export interface RuntimePluginNamespace {
   readonly defineRuntime: typeof defineRuntime;
@@ -23,7 +34,9 @@ export interface RuntimePluginNamespace {
 
 export interface RuntimeKernelNamespace {
   readonly createSessionKernel: typeof createSessionKernel;
-  readonly sealSession: typeof sealSession;
+  readonly sealSession: (
+    adapterSession: PluginAdapterSession,
+  ) => ReturnType<typeof sealSession>;
   readonly withdrawHeld: typeof withdrawHeld;
 }
 
@@ -113,8 +126,57 @@ function wrapGoalMember(rawGoal: unknown): Record<string, unknown> | undefined {
   return Object.keys(wrapped).length === 0 ? undefined : wrapped;
 }
 
-const sealPluginSession: typeof sealSession = (adapterSession) => {
-  const sealed = sealSession(adapterSession);
+function withoutCompact(
+  adapterSession: PluginAdapterSession,
+): Parameters<typeof sealSession>[0] {
+  const prompt = adapterSession.prompt.bind(adapterSession);
+  const steer = adapterSession.steer?.bind(adapterSession);
+  const queue = adapterSession.queue.bind(adapterSession);
+  const withdraw = adapterSession.withdraw?.bind(adapterSession);
+  const stopTask = adapterSession.stopTask?.bind(adapterSession);
+  const configure = adapterSession.configure?.bind(adapterSession);
+  const abort = adapterSession.abort.bind(adapterSession);
+  const rawEvents = adapterSession.rawEvents.bind(adapterSession);
+  const records = adapterSession.records.bind(adapterSession);
+  const graph = adapterSession.graph.bind(adapterSession);
+  const nativeSessionFile =
+    adapterSession.nativeSessionFile?.bind(adapterSession);
+  const resources = adapterSession.resources?.bind(adapterSession);
+  const lastModelRequest =
+    adapterSession.lastModelRequest?.bind(adapterSession);
+  const contextBreakdown =
+    adapterSession.contextBreakdown?.bind(adapterSession);
+  const answerQuestion = adapterSession.answerQuestion?.bind(adapterSession);
+  const answerApproval = adapterSession.answerApproval?.bind(adapterSession);
+  const dispose = adapterSession.dispose.bind(adapterSession);
+  return {
+    id: adapterSession.id,
+    capabilities: adapterSession.capabilities,
+    ...(adapterSession.goal === undefined ? {} : { goal: adapterSession.goal }),
+    ...(answerQuestion === undefined ? {} : { answerQuestion }),
+    ...(answerApproval === undefined ? {} : { answerApproval }),
+    prompt,
+    ...(steer === undefined ? {} : { steer }),
+    queue,
+    ...(withdraw === undefined ? {} : { withdraw }),
+    ...(stopTask === undefined ? {} : { stopTask }),
+    ...(configure === undefined ? {} : { configure }),
+    abort,
+    rawEvents,
+    records,
+    graph,
+    ...(nativeSessionFile === undefined ? {} : { nativeSessionFile }),
+    ...(resources === undefined ? {} : { resources }),
+    ...(lastModelRequest === undefined ? {} : { lastModelRequest }),
+    ...(contextBreakdown === undefined ? {} : { contextBreakdown }),
+    dispose,
+  };
+}
+
+const sealPluginSession = (
+  adapterSession: PluginAdapterSession,
+): ReturnType<typeof sealSession> => {
+  const sealed = sealSession(withoutCompact(adapterSession));
   const extras: Record<string, unknown> = {};
   for (const key of OPTIONAL_SESSION_METHODS) {
     if (key in adapterSession && !(key in sealed)) {
@@ -124,7 +186,7 @@ const sealPluginSession: typeof sealSession = (adapterSession) => {
       }
     }
   }
-  if ("compact" in adapterSession && !("compact" in sealed)) {
+  if ("compact" in adapterSession) {
     const compactFn: unknown = Reflect.get(adapterSession, "compact");
     if (typeof compactFn === "function") {
       extras.compact = async (...args: unknown[]): Promise<unknown> =>

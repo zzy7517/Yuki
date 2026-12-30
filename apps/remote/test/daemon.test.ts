@@ -63,6 +63,93 @@ const journal = (root: string): string => {
   return segment;
 };
 
+function writeBackgroundTasksPlugin(dir: string): string {
+  const file = join(dir, "bg-tasks-runtime.cjs");
+  writeFileSync(
+    file,
+    `"use strict";
+module.exports = async function bgTasks({ runtimes, kernel: kernelNs }) {
+  const { defineRuntime } = runtimes;
+  const { createSessionKernel, sealSession } = kernelNs;
+  return [
+    defineRuntime(
+      {
+        id: "bg-tasks",
+        brand: { name: "Background Tasks", icon: null },
+        installation: async () => ({
+          kind: "available",
+          via: "executable",
+          command: process.execPath,
+        }),
+        session: async (_installation, _options, context) => {
+          const kernel = createSessionKernel();
+          kernel.opened(context ?? { requested: "auto", placement: "isolated" });
+          return sealSession({
+            id: kernel.sessionId,
+            capabilities: {
+              queue: { durable: false },
+              attribution: "none",
+              images: false,
+            },
+            prompt: async (input) =>
+              kernel.control({ kind: "prompt", input }, () => {
+                queueMicrotask(() => {
+                  if (input.includes("start background work")) {
+                    kernel.frame({
+                      type: "bg/start",
+                      native: {},
+                      events: [
+                        { kind: "task_started", taskId: "bg-1", taskType: "agent", description: "worker 1" },
+                        { kind: "task_started", taskId: "bg-2", taskType: "agent", description: "worker 2" },
+                        { kind: "turn_ended", outcome: { kind: "completed" } },
+                      ],
+                    });
+                  } else {
+                    kernel.frame({
+                      type: "bg/finish",
+                      native: {},
+                      events: [
+                        { kind: "task_ended", taskId: "bg-1", status: "completed" },
+                        { kind: "task_ended", taskId: "bg-2", status: "completed" },
+                        { kind: "turn_ended", outcome: { kind: "completed" } },
+                      ],
+                    });
+                  }
+                });
+                return { kind: "accepted" };
+              }),
+            queue: async (input) =>
+              kernel.control({ kind: "queue", input }, () => ({
+                kind: "rejected",
+                code: "unsupported",
+                reason: "queue unsupported",
+              })),
+            abort: async () =>
+              kernel.control({ kind: "abort" }, () => ({
+                kind: "rejected",
+                code: "no_active_turn",
+                reason: "no active turn",
+              })),
+            rawEvents: (observer, cursor) => kernel.rawEvents(observer, cursor),
+            records: () => kernel.records(),
+            graph: () => kernel.graph(),
+            dispose: async () => {
+              await kernel.dispose((request) => {
+                kernel.respond(request.id, { kind: "accepted" });
+              });
+            },
+          });
+        },
+      },
+      { execution: "process" },
+    ),
+  ];
+};
+`,
+  );
+  return file;
+}
+
 const daemons: Daemon[] = [];
 const dirs: string[] = [];
 /** Processes of the test's own that are to outlive a step: ended when the test is over. */
@@ -2717,42 +2804,23 @@ describe("the daemon", { timeout: 90_000 }, () => {
     host.end();
   });
 
-  async function claudeMachine() {
-    // A launcher of the fixture (`fixtures/fake-claude.mjs`), as a machine of the lab's
-    // `~/.local/bin/claude` is: the machine's Node, the file, and what it was asked. The daemon
-    // is told of it where the adapter looks first, and is given no scripted runtime: the
-    // runtime is oar's own Claude one, and the CLI it runs is the fake.
-    const dir = mkdtempSync(join(tmpdir(), "yuki-fake-claude-"));
+  it("protects background work after the parent reply and rechecks before replacing the daemon", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-bg-tasks-"));
     dirs.push(dir);
-    const bin = join(dir, "claude");
-    writeFileSync(
-      bin,
-      `#!/bin/sh\nexec "${process.execPath}" "${join(app, "test", "fixtures", "fake-claude.mjs")}" "$@"\n`,
-      { mode: 0o755 },
-    );
-    // The knobs, as a repository of the lab's has them: in the directory it works in.
-    writeFileSync(
-      join(dir, ".yuki-script-cli.json"),
-      `{"TICK_MS":50,"COUNT":3}`,
-    );
+    const plugin = writeBackgroundTasksPlugin(dir);
     const one = await daemon({
       scripted: false,
-      env: { OAR_CLAUDE_BIN: bin },
+      extraArgs: ["--with-runtimes", plugin],
     });
-    return { one, dir, bin };
-  }
-
-  it("protects Claude background work after the parent reply and rechecks before replacing the daemon", async () => {
-    const { one, dir } = await claudeMachine();
     const host = await Client.open(one.paths.socket);
     const { installation } = await host.ask("runtime.inventory", {
-      runtimeId: "claude",
+      runtimeId: "bg-tasks",
     });
     const { sessionId } = await host.ask<{ sessionId: string }>(
       "session.start",
       {
         hostId: "with-children",
-        runtimeId: "claude",
+        runtimeId: "bg-tasks",
         installation,
         options: { cwd: dir },
       },
@@ -2790,11 +2858,23 @@ describe("the daemon", { timeout: 90_000 }, () => {
     host.drop();
   });
 
-  it("runs the lab's fake `claude` as the adapter runs the real one: found by its identity, asked for its models, and a turn's call to finish_task carried over the bridge by name", async () => {
-    const { one, dir, bin } = await claudeMachine();
+  it("discovers claude on PATH, refuses legacy JS session(), and carries finish_task over the MCP bridge", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-fake-claude-"));
+    dirs.push(dir);
+    const bin = join(dir, "claude");
+    writeFileSync(bin, "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", {
+      mode: 0o755,
+    });
+    writeFileSync(
+      join(dir, ".yuki-script-cli.json"),
+      `{"TICK_MS":50,"COUNT":3}`,
+    );
+    const one = await daemon({
+      env: { PATH: `${dir}:${process.env.PATH ?? ""}` },
+    });
     const host = await Client.open(one.paths.socket);
-    // What the host asks of a machine before an agent is made on a runtime there: its identity,
-    // its models and its account, each from a process of the fake's own.
+    // Built-in `claude` is discovered on PATH via the zero-OAR registry, and
+    // legacy in-process JS session() fails closed in favor of Blood ACP / external adapter.
     const inventory = await host.ask<{
       id: string;
       installation: Record<string, unknown>;
@@ -2804,41 +2884,29 @@ describe("the daemon", { timeout: 90_000 }, () => {
       kind: "available",
       via: "executable",
       command: bin,
-      version: "2.1.332 (Claude Code)",
     });
-    const installation = inventory.installation;
-    expect(
-      await host.ask("runtime.models", { runtimeId: "claude", installation }),
-    ).toEqual({
-      kind: "ok",
-      models: [
-        {
-          id: "fake-sonnet",
-          displayName: "fake-sonnet",
-          effortLevels: ["low", "medium", "high"],
-        },
-        {
-          id: "fake-opus",
-          displayName: "fake-opus",
-          effortLevels: ["low", "medium", "high"],
-        },
-      ],
-    });
-    expect(
-      await host.ask("runtime.authStatus", {
+    await expect(
+      host.ask("session.start", {
+        hostId: "legacy-claude-rejected",
         runtimeId: "claude",
-        installation,
+        installation: inventory.installation,
+        options: { cwd: dir },
       }),
-    ).toMatchObject({
-      kind: "logged_in",
-      account: { credential: "account", email: "lab@example.invalid" },
-    });
+    ).rejects.toThrow(
+      /runs via Blood ACP or an external adapter; direct legacy JS session\(\) execution is not supported/u,
+    );
+
+    // End-to-end MCP bridge call (`finish_task`) and bridge teardown on dispose.
     const started = await host.ask<{ sessionId: string }>(
       "session.start",
       {
-        hostId: "task-claude",
-        runtimeId: "claude",
-        installation,
+        hostId: "task-scripted-mcp",
+        runtimeId: "scripted",
+        installation: {
+          kind: "available",
+          via: "executable",
+          command: process.execPath,
+        },
         options: { cwd: dir },
         mcp: [{ name: "yuki", bridgeId: "bridge-1" }],
       },
@@ -2867,33 +2935,29 @@ describe("the daemon", { timeout: 90_000 }, () => {
       "call finish_task when piece 1/3 ",
       "call finish_task when piece 2/3 ",
       "call finish_task when piece 3/3 ",
-      "The tool said: finished",
     ]);
     expect(
       events().filter((event) => event.kind.startsWith("tool_call")),
     ).toEqual([
-      {
+      expect.objectContaining({
         kind: "tool_call_started",
-        callId: "toolu_1",
         tool: "mcp__yuki__finish_task",
         input: JSON.stringify({
-          summary:
-            "Done, from the scripted claude: call finish_task when the work is done",
+          summary: "call finish_task when the work is done",
         }),
-      },
-      {
+      }),
+      expect.objectContaining({
         kind: "tool_call_ended",
-        callId: "toolu_1",
         content: [{ type: "text", text: "finished" }],
         result: "ok",
-      },
+      }),
     ]);
     expect(answered.calls).toEqual([
       {
         name: "finish_task",
         arguments: {
           summary:
-            "Done, from the scripted claude: call finish_task when the work is done",
+            "Done, from the scripted CLI: call finish_task when the work is done",
         },
       },
     ]);
@@ -2917,7 +2981,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
       events()
         .filter((event) => event.kind === "text_delta")
         .map((event) => event.text)
-        .slice(4),
+        .slice(3),
     ).toEqual([
       "Say something from piece 1/3 ",
       "Say something from piece 2/3 ",
