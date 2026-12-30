@@ -3915,19 +3915,30 @@ test "domain_runtime_profiles: CRUD, 0700 isolation, live agent refusal, and sta
         ) else { assert false; return }
         assert res_in_use is .Err { problem_code: .Some("profile_in_use"), .. }
 
-        // Detach agent and delete profile -> removes 0700 directory and soft-deletes row.
+        // Detach agent and delete profile without a native logout verifier -> honestly reports
+        // `credentialsCleared: false, cleanupStatus: "unverified"` (D-01 Node parity) until `force: true`.
         db.exec("UPDATE agent SET profile_id = NULL WHERE id = 'agent-rp-1';")?
-        let .Some(res_del) = domain_runtime_profiles_dispatch(
+        let .Some(res_del_unver) = domain_runtime_profiles_dispatch(
             db, mut rt, "runtimeProfiles", "delete",
             "{\"profileId\":\"$prof_id\"}", caller, 1009i64,
         ) else { assert false; return }
+        let .Ok { result_json: del_unver_json, .. } = res_del_unver else { assert false; return }
+        assert del_unver_json.contains("\"profileId\":\"$prof_id\"")
+        assert del_unver_json.contains("\"credentialsCleared\":false")
+        assert del_unver_json.contains("\"cleanupStatus\":\"unverified\"")
+        assert std.sys.Fs.exists(pdir)?
+
+        let .Some(res_del) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$prof_id\",\"force\":true}", caller, 1010i64,
+        ) else { assert false; return }
         let .Ok { result_json: del_json, .. } = res_del else { assert false; return }
         assert del_json.contains("\"profileId\":\"$prof_id\"")
-        assert del_json.contains("\"credentialsCleared\":true")
-        assert del_json.contains("\"cleanupStatus\":\"cleared\"")
+        assert del_json.contains("\"credentialsCleared\":false")
+        assert del_json.contains("\"cleanupStatus\":\"unverified\"")
         assert !(std.sys.Fs.exists(pdir) ?? false)
 
-        // State projection returns empty list again after deletion.
+        // State projection returns empty list again after forced deletion.
         let .Some(after_snap) = domain_runtime_profiles_project_state(db, rt, "runtimeProfiles", false, 1010i64) else {
             assert false
             return
