@@ -186,6 +186,63 @@ function connectRealWire(url: string): LiveWireClient {
   };
 }
 
+async function connectAndWaitSettled(
+  client: LiveWireClient,
+  hostId: string,
+  timeoutMs = 15_000,
+): Promise<{ host: Record<string, unknown> }> {
+  client.wire.subscribe("sshHosts");
+  const findHost = (): Record<string, unknown> | undefined => {
+    const list: unknown = client.state().targets.sshHosts?.sections.list;
+    if (!Array.isArray(list)) {
+      return undefined;
+    }
+    const row: unknown = list.find(
+      (item: unknown) => isRecord(item) && item.id === hostId,
+    );
+    return isRecord(row) ? row : undefined;
+  };
+  await waitForCondition(
+    () => findHost() !== undefined,
+    `sshHosts target to include ${hostId}`,
+    timeoutMs,
+  );
+  const beforeRev = client.state().targets.sshHosts?.revisions.list;
+  const initial = await client.wire.call("sshHosts", "connect", { hostId });
+  expect(initial).toMatchObject({
+    host: { connection: { status: "connecting", stage: "connecting" } },
+  });
+  await waitForCondition(
+    () => {
+      const curRev = client.state().targets.sshHosts?.revisions.list;
+      if (curRev === beforeRev) {
+        return false;
+      }
+      const row = findHost();
+      if (!row || !isRecord(row.connection)) {
+        return false;
+      }
+      const st = row.connection.status;
+      if (
+        st === "disconnected" ||
+        st === "connecting" ||
+        st === "deploying" ||
+        st === "reconnecting"
+      ) {
+        return false;
+      }
+      return typeof st === "string";
+    },
+    `sshHosts.connect(${hostId}) settlement`,
+    timeoutMs,
+  );
+  const settledHost = findHost();
+  if (settledHost === undefined) {
+    throw new Error(`sshHosts.connect(${hostId}) did not settle`);
+  }
+  return { host: settledHost };
+}
+
 interface RpcResponse {
   readonly id: number;
   readonly result?: Record<string, unknown>;
@@ -484,9 +541,7 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
     }
     const hostId = String(added.host.id);
     const machineId = String(added.host.machineId);
-    expect(
-      await client.wire.call("sshHosts", "connect", { hostId }),
-    ).toMatchObject({
+    expect(await connectAndWaitSettled(client, hostId)).toMatchObject({
       host: { connection: { status: "connected" } },
     });
     return { root, client, hostId, machineId, remoteHome };
@@ -604,9 +659,7 @@ exit 255
         throw new Error("missing host");
       }
       const hostId = String(added.host.id);
-      const response = await client.wire.call("sshHosts", "connect", {
-        hostId,
-      });
+      const response = await connectAndWaitSettled(client, hostId);
       const argv = readFileSync(args, "utf8").split("\n");
       expect(argv).toEqual(expect.arrayContaining(["-F", config, "--", "dev"]));
       expect.soft(argv).not.toContain("-p");
@@ -680,9 +733,7 @@ exit 255
       const hostId = String(added.host.id);
       const machineId = String(added.host.machineId);
 
-      const connected = await client.wire.call("sshHosts", "connect", {
-        hostId,
-      });
+      const connected = await connectAndWaitSettled(client, hostId);
       if (!isRecord(connected) || !isRecord(connected.host)) {
         throw new Error("missing connected host");
       }
@@ -808,9 +859,7 @@ exit 255
       ).rejects.toThrow();
 
       // 4. Reattach via `sshHosts.connect` -> same remote daemon PID survives, monotonic connGen increases!
-      const reattached = await client.wire.call("sshHosts", "connect", {
-        hostId,
-      });
+      const reattached = await connectAndWaitSettled(client, hostId);
       expect(isRecord(reattached) && isRecord(reattached.host)).toBe(true);
       if (
         isRecord(reattached) &&
@@ -914,9 +963,7 @@ exit 255
 
       // 6. Identity mismatch & Auth failure MUST fail closed and NEVER fall back to public Relay!
       writeFileSync(identityFile, "rogue-devbox-fp-999\n");
-      const mismatchRes = await client.wire.call("sshHosts", "connect", {
-        hostId,
-      });
+      const mismatchRes = await connectAndWaitSettled(client, hostId);
       if (
         isRecord(mismatchRes) &&
         isRecord(mismatchRes.host) &&
@@ -936,7 +983,7 @@ exit 255
 
       writeFileSync(identityFile, "devbox-fp-alpha-001\n");
       writeFileSync(join(controlDir, "mode"), "host-key");
-      const hkRes = await client.wire.call("sshHosts", "connect", { hostId });
+      const hkRes = await connectAndWaitSettled(client, hostId);
       if (
         isRecord(hkRes) &&
         isRecord(hkRes.host) &&
@@ -949,7 +996,7 @@ exit 255
       }
 
       writeFileSync(join(controlDir, "mode"), "auth");
-      const authRes = await client.wire.call("sshHosts", "connect", { hostId });
+      const authRes = await connectAndWaitSettled(client, hostId);
       if (
         isRecord(authRes) &&
         isRecord(authRes.host) &&
@@ -1004,7 +1051,7 @@ exit 255
       clients.push(client2);
       await client2.greeted;
 
-      await client2.wire.call("sshHosts", "connect", { hostId });
+      await connectAndWaitSettled(client2, hostId);
       // `versions/current` MUST still point to the exact previous good binary, with 0 leftover staging dirs!
       expect(readlinkSync(currentLink)).toBe(goodVersionDir);
       const leftoverStaging = readdirSync(remoteRoot).filter((name) =>
@@ -1039,7 +1086,7 @@ exit 255
       const client3 = connectRealWire(host3.wsUrl);
       clients.push(client3);
       await client3.greeted;
-      await client3.wire.call("sshHosts", "connect", { hostId });
+      await connectAndWaitSettled(client3, hostId);
       expect(readlinkSync(currentLink)).toBe(goodVersionDir);
       expect(
         readdirSync(remoteRoot).filter((name) => name.startsWith("staging.")),
@@ -1085,7 +1132,7 @@ exit 255
       const client4 = connectRealWire(host4.wsUrl);
       clients.push(client4);
       await client4.greeted;
-      await client4.wire.call("sshHosts", "connect", { hostId });
+      await connectAndWaitSettled(client4, hostId);
       expect(readlinkSync(currentLink)).toBe(winner);
       const postRollbackDet = await client4.wire.call("sshHosts", "details", {
         hostId,
@@ -1140,9 +1187,7 @@ exit 255
           ? asStr(freshAdd.host.id)
           : "";
       expect(freshHostId).not.toBe("");
-      const freshConn = await client5.wire.call("sshHosts", "connect", {
-        hostId: freshHostId,
-      });
+      const freshConn = await connectAndWaitSettled(client5, freshHostId);
       const freshHostObj =
         isRecord(freshConn) && isRecord(freshConn.host) ? freshConn.host : null;
       expect(freshHostObj).not.toBeNull();

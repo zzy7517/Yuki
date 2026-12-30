@@ -925,11 +925,26 @@ it.skipIf(!hasBloodBin)(
     }
     const machineId = added.host.machineId;
     const hostId = added.host.id;
+    client.wire.subscribe("sshHosts");
     expect(
       await client.wire.call("sshHosts", "connect", { hostId }),
     ).toMatchObject({
-      host: { connection: { status: "connected" } },
+      host: { connection: { status: "connecting", stage: "connecting" } },
     });
+    await waitUntil(() => {
+      const list: unknown = client.state().targets.sshHosts?.sections.list;
+      if (!Array.isArray(list)) {
+        return false;
+      }
+      const row: unknown = list.find(
+        (item: unknown) => isRecord(item) && item.id === hostId,
+      );
+      return (
+        isRecord(row) &&
+        isRecord(row.connection) &&
+        row.connection.status === "connected"
+      );
+    }, "ssh host connected");
     const online = await refresh(machineId);
     expect(online).toMatchObject({
       status: "ok",

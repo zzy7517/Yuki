@@ -1006,9 +1006,26 @@ for await (const line of createInterface({ input: process.stdin })) {
       } finally {
         dbInit.close();
       }
+      client.wire.subscribe("sshHosts");
       expect(
         await client.wire.call("sshHosts", "connect", { hostId: remoteHostId }),
-      ).toMatchObject({ host: { connection: { status: "connected" } } });
+      ).toMatchObject({
+        host: { connection: { status: "connecting", stage: "connecting" } },
+      });
+      await waitUntil(() => {
+        const list: unknown = client.state().targets.sshHosts?.sections.list;
+        if (!Array.isArray(list)) {
+          return false;
+        }
+        const row: unknown = list.find(
+          (item: unknown) => isRecord(item) && item.id === remoteHostId,
+        );
+        return (
+          isRecord(row) &&
+          isRecord(row.connection) &&
+          row.connection.status === "connected"
+        );
+      }, "remote ssh host connected");
 
       // Online remote claude returns unreadable -> explicit `unreadable`, NEVER local default!
       expect(await refreshOne(remoteMachineId, "claude")).toMatchObject({

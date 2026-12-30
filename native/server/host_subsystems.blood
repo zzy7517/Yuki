@@ -65,6 +65,7 @@ pub struct HostSubsystemsState {
     priv model_catalogs: Map<str, ModelCatalog>
     priv magpie_probes: Vec<MagpieProbe>
     priv quota_probes: Vec<DsubProbe>
+    priv ssh_connects: Vec<DsshConnectJob>
     pub plugin_cmd: Option<str>
     pub plugin_args: Vec<str>
 }
@@ -96,6 +97,7 @@ pub fn HostSubsystemsState.new(
         model_catalogs: Map.new(),
         magpie_probes: [],
         quota_probes: [],
+        ssh_connects: [],
         plugin_cmd: match plugin_cmd {
             .Some(c) => .Some(c.clone()),
             .None => .None,
@@ -1322,6 +1324,7 @@ pub fn host_subsystems_shutdown_all(
         ptys,
         magpie_probes,
         quota_probes,
+        ssh_connects,
         model_probes,
         ..
     } = move subs
@@ -1330,6 +1333,9 @@ pub fn host_subsystems_shutdown_all(
     for probe in move magpie_probes { probe.child.abort() }
     for probe in move quota_probes {
         probe.child.abort()
+    }
+    for job in move ssh_connects {
+        dssh_abort_connect_job(move job)
     }
     for entry in move ptys {
         let HostLivePty { pty, .. } = move entry

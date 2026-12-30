@@ -2995,7 +2995,7 @@ pub fn host_boot_server(
             if stopping {
                 break
             }
-            let poll_wait_ns: u64 = if runtime.has_active_sessions() {
+            let poll_wait_ns: u64 = if runtime.has_active_sessions() || !runtime.subs.ssh_connects.is_empty() {
                 10_000_000u64
             } else {
                 100_000_000u64
@@ -3201,6 +3201,9 @@ pub fn host_boot_server(
 
             if !stopping && (!runtime.subs.quota_probes.is_empty() || !runtime.subs.magpie_probes.is_empty()) {
                 dsub_poll(db, mut runtime, tick_wall_ms, mut pending_events, mut pending_dirty)
+            }
+            if !stopping && !runtime.subs.ssh_connects.is_empty() {
+                domain_ssh_poll(db, mut runtime.subs, tick_wall_ms, mut pending_events, mut pending_dirty)
             }
 
             let models_ready = !stopping && !runtime.subs.model_probes.is_empty() && model_poll(mut runtime.subs)
