@@ -1,12 +1,18 @@
 namespace yuki_server
 
-@derive(Copy)
+/// Durable setting key prefixes for Task Swarm persistence (ZERO DDL drift; preserves 0084 downgradeSafe).
+pub const SWARM_STATE_SETTING_PREFIX: str = "swarm.state."
+pub const SWARM_FENCE_SETTING_PREFIX: str = "swarm.fence."
+pub const SWARM_TASK_SETTING_PREFIX: str = "swarm.task."
+
+@derive(Copy, Eq)
 pub enum SwarmMemberRole {
     Coordinator
     Worker
 }
 
-/// Persistent member state inside a Task Swarm (ADR-0014 / Postmortem 132).
+/// Persistent member state inside a Task Swarm (ADR-0014 / Postmortem 132 / W13-06).
+/// All W13-06 extension fields carry defaults to preserve literal compatibility across callers.
 pub struct SwarmMember {
     pub name: str
     pub role: SwarmMemberRole
@@ -21,6 +27,13 @@ pub struct SwarmMember {
     pub nudged_at: i64
     pub has_intro: bool
     pub intro_through: i64
+    pub session_id: str = ""
+    pub group: Option<str> = .None
+    pub parent: Option<str> = .None
+    pub dir_identity: Option<SwarmDirIdentity> = .None
+    pub lost_dir_reason: Option<str> = .None
+    pub subtask_result: Option<str> = .None
+    pub running: bool = false
 }
 
 /// Board post record inside a Task Swarm.
@@ -46,13 +59,71 @@ pub struct SwarmState {
     pub stop_epoch: u64
     pub members: Vec<SwarmMember>
     pub posts: Vec<SwarmPost>
+    pub task_run_id: str = ""
+    pub stop_board_tail: i64 = 0
 }
 
-/// Plan returned by `swarm_stop_all` BEFORE awaiting worker termination.
+/// Plan returned by `swarm_stop_all` / `swarm_stop_all_tx` BEFORE awaiting worker termination.
 pub struct SwarmStopPlan {
     pub board_tail: i64
     pub stop_epoch: u64
     pub active_worker_conv_ids: Vec<str>
+}
+
+/// Durable full-stop fence record persisted in `setting('swarm.fence.<swarm_id>')`
+/// inside the same atomic transaction as `swarm_delivery` cursors.
+@derive(Eq)
+pub struct SwarmFenceRecord {
+    pub swarm_id: str
+    pub task_id: str
+    pub stop_epoch: u64
+    pub board_tail: i64
+    pub paused: bool
+    pub retired: bool
+    pub updated_at: i64
+}
+
+/// Mention resolution result for `@member`, `@group`, `@all`/`@everyone`, and `@you`.
+pub struct SwarmMentionResolution {
+    pub to: Vec<str>
+    pub all: bool
+}
+
+/// Directory health verification outcome for worker lost-directory detection (W13-06 Req 3).
+@derive(Eq)
+pub enum SwarmDirHealth {
+    Valid { path: str, identity: SwarmDirIdentity }
+    MissingPath
+    MissingOrUnreadable { path: str }
+    SymlinkReplaced { path: str }
+    IdentityChanged { path: str, expected: SwarmDirIdentity, actual: SwarmDirIdentity }
+}
+
+/// Per-worker subtask aggregation entry (W13-06 Req 1).
+pub struct SwarmSubtaskReport {
+    pub member_name: str
+    pub group: Option<str>
+    pub done: bool
+    pub killed: bool
+    pub lost_dir: bool
+    pub lost_dir_reason: Option<str>
+    pub summary: Option<str>
+    pub done_seq: Option<i64>
+}
+
+/// Aggregated subtask/result summary across all workers and the coordinator.
+pub struct SwarmAggregationView {
+    pub swarm_id: str
+    pub task_id: str
+    pub task_run_id: str
+    pub total_workers: i64
+    pub done_workers: i64
+    pub active_workers: i64
+    pub failed_workers: i64
+    pub all_workers_done: bool
+    pub coordinator_done: bool
+    pub coordinator_summary: Option<str>
+    pub reports: Vec<SwarmSubtaskReport>
 }
 
 /// Task -> current active Swarm mapping entry.
@@ -120,11 +191,346 @@ pub fn SwarmRegistry.current_swarm_for_task(reg: SwarmRegistry, task_id: str) ->
     .None
 }
 
+// ============================================================================
+// Pure String, Validation, Mention Routing & [done] Helpers
+// ============================================================================
+
+priv fn sw_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() { return "" }
+    let cap = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(cap - start)
+    for i in start..cap { b.push_byte(s.byte(i)) }
+    b.into_str_lossy()
+}
+
+priv fn sw_to_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    b.into_str_lossy()
+}
+
+priv fn sw_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn sw_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn sw_is_ident_char(b: u8) -> bool {
+    sw_is_alpha(b) || sw_is_digit(b) || b == '_' || b == '-'
+}
+
+priv fn sw_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn sw_vec_contains_str(v: Vec<str>, needle: str) -> bool {
+    for i in 0..v.len() {
+        if v[i] == needle { return true }
+    }
+    false
+}
+
+/// Checks if `member_name` matches a numbered group prefix `<group_base>-<digits>`.
+pub fn swarm_matches_group(member_name: str, group_base: str) -> bool {
+    let blen = group_base.len()
+    let mlen = member_name.len()
+    if blen == 0 || mlen <= blen + 1 { return false }
+    for i in 0..blen {
+        if member_name.byte(i) != group_base.byte(i) { return false }
+    }
+    if member_name.byte(blen) != '-' { return false }
+    for i in (blen + 1)..mlen {
+        if !sw_is_digit(member_name.byte(i)) { return false }
+    }
+    true
+}
+
+/// Validates and normalizes a Swarm member/group base name (ADR-0014 / Alma §3.1).
+pub fn swarm_validate_member_name(raw: str) -> Result<str, str> {
+    let name = sw_to_lower(raw.trim())
+    if name.is_empty() || name.len() > 24 {
+        return .Err("member name must be 1..24 lowercase letters, digits, '-' or '_'")
+    }
+    if !sw_is_alpha(name.byte(0)) {
+        return .Err("member name must start with a letter")
+    }
+    for i in 0..name.len() {
+        if !sw_is_ident_char(name.byte(i)) {
+            return .Err("member name contains invalid character")
+        }
+    }
+    if name == "coordinator"
+        || name == "you"
+        || name == "monitor"
+        || name == "all"
+        || name == "everyone"
+        || name == "swarm"
+        || name == "user"
+        || name == "me"
+    {
+        return .Err("'$name' is a reserved swarm member name")
+    }
+    .Ok(name)
+}
+
+/// Resolves `@member`, `@group`, `@all`/`@everyone`, and `@you` mentions against live swarm members.
+/// Exact member/group names are checked before trimming trailing `-`/`_`.
+/// Self-mentions (`target == sender`) are excluded so `@you` from `"you"` never unpauses a paused swarm.
+pub fn swarm_resolve_mentions(state: SwarmState, sender: str, text: str) -> SwarmMentionResolution {
+    let raw_tokens: Vec<str> = []
+    let is_all = false
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '@' {
+            let prev_ok = i == 0 || !sw_is_ident_char(text.byte(i - 1))
+            if prev_ok && i + 1 < n && sw_is_alpha(text.byte(i + 1)) {
+                let start = i + 1
+                let end = start
+                while end < n && sw_is_ident_char(text.byte(end)) {
+                    end += 1
+                }
+                let raw = sw_to_lower(sw_slice(text, start, end))
+                let tend = raw.len()
+                while tend > 0 && (raw.byte(tend - 1) == '-' || raw.byte(tend - 1) == '_') {
+                    tend -= 1
+                }
+                let trimmed = sw_slice(raw, 0, tend)
+                if trimmed == "all" || trimmed == "everyone" {
+                    is_all = true
+                } else if !raw.is_empty() && !sw_vec_contains_str(raw_tokens, raw) {
+                    raw_tokens.push(raw)
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+
+    let recipients: Vec<str> = []
+    if is_all {
+        for mi in 0..state.members.len() {
+            let m = state.members[mi]
+            if !m.killed && m.name != sender && !sw_vec_contains_str(recipients, m.name) {
+                recipients.push(m.name.clone())
+            }
+        }
+    } else {
+        for ti in 0..raw_tokens.len() {
+            let tok = raw_tokens[ti]
+            let tend = tok.len()
+            while tend > 0 && (tok.byte(tend - 1) == '-' || tok.byte(tend - 1) == '_') {
+                tend -= 1
+            }
+            let stripped = sw_slice(tok, 0, tend)
+
+            if (tok == "you" || stripped == "you") && sender != "you" {
+                if !sw_vec_contains_str(recipients, "you") {
+                    recipients.push("you")
+                }
+                continue
+            }
+
+            // Prefer exact token match before trailing-punctuation fallback.
+            let matched_exact = false
+            for mi in 0..state.members.len() {
+                let m = state.members[mi]
+                if m.killed || m.name == sender { continue }
+                let group_hit = match m.group {
+                    .Some(g) => g == tok,
+                    .None => false,
+                }
+                if m.name == tok || group_hit || swarm_matches_group(m.name, tok) {
+                    matched_exact = true
+                    if !sw_vec_contains_str(recipients, m.name) {
+                        recipients.push(m.name.clone())
+                    }
+                }
+            }
+            if !matched_exact && !stripped.is_empty() && stripped != tok {
+                for mi in 0..state.members.len() {
+                    let m = state.members[mi]
+                    if m.killed || m.name == sender { continue }
+                    let group_hit = match m.group {
+                        .Some(g) => g == stripped,
+                        .None => false,
+                    }
+                    if m.name == stripped || group_hit || swarm_matches_group(m.name, stripped) {
+                        if !sw_vec_contains_str(recipients, m.name) {
+                            recipients.push(m.name.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SwarmMentionResolution { to: recipients, all: is_all }
+}
+
+/// Parses optional leading `@mentions` followed by `[done] <summary>`.
+/// Returns `.Some((has_leading_mention, summary))` when the post is a `[done]` post.
+pub fn swarm_parse_done_post(text: str) -> Option<(bool, str)> {
+    let n = text.len()
+    let i: u64 = 0
+    let has_leading_mention = false
+    while i < n && sw_is_ws(text.byte(i)) { i += 1 }
+    while i < n && text.byte(i) == '@' {
+        has_leading_mention = true
+        i += 1
+        if i < n && text.byte(i) == '#' { i += 1 }
+        while i < n && sw_is_ident_char(text.byte(i)) { i += 1 }
+        while i < n && (sw_is_ws(text.byte(i)) || text.byte(i) == ',' || text.byte(i) == ':') {
+            i += 1
+        }
+    }
+    if i + 6 > n {
+        return .None
+    }
+    let tag = sw_to_lower(sw_slice(text, i, i + 6))
+    if tag != "[done]" {
+        return .None
+    }
+    let summary = sw_slice(text, i + 6, n).trim()
+    .Some((has_leading_mention, summary))
+}
+
+/// Builds the W13-00 `RunRef` for a member of a Task Swarm:
+/// each worker/coordinator uses its OWN Yuki `session_id` while sharing the task's `Task` run ref.
+pub fn swarm_member_run_ref(
+    state: SwarmState,
+    member_name: str,
+    turn_id: str,
+) -> Option<RunRef> {
+    if turn_id.is_empty() {
+        return .None
+    }
+    let task_run_id = if !state.task_run_id.is_empty() {
+        state.task_run_id.clone()
+    } else if !state.task_id.is_empty() {
+        "trun-${state.task_id}"
+    } else {
+        "trun-${state.id}"
+    }
+    for i in 0..state.members.len() {
+        let m = state.members[i]
+        if m.name == member_name && !m.killed {
+            let sid = if !m.session_id.is_empty() {
+                m.session_id.clone()
+            } else {
+                "sess-${state.id}-${m.name}"
+            }
+            return .Some(RunRef {
+                session_id: sid,
+                source: .Task { task_run_id },
+                turn_id: turn_id.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Aggregates subtask completion, `[done]` summaries, and lost-directory failures across all workers.
+pub fn swarm_aggregate_subtasks(state: SwarmState) -> SwarmAggregationView {
+    let total_workers: i64 = 0
+    let done_workers: i64 = 0
+    let active_workers: i64 = 0
+    let failed_workers: i64 = 0
+    let coord_done = state.done_seq.is_some()
+    let coord_summary: Option<str> = .None
+    let reports: Vec<SwarmSubtaskReport> = []
+
+    for i in 0..state.members.len() {
+        let m = state.members[i]
+        if m.role is .Coordinator {
+            if m.done { coord_done = true }
+            if m.subtask_result is .Some(s) { coord_summary = .Some(s.clone()) }
+            continue
+        }
+        let is_lost = m.lost_dir_reason.is_some()
+        if !m.killed {
+            total_workers += 1
+            if is_lost {
+                failed_workers += 1
+            } else if m.done {
+                done_workers += 1
+            } else {
+                active_workers += 1
+            }
+        }
+        let dseq: Option<i64> = .None
+        if m.done {
+            let pi = state.posts.len()
+            while pi > 0 {
+                pi -= 1
+                let p = state.posts[pi]
+                if p.agent == m.name && swarm_parse_done_post(p.text).is_some() {
+                    dseq = .Some(p.seq)
+                    break
+                }
+            }
+        }
+        reports.push(SwarmSubtaskReport {
+            member_name: m.name.clone(),
+            group: match m.group { .Some(g) => .Some(g.clone()), .None => .None },
+            done: m.done,
+            killed: m.killed,
+            lost_dir: is_lost,
+            lost_dir_reason: match m.lost_dir_reason { .Some(r) => .Some(r.clone()), .None => .None },
+            summary: match m.subtask_result { .Some(s) => .Some(s.clone()), .None => .None },
+            done_seq: dseq,
+        })
+    }
+
+    if coord_summary.is_none() {
+        if state.done_seq is .Some(ds) {
+            for pi in 0..state.posts.len() {
+                if state.posts[pi].seq == ds {
+                    match swarm_parse_done_post(state.posts[pi].text) {
+                        .Some((_, sum)) if !sum.is_empty() => { coord_summary = .Some(sum) },
+                        _ => { coord_summary = .Some(state.posts[pi].text.trim()) },
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    SwarmAggregationView {
+        swarm_id: state.id.clone(),
+        task_id: state.task_id.clone(),
+        task_run_id: state.task_run_id.clone(),
+        total_workers,
+        done_workers,
+        active_workers,
+        failed_workers,
+        all_workers_done: total_workers > 0 && done_workers == total_workers && failed_workers == 0,
+        coordinator_done: coord_done,
+        coordinator_summary: coord_summary,
+        reports,
+    }
+}
+
+// ============================================================================
+// SQLite Schema & Durable State/Fence Serialization (ZERO DDL Drift)
+// ============================================================================
+
 /// Initialize SQLite tables matching the real Host production migration schema
-/// (`0001-init.sql`, `0028`, `0032`, `0049`, `0077-steer-delivery.sql`, `0083`, `0084-swarm-delivery.sql`).
+/// (`0001-init.sql`, `0028`, `0032`, `0038`, `0049`, `0077-steer-delivery.sql`, `0083`, `0084-swarm-delivery.sql`).
 pub fn swarm_init_sqlite_schema(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
     db.exec(
-        "CREATE TABLE IF NOT EXISTS conversation (
+        "CREATE TABLE IF NOT EXISTS setting (
+           key TEXT PRIMARY KEY,
+           value TEXT NOT NULL,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS conversation (
            id TEXT PRIMARY KEY,
            project_id TEXT NOT NULL DEFAULT 'proj-default',
            kind TEXT NOT NULL DEFAULT 'group' CHECK (kind IN ('group', 'captain')),
@@ -132,6 +538,7 @@ pub fn swarm_init_sqlite_schema(db: SqliteDb) needs { SqliteFfi } fails { Server
            last_seq INTEGER NOT NULL DEFAULT 0,
            task_id TEXT,
            direct_agent_id TEXT,
+           own_context INTEGER NOT NULL DEFAULT 0,
            archived INTEGER NOT NULL DEFAULT 0,
            archived_at INTEGER,
            deleted_at INTEGER,
@@ -187,6 +594,326 @@ pub fn swarm_init_sqlite_schema(db: SqliteDb) needs { SqliteFfi } fails { Server
     )?
 }
 
+priv fn sw_has_setting_table(db: SqliteDb) -> bool needs { SqliteFfi } {
+    let chk = match try db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='setting' LIMIT 1;") {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    defer chk.finalize_quiet()
+    match try chk.step() {
+        .Ok(.Row) => true,
+        _ => false,
+    }
+}
+
+priv fn sw_fence_key(swarm_id: str) -> str {
+    "$SWARM_FENCE_SETTING_PREFIX$swarm_id"
+}
+
+priv fn sw_state_key(swarm_id: str) -> str {
+    "$SWARM_STATE_SETTING_PREFIX$swarm_id"
+}
+
+priv fn sw_task_key(task_id: str) -> str {
+    "$SWARM_TASK_SETTING_PREFIX$task_id"
+}
+
+priv fn sw_encode_fence_json(rec: SwarmFenceRecord) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("swarmId", rec.swarm_id)
+    w.field_str("taskId", rec.task_id)
+    w.field_u64("stopEpoch", rec.stop_epoch)
+    w.field_i64("boardTail", rec.board_tail)
+    w.field_bool("paused", rec.paused)
+    w.field_bool("retired", rec.retired)
+    w.field_i64("updatedAt", rec.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn sw_decode_fence_json(raw: str) -> Option<SwarmFenceRecord> {
+    if raw.is_empty() { return .None }
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    buf.push_str(raw)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let swarm_id = acp_json_opt_str(doc, "swarmId") ?? ""
+    if swarm_id.is_empty() { return .None }
+    .Some(SwarmFenceRecord {
+        swarm_id,
+        task_id: acp_json_opt_str(doc, "taskId") ?? "",
+        stop_epoch: acp_json_opt_u64(doc, "stopEpoch") ?? 0u64,
+        board_tail: acp_json_opt_i64(doc, "boardTail") ?? 0i64,
+        paused: acp_json_opt_bool(doc, "paused") ?? false,
+        retired: acp_json_opt_bool(doc, "retired") ?? false,
+        updated_at: acp_json_opt_i64(doc, "updatedAt") ?? 0i64,
+    })
+}
+
+/// Encodes full `SwarmState` into JSON for durable persistence in `setting('swarm.state.<id>')`.
+pub fn swarm_state_to_json(state: SwarmState) -> str {
+    let w = std.json.Writer.with_capacity(512 + state.members.len() * 192 + state.posts.len() * 96)
+    w.begin_object()
+    w.field_str("id", state.id)
+    w.field_str("taskId", state.task_id)
+    w.field_str("taskRunId", state.task_run_id)
+    w.field_str("title", state.title)
+    w.field_str("projectCwd", state.project_cwd)
+    w.field_str("taskCwd", state.task_cwd)
+    w.field_bool("paused", state.paused)
+    w.field_bool("retired", state.retired)
+    match state.done_seq {
+        .Some(ds) => w.field_i64("doneSeq", ds),
+        .None => w.field_null("doneSeq"),
+    }
+    w.field_i64("nextSeq", state.next_seq)
+    w.field_u64("stopEpoch", state.stop_epoch)
+    w.field_i64("stopBoardTail", state.stop_board_tail)
+    w.key("members")
+    w.begin_array()
+    for i in 0..state.members.len() {
+        let m = state.members[i]
+        w.begin_object()
+        w.field_str("name", m.name)
+        w.field_str("role", match m.role { .Coordinator => "coordinator", .Worker => "worker" })
+        w.field_str("conversationId", m.conversation_id)
+        w.field_str("sessionId", m.session_id)
+        w.field_str("agentId", m.agent_id)
+        match m.group { .Some(g) => w.field_str("group", g), .None => w.field_null("group") }
+        match m.parent { .Some(p) => w.field_str("parent", p), .None => w.field_null("parent") }
+        w.field_str("cwd", m.cwd)
+        match m.workdir { .Some(wd) => w.field_str("workdir", wd), .None => w.field_null("workdir") }
+        match m.dir_identity {
+            .Some(id) => {
+                w.field_u64("dirDev", id.dev)
+                w.field_u64("dirIno", id.ino)
+            },
+            .None => {
+                w.field_null("dirDev")
+                w.field_null("dirIno")
+            },
+        }
+        match m.lost_dir_reason { .Some(r) => w.field_str("lostDirReason", r), .None => w.field_null("lostDirReason") }
+        match m.subtask_result { .Some(sr) => w.field_str("subtaskResult", sr), .None => w.field_null("subtaskResult") }
+        w.field_bool("killed", m.killed)
+        w.field_bool("done", m.done)
+        w.field_bool("running", m.running)
+        w.field_i64("lastReadSeq", m.last_read_seq)
+        w.field_i64("wokeAt", m.woke_at)
+        w.field_i64("nudgedAt", m.nudged_at)
+        w.field_bool("hasIntro", m.has_intro)
+        w.field_i64("introThrough", m.intro_through)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("posts")
+    w.begin_array()
+    for pi in 0..state.posts.len() {
+        let p = state.posts[pi]
+        w.begin_object()
+        w.field_i64("seq", p.seq)
+        w.field_str("agent", p.agent)
+        w.field_str("text", p.text)
+        w.key("to")
+        w.begin_array()
+        for ti in 0..p.to.len() { w.str(p.to[ti]) }
+        w.end_array()
+        w.field_str("kind", p.kind)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes a persisted `SwarmState` JSON record from `setting('swarm.state.<id>')`.
+pub fn swarm_state_from_json(raw: str) -> Option<SwarmState> {
+    if raw.is_empty() { return .None }
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    buf.push_str(raw)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let id = acp_json_opt_str(doc, "id") ?? ""
+    if id.is_empty() { return .None }
+
+    let members: Vec<SwarmMember> = []
+    if acp_json_opt_field(doc, "members") is .Some(m_cur) {
+        let arr = m_cur
+        loop {
+            let .Some(item) = acp_json_next_elem(mut arr) else { break }
+            let mname = acp_json_opt_str(item, "name") ?? ""
+            if mname.is_empty() { continue }
+            let role_s = acp_json_opt_str(item, "role") ?? "worker"
+            let role = if role_s == "coordinator" { SwarmMemberRole.Coordinator } else { SwarmMemberRole.Worker }
+            let dir_id: Option<SwarmDirIdentity> = match (acp_json_opt_u64(item, "dirDev"), acp_json_opt_u64(item, "dirIno")) {
+                (.Some(dev), .Some(ino)) => .Some(SwarmDirIdentity { dev, ino }),
+                _ => .None,
+            }
+            members.push(SwarmMember {
+                name: mname,
+                role,
+                conversation_id: acp_json_opt_str(item, "conversationId") ?? "",
+                agent_id: acp_json_opt_str(item, "agentId") ?? "",
+                cwd: acp_json_opt_str(item, "cwd") ?? "",
+                workdir: acp_json_opt_str(item, "workdir"),
+                killed: acp_json_opt_bool(item, "killed") ?? false,
+                done: acp_json_opt_bool(item, "done") ?? false,
+                last_read_seq: acp_json_opt_i64(item, "lastReadSeq") ?? 0i64,
+                woke_at: acp_json_opt_i64(item, "wokeAt") ?? 0i64,
+                nudged_at: acp_json_opt_i64(item, "nudgedAt") ?? 0i64,
+                has_intro: acp_json_opt_bool(item, "hasIntro") ?? false,
+                intro_through: acp_json_opt_i64(item, "introThrough") ?? 0i64,
+                session_id: acp_json_opt_str(item, "sessionId") ?? "",
+                group: acp_json_opt_str(item, "group"),
+                parent: acp_json_opt_str(item, "parent"),
+                dir_identity: dir_id,
+                lost_dir_reason: acp_json_opt_str(item, "lostDirReason"),
+                subtask_result: acp_json_opt_str(item, "subtaskResult"),
+                running: acp_json_opt_bool(item, "running") ?? false,
+            })
+        }
+    }
+
+    let posts: Vec<SwarmPost> = []
+    if acp_json_opt_field(doc, "posts") is .Some(p_cur) {
+        let arr = p_cur
+        loop {
+            let .Some(item) = acp_json_next_elem(mut arr) else { break }
+            let to: Vec<str> = []
+            if acp_json_opt_field(item, "to") is .Some(t_cur) {
+                let tarr = t_cur
+                loop {
+                    let .Some(ti) = acp_json_next_elem(mut tarr) else { break }
+                    if (try ti.as_str()) is .Ok(ts) {
+                        to.push(ts)
+                    }
+                }
+            }
+            posts.push(SwarmPost {
+                seq: acp_json_opt_i64(item, "seq") ?? 0i64,
+                agent: acp_json_opt_str(item, "agent") ?? "",
+                text: acp_json_opt_str(item, "text") ?? "",
+                to,
+                kind: acp_json_opt_str(item, "kind") ?? "",
+            })
+        }
+    }
+
+    .Some(SwarmState {
+        id,
+        task_id: acp_json_opt_str(doc, "taskId") ?? "",
+        title: acp_json_opt_str(doc, "title") ?? "Swarm",
+        project_cwd: acp_json_opt_str(doc, "projectCwd") ?? "",
+        task_cwd: acp_json_opt_str(doc, "taskCwd") ?? "",
+        paused: acp_json_opt_bool(doc, "paused") ?? false,
+        retired: acp_json_opt_bool(doc, "retired") ?? false,
+        done_seq: acp_json_opt_i64(doc, "doneSeq"),
+        next_seq: acp_json_opt_i64(doc, "nextSeq") ?? 1i64,
+        stop_epoch: acp_json_opt_u64(doc, "stopEpoch") ?? 0u64,
+        members,
+        posts,
+        task_run_id: acp_json_opt_str(doc, "taskRunId") ?? "",
+        stop_board_tail: acp_json_opt_i64(doc, "stopBoardTail") ?? 0i64,
+    })
+}
+
+priv fn sw_upsert_setting_stmt(
+    db: SqliteDb,
+    key: str,
+    value: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO setting (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, key)?
+    stmt.bind_text(2, value)?
+    stmt.bind_i64(3, now_ms)?
+    let _ = stmt.step()?
+}
+
+/// Loads the persisted full-stop fence for `swarm_id` from `setting('swarm.fence.<id>')`, if present.
+pub fn swarm_load_fence(
+    db: SqliteDb,
+    swarm_id: str,
+) -> Option<SwarmFenceRecord> needs { SqliteFfi } fails { ServerError } {
+    if !sw_has_setting_table(db) {
+        return .None
+    }
+    let stmt = db.prepare("SELECT value FROM setting WHERE key = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, sw_fence_key(swarm_id))?
+    match stmt.step()? {
+        .Row => sw_decode_fence_json(stmt.column_text(0)?),
+        .Done => .None,
+    }
+}
+
+/// Persists full `SwarmState` + current fence into `setting` atomically (ZERO DDL drift).
+pub fn swarm_persist_state_tx(
+    db: SqliteDb,
+    state: SwarmState,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if !sw_has_setting_table(db) {
+        return
+    }
+    let state_json = swarm_state_to_json(state)
+    let fence_json = sw_encode_fence_json(SwarmFenceRecord {
+        swarm_id: state.id.clone(),
+        task_id: state.task_id.clone(),
+        stop_epoch: state.stop_epoch,
+        board_tail: state.stop_board_tail,
+        paused: state.paused,
+        retired: state.retired,
+        updated_at: now_ms,
+    })
+    db.with_transaction() {
+        sw_upsert_setting_stmt(db, sw_state_key(state.id), state_json, now_ms)?
+        sw_upsert_setting_stmt(db, sw_fence_key(state.id), fence_json, now_ms)?
+        if !state.task_id.is_empty() && !state.retired {
+            sw_upsert_setting_stmt(db, sw_task_key(state.task_id), state.id, now_ms)?
+        }
+    }?
+}
+
+/// Loads all persisted `SwarmState` entries from `setting('swarm.state.*')` and reconciles
+/// every entry against `swarm_delivery` + `swarm.fence.*` for restart recovery.
+pub fn swarm_load_persisted_swarms(
+    db: SqliteDb,
+) -> Vec<SwarmState> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<SwarmState> = []
+    if !sw_has_setting_table(db) {
+        return out
+    }
+    let stmt = db.prepare("SELECT value FROM setting WHERE key LIKE 'swarm.state.%' ORDER BY updated_at ASC, key ASC;")?
+    let raw_rows: Vec<str> = []
+    let read_err: Option<ServerError> = try {
+        while stmt.step()? is .Row {
+            raw_rows.push(stmt.column_text(0)?)
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if read_err is .Some(err) {
+        fail err
+    }
+    for i in 0..raw_rows.len() {
+        if swarm_state_from_json(raw_rows[i]) is .Some(st) {
+            swarm_restore_deliveries(db, mut st)?
+            out.push(st)
+        }
+    }
+    out
+}
+
 priv fn swarm_apply_delivery_mem(mut member: SwarmMember, woke_at: i64, nudged_at: i64) {
     if woke_at > member.last_read_seq {
         member.last_read_seq = woke_at
@@ -203,9 +930,13 @@ priv fn swarm_apply_delivery_mem(mut member: SwarmMember, woke_at: i64, nudged_a
     }
 }
 
-/// Postmortem 132: Append a post to the swarm board. A human (`"you"`) post addressing live
-/// recipients clears `paused`, allowing post-stop mentions to deliver while pre-stop mentions
-/// remain suppressed by `last_read_seq >= board_tail`.
+/// Postmortem 132 + ADR-0014: Append a post to the swarm board.
+/// - A human (`"you"`) post addressing at least one live non-`"you"` member clears `paused`,
+///   allowing post-stop mentions (`seq > board_tail`) to deliver while pre-stop mentions
+///   remain suppressed by `last_read_seq >= stop_board_tail`.
+/// - Worker `[done] <summary>` marks `member.done = true` and records `member.subtask_result`.
+/// - Any non-monitor post addressing a worker clears its `done` flag for follow-up work.
+/// - Coordinator bare `[done] <summary>` (no leading `@mention`, no recipients) sets `done_seq`.
 pub fn swarm_append_post(
     mut state: SwarmState,
     agent: str,
@@ -215,20 +946,49 @@ pub fn swarm_append_post(
 ) -> i64 {
     let seq = state.next_seq
     state.next_seq += 1
-    let has_recipients = to.len() > 0
+    let has_member_recipients = for ri in 0..to.len() {
+        if to[ri] != "you" { break true }
+    } else {
+        false
+    }
+    let done_info = swarm_parse_done_post(text)
+    let eff_kind = if kind.is_empty() && done_info.is_some() { "done" } else { kind.clone() }
     state.posts.push(SwarmPost {
         seq,
         agent: agent.clone(),
         text: text.clone(),
         to: to.clone(),
-        kind: kind.clone(),
+        kind: eff_kind,
     })
     for i in 0..state.members.len() {
-        if state.members[i].name == agent && seq > state.members[i].last_read_seq {
-            state.members[i].last_read_seq = seq
+        if state.members[i].name == agent {
+            if seq > state.members[i].last_read_seq {
+                state.members[i].last_read_seq = seq
+            }
+            if done_info is .Some((has_leading_mention, summary)) {
+                match state.members[i].role {
+                    .Worker => {
+                        state.members[i].done = true
+                        state.members[i].running = false
+                        let s_val = if summary.is_empty() { "Done." } else { summary.clone() }
+                        state.members[i].subtask_result = .Some(s_val)
+                    },
+                    .Coordinator => {
+                        if !has_leading_mention && !has_member_recipients {
+                            state.members[i].done = true
+                            state.members[i].running = false
+                            let s_val = if summary.is_empty() { "Done." } else { summary.clone() }
+                            state.members[i].subtask_result = .Some(s_val)
+                            state.done_seq = .Some(seq)
+                        }
+                    },
+                }
+            }
+        } else if agent != "monitor" && state.members[i].role is .Worker && sw_vec_contains_str(to, state.members[i].name) {
+            state.members[i].done = false
         }
     }
-    if agent == "you" && has_recipients && !state.retired {
+    if agent == "you" && has_member_recipients && !state.retired {
         state.paused = false
     }
     seq
@@ -241,11 +1001,16 @@ pub fn swarm_append_post(
 pub fn swarm_stop_all(mut state: SwarmState) -> SwarmStopPlan {
     state.paused = true
     state.stop_epoch += 1
-    let board_tail = if state.next_seq > 1 { state.next_seq - 1 } else { 0 }
+    let cur_tail = if state.next_seq > 1 { state.next_seq - 1 } else { 0 }
+    if cur_tail > state.stop_board_tail {
+        state.stop_board_tail = cur_tail
+    }
+    let board_tail = state.stop_board_tail
     let active_workers: Vec<str> = []
     for i in 0..state.members.len() {
         state.members[i].has_intro = false
         state.members[i].intro_through = 0
+        state.members[i].running = false
         if board_tail > state.members[i].last_read_seq {
             state.members[i].last_read_seq = board_tail
         }
@@ -263,15 +1028,77 @@ pub fn swarm_stop_all(mut state: SwarmState) -> SwarmStopPlan {
     }
 }
 
+/// W13-06 Req 2 + Postmortem 132: Atomically applies `swarm_stop_all` AND persists BOTH
+/// `swarm_delivery` cursors (`board_tail`) AND durable `stop_epoch` + `board_tail` fence
+/// (`setting('swarm.fence.<id>')` + `setting('swarm.state.<id>')`) inside ONE SQLite transaction
+/// **BEFORE** awaiting or reaping ANY worker termination!
+pub fn swarm_stop_all_tx(
+    db: SqliteDb,
+    mut state: SwarmState,
+    now_ms: i64,
+) -> SwarmStopPlan needs { SqliteFfi } fails { ServerError } {
+    let plan = swarm_stop_all(mut state)
+    let has_setting = sw_has_setting_table(db)
+    let state_json = if has_setting { swarm_state_to_json(state) } else { "" }
+    let fence_json = if has_setting {
+        sw_encode_fence_json(SwarmFenceRecord {
+            swarm_id: state.id.clone(),
+            task_id: state.task_id.clone(),
+            stop_epoch: plan.stop_epoch,
+            board_tail: plan.board_tail,
+            paused: true,
+            retired: state.retired,
+            updated_at: now_ms,
+        })
+    } else {
+        ""
+    }
+
+    db.with_transaction() {
+        let chk = db.prepare("SELECT 1 FROM conversation WHERE id = ?1 LIMIT 1;")?
+        defer chk.finalize_quiet()
+        let ups = db.prepare(
+            "INSERT INTO swarm_delivery (swarm_id, conversation_id, woke_at, nudged_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(swarm_id, conversation_id) DO UPDATE SET
+               woke_at = max(woke_at, excluded.woke_at),
+               nudged_at = max(nudged_at, excluded.nudged_at);",
+        )?
+        defer ups.finalize_quiet()
+        for i in 0..state.members.len() {
+            let cid = state.members[i].conversation_id
+            if cid.is_empty() { continue }
+            chk.reset()?
+            chk.bind_text(1, cid)?
+            if chk.step()? is .Row {
+                ups.reset()?
+                ups.bind_text(1, state.id)?
+                ups.bind_text(2, cid)?
+                ups.bind_i64(3, plan.board_tail)?
+                let _ = ups.step()?
+            }
+        }
+        if has_setting {
+            sw_upsert_setting_stmt(db, sw_fence_key(state.id), fence_json, now_ms)?
+            sw_upsert_setting_stmt(db, sw_state_key(state.id), state_json, now_ms)?
+            if !state.task_id.is_empty() && !state.retired {
+                sw_upsert_setting_stmt(db, sw_task_key(state.task_id), state.id, now_ms)?
+            }
+        }
+    }?
+
+    plan
+}
+
 /// Pending mention sequence numbers eligible for delivery to `member_name`.
-/// Paused or retired swarms never deliver pending posts (even across restart).
+/// Paused, retired, killed, or lost-directory members NEVER deliver pending posts (even across restart).
 pub fn swarm_pending_for(state: SwarmState, member_name: str) -> Vec<i64> {
     if state.paused || state.retired {
         return []
     }
     let m_idx: Option<u64> = .None
     for i in 0..state.members.len() {
-        if state.members[i].name == member_name && !state.members[i].killed {
+        if state.members[i].name == member_name && !state.members[i].killed && state.members[i].lost_dir_reason.is_none() {
             m_idx = .Some(i)
             break
         }
@@ -280,11 +1107,15 @@ pub fn swarm_pending_for(state: SwarmState, member_name: str) -> Vec<i64> {
         .Some(v) => v,
         .None => return [],
     }
-    let last_read = state.members[idx].last_read_seq
+    let floor = if state.stop_board_tail > state.members[idx].last_read_seq {
+        state.stop_board_tail
+    } else {
+        state.members[idx].last_read_seq
+    }
     let out: Vec<i64> = []
     for p in 0..state.posts.len() {
         let post = state.posts[p]
-        if post.seq <= last_read || post.agent == member_name {
+        if post.seq <= floor || post.agent == member_name {
             continue
         }
         for r in 0..post.to.len() {
@@ -313,6 +1144,9 @@ pub struct SwarmDelivery {
 }
 
 /// Commit the notice, queue entry and cursor together. Update memory only after COMMIT.
+/// Enforces `stop_epoch` + `board_tail` BOTH in memory AND inside the SQLite transaction
+/// (checking `swarm_delivery` AND `setting('swarm.fence.<id>')`) so concurrent full-stop or
+/// stale replay NEVER wakes a worker.
 pub fn swarm_commit_delivery_tx(
     db: SqliteDb,
     mut state: SwarmState,
@@ -326,7 +1160,7 @@ pub fn swarm_commit_delivery_tx(
     }
     let m_idx: Option<u64> = .None
     for i in 0..state.members.len() {
-        if state.members[i].name == member_name && !state.members[i].killed {
+        if state.members[i].name == member_name && !state.members[i].killed && state.members[i].lost_dir_reason.is_none() {
             m_idx = .Some(i)
             break
         }
@@ -347,14 +1181,36 @@ pub fn swarm_commit_delivery_tx(
     let count = delivery.post_seqs.len()
     let woke_at = if count == 0 { state.members[idx].woke_at } else { delivery.post_seqs[count - 1] }
     let nudged_at = if delivery.kind == .Nudge { woke_at } else { state.members[idx].nudged_at }
+    if woke_at <= state.stop_board_tail {
+        return false
+    }
     if woke_at <= state.members[idx].last_read_seq && nudged_at <= state.members[idx].nudged_at {
         return false
     }
     let swarm_id = state.id.clone()
     let task_id = state.task_id.clone()
+    let has_setting = sw_has_setting_table(db)
 
     let committed = try {
         db.with_transaction() {
+            // Re-check durable full-stop fence inside the write transaction (W13-06 Req 2 / PM 132).
+            if has_setting {
+                let fstmt = db.prepare("SELECT value FROM setting WHERE key = ?1 LIMIT 1;")?
+                defer fstmt.finalize_quiet()
+                fstmt.bind_text(1, sw_fence_key(swarm_id))?
+                if fstmt.step()? is .Row {
+                    if sw_decode_fence_json(fstmt.column_text(0)?) is .Some(fence) {
+                        if fence.retired
+                            || fence.paused
+                            || fence.stop_epoch > expected_stop_epoch
+                            || woke_at <= fence.board_tail
+                        {
+                            fail ServerError.Assertion { detail: "stale swarm stop_epoch or board_tail" }
+                        }
+                    }
+                }
+            }
+
             // The transaction owns the write lock until both the input and the cursor commit.
             let check = db.prepare(
                 "SELECT 1 FROM conversation c
@@ -430,14 +1286,42 @@ pub fn swarm_commit_delivery_tx(
     committed
 }
 
-/// Startup reconciliation (Postmortem 132 / 0084): merge SQLite `swarm_delivery` cursors with
-/// persisted file cursors, always keeping the newer (`max`) cursor per `(swarm_id, conversation_id)`.
+/// Startup reconciliation (Postmortem 132 / 0084 / W13-06 Req 2):
+/// 1. Merges SQLite `swarm_delivery` cursors with persisted state, keeping the newer (`max`) cursor.
+/// 2. Reconciles durable `setting('swarm.fence.<id>')` (`stop_epoch`, `board_tail`, `paused`, `retired`)
+///    so even a stale pre-stop snapshot loaded after restart NEVER re-wakes pre-stop mentions.
 pub fn swarm_restore_deliveries(
     db: SqliteDb,
     mut state: SwarmState,
 ) needs { SqliteFfi } fails { ServerError } {
     if state.retired {
         return
+    }
+    if swarm_load_fence(db, state.id)? is .Some(fence) {
+        if fence.stop_epoch > state.stop_epoch {
+            state.stop_epoch = fence.stop_epoch
+            if fence.paused {
+                state.paused = true
+            }
+        } else if fence.stop_epoch == state.stop_epoch && fence.paused {
+            state.paused = true
+        }
+        if fence.retired {
+            state.retired = true
+        }
+        if fence.board_tail > state.stop_board_tail {
+            state.stop_board_tail = fence.board_tail
+        }
+        for i in 0..state.members.len() {
+            if state.stop_board_tail > state.members[i].last_read_seq {
+                state.members[i].last_read_seq = state.stop_board_tail
+            }
+            if state.paused {
+                state.members[i].has_intro = false
+                state.members[i].intro_through = 0
+                state.members[i].running = false
+            }
+        }
     }
     let stmt = db.prepare(
         "SELECT woke_at, nudged_at FROM swarm_delivery WHERE swarm_id = ?1 AND conversation_id = ?2;",
@@ -466,15 +1350,15 @@ pub fn swarm_restore_deliveries(
     }
 }
 
-/// Worker conversation routing decision (Postmortem 132).
+/// Worker conversation routing decision (Postmortem 132 + W13-06 Req 3).
 pub enum SwarmWorkerRoute {
     Routed { swarm_id: str, member_name: str, cwd: str }
     OrdinaryChat
     Rejected { code: str, reason: str }
 }
 
-/// Postmortem 132: Strictly reject unbound, killed, retired, or cwd-less swarm worker
-/// conversations — NEVER fall back to ordinary chat or project root checkout.
+/// Postmortem 132 + W13-06: Strictly reject unbound, killed, retired, lost-dir, or cwd-less
+/// swarm worker conversations — NEVER fall back to ordinary chat or project root checkout.
 pub fn swarm_resolve_worker_route(
     reg: SwarmRegistry,
     conversation_id: str,
@@ -491,6 +1375,12 @@ pub fn swarm_resolve_worker_route(
                 return .Rejected {
                     code: "swarm_worker_unbound",
                     reason: "worker belongs to a retired swarm or was killed",
+                }
+            }
+            if m.lost_dir_reason is .Some(reason) {
+                return .Rejected {
+                    code: "swarm_dir_lost",
+                    reason: reason.clone(),
                 }
             }
             let is_current = match reg.current_swarm_for_task(s.task_id) {
@@ -633,6 +1523,104 @@ pub fn swarm_read_dir_identity(path: str) -> Option<SwarmDirIdentity> needs { st
         return .None
     }
     .Some(SwarmDirIdentity { dev: st.dev, ino: st.inode })
+}
+
+/// W13-06 Req 3: Verifies a swarm member's live working directory (`workdir` -> `cwd` -> `task_cwd`)
+/// before waking or continuing: rejects unset paths, missing/unreadable directories, symlink swaps,
+/// and `(dev, ino)` identity mismatches against the pinned directory identity.
+pub fn swarm_check_member_dir_health(
+    state: SwarmState,
+    member_name: str,
+) -> SwarmDirHealth needs { std.sys.Fs } {
+    let m_idx: Option<u64> = .None
+    for i in 0..state.members.len() {
+        if state.members[i].name == member_name {
+            m_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = m_idx else { return .MissingPath }
+    let m = state.members[idx]
+    let eff_cwd = match m.workdir {
+        .Some(wd) if !wd.is_empty() => wd.clone(),
+        _ => if !m.cwd.is_empty() { m.cwd.clone() } else { state.task_cwd.clone() },
+    }
+    let .Some(norm) = swarm_normalize_dir_path(eff_cwd) else {
+        return .MissingPath
+    }
+    let is_link = try {
+        let _ = std.sys.Fs.read_link(norm)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if is_link {
+        return .SymlinkReplaced { path: eff_cwd }
+    }
+    let .Some(live_id) = swarm_read_dir_identity(norm) else {
+        return .MissingOrUnreadable { path: eff_cwd }
+    }
+    if m.dir_identity is .Some(expected) {
+        if live_id.dev != expected.dev || live_id.ino != expected.ino {
+            return .IdentityChanged { path: eff_cwd, expected, actual: live_id }
+        }
+    }
+    .Valid { path: eff_cwd, identity: live_id }
+}
+
+/// Formats a human-readable explanation for a failed `SwarmDirHealth` check.
+pub fn swarm_format_lost_dir_reason(health: SwarmDirHealth) -> Option<str> {
+    match health {
+        .Valid { .. } => .None,
+        .MissingPath => .Some("working directory is unset"),
+        .MissingOrUnreadable { path } => .Some("working directory '$path' is missing or unreadable"),
+        .SymlinkReplaced { path } => .Some("working directory '$path' was replaced by a symlink"),
+        .IdentityChanged { path, expected, actual } =>
+            .Some("working directory '$path' changed identity (expected ${expected.dev}:${expected.ino}, got ${actual.dev}:${actual.ino})"),
+    }
+}
+
+/// W13-06 Req 3: Stops a worker whose directory check failed and posts an explicit board
+/// failure report (`@coordinator [lost-dir] Worker @<name> stopped: <reason>.`).
+/// Idempotent: returns `.Some(post_seq)` when a new board report was posted, `.None` if already reported.
+pub fn swarm_report_lost_dir(
+    mut state: SwarmState,
+    member_name: str,
+    health: SwarmDirHealth,
+) -> Option<i64> {
+    let .Some(reason) = swarm_format_lost_dir_reason(health) else {
+        return .None
+    }
+    let m_idx: Option<u64> = .None
+    for i in 0..state.members.len() {
+        if state.members[i].name == member_name {
+            m_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = m_idx else { return .None }
+    let already_same = match state.members[idx].lost_dir_reason {
+        .Some(prev) => prev == reason,
+        .None => false,
+    }
+    state.members[idx].lost_dir_reason = .Some(reason.clone())
+    state.members[idx].running = false
+    state.members[idx].has_intro = false
+    state.members[idx].intro_through = 0
+    if already_same {
+        return .None
+    }
+    let to: Vec<str> = []
+    for i in 0..state.members.len() {
+        if state.members[i].role is .Coordinator && !state.members[i].killed && state.members[i].name != member_name {
+            to.push(state.members[i].name.clone())
+            break
+        }
+    }
+    let prefix = if to.is_empty() { "" } else { "@${to[0]} " }
+    let text = "${prefix}[lost-dir] Worker @$member_name stopped: $reason."
+    let seq = swarm_append_post(mut state, "monitor", text, to, "system")
+    .Some(seq)
 }
 
 /// Postmortem 132: Roll back a failed working-copy directory ONLY when its live `(dev, ino)`
