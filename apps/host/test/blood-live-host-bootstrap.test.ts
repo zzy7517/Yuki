@@ -1,5 +1,4 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -14,6 +13,7 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { expect, it } from "vitest";
 import { pinnedBinaryPath, resolveToolsDir } from "../../../scripts/nsh.mjs";
+import { mockLeaderEnv } from "./fixtures/blood-cli";
 import { launchStandaloneBloodHost } from "../src/blood-host-launcher";
 
 const root = new URL("../../..", import.meta.url).pathname;
@@ -46,17 +46,19 @@ it.skipIf(binary === undefined || !existsSync(nsh))(
         ],
         { cwd: path },
       );
+      const dataDir = join(dir, "data");
+      mkdirSync(dataDir, { mode: 0o700 });
+      const env = { ...process.env, ...mockLeaderEnv(dataDir) };
       const start = async (port: number) =>
         launchStandaloneBloodHost({
-          dataDir: join(dir, "data"),
+          dataDir,
           port,
           bloodServerBin: binary,
           sqliteLib: process.env.YUKI_SQLITE_LIB,
-          acpCmd: process.execPath,
-          acpArgs: [join(root, "apps/host/test/fixtures/mock-acp-agent.mjs")],
+          env,
         });
       let host = await start(0);
-      const route = `/${randomUUID()}`;
+      const route = `/${globalThis.crypto.randomUUID()}`;
       let restarts = 0;
       const restart = async () => {
         const port = host.port;

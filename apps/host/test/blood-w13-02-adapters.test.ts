@@ -18,7 +18,7 @@ import {
   spawnSync,
   type ChildProcess,
 } from "node:child_process";
-import { createHash } from "node:crypto";
+import { sha256Hex, stageManagedCodex } from "./fixtures/blood-cli";
 import {
   chmodSync,
   existsSync,
@@ -61,10 +61,6 @@ function resolveTestSqliteLib(): string | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 function writeExecFile(filePath: string, content: string): string {
@@ -1054,8 +1050,6 @@ rl.on("line", (line) => {
         port: 0,
         bloodServerBin,
         sqliteLib: resolveTestSqliteLib(),
-        acpCmd: bundledNode,
-        acpArgs: [entrypoint],
         env: isolatedEnv,
       });
       hosts.push(host);
@@ -1075,6 +1069,13 @@ rl.on("line", (line) => {
         return res;
       };
 
+      const { version, readLeases } = stageManagedCodex(dataDir);
+      expect(
+        await call("agents", "runtimeAdmin", {
+          runtime: "codex",
+          request: { action: "check" },
+        }),
+      ).toMatchObject({ installed: "1.12.0" });
       const { agent } = await call("agents", "resolveRuntime", {
         runtime: "codex",
       });
@@ -1109,6 +1110,7 @@ rl.on("line", (line) => {
         const snap = client.state().targets[`conversations.${convId}`];
         return JSON.stringify(snap ?? {}).includes("unified-jobs");
       }, "chat reply committed");
+      expect(readLeases()).toMatchObject({ leases: [{ version }] });
 
       // 2. Task turn + 3. Schedule manual run (verify committed SQLite rows & transcript!)
       const firstDir: unknown =
@@ -1187,6 +1189,9 @@ rl.on("line", (line) => {
       } finally {
         db.close();
       }
+
+      await host.stop();
+      expect(readLeases()).toMatchObject({ leases: [] });
 
       // 4. Dedicated explicit-command override verification (`YUKI_ACP_COMMAND` intact!)
       const overrideDataDir = makePrivateDataDir(root, "override-data");

@@ -81,7 +81,9 @@ The bundled JS runtime is located **on-demand only** for `BundledLodyAdapter` ru
 
 ## 4. Unified Blood Launch Config Builder & Security Invariants
 
-`adapter_build_launch_config` in [adapter_bundle.blood](../native/server/adapter_bundle.blood) is the single Blood launch config builder shared across **Chat**, **Task**, **Schedule**, and **Reconnect** (`AdapterLaunchKind`):
+The standalone [Host](../native/server/host_api.blood) uses [adapter_build_launch_config](../native/server/adapter_bundle.blood) for automatic chat, task, schedule and reconnect launches. A Host-level `--acp-cmd` overrides ordinary launches. The global Leader always uses restricted routing.
+
+For Codex and Claude, select a valid explicit CLI path, a verified installed version, or opt in to local reuse. The Host pins the selected managed version until it reaps the session. Opening a session does not download a CLI. Official first-install downloads still require pinned digests. The local CLI management actions are outside the three advertised `runtimeProfiles` operations.
 
 - **Inputs**: `(machine_id, platform, arch, runtime_id, launch_kind, role, session_id, profile_id/profile_home, cwd, additional_dirs, model, effort, system_prompt, tools, vendor_cli_path, deployment, explicit_command/args, resume_native_id)`.
 - **Outputs**: `AdapterLaunchConfig` -> converts directly to `DriverOpenRequest` ([driver.blood](../native/server/driver.blood)) via `to_driver_open_request` without duplicating W13-00 shared contract types.

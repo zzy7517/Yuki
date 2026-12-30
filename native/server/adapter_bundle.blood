@@ -2705,6 +2705,7 @@ pub fn adapter_runtime_admin_check(
     runtime: str,
     machine_id: str,
     data_dir: str,
+    vendor_cli: Option<str>,
 ) -> (str, str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Some(entry) = adapter_catalog_lookup(runtime) else {
         return ("unknown", "unknown", false)
@@ -2733,7 +2734,7 @@ pub fn adapter_runtime_admin_check(
                         runtime,
                         entry.primary_cmd,
                         entry.alt_cmd,
-                        .None,
+                        vendor_cli,
                         inherited,
                     ).is_some()
                     if cli_ok {
@@ -2751,7 +2752,7 @@ pub fn adapter_runtime_admin_check(
                 runtime,
                 entry.primary_cmd,
                 entry.alt_cmd,
-                .None,
+                vendor_cli,
                 inherited,
             ).is_some()
             let st = if found { "installed" } else { "missing" }
@@ -2763,7 +2764,7 @@ pub fn adapter_runtime_admin_check(
                 runtime,
                 entry.primary_cmd,
                 entry.alt_cmd,
-                .None,
+                vendor_cli,
                 inherited,
             ).is_some()
             let st = if found { "installed" } else { "missing" }
@@ -2772,38 +2773,23 @@ pub fn adapter_runtime_admin_check(
     }
 }
 
-/// Builds a sanitized plan summary (`steps`, `source`) for `agents.runtimeAdmin` `action: "plan"`,
-/// exercising the unified launch config builder + `to_driver_open_request` + `to_diagnostic_json`.
-pub fn adapter_runtime_admin_plan(
-    runtime: str,
-    machine_id: str,
-    profile_id: Option<str>,
-    data_dir: str,
-) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let steps: Vec<str> = []
-    let .Some(entry) = adapter_catalog_lookup(runtime) else {
-        steps.push("Unknown runtime '$runtime'.")
-        return (steps, "unknown")
-    }
-    if entry.bundled_runtime {
-        steps.push("Bundled runtime '${entry.label}' is ready without external installation.")
-        return (steps, "builtin")
-    }
+pub fn adapter_launch_request(
+    runtime: str, machine_id: str, profile_id: Option<str>, data_dir: str, session_id: str, cwd: str,
+) -> AdapterLaunchRequest needs { std.sys.Env } {
     let deployment = adapter_locate_deployment_from_env(machine_id, data_dir)
     let inherited = ab_collect_safe_process_env()
-    let safe_cwd = if ab_is_safe_abs_dir(data_dir) { data_dir.clone() } else { "/tmp" }
-    let req = AdapterLaunchRequest {
+    AdapterLaunchRequest {
         machine_id: machine_id.clone(),
         platform: server_platform(),
         arch: broker_arch_str(),
         runtime_id: runtime.clone(),
         launch_kind: .Chat,
         role: .Standard,
-        session_id: "plan-probe",
+        session_id: session_id.clone(),
         data_dir: data_dir.clone(),
         profile_id: match profile_id { .Some(p) => .Some(p.clone()), .None => .None },
         profile_home_override: .None,
-        cwd: safe_cwd,
+        cwd: cwd.clone(),
         additional_dirs: [],
         model: .None,
         effort: .None,
@@ -2820,6 +2806,29 @@ pub fn adapter_runtime_admin_plan(
         allow_leader_asks: false,
         leader_verified_override: false,
     }
+}
+
+/// Builds a sanitized plan summary (`steps`, `source`) for `agents.runtimeAdmin` `action: "plan"`,
+/// exercising the unified launch config builder + `to_driver_open_request` + `to_diagnostic_json`.
+pub fn adapter_runtime_admin_plan(
+    runtime: str,
+    machine_id: str,
+    profile_id: Option<str>,
+    data_dir: str,
+    vendor_cli: Option<str>,
+) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let steps: Vec<str> = []
+    let .Some(entry) = adapter_catalog_lookup(runtime) else {
+        steps.push("Unknown runtime '$runtime'.")
+        return (steps, "unknown")
+    }
+    if entry.bundled_runtime {
+        steps.push("Bundled runtime '${entry.label}' is ready without external installation.")
+        return (steps, "builtin")
+    }
+    let safe_cwd = if ab_is_safe_abs_dir(data_dir) { data_dir.clone() } else { "/tmp" }
+    let req = adapter_launch_request(runtime, machine_id, profile_id, data_dir, "plan-probe", safe_cwd)
+    req.vendor_cli_path = vendor_cli.clone()
     match adapter_build_launch_config(move req) {
         .Ok(cfg) => {
             let open_req = cfg.to_driver_open_request("plan-probe")

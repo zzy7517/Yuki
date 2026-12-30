@@ -967,6 +967,13 @@ describe.skipIf(!hasBloodBin)(
       expect(statusNeedLogin.source).toBe("explicit_path");
       expect(statusNeedLogin.profileId).toBe(alphaId);
 
+      await expect(
+        client.callObj("runtimeProfiles", "queryQuota", {
+          machineId: "ssh-remote",
+          runtime: "codex",
+        }),
+      ).rejects.toThrow(/machine|remote/iu);
+
       // Sign in Alpha only -> testConnection & queryQuota use Alpha's isolated credentials & cache.
       writeFileSync(join(alphaHome, "auth.json"), "alpha-acct", {
         mode: 0o600,

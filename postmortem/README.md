@@ -264,3 +264,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 213  | 2026-12-30 | [丢失派发记录后误判为可以重发](213-dispatch-history-loss.md)                                                                           | Wave 13 复核      |
 | 214  | 2026-12-30 | [未指定 Agent 的定时计划首次执行失败](214-first-scheduled-agent.md)                                                                    | Wave 13 复核      |
 | 215  | 2026-12-30 | [SSH 握手失败时覆盖了并发部署](215-ssh-concurrent-publish.md)                                                                          | Wave 13 复核      |
+| 216  | 2026-12-30 | [已安装的 Adapter 未用于真实会话](216-managed-adapter-launch.md)                                                                       | Wave 13 复核      |

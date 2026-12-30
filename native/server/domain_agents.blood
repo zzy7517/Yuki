@@ -1597,7 +1597,7 @@ priv fn da_handle_runtime_admin(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let runtime = match da_opt_str(doc, "runtime") {
         .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
         .Ok(_) => return .Err { message: "agents.runtimeAdmin requires runtime", problem_code: .Some("invalid_args") },
@@ -1637,8 +1637,25 @@ priv fn da_handle_runtime_admin(
         let acct = da_encode_runtime_account(item)
         return .Ok { result_json: "{\"kind\":\"account\",\"account\":$acct}", events: [] }
     }
+    let vendor_cli: Option<str> = if req_action == "check" || req_action == "plan" {
+        let primary = match rp_machine_arg(db, doc) {
+            .Ok(id) => id,
+            .Err(e) => return e,
+        }
+        let cfg = match try mcli_load_config(db, primary, runtime) {
+            .Ok(c) => c,
+            .Err(e) => return .Err { message: e.format(), problem_code: .Some("db_error") },
+        }
+        if mcli_is_managed_vendor_runtime(runtime) || cfg.explicit_cli_path.is_some() {
+            let resolution = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, 0i64)
+            if cfg.explicit_cli_path.is_some() && resolution.binary_path.is_none() {
+                return .Err { message: resolution.detail ?? "Invalid CLI path", problem_code: resolution.error_code }
+            }
+            resolution.binary_path
+        } else { Option.None }
+    } else { .None }
     if req_action == "plan" {
-        let (steps, source) = adapter_runtime_admin_plan(runtime, machine_id, profile_id_opt, rt.subs.data_dir)
+        let (steps, source) = adapter_runtime_admin_plan(runtime, "primary", profile_id_opt, rt.subs.data_dir, vendor_cli)
         let w = std.json.Writer.with_capacity(256)
         w.begin_object()
         w.field_str("kind", "plan")
@@ -1653,7 +1670,7 @@ priv fn da_handle_runtime_admin(
         return .Ok { result_json: w.finish(), events: [] }
     }
     if req_action == "check" {
-        let (installed, latest, available) = adapter_runtime_admin_check(runtime, machine_id, rt.subs.data_dir)
+        let (installed, latest, available) = adapter_runtime_admin_check(runtime, "primary", rt.subs.data_dir, vendor_cli)
         let w = std.json.Writer.with_capacity(160)
         w.begin_object()
         w.field_str("kind", "update")
@@ -1690,7 +1707,7 @@ pub fn domain_agents_dispatch(
     args_raw: str,
     _caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { std.sys.Net, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "agents" {
         return .None
     }

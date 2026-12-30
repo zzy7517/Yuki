@@ -29,6 +29,7 @@ import { createConnection, type Socket } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { mockLeaderEnv } from "./fixtures/blood-cli";
 import { openDatabase } from "../src/db";
 import {
   launchStandaloneBloodHost,
@@ -386,9 +387,7 @@ describe.skipIf(!hasBloodBin)(
         port: 0,
         bloodServerBin,
         sqliteLib: resolveTestSqliteLib(),
-        env: isolatedEnv(homeDir),
-        acpCmd: process.execPath,
-        acpArgs: [mockAcpPath, "--load-session", "--context-file", ctxFile],
+        env: { ...isolatedEnv(homeDir), ...mockLeaderEnv(dataDir, ctxFile) },
       });
       hosts.push(host);
 
