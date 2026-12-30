@@ -758,3 +758,130 @@ test "M-035: all 7 browser.* RPCs, all 6 push notifications, 1-frame ack backpre
         assert !remote_brw_has_live_tabs(brw_ext)
     }
 }
+
+test "W3B-1B review regressions: daemon.stop/drain gate on schedules+browsers, openPopup tab quotas, and strict blood.envPairs validation" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b1b-reg")?
+        defer tmp.close_quiet()
+        let root = std.path.join(tmp.path(), "daemon")
+        let work_cwd = std.path.join(tmp.path(), "ws")
+        std.sys.Fs.make_dir_all(work_cwd)?
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(root, "fp-w3b1b-reg")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 4006u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        remote.login_env.overlay.insert("LOGIN_VAR", "present")
+        defer { remote_shutdown_all_ptys(move remote) }
+        let rt_ext = remote_rt_state_new()
+        let sched_ext = remote_sched_state_new(root)
+        let brw_ext = remote_brw_state_new(root, 60_000u64, 60_000u64)
+        brw_ext.max_tabs_per_scope = 2u64
+        brw_ext.max_total_tabs = 2u64
+        let cli = BrokerClient.new(30u64, 61i32, now_ms)
+
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}",
+        )?
+
+        // 1. Strict `blood.envPairs` validation rejects non-array, non-string, and missing `=` even with login.overlay!
+        let cwd_enc = std.json.encode<str>(work_cwd)
+        let bad_non_arr = host_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-1\",\"runtimeId\":\"codex\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\",\"envPairs\":\"not-an-array\"},\"options\":{\"cwd\":$cwd_enc}}}",
+        )
+        assert remote_rt_prepare_session_start(state, remote, bad_non_arr.view_of()) is .Err((-32_008, _))
+        let bad_non_str = host_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-2\",\"runtimeId\":\"codex\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\",\"envPairs\":[123]},\"options\":{\"cwd\":$cwd_enc}}}",
+        )
+        assert remote_rt_prepare_session_start(state, remote, bad_non_str.view_of()) is .Err((-32_008, _))
+        let bad_no_eq = host_str_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-3\",\"runtimeId\":\"codex\",\"blood\":{\"driverProtocol\":\"acp\",\"acpCommand\":\"/bin/true\",\"envPairs\":[\"NO_EQUALS_SIGN\"]},\"options\":{\"cwd\":$cwd_enc}}}",
+        )
+        assert remote_rt_prepare_session_start(state, remote, bad_no_eq.view_of()) is .Err((-32_008, _))
+
+        // 2. `openPopup` enforces per-scope & global tab quotas (evicts LRU idle victim; refuses -32014 when all viewed!).
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"browser.open\",\"params\":{\"scope\":\"ws-q\",\"url\":\"https://example.com/1\"}}",
+        )?
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"browser.open\",\"params\":{\"scope\":\"ws-q\",\"url\":\"https://example.com/2\"}}",
+        )?
+        // Attach viewers to both tabs so neither can be LRU-evicted.
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"browser.streamAttach\",\"params\":{\"browserId\":\"brw-1\",\"viewerId\":\"v1\",\"viewport\":{\"width\":800,\"height\":600,\"dpr\":1}}}",
+        )?
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"browser.streamAttach\",\"params\":{\"browserId\":\"brw-2\",\"viewerId\":\"v2\",\"viewport\":{\"width\":800,\"height\":600,\"dpr\":1}}}",
+        )?
+        let r_pop_lim = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"command\":{\"kind\":\"openPopup\",\"url\":\"https://example.com/3\"}}}",
+        )?
+        assert r_pop_lim[0].contains("-32014")
+        // Detach v2 so brw-2 becomes LRU victim -> openPopup evicts brw-2 and succeeds!
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"browser.streamDetach\",\"params\":{\"browserId\":\"brw-2\",\"viewerId\":\"v2\"}}",
+        )?
+        let r_pop_evict = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"browser.command\",\"params\":{\"browserId\":\"brw-1\",\"command\":{\"kind\":\"openPopup\",\"url\":\"https://example.com/3\"}}}",
+        )?
+        assert r_pop_evict.len() >= 3
+        assert r_pop_evict[0].contains("\"evicted_lru\"")
+        assert r_pop_evict[1].contains("\"browser.opened\"")
+        assert r_pop_evict[2].contains("\"browserId\":\"brw-3\"")
+
+        // 3. `daemon.stop({ ifIdle: true })` & `drain({ stopWhenIdle: true })` refuse/defer while browser tabs or active schedules exist!
+        let r_stop_brw = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )?
+        assert r_stop_brw[0].contains("-32007")
+        assert !state.stopping
+        let r_drain_brw = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"drain\",\"params\":{\"stopWhenIdle\":true}}",
+        )?
+        assert r_drain_brw[0].contains("\"idle\":false")
+        assert !state.stopping
+
+        // Close all browser tabs, then register an active schedule -> still busy!
+        remote_brw_close_all(mut state, mut brw_ext, "user_closed")
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"schedules.bind\",\"params\":{\"scope\":\"host-reg\",\"localIds\":[]}}",
+        )?
+        let spec_json = "{\"id\":\"sched-busy\",\"name\":\"Active\",\"prompt\":\"hi\",\"cwd\":$cwd_enc,\"runtimeId\":\"blood-echo\",\"cron\":\"0 * * * *\",\"timezone\":\"UTC\",\"isolation\":\"local\",\"status\":\"active\",\"updatedAt\":$now_ms}"
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"schedules.upsert\",\"params\":{\"schedule\":$spec_json}}",
+        )?
+        let r_stop_sched = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )?
+        assert r_stop_sched[0].contains("-32007")
+        assert !state.stopping
+
+        // Delete active schedule -> now genuinely idle, `daemon.stop({ ifIdle: true })` succeeds!
+        let _ = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"schedules.delete\",\"params\":{\"id\":\"sched-busy\"}}",
+        )?
+        let r_stop_ok = w3b1b_dispatch_collect(
+            mut state, mut drivers, mut remote, mut rt_ext, mut sched_ext, mut brw_ext, mut cli,
+            "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}",
+        )?
+        assert r_stop_ok[0].contains("\"stopping\":true")
+        assert state.stopping
+    }
+}

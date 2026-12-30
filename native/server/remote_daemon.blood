@@ -240,6 +240,9 @@ priv fn remote_dispatch_json_frame_core(
         let is_idle = broker_can_idle_stop(live_sessions, unread_sessions, state.starting_or_controlling, pending_requests)
             && state.starting_host_ids.len() == 0
             && active_ptys == 0
+            // W3B-1B: active schedules or live browser tabs also keep daemon busy.
+            && !remote_sched_has_active_work(sched_ext)
+            && !remote_brw_has_live_tabs(brw_ext)
         let w = std.json.Writer.with_capacity(160)
         w.begin_object()
         w.field_bool("draining", true)
@@ -271,6 +274,9 @@ priv fn remote_dispatch_json_frame_core(
         let can_idle = broker_can_idle_stop(live_sessions, unread_sessions, state.starting_or_controlling, pending_requests)
             && starting_count == 0
             && active_ptys == 0
+            // W3B-1B: active schedules or live browser tabs block `daemon.stop({ ifIdle: true })`.
+            && !remote_sched_has_active_work(sched_ext)
+            && !remote_brw_has_live_tabs(brw_ext)
         if (if_idle && !can_idle) || (!force && !if_idle && (live_sessions > 0 || starting_count > 0 || active_ptys > 0)) {
             let bw = std.json.Writer.with_capacity(192)
             bw.begin_object()
@@ -1057,7 +1063,10 @@ priv fn remote_run_server(
                             let (live_c, unread_c, pending_c) = broker_work_counts(state)
                             if broker_can_idle_stop(live_c, unread_c, state.starting_or_controlling, pending_c)
                                 && state.starting_host_ids.len() == 0
-                                && remote_active_pty_count(remote) == 0 {
+                                && remote_active_pty_count(remote) == 0
+                                // W3B-1B: active schedules or live browser tabs defer drain exit.
+                                && !remote_sched_has_active_work(sched_ext)
+                                && !remote_brw_has_live_tabs(brw_ext) {
                                 state.stopping = true
                                 state.stop_reason = "drain"
                             }
@@ -1218,7 +1227,11 @@ priv fn remote_run_server(
         if !state.stopping && remote.draining && remote.stop_when_idle {
             let (live_c, unread_c, pending_c) = broker_work_counts(state)
             if broker_can_idle_stop(live_c, unread_c, state.starting_or_controlling, pending_c)
-                && remote_active_pty_count(remote) == 0 {
+                && state.starting_host_ids.len() == 0
+                && remote_active_pty_count(remote) == 0
+                // W3B-1B: active schedules or live browser tabs defer drain exit.
+                && !remote_sched_has_active_work(sched_ext)
+                && !remote_brw_has_live_tabs(brw_ext) {
                 state.stopping = true
                 state.stop_reason = "drain"
             }

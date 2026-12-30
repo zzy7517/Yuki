@@ -1582,14 +1582,17 @@ pub fn remote_rt_prepare_session_start(
         if acp_json_opt_str(bopts, "leaderEnforcement") is .Some(le) && !le.is_empty() {
             has_explicit_leader_enforcement = true
         }
-        if acp_json_opt_field(bopts, "envPairs") is .Some(ep) && acp_json_kind_or_null(ep) == .Array {
-            let ep_cur = ep
-            loop {
-                let .Some(el) = acp_json_next_elem(mut ep_cur) else { break }
-                if acp_json_as_str_opt(el) is .Some(s) {
-                    existing_pairs.push(s)
+        match broker_parse_strict_str_array(bopts, "envPairs") {
+            .Ok(.Some(b_env_pairs)) => {
+                for ei in 0..b_env_pairs.len() {
+                    if broker_validate_acp_env_pair(b_env_pairs[ei]) is .Err(emsg) {
+                        return .Err((BROKER_ERR_BAD_REQUEST, emsg))
+                    }
                 }
-            }
+                existing_pairs = move b_env_pairs
+            },
+            .Ok(.None) => (),
+            .Err(emsg) => return .Err((BROKER_ERR_BAD_REQUEST, emsg)),
         }
     }
 

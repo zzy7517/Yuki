@@ -530,13 +530,16 @@ priv fn remote_brw_find_tab(brw: RemoteBrwState, browser_id: str) -> Option<u64>
 priv fn remote_brw_evict_lru_victim(
     mut state: BrokerState,
     mut brw: RemoteBrwState,
+    mut client: BrokerClient,
     scope_filter: Option<str>,
+    protect_id: Option<str>,
 ) -> bool {
     let victim_idx: Option<u64> = .None
     let oldest_at: i64 = 9_223_372_036_854_775_807i64
     for i in 0..brw.tabs.len() {
         let t = brw.tabs[i]
         if scope_filter is .Some(sf) && t.scope != sf { continue }
+        if protect_id is .Some(pid) && t.browser_id == pid { continue }
         if !t.viewers.is_empty() || t.control == "agent" { continue }
         if t.last_activity_at < oldest_at {
             oldest_at = t.last_activity_at
@@ -550,8 +553,32 @@ priv fn remote_brw_evict_lru_victim(
         if tab.browser_id != victim_id { kept.push(move tab) }
     }
     brw.tabs = move kept
-    remote_brw_notify_closed(mut state, victim_id, "evicted_lru", .None)
+    remote_brw_notify_closed_active(mut state, mut client, victim_id, "evicted_lru", .None)
     true
+}
+
+priv fn remote_brw_enforce_tab_quotas(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    scope: str,
+    protect_id: Option<str>,
+) -> Result<(), str> {
+    let scope_count: u64 = 0
+    for i in 0..brw.tabs.len() {
+        if brw.tabs[i].scope == scope { scope_count += 1 }
+    }
+    if scope_count >= brw.max_tabs_per_scope {
+        if !remote_brw_evict_lru_victim(mut state, mut brw, mut client, .Some(scope.clone()), protect_id) {
+            return .Err("Scope '$scope' reached maximum open tabs (${brw.max_tabs_per_scope}).")
+        }
+    }
+    if brw.tabs.len() >= brw.max_total_tabs {
+        if !remote_brw_evict_lru_victim(mut state, mut brw, mut client, .None, protect_id) {
+            return .Err("Remote browser node reached maximum open tabs (${brw.max_total_tabs}).")
+        }
+    }
+    .Ok(())
 }
 
 priv fn remote_brw_detect_chromium() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
@@ -753,27 +780,9 @@ priv fn remote_brw_handle_open(
     }
 
     // Enforce per-scope & global tab quotas with LRU eviction of idle viewerless tabs.
-    let scope_count: u64 = 0
-    for i in 0..brw.tabs.len() {
-        if brw.tabs[i].scope == scope { scope_count += 1 }
-    }
-    if scope_count >= brw.max_tabs_per_scope {
-        if !remote_brw_evict_lru_victim(mut state, mut brw, .Some(scope.clone())) {
-            remote_send_error(
-                mut state, mut client, req_id, BROKER_ERR_BROWSER_LIMIT_REACHED,
-                "Scope '$scope' reached maximum open tabs (${brw.max_tabs_per_scope}).", .None,
-            )
-            return
-        }
-    }
-    if brw.tabs.len() >= brw.max_total_tabs {
-        if !remote_brw_evict_lru_victim(mut state, mut brw, .None) {
-            remote_send_error(
-                mut state, mut client, req_id, BROKER_ERR_BROWSER_LIMIT_REACHED,
-                "Remote browser node reached maximum open tabs (${brw.max_total_tabs}).", .None,
-            )
-            return
-        }
+    if remote_brw_enforce_tab_quotas(mut state, mut brw, mut client, scope, .None) is .Err(msg) {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BROWSER_LIMIT_REACHED, msg, .None)
+        return
     }
 
     let bid = "brw-${brw.next_tab_seq}"
@@ -1084,16 +1093,25 @@ priv fn remote_brw_handle_command(
             )
             return
         }
-        let parent = brw.tabs[tidx]
+        let p_scope = brw.tabs[tidx].scope.clone()
+        let p_mode = brw.tabs[tidx].mode.clone()
+        let p_prof_kind = brw.tabs[tidx].profile_kind.clone()
+        let p_prof_name = brw.tabs[tidx].profile_name.clone()
+        let p_ws_root = brw.tabs[tidx].workspace_root.clone()
+        let p_viewport = brw.tabs[tidx].viewport
+        if remote_brw_enforce_tab_quotas(mut state, mut brw, mut client, p_scope, .Some(bid.clone())) is .Err(msg) {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BROWSER_LIMIT_REACHED, msg, .None)
+            return
+        }
         let pbid = "brw-${brw.next_tab_seq}"
         brw.next_tab_seq += 1
         let popup_tab = RemoteBrwTab {
             browser_id: pbid.clone(),
-            scope: parent.scope.clone(),
-            mode: parent.mode.clone(),
-            profile_kind: parent.profile_kind.clone(),
-            profile_name: parent.profile_name.clone(),
-            workspace_root: parent.workspace_root.clone(),
+            scope: p_scope,
+            mode: p_mode,
+            profile_kind: p_prof_kind,
+            profile_name: p_prof_name,
+            workspace_root: p_ws_root,
             url: purl.clone(),
             title: "",
             loading: false,
@@ -1102,7 +1120,7 @@ priv fn remote_brw_handle_command(
             control: "idle",
             secret_taint: false,
             active_agent_label: .None,
-            viewport: parent.viewport,
+            viewport: p_viewport,
             console_errors: [],
             viewers: [],
             next_frame_seq: 1i64,
