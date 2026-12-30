@@ -46,6 +46,12 @@ pub const HOST_RELAY_MAX_DECRYPT_FAILURES: u32 = 5
 pub const HOST_RELAY_MAX_BACKOFF_MS: u64 = 300_000
 pub const HOST_RELAY_MAX_HTTP_HDR_BYTES: u64 = 16_384
 
+/// Unified `yuki.sqlite:setting` coordination keys shared between `domain_relay_devbox`,
+/// `host_relay`, and `host_devbox` (ZERO 0084 DDL drift).
+pub const HOST_RELAY_LIVE_STATE_SETTING: str = "relay.live_state"
+pub const HOST_RELAY_PENDING_INVITE_PREFIX: str = "relay.pending_invite."
+pub const HOST_RELAY_PENDING_REVOKE_PREFIX: str = "relay.pending_revoke."
+
 priv const HOST_RELAY_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_830
 priv const HOST_RELAY_TOKEN_WAKE: u64 = 9_223_372_036_854_775_831
 priv const HOST_RELAY_READ_CHUNK: u64 = 16_384
@@ -651,6 +657,276 @@ priv fn relay_drain_wake_fd(fd: i32) needs { std.sys.Fs } {
         }
     }
     let _ = std.os.into_raw(move f)
+}
+
+/// Live relay status persisted in `setting('relay.live_state')` so `host_devbox` (`POST /phone`,
+/// `POST /pair`) and `domain_relay_devbox` (`relay.createPairingCode`, `relay.devices`) observe
+/// real-time connection state and active paired device IDs across threads/processes.
+pub struct HostRelayLiveStateInfo {
+    pub connected: bool
+    pub url: str
+    pub relay_epoch: i64
+    pub relay_host_id: str
+    pub connected_device_ids: Vec<str>
+}
+
+priv fn relay_parse_str_vec_field(doc: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = acp_json_opt_field(doc, key) else { return out }
+    if !(acp_json_kind_or_null(arr) is .Array) {
+        return out
+    }
+    let it = arr
+    loop {
+        match acp_json_next_elem(mut it) {
+            .None => break,
+            .Some(elem) => {
+                if acp_json_as_str_opt(elem) is .Some(s) {
+                    if !s.is_empty() {
+                        out.push(s)
+                    }
+                }
+                continue
+            },
+        }
+    }
+    out
+}
+
+/// Reads `setting('relay.live_state')` from `yuki.sqlite` if present and valid.
+pub fn host_relay_read_live_state(db: SqliteDb) -> Option<HostRelayLiveStateInfo> needs { SqliteFfi } {
+    let row_opt = match try host_db_get_setting(db, HOST_RELAY_LIVE_STATE_SETTING) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let .Some(row) = row_opt else { return .None }
+    let b = std.bytes.Bytes.with_capacity(row.value.len())
+    b.push_str(row.value)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return .None,
+    }
+    let connected = acp_json_opt_bool(doc, "connected") ?? false
+    let url = acp_json_opt_str(doc, "url") ?? ""
+    let relay_epoch = acp_json_opt_i64(doc, "relayEpoch") ?? 1i64
+    let relay_host_id = acp_json_opt_str(doc, "relayHostId") ?? ""
+    let connected_device_ids = relay_parse_str_vec_field(doc, "connectedDeviceIds")
+    .Some(HostRelayLiveStateInfo {
+        connected,
+        url,
+        relay_epoch: if relay_epoch > 0i64 { relay_epoch } else { 1i64 },
+        relay_host_id,
+        connected_device_ids,
+    })
+}
+
+priv fn relay_persist_live_state(
+    db: SqliteDb,
+    connected: bool,
+    relay_url: str,
+    relay_epoch: i64,
+    relay_host_id: str,
+    connected_devices: Vec<str>,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Stdio } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("connected", connected)
+    w.field_str("url", relay_url)
+    w.field_i64("relayEpoch", relay_epoch)
+    w.field_str("relayHostId", relay_host_id)
+    w.key("connectedDeviceIds")
+    w.begin_array()
+    for i in 0..connected_devices.len() {
+        w.str(connected_devices[i])
+    }
+    w.end_array()
+    w.field_i64("updatedAt", now_ms)
+    w.end_object()
+    let json = w.finish()
+    match try db.with_transaction({ =>
+        let _ = host_db_set_setting(db, HOST_RELAY_LIVE_STATE_SETTING, json, now_ms)?
+    }) {
+        .Ok(()) => (),
+        .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: persist live_state failed: ${err.format()}"),
+    }
+}
+
+/// Queues a pairing invite registration (`invite-create` + `pairNonce` + granted `scopes`)
+/// in `yuki.sqlite:setting('relay.pending_invite.<req_id>')` for live pickup by `host_relay_run_bridge`.
+pub fn host_relay_queue_pending_invite(
+    db: SqliteDb,
+    req_id: str,
+    invite_hash: str,
+    pair_nonce: str,
+    expires_at: i64,
+    max_uses: i64,
+    scopes: Vec<str>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(320)
+    w.begin_object()
+    w.field_str("reqId", req_id)
+    w.field_str("inviteHash", invite_hash)
+    w.field_str("pairNonce", pair_nonce)
+    w.field_i64("expiresAt", expires_at)
+    w.field_i64("maxUses", max_uses)
+    w.key("scopes")
+    w.begin_array()
+    for i in 0..scopes.len() {
+        w.str(scopes[i])
+    }
+    w.end_array()
+    w.field_bool("registered", false)
+    w.end_object()
+    let json = w.finish()
+    let key = "${HOST_RELAY_PENDING_INVITE_PREFIX}$req_id"
+    db.with_transaction({ =>
+        let _ = host_db_set_setting(db, key, json, now_ms)?
+    })?
+}
+
+/// Queues a `device-revoke` control-plane command in `yuki.sqlite:setting('relay.pending_revoke.<device_id>')`
+/// so `host_relay_run_bridge` immediately evicts live connections and invalidates resume credentials on Relay.
+pub fn host_relay_queue_pending_revoke(
+    db: SqliteDb,
+    device_id: str,
+    req_id: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("reqId", req_id)
+    w.field_str("deviceId", device_id)
+    w.field_i64("revokedAt", now_ms)
+    w.end_object()
+    let json = w.finish()
+    let key = "${HOST_RELAY_PENDING_REVOKE_PREFIX}$device_id"
+    db.with_transaction({ =>
+        let _ = host_db_set_setting(db, key, json, now_ms)?
+    })?
+}
+
+/// Updates granted `scopes` in `setting('paired_device.meta.<device_id>')` while preserving
+/// existing transport, tokenHash, expiresAt, and inviteId metadata.
+pub fn host_relay_set_device_scopes(
+    db: SqliteDb,
+    device_id: str,
+    scopes: Vec<str>,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if scopes.is_empty() {
+        fail ServerError.InvalidArg { detail: "device scopes must not be empty" }
+    }
+    let .Some(dev) = device_store_get(db, device_id)? else {
+        fail ServerError.InvalidArg { detail: "paired device '$device_id' not found" }
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("scopes")
+    w.begin_array()
+    for i in 0..scopes.len() {
+        w.str(scopes[i])
+    }
+    w.end_array()
+    w.field_str("transport", dev.transport)
+    match dev.token_hash {
+        .Some(th) => w.field_str("tokenHash", th),
+        .None => w.field_null("tokenHash"),
+    }
+    match dev.expires_at {
+        .Some(exp) => w.field_i64("expiresAt", exp),
+        .None => w.field_null("expiresAt"),
+    }
+    match dev.invite_id {
+        .Some(iid) => w.field_str("inviteId", iid),
+        .None => w.field_null("inviteId"),
+    }
+    w.end_object()
+    let meta_json = w.finish()
+    let key = "${DEVICE_STORE_META_PREFIX}$device_id"
+    db.with_transaction({ =>
+        let _ = host_db_set_setting(db, key, meta_json, now_ms)?
+    })?
+}
+
+priv fn relay_encode_wire_call_error(request_id: str, code: str, message: str) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("type", "reply")
+    w.field_str("requestId", request_id)
+    w.field_bool("ok", false)
+    w.key("problem")
+    w.begin_object()
+    w.field_str("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Enforces `CallerContext` scopes (`read` / `client` / admin restrictions) and `local_only`
+/// guards on incoming Wire JSON frames sent by a paired Relay or Devbox device BEFORE
+/// forwarding to the local `yuki-server host` upstream socket.
+/// Returns `.Some(error_reply_json)` when denied, or `.None` when permitted.
+pub fn host_relay_check_wire_frame_scope(
+    db: SqliteDb,
+    device_id: str,
+    transport: CallerTransport,
+    wire_text: str,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi } {
+    let dev_opt: Option<UnifiedPairedDevice> = match try device_store_get(db, device_id) {
+        .Ok(d) => d,
+        .Err(_) => .None,
+    }
+    let .Some(dev) = dev_opt else {
+        return .Some("{\"type\":\"error\",\"code\":\"device_revoked\",\"message\":\"device is not active\"}")
+    }
+    if !dev.is_active(now_ms) {
+        return .Some("{\"type\":\"error\",\"code\":\"device_revoked\",\"message\":\"device is revoked or expired\"}")
+    }
+    let b = std.bytes.Bytes.with_capacity(wire_text.len())
+    b.push_str(wire_text)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return .None,
+    }
+    let op_name = acp_json_opt_str(doc, "op") ?? ""
+    let caller = CallerContext.paired(0u64, dev.id, transport, .Some(dev.scopes), .None, now_ms)
+    if op_name == "call" {
+        let target = acp_json_opt_str(doc, "target") ?? ""
+        let action = acp_json_opt_str(doc, "action") ?? ""
+        let req_id = acp_json_opt_str(doc, "requestId") ?? ""
+        if !caller_permits_op(caller, target, action) {
+            return .Some(relay_encode_wire_call_error(
+                req_id,
+                "insufficient_scope",
+                "device token scope does not permit $target.$action",
+            ))
+        }
+        if target == "relay" && (action == "devbox" || action == "devboxPair") {
+            return .Some(relay_encode_wire_call_error(
+                req_id,
+                "local_only",
+                "local desktop required for $target.$action",
+            ))
+        }
+    } else if op_name == "subscribe" {
+        let target = acp_json_opt_str(doc, "target") ?? ""
+        if !caller_permits_target_read(caller, target) {
+            let w = std.json.Writer.with_capacity(160)
+            w.begin_object()
+            w.field_str("type", "error")
+            w.field_str("code", "insufficient_scope")
+            w.field_str("message", "device token scope does not permit subscribing to $target")
+            w.end_object()
+            return .Some(w.finish())
+        }
+    }
+    .None
 }
 
 // ============================================================================
@@ -2424,6 +2700,222 @@ priv fn relay_close_leg_fds(
     }
 }
 
+priv struct PendingDbInvite {
+    setting_key: str
+    pair_nonce: str
+    expires_at: i64
+}
+
+priv fn relay_collect_connected_devices(legs: Map<i32, RelayDataLeg>) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = legs.keys()
+    for i in 0..keys.len() {
+        if legs.get_view(keys[i]) is .Some(leg) {
+            if leg.authenticated {
+                if leg.device_id is .Some(did) {
+                    let seen = for j in 0..out.len() {
+                        if out[j] == did { break true }
+                    } else {
+                        false
+                    }
+                    if !seen {
+                        out.push(did.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn relay_sync_db_commands(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    mut ctrl: Vec<RelayControlSock>,
+    mut nonces: RelayPairNonceStore,
+    mut pending_db_invites: Map<str, PendingDbInvite>,
+    mut pending_db_revokes: Map<str, str>,
+    mut nonce_scopes: Map<str, Vec<str>>,
+    max_outbox_bytes: u64,
+    tick_ms: i64,
+) needs { SqliteFfi, TlsFfi, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    if ctrl.len() == 0 || !ctrl[0].authed || ctrl[0].stage != .Open {
+        return
+    }
+    let queued_any = false
+
+    // 1. Sync pending pairing invites queued by `relay.createPairingCode` or `POST /phone`.
+    let inv_rows: Vec<(str, str)> = []
+    if (try db.prepare("SELECT key, value FROM setting WHERE key GLOB 'relay.pending_invite.*';")) is .Ok(stmt) {
+        defer stmt.finalize_quiet()
+        loop {
+            match try stmt.step() {
+                .Ok(.Row) => {
+                    if (try stmt.column_text(0)) is .Ok(k) {
+                        if (try stmt.column_text(1)) is .Ok(v) {
+                            inv_rows.push((k, v))
+                        }
+                    }
+                    continue
+                },
+                _ => break,
+            }
+        }
+    }
+    for i in 0..inv_rows.len() {
+        let (key, val) = inv_rows[i]
+        let b = std.bytes.Bytes.with_capacity(val.len())
+        b.push_str(val)
+        let cur = std.json.Cursor.new(b.view_of())
+        let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() {
+            .Ok(d) => d,
+            .Err(_) => .None,
+        }
+        let .Some(doc) = doc_opt else {
+            match try host_db_delete_setting(db, key) {
+                .Ok(_) => (),
+                .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: delete corrupt invite '$key' failed: ${err.format()}"),
+            }
+            continue
+        }
+        let req_id = acp_json_opt_str(doc, "reqId") ?? ""
+        let inv_hash = acp_json_opt_str(doc, "inviteHash") ?? ""
+        let pnonce = acp_json_opt_str(doc, "pairNonce") ?? ""
+        let exp_at = acp_json_opt_i64(doc, "expiresAt") ?? 0i64
+        let max_uses = acp_json_opt_i64(doc, "maxUses") ?? RELAY_INVITE_MAX_USES
+        let registered = acp_json_opt_bool(doc, "registered") ?? false
+        if exp_at <= tick_ms {
+            if !pnonce.is_empty() {
+                let _ = nonce_scopes.remove(pnonce)
+            }
+            match try host_db_delete_setting(db, key) {
+                .Ok(_) => (),
+                .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: delete expired invite '$key' failed: ${err.format()}"),
+            }
+            continue
+        }
+        if req_id.is_empty() || inv_hash.is_empty() || pnonce.is_empty() {
+            match try host_db_delete_setting(db, key) {
+                .Ok(_) => (),
+                .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: delete invalid invite '$key' failed: ${err.format()}"),
+            }
+            continue
+        }
+        if registered || pending_db_invites.lookup(req_id).is_some() {
+            continue
+        }
+        let scopes = relay_parse_str_vec_field(doc, "scopes")
+        if !scopes.is_empty() {
+            nonce_scopes.insert(pnonce.clone(), scopes)
+        }
+        match try relay_nonce_issue(mut nonces, pnonce, .Relay, exp_at, tick_ms) {
+            .Ok(()) => (),
+            .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: nonce issue failed: ${err.format()}"),
+        }
+        let iw = std.json.Writer.with_capacity(256)
+        iw.begin_object()
+        iw.field_str("type", "invite-create")
+        iw.field_str("reqId", req_id)
+        iw.field_str("inviteTokenHash", inv_hash)
+        iw.field_i64("expiresAt", exp_at)
+        iw.field_i64("maxUses", max_uses)
+        iw.end_object()
+        if host_ws_client_queue_text(mut ctrl[0].outbox, iw.finish(), max_outbox_bytes) {
+            pending_db_invites.insert(req_id.clone(), PendingDbInvite {
+                setting_key: key.clone(),
+                pair_nonce: pnonce,
+                expires_at: exp_at,
+            })
+            queued_any = true
+        }
+    }
+
+    // 2. Sync pending device revocations queued by `relay.revokeDevice` or `POST /devices/revoke`.
+    let rev_rows: Vec<(str, str)> = []
+    if (try db.prepare("SELECT key, value FROM setting WHERE key GLOB 'relay.pending_revoke.*';")) is .Ok(stmt) {
+        defer stmt.finalize_quiet()
+        loop {
+            match try stmt.step() {
+                .Ok(.Row) => {
+                    if (try stmt.column_text(0)) is .Ok(k) {
+                        if (try stmt.column_text(1)) is .Ok(v) {
+                            rev_rows.push((k, v))
+                        }
+                    }
+                    continue
+                },
+                _ => break,
+            }
+        }
+    }
+    for i in 0..rev_rows.len() {
+        let (key, val) = rev_rows[i]
+        let b = std.bytes.Bytes.with_capacity(val.len())
+        b.push_str(val)
+        let cur = std.json.Cursor.new(b.view_of())
+        let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() {
+            .Ok(d) => d,
+            .Err(_) => .None,
+        }
+        let .Some(doc) = doc_opt else {
+            match try host_db_delete_setting(db, key) {
+                .Ok(_) => (),
+                .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: delete corrupt revoke '$key' failed: ${err.format()}"),
+            }
+            continue
+        }
+        let req_id = acp_json_opt_str(doc, "reqId") ?? ""
+        let dev_id = acp_json_opt_str(doc, "deviceId") ?? ""
+        if req_id.is_empty() || dev_id.is_empty() {
+            match try host_db_delete_setting(db, key) {
+                .Ok(_) => (),
+                .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: delete invalid revoke '$key' failed: ${err.format()}"),
+            }
+            continue
+        }
+        if pending_db_revokes.lookup(req_id).is_some() {
+            continue
+        }
+        let rw = std.json.Writer.with_capacity(160)
+        rw.begin_object()
+        rw.field_str("type", "device-revoke")
+        rw.field_str("reqId", req_id)
+        rw.field_str("deviceId", dev_id)
+        rw.end_object()
+        if host_ws_client_queue_text(mut ctrl[0].outbox, rw.finish(), max_outbox_bytes) {
+            pending_db_revokes.insert(req_id.clone(), key.clone())
+            queued_any = true
+        }
+    }
+
+    if queued_any {
+        if host_relay_sock_should_flush(
+            ctrl[0].stage,
+            ctrl[0].outbox.len(),
+            false,
+            false,
+            ctrl[0].tls_write_want_read,
+        ) {
+            let _ = relay_flush_sock(
+                ctrl[0].fd,
+                ctrl[0].tls_handle,
+                mut ctrl[0].outbox,
+                mut ctrl[0].tls_write_want_read,
+            )
+        }
+        let _ = relay_watch_sock(
+            mut poll,
+            ctrl[0].fd,
+            ctrl[0].stage,
+            ctrl[0].outbox.len(),
+            ctrl[0].tls_hs_want_read,
+            ctrl[0].tls_hs_want_write,
+            ctrl[0].tls_read_want_write,
+            ctrl[0].tls_write_want_read,
+        )
+    }
+}
+
 priv fn relay_drop_control_and_schedule_reconnect(
     mut poll: std.sys.Poller,
     move cs: RelayControlSock,
@@ -2431,6 +2923,8 @@ priv fn relay_drop_control_and_schedule_reconnect(
     mut upstream_to_leg: Map<i32, i32>,
     mut pending_installs: Map<str, PendingPairInstall>,
     mut pending_invite: Option<PendingInviteFile>,
+    mut pending_db_invites: Map<str, PendingDbInvite>,
+    mut pending_db_revokes: Map<str, str>,
     mut last_close_code: u16,
     mut reconnect_attempts: u32,
     mut next_connect_at_ms: i64,
@@ -2454,6 +2948,8 @@ priv fn relay_drop_control_and_schedule_reconnect(
         }
     }
     pending_invite = .None
+    pending_db_invites.clear()
+    pending_db_revokes.clear()
     if cs.connected_since_ms > 0 && (tick_ms - cs.connected_since_ms) >= 60_000 {
         reconnect_attempts = 0u32
     }
@@ -2708,7 +3204,11 @@ pub fn host_relay_run_bridge(
     let upstream_to_leg: Map<i32, i32> = Map.new()
     let pending_installs: Map<str, PendingPairInstall> = Map.new()
     let pending_invite: Option<PendingInviteFile> = .None
+    let pending_db_invites: Map<str, PendingDbInvite> = Map.new()
+    let pending_db_revokes: Map<str, str> = Map.new()
+    let nonce_scopes: Map<str, Vec<str>> = Map.new()
     let pair_offer_written = false
+    let last_db_sync_ms: i64 = 0i64
 
     relay_publish_snapshot(
         snapshot_slot,
@@ -2813,8 +3313,13 @@ pub fn host_relay_run_bridge(
             }
         }
 
+        let poll_wait_ns: u64 = if ctrl.len() > 0 && ctrl[0].authed {
+            20_000_000u64
+        } else {
+            50_000_000u64
+        }
         let waited = try {
-            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000u64))?
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(poll_wait_ns))?
             true
         } catch {
             err => err.is_interrupted(),
@@ -3092,6 +3597,16 @@ pub fn host_relay_run_bridge(
                                                                     last_close_code,
                                                                     tick_ms,
                                                                 )
+                                                                relay_persist_live_state(
+                                                                    db,
+                                                                    true,
+                                                                    relay_parsed.origin,
+                                                                    relay_epoch,
+                                                                    identity.relay_host_id,
+                                                                    relay_collect_connected_devices(legs),
+                                                                    tick_ms,
+                                                                )
+                                                                last_db_sync_ms = 0i64
                                                                 if config.ready_file is .Some(rf) {
                                                                     match try relay_write_ready_file(
                                                                         rf,
@@ -3192,6 +3707,23 @@ pub fn host_relay_run_bridge(
                                                                 if clear_invite {
                                                                     pending_invite = .None
                                                                 }
+                                                                if pending_db_invites.remove(rid) is .Some(dbi) {
+                                                                    if !ok || dbi.expires_at <= tick_ms {
+                                                                        let _ = nonce_scopes.remove(dbi.pair_nonce)
+                                                                    }
+                                                                    match try host_db_delete_setting(db, dbi.setting_key) {
+                                                                        .Ok(_) => (),
+                                                                        .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: delete handled invite failed: ${err.format()}"),
+                                                                    }
+                                                                }
+                                                            } else if mtype == "device-revoked" {
+                                                                let rid = acp_json_opt_str(doc, "reqId") ?? ""
+                                                                if pending_db_revokes.remove(rid) is .Some(rkey) {
+                                                                    match try host_db_delete_setting(db, rkey) {
+                                                                        .Ok(_) => (),
+                                                                        .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: delete acked revoke failed: ${err.format()}"),
+                                                                    }
+                                                                }
                                                             } else if mtype == "credential-installed" {
                                                                 let rid = acp_json_opt_str(doc, "reqId") ?? ""
                                                                 let committed = acp_json_bool_or(doc, "committed", false)
@@ -3256,8 +3788,27 @@ pub fn host_relay_run_bridge(
                                                                             if !reg_ok {
                                                                                 relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_id_exists")
                                                                             } else {
+                                                                                if nonce_scopes.remove(pi.pair_nonce) is .Some(granted_scopes) {
+                                                                                    if !granted_scopes.is_empty() {
+                                                                                        match try host_relay_set_device_scopes(db, pi.device_id, granted_scopes, tick_ms) {
+                                                                                            .Ok(()) => (),
+                                                                                            .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: set device scopes failed: ${err.format()}"),
+                                                                                        }
+                                                                                    }
+                                                                                }
                                                                                 leg.authenticated = true
                                                                                 leg.device_id = .Some(pi.device_id.clone())
+                                                                                let conn_devs = relay_collect_connected_devices(legs)
+                                                                                conn_devs.push(pi.device_id.clone())
+                                                                                relay_persist_live_state(
+                                                                                    db,
+                                                                                    cs.authed,
+                                                                                    relay_parsed.origin,
+                                                                                    relay_epoch,
+                                                                                    identity.relay_host_id,
+                                                                                    conn_devs,
+                                                                                    tick_ms,
+                                                                                )
                                                                                 relay_publish_snapshot(
                                                                                     snapshot_slot,
                                                                                     cs.authed,
@@ -3520,11 +4071,22 @@ pub fn host_relay_run_bridge(
                             mut upstream_to_leg,
                             mut pending_installs,
                             mut pending_invite,
+                            mut pending_db_invites,
+                            mut pending_db_revokes,
                             mut last_close_code,
                             mut reconnect_attempts,
                             mut next_connect_at_ms,
                             tick_ms,
                             config.reconnect_base_ms,
+                        )
+                        relay_persist_live_state(
+                            db,
+                            false,
+                            relay_parsed.origin,
+                            relay_epoch,
+                            identity.relay_host_id,
+                            [],
+                            tick_ms,
                         )
                         relay_publish_snapshot(
                             snapshot_slot,
@@ -3912,6 +4474,33 @@ pub fn host_relay_run_bridge(
                                                                     }
                                                                     leg.authenticated = true
                                                                     leg.device_id = .Some(dev.id.clone())
+                                                                    let dev_conns = relay_collect_connected_devices(legs)
+                                                                    dev_conns.push(dev.id.clone())
+                                                                    let ctrl_authed_now = ctrl.len() > 0 && ctrl[0].authed
+                                                                    let ctrl_since_now = if ctrl.len() > 0 { ctrl[0].connected_since_ms } else { 0i64 }
+                                                                    relay_persist_live_state(
+                                                                        db,
+                                                                        ctrl_authed_now,
+                                                                        relay_parsed.origin,
+                                                                        relay_epoch,
+                                                                        identity.relay_host_id,
+                                                                        dev_conns,
+                                                                        tick_ms,
+                                                                    )
+                                                                    relay_publish_snapshot(
+                                                                        snapshot_slot,
+                                                                        ctrl_authed_now,
+                                                                        relay_parsed.origin,
+                                                                        identity,
+                                                                        relay_epoch,
+                                                                        generation,
+                                                                        reconnect_count,
+                                                                        legs.len() + 1u64,
+                                                                        relay_count_active_devices(db, tick_ms),
+                                                                        ctrl_since_now,
+                                                                        last_close_code,
+                                                                        tick_ms,
+                                                                    )
                                                                     let auth_reply = host_relay_encode_authenticated_json(
                                                                         identity,
                                                                         leg.e2ee.transcript_hash_b64,
@@ -3938,18 +4527,25 @@ pub fn host_relay_run_bridge(
                                                                 },
                                                             }
                                                         } else if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT && leg.authenticated {
-                                                            // Live revocation check on every Wire frame.
-                                                            if leg.device_id is .Some(dev_id) {
-                                                                if !device_store_is_active(db, dev_id, tick_ms) {
-                                                                    relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
-                                                                    break
-                                                                }
-                                                            }
+                                                            // Live revocation & device scope gate on every Wire frame.
                                                             if !host_is_valid_utf8(plain.view_of()) {
                                                                 relay_fail_leg(mut leg, HOST_WS_CLOSE_INVALID_PAYLOAD, "invalid_utf8")
                                                                 break
                                                             }
                                                             let wire_text = plain.into_str_lossy()
+                                                            if leg.device_id is .Some(dev_id) {
+                                                                if !device_store_is_active(db, dev_id, tick_ms) {
+                                                                    relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                                                    break
+                                                                }
+                                                                if host_relay_check_wire_frame_scope(db, dev_id, .RelayE2ee, wire_text, tick_ms) is .Some(err_reply) {
+                                                                    if !relay_send_e2ee_text(mut leg, HOST_RELAY_E2EE_TYPE_WIRE_TEXT, err_reply, config.max_outbox_bytes) {
+                                                                        keep = false
+                                                                        break
+                                                                    }
+                                                                    continue
+                                                                }
+                                                            }
                                                             if leg.upstream_fd >= 0 && leg.upstream_stage == .Open {
                                                                 if !host_ws_client_queue_text(mut leg.upstream_outbox, wire_text, config.max_outbox_bytes) {
                                                                     keep = false
@@ -4022,7 +4618,35 @@ pub fn host_relay_run_bridge(
                 if keep {
                     legs.insert(leg.data_fd, move leg)
                 } else {
+                    let was_authed = leg.authenticated
                     relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                    if was_authed {
+                        let ctrl_authed_now = ctrl.len() > 0 && ctrl[0].authed
+                        let ctrl_since_now = if ctrl.len() > 0 { ctrl[0].connected_since_ms } else { 0i64 }
+                        relay_persist_live_state(
+                            db,
+                            ctrl_authed_now,
+                            relay_parsed.origin,
+                            relay_epoch,
+                            identity.relay_host_id,
+                            relay_collect_connected_devices(legs),
+                            tick_ms,
+                        )
+                        relay_publish_snapshot(
+                            snapshot_slot,
+                            ctrl_authed_now,
+                            relay_parsed.origin,
+                            identity,
+                            relay_epoch,
+                            generation,
+                            reconnect_count,
+                            legs.len(),
+                            relay_count_active_devices(db, tick_ms),
+                            ctrl_since_now,
+                            last_close_code,
+                            tick_ms,
+                        )
+                    }
                 }
                 continue
             }
@@ -4164,7 +4788,35 @@ pub fn host_relay_run_bridge(
                     if keep {
                         legs.insert(leg.data_fd, move leg)
                     } else {
+                        let was_authed = leg.authenticated
                         relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                        if was_authed {
+                            let ctrl_authed_now = ctrl.len() > 0 && ctrl[0].authed
+                            let ctrl_since_now = if ctrl.len() > 0 { ctrl[0].connected_since_ms } else { 0i64 }
+                            relay_persist_live_state(
+                                db,
+                                ctrl_authed_now,
+                                relay_parsed.origin,
+                                relay_epoch,
+                                identity.relay_host_id,
+                                relay_collect_connected_devices(legs),
+                                tick_ms,
+                            )
+                            relay_publish_snapshot(
+                                snapshot_slot,
+                                ctrl_authed_now,
+                                relay_parsed.origin,
+                                identity,
+                                relay_epoch,
+                                generation,
+                                reconnect_count,
+                                legs.len(),
+                                relay_count_active_devices(db, tick_ms),
+                                ctrl_since_now,
+                                last_close_code,
+                                tick_ms,
+                            )
+                        }
                     }
                 }
             }
@@ -4246,24 +4898,71 @@ pub fn host_relay_run_bridge(
                                 mut upstream_to_leg,
                                 mut pending_installs,
                                 mut pending_invite,
+                                mut pending_db_invites,
+                                mut pending_db_revokes,
                                 mut last_close_code,
                                 mut reconnect_attempts,
                                 mut next_connect_at_ms,
                                 tick_ms,
                                 config.reconnect_base_ms,
                             )
+                            relay_persist_live_state(
+                                db,
+                                false,
+                                relay_parsed.origin,
+                                relay_epoch,
+                                identity.relay_host_id,
+                                [],
+                                tick_ms,
+                            )
                         }
                     },
                 }
             }
 
-            // Enforce E2EE auth challenge deadline on unauthenticated data legs.
+            // Sync pending pairing invites and device revocations queued in `yuki.sqlite`,
+            // and proactively evict any active or idle legs belonging to revoked devices!
+            if tick_ms - last_db_sync_ms >= 20i64 {
+                last_db_sync_ms = tick_ms
+                relay_sync_db_commands(
+                    db,
+                    mut poll,
+                    mut ctrl,
+                    mut nonces,
+                    mut pending_db_invites,
+                    mut pending_db_revokes,
+                    mut nonce_scopes,
+                    config.max_outbox_bytes,
+                    tick_ms,
+                )
+            }
+
+            // Enforce E2EE auth challenge deadline AND immediate live revocation sweep on all data legs.
             let leg_fds = legs.keys()
+            let evicted_any = false
             for li in 0..leg_fds.len() {
                 let lfd = leg_fds[li]
                 if legs.remove(lfd) is .Some(leg) {
                     let age = if tick_ms > leg.opened_at_ms { (tick_ms - leg.opened_at_ms).to_u64() } else { 0u64 }
-                    if !leg.authenticated && age >= HOST_RELAY_CHALLENGE_TIMEOUT_MS {
+                    let revoked_live = if leg.authenticated {
+                        match leg.device_id {
+                            .Some(did) => !device_store_is_active(db, did, tick_ms),
+                            .None => false,
+                        }
+                    } else {
+                        false
+                    }
+                    if revoked_live {
+                        relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                        let _ = relay_flush_sock(
+                            leg.data_fd,
+                            leg.data_tls_handle,
+                            mut leg.data_outbox,
+                            mut leg.data_tls_write_want_read,
+                        )
+                        relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
+                        evicted_any = true
+                    } else if !leg.authenticated && age >= HOST_RELAY_CHALLENGE_TIMEOUT_MS {
                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "e2ee_auth_timeout")
                         let _ = relay_flush_sock(
                             leg.data_fd,
@@ -4276,6 +4975,33 @@ pub fn host_relay_run_bridge(
                         legs.insert(lfd, move leg)
                     }
                 }
+            }
+            if evicted_any {
+                let ctrl_authed_now = ctrl.len() > 0 && ctrl[0].authed
+                let ctrl_since_now = if ctrl.len() > 0 { ctrl[0].connected_since_ms } else { 0i64 }
+                relay_persist_live_state(
+                    db,
+                    ctrl_authed_now,
+                    relay_parsed.origin,
+                    relay_epoch,
+                    identity.relay_host_id,
+                    relay_collect_connected_devices(legs),
+                    tick_ms,
+                )
+                relay_publish_snapshot(
+                    snapshot_slot,
+                    ctrl_authed_now,
+                    relay_parsed.origin,
+                    identity,
+                    relay_epoch,
+                    generation,
+                    reconnect_count,
+                    legs.len(),
+                    relay_count_active_devices(db, tick_ms),
+                    ctrl_since_now,
+                    last_close_code,
+                    tick_ms,
+                )
             }
         }
         continue
@@ -4315,6 +5041,15 @@ pub fn host_relay_run_bridge(
         }
     }
     let stop_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    relay_persist_live_state(
+        db,
+        false,
+        relay_parsed.origin,
+        relay_epoch,
+        identity.relay_host_id,
+        [],
+        stop_ms,
+    )
     relay_publish_snapshot(
         snapshot_slot,
         false,

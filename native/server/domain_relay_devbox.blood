@@ -27,7 +27,18 @@ priv const DRELAY_SETTING_SECRET_LEGACY: str = "relay.joinSecret"
 priv const DRELAY_DEVBOX_OFFER_PREFIX: str = "devbox.offer."
 priv const DRELAY_DEVBOX_PAIR_PREFIX: str = "devbox.pair_offer."
 priv const DRELAY_DEVBOX_TICKET_PREFIX: str = "devbox.ticket."
+priv const DRELAY_DEVBOX_AUTOSETUP_PREFIX: str = "devbox.autosetup."
 priv const DRELAY_DEFAULT_LOCAL_URL: str = "ws://127.0.0.1:8799"
+
+priv struct DrelaySshHostInfo {
+    host_id: str
+    machine_id: str
+    label: str
+    host: str
+    updated_at: i64
+    machine_status: str
+    ssh_last_test_ok: Option<bool>
+}
 
 priv struct DrelayPersistedConfig {
     configured: bool
@@ -116,22 +127,22 @@ pub fn domain_relay_devbox_dispatch(
         return .Some(drelay_handle_devices(db))
     }
     if action == "configure" {
-        return .Some(drelay_handle_configure(db, data_dir, doc, now_ms))
+        return .Some(drelay_handle_configure(db, rt, data_dir, doc, now_ms))
     }
     if action == "startLocal" {
-        return .Some(drelay_handle_start_local(db, data_dir, now_ms))
+        return .Some(drelay_handle_start_local(db, rt, data_dir, now_ms))
     }
     if action == "createPairingCode" {
-        return .Some(drelay_handle_create_pairing_code(db, data_dir, doc, now_ms))
+        return .Some(drelay_handle_create_pairing_code(db, rt, data_dir, doc, now_ms))
     }
     if action == "revokeDevice" {
         return .Some(drelay_handle_revoke_device(db, mut rt, doc, now_ms))
     }
     if action == "devbox" {
-        return .Some(drelay_handle_devbox(db, doc, caller, now_ms))
+        return .Some(drelay_handle_devbox(db, rt, data_dir, doc, caller, now_ms))
     }
     if action == "devboxPair" {
-        return .Some(drelay_handle_devbox_pair(db, doc, caller, now_ms))
+        return .Some(drelay_handle_devbox_pair(db, rt, data_dir, doc, caller, now_ms))
     }
     .None
 }
@@ -600,7 +611,7 @@ priv fn drelay_build_status_json(
     drelay_encode_status_json(cfg, identity.relay_host_id, 0u64)
 }
 
-priv fn drelay_encode_device_view(d: UnifiedPairedDevice) -> str {
+priv fn drelay_encode_device_view(d: UnifiedPairedDevice, connected: bool) -> str {
     let w = std.json.Writer.with_capacity(192)
     w.begin_object()
     w.field_str("id", d.id)
@@ -614,21 +625,349 @@ priv fn drelay_encode_device_view(d: UnifiedPairedDevice) -> str {
         .Some(t) => w.field_i64("revokedAt", t),
         .None => w.field_null("revokedAt"),
     }
-    w.field_bool("connected", false)
+    w.field_bool("connected", connected && d.revoked_at.is_none())
     w.end_object()
     w.finish()
 }
 
 priv fn drelay_build_devices_array_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
     let devs = device_store_list_all(db)?
+    let live_ids: Vec<str> = match host_relay_read_live_state(db) {
+        .Some(ls) if ls.connected => ls.connected_device_ids,
+        _ => [],
+    }
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_byte('[')
     for i in 0..devs.len() {
         if i > 0 { out.push_byte(',') }
-        out.push_str(drelay_encode_device_view(devs[i]))
+        let is_conn = for j in 0..live_ids.len() {
+            if live_ids[j] == devs[i].id { break true }
+        } else {
+            false
+        }
+        out.push_str(drelay_encode_device_view(devs[i], is_conn))
     }
     out.push_byte(']')
     out.into_str_lossy()
+}
+
+// ============================================================================
+// Standalone Persistent Devbox Auto-Setup (W13-08 Requirement 1)
+// ============================================================================
+
+priv fn drelay_resolve_active_relay(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+) -> Option<(str, i64)> needs { SqliteFfi } fails { ServerError } {
+    if rt.relay_live is .Some(live) {
+        if live.connected && !live.relay_url.is_empty() {
+            let ep = if live.relay_epoch > 0i64 { live.relay_epoch } else { 1i64 }
+            return .Some((live.relay_url.clone(), ep))
+        }
+    }
+    if host_relay_read_live_state(db) is .Some(ls) {
+        if ls.connected && !ls.url.is_empty() {
+            return .Some((ls.url, ls.relay_epoch))
+        }
+    }
+    let cfg = drelay_load_config(db)?
+    if cfg.configured && cfg.status != "disabled" && cfg.status != "error" {
+        if cfg.url is .Some(u) {
+            return .Some((u, cfg.relay_epoch))
+        }
+    }
+    .None
+}
+
+priv fn drelay_safe_dir_slug(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if out.len() >= 48u64 {
+            break
+        }
+        let c = raw.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        out.push_byte(if ok { c } else { '_' })
+    }
+    let s = out.into_str_lossy()
+    if s.is_empty() { "default" } else { s }
+}
+
+priv fn drelay_trim_trailing_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    drelay_sub(p, 0u64, end)
+}
+
+priv fn drelay_isolated_devbox_data_dir(mac_data_dir: str, host_id: str) -> str {
+    let slug = drelay_safe_dir_slug(host_id)
+    let mac_clean = drelay_trim_trailing_slash(mac_data_dir)
+    let candidate = "~/.yuki/devbox-hosts/$slug"
+    if drelay_trim_trailing_slash(candidate) == mac_clean {
+        return "~/.yuki/devbox-hosts/isolated-$slug"
+    }
+    candidate
+}
+
+priv fn drelay_lookup_ssh_host_info(
+    db: SqliteDb,
+    host_id: str,
+) -> Option<DrelaySshHostInfo> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT sh.id, sh.machine_id, sh.label, sh.host, sh.updated_at, m.status, sh.last_test_ok
+         FROM ssh_host sh
+         JOIN machine m ON m.id = sh.machine_id
+         WHERE sh.id = ?1 AND sh.removed_at IS NULL
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, host_id)?
+    match stmt.step()? {
+        .Row => {
+            let ok_opt: Option<bool> = match stmt.column_i64_opt(6)? {
+                .Some(v) => .Some(v != 0i64),
+                .None => .None,
+            }
+            .Some(DrelaySshHostInfo {
+                host_id: stmt.column_text(0)?,
+                machine_id: stmt.column_text(1)?,
+                label: stmt.column_text(2)?,
+                host: stmt.column_text(3)?,
+                updated_at: stmt.column_i64(4),
+                machine_status: stmt.column_text(5)?,
+                ssh_last_test_ok: ok_opt,
+            })
+        },
+        .Done => .None,
+    }
+}
+
+priv fn drelay_list_online_ssh_hosts(db: SqliteDb) -> Vec<DrelaySshHostInfo> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<DrelaySshHostInfo> = []
+    let stmt = db.prepare(
+        "SELECT sh.id, sh.machine_id, sh.label, sh.host, sh.updated_at, m.status, sh.last_test_ok
+         FROM ssh_host sh
+         JOIN machine m ON m.id = sh.machine_id
+         WHERE sh.removed_at IS NULL AND m.kind = 'ssh' AND m.status = 'online' AND sh.last_test_ok = 1
+         ORDER BY sh.created_at ASC, sh.id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    loop {
+        match stmt.step()? {
+            .Done => break,
+            .Row => {
+                let ok_opt: Option<bool> = match stmt.column_i64_opt(6)? {
+                    .Some(v) => .Some(v != 0i64),
+                    .None => .None,
+                }
+                out.push(DrelaySshHostInfo {
+                    host_id: stmt.column_text(0)?,
+                    machine_id: stmt.column_text(1)?,
+                    label: stmt.column_text(2)?,
+                    host: stmt.column_text(3)?,
+                    updated_at: stmt.column_i64(4),
+                    machine_status: stmt.column_text(5)?,
+                    ssh_last_test_ok: ok_opt,
+                })
+                continue
+            },
+        }
+    }
+    out
+}
+
+priv fn drelay_active_mac_runs_on_machine(
+    db: SqliteDb,
+    machine_id: str,
+) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<str> = []
+    let stmt = db.prepare(
+        "SELECT r.id FROM task_run r
+         JOIN task t ON t.id = r.task_id
+         WHERE COALESCE(r.machine_id, t.machine_id, 'primary') = ?1
+           AND r.status IN ('queued', 'running', 'starting')
+         ORDER BY r.created_at ASC, r.id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    loop {
+        match stmt.step()? {
+            .Done => break,
+            .Row => {
+                out.push(stmt.column_text(0)?)
+                continue
+            },
+        }
+    }
+    out
+}
+
+/// Auto-configures a standalone persistent Devbox Host plan & pairing offers for an online,
+/// verified SSH host when remote access is enabled:
+/// - Allocates an isolated `devboxDataDir` strictly separate from `mac_data_dir` (never writes to the same DB concurrently).
+/// - Snapshots active Mac-owned SSH runs on `machine_id` with `preserveMacSshRuns: true` (never hijacks Mac-owned runs).
+/// - Derives a distinct standalone Devbox identity (`devboxRelayHostId != macRelayHostId`) and generates
+///   `devbox.offer.<hostId>` + `devbox.pair_offer.<hostId>` (`yuki://pair?v=2&code=...`, zero `joinSecret`).
+/// - Idempotent for unchanged `(sshHostUpdatedAt, relayUrl, machineId)`; regenerates cleanly if target changes (PM 126).
+priv fn drelay_auto_setup_ssh_host(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    mac_data_dir: str,
+    info: DrelaySshHostInfo,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
+    if info.machine_status != "online" || info.ssh_last_test_ok != .Some(true) {
+        return .None
+    }
+    let .Some((relay_url, relay_epoch)) = drelay_resolve_active_relay(db, rt)? else {
+        return .None
+    }
+    let mac_identity = drelay_load_identity(mac_data_dir)?
+    let setup_key = "${DRELAY_DEVBOX_AUTOSETUP_PREFIX}${info.host_id}"
+
+    // Idempotent check: if already auto-configured for this exact SSH host version & relay URL, keep it intact!
+    if host_db_get_setting(db, setup_key)? is .Some(existing) {
+        let eb = std.bytes.Bytes.with_capacity(existing.value.len())
+        eb.push_str(existing.value)
+        let cur = std.json.Cursor.new(eb.view_of())
+        if (try cur.next_doc()) is .Ok(.Some(edoc)) {
+            let same_ver = (acp_json_opt_i64(edoc, "sshHostUpdatedAt") ?? -1i64) == info.updated_at
+            let same_url = (acp_json_opt_str(edoc, "relayUrl") ?? "") == relay_url
+            let same_mach = (acp_json_opt_str(edoc, "machineId") ?? "") == info.machine_id
+            if same_ver && same_url && same_mach {
+                return .Some(existing.value)
+            }
+        }
+    }
+
+    let devbox_data_dir = drelay_isolated_devbox_data_dir(mac_data_dir, info.host_id)
+    let socket_path = std.path.join(devbox_data_dir, "host.sock")
+    let preserved_runs = drelay_active_mac_runs_on_machine(db, info.machine_id)?
+
+    // Generate a standalone Devbox cryptographic identity (distinct from Mac Host identity!).
+    let raw_x = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        err => fail ServerError.Io { context: "devbox.autosetup_rand", detail: "getentropy failed: ${err.code}" },
+    }
+    let raw_ed = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        err => fail ServerError.Io { context: "devbox.autosetup_rand", detail: "getentropy failed: ${err.code}" },
+    }
+    let x_arr: [u8; 32] = [0u8; 32]
+    let ed_arr: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        x_arr[i] = raw_x[i]
+        ed_arr[i] = raw_ed[i]
+    }
+    let dbx_xpub_b64 = host_relay_b64url_encode(std.crypto.x25519_public(x_arr))
+    let dbx_epub_b64 = host_relay_b64url_encode(std.crypto.ed25519_public(ed_arr))
+    let dbx_relay_host_id = host_relay_derive_host_id(dbx_xpub_b64)?
+    if dbx_relay_host_id == mac_identity.relay_host_id {
+        fail ServerError.Assertion { detail: "devbox identity collided with Mac host identity" }
+    }
+
+    let pair_nonce = host_relay_random_token(24u64)?
+    let invite_token = host_relay_random_token(32u64)?
+    let expires_at = now_ms + HOST_RELAY_INVITE_TTL_MS
+    let host_name = if !info.label.trim().is_empty() { info.label.trim() } else { info.host.clone() }
+
+    // Canonical 8-field DevboxOffer (ZERO joinSecret).
+    let ow = std.json.Writer.with_capacity(384)
+    ow.begin_object()
+    ow.field_str("relayHostId", dbx_relay_host_id)
+    ow.field_str("hostX25519PubB64", dbx_xpub_b64)
+    ow.field_str("hostEd25519PubB64", dbx_epub_b64)
+    ow.field_str("hostName", host_name)
+    ow.field_str("pairNonce", pair_nonce)
+    ow.field_i64("expiresAt", expires_at)
+    ow.field_i64("relayEpoch", relay_epoch)
+    ow.field_str("url", relay_url)
+    ow.end_object()
+    let offer_json = ow.finish()
+
+    // Canonical PairingOfferV2 `yuki://pair?v=2&code=...` (ZERO joinSecret).
+    let pw = std.json.Writer.with_capacity(512)
+    pw.begin_object()
+    pw.field_i64("v", 2i64)
+    pw.field_str("relayHostId", dbx_relay_host_id)
+    pw.field_str("hostName", host_name)
+    pw.field_str("hostX25519PubB64", dbx_xpub_b64)
+    pw.field_str("hostEd25519PubB64", dbx_epub_b64)
+    pw.key("directOrigins")
+    pw.begin_array()
+    pw.end_array()
+    pw.field_str("pairNonce", pair_nonce)
+    pw.field_i64("expiresAt", expires_at)
+    pw.key("relay")
+    pw.begin_object()
+    pw.field_str("url", relay_url)
+    pw.field_i64("relayEpoch", relay_epoch)
+    pw.field_str("inviteToken", invite_token)
+    pw.field_i64("inviteExpiresAt", expires_at)
+    pw.end_object()
+    pw.field_str("mode", "relay-only")
+    pw.end_object()
+    let p_bytes = pw.finish_bytes()
+    let p_code = host_relay_b64url_encode(p_bytes.view_of())
+    let pair_uri = "yuki://pair?v=2&code=$p_code"
+
+    let po = std.json.Writer.with_capacity(pair_uri.len() + 128)
+    po.begin_object()
+    po.field_str("uri", pair_uri)
+    po.field_i64("expiresAt", expires_at)
+    po.field_i64("inviteExpiresAt", expires_at)
+    po.field_i64("sshHostUpdatedAt", info.updated_at)
+    po.field_str("relayHostId", dbx_relay_host_id)
+    po.end_object()
+    let pair_offer_json = po.finish()
+
+    let sw = std.json.Writer.with_capacity(512)
+    sw.begin_object()
+    sw.field_str("hostId", info.host_id)
+    sw.field_str("machineId", info.machine_id)
+    sw.field_i64("sshHostUpdatedAt", info.updated_at)
+    sw.field_str("relayUrl", relay_url)
+    sw.field_i64("relayEpoch", relay_epoch)
+    sw.field_str("devboxDataDir", devbox_data_dir)
+    sw.field_str("socketPath", socket_path)
+    sw.key("launchArgs")
+    sw.begin_array()
+    sw.str("host")
+    sw.str("--data-dir")
+    sw.str(devbox_data_dir)
+    sw.str("--relay")
+    sw.str(relay_url)
+    sw.str("--devbox")
+    sw.end_array()
+    sw.field_str("macOwnerHostId", mac_identity.relay_host_id)
+    sw.field_str("devboxRelayHostId", dbx_relay_host_id)
+    sw.field_bool("preserveMacSshRuns", true)
+    sw.key("preservedMacRunIds")
+    sw.begin_array()
+    for i in 0..preserved_runs.len() {
+        sw.str(preserved_runs[i])
+    }
+    sw.end_array()
+    sw.field_i64("configuredAt", now_ms)
+    sw.end_object()
+    let setup_json = sw.finish()
+
+    let offer_key = "${DRELAY_DEVBOX_OFFER_PREFIX}${info.host_id}"
+    let pair_key = "${DRELAY_DEVBOX_PAIR_PREFIX}${info.host_id}"
+    db.with_transaction({ =>
+        let _ = host_db_set_setting(db, setup_key, setup_json.clone(), now_ms)?
+        let _ = host_db_set_setting(db, offer_key, offer_json, now_ms)?
+        let _ = host_db_set_setting(db, pair_key, pair_offer_json, now_ms)?
+    })?
+    .Some(setup_json)
 }
 
 // ============================================================================
@@ -655,6 +994,7 @@ priv fn drelay_handle_devices(db: SqliteDb) -> HostApiCallResult needs { SqliteF
 
 priv fn drelay_handle_configure(
     db: SqliteDb,
+    rt: HostRuntimeState,
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
@@ -708,19 +1048,35 @@ priv fn drelay_handle_configure(
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
     let status_json = drelay_encode_status_json(next_cfg, identity.relay_host_id, 0u64)
+    let evs: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
+        target: "relay",
+        name: "relay:configured",
+        data_json: status_json.clone(),
+        at_ms: now_ms,
+    }]
+    if next_cfg.configured {
+        if (try drelay_list_online_ssh_hosts(db)) is .Ok(hosts) {
+            for hi in 0..hosts.len() {
+                if (try drelay_auto_setup_ssh_host(db, rt, data_dir, hosts[hi], now_ms)) is .Ok(.Some(setup_json)) {
+                    evs.push(HostWireOutboundEvent {
+                        target: "relay",
+                        name: "devbox:auto_configured",
+                        data_json: setup_json,
+                        at_ms: now_ms,
+                    })
+                }
+            }
+        }
+    }
     .Ok {
-        result_json: status_json.clone(),
-        events: [HostWireOutboundEvent {
-            target: "relay",
-            name: "relay:configured",
-            data_json: status_json,
-            at_ms: now_ms,
-        }],
+        result_json: status_json,
+        events: evs,
     }
 }
 
 priv fn drelay_handle_start_local(
     db: SqliteDb,
+    rt: HostRuntimeState,
     data_dir: str,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
@@ -750,19 +1106,61 @@ priv fn drelay_handle_start_local(
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
     let status_json = drelay_encode_status_json(next_cfg, identity.relay_host_id, 0u64)
-    .Ok {
-        result_json: status_json.clone(),
-        events: [HostWireOutboundEvent {
-            target: "relay",
-            name: "relay:local_started",
-            data_json: status_json,
-            at_ms: now_ms,
-        }],
+    let evs: Vec<HostWireOutboundEvent> = [HostWireOutboundEvent {
+        target: "relay",
+        name: "relay:local_started",
+        data_json: status_json.clone(),
+        at_ms: now_ms,
+    }]
+    if (try drelay_list_online_ssh_hosts(db)) is .Ok(hosts) {
+        for hi in 0..hosts.len() {
+            if (try drelay_auto_setup_ssh_host(db, rt, data_dir, hosts[hi], now_ms)) is .Ok(.Some(setup_json)) {
+                evs.push(HostWireOutboundEvent {
+                    target: "relay",
+                    name: "devbox:auto_configured",
+                    data_json: setup_json,
+                    at_ms: now_ms,
+                })
+            }
+        }
     }
+    .Ok {
+        result_json: status_json,
+        events: evs,
+    }
+}
+
+priv fn drelay_opt_scopes_checked(doc: std.json.Cursor) -> Result<Option<Vec<str>>, str> {
+    let .Some(arr) = acp_json_opt_field(doc, "scopes") else { return .Ok(.None) }
+    if !(acp_json_kind_or_null(arr) is .Array) {
+        return .Err("'scopes' must be an array of strings")
+    }
+    let out: Vec<str> = []
+    let it = arr
+    loop {
+        match acp_json_next_elem(mut it) {
+            .None => break,
+            .Some(elem) => {
+                let .Some(sc) = acp_json_as_str_opt(elem) else {
+                    return .Err("'scopes' elements must be strings")
+                }
+                if sc.is_empty() || sc.len() > 64u64 {
+                    return .Err("invalid scope '$sc'")
+                }
+                out.push(sc)
+                continue
+            },
+        }
+    }
+    if out.is_empty() {
+        return .Err("'scopes' must not be empty")
+    }
+    .Ok(.Some(out))
 }
 
 priv fn drelay_handle_create_pairing_code(
     db: SqliteDb,
+    rt: HostRuntimeState,
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
@@ -773,17 +1171,22 @@ priv fn drelay_handle_create_pairing_code(
         .Ok(.Some(_)) => return .Err { message: "mode must be 'auto' or 'relay-only'", problem_code: .Some("bad_args") },
         .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
     }
-    let cfg = match try drelay_load_config(db) {
-        .Ok(c) => c,
+    let ttl_ms = match drelay_opt_i64_checked(doc, "ttlMs") {
+        .Ok(.None) => HOST_RELAY_INVITE_TTL_MS,
+        .Ok(.Some(v)) if v >= 1_000i64 && v <= HOST_RELAY_INVITE_TTL_MS => v,
+        .Ok(.Some(_)) => return .Err { message: "ttlMs must be between 1000 and 600000", problem_code: .Some("bad_args") },
+        .Err(msg) => return .Err { message: msg.clone(), problem_code: .Some("bad_args") },
+    }
+    let invite_scopes: Vec<str> = match drelay_opt_scopes_checked(doc) {
+        .Ok(.Some(xs)) => xs,
+        .Ok(.None) => ["*"],
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let active_opt = match try drelay_resolve_active_relay(db, rt) {
+        .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let .Some(relay_url) = cfg.url else {
-        return .Err {
-            message: "Connect this host to a relay before creating a pairing code.",
-            problem_code: .Some("relay_not_connected"),
-        }
-    }
-    if cfg.status == "disabled" || cfg.status == "error" {
+    let .Some((relay_url, relay_epoch)) = active_opt else {
         return .Err {
             message: "Connect this host to a relay before creating a pairing code.",
             problem_code: .Some("relay_not_connected"),
@@ -805,18 +1208,27 @@ priv fn drelay_handle_create_pairing_code(
         .Ok(t) => t,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("relay_invite_failed") },
     }
+    let req_id_tok = match try host_relay_random_token(12u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("relay_invite_failed") },
+    }
     let invite_id = "inv-$invite_id_tok"
     let tok_bytes = std.bytes.Bytes.with_capacity(invite_token.len())
     tok_bytes.push_str(invite_token)
     let invite_hash = host_relay_sha256_b64url(tok_bytes.view_of())
-    let expires_at = now_ms + HOST_RELAY_INVITE_TTL_MS
+    let expires_at = now_ms + ttl_ms
+
+    let q_scopes: Vec<str> = Vec.with_capacity(invite_scopes.len())
+    for si in 0..invite_scopes.len() {
+        q_scopes.push(invite_scopes[si].clone())
+    }
 
     // Persist invite strictly in unified `yuki.sqlite:setting('pairing.invite.<id>')`!
     let invite = UnifiedPairingInvite {
         invite_id,
-        invite_hash,
+        invite_hash: invite_hash.clone(),
         label: "relay-pairing",
-        scopes: ["*"],
+        scopes: invite_scopes,
         max_uses: 5i64,
         uses_left: 5i64,
         expires_at,
@@ -826,6 +1238,18 @@ priv fn drelay_handle_create_pairing_code(
         created_at: now_ms,
     }
     if (try device_store_create_invite(db, invite, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    if (try host_relay_queue_pending_invite(
+        db,
+        "invreq-$req_id_tok",
+        invite_hash,
+        pair_nonce.clone(),
+        expires_at,
+        5i64,
+        q_scopes,
+        now_ms,
+    )) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
 
@@ -861,7 +1285,7 @@ priv fn drelay_handle_create_pairing_code(
     ow.key("relay")
     ow.begin_object()
     ow.field_str("url", relay_url)
-    ow.field_i64("relayEpoch", cfg.relay_epoch)
+    ow.field_i64("relayEpoch", relay_epoch)
     ow.field_str("inviteToken", invite_token)
     ow.field_i64("inviteExpiresAt", expires_at)
     ow.end_object()
@@ -890,7 +1314,7 @@ priv fn drelay_handle_revoke_device(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
     let device_id = match drelay_opt_str_checked(doc, "deviceId") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "relay.revokeDevice requires deviceId", problem_code: .Some("bad_args") },
@@ -902,6 +1326,11 @@ priv fn drelay_handle_revoke_device(
     }
     if revoked {
         host_subsystems_queue_revoked_device(mut rt.subs, device_id)
+        if (try host_relay_random_token(12u64)) is .Ok(req_id) {
+            if (try host_relay_queue_pending_revoke(db, device_id, "rev-$req_id", now_ms)) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("db_error") }
+            }
+        }
     }
     let ev_w = std.json.Writer.with_capacity(128)
     ev_w.begin_object()
@@ -921,25 +1350,14 @@ priv fn drelay_handle_revoke_device(
     }
 }
 
-priv fn drelay_lookup_ssh_host_updated_at(
-    db: SqliteDb,
-    host_id: str,
-) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("SELECT updated_at FROM ssh_host WHERE id = ?1 AND removed_at IS NULL LIMIT 1;")?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, host_id)?
-    match stmt.step()? {
-        .Row => .Some(stmt.column_i64(0)),
-        .Done => .None,
-    }
-}
-
 priv fn drelay_handle_devbox(
     db: SqliteDb,
+    rt: HostRuntimeState,
+    data_dir: str,
     doc: std.json.Cursor,
     caller: CallerContext,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
     if caller.device_id.is_some() {
         return .Err {
             message: "Open Devbox from the local desktop",
@@ -960,11 +1378,11 @@ priv fn drelay_handle_devbox(
         .Ok(.None) => false,
         .Err(m) => return .Err { message: m.clone(), problem_code: .Some("bad_args") },
     }
-    let host_opt = match try drelay_lookup_ssh_host_updated_at(db, host_id) {
+    let host_info_opt = match try drelay_lookup_ssh_host_info(db, host_id) {
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if host_opt.is_none() {
+    let .Some(host_info) = host_info_opt else {
         return .Err {
             message: "SSH host '$host_id' not found",
             problem_code: .Some("unknown_ssh_host"),
@@ -979,11 +1397,20 @@ priv fn drelay_handle_devbox(
         }
         resolved_paired_id = pid
     } else {
-        // Check saved/staged Devbox offer for `host_id` (or fail closed with `ssh_failed` when offline).
+        // Check saved/staged Devbox offer for `host_id`; if absent and the SSH host is online
+        // with remote access enabled, auto-configure the standalone persistent Devbox Host first.
         let offer_key = "${DRELAY_DEVBOX_OFFER_PREFIX}$host_id"
         let saved_offer = match try host_db_get_setting(db, offer_key) {
             .Ok(v) => v,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if saved_offer.is_none() {
+            if (try drelay_auto_setup_ssh_host(db, rt, data_dir, host_info, now_ms)) is .Ok(.Some(_)) {
+                saved_offer = match try host_db_get_setting(db, offer_key) {
+                    .Ok(v) => v,
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+            }
         }
         let .Some(row) = saved_offer else {
             return .Err {
@@ -1077,10 +1504,12 @@ priv fn drelay_handle_devbox(
 
 priv fn drelay_handle_devbox_pair(
     db: SqliteDb,
+    rt: HostRuntimeState,
+    data_dir: str,
     doc: std.json.Cursor,
     caller: CallerContext,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
     if caller.device_id.is_some() {
         return .Err {
             message: "Pair a phone from the local desktop",
@@ -1097,7 +1526,7 @@ priv fn drelay_handle_devbox_pair(
         .Ok(.None) => return .Err { message: "relay.devboxPair requires integer updatedAt", problem_code: .Some("bad_args") },
         .Err(m) => return .Err { message: m.clone(), problem_code: .Some("bad_args") },
     }
-    let current_updated_at = match try drelay_lookup_ssh_host_updated_at(db, host_id) {
+    let host_info = match try drelay_lookup_ssh_host_info(db, host_id) {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return .Err {
             message: "SSH host '$host_id' not found",
@@ -1105,7 +1534,7 @@ priv fn drelay_handle_devbox_pair(
         },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if current_updated_at != expected_updated_at {
+    if host_info.updated_at != expected_updated_at {
         return .Err {
             message: "SSH host changed. Open pairing again.",
             problem_code: .Some("ssh_host_changed"),
@@ -1116,6 +1545,14 @@ priv fn drelay_handle_devbox_pair(
     let saved_opt = match try host_db_get_setting(db, pair_key) {
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if saved_opt.is_none() {
+        if (try drelay_auto_setup_ssh_host(db, rt, data_dir, host_info, now_ms)) is .Ok(.Some(_)) {
+            saved_opt = match try host_db_get_setting(db, pair_key) {
+                .Ok(v) => v,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        }
     }
     let .Some(saved) = saved_opt else {
         return .Err {
@@ -1129,6 +1566,15 @@ priv fn drelay_handle_devbox_pair(
     let pdoc = match try cur.next_doc() {
         .Ok(.Some(d)) => d,
         _ => return .Err { message: "Invalid Devbox pairing link", problem_code: .Some("invalid_pairing") },
+    }
+    // PM 126: if saved offer records an sshHostUpdatedAt from an older machine target, refuse it!
+    if acp_json_opt_i64(pdoc, "sshHostUpdatedAt") is .Some(offer_ver) {
+        if offer_ver != expected_updated_at {
+            return .Err {
+                message: "SSH host changed. Open pairing again.",
+                problem_code: .Some("ssh_host_changed"),
+            }
+        }
     }
     let uri = acp_json_opt_str(pdoc, "uri") ?? ""
     let offer_exp = acp_json_opt_i64(pdoc, "expiresAt") ?? 0i64
