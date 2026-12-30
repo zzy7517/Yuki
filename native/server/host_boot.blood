@@ -2334,7 +2334,7 @@ pub fn host_boot_server(
     std.sys.Stdio,
 } fails { ServerError } {
     if config.relay_url is .Some(raw_relay_url) {
-        let parsed_relay = host_relay_parse_url(raw_relay_url)?
+        let parsed_relay = host_relay_parse_url(raw_relay_url, true)?
         host_relay_require_tls_if_needed(parsed_relay)?
     }
     let (bind_addr, is_loopback, bind_host, display_host) = host_parse_bind_addr(config.host, config.port)?

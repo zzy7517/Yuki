@@ -30,16 +30,21 @@ test "host_relay_parse_url accepts ws:// and verified wss:// (or fails closed wh
         assert u3.path_prefix == "/ws"
         assert u3.origin == "ws://localhost"
 
-        // wss:// and https:// parse with use_tls=true; host_relay_require_tls_if_needed
+        // Default allow_tls=false MUST fail closed on wss:// and https:// (prevents silent
+        // wss:// -> ws:// downgrade on plaintext loopback endpoints like devbox-serve --host-ws).
+        assert (try host_relay_parse_url("wss://127.0.0.1:19999/ws")) is .Err(ServerError.InvalidArg { .. })
+        assert (try host_relay_parse_url("https://127.0.0.1:19999/ws")) is .Err(ServerError.InvalidArg { .. })
+
+        // allow_tls=true parses wss:// and https:// with use_tls=true; host_relay_require_tls_if_needed
         // enforces OpenSSL 3 availability and NEVER downgrades wss:// to ws://.
-        let u4 = host_relay_parse_url("wss://relay.example.com")?
+        let u4 = host_relay_parse_url("wss://relay.example.com", true)?
         assert u4.host == "relay.example.com"
         assert u4.port == 443u16
         assert u4.use_tls
         assert u4.origin == "wss://relay.example.com"
         assert u4.host_header == "relay.example.com"
 
-        let u5 = host_relay_parse_url("https://relay.example.com:8443/r/")?
+        let u5 = host_relay_parse_url("https://relay.example.com:8443/r/", true)?
         assert u5.host == "relay.example.com"
         assert u5.port == 8443u16
         assert u5.use_tls
@@ -57,11 +62,36 @@ test "host_relay_parse_url accepts ws:// and verified wss:// (or fails closed wh
 
         // Userinfo, CRLF injection, fragments, and unknown schemes are rejected.
         assert (try host_relay_parse_url("ws://user:secret@127.0.0.1:8799")) is .Err(_)
-        assert (try host_relay_parse_url("wss://user:secret@relay.example.com")) is .Err(_)
+        assert (try host_relay_parse_url("wss://user:secret@relay.example.com", true)) is .Err(_)
         assert (try host_relay_parse_url("ws://127.0.0.1:8799/a\r\nX-Inject: 1")) is .Err(_)
         assert (try host_relay_parse_url("ws://127.0.0.1:8799/#frag")) is .Err(_)
         assert (try host_relay_parse_url("ftp://127.0.0.1:21")) is .Err(_)
     }
+}
+
+test "host_relay TLS cross-direction watch and dispatch avoid 100% CPU spin and stalls" {
+    // 1. TcpConnecting watches Writable only; TlsHandshaking watches exact handshake direction.
+    assert host_relay_sock_watch_flags(.TcpConnecting, 0u64, false, false, false, false) == (true, false)
+    assert host_relay_sock_watch_flags(.TlsHandshaking, 64u64, true, false, false, false) == (false, true)
+    assert host_relay_sock_watch_flags(.TlsHandshaking, 0u64, false, true, false, false) == (true, false)
+
+    // 2. SSL_read -> WANT_WRITE (read_want_write=true, outbox empty):
+    //    MUST arm Writable AND dispatch read loop on ev.writable (no spin / stall!).
+    assert host_relay_sock_watch_flags(.Open, 0u64, false, false, true, false) == (true, true)
+    assert host_relay_sock_should_read(.Open, false, true, false, true)
+    assert !host_relay_sock_should_read(.Open, false, true, false, false)
+    assert !host_relay_sock_should_flush(.Open, 0u64, false, false, false)
+
+    // 3. SSL_write -> WANT_READ (write_want_read=true, outbox > 0):
+    //    MUST suppress Writable (no 100% CPU spin on writable TCP buffer!), arm Readable,
+    //    suppress flush on ev.writable-only, and re-enter flush once ev.readable arrives!
+    assert host_relay_sock_watch_flags(.Open, 128u64, false, false, false, true) == (false, true)
+    assert !host_relay_sock_should_flush(.Open, 128u64, false, false, true)
+    assert host_relay_sock_should_flush(.Open, 128u64, true, false, true)
+
+    // 4. Closing with pending outbox blocked on WANT_READ MUST keep watching Readable only.
+    assert host_relay_sock_watch_flags(.Closing, 16u64, false, false, false, true) == (false, true)
+    assert host_relay_sock_watch_flags(.Closing, 16u64, false, false, false, false) == (true, false)
 }
 
 test "RFC 6455 client handshake build and response verification" {

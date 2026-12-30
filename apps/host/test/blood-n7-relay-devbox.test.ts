@@ -718,6 +718,23 @@ describe.skipIf(process.platform === "win32")(
       expect(wssExit.code).toBe(1);
       expect(wssProc.output()).toMatch(/wss:\/\/.*TLS/iu);
 
+      // 1a-ii. devbox-serve --host-ws wss://... MUST fail closed (NEVER downgrade to ws:// or bind host.sock).
+      const devboxWssDir = makeTempDir("yuki-w12-devbox-wss-");
+      const devboxWssReady = `${devboxWssDir}/ready.json`;
+      const devboxWssProc = spawnServer([
+        "devbox-serve",
+        "--host-ws",
+        "wss://127.0.0.1:19999/ws",
+        "--data-dir",
+        devboxWssDir,
+        "--ready-file",
+        devboxWssReady,
+      ]);
+      const devboxWssExit = await devboxWssProc.exited;
+      expect(devboxWssExit.code).toBe(1);
+      expect(existsSync(devboxWssReady)).toBe(false);
+      expect(devboxWssProc.output()).toMatch(/wss:\/\//iu);
+
       // 1b. Wrong join secret against real apps/relay: rejected fail-closed & secret never logged.
       const relayDir = makeTempDir("yuki-w10-badsec-relay-");
       const bridgeDir = makeTempDir("yuki-w10-badsec-bridge-");
