@@ -122,7 +122,7 @@ test "remote_quota: remote_daemon advertises quota/magpie RPCs and enforces isol
         let cli = BrokerClient.new(1u64, 11i32, now_ms)
 
         // 1. hello advertises remote quota & Magpie capabilities.
-        let b_hello = dssh_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
+        let b_hello = host_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b_hello.view_of())
         let .Ready { frame: f1, consumed: c1 } = decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? else {
             assert false
@@ -135,7 +135,7 @@ test "remote_quota: remote_daemon advertises quota/magpie RPCs and enforces isol
         assert hello_json.contains("\"runtime.profilePrepare\"")
 
         // 2. Missing isolated profile fails closed with credentials_missing (never uses default home).
-        let b_missing = dssh_str_bytes(
+        let b_missing = host_str_bytes(
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"runtime.accountUsage\",\"params\":{\"runtimeId\":\"codex\",\"profile\":{\"id\":\"prof_absent\"}}}",
         )
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b_missing.view_of())
@@ -149,7 +149,7 @@ test "remote_quota: remote_daemon advertises quota/magpie RPCs and enforces isol
         assert missing_json.contains("\"credentials_missing\"")
 
         // 3. runtime.profilePrepare prepares private 0700 dirs and rejects invalid runtime/id.
-        let b_prep = dssh_str_bytes(
+        let b_prep = host_str_bytes(
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"runtime.profilePrepare\",\"params\":{\"runtimeId\":\"codex\",\"profileId\":\"prof_dev_1\"}}",
         )
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b_prep.view_of())
@@ -164,7 +164,7 @@ test "remote_quota: remote_daemon advertises quota/magpie RPCs and enforces isol
         let prof_home = std.path.join(domain_runtime_profiles_dir(tmp.path(), "codex", "prof_dev_1"), "home")
         std.sys.Fs.remove(prof_home)?
         std.sys.Fs.create_dir_mode(prof_home, 0u32)?
-        let b_unread = dssh_str_bytes(
+        let b_unread = host_str_bytes(
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"runtime.accountUsage\",\"params\":{\"runtimeId\":\"codex\",\"profile\":{\"id\":\"prof_dev_1\"}}}",
         )
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b_unread.view_of())
@@ -179,7 +179,7 @@ test "remote_quota: remote_daemon advertises quota/magpie RPCs and enforces isol
         assert unread_json.contains("\"reason\":\"unreadable\"")
 
         // 4. Unknown subscription runtime rejected with invalid request error.
-        let b_bad = dssh_str_bytes(
+        let b_bad = host_str_bytes(
             "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"runtime.accountUsage\",\"params\":{\"runtimeId\":\"unknown-rt\"}}",
         )
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b_bad.view_of())
@@ -210,16 +210,26 @@ test "remote_quota: remote metadata parsing, offline isolated profile error, and
         let host_id = hosts[0].id
         let mid = hosts[0].machine_id
 
-        // Remote daemon metadata parsing picks up runtime.magpieCards, runtime.accountUsage & runtime.profilePrepare capabilities.
-        let _ = host_db_set_setting(
-            db,
-            dssh_remote_meta_key(host_id),
-            "{\"socketPath\":\"/tmp/devbox.sock\",\"remoteRoot\":\"/home/dev/.yuki-remote\",\"binaryPath\":\"/home/dev/.yuki-remote/yuki-server\",\"daemonPid\":42,\"capabilities\":[\"hello\",\"runtime.magpieCards\",\"runtime.accountUsage\",\"runtime.profilePrepare\"]}",
-            now,
-        )?
+        // Remote daemon metadata parsing reads `ssh_host_runtime.remote_meta_json` FIRST and picks up capabilities.
+        {
+            let stmt = db.prepare(
+                "INSERT INTO ssh_host_runtime (host_id, remote_meta_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(host_id) DO UPDATE SET remote_meta_json = excluded.remote_meta_json, updated_at = excluded.updated_at;",
+            )?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, host_id)?
+            stmt.bind_text(
+                2,
+                "{\"socketPath\":\"/tmp/devbox.sock\",\"remoteRoot\":\"/home/dev/.yuki-remote\",\"binaryPath\":\"/home/dev/.yuki-remote/yuki-server\",\"daemonPid\":42,\"capabilities\":[\"hello\",\"runtime.magpieCards\",\"runtime.accountUsage\",\"runtime.profilePrepare\"]}",
+            )?
+            stmt.bind_i64(3, now)?
+            let _ = stmt.step()?
+        }
         let .Some(meta) = dsub_remote_meta(db, host_id)? else { assert false; return }
         assert meta.socket_path == "/tmp/devbox.sock"
         assert meta.has_magpie_rpc && meta.has_usage_rpc && meta.has_profile_prepare
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'subscription.cache.%';")? == 0i64
 
         // Insert isolated profile on the offline remote machine -> refresh returns machine_offline, never local quota.
         {
@@ -247,10 +257,21 @@ test "remote_quota: remote metadata parsing, offline isolated profile error, and
         assert prof_json.contains("\"reason\":\"machine_offline\"")
 
         // Disabling Magpie on the remote machine clears cached remote Magpie accounts immediately.
-        let _ = host_db_set_setting(
+        let grok = dsub_idle_reading("magpie", .Some("abc123"), .Some("Grok"))
+        grok.via_magpie = true
+        grok.status = "ok"
+        grok.pools_json = "[{\"scope\":\"account\",\"id\":\"account\",\"windows\":[{\"id\":\"w\",\"label\":\"Week\",\"usedRatio\":0.5}]}]"
+        grok.sampled_at = .Some(1_797_577_100_000i64)
+        grok.read_at = .Some(1_797_577_100_000i64)
+        dsub_save_cache(
             db,
-            dsub_cache_setting_key(mid),
-            "{\"magpieDetected\":true,\"magpieUnread\":true,\"readings\":[],\"magpieAccounts\":[{\"source\":\"magpie\",\"profileId\":\"abc123\",\"profileLabel\":\"Grok\",\"viaMagpie\":true,\"status\":\"ok\",\"pools\":[{\"scope\":\"account\",\"id\":\"account\",\"windows\":[{\"id\":\"w\",\"label\":\"Week\",\"usedRatio\":0.5}]}],\"sampledAt\":1797577100000,\"readAt\":1797577100000,\"rateLimited\":false}]}",
+            mid,
+            DsubMachineCache {
+                magpie_detected: true,
+                magpie_unread: true,
+                readings: [],
+                magpie_accounts: [grok],
+            },
             now + 1000,
         )?
         let off_res = domain_subscription_dispatch(
@@ -374,10 +395,15 @@ test "remote_quota: targeted refresh on in-flight passive RemoteDaemonRpc return
             output: std.bytes.Bytes.new(),
             deadline: std.sys.Clock.now() + 5_000_000_000u64,
         })
-        let _ = host_db_set_setting(
+        dsub_save_cache(
             db,
-            dsub_cache_setting_key(mid_a),
-            "{\"magpieDetected\":true,\"magpieUnread\":false,\"readings\":[],\"magpieAccounts\":[]}",
+            mid_a,
+            DsubMachineCache {
+                magpie_detected: true,
+                magpie_unread: false,
+                readings: [],
+                magpie_accounts: [],
+            },
             now + 200,
         )?
         let on_res = domain_subscription_dispatch(
