@@ -1,0 +1,1040 @@
+namespace yuki_server
+
+// ============================================================================
+// D16 Terminal Domain (`native/server/domain_terminal.blood`)
+//
+// Implements ALL 5 P0 canonical ops for `D16 Terminal`:
+//   `taskWorkspace.terminalOpen`
+//   `taskWorkspace.terminalAttach`
+//   `taskWorkspace.terminalInput`
+//   `taskWorkspace.terminalResize`
+//   `taskWorkspace.terminalClose`
+// and the dynamic state target family:
+//   `taskWorkspace.terminals.<terminalId>` -> `status` (`{ open: bool, code: number | null }`)
+// 100% aligned with `@yuki/client-contracts` (`task-workspace.ts` & `state-targets.ts`).
+//
+// Architecture & Reliability Invariants:
+// - Strictly resolves `cwd` & binding scope via `domain_workspace_where(...)` — NEVER
+//   trusts raw client `cwd` or allows cross-workspace terminal access (`no_terminal`).
+// - Reuses native `pty_monitor.blood` + `c/pty_shim.c` via `host_subsystems_try_dispatch`
+//   and `host_subsystems_poll_ptys` (`TIOCSWINSZ`/`SIGWINCH`, 1 KiB non-blocking write
+//   slices, PM 169 150ms post-exit drain deadline, verified process-group reaping).
+// - Maintains a bounded **64 KiB sequenced ring buffer** per terminal (`end` monotonically
+//   counting total characters emitted since start) for deduplicated `terminalAttach` replay!
+// ============================================================================
+
+/// 64 KiB replay tail capacity per terminal (`TERMINAL_LIMITS.keepChars` parity).
+pub const DOMAIN_TERMINAL_RING_MAX_BYTES: u64 = 65_536
+
+/// Maximum single `terminalInput` payload size (`TERMINAL_LIMITS.maxInputBytes` = 1 MiB).
+priv const DOMAIN_TERMINAL_MAX_INPUT_BYTES: u64 = 1_048_576
+
+priv const DOMAIN_TERMINAL_DEFAULT_COLS: u64 = 80
+priv const DOMAIN_TERMINAL_DEFAULT_ROWS: u64 = 24
+priv const DOMAIN_TERMINAL_TARGET_PREFIX: str = "taskWorkspace.terminals."
+
+// ============================================================================
+// Public Exported Op Catalog (5 P0 Ops)
+// ============================================================================
+
+/// Returns the EXACT 5 P0 canonical Wire ops owned by `D16 Terminal`.
+pub fn domain_terminal_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(5)
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalOpen", target: "taskWorkspace", action: "terminalOpen", description: "Open a native PTY terminal bound to a validated task or conversation workspace" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalAttach", target: "taskWorkspace", action: "terminalAttach", description: "Attach to a workspace terminal and replay its bounded 64 KiB sequenced output ring" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalInput", target: "taskWorkspace", action: "terminalInput", description: "Write keyboard input to a workspace terminal via 1 KiB non-blocking PTY slices" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalResize", target: "taskWorkspace", action: "terminalResize", description: "Resize a workspace terminal PTY via TIOCSWINSZ and SIGWINCH" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.terminalClose", target: "taskWorkspace", action: "terminalClose", description: "Close a workspace terminal and reap its verified process group" })
+    ops
+}
+
+// ============================================================================
+// 64 KiB Sequenced Ring Buffer (Deduplicated Replay Tail + Monotonic `end`)
+// ============================================================================
+
+/// Appends `chunk` to a bounded 64 KiB ring buffer `(ring_text, ring_end)`,
+/// advancing `ring_end` monotonically and trimming oldest bytes on a valid UTF-8 boundary.
+pub fn domain_terminal_ring_append(
+    ring_text: str,
+    ring_end: u64,
+    chunk: str,
+) -> (str, u64) {
+    if chunk.is_empty() {
+        return (ring_text.clone(), ring_end)
+    }
+    let next_end = ring_end + chunk.len()
+    let combined_len = ring_text.len() + chunk.len()
+    if combined_len <= DOMAIN_TERMINAL_RING_MAX_BYTES {
+        let b = std.bytes.Bytes.with_capacity(combined_len)
+        b.push_str(ring_text)
+        b.push_str(chunk)
+        return (b.into_str_lossy(), next_end)
+    }
+    // Keep last `DOMAIN_TERMINAL_RING_MAX_BYTES` bytes, snapping start forward past UTF-8 continuation bytes.
+    let drop = combined_len - DOMAIN_TERMINAL_RING_MAX_BYTES
+    let b = std.bytes.Bytes.with_capacity(DOMAIN_TERMINAL_RING_MAX_BYTES)
+    if drop < ring_text.len() {
+        let start = drop
+        while start < ring_text.len() && (ring_text.byte(start) & 0xC0u8) == 0x80u8 {
+            start += 1
+        }
+        for i in start..ring_text.len() {
+            b.push_byte(ring_text.byte(i))
+        }
+        b.push_str(chunk)
+    } else {
+        let start = drop - ring_text.len()
+        while start < chunk.len() && (chunk.byte(start) & 0xC0u8) == 0x80u8 {
+            start += 1
+        }
+        for i in start..chunk.len() {
+            b.push_byte(chunk.byte(i))
+        }
+    }
+    (b.into_str_lossy(), next_end)
+}
+
+// ============================================================================
+// Connection-Scoped Ephemeral Terminal Table (`_domain_live_terminals`)
+// ============================================================================
+
+priv struct DtermRecord {
+    terminal_id: str
+    scope: str
+    machine_id: str
+    kind: str
+    cwd: str
+    cols: i64
+    rows: i64
+    started_at: i64
+    open: bool
+    exit_code: Option<i64>
+    ring_text: str
+    ring_end: u64
+}
+
+priv fn dterm_has_table(db: SqliteDb) -> bool needs { SqliteFfi } {
+    match try {
+        let s = db.prepare("SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = '_domain_live_terminals' LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_ensure_table(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS _domain_live_terminals (
+            terminal_id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            machine_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            cols INTEGER NOT NULL,
+            rows INTEGER NOT NULL,
+            started_at INTEGER NOT NULL,
+            open INTEGER NOT NULL DEFAULT 1,
+            exit_code INTEGER,
+            ring_text TEXT NOT NULL DEFAULT '',
+            ring_end INTEGER NOT NULL DEFAULT 0
+         );",
+    )?
+}
+
+priv fn dterm_get(db: SqliteDb, terminal_id: str) -> Option<DtermRecord> needs { SqliteFfi } {
+    if !dterm_has_table(db) {
+        return .None
+    }
+    let res: Result<Option<DtermRecord>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT terminal_id, scope, machine_id, kind, cwd, cols, rows, started_at, open, exit_code, ring_text, ring_end
+             FROM _domain_live_terminals WHERE terminal_id = ?1 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, terminal_id)?
+        match s.step()? {
+            .Done => Option.None,
+            .Row => Option.Some(DtermRecord {
+                terminal_id: s.column_text(0)?,
+                scope: s.column_text(1)?,
+                machine_id: s.column_text(2)?,
+                kind: s.column_text(3)?,
+                cwd: s.column_text(4)?,
+                cols: s.column_i64(5),
+                rows: s.column_i64(6),
+                started_at: s.column_i64(7),
+                open: s.column_i64(8) != 0,
+                exit_code: s.column_i64_opt(9)?,
+                ring_text: s.column_text(10)?,
+                ring_end: s.column_i64(11).to_u64(),
+            }),
+        }
+    }
+    match res {
+        .Ok(r) => r,
+        .Err(_) => .None,
+    }
+}
+
+priv fn dterm_insert(db: SqliteDb, rec: DtermRecord) needs { SqliteFfi } fails { ServerError } {
+    dterm_ensure_table(db)?
+    let ins = db.prepare(
+        "INSERT OR REPLACE INTO _domain_live_terminals
+            (terminal_id, scope, machine_id, kind, cwd, cols, rows, started_at, open, exit_code, ring_text, ring_end)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, rec.terminal_id)?
+    ins.bind_text(2, rec.scope)?
+    ins.bind_text(3, rec.machine_id)?
+    ins.bind_text(4, rec.kind)?
+    ins.bind_text(5, rec.cwd)?
+    ins.bind_i64(6, rec.cols)?
+    ins.bind_i64(7, rec.rows)?
+    ins.bind_i64(8, rec.started_at)?
+    ins.bind_i64(9, if rec.open { 1 } else { 0 })?
+    match rec.exit_code {
+        .Some(c) => ins.bind_i64(10, c)?,
+        .None => ins.bind_null(10)?,
+    }
+    ins.bind_text(11, rec.ring_text)?
+    ins.bind_i64(12, rec.ring_end.to_i64())?
+    let _ = ins.step()?
+}
+
+priv fn dterm_delete(db: SqliteDb, terminal_id: str) -> bool needs { SqliteFfi } {
+    if !dterm_has_table(db) {
+        return false
+    }
+    match try {
+        let d = db.prepare("DELETE FROM _domain_live_terminals WHERE terminal_id = ?1;")?
+        defer d.finalize_quiet()
+        d.bind_text(1, terminal_id)?
+        let _ = d.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_update_ring(db: SqliteDb, terminal_id: str, next_text: str, next_end: u64) -> bool needs { SqliteFfi } {
+    match try {
+        let u = db.prepare("UPDATE _domain_live_terminals SET ring_text = ?1, ring_end = ?2 WHERE terminal_id = ?3;")?
+        defer u.finalize_quiet()
+        u.bind_text(1, next_text)?
+        u.bind_i64(2, next_end.to_i64())?
+        u.bind_text(3, terminal_id)?
+        let _ = u.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_mark_exited(db: SqliteDb, terminal_id: str, code_opt: Option<i64>) -> bool needs { SqliteFfi } {
+    match try {
+        let u = db.prepare("UPDATE _domain_live_terminals SET open = 0, exit_code = ?1 WHERE terminal_id = ?2;")?
+        defer u.finalize_quiet()
+        match code_opt {
+            .Some(c) => u.bind_i64(1, c)?,
+            .None => u.bind_null(1)?,
+        }
+        u.bind_text(2, terminal_id)?
+        let _ = u.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_update_size(db: SqliteDb, terminal_id: str, cols: i64, rows: i64) -> bool needs { SqliteFfi } {
+    match try {
+        let u = db.prepare("UPDATE _domain_live_terminals SET cols = ?1, rows = ?2 WHERE terminal_id = ?3;")?
+        defer u.finalize_quiet()
+        u.bind_i64(1, cols)?
+        u.bind_i64(2, rows)?
+        u.bind_text(3, terminal_id)?
+        let _ = u.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dterm_target_of(terminal_id: str) -> str {
+    "$DOMAIN_TERMINAL_TARGET_PREFIX$terminal_id"
+}
+
+priv fn dterm_str_bytes(raw: str) -> std.bytes.Bytes {
+    let src = if raw.is_empty() { "{}" } else { raw }
+    let bytes = std.bytes.Bytes.with_capacity(src.len())
+    bytes.push_str(src)
+    bytes
+}
+
+priv fn dterm_parse_json_doc(mut cur: std.json.Cursor) -> Result<std.json.Cursor, str> {
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON arguments"),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err("invalid JSON arguments")
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON arguments"),
+    }
+    if kind != .Object {
+        return .Err("arguments must be a JSON object")
+    }
+    .Ok(doc)
+}
+
+/// Translates raw `host_subsystems` `terminal:data` / `terminal:exit` events into:
+/// 1. 64 KiB sequenced ring buffer updates & open/exit_code transitions in `_domain_live_terminals`
+/// 2. Canonical `taskWorkspace.terminals.<terminalId>` `data` (`{ text, end }`) & `exit` (`{ code }`) Wire events.
+priv fn dterm_ingest_subsystem_events(
+    db: SqliteDb,
+    raw_events: Vec<HostWireOutboundEvent>,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi } {
+    let out: Vec<HostWireOutboundEvent> = []
+    for i in 0..raw_events.len() {
+        let ev = raw_events[i]
+        // `host_subsystems` emits each event twice (on `"terminals.<id>"` and `"terminals"`);
+        // process only `"terminals.<id>"` to avoid duplicating bytes in the ring buffer!
+        if !dws_starts_with(ev.target, "terminals.") {
+            continue
+        }
+        let ev_b = dterm_str_bytes(ev.data_json)
+        let ev_cur = std.json.Cursor.new(ev_b.view_of())
+        let doc = match dterm_parse_json_doc(mut ev_cur) {
+            .Ok(d) => d,
+            .Err(_) => continue,
+        }
+        let tid = acp_json_opt_str(doc, "terminalId") ?? continue
+        let .Some(rec) = dterm_get(db, tid) else { continue }
+        if ev.name == "terminal:data" {
+            let chunk = acp_json_opt_str(doc, "data") ?? ""
+            if chunk.is_empty() {
+                continue
+            }
+            let (next_text, next_end) = domain_terminal_ring_append(rec.ring_text, rec.ring_end, chunk)
+            let _ = dterm_update_ring(db, tid, next_text, next_end)
+            let w = std.json.Writer.with_capacity(64 + chunk.len())
+            w.begin_object()
+            w.field_str("text", chunk)
+            w.field_u64("end", next_end)
+            w.end_object()
+            out.push(HostWireOutboundEvent {
+                target: dterm_target_of(tid),
+                name: "data",
+                data_json: w.finish(),
+                at_ms: ev.at_ms,
+            })
+        } else if ev.name == "terminal:exit" {
+            let code_opt = acp_json_opt_i64(doc, "exitCode")
+            let _ = dterm_mark_exited(db, tid, code_opt)
+            let w = std.json.Writer.with_capacity(32)
+            w.begin_object()
+            match code_opt {
+                .Some(c) => w.field_i64("code", c),
+                .None => w.field_null("code"),
+            }
+            w.end_object()
+            out.push(HostWireOutboundEvent {
+                target: dterm_target_of(tid),
+                name: "exit",
+                data_json: w.finish(),
+                at_ms: ev.at_ms,
+            })
+        }
+    }
+    out
+}
+
+/// Non-blocking poll hook for `host_boot` / `w11b-integrator` to drain all live PTYs,
+/// update 64 KiB replay ring buffers, and emit canonical `taskWorkspace.terminals.<id>` events.
+pub fn domain_terminal_poll(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = now_ms
+    let raw = host_subsystems_poll_ptys(mut rt.subs)
+    if raw.is_empty() {
+        return []
+    }
+    dterm_ingest_subsystem_events(db, raw)
+}
+
+/// Closes and reaps all live terminals bound to `scope` (invoked by `D15 Workspace` before removing a worktree).
+pub fn domain_terminal_close_for_scope(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    scope: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !dterm_has_table(db) {
+        return []
+    }
+    let tids: Vec<str> = match try {
+        let s = db.prepare("SELECT terminal_id FROM _domain_live_terminals WHERE scope = ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, scope)?
+        let out: Vec<str> = []
+        while s.step()? is .Row {
+            out.push(s.column_text(0)?)
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let events: Vec<HostWireOutboundEvent> = []
+    for i in 0..tids.len() {
+        let tid = tids[i]
+        let payload_b = dterm_str_bytes("{\"terminalId\":${std.json.encode<str>(tid)}}")
+        let payload_cur = std.json.Cursor.new(payload_b.view_of())
+        if dterm_parse_json_doc(mut payload_cur) is .Ok(c_doc) {
+            if host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "close", c_doc, now_ms) is .Some(.Ok { events: raw_evs, .. }) {
+                let translated = dterm_ingest_subsystem_events(db, raw_evs)
+                for ev in move translated {
+                    events.push(move ev)
+                }
+            }
+        }
+        let _ = dterm_delete(db, tid)
+    }
+    events
+}
+
+priv fn dterm_choose_shell() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SHELL") is .Some(sh) {
+        let trimmed = sh.trim()
+        if !trimmed.is_empty() && trimmed.byte(0) == '/' {
+            if (try std.sys.Fs.stat(trimmed)) is .Ok(st) && st.kind == .File && (st.mode & 0x0049u16) != 0u16 {
+                return trimmed
+            }
+        }
+    }
+    "/bin/sh"
+}
+
+priv fn dterm_generate_id() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = match try std.sys.Random.bytes(16u64) {
+        .Ok(b) => b,
+        .Err(_) => {
+            let fb: Vec<u8> = Vec.with_capacity(16)
+            for k in 0..16 { fb.push((k * 17u64 & 255u64).to_u8()) }
+            fb
+        },
+    }
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let v0 = raw[i]
+        let v = if i == 6 {
+            (v0 & 0x0Fu8) | 0x40u8
+        } else if i == 8 {
+            (v0 & 0x3Fu8) | 0x80u8
+        } else {
+            v0
+        }
+        out.push_byte(hex_digits.byte((v >> 4).to_u64()))
+        out.push_byte(hex_digits.byte((v & 0x0Fu8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn dterm_parse_dim(
+    doc: std.json.Cursor,
+    key: str,
+    default_val: Option<u64>,
+    low: u32,
+    high: u32,
+) -> Result<u16, str> {
+    let .Some(field) = acp_json_opt_field(doc, key) else {
+        return match default_val {
+            .Some(d) => match pty_validate_cell(d.to_u32(), low, high) {
+                .Some(v) => .Ok(v),
+                .None => .Err("invalid default $key"),
+            },
+            .None => .Err("missing required integer '$key'"),
+        }
+    }
+    let val = match try field.as_u64() {
+        .Ok(v) => v,
+        .Err(_) => return .Err("terminal $key must be an integer from $low to $high"),
+    }
+    match pty_validate_cell(val.to_u32(), low, high) {
+        .Some(v) => .Ok(v),
+        .None => .Err("terminal $key must be an integer from $low to $high"),
+    }
+}
+
+// ============================================================================
+// 5 P0 Canonical Handlers (`taskWorkspace.terminal*`)
+// ============================================================================
+
+priv fn dterm_handle_open(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    // Strictly resolve cwd & binding scope via `domain_workspace_where` (NEVER trust raw client cwd!)
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if !where.local {
+        return .Err {
+            message: "This host has no SSH hosts to open a terminal on",
+            problem_code: .Some("no_terminal"),
+        }
+    }
+    let cols = match dterm_parse_dim(doc, "cols", .Some(DOMAIN_TERMINAL_DEFAULT_COLS), 2u32, 500u32) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let rows = match dterm_parse_dim(doc, "rows", .Some(DOMAIN_TERMINAL_DEFAULT_ROWS), 1u32, 200u32) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+
+    let tid = dterm_generate_id()
+    let shell = dterm_choose_shell()
+    let open_w = std.json.Writer.with_capacity(256)
+    open_w.begin_object()
+    open_w.field_str("terminalId", tid)
+    open_w.field_str("command", shell)
+    open_w.key("args")
+    open_w.begin_array()
+    open_w.end_array()
+    open_w.field_str("cwd", where.path)
+    open_w.field_u64("cols", cols.to_u64())
+    open_w.field_u64("rows", rows.to_u64())
+    open_w.end_object()
+    let open_b = dterm_str_bytes(open_w.finish())
+    let open_cur = std.json.Cursor.new(open_b.view_of())
+    let open_doc = match dterm_parse_json_doc(mut open_cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("internal_error") },
+    }
+
+    let sub_res = match host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "open", open_doc, now_ms) {
+        .Some(r) => r,
+        .None => return .Err { message: "PTY subsystem unavailable", problem_code: .Some("no_terminal") },
+    }
+    let raw_events = match move sub_res {
+        .Ok { events, .. } => move events,
+        .Err { message, problem_code } => return .Err { message, problem_code },
+    }
+
+    if (try dterm_insert(db, DtermRecord {
+        terminal_id: tid.clone(),
+        scope: where.scope.clone(),
+        machine_id: where.machine_id.clone(),
+        kind: "local",
+        cwd: where.path.clone(),
+        cols: cols.to_i64(),
+        rows: rows.to_i64(),
+        started_at: now_ms,
+        open: true,
+        exit_code: .None,
+        ring_text: "",
+        ring_end: 0u64,
+    })) is .Err(err) {
+        // Reap spawned PTY on bookkeeping failure so zero process leaks occur!
+        let cb = dterm_str_bytes("{\"terminalId\":${std.json.encode<str>(tid)}}")
+        let ccur = std.json.Cursor.new(cb.view_of())
+        if dterm_parse_json_doc(mut ccur) is .Ok(cdoc) {
+            let _ = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "close", cdoc, now_ms)
+        }
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let out_events = dterm_ingest_subsystem_events(db, raw_events)
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("terminalId", tid)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move out_events }
+}
+
+priv fn dterm_require_owned(
+    db: SqliteDb,
+    where: DomainWorkspaceWhere,
+    doc: std.json.Cursor,
+) -> Result<DtermRecord, (str, str)> needs { SqliteFfi } {
+    let tid = acp_json_opt_str(doc, "terminalId") ?? ""
+    if tid.is_empty() {
+        return .Err(("invalid_args", "terminalId is required"))
+    }
+    let .Some(rec) = dterm_get(db, tid) else {
+        return .Err(("no_terminal", "That terminal is not this workspace's"))
+    }
+    if rec.scope != where.scope {
+        return .Err(("no_terminal", "That terminal is not this workspace's"))
+    }
+    .Ok(rec)
+}
+
+priv fn dterm_handle_attach(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let rec0 = match dterm_require_owned(db, where, doc) {
+        .Ok(r) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    // Flush any fresh PTY bytes & exit status into the 64 KiB ring buffer before returning replay!
+    let polled_events = domain_terminal_poll(db, mut rt, now_ms)
+    let rec = dterm_get(db, rec0.terminal_id) ?? rec0
+
+    let w = std.json.Writer.with_capacity(96 + rec.ring_text.len())
+    w.begin_object()
+    w.field_str("text", rec.ring_text)
+    w.field_u64("end", rec.ring_end)
+    w.field_bool("open", rec.open)
+    match rec.exit_code {
+        .Some(c) => w.field_i64("code", c),
+        .None => w.field_null("code"),
+    }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move polled_events }
+}
+
+priv fn dterm_handle_input(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let rec = match dterm_require_owned(db, where, doc) {
+        .Ok(r) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let data = acp_json_opt_str(doc, "data") ?? ""
+    if data.len() > DOMAIN_TERMINAL_MAX_INPUT_BYTES {
+        return .Err { message: "terminal input is too large", problem_code: .Some("invalid_args") }
+    }
+    if !rec.open {
+        return .Ok { result_json: "{\"ok\":false}", events: [] }
+    }
+    if data.is_empty() {
+        return .Ok { result_json: "{\"ok\":true}", events: [] }
+    }
+
+    let ww = std.json.Writer.with_capacity(96 + data.len())
+    ww.begin_object()
+    ww.field_str("terminalId", rec.terminal_id)
+    ww.field_str("data", data)
+    ww.end_object()
+    let wb = dterm_str_bytes(ww.finish())
+    let wcur = std.json.Cursor.new(wb.view_of())
+    let wdoc = match dterm_parse_json_doc(mut wcur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("internal_error") },
+    }
+    let sub_res = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "write", wdoc, now_ms)
+    match move sub_res {
+        .Some(.Ok { events, .. }) => {
+            let out_events = dterm_ingest_subsystem_events(db, events)
+            .Ok { result_json: "{\"ok\":true}", events: move out_events }
+        },
+        .Some(.Err { problem_code: .Some("not_found"), .. }) => {
+            // Terminal exited concurrently
+            let _ = dterm_mark_exited(db, rec.terminal_id, rec.exit_code)
+            .Ok { result_json: "{\"ok\":false}", events: [] }
+        },
+        .Some(.Err { message, problem_code }) => .Err { message, problem_code },
+        .None => .Err { message: "PTY subsystem unavailable", problem_code: .Some("no_terminal") },
+    }
+}
+
+priv fn dterm_handle_resize(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let rec = match dterm_require_owned(db, where, doc) {
+        .Ok(r) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let cols = match dterm_parse_dim(doc, "cols", .None, 2u32, 500u32) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    let rows = match dterm_parse_dim(doc, "rows", .None, 1u32, 200u32) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_args") },
+    }
+    if !rec.open {
+        return .Ok { result_json: "{\"ok\":false}", events: [] }
+    }
+    if cols.to_i64() == rec.cols && rows.to_i64() == rec.rows {
+        return .Ok { result_json: "{\"ok\":true}", events: [] }
+    }
+
+    let rw = std.json.Writer.with_capacity(96)
+    rw.begin_object()
+    rw.field_str("terminalId", rec.terminal_id)
+    rw.field_u64("cols", cols.to_u64())
+    rw.field_u64("rows", rows.to_u64())
+    rw.end_object()
+    let rb = dterm_str_bytes(rw.finish())
+    let rcur = std.json.Cursor.new(rb.view_of())
+    let rdoc = match dterm_parse_json_doc(mut rcur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("internal_error") },
+    }
+    let sub_res = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "resize", rdoc, now_ms)
+    match move sub_res {
+        .Some(.Ok { .. }) => {
+            let _ = dterm_update_size(db, rec.terminal_id, cols.to_i64(), rows.to_i64())
+            .Ok { result_json: "{\"ok\":true}", events: [] }
+        },
+        .Some(.Err { problem_code: .Some("not_found"), .. }) => .Ok { result_json: "{\"ok\":false}", events: [] },
+        .Some(.Err { message, problem_code }) => .Err { message, problem_code },
+        .None => .Err { message: "PTY subsystem unavailable", problem_code: .Some("no_terminal") },
+    }
+}
+
+priv fn dterm_handle_close(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let rec = match dterm_require_owned(db, where, doc) {
+        .Ok(r) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+
+    let cw = std.json.Writer.with_capacity(96)
+    cw.begin_object()
+    cw.field_str("terminalId", rec.terminal_id)
+    cw.end_object()
+    let cb = dterm_str_bytes(cw.finish())
+    let ccur = std.json.Cursor.new(cb.view_of())
+    let cdoc = match dterm_parse_json_doc(mut ccur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("internal_error") },
+    }
+
+    let out_events: Vec<HostWireOutboundEvent> = []
+    let closed = false
+    if host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "close", cdoc, now_ms) is .Some(.Ok { events, .. }) {
+        out_events = dterm_ingest_subsystem_events(db, events)
+        closed = true
+    } else {
+        closed = rec.open
+    }
+    let _ = dterm_delete(db, rec.terminal_id)
+    let result_json = if closed { "{\"closed\":true}" } else { "{\"closed\":false}" }
+    .Ok { result_json, events: move out_events }
+}
+
+// ============================================================================
+// Standard Domain Dispatch & Dynamic State Projection (`taskWorkspace.terminals.*`)
+// ============================================================================
+
+/// Dispatches all 5 `D16 Terminal` canonical P0 ops (`taskWorkspace.terminal*`).
+pub fn domain_terminal_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let _ = caller
+    if target != "taskWorkspace" {
+        return .None
+    }
+    let is_ours = action == "terminalOpen"
+        || action == "terminalAttach"
+        || action == "terminalInput"
+        || action == "terminalResize"
+        || action == "terminalClose"
+    if !is_ours {
+        return .None
+    }
+    let args_b = dterm_str_bytes(args_raw)
+    let args_cur = std.json.Cursor.new(args_b.view_of())
+    let doc = match dterm_parse_json_doc(mut args_cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
+    }
+    if action == "terminalOpen" {
+        return .Some(dterm_handle_open(db, mut rt, doc, now_ms))
+    }
+    if action == "terminalAttach" {
+        return .Some(dterm_handle_attach(db, mut rt, doc, now_ms))
+    }
+    if action == "terminalInput" {
+        return .Some(dterm_handle_input(db, mut rt, doc, now_ms))
+    }
+    if action == "terminalResize" {
+        return .Some(dterm_handle_resize(db, mut rt, doc, now_ms))
+    }
+    if action == "terminalClose" {
+        return .Some(dterm_handle_close(db, mut rt, doc, now_ms))
+    }
+    .None
+}
+
+/// Projects `taskWorkspace.terminals.<terminalId>` -> `{ status: { open: bool, code: number | null } }`
+/// matching `DYNAMIC_STATE_TARGET_SECTIONS["taskWorkspace.terminals.*"]` in `@yuki/client-contracts`.
+pub fn domain_terminal_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    let _ = rt
+    let _ = compact
+    let _ = now_ms
+    if !dws_starts_with(target, DOMAIN_TERMINAL_TARGET_PREFIX) {
+        return .None
+    }
+    let tid = dws_slice(target, DOMAIN_TERMINAL_TARGET_PREFIX.len(), target.len())
+    if tid.is_empty() || dws_find_byte(tid, 0, '.').is_some() {
+        return .None
+    }
+    let .Some(rec) = dterm_get(db, tid) else {
+        return .None
+    }
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_bool("open", rec.open)
+    match rec.exit_code {
+        .Some(c) => w.field_i64("code", c),
+        .None => w.field_null("code"),
+    }
+    w.end_object()
+    let pairs: Vec<(str, str)> = [("status", w.finish())]
+    .Some(WireTargetSnapshot.from_pairs(pairs))
+}
+
+// ============================================================================
+// Comprehensive Real-PTY & 64 KiB Ring Buffer Unit Tests (ZERO `~/.yuki`!)
+// ============================================================================
+
+test "D16 terminal ops catalog exposes exact 5 canonical P0 ops" {
+    let ops = domain_terminal_ops()
+    assert ops.len() == 5
+    let names: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        names.insert(ops[i].name.clone(), true)
+    }
+    assert names.lookup("taskWorkspace.terminalOpen").is_some()
+    assert names.lookup("taskWorkspace.terminalAttach").is_some()
+    assert names.lookup("taskWorkspace.terminalInput").is_some()
+    assert names.lookup("taskWorkspace.terminalResize").is_some()
+    assert names.lookup("taskWorkspace.terminalClose").is_some()
+}
+
+test "D16 64 KiB sequenced ring buffer preserves tail, UTF-8 boundaries, and monotonic end offset" {
+    let chunk_a = std.bytes.Bytes.with_capacity(40_000)
+    for _ in 0..40_000 { chunk_a.push_byte('A') }
+    let s_a = chunk_a.into_str_lossy()
+
+    let chunk_b = std.bytes.Bytes.with_capacity(40_000)
+    for _ in 0..40_000 { chunk_b.push_byte('B') }
+    let s_b = chunk_b.into_str_lossy()
+
+    let (t1, e1) = domain_terminal_ring_append("", 0u64, s_a)
+    assert t1.len() == 40_000
+    assert e1 == 40_000
+    let (t2, e2) = domain_terminal_ring_append(t1, e1, s_b)
+    assert t2.len() == DOMAIN_TERMINAL_RING_MAX_BYTES
+    assert e2 == 80_000
+    assert t2.byte(0) == 'A'
+    assert t2.byte(t2.len() - 1) == 'B'
+}
+
+test "D16 real native PTY lifecycle: open, input, resize, sequenced attach replay, cross-workspace isolation, state target, and process-group reap" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dterm-pty")?
+        defer tmp.close_quiet()
+
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dws_test_seed_db(db, ws1, .None, 30_000)?
+        // Seed a second task in ws2 to verify cross-workspace terminal isolation!
+        let primary_id = dws_primary_machine_id(db)
+        let ins_d2 = db.prepare(
+            "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+             VALUES ('dir-2', ?1, ?2, 0, 1000, 1000);",
+        )?
+        defer ins_d2.finalize_quiet()
+        ins_d2.bind_text(1, primary_id)?
+        ins_d2.bind_text(2, ws2)?
+        let _ = ins_d2.step()?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', 'dir-2', 1);")?
+        db.exec(
+            "INSERT INTO task (id, title, description, status, project_id, assignee_agent, workspace_mode, created_at, updated_at)
+             VALUES ('task-2', 'Other task', '', 'todo', 'proj-1', 'ag-1', 'local', 1000, 1000);",
+        )?
+        let ins_tw2 = db.prepare(
+            "INSERT INTO task_workspace (task_id, directory_id, position, path, branch)
+             VALUES ('task-2', 'dir-2', 0, ?1, NULL);",
+        )?
+        defer ins_tw2.finalize_quiet()
+        ins_tw2.bind_text(1, ws2)?
+        let _ = ins_tw2.step()?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1, 30_000)
+
+        // 1. Open terminal in task-1's validated workspace directory (ignores any raw cwd!)
+        let r_open = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":100,\"rows\":30}", caller, 30_001)
+        let .Some(.Ok { result_json: open_json, .. }) = r_open else {
+            fail ServerError.Assertion { detail: "terminalOpen failed" }
+        }
+        let odoc_b = dterm_str_bytes(open_json)
+        let odoc_cur = std.json.Cursor.new(odoc_b.view_of())
+        let odoc = match dterm_parse_json_doc(mut odoc_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let tid = acp_json_opt_str(odoc, "terminalId") ?? ""
+        assert !tid.is_empty()
+
+        // 2. Dynamic state target `taskWorkspace.terminals.<tid>` -> `status: { open: true, code: null }`
+        let state_target = "taskWorkspace.terminals.$tid"
+        let snap1 = domain_terminal_project_state(db, rt, state_target, false, 30_002)
+            ?? fail ServerError.Assertion { detail: "missing terminal state target" }
+        assert snap1.sections.len() == 1
+        assert snap1.sections[0].name == "status"
+        assert snap1.sections[0].json == "{\"open\":true,\"code\":null}"
+
+        // 3. Cross-workspace isolation: task-2 MUST NOT attach/input/resize/close task-1's terminal!
+        let r_cross = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-2\",\"terminalId\":\"$tid\"}", caller, 30_003)
+        assert r_cross is .Some(.Err { problem_code: .Some("no_terminal"), .. })
+
+        // 4. Resize via TIOCSWINSZ / SIGWINCH
+        let r_resize = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"cols\":120,\"rows\":40}", caller, 30_004)
+        let .Some(.Ok { result_json: rsz_json, .. }) = r_resize else {
+            fail ServerError.Assertion { detail: "terminalResize failed" }
+        }
+        assert rsz_json == "{\"ok\":true}"
+
+        // 5. Write command printing pwd and marker via 1 KiB non-blocking PTY slices
+        let r_in = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"data\":\"pwd && echo D16_MARKER_OK\\n\"}", caller, 30_005)
+        let .Some(.Ok { result_json: in_json, .. }) = r_in else {
+            fail ServerError.Assertion { detail: "terminalInput failed" }
+        }
+        assert in_json == "{\"ok\":true}"
+
+        // Poll & attach until marker appears in 64 KiB sequenced ring replay (event-driven deadline, no sleep)
+        let seen_marker = false
+        let last_end: u64 = 0
+        let deadline = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let _ = domain_terminal_poll(db, mut rt, 30_010)
+            let r_att = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\"}", caller, 30_011)
+            if r_att is .Some(.Ok { result_json: att_json, .. }) {
+                if dws_contains_substr(att_json, "D16_MARKER_OK") && dws_contains_substr(att_json, "ws1") {
+                    seen_marker = true
+                    let adoc_b = dterm_str_bytes(att_json)
+                    let adoc_cur = std.json.Cursor.new(adoc_b.view_of())
+                    if dterm_parse_json_doc(mut adoc_cur) is .Ok(adoc) {
+                        last_end = acp_json_opt_u64(adoc, "end") ?? 0u64
+                    }
+                    break
+                }
+            }
+        }
+        assert seen_marker
+        assert last_end > 0
+
+        // 6. Close terminal -> verified process-group reap + dynamic state target becomes None (target:missing)
+        let r_close = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalClose", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\"}", caller, 30_020)
+        let .Some(.Ok { result_json: cls_json, .. }) = r_close else {
+            fail ServerError.Assertion { detail: "terminalClose failed" }
+        }
+        assert cls_json == "{\"closed\":true}"
+        assert domain_terminal_project_state(db, rt, state_target, false, 30_021).is_none()
+        assert !rt.subs.has_active_ptys()
+
+        // 7. Natural exit (`exit 7`) updates `taskWorkspace.terminals.<tid>.status` to { open: false, code: 7 }
+        //    and terminalInput / terminalResize return { ok: false } on exited terminal!
+        let r_open2 = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\"}", caller, 30_030)
+        let .Some(.Ok { result_json: open2_json, .. }) = r_open2 else {
+            fail ServerError.Assertion { detail: "terminalOpen2 failed" }
+        }
+        let o2_b = dterm_str_bytes(open2_json)
+        let o2_cur = std.json.Cursor.new(o2_b.view_of())
+        let o2_doc = match dterm_parse_json_doc(mut o2_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let tid2 = acp_json_opt_str(o2_doc, "terminalId") ?? ""
+        assert !tid2.is_empty()
+        let _ = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\",\"data\":\"exit 7\\n\"}", caller, 30_031)
+
+        let exit_seen = false
+        let exit_deadline = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < exit_deadline {
+            let _ = domain_terminal_poll(db, mut rt, 30_032)
+            if domain_terminal_project_state(db, rt, "taskWorkspace.terminals.$tid2", false, 30_033) is .Some(snap_ex) {
+                if snap_ex.sections[0].json == "{\"open\":false,\"code\":7}" {
+                    exit_seen = true
+                    break
+                }
+            }
+        }
+        assert exit_seen
+        let r_in_closed = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\",\"data\":\"ls\\n\"}", caller, 30_034)
+        assert r_in_closed is .Some(.Ok { result_json: "{\"ok\":false}", .. })
+        let r_rsz_closed = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\",\"cols\":90,\"rows\":25}", caller, 30_035)
+        assert r_rsz_closed is .Some(.Ok { result_json: "{\"ok\":false}", .. })
+        let r_att_ex = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\"}", caller, 30_036)
+        let .Some(.Ok { result_json: att_ex_json, .. }) = r_att_ex else { fail ServerError.Assertion { detail: "attach exited failed" } }
+        assert dws_contains_substr(att_ex_json, "\"open\":false")
+        assert dws_contains_substr(att_ex_json, "\"code\":7")
+    }
+}
