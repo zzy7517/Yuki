@@ -8,9 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  antigravityTaskViews,
   scriptedRuntime,
-  vibeTaskViews,
   type Event,
   type RawEvent,
   type ScriptedTask,
@@ -317,52 +315,67 @@ describe("zero-OAR scriptedRuntime harness", () => {
     await session.dispose();
   });
 
-  it("maps Antigravity and Vibe ACP subagent tool updates without OAR", () => {
-    expect(
-      antigravityTaskViews({
-        sessionUpdate: "tool_call_update",
-        toolCallId: "c1",
-        name: "invoke_subagent",
-        status: "completed",
-        rawInput: { Role: "Auditor", TypeName: "research" },
-        rawOutput: { conversationId: "child-1" },
-      }),
-    ).toEqual([
-      {
-        kind: "task_started",
-        taskId: "child-1",
-        taskType: "agent",
-        toolCallId: "c1",
-        background: true,
-        nativeType: "research",
-        description: "Auditor",
-        childSessionId: "child-1",
-      },
-    ]);
-    expect(
-      vibeTaskViews({
-        sessionUpdate: "tool_call_update",
-        toolCallId: "s1",
-        status: "completed",
-        _meta: {
-          tool_name: "agents.spawn",
-          effect_kind: "subagent",
-          agent: "explore",
-          task: "Scan repo",
-          child_session_id: "vibe-child-1",
-        },
-      }),
-    ).toEqual([
-      {
-        kind: "task_started",
-        taskId: "s1",
-        taskType: "agent",
-        toolCallId: "s1",
-        background: true,
-        nativeType: "explore",
-        description: "Scan repo",
-        childSessionId: "vibe-child-1",
-      },
-    ]);
+  it.each(["shared", "isolated"] as const)(
+    "rejects %s placement for an in-process runtime",
+    async (placement) => {
+      const rt = scriptedRuntime({ turn: () => undefined }).withPlacement(
+        placement,
+      );
+      await expect(
+        rt.session(await rt.installation(), { cwd: tmpdir() }),
+      ).rejects.toMatchObject({
+        name: "UnsupportedOptionError",
+        option: "placement",
+      });
+    },
+  );
+
+  it.each(["retainedRecords", "retainedBytes"] as const)(
+    "requires a positive integer for %s",
+    async (option) => {
+      const rt = scriptedRuntime({ turn: () => undefined });
+      const install = await rt.installation();
+      for (const limit of [0, -1, 0.5, Infinity]) {
+        await expect(
+          rt.session(install, { cwd: tmpdir(), [option]: limit }),
+        ).rejects.toMatchObject({
+          name: "UnsupportedOptionError",
+          option,
+        });
+      }
+    },
+  );
+
+  it("only carries withdrawn inputs from this session once", async () => {
+    const rt = scriptedRuntime({ turn: () => undefined });
+    const session = await rt.session(await rt.installation(), {
+      cwd: tmpdir(),
+    });
+    const inputId = randomUUID();
+    const carry = async () => session.prompt("merged", { carries: [inputId] });
+    try {
+      expect(await carry()).toMatchObject({
+        kind: "rejected",
+        code: "unsupported",
+      });
+      await session.prompt("first");
+      await session.queue("follow-up", { inputId });
+      expect(await carry()).toMatchObject({
+        kind: "rejected",
+        code: "unsupported",
+      });
+      expect(await session.withdraw(inputId)).toMatchObject({
+        kind: "accepted",
+      });
+      await session.abort();
+      expect(await carry()).toMatchObject({ kind: "accepted" });
+      await session.abort();
+      expect(await carry()).toMatchObject({
+        kind: "rejected",
+        code: "unsupported",
+      });
+    } finally {
+      await session.dispose();
+    }
   });
 });

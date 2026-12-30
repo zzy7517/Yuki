@@ -1,6 +1,6 @@
 /*
  * Zero-OAR Yuki test harness: self-contained scripted runtime, structural
- * session/runtime contract types, and ACP subagent task view helpers.
+ * session/runtime contract types, and refusal fixtures.
  *
  * Keeps zero imports from `@botiverse/oar` and zero workspace imports so
  * `apps/host/test`, `apps/remote/test`, and `packages/runtimes/test` can all
@@ -1529,6 +1529,16 @@ export function scriptedRuntime(
       throw new UnsupportedOptionError("fork", SCRIPTED_FORK_REFUSAL);
     }
 
+    for (const key of ["retainedRecords", "retainedBytes"] as const) {
+      const limit = sessionOptions[key];
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
+        throw new UnsupportedOptionError(
+          key,
+          `${key} must be a positive integer, got ${String(limit)}`,
+        );
+      }
+    }
+
     const sessionId = sessionOptions.resume ?? randomUUID();
     const retainedLimit = sessionOptions.retainedRecords;
     const placement: SessionPlacement = context?.placement ?? "in_process";
@@ -1802,11 +1812,17 @@ export function scriptedRuntime(
         body: { type, native, events },
       }));
 
+    // Scripted queues never report adapter ownership. Only withdrawn inputs can be carried.
+    const withdrawn = new Set<string>();
+
     const control = async (
       body: RequestBody,
       decide: (issued: RequestRecord) => ResponseBody | Promise<ResponseBody>,
     ): Promise<ControlOutcome> => {
       const blocked = unreachable();
+      if ("inputId" in body) {
+        withdrawn.delete(body.inputId);
+      }
       const issued = recordRequest("toRuntime", body);
       const pre = blocked ?? unreachable() ?? emptyInputRefusal(body);
       let decided: ResponseBody = pre ?? { kind: "accepted" };
@@ -2129,12 +2145,24 @@ export function scriptedRuntime(
     ): Promise<ControlOutcome> => {
       const identified = identify(inputOptions);
       return control({ kind: "prompt", input, ...identified }, (request) => {
+        const carries = identified.carries ?? [];
+        const invalid = carries.find((inputId) => !withdrawn.has(inputId));
+        if (invalid !== undefined) {
+          return {
+            kind: "rejected",
+            code: "unsupported",
+            reason: `carries input ${invalid} is not a withdrawn or adapter-held input owned by this session and agent`,
+          };
+        }
         if (active !== null) {
           return { kind: "rejected", code: "busy", reason: "busy" };
         }
         const refused = inputImagesRefusal(capabilities, identified.images);
         if (refused !== null) {
           return refused;
+        }
+        for (const inputId of carries) {
+          withdrawn.delete(inputId);
         }
         runTurn(input, identified.images ?? [], request);
         return { kind: "accepted" };
@@ -2194,6 +2222,7 @@ export function scriptedRuntime(
         for (let idx = queued.length - 1; idx >= 0; idx -= 1) {
           if (queued[idx]?.inputId === inputId) {
             queued.splice(idx, 1);
+            withdrawn.add(inputId);
           }
         }
         return queued.length < before
@@ -2429,287 +2458,24 @@ export function scriptedRuntime(
       commands: unsupportedInventory,
       mcpServers: unsupportedInventory,
       tools: unsupportedInventory,
-      session: async (installation, sessionOptions, context) =>
-        start(
+      session: async (installation, sessionOptions, context) => {
+        if (requested !== "auto") {
+          throw new UnsupportedOptionError(
+            "placement",
+            "This runtime runs in the host process",
+          );
+        }
+        return start(
           installation,
           sessionOptions,
           context ?? { requested, placement: "in_process" },
-        ),
+        );
+      },
     };
     return rt;
   };
 
   return make("auto");
-}
-
-/* ---------------------------------------------------------------- ACP subagent view helpers */
-
-function cleanText(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() !== ""
-    ? value.trim()
-    : undefined;
-}
-
-function firstNonEmptyLine(value: unknown, maxChars = 120): string | undefined {
-  const clean = cleanText(value);
-  if (clean === undefined) {
-    return undefined;
-  }
-  const line =
-    clean
-      .split(/\r?\n/u)
-      .map((part) => part.trim())
-      .find((part) => part !== "") ?? clean;
-  return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
-}
-
-function extractTextParts(value: unknown): string[] {
-  if (typeof value === "string") {
-    const clean = value.trim();
-    return clean === "" ? [] : [clean];
-  }
-  const record = asRecord(value);
-  if (record !== null) {
-    if (typeof record.text === "string" && record.text.trim() !== "") {
-      return [record.text.trim()];
-    }
-    if (record.type === "content" && record.content !== undefined) {
-      return extractTextParts(record.content);
-    }
-    if (typeof record.output === "string" && record.output.trim() !== "") {
-      return [record.output.trim()];
-    }
-    return [];
-  }
-  if (Array.isArray(value)) {
-    const out: string[] = [];
-    for (const item of value) {
-      out.push(...extractTextParts(item));
-    }
-    return out;
-  }
-  return [];
-}
-
-function childIdFromRecord(
-  record: Record<string, unknown> | null,
-): string | undefined {
-  if (record === null) {
-    return undefined;
-  }
-  return (
-    cleanText(record.child_session_id) ??
-    cleanText(record.childSessionId) ??
-    cleanText(record.conversationId) ??
-    cleanText(record.conversation_id) ??
-    cleanText(record.sessionId) ??
-    cleanText(record.session_id)
-  );
-}
-
-function childIdFromText(raw: unknown): string | undefined {
-  const clean = cleanText(raw);
-  if (clean === undefined) {
-    return undefined;
-  }
-  const start = clean.indexOf("{");
-  const end = clean.lastIndexOf("}");
-  if (start !== -1 && end > start) {
-    try {
-      const parsed: unknown = JSON.parse(clean.slice(start, end + 1));
-      const id = childIdFromRecord(asRecord(parsed));
-      if (id !== undefined) {
-        return id;
-      }
-    } catch {
-      // Fall through to targeted key match when text wraps partial JSON.
-    }
-  }
-  const match =
-    /"(?:conversationId|conversation_id|childSessionId|child_session_id)"\s*:\s*"([^"\s]+)"/u.exec(
-      clean,
-    );
-  return match?.[1] !== undefined && match[1] !== ""
-    ? cleanText(match[1])
-    : undefined;
-}
-
-const META_KEY = "_meta";
-
-function extractChildSessionId(
-  update: Record<string, unknown>,
-): string | undefined {
-  const fromMeta = childIdFromRecord(asRecord(update[META_KEY]));
-  if (fromMeta !== undefined) {
-    return fromMeta;
-  }
-  const rawOutputRecord = asRecord(update.rawOutput);
-  const fromRawRecord = childIdFromRecord(rawOutputRecord);
-  if (fromRawRecord !== undefined) {
-    return fromRawRecord;
-  }
-  if (rawOutputRecord !== null && typeof rawOutputRecord.output === "string") {
-    const fromNested = childIdFromText(rawOutputRecord.output);
-    if (fromNested !== undefined) {
-      return fromNested;
-    }
-  }
-  for (const part of extractTextParts(update.rawOutput)) {
-    const id = childIdFromText(part);
-    if (id !== undefined) {
-      return id;
-    }
-  }
-  for (const part of extractTextParts(update.content)) {
-    const id = childIdFromText(part);
-    if (id !== undefined) {
-      return id;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Antigravity (`agy acp`) subagent tool_call/tool_call_update -> TaskEventBody[] mapper.
- */
-export function antigravityTaskViews(update: unknown): TaskEventBody[] {
-  const record = asRecord(update);
-  if (record === null) {
-    return [];
-  }
-  if (
-    record.sessionUpdate !== "tool_call" &&
-    record.sessionUpdate !== "tool_call_update"
-  ) {
-    return [];
-  }
-  if (record.status !== "completed") {
-    return [];
-  }
-  const meta = asRecord(record[META_KEY]);
-  const tool =
-    cleanText(record.name) ??
-    cleanText(record.toolName) ??
-    cleanText(meta?.tool_name);
-  if (tool === undefined) {
-    return [];
-  }
-  const input = asRecord(record.rawInput) ?? asRecord(record.args);
-  if (tool === "manage_subagents") {
-    const action = (
-      cleanText(input?.Action) ?? cleanText(input?.action)
-    )?.toLowerCase();
-    if (action !== "kill") {
-      return [];
-    }
-    const rawIds = input?.ConversationIds ?? input?.conversationIds;
-    if (!Array.isArray(rawIds)) {
-      return [];
-    }
-    const seen = new Set<string>();
-    const out: TaskEventBody[] = [];
-    for (const raw of rawIds) {
-      const id = cleanText(raw);
-      if (id === undefined || seen.has(id)) {
-        continue;
-      }
-      seen.add(id);
-      out.push({ kind: "task_ended", taskId: id, status: "stopped" });
-    }
-    return out;
-  }
-  if (tool !== "invoke_subagent") {
-    return [];
-  }
-  const toolCallId = cleanText(record.toolCallId);
-  if (toolCallId === undefined) {
-    return [];
-  }
-  const rawOutput = asRecord(record.rawOutput);
-  if (rawOutput?.isError === true) {
-    return [];
-  }
-  const role = cleanText(input?.Role) ?? cleanText(input?.role);
-  const nativeType =
-    cleanText(input?.TypeName) ??
-    cleanText(input?.typeName) ??
-    cleanText(input?.type);
-  const promptLine = firstNonEmptyLine(input?.Prompt ?? input?.prompt);
-  const description = role ?? promptLine ?? nativeType;
-  const rawModel = cleanText(input?.Model) ?? cleanText(input?.model);
-  const model =
-    rawModel === undefined || rawModel.toLowerCase() === "inherit"
-      ? undefined
-      : rawModel;
-  const childSessionId = extractChildSessionId(record);
-  const taskId = childSessionId ?? toolCallId;
-  return [
-    {
-      kind: "task_started",
-      taskId,
-      taskType: "agent",
-      toolCallId,
-      background: true,
-      ...(nativeType === undefined ? {} : { nativeType }),
-      ...(description === undefined ? {} : { description }),
-      ...(model === undefined ? {} : { model }),
-      ...(childSessionId === undefined ? {} : { childSessionId }),
-    },
-  ];
-}
-
-const VIBE_SPAWN_TOOLS = new Set(["agents.spawn", "subagent.spawn"]);
-
-/**
- * Mistral Vibe (`vibe-acp`) subagent tool_call/tool_call_update -> TaskEventBody[] mapper.
- */
-export function vibeTaskViews(update: unknown): TaskEventBody[] {
-  const record = asRecord(update);
-  if (record === null) {
-    return [];
-  }
-  if (
-    record.sessionUpdate !== "tool_call" &&
-    record.sessionUpdate !== "tool_call_update"
-  ) {
-    return [];
-  }
-  const meta = asRecord(record[META_KEY]);
-  if (meta === null) {
-    return [];
-  }
-  const tool = cleanText(meta.tool_name);
-  if (tool === undefined || !VIBE_SPAWN_TOOLS.has(tool)) {
-    return [];
-  }
-  if (meta.effect_kind !== "subagent") {
-    return [];
-  }
-  const taskId = cleanText(record.toolCallId);
-  if (taskId === undefined) {
-    return [];
-  }
-  const childSessionId = cleanText(meta.child_session_id);
-  const description = cleanText(meta.task);
-  const nativeType = cleanText(meta.agent);
-  if (record.status === "failed") {
-    return [{ kind: "task_ended", taskId, status: "failed" }];
-  }
-  if (record.status === "cancelled") {
-    return [{ kind: "task_ended", taskId, status: "stopped" }];
-  }
-  return [
-    {
-      kind: "task_started",
-      taskId,
-      taskType: "agent",
-      toolCallId: taskId,
-      background: true,
-      ...(nativeType === undefined ? {} : { nativeType }),
-      ...(description === undefined ? {} : { description }),
-      ...(childSessionId === undefined ? {} : { childSessionId }),
-    },
-  ];
 }
 
 /* ---------------------------------------------------------------- runtime refusal fixtures */
