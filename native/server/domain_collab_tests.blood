@@ -1486,10 +1486,10 @@ test "D13 sessions cold SQLite rehydration (all 13 sections), nativeChild (3 sec
         assert domain_sess_test_contains(bj, "\"status\":\"cached\"")
         assert domain_sess_test_contains(bj, "\"totalChars\":11")
 
-        // 6. `sessions.image`
+        // 6. `sessions.image` (M-052: raw content[index] -> [text, image] has image at index 1)
         let img = domain_sessions_dispatch(
             db, mut rt, "sessions", "image",
-            "{\"session\":\"sess-cold-1\",\"entryId\":\"e1\"}",
+            "{\"session\":\"sess-cold-1\",\"entryId\":\"e1\",\"index\":1}",
             caller, 2014i64,
         )
         let .Some(.Ok { result_json: ij, .. }) = img else { fail ServerError.Assertion { detail: "image failed" } }
@@ -1520,26 +1520,14 @@ test "D13 sessions cold SQLite rehydration (all 13 sections), nativeChild (3 sec
         let cg2 = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-cold-1\"}", caller, 2019i64)
         assert cg2 is .Some(.Ok { result_json: "{\"cleared\":false}", .. })
 
-        // 8. `sessions.stopTask`: mismatching taskId MUST be refused (`forbidden`) without cancelling `task-1`!
-        let st_bad = domain_sessions_dispatch(
-            db, mut rt, "sessions", "stopTask",
-            "{\"session\":\"sess-cold-1\",\"taskId\":\"unrelated-task\"}",
-            caller, 2019i64,
-        )
-        assert st_bad is .Some(.Err { problem_code: .Some("forbidden"), .. })
-
-        let st = domain_sessions_dispatch(
+        // 8. `sessions.stopTask` (M-050): cold session returns stopped=false without mutating board `task_run`.
+        let st_cold = domain_sessions_dispatch(
             db, mut rt, "sessions", "stopTask",
             "{\"session\":\"sess-cold-1\",\"taskId\":\"task-1\"}",
             caller, 2020i64,
         )
-        assert st is .Some(.Ok { result_json: "{\"stopped\":true}", .. })
-        let st2 = domain_sessions_dispatch(
-            db, mut rt, "sessions", "stopTask",
-            "{\"session\":\"sess-cold-1\",\"taskId\":\"task-1\"}",
-            caller, 2021i64,
-        )
-        assert st2 is .Some(.Ok { result_json: "{\"stopped\":false}", .. })
+        assert st_cold is .Some(.Ok { result_json: "{\"stopped\":false}", .. })
+        assert db.query_text("SELECT status FROM task_run WHERE id = 'tr-1';")? == "running"
 
         // 9. P2 regression tests:
         //    - `context.observedAt` revision stability when `context_observed_at IS NULL`

@@ -1,14 +1,160 @@
 namespace yuki_server
 
 // ============================================================================
-// D13 Sessions Op Handlers (`native/server/domain_sessions_ops.blood` · Tier L3)
+// D13 Sessions Core Op Handlers (`native/server/domain_sessions_ops.blood` · Tier L3)
 //
-// Canonical P0 (7) + Wave 12 P1 (4) Wire op handlers for `domain_sessions.blood`.
+// Owns:
+//   - `domain_sess_send_remote_or_broker_control` (shared live Broker/Remote RPC helper)
+//   - `sessions.resync` (M-052: force-push unchanged section hashes onto rt.wire)
+//   - `sessions.nativeChildDetail` (M-011: live native child overlay + cold SQLite fallback)
+//   - `sessions.breakdown` (M-052: full context_sources_json + baseline + live includeRuntime)
+//   - `sessions.stopTask` (M-050: live subagent stop without aborting parent turn / task_run)
+//   - `sessions.image` (M-052: raw content[index] indexing)
+//   - `sessions.setGoal` / `sessions.clearGoal` (M-051: 0085 session_goal + live control)
+//   - `sessions.history` (M-049: cursor-paginated transcript)
+//   - `sessions.resources` + `domain_sess_lookup_owner` (M-049: live PID/CPU/RSS + owner join)
+//   - `sessions.nativeFile` (M-049: live broker/remote/disk native CLI JSONL probe)
 // ============================================================================
 
+priv const DOMAIN_SESS_MAX_DETAIL_ITEMS: u64 = 32
+priv const DOMAIN_SESS_MAX_ITEM_NAME_CHARS: u64 = 200
+
 // ============================================================================
-// Canonical P0 Op Handlers (7/15)
+// Shared Live Broker / Remote Control RPC Helper
 // ============================================================================
+
+/// Sends a `session.control` RPC to a `.Broker` or `.Remote` backend, returning `.None` for `.Local`/`.Closed`.
+priv fn domain_sess_send_broker_or_remote_control(
+    mut rt: HostRuntimeState,
+    idx: u64,
+    sid: str,
+    op: str,
+    args_json: str,
+    timeout_ms: u64,
+) -> Option<Result<str, str>> needs { std.sys.Process, std.sys.Clock } {
+    let eff_args = if args_json.is_empty() { "{}" } else { args_json }
+    let b = std.mem.replace(mut rt.sessions[idx].backend, .Closed)
+    match move b {
+        .Closed => .None,
+        .Local { client } => {
+            api_restore_backend(mut rt.sessions[idx], .Local { client: move client })
+            .None
+        },
+        .Broker { conn, gen_fp, native_id, capabilities } => {
+            let side: Vec<DriverEvent> = []
+            let res = host_broker_session_control(mut conn, HostBrokerControlReq {
+                native_id: native_id.clone(), host_id: sid.clone(), op: op.clone(), args_json: eff_args.clone(),
+            }, timeout_ms, mut side)
+            for ev in move side { conn.pending_events.push(move ev) }
+            api_restore_backend(mut rt.sessions[idx], .Broker { conn: move conn, gen_fp, native_id, capabilities })
+            .Some(res)
+        },
+        .Remote { bridge } => {
+            let pw = std.json.Writer.with_capacity(128 + eff_args.len())
+            pw.begin_object()
+            pw.field_str("sessionId", bridge.remote_native_id)
+            pw.field_str("op", op)
+            pw.field_raw("args", eff_args) ?? pw.field_raw("args", "{}") ?? ()
+            pw.end_object()
+            let side: Vec<DriverEvent> = []
+            let res: Result<str, str> = match api_remote_rpc_call(mut bridge, "session.control", pw.finish(), sid, timeout_ms, mut side) {
+                .Ok(r) => .Ok(r),
+                .Err((_, msg, _)) => .Err(msg),
+            }
+            api_remote_stash_events(mut bridge, move side)
+            api_restore_backend(mut rt.sessions[idx], .Remote { bridge: move bridge })
+            .Some(res)
+        },
+    }
+}
+
+/// Sends a session-scoped Broker/Remote RPC (`session.contextBreakdown`, `machine.resources`, `session.nativeUsage`).
+priv fn domain_sess_send_broker_or_remote_rpc(
+    mut rt: HostRuntimeState,
+    idx: u64,
+    sid: str,
+    method: str,
+    with_session_id: bool,
+    timeout_ms: u64,
+) -> Option<Result<str, str>> needs { std.sys.Process, std.sys.Clock } {
+    let b = std.mem.replace(mut rt.sessions[idx].backend, .Closed)
+    match move b {
+        .Closed => .None,
+        .Local { client } => {
+            api_restore_backend(mut rt.sessions[idx], .Local { client: move client })
+            .None
+        },
+        .Broker { conn, gen_fp, native_id, capabilities } => {
+            let params = if with_session_id {
+                let w = std.json.Writer.with_capacity(96)
+                w.begin_object()
+                w.field_str("sessionId", native_id)
+                w.end_object()
+                w.finish()
+            } else { "{}" }
+            let side: Vec<DriverEvent> = []
+            let res: Result<str, str> = match host_broker_rpc_call(mut conn, method, params, sid, timeout_ms, mut side) {
+                .Ok(r) => .Ok(r),
+                .Err((_, msg)) => .Err(msg),
+            }
+            for ev in move side { conn.pending_events.push(move ev) }
+            api_restore_backend(mut rt.sessions[idx], .Broker { conn: move conn, gen_fp, native_id, capabilities })
+            .Some(res)
+        },
+        .Remote { bridge } => {
+            let params = if with_session_id {
+                let w = std.json.Writer.with_capacity(96)
+                w.begin_object()
+                w.field_str("sessionId", bridge.remote_native_id)
+                w.end_object()
+                w.finish()
+            } else { "{}" }
+            let side: Vec<DriverEvent> = []
+            let res: Result<str, str> = match api_remote_rpc_call(mut bridge, method, params, sid, timeout_ms, mut side) {
+                .Ok(r) => .Ok(r),
+                .Err((_, msg, _)) => .Err(msg),
+            }
+            api_remote_stash_events(mut bridge, move side)
+            api_restore_backend(mut rt.sessions[idx], .Remote { bridge: move bridge })
+            .Some(res)
+        },
+    }
+}
+
+// ============================================================================
+// `sessions.resync` (M-052: force-push unchanged hashes)
+// ============================================================================
+
+priv fn domain_sess_force_push_snapshot(
+    mut rt: HostRuntimeState,
+    target: str,
+    snap: WireTargetSnapshot,
+    now_ms: i64,
+) -> u64 {
+    let pushed: u64 = 0u64
+    let now_ns = if now_ms > 0i64 { now_ms.to_u64() * 1_000_000u64 } else { 0u64 }
+    let ids = rt.wire.conns.keys()
+    ws_sort_u64(mut ids)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if !rt.wire.conn_is_subscribed(cid, target) { continue }
+        // Clear `has_baseline` (preserving monotonic `version`) so `wire_compute_pending_diff`
+        // force-pushes a fresh full `snapshot` frame even when all 13 section hashes are unchanged.
+        if rt.wire.conns.remove(cid) is .Some(conn) {
+            if conn.subs.remove(target) is .Some(sub) {
+                sub.has_baseline = false
+                sub.revisions = Map.new()
+                sub.next_allowed_ns = 0u64
+                conn.subs.insert(target.clone(), move sub)
+            }
+            rt.wire.conns.insert(cid, move conn)
+        }
+        if rt.wire.on_conn_target_dirty(cid, target, .Some(snap.clone_snap()), true, now_ns) is .Enqueued { bytes } {
+            if bytes > 0u64 { pushed += 1u64 }
+        }
+    }
+    pushed
+}
 
 priv fn domain_sess_handle_resync(
     db: SqliteDb,
@@ -20,94 +166,63 @@ priv fn domain_sess_handle_resync(
     if sid.is_empty() {
         return .Err { message: "sessions.resync requires session", problem_code: .Some("invalid_args") }
     }
-    // Resync projects committed state. Only the execution owner can advance
-    // the dispatch ledger after draining events from the original endpoint.
     if acp_json_opt_field(doc, "dispatchQuery").is_some() || acp_json_opt_field(doc, "connGen").is_some() {
         return .Err { message: "resync only accepts a session id", problem_code: .Some("invalid_args") }
+    }
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(rec) = rec_opt else {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    if rec.retired {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
     let snap_opt = match try domain_sess_project_session(db, rt, sid, now_ms) {
         .Ok(s) => s,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if snap_opt.is_none() {
+    let .Some(snap) = snap_opt else {
         return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
+    let target = "sessions.$sid"
+    let _ = domain_sess_force_push_snapshot(mut rt, target, snap, now_ms)
     let w = std.json.Writer.with_capacity(64 + sid.len())
     w.begin_object()
     w.field_str("session", sid)
     w.end_object()
     let result_json = w.finish()
-    let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent {
-            target: "sessions.$sid",
-            name: "state:resync",
-            data_json: result_json.clone(),
-            at_ms: now_ms,
-        },
-    ]
-    .Ok { result_json, events: move evs }
+    .Ok {
+        result_json: result_json.clone(),
+        events: [HostWireOutboundEvent { target, name: "state:resync", data_json: result_json, at_ms: now_ms }],
+    }
 }
+
+// ============================================================================
+// `sessions.nativeChildDetail` (M-011: live + cold fallback)
+// ============================================================================
 
 priv fn domain_sess_filter_steps_after_seq(steps_json: str, after_seq_opt: Option<i64>) -> str {
     let .Some(after_seq) = after_seq_opt else {
         return if steps_json.is_empty() { "[]" } else { steps_json.clone() }
     }
-    // Extract raw JSON elements from top-level array whose `"seq"` > `after_seq`.
     let b = host_str_bytes(steps_json)
     let cur = std.json.Cursor.new(b.view_of())
-    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return "[]" }
-    let .Some(arr) = doc_opt else { return "[]" }
-    if acp_json_kind_or_null(arr) != .Array {
-        return "[]"
-    }
-    // Collect matching elements by scanning raw JSON object boundaries inside `[...]`.
+    let .Ok(.Some(arr)) = (try cur.next_doc()) else { return "[]" }
+    if acp_json_kind_or_null(arr) != .Array { return "[]" }
     let out = std.bytes.Bytes.with_capacity(steps_json.len())
     out.push_byte('[')
-    let n = steps_json.len()
-    let pos: u64 = 0
-    while pos < n && steps_json.byte(pos) != '[' { pos += 1 }
-    if pos < n { pos += 1 }
-    let kept: u64 = 0
-    while pos < n {
-        while pos < n && (steps_json.byte(pos) == ' ' || steps_json.byte(pos) == '\t' || steps_json.byte(pos) == '\n' || steps_json.byte(pos) == '\r' || steps_json.byte(pos) == ',') {
-            pos += 1
-        }
-        if pos >= n || steps_json.byte(pos) == ']' { break }
-        if steps_json.byte(pos) != '{' { break }
-        let elem_start = pos
-        let depth: i32 = 0
-        let in_str = false
-        let esc = false
-        while pos < n {
-            let ch = steps_json.byte(pos)
-            if in_str {
-                if esc { esc = false }
-                else if ch == '\\' { esc = true }
-                else if ch == '"' { in_str = false }
-            } else {
-                if ch == '"' { in_str = true }
-                else if ch == '{' { depth += 1 }
-                else if ch == '}' {
-                    depth -= 1
-                    if depth == 0 {
-                        pos += 1
-                        break
-                    }
-                }
+    let it = arr
+    let kept: u64 = 0u64
+    while acp_json_next_elem(mut it) is .Some(el) {
+        if (acp_json_opt_i64(el, "seq") ?? 0i64) > after_seq {
+            let raw = ext_raw(el)
+            if !raw.is_empty() {
+                if kept > 0u64 { out.push_byte(',') }
+                out.push_str(raw)
+                kept += 1u64
             }
-            pos += 1
-        }
-        let elem_str = host_str_slice(steps_json, elem_start, pos)
-        let eb = host_str_bytes(elem_str)
-        let ec = std.json.Cursor.new(eb.view_of())
-        let step_seq: i64 = match try ec.next_doc() {
-            .Ok(.Some(ed)) => acp_json_opt_i64(ed, "seq") ?? 0i64,
-            _ => 0i64,
-        }
-        if step_seq > after_seq {
-            if kept > 0 { out.push_byte(',') }
-            out.push_str(elem_str)
-            kept += 1
         }
     }
     out.push_byte(']')
@@ -116,15 +231,13 @@ priv fn domain_sess_filter_steps_after_seq(steps_json: str, after_seq_opt: Optio
 
 priv fn domain_sess_handle_native_child_detail(
     db: SqliteDb,
+    rt: HostRuntimeState,
     doc: std.json.Cursor,
 ) -> HostApiCallResult needs { SqliteFfi } {
     let sid = acp_json_opt_str(doc, "session") ?? ""
     let ckey = acp_json_opt_str(doc, "childKey") ?? ""
     if sid.is_empty() || ckey.is_empty() {
-        return .Err {
-            message: "sessions.nativeChildDetail requires session and childKey",
-            problem_code: .Some("invalid_args"),
-        }
+        return .Err { message: "sessions.nativeChildDetail requires session and childKey", problem_code: .Some("invalid_args") }
     }
     let rec_opt = match try domain_sess_load_record(db, sid) {
         .Ok(r) => r,
@@ -137,45 +250,67 @@ priv fn domain_sess_handle_native_child_detail(
         return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
     if acp_json_opt_str(doc, "taskId") is .Some(want_tid) {
-        let matches = match rec.task_id {
-            .Some(actual) => actual == want_tid,
-            .None => false,
-        }
-        if !matches {
-            return .Err {
-                message: "Session does not belong to this task",
-                problem_code: .Some("forbidden"),
-            }
+        if rec.task_id != .Some(want_tid) {
+            return .Err { message: "Session does not belong to this task", problem_code: .Some("forbidden") }
         }
     }
     if acp_json_opt_str(doc, "conversationId") is .Some(want_cid) {
-        let direct_match = match rec.conversation_id {
-            .Some(actual) => actual == want_cid,
-            .None => false,
+        let owns = rec.conversation_id == .Some(want_cid.clone()) || match try {
+            let ps = db.prepare("SELECT 1 FROM participant WHERE conversation_id = ?1 AND session_id = ?2 LIMIT 1;")?
+            defer ps.finalize_quiet()
+            ps.bind_text(1, want_cid)?
+            ps.bind_text(2, sid)?
+            ps.step()? is .Row
+        } {
+            .Ok(v) => v,
+            .Err(_) => false,
         }
-        let participant_match = if direct_match {
-            true
-        } else {
-            match try {
-                let ps = db.prepare(
-                    "SELECT 1 FROM participant WHERE conversation_id = ?1 AND session_id = ?2 LIMIT 1;",
-                )?
-                defer ps.finalize_quiet()
-                ps.bind_text(1, want_cid)?
-                ps.bind_text(2, sid)?
-                ps.step()? is .Row
-            } {
-                .Ok(v) => v,
-                .Err(_) => false,
-            }
-        }
-        if !participant_match {
-            return .Err {
-                message: "Session does not belong to this conversation",
-                problem_code: .Some("forbidden"),
-            }
+        if !owns {
+            return .Err { message: "Session does not belong to this conversation", problem_code: .Some("forbidden") }
         }
     }
+    let after_seq = acp_json_opt_i64(doc, "afterSeq")
+    let stream_target = "sessions.$sid.nativeChild.$ckey"
+
+    if domain_sess_find_live(rt, sid) is .Some(idx) {
+        let after_u64: Option<u64> = match after_seq { .Some(v) if v >= 0i64 => .Some(v.to_u64()), _ => .None }
+        if rt.sessions[idx].engine.children.snapshot_detail(sid, ckey, after_u64, true) is .Some(detail) {
+            let steps_json = domain_sess_encode_child_steps_array(detail.steps.view_of())
+            let rw = std.json.Writer.with_capacity(64)
+            rw.begin_array()
+            for r in detail.view.truncation_reasons {
+                rw.str(match r {
+                    .StepLimit => "step_limit",
+                    .SizeLimit => "size_limit",
+                    .PrefixEvicted => "prefix_evicted",
+                    .SessionGap => "session_gap",
+                })
+            }
+            rw.end_array()
+            let reasons = rw.finish()
+            let truncated = detail.view.truncated || !detail.view.truncation_reasons.is_empty()
+            let out = std.bytes.Bytes.with_capacity(512 + steps_json.len())
+            out.push_str("{\"sessionId\":")
+            out.push_str(std.json.encode<str>(sid))
+            out.push_str(",\"childKey\":")
+            out.push_str(std.json.encode<str>(ckey))
+            out.push_str(",\"child\":")
+            out.push_str(domain_sess_encode_live_native_child_view(detail.view))
+            out.push_str(",\"seq\":")
+            out.push_u64(detail.seq)
+            out.push_str(",\"live\":true,\"truncated\":")
+            out.push_str(if truncated { "true" } else { "false" })
+            out.push_str(",\"truncationReasons\":")
+            out.push_str(reasons)
+            out.push_str(",\"steps\":")
+            out.push_str(steps_json)
+            out.push_str(",\"streamTarget\":")
+            out.push_str(std.json.encode<str>(stream_target))
+            out.push_byte('}')
+            return .Ok { result_json: out.into_str_lossy(), events: [] }
+        }
+    }
+
     let child_opt = match try domain_sess_load_one_native_child(db, sid, ckey) {
         .Ok(c) => c,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -183,12 +318,9 @@ priv fn domain_sess_handle_native_child_detail(
     let .Some(child) = child_opt else {
         return .Err { message: "Native subagent not found", problem_code: .Some("not_found") }
     }
-    let after_seq = acp_json_opt_i64(doc, "afterSeq")
     let steps_json = domain_sess_filter_steps_after_seq(child.steps_json, after_seq)
-    let stream_target = "sessions.$sid.nativeChild.$ckey"
     let reasons = if child.truncation_reasons_json.is_empty() { "[]" } else { child.truncation_reasons_json }
     let truncated = child.truncated || reasons != "[]"
-
     let out = std.bytes.Bytes.with_capacity(512 + steps_json.len())
     out.push_str("{\"sessionId\":")
     out.push_str(std.json.encode<str>(sid))
@@ -210,11 +342,247 @@ priv fn domain_sess_handle_native_child_detail(
     .Ok { result_json: out.into_str_lossy(), events: [] }
 }
 
+// ============================================================================
+// `sessions.breakdown` (M-052: Full context_sources_json + baseline + live)
+// ============================================================================
+
+priv fn domain_sess_clip_item_name(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() <= DOMAIN_SESS_MAX_ITEM_NAME_CHARS { return t.clone() }
+    let prefix = host_str_slice(t, 0u64, DOMAIN_SESS_MAX_ITEM_NAME_CHARS - 1u64)
+    "$prefix..."
+}
+
+priv fn domain_sess_sanitize_name_array(arr_cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    if acp_json_kind_or_null(arr_cur) != .Array { return out }
+    let seen: Set<str> = Set.new()
+    let it = arr_cur
+    while acp_json_next_elem(mut it) is .Some(el) {
+        if out.len() >= DOMAIN_SESS_MAX_DETAIL_ITEMS { break }
+        if (try el.as_str()) is .Ok(raw) {
+            let clean = domain_sess_clip_item_name(raw)
+            if !clean.is_empty() && !seen.contains(clean) {
+                seen.insert(clean.clone())
+                out.push(clean)
+            }
+        }
+    }
+    out
+}
+
+priv fn domain_sess_push_chars_source(
+    mut buf: std.bytes.Bytes,
+    mut src_count: u64,
+    mut total_chars: i64,
+    kind: str,
+    status: str,
+    chars: i64,
+    count_opt: Option<i64>,
+    mode_opt: Option<str>,
+    adhd_style: bool,
+) {
+    if chars <= 0i64 { return }
+    total_chars += chars
+    if src_count > 0u64 { buf.push_byte(',') }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("kind", kind)
+    w.field_str("status", status)
+    w.field_i64("chars", chars)
+    if count_opt is .Some(c) { w.field_i64("count", c) }
+    if mode_opt is .Some(m) && !m.is_empty() { w.field_str("mode", m) }
+    if adhd_style {
+        w.key("items")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("name", "Reply style (ADHD)")
+        w.end_object()
+        w.end_array()
+    }
+    w.end_object()
+    buf.push_str(w.finish())
+    src_count += 1u64
+}
+
+priv fn domain_sess_push_named_source(
+    mut buf: std.bytes.Bytes,
+    mut src_count: u64,
+    kind: str,
+    status: str,
+    names: [str],
+    mode_opt: Option<str>,
+) {
+    if names.is_empty() && mode_opt.is_none() { return }
+    if src_count > 0u64 { buf.push_byte(',') }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("kind", kind)
+    w.field_str("status", status)
+    if !names.is_empty() {
+        w.field_u64("count", names.len())
+        w.key("items")
+        w.begin_array()
+        for i in 0..names.len() {
+            w.begin_object()
+            w.field_str("name", names[i])
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if mode_opt is .Some(m) && !m.is_empty() { w.field_str("mode", m) }
+    w.end_object()
+    buf.push_str(w.finish())
+    src_count += 1u64
+}
+
+priv fn domain_sess_is_valid_breakdown_kind(k: str) -> bool {
+    k == "used" || k == "deferred" || k == "reserved" || k == "free" || k == "unknown"
+}
+
+/// Validates a `ContextBreakdown` JSON payload per `context-sources.ts` `isValidContextBreakdown`.
+priv fn domain_sess_is_valid_breakdown_json(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    let b = host_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return false }
+    if acp_json_kind_or_null(doc) != .Object { return false }
+    let .Some(tokens) = acp_json_opt_i64(doc, "tokens") else { return false }
+    let .Some(cw) = acp_json_opt_i64(doc, "contextWindow") else { return false }
+    if tokens < 0i64 || cw <= 0i64 { return false }
+    let .Some(cats) = acp_json_opt_field(doc, "categories") else { return false }
+    if acp_json_kind_or_null(cats) != .Array { return false }
+    let it = cats
+    while acp_json_next_elem(mut it) is .Some(entry) {
+        if acp_json_kind_or_null(entry) != .Object { return false }
+        let .Some(nm) = acp_json_opt_str(entry, "name") else { return false }
+        let .Some(tk) = acp_json_opt_i64(entry, "tokens") else { return false }
+        let .Some(kd) = acp_json_opt_str(entry, "kind") else { return false }
+        if nm.is_empty() || tk < 0i64 || !domain_sess_is_valid_breakdown_kind(kd) { return false }
+        if acp_json_opt_field(entry, "items") is .Some(items) {
+            if acp_json_kind_or_null(items) != .Array { return false }
+            let iit = items
+            while acp_json_next_elem(mut iit) is .Some(sub) {
+                if acp_json_kind_or_null(sub) != .Object { return false }
+                let .Some(sn) = acp_json_opt_str(sub, "name") else { return false }
+                let .Some(st) = acp_json_opt_i64(sub, "tokens") else { return false }
+                if sn.is_empty() || st < 0i64 { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Persists merged `launch` and/or `lastTurn` snapshots into `session.context_sources_json`.
+pub fn domain_sess_save_context_sources(
+    db: SqliteDb,
+    session_id: str,
+    launch_json_opt: Option<str>,
+    turn_json_opt: Option<str>,
+) -> bool needs { SqliteFfi } {
+    let existing = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT context_sources_json FROM session WHERE id = ?1 LIMIT 1;",
+        session_id,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let prev_launch: Option<str> = .None
+    let prev_turn: Option<str> = .None
+    if existing is .Some(raw) && !raw.trim().is_empty() {
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(v) && v.is_object() {
+            if v.get_view("launch") is .Some(lv) { prev_launch = .Some(lv.to_owned().encode()) }
+            if v.get_view("lastTurn") is .Some(tv) { prev_turn = .Some(tv.to_owned().encode()) }
+        }
+    }
+    let eff_launch: Option<str> = match launch_json_opt { .Some(s) if !s.trim().is_empty() => .Some(s.clone()), _ => prev_launch }
+    let eff_turn: Option<str> = match turn_json_opt { .Some(s) if !s.trim().is_empty() => .Some(s.clone()), _ => prev_turn }
+    if eff_launch.is_none() && eff_turn.is_none() { return false }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if eff_launch is .Some(lj) { w.field_raw("launch", lj) ?? () }
+    if eff_turn is .Some(tj) { w.field_raw("lastTurn", tj) ?? () }
+    w.end_object()
+    let merged = w.finish()
+    match try {
+        let s = db.prepare("UPDATE session SET context_sources_json = ?1 WHERE id = ?2;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, merged)?
+        s.bind_text(2, session_id)?
+        let _ = s.step()?
+        db.query_i64("SELECT changes();")? > 0i64
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn domain_sess_synth_breakdown(used: i64, win: i64) -> str {
+    let free_toks = if win > used { win - used } else { 0i64 }
+    let bw = std.json.Writer.with_capacity(256)
+    bw.begin_object()
+    bw.field_i64("tokens", used)
+    bw.field_i64("contextWindow", win)
+    bw.key("categories")
+    bw.begin_array()
+    bw.begin_object()
+    bw.field_str("name", "Context used")
+    bw.field_str("kind", "used")
+    bw.field_i64("tokens", used)
+    bw.end_object()
+    bw.begin_object()
+    bw.field_str("name", "Free space")
+    bw.field_str("kind", "free")
+    bw.field_i64("tokens", free_toks)
+    bw.end_object()
+    bw.end_array()
+    bw.end_object()
+    bw.finish()
+}
+
+priv fn domain_sess_query_live_breakdown(
+    mut rt: HostRuntimeState,
+    idx: u64,
+    sid: str,
+) -> Result<Option<str>, str> needs { std.sys.Process, std.sys.Clock } {
+    let sess_used = rt.sessions[idx].engine.context.reading.used
+    let sess_win = rt.sessions[idx].engine.context.reading.window
+    if domain_sess_send_broker_or_remote_rpc(mut rt, idx, sid, "session.contextBreakdown", true, 5_000u64) is .Some(rpc_res) {
+        return match rpc_res {
+            .Err(msg) => .Err(msg),
+            .Ok(raw) => {
+                let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+                let .Some(doc) = parsed else { return .Ok(.None) }
+                let inner = match doc.get_view("breakdown") {
+                    .Some(bv) if bv.is_object() => bv.to_owned(),
+                    _ => doc,
+                }
+                let enc = inner.encode()
+                if domain_sess_is_valid_breakdown_json(enc) { return .Ok(.Some(enc)) }
+                let b = host_str_bytes(enc)
+                let cur = std.json.Cursor.new(b.view_of())
+                let .Ok(.Some(ic)) = (try cur.next_doc()) else { return .Ok(.None) }
+                let u = acp_json_opt_i64(ic, "used") ?? sess_used ?? -1i64
+                let w = acp_json_opt_i64(ic, "window") ?? sess_win ?? 0i64
+                if u >= 0i64 && w > 0i64 { .Ok(.Some(domain_sess_synth_breakdown(u, w))) } else { .Ok(.None) }
+            },
+        }
+    }
+    match (sess_used, sess_win) {
+        (.Some(u), .Some(w)) if u >= 0i64 && w > 0i64 => .Ok(.Some(domain_sess_synth_breakdown(u, w))),
+        _ => .Ok(.None),
+    }
+}
+
 priv fn domain_sess_handle_breakdown(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let sid = acp_json_opt_str(doc, "session") ?? ""
     if sid.is_empty() {
         return .Err { message: "sessions.breakdown requires session", problem_code: .Some("invalid_args") }
@@ -226,124 +594,212 @@ priv fn domain_sess_handle_breakdown(
     let .Some(rec) = rec_opt else {
         return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
-    let instr_chars: i64 = match try host_sql_query_opt_i64_1(
-        db,
-        "SELECT LENGTH(instructions) FROM agent WHERE id = ?1 LIMIT 1;",
-        rec.agent_id,
-    ) {
-        .Ok(.Some(n)) => n,
-        _ => 0i64,
-    }
+    let include_runtime = acp_json_opt_bool(doc, "includeRuntime") ?? true
 
-    // Parse persisted `context_sources_json` (`StoredSessionContextSources`) when available.
     let basis = "configured"
-    let obs_at = now_ms
-    let total_chars = instr_chars
+    let obs_at: i64 = 0i64
+    let eff_runtime = rec.runtime.clone()
+    let total_chars: i64 = 0i64
     let launch_supports_bd: Option<bool> = .None
-    let sources_buf = std.bytes.Bytes.with_capacity(256)
+    let sources_buf = std.bytes.Bytes.with_capacity(512)
     sources_buf.push_byte('[')
-    let src_count: u64 = 0
+    let src_count: u64 = 0u64
+    let has_launch = false
 
-    let used_persisted = false
-    if rec.context_sources_json is .Some(raw_cs) && !raw_cs.is_empty() {
+    if rec.context_sources_json is .Some(raw_cs) && !raw_cs.trim().is_empty() {
         let cs_bytes = host_str_bytes(raw_cs)
         let cs_cur = std.json.Cursor.new(cs_bytes.view_of())
-        if (try cs_cur.next_doc()) is .Ok(.Some(cs_doc)) {
-            if acp_json_opt_field(cs_doc, "launch") is .Some(launch) {
-                used_persisted = true
+        if (try cs_cur.next_doc()) is .Ok(.Some(cs_doc)) && acp_json_kind_or_null(cs_doc) == .Object {
+            if acp_json_opt_field(cs_doc, "launch") is .Some(launch) && acp_json_kind_or_null(launch) == .Object {
+                has_launch = true
                 basis = "observed"
-                obs_at = acp_json_opt_i64(launch, "observedAt") ?? now_ms
+                let l_obs = acp_json_opt_i64(launch, "observedAt") ?? 0i64
+                if l_obs > obs_at { obs_at = l_obs }
+                if acp_json_opt_str(launch, "runtime") is .Some(lr) && !lr.is_empty() { eff_runtime = lr }
                 launch_supports_bd = acp_json_opt_bool(launch, "supportsBreakdown")
-                let li_chars = acp_json_opt_i64(launch, "instructionsChars") ?? 0i64
-                total_chars = li_chars
-                if li_chars > 0i64 {
-                    sources_buf.push_str("{\"kind\":\"instructions\",\"status\":\"injected\",\"chars\":")
-                    sources_buf.push_i64(li_chars)
-                    sources_buf.push_byte('}')
-                    src_count += 1
+
+                let i_chars: i64 = 0i64
+                let i_mode: Option<str> = .None
+                let i_style = false
+                if acp_json_opt_field(launch, "instructions") is .Some(ic) && acp_json_kind_or_null(ic) == .Object {
+                    i_chars = acp_json_opt_i64(ic, "chars") ?? 0i64
+                    i_mode = acp_json_opt_str(ic, "mode")
+                    i_style = acp_json_opt_bool(ic, "hasProjectStyle") == .Some(true)
+                } else {
+                    i_chars = acp_json_opt_i64(launch, "instructionsChars") ?? 0i64
                 }
-                if acp_json_opt_field(launch, "mcpServers") is .Some(mcps) && acp_json_kind_or_null(mcps) == .Array {
-                    let it = mcps
-                    let n_mcp: i64 = 0
-                    while acp_json_next_elem(mut it) is .Some(_) { n_mcp += 1i64 }
-                    if n_mcp > 0i64 {
-                        if src_count > 0 { sources_buf.push_byte(',') }
-                        sources_buf.push_str("{\"kind\":\"mcp_servers\",\"status\":\"injected\",\"count\":")
-                        sources_buf.push_i64(n_mcp)
-                        sources_buf.push_byte('}')
-                        src_count += 1
-                    }
+                domain_sess_push_chars_source(mut sources_buf, mut src_count, mut total_chars, "instructions", "injected", i_chars, .None, i_mode, i_style)
+
+                if acp_json_opt_field(launch, "rustAcceleration") is .Some(rc) && acp_json_kind_or_null(rc) == .Object {
+                    domain_sess_push_chars_source(mut sources_buf, mut src_count, mut total_chars, "rust_acceleration", "injected", acp_json_opt_i64(rc, "chars") ?? 0i64, .None, .None, false)
                 }
-                if acp_json_opt_field(launch, "additionalDirectories") is .Some(dirs) && acp_json_kind_or_null(dirs) == .Array {
-                    let it = dirs
-                    let n_dir: i64 = 0
-                    while acp_json_next_elem(mut it) is .Some(_) { n_dir += 1i64 }
-                    if n_dir > 0i64 {
-                        if src_count > 0 { sources_buf.push_byte(',') }
-                        sources_buf.push_str("{\"kind\":\"additional_directories\",\"status\":\"injected\",\"count\":")
-                        sources_buf.push_i64(n_dir)
-                        sources_buf.push_byte('}')
-                        src_count += 1
+                if acp_json_opt_field(launch, "mcpServers") is .Some(mcps) {
+                    let names = domain_sess_sanitize_name_array(mcps)
+                    domain_sess_push_named_source(mut sources_buf, mut src_count, "mcp_servers", "injected", names.view_of(), .None)
+                }
+                if acp_json_opt_field(launch, "additionalDirectories") is .Some(dirs) {
+                    let names = domain_sess_sanitize_name_array(dirs)
+                    domain_sess_push_named_source(mut sources_buf, mut src_count, "additional_directories", "injected", names.view_of(), .None)
+                }
+                let d_tools: Vec<str> = match acp_json_opt_field(launch, "disallowedTools") {
+                    .Some(dt) => domain_sess_sanitize_name_array(dt),
+                    .None => [],
+                }
+                let restr: Option<str> = match acp_json_opt_str(launch, "restriction") {
+                    .Some(r) if r == "leader" || r == "bug_review" => .Some(r),
+                    _ => .None,
+                }
+                domain_sess_push_named_source(mut sources_buf, mut src_count, "disallowed_tools", "injected", d_tools.view_of(), restr)
+            }
+            if !has_launch {
+                domain_sess_append_baseline_sources(db, rec, mut sources_buf, mut src_count, mut total_chars)
+            }
+            if acp_json_opt_field(cs_doc, "lastTurn") is .Some(lt) && acp_json_kind_or_null(lt) == .Object {
+                let lt_obs = acp_json_opt_i64(lt, "observedAt") ?? 0i64
+                if lt_obs > obs_at { obs_at = lt_obs }
+                let mem_chars = match acp_json_opt_field(lt, "memory") {
+                    .Some(mc) if acp_json_kind_or_null(mc) == .Object => acp_json_opt_i64(mc, "chars") ?? 0i64,
+                    _ => acp_json_opt_i64(lt, "memoryChars") ?? 0i64,
+                }
+                domain_sess_push_chars_source(mut sources_buf, mut src_count, mut total_chars, "memory", "injected", mem_chars, .None, .None, false)
+                if acp_json_opt_field(lt, "leaderOverview") is .Some(lo) && acp_json_kind_or_null(lo) == .Object {
+                    domain_sess_push_chars_source(mut sources_buf, mut src_count, mut total_chars, "leader_overview", "injected", acp_json_opt_i64(lo, "chars") ?? 0i64, .None, .None, false)
+                }
+                if acp_json_opt_field(lt, "sharedReports") is .Some(sr) && acp_json_kind_or_null(sr) == .Object {
+                    domain_sess_push_chars_source(mut sources_buf, mut src_count, mut total_chars, "shared_reports", "injected", acp_json_opt_i64(sr, "chars") ?? 0i64, .Some(acp_json_opt_i64(sr, "count") ?? 0i64), .None, false)
+                }
+                let b_chars: i64 = 0i64
+                let b_mode: Option<str> = .None
+                if acp_json_opt_field(lt, "briefing") is .Some(bc) && acp_json_kind_or_null(bc) == .Object {
+                    b_chars = acp_json_opt_i64(bc, "chars") ?? 0i64
+                    b_mode = acp_json_opt_str(bc, "mode")
+                } else {
+                    b_chars = acp_json_opt_i64(lt, "briefingChars") ?? 0i64
+                }
+                domain_sess_push_chars_source(mut sources_buf, mut src_count, mut total_chars, "briefing", "injected", b_chars, .None, b_mode, false)
+                if acp_json_opt_field(lt, "attachments") is .Some(att) && acp_json_kind_or_null(att) == .Object {
+                    let tot_att = (acp_json_opt_i64(att, "files") ?? 0i64)
+                        + (acp_json_opt_i64(att, "images") ?? 0i64)
+                        + (acp_json_opt_i64(att, "artifacts") ?? 0i64)
+                    if tot_att > 0i64 {
+                        if src_count > 0u64 { sources_buf.push_byte(',') }
+                        let aw = std.json.Writer.with_capacity(256)
+                        aw.begin_object()
+                        aw.field_str("kind", "attachments")
+                        aw.field_str("status", "injected")
+                        aw.field_i64("count", tot_att)
+                        if acp_json_opt_field(att, "items") is .Some(items_c) && acp_json_kind_or_null(items_c) == .Array {
+                            let iit = items_c
+                            let has_any = false
+                            let items_w = std.json.Writer.with_capacity(256)
+                            items_w.begin_array()
+                            let cnt_it: u64 = 0u64
+                            while acp_json_next_elem(mut iit) is .Some(ent) {
+                                if cnt_it >= DOMAIN_SESS_MAX_DETAIL_ITEMS { break }
+                                if acp_json_opt_str(ent, "name") is .Some(raw_nm) {
+                                    let cn = domain_sess_clip_item_name(raw_nm)
+                                    if !cn.is_empty() {
+                                        has_any = true
+                                        items_w.begin_object()
+                                        items_w.field_str("name", cn)
+                                        if acp_json_opt_i64(ent, "chars") is .Some(ch) && ch >= 0i64 { items_w.field_i64("chars", ch) }
+                                        if acp_json_opt_str(ent, "meta") is .Some(mt) && !mt.trim().is_empty() {
+                                            let mtr = mt.trim()
+                                            items_w.field_str("meta", host_str_slice(mtr, 0u64, if mtr.len() > 64u64 { 64u64 } else { mtr.len() }))
+                                        }
+                                        items_w.end_object()
+                                        cnt_it += 1u64
+                                    }
+                                }
+                            }
+                            items_w.end_array()
+                            if has_any { aw.field_raw("items", items_w.finish()) ?? () }
+                        }
+                        aw.end_object()
+                        sources_buf.push_str(aw.finish())
+                        src_count += 1u64
                     }
                 }
             }
-            if acp_json_opt_field(cs_doc, "lastTurn") is .Some(lt) {
-                used_persisted = true
-                basis = "observed"
-                let lt_obs = acp_json_opt_i64(lt, "observedAt")
-                if lt_obs is .Some(t) && t > obs_at { obs_at = t }
-                let mem_chars = acp_json_opt_i64(lt, "memoryChars") ?? 0i64
-                if mem_chars > 0i64 {
-                    total_chars += mem_chars
-                    if src_count > 0 { sources_buf.push_byte(',') }
-                    sources_buf.push_str("{\"kind\":\"memory\",\"status\":\"injected\",\"chars\":")
-                    sources_buf.push_i64(mem_chars)
-                    sources_buf.push_byte('}')
-                    src_count += 1
-                }
-                let brief_chars = acp_json_opt_i64(lt, "briefingChars") ?? 0i64
-                if brief_chars > 0i64 {
-                    total_chars += brief_chars
-                    if src_count > 0 { sources_buf.push_byte(',') }
-                    sources_buf.push_str("{\"kind\":\"briefing\",\"status\":\"injected\",\"chars\":")
-                    sources_buf.push_i64(brief_chars)
-                    sources_buf.push_byte('}')
-                    src_count += 1
-                }
-            }
+        } else {
+            domain_sess_append_baseline_sources(db, rec, mut sources_buf, mut src_count, mut total_chars)
         }
-    }
-    if !used_persisted && instr_chars > 0i64 {
-        sources_buf.push_str("{\"kind\":\"instructions\",\"status\":\"configured\",\"chars\":")
-        sources_buf.push_i64(instr_chars)
-        sources_buf.push_byte('}')
+    } else {
+        domain_sess_append_baseline_sources(db, rec, mut sources_buf, mut src_count, mut total_chars)
     }
     sources_buf.push_byte(']')
+    if obs_at <= 0i64 { obs_at = now_ms }
 
-    let has_cache = match rec.context_breakdown_json {
-        .Some(raw) if !raw.is_empty() => true,
-        _ => false,
+    let cached_json: Option<str> = match rec.context_breakdown_json {
+        .Some(raw) if !raw.trim().is_empty() => .Some(raw.clone()),
+        _ => .None,
     }
-    let breakdown_json = match rec.context_breakdown_json {
-        .Some(raw) if !raw.is_empty() => raw,
-        _ => "null",
-    }
-    let supports = launch_supports_bd ?? (rec.runtime == "claude" || has_cache)
-    let rb_status = if has_cache {
-        "cached"
-    } else if supports {
-        "dormant"
+    let live_idx = domain_sess_find_live(rt, rec.id)
+    let is_live = live_idx.is_some()
+    let final_breakdown = "null"
+    let rb_status = "unsupported"
+    let rb_supported = false
+    let rb_cached = false
+    let rb_observed_at: Option<i64> = .None
+    let rb_error: Option<str> = .None
+
+    if live_idx is .Some(idx) {
+        let live_supports = match domain_sess_backend_caps(rt.sessions[idx].backend) {
+            .Some(c) => c.context_breakdown || rec.runtime == "claude",
+            .None => rec.runtime == "claude",
+        }
+        if !live_supports {
+            // Live adapter's lack of support supersedes older cached readings (`context-report.ts:52`).
+            final_breakdown = "null"
+            rb_status = "unsupported"
+        } else if !include_runtime {
+            if cached_json is .Some(cj) {
+                final_breakdown = cj; rb_status = "cached"; rb_supported = true; rb_cached = true; rb_observed_at = rec.context_breakdown_at
+            } else {
+                rb_status = "available"; rb_supported = true
+            }
+        } else {
+            match domain_sess_query_live_breakdown(mut rt, idx, rec.id) {
+                .Ok(.Some(fresh)) if domain_sess_is_valid_breakdown_json(fresh) => {
+                    if (try {
+                        let s = db.prepare("UPDATE session SET context_breakdown_json = ?1, context_breakdown_at = ?2 WHERE id = ?3;")?
+                        defer s.finalize_quiet()
+                        s.bind_text(1, fresh)?
+                        s.bind_i64(2, now_ms)?
+                        s.bind_text(3, rec.id)?
+                        let _ = s.step()?
+                    }) is .Err(_) { () }
+                    final_breakdown = fresh; rb_status = "live"; rb_supported = true; rb_observed_at = .Some(now_ms)
+                },
+                .Ok(_) => if cached_json is .Some(cj) {
+                    final_breakdown = cj; rb_status = "cached"; rb_supported = true; rb_cached = true; rb_observed_at = rec.context_breakdown_at
+                },
+                .Err(err_msg) => {
+                    rb_error = .Some(err_msg)
+                    if cached_json is .Some(cj) {
+                        final_breakdown = cj; rb_status = "cached"; rb_supported = true; rb_cached = true; rb_observed_at = rec.context_breakdown_at
+                    } else {
+                        rb_status = "failed"; rb_supported = true
+                    }
+                },
+            }
+        }
     } else {
-        "unsupported"
+        let supports = launch_supports_bd ?? (rec.runtime == "claude" || cached_json.is_some())
+        if cached_json is .Some(cj) {
+            final_breakdown = cj; rb_status = "cached"; rb_supported = true; rb_cached = true; rb_observed_at = rec.context_breakdown_at
+        } else if supports {
+            rb_status = "dormant"; rb_supported = true
+        }
     }
 
-    let out = std.bytes.Bytes.with_capacity(512 + breakdown_json.len() + sources_buf.len())
+    let out = std.bytes.Bytes.with_capacity(512 + final_breakdown.len() + sources_buf.len())
     out.push_str("{\"breakdown\":")
-    out.push_str(breakdown_json)
+    out.push_str(final_breakdown)
     out.push_str(",\"hostSources\":{\"basis\":")
     out.push_str(std.json.encode<str>(basis))
     out.push_str(",\"runtime\":")
-    out.push_str(std.json.encode<str>(rec.runtime))
+    out.push_str(std.json.encode<str>(eff_runtime))
     out.push_str(",\"observedAt\":")
     out.push_i64(obs_at)
     out.push_str(",\"totalChars\":")
@@ -352,32 +808,104 @@ priv fn domain_sess_handle_breakdown(
     out.push_bytes(sources_buf.view_of())
     out.push_str("},\"runtimeBreakdown\":{\"status\":")
     out.push_str(std.json.encode<str>(rb_status))
-    out.push_str(",\"live\":false,\"supported\":")
-    out.push_str(if supports { "true" } else { "false" })
+    out.push_str(",\"live\":")
+    out.push_str(if is_live { "true" } else { "false" })
+    out.push_str(",\"supported\":")
+    out.push_str(if rb_supported { "true" } else { "false" })
     out.push_str(",\"cached\":")
-    out.push_str(if has_cache { "true" } else { "false" })
+    out.push_str(if rb_cached { "true" } else { "false" })
     out.push_str(",\"observedAt\":")
-    match rec.context_breakdown_at {
-        .Some(t) if has_cache => out.push_i64(t),
-        _ => out.push_str("null"),
+    match rb_observed_at {
+        .Some(t) => out.push_i64(t),
+        .None => out.push_str("null"),
+    }
+    if rb_error is .Some(em) && !em.is_empty() {
+        out.push_str(",\"error\":")
+        out.push_str(std.json.encode<str>(em))
     }
     out.push_str("}}")
     .Ok { result_json: out.into_str_lossy(), events: [] }
 }
+
+/// Reconstructs configured baseline context sources when `launch` was never persisted (`context-report.ts`).
+priv fn domain_sess_append_baseline_sources(
+    db: SqliteDb,
+    rec: DomainSessionRecord,
+    mut sources_buf: std.bytes.Bytes,
+    mut src_count: u64,
+    mut total_chars: i64,
+) needs { SqliteFfi } {
+    let instr_chars: i64 = if rec.purpose == "naming" { 0i64 } else {
+        match try host_sql_query_opt_i64_1(db, "SELECT LENGTH(instructions) FROM agent WHERE id = ?1 LIMIT 1;", rec.agent_id) {
+            .Ok(.Some(n)) => n,
+            _ => 0i64,
+        }
+    }
+    let has_adhd = rec.purpose != "naming" && match try host_db_get_setting(db, "reply.style") {
+        .Ok(.Some(s)) => s.value.contains("adhd"),
+        _ => false,
+    }
+    domain_sess_push_chars_source(mut sources_buf, mut src_count, mut total_chars, "instructions", "configured", instr_chars, .None, .None, has_adhd)
+
+    let pid_opt: Option<str> = match rec.project_id {
+        .Some(p) => .Some(p.clone()),
+        .None => match rec.conversation_id {
+            .Some(cid) => match try host_sql_query_opt_text_1(db, "SELECT project_id FROM conversation WHERE id = ?1 LIMIT 1;", cid) { .Ok(v) => v, .Err(_) => .None },
+            .None => match rec.task_id {
+                .Some(tid) => match try host_sql_query_opt_text_1(db, "SELECT project_id FROM task WHERE id = ?1 LIMIT 1;", tid) { .Ok(v) => v, .Err(_) => .None },
+                .None => .None,
+            },
+        },
+    }
+    if pid_opt is .Some(pid) {
+        let extra_dirs: Vec<str> = []
+        if (try {
+            let ds = db.prepare(
+                "SELECT d.path FROM project_directory link JOIN directory d ON d.id = link.directory_id
+                 WHERE link.project_id = ?1 ORDER BY link.position ASC;",
+            )?
+            defer ds.finalize_quiet()
+            ds.bind_text(1, pid)?
+            while ds.step()? is .Row {
+                let p = ds.column_text(0)?
+                if p != rec.cwd && !p.is_empty() && extra_dirs.len() < DOMAIN_SESS_MAX_DETAIL_ITEMS {
+                    extra_dirs.push(domain_sess_clip_item_name(p))
+                }
+            }
+        }) is .Err(_) { () }
+        domain_sess_push_named_source(mut sources_buf, mut src_count, "additional_directories", "configured", extra_dirs.view_of(), .None)
+    }
+
+    let is_leader = match rec.conversation_id {
+        .Some(cid) => match try domain_sess_global_leader_conv_id(db) { .Ok(.Some(gid)) => gid == cid, _ => false },
+        .None => false,
+    }
+    let is_bug_review = match rec.conversation_id {
+        .Some(cid) => match try host_sql_query_opt_text_1(db, "SELECT bug_review_task_id FROM conversation WHERE id = ?1 LIMIT 1;", cid) {
+            .Ok(.Some(b)) => !b.is_empty(),
+            _ => false,
+        },
+        .None => false,
+    }
+    let d_tools = session_disallowed_tools_for(SessionToolPolicy { is_leader, is_bug_review }, rec.runtime)
+    let restr: Option<str> = if is_bug_review { .Some("bug_review") } else if is_leader { .Some("leader") } else { .None }
+    domain_sess_push_named_source(mut sources_buf, mut src_count, "disallowed_tools", "configured", d_tools.view_of(), restr)
+}
+
+// ============================================================================
+// `sessions.stopTask` (M-050: Live subagent stop WITHOUT aborting parent turn or task_run!)
+// ============================================================================
 
 priv fn domain_sess_handle_stop_task(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let sid = acp_json_opt_str(doc, "session") ?? ""
     let tid = acp_json_opt_str(doc, "taskId") ?? ""
     if sid.is_empty() || tid.is_empty() {
-        return .Err {
-            message: "sessions.stopTask requires session and taskId",
-            problem_code: .Some("invalid_args"),
-        }
+        return .Err { message: "sessions.stopTask requires session and taskId", problem_code: .Some("invalid_args") }
     }
     let rec_opt = match try domain_sess_load_record(db, sid) {
         .Ok(r) => r,
@@ -386,77 +914,68 @@ priv fn domain_sess_handle_stop_task(
     let .Some(rec) = rec_opt else {
         return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
-
-    // Verify `(session, taskId)` ownership BEFORE touching any live ACP process or `task_run`!
-    let (persisted_any, persisted_open) = match try {
-        let chk = db.prepare(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN status IN ('queued', 'starting', 'running') THEN 1 ELSE 0 END), 0)
-             FROM task_run
-             WHERE session_id = ?1 AND task_id = ?2;",
-        )?
-        defer chk.finalize_quiet()
-        chk.bind_text(1, sid)?
-        chk.bind_text(2, tid)?
-        match chk.step()? {
-            .Row => (chk.column_i64(0), chk.column_i64(1)),
-            .Done => (0i64, 0i64),
-        }
-    } {
-        .Ok(pair) => pair,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    let owns_task = (rec.task_id is .Some(actual_tid) && actual_tid == tid) || persisted_any > 0i64
-    if !owns_task {
-        return .Err {
-            message: "Session does not belong to this task",
-            problem_code: .Some("forbidden"),
-        }
+    if rec.retired {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
 
-    let stopped = false
+    // M-050: Route strictly to live driver/broker `cancelSubagent`/`stopTask(taskId)`
+    // WITHOUT aborting the parent session turn or mutating board `task_run`!
+    let .Some(idx) = domain_sess_find_live(rt, sid) else {
+        return .Ok { result_json: "{\"stopped\":false}", events: [] }
+    }
+    let active_turn = rt.sessions[idx].active_turn_id.clone()
+    let native_id = rt.sessions[idx].engine.identity.native_id.clone()
+    let aw = std.json.Writer.with_capacity(128)
+    aw.begin_object()
+    aw.field_str("taskId", tid)
+    if active_turn is .Some(at) && !at.is_empty() { aw.field_str("turnId", at) }
+    aw.end_object()
+    let args_json = aw.finish()
+
+    let driver_stopped = match domain_sess_send_broker_or_remote_control(mut rt, idx, sid, "stopTask", args_json, 5_000u64) {
+        .Some(.Ok(res)) => ext_str(std.json.Cursor.new(res), "kind") == "accepted",
+        .Some(.Err(_)) => false,
+        .None => {
+            let ok = false
+            let b = std.mem.replace(mut rt.sessions[idx].backend, .Closed)
+            match move b {
+                .Local { client } => {
+                    if client.machine.capabilities.features.contains("subagents.cancel") {
+                        if (try client.control("cancelSubagent", std.json.Cursor.new(args_json))) is .Ok(_) {
+                            ok = true
+                        }
+                    }
+                    api_restore_backend(mut rt.sessions[idx], .Local { client: move client })
+                },
+                other => api_restore_backend(mut rt.sessions[idx], move other),
+            }
+            ok
+        },
+    }
+
+    let child_stopped = rt.sessions[idx].engine.children.stop_task(native_id, tid, now_ms)
+    let stopped = driver_stopped || child_stopped
     let events: Vec<HostWireOutboundEvent> = []
-    match host_api_cancel_session_live(db, mut rt, sid, "task_stopped", now_ms) {
-        .Cancelled { events: evs, .. } => {
-            stopped = true
-            for ev in move evs { events.push(move ev) }
-        },
-        .CommitPending => {
-            return .Err { message: "session '$sid' has a pending turn commit", problem_code: .Some("commit_pending") }
-        },
-        .SettlementFailed { message } => {
-            return .Err { message, problem_code: .Some("db_error") }
-        },
-        .NotLive => (),
+    if stopped {
+        if (try session_native_child_save_all(db, sid, rt.sessions[idx].engine.children, SESSION_MAX_NATIVE_CHILDREN)) is .Err(_) { () }
+        let ew = std.json.Writer.with_capacity(96)
+        ew.begin_object()
+        ew.field_str("taskId", tid)
+        ew.field_bool("stopped", true)
+        ew.end_object()
+        events.push(HostWireOutboundEvent {
+            target: "sessions.$sid",
+            name: "session:task_stopped",
+            data_json: ew.finish(),
+            at_ms: now_ms,
+        })
     }
-
-    if persisted_open > 0i64 {
-        let upd_res: Result<(), ServerError> = try {
-            let u = db.prepare(
-                "UPDATE task_run SET status = 'interrupted', finished_at = ?1
-                 WHERE session_id = ?2 AND task_id = ?3 AND status IN ('queued', 'starting', 'running');",
-            )?
-            defer u.finalize_quiet()
-            u.bind_i64(1, now_ms)?
-            u.bind_text(2, sid)?
-            u.bind_text(3, tid)?
-            let _ = u.step()?
-            .Ok(())
-        } catch {
-            err => .Err(err),
-        }
-        if upd_res is .Err(err) {
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
-        }
-        stopped = true
-    }
-
-    let w = std.json.Writer.with_capacity(32)
-    w.begin_object()
-    w.field_bool("stopped", stopped)
-    w.end_object()
-    .Ok { result_json: w.finish(), events: move events }
+    .Ok { result_json: if stopped { "{\"stopped\":true}" } else { "{\"stopped\":false}" }, events: move events }
 }
+
+// ============================================================================
+// `sessions.image` (M-052: Index raw `content[index]`)
+// ============================================================================
 
 priv fn domain_sess_handle_image(
     db: SqliteDb,
@@ -466,27 +985,27 @@ priv fn domain_sess_handle_image(
     let entry_id = acp_json_opt_str(doc, "entryId") ?? ""
     let raw_idx = acp_json_opt_i64(doc, "index") ?? -1i64
     if sid.is_empty() || entry_id.is_empty() {
-        return .Err {
-            message: "sessions.image requires session and entryId",
-            problem_code: .Some("invalid_args"),
-        }
+        return .Err { message: "sessions.image requires session and entryId", problem_code: .Some("invalid_args") }
     }
     let rec_opt = match try domain_sess_load_record(db, sid) {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if rec_opt.is_none() {
+    let .Some(rec) = rec_opt else {
         return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    if rec.retired {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    if raw_idx < 0i64 {
+        return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
     }
     let msg_opt: Option<str> = match try {
         let s = db.prepare("SELECT message FROM session_entry WHERE session_id = ?1 AND entry_id = ?2 LIMIT 1;")?
         defer s.finalize_quiet()
         s.bind_text(1, sid)?
         s.bind_text(2, entry_id)?
-        let row_msg: Option<str> = match s.step()? {
-            .Row => .Some(s.column_text(0)?),
-            .Done => .None,
-        }
+        let row_msg: Option<str> = match s.step()? { .Row => .Some(s.column_text(0)?), .Done => .None }
         row_msg
     } {
         .Ok(m) => m,
@@ -495,11 +1014,13 @@ priv fn domain_sess_handle_image(
     let .Some(msg_json) = msg_opt else {
         return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
     }
-
     let b = host_str_bytes(msg_json)
     let cur = std.json.Cursor.new(b.view_of())
-    let mdoc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
-    let .Some(mdoc) = mdoc_opt else {
+    let .Ok(.Some(mdoc)) = (try cur.next_doc()) else {
+        return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
+    }
+    let role = acp_json_opt_str(mdoc, "role") ?? ""
+    if role != "user" && role != "toolResult" {
         return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
     }
     let .Some(content_cur) = acp_json_opt_field(mdoc, "content") else {
@@ -509,67 +1030,122 @@ priv fn domain_sess_handle_image(
         return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
     }
 
-    let want_idx: i64 = if raw_idx < 0i64 { 0i64 } else { raw_idx }
-    let seen: i64 = 0
+    // M-052: Index strictly by raw `content[index]` array position (`store.ts:392`).
+    let pos: i64 = 0i64
     let iter = content_cur
     while acp_json_next_elem(mut iter) is .Some(part) {
-        if (acp_json_opt_str(part, "type") ?? "") == "image" {
-            if seen == want_idx {
-                let mime = acp_json_opt_str(part, "mimeType") ?? ""
-                let data = acp_json_opt_str(part, "data") ?? ""
-                if mime.is_empty() || data.is_empty() {
-                    return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
-                }
-                let w = std.json.Writer.with_capacity(64 + mime.len() + data.len())
-                w.begin_object()
-                w.field_str("mimeType", mime)
-                w.field_str("data", data)
-                w.end_object()
-                return .Ok { result_json: w.finish(), events: [] }
+        if pos == raw_idx {
+            if (acp_json_opt_str(part, "type") ?? "") != "image" {
+                return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
             }
-            seen += 1
+            let mime = acp_json_opt_str(part, "mimeType") ?? ""
+            let data = acp_json_opt_str(part, "data") ?? ""
+            if mime.is_empty() || data.is_empty() {
+                return .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
+            }
+            let w = std.json.Writer.with_capacity(64 + mime.len() + data.len())
+            w.begin_object()
+            w.field_str("mimeType", mime)
+            w.field_str("data", data)
+            w.end_object()
+            return .Ok { result_json: w.finish(), events: [] }
         }
+        pos += 1i64
     }
     .Err { message: "there is no such picture in that message", problem_code: .Some("not_found") }
 }
 
+// ============================================================================
+// `sessions.setGoal` & `sessions.clearGoal` (M-051: 0085 session_goal + live control)
+// ============================================================================
+
+priv fn domain_sess_forward_live_goal(
+    mut rt: HostRuntimeState,
+    idx: u64,
+    sid: str,
+    is_set: bool,
+    objective: str,
+    status: str,
+    budget: Option<i64>,
+) needs { std.sys.Process, std.sys.Clock } {
+    let op_name = if is_set { "goalSet" } else { "goalClear" }
+    let aw = std.json.Writer.with_capacity(160 + objective.len())
+    aw.begin_object()
+    if is_set {
+        aw.key("options")
+        aw.begin_object()
+        aw.field_str("objective", objective)
+        aw.field_str("status", status)
+        if budget is .Some(bg) { aw.field_i64("tokenBudget", bg) }
+        aw.end_object()
+    }
+    aw.end_object()
+    if domain_sess_send_broker_or_remote_control(mut rt, idx, sid, op_name, aw.finish(), 5_000u64).is_none() {
+        let active_turn = rt.sessions[idx].active_turn_id.clone()
+        let b = std.mem.replace(mut rt.sessions[idx].backend, .Closed)
+        match move b {
+            .Local { client } => {
+                let need_key = if is_set { "controlActions.set" } else { "controlActions.clear" }
+                if client.machine.capabilities.features.contains(need_key) {
+                    let lw = std.json.Writer.with_capacity(128 + objective.len())
+                    lw.begin_object()
+                    lw.field_str("action", if is_set { "set" } else { "clear" })
+                    if is_set { lw.field_str("objective", objective) }
+                    if active_turn is .Some(at) && !at.is_empty() { lw.field_str("turnId", at) }
+                    lw.end_object()
+                    if (try client.control("goal", std.json.Cursor.new(lw.finish()))) is .Err(_) { () }
+                }
+                api_restore_backend(mut rt.sessions[idx], .Local { client: move client })
+            },
+            other => api_restore_backend(mut rt.sessions[idx], move other),
+        }
+    }
+    if is_set {
+        rt.sessions[idx].engine.goal = .Some(objective.clone())
+        rt.sessions[idx].engine.goal_status = .Some(status.clone())
+        rt.sessions[idx].engine.goal_token_budget = budget
+    } else {
+        rt.sessions[idx].engine.goal = .None
+        rt.sessions[idx].engine.goal_status = .None
+        rt.sessions[idx].engine.goal_token_budget = .None
+    }
+}
+
 priv fn domain_sess_handle_set_goal(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let sid = acp_json_opt_str(doc, "session") ?? ""
     let objective = (acp_json_opt_str(doc, "objective") ?? "").trim()
     if sid.is_empty() || objective.is_empty() {
-        return .Err {
-            message: "sessions.setGoal requires non-empty session and objective",
-            problem_code: .Some("invalid_args"),
-        }
+        return .Err { message: "sessions.setGoal requires non-empty session and objective", problem_code: .Some("invalid_args") }
     }
     let rec_opt = match try domain_sess_load_record(db, sid) {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if rec_opt.is_none() {
+    let .Some(rec) = rec_opt else {
         return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
-    let status = acp_json_opt_str(doc, "status") ?? "active"
+    if rec.retired {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    let raw_status = (acp_json_opt_str(doc, "status") ?? "").trim()
+    let status = if raw_status.is_empty() { "active" } else { raw_status }
     let budget = acp_json_opt_i64(doc, "tokenBudget")
     if budget is .Some(b) && b < 0i64 {
         return .Err { message: "tokenBudget must be non-negative", problem_code: .Some("invalid_args") }
     }
-
     let goal_json = domain_sess_encode_goal_json(objective, status, budget)
-
     let upsert_res: Result<(), ServerError> = try {
         let stmt = db.prepare(
             "INSERT INTO session_goal (session_id, objective, status, token_budget, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (session_id) DO UPDATE SET
-               objective = excluded.objective,
-               status = excluded.status,
-               token_budget = excluded.token_budget,
-               updated_at = excluded.updated_at;",
+               objective = excluded.objective, status = excluded.status,
+               token_budget = excluded.token_budget, updated_at = excluded.updated_at;",
         )?
         defer stmt.finalize_quiet()
         stmt.bind_text(1, sid)?
@@ -585,22 +1161,21 @@ priv fn domain_sess_handle_set_goal(
     if upsert_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent {
-            target: "sessions.$sid",
-            name: "session:goal",
-            data_json: goal_json,
-            at_ms: now_ms,
-        },
-    ]
-    .Ok { result_json: "{\"set\":true}", events: move evs }
+    if domain_sess_find_live(rt, sid) is .Some(idx) {
+        domain_sess_forward_live_goal(mut rt, idx, sid, true, objective, status, budget)
+    }
+    .Ok {
+        result_json: "{\"set\":true}",
+        events: [HostWireOutboundEvent { target: "sessions.$sid", name: "session:goal", data_json: goal_json, at_ms: now_ms }],
+    }
 }
 
 priv fn domain_sess_handle_clear_goal(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
     let sid = acp_json_opt_str(doc, "session") ?? ""
     if sid.is_empty() {
         return .Err { message: "sessions.clearGoal requires session", problem_code: .Some("invalid_args") }
@@ -609,737 +1184,410 @@ priv fn domain_sess_handle_clear_goal(
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if rec_opt.is_none() {
+    let .Some(rec) = rec_opt else {
         return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
-    let cleared = match try {
+    if rec.retired {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    let had_live_goal = false
+    if domain_sess_find_live(rt, sid) is .Some(idx) {
+        had_live_goal = rt.sessions[idx].engine.goal.is_some()
+        domain_sess_forward_live_goal(mut rt, idx, sid, false, "", "", .None)
+    }
+    let db_cleared = match try {
         host_sql_exec_1_text(db, "DELETE FROM session_goal WHERE session_id = ?1;", sid)?
         db.query_i64("SELECT changes();")? > 0i64
     } {
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    let cleared = db_cleared || had_live_goal
     let evs: Vec<HostWireOutboundEvent> = if cleared {
-        [
-            HostWireOutboundEvent {
-                target: "sessions.$sid",
-                name: "session:goal",
-                data_json: "null",
-                at_ms: now_ms,
-            },
-        ]
-    } else {
-        []
-    }
-    let result_json = if cleared { "{\"cleared\":true}" } else { "{\"cleared\":false}" }
-    .Ok { result_json, events: move evs }
+        [HostWireOutboundEvent { target: "sessions.$sid", name: "session:goal", data_json: "null", at_ms: now_ms }]
+    } else { [] }
+    .Ok { result_json: if cleared { "{\"cleared\":true}" } else { "{\"cleared\":false}" }, events: move evs }
 }
 
 // ============================================================================
-// Wave 12 P1 Handlers (`nativeActions`, `fork`, `exportVoyage`, `structuredOutput`)
+// `sessions.history` (M-049: cursor-paginated transcript)
 // ============================================================================
 
-priv struct DomainSessChatCtx {
-    rec: DomainSessionRecord
-    conv_id: str
-    project_id: str
-    conv_kind: str
-    conv_scope: str
-    direct_agent_id: Option<str>
-    workspace_task_id: Option<str>
-    workspace_directory_id: Option<str>
-    can_fork: bool
-}
+priv fn domain_sess_handle_history(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let sid = acp_json_opt_str(doc, "session") ?? ""
+    if sid.is_empty() {
+        return .Err { message: "sessions.history requires session", problem_code: .Some("invalid_args") }
+    }
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(rec) = rec_opt else {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    if rec.retired {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    let raw_limit = acp_json_opt_i64(doc, "limit") ?? 100i64
+    let size = if raw_limit < 1i64 { 1i64 } else if raw_limit > 500i64 { 500i64 } else { raw_limit }
+    let before_seq = acp_json_opt_i64(doc, "beforeSeq")
 
-priv fn domain_sess_supports_native(runtime: str) -> (bool, bool) {
-    if runtime == "claude" || runtime == "codex" {
-        return (true, true)
-    }
-    (false, false)
-}
-
-priv fn domain_sess_global_leader_conv_id(db: SqliteDb) -> Option<str> needs { SqliteFfi } fails { ServerError } {
-    let .Some(srow) = host_db_get_setting(db, "leader.globalChat")? else {
-        return .None
-    }
-    let raw = srow.value.trim()
-    if raw.is_empty() || raw == "null" {
-        return .None
-    }
-    let b = host_str_bytes(raw)
-    let cur = std.json.Cursor.new(b.view_of())
-    if (try cur.next_doc()) is .Ok(.Some(doc)) {
-        if (try doc.as_str()) is .Ok(s) {
-            let t = s.trim()
-            return if t.is_empty() { .None } else { .Some(t.clone()) }
+    let rows_res: Result<Vec<DomainTranscriptRow>, ServerError> = try {
+        let out: Vec<DomainTranscriptRow> = []
+        let sql = if before_seq.is_some() {
+            "SELECT seq, entry_id, message, created_at FROM session_entry WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3;"
+        } else {
+            "SELECT seq, entry_id, message, created_at FROM session_entry WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2;"
         }
+        let s = db.prepare(sql)?
+        defer s.finalize_quiet()
+        s.bind_text(1, sid)?
+        match before_seq {
+            .Some(bs) => { s.bind_i64(2, bs)?; s.bind_i64(3, size + 1i64)? },
+            .None => { s.bind_i64(2, size + 1i64)? },
+        }
+        while s.step()? is .Row {
+            out.push(DomainTranscriptRow {
+                seq: s.column_i64(0),
+                entry_id: s.column_text(1)?,
+                message_json: s.column_text(2)?,
+                created_at: s.column_i64(3),
+            })
+        }
+        .Ok(out)
+    } catch {
+        err => .Err(err),
     }
-    .Some(raw.clone())
+    let desc = match rows_res {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let has_more = desc.len() > size.to_u64()
+    let keep = if has_more { size.to_u64() } else { desc.len() }
+
+    let out = std.bytes.Bytes.with_capacity(256 + keep * 128u64)
+    out.push_str("{\"session\":")
+    out.push_str(std.json.encode<str>(sid))
+    out.push_str(",\"rows\":[")
+    let i = keep
+    let first = true
+    while i > 0u64 {
+        i -= 1u64
+        let row = desc[i]
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"entryId\":")
+        out.push_str(std.json.encode<str>(row.entry_id))
+        out.push_str(",\"seq\":")
+        out.push_i64(row.seq)
+        out.push_str(",\"at\":")
+        out.push_i64(domain_sess_extract_msg_timestamp(row.message_json, row.created_at))
+        out.push_str(",\"message\":")
+        out.push_str(domain_sess_sanitize_message_images(row.message_json))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if has_more { out.push_str(",\"hasMore\":true") }
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
 }
 
-/// Validates `sourceOf` invariants matching `apps/host/src/sessions/wire.ts`:
-/// active non-retired chat session, non-archived conversation, participant bound to this session,
-/// and agent runtime still matches.
-priv fn domain_sess_resolve_active_chat(
+// ============================================================================
+// `sessions.resources` & `domain_sess_lookup_owner` (M-049)
+// ============================================================================
+
+/// Host-side owner metadata resolved by `domain_sess_lookup_owner` (`apps/host/src/sessions/owner.ts`).
+pub struct DomainSessionOwnerMeta {
+    pub id: str
+    pub agent_id: str
+    pub agent_name: Option<str>
+    pub task_id: Option<str>
+    pub task_number: Option<i64>
+    pub task_title: Option<str>
+    pub conversation_id: Option<str>
+    pub conversation_title: Option<str>
+}
+
+/// Shared SQL join matching `apps/host/src/sessions/owner.ts` `lookupSessionOwner`.
+pub fn domain_sess_lookup_owner(
     db: SqliteDb,
     session_id: str,
-) -> Result<DomainSessChatCtx, HostApiCallResult> needs { SqliteFfi } {
-    if session_id.trim().is_empty() {
-        return .Err(.Err {
-            message: "session id is required",
-            problem_code: .Some("invalid_args"),
-        })
-    }
-    let rec = match try domain_sess_load_record(db, session_id) {
-        .Ok(.Some(r)) => r,
-        .Ok(.None) => return .Err(.Err { message: "Session not found", problem_code: .Some("not_found") }),
-        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
-    }
-    if rec.retired
-        || rec.purpose != "chat"
-        || (rec.conversation_id.is_none() && rec.project_id.is_none())
-        || rec.task_id.is_some()
-    {
-        return .Err(.Err {
-            message: "Choose an active chat session",
-            problem_code: .Some("inactive_session"),
-        })
-    }
-    let lookup_res: Result<Option<DomainSessChatCtx>, ServerError> = try {
-        let conv_id_opt: Option<str> = match rec.conversation_id {
-            .Some(cid) => .Some(cid.clone()),
-            .None => {
-                match rec.project_id {
-                    .Some(pid) => {
-                        let ps = db.prepare(
-                            "SELECT p.conversation_id
-                             FROM participant p
-                             JOIN conversation c ON c.id = p.conversation_id
-                             WHERE c.project_id = ?1 AND p.agent_id = ?2 AND p.session_id = ?3
-                               AND c.deleted_at IS NULL
-                             ORDER BY c.updated_at DESC
-                             LIMIT 1;",
-                        )?
-                        defer ps.finalize_quiet()
-                        ps.bind_text(1, pid)?
-                        ps.bind_text(2, rec.agent_id)?
-                        ps.bind_text(3, rec.id)?
-                        match ps.step()? {
-                            .Row => .Some(ps.column_text(0)?),
-                            .Done => .None,
-                        }
-                    },
-                    .None => .None,
-                }
-            },
-        }
-        match conv_id_opt {
-            .None => .Ok(.None),
-            .Some(cid) => {
-                let cs = db.prepare(
-                    "SELECT c.id, c.project_id, c.kind, c.scope, c.archived, c.task_id, c.swarm_id,
-                            c.direct_agent_id, c.workspace_task_id, c.workspace_directory_id,
-                            p.session_id, a.runtime
-                     FROM conversation c
-                     JOIN participant p ON p.conversation_id = c.id AND p.agent_id = ?2
-                     JOIN agent a ON a.id = ?2 AND a.deleted_at IS NULL
-                     WHERE c.id = ?1 AND c.deleted_at IS NULL
-                     LIMIT 1;",
-                )?
-                defer cs.finalize_quiet()
-                cs.bind_text(1, cid)?
-                cs.bind_text(2, rec.agent_id)?
-                match cs.step()? {
-                    .Done => .Ok(.None),
-                    .Row => {
-                        let c_id = cs.column_text(0)?
-                        let c_pid = cs.column_text(1)?
-                        let c_kind = cs.column_text(2)?
-                        let c_scope = cs.column_text(3)?
-                        let c_arch = cs.column_bool(4)
-                        let c_tid = cs.column_text_opt(5)?
-                        let c_swid = cs.column_text_opt(6)?
-                        let c_direct = cs.column_text_opt(7)?
-                        let c_wtid = cs.column_text_opt(8)?
-                        let c_wdid = cs.column_text_opt(9)?
-                        let p_sid = cs.column_text_opt(10)?
-                        let a_rt = cs.column_text(11)?
-                        let sid_matches = match p_sid {
-                            .Some(ps) => ps == rec.id,
-                            .None => false,
-                        }
-                        if c_arch || !sid_matches || a_rt != rec.runtime {
-                            .Ok(.None)
-                        } else {
-                            let gl_id = domain_sess_global_leader_conv_id(db)?
-                            let is_gl = match gl_id {
-                                .Some(g) => g == c_id,
-                                .None => false,
-                            }
-                            let is_swarm = match c_swid {
-                                .Some(sw) => !sw.is_empty(),
-                                .None => false,
-                            }
-                            let can_fork = c_kind == "group" && c_tid.is_none() && !is_swarm && !is_gl
-                            .Ok(.Some(DomainSessChatCtx {
-                                rec,
-                                conv_id: c_id,
-                                project_id: c_pid,
-                                conv_kind: c_kind,
-                                conv_scope: c_scope,
-                                direct_agent_id: c_direct,
-                                workspace_task_id: c_wtid,
-                                workspace_directory_id: c_wdid,
-                                can_fork,
-                            }))
-                        }
-                    },
-                }
-            },
-        }
-    } catch {
-        err => .Err(err),
-    }
-
-    match lookup_res {
-        .Ok(.Some(ctx)) => .Ok(ctx),
-        .Ok(.None) => .Err(.Err {
-            message: "The chat session has changed",
-            problem_code: .Some("inactive_session"),
-        }),
-        .Err(err) => .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
-    }
-}
-
-priv fn domain_sess_handle_native_actions(
-    db: SqliteDb,
-    doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
-    let sid = acp_json_opt_str(doc, "session") ?? ""
-    let ctx = match domain_sess_resolve_active_chat(db, sid) {
-        .Ok(c) => c,
-        .Err(e) => return e,
-    }
-    let (rt_fork, rt_so) = domain_sess_supports_native(ctx.rec.runtime)
-    let fork_ok = ctx.can_fork && rt_fork
-    let w = std.json.Writer.with_capacity(64)
-    w.begin_object()
-    w.field_bool("fork", fork_ok)
-    w.field_bool("structuredOutput", rt_so)
-    w.end_object()
-    .Ok { result_json: w.finish(), events: [] }
-}
-
-priv fn domain_sess_ensure_fork_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
-    db.exec(
-        "CREATE TEMP TABLE IF NOT EXISTS _conv_drafts (
-            id TEXT PRIMARY KEY,
-            project_id TEXT NOT NULL,
-            name TEXT NOT NULL,
-            name_source TEXT NOT NULL,
-            scope TEXT NOT NULL,
-            steward_id TEXT,
-            direct_agent_id TEXT,
-            own_context INTEGER NOT NULL DEFAULT 0,
-            workspace_task_id TEXT,
-            workspace_directory_id TEXT,
-            directory_ids_json TEXT NOT NULL DEFAULT '[]',
-            agent_ids_json TEXT NOT NULL DEFAULT '[]',
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-         );
-         CREATE TEMP TABLE IF NOT EXISTS _conv_fork_meta (
-            conversation_id TEXT PRIMARY KEY,
-            source_session_id TEXT NOT NULL,
-            fork_from TEXT NOT NULL,
-            fork_through TEXT,
-            cwd TEXT NOT NULL
-         );
-         CREATE TEMP TABLE IF NOT EXISTS _conv_id_seq (
-            id INTEGER PRIMARY KEY AUTOINCREMENT
-         );",
+) -> Option<DomainSessionOwnerMeta> needs { SqliteFfi } fails { ServerError } {
+    if session_id.is_empty() { return .None }
+    let stmt = db.prepare(
+        "SELECT s.id, s.agent_id, a.name AS agent_name,
+                COALESCE(c.task_id, c.workspace_task_id, s.task_id) AS task_id,
+                t.number AS task_number, t.title AS task_title,
+                COALESCE(
+                  CASE WHEN c.id IS NOT NULL AND c.workspace_task_id IS NULL THEN c.id ELSE NULL END,
+                  (SELECT p.conversation_id FROM participant p JOIN conversation own ON own.id = p.conversation_id
+                   WHERE p.session_id = s.id AND own.scope != 'task' AND own.workspace_task_id IS NULL AND own.deleted_at IS NULL
+                   ORDER BY own.main DESC, own.archived, own.created_at LIMIT 1)
+                ) AS conversation_id,
+                COALESCE(
+                  CASE WHEN c.id IS NOT NULL AND c.workspace_task_id IS NULL THEN c.name ELSE NULL END,
+                  (SELECT own.name FROM participant p JOIN conversation own ON own.id = p.conversation_id
+                   WHERE p.session_id = s.id AND own.scope != 'task' AND own.workspace_task_id IS NULL AND own.deleted_at IS NULL
+                   ORDER BY own.main DESC, own.archived, own.created_at LIMIT 1)
+                ) AS conversation_title
+           FROM session s
+           LEFT JOIN agent a ON a.id = s.agent_id
+           LEFT JOIN conversation c ON c.id = s.conversation_id AND c.deleted_at IS NULL
+           LEFT JOIN task t ON t.id = COALESCE(c.task_id, c.workspace_task_id, s.task_id)
+          WHERE s.id = ?1 LIMIT 1;",
     )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(DomainSessionOwnerMeta {
+            id: stmt.column_text(0)?,
+            agent_id: stmt.column_text(1)?,
+            agent_name: stmt.column_text_opt(2)?,
+            task_id: stmt.column_text_opt(3)?,
+            task_number: stmt.column_i64_opt(4)?,
+            task_title: stmt.column_text_opt(5)?,
+            conversation_id: stmt.column_text_opt(6)?,
+            conversation_title: stmt.column_text_opt(7)?,
+        }),
+    }
 }
 
-priv fn domain_sess_handle_fork(
+priv fn domain_sess_write_owner_field(mut w: std.json.Writer, owner_opt: Option<DomainSessionOwnerMeta>) {
+    let .Some(owner) = owner_opt else { return }
+    w.key("owner")
+    w.begin_object()
+    w.field_str("id", owner.id)
+    w.field_str("agentId", owner.agent_id)
+    host_json_write_opt_str(mut w, "agentName", owner.agent_name)
+    host_json_write_opt_str(mut w, "taskId", owner.task_id)
+    host_json_write_opt_i64(mut w, "taskNumber", owner.task_number)
+    host_json_write_opt_str(mut w, "taskTitle", owner.task_title)
+    host_json_write_opt_str(mut w, "conversationId", owner.conversation_id)
+    host_json_write_opt_str(mut w, "conversationTitle", owner.conversation_title)
+    w.end_object()
+}
+
+priv fn domain_sess_extract_remote_session_res(raw: str, native_id: str, host_id: str) -> Option<(i64, i64)> {
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = (try cur.next_doc()) else { return .None }
+    let .Some(sessions) = acp_json_opt_field(doc, "sessions") else { return .None }
+    if acp_json_kind_or_null(sessions) != .Array { return .None }
+    let it = sessions
+    while acp_json_next_elem(mut it) is .Some(entry) {
+        let esid = acp_json_opt_str(entry, "sessionId") ?? ""
+        let ehid = acp_json_opt_str(entry, "hostId") ?? ""
+        if (!native_id.is_empty() && esid == native_id) || ehid == host_id {
+            let mem = acp_json_opt_i64(entry, "memoryBytes") ?? -1i64
+            let procs = acp_json_opt_i64(entry, "processCount") ?? -1i64
+            if mem >= 0i64 && procs >= 0i64 { return .Some((mem, procs)) }
+        }
+    }
+    .None
+}
+
+priv fn domain_sess_handle_resources(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
-    now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let sid = acp_json_opt_str(doc, "session") ?? ""
-    let ctx = match domain_sess_resolve_active_chat(db, sid) {
-        .Ok(c) => c,
-        .Err(e) => return e,
+    if sid.is_empty() {
+        return .Err { message: "sessions.resources requires session", problem_code: .Some("invalid_args") }
     }
-    if !ctx.can_fork {
-        return .Err {
-            message: "This conversation cannot be forked.",
-            problem_code: .Some("fork_unavailable"),
-        }
-    }
-    let .Some(raw_name) = acp_json_opt_str(doc, "name") else {
-        return .Err {
-            message: "sessions.fork requires name",
-            problem_code: .Some("invalid_args"),
-        }
-    }
-    let name = raw_name.trim()
-    if name.len() > 160u64 || host_str_has_nul(name) {
-        return .Err {
-            message: "Use a name of up to 160 characters",
-            problem_code: .Some("invalid_name"),
-        }
-    }
-    let native_id = match ctx.rec.native_id {
-        .Some(nid) if !nid.is_empty() => nid,
-        _ => return .Err {
-            message: "Wait for the current reply to finish",
-            problem_code: .Some("session_busy"),
-        },
-    }
-    let busy = match try domain_sess_has_active_persisted_turn(db, ctx.rec) {
-        .Ok(v) => v,
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if busy {
-        return .Err {
-            message: "Wait for the current reply to finish",
-            problem_code: .Some("session_busy"),
-        }
+    let .Some(rec) = rec_opt else {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
-    let (rt_fork, _) = domain_sess_supports_native(ctx.rec.runtime)
-    if !rt_fork {
-        return .Err {
-            message: "This runtime does not support forking sessions.",
-            problem_code: .Some("fork_unavailable"),
-        }
+    if rec.retired {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    let owner_opt: Option<DomainSessionOwnerMeta> = match try domain_sess_lookup_owner(db, sid) {
+        .Ok(o) => o,
+        .Err(_) => .None,
+    }
+    let .Some(idx) = domain_sess_find_live(rt, sid) else {
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_null("resources")
+        domain_sess_write_owner_field(mut w, owner_opt)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
     }
 
-    let msg_id_opt = acp_json_opt_str(doc, "messageId")
-    let fork_through: Option<str> = .None
-    if msg_id_opt is .Some(mid) {
-        let mres: Result<Option<str>, ServerError> = try {
-            let ms = db.prepare(
-                "SELECT conversation_id, agent_id, author, status, data
-                 FROM message WHERE id = ?1 LIMIT 1;",
-            )?
-            defer ms.finalize_quiet()
-            ms.bind_text(1, mid)?
-            match ms.step()? {
-                .Done => .Ok(.None),
-                .Row => {
-                    let m_cid = ms.column_text(0)?
-                    let m_aid = ms.column_text_opt(1)? ?? ""
-                    let m_auth = ms.column_text(2)?
-                    let m_st = ms.column_text(3)?
-                    let m_data = ms.column_text_opt(4)? ?? "{}"
-                    if m_cid != ctx.conv_id || m_aid != ctx.rec.agent_id || m_auth != "agent" || m_st != "done" {
-                        .Ok(.None)
-                    } else {
-                        let mb = host_str_bytes(m_data)
-                        let mc = std.json.Cursor.new(mb.view_of())
-                        match try mc.next_doc() {
-                            .Ok(.Some(mdoc)) => {
-                                let fs = acp_json_opt_str(mdoc, "forkSession") ?? ""
-                                let fa = (acp_json_opt_str(mdoc, "forkAnchor") ?? "").trim()
-                                if fs == ctx.rec.id && !fa.is_empty() {
-                                    .Ok(.Some(fa.clone()))
-                                } else {
-                                    .Ok(.None)
-                                }
-                            },
-                            _ => .Ok(.None),
+    let sampled_rss: i64 = -1i64
+    let sampled_procs: i64 = -1i64
+    let sampled_pid: Option<u32> = .None
+    let sampled_cpu_micros: Option<u64> = .None
+    let live_nid = rt.sessions[idx].engine.identity.native_id.clone()
+
+    if domain_sess_send_broker_or_remote_rpc(mut rt, idx, sid, "machine.resources", false, 3_000u64) is .Some(rpc_res) {
+        if rpc_res is .Ok(raw) {
+            if domain_sess_extract_remote_session_res(raw, live_nid, sid) is .Some((mem, procs)) {
+                sampled_rss = mem
+                sampled_procs = procs
+            }
+        }
+    } else {
+        let b = std.mem.replace(mut rt.sessions[idx].backend, .Closed)
+        match move b {
+            .Local { client } => {
+                let pid = client.child_pid
+                api_restore_backend(mut rt.sessions[idx], .Local { client: move client })
+                if pid > 1u32 {
+                    sampled_pid = .Some(pid)
+                    let table = sysmon_read_proc_table()
+                    let root_opt: Option<SysmonProcEntry> = match table.lookup(pid) {
+                        .Some(e) => .Some(e),
+                        .None => sysmon_read_proc_stat(pid),
+                    }
+                    if root_opt is .Some(re) {
+                        let agg = sysmon_aggregate_tree(table, re.id)
+                        if agg.process_count > 0u32 {
+                            sampled_rss = agg.rss_bytes.to_i64()
+                            sampled_procs = agg.process_count.to_i64()
+                            sampled_cpu_micros = .Some(agg.cpu_micros)
+                        } else {
+                            sampled_rss = re.rss_bytes.to_i64()
+                            sampled_procs = 1i64
+                            sampled_cpu_micros = .Some(re.cpu_micros)
                         }
                     }
-                },
-            }
-        } catch {
-            err => .Err(err),
-        }
-        match mres {
-            .Ok(.Some(anchor)) => { fork_through = .Some(anchor) },
-            .Ok(.None) => return .Err {
-                message: "This reply has no fork point in the current session",
-                problem_code: .Some("fork_unavailable"),
+                }
             },
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            other => api_restore_backend(mut rt.sessions[idx], move other),
         }
     }
 
-    let fork_res: Result<str, ServerError> = try {
-        domain_sess_ensure_fork_tables(db)?
-        // Collect source conversation directories.
-        let dirs: Vec<str> = []
-        {
-            let ds = db.prepare(
-                "SELECT directory_id FROM conversation_directory
-                 WHERE conversation_id = ?1 ORDER BY position ASC;",
-            )?
-            defer ds.finalize_quiet()
-            ds.bind_text(1, ctx.conv_id)?
-            while ds.step()? is .Row {
-                dirs.push(ds.column_text(0)?)
-            }
-        }
-        let dirs_json = host_json_encode_str_array(dirs)
-        let agents_json = host_json_encode_str_array([ctx.rec.agent_id.clone()])
-
-        db.exec("BEGIN IMMEDIATE;")?
-        let inner: Result<str, ServerError> = try {
-            db.exec("INSERT INTO _conv_id_seq DEFAULT VALUES;")?
-            let seq = db.query_i64("SELECT last_insert_rowid();")?
-            let child_id = "conv-fork-$now_ms-$seq"
-
-            let eff_scope = if ctx.workspace_task_id.is_some() { "free" } else { ctx.conv_scope }
-            let eff_direct: Option<str> = if ctx.workspace_task_id.is_none() && eff_scope == "project" {
-                .Some(ctx.rec.agent_id.clone())
-            } else {
-                .None
-            }
-            let name_src = if name.is_empty() { "agent" } else { "user" }
-            let ins = db.prepare(
-                "INSERT INTO _conv_drafts (
-                    id, project_id, name, name_source, scope, steward_id, direct_agent_id,
-                    own_context, workspace_task_id, workspace_directory_id,
-                    directory_ids_json, agent_ids_json, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?12);",
-            )?
-            defer ins.finalize_quiet()
-            ins.bind_text(1, child_id)?
-            ins.bind_text(2, ctx.project_id)?
-            ins.bind_text(3, name)?
-            ins.bind_text(4, name_src)?
-            ins.bind_text(5, eff_scope)?
-            ins.bind_text(6, ctx.rec.agent_id)?
-            ins.bind_opt_text(7, eff_direct)?
-            ins.bind_opt_text(8, ctx.workspace_task_id)?
-            ins.bind_opt_text(9, ctx.workspace_directory_id)?
-            ins.bind_text(10, dirs_json)?
-            ins.bind_text(11, agents_json)?
-            ins.bind_i64(12, now_ms)?
-            let _ = ins.step()?
-
-            let fm = db.prepare(
-                "INSERT INTO _conv_fork_meta (conversation_id, source_session_id, fork_from, fork_through, cwd)
-                 VALUES (?1, ?2, ?3, ?4, ?5);",
-            )?
-            defer fm.finalize_quiet()
-            fm.bind_text(1, child_id)?
-            fm.bind_text(2, ctx.rec.id)?
-            fm.bind_text(3, native_id)?
-            fm.bind_opt_text(4, fork_through)?
-            fm.bind_text(5, ctx.rec.cwd)?
-            let _ = fm.step()?
-            .Ok(child_id)
-        } catch {
-            err => .Err(err),
-        }
-        match move inner {
-            .Ok(cid) => {
-                db.exec("COMMIT;")?
-                .Ok(cid)
-            },
-            .Err(err) => {
-                db.exec("ROLLBACK;") ?? ()
-                fail err.clone()
-            },
-        }
-    } catch {
-        err => .Err(err),
-    }
-
-    match fork_res {
-        .Ok(child_id) => {
-            let w = std.json.Writer.with_capacity(128 + name.len())
-            w.begin_object()
-            w.field_str("conversationId", child_id)
-            w.field_str("name", name)
-            w.field_bool("draft", true)
-            w.end_object()
-            let result_json = w.finish()
-            let evs: Vec<HostWireOutboundEvent> = [
-                HostWireOutboundEvent {
-                    target: "conversations.$child_id",
-                    name: "conversation:forked",
-                    data_json: result_json.clone(),
-                    at_ms: now_ms,
-                },
-            ]
-            .Ok { result_json, events: move evs }
-        },
-        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-}
-
-priv fn domain_sess_handle_export_voyage(
-    db: SqliteDb,
-    rt: HostRuntimeState,
-    doc: std.json.Cursor,
-    now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
-    let sid = acp_json_opt_str(doc, "session") ?? ""
-    let ctx = match domain_sess_resolve_active_chat(db, sid) {
-        .Ok(c) => c,
-        .Err(e) => return e,
-    }
-    if acp_json_opt_bool(doc, "confirmed") != .Some(true) {
-        return .Err {
-            message: "Confirm the export first",
-            problem_code: .Some("confirmation_required"),
-        }
-    }
-
-    // Collect bounded persisted session entries and redact secrets via `mem_redact_secrets` (PM 142/150/157).
-    let entries_res: Result<(Vec<(i64, str, str)>, bool), ServerError> = try {
-        let stmt = db.prepare(
-            "SELECT seq, COALESCE(entry_id, ''), message FROM session_entry
-             WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?2;",
-        )?
-        defer stmt.finalize_quiet()
-        stmt.bind_text(1, ctx.rec.id)?
-        stmt.bind_i64(2, DOMAIN_SESSION_VOYAGE_MAX_ENTRIES + 1i64)?
-        let out: Vec<(i64, str, str)> = []
-        let has_more = false
-        while stmt.step()? is .Row {
-            if out.len().to_i64() >= DOMAIN_SESSION_VOYAGE_MAX_ENTRIES {
-                has_more = true
-                break
-            }
-            let seq = stmt.column_i64(0)
-            let entry_id = stmt.column_text(1)?
-            let message = stmt.column_text(2)?
-            out.push((seq, entry_id, message))
-        }
-        .Ok((out, has_more))
-    } catch {
-        err => .Err(err),
-    }
-    let (entries, hit_entry_cap) = match entries_res {
-        .Ok(e) => e,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-
-    let voyages_dir = std.path.join(rt.subs.data_dir, "voyages")
-    let tag_full = host_sha256_str("${ctx.rec.id}:$now_ms:${entries.len()}")
-    let tag = host_str_slice(tag_full, 0u64, 12u64)
-    let capture_dir = std.path.join(voyages_dir, "capture-$now_ms-$tag")
-    let out_path = std.path.join(capture_dir, "session.jsonl")
-
-    let content = std.bytes.Bytes.with_capacity(512 + entries.len() * 128)
-    // Header line
-    let hw = std.json.Writer.with_capacity(256)
-    hw.begin_object()
-    hw.field_str("type", "header")
-    hw.field_str("recorder", "Yuki")
-    hw.field_str("runtime", ctx.rec.runtime)
-    hw.field_str("cwd", ctx.rec.cwd)
-    if ctx.rec.model is .Some(m) {
-        if !m.is_empty() {
-            hw.field_str("model", m)
-        }
-    }
-    hw.field_str("sessionId", ctx.rec.id)
-    hw.field_i64("startedAt", ctx.rec.created_at)
-    hw.end_object()
-    content.push_str(hw.finish())
-    content.push_byte('\n')
-
-    let written_count: i64 = 0
-    let truncated = hit_entry_cap
-    for i in 0..entries.len() {
-        let (seq, entry_id, message) = entries[i]
-        let red = mem_redact_secrets(message)
-        let rw = std.json.Writer.with_capacity(128 + red.text.len())
-        rw.begin_object()
-        rw.field_str("type", "record")
-        rw.field_i64("seq", seq)
-        rw.field_str("entryId", entry_id)
-        rw.field_str("message", red.text)
-        rw.field_bool("redacted", red.redacted)
-        rw.end_object()
-        let line = rw.finish()
-        if content.len() + line.len() + 64u64 > DOMAIN_SESSION_VOYAGE_MAX_BYTES {
-            truncated = true
-            break
-        }
-        content.push_str(line)
-        content.push_byte('\n')
-        written_count += 1
-    }
-
-    if truncated {
-        content.push_str("{\"type\":\"footer\",\"reason\":\"snapshot\",\"truncated\":true}\n")
-    } else {
-        content.push_str("{\"type\":\"footer\",\"reason\":\"snapshot\"}\n")
-    }
-
-    if (try std.sys.Fs.make_dir_all(capture_dir)) is .Err(ioe) {
-        return .Err { message: "failed to create voyage capture dir: ${ioe.kind.message()}", problem_code: .Some("io_error") }
-    }
-    if (try std.sys.Fs.write(out_path, content.into_vec())) is .Err(ioe) {
-        return .Err { message: "failed to write voyage file: ${ioe.kind.message()}", problem_code: .Some("io_error") }
-    }
-
-    let w = std.json.Writer.with_capacity(128 + out_path.len())
+    let w = std.json.Writer.with_capacity(256)
     w.begin_object()
-    w.field_str("path", out_path)
-    w.field_i64("count", written_count)
+    if sampled_rss >= 0i64 && sampled_procs >= 0i64 {
+        w.key("resources")
+        w.begin_object()
+        w.field_i64("rss", sampled_rss)
+        w.field_i64("processes", sampled_procs)
+        if sampled_pid is .Some(p) { w.field_u64("pid", p.to_u64()) }
+        if sampled_cpu_micros is .Some(cu) { w.field_u64("cpuMicros", cu) }
+        w.end_object()
+    } else {
+        w.field_null("resources")
+    }
+    domain_sess_write_owner_field(mut w, owner_opt)
     w.end_object()
     .Ok { result_json: w.finish(), events: [] }
 }
 
-/// Validates bounded JSON Schema per `apps/host/src/sessions/structured.ts`
-/// (depth <= 12, allowed keywords per type, valid primitive types, valid `required` list).
-priv fn domain_sess_validate_schema_node(node: std.json.Cursor, depth: u32) -> Result<(), str> {
-    if depth > 12u32 || acp_json_kind_or_null(node) != .Object {
-        return .Err("Expected a schema object, at most 12 levels deep")
-    }
-    let .Some(ty) = acp_json_opt_str(node, "type") else {
-        return .Err("Specify a supported JSON type for every field")
-    }
-    let is_obj = ty == "object"
-    let is_arr = ty == "array"
-    let is_prim = ty == "string" || ty == "boolean" || ty == "number" || ty == "integer" || ty == "null"
-    if !is_obj && !is_arr && !is_prim {
-        return .Err("Specify a supported JSON type for every field")
-    }
+// ============================================================================
+// `sessions.nativeFile` (M-049: Native CLI JSONL path probe)
+// ============================================================================
 
-    let scan = node
-    loop {
-        let entry_opt = try { scan.next_field()? } catch { std.json.Bad { .. } => return .Err("Schema must be valid JSON") }
-        let .Some(entry) = entry_opt else { break }
-        let key = entry.key_str() ?? ""
-        if key == "type" {
-            continue
-        }
-        if key == "description" {
-            if acp_json_kind_or_null(entry.value) != .Str {
-                return .Err("A schema description must be text")
-            }
-            continue
-        }
-        if is_obj && (key == "properties" || key == "required" || key == "additionalProperties") {
-            continue
-        }
-        if is_arr && key == "items" {
-            continue
-        }
-        return .Err("Unsupported schema keyword: $key")
-    }
-
-    if is_obj {
-        let .Some(props) = acp_json_opt_field(node, "properties") else {
-            return .Err("Check the schema properties, required list and additionalProperties flag")
-        }
-        if acp_json_kind_or_null(props) != .Object {
-            return .Err("Check the schema properties, required list and additionalProperties flag")
-        }
-        if acp_json_opt_field(node, "additionalProperties") is .Some(ap) {
-            if acp_json_kind_or_null(ap) != .Bool {
-                return .Err("Check the schema properties, required list and additionalProperties flag")
-            }
-        }
-        let prop_names: Map<str, bool> = Map.new()
-        let pscan = props
-        loop {
-            let entry_opt = try { pscan.next_field()? } catch { std.json.Bad { .. } => return .Err("Schema must be valid JSON") }
-            let .Some(entry) = entry_opt else { break }
-            let pk = entry.key_str() ?? ""
-            prop_names.insert(pk.clone(), true)
-            if domain_sess_validate_schema_node(entry.value, depth + 1u32) is .Err(e) {
-                return .Err(e)
-            }
-        }
-        if acp_json_opt_field(node, "required") is .Some(req_field) {
-            if acp_json_kind_or_null(req_field) != .Array {
-                return .Err("Check the schema properties, required list and additionalProperties flag")
-            }
-            let rarr = req_field
-            let rseen: Map<str, bool> = Map.new()
-            loop {
-                let .Some(el) = acp_json_next_elem(mut rarr) else { break }
-                let rk = match try el.as_str() {
-                    .Ok(s) => s,
-                    .Err(_) => return .Err("Check the schema properties, required list and additionalProperties flag"),
-                }
-                if prop_names.lookup(rk).is_none() || rseen.lookup(rk).is_some() {
-                    return .Err("Check the schema properties, required list and additionalProperties flag")
-                }
-                rseen.insert(rk.clone(), true)
-            }
-        }
-    } else if is_arr {
-        let .Some(items) = acp_json_opt_field(node, "items") else {
-            return .Err("Expected a schema object, at most 12 levels deep")
-        }
-        if domain_sess_validate_schema_node(items, depth + 1u32) is .Err(e) {
-            return .Err(e)
+priv fn domain_sess_find_jsonl_in_dir(dir: str, native_id: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    if depth > 4u64 || dir.is_empty() || native_id.is_empty() { return .None }
+    let entries = match try std.sys.Fs.list(dir) { .Ok(e) => e, .Err(_) => return .None }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let full = std.path.join(dir, name)
+        if host_ends_with(name, ".jsonl") && name.contains(native_id) { return .Some(full) }
+        if depth < 4u64 {
+            if domain_sess_find_jsonl_in_dir(full, native_id, depth + 1u64) is .Some(found) { return .Some(found) }
         }
     }
-    .Ok(())
+    .None
 }
 
-priv fn domain_sess_handle_structured_output(
+priv fn domain_sess_probe_local_native_file(
+    runtime: str,
+    native_id: str,
+    data_dir: str,
+    profile_id: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if native_id.is_empty() || host_str_has_nul(native_id) { return .None }
+    let sub = if runtime == "codex" { "sessions" } else if runtime == "claude" { "projects" } else { return .None }
+    let root: str = match profile_id {
+        .Some(pid) if !pid.is_empty() => {
+            // Isolated profile: probe ONLY `<data_dir>/profiles/<pid>/<sub>` (never fall through to ambient env or $HOME).
+            std.path.join(std.path.join(std.path.join(data_dir, "profiles"), pid), sub)
+        },
+        _ => {
+            let env_key = if runtime == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }
+            match std.sys.Env.var(env_key) {
+                .Some(ev) if !ev.is_empty() => std.path.join(ev, sub),
+                _ => match std.sys.Env.var("HOME") {
+                    .Some(h) if !h.is_empty() => {
+                        let dot = if runtime == "codex" { ".codex" } else { ".claude" }
+                        std.path.join(std.path.join(h, dot), sub)
+                    },
+                    _ => return .None,
+                },
+            }
+        },
+    }
+    domain_sess_find_jsonl_in_dir(root, native_id, 0u64)
+}
+
+priv fn domain_sess_handle_native_file(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let sid = acp_json_opt_str(doc, "session") ?? ""
-    let ctx = match domain_sess_resolve_active_chat(db, sid) {
-        .Ok(c) => c,
-        .Err(e) => return e,
+    if sid.is_empty() {
+        return .Err { message: "sessions.nativeFile requires session", problem_code: .Some("invalid_args") }
     }
-    let .Some(schema_raw) = acp_json_opt_str(doc, "schema") else {
-        return .Err { message: "sessions.structuredOutput requires schema", problem_code: .Some("invalid_schema") }
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if schema_raw.len() > 16_384u64 {
-        return .Err { message: "Schema exceeds 16 KiB", problem_code: .Some("invalid_schema") }
+    let .Some(rec) = rec_opt else {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
-    let sb = host_str_bytes(schema_raw)
-    let scur = std.json.Cursor.new(sb.view_of())
-    let sdoc_opt = try {
-        scur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => return .Err { message: "Schema must be valid JSON", problem_code: .Some("invalid_schema") },
-    }
-    let .Some(sdoc) = sdoc_opt else {
-        return .Err { message: "Schema must be valid JSON", problem_code: .Some("invalid_schema") }
-    }
-    if acp_json_kind_or_null(sdoc) != .Object || (acp_json_opt_str(sdoc, "type") ?? "") != "object" {
-        return .Err { message: "The root schema must have type object", problem_code: .Some("invalid_schema") }
-    }
-    if domain_sess_validate_schema_node(sdoc, 0u32) is .Err(reason) {
-        return .Err { message: reason, problem_code: .Some("invalid_schema") }
+    if rec.retired {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
     }
 
-    let .Some(prompt) = acp_json_opt_str(doc, "prompt") else {
-        return .Err { message: "sessions.structuredOutput requires prompt", problem_code: .Some("invalid_args") }
-    }
-    if prompt.len() > 64_000u64 {
-        return .Err { message: "Prompt too long", problem_code: .Some("question_too_long") }
-    }
-    let (_, rt_so) = domain_sess_supports_native(ctx.rec.runtime)
-    if !rt_so {
-        return .Err {
-            message: "This runtime does not support structured output.",
-            problem_code: .Some("structured_failed"),
+    let found_path: Option<str> = .None
+    let expected_nid = rec.native_id.clone()
+    if domain_sess_find_live(rt, sid) is .Some(idx) {
+        let live_prof = rt.sessions[idx].open_profile_id.clone()
+        let live_nid = rt.sessions[idx].engine.identity.native_id.clone()
+        if domain_sess_send_broker_or_remote_rpc(mut rt, idx, sid, "session.nativeUsage", true, 3_000u64) is .Some(.Ok(raw)) {
+            let rb = host_str_bytes(raw)
+            let rc = std.json.Cursor.new(rb.view_of())
+            if (try rc.next_doc()) is .Ok(.Some(rdoc)) {
+                if acp_json_opt_str(rdoc, "filePath") is .Some(fp) && !fp.is_empty() && !host_str_has_nul(fp) {
+                    found_path = .Some(fp)
+                }
+            }
+        }
+        if found_path.is_none() {
+            let probe_nid = if !live_nid.is_empty() { live_nid } else { match expected_nid { .Some(en) => en.clone(), .None => "" } }
+            found_path = domain_sess_probe_local_native_file(rec.runtime, probe_nid, rt.subs.data_dir, live_prof)
+        }
+        if found_path is .Some(fp) {
+            if expected_nid is .Some(enid) && !enid.is_empty() {
+                if (try host_db_save_native_file(db, sid, enid, fp, now_ms)) is .Err(_) { () }
+            }
         }
     }
-    // Check if a cached structured output response exists in session settings (for deterministic test/mock execution)
-    // or fail cleanly when no live oneshot runtime process is attached.
-    let mock_key = "sessions.structuredOutput.${ctx.rec.id}"
-    if (try host_db_get_setting(db, mock_key)) is .Ok(.Some(srow)) {
-        let val = srow.value.trim()
-        if !val.is_empty() {
-            let w = std.json.Writer.with_capacity(32 + val.len())
-            w.begin_object()
-            w.field_str("json", val)
-            w.end_object()
-            return .Ok { result_json: w.finish(), events: [] }
-        }
+
+    let final_path: Option<str> = match found_path {
+        .Some(fp) => .Some(fp),
+        .None => match rec.native_session_file {
+            .Some(p) if !p.is_empty() && !host_str_has_nul(p) => .Some(p),
+            _ => .None,
+        },
     }
-    .Err {
-        message: "The JSON request failed: no active runtime driver for oneshot structured output",
-        problem_code: .Some("structured_failed"),
-    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    host_json_write_opt_str(mut w, "path", final_path)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
 }
-

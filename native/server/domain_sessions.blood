@@ -3,9 +3,10 @@ namespace yuki_server
 // ============================================================================
 // D13 Sessions (`native/server/domain_sessions.blood` · Tier L3)
 //
-// Canonical P0 + P1 Wire Ops (11/11 active):
-//   P0 (7): resync, nativeChildDetail, breakdown, stopTask, image, setGoal, clearGoal
-//   P1 (4): fork, exportVoyage, nativeActions, structuredOutput
+// Canonical P0 + P1 Wire Ops (15/15 active):
+//   P0 (11): resync, nativeChildDetail, breakdown, stopTask, image, setGoal, clearGoal,
+//            history, subagent, resources, nativeFile
+//   P1 (4):  fork, exportVoyage, nativeActions, structuredOutput
 //
 // Owns 2 dynamic `@yuki/client-contracts` state target families:
 //   - `sessions.<id>` -> ALL 13 sections:
@@ -14,28 +15,30 @@ namespace yuki_server
 //   - `sessions.<id>.nativeChild.<childKey>` -> ALL 3 sections:
 //       meta, committed, tail
 //
-// CRITICAL: Cold SQLite rehydration works with ZERO live ACP process so
-// `followSession(id)` and `sessions.resync` render historical sessions immediately
-// after host restart.
+// Projects live `HostLiveSession` state (`core.streaming`, `rate`, `tasks`,
+// `ledger`, `liveFacts`, live `nativeChildren`, live `nativeChild.<id>` with
+// `live: true` & `tail`) when active, falling back cleanly to cold SQLite
+// rehydration when cold so historical sessions render immediately after restart.
 // ============================================================================
 
 priv const DOMAIN_SESSION_TRANSCRIPT_WINDOW: i64 = 200
 priv const DOMAIN_SESSION_INLINE_IMAGE_CHARS: u64 = 200_000
 priv const DOMAIN_SESSION_VOYAGE_MAX_ENTRIES: i64 = 10_000
 priv const DOMAIN_SESSION_VOYAGE_MAX_BYTES: u64 = 16_777_216
+priv const DOMAIN_SESSION_FIRST_RATE_AFTER_MS: i64 = 250
 
 // ============================================================================
-// Standard Module Export Interface (Wave 11B)
+// Standard Module Export Interface (Wave 11B + Wave 3B)
 // ============================================================================
 
-/// Returns the exact 11 canonical active Wire ops owned by `D13 Sessions` (7 P0 + 4 P1).
+/// Returns all 15 canonical active Wire ops owned by `D13 Sessions`.
 pub fn domain_sessions_ops() -> Vec<HostWireOpDesc> {
     [
         HostWireOpDesc {
             name: "sessions.resync",
             target: "sessions",
             action: "resync",
-            description: "Cold-rehydrate and push a fresh snapshot of sessions.<id>",
+            description: "Force-push a fresh snapshot of sessions.<id> to subscribed clients",
         },
         HostWireOpDesc {
             name: "sessions.nativeChildDetail",
@@ -53,13 +56,13 @@ pub fn domain_sessions_ops() -> Vec<HostWireOpDesc> {
             name: "sessions.stopTask",
             target: "sessions",
             action: "stopTask",
-            description: "Stop the active task turn running under a session",
+            description: "Stop one native subagent/task inside a live session without aborting parent turn",
         },
         HostWireOpDesc {
             name: "sessions.image",
             target: "sessions",
             action: "image",
-            description: "Fetch an omitted inline image from a session transcript entry",
+            description: "Fetch an omitted inline image at raw content[index] from a session transcript entry",
         },
         HostWireOpDesc {
             name: "sessions.setGoal",
@@ -83,24 +86,48 @@ pub fn domain_sessions_ops() -> Vec<HostWireOpDesc> {
             name: "sessions.exportVoyage",
             target: "sessions",
             action: "exportVoyage",
-            description: "Export a secret-redacted JSONL snapshot of a chat session to voyages/",
+            description: "Export a secret-redacted oar-voyage/3 JSONL snapshot of a chat session to voyages/",
         },
         HostWireOpDesc {
             name: "sessions.nativeActions",
             target: "sessions",
             action: "nativeActions",
-            description: "Query whether fork and structuredOutput are supported for an active chat session",
+            description: "Probe whether fork and structuredOutput are supported for an active chat session",
         },
         HostWireOpDesc {
             name: "sessions.structuredOutput",
             target: "sessions",
             action: "structuredOutput",
-            description: "Validate a bounded JSON schema and request structured JSON output for a session",
+            description: "Validate a bounded JSON schema and execute a real oneshot structured JSON request",
+        },
+        HostWireOpDesc {
+            name: "sessions.history",
+            target: "sessions",
+            action: "history",
+            description: "Return a cursor-paginated slice of older session transcript entries",
+        },
+        HostWireOpDesc {
+            name: "sessions.subagent",
+            target: "sessions",
+            action: "subagent",
+            description: "Manage manual subagents (spawn, send, stop, share, close) on a live chat session",
+        },
+        HostWireOpDesc {
+            name: "sessions.resources",
+            target: "sessions",
+            action: "resources",
+            description: "Sample live process RSS/CPU/process count and owner metadata for an open session",
+        },
+        HostWireOpDesc {
+            name: "sessions.nativeFile",
+            target: "sessions",
+            action: "nativeFile",
+            description: "Probe and persist the native CLI JSONL session file path for a session",
         },
     ]
 }
 
-/// Dispatches canonical `D13 Sessions` Wire calls (7 P0 + 4 P1 = 11 active ops).
+/// Dispatches canonical `D13 Sessions` Wire calls (15 canonical ops) plus internal live controls.
 pub fn domain_sessions_dispatch(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -109,11 +136,35 @@ pub fn domain_sessions_dispatch(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<HostApiCallResult> needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
     if target != "sessions" {
         return .None
     }
-    let known = action == "resync"
+    let is_internal = action == "_compact"
+        || action == "_enqueueHold"
+        || action == "_sendHeld"
+        || action == "_withdrawHold"
+        || action == "_answerApproval"
+        || action == "_consumeForkMeta"
+        || action == "_saveContextSources"
+    if is_internal {
+        // Strictly in-process internal callers only (`conn_id == 0`, no device_id, LocalLoopback).
+        // Wire WS/HTTP connections always have `conn_id >= 1` (`host_boot.blood`), so clients can never invoke `_*`.
+        if caller.conn_id != 0u64 || caller.device_id.is_some() || caller.transport != .LocalLoopback {
+            return .None
+        }
+    }
+    let known = is_internal
+        || action == "resync"
         || action == "nativeChildDetail"
         || action == "breakdown"
         || action == "stopTask"
@@ -124,6 +175,10 @@ pub fn domain_sessions_dispatch(
         || action == "exportVoyage"
         || action == "nativeActions"
         || action == "structuredOutput"
+        || action == "history"
+        || action == "subagent"
+        || action == "resources"
+        || action == "nativeFile"
     if !known {
         return .None
     }
@@ -147,10 +202,10 @@ pub fn domain_sessions_dispatch(
         return .Some(domain_sess_handle_resync(db, mut rt, doc, now_ms))
     }
     if action == "nativeChildDetail" {
-        return .Some(domain_sess_handle_native_child_detail(db, doc))
+        return .Some(domain_sess_handle_native_child_detail(db, rt, doc))
     }
     if action == "breakdown" {
-        return .Some(domain_sess_handle_breakdown(db, doc, now_ms))
+        return .Some(domain_sess_handle_breakdown(db, mut rt, doc, now_ms))
     }
     if action == "stopTask" {
         return .Some(domain_sess_handle_stop_task(db, mut rt, doc, now_ms))
@@ -159,28 +214,50 @@ pub fn domain_sessions_dispatch(
         return .Some(domain_sess_handle_image(db, doc))
     }
     if action == "setGoal" {
-        return .Some(domain_sess_handle_set_goal(db, doc, now_ms))
+        return .Some(domain_sess_handle_set_goal(db, mut rt, doc, now_ms))
     }
     if action == "clearGoal" {
-        return .Some(domain_sess_handle_clear_goal(db, doc, now_ms))
+        return .Some(domain_sess_handle_clear_goal(db, mut rt, doc, now_ms))
     }
     if action == "nativeActions" {
-        return .Some(domain_sess_handle_native_actions(db, doc))
+        return .Some(domain_sess_handle_native_actions(db, rt, doc, now_ms))
     }
     if action == "fork" {
-        return .Some(domain_sess_handle_fork(db, doc, now_ms))
+        return .Some(domain_sess_handle_fork(db, rt, doc, now_ms))
     }
     if action == "exportVoyage" {
         return .Some(domain_sess_handle_export_voyage(db, rt, doc, now_ms))
     }
     if action == "structuredOutput" {
-        return .Some(domain_sess_handle_structured_output(db, doc))
+        return .Some(domain_sess_handle_structured_output(db, mut rt, doc, now_ms))
+    }
+    if action == "history" {
+        return .Some(domain_sess_handle_history(db, doc))
+    }
+    if action == "subagent" {
+        return .Some(domain_sess_handle_subagent(db, mut rt, doc, now_ms))
+    }
+    if action == "resources" {
+        return .Some(domain_sess_handle_resources(db, mut rt, doc))
+    }
+    if action == "nativeFile" {
+        return .Some(domain_sess_handle_native_file(db, mut rt, doc, now_ms))
+    }
+    if action == "_compact"
+        || action == "_enqueueHold"
+        || action == "_sendHeld"
+        || action == "_withdrawHold"
+        || action == "_answerApproval"
+        || action == "_consumeForkMeta"
+        || action == "_saveContextSources"
+    {
+        return .Some(domain_sess_handle_internal_control(db, mut rt, action, doc, now_ms))
     }
     .None
 }
 
 /// Projects `sessions.<id>` (13 sections) and `sessions.<id>.nativeChild.<childKey>` (3 sections)
-/// from cold SQLite + live overlay without requiring a live ACP child process.
+/// from live `HostLiveSession` state with clean cold SQLite fallback.
 pub fn domain_sessions_project_state(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -203,7 +280,7 @@ pub fn domain_sessions_project_state(
         if sid.is_empty() || ckey.is_empty() || host_str_contains_byte(sid, '.') || host_str_contains_byte(ckey, '.') {
             return .None
         }
-        return match try domain_sess_project_native_child(db, sid, ckey) {
+        return match try domain_sess_project_native_child(db, rt, sid, ckey) {
             .Ok(snap) => snap,
             .Err(_) => .None,
         }
@@ -256,6 +333,8 @@ priv struct DomainSessionRecord {
     task_id: Option<str>
     runtime: str
     native_id: Option<str>
+    native_session_file: Option<str>
+    native_file_verified_at: Option<i64>
     cwd: str
     model: Option<str>
     model_override: Option<str>
@@ -284,7 +363,8 @@ priv fn domain_sess_load_record(
                 CASE WHEN s.conversation_id IS NULL THEN s.task_id
                      ELSE (SELECT COALESCE(c.task_id, c.bug_review_task_id) FROM conversation c WHERE c.id = s.conversation_id)
                 END AS resolved_task_id,
-                s.runtime, s.native_id, s.cwd, s.model, s.model_override, s.retired, s.purpose, s.last_seq,
+                s.runtime, s.native_id, s.native_session_file, s.native_file_verified_at,
+                s.cwd, s.model, s.model_override, s.retired, s.purpose, s.last_seq,
                 s.context_used, s.context_window, s.context_observed_at, s.context_model,
                 s.context_compacted_at, s.context_reason,
                 s.context_sources_json, s.context_breakdown_json, s.context_breakdown_at,
@@ -304,24 +384,45 @@ priv fn domain_sess_load_record(
             task_id: stmt.column_text_opt(4)?,
             runtime: stmt.column_text(5)?,
             native_id: stmt.column_text_opt(6)?,
-            cwd: stmt.column_text(7)?,
-            model: stmt.column_text_opt(8)?,
-            model_override: stmt.column_text_opt(9)?,
-            retired: stmt.column_bool(10),
-            purpose: stmt.column_text(11)?,
-            last_seq: stmt.column_i64(12),
-            context_used: stmt.column_i64_opt(13)?,
-            context_window: stmt.column_i64_opt(14)?,
-            context_observed_at: stmt.column_i64_opt(15)?,
-            context_model: stmt.column_text_opt(16)?,
-            context_compacted_at: stmt.column_i64_opt(17)?,
-            context_reason: stmt.column_text_opt(18)?,
-            context_sources_json: stmt.column_text_opt(19)?,
-            context_breakdown_json: stmt.column_text_opt(20)?,
-            context_breakdown_at: stmt.column_i64_opt(21)?,
-            created_at: stmt.column_i64(22),
-            updated_at: stmt.column_i64(23),
+            native_session_file: stmt.column_text_opt(7)?,
+            native_file_verified_at: stmt.column_i64_opt(8)?,
+            cwd: stmt.column_text(9)?,
+            model: stmt.column_text_opt(10)?,
+            model_override: stmt.column_text_opt(11)?,
+            retired: stmt.column_bool(12),
+            purpose: stmt.column_text(13)?,
+            last_seq: stmt.column_i64(14),
+            context_used: stmt.column_i64_opt(15)?,
+            context_window: stmt.column_i64_opt(16)?,
+            context_observed_at: stmt.column_i64_opt(17)?,
+            context_model: stmt.column_text_opt(18)?,
+            context_compacted_at: stmt.column_i64_opt(19)?,
+            context_reason: stmt.column_text_opt(20)?,
+            context_sources_json: stmt.column_text_opt(21)?,
+            context_breakdown_json: stmt.column_text_opt(22)?,
+            context_breakdown_at: stmt.column_i64_opt(23)?,
+            created_at: stmt.column_i64(24),
+            updated_at: stmt.column_i64(25),
         }),
+    }
+}
+
+/// Finds the index of an active non-exited `HostLiveSession` for `session_id`.
+priv fn domain_sess_find_live(rt: HostRuntimeState, session_id: str) -> Option<u64> {
+    for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id == session_id && !api_backend_is_exited(rt.sessions[i].backend) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn domain_sess_backend_caps(b: HostLiveBackend) -> Option<DriverCapabilities> {
+    match b {
+        .Closed => .None,
+        .Local { client } => .Some(client.machine.capabilities.clone()),
+        .Broker { capabilities, .. } => .Some(capabilities.clone()),
+        .Remote { bridge } => .Some(bridge.capabilities.clone()),
     }
 }
 
@@ -377,7 +478,55 @@ priv fn domain_sess_project_core_json(
     db: SqliteDb,
     rt: HostRuntimeState,
     rec: DomainSessionRecord,
+    live_idx: Option<u64>,
+    now_ms: i64,
 ) -> str needs { SqliteFfi } fails { ServerError } {
+    if live_idx is .Some(idx) {
+        let sess = rt.sessions[idx]
+        let running = sess.active_turn_id.is_some() || sess.engine.phase == .Running
+        let streaming_json: Option<str> = match sess.engine.fold {
+            .Some(f) => match f.streaming() {
+                .Some(msg) => .Some(domain_sess_sanitize_message_images(msg.to_agent_message_json())),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let eff_streaming: Option<str> = match streaming_json {
+            .Some(s) => .Some(s),
+            .None => if running && sess.active_assistant_text.len() > 0u64 {
+                let tbuf = std.bytes.Bytes.with_capacity(sess.active_assistant_text.len())
+                tbuf.push_bytes(sess.active_assistant_text.view_of())
+                let txt = tbuf.into_str_lossy()
+                let mw = std.json.Writer.with_capacity(256 + txt.len())
+                mw.begin_object()
+                mw.field_str("role", "assistant")
+                mw.key("content")
+                mw.begin_array()
+                mw.begin_object()
+                mw.field_str("type", "text")
+                mw.field_str("text", txt)
+                mw.end_object()
+                mw.end_array()
+                mw.field_str("api", "messages")
+                mw.field_str("provider", sess.provider)
+                mw.field_str("model", sess.model)
+                mw.field_str("stopReason", "stop")
+                mw.field_i64("timestamp", now_ms)
+                mw.end_object()
+                .Some(mw.finish())
+            } else { .None },
+        }
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        w.field_str("session", rec.id)
+        w.field_str("cwd", rec.cwd)
+        w.field_bool("running", running)
+        if eff_streaming is .Some(sj) && !sj.is_empty() {
+            w.field_raw("streaming", sj) ?? ()
+        }
+        w.end_object()
+        return w.finish()
+    }
     let live_running = match rec.conversation_id {
         .Some(cid) => host_api_has_active_turn_for_conversation(rt, cid),
         .None => match rec.task_id {
@@ -756,14 +905,28 @@ priv fn domain_sess_scoped_model_id(runtime: str, model_opt: Option<str>) -> str
 
 priv fn domain_sess_project_model_json(
     db: SqliteDb,
+    rt: HostRuntimeState,
     rec: DomainSessionRecord,
+    live_idx: Option<u64>,
 ) -> str needs { SqliteFfi } fails { ServerError } {
     let asked = host_sql_query_opt_text_1(
         db,
         "SELECT thinking_level FROM agent WHERE id = ?1 LIMIT 1;",
         rec.agent_id,
     )?
-    let full_id = domain_sess_scoped_model_id(rec.runtime, rec.model)
+    let eff_model: Option<str> = match live_idx {
+        .Some(idx) => {
+            let sm = rt.sessions[idx].model
+            if !sm.is_empty() && sm != "acp-default" {
+                .Some(sm.clone())
+            } else {
+                let cm = rt.sessions[idx].engine.context.reading.model
+                if !cm.is_empty() && cm != "acp-default" { .Some(cm.clone()) } else { rec.model.clone() }
+            }
+        },
+        .None => rec.model.clone(),
+    }
+    let full_id = domain_sess_scoped_model_id(rec.runtime, eff_model)
     let level = match asked {
         .Some(tl) if !tl.is_empty() => tl.clone(),
         _ => "off",
@@ -781,8 +944,35 @@ priv fn domain_sess_project_model_json(
 }
 
 priv fn domain_sess_project_context_json(
+    rt: HostRuntimeState,
     rec: DomainSessionRecord,
+    live_idx: Option<u64>,
 ) -> str {
+    if live_idx is .Some(idx) {
+        let ctx = rt.sessions[idx].engine.context
+        let r = ctx.reading
+        let r_model = r.model.clone()
+        let live_model = if !r_model.is_empty() {
+            domain_sess_scoped_model_id(rec.runtime, .Some(r_model))
+        } else {
+            domain_sess_scoped_model_id(rec.runtime, rec.model)
+        }
+        let obs_mode = if ctx.active_run_id.is_some() { "live" } else { "last-observed" }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("session", rec.id)
+        w.field_str("model", live_model)
+        host_json_write_opt_str(mut w, "runId", ctx.active_run_id)
+        w.field_str("observation", obs_mode)
+        w.field_str("source", "oar")
+        w.field_i64("observedAt", r.observed_at_ms)
+        host_json_write_opt_i64(mut w, "compactedAt", r.compacted_at_ms)
+        host_json_write_opt_i64(mut w, "used", r.used)
+        host_json_write_opt_i64(mut w, "window", r.window)
+        host_json_write_opt_str(mut w, "reason", r.reason.host_str())
+        w.end_object()
+        return w.finish()
+    }
     let fallback_model = domain_sess_scoped_model_id(rec.runtime, rec.model)
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
@@ -1082,6 +1272,312 @@ priv fn domain_sess_project_native_goal_json(
     }
 }
 
+priv fn domain_sess_round_1dp(v: f64) -> f64 {
+    let scaled = (v * 10.0 + 0.5).to_i64()
+    scaled.to_f64() / 10.0
+}
+
+priv fn domain_sess_estimate_msg_chars(msg: SessionMessage) -> u64 {
+    let chars: u64 = 0u64
+    for blk in msg.content {
+        match blk {
+            .Text { text } => chars += text.len(),
+            .Thinking { thinking, .. } => chars += thinking.len(),
+            .ToolCall { name, arguments_json, .. } => chars += name.len() + arguments_json.len(),
+            .Image { .. } => (),
+        }
+    }
+    chars
+}
+
+priv fn domain_sess_project_rate_json(
+    rt: HostRuntimeState,
+    rec: DomainSessionRecord,
+    live_idx: Option<u64>,
+    now_ms: i64,
+) -> str {
+    let .Some(idx) = live_idx else { return "null" }
+    let sess = rt.sessions[idx]
+    if sess.engine.fold is .Some(f) {
+        if f.streaming() is .Some(msg) {
+            let chars = domain_sess_estimate_msg_chars(msg)
+            let est_tokens = (chars + 3u64) / 4u64
+            let elapsed = now_ms - msg.timestamp_ms
+            if est_tokens > 0u64 && elapsed >= DOMAIN_SESSION_FIRST_RATE_AFTER_MS {
+                let tps = domain_sess_round_1dp(est_tokens.to_f64() * 1000.0 / elapsed.to_f64())
+                let w = std.json.Writer.with_capacity(64)
+                w.begin_object()
+                w.field_f64("tokensPerSec", tps)
+                w.field_str("basis", "estimate")
+                w.end_object()
+                return w.finish()
+            }
+            return "null"
+        }
+    }
+    if sess.active_turn_id.is_some() && sess.active_assistant_text.len() > 0u64 {
+        let est_tokens = (sess.active_assistant_text.len() + 3u64) / 4u64
+        let elapsed = now_ms - rec.updated_at
+        if est_tokens > 0u64 && elapsed >= DOMAIN_SESSION_FIRST_RATE_AFTER_MS {
+            let tps = domain_sess_round_1dp(est_tokens.to_f64() * 1000.0 / elapsed.to_f64())
+            let w = std.json.Writer.with_capacity(64)
+            w.begin_object()
+            w.field_f64("tokensPerSec", tps)
+            w.field_str("basis", "estimate")
+            w.end_object()
+            return w.finish()
+        }
+    }
+    if sess.turn_output_tokens > 0i64 {
+        let elapsed = if now_ms > rec.updated_at { now_ms - rec.updated_at } else { 1000i64 }
+        let tps = domain_sess_round_1dp(sess.turn_output_tokens.to_f64() * 1000.0 / elapsed.to_f64())
+        let w = std.json.Writer.with_capacity(64)
+        w.begin_object()
+        w.field_f64("tokensPerSec", tps)
+        w.field_str("basis", "measured")
+        w.end_object()
+        return w.finish()
+    }
+    "null"
+}
+
+priv fn domain_sess_project_tasks_json(
+    rt: HostRuntimeState,
+    live_idx: Option<u64>,
+) -> str {
+    let .Some(idx) = live_idx else { return "[]" }
+    let views = rt.sessions[idx].engine.children.snapshot_views()
+    if views.is_empty() {
+        return "[]"
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    for i in 0..views.len() {
+        let v = views[i]
+        let st = match v.status {
+            .Running => "in_progress",
+            .Completed => "completed",
+            .Failed | .Stopped => "cancelled",
+        }
+        let content = match v.summary {
+            .Some(s) if !s.is_empty() => s,
+            _ => v.name,
+        }
+        w.begin_object()
+        w.field_str("id", v.child_key)
+        w.field_str("content", content)
+        w.field_str("status", st)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn domain_sess_encode_live_native_child_view(v: SessionNativeChildView) -> str {
+    let st = match v.status {
+        .Running => "running",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Stopped => "stopped",
+    }
+    let cap = match v.capability {
+        .LiveStream => "live_stream",
+        .SummaryOnly => "summary_only",
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("id", v.child_key)
+    w.field_str("name", v.name)
+    w.field_str("status", st)
+    w.field_bool("background", v.background)
+    if v.model is .Some(m) && !m.is_empty() { w.field_str("model", m) }
+    if v.output is .Some(o) && !o.is_empty() { w.field_str("output", o) }
+    if v.summary is .Some(s) && !s.is_empty() { w.field_str("summary", s) }
+    if v.parent_key is .Some(pk) && !pk.is_empty() { w.field_str("parentId", pk) }
+    w.field_i64("depth", v.depth.to_i64())
+    w.field_str("capability", cap)
+    if v.no_terminal_event { w.field_bool("noTerminalEvent", true) }
+    if !v.runtime.is_empty() { w.field_str("runtime", v.runtime) }
+    w.field_i64("rounds", if v.rounds == 0u32 { 1i64 } else { v.rounds.to_i64() })
+    w.field_u64("stepCount", v.step_count)
+    if v.truncated || !v.truncation_reasons.is_empty() {
+        w.field_bool("truncated", true)
+    }
+    if !v.truncation_reasons.is_empty() {
+        w.key("truncationReasons")
+        w.begin_array()
+        for r in v.truncation_reasons {
+            let rs = match r {
+                .StepLimit => "step_limit",
+                .SizeLimit => "size_limit",
+                .PrefixEvicted => "prefix_evicted",
+                .SessionGap => "session_gap",
+            }
+            w.str(rs)
+        }
+        w.end_array()
+    }
+    w.field_i64("startedAt", v.started_at_ms)
+    w.field_i64("updatedAt", v.updated_at_ms)
+    w.end_object()
+    w.finish()
+}
+
+priv fn domain_sess_encode_child_steps_array(steps: [SessionChildStep]) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    for i in 0..steps.len() {
+        let step = steps[i]
+        w.begin_object()
+        w.field_u64("seq", step.seq)
+        w.field_i64("round", step.round.to_i64())
+        w.field_i64("at", step.at_ms)
+        match step.kind {
+            .Status { status, summary, model } => {
+                let st = match status {
+                    .Running => "running",
+                    .Completed => "completed",
+                    .Failed => "failed",
+                    .Stopped => "stopped",
+                }
+                w.field_str("kind", "status")
+                w.field_str("status", st)
+                if summary is .Some(s) { w.field_str("summary", s) }
+                if model is .Some(m) { w.field_str("model", m) }
+            },
+            .Text { text, truncated } => {
+                w.field_str("kind", "text")
+                w.field_str("text", text)
+                if truncated { w.field_bool("truncated", true) }
+            },
+            .Tool { call_id, name, input, status, output, output_truncated, exit_code } => {
+                let tst = match status {
+                    .Running => "running",
+                    .Completed => "completed",
+                    .Failed | .Stopped => "failed",
+                }
+                w.field_str("kind", "tool")
+                w.field_str("callId", call_id)
+                w.field_str("name", name)
+                if input is .Some(inp) { w.field_str("input", inp) }
+                w.field_str("status", tst)
+                if output is .Some(outp) { w.field_str("output", outp) }
+                if output_truncated { w.field_bool("outputTruncated", true) }
+                if exit_code is .Some(ec) { w.field_i64("exitCode", ec) }
+            },
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn domain_sess_project_ledger_json(
+    rt: HostRuntimeState,
+    live_idx: Option<u64>,
+) -> str {
+    let .Some(idx) = live_idx else { return "null" }
+    let sess = rt.sessions[idx]
+    let totals_opt: Option<SessionTokenTotals> = match sess.engine.fold {
+        .Some(f) => match f.live_charged_root() {
+            .Some(t) => .Some(t),
+            .None => match sess.engine.charged_baseline {
+                .Some(b) => match b.total { .Some(t) => .Some(t), .None => b.root },
+                .None => .None,
+            },
+        },
+        .None => match sess.engine.charged_baseline {
+            .Some(b) => match b.total { .Some(t) => .Some(t), .None => b.root },
+            .None => .None,
+        },
+    }
+    let eff_totals: Option<SessionTokenTotals> = match totals_opt {
+        .Some(t) => .Some(t),
+        .None => if sess.cumulative_input_tokens > 0i64 || sess.cumulative_output_tokens > 0i64 {
+            .Some(SessionTokenTotals {
+                input: sess.cumulative_input_tokens,
+                output: sess.cumulative_output_tokens,
+                cache_read: .None,
+                cache_write: .None,
+                reasoning: .None,
+            })
+        } else { .None },
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("usage")
+    w.begin_object()
+    match eff_totals {
+        .Some(t) => {
+            w.key("total")
+            w.begin_object()
+            w.field_i64("input", t.input)
+            w.field_i64("output", t.output)
+            if t.reasoning is .Some(r) { w.field_i64("reasoning", r) }
+            if t.cache_read is .Some(cr) { w.field_i64("cacheRead", cr) }
+            if t.cache_write is .Some(cw) { w.field_i64("cacheWrite", cw) }
+            w.end_object()
+        },
+        .None => w.field_null("total"),
+    }
+    w.end_object()
+    let ctx_r = sess.engine.context.reading
+    if ctx_r.used.is_some() || ctx_r.window.is_some() {
+        w.key("context")
+        w.begin_object()
+        host_json_write_opt_i64(mut w, "tokens", ctx_r.used)
+        host_json_write_opt_i64(mut w, "contextWindow", ctx_r.window)
+        match (ctx_r.used, ctx_r.window) {
+            (.Some(u), .Some(win)) if win > 0i64 => w.field_i64("percent", (u * 100i64 + win / 2i64) / win),
+            _ => w.field_null("percent"),
+        }
+        w.end_object()
+    } else {
+        w.field_null("context")
+    }
+    w.field_u64("children", sess.engine.children.snapshot_views().len())
+    w.field_bool("canWithdraw", sess.engine.capabilities.withdraw)
+    w.end_object()
+    w.finish()
+}
+
+priv fn domain_sess_project_live_facts_json(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    rec: DomainSessionRecord,
+    live_idx: Option<u64>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(idx) = live_idx else { return "null" }
+    let sess = rt.sessions[idx]
+    let caps_opt = domain_sess_backend_caps(sess.backend)
+    let effort_opt = host_sql_query_opt_text_1(
+        db,
+        "SELECT thinking_level FROM agent WHERE id = ?1 LIMIT 1;",
+        rec.agent_id,
+    )?
+    let goals = sess.engine.supports_goal || match caps_opt {
+        .Some(c) => c.goal || c.features.contains("controlActions.set") || c.features.contains("goal"),
+        .None => false,
+    }
+    let ctx_bd = match caps_opt {
+        .Some(c) => c.context_breakdown || rec.runtime == "claude",
+        .None => rec.runtime == "claude",
+    }
+    let attr = if rec.runtime == "claude" || rec.runtime == "codex" { "nested" } else { "opaque" }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    match effort_opt {
+        .Some(e) if !e.is_empty() && e != "off" => w.field_str("effort", e),
+        _ => w.field_null("effort"),
+    }
+    w.field_null("serviceTier")
+    w.field_bool("goals", goals)
+    w.field_str("attribution", attr)
+    w.field_bool("contextBreakdown", ctx_bd)
+    w.end_object()
+    w.finish()
+}
+
 priv fn domain_sess_project_session(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -1091,14 +1587,46 @@ priv fn domain_sess_project_session(
     let .Some(rec) = domain_sess_load_record(db, session_id)? else {
         return .None
     }
-    let core_json = domain_sess_project_core_json(db, rt, rec)?
+    let live_idx = domain_sess_find_live(rt, rec.id)
+    let core_json = domain_sess_project_core_json(db, rt, rec, live_idx, now_ms)?
     let transcript_json = domain_sess_project_transcript_json(db, rec.id)?
     let (usage_json, spend_json) = domain_sess_project_usage_and_spend(db, rec.id)?
-    let model_json = domain_sess_project_model_json(db, rec)?
-    let context_json = domain_sess_project_context_json(rec)
-    let native_children_json = domain_sess_project_native_children_json(db, rec.id)?
+    let model_json = domain_sess_project_model_json(db, rt, rec, live_idx)?
+    let context_json = domain_sess_project_context_json(rt, rec, live_idx)
+    let rate_json = domain_sess_project_rate_json(rt, rec, live_idx, now_ms)
+    let tasks_json = domain_sess_project_tasks_json(rt, live_idx)
+    let native_children_json = match live_idx {
+        .Some(idx) => {
+            let live_views = rt.sessions[idx].engine.children.snapshot_views()
+            if !live_views.is_empty() {
+                let out = std.bytes.Bytes.with_capacity(256)
+                out.push_byte('[')
+                for i in 0..live_views.len() {
+                    if i > 0u64 { out.push_byte(',') }
+                    out.push_str(domain_sess_encode_live_native_child_view(live_views[i]))
+                }
+                out.push_byte(']')
+                out.into_str_lossy()
+            } else {
+                domain_sess_project_native_children_json(db, rec.id)?
+            }
+        },
+        .None => domain_sess_project_native_children_json(db, rec.id)?,
+    }
     let subagents_json = domain_sess_project_subagents_json(db, rec.id)?
-    let native_goal_json = domain_sess_project_native_goal_json(db, rec.id)?
+    let native_goal_json = match live_idx {
+        .Some(idx) => match rt.sessions[idx].engine.goal {
+            .Some(obj) if !obj.is_empty() => domain_sess_encode_goal_json(
+                obj,
+                rt.sessions[idx].engine.goal_status ?? "active",
+                rt.sessions[idx].engine.goal_token_budget,
+            ),
+            _ => domain_sess_project_native_goal_json(db, rec.id)?,
+        },
+        .None => domain_sess_project_native_goal_json(db, rec.id)?,
+    }
+    let ledger_json = domain_sess_project_ledger_json(rt, live_idx)
+    let live_facts_json = domain_sess_project_live_facts_json(db, rt, rec, live_idx)?
 
     .Some(WireTargetSnapshot.from_pairs([
         ("core", core_json),
@@ -1107,13 +1635,13 @@ priv fn domain_sess_project_session(
         ("model", model_json),
         ("context", context_json),
         ("spend", spend_json),
-        ("rate", "null"),
-        ("tasks", "[]"),
+        ("rate", rate_json),
+        ("tasks", tasks_json),
         ("nativeChildren", native_children_json),
         ("subagents", subagents_json),
         ("nativeGoal", native_goal_json),
-        ("ledger", "null"),
-        ("liveFacts", "null"),
+        ("ledger", ledger_json),
+        ("liveFacts", live_facts_json),
     ]))
 }
 
@@ -1148,11 +1676,99 @@ priv fn domain_sess_encode_native_child_meta(
     out.into_str_lossy()
 }
 
+priv fn domain_sess_encode_live_native_child_meta(detail: SessionNativeChildDetail) -> str {
+    let reasons_w = std.json.Writer.with_capacity(64)
+    reasons_w.begin_array()
+    for r in detail.view.truncation_reasons {
+        let rs = match r {
+            .StepLimit => "step_limit",
+            .SizeLimit => "size_limit",
+            .PrefixEvicted => "prefix_evicted",
+            .SessionGap => "session_gap",
+        }
+        reasons_w.str(rs)
+    }
+    reasons_w.end_array()
+    let reasons = reasons_w.finish()
+    let truncated = detail.view.truncated || !detail.view.truncation_reasons.is_empty()
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"sessionId\":")
+    out.push_str(std.json.encode<str>(detail.session_id))
+    out.push_str(",\"childKey\":")
+    out.push_str(std.json.encode<str>(detail.child_key))
+    out.push_str(",\"child\":")
+    out.push_str(domain_sess_encode_live_native_child_view(detail.view))
+    out.push_str(",\"seq\":")
+    out.push_u64(detail.seq)
+    out.push_str(",\"live\":")
+    out.push_str(if detail.live { "true" } else { "false" })
+    out.push_str(",\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_str(",\"truncationReasons\":")
+    out.push_str(reasons)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Splits live child steps into `(committed, tail)` matching `views.ts` `splitNativeChildSteps`.
+priv fn domain_sess_split_live_child_steps(
+    steps: [SessionChildStep],
+    live: bool,
+    status: SessionChildStatus,
+) -> (Vec<SessionChildStep>, Vec<SessionChildStep>) {
+    if !live || status != .Running || steps.is_empty() {
+        let all: Vec<SessionChildStep> = []
+        for i in 0..steps.len() { all.push(steps[i].clone()) }
+        return (move all, [])
+    }
+    let running_idx: Option<u64> = for i in 0..steps.len() {
+        if steps[i].kind is .Tool { status: .Running, .. } {
+            break .Some(i)
+        }
+    } else { .None }
+    let split_at = match running_idx {
+        .Some(idx) => idx,
+        .None => if steps[steps.len() - 1u64].kind is .Text { .. } {
+            steps.len() - 1u64
+        } else {
+            steps.len()
+        },
+    }
+    let committed: Vec<SessionChildStep> = []
+    let tail: Vec<SessionChildStep> = []
+    for i in 0..steps.len() {
+        if i < split_at {
+            committed.push(steps[i].clone())
+        } else {
+            tail.push(steps[i].clone())
+        }
+    }
+    (move committed, move tail)
+}
+
 priv fn domain_sess_project_native_child(
     db: SqliteDb,
+    rt: HostRuntimeState,
     session_id: str,
     child_key: str,
 ) -> Option<WireTargetSnapshot> needs { SqliteFfi } fails { ServerError } {
+    if domain_sess_find_live(rt, session_id) is .Some(idx) {
+        if rt.sessions[idx].engine.children.snapshot_detail(session_id, child_key, .None, true) is .Some(detail) {
+            let meta_json = domain_sess_encode_live_native_child_meta(detail)
+            let (committed, tail) = domain_sess_split_live_child_steps(
+                detail.steps.view_of(),
+                true,
+                detail.view.status,
+            )
+            let committed_json = domain_sess_encode_child_steps_array(committed.view_of())
+            let tail_json = domain_sess_encode_child_steps_array(tail.view_of())
+            return .Some(WireTargetSnapshot.from_pairs([
+                ("meta", meta_json),
+                ("committed", committed_json),
+                ("tail", tail_json),
+            ]))
+        }
+    }
     let .Some(child) = domain_sess_load_one_native_child(db, session_id, child_key)? else {
         return .None
     }
