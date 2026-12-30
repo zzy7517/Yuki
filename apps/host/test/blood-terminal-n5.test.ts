@@ -368,9 +368,10 @@ describe("Wave 4 N5: Production Host Terminal backed by Blood yuki-server pty-se
         await expect.poll(out2, { timeout: 10_000 }).toContain("SIBLING-42");
 
         // FD hygiene: child must not inherit helper control pipe fd 3.
+        // Run directly (not inside `$(...)`, where bash allocates fd 3 for the substitution pipe).
         set.input(
           second.terminalId,
-          `printf 'FD3:%s\\n' "$(test -e /proc/self/fd/3 && echo OPEN || echo CLEAN)"\n`,
+          "if [ -e /proc/$$/fd/3 ] || ( : <&3 ) 2>/dev/null; then printf 'FD3:%s\\n' OPEN; else printf 'FD3:%s\\n' CLEAN; fi\n",
         );
         await expect.poll(out2, { timeout: 10_000 }).toContain("FD3:CLEAN");
         expect(out2()).not.toContain("FD3:OPEN");

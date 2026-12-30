@@ -1,7 +1,6 @@
 namespace yuki_server
 
 /// SQLite open flags (standard SQLite 3 ABI constants).
-pub const SQLITE_OPEN_READONLY: i32 = 1
 pub const SQLITE_OPEN_READWRITE: i32 = 2
 pub const SQLITE_OPEN_CREATE: i32 = 4
 pub const SQLITE_OPEN_FULLMUTEX: i32 = 65536
@@ -21,6 +20,7 @@ shareable extern service SqliteFfi {
     fn version(mut out: [u8]) -> i32 = "yuki_sqlite_version"
     fn libversion_number() -> i32 = "yuki_sqlite_libversion_number"
     fn open(path: [u8], flags: i32, @ptr mut out_db: [u64]) -> i32 = "yuki_sqlite_open"
+    fn open_readonly(path: [u8], live_wal_reader: i32, @ptr mut out_db: [u64]) -> i32 = "yuki_sqlite_open_readonly"
     fn close(db: u64) -> i32 = "yuki_sqlite_close"
     fn busy_timeout(db: u64, ms: i32) -> i32 = "yuki_sqlite_busy_timeout"
     fn exec(db: u64, sql: [u8], mut err_buf: [u8], @ptr mut err_len: [u32]) -> i32 = "yuki_sqlite_exec"
@@ -137,8 +137,9 @@ pub fn SqliteDb.open(path: str, busy_timeout_ms: i32) -> SqliteDb needs { Sqlite
     db
 }
 
-/// Opens an existing SQLite database strictly read-only (`SQLITE_OPEN_READONLY` +
-/// `PRAGMA query_only = ON`) without creating files or mutating journal mode on disk.
+/// Opens an existing SQLite database strictly read-only via `yuki_sqlite_open_readonly`
+/// (`live_wal_reader = 1` for live concurrent readers such as `memory-serve` and `tasks-serve`,
+/// enforcing `PRAGMA query_only = ON` and a C-level read-only authorizer without mutating disk).
 pub fn SqliteDb.open_readonly(path: str, busy_timeout_ms: i32) -> SqliteDb needs { SqliteFfi } fails { ServerError } {
     let init_rc = SqliteFfi.init()
     if init_rc != SQLITE_OK {
@@ -146,10 +147,9 @@ pub fn SqliteDb.open_readonly(path: str, busy_timeout_ms: i32) -> SqliteDb needs
     }
     let pbytes = str_to_bytes(path)
     let out_db: Vec<u64> = [0]
-    let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
-    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
+    let rc = SqliteFfi.open_readonly(pbytes.view_of(), 1, mut out_db.slice_mut(0, 1))
     if rc != SQLITE_OK || out_db[0] == 0 {
-        fail ServerError.Sqlite { code: rc, detail: "sqlite3_open_v2(READONLY) failed for $path" }
+        fail ServerError.Sqlite { code: rc, detail: "yuki_sqlite_open_readonly failed for $path" }
     }
     let db = SqliteDb { raw: out_db[0] }
     let timeout_rc = SqliteFfi.busy_timeout(db.raw, busy_timeout_ms)
@@ -157,14 +157,6 @@ pub fn SqliteDb.open_readonly(path: str, busy_timeout_ms: i32) -> SqliteDb needs
         let msg = read_errmsg_raw(db.raw)
         SqliteDb.close_quiet(move db)
         fail ServerError.Sqlite { code: timeout_rc, detail: "busy_timeout failed: $msg" }
-    }
-    try {
-        db.exec("PRAGMA query_only = ON;")?
-    } catch {
-        err => {
-            SqliteDb.close_quiet(move db)
-            fail err
-        },
     }
     db
 }
@@ -384,4 +376,111 @@ pub fn SqliteStmt.finalize(move stmt: SqliteStmt) needs { SqliteFfi } fails { Se
 pub fn SqliteStmt.finalize_quiet(move stmt: SqliteStmt) needs { SqliteFfi } {
     let SqliteStmt { raw, db_raw: _ } = move stmt
     let _ = SqliteFfi.finalize(raw)
+}
+
+test "sqlite open_readonly handles clean WAL (zero sidecars + special URI chars), active WAL visibility, and C authorizer write denial" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-sqro")?
+        defer tmp.close_quiet()
+
+        // 1. Clean-closed WAL DB in path with %, ?, #, and spaces:
+        //    offline read-only open (live_wal_reader=0) MUST succeed via RFC-3986 URI
+        //    with ZERO -shm/-wal sidecars created, and C authorizer MUST deny writes.
+        let special_dir = std.path.join(tmp.path(), "dir %20 ?q #frag space")
+        std.sys.Fs.create_dir(special_dir)?
+        let clean_path = std.path.join(special_dir, "clean #1?%25.sqlite")
+        {
+            let rw = SqliteDb.open(clean_path, 5000)?
+            defer rw.close_quiet()
+            rw.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL); INSERT INTO items (val) VALUES ('clean-wal');")?
+        }
+
+        let wal_path = "$clean_path-wal"
+        let shm_path = "$clean_path-shm"
+        assert !std.sys.Fs.exists(wal_path)?
+        assert !std.sys.Fs.exists(shm_path)?
+
+        {
+            let pbytes = str_to_bytes(clean_path)
+            let out_ro: Vec<u64> = [0]
+            let ro_rc = SqliteFfi.open_readonly(pbytes.view_of(), 0, mut out_ro.slice_mut(0, 1))
+            assert ro_rc == SQLITE_OK && out_ro[0] != 0
+            let ro_clean = SqliteDb { raw: out_ro[0] }
+            defer ro_clean.close_quiet()
+            assert ro_clean.query_text("SELECT val FROM items WHERE id = 1;")? == "clean-wal"
+            assert ro_clean.query_i64("PRAGMA query_only;")? == 1
+            assert ro_clean.query_text("PRAGMA quick_check;")? == "ok"
+            // Branch A opens clean-closed WAL with `immutable=1`, which disables WAL pager
+            // (`PRAGMA journal_mode` reports "delete" while on-disk bytes 18..19 stay 0x02 0x02).
+            assert ro_clean.query_text("PRAGMA journal_mode;")? == "delete"
+
+            // C authorizer MUST deny writes, DDL, ATTACH, VACUUM, and mutating PRAGMAs!
+            let denied_sqls: Vec<str> = [
+                "INSERT INTO items (val) VALUES ('bad');",
+                "UPDATE items SET val = 'bad' WHERE id = 1;",
+                "DELETE FROM items WHERE id = 1;",
+                "CREATE TABLE evil (id INTEGER);",
+                "ALTER TABLE items ADD COLUMN extra TEXT;",
+                "DROP TABLE items;",
+                "VACUUM;",
+                "PRAGMA query_only = OFF;",
+                "PRAGMA journal_mode = DELETE;",
+                "PRAGMA user_version = 42;",
+            ]
+            for i in 0..denied_sqls.len() {
+                let blocked = try {
+                    ro_clean.exec(denied_sqls[i])?
+                    false
+                } catch {
+                    ServerError.Sqlite { .. } => true,
+                    _ => ?,
+                }
+                assert blocked
+            }
+        }
+        assert !std.sys.Fs.exists(wal_path)?
+        assert !std.sys.Fs.exists(shm_path)?
+
+        // 2. Active WAL DB with uncheckpointed rows MUST be visible to BOTH live (1) and offline (0)
+        //    read-only opens (proving Branch B avoids immutable=1 whenever -wal/-shm are active).
+        let live_path = std.path.join(tmp.path(), "live-wal.sqlite")
+        let writer = SqliteDb.open(live_path, 5000)?
+        defer writer.close_quiet()
+        writer.exec("PRAGMA wal_autocheckpoint = 0; CREATE TABLE log (id INTEGER PRIMARY KEY, body TEXT NOT NULL); INSERT INTO log (body) VALUES ('uncheckpointed-wal-row');")?
+
+        {
+            let live_ro = SqliteDb.open_readonly(live_path, 5000)?
+            defer live_ro.close_quiet()
+            assert live_ro.query_text("SELECT body FROM log WHERE id = 1;")? == "uncheckpointed-wal-row"
+            // Branch B MUST NOT use immutable=1, so WAL pager remains active!
+            assert live_ro.query_text("PRAGMA journal_mode;")? == "wal"
+            let live_write_blocked = try {
+                live_ro.exec("INSERT INTO log (body) VALUES ('mutated');")?
+                false
+            } catch {
+                ServerError.Sqlite { code, .. } => code == 23 || code == 8,
+                _ => ?,
+            }
+            assert live_write_blocked
+            let live_pragma_off_blocked = try {
+                live_ro.exec("PRAGMA query_only = OFF;")?
+                false
+            } catch {
+                ServerError.Sqlite { code, .. } => code == 23,
+                _ => ?,
+            }
+            assert live_pragma_off_blocked
+        }
+
+        // Offline open (live_wal_reader=0) on the SAME active WAL DB MUST detect -wal/-shm and see the row!
+        {
+            let lpbytes = str_to_bytes(live_path)
+            let out_off: Vec<u64> = [0]
+            let off_rc = SqliteFfi.open_readonly(lpbytes.view_of(), 0, mut out_off.slice_mut(0, 1))
+            assert off_rc == SQLITE_OK && out_off[0] != 0
+            let off_ro = SqliteDb { raw: out_off[0] }
+            defer off_ro.close_quiet()
+            assert off_ro.query_text("SELECT body FROM log WHERE id = 1;")? == "uncheckpointed-wal-row"
+        }
+    }
 }

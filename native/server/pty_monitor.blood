@@ -30,6 +30,9 @@ shareable extern service PtyFfi {
     fn kill_group(pid: i32, sig: i32) -> i32 = "yuki_pty_kill_group"
     fn close_fd(fd: i32) -> i32 = "yuki_pty_close_fd"
     fn sys_info(@ptr mut out_clk_tck: [u64], @ptr mut out_page_size: [u64]) -> i32 = "yuki_pty_sys_info"
+    fn sysmon_proc_stat(pid: u32, @ptr mut out_fields: [u64]) -> i32 = "yuki_pty_sysmon_proc_stat"
+    fn sysmon_list_pids(mut out_pids: [u32]) -> i32 = "yuki_pty_sysmon_list_pids"
+    fn sysmon_machine(@ptr mut out_fields: [u64]) -> i32 = "yuki_pty_sysmon_machine"
 }
 
 // ---------------------------------------------------------------- Linux `/proc` sysmon
@@ -262,8 +265,26 @@ pub fn sysmon_parse_smaps_rollup(raw: str) -> (Option<u64>, Option<u64>) {
     (pss, rss)
 }
 
-/// Reads a single live process's `(pid, starttime_ticks)` and counters from `/proc/<pid>/stat`.
+/// Reads a single live process's `(pid, starttime_ticks)` and counters from `/proc/<pid>/stat`
+/// (Linux) or `proc_pidinfo(PROC_PIDTBSDINFO / PROC_PIDTASKINFO)` (macOS).
 pub fn sysmon_read_proc_stat(pid: u32) -> Option<SysmonProcEntry> needs { PtyFfi, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+        if PtyFfi.sysmon_proc_stat(pid, mut out.slice_mut(0, 7)) != 0 {
+            return .None
+        }
+        return .Some(SysmonProcEntry {
+            id: SysmonProcId { pid, starttime_ticks: out[0] },
+            ppid: out[1].to_u32(),
+            pgid: out[2].to_u32(),
+            sid: out[3].to_u32(),
+            cpu_ticks: out[4],
+            cpu_micros: out[5],
+            rss_bytes: out[6],
+            pss_bytes: 0,
+            has_pss: false,
+        })
+    }
     let tck_out: Vec<u64> = [100]
     let ps_out: Vec<u64> = [4096]
     let _ = PtyFfi.sys_info(mut tck_out.slice_mut(0, 1), mut ps_out.slice_mut(0, 1))
@@ -274,9 +295,37 @@ pub fn sysmon_read_proc_stat(pid: u32) -> Option<SysmonProcEntry> needs { PtyFfi
     sysmon_parse_proc_stat(raw, tck_out[0], ps_out[0])
 }
 
-/// Reads all live numeric PIDs from `/proc` into a map keyed by PID.
+/// Reads all live numeric PIDs into a map keyed by PID (`/proc` on Linux, `proc_listallpids` on macOS).
 pub fn sysmon_read_proc_table() -> Map<u32, SysmonProcEntry> needs { PtyFfi, std.sys.Fs } {
     let table: Map<u32, SysmonProcEntry> = Map.new()
+    if std.os.target() is .MacOs {
+        let empty: Vec<u32> = []
+        let est = PtyFfi.sysmon_list_pids(mut empty.slice_mut(0, 0))
+        if est <= 0 {
+            return table
+        }
+        let cap = est.to_u64() + 64u64
+        let pids: Vec<u32> = []
+        for _ in 0..cap {
+            pids.push(0u32)
+        }
+        let got = PtyFfi.sysmon_list_pids(mut pids.slice_mut(0, cap))
+        if got <= 0 {
+            return table
+        }
+        let n = got.to_u64()
+        let limit = if n > cap { cap } else { n }
+        for i in 0..limit {
+            let pid = pids[i]
+            if pid == 0 {
+                continue
+            }
+            if sysmon_read_proc_stat(pid) is .Some(entry) {
+                table.insert(entry.id.pid, entry)
+            }
+        }
+        return table
+    }
     let tck_out: Vec<u64> = [100]
     let ps_out: Vec<u64> = [4096]
     let _ = PtyFfi.sys_info(mut tck_out.slice_mut(0, 1), mut ps_out.slice_mut(0, 1))
@@ -431,19 +480,21 @@ pub fn sysmon_sample_live_tree(
     if root_entry.id.starttime_ticks != target.starttime_ticks {
         return sysmon_aggregate_tree(table, target)
     }
-    let matched: Vec<u32> = []
-    for pid in table.keys_view() {
-        let .Some(item) = table.lookup(pid) else { continue }
-        if proc_belongs_to_root(item, target, table) {
-            matched.push(pid)
+    if std.os.target() is .Linux {
+        let matched: Vec<u32> = []
+        for pid in table.keys_view() {
+            let .Some(item) = table.lookup(pid) else { continue }
+            if proc_belongs_to_root(item, target, table) {
+                matched.push(pid)
+            }
         }
-    }
-    for i in 0..matched.len() {
-        let pid = matched[i]
-        if table.lookup(pid) is .Some(item) {
-            let enriched = item
-            enrich_smaps_rollup(mut enriched)
-            table.insert(pid, enriched)
+        for i in 0..matched.len() {
+            let pid = matched[i]
+            if table.lookup(pid) is .Some(item) {
+                let enriched = item
+                enrich_smaps_rollup(mut enriched)
+                table.insert(pid, enriched)
+            }
         }
     }
     sysmon_aggregate_tree(table, target)
@@ -525,8 +576,36 @@ priv fn sysmon_cgroup_memory(
 }
 
 /// Samples machine CPU ticks, logical core count, and reclaimable memory from `/proc/stat`
-/// and `/proc/meminfo`.
-pub fn sysmon_sample_machine() -> SysmonMachineSnapshot needs { std.sys.Fs } fails { ServerError } {
+/// and `/proc/meminfo` (Linux) or Mach `host_processor_info` / `host_statistics64` / `sysctl` (macOS).
+pub fn sysmon_sample_machine() -> SysmonMachineSnapshot needs { PtyFfi, std.sys.Fs } fails { ServerError } {
+    if std.os.target() is .MacOs {
+        let out: Vec<u64> = [0, 0, 0, 0, 0, 0]
+        let rc = PtyFfi.sysmon_machine(mut out.slice_mut(0, 6))
+        if rc != 0 {
+            fail ServerError.Io { context: "sysmon.darwin_machine", detail: "yuki_pty_sysmon_machine failed with rc=$rc" }
+        }
+        let busy = out[0]
+        let total = out[1]
+        let cores = out[2].to_u32()
+        let mem_total = out[3]
+        let mem_avail = out[4]
+        if total == 0 || cores == 0 || mem_total == 0 || mem_avail > mem_total {
+            fail ServerError.Io { context: "sysmon.darwin_machine", detail: "invalid macOS CPU or memory counters" }
+        }
+        let used_pct = (mem_total - mem_avail).to_f64() * 100.0 / mem_total.to_f64()
+        let pressure = if out[5] <= 2u64 {
+            out[5].to_u32()
+        } else {
+            sysmon_memory_pressure(used_pct, 0.0)
+        }
+        return SysmonMachineSnapshot {
+            cpu_ticks: SysmonCpuTicks { busy, total },
+            logical_cores: cores,
+            mem_total_bytes: mem_total,
+            mem_available_bytes: mem_avail,
+            pressure_level: pressure,
+        }
+    }
     let stat_raw = match read_proc_file("/proc/stat") {
         .Some(s) => s,
         .None => fail ServerError.Io { context: "sysmon.proc_stat", detail: "could not read /proc/stat" },
@@ -1057,13 +1136,15 @@ pub fn PtySession.cancel_and_close(
 
     let tracked = if exited { members } else { snapshot_pty_members(leader) }
 
+    let use_verified_sysmon = (std.os.target() is .Linux || std.os.target() is .MacOs) && child_starttime > 0
+
     // Soft signal round:
-    // - On Linux, re-verify `/proc` identity before every signal (Postmortem 141/146).
-    // - On non-Linux POSIX (e.g. macOS without `/proc`), signal ONLY our own
-    //   kernel-pinned process group `-child_pid` while `!wait_done` (before `waitpid`
-    //   can release the PID for reuse). `yuki_pty_kill_group` never falls back to
-    //   single-PID `kill(pid, sig)` on ESRCH.
-    let members_signaled: u64 = if std.os.target() is .Linux {
+    // - On Linux & macOS (when starttime identity was captured), re-verify process identity
+    //   before every signal (Postmortem 141/146).
+    // - Fallback when identity was unavailable: signal ONLY our own kernel-pinned process
+    //   group `-child_pid` while `!wait_done` (before `waitpid` can release the PID for reuse).
+    //   `yuki_pty_kill_group` never falls back to single-PID `kill(pid, sig)` on ESRCH.
+    let members_signaled: u64 = if use_verified_sysmon {
         let hup_hits = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_HUP)
         let term_hits = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_TERM)
         if hup_hits > term_hits { hup_hits } else { term_hits }
@@ -1112,7 +1193,7 @@ pub fn PtySession.cancel_and_close(
     }
 
     // Recheck identities after the grace period.
-    if std.os.target() is .Linux {
+    if use_verified_sysmon {
         let _ = execute_verified_signal_round(leader, wait_done, tracked.slice(0, tracked.len()), PTY_SIG_KILL)
     } else if !wait_done && child_pid > 1 {
         let _ = PtyFfi.kill_group(child_pid, PTY_SIG_KILL)
@@ -1522,5 +1603,28 @@ test "pty wait error with unknown child identity does not confirm reaping" {
         }
         let result = pty.cancel_and_close()
         assert !result.reaped && result.exit_code is .None
+    }
+}
+
+test "sysmon native C FFI helpers link cleanly across targets" {
+    provide { std.sys.Host, PtyFfi } {
+        let proc_out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+        let mach_out: Vec<u64> = [0, 0, 0, 0, 0, 0]
+        let empty_pids: Vec<u32> = []
+        let ok = match std.os.target() {
+            .Linux => {
+                PtyFfi.sysmon_proc_stat(1u32, mut proc_out.slice_mut(0, 7)) == -(std.os.ENOSYS)
+                    && PtyFfi.sysmon_list_pids(mut empty_pids.slice_mut(0, 0)) == -(std.os.ENOSYS)
+                    && PtyFfi.sysmon_machine(mut mach_out.slice_mut(0, 6)) == -(std.os.ENOSYS)
+            },
+            .MacOs => {
+                let snap = sysmon_sample_machine()?
+                snap.logical_cores >= 1
+                    && snap.mem_total_bytes > 0
+                    && snap.mem_available_bytes <= snap.mem_total_bytes
+            },
+            _ => false,
+        }
+        assert ok
     }
 }

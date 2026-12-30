@@ -92,13 +92,22 @@ function isProcessAliveOrZombie(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (
+    if (
       typeof error === "object" &&
       error !== null &&
       "code" in error &&
       error.code === "EPERM"
-    );
+    ) {
+      return true;
+    }
   }
+  if (process.platform === "linux") {
+    return existsSync(`/proc/${String(pid)}/stat`);
+  }
+  const res = spawnSync("ps", ["-o", "state=", "-p", String(pid)], {
+    encoding: "utf8",
+  });
+  return res.status === 0 && res.stdout.trim().length > 0;
 }
 
 function forbidLegacy(): never {
@@ -1240,7 +1249,6 @@ describe("Wave 5 Track 5 (N6 Prod Wire): Blood Machine Library & Isolated Plugin
       await manager.stop();
       expect(bridge.pid).toBeNull();
       expect(isProcessAliveOrZombie(pidRespawned)).toBe(false);
-      expect(existsSync(`/proc/${String(pidRespawned)}/stat`)).toBe(false);
     },
     45_000,
   );

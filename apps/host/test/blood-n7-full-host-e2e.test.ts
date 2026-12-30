@@ -219,6 +219,32 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function isDeadOrZombie(pid: number): boolean {
+  if (!isPidAlive(pid)) {
+    return true;
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${String(pid)}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen === -1) {
+        return false;
+      }
+      return stat.slice(closeParen + 2, closeParen + 3) === "Z";
+    } catch {
+      return !isPidAlive(pid);
+    }
+  }
+  try {
+    const out = execFileSync("ps", ["-o", "state=", "-p", String(pid)], {
+      encoding: "utf8",
+    }).trim();
+    return out === "" || out.startsWith("Z");
+  } catch {
+    return !isPidAlive(pid);
+  }
+}
+
 class FullHostWireClient {
   readonly ws: WebSocket;
   readonly frames: Record<string, unknown>[] = [];
@@ -1218,13 +1244,7 @@ describe.skipIf(process.platform === "win32")(
       // Wait for kernel to deliver SIGKILL (child enters zombie 'Z' state or disappears).
       await vi.waitFor(
         () => {
-          if (!isPidAlive(workerPid1)) {
-            return;
-          }
-          const stat = readFileSync(`/proc/${String(workerPid1)}/stat`, "utf8");
-          const closeParen = stat.lastIndexOf(")");
-          const stateChar = stat.slice(closeParen + 2, closeParen + 3);
-          expect(stateChar).toBe("Z");
+          expect(isDeadOrZombie(workerPid1)).toBe(true);
         },
         { timeout: 3000, interval: 15 },
       );

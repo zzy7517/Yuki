@@ -35,6 +35,14 @@
 
 #if defined(__APPLE__)
 #include <crt_externs.h>
+#include <libproc.h>
+#include <mach/mach_host.h>
+#include <mach/mach_init.h>
+#include <mach/mach_port.h>
+#include <mach/mach_time.h>
+#include <mach/vm_map.h>
+#include <sys/proc_info.h>
+#include <sys/sysctl.h>
 static char **get_environ(void) {
     char ***ep = _NSGetEnviron();
     return ep != NULL ? *ep : NULL;
@@ -728,4 +736,205 @@ int32_t yuki_pty_sys_info(uint64_t *out_clk_tck, uint64_t *out_page_size) {
     *out_clk_tck = tck > 0 ? (uint64_t)tck : 100ULL;
     *out_page_size = ps > 0 ? (uint64_t)ps : 4096ULL;
     return 0;
+}
+
+/*
+ * Native macOS sysmon helpers backed strictly by `libSystem.B.dylib`
+ * (`proc_listallpids`, `proc_pidinfo(PROC_PIDTBSDINFO / PROC_PIDTASKINFO)`,
+ * `host_processor_info`, `host_statistics64`, `sysctl(HW_MEMSIZE)`).
+ * On Linux, `/proc` is read directly in Blood and these return `-ENOSYS`
+ * so `DT_NEEDED` stays strictly `[libc.so.6]`.
+ */
+int32_t yuki_pty_sysmon_proc_stat(uint32_t pid, uint64_t *out_fields) {
+    if (pid == 0 || out_fields == NULL) {
+        return -EINVAL;
+    }
+#if defined(__APPLE__)
+    struct proc_bsdinfo bsd;
+    memset(&bsd, 0, sizeof(bsd));
+    int bsd_rc = proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof(bsd));
+    if (bsd_rc < (int)sizeof(bsd)) {
+        return errno != 0 ? -errno : -ENOENT;
+    }
+
+    uint64_t start_us =
+        (uint64_t)bsd.pbi_start_tvsec * 1000000ULL + (uint64_t)bsd.pbi_start_tvusec;
+    if (start_us == 0) {
+        start_us = 1ULL;
+    }
+
+    pid_t sid = getsid((pid_t)pid);
+    uint64_t sid_u64 = sid > 0 ? (uint64_t)sid : 0ULL;
+
+    uint64_t cpu_micros = 0;
+    uint64_t cpu_ticks = 0;
+    uint64_t rss_bytes = 0;
+
+    struct proc_taskinfo ti;
+    memset(&ti, 0, sizeof(ti));
+    int ti_rc = proc_pidinfo((int)pid, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti));
+    if (ti_rc >= (int)sizeof(ti)) {
+        rss_bytes = (uint64_t)ti.pti_resident_size;
+        mach_timebase_info_data_t tb;
+        memset(&tb, 0, sizeof(tb));
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom > 0) {
+            __uint128_t raw_ticks =
+                (__uint128_t)ti.pti_total_user + (__uint128_t)ti.pti_total_system;
+            __uint128_t ns = (raw_ticks * (__uint128_t)tb.numer) / (__uint128_t)tb.denom;
+            cpu_micros = (uint64_t)(ns / 1000U);
+            cpu_ticks = cpu_micros / 10000ULL;
+        }
+    }
+
+    out_fields[0] = start_us;
+    out_fields[1] = (uint64_t)bsd.pbi_ppid;
+    out_fields[2] = (uint64_t)bsd.pbi_pgid;
+    out_fields[3] = sid_u64;
+    out_fields[4] = cpu_ticks;
+    out_fields[5] = cpu_micros;
+    out_fields[6] = rss_bytes;
+    return 0;
+#else
+    (void)pid;
+    (void)out_fields;
+    return -ENOSYS;
+#endif
+}
+
+int32_t yuki_pty_sysmon_list_pids(uint32_t *out_pids, size_t cap) {
+#if defined(__APPLE__)
+    int est = proc_listallpids(NULL, 0);
+    if (est <= 0) {
+        return est == 0 ? 0 : (errno != 0 ? -errno : -EIO);
+    }
+    if (cap == 0) {
+        return (int32_t)est;
+    }
+    if (out_pids == NULL) {
+        return -EINVAL;
+    }
+    size_t use_cap = cap > 131072U ? 131072U : cap;
+    pid_t *tmp = (pid_t *)malloc(use_cap * sizeof(pid_t));
+    if (tmp == NULL) {
+        return -ENOMEM;
+    }
+    int got = proc_listallpids(tmp, (int)(use_cap * sizeof(pid_t)));
+    if (got < 0) {
+        int err = errno != 0 ? errno : EIO;
+        free(tmp);
+        return -err;
+    }
+    size_t limit = (size_t)got < use_cap ? (size_t)got : use_cap;
+    size_t written = 0;
+    for (size_t i = 0; i < limit; ++i) {
+        if (tmp[i] > 0) {
+            out_pids[written++] = (uint32_t)tmp[i];
+        }
+    }
+    free(tmp);
+    return (int32_t)written;
+#else
+    (void)out_pids;
+    (void)cap;
+    return -ENOSYS;
+#endif
+}
+
+int32_t yuki_pty_sysmon_machine(uint64_t *out_fields) {
+    if (out_fields == NULL) {
+        return -EINVAL;
+    }
+#if defined(__APPLE__)
+    mach_port_t host = mach_host_self();
+    natural_t num_cpus = 0;
+    processor_info_array_t cpu_info = NULL;
+    mach_msg_type_number_t num_cpu_info = 0;
+    kern_return_t kr = host_processor_info(
+        host,
+        PROCESSOR_CPU_LOAD_INFO,
+        &num_cpus,
+        &cpu_info,
+        &num_cpu_info
+    );
+    if (kr != KERN_SUCCESS || cpu_info == NULL || num_cpus == 0) {
+        (void)mach_port_deallocate(mach_task_self(), host);
+        return -EIO;
+    }
+
+    uint64_t busy = 0;
+    uint64_t total = 0;
+    processor_cpu_load_info_t load = (processor_cpu_load_info_t)cpu_info;
+    for (natural_t i = 0; i < num_cpus; ++i) {
+        uint64_t u = (uint64_t)load[i].cpu_ticks[CPU_STATE_USER];
+        uint64_t s = (uint64_t)load[i].cpu_ticks[CPU_STATE_SYSTEM];
+        uint64_t n = (uint64_t)load[i].cpu_ticks[CPU_STATE_NICE];
+        uint64_t id = (uint64_t)load[i].cpu_ticks[CPU_STATE_IDLE];
+        busy += u + s + n;
+        total += u + s + n + id;
+    }
+    (void)vm_deallocate(
+        mach_task_self(),
+        (vm_address_t)cpu_info,
+        (vm_size_t)num_cpu_info * sizeof(integer_t)
+    );
+
+    uint64_t mem_total = 0;
+    size_t mem_sz = sizeof(mem_total);
+    int mib[2] = { CTL_HW, HW_MEMSIZE };
+    if (sysctl(mib, 2, &mem_total, &mem_sz, NULL, 0) != 0 || mem_total == 0) {
+        (void)mach_port_deallocate(mach_task_self(), host);
+        return errno != 0 ? -errno : -EIO;
+    }
+
+    vm_statistics64_data_t vm_stat;
+    memset(&vm_stat, 0, sizeof(vm_stat));
+    mach_msg_type_number_t vm_count = HOST_VM_INFO64_COUNT;
+    kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm_stat, &vm_count);
+    vm_size_t page_size = 0;
+    if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0) {
+        long ps = sysconf(_SC_PAGESIZE);
+        page_size = ps > 0 ? (vm_size_t)ps : 4096U;
+    }
+    (void)mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) {
+        return -EIO;
+    }
+
+    uint64_t ext = (uint64_t)vm_stat.external_page_count;
+    uint64_t inact = (uint64_t)vm_stat.inactive_count;
+    uint64_t reclaim_cached = ext < inact ? ext : inact;
+    uint64_t avail_pages =
+        (uint64_t)vm_stat.free_count +
+        (uint64_t)vm_stat.speculative_count +
+        (uint64_t)vm_stat.purgeable_count +
+        reclaim_cached;
+    uint64_t mem_avail = avail_pages * (uint64_t)page_size;
+    if (mem_avail > mem_total) {
+        mem_avail = mem_total;
+    }
+
+    uint64_t pressure = UINT64_MAX;
+    int raw_pressure = 0;
+    size_t p_sz = sizeof(raw_pressure);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &raw_pressure, &p_sz, NULL, 0) == 0) {
+        if (raw_pressure >= 4) {
+            pressure = 2ULL;
+        } else if (raw_pressure >= 2) {
+            pressure = 1ULL;
+        } else if (raw_pressure == 1) {
+            pressure = 0ULL;
+        }
+    }
+
+    out_fields[0] = busy;
+    out_fields[1] = total;
+    out_fields[2] = (uint64_t)num_cpus;
+    out_fields[3] = mem_total;
+    out_fields[4] = mem_avail;
+    out_fields[5] = pressure;
+    return 0;
+#else
+    (void)out_fields;
+    return -ENOSYS;
+#endif
 }

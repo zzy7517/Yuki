@@ -9,6 +9,7 @@ import { Store } from "@yuki/host-core/store";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -16,6 +17,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -1370,6 +1372,127 @@ s.setTimeout(3000, () => { s.destroy(); });`,
 
       host.child.kill("SIGTERM");
       expect(await host.exited).toEqual({ code: 0, signal: null });
+    });
+
+    test("5. Read-only open handles clean-closed Node WAL in 0555 dir (zero sidecars), active uncheckpointed WAL visibility, and RFC-3986 special path characters", () => {
+      // (a) Clean-closed Node WAL DB in a 0555 read-only directory (simulating macOS SQLite 3.51.0
+      //     refusal to O_CREAT -shm/-wal under SQLITE_OPEN_READONLY): MUST succeed with ZERO sidecars!
+      const roBase = makeTempDir("yuki-n7-ro-wal-");
+      const roDir = `${roBase}/readonly-dir`;
+      mkdirSync(roDir, { recursive: true });
+      const roDbPath = `${roDir}/yuki.sqlite`;
+      {
+        const db = openDatabase(roDbPath);
+        try {
+          applyMigrations(db, loadMigrations(migrationsDir));
+          db.exec(
+            "INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('a-ro', 'CleanWal', 'claude', 1, 1);",
+          );
+        } finally {
+          db.close();
+        }
+      }
+      const roBytesBefore = readFileSync(roDbPath);
+      expect(roBytesBefore[18]).toBe(2);
+      expect(roBytesBefore[19]).toBe(2);
+      expect(existsSync(`${roDbPath}-wal`)).toBe(false);
+      expect(existsSync(`${roDbPath}-shm`)).toBe(false);
+      const roShaBefore = createHash("sha256")
+        .update(roBytesBefore)
+        .digest("hex");
+
+      chmodSync(roDbPath, 0o444);
+      chmodSync(roDir, 0o555);
+      try {
+        const checkRes = spawnSync(
+          bloodServerBin,
+          ["db-check", "--db", roDbPath, "--migrations-dir", migrationsDir],
+          { cwd: repoRoot, env: bloodEnv(), encoding: "utf8" },
+        );
+        expect(checkRes.status, checkRes.stderr || checkRes.stdout).toBe(0);
+        expect(parseJsonRecord(checkRes.stdout.trim())).toMatchObject({
+          ok: true,
+          integrityOk: true,
+          foreignKeysOk: true,
+          migrationsValid: true,
+        });
+        expect(existsSync(`${roDbPath}-wal`)).toBe(false);
+        expect(existsSync(`${roDbPath}-shm`)).toBe(false);
+        expect(
+          createHash("sha256").update(readFileSync(roDbPath)).digest("hex"),
+        ).toBe(roShaBefore);
+      } finally {
+        chmodSync(roDir, 0o755);
+        chmodSync(roDbPath, 0o644);
+      }
+
+      // (b) Active WAL DB with UNCHECKPOINTED rows MUST NOT misuse immutable=1:
+      //     an uncheckpointed unknown migration in `-wal` MUST be visible to read-only `db-check`!
+      const liveDir = makeTempDir("yuki-n7-live-wal-");
+      const liveDbPath = `${liveDir}/yuki.sqlite`;
+      const writer = openDatabase(liveDbPath);
+      try {
+        applyMigrations(writer, loadMigrations(migrationsDir));
+        writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        writer.exec("PRAGMA wal_autocheckpoint = 0;");
+        writer.exec(
+          "INSERT INTO schema_migration (id, checksum, applied_at) VALUES ('0099-wal-uncheckpointed', 'deadbeef', 999);",
+        );
+        expect(existsSync(`${liveDbPath}-wal`)).toBe(true);
+        expect(statSync(`${liveDbPath}-wal`).size).toBeGreaterThan(0);
+
+        const liveCheck = spawnSync(
+          bloodServerBin,
+          ["db-check", "--db", liveDbPath, "--migrations-dir", migrationsDir],
+          { cwd: repoRoot, env: bloodEnv(), encoding: "utf8" },
+        );
+        expect(liveCheck.status).toBe(1);
+        const liveJson = parseJsonRecord(liveCheck.stdout.trim());
+        expect(liveJson).toMatchObject({
+          ok: false,
+          migrationsValid: false,
+        });
+        expect(String(liveJson.reason)).toContain(
+          "unknown migration '0099-wal-uncheckpointed'",
+        );
+      } finally {
+        writer.close();
+      }
+
+      // (c) Path containing %, ?, #, and spaces MUST work safely via RFC-3986 URI escaping
+      //     with ZERO -wal/-shm sidecar creation!
+      const specialBase = makeTempDir("yuki-n7-uri-");
+      const specialDir = `${specialBase}/dir %20 ?q #frag space`;
+      mkdirSync(specialDir, { recursive: true });
+      const specialDbPath = `${specialDir}/yuki #1?%25.sqlite`;
+      {
+        const db = openDatabase(specialDbPath);
+        try {
+          applyMigrations(db, loadMigrations(migrationsDir));
+        } finally {
+          db.close();
+        }
+      }
+      expect(existsSync(`${specialDbPath}-wal`)).toBe(false);
+      expect(existsSync(`${specialDbPath}-shm`)).toBe(false);
+
+      const specialCheck = spawnSync(
+        bloodServerBin,
+        ["db-check", "--db", specialDbPath, "--migrations-dir", migrationsDir],
+        { cwd: repoRoot, env: bloodEnv(), encoding: "utf8" },
+      );
+      expect(
+        specialCheck.status,
+        specialCheck.stderr || specialCheck.stdout,
+      ).toBe(0);
+      expect(parseJsonRecord(specialCheck.stdout.trim())).toMatchObject({
+        ok: true,
+        integrityOk: true,
+        foreignKeysOk: true,
+        migrationsValid: true,
+      });
+      expect(existsSync(`${specialDbPath}-wal`)).toBe(false);
+      expect(existsSync(`${specialDbPath}-shm`)).toBe(false);
     });
   },
 );

@@ -4,7 +4,7 @@
  * Design:
  * - Loads the system SQLite shared library dynamically via POSIX dlopen/dlsym:
  *     * Linux:  libsqlite3.so.0 (fallback: libsqlite3.so)
- *     * macOS:  /usr/lib/libsqlite3.dylib (fallbacks: Homebrew sqlite, libsqlite3.dylib)
+ *     * macOS:  Homebrew sqlite (/opt/homebrew, /usr/local), then /usr/lib/libsqlite3.dylib
  *   after checking YUKI_SQLITE_LIB (fail-closed) and a bundled sibling library
  *   beside the resolved executable.
  *   If a candidate opens via dlopen() but lacks any required symbol, dlclose()
@@ -19,16 +19,18 @@
  */
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
-#else
-#include <unistd.h>
 #endif
 
 typedef struct sqlite3 sqlite3;
@@ -37,6 +39,24 @@ typedef void (*sqlite3_destructor_type)(void *);
 
 #define YUKI_SQLITE_TRANSIENT ((sqlite3_destructor_type)(intptr_t)-1)
 #define YUKI_SQLITE_TYPE_NULL 5
+
+/* Standard SQLite 3 result, open flag, and authorizer ABI constants. */
+#define YUKI_SQLITE_OK 0
+#define YUKI_SQLITE_DENY 1
+#define YUKI_SQLITE_READONLY 8
+#define YUKI_SQLITE_CANTOPEN 14
+
+#define YUKI_SQLITE_OPEN_READONLY 0x00000001
+#define YUKI_SQLITE_OPEN_READWRITE 0x00000002
+#define YUKI_SQLITE_OPEN_URI 0x00000040
+#define YUKI_SQLITE_OPEN_FULLMUTEX 0x00010000
+
+#define YUKI_SQLITE_PRAGMA 19
+#define YUKI_SQLITE_READ 20
+#define YUKI_SQLITE_SELECT 21
+#define YUKI_SQLITE_TRANSACTION 22
+#define YUKI_SQLITE_FUNCTION 31
+#define YUKI_SQLITE_RECURSIVE 33
 
 /* Negative error codes reserved by this shim (SQLite codes are >= 0). */
 #define YUKI_SQLITE_ERR_UNAVAILABLE (-1)
@@ -67,6 +87,8 @@ typedef int64_t (*fn_column_int64)(sqlite3_stmt *, int);
 typedef const unsigned char *(*fn_column_text)(sqlite3_stmt *, int);
 typedef int (*fn_column_bytes)(sqlite3_stmt *, int);
 typedef const char *(*fn_errmsg)(sqlite3 *);
+typedef int (*sqlite3_auth_callback)(void *, int, const char *, const char *, const char *, const char *);
+typedef int (*fn_set_authorizer)(sqlite3 *, sqlite3_auth_callback, void *);
 
 typedef struct {
     void *handle;
@@ -91,6 +113,7 @@ typedef struct {
     fn_column_text column_text;
     fn_column_bytes column_bytes;
     fn_errmsg errmsg;
+    fn_set_authorizer set_authorizer;
 } sqlite_api_t;
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
@@ -129,6 +152,7 @@ static int try_load_candidate(const char *path) {
     tmp.column_text = (fn_column_text)load_sym(h, "sqlite3_column_text");
     tmp.column_bytes = (fn_column_bytes)load_sym(h, "sqlite3_column_bytes");
     tmp.errmsg = (fn_errmsg)load_sym(h, "sqlite3_errmsg");
+    tmp.set_authorizer = (fn_set_authorizer)load_sym(h, "sqlite3_set_authorizer");
 
     if (tmp.libversion && tmp.libversion_number && tmp.open_v2 && tmp.close_v2 &&
         tmp.busy_timeout && tmp.exec && tmp.free &&
@@ -137,7 +161,7 @@ static int try_load_candidate(const char *path) {
         tmp.bind_int64 && tmp.bind_text && tmp.bind_null &&
         tmp.column_type && tmp.column_int64 &&
         tmp.column_text && tmp.column_bytes &&
-        tmp.errmsg) {
+        tmp.errmsg && tmp.set_authorizer) {
         tmp.ready = 1;
         g_api = tmp;
         return 1;
@@ -223,9 +247,9 @@ static void init_sqlite_api_impl(void) {
         return;
     }
     static const char *const candidates[] = {
-        "/usr/lib/libsqlite3.dylib",
         "/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib",
         "/usr/local/opt/sqlite/lib/libsqlite3.dylib",
+        "/usr/lib/libsqlite3.dylib",
         "libsqlite3.dylib",
         NULL
     };
@@ -360,6 +384,347 @@ int32_t yuki_sqlite_open(
     }
     *out_db = (uint64_t)(uintptr_t)db;
     return 0;
+}
+
+static int ascii_tolower(int c) {
+    if (c >= 'A' && c <= 'Z') {
+        return c + ('a' - 'A');
+    }
+    return c;
+}
+
+static int ascii_streq_ci(const char *a, const char *b) {
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (ascii_tolower((unsigned char)*a) != ascii_tolower((unsigned char)*b)) {
+            return 0;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int is_allowed_ro_pragma(const char *name, const char *arg) {
+    if (name == NULL) {
+        return 0;
+    }
+    /* Read-only integrity/schema inspection pragmas and connection-local busy_timeout. */
+    if (ascii_streq_ci(name, "integrity_check") ||
+        ascii_streq_ci(name, "quick_check") ||
+        ascii_streq_ci(name, "foreign_key_check") ||
+        ascii_streq_ci(name, "table_info") ||
+        ascii_streq_ci(name, "table_xinfo") ||
+        ascii_streq_ci(name, "index_list") ||
+        ascii_streq_ci(name, "index_info") ||
+        ascii_streq_ci(name, "busy_timeout")) {
+        return 1;
+    }
+    /* query_only: permit read or enabling ON/1/true/yes; NEVER disabling. */
+    if (ascii_streq_ci(name, "query_only")) {
+        if (arg == NULL ||
+            ascii_streq_ci(arg, "1") ||
+            ascii_streq_ci(arg, "on") ||
+            ascii_streq_ci(arg, "true") ||
+            ascii_streq_ci(arg, "yes")) {
+            return 1;
+        }
+        return 0;
+    }
+    /* Getter-only pragmas: deny any setter argument to prevent on-disk header mutation. */
+    if (arg == NULL &&
+        (ascii_streq_ci(name, "journal_mode") ||
+         ascii_streq_ci(name, "user_version") ||
+         ascii_streq_ci(name, "schema_version") ||
+         ascii_streq_ci(name, "page_size") ||
+         ascii_streq_ci(name, "page_count") ||
+         ascii_streq_ci(name, "freelist_count") ||
+         ascii_streq_ci(name, "database_list"))) {
+        return 1;
+    }
+    return 0;
+}
+
+static int yuki_sqlite_ro_authorizer(
+    void *user_data,
+    int action,
+    const char *p1,
+    const char *p2,
+    const char *db_name,
+    const char *trigger_or_view
+) {
+    (void)user_data;
+    (void)db_name;
+    (void)trigger_or_view;
+
+    switch (action) {
+        case YUKI_SQLITE_SELECT:
+        case YUKI_SQLITE_READ:
+        case YUKI_SQLITE_FUNCTION:
+        case YUKI_SQLITE_RECURSIVE:
+            return YUKI_SQLITE_OK;
+        case YUKI_SQLITE_TRANSACTION:
+            if (ascii_streq_ci(p1, "BEGIN") || ascii_streq_ci(p1, "ROLLBACK")) {
+                return YUKI_SQLITE_OK;
+            }
+            return YUKI_SQLITE_DENY;
+        case YUKI_SQLITE_PRAGMA:
+            return is_allowed_ro_pragma(p1, p2) ? YUKI_SQLITE_OK : YUKI_SQLITE_DENY;
+        default:
+            return YUKI_SQLITE_DENY;
+    }
+}
+
+/* Returns 1 if file begins with "SQLite format 3\0" and header bytes 18..19 are 0x02, 0x02 (WAL). */
+static int is_wal_header_file(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    uint8_t hdr[20];
+    size_t got = 0;
+    while (got < sizeof(hdr)) {
+        ssize_t n = read(fd, hdr + got, sizeof(hdr) - got);
+        if (n == 0) {
+            break;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return 0;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got < sizeof(hdr)) {
+        return 0;
+    }
+    static const uint8_t magic[16] = {
+        'S','Q','L','i','t','e',' ','f','o','r','m','a','t',' ','3','\0'
+    };
+    if (memcmp(hdr, magic, sizeof(magic)) != 0) {
+        return 0;
+    }
+    return (hdr[18] == 2U && hdr[19] == 2U) ? 1 : 0;
+}
+
+/*
+ * Returns 1 if `<base_path>-wal` exists with size > 0, OR `<base_path>-shm` exists,
+ * OR stat fails with anything other than ENOENT (fail-safe against missing uncheckpointed WAL).
+ */
+static int wal_sidecars_active_at(const char *base_path) {
+    size_t len = strlen(base_path);
+    char *side = (char *)malloc(len + 5);
+    if (side == NULL) {
+        return 1;
+    }
+    memcpy(side, base_path, len);
+
+    memcpy(side + len, "-wal", 5);
+    struct stat st;
+    if (stat(side, &st) == 0) {
+        if (st.st_size > 0) {
+            free(side);
+            return 1;
+        }
+    } else if (errno != ENOENT) {
+        free(side);
+        return 1;
+    }
+
+    memcpy(side + len, "-shm", 5);
+    if (stat(side, &st) == 0) {
+        free(side);
+        return 1;
+    } else if (errno != ENOENT) {
+        free(side);
+        return 1;
+    }
+
+    free(side);
+    return 0;
+}
+
+static int is_uri_path_unreserved(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') ||
+           c == '-' || c == '.' || c == '_' || c == '~' || c == '/';
+}
+
+/* Builds `file://<RFC-3986-escaped-abs-path>?mode=ro&immutable=1`. Caller frees result. */
+static char *build_immutable_ro_uri(const char *abs_path) {
+    if (abs_path == NULL || abs_path[0] != '/') {
+        return NULL;
+    }
+    static const char prefix[] = "file://";
+    static const char suffix[] = "?mode=ro&immutable=1";
+    static const char hex[] = "0123456789ABCDEF";
+
+    size_t plen = strlen(abs_path);
+    if (plen > (SIZE_MAX - sizeof(prefix) - sizeof(suffix)) / 3) {
+        return NULL;
+    }
+    size_t cap = (sizeof(prefix) - 1) + plen * 3 + (sizeof(suffix) - 1) + 1;
+    char *uri = (char *)malloc(cap);
+    if (uri == NULL) {
+        return NULL;
+    }
+    size_t out = 0;
+    memcpy(uri + out, prefix, sizeof(prefix) - 1);
+    out += sizeof(prefix) - 1;
+    for (size_t i = 0; i < plen; ++i) {
+        unsigned char c = (unsigned char)abs_path[i];
+        if (is_uri_path_unreserved(c)) {
+            uri[out++] = (char)c;
+        } else {
+            uri[out++] = '%';
+            uri[out++] = hex[(c >> 4) & 0x0FU];
+            uri[out++] = hex[c & 0x0FU];
+        }
+    }
+    memcpy(uri + out, suffix, sizeof(suffix) - 1);
+    out += sizeof(suffix) - 1;
+    uri[out] = '\0';
+    return uri;
+}
+
+static int enforce_readonly_guards(sqlite3 *db) {
+    char *raw_err = NULL;
+    int rc = g_api.exec(db, "PRAGMA query_only = ON;", NULL, NULL, &raw_err);
+    if (raw_err != NULL) {
+        g_api.free(raw_err);
+    }
+    if (rc != YUKI_SQLITE_OK) {
+        return rc;
+    }
+    return g_api.set_authorizer(db, yuki_sqlite_ro_authorizer, NULL);
+}
+
+/*
+ * Safe cross-platform read-only open (handles macOS system SQLite 3.51.0 WAL VFS refusal
+ * without misusing `immutable=1` on active/uncheckpointed WAL files):
+ *   - Branch A (offline clean-closed WAL single file + !live_wal_reader):
+ *       RFC-3986 escaped `file://<escaped>?mode=ro&immutable=1` with OPEN_URI (zero -shm/-wal creation).
+ *   - Branch B (active/uncheckpointed WAL or live_wal_reader != 0):
+ *       NEVER `immutable=1`; open READWRITE (NO CREATE!) + PRAGMA query_only=ON + C read-only authorizer,
+ *       with fallback to READONLY if parent dir/file is read-only (EACCES/EROFS/CANTOPEN).
+ *   - Branch C (rollback journal 0x01, 0x01 or other):
+ *       OPEN_READONLY + PRAGMA query_only=ON + C read-only authorizer (zero header/SHA-256 mutation).
+ */
+int32_t yuki_sqlite_open_readonly(
+    const uint8_t *path,
+    size_t path_len,
+    int32_t live_wal_reader,
+    uint64_t *out_db
+) {
+    if (!ensure_api()) {
+        return YUKI_SQLITE_ERR_UNAVAILABLE;
+    }
+    if (out_db == NULL) {
+        return YUKI_SQLITE_ERR_BAD_ARG;
+    }
+    *out_db = 0;
+
+    int32_t copy_err = 0;
+    char *cpath = dup_cstr_checked(path, path_len, &copy_err);
+    if (cpath == NULL) {
+        return copy_err;
+    }
+
+    sqlite3 *db = NULL;
+    int rc = YUKI_SQLITE_OK;
+
+    int special = (cpath[0] == '\0' ||
+                   strcmp(cpath, ":memory:") == 0 ||
+                   strncmp(cpath, "file:", 5) == 0);
+    int is_wal = (!special && is_wal_header_file(cpath)) ? 1 : 0;
+
+    if (is_wal) {
+        char resolved[PATH_MAX];
+        const char *canon = realpath(cpath, resolved);
+        int sidecars_active = wal_sidecars_active_at(cpath);
+        if (!sidecars_active && canon != NULL && strcmp(canon, cpath) != 0) {
+            sidecars_active = wal_sidecars_active_at(canon);
+        }
+
+        if (!sidecars_active && live_wal_reader == 0) {
+            /* Branch A: offline clean-closed WAL single file. */
+            const char *uri_target = canon != NULL ? canon : (cpath[0] == '/' ? cpath : NULL);
+            char *uri = uri_target != NULL ? build_immutable_ro_uri(uri_target) : NULL;
+            if (uri != NULL) {
+                rc = g_api.open_v2(
+                    uri,
+                    &db,
+                    YUKI_SQLITE_OPEN_READONLY | YUKI_SQLITE_OPEN_URI | YUKI_SQLITE_OPEN_FULLMUTEX,
+                    NULL
+                );
+                free(uri);
+            } else {
+                rc = g_api.open_v2(
+                    cpath,
+                    &db,
+                    YUKI_SQLITE_OPEN_READONLY | YUKI_SQLITE_OPEN_FULLMUTEX,
+                    NULL
+                );
+            }
+        } else {
+            /* Branch B: active/uncheckpointed WAL or live concurrent reader. */
+            errno = 0;
+            rc = g_api.open_v2(
+                cpath,
+                &db,
+                YUKI_SQLITE_OPEN_READWRITE | YUKI_SQLITE_OPEN_FULLMUTEX,
+                NULL
+            );
+            int open_errno = errno;
+            if (rc != YUKI_SQLITE_OK &&
+                (rc == YUKI_SQLITE_CANTOPEN ||
+                 rc == YUKI_SQLITE_READONLY ||
+                 open_errno == EACCES ||
+                 open_errno == EROFS)) {
+                if (db != NULL) {
+                    (void)g_api.close_v2(db);
+                    db = NULL;
+                }
+                rc = g_api.open_v2(
+                    cpath,
+                    &db,
+                    YUKI_SQLITE_OPEN_READONLY | YUKI_SQLITE_OPEN_FULLMUTEX,
+                    NULL
+                );
+            }
+        }
+    } else {
+        /* Branch C: rollback journal (0x01, 0x01) or non-WAL file. */
+        rc = g_api.open_v2(
+            cpath,
+            &db,
+            YUKI_SQLITE_OPEN_READONLY | YUKI_SQLITE_OPEN_FULLMUTEX,
+            NULL
+        );
+    }
+
+    free(cpath);
+    if (rc != YUKI_SQLITE_OK || db == NULL) {
+        if (db != NULL) {
+            (void)g_api.close_v2(db);
+        }
+        return rc != YUKI_SQLITE_OK ? (int32_t)rc : YUKI_SQLITE_CANTOPEN;
+    }
+
+    int guard_rc = enforce_readonly_guards(db);
+    if (guard_rc != YUKI_SQLITE_OK) {
+        (void)g_api.close_v2(db);
+        return (int32_t)guard_rc;
+    }
+
+    *out_db = (uint64_t)(uintptr_t)db;
+    return YUKI_SQLITE_OK;
 }
 
 int32_t yuki_sqlite_close(uint64_t db_raw) {

@@ -1,7 +1,5 @@
 namespace yuki_server
 
-/// SQLite read-only open flag (`SQLITE_OPEN_READONLY = 1`).
-pub const HOST_SQLITE_OPEN_READONLY: i32 = 1
 /// SQLite `SQLITE_BUSY` result code.
 pub const HOST_SQLITE_BUSY: i32 = 5
 /// Private directory mode (`0o700`) for Host data directories.
@@ -487,8 +485,7 @@ priv fn HostRoDb.open(path: str) -> HostRoDb needs { SqliteFfi } fails { ServerE
     }
     let pbytes = host_str_bytes(path)
     let out_db: Vec<u64> = [0]
-    let flags = HOST_SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
-    let rc = SqliteFfi.open(pbytes.view_of(), flags, mut out_db.slice_mut(0, 1))
+    let rc = SqliteFfi.open_readonly(pbytes.view_of(), 0, mut out_db.slice_mut(0, 1))
     if rc != SQLITE_OK || out_db[0] == 0 {
         fail ServerError.Sqlite { code: rc, detail: "read-only open failed for $path" }
     }

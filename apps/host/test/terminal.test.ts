@@ -563,7 +563,7 @@ describe("a real PTY on this machine", () => {
   realPty(
     "the program does not inherit the helper's control pipe (fd 3)",
     async (ctx) => {
-      if (process.platform !== "linux") {
+      if (process.platform === "win32") {
         ctx.skip();
         return;
       }
@@ -573,7 +573,7 @@ describe("a real PTY on this machine", () => {
           file: "/bin/sh",
           args: [
             "-c",
-            "test -e /proc/self/fd/3 && echo FD3-OPEN || echo FD3-CLEAN",
+            "if [ -e /proc/$$/fd/3 ] || ( : <&3 ) 2>/dev/null; then echo FD3-OPEN; else echo FD3-CLEAN; fi",
           ],
           cwd: root,
           env: { PATH: "/usr/bin:/bin", HOME: root },
