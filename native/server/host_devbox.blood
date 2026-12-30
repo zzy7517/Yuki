@@ -1,0 +1,1875 @@
+namespace yuki_server
+
+// ============================================================================
+// Native Blood Devbox Private Unix Socket Bridge (`yuki-server devbox-serve`)
+// ============================================================================
+//
+// Implements the `--devbox` private Unix domain socket listener matching
+// `apps/host/src/devbox/socket.ts` and `apps/host/src/devbox/offer.ts`:
+// - Enforces private `0700` data directory (no symlinks, no group/other bits).
+// - Enforces OS `sun_path` length limit (`UNIX_PATH_MAX`: 107 Linux / 103 macOS).
+// - Safe stale socket check & inode-verified unlink strictly inside `data_dir`
+//   (Postmortems 133 & 138: never unlinks non-sockets or live sockets).
+// - Atomic bind with `0600` permissions via `Unix.listen_with_mode` + `stat`
+//   mode verification + `Unix.peer` UID check on every accepted client.
+// - Supports concurrent local / SSH-forwarded clients on a single `Poll` loop:
+//   - `POST /pair`  -> JSON `DevboxOffer` with `RelayTransport.Direct` pairNonce.
+//   - `POST /phone` -> `503` when no external relay is attached.
+//   - `POST /relay` -> validates `wss://` + Bearer secret (`400` invalid, `501`
+//                      pending native TLS boundary).
+//   - `GET /connect/<relayHostId>` with `X-Yuki-E2ee-Hello` -> direct E2EE v1
+//                      WebSocket tunnel (`relay-hello` + `e2ee-auth` + `WireText`
+//                      bridged to local Blood Host `/ws`).
+//   - `GET /ws` / `GET /wire` -> fail-closed Bearer token auth gate + RFC 6455
+//                      WebSocket Wire JSON bridge to local Blood Host `/ws`.
+// - Enforces idle/HTTP/auth timeouts, max frame & outbox bounds, and unlinks
+//   the owned socket inode cleanly on `SIGTERM`/`SIGINT` or `stop_flag`.
+
+pub const HOST_DEVBOX_MAX_CONNS: u64 = 16
+pub const HOST_DEVBOX_MAX_HTTP_BYTES: u64 = 65_536
+pub const HOST_DEVBOX_DEFAULT_IDLE_MS: u64 = 60_000
+pub const HOST_DEVBOX_HTTP_TIMEOUT_MS: u64 = 5_000
+
+priv const HOST_DEVBOX_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_840
+priv const HOST_DEVBOX_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_841
+priv const HOST_DEVBOX_READ_CHUNK: u64 = 16_384
+priv const HOST_DEVBOX_MAX_EARLY_FRAMES: u64 = 64
+
+/// Configuration for the Devbox private Unix socket bridge (`yuki-server devbox-serve`).
+pub struct HostDevboxConfig {
+    pub data_dir: str
+    pub socket_path: Option<str> = .None
+    pub host_ws_url: str
+    pub host_auth_token: Option<str> = .None
+    pub auth_token: Option<str> = .None
+    pub host_name: str = "devbox"
+    pub ready_file: Option<str> = .None
+    pub max_conns: u64 = HOST_DEVBOX_MAX_CONNS
+    pub max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
+    pub max_outbox_bytes: u64 = HOST_WS_MAX_OUTBOX_BYTES
+    pub idle_timeout_ms: u64 = HOST_DEVBOX_DEFAULT_IDLE_MS
+    pub expected_peer_uid: Option<u32> = .None
+}
+
+// ============================================================================
+// Private Directory, Socket Path, and Safe Stale-Socket Helpers
+// ============================================================================
+
+priv fn devbox_sub(text: str, start: u64, end: u64) -> str {
+    if end <= start || start >= text.len() {
+        return ""
+    }
+    let cap = if end > text.len() { text.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(cap - start)
+    for i in start..cap {
+        b.push_byte(text.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+priv fn devbox_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn devbox_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if devbox_ascii_lower(a.byte(i)) != devbox_ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn devbox_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn devbox_has_parent_traversal(path: str) -> bool {
+    let n = path.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && path.byte(end) != '/' {
+            end += 1
+        }
+        if end - pos == 2 && path.byte(pos) == '.' && path.byte(pos + 1) == '.' {
+            return true
+        }
+        pos = end + 1
+    }
+    false
+}
+
+/// Validates that `data_dir` exists, is a real directory (not a symlink), and has no
+/// group/other permission bits (`0700` or stricter), matching `checkDevboxDirectory`.
+pub fn host_devbox_check_dir(data_dir: str) needs { std.sys.Fs } fails { ServerError } {
+    if data_dir.is_empty() {
+        fail ServerError.InvalidArg { detail: "Devbox requires a non-empty private data directory (0700)" }
+    }
+    let st = try {
+        std.sys.Fs.lstat(data_dir)?
+    } catch {
+        err => fail io_err("devbox.lstat_dir", err),
+    }
+    if st.kind != .Dir || (st.mode & 63u16) != 0u16 {
+        fail ServerError.InvalidArg {
+            detail: "Devbox requires a private data directory (0700): $data_dir",
+        }
+    }
+}
+
+/// Validates Unix domain socket path bytes against `max_len` (`107` Linux / `103` macOS)
+/// and ensures `socket_path` stays strictly inside `data_dir` without `..` traversal.
+pub fn host_devbox_validate_socket_path(
+    data_dir: str,
+    socket_path: str,
+    max_len: u64,
+) fails { ServerError } {
+    if socket_path.is_empty() {
+        fail ServerError.InvalidArg { detail: "Devbox socket path must be non-empty" }
+    }
+    for i in 0..socket_path.len() {
+        let c = socket_path.byte(i)
+        if c == 0u8 || c == '\r' || c == '\n' {
+            fail ServerError.InvalidArg { detail: "Devbox socket path contains invalid control byte" }
+        }
+    }
+    if devbox_has_parent_traversal(socket_path) {
+        fail ServerError.InvalidArg { detail: "Devbox socket path must not contain '..' traversal" }
+    }
+    let dir_end = data_dir.len()
+    while dir_end > 1 && data_dir.byte(dir_end - 1) == '/' {
+        dir_end -= 1
+    }
+    let dir_clean = devbox_sub(data_dir, 0, dir_end)
+    let prefix = if dir_clean == "/" { "/" } else { "$dir_clean/" }
+    if !devbox_starts_with(socket_path, prefix) || socket_path.len() <= prefix.len() {
+        fail ServerError.InvalidArg {
+            detail: "Devbox socket path must reside inside private data directory '$dir_clean'",
+        }
+    }
+    if max_len > 0 && socket_path.len() > max_len {
+        fail ServerError.InvalidArg {
+            detail: "Devbox socket path length ${socket_path.len()} exceeds OS sun_path limit ($max_len bytes)",
+        }
+    }
+}
+
+/// Safely inspects an existing entry at `socket_path`:
+/// - Refuses if the path is occupied by a non-socket (regular file, symlink, dir — Postmortem 138).
+/// - Refuses if a live listener accepts connections on the existing socket.
+/// - Only unlinks a confirmed stale socket whose inode matches the inspected `FileId` (Postmortem 133).
+pub fn host_devbox_prepare_stale_socket(
+    socket_path: str,
+) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { ServerError } {
+    let stale_id_opt: Option<std.sys.FileId> = match try std.sys.Fs.lstat(socket_path) {
+        .Ok(st) => {
+            match broker_socket_id(st) {
+                .Some(id) => .Some(id),
+                .None => fail ServerError.InvalidArg {
+                    detail: "Devbox socket path already occupied by non-socket: $socket_path",
+                },
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .None,
+        .Err(err) => fail io_err("devbox.lstat_socket", err),
+    }
+    let .Some(stale_id) = stale_id_opt else { return }
+
+    // Probe whether a live process is currently listening on this socket.
+    match try std.sys.Unix.connect(socket_path) {
+        .Ok(probe_fd) => {
+            std.sys.Net.close_quiet(move probe_fd)
+            fail ServerError.InvalidArg {
+                detail: "Devbox socket already in use by a live listener: $socket_path",
+            }
+        },
+        .Err(_) => (),
+    }
+    try {
+        unlink_owned_socket(socket_path, stale_id)?
+    } catch {
+        err => fail io_err("devbox.unlink_stale", err),
+    }
+}
+
+/// Atomically binds the private `0600` Devbox AF_UNIX socket, verifies its mode via `stat`,
+/// sets non-blocking mode, and returns `(listener_raw_fd, socket_file_id, mode_bits)`.
+pub fn host_devbox_bind_socket(
+    socket_path: str,
+) -> (i32, std.sys.FileId, u16) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { ServerError } {
+    let listener = try {
+        std.sys.Unix.listen_with_mode(socket_path, 64, 384u32)?
+    } catch {
+        err => fail io_err("devbox.listen", err),
+    }
+    let listener_raw = std.os.into_raw(move listener)
+
+    let st = try {
+        std.sys.Fs.stat(socket_path)?
+    } catch {
+        err => {
+            let f = std.os.from_raw(listener_raw)
+            std.sys.Net.close_quiet(move f)
+            fail io_err("devbox.stat_socket", err)
+        },
+    }
+    let socket_id = match st.file_id() {
+        .Some(id) => id,
+        .None => {
+            let f = std.os.from_raw(listener_raw)
+            std.sys.Net.close_quiet(move f)
+            fail ServerError.Io { context: "devbox.stat_socket", detail: "socket identity unavailable" }
+        },
+    }
+    let perm_bits = st.mode & 511u16
+    if perm_bits != 384u16 {
+        let f = std.os.from_raw(listener_raw)
+        std.sys.Net.close_quiet(move f)
+        unlink_owned_socket(socket_path, socket_id) ?? ()
+        fail ServerError.Assertion {
+            detail: "Devbox socket mode mismatch: got $perm_bits, expected 384 (0600)",
+        }
+    }
+
+    let lf = std.os.from_raw(listener_raw)
+    let nb_err: Option<ServerError> = try {
+        std.sys.Net.set_nonblocking(lf, true)?
+        .None
+    } catch {
+        err => .Some(io_err("devbox.set_nonblocking", err)),
+    }
+    let _ = std.os.into_raw(move lf)
+    if nb_err is .Some(err) {
+        let f = std.os.from_raw(listener_raw)
+        std.sys.Net.close_quiet(move f)
+        unlink_owned_socket(socket_path, socket_id) ?? ()
+        fail err
+    }
+    (listener_raw, socket_id, perm_bits)
+}
+
+/// Builds a JSON `DevboxOffer` matching `apps/host/src/devbox/offer.ts::readOffer`.
+pub fn host_devbox_encode_offer_json(
+    identity: HostRelayIdentity,
+    host_name: str,
+    pair_nonce: str,
+    expires_at: i64,
+    relay_epoch: i64,
+    relay_url: str,
+) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("relayHostId", identity.relay_host_id)
+    w.field_str("hostX25519PubB64", identity.x25519_pub_b64)
+    w.field_str("hostEd25519PubB64", identity.ed25519_pub_b64)
+    w.field_str("hostName", host_name)
+    w.field_str("pairNonce", pair_nonce)
+    w.field_i64("expiresAt", expires_at)
+    w.field_i64("relayEpoch", relay_epoch)
+    w.field_str("url", relay_url)
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// HTTP Request Parsing & Upgrade Helpers
+// ============================================================================
+
+priv fn devbox_find_hdr_end(buf: std.bytes.Bytes) -> Option<u64> {
+    let n = buf.len()
+    if n < 4 {
+        return .None
+    }
+    for i in 0..(n - 3) {
+        if buf.byte(i) == '\r'
+            && buf.byte(i + 1) == '\n'
+            && buf.byte(i + 2) == '\r'
+            && buf.byte(i + 3) == '\n'
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn devbox_parse_request_line(headers_text: str) -> Option<(str, str)> {
+    let first_end: u64 = 0
+    while first_end < headers_text.len()
+        && headers_text.byte(first_end) != '\r'
+        && headers_text.byte(first_end) != '\n'
+    {
+        first_end += 1
+    }
+    let line = devbox_sub(headers_text, 0, first_end)
+    let sp1: u64 = 0
+    while sp1 < line.len() && line.byte(sp1) != ' ' {
+        sp1 += 1
+    }
+    if sp1 == 0 || sp1 >= line.len() {
+        return .None
+    }
+    let method = devbox_sub(line, 0, sp1)
+    let sp2 = sp1 + 1
+    while sp2 < line.len() && line.byte(sp2) != ' ' {
+        sp2 += 1
+    }
+    if sp2 == sp1 + 1 || sp2 >= line.len() {
+        return .None
+    }
+    let raw_target = devbox_sub(line, sp1 + 1, sp2)
+    if raw_target.is_empty() || raw_target.byte(0) != '/' {
+        return .None
+    }
+    let version = devbox_sub(line, sp2 + 1, line.len())
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .None
+    }
+    let qpos = raw_target.len()
+    for i in 0..raw_target.len() {
+        if raw_target.byte(i) == '?' {
+            qpos = i
+            break
+        }
+    }
+    .Some((method, devbox_sub(raw_target, 0, qpos)))
+}
+
+priv fn devbox_header_has_token_ci(val: str, token: str) -> bool {
+    let len = val.len()
+    let pos: u64 = 0
+    while pos < len {
+        let end = pos
+        while end < len && val.byte(end) != ',' {
+            end += 1
+        }
+        if devbox_eq_ci(devbox_sub(val, pos, end).trim(), token) {
+            return true
+        }
+        pos = end + 1
+    }
+    false
+}
+
+priv fn devbox_check_connect_ws_upgrade(method: str, headers_text: str) -> Option<str> {
+    if method != "GET" {
+        return .None
+    }
+    let upg = match host_header_get(headers_text, "upgrade") {
+        .Some(u) if devbox_eq_ci(u, "websocket") => u,
+        _ => return .None,
+    }
+    let _ = upg
+    let conn = match host_header_get(headers_text, "connection") {
+        .Some(c) if devbox_header_has_token_ci(c, "upgrade") => c,
+        _ => return .None,
+    }
+    let _ = conn
+    let ver = match host_header_get(headers_text, "sec-websocket-version") {
+        .Some(v) if v == "13" => v,
+        _ => return .None,
+    }
+    let _ = ver
+    let key = match host_header_get(headers_text, "sec-websocket-key") {
+        .Some(k) if !k.is_empty() && k.len() <= 128 => k,
+        _ => return .None,
+    }
+    .Some(host_ws_accept_key(key))
+}
+
+priv fn devbox_parse_hello_header(headers_text: str) -> Option<HostRelayE2eeHello> {
+    let raw_hdr = match host_header_get(headers_text, "x-yuki-e2ee-hello") {
+        .Some(h) if !h.is_empty() && h.len() <= 2048 => h,
+        _ => return .None,
+    }
+    let decoded = match try host_relay_b64url_decode(raw_hdr) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let cur = std.json.Cursor.new(decoded.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return .None,
+    }
+    host_relay_parse_e2ee_hello_cursor(doc)
+}
+
+priv fn devbox_write_http(
+    mut out: std.bytes.Bytes,
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: str,
+) {
+    out.push_str("HTTP/1.1 $status $reason\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    if !content_type.is_empty() {
+        out.push_str("Content-Type: $content_type\r\n")
+    }
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(body)
+}
+
+priv fn devbox_ws_queue_server_binary(
+    mut outbox: std.bytes.Bytes,
+    data: [u8],
+    max_outbox: u64,
+) -> bool {
+    if outbox.len() + data.len + 14u64 > max_outbox {
+        return false
+    }
+    host_ws_encode_frame(mut outbox, HOST_WS_OP_BIN, data)
+    true
+}
+
+// ============================================================================
+// Non-Blocking I/O & Event Loop for `devbox-serve`
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum DevboxClientMode {
+    Http
+    WireBridge
+    E2eeDirect
+}
+
+@derive(Copy, Eq)
+priv enum DevboxUpStage {
+    None
+    TcpConnecting
+    WsHandshaking
+    Open
+}
+
+@derive(Copy)
+priv enum DevboxIoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn devbox_step_of_io(err: std.sys.IoError) -> DevboxIoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other { code } => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn devbox_close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn devbox_watch_token(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    raw_token: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, tok, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn devbox_watch_fd(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    want_write: bool,
+    want_read: bool,
+) -> bool needs { std.sys.Poll } {
+    let interest = if want_write && want_read {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    devbox_watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+priv fn devbox_read_fd(fd: i32, mut into: std.bytes.Bytes) -> DevboxIoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let step: DevboxIoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, HOST_DEVBOX_READ_CHUNK)?
+        if n == 0 { .Ended } else { .Moved { n } }
+    } catch {
+        err => devbox_step_of_io(err),
+    }
+    let _ = std.os.into_raw(move f)
+    step
+}
+
+priv fn devbox_write_fd(fd: i32, tx: std.bytes.Bytes, from: u64) -> DevboxIoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let step: DevboxIoStep = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => devbox_step_of_io(err),
+    }
+    let _ = std.os.into_raw(move f)
+    step
+}
+
+priv fn devbox_flush_outbox(fd: i32, mut outbox: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent: DevboxIoStep = loop (at: u64 = 0) {
+        if at == outbox.len() {
+            break .Moved { n: at }
+        }
+        match devbox_write_fd(fd, outbox, at) {
+            .Moved { n } => continue(at + n),
+            .Blocked => break .Moved { n: at },
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved { n } => {
+            outbox.consume(n)
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn devbox_finish_tcp_connect(fd: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let ok = try {
+        std.sys.Net.connect_finish(f)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv struct DevboxClientConn {
+    fd: i32
+    mode: DevboxClientMode
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    handled: bool
+    closing: bool
+    frag: RelayWsFragmenter
+    e2ee: Vec<HostRelayE2eeSession>
+    e2ee_authed: bool
+    device_id: Option<str>
+    opened_at_ms: i64
+    last_activity_ms: i64
+    upstream_fd: i32
+    upstream_stage: DevboxUpStage
+    upstream_expected_accept: str
+    upstream_inbox: std.bytes.Bytes
+    upstream_outbox: std.bytes.Bytes
+    upstream_frag: RelayWsFragmenter
+    early_wire_frames: Vec<str>
+}
+
+priv fn DevboxClientConn.new(fd: i32, now_ms: i64) -> DevboxClientConn {
+    DevboxClientConn {
+        fd,
+        mode: .Http,
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        handled: false,
+        closing: false,
+        frag: RelayWsFragmenter.new(),
+        e2ee: [],
+        e2ee_authed: false,
+        device_id: .None,
+        opened_at_ms: now_ms,
+        last_activity_ms: now_ms,
+        upstream_fd: -1,
+        upstream_stage: .None,
+        upstream_expected_accept: "",
+        upstream_inbox: std.bytes.Bytes.with_capacity(4096),
+        upstream_outbox: std.bytes.Bytes.with_capacity(4096),
+        upstream_frag: RelayWsFragmenter.new(),
+        early_wire_frames: [],
+    }
+}
+
+priv fn devbox_close_client(
+    mut poll: std.sys.Poller,
+    move conn: DevboxClientConn,
+    mut upstream_to_client: Map<i32, i32>,
+) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister(mut poll, conn.fd) ?? ()
+    devbox_close_fd(conn.fd)
+    if conn.upstream_fd >= 0 {
+        let _ = upstream_to_client.remove(conn.upstream_fd)
+        std.sys.Poll.deregister(mut poll, conn.upstream_fd) ?? ()
+        devbox_close_fd(conn.upstream_fd)
+    }
+}
+
+priv fn devbox_dial_upstream(
+    mut poll: std.sys.Poller,
+    mut conn: DevboxClientConn,
+    mut upstream_to_client: Map<i32, i32>,
+    host_addr: std.sys.SocketAddr,
+    host_ws_path: str,
+    host_header: str,
+    host_auth_token: Option<str>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let extra: Vec<(str, str)> = []
+    if host_auth_token is .Some(tok) {
+        if !tok.is_empty() {
+            extra.push(("Authorization", "Bearer $tok"))
+        }
+    }
+    let built = match try host_ws_client_build_upgrade_request(host_ws_path, host_header, extra) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    let (req_bytes, expected_accept) = move built
+    let started = match try std.sys.Net.connect_start(host_addr) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let (ufd, ustage) = match move started {
+        .Connected { fd } => {
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let raw = std.os.into_raw(move fd)
+            if !nb_ok {
+                devbox_close_fd(raw)
+                return false
+            }
+            (raw, DevboxUpStage.WsHandshaking)
+        },
+        .InProgress { fd } => (std.os.into_raw(move fd), DevboxUpStage.TcpConnecting),
+    }
+    conn.upstream_fd = ufd
+    conn.upstream_stage = ustage
+    conn.upstream_expected_accept = expected_accept
+    conn.upstream_outbox = move req_bytes
+    if ustage == .WsHandshaking {
+        if !devbox_flush_outbox(ufd, mut conn.upstream_outbox) {
+            devbox_close_fd(ufd)
+            conn.upstream_fd = -1
+            conn.upstream_stage = .None
+            return false
+        }
+    }
+    let want_w = conn.upstream_stage == .TcpConnecting || conn.upstream_outbox.len() > 0
+    let want_r = conn.upstream_stage != .TcpConnecting
+    if !devbox_watch_fd(mut poll, ufd, want_w, want_r) {
+        devbox_close_fd(ufd)
+        conn.upstream_fd = -1
+        conn.upstream_stage = .None
+        return false
+    }
+    upstream_to_client.insert(ufd, conn.fd)
+    true
+}
+
+priv fn devbox_send_e2ee_server(
+    mut conn: DevboxClientConn,
+    payload_type: u8,
+    text: str,
+    max_outbox: u64,
+) -> bool {
+    if conn.e2ee.len() == 0 {
+        return false
+    }
+    let tb = std.bytes.Bytes.with_capacity(text.len())
+    tb.push_str(text)
+    let sealed = match try conn.e2ee[0].encrypt(payload_type, tb.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    }
+    devbox_ws_queue_server_binary(mut conn.outbox, sealed.view_of(), max_outbox)
+}
+
+priv fn devbox_queue_wire_to_upstream(
+    mut poll: std.sys.Poller,
+    mut conn: DevboxClientConn,
+    wire_text: str,
+    max_outbox: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if conn.upstream_fd >= 0 && conn.upstream_stage == .Open {
+        if !host_ws_client_queue_text(mut conn.upstream_outbox, wire_text, max_outbox) {
+            return false
+        }
+        if !devbox_flush_outbox(conn.upstream_fd, mut conn.upstream_outbox) {
+            return false
+        }
+        return devbox_watch_fd(mut poll, conn.upstream_fd, conn.upstream_outbox.len() > 0, true)
+    }
+    if conn.early_wire_frames.len() < HOST_DEVBOX_MAX_EARLY_FRAMES {
+        conn.early_wire_frames.push(wire_text.clone())
+        return true
+    }
+    false
+}
+
+priv fn devbox_process_client_ws(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    identity: HostRelayIdentity,
+    mut nonces: RelayPairNonceStore,
+    mut conn: DevboxClientConn,
+    mut upstream_to_client: Map<i32, i32>,
+    host_addr: std.sys.SocketAddr,
+    host_ws_path: str,
+    host_header: str,
+    config: HostDevboxConfig,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        if conn.closing {
+            return true
+        }
+        match host_ws_decode_frame(conn.inbox, config.max_frame_bytes) {
+            .Incomplete => return true,
+            .Error { close_code, reason } => {
+                host_ws_encode_close(mut conn.outbox, close_code, reason)
+                conn.closing = true
+                return true
+            },
+            .Frame { fin, opcode, payload, consumed } => {
+                conn.inbox.consume(consumed)
+                match conn.frag.feed(fin, opcode, move payload, config.max_frame_bytes) {
+                    .NeedMore => continue,
+                    .Ping { payload: p } => {
+                        if !host_ws_queue_pong(mut conn.outbox, p.view_of(), config.max_outbox_bytes) {
+                            return false
+                        }
+                        continue
+                    },
+                    .Pong => continue,
+                    .Close { code, .. } => {
+                        host_ws_encode_close(mut conn.outbox, code, "")
+                        conn.closing = true
+                        return true
+                    },
+                    .Error { close_code, reason } => {
+                        host_ws_encode_close(mut conn.outbox, close_code, reason)
+                        conn.closing = true
+                        return true
+                    },
+                    .Text { text } => {
+                        if conn.mode == .WireBridge {
+                            if !devbox_queue_wire_to_upstream(mut poll, mut conn, text, config.max_outbox_bytes) {
+                                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "upstream_backpressure")
+                                conn.closing = true
+                                return true
+                            }
+                        }
+                        continue
+                    },
+                    .Binary { data } => {
+                        if conn.mode == .WireBridge {
+                            host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_UNSUPPORTED, "binary not supported on Wire")
+                            conn.closing = true
+                            return true
+                        }
+                        // E2EE Direct mode
+                        if conn.e2ee.len() == 0 {
+                            return false
+                        }
+                        let dec = match try conn.e2ee[0].decrypt(data.view_of()) {
+                            .Ok(pair) => pair,
+                            .Err(_) => {
+                                if conn.e2ee[0].locked_out {
+                                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "decrypt_lockout")
+                                    conn.closing = true
+                                    return true
+                                }
+                                continue
+                            },
+                        }
+                        let (ptype, plain) = move dec
+                        if ptype == HOST_RELAY_E2EE_TYPE_AUTH_JSON {
+                            if !host_is_valid_utf8(plain.view_of()) {
+                                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_auth_json")
+                                conn.closing = true
+                                return true
+                            }
+                            let parsed = match host_relay_parse_client_auth(plain.into_str_lossy()) {
+                                .Some(a) => a,
+                                .None => {
+                                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_auth_json")
+                                    conn.closing = true
+                                    return true
+                                },
+                            }
+                            let expected_th = conn.e2ee[0].transcript_hash_b64.clone()
+                            match parsed {
+                                .Pair {
+                                    transcript_hash_b64,
+                                    pair_nonce,
+                                    device_id,
+                                    device_name,
+                                    device_pub_key_b64,
+                                    signature_b64,
+                                    ..
+                                } => {
+                                    if conn.e2ee_authed {
+                                        continue
+                                    }
+                                    if transcript_hash_b64 != expected_th {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "transcript_mismatch")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    if !host_relay_valid_device_id(device_id) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_device_id")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    // Direct transport isolation (Postmortem 128).
+                                    if !(relay_nonce_precheck(nonces, pair_nonce, .Direct, now_ms) is .Valid) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_pair_nonce")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let exists = match try host_relay_device_get(db, device_id) {
+                                        .Ok(.Some(_)) => true,
+                                        _ => false,
+                                    }
+                                    if exists {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_id_exists")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let msg = host_relay_build_device_auth_msg(HostRelayDeviceAuthInputs {
+                                        transcript_hash_b64: expected_th.clone(),
+                                        device_id: device_id.clone(),
+                                        mode: "pair",
+                                        pair_nonce: pair_nonce.clone(),
+                                    })
+                                    if !host_relay_verify_ed25519(device_pub_key_b64, signature_b64, msg) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_device_signature")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    if !(relay_nonce_claim(mut nonces, pair_nonce, .Direct, now_ms) is .Valid) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_pair_nonce")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let cname = device_name.trim()
+                                    let reg_ok = (try host_relay_device_register(
+                                        db,
+                                        device_id,
+                                        if cname.is_empty() { "Desktop" } else { cname },
+                                        device_pub_key_b64,
+                                        now_ms,
+                                    )) is .Ok(())
+                                    if !reg_ok {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_id_exists")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    conn.e2ee_authed = true
+                                    conn.device_id = .Some(device_id.clone())
+                                    let reply = host_relay_encode_authenticated_json(
+                                        identity,
+                                        expected_th,
+                                        device_id,
+                                        .Some(false),
+                                        .None,
+                                    )
+                                    if !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, reply, config.max_outbox_bytes) {
+                                        return false
+                                    }
+                                    if !devbox_dial_upstream(
+                                        mut poll,
+                                        mut conn,
+                                        mut upstream_to_client,
+                                        host_addr,
+                                        host_ws_path,
+                                        host_header,
+                                        config.host_auth_token,
+                                    ) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "host_upstream_failed")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                },
+                                .Device {
+                                    transcript_hash_b64,
+                                    device_id,
+                                    signature_b64,
+                                } => {
+                                    if conn.e2ee_authed {
+                                        continue
+                                    }
+                                    if transcript_hash_b64 != expected_th {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "transcript_mismatch")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    if !host_relay_valid_device_id(device_id) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_device_id")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let dev_opt: Option<HostRelayDeviceRecord> = match try host_relay_device_get(db, device_id) {
+                                        .Ok(d) => d,
+                                        .Err(_) => .None,
+                                    }
+                                    let .Some(dev) = dev_opt else {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "unknown_direct_device")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    if dev.revoked_at.is_some() {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let msg = host_relay_build_device_auth_msg(HostRelayDeviceAuthInputs {
+                                        transcript_hash_b64: expected_th.clone(),
+                                        device_id: device_id.clone(),
+                                        mode: "device",
+                                        pair_nonce: "",
+                                    })
+                                    if !host_relay_verify_ed25519(dev.pub_key_b64, signature_b64, msg) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_device_signature")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    match try host_relay_device_touch(db, dev.id, now_ms) {
+                                        .Ok(()) => (),
+                                        .Err(_) => (),
+                                    }
+                                    conn.e2ee_authed = true
+                                    conn.device_id = .Some(dev.id.clone())
+                                    let reply = host_relay_encode_authenticated_json(
+                                        identity,
+                                        expected_th,
+                                        dev.id,
+                                        .None,
+                                        .None,
+                                    )
+                                    if !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, reply, config.max_outbox_bytes) {
+                                        return false
+                                    }
+                                    if !devbox_dial_upstream(
+                                        mut poll,
+                                        mut conn,
+                                        mut upstream_to_client,
+                                        host_addr,
+                                        host_ws_path,
+                                        host_header,
+                                        config.host_auth_token,
+                                    ) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_PEER_GONE.to_u16(), "host_upstream_failed")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                },
+                                .Rotate { req_id, .. } => {
+                                    let rw = std.json.Writer.with_capacity(192)
+                                    rw.begin_object()
+                                    rw.field_str("type", "e2ee-rotate-credential-result")
+                                    rw.field_str("reqId", req_id)
+                                    rw.field_bool("ok", false)
+                                    rw.field_str("error", "relay control is not connected")
+                                    rw.end_object()
+                                    let _ = devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, rw.finish(), config.max_outbox_bytes)
+                                },
+                            }
+                        } else if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT && conn.e2ee_authed {
+                            if conn.device_id is .Some(dev_id) {
+                                let active = match try host_relay_device_get(db, dev_id) {
+                                    .Ok(.Some(d)) => d.revoked_at.is_none(),
+                                    _ => false,
+                                }
+                                if !active {
+                                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                    conn.closing = true
+                                    return true
+                                }
+                            }
+                            if !host_is_valid_utf8(plain.view_of()) {
+                                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_INVALID_PAYLOAD, "invalid_utf8")
+                                conn.closing = true
+                                return true
+                            }
+                            if !devbox_queue_wire_to_upstream(mut poll, mut conn, plain.into_str_lossy(), config.max_outbox_bytes) {
+                                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "queue_overflow")
+                                conn.closing = true
+                                return true
+                            }
+                        }
+                        continue
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn devbox_try_handle_http(
+    db: SqliteDb,
+    mut poll: std.sys.Poller,
+    identity: HostRelayIdentity,
+    mut nonces: RelayPairNonceStore,
+    mut conn: DevboxClientConn,
+    mut upstream_to_client: Map<i32, i32>,
+    host_addr: std.sys.SocketAddr,
+    host_ws_path: str,
+    host_header: str,
+    config: HostDevboxConfig,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if conn.mode != .Http {
+        return devbox_process_client_ws(
+            db,
+            mut poll,
+            identity,
+            mut nonces,
+            mut conn,
+            mut upstream_to_client,
+            host_addr,
+            host_ws_path,
+            host_header,
+            config,
+            now_ms,
+        )
+    }
+    if conn.handled {
+        return true
+    }
+    if conn.inbox.len() > HOST_DEVBOX_MAX_HTTP_BYTES {
+        devbox_write_http(mut conn.outbox, 413u16, "Payload Too Large", "text/plain", "request too large\n")
+        conn.handled = true
+        return true
+    }
+    let hdr_end = match devbox_find_hdr_end(conn.inbox) {
+        .None => return true,
+        .Some(pos) => pos,
+    }
+    let body_start = hdr_end + 4
+    let hb = std.bytes.Bytes.with_capacity(hdr_end)
+    hb.push_bytes(conn.inbox.view_range(0, hdr_end))
+    let headers_text = hb.into_str_lossy()
+    let (method, path) = match devbox_parse_request_line(headers_text) {
+        .Some(pair) => pair,
+        .None => {
+            devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "bad request\n")
+            conn.handled = true
+            return true
+        },
+    }
+
+    // 1. Direct E2EE WebSocket upgrade on `/connect/<relayHostId>` (matching `apps/host/src/devbox/socket.ts`).
+    if devbox_starts_with(path, "/connect/") {
+        let .Some(hello) = devbox_parse_hello_header(headers_text) else {
+            return false
+        }
+        let .Some(accept_key) = devbox_check_connect_ws_upgrade(method, headers_text) else {
+            return false
+        }
+        conn.inbox.consume(body_start)
+        host_ws_write_upgrade_response(mut conn.outbox, accept_key)
+        conn.mode = .E2eeDirect
+        if path != "/connect/${identity.relay_host_id}" {
+            host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "host_key_mismatch")
+            conn.closing = true
+            return true
+        }
+        let prepared = match try host_relay_e2ee_prepare(identity, hello) {
+            .Ok(p) => p,
+            .Err(_) => {
+                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_e2ee_hello")
+                conn.closing = true
+                return true
+            },
+        }
+        let (e2ee_sess, e2ee_ready) = move prepared
+        let conn_id = match try host_relay_random_token(24u64) {
+            .Ok(t) => t,
+            .Err(_) => "direct-conn",
+        }
+        conn.e2ee.push(move e2ee_sess)
+
+        let rw = std.json.Writer.with_capacity(384)
+        rw.begin_object()
+        rw.field_str("type", "relay-hello")
+        rw.field_bool("ok", true)
+        rw.field_str("connId", conn_id)
+        rw.field_str("credentialKind", "resume")
+        rw.field_i64("relayEpoch", 1)
+        rw.key("e2eeReady")
+        rw.begin_object()
+        rw.field_i64("v", HOST_RELAY_E2EE_VERSION)
+        rw.field_str("sessionIdB64", e2ee_ready.session_id_b64)
+        rw.field_str("hostEphemeralPubB64", e2ee_ready.host_ephemeral_pub_b64)
+        rw.field_str("hostNonceB64", e2ee_ready.host_nonce_b64)
+        rw.end_object()
+        rw.end_object()
+        if !host_ws_queue_text(mut conn.outbox, rw.finish(), config.max_outbox_bytes) {
+            return false
+        }
+        return devbox_process_client_ws(
+            db,
+            mut poll,
+            identity,
+            mut nonces,
+            mut conn,
+            mut upstream_to_client,
+            host_addr,
+            host_ws_path,
+            host_header,
+            config,
+            now_ms,
+        )
+    }
+
+    // 2. Direct Wire WebSocket upgrade on `/ws` or `/wire` with fail-closed token auth gate.
+    if path == "/ws" || path == "/wire" {
+        if !host_auth_check(headers_text, config.auth_token, path) {
+            devbox_write_http(mut conn.outbox, 401u16, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}")
+            conn.handled = true
+            return true
+        }
+        match host_ws_check_upgrade(method, path, headers_text) {
+            .Valid { accept_key } => {
+                conn.inbox.consume(body_start)
+                host_ws_write_upgrade_response(mut conn.outbox, accept_key)
+                conn.mode = .WireBridge
+                if !devbox_dial_upstream(
+                    mut poll,
+                    mut conn,
+                    mut upstream_to_client,
+                    host_addr,
+                    host_ws_path,
+                    host_header,
+                    config.host_auth_token,
+                ) {
+                    host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "host_upstream_failed")
+                    conn.closing = true
+                    return true
+                }
+                return devbox_process_client_ws(
+                    db,
+                    mut poll,
+                    identity,
+                    mut nonces,
+                    mut conn,
+                    mut upstream_to_client,
+                    host_addr,
+                    host_ws_path,
+                    host_header,
+                    config,
+                    now_ms,
+                )
+            },
+            .BadRequest { detail } => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "$detail\n")
+                conn.handled = true
+                return true
+            },
+            .NotUpgrade => (),
+        }
+    }
+
+    // 3. Devbox local control HTTP routes (`POST /pair`, `POST /phone`, `POST /relay`).
+    if method != "POST" {
+        devbox_write_http(mut conn.outbox, 405u16, "Method Not Allowed", "text/plain", "")
+        conn.handled = true
+        return true
+    }
+    if path == "/pair" {
+        let pnonce = match try host_relay_random_token(24u64) {
+            .Ok(n) => n,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let expires_at = now_ms + HOST_RELAY_INVITE_TTL_MS
+        if (try relay_nonce_issue(mut nonces, pnonce, .Direct, expires_at, now_ms)) is .Err(_) {
+            devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+            conn.handled = true
+            return true
+        }
+        let offer_json = host_devbox_encode_offer_json(
+            identity,
+            config.host_name,
+            pnonce,
+            expires_at,
+            1,
+            "",
+        )
+        devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", offer_json)
+        conn.handled = true
+        return true
+    }
+    if path == "/phone" {
+        devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "relay not connected\n")
+        conn.handled = true
+        return true
+    }
+    if path == "/relay" {
+        let url_opt = host_header_get(headers_text, "x-yuki-relay")
+        let auth_opt = host_header_get(headers_text, "authorization")
+        let valid_url = match url_opt {
+            .Some(u) => devbox_starts_with(u, "wss://"),
+            .None => false,
+        }
+        let valid_secret = match auth_opt {
+            .Some(a) => devbox_starts_with(a, "Bearer ") && a.len() > 7,
+            .None => false,
+        }
+        if !valid_url || !valid_secret {
+            devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "")
+            conn.handled = true
+            return true
+        }
+        devbox_write_http(
+            mut conn.outbox,
+            501u16,
+            "Not Implemented",
+            "text/plain",
+            "wss:// relay termination requires external TLS proxy in native Blood\n",
+        )
+        conn.handled = true
+        return true
+    }
+    devbox_write_http(mut conn.outbox, 404u16, "Not Found", "text/plain", "")
+    conn.handled = true
+    true
+}
+
+priv fn devbox_write_ready_file(
+    path: str,
+    socket_path: str,
+    socket_mode: u16,
+    identity: HostRelayIdentity,
+    auth_required: bool,
+) needs { std.sys.Fs } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("ready", true)
+    w.field_str("engine", "blood")
+    w.field_u64("pid", std.os.current_pid().to_u64())
+    w.field_str("socketPath", socket_path)
+    w.field_u64("socketMode", socket_mode.to_u64())
+    w.field_bool("authRequired", auth_required)
+    w.field_str("relayHostId", identity.relay_host_id)
+    w.field_str("hostX25519PubB64", identity.x25519_pub_b64)
+    w.field_str("hostEd25519PubB64", identity.ed25519_pub_b64)
+    w.end_object()
+    let bytes = w.finish_bytes()
+    bytes.push_byte('\n')
+    host_publish_new(path, bytes.view_of())?
+}
+
+/// Runs the native Blood Devbox private Unix socket server until `SIGTERM`/`SIGINT` or `stop_flag`.
+/// Ready for both standalone CLI (`yuki-server devbox-serve`) and in-process `host_boot.blood` use.
+pub fn host_devbox_serve(
+    config: HostDevboxConfig,
+    move stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> u8 needs {
+    SqliteFfi,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Random,
+} fails { ServerError } {
+    defer {
+        match move stop_flag {
+            .Some(sf) => std.sync.Shared.release_atomic(move sf),
+            .None => (),
+        }
+    }
+    host_devbox_check_dir(config.data_dir)?
+    let socket_path = match config.socket_path {
+        .Some(p) => p.clone(),
+        .None => std.path.join(config.data_dir, "host.sock"),
+    }
+    host_devbox_validate_socket_path(config.data_dir, socket_path, std.os.UNIX_PATH_MAX)?
+
+    let expected_uid = match config.expected_peer_uid {
+        .Some(uid) => uid,
+        .None => match std.os.current_euid() {
+            .Some(uid) => uid,
+            .None => fail ServerError.Io { context: "devbox.current_euid", detail: "could not determine current euid" },
+        },
+    }
+
+    let host_parsed = host_relay_parse_url(config.host_ws_url)?
+    let host_ws_path = if host_parsed.path_prefix.is_empty() { "/ws" } else { host_parsed.path_prefix.clone() }
+    let host_addr = host_relay_resolve_addr(host_parsed.host, host_parsed.port)?
+
+    let identity = host_relay_load_or_create_identity(config.data_dir)?
+    let dev_db_path = std.path.join(config.data_dir, "devbox-devices.sqlite")
+    let db = SqliteDb.open(dev_db_path, 5000)?
+    defer db.close_quiet()
+    host_relay_devices_init(db)?
+
+    host_devbox_prepare_stale_socket(socket_path)?
+    let (listener_raw, socket_id, socket_mode) = host_devbox_bind_socket(socket_path)?
+
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(err) => {
+            devbox_close_fd(listener_raw)
+            unlink_owned_socket(socket_path, socket_id) ?? ()
+            fail io_err("devbox.poll_open", err)
+        },
+    }
+    if !devbox_watch_token(mut poll, listener_raw, HOST_DEVBOX_TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        devbox_close_fd(listener_raw)
+        unlink_owned_socket(socket_path, socket_id) ?? ()
+        fail ServerError.Io { context: "devbox.poll_register", detail: "failed to watch Unix listener" }
+    }
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+        let sigs: Vec<std.sys.Signal> = [.Term, .Int, .Hup]
+        let sw = std.sys.Signals.open(sigs)?
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            let _ = devbox_watch_token(mut poll, sfd.raw_fd(), HOST_DEVBOX_TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+        }
+        .Some(move sw)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+
+    if config.ready_file is .Some(rf) {
+        if (try devbox_write_ready_file(rf, socket_path, socket_mode, identity, config.auth_token.is_some())) is .Err(err) {
+            match move sig_watcher_opt {
+                .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+                .None => (),
+            }
+            std.sys.Poll.close(mut poll) ?? ()
+            devbox_close_fd(listener_raw)
+            unlink_owned_socket(socket_path, socket_id) ?? ()
+            fail err
+        }
+    }
+
+    let nonces = relay_nonce_store_new()
+    let conns: Map<i32, DevboxClientConn> = Map.new()
+    let upstream_to_client: Map<i32, i32> = Map.new()
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let stopping = false
+
+    loop {
+        if stopping {
+            break
+        }
+        if stop_flag is .Some(sf) {
+            if sf.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+                stopping = true
+                break
+            }
+        }
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000u64))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited {
+            break
+        }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == HOST_DEVBOX_TOKEN_SIGNAL {
+                if sig_watcher_opt is .Some(sw) {
+                    loop {
+                        let got = try {
+                            std.sys.Signals.try_recv(sw)?
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        match got {
+                            .None => break,
+                            .Some(.Term) | .Some(.Int) | .Some(.Hup) => {
+                                stopping = true
+                                break
+                            },
+                            .Some(_) => continue,
+                        }
+                    }
+                }
+                continue
+            }
+            if ev.token.raw == HOST_DEVBOX_TOKEN_LISTENER {
+                loop {
+                    if stopping {
+                        break
+                    }
+                    let l = std.os.from_raw(listener_raw)
+                    let accepted: Option<std.os.Fd> = try {
+                        .Some(std.sys.Net.accept_nonblocking(l)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let _ = std.os.into_raw(move l)
+                    match accepted {
+                        .None => break,
+                        .Some(client_fd) => {
+                            if conns.len() >= config.max_conns {
+                                std.sys.Net.close_quiet(move client_fd)
+                                continue
+                            }
+                            let peer_ok = try {
+                                let peer = std.sys.Unix.peer(client_fd)?
+                                peer.uid() == expected_uid
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            if !peer_ok {
+                                std.sys.Net.close_quiet(move client_fd)
+                                continue
+                            }
+                            let nb_ok = try {
+                                std.sys.Net.set_nonblocking(client_fd, true)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            let cfd = std.os.into_raw(move client_fd)
+                            if nb_ok && devbox_watch_fd(mut poll, cfd, false, true) {
+                                conns.insert(cfd, DevboxClientConn.new(cfd, now_ms))
+                            } else {
+                                devbox_close_fd(cfd)
+                            }
+                            continue
+                        },
+                    }
+                }
+                continue
+            }
+
+            let fd = (ev.token.raw - 1).to_i32()
+
+            // ---- Case 1: Unix Client Socket FD ----
+            if conns.remove(fd) is .Some(conn) {
+                let keep = !ev.error || ev.readable
+                let can_read = if conn.mode == .Http { !conn.handled } else { !conn.closing }
+                if keep && can_read && (ev.readable || ev.hangup) {
+                    loop {
+                        match devbox_read_fd(conn.fd, mut conn.inbox) {
+                            .Moved { n } => {
+                                if n > 0 {
+                                    conn.last_activity_ms = now_ms
+                                }
+                                if !devbox_try_handle_http(
+                                    db,
+                                    mut poll,
+                                    identity,
+                                    mut nonces,
+                                    mut conn,
+                                    mut upstream_to_client,
+                                    host_addr,
+                                    host_ws_path,
+                                    host_parsed.host_header,
+                                    config,
+                                    now_ms,
+                                ) {
+                                    keep = false
+                                    break
+                                }
+                                if conn.mode == .Http && conn.handled {
+                                    break
+                                }
+                                if conn.closing {
+                                    break
+                                }
+                                continue
+                            },
+                            .Blocked => break,
+                            .Ended | .Failed => {
+                                keep = false
+                                break
+                            },
+                        }
+                    }
+                }
+                if keep && conn.outbox.len() > 0 {
+                    keep = devbox_flush_outbox(conn.fd, mut conn.outbox)
+                }
+                if keep && conn.mode == .Http && conn.handled && conn.outbox.len() == 0 {
+                    keep = false
+                }
+                if keep && conn.closing && conn.outbox.len() == 0 {
+                    keep = false
+                }
+                if keep {
+                    let want_w = conn.outbox.len() > 0
+                    let want_r = if conn.mode == .Http { !conn.handled } else { !conn.closing }
+                    keep = devbox_watch_fd(mut poll, conn.fd, want_w, want_r)
+                }
+                if keep {
+                    conns.insert(conn.fd, move conn)
+                } else {
+                    devbox_close_client(mut poll, move conn, mut upstream_to_client)
+                }
+                continue
+            }
+
+            // ---- Case 2: Upstream Loopback Host Wire WebSocket FD ----
+            if upstream_to_client.lookup(fd) is .Some(cfd) {
+                if conns.remove(cfd) is .Some(conn) {
+                    let keep = !ev.error || ev.readable
+                    if keep && conn.upstream_stage == .TcpConnecting {
+                        if ev.writable && devbox_finish_tcp_connect(conn.upstream_fd) {
+                            conn.upstream_stage = .WsHandshaking
+                            keep = devbox_flush_outbox(conn.upstream_fd, mut conn.upstream_outbox)
+                        } else if ev.error || ev.hangup {
+                            keep = false
+                        }
+                    }
+                    if keep && conn.upstream_stage != .TcpConnecting && (ev.readable || ev.hangup) {
+                        loop {
+                            match devbox_read_fd(conn.upstream_fd, mut conn.upstream_inbox) {
+                                .Moved { n } => {
+                                    if n > 0 {
+                                        conn.last_activity_ms = now_ms
+                                    }
+                                    if conn.upstream_stage == .WsHandshaking {
+                                        match host_ws_client_check_response(conn.upstream_inbox, conn.upstream_expected_accept) {
+                                            .Incomplete => continue,
+                                            .Failed { .. } => {
+                                                keep = false
+                                                break
+                                            },
+                                            .Ready { consumed } => {
+                                                conn.upstream_inbox.consume(consumed)
+                                                conn.upstream_stage = .Open
+                                                for ef_i in 0..conn.early_wire_frames.len() {
+                                                    if !host_ws_client_queue_text(
+                                                        mut conn.upstream_outbox,
+                                                        conn.early_wire_frames[ef_i],
+                                                        config.max_outbox_bytes,
+                                                    ) {
+                                                        keep = false
+                                                        break
+                                                    }
+                                                }
+                                                conn.early_wire_frames.clear()
+                                            },
+                                        }
+                                    }
+                                    if keep && conn.upstream_stage == .Open {
+                                        loop {
+                                            match host_ws_client_decode_frame(conn.upstream_inbox, config.max_frame_bytes) {
+                                                .Incomplete => break,
+                                                .Error { .. } => {
+                                                    keep = false
+                                                    break
+                                                },
+                                                .Frame { fin, opcode, payload, consumed } => {
+                                                    conn.upstream_inbox.consume(consumed)
+                                                    match conn.upstream_frag.feed(fin, opcode, move payload, config.max_frame_bytes) {
+                                                        .NeedMore => continue,
+                                                        .Ping { payload: p } => {
+                                                            if !host_ws_client_queue_pong(mut conn.upstream_outbox, p.view_of(), config.max_outbox_bytes) {
+                                                                keep = false
+                                                                break
+                                                            }
+                                                            continue
+                                                        },
+                                                        .Pong => continue,
+                                                        .Close { code, reason } => {
+                                                            host_ws_encode_close(mut conn.outbox, code, reason)
+                                                            conn.closing = true
+                                                            break
+                                                        },
+                                                        .Error { .. } => {
+                                                            keep = false
+                                                            break
+                                                        },
+                                                        .Binary { .. } => continue,
+                                                        .Text { text } => {
+                                                            if conn.mode == .WireBridge {
+                                                                if !host_ws_queue_text(mut conn.outbox, text, config.max_outbox_bytes) {
+                                                                    keep = false
+                                                                    break
+                                                                }
+                                                            } else if conn.mode == .E2eeDirect {
+                                                                if !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_WIRE_TEXT, text, config.max_outbox_bytes) {
+                                                                    keep = false
+                                                                    break
+                                                                }
+                                                            }
+                                                            continue
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                    if !keep || conn.closing {
+                                        break
+                                    }
+                                    continue
+                                },
+                                .Blocked => break,
+                                .Ended | .Failed => {
+                                    keep = false
+                                    break
+                                },
+                            }
+                        }
+                    }
+                    if keep && conn.upstream_stage != .TcpConnecting && conn.upstream_outbox.len() > 0 {
+                        keep = devbox_flush_outbox(conn.upstream_fd, mut conn.upstream_outbox)
+                    }
+                    if keep && conn.outbox.len() > 0 {
+                        keep = devbox_flush_outbox(conn.fd, mut conn.outbox)
+                    }
+                    if keep && conn.closing && conn.outbox.len() == 0 {
+                        keep = false
+                    }
+                    if keep {
+                        let uw = conn.upstream_stage == .TcpConnecting || conn.upstream_outbox.len() > 0
+                        let ur = conn.upstream_stage != .TcpConnecting
+                        let cw = conn.outbox.len() > 0
+                        let cr = !conn.closing
+                        keep = devbox_watch_fd(mut poll, conn.upstream_fd, uw, ur)
+                            && devbox_watch_fd(mut poll, conn.fd, cw, cr)
+                    }
+                    if keep {
+                        conns.insert(conn.fd, move conn)
+                    } else {
+                        devbox_close_client(mut poll, move conn, mut upstream_to_client)
+                    }
+                }
+            }
+        }
+
+        // Sweep idle HTTP / WebSocket connections & E2EE auth challenge deadlines.
+        if !stopping && conns.len() > 0 {
+            let fds = conns.keys()
+            for k in 0..fds.len() {
+                let cfd = fds[k]
+                if conns.remove(cfd) is .Some(conn) {
+                    let idle = if now_ms > conn.last_activity_ms { (now_ms - conn.last_activity_ms).to_u64() } else { 0u64 }
+                    let age = if now_ms > conn.opened_at_ms { (now_ms - conn.opened_at_ms).to_u64() } else { 0u64 }
+                    let timed_out = if conn.mode == .Http {
+                        idle >= HOST_DEVBOX_HTTP_TIMEOUT_MS
+                    } else if conn.mode == .E2eeDirect && !conn.e2ee_authed && age >= HOST_RELAY_CHALLENGE_TIMEOUT_MS {
+                        true
+                    } else {
+                        config.idle_timeout_ms > 0 && idle >= config.idle_timeout_ms
+                    }
+                    if timed_out {
+                        devbox_close_client(mut poll, move conn, mut upstream_to_client)
+                    } else {
+                        conns.insert(cfd, move conn)
+                    }
+                }
+            }
+        }
+        continue
+    }
+
+    // Graceful teardown: close all clients & upstreams, close poller & listener, unlink owned socket inode.
+    let fds = conns.keys()
+    for i in 0..fds.len() {
+        if conns.remove(fds[i]) is .Some(conn) {
+            if conn.mode != .Http && !conn.closing {
+                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "devbox_shutdown")
+                let _ = devbox_flush_outbox(conn.fd, mut conn.outbox)
+            }
+            devbox_close_client(mut poll, move conn, mut upstream_to_client)
+        }
+    }
+    match move sig_watcher_opt {
+        .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+        .None => (),
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    devbox_close_fd(listener_raw)
+
+    try {
+        unlink_owned_socket(socket_path, socket_id)?
+    } catch {
+        err => fail io_err("devbox.unlink", err),
+    }
+    0u8
+}
+
+/// CLI entrypoint for `yuki-server devbox-serve`.
+pub fn host_devbox_run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let data_dir = ""
+    let socket_path: Option<str> = .None
+    let host_ws_url = ""
+    let host_auth_token: Option<str> = std.sys.Env.var("YUKI_HOST_AUTH_TOKEN")
+    let auth_token: Option<str> = std.sys.Env.var("YUKI_DEVBOX_AUTH_TOKEN")
+    let host_name = "devbox"
+    let ready_file: Option<str> = .None
+    let idle_timeout_ms: u64 = HOST_DEVBOX_DEFAULT_IDLE_MS
+    let max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
+
+    let parse_err: Option<ServerError> = try {
+        let idx: u64 = 1
+        while idx < args.len() {
+            let a = args[idx]
+            if a == "--data-dir" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--data-dir requires a path" }
+                }
+                data_dir = args[idx + 1].clone()
+                idx += 2
+            } else if a == "--socket-path" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--socket-path requires a path" }
+                }
+                socket_path = .Some(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--host-ws" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--host-ws requires a ws:// URL" }
+                }
+                host_ws_url = args[idx + 1].clone()
+                idx += 2
+            } else if a == "--host-auth-token" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--host-auth-token requires a value" }
+                }
+                host_auth_token = .Some(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--auth-token" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--auth-token requires a value" }
+                }
+                let tok = args[idx + 1].clone()
+                if tok.is_empty() {
+                    fail ServerError.InvalidArg { detail: "--auth-token must be non-empty" }
+                }
+                auth_token = .Some(tok)
+                idx += 2
+            } else if a == "--host-name" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--host-name requires a value" }
+                }
+                host_name = args[idx + 1].clone()
+                idx += 2
+            } else if a == "--ready-file" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--ready-file requires a path" }
+                }
+                ready_file = .Some(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--idle-timeout-ms" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--idle-timeout-ms requires milliseconds" }
+                }
+                let raw_ms = args[idx + 1]
+                let ms = try {
+                    std.num.parse_u64(raw_ms)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --idle-timeout-ms '$raw_ms'",
+                    },
+                }
+                idle_timeout_ms = ms
+                idx += 2
+            } else if a == "--max-frame-bytes" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--max-frame-bytes requires byte count" }
+                }
+                let raw_b = args[idx + 1]
+                let cap = try {
+                    std.num.parse_u64(raw_b)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
+                        detail: "invalid --max-frame-bytes '$raw_b'",
+                    },
+                }
+                if cap < 64 {
+                    fail ServerError.InvalidArg { detail: "--max-frame-bytes must be >= 64" }
+                }
+                max_frame_bytes = cap
+                idx += 2
+            } else {
+                fail ServerError.InvalidArg { detail: "unknown devbox-serve argument '$a'" }
+            }
+        }
+        if data_dir.is_empty() {
+            fail ServerError.InvalidArg { detail: "requires --data-dir <dir>" }
+        }
+        if host_ws_url.is_empty() {
+            fail ServerError.InvalidArg { detail: "requires --host-ws <ws://127.0.0.1:port/ws>" }
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if parse_err is .Some(err) {
+        std.sys.Stdio.eprintln("yuki-server devbox-serve: ${err.format()}")
+        return 2u8
+    }
+
+    let cfg = HostDevboxConfig {
+        data_dir,
+        socket_path,
+        host_ws_url,
+        host_auth_token,
+        auth_token,
+        host_name,
+        ready_file,
+        idle_timeout_ms,
+        max_frame_bytes,
+    }
+    try {
+        host_devbox_serve(cfg, move .None)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server devbox-serve: ${err.format()}")
+            1u8
+        },
+    }
+}

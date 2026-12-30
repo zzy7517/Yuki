@@ -1,0 +1,401 @@
+namespace yuki_server
+
+// ============================================================================
+// Unit Tests for `host_relay.blood` and `host_devbox.blood`
+// ============================================================================
+
+test "host_relay_parse_url accepts ws:// IPv4/IPv6/host and fails closed on wss:// TLS boundary" {
+    let u1 = host_relay_parse_url("ws://127.0.0.1:8799/")?
+    assert u1.host == "127.0.0.1"
+    assert u1.port == 8799u16
+    assert u1.path_prefix == ""
+    assert u1.origin == "ws://127.0.0.1:8799"
+    assert u1.host_header == "127.0.0.1:8799"
+
+    let u2 = host_relay_parse_url("ws://[::1]:9000/prefix/")?
+    assert u2.host == "::1"
+    assert u2.port == 9000u16
+    assert u2.path_prefix == "/prefix"
+    assert u2.origin == "ws://[::1]:9000"
+    assert u2.host_header == "[::1]:9000"
+
+    let u3 = host_relay_parse_url("http://localhost:80/ws")?
+    assert u3.host == "localhost"
+    assert u3.port == 80u16
+    assert u3.path_prefix == "/ws"
+    assert u3.origin == "ws://localhost"
+
+    // wss:// and https:// MUST fail closed with clear TLS boundary diagnostic.
+    let wss_err: str = match try host_relay_parse_url("wss://relay.example.com") {
+        .Ok(_) => "",
+        .Err(ServerError.InvalidArg { detail }) => detail,
+        .Err(_) => "",
+    }
+    assert !wss_err.is_empty()
+
+    let https_rejected = (try host_relay_parse_url("https://relay.example.com")) is .Err(_)
+    assert https_rejected
+
+    // Userinfo, CRLF injection, fragments, and unknown schemes are rejected.
+    assert (try host_relay_parse_url("ws://user:secret@127.0.0.1:8799")) is .Err(_)
+    assert (try host_relay_parse_url("ws://127.0.0.1:8799/a\r\nX-Inject: 1")) is .Err(_)
+    assert (try host_relay_parse_url("ws://127.0.0.1:8799/#frag")) is .Err(_)
+    assert (try host_relay_parse_url("ftp://127.0.0.1:21")) is .Err(_)
+}
+
+test "RFC 6455 client handshake build and response verification" {
+    provide { std.sys.Host } {
+        let extra: Vec<(str, str)> = [("X-Yuki-Test", "ok")]
+        let (req, expected_accept) = host_ws_client_build_upgrade_request("/v1/host/control?hostId=abc", "127.0.0.1:8799", extra)?
+        let req_str = req.into_str_lossy()
+        assert host_header_get(req_str, "upgrade") == .Some("websocket")
+        assert host_header_get(req_str, "sec-websocket-version") == .Some("13")
+        assert host_header_get(req_str, "x-yuki-test") == .Some("ok")
+        let key_opt = host_header_get(req_str, "sec-websocket-key")
+        let .Some(key_val) = key_opt else { assert false; return }
+        assert host_ws_accept_key(key_val) == expected_accept
+
+        // CRLF header injection must fail closed.
+        let bad_hdrs: Vec<(str, str)> = [("X-Bad", "val\r\nInjected: yes")]
+        assert (try host_ws_client_build_upgrade_request("/ws", "127.0.0.1", bad_hdrs)) is .Err(_)
+        assert (try host_ws_client_build_upgrade_request("/ws\r\nHost: evil", "127.0.0.1", [])) is .Err(_)
+
+        // Partial response returns Incomplete.
+        let resp = std.bytes.Bytes.new()
+        resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n")
+        assert host_ws_client_check_response(resp, expected_accept) is .Incomplete
+
+        // Complete valid response + trailing frame byte returns exact header consumed count.
+        resp.push_str("Connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: $expected_accept\r\n\r\nX")
+        match host_ws_client_check_response(resp, expected_accept) {
+            .Ready { consumed } => assert consumed == resp.len() - 1,
+            _ => assert false,
+        }
+
+        // Wrong accept key fails closed.
+        let bad_accept = std.bytes.Bytes.new()
+        bad_accept.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: WRONGKEY\r\n\r\n")
+        assert host_ws_client_check_response(bad_accept, expected_accept) is .Failed { .. }
+
+        // Non-101 response fails closed.
+        let resp_401 = std.bytes.Bytes.new()
+        resp_401.push_str("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+        assert host_ws_client_check_response(resp_401, expected_accept) is .Failed { .. }
+    }
+}
+
+test "RFC 6455 client masking (RFC 6455 §5.3) and server-to-client frame edge cases" {
+    // 1. Small (<=125), 16-bit (126..65535), and 64-bit (>65535) masked client frames decode cleanly
+    //    via the server-side masked frame decoder (`host_ws_decode_frame`).
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+
+    let small_out = std.bytes.Bytes.new()
+    let small_in = std.bytes.Bytes.new()
+    small_in.push_str("hello-relay")
+    host_ws_client_encode_frame(mut small_out, HOST_WS_OP_TEXT, small_in.view_of(), mask)
+    // Verify MASK bit (0x80) is set on byte 1!
+    assert (small_out.byte(1) & 0x80u8) == 0x80u8
+    match host_ws_decode_frame(small_out, 1024u64) {
+        .Frame { fin, opcode, payload, consumed } => {
+            assert fin && opcode == HOST_WS_OP_TEXT && consumed == small_out.len()
+            assert payload.into_str_lossy() == "hello-relay"
+        },
+        _ => assert false,
+    }
+
+    // 16-bit extended length (300 bytes)
+    let med_in = std.bytes.Bytes.with_capacity(300)
+    for i in 0u64..300u64 {
+        med_in.push_byte((i % 251u64).to_u8())
+    }
+    let med_out = std.bytes.Bytes.new()
+    host_ws_client_encode_frame(mut med_out, HOST_WS_OP_BIN, med_in.view_of(), mask)
+    assert med_out.byte(1) == (0x80u8 | 126u8)
+    match host_ws_decode_frame(med_out, 1024u64) {
+        .Frame { fin, opcode, payload, consumed } => {
+            assert fin && opcode == HOST_WS_OP_BIN && consumed == med_out.len()
+            assert payload.len() == 300
+            assert payload.byte(0) == 0u8 && payload.byte(299) == (299u64 % 251u64).to_u8()
+        },
+        _ => assert false,
+    }
+
+    // 64-bit extended length (70_000 bytes)
+    let big_in = std.bytes.Bytes.with_capacity(70_000)
+    for i in 0u64..70_000u64 {
+        big_in.push_byte((i & 0xFFu64).to_u8())
+    }
+    let big_out = std.bytes.Bytes.new()
+    host_ws_client_encode_frame(mut big_out, HOST_WS_OP_BIN, big_in.view_of(), mask)
+    assert big_out.byte(1) == (0x80u8 | 127u8)
+    match host_ws_decode_frame(big_out, 100_000u64) {
+        .Frame { fin, opcode, payload, consumed } => {
+            assert fin && opcode == HOST_WS_OP_BIN && consumed == big_out.len()
+            assert payload.len() == 70_000
+        },
+        _ => assert false,
+    }
+
+    // 2. Server -> Client decoder (`host_ws_client_decode_frame`):
+    //    - Rejects masked server frame with 1002 (RFC 6455 §5.1).
+    match host_ws_client_decode_frame(small_out, 1024u64) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_PROTOCOL_ERROR,
+        _ => assert false,
+    }
+
+    //    - Rejects RSV != 0 with 1002.
+    let bad_rsv = std.bytes.Bytes.new()
+    bad_rsv.push_byte(0xC1u8)
+    bad_rsv.push_byte(0x00u8)
+    match host_ws_client_decode_frame(bad_rsv, 1024u64) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_PROTOCOL_ERROR,
+        _ => assert false,
+    }
+
+    //    - Rejects fragmented control frame with 1002.
+    let frag_ping = std.bytes.Bytes.new()
+    frag_ping.push_byte(HOST_WS_OP_PING) // FIN=0!
+    frag_ping.push_byte(0x00u8)
+    match host_ws_client_decode_frame(frag_ping, 1024u64) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_PROTOCOL_ERROR,
+        _ => assert false,
+    }
+
+    //    - Rejects oversized frame immediately on header with 1009 (without waiting for payload).
+    let huge_hdr = std.bytes.Bytes.new()
+    huge_hdr.push_byte(0x82u8)
+    huge_hdr.push_byte(126u8)
+    huge_hdr.push_byte(0x10u8) // 4096 bytes
+    huge_hdr.push_byte(0x00u8)
+    match host_ws_client_decode_frame(huge_hdr, 1024u64) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_TOO_BIG,
+        _ => assert false,
+    }
+
+    // 3. Fragmenter handles fragmented Text + interleaved Ping + Binary + rejects invalid UTF-8.
+    let frag = RelayWsFragmenter.new()
+    let p1 = std.bytes.Bytes.new()
+    p1.push_str("part1-")
+    assert frag.feed(false, HOST_WS_OP_TEXT, move p1, 64u64) is .NeedMore
+
+    let ping_b = std.bytes.Bytes.new()
+    ping_b.push_str("hb")
+    match frag.feed(true, HOST_WS_OP_PING, move ping_b, 64u64) {
+        .Ping { payload } => assert payload.into_str_lossy() == "hb",
+        _ => assert false,
+    }
+
+    let p2 = std.bytes.Bytes.new()
+    p2.push_str("part2")
+    match frag.feed(true, HOST_WS_OP_CONT, move p2, 64u64) {
+        .Text { text } => assert text == "part1-part2",
+        _ => assert false,
+    }
+
+    // Fragmented Binary
+    let b1 = std.bytes.Bytes.new()
+    b1.push_byte(0xFFu8)
+    assert frag.feed(false, HOST_WS_OP_BIN, move b1, 64u64) is .NeedMore
+    let b2 = std.bytes.Bytes.new()
+    b2.push_byte(0xFEu8)
+    match frag.feed(true, HOST_WS_OP_CONT, move b2, 64u64) {
+        .Binary { data } => assert data.len() == 2 && data.byte(0) == 0xFFu8 && data.byte(1) == 0xFEu8,
+        _ => assert false,
+    }
+
+    // Invalid UTF-8 in Text rejected with 1007.
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_byte(0xFFu8)
+    match frag.feed(true, HOST_WS_OP_TEXT, move bad_utf8, 64u64) {
+        .Error { close_code, .. } => assert close_code == HOST_WS_CLOSE_INVALID_PAYLOAD,
+        _ => assert false,
+    }
+}
+
+test "reconnect exponential backoff with jitter matches route.blood bounds" {
+    // Matches `native/transport/route.blood::retry` golden vectors!
+    assert host_relay_backoff_ms(1u32, 4503u16, 0.5, 0u64) == 750u64
+    assert host_relay_backoff_ms(2u32, 4503u16, 0.5, 0u64) == 7000u64
+    assert host_relay_backoff_ms(2u32, 4401u16, 0.5, 0u64) == 3000u64
+    assert host_relay_backoff_ms(9u32, 0u16, 0.5, 0u64) == 257_500u64
+    assert host_relay_backoff_ms(50u32, 0u16, 0.5, 0u64) == 300_000u64
+
+    // Bounded override scaling grows exponentially and stays capped.
+    let d1 = host_relay_backoff_ms(1u32, 0u16, 0.0, 50u64)
+    let d2 = host_relay_backoff_ms(2u32, 0u16, 0.0, 50u64)
+    let d3 = host_relay_backoff_ms(3u32, 0u16, 0.0, 50u64)
+    let d_max = host_relay_backoff_ms(20u32, 0u16, 0.9, 50u64)
+    assert d1 == 50u64 && d2 == 100u64 && d3 == 200u64 && d_max == 800u64
+}
+
+test "host relay identity 0600 persistence, reload stability, and corrupt file refusal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rk")?
+        defer tmp.close_quiet()
+
+        let id1 = host_relay_load_or_create_identity(tmp.path())?
+        assert id1.relay_host_id.len() == 16
+        assert host_relay_derive_host_id(id1.x25519_pub_b64)? == id1.relay_host_id
+
+        // Keypair file must have 0600 permissions.
+        let kp_path = std.path.join(tmp.path(), "relay-keypair.json")
+        let st = std.sys.Fs.stat(kp_path)?
+        assert (st.mode & 511u16) == 384u16
+
+        // Reloading returns exact same identity & signs/verifies cleanly.
+        let id2 = host_relay_load_or_create_identity(tmp.path())?
+        assert id2.relay_host_id == id1.relay_host_id
+        assert id2.x25519_pub_b64 == id1.x25519_pub_b64
+        assert id2.ed25519_pub_b64 == id1.ed25519_pub_b64
+        let sig = host_relay_sign_ed25519(id2, "yuki-proof-check")
+        assert host_relay_verify_ed25519(id2.ed25519_pub_b64, sig, "yuki-proof-check")
+        assert !host_relay_verify_ed25519(id2.ed25519_pub_b64, sig, "tampered")
+
+        // Corrupt file must fail closed and NOT overwrite/regenerate!
+        let bad = std.bytes.Bytes.new()
+        bad.push_str("{not-valid-json")
+        std.sys.Fs.write_atomic(kp_path, bad.view_of())?
+        assert (try host_relay_load_or_create_identity(tmp.path())) is .Err(_)
+        assert std.sys.Fs.read_text(kp_path)? == "{not-valid-json"
+    }
+}
+
+test "E2EE v1 session encrypt/decrypt, counter replay rejection, and 5-failure lockout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-e2ee")?
+        defer tmp.close_quiet()
+
+        let identity = host_relay_load_or_create_identity(tmp.path())?
+        // Construct a synthetic client ephemeral X25519 key + nonce.
+        let cli_eph_priv: [u8; 32] = [0x11u8; 32]
+        let cli_eph_pub = std.crypto.x25519_public(cli_eph_priv)
+        let cli_nonce_b64 = host_relay_random_token(32u64)?
+        let hello = HostRelayE2eeHello {
+            client_ephemeral_pub_b64: host_relay_b64url_encode(cli_eph_pub),
+            client_nonce_b64: cli_nonce_b64.clone(),
+        }
+
+        let (sess, ready) = host_relay_e2ee_prepare(identity, hello)?
+        assert !sess.locked_out
+        assert !sess.transcript_hash_b64.is_empty()
+
+        // Host -> Client encrypt produces 42-byte header + ciphertext + 16-byte tag.
+        let plain_out = std.bytes.Bytes.new()
+        plain_out.push_str("{\"type\":\"hello\"}")
+        let sealed_h2c = sess.encrypt(HOST_RELAY_E2EE_TYPE_WIRE_TEXT, plain_out.view_of())?
+        assert sealed_h2c.len() == HOST_RELAY_E2EE_HEADER_BYTES + plain_out.len() + HOST_RELAY_E2EE_TAG_BYTES
+        assert sealed_h2c.byte(32) == HOST_RELAY_E2EE_DIR_H2C
+        assert sealed_h2c.byte(33) == HOST_RELAY_E2EE_TYPE_WIRE_TEXT
+
+        // Independently derive client-side keys to verify full bidirectional E2EE interop!
+        let host_eph_raw = host_relay_b64url_decode(ready.host_ephemeral_pub_b64)?
+        let host_eph: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { host_eph[i] = host_eph_raw.byte(i) }
+        let host_static_raw = host_relay_b64url_decode(identity.x25519_pub_b64)?
+        let host_static: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { host_static[i] = host_static_raw.byte(i) }
+        let ee = std.crypto.x25519_shared(cli_eph_priv, host_eph)?
+        let es = std.crypto.x25519_shared(cli_eph_priv, host_static)?
+        let ikm = std.bytes.Bytes.with_capacity(64)
+        ikm.push_bytes(ee)
+        ikm.push_bytes(es)
+        let cli_nonce = host_relay_b64url_decode(cli_nonce_b64)?
+        let host_nonce = host_relay_b64url_decode(ready.host_nonce_b64)?
+        let salt_in = std.bytes.Bytes.with_capacity(80)
+        salt_in.push_str("yuki-e2ee-v1")
+        salt_in.push_bytes(cli_nonce.view_of())
+        salt_in.push_bytes(host_nonce.view_of())
+        let salt = std.crypto.sha256(salt_in.view_of())
+        let th_raw = host_relay_b64url_decode(sess.transcript_hash_b64)?
+        let info = std.bytes.Bytes.with_capacity(48)
+        info.push_str("yuki-e2ee-v1")
+        info.push_bytes(th_raw.view_of())
+        let prk = std.crypto.hkdf_sha256_extract(salt, ikm.view_of())
+        let okm = std.crypto.hkdf_sha256_expand(prk, info.view_of(), 64u64)?
+        let c2h = okm.view_of()[0..32]
+        let h2c = okm.view_of()[32..64]
+
+        // Client decrypts Host's frame!
+        let h2c_iv: [u8; 12] = [HOST_RELAY_E2EE_DIR_H2C, HOST_RELAY_E2EE_TYPE_WIRE_TEXT, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let dec_h2c = std.bytes.Bytes.new()
+        std.crypto.aes_gcm_open(h2c, h2c_iv, sealed_h2c.view_range(0, 42), sealed_h2c.view_range(42, sealed_h2c.len()), mut dec_h2c)?
+        assert dec_h2c.into_str_lossy() == "{\"type\":\"hello\"}"
+
+        // Client seals counter=0 Client->Host frame; Host decrypts it once, then rejects replay!
+        let c2h_hdr = std.bytes.Bytes.with_capacity(42)
+        c2h_hdr.push_bytes(sess.session_id)
+        c2h_hdr.push_byte(HOST_RELAY_E2EE_DIR_C2H)
+        c2h_hdr.push_byte(HOST_RELAY_E2EE_TYPE_WIRE_TEXT)
+        for _ in 0u64..8u64 { c2h_hdr.push_byte(0u8) }
+        let c2h_iv: [u8; 12] = [HOST_RELAY_E2EE_DIR_C2H, HOST_RELAY_E2EE_TYPE_WIRE_TEXT, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let c2h_msg = std.bytes.Bytes.new()
+        c2h_msg.push_str("{\"op\":\"ping\"}")
+        let c2h_frame = std.bytes.Bytes.new()
+        c2h_frame.push_bytes(c2h_hdr.view_of())
+        std.crypto.aes_gcm_seal(c2h, c2h_iv, c2h_hdr.view_of(), c2h_msg.view_of(), mut c2h_frame)?
+
+        let (pt, opened) = sess.decrypt(c2h_frame.view_of())?
+        assert pt == HOST_RELAY_E2EE_TYPE_WIRE_TEXT
+        assert opened.into_str_lossy() == "{\"op\":\"ping\"}"
+
+        // 5 consecutive replay/bad frames trigger lockout!
+        for _ in 0u32..5u32 {
+            assert (try sess.decrypt(c2h_frame.view_of())) is .Err(_)
+        }
+        assert sess.locked_out
+    }
+}
+
+test "devbox directory permissions, socket path limits, stale non-socket refusal, and 0600 bind/unlink" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dbx")?
+        defer tmp.close_quiet()
+
+        // 1. Private 0700 dir passes; world-readable/group-readable dir fails closed.
+        let priv_dir = std.path.join(tmp.path(), "priv")
+        std.sys.Fs.create_dir_mode(priv_dir, 448u32)? // 0o700
+        host_devbox_check_dir(priv_dir)?
+
+        let pub_dir = std.path.join(tmp.path(), "pub")
+        std.sys.Fs.create_dir_mode(pub_dir, 493u32)? // 0o755
+        assert (try host_devbox_check_dir(pub_dir)) is .Err(_)
+
+        // 2. Socket path bounds (Linux 107 / macOS 103), traversal, and containment checks.
+        let ok_sock = std.path.join(priv_dir, "host.sock")
+        host_devbox_validate_socket_path(priv_dir, ok_sock, 107u64)?
+        assert (try host_devbox_validate_socket_path(priv_dir, "$priv_dir/../escape.sock", 107u64)) is .Err(_)
+        assert (try host_devbox_validate_socket_path(priv_dir, "/tmp/outside.sock", 107u64)) is .Err(_)
+
+        // Exceeding macOS 103-byte sun_path limit is rejected cleanly.
+        let long_name = std.bytes.Bytes.with_capacity(120)
+        long_name.push_str(priv_dir)
+        long_name.push_byte('/')
+        while long_name.len() < 105 {
+            long_name.push_byte('a')
+        }
+        let long_path = long_name.into_str_lossy()
+        assert (try host_devbox_validate_socket_path(priv_dir, long_path, 103u64)) is .Err(_)
+
+        // 3. Regular file at socket path MUST be refused and preserved (Postmortem 138).
+        let occupied = std.path.join(priv_dir, "occupied.sock")
+        let marker = std.bytes.Bytes.new()
+        marker.push_str("keep-me")
+        std.sys.Fs.write_atomic(occupied, marker.view_of())?
+        assert (try host_devbox_prepare_stale_socket(occupied)) is .Err(_)
+        assert std.sys.Fs.read_text(occupied)? == "keep-me"
+
+        // 4. Atomic 0600 bind + mode verification + clean inode-owned unlink (Postmortem 133).
+        let (lfd, sock_id, mode_bits) = host_devbox_bind_socket(ok_sock)?
+        assert mode_bits == 384u16 // 0o600
+        let st = std.sys.Fs.stat(ok_sock)?
+        assert (st.mode & 511u16) == 384u16
+
+        // Second caller must NOT unlink live listening socket!
+        assert (try host_devbox_prepare_stale_socket(ok_sock)) is .Err(_)
+
+        let lf = std.os.from_raw(lfd)
+        std.sys.Net.close_quiet(move lf)
+        unlink_owned_socket(ok_sock, sock_id)?
+        assert !std.sys.Fs.exists(ok_sock)?
+    }
+}

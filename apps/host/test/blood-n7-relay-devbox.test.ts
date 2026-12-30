@@ -1,0 +1,1175 @@
+/*
+ * Wave 10: Native Blood Outbound Relay Bridge (`yuki-server relay-bridge`) &
+ * Devbox Private Unix Socket Bridge (`yuki-server devbox-serve`) E2E Suite.
+ *
+ * Verifies real OS processes with ZERO Node Host:
+ * 1. `wss://` fail-closed boundary (refuses to silently downgrade to cleartext `ws://`).
+ * 2. Wrong `--relay-join-secret` rejected by real `apps/relay` with zero secret leakage.
+ * 3. Real `apps/relay` + real `yuki-server host` + real `yuki-server relay-bridge`:
+ *    - Persistent `0600` `relay-keypair.json` + valid `yuki://pair?v=2&code=...` offer.
+ *    - Real `@yuki/relay-contract` E2EE v1 (`E2eeSession.forClient`) pairing + host Ed25519
+ *      proof verification + Wire `hello` + RPC round-trip (`auth.status`, `projects.create/list`).
+ *    - Paired device `mode: "device"` reconnect using installed resume credential.
+ *    - Fail-closed rejection (`4401`) of unauthorized / invalid-signature device.
+ *    - Relay server drop & restart on the same port -> automatic reconnect with backoff ->
+ *      post-reconnect Wire RPC round-trip.
+ *    - Clean `SIGTERM` shutdown with exit code 0 and zero orphan processes.
+ * 4. Real `yuki-server devbox-serve` on a temp `0700` dir + `0600` Unix socket:
+ *    - Refuses `0755` shared directory and preserves regular file occupying socket path.
+ *    - Verifies `0600` socket file mode.
+ *    - Rejects unauthorized `/ws` client (HTTP 401); accepts concurrent authorized clients
+ *      for Wire `hello` + RPC round-trip.
+ *    - Supports `POST /pair` (validated by `readOffer`) + direct E2EE v1 `/connect/<relayHostId>`
+ *      handshake, pairing, device reconnect, host-key mismatch `4401`, and bad-signature `4401`.
+ *    - Clean `SIGTERM` shutdown unlinks the Unix socket cleanly.
+ *
+ * Uses isolated temporary directories and loopback TCP / Unix sockets only. NEVER touches `~/.yuki`.
+ */
+import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
+import {
+  buildDeviceAuthMessage,
+  E2EE_VERSION,
+  E2eePayloadType,
+  E2eeSession,
+  exportKeyPair,
+  generateEd25519KeyPair,
+  generateX25519KeyPair,
+  importEd25519PublicKey,
+  parsePairingOffer,
+  randomTokenB64Url,
+  RELAY_PROTOCOL_VERSION,
+  sha256B64Url,
+  signEd25519,
+  verifyEd25519,
+  type E2eeAuth,
+  type E2eeHello,
+  type E2eeReady,
+} from "@yuki/relay-contract";
+import { startRelayServer, type RelayServer } from "@yuki/relay/server";
+import { type ChildProcess, spawn } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { request as httpRequest } from "node:http";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
+import { readOffer } from "../src/devbox/offer";
+
+const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
+  /\/$/u,
+  "",
+);
+const tempBaseDir = process.env.TMPDIR ?? "/tmp";
+const migrationsDir = `${repoRoot}/apps/host/src/migrations`;
+const bloodServerBin =
+  process.env.YUKI_TEST_SERVER_BIN ??
+  `${repoRoot}/native/server/dist/yuki-server`;
+const requireBloodBin =
+  process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
+  process.env.YUKI_TEST_SERVER_BIN !== undefined;
+const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
+
+function bloodEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (env.YUKI_SQLITE_LIB === undefined && existsSync(localSqlite350)) {
+    env.YUKI_SQLITE_LIB = localSqlite350;
+  }
+  return env;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonRecord(text: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(text);
+  if (!isRecord(parsed)) {
+    throw new TypeError(`expected JSON object, got ${typeof parsed}`);
+  }
+  return parsed;
+}
+
+function stringField(obj: Record<string, unknown>, key: string): string {
+  const v = obj[key];
+  if (typeof v !== "string") {
+    throw new TypeError(`expected string field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function numberField(obj: Record<string, unknown>, key: string): number {
+  const v = obj[key];
+  if (typeof v !== "number") {
+    throw new TypeError(`expected numeric field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function recordField(
+  obj: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> {
+  const v = obj[key];
+  if (!isRecord(v)) {
+    throw new TypeError(`expected object field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
+function parseE2eeReady(obj: Record<string, unknown>): E2eeReady {
+  if (obj.v !== E2EE_VERSION) {
+    throw new TypeError(`unexpected E2eeReady version: ${String(obj.v)}`);
+  }
+  return {
+    v: E2EE_VERSION,
+    sessionIdB64: stringField(obj, "sessionIdB64"),
+    hostEphemeralPubB64: stringField(obj, "hostEphemeralPubB64"),
+    hostNonceB64: stringField(obj, "hostNonceB64"),
+  };
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(() => {
+      resolve();
+    }, ms);
+  });
+}
+
+function rawDataToBuffer(raw: unknown): Buffer {
+  if (Buffer.isBuffer(raw)) {
+    return raw;
+  }
+  if (Array.isArray(raw)) {
+    return Buffer.concat(
+      raw.filter((part): part is Buffer => Buffer.isBuffer(part)),
+    );
+  }
+  if (raw instanceof ArrayBuffer) {
+    return Buffer.from(raw);
+  }
+  if (typeof raw === "string") {
+    return Buffer.from(raw, "utf8");
+  }
+  throw new TypeError(`unexpected ws payload type ${typeof raw}`);
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface SpawnedProc {
+  readonly child: ChildProcess;
+  readonly exited: Promise<{
+    code: number | null;
+    signal: NodeJS.Signals | null;
+  }>;
+  readonly output: () => string;
+}
+
+interface E2eeWireClient {
+  readonly ws: WebSocket;
+  readonly auth: Record<string, unknown>;
+  sendWire(frame: Record<string, unknown>): Promise<void>;
+  recvWire(timeoutMs?: number): Promise<Record<string, unknown>>;
+  call(
+    target: string,
+    action: string,
+    args?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
+  close(): Promise<void>;
+}
+
+async function unixHttpPost(
+  socketPath: string,
+  path: string,
+  headers?: Record<string, string>,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        socketPath,
+        method: "POST",
+        path,
+        ...(headers === undefined ? {} : { headers }),
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+class PlainWireWsClient {
+  readonly ws: WebSocket;
+  readonly #frames: Record<string, unknown>[] = [];
+  readonly #waiters: {
+    pred: (f: Record<string, unknown>) => boolean;
+    resolve: (f: Record<string, unknown>) => void;
+  }[] = [];
+  #nextReq = 1;
+  readonly closePromise: Promise<{ code: number; reason: string }>;
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    this.closePromise = new Promise((resolve) => {
+      ws.once("close", (code, reason) => {
+        resolve({ code, reason: reason.toString("utf8") });
+      });
+    });
+    ws.on("message", (raw) => {
+      const frame = parseJsonRecord(rawDataToBuffer(raw).toString("utf8"));
+      this.#frames.push(frame);
+      for (let i = this.#waiters.length - 1; i >= 0; i--) {
+        const w = this.#waiters[i];
+        if (w !== undefined && w.pred(frame)) {
+          this.#waiters.splice(i, 1);
+          w.resolve(frame);
+        }
+      }
+    });
+  }
+
+  static async connect(
+    url: string,
+    token?: string,
+  ): Promise<PlainWireWsClient> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(
+        url,
+        token === undefined
+          ? undefined
+          : { headers: { authorization: `Bearer ${token}` } },
+      );
+      ws.once("open", () => {
+        resolve(new PlainWireWsClient(ws));
+      });
+      ws.once("error", reject);
+    });
+  }
+
+  async waitForFrame(
+    pred: (f: Record<string, unknown>) => boolean,
+    timeoutMs = 8000,
+  ): Promise<Record<string, unknown>> {
+    for (const f of this.#frames) {
+      if (pred(f)) {
+        return f;
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        pred,
+        resolve: (f: Record<string, unknown>) => {
+          clearTimeout(timer);
+          resolve(f);
+        },
+      };
+      const timer = setTimeout(() => {
+        const idx = this.#waiters.indexOf(waiter);
+        if (idx !== -1) {
+          this.#waiters.splice(idx, 1);
+        }
+        reject(new Error("timed out waiting for plain Wire frame"));
+      }, timeoutMs);
+      this.#waiters.push(waiter);
+    });
+  }
+
+  async hello(): Promise<Record<string, unknown>> {
+    this.ws.send(
+      JSON.stringify({ op: "hello", protocolVersion: PROTOCOL_VERSION }),
+    );
+    return this.waitForFrame((f) => f.type === "hello" || f.type === "error");
+  }
+
+  async call(
+    target: string,
+    action: string,
+    args?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const requestId = `req-${String(this.#nextReq++)}`;
+    this.ws.send(
+      JSON.stringify({
+        op: "call",
+        target,
+        action,
+        ...(args === undefined ? {} : { args }),
+        requestId,
+      }),
+    );
+    return this.waitForFrame(
+      (f) => f.type === "reply" && f.requestId === requestId,
+    );
+  }
+
+  async close(): Promise<void> {
+    if (this.ws.readyState === WebSocket.OPEN) {
+      this.ws.close(1000, "done");
+    }
+    await this.closePromise;
+  }
+}
+
+describe.skipIf(process.platform === "win32")(
+  "Wave 10: Native Blood Relay Bridge & Devbox Unix Socket E2E (zero Node Host)",
+  () => {
+    const dirs: string[] = [];
+    const children: ChildProcess[] = [];
+    const relays: RelayServer[] = [];
+    const sockets: WebSocket[] = [];
+
+    afterEach(async () => {
+      for (const ws of sockets.splice(0)) {
+        ws.terminate();
+      }
+      for (const child of children.splice(0)) {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await new Promise<void>((resolve) => {
+            child.once("exit", () => {
+              resolve();
+            });
+          });
+        }
+      }
+      for (const relay of relays.splice(0)) {
+        await relay.stop().catch(() => undefined);
+      }
+      for (const dir of dirs.splice(0)) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    function makeTempDir(prefix: string): string {
+      const dir = mkdtempSync(`${tempBaseDir}/${prefix}`);
+      chmodSync(dir, 0o700);
+      dirs.push(dir);
+      return dir;
+    }
+
+    function spawnServer(args: readonly string[]): SpawnedProc {
+      const child = spawn(bloodServerBin, [...args], {
+        cwd: repoRoot,
+        env: bloodEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      children.push(child);
+      let combined = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        combined += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        combined += chunk.toString("utf8");
+      });
+      const exited = new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+      }>((resolve) => {
+        child.once("exit", (code, signal) => {
+          resolve({ code, signal });
+        });
+      });
+      return { child, exited, output: () => combined };
+    }
+
+    async function bootBloodHost(opts: {
+      dataDir: string;
+      authToken: string;
+    }): Promise<{ proc: SpawnedProc; port: number }> {
+      const readyFile = `${opts.dataDir}/host-ready.json`;
+      const proc = spawnServer([
+        "host",
+        "--data-dir",
+        opts.dataDir,
+        "--migrations-dir",
+        migrationsDir,
+        "--port",
+        "0",
+        "--ready-file",
+        readyFile,
+        "--auth-token",
+        opts.authToken,
+      ]);
+      await vi.waitFor(
+        () => {
+          if (proc.child.exitCode !== null) {
+            throw new Error(
+              `yuki-server host exited early (${String(proc.child.exitCode)}): ${proc.output()}`,
+            );
+          }
+          expect(existsSync(readyFile)).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+      const ready = parseJsonRecord(readFileSync(readyFile, "utf8"));
+      return { proc, port: numberField(ready, "port") };
+    }
+
+    async function dialE2eeClient(opts: {
+      wsUrl: string;
+      direct: boolean;
+      relayHostId: string;
+      hostX25519PubB64: string;
+      hostEd25519PubB64: string;
+      deviceId: string;
+      deviceKeyPair: Awaited<ReturnType<typeof generateEd25519KeyPair>>;
+      mode: "pair" | "device";
+      credential?: string;
+      pairNonce?: string;
+      resumeToken?: string;
+      corruptSignature?: boolean;
+    }): Promise<E2eeWireClient> {
+      const clientEph = await generateX25519KeyPair();
+      const clientEphSer = await exportKeyPair(clientEph);
+      const e2eeHello: E2eeHello = {
+        v: E2EE_VERSION,
+        clientEphemeralPubB64: clientEphSer.publicKeyB64,
+        clientNonceB64: randomTokenB64Url(32),
+      };
+
+      const ws = opts.direct
+        ? new WebSocket(opts.wsUrl, {
+            headers: {
+              "x-yuki-e2ee-hello": Buffer.from(
+                JSON.stringify(e2eeHello),
+                "utf8",
+              ).toString("base64url"),
+            },
+          })
+        : new WebSocket(opts.wsUrl);
+      sockets.push(ws);
+
+      const incoming: Buffer[] = [];
+      let waiter: ((buf: Buffer) => void) | undefined = undefined;
+      let closedInfo: { code: number; reason: string } | undefined = undefined;
+
+      ws.on("message", (raw) => {
+        const buf = rawDataToBuffer(raw);
+        if (waiter !== undefined) {
+          const resolve = waiter;
+          waiter = undefined;
+          resolve(buf);
+        } else {
+          incoming.push(buf);
+        }
+      });
+      ws.on("close", (code, reason) => {
+        closedInfo = { code, reason: reason.toString("utf8") };
+      });
+
+      const nextFrame = async (timeoutMs = 8000): Promise<Buffer> => {
+        const queued = incoming.shift();
+        if (queued !== undefined) {
+          return queued;
+        }
+        if (closedInfo !== undefined) {
+          throw new Error(
+            `closed ${String(closedInfo.code)}: ${closedInfo.reason}`,
+          );
+        }
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            waiter = undefined;
+            ws.off("close", onClose);
+            reject(new Error("timed out waiting for E2EE ws frame"));
+          }, timeoutMs);
+          const onClose = (code: number, reason: Buffer): void => {
+            clearTimeout(timer);
+            waiter = undefined;
+            reject(
+              new Error(`closed ${String(code)}: ${reason.toString("utf8")}`),
+            );
+          };
+          waiter = (buf) => {
+            clearTimeout(timer);
+            ws.off("close", onClose);
+            resolve(buf);
+          };
+          ws.once("close", onClose);
+        });
+      };
+
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => {
+          resolve();
+        });
+        ws.once("error", reject);
+      });
+
+      if (!opts.direct) {
+        ws.send(
+          JSON.stringify({
+            type: "relay-auth",
+            v: RELAY_PROTOCOL_VERSION,
+            credential: opts.credential ?? "",
+            deviceId: opts.deviceId,
+            e2eeHello,
+          }),
+        );
+      }
+
+      const relayHelloRaw = await nextFrame();
+      const relayHello = parseJsonRecord(relayHelloRaw.toString("utf8"));
+      expect(relayHello.ok).toBe(true);
+      const e2eeReady = parseE2eeReady(recordField(relayHello, "e2eeReady"));
+
+      const cipher = await E2eeSession.forClient({
+        relayHostId: opts.relayHostId,
+        hostX25519PubB64: opts.hostX25519PubB64,
+        clientEphemeralPrivateKey: clientEph.privateKey,
+        hello: e2eeHello,
+        ready: e2eeReady,
+      });
+
+      const devSer = await exportKeyPair(opts.deviceKeyPair);
+      const buildAuth = async (): Promise<E2eeAuth> => {
+        if (opts.mode === "pair") {
+          const pairNonce = opts.pairNonce ?? "";
+          const msg = buildDeviceAuthMessage(
+            cipher.transcriptHashB64,
+            opts.deviceId,
+            "pair",
+            pairNonce,
+          );
+          const sig = await signEd25519(opts.deviceKeyPair.privateKey, msg);
+          return {
+            type: "e2ee-auth",
+            v: E2EE_VERSION,
+            mode: "pair",
+            transcriptHashB64: cipher.transcriptHashB64,
+            pairNonce,
+            deviceId: opts.deviceId,
+            deviceName: "Wave10 E2E Client",
+            devicePubKeyB64: devSer.publicKeyB64,
+            signatureB64:
+              opts.corruptSignature === true ? "AAAA".repeat(21) : sig,
+            resumeTokenHash: await sha256B64Url(
+              opts.resumeToken ?? randomTokenB64Url(24),
+            ),
+            installReqId: randomTokenB64Url(12),
+          };
+        }
+        const msg = buildDeviceAuthMessage(
+          cipher.transcriptHashB64,
+          opts.deviceId,
+          "device",
+        );
+        const sig = await signEd25519(opts.deviceKeyPair.privateKey, msg);
+        return {
+          type: "e2ee-auth",
+          v: E2EE_VERSION,
+          mode: "device",
+          transcriptHashB64: cipher.transcriptHashB64,
+          deviceId: opts.deviceId,
+          signatureB64:
+            opts.corruptSignature === true ? "AAAA".repeat(21) : sig,
+        };
+      };
+      const authMsg = await buildAuth();
+
+      const sealedAuth = await cipher.encrypt(
+        E2eePayloadType.AuthJson,
+        JSON.stringify(authMsg),
+      );
+      ws.send(sealedAuth, { binary: true });
+
+      const authReplyEnc = await nextFrame();
+      const authReplyDec = await cipher.decrypt(authReplyEnc);
+      expect(authReplyDec.payloadType).toBe(E2eePayloadType.AuthJson);
+      const authReply = parseJsonRecord(cipher.decodeText(authReplyDec));
+      expect(authReply.type).toBe("e2ee-authenticated");
+      expect(authReply.deviceId).toBe(opts.deviceId);
+      expect(authReply.transcriptHashB64).toBe(cipher.transcriptHashB64);
+
+      // Verify the Blood Host's Ed25519 authentication signature!
+      const hostPubKey = await importEd25519PublicKey(opts.hostEd25519PubB64);
+      const hostProofOk = await verifyEd25519(
+        hostPubKey,
+        stringField(authReply, "hostSignatureB64"),
+        `yuki-host-auth-v1\n${cipher.transcriptHashB64}\n${opts.deviceId}`,
+      );
+      expect(hostProofOk).toBe(true);
+
+      let reqCounter = 1;
+      const sendWire = async (
+        frame: Record<string, unknown>,
+      ): Promise<void> => {
+        const sealed = await cipher.encrypt(
+          E2eePayloadType.WireText,
+          JSON.stringify(frame),
+        );
+        ws.send(sealed, { binary: true });
+      };
+      const recvWire = async (
+        timeoutMs = 8000,
+      ): Promise<Record<string, unknown>> => {
+        for (;;) {
+          const enc = await nextFrame(timeoutMs);
+          const dec = await cipher.decrypt(enc);
+          if (dec.payloadType === E2eePayloadType.WireText) {
+            return parseJsonRecord(cipher.decodeText(dec));
+          }
+        }
+      };
+
+      return {
+        ws,
+        auth: authReply,
+        sendWire,
+        recvWire,
+        async call(target, action, args) {
+          const requestId = `e2ee-req-${String(reqCounter++)}`;
+          await sendWire({
+            op: "call",
+            target,
+            action,
+            ...(args === undefined ? {} : { args }),
+            requestId,
+          });
+          for (;;) {
+            const frame = await recvWire();
+            if (frame.type === "reply" && frame.requestId === requestId) {
+              return frame;
+            }
+          }
+        },
+        async close() {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close(1000, "done");
+          }
+          await new Promise<void>((resolve) => {
+            if (ws.readyState === WebSocket.CLOSED) {
+              resolve();
+              return;
+            }
+            ws.once("close", () => {
+              resolve();
+            });
+          });
+        },
+      };
+    }
+
+    const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
+
+    test("1. relay-bridge fails closed on wss:// (retained TLS boundary) and rejects bad join-secret without logging secrets", async () => {
+      const workDir = makeTempDir("yuki-w10-wss-");
+
+      // 1a. wss:// MUST fail closed with clear TLS boundary diagnostic.
+      const wssProc = spawnServer([
+        "relay-bridge",
+        "--relay",
+        "wss://relay.example.com",
+        "--data-dir",
+        workDir,
+        "--host-ws",
+        "ws://127.0.0.1:9999/ws",
+      ]);
+      const wssExit = await wssProc.exited;
+      expect(wssExit.code).toBe(1);
+      expect(wssProc.output()).toMatch(/wss:\/\/.*TLS/iu);
+
+      // 1b. Wrong join secret against real apps/relay: rejected fail-closed & secret never logged.
+      const relayDir = makeTempDir("yuki-w10-badsec-relay-");
+      const bridgeDir = makeTempDir("yuki-w10-badsec-bridge-");
+      const realSecret = "top-secret-relay-join-987654";
+      const wrongSecret = "wrong-join-secret-do-not-log-123456";
+      const relay = await startRelayServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        dbPath: `${relayDir}/relay.sqlite`,
+        joinSecret: realSecret,
+      });
+      relays.push(relay);
+
+      const bridge = spawnServer([
+        "relay-bridge",
+        "--relay",
+        relay.wsUrl,
+        "--relay-join-secret",
+        wrongSecret,
+        "--data-dir",
+        bridgeDir,
+        "--host-ws",
+        "ws://127.0.0.1:9999/ws",
+        "--reconnect-base-ms",
+        "100",
+      ]);
+
+      await sleep(350);
+      expect(relay.hosts()).toBe(0);
+
+      bridge.child.kill("SIGTERM");
+      expect(await bridge.exited).toEqual({ code: 0, signal: null });
+      expect(bridge.output()).not.toContain(wrongSecret);
+      expect(bridge.output()).not.toContain(realSecret);
+    });
+
+    test("2. relay-bridge E2E: real apps/relay + yuki-server host + E2EE v1 pairing, Wire hello/RPC, device reconnect, bad-sig refusal, relay drop/reconnect, and clean SIGTERM shutdown", async () => {
+      const relayDir = makeTempDir("yuki-w10-relay-");
+      const hostDir = makeTempDir("yuki-w10-host-");
+      const bridgeDir = makeTempDir("yuki-w10-bridge-");
+      const joinSecret = "wave10-join-secret-xyz";
+      const hostAuthToken = "wave10-host-token-abc";
+      const relayDbPath = `${relayDir}/relay.sqlite`;
+
+      // Boot real apps/relay server.
+      const relay1 = await startRelayServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        dbPath: relayDbPath,
+        joinSecret,
+      });
+      relays.push(relay1);
+      const relayPort = relay1.port;
+
+      // Boot real standalone Blood Host (`yuki-server host`).
+      const host = await bootBloodHost({
+        dataDir: hostDir,
+        authToken: hostAuthToken,
+      });
+
+      // Boot real Blood outbound Relay bridge (`yuki-server relay-bridge`).
+      const readyFile = `${bridgeDir}/relay-ready.json`;
+      const offerFile = `${bridgeDir}/pair-offer.json`;
+      const bridge = spawnServer([
+        "relay-bridge",
+        "--relay",
+        relay1.wsUrl,
+        "--relay-join-secret",
+        joinSecret,
+        "--data-dir",
+        bridgeDir,
+        "--host-ws",
+        `ws://127.0.0.1:${String(host.port)}/ws`,
+        "--host-auth-token",
+        hostAuthToken,
+        "--ready-file",
+        readyFile,
+        "--pair-offer-file",
+        offerFile,
+        "--reconnect-base-ms",
+        "50",
+      ]);
+
+      await vi.waitFor(
+        () => {
+          if (bridge.child.exitCode !== null) {
+            throw new Error(
+              `relay-bridge exited early (${String(bridge.child.exitCode)}): ${bridge.output()}`,
+            );
+          }
+          expect(relay1.hosts()).toBe(1);
+          expect(existsSync(readyFile)).toBe(true);
+          expect(existsSync(offerFile)).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+
+      // Verify keypair 0600 mode, ready-file hygiene, and PairingOfferV2 compatibility.
+      const kpPath = `${bridgeDir}/relay-keypair.json`;
+      expect(statSync(kpPath).mode & 0o777).toBe(0o600);
+      const readyRaw = readFileSync(readyFile, "utf8");
+      expect(readyRaw).not.toContain(joinSecret);
+      expect(readyRaw).not.toContain(hostAuthToken);
+      const ready = parseJsonRecord(readyRaw);
+      expect(ready.status).toBe("connected");
+      expect(ready.reconnectCount).toBe(0);
+
+      const offerData = parseJsonRecord(readFileSync(offerFile, "utf8"));
+      const parsedOffer = parsePairingOffer(stringField(offerData, "uri"));
+      expect(parsedOffer).toBeDefined();
+      expect(parsedOffer?.relayHostId).toBe(stringField(ready, "relayHostId"));
+
+      const relayHostId = stringField(ready, "relayHostId");
+      const hostX25519PubB64 = stringField(ready, "hostX25519PubB64");
+      const hostEd25519PubB64 = stringField(ready, "hostEd25519PubB64");
+      const pairNonce = stringField(offerData, "pairNonce");
+      const inviteToken = stringField(offerData, "inviteToken");
+
+      // 2a. Pair a real E2EE v1 client via apps/relay -> relay-bridge -> yuki-server host!
+      const deviceId = "dev_wave10_phone_01";
+      const deviceKeyPair = await generateEd25519KeyPair();
+      const resumeToken = randomTokenB64Url(32);
+
+      const client1 = await dialE2eeClient({
+        wsUrl: `${relay1.wsUrl}/v1/connect/${relayHostId}`,
+        direct: false,
+        relayHostId,
+        hostX25519PubB64,
+        hostEd25519PubB64,
+        deviceId,
+        deviceKeyPair,
+        mode: "pair",
+        credential: inviteToken,
+        pairNonce,
+        resumeToken,
+      });
+      expect(client1.auth.resumeCommitted).toBe(true);
+
+      await client1.sendWire({
+        op: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      const hello1 = await client1.recvWire();
+      expect(hello1).toMatchObject({
+        type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+
+      const authStatus = await client1.call("auth", "status");
+      expect(authStatus).toMatchObject({
+        ok: true,
+        result: {
+          authenticated: true,
+          engine: "blood",
+          protocolVersion: PROTOCOL_VERSION,
+        },
+      });
+
+      const created = await client1.call("projects", "create", {
+        id: "proj-relay-e2e",
+        name: "Relayed Blood Project",
+      });
+      expect(created).toMatchObject({ ok: true });
+
+      const listed = await client1.call("projects", "list");
+      expect(listed).toMatchObject({ ok: true });
+      expect(JSON.stringify(listed)).toContain("proj-relay-e2e");
+      await client1.close();
+
+      // 2b. Reconnect using paired device resume credential (`mode: "device"`).
+      const client2 = await dialE2eeClient({
+        wsUrl: `${relay1.wsUrl}/v1/connect/${relayHostId}`,
+        direct: false,
+        relayHostId,
+        hostX25519PubB64,
+        hostEd25519PubB64,
+        deviceId,
+        deviceKeyPair,
+        mode: "device",
+        credential: resumeToken,
+      });
+      await client2.sendWire({
+        op: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      expect(await client2.recvWire()).toMatchObject({ type: "hello" });
+      const listed2 = await client2.call("projects", "list");
+      expect(JSON.stringify(listed2)).toContain("proj-relay-e2e");
+      await client2.close();
+
+      // 2c. Reject invalid device signature fail-closed (`4401 bad_device_signature`).
+      await expect(
+        dialE2eeClient({
+          wsUrl: `${relay1.wsUrl}/v1/connect/${relayHostId}`,
+          direct: false,
+          relayHostId,
+          hostX25519PubB64,
+          hostEd25519PubB64,
+          deviceId,
+          deviceKeyPair,
+          mode: "device",
+          credential: resumeToken,
+          corruptSignature: true,
+        }),
+      ).rejects.toThrow(/4401/u);
+
+      // 2d. Relay disconnect & automatic reconnect on same port!
+      await relay1.stop();
+      const idx1 = relays.indexOf(relay1);
+      if (idx1 !== -1) {
+        relays.splice(idx1, 1);
+      }
+
+      await sleep(120);
+      const relay2 = await startRelayServer({
+        port: relayPort,
+        hostname: "127.0.0.1",
+        dbPath: relayDbPath,
+        joinSecret,
+      });
+      relays.push(relay2);
+
+      await vi.waitFor(
+        () => {
+          expect(relay2.hosts()).toBe(1);
+          const refreshed = parseJsonRecord(readFileSync(readyFile, "utf8"));
+          expect(
+            numberField(refreshed, "reconnectCount"),
+          ).toBeGreaterThanOrEqual(1);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+
+      // Verify full Wire RPC round-trip after automatic reconnect!
+      const client3 = await dialE2eeClient({
+        wsUrl: `${relay2.wsUrl}/v1/connect/${relayHostId}`,
+        direct: false,
+        relayHostId,
+        hostX25519PubB64,
+        hostEd25519PubB64,
+        deviceId,
+        deviceKeyPair,
+        mode: "device",
+        credential: resumeToken,
+      });
+      await client3.sendWire({
+        op: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      expect(await client3.recvWire()).toMatchObject({ type: "hello" });
+      const listed3 = await client3.call("projects", "list");
+      expect(JSON.stringify(listed3)).toContain("proj-relay-e2e");
+      await client3.close();
+
+      // 2e. Clean SIGTERM shutdown with zero orphan processes and zero secret leakage.
+      const bridgePid = bridge.child.pid ?? 0;
+      const hostPid = host.proc.child.pid ?? 0;
+      bridge.child.kill("SIGTERM");
+      expect(await bridge.exited).toEqual({ code: 0, signal: null });
+      await vi.waitFor(
+        () => {
+          expect(relay2.hosts()).toBe(0);
+        },
+        { timeout: 5000, interval: 25 },
+      );
+      host.proc.child.kill("SIGTERM");
+      expect(await host.proc.exited).toEqual({ code: 0, signal: null });
+      expect(isPidAlive(bridgePid)).toBe(false);
+      expect(isPidAlive(hostPid)).toBe(false);
+      expect(bridge.output()).not.toContain(joinSecret);
+      expect(bridge.output()).not.toContain(hostAuthToken);
+    });
+
+    test("3. devbox-serve E2E: enforces 0700 dir, preserves occupied non-socket file, 0600 Unix socket, auth gate, Wire RPC + E2EE /connect round-trip, and clean unlink on SIGTERM", async () => {
+      const hostDir = makeTempDir("yuki-w10-dbx-host-");
+      const devboxDir = makeTempDir("yuki-w10-dbx-");
+      const hostAuthToken = "wave10-dbx-host-token";
+      const devboxAuthToken = "wave10-dbx-client-token";
+
+      // 3a. Refuses non-private 0755 directory.
+      const sharedDir = makeTempDir("yuki-w10-dbx-shared-");
+      chmodSync(sharedDir, 0o755);
+      const badDirProc = spawnServer([
+        "devbox-serve",
+        "--data-dir",
+        sharedDir,
+        "--host-ws",
+        "ws://127.0.0.1:9999/ws",
+      ]);
+      const badDirExit = await badDirProc.exited;
+      expect(badDirExit.code).toBe(1);
+      expect(badDirProc.output()).toMatch(/private data directory/iu);
+
+      // 3b. Refuses occupied regular file at socket path and preserves it (Postmortem 138).
+      const occDir = makeTempDir("yuki-w10-dbx-occ-");
+      const occFile = `${occDir}/host.sock`;
+      writeFileSync(occFile, "precious-regular-file");
+      const occProc = spawnServer([
+        "devbox-serve",
+        "--data-dir",
+        occDir,
+        "--host-ws",
+        "ws://127.0.0.1:9999/ws",
+      ]);
+      const occExit = await occProc.exited;
+      expect(occExit.code).toBe(1);
+      expect(readFileSync(occFile, "utf8")).toBe("precious-regular-file");
+
+      // 3c. Boot real standalone Blood Host + real `yuki-server devbox-serve`.
+      const host = await bootBloodHost({
+        dataDir: hostDir,
+        authToken: hostAuthToken,
+      });
+      const socketPath = `${devboxDir}/host.sock`;
+      const readyFile = `${devboxDir}/devbox-ready.json`;
+      const devbox = spawnServer([
+        "devbox-serve",
+        "--data-dir",
+        devboxDir,
+        "--socket-path",
+        socketPath,
+        "--host-ws",
+        `ws://127.0.0.1:${String(host.port)}/ws`,
+        "--host-auth-token",
+        hostAuthToken,
+        "--auth-token",
+        devboxAuthToken,
+        "--host-name",
+        "wave10-devbox",
+        "--ready-file",
+        readyFile,
+      ]);
+
+      await vi.waitFor(
+        () => {
+          if (devbox.child.exitCode !== null) {
+            throw new Error(
+              `devbox-serve exited early (${String(devbox.child.exitCode)}): ${devbox.output()}`,
+            );
+          }
+          expect(existsSync(readyFile)).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+
+      // Verify exact 0600 permissions on the Unix domain socket!
+      expect(existsSync(socketPath)).toBe(true);
+      expect(statSync(socketPath).mode & 0o777).toBe(0o600);
+
+      // 3d. Fail-closed auth gate on `/ws` over Unix socket!
+      const unixWsUrl = `ws+unix://${socketPath}:/ws`;
+      await expect(PlainWireWsClient.connect(unixWsUrl)).rejects.toThrow(
+        /401/u,
+      );
+      await expect(
+        PlainWireWsClient.connect(unixWsUrl, "wrong-devbox-token"),
+      ).rejects.toThrow(/401/u);
+
+      // Concurrent authorized clients over Unix socket perform Wire hello + RPC round-trip!
+      const [c1, c2] = await Promise.all([
+        PlainWireWsClient.connect(unixWsUrl, devboxAuthToken),
+        PlainWireWsClient.connect(unixWsUrl, devboxAuthToken),
+      ]);
+      const [h1, h2] = await Promise.all([c1.hello(), c2.hello()]);
+      expect(h1).toMatchObject({
+        type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      expect(h2).toMatchObject({
+        type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+
+      const mkProj = await c1.call("projects", "create", {
+        id: "proj-devbox-e2e",
+        name: "Devbox Unix Socket Project",
+      });
+      expect(mkProj).toMatchObject({ ok: true });
+
+      const listFromC2 = await c2.call("projects", "list");
+      expect(listFromC2).toMatchObject({ ok: true });
+      expect(JSON.stringify(listFromC2)).toContain("proj-devbox-e2e");
+      await Promise.all([c1.close(), c2.close()]);
+
+      // 3e. `POST /pair` (matching `apps/host/src/devbox/socket.ts` + `offer.ts::readOffer`)
+      //     and direct E2EE v1 tunnel over `/connect/<relayHostId>`!
+      const pairRes = await unixHttpPost(socketPath, "/pair");
+      expect(pairRes.status).toBe(200);
+      const offer = readOffer(pairRes.body);
+      expect(offer.hostName).toBe("wave10-devbox");
+
+      // Mismatched hostId on `/connect/<wrong>` closes with 4401 host_key_mismatch.
+      const wrongDevKey = await generateEd25519KeyPair();
+      await expect(
+        dialE2eeClient({
+          wsUrl: `ws+unix://${socketPath}:/connect/wronghostid12345`,
+          direct: true,
+          relayHostId: offer.relayHostId,
+          hostX25519PubB64: offer.hostX25519PubB64,
+          hostEd25519PubB64: offer.hostEd25519PubB64,
+          deviceId: "dev_wave10_ssh_01",
+          deviceKeyPair: wrongDevKey,
+          mode: "pair",
+          pairNonce: offer.pairNonce,
+        }),
+      ).rejects.toThrow(/4401.*host_key_mismatch/u);
+
+      // Valid E2EE direct pair + Wire RPC round-trip!
+      const directDevId = "dev_wave10_ssh_01";
+      const directDevKey = await generateEd25519KeyPair();
+      const e2ee1 = await dialE2eeClient({
+        wsUrl: `ws+unix://${socketPath}:/connect/${offer.relayHostId}`,
+        direct: true,
+        relayHostId: offer.relayHostId,
+        hostX25519PubB64: offer.hostX25519PubB64,
+        hostEd25519PubB64: offer.hostEd25519PubB64,
+        deviceId: directDevId,
+        deviceKeyPair: directDevKey,
+        mode: "pair",
+        pairNonce: offer.pairNonce,
+      });
+      await e2ee1.sendWire({
+        op: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      expect(await e2ee1.recvWire()).toMatchObject({ type: "hello" });
+      const e2eeList = await e2ee1.call("projects", "list");
+      expect(JSON.stringify(e2eeList)).toContain("proj-devbox-e2e");
+      await e2ee1.close();
+
+      // Reconnect using `mode: "device"` (no pairNonce needed once paired) & reject bad signature!
+      const e2ee2 = await dialE2eeClient({
+        wsUrl: `ws+unix://${socketPath}:/connect/${offer.relayHostId}`,
+        direct: true,
+        relayHostId: offer.relayHostId,
+        hostX25519PubB64: offer.hostX25519PubB64,
+        hostEd25519PubB64: offer.hostEd25519PubB64,
+        deviceId: directDevId,
+        deviceKeyPair: directDevKey,
+        mode: "device",
+      });
+      await e2ee2.sendWire({
+        op: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      expect(await e2ee2.recvWire()).toMatchObject({ type: "hello" });
+      await e2ee2.close();
+
+      await expect(
+        dialE2eeClient({
+          wsUrl: `ws+unix://${socketPath}:/connect/${offer.relayHostId}`,
+          direct: true,
+          relayHostId: offer.relayHostId,
+          hostX25519PubB64: offer.hostX25519PubB64,
+          hostEd25519PubB64: offer.hostEd25519PubB64,
+          deviceId: directDevId,
+          deviceKeyPair: directDevKey,
+          mode: "device",
+          corruptSignature: true,
+        }),
+      ).rejects.toThrow(/4401/u);
+
+      // 3f. Clean SIGTERM shutdown unlinks Unix socket and exits 0 with zero orphans!
+      const devboxPid = devbox.child.pid ?? 0;
+      const hostPid = host.proc.child.pid ?? 0;
+      devbox.child.kill("SIGTERM");
+      expect(await devbox.exited).toEqual({ code: 0, signal: null });
+      expect(existsSync(socketPath)).toBe(false);
+      expect(isPidAlive(devboxPid)).toBe(false);
+
+      host.proc.child.kill("SIGTERM");
+      expect(await host.proc.exited).toEqual({ code: 0, signal: null });
+      expect(isPidAlive(hostPid)).toBe(false);
+      expect(devbox.output()).not.toContain(devboxAuthToken);
+      expect(devbox.output()).not.toContain(hostAuthToken);
+    });
+  },
+);
