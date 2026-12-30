@@ -218,6 +218,7 @@ priv fn da_valid_thinking_level(level: str) -> bool {
         || level == "high"
         || level == "xhigh"
         || level == "max"
+        || level == "ultra"
 }
 
 priv fn da_is_model_of(runtime: str, model: str) -> bool {
@@ -968,6 +969,219 @@ priv fn da_handle_update(
     .Ok { result_json: "{\"agent\":$view}", events: move evs }
 }
 
+priv fn da_setting_references_agent(
+    db: SqliteDb,
+    key: str,
+    agent_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, key)? else { return false }
+    let raw = row.value.trim()
+    if raw.is_empty() || raw == "null" {
+        return false
+    }
+    if raw == agent_id || raw == std.json.encode<str>(agent_id) {
+        return true
+    }
+    let bytes = da_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() { .Ok(v) => v, .Err(_) => .None }
+    let .Some(doc) = doc_opt else { return false }
+    if acp_json_opt_str(doc, "agentId") is .Some(aid) && aid == agent_id {
+        return true
+    }
+    false
+}
+
+priv fn da_agent_has_in_flight_work_tx(
+    db: SqliteDb,
+    agent_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    // 1. Active task_run (including standard executor runs where task_run.agent_id IS NULL!).
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM task_run r JOIN task t ON t.id = r.task_id
+             WHERE r.status IN ('queued', 'starting', 'running')
+               AND (r.agent_id = ?1
+                    OR (r.agent_id IS NULL AND COALESCE(t.assignee_agent, t.created_by_agent) = ?1))
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        if s.step()? is .Row {
+            return .Some("agent is currently working on an active task run")
+        }
+    }
+    // 2. In-flight chat messages.
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM message
+             WHERE agent_id = ?1 AND status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        if s.step()? is .Row {
+            return .Some("agent has an in-flight reply message")
+        }
+    }
+    // 3. Running schedule_run.
+    {
+        let s = db.prepare("SELECT 1 FROM schedule_run WHERE agent_id = ?1 AND status = 'running' LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        if s.step()? is .Row {
+            return .Some("agent is currently executing a running schedule")
+        }
+    }
+    // 4. Active collaboration agent_request (sender or recipient).
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM agent_request
+             WHERE status IN ('queued', 'working')
+               AND (from_agent_id = ?1 OR to_agent_id = ?1)
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        if s.step()? is .Row {
+            return .Some("agent has an active collaboration request")
+        }
+    }
+    // 5. Pending task_question.
+    {
+        let s = db.prepare("SELECT 1 FROM task_question WHERE agent_id = ?1 AND status = 'pending' LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        if s.step()? is .Row {
+            return .Some("agent has a pending task question")
+        }
+    }
+    // 6. Active schedules & bound messaging channels.
+    {
+        let s = db.prepare("SELECT 1 FROM schedule WHERE agent_id = ?1 AND status = 'active' LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        if s.step()? is .Row {
+            return .Some("agent is bound to an active schedule")
+        }
+    }
+    {
+        let s = db.prepare("SELECT 1 FROM channel WHERE agent_id = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        if s.step()? is .Row {
+            return .Some("agent is assigned to a messaging channel")
+        }
+    }
+    .None
+}
+
+priv fn da_delete_agent_tx(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    agent_id: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } fails { ServerError } {
+    let bindings = da_load_runtime_bindings(db)?
+    if da_vec_contains(bindings, agent_id) {
+        return .Err {
+            message: "Choose another runtime configuration instead.",
+            problem_code: .Some("runtime_fixed"),
+        }
+    }
+    let .Some(existing) = da_get_full_agent(db, agent_id)? else {
+        return .Err { message: "no agent is $agent_id", problem_code: .Some("unknown_agent") }
+    }
+    if existing.system_role.is_some() {
+        return .Err { message: "Built-in system agents cannot be deleted.", problem_code: .Some("agent_in_use") }
+    }
+    if da_setting_references_agent(db, "leader.globalAgent", agent_id)? {
+        return .Err {
+            message: "This agent is with the chat that is the global Leader's door. Choose another door, or end it, first.",
+            problem_code: .Some("global_leader_chat"),
+        }
+    }
+    if host_db_get_default_agent(db)? is .Some(did) && did == agent_id {
+        return .Err {
+            message: "Choose another agent in settings first.",
+            problem_code: .Some("agent_in_use"),
+        }
+    }
+    if da_setting_references_agent(db, "conversation.naming", agent_id)?
+        || da_setting_references_agent(db, "chat.naming", agent_id)?
+        || da_setting_references_agent(db, "leader.memory", agent_id)?
+        || da_setting_references_agent(db, "memory", agent_id)?
+    {
+        return .Err {
+            message: "Choose another agent in settings first.",
+            problem_code: .Some("agent_in_use"),
+        }
+    }
+    if host_api_has_pending_commit_for_agent(rt, agent_id) {
+        return .Err { message: "agent '$agent_id' has a pending turn commit", problem_code: .Some("commit_pending") }
+    }
+    if host_api_has_active_turn_for_agent(rt, agent_id) {
+        return .Err { message: "agent '$agent_id' is currently working on a live session", problem_code: .Some("agent_in_use") }
+    }
+    // ADR-0013: refuse deleting an agent referenced by remote schedules.
+    {
+        let s = db.prepare("SELECT 1 FROM schedule WHERE agent_id = ?1 AND machine_id <> 'primary' LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        if s.step()? is .Row {
+            return .Err {
+                message: "remote schedule requires a verified machine connection (ADR-0013)",
+                problem_code: .Some("remote_offline"),
+            }
+        }
+    }
+    if da_agent_has_in_flight_work_tx(db, agent_id)? is .Some(reason) {
+        return .Err { message: reason, problem_code: .Some("agent_in_use") }
+    }
+
+    // Perform soft-delete & nullable reference cleanup atomically in this same transaction.
+    {
+        let upd = db.prepare(
+            "UPDATE agent SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, now_ms)?
+        upd.bind_text(2, agent_id)?
+        let _ = upd.step()?
+        if db.query_i64("SELECT changes();")? == 0 {
+            return .Err { message: "no agent is $agent_id", problem_code: .Some("unknown_agent") }
+        }
+    }
+    {
+        let clr_proj = db.prepare("UPDATE project SET leader_agent_id = NULL, updated_at = ?1 WHERE leader_agent_id = ?2;")?
+        defer clr_proj.finalize_quiet()
+        clr_proj.bind_i64(1, now_ms)?
+        clr_proj.bind_text(2, agent_id)?
+        let _ = clr_proj.step()?
+    }
+    {
+        let clr_cfg = db.prepare("UPDATE project_machine_config SET default_agent_id = NULL, updated_at = ?1 WHERE default_agent_id = ?2;")?
+        defer clr_cfg.finalize_quiet()
+        clr_cfg.bind_i64(1, now_ms)?
+        clr_cfg.bind_text(2, agent_id)?
+        let _ = clr_cfg.step()?
+    }
+    {
+        let clr_stew = db.prepare("UPDATE conversation SET steward_id = NULL, updated_at = ?1 WHERE steward_id = ?2;")?
+        defer clr_stew.finalize_quiet()
+        clr_stew.bind_i64(1, now_ms)?
+        clr_stew.bind_text(2, agent_id)?
+        let _ = clr_stew.step()?
+    }
+
+    let json = "{\"agentId\":${std.json.encode<str>(agent_id)}}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "agents", name: "agent:deleted", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "agents.$agent_id", name: "agent:deleted", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
 priv fn da_handle_delete(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -979,82 +1193,16 @@ priv fn da_handle_delete(
         .Ok(_) => return .Err { message: "agents.delete requires agentId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let bindings = match try da_load_runtime_bindings(db) {
-        .Ok(b) => b,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    if da_vec_contains(bindings, agent_id) {
-        return .Err {
-            message: "Choose another runtime configuration instead.",
-            problem_code: .Some("runtime_fixed"),
-        }
-    }
-    let existing = match try da_get_full_agent(db, agent_id) {
-        .Ok(.Some(r)) => r,
-        .Ok(.None) => return .Err { message: "no agent is $agent_id", problem_code: .Some("unknown_agent") },
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    if existing.system_role.is_some() {
-        return .Err { message: "Built-in system agents cannot be deleted.", problem_code: .Some("agent_in_use") }
-    }
-    if (try host_db_get_setting(db, "leader.globalAgent")) is .Ok(.Some(lrow)) {
-        let lval = lrow.value.trim()
-        if lval == agent_id || lval == std.json.encode<str>(agent_id) {
-            return .Err {
-                message: "This agent is with the chat that is the global Leader's door. Choose another door, or end it, first.",
-                problem_code: .Some("global_leader_chat"),
-            }
-        }
-    }
-    match try host_db_get_default_agent(db) {
-        .Ok(.Some(did)) if did == agent_id => {
-            return .Err {
-                message: "Choose another agent in settings first.",
-                problem_code: .Some("agent_in_use"),
-            }
-        },
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        _ => (),
-    }
-    if host_api_has_pending_commit_for_agent(rt, agent_id) {
-        return .Err { message: "agent '$agent_id' has a pending turn commit", problem_code: .Some("commit_pending") }
-    }
-    if host_api_has_active_turn_for_agent(rt, agent_id) {
-        return .Err { message: "agent '$agent_id' is currently working on a live session", problem_code: .Some("agent_in_use") }
-    }
-    // ADR-0013: refuse deleting an agent referenced by remote schedules.
-    let has_remote_sched = match (try {
-        let s = db.prepare("SELECT 1 FROM schedule WHERE agent_id = ?1 AND machine_id <> 'primary' LIMIT 1;")?
-        defer s.finalize_quiet()
-        s.bind_text(1, agent_id)?
-        s.step()? is .Row
+    let reply = match (try db.with_transaction() {
+        da_delete_agent_tx(db, rt, agent_id, now_ms)?
     }) {
-        .Ok(b) => b,
+        .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if has_remote_sched {
-        return .Err {
-            message: "remote schedule requires a verified machine connection (ADR-0013)",
-            problem_code: .Some("remote_offline"),
-        }
+    if reply is .Ok { .. } {
+        let _ = host_api_reap_sessions_for_agent(mut rt, agent_id, "agent_deleted")
     }
-    match try host_db_agent_blocking_ref(db, agent_id) {
-        .Ok(.Some(reason)) => return .Err { message: reason, problem_code: .Some("agent_in_use") },
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        .Ok(.None) => (),
-    }
-    match try host_db_soft_delete_agent(db, agent_id, now_ms) {
-        .Ok(true) => (),
-        .Ok(false) => return .Err { message: "no agent is $agent_id", problem_code: .Some("unknown_agent") },
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    let _ = host_api_reap_sessions_for_agent(mut rt, agent_id, "agent_deleted")
-    let json = "{\"agentId\":${std.json.encode<str>(agent_id)}}"
-    let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent { target: "agents", name: "agent:deleted", data_json: json.clone(), at_ms: now_ms },
-        HostWireOutboundEvent { target: "agents.$agent_id", name: "agent:deleted", data_json: json.clone(), at_ms: now_ms },
-    ]
-    .Ok { result_json: json, events: move evs }
+    reply
 }
 
 priv fn da_handle_set_default(
@@ -1808,8 +1956,92 @@ test "domain_agents: all 9 ops, 17-runtime catalog, resolveRuntime idempotency, 
         ) else { assert false; return }
         assert del_ok == "{\"agentId\":\"$ag_id\"}"
 
+        // P1 Contract regression: `thinkingLevel: "ultra"` MUST be accepted by create/update/resolveRuntime.
+        let .Some(.Ok { result_json: ultra_rr, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "resolveRuntime",
+            "{\"runtime\":\"codex\",\"thinkingLevel\":\"ultra\"}", caller, 1018i64,
+        ) else { assert false; return }
+        assert ultra_rr.contains("\"thinkingLevel\":\"ultra\"")
+
+        // P0 Correctness regression: `agents.delete` MUST refuse when executor task_run (agent_id IS NULL),
+        // working message, active agent_request, pending task_question, or naming/memory settings reference agent!
+        let .Some(.Ok { result_json: guard_cr, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "create",
+            "{\"name\":\"Busy Worker\",\"runtime\":\"claude\",\"thinkingLevel\":\"ultra\"}", caller, 1019i64,
+        ) else { assert false; return }
+        assert guard_cr.contains("\"thinkingLevel\":\"ultra\"")
+        let .Some(busy_id) = da_test_extract_agent_id(guard_cr) else { assert false; return }
+
+        // 1) Standard executor task_run with agent_id = NULL on task assigned to `busy_id`.
+        let _ = host_db_create_project(db, "proj-ag-guard", "GuardProj", "", 1020i64)?
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, created_at, updated_at)
+             VALUES ('task-ag-1', 'T1', '', 'in_progress', '$busy_id', 'proj-ag-guard', 1020, 1020);
+             INSERT INTO task_run (id, task_id, agent_id, status, created_at)
+             VALUES ('trun-ag-1', 'task-ag-1', NULL, 'running', 1020);",
+        )?
+        let .Some(del_trun) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1021i64,
+        ) else { assert false; return }
+        assert del_trun is .Err { problem_code: .Some("agent_in_use"), .. }
+        db.exec("UPDATE task_run SET status = 'completed' WHERE id = 'trun-ag-1';")?
+
+        // 2) Working message authored by `busy_id`.
+        let _ = host_db_create_conversation(db, "conv-ag-1", "proj-ag-guard", "Chat", 1022i64)?
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, created_at, updated_at)
+             VALUES ('msg-ag-1', 'conv-ag-1', 1, 'message', 'agent', '$busy_id', 'working', 'working', 1022, 1022);",
+        )?
+        let .Some(del_msg) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1023i64,
+        ) else { assert false; return }
+        assert del_msg is .Err { problem_code: .Some("agent_in_use"), .. }
+        db.exec("UPDATE message SET status = 'done' WHERE id = 'msg-ag-1';")?
+
+        // 3) Queued agent_request where `busy_id` is sender (`from_agent_id`).
+        db.exec(
+            "INSERT INTO agent_request (id, kind, status, text, from_agent_id, to_agent_id, created_at, updated_at)
+             VALUES ('req-ag-1', 'consult', 'queued', 'help', '$busy_id', '$rr1_id', 1024, 1024);",
+        )?
+        let .Some(del_req) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1025i64,
+        ) else { assert false; return }
+        assert del_req is .Err { problem_code: .Some("agent_in_use"), .. }
+        db.exec("UPDATE agent_request SET status = 'answered' WHERE id = 'req-ag-1';")?
+
+        // 4) Pending task_question for `busy_id`.
+        db.exec(
+            "INSERT INTO task_question (id, task_id, agent_id, prompt, status, created_at, updated_at)
+             VALUES ('tq-ag-1', 'task-ag-1', '$busy_id', 'proceed?', 'pending', 1026, 1026);",
+        )?
+        let .Some(del_tq) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1027i64,
+        ) else { assert false; return }
+        assert del_tq is .Err { problem_code: .Some("agent_in_use"), .. }
+        db.exec("UPDATE task_question SET status = 'answered' WHERE id = 'tq-ag-1';")?
+
+        // 5) `conversation.naming` and `leader.memory` setting references.
+        let _ = host_db_set_setting(db, "conversation.naming", "{\"mode\":\"refined\",\"agentId\":\"$busy_id\"}", 1028i64)?
+        let .Some(del_naming) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1029i64,
+        ) else { assert false; return }
+        assert del_naming is .Err { problem_code: .Some("agent_in_use"), .. }
+        let _ = host_db_set_setting(db, "conversation.naming", "{\"mode\":\"session\",\"agentId\":null}", 1030i64)?
+
+        let _ = host_db_set_setting(db, "leader.memory", "{\"enabled\":true,\"agentId\":\"$busy_id\"}", 1031i64)?
+        let .Some(del_mem) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1032i64,
+        ) else { assert false; return }
+        assert del_mem is .Err { problem_code: .Some("agent_in_use"), .. }
+        let _ = host_db_set_setting(db, "leader.memory", "{\"enabled\":false,\"agentId\":null}", 1033i64)?
+
+        // Once all in-flight work and settings references clear, deletion succeeds cleanly!
+        let .Some(.Ok { .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1034i64,
+        ) else { assert false; return }
+
         // Populated `agents` state target shows `rr1_id` in `list` (`runtimeOnly: true`) and `ag_id` in `deleted`!
-        let .Some(pop_snap) = domain_agents_project_state(db, rt, "agents", false, 1018i64) else {
+        let .Some(pop_snap) = domain_agents_project_state(db, rt, "agents", false, 1035i64) else {
             assert false; return
         }
         assert pop_snap.sections[0].name == "list"

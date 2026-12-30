@@ -272,28 +272,49 @@ priv fn rp_prepare_local_dir(data_dir: str, runtime: str, profile_id: str) -> st
     rp_ensure_private_0700(base)?
     let rt_dir = std.path.join(base, runtime)
     rp_ensure_private_0700(rt_dir)?
-    let prof_dir = std.path.join(rt_dir, profile_id)
+    let prof_dir = domain_runtime_profiles_dir(data_dir, runtime, profile_id)
     rp_ensure_private_0700(prof_dir)?
     let home_dir = std.path.join(prof_dir, "home")
     rp_ensure_private_0700(home_dir)?
     prof_dir
 }
 
+priv fn rp_verify_dir_nofollow_0700(path: str) -> Result<bool, ()> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Ok(false),
+        .Ok(st) => {
+            if st.kind != .Dir || (st.mode & 63u16) != 0u16 {
+                return .Err(())
+            }
+            .Ok(true)
+        },
+        .Err(_) => .Err(()),
+    }
+}
+
 priv fn rp_remove_local_dir(data_dir: str, runtime: str, profile_id: str) -> bool needs { std.sys.Fs } {
     if data_dir.is_empty() {
         return true
     }
-    let prof_dir = domain_runtime_profiles_dir(data_dir, runtime, profile_id)
-    match try std.sys.Fs.lstat(prof_dir) {
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => true,
-        .Ok(st) => {
-            if st.kind == .Symlink {
-                return false
-            }
-            (try std.sys.Fs.remove_tree(prof_dir)) is .Ok(_)
-        },
-        .Err(_) => false,
+    let base = std.path.join(data_dir, "agent-profiles")
+    match rp_verify_dir_nofollow_0700(base) {
+        .Ok(false) => return true,
+        .Ok(true) => (),
+        .Err(_) => return false,
     }
+    let rt_dir = std.path.join(base, runtime)
+    match rp_verify_dir_nofollow_0700(rt_dir) {
+        .Ok(false) => return true,
+        .Ok(true) => (),
+        .Err(_) => return false,
+    }
+    let prof_dir = std.path.join(rt_dir, profile_id)
+    match rp_verify_dir_nofollow_0700(prof_dir) {
+        .Ok(false) => return true,
+        .Ok(true) => (),
+        .Err(_) => return false,
+    }
+    (try std.sys.Fs.remove_tree(prof_dir)) is .Ok(_)
 }
 
 priv fn rp_encode_view(r: RuntimeProfileRow) -> str {
@@ -1115,5 +1136,33 @@ test "domain_runtime_profiles: CRUD, 0700 isolation, live agent refusal, and sta
             return
         }
         assert after_snap.sections[0].json == "[]"
+
+        // P0 Security regression: symlink in intermediate `<dataDir>/agent-profiles/claude` MUST block deletion
+        // and leave the victim directory untouched!
+        let .Some(.Ok { result_json: c2_json, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"claude\",\"label\":\"Symlink Guard\"}", caller, 1011i64,
+        ) else { assert false; return }
+        let c2bytes = rp_str_bytes(c2_json)
+        let c2cur = std.json.Cursor.new(c2bytes.view_of())
+        let .Some(c2doc) = c2cur.next_doc()? else { assert false; return }
+        let .Some(p2field) = acp_json_opt_field(c2doc, "profile") else { assert false; return }
+        let .Some(prof2_id) = acp_json_opt_str(p2field, "id") else { assert false; return }
+
+        let victim_root = std.path.join(tmp.path(), "victim-root")
+        let victim_leaf = std.path.join(victim_root, prof2_id)
+        std.sys.Fs.create_dir_mode(victim_root, HOST_DIR_MODE)?
+        std.sys.Fs.create_dir_mode(victim_leaf, HOST_DIR_MODE)?
+        let rt_dir = std.path.join(std.path.join(tmp.path(), "agent-profiles"), "claude")
+        std.sys.Fs.remove_tree(rt_dir)?
+        std.sys.Fs.symlink(victim_root, rt_dir)?
+
+        let .Some(.Ok { result_json: sym_del_json, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$prof2_id\"}", caller, 1012i64,
+        ) else { assert false; return }
+        assert sym_del_json.contains("\"credentialsCleared\":false")
+        assert sym_del_json.contains("\"cleanupStatus\":\"failed\"")
+        assert std.sys.Fs.exists(victim_leaf)?
     }
 }

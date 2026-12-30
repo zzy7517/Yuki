@@ -453,6 +453,61 @@ priv fn dp_handle_create(
     .Ok { result_json: "{\"project\":$view,\"existed\":$existed_s}", events: move evs }
 }
 
+/// Collapses a linked Git worktree `.git` file (`gitdir: <main>/.git/worktrees/<name>`)
+/// back to the main checkout directory when resolvable, else keeps `root`.
+priv fn dp_collapse_linked_worktree(move root: str) -> str needs { std.sys.Fs } {
+    let marker = std.path.join(root, ".git")
+    let st = match try std.sys.Fs.lstat(marker) {
+        .Ok(s) => s,
+        .Err(_) => return root,
+    }
+    if st.kind != .File {
+        return root
+    }
+    let content_opt: Option<str> = try { std.sys.Fs.read_text(marker)?.trim() }
+    let .Some(content) = content_opt else { return root }
+    if content.len() <= 8 {
+        return root
+    }
+    let prefix = "gitdir:"
+    for i in 0..prefix.len() {
+        if content.byte(i) != prefix.byte(i) {
+            return root
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(content.len() - 7)
+    for i in 7..content.len() {
+        b.push_byte(content.byte(i))
+    }
+    let raw_gitdir = b.into_str_lossy().trim()
+    if raw_gitdir.is_empty() {
+        return root
+    }
+    let abs_gitdir = if raw_gitdir.byte(0) == '/' {
+        places_normalize_posix_abs(raw_gitdir)
+    } else {
+        places_normalize_posix_abs("$root/$raw_gitdir")
+    }
+    let resolved_gitdir = match try std.sys.Fs.resolve(abs_gitdir) {
+        .Ok(r) => r,
+        .Err(_) => abs_gitdir,
+    }
+    // `<main>/.git/worktrees/<name>` -> parent `<main>/.git/worktrees` -> parent `<main>/.git` -> parent `<main>`.
+    let .Some(wt_parent) = places_parent_path(resolved_gitdir) else { return root }
+    if places_basename(wt_parent) != "worktrees" {
+        return root
+    }
+    let .Some(dot_git) = places_parent_path(wt_parent) else { return root }
+    if places_basename(dot_git) != ".git" {
+        return root
+    }
+    let .Some(main_checkout) = places_parent_path(dot_git) else { return root }
+    match try std.sys.Fs.stat(main_checkout) {
+        .Ok(ms) if ms.kind == .Dir => main_checkout,
+        _ => root,
+    }
+}
+
 priv fn dp_handle_add(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -480,7 +535,7 @@ priv fn dp_handle_add(
     // Resolve symlinks when matching existing worktree/directory, and collapse to worktree root.
     let real_dir = match try std.sys.Fs.resolve(dir_path) { .Ok(r) => r, .Err(_) => dir_path.clone() }
     let (target_path, is_git) = match places_find_git_root(real_dir) {
-        .Some(root) => (root, true),
+        .Some(root) => (dp_collapse_linked_worktree(move root), true),
         .None => (real_dir, false),
     }
     let (rec, existed) = match try dp_ensure_project_at(db, machine_id, target_path, name_opt, is_git, true, now_ms) {
@@ -743,7 +798,7 @@ priv fn dp_handle_add_directory(
     }
     let real_dir = match try std.sys.Fs.resolve(dir_path) { .Ok(r) => r, .Err(_) => dir_path.clone() }
     let (target_path, is_git) = match places_find_git_root(real_dir) {
-        .Some(root) => (root, true),
+        .Some(root) => (dp_collapse_linked_worktree(move root), true),
         .None => (real_dir, false),
     }
 
@@ -1712,8 +1767,34 @@ test "domain_projects: all 13 P0 ops, state target sections, PM 199 archive/dele
         ) else { assert false; return }
         assert del_busy is .Err { problem_code: .Some("project_in_use"), .. }
 
-        // Finish schedule_run -> now delete succeeds and project moves to `projects.deleted`!
+        // Finish schedule_run, then verify P2 in-flight `message` and `task_question` guards ALSO block delete!
         db.exec("UPDATE schedule_run SET status = 'completed', finished_at = 1018 WHERE id = 'srun-1';")?
+        let _ = host_db_create_conversation(db, "conv-p-guard", p_empty_id, "Chat", 1018i64)?
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, created_at, updated_at)
+             VALUES ('msg-p-1', 'conv-p-guard', 1, 'message', 'agent', 'ag-proj-1', 'working', 'working', 1018, 1018);",
+        )?
+        let .Some(del_msg_busy) = domain_projects_dispatch(
+            db, mut rt, "projects", "delete",
+            "{\"projectId\":\"$p_empty_id\"}", caller, 1018i64,
+        ) else { assert false; return }
+        assert del_msg_busy is .Err { problem_code: .Some("project_in_use"), .. }
+        db.exec("UPDATE message SET status = 'done' WHERE id = 'msg-p-1';")?
+
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, created_at, updated_at)
+             VALUES ('task-p-guard', 'Q', '', 'in_progress', 'ag-proj-1', '$p_empty_id', 1018, 1018);
+             INSERT INTO task_question (id, task_id, agent_id, prompt, status, created_at, updated_at)
+             VALUES ('tq-p-1', 'task-p-guard', 'ag-proj-1', 'ok?', 'pending', 1018, 1018);",
+        )?
+        let .Some(del_tq_busy) = domain_projects_dispatch(
+            db, mut rt, "projects", "delete",
+            "{\"projectId\":\"$p_empty_id\"}", caller, 1018i64,
+        ) else { assert false; return }
+        assert del_tq_busy is .Err { problem_code: .Some("project_in_use"), .. }
+        db.exec("UPDATE task_question SET status = 'answered' WHERE id = 'tq-p-1';")?
+
+        // Once all in-flight work clears -> delete succeeds and project moves to `projects.deleted`!
         let .Some(.Ok { result_json: del_ok, .. }) = domain_projects_dispatch(
             db, mut rt, "projects", "delete",
             "{\"projectId\":\"$p_empty_id\"}", caller, 1019i64,

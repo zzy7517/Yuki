@@ -585,6 +585,47 @@ pub fn project_lifecycle_update(
     }
 }
 
+priv fn pl_project_has_extra_active_work(
+    db: SqliteDb,
+    project_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM message m
+             JOIN conversation c ON c.id = m.conversation_id
+             WHERE c.project_id = ?1
+               AND m.status IN ('queued', 'working', 'waiting_for_input', 'stopping')
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        if s.step()? is .Row { return true }
+    }
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM agent_request
+             WHERE status IN ('queued', 'working')
+               AND (from_project_id = ?1 OR to_project_id = ?1)
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        if s.step()? is .Row { return true }
+    }
+    {
+        let s = db.prepare(
+            "SELECT 1 FROM task_question q
+             JOIN task t ON t.id = q.task_id
+             WHERE t.project_id = ?1 AND q.status = 'pending'
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        if s.step()? is .Row { return true }
+    }
+    false
+}
+
 priv fn pl_delete_projects_tx(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -609,7 +650,7 @@ priv fn pl_delete_projects_tx(
         if host_db_project_has_remote_schedule(db, pid)? {
             return (pl_remote_schedule_refusal(), [])
         }
-        if host_db_project_has_active_work(db, pid)? {
+        if host_db_project_has_active_work(db, pid)? || pl_project_has_extra_active_work(db, pid)? {
             return (.Err { message: "${proj.name} still has active work in flight. Wait for it to finish or stop it before deleting.", problem_code: .Some("project_in_use") }, [])
         }
     }
