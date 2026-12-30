@@ -192,6 +192,9 @@ priv fn dt_handle_rerun(
         let .Some(tid) = domain_tasks_find_id(db, tid_raw)? else {
             return .Err(("not_found", "task '$tid_raw' not found"))
         }
+        if dt_br_is_review_task(db, tid)? {
+            return .Err(("task_unavailable", "Rerun the main task instead."))
+        }
         // PM 131: NEVER dispatch a fresh run concurrently while cleanup lock is held!
         if rt.subs.cleanup_lock.is_taking(tid) {
             return .Err(("cleanup_locked", "task '$tid' is currently locked for cleanup"))
@@ -228,7 +231,7 @@ priv fn dt_handle_rerun(
         if dt_check_open_runs_for_task(db, tid, false)? is .Some(_) {
             return .Err(("task_busy", "task '$tid' already has an open run"))
         }
-        let gate = host_task_gate(db, tid)?
+        let gate = dt_task_gate_inherited(db, tid)?
         if gate.code == TASK_GATE_BROKEN {
             return .Err(("dependency_cancelled", "task '$tid' waits on a cancelled dependency"))
         }
@@ -495,6 +498,14 @@ priv fn dt_handle_archive(
             }
         }
 
+        // Stop Bug Review state BEFORE stopping runs so a queued bug_review run cannot settle as an escalation (M-070).
+        for i in 0..sub_ids.len() {
+            let sid = sub_ids[i]
+            let _ = dt_apply_bug_review_event_tx(db, sid, .ParentCancelled, now_ms)?
+            if dt_br_parent_of(db, sid)? is .Some(rparent) && !host_vec_contains_str(sub_ids, rparent) {
+                let _ = dt_apply_bug_review_event_tx(db, rparent, .Skip, now_ms)?
+            }
+        }
         for i in 0..sub_ids.len() {
             let sid = sub_ids[i]
             let stopped_run_ids: Vec<str> = []
@@ -540,15 +551,16 @@ priv fn dt_handle_archive(
 
     match tx_res {
         .Ok(.Ok((detail, sub_ids))) => {
-            if stop_runs {
-                for i in 0..sub_ids.len() {
-                    let _ = host_api_reap_sessions_for_task(mut rt, sub_ids[i], "task_archived")
-                }
-            }
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent { target: "tasks", name: "task:archived", data_json: detail.clone(), at_ms: now_ms },
                 HostWireOutboundEvent { target: "tasks.$tid", name: "task:archived", data_json: detail.clone(), at_ms: now_ms },
             ]
+            for i in 0..sub_ids.len() {
+                let _ = dt_stop_task_swarm_post_commit(db, mut rt, sub_ids[i], true, "task_archived", now_ms, mut evs)
+                if stop_runs {
+                    let _ = host_api_reap_sessions_for_task(mut rt, sub_ids[i], "task_archived")
+                }
+            }
             .Ok { result_json: "{\"task\":$detail}", events: move evs }
         },
         .Ok(.Err((code, message))) => .Err { message, problem_code: .Some(code) },
@@ -602,6 +614,7 @@ priv fn dt_handle_unarchive(
             let _ = ua.step()?
             if db.query_i64("SELECT changes();")? > 0 {
                 let _ = domain_tasks_log_activity(db, tid, .None, "unarchived", "user", .None, .None, "{\"cause\":\"manual\"}", .None, now_ms)?
+                let _ = dt_queue_initial_run_tx(db, tid, now_ms + i.to_i64())?
             }
             let detail = domain_tasks_encode_detail(db, tid)? ?? "{}"
             if i > 0 { out.push_byte(',') }
@@ -798,14 +811,15 @@ priv fn dt_handle_set_settings(
             nw.end_object()
             let _ = host_db_set_setting(db, "tasks.draftTimeout", nw.finish(), now_ms)?
         }
-        if tiers_raw is .Some(v) { let _ = host_db_set_setting(db, "tasks.dispatchTiers", v, now_ms)? }
-        if tiers_host_raw is .Some(v) { let _ = host_db_set_setting(db, "tasks.dispatchTiersByHost", v, now_ms)? }
-        if rev_raw is .Some(v) { let _ = host_db_set_setting(db, "tasks.defaultBugReviewer", v, now_ms)? }
-        if rev_host_raw is .Some(v) { let _ = host_db_set_setting(db, "tasks.defaultBugReviewerByHost", v, now_ms)? }
+        match dt_orch_validate_and_merge_settings_tx(db, tiers_raw, tiers_host_raw, rev_raw, rev_host_raw, now_ms)? {
+            .Ok(_) => (),
+            .Err(msg) => fail ServerError.InvalidArg { detail: msg },
+        }
         dt_encode_board_settings(db)?
     }
     let settings_json = match settings_res {
         .Ok(v) => v,
+        .Err(ServerError.InvalidArg { detail }) => return .Err { message: detail, problem_code: .Some("invalid_args") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let evs: Vec<HostWireOutboundEvent> = [
@@ -815,6 +829,8 @@ priv fn dt_handle_set_settings(
 }
 
 
+/// M-094: Delegates `tasks.attach` directly to unified `domain_attachments_put_chunk`
+/// (`owner_kind = "task"`), so `GET /attachments/<id>` serves `200` with full 12-type magic validation.
 priv fn dt_handle_attach(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -834,29 +850,27 @@ priv fn dt_handle_attach(
     let name = match host_json_opt_str_checked(doc, "name") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => "",
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
     }
     let content_type = match host_json_opt_str_checked(doc, "contentType") {
-        .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
-        .Ok(_) => "application/octet-stream",
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
     }
     let index = match host_json_opt_i64_checked(doc, "index") {
-        .Ok(.Some(v)) if v >= 0 && v < 1024 => v,
-        .Ok(_) => return .Err { message: "tasks.attach requires non-negative integer index", problem_code: .Some("invalid_args") },
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err { message: "tasks.attach requires integer index", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
     }
     let is_last = match host_json_opt_bool_checked(doc, "last") {
-        .Ok(.Some(b)) => b,
-        .Ok(.None) => false,
+        .Ok(v) => v ?? false,
         .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
     }
     let data_b64 = match host_json_opt_str_checked(doc, "data") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return .Err { message: "tasks.attach requires data", problem_code: .Some("invalid_args") },
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
     }
-    if tid_raw.trim().is_empty() || !dt_safe_segment(upload_id) || !dt_safe_segment(name) {
+    if tid_raw.trim().is_empty() || upload_id.trim().is_empty() || name.trim().is_empty() {
         return .Err { message: "tasks.attach requires valid taskId, uploadId, and name", problem_code: .Some("invalid_args") }
     }
     let tid = match try domain_tasks_find_id(db, tid_raw) {
@@ -864,81 +878,30 @@ priv fn dt_handle_attach(
         .Ok(.None) => return .Err { message: "task '$tid_raw' not found", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let chunk = match try host_base64_decode(data_b64) {
-        .Ok(b) => b,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
-    }
-    if chunk.len() > DOMAIN_TASKS_ATTACH_CHUNK_MAX {
-        return .Err { message: "attachment chunk exceeds 384 KiB limit", problem_code: .Some("too_large") }
-    }
-
-    let att_dir = std.path.join(rt.subs.data_dir, "attachments")
-    if (try std.sys.Fs.make_dir_all(att_dir)) is .Err(err) {
-        return .Err { message: io_err("tasks.attach.make_dir_all", err).format(), problem_code: .Some("io_error") }
-    }
-    let upload_hash = host_str_slice(host_sha256_str("$tid:$upload_id"), 0, 16)
-    let part_path = std.path.join(att_dir, ".part-$upload_hash-$index")
-    if (try std.sys.Fs.write_atomic(part_path, chunk.view_of())) is .Err(err) {
-        return .Err { message: io_err("tasks.attach.write_part", err).format(), problem_code: .Some("io_error") }
-    }
-    if !is_last {
-        return .Ok { result_json: "{\"attachment\":null}", events: [] }
-    }
-
-    // Reassemble parts 0..=index
-    let full = std.bytes.Bytes.with_capacity(chunk.len())
-    for i in 0..(index + 1) {
-        let p = std.path.join(att_dir, ".part-$upload_hash-$i")
-        let part_bytes = match try std.sys.Fs.read(p) {
-            .Ok(b) => b,
-            .Err(_) => return .Err { message: "missing attachment chunk $i", problem_code: .Some("invalid_args") },
-        }
-        if full.len() + part_bytes.len() > DOMAIN_TASKS_ATTACH_FILE_MAX {
-            return .Err { message: "attachment exceeds 20 MiB limit", problem_code: .Some("too_large") }
-        }
-        full.push_bytes(part_bytes.view_of())
-    }
-    let sha = host_sha256_hex(full.view_of())
-    let att_id = "att_${host_str_slice(host_sha256_str("$tid:$upload_id:$sha:$now_ms"), 0, 16)}"
-    let final_path = std.path.join(att_dir, att_id)
-    if (try std.sys.Fs.write_atomic(final_path, full.view_of())) is .Err(err) {
-        return .Err { message: io_err("tasks.attach.write_final", err).format(), problem_code: .Some("io_error") }
-    }
-    for i in 0..(index + 1) {
-        let p = std.path.join(att_dir, ".part-$upload_hash-$i")
-        let _ = dt_remove_if_exists(p)
-    }
-
-    let row = match try host_db_put_attachment(db, HostPutAttachmentInput {
-        id: att_id.clone(),
-        conversation_id: .None,
-        task_id: .Some(tid.clone()),
-        name: name.clone(),
-        content_type: content_type.clone(),
-        size: full.len().to_i64(),
-        sha256: sha,
-        sent: false,
-        at: now_ms,
-    }) {
-        .Ok(r) => r,
-        .Err(err) => {
-            let _ = dt_remove_if_exists(final_path)
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
+    match domain_attachments_put_chunk(
+        db,
+        rt.subs.data_dir,
+        DomainAttachmentChunkInput {
+            owner_kind: "task",
+            owner_id: tid,
+            upload_id,
+            name,
+            content_type,
+            index,
+            last: is_last,
+            data_b64,
         },
+        true,
+        now_ms,
+    ) {
+        .Ok(.None) => .Ok { result_json: "{\"attachment\":null}", events: [] },
+        .Ok(.Some(view)) => .Ok { result_json: "{\"attachment\":${domain_attachments_encode_view(view)}}", events: [] },
+        .Err((msg, code)) => .Err { message: msg, problem_code: .Some(code) },
     }
-    let w = std.json.Writer.with_capacity(192)
-    w.begin_object()
-    w.key("attachment")
-    w.begin_object()
-    w.field_str("id", row.id)
-    w.field_str("name", row.name)
-    w.field_str("contentType", row.content_type)
-    w.field_i64("size", row.size)
-    w.end_object()
-    w.end_object()
-    .Ok { result_json: w.finish(), events: [] }
 }
 
+/// M-094: Delegates `tasks.unattach` directly to unified `domain_attachments_drop`
+/// (`owner_kind = "task"`, `AND sent = 0`, prunes empty owner directory).
 priv fn dt_handle_unattach(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -962,23 +925,14 @@ priv fn dt_handle_unattach(
         .Ok(.None) => return .Err { message: "task '$tid_raw' not found", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let rem_res: Result<bool, ServerError> = try db.with_transaction() {
-        let stmt = db.prepare("DELETE FROM attachment WHERE id = ?1 AND task_id = ?2;")?
-        defer stmt.finalize_quiet()
-        stmt.bind_text(1, att_id)?
-        stmt.bind_text(2, tid)?
-        let _ = stmt.step()?
-        db.query_i64("SELECT changes();")? > 0
+    match domain_attachments_drop(db, rt.subs.data_dir, DomainAttachmentRef {
+        owner_kind: "task",
+        owner_id: tid,
+        attachment_id: att_id,
+    }) {
+        .Ok(removed) => .Ok { result_json: "{\"removed\":${if removed { "true" } else { "false" }}}", events: [] },
+        .Err((msg, code)) => .Err { message: msg, problem_code: .Some(code) },
     }
-    let removed = match rem_res {
-        .Ok(v) => v,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    if removed && dt_safe_segment(att_id) {
-        let att_path = std.path.join(std.path.join(rt.subs.data_dir, "attachments"), att_id)
-        let _ = dt_remove_if_exists(att_path)
-    }
-    .Ok { result_json: "{\"removed\":${if removed { "true" } else { "false" }}}", events: [] }
 }
 
 // ============================================================================
@@ -1573,108 +1527,158 @@ priv fn dt_handle_attachment(
     }
 }
 
-priv fn dt_handle_workspace_for(
-    db: SqliteDb,
-    doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
-    let parent_raw = match host_json_opt_str_checked(doc, "parent") {
-        .Ok(v) => (v ?? "").trim(),
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+/// Live probes whether a local directory path is inside a Git work tree (`M-068`).
+/// If the directory exists on disk, runs `git rev-parse --is-inside-work-tree`; otherwise falls
+/// back to the recorded DB `git` flag (supporting remote/fixture paths cleanly).
+priv fn dt_probe_dir_is_git(path: str, db_git_flag: i64, is_local: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !is_local || path.is_empty() {
+        return db_git_flag != 0i64
     }
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !exists {
+        return db_git_flag != 0i64
+    }
+    match try ws_git_run(path, ["rev-parse", "--is-inside-work-tree"], 5_000) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy().trim() == "true",
+        .Ok(_) => false,
+        .Err(_) => true, // unknown probe error -> fail-safe to worktree
+    }
+}
+
+priv fn dt_resolve_workspace_for_mode(
+    db: SqliteDb,
+    parent_raw: str,
+    conv_id: str,
+    proj_raw: str,
+    explicit_dirs: Vec<str>,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let primary_mid = host_sql_primary_machine_id(db)?
+    let dirs: Vec<(str, i64, str)> = []
+    let fallback_mode: Option<str> = .None
+
     if !parent_raw.is_empty() {
-        let mode_res: Result<Option<str>, ServerError> = try {
-            let tid_opt = domain_tasks_find_id(db, parent_raw)?
-            match tid_opt {
-                .None => .Ok(.None),
-                .Some(tid) => {
-                    // Check if any task_workspace directory has git = 1.
-                    let ws = db.prepare(
-                        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN d.git = 1 THEN 1 ELSE 0 END), 0)
-                         FROM task_workspace tw
-                         JOIN directory d ON d.id = tw.directory_id
-                         WHERE tw.task_id = ?1;",
-                    )?
-                    defer ws.finalize_quiet()
-                    ws.bind_text(1, tid)?
-                    let ws_total: i64 = 0
-                    let ws_git: i64 = 0
-                    if ws.step()? is .Row {
-                        ws_total = ws.column_i64(0)
-                        ws_git = ws.column_i64(1)
-                    }
-                    if ws_total > 0 {
-                        .Ok(.Some(if ws_git > 0 { "worktree" } else { "local" }))
-                    } else {
-                        let ts = db.prepare("SELECT workspace_mode FROM task WHERE id = ?1 LIMIT 1;")?
-                        defer ts.finalize_quiet()
-                        ts.bind_text(1, tid)?
-                        match ts.step()? {
-                            .Row => .Ok(.Some(ts.column_text(0)?)),
-                            .Done => .Ok(.Some("local")),
-                        }
-                    }
-                },
-            }
-        } catch {
-            err => .Err(err),
+        let .Some(tid) = domain_tasks_find_id(db, parent_raw)? else {
+            return .Err(("not_found", "task '$parent_raw' not found"))
         }
-        return match mode_res {
-            .Ok(.Some(m)) => .Ok { result_json: "{\"mode\":${std.json.encode<str>(m)}}", events: [] },
-            .Ok(.None) => .Err { message: "task '$parent_raw' not found", problem_code: .Some("not_found") },
-            .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+        let ws = db.prepare(
+            "SELECT d.path, COALESCE(d.git, 1), d.machine_id
+             FROM task_workspace tw JOIN directory d ON d.id = tw.directory_id
+             WHERE tw.task_id = ?1 ORDER BY tw.position ASC;",
+        )?
+        defer ws.finalize_quiet()
+        ws.bind_text(1, tid)?
+        while ws.step()? is .Row {
+            dirs.push((ws.column_text(0)?, ws.column_i64(1), ws.column_text(2)?))
+        }
+        if dirs.is_empty() {
+            fallback_mode = host_sql_query_opt_text_1(db, "SELECT workspace_mode FROM task WHERE id = ?1 LIMIT 1;", tid)?
+        }
+    } else {
+        let pid = proj_raw.clone()
+        if pid.is_empty() && !conv_id.is_empty() {
+            let .Some(cpid) = host_sql_query_opt_text_1(db, "SELECT project_id FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", conv_id)? else {
+                return .Err(("no_conversation", "this conversation is gone"))
+            }
+            pid = cpid
+            let ds = db.prepare(
+                "SELECT d.path, COALESCE(d.git, 1), d.machine_id
+                 FROM conversation_directory cd JOIN directory d ON d.id = cd.directory_id
+                 WHERE cd.conversation_id = ?1 ORDER BY cd.position ASC;",
+            )?
+            defer ds.finalize_quiet()
+            ds.bind_text(1, conv_id)?
+            while ds.step()? is .Row {
+                dirs.push((ds.column_text(0)?, ds.column_i64(1), ds.column_text(2)?))
+            }
+        }
+        if dirs.is_empty() && !explicit_dirs.is_empty() {
+            for di in 0..explicit_dirs.len() {
+                let s = db.prepare("SELECT path, COALESCE(git, 1), machine_id FROM directory WHERE id = ?1 LIMIT 1;")?
+                defer s.finalize_quiet()
+                s.bind_text(1, explicit_dirs[di])?
+                if s.step()? is .Row {
+                    dirs.push((s.column_text(0)?, s.column_i64(1), s.column_text(2)?))
+                }
+            }
+        }
+        if dirs.is_empty() && !pid.is_empty() {
+            let pmode = host_sql_query_opt_text_1(db, "SELECT project_mode FROM project WHERE id = ?1 LIMIT 1;", pid)? ?? "local"
+            if pmode == "git" {
+                let cs = db.prepare(
+                    "SELECT d.path, COALESCE(d.git, 1), d.machine_id
+                     FROM project_repo_checkout c JOIN directory d ON d.id = c.directory_id
+                     WHERE c.project_id = ?1 ORDER BY c.rowid ASC;",
+                )?
+                defer cs.finalize_quiet()
+                cs.bind_text(1, pid)?
+                while cs.step()? is .Row {
+                    dirs.push((cs.column_text(0)?, cs.column_i64(1), cs.column_text(2)?))
+                }
+            }
+            if dirs.is_empty() {
+                let ps = db.prepare(
+                    "SELECT d.path, COALESCE(d.git, 1), d.machine_id
+                     FROM project_directory pd JOIN directory d ON d.id = pd.directory_id
+                     WHERE pd.project_id = ?1 ORDER BY pd.position ASC;",
+                )?
+                defer ps.finalize_quiet()
+                ps.bind_text(1, pid)?
+                while ps.step()? is .Row {
+                    dirs.push((ps.column_text(0)?, ps.column_i64(1), ps.column_text(2)?))
+                }
+            }
         }
     }
 
+    if dirs.is_empty() {
+        return .Ok(fallback_mode ?? "local")
+    }
+    for i in 0..dirs.len() {
+        let (dpath, dgit, dmid) = dirs[i]
+        let is_loc = task_is_primary_machine(dmid, primary_mid)
+        if !dt_probe_dir_is_git(dpath, dgit, is_loc) {
+            return .Ok("local")
+        }
+    }
+    .Ok("worktree")
+}
+
+/// Evaluates `workspaceFor` requiring ALL bound directories to be Git (`M-068`),
+/// with live Git probe and `project_repo_checkout` support for Git-mode projects.
+priv fn dt_handle_workspace_for(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let parent_raw = match host_json_opt_str_checked(doc, "parent") {
+        .Ok(v) => (v ?? "").trim(),
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
     let conv_id = match host_json_opt_str_checked(doc, "conversationId") {
         .Ok(.Some(v)) => v.trim(),
         .Ok(.None) => "",
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
     }
-    if conv_id.is_empty() {
+    let proj_raw = match host_json_opt_str_checked(doc, "projectId") {
+        .Ok(v) => (v ?? "").trim(),
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let explicit_dirs = match dt_opt_nonempty_str_array(doc, "directoryIds") {
+        .Ok(v) => v ?? [],
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    if parent_raw.is_empty() && conv_id.is_empty() && proj_raw.is_empty() {
         return .Err {
-            message: "tasks.workspaceFor needs a parent or a conversationId",
+            message: "tasks.workspaceFor needs a parent, projectId, or conversationId",
             problem_code: .Some("invalid_args"),
         }
     }
-    let conv_mode_res: Result<Option<str>, ServerError> = try {
-        let cs = db.prepare("SELECT project_id FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
-        defer cs.finalize_quiet()
-        cs.bind_text(1, conv_id)?
-        match cs.step()? {
-            .Done => .Ok(.None),
-            .Row => {
-                let pid = cs.column_text(0)?
-                let ds = db.prepare(
-                    "SELECT COALESCE(SUM(CASE WHEN d.git = 1 THEN 1 ELSE 0 END), 0)
-                     FROM conversation_directory cd
-                     JOIN directory d ON d.id = cd.directory_id
-                     WHERE cd.conversation_id = ?1;",
-                )?
-                defer ds.finalize_quiet()
-                ds.bind_text(1, conv_id)?
-                let git_cnt: i64 = if ds.step()? is .Row { ds.column_i64(0) } else { 0 }
-                if git_cnt > 0 {
-                    .Ok(.Some("worktree"))
-                } else {
-                    let ps = db.prepare(
-                        "SELECT COALESCE(SUM(CASE WHEN d.git = 1 THEN 1 ELSE 0 END), 0)
-                         FROM project_directory pd
-                         JOIN directory d ON d.id = pd.directory_id
-                         WHERE pd.project_id = ?1;",
-                    )?
-                    defer ps.finalize_quiet()
-                    ps.bind_text(1, pid)?
-                    let pgit: i64 = if ps.step()? is .Row { ps.column_i64(0) } else { 0 }
-                    .Ok(.Some(if pgit > 0 { "worktree" } else { "local" }))
-                }
-            },
-        }
-    } catch {
-        err => .Err(err),
-    }
-    match conv_mode_res {
-        .Ok(.Some(m)) => .Ok { result_json: "{\"mode\":${std.json.encode<str>(m)}}", events: [] },
-        .Ok(.None) => .Err { message: "this conversation is gone", problem_code: .Some("no_conversation") },
+
+    match try dt_resolve_workspace_for_mode(db, parent_raw, conv_id, proj_raw, explicit_dirs) {
+        .Ok(.Ok(m)) => .Ok { result_json: "{\"mode\":${std.json.encode<str>(m)}}", events: [] },
+        .Ok(.Err((code, msg))) => .Err { message: msg, problem_code: .Some(code) },
         .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 }

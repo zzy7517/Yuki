@@ -4,19 +4,165 @@ namespace yuki_server
 // Projections: Board Summary (PM 201), BoardTaskDetail, Activity, RunStarts, Usage
 // ============================================================================
 
+/// `tasks.list` handler (`M-068`): supports optional `projectId` and `archived` (`exclude`|`include`|`only`).
+priv fn dt_handle_list(db: SqliteDb, doc: std.json.Cursor) -> HostApiCallResult needs { SqliteFfi } {
+    let archived_filter = match host_json_opt_str_checked(doc, "archived") {
+        .Ok(.None) => "exclude",
+        .Ok(.Some(v)) if v == "exclude" || v == "include" || v == "only" => v,
+        .Ok(.Some(_)) => return .Err { message: "tasks.list: archived is exclude, include or only", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let proj_opt: Option<str> = match host_json_opt_str_checked(doc, "projectId") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => .Some(v.trim()),
+        .Ok(_) => .None,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    match try dt_snapshot_board_list_filtered(db, archived_filter, proj_opt) {
+        .Ok(arr_json) => .Ok { result_json: "{\"tasks\":$arr_json}", events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn dt_encode_wait_periods_json(db: SqliteDb, task_id: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT kind, data, created_at FROM task_activity
+         WHERE task_id = ?1 AND kind IN ('question', 'answer', 'status')
+         ORDER BY created_at ASC, rowid ASC;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    let open_start: Option<i64> = .None
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_array()
+    while s.step()? is .Row {
+        let k = s.column_text(0)?
+        let d = s.column_text(1)?
+        let ts = s.column_i64(2)
+        if k == "question" || (k == "status" && (d.contains("\"to\":\"in_review\"") || d.contains("\"to\":\"blocked\""))) {
+            if open_start.is_none() { open_start = .Some(ts) }
+        } else if k == "answer" || (k == "status" && d.contains("\"to\":\"in_progress\"")) {
+            if open_start is .Some(st) {
+                w.begin_object()
+                w.field_i64("start", st)
+                w.field_i64("end", ts)
+                w.end_object()
+                open_start = .None
+            }
+        }
+    }
+    if open_start is .Some(st) {
+        w.begin_object()
+        w.field_i64("start", st)
+        w.field_null("end")
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn dt_encode_task_artifacts_json(db: SqliteDb, task_id: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT id, title, kind, current_version, updated_at FROM artifact
+         WHERE task_id = ?1 AND deleted_at IS NULL
+         ORDER BY updated_at DESC;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_array()
+    while s.step()? is .Row {
+        w.begin_object()
+        w.field_str("id", s.column_text(0)?)
+        w.field_str("title", s.column_text(1)?)
+        w.field_str("kind", s.column_text(2)?)
+        w.field_i64("version", s.column_i64(3))
+        w.field_i64("updatedAt", s.column_i64(4))
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn dt_compute_derived_base_json(db: SqliteDb, task_id: str, dir_id: Option<str>) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let .Some(did) = dir_id else { return .None }
+    let s = db.prepare(
+        "SELECT p.id, p.number, p.title, p.status, w.branch
+         FROM task_dependency d
+         JOIN task p ON p.id = d.depends_on_id
+         LEFT JOIN task_workspace w ON w.task_id = p.id AND w.directory_id = ?2
+         WHERE d.task_id = ?1;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    s.bind_text(2, did)?
+    let count: i64 = 0i64
+    let dep_id = ""
+    let dep_num: i64 = 0i64
+    let dep_title = ""
+    let dep_status = ""
+    let dep_branch: Option<str> = .None
+    while s.step()? is .Row {
+        count += 1i64
+        if count > 1i64 { return .None }
+        dep_id = s.column_text(0)?
+        dep_num = s.column_i64(1)
+        dep_title = s.column_text(2)?
+        dep_status = s.column_text(3)?
+        dep_branch = s.column_text_opt(4)?
+    }
+    if count != 1i64 { return .None }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    if dep_status == "done" {
+        w.field_str("kind", "head")
+    } else if dep_branch is .Some(br) && !br.is_empty() {
+        w.field_str("kind", "branch")
+        w.field_str("branch", br)
+    } else {
+        return .None
+    }
+    w.key("task")
+    w.begin_object()
+    w.field_str("taskId", dep_id)
+    w.field_i64("number", dep_num)
+    w.field_str("title", dep_title)
+    w.field_str("status", dep_status)
+    w.end_object()
+    w.end_object()
+    .Some(w.finish())
+}
+
 /// PM 201 summary-column SQL projection for `tasks.list` and `tasks.archived`.
 /// NEVER loads `task.description` or full `task_run` logs so multi-MiB histories stay compact.
+/// Includes inherited ancestor dependencies (`via`) in `waitingOn` (`M-068`) plus
+/// `completedAt`, `bugReviewTargetId`, and `waitPeriods` (`M-071`).
 priv fn dt_snapshot_board_list(db: SqliteDb, archived: bool) -> str needs { SqliteFfi } fails { ServerError } {
-    let where_clause = if archived {
-        "WHERE t.archived_at IS NOT NULL ORDER BY t.archived_at DESC, t.number DESC"
+    dt_snapshot_board_list_filtered(db, if archived { "only" } else { "exclude" }, .None)?
+}
+
+priv fn dt_snapshot_board_list_filtered(
+    db: SqliteDb,
+    archived_filter: str,
+    project_id_opt: Option<str>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let arch_cond = if archived_filter == "only" {
+        "t.archived_at IS NOT NULL"
+    } else if archived_filter == "include" {
+        "1 = 1"
     } else {
-        "WHERE t.archived_at IS NULL ORDER BY t.updated_at DESC, t.number DESC"
+        "t.archived_at IS NULL"
+    }
+    let order_clause = if archived_filter == "only" {
+        "ORDER BY t.archived_at DESC, t.number DESC"
+    } else {
+        "ORDER BY t.updated_at DESC, t.number DESC"
     }
     let sql = "SELECT COALESCE(json_group_array(json(card)), '[]') FROM (SELECT json_object(
        'id', t.id,
        'number', t.number,
        'title', t.title,
        'status', t.status,
+       'bugReviewTargetId', (SELECT br.task_id FROM task_bug_review br WHERE br.review_task_id = t.id LIMIT 1),
        'createdBy', json_object(
          'kind', CASE WHEN t.created_by_agent IS NULL THEN 'user' ELSE 'agent' END,
          'agentId', t.created_by_agent
@@ -47,6 +193,11 @@ priv fn dt_snapshot_board_list(db: SqliteDb, archived: bool) -> str needs { Sqli
        'comments', (SELECT count(*) FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'comment'),
        'createdAt', t.created_at,
        'updatedAt', t.updated_at,
+       'completedAt', (
+         SELECT MAX(a.created_at) FROM task_activity a
+         WHERE a.task_id = t.id AND a.kind = 'status'
+           AND json_extract(a.data, '$.to') IN ('done', 'cancelled')
+       ),
        'lastActivityAt', COALESCE(
          (SELECT MAX(a.created_at) FROM task_activity a WHERE a.task_id = t.id),
          t.created_at
@@ -67,8 +218,16 @@ priv fn dt_snapshot_board_list(db: SqliteDb, archived: bool) -> str needs { Sqli
          WHEN t.status = 'in_review' THEN 'review'
          WHEN t.status = 'backlog' THEN 'backlog'
          WHEN r.status = 'queued' OR EXISTS (
-           SELECT 1 FROM task_dependency d JOIN task p ON p.id = d.depends_on_id
-           WHERE d.task_id = t.id AND NOT (p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0))
+           WITH RECURSIVE anc(aid, depth) AS (
+             SELECT t.id, 0
+             UNION ALL
+             SELECT p0.parent_id, anc.depth + 1 FROM anc JOIN task p0 ON p0.id = anc.aid
+             WHERE p0.parent_id IS NOT NULL AND anc.depth < 32
+           )
+           SELECT 1 FROM anc
+           JOIN task_dependency d ON d.task_id = anc.aid
+           JOIN task p ON p.id = d.depends_on_id
+           WHERE NOT (p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0))
          ) THEN 'queued'
          ELSE 'in_progress'
        END,
@@ -86,15 +245,32 @@ priv fn dt_snapshot_board_list(db: SqliteDb, archived: bool) -> str needs { Sqli
          WHERE d.task_id = t.id ORDER BY p.number ASC
        ))),
        'waitingOn', json((SELECT COALESCE(json_group_array(json(wedge)), '[]') FROM (
+         WITH RECURSIVE anc(aid, owner_num, depth) AS (
+           SELECT t.id, NULL, 0
+           UNION ALL
+           SELECT p0.id, p0.number, anc.depth + 1
+           FROM anc
+           JOIN task cur ON cur.id = anc.aid
+           JOIN task p0 ON p0.id = cur.parent_id
+           WHERE anc.depth < 32
+         ),
+         ranked AS (
+           SELECT p.id AS pid, p.number AS pnum, p.title AS ptitle, p.status AS pstatus,
+                  anc.owner_num AS via_num,
+                  ROW_NUMBER() OVER (PARTITION BY p.id ORDER BY anc.depth ASC) AS rn
+           FROM anc
+           JOIN task_dependency d ON d.task_id = anc.aid
+           JOIN task p ON p.id = d.depends_on_id
+           WHERE NOT (p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0))
+         )
          SELECT json_object(
-           'taskId', p.id, 'number', p.number, 'title', p.title, 'status', p.status,
-           'state', CASE WHEN p.status = 'cancelled' THEN 'cancelled' ELSE 'waiting' END,
-           'via', NULL
+           'taskId', pid, 'number', pnum, 'title', ptitle, 'status', pstatus,
+           'state', CASE WHEN pstatus = 'cancelled' THEN 'cancelled' ELSE 'waiting' END,
+           'via', via_num
          ) AS wedge
-         FROM task_dependency d JOIN task p ON p.id = d.depends_on_id
-         WHERE d.task_id = t.id
-           AND NOT (p.status = 'done' OR (p.status = 'in_review' AND d.require_done = 0))
-         ORDER BY p.number ASC
+         FROM ranked
+         WHERE rn = 1
+         ORDER BY pnum ASC
        )))
      ) AS card
      FROM task t
@@ -103,8 +279,15 @@ priv fn dt_snapshot_board_list(db: SqliteDb, archived: bool) -> str needs { Sqli
        WHERE last.task_id = t.id AND last.agent_id IS NULL
        ORDER BY last.created_at DESC, last.rowid DESC LIMIT 1
      )
-     $where_clause);"
-    db.query_text(sql)?
+     WHERE $arch_cond AND (?1 IS NULL OR t.project_id = ?1)
+     $order_clause);"
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize_quiet()
+    stmt.bind_opt_text(1, project_id_opt)?
+    match stmt.step()? {
+        .Row => stmt.column_text(0)?,
+        .Done => "[]",
+    }
 }
 
 priv fn dt_encode_task_run_view(
@@ -115,6 +298,7 @@ priv fn dt_encode_task_run_view(
     queue_reason: Option<str>,
     machine_id: Option<str>,
     session_id: Option<str>,
+    session_title: Option<str>,
     continues_run_id: Option<str>,
     workspace: Option<str>,
     nudged: bool,
@@ -123,7 +307,7 @@ priv fn dt_encode_task_run_view(
     started_at: Option<i64>,
     finished_at: Option<i64>,
 ) -> str {
-    let w = std.json.Writer.with_capacity(256)
+    let w = std.json.Writer.with_capacity(288)
     w.begin_object()
     w.field_str("id", id)
     w.field_str("role", role)
@@ -132,6 +316,7 @@ priv fn dt_encode_task_run_view(
     match queue_reason { .Some(v) => w.field_str("queueReason", v), .None => w.field_null("queueReason") }
     match machine_id { .Some(v) => w.field_str("machineId", v), .None => w.field_null("machineId") }
     match session_id { .Some(v) => w.field_str("sessionId", v), .None => w.field_null("sessionId") }
+    if session_title is .Some(st) && !st.is_empty() { w.field_str("sessionTitle", st) }
     match continues_run_id { .Some(v) => w.field_str("continuesRunId", v), .None => w.field_null("continuesRunId") }
     match workspace { .Some(v) => w.field_str("workspace", v), .None => w.field_null("workspace") }
     w.field_bool("nudged", nudged)
@@ -145,9 +330,12 @@ priv fn dt_encode_task_run_view(
 
 priv fn dt_encode_task_run_by_id(db: SqliteDb, run_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
-        "SELECT id, role, agent_id, status, queue_reason, machine_id, session_id,
-                continues_run_id, workspace, nudged, error, created_at, started_at, finished_at
-         FROM task_run WHERE id = ?1 LIMIT 1;",
+        "SELECT r.id, r.role, r.agent_id, r.status, r.queue_reason, r.machine_id, r.session_id,
+                s.session_title, r.continues_run_id, r.workspace, r.nudged, r.error,
+                r.created_at, r.started_at, r.finished_at
+         FROM task_run r
+         LEFT JOIN session s ON s.id = r.session_id
+         WHERE r.id = ?1 LIMIT 1;",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, run_id)?
@@ -163,11 +351,12 @@ priv fn dt_encode_task_run_by_id(db: SqliteDb, run_id: str) -> Option<str> needs
             stmt.column_text_opt(6)?,
             stmt.column_text_opt(7)?,
             stmt.column_text_opt(8)?,
-            stmt.column_i64(9) != 0,
-            stmt.column_text_opt(10)?,
-            stmt.column_i64(11),
-            stmt.column_i64_opt(12)?,
+            stmt.column_text_opt(9)?,
+            stmt.column_i64(10) != 0,
+            stmt.column_text_opt(11)?,
+            stmt.column_i64(12),
             stmt.column_i64_opt(13)?,
+            stmt.column_i64_opt(14)?,
         )),
     }
 }
@@ -322,11 +511,14 @@ pub fn domain_tasks_encode_detail(
     let updated_at = stmt.column_i64(24)
     let pinned = pinned_raw && domain_tasks_is_pinnable(status, archived_at)
 
-    // Runs (oldest first) + latest executor run summary
+    // Runs (oldest first) + latest executor run summary + `sessionTitle` (`M-071`)
     let run_stmt = db.prepare(
-        "SELECT id, role, agent_id, status, queue_reason, machine_id, session_id,
-                continues_run_id, workspace, nudged, error, created_at, started_at, finished_at
-         FROM task_run WHERE task_id = ?1 ORDER BY created_at ASC, rowid ASC;",
+        "SELECT r.id, r.role, r.agent_id, r.status, r.queue_reason, r.machine_id, r.session_id,
+                s.session_title, r.continues_run_id, r.workspace, r.nudged, r.error,
+                r.created_at, r.started_at, r.finished_at
+         FROM task_run r
+         LEFT JOIN session s ON s.id = r.session_id
+         WHERE r.task_id = ?1 ORDER BY r.created_at ASC, r.rowid ASC;",
     )?
     defer run_stmt.finalize_quiet()
     run_stmt.bind_text(1, id)?
@@ -344,13 +536,14 @@ pub fn domain_tasks_encode_detail(
         let rqreason = run_stmt.column_text_opt(4)?
         let rmid = run_stmt.column_text_opt(5)?
         let rsid = run_stmt.column_text_opt(6)?
-        let rcont = run_stmt.column_text_opt(7)?
-        let rws = run_stmt.column_text_opt(8)?
-        let rnudged = run_stmt.column_i64(9) != 0
-        let rerr = run_stmt.column_text_opt(10)?
-        let rcreated = run_stmt.column_i64(11)
-        let rstarted = run_stmt.column_i64_opt(12)?
-        let rfinished = run_stmt.column_i64_opt(13)?
+        let rstitle = run_stmt.column_text_opt(7)?
+        let rcont = run_stmt.column_text_opt(8)?
+        let rws = run_stmt.column_text_opt(9)?
+        let rnudged = run_stmt.column_i64(10) != 0
+        let rerr = run_stmt.column_text_opt(11)?
+        let rcreated = run_stmt.column_i64(12)
+        let rstarted = run_stmt.column_i64_opt(13)?
+        let rfinished = run_stmt.column_i64_opt(14)?
         if raid.is_none() {
             latest_run_id = .Some(rid.clone())
             latest_run_status = .Some(rstatus.clone())
@@ -359,11 +552,11 @@ pub fn domain_tasks_encode_detail(
             latest_finished_at = if rstarted.is_some() { rfinished } else { .None }
         }
         run_jsons.push(dt_encode_task_run_view(
-            rid, rrole, raid, rstatus, rqreason, rmid, rsid, rcont, rws, rnudged, rerr, rcreated, rstarted, rfinished,
+            rid, rrole, raid, rstatus, rqreason, rmid, rsid, rstitle, rcont, rws, rnudged, rerr, rcreated, rstarted, rfinished,
         ))
     }
 
-    // Dependencies (`dependsOn`) & `waitingOn`
+    // Dependencies (`dependsOn`) & inherited `waitingOn` with `via` (`M-068`)
     let dep_stmt = db.prepare(
         "SELECT p.id, p.number, p.title, p.status, d.require_done
          FROM task_dependency d JOIN task p ON p.id = d.depends_on_id
@@ -372,7 +565,6 @@ pub fn domain_tasks_encode_detail(
     defer dep_stmt.finalize_quiet()
     dep_stmt.bind_text(1, id)?
     let dep_jsons: Vec<str> = []
-    let wait_jsons: Vec<str> = []
     while dep_stmt.step()? is .Row {
         let pid = dep_stmt.column_text(0)?
         let pnum = dep_stmt.column_i64(1)
@@ -397,18 +589,21 @@ pub fn domain_tasks_encode_detail(
         dw.field_str("state", edge_state)
         dw.end_object()
         dep_jsons.push(dw.finish())
-        if edge_state != "resolved" {
-            let ww = std.json.Writer.with_capacity(160)
-            ww.begin_object()
-            ww.field_str("taskId", pid)
-            ww.field_i64("number", pnum)
-            ww.field_str("title", ptitle)
-            ww.field_str("status", pstatus)
-            ww.field_str("state", edge_state)
-            ww.field_null("via")
-            ww.end_object()
-            wait_jsons.push(ww.finish())
-        }
+    }
+    let inherited_gate = dt_task_gate_inherited(db, id)?
+    let wait_jsons: Vec<str> = []
+    for wi in 0..inherited_gate.waiting_on.len() {
+        let we = inherited_gate.waiting_on[wi]
+        let ww = std.json.Writer.with_capacity(160)
+        ww.begin_object()
+        ww.field_str("taskId", we.task_id)
+        ww.field_i64("number", we.number)
+        ww.field_str("title", we.title)
+        ww.field_str("status", we.status)
+        ww.field_str("state", we.state)
+        host_json_write_opt_i64(mut ww, "via", we.via)
+        ww.end_object()
+        wait_jsons.push(ww.finish())
     }
 
     // Dependents (tasks waiting on this task)
@@ -502,22 +697,27 @@ pub fn domain_tasks_encode_detail(
         steps += 1
     }
 
-    // Workspaces (`directoryIds` + `workspaces`)
+    // Workspaces (`directoryIds` + `workspaces` + `baseSync`)
     let ws_stmt = db.prepare(
-        "SELECT directory_id, path, branch, base_ref, base_commit FROM task_workspace WHERE task_id = ?1 ORDER BY position ASC;",
+        "SELECT directory_id, path, branch, base_ref, base_commit, base_sync FROM task_workspace WHERE task_id = ?1 ORDER BY position ASC;",
     )?
     defer ws_stmt.finalize_quiet()
     ws_stmt.bind_text(1, id)?
     let dir_ids: Vec<str> = []
     let ws_jsons: Vec<str> = []
+    let first_base_sync: Option<str> = .None
     while ws_stmt.step()? is .Row {
         let did = ws_stmt.column_text(0)?
         let wpath = ws_stmt.column_text_opt(1)?
         let wbranch = ws_stmt.column_text_opt(2)?
         let wbase_ref = ws_stmt.column_text_opt(3)?
         let wbase_commit = ws_stmt.column_text_opt(4)?
+        let wbase_sync = ws_stmt.column_text_opt(5)?
+        if first_base_sync.is_none() {
+            first_base_sync = match wbase_sync { .Some(s) => .Some(s.clone()), .None => .None }
+        }
         dir_ids.push(did.clone())
-        let ww = std.json.Writer.with_capacity(192)
+        let ww = std.json.Writer.with_capacity(224)
         ww.begin_object()
         match project_id { .Some(p) => ww.field_str("projectId", p), .None => ww.field_str("projectId", "") }
         ww.field_str("directoryId", did)
@@ -525,11 +725,23 @@ pub fn domain_tasks_encode_detail(
         match base_branch { .Some(b) => ww.field_str("base", b), .None => ww.field_null("base") }
         if wbase_ref is .Some(v) { ww.field_str("baseRef", v) }
         if wbase_commit is .Some(v) { ww.field_str("baseCommit", v) }
+        if wbase_sync is .Some(bs) && !bs.is_empty() && bs.byte(0) == '{' {
+            ww.key("baseSync")
+            ww.raw(bs) ?? ()
+        }
         match wpath { .Some(v) => ww.field_str("path", v), .None => ww.field_null("path") }
         match wbranch { .Some(v) => ww.field_str("branch", v), .None => ww.field_null("branch") }
         ww.end_object()
         ws_jsons.push(ww.finish())
     }
+    let artifacts_json = dt_encode_task_artifacts_json(db, id)?
+    let wait_periods_json = dt_encode_wait_periods_json(db, id)?
+    let derived_base_json = dt_compute_derived_base_json(db, id, if dir_ids.is_empty() { .None } else { .Some(dir_ids[0].clone()) })?
+    let completed_at_opt = host_sql_query_opt_i64_1(
+        db,
+        "SELECT MAX(created_at) FROM task_activity WHERE task_id = ?1 AND kind = 'status' AND json_extract(data, '$.to') IN ('done','cancelled');",
+        id,
+    )?
 
     // Pull request links
     let pr_stmt = db.prepare("SELECT url FROM task_pull_request WHERE task_id = ?1 ORDER BY id ASC;")?
@@ -619,6 +831,19 @@ pub fn domain_tasks_encode_detail(
     out.push_str(std.json.encode<str>(workspace_mode))
     out.push_str(",\"base\":")
     match base_branch { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
+    match first_base_sync {
+        .Some(bs) => {
+            if !bs.is_empty() && bs.byte(0) == '{' {
+                out.push_str(",\"baseSync\":")
+                out.push_str(bs)
+            }
+        },
+        .None => (),
+    }
+    if derived_base_json is .Some(dbj) {
+        out.push_str(",\"derivedBase\":")
+        out.push_str(dbj)
+    }
     out.push_str(",\"path\":")
     match worktree_path { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
     out.push_str(",\"branch\":")
@@ -628,7 +853,14 @@ pub fn domain_tasks_encode_detail(
         if i > 0 { out.push_byte(',') }
         out.push_str(ws_jsons[i])
     }
-    out.push_str("],\"artifacts\":[]")
+    out.push_str("],\"artifacts\":")
+    out.push_str(artifacts_json)
+    if completed_at_opt is .Some(cat) {
+        out.push_str(",\"completedAt\":")
+        out.push_i64(cat)
+    }
+    out.push_str(",\"waitPeriods\":")
+    out.push_str(wait_periods_json)
     if !pr_urls.is_empty() {
         out.push_str(",\"pullRequestLinks\":[")
         for i in 0..pr_urls.len() {
@@ -728,8 +960,11 @@ pub fn domain_tasks_encode_detail(
 
 priv fn dt_encode_activity_list(db: SqliteDb, task_id: str) -> str needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
-        "SELECT id, kind, run_id, actor, actor_agent, body, data, created_at
-         FROM task_activity WHERE task_id = ?1 ORDER BY rowid ASC;",
+        "SELECT a.id, a.kind, a.run_id, a.actor, a.actor_agent,
+                COALESCE(a.body, m.text), a.data, a.created_at
+         FROM task_activity a
+         LEFT JOIN message m ON m.id = a.message_id
+         WHERE a.task_id = ?1 ORDER BY a.rowid ASC;",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, task_id)?
@@ -788,6 +1023,114 @@ priv fn dt_encode_run_starts(db: SqliteDb, task_id: str) -> str needs { SqliteFf
     w.finish()
 }
 
+/// Legacy read-only timeline projection for tasks without an execution conversation (`M-071` `legacyHistory`).
+priv fn dt_encode_legacy_history(db: SqliteDb, task_id: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(t) = host_db_get_task(db, task_id)? else {
+        return "{\"messages\":[],\"hasMore\":false,\"held\":[]}"
+    }
+    let req_text = if t.description.trim().is_empty() { t.title.clone() } else { t.description.clone() }
+    let executor = t.assignee_agent ?? (dt_task_created_by_agent(db, task_id)? ?? "")
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"messages\":[")
+    let seq: i64 = 1i64
+    // 1. Initial task request message
+    let rw = std.json.Writer.with_capacity(256)
+    rw.begin_object()
+    rw.field_str("id", "$task_id-0")
+    rw.field_str("conversationId", task_id)
+    rw.field_i64("seq", seq)
+    rw.field_str("kind", "message")
+    rw.field_str("author", "user")
+    rw.field_null("agentId")
+    rw.field_str("text", req_text)
+    rw.field_str("thinking", "")
+    rw.field_str("status", "done")
+    rw.field_i64("revision", 1i64)
+    rw.key("mentions")
+    rw.begin_array()
+    rw.end_array()
+    rw.field_str("rootMessageId", "$task_id-0")
+    rw.field_null("replyToId")
+    rw.key("data")
+    rw.begin_object()
+    rw.end_object()
+    rw.field_i64("createdAt", t.created_at)
+    rw.field_i64("updatedAt", t.created_at)
+    rw.end_object()
+    out.push_str(rw.finish())
+
+    // 2. Comments and run failures/interrupts from `task_activity`
+    let acts = db.prepare(
+        "SELECT a.kind, a.actor, a.actor_agent, COALESCE(a.body, m.text), a.data, a.created_at, a.run_id
+         FROM task_activity a LEFT JOIN message m ON m.id = a.message_id
+         WHERE a.task_id = ?1 AND a.kind IN ('comment', 'run_failed', 'run_interrupted')
+         ORDER BY a.created_at ASC, a.rowid ASC;",
+    )?
+    defer acts.finalize_quiet()
+    acts.bind_text(1, task_id)?
+    while acts.step()? is .Row {
+        let kind = acts.column_text(0)?
+        let actor = acts.column_text(1)?
+        let a_agent = acts.column_text_opt(2)?
+        let body_opt = acts.column_text_opt(3)?
+        let cat = acts.column_i64(5)
+        let .Some(body) = body_opt else { continue }
+        if body.is_empty() { continue }
+        if kind != "comment" && actor == "agent" { continue }
+        seq += 1i64
+        out.push_byte(',')
+        let mw = std.json.Writer.with_capacity(256)
+        mw.begin_object()
+        mw.field_str("id", "$task_id-${seq - 1}")
+        mw.field_str("conversationId", task_id)
+        mw.field_i64("seq", seq)
+        mw.field_str("kind", "message")
+        if kind == "comment" {
+            mw.field_str("author", actor)
+            host_json_write_opt_str(mut mw, "agentId", a_agent)
+            mw.field_str("status", "done")
+        } else {
+            mw.field_str("author", "agent")
+            host_json_write_opt_str(mut mw, "agentId", if executor.is_empty() { .None } else { .Some(executor.clone()) })
+            mw.field_str("status", if kind == "run_failed" { "failed" } else { "stopped" })
+        }
+        mw.field_str("text", body)
+        mw.field_str("thinking", "")
+        mw.field_i64("revision", 1i64)
+        mw.key("mentions")
+        mw.begin_array()
+        mw.end_array()
+        mw.field_null("rootMessageId")
+        mw.field_null("replyToId")
+        mw.key("data")
+        mw.begin_object()
+        mw.end_object()
+        mw.field_i64("createdAt", cat)
+        mw.field_i64("updatedAt", cat)
+        mw.end_object()
+        out.push_str(mw.finish())
+    }
+    out.push_str("],\"hasMore\":false,\"held\":[]}")
+    out.into_str_lossy()
+}
+
+/// Returns `[taskId, parentId, grandparentId, ...]` for ancestor usage pushes (`M-070`).
+pub fn dt_task_ancestor_ids(db: SqliteDb, task_id: str) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "WITH RECURSIVE anc(id, parent_id, depth) AS (
+           SELECT id, parent_id, 0 FROM task WHERE id = ?1
+           UNION ALL
+           SELECT t.id, t.parent_id, anc.depth + 1 FROM task t JOIN anc ON t.id = anc.parent_id
+           WHERE anc.depth < 32
+         )
+         SELECT id FROM anc;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, task_id)?
+    let out: Vec<str> = []
+    while s.step()? is .Row { out.push(s.column_text(0)?) }
+    out
+}
 priv fn dt_num_or_zero(raw: Option<str>) -> str {
     let .Some(s) = raw else { return "0" }
     let t = s.trim()
@@ -866,7 +1209,7 @@ pub fn domain_tasks_compute_usage_json(
     for ti in 0..task_ids.len() {
         let tid = task_ids[ti]
         let rs = db.prepare(
-            "SELECT r.id, r.task_id, r.agent_id, t.assignee_agent, r.status, r.started_at, r.finished_at
+            "SELECT r.id, r.task_id, r.agent_id, t.assignee_agent, r.status, r.started_at, r.finished_at, r.session_id
              FROM task_run r JOIN task t ON t.id = r.task_id
              WHERE r.task_id = ?1 AND r.session_id IS NOT NULL
              ORDER BY r.created_at ASC, r.id ASC;",
@@ -882,6 +1225,7 @@ pub fn domain_tasks_compute_usage_json(
             let rstatus = rs.column_text(4)?
             let rstarted = rs.column_i64_opt(5)?
             let rfinished = rs.column_i64_opt(6)?
+            let rsess = rs.column_text_opt(7)?
             let mentioned = raid.is_some()
             let eff_agent = if mentioned { raid } else { rexe }
 
@@ -902,10 +1246,27 @@ pub fn domain_tasks_compute_usage_json(
                             WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
                             ELSE 0.0
                         END), 0.0) AS TEXT)
-                 FROM usage WHERE task_run_id = ?1;",
+                 FROM usage u
+                 WHERE u.task_run_id = ?1
+                    OR (u.task_run_id IS NULL
+                        AND (u.task_id = ?2 OR (u.task_id IS NULL AND u.session_id = ?3))
+                        AND ?1 = COALESCE(
+                          (SELECT o.id FROM task_run o
+                           WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                             AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                             AND u.at >= COALESCE(o.started_at, o.created_at)
+                             AND (o.finished_at IS NULL OR u.at <= o.finished_at)
+                           ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1),
+                          (SELECT o.id FROM task_run o
+                           WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                             AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                           ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1)
+                        ));",
             )?
             defer us.finalize_quiet()
             us.bind_text(1, rid)?
+            us.bind_text(2, rtid)?
+            us.bind_opt_text(3, rsess)?
             let r_has_data = false
             let r_in: i64 = 0
             let r_out: i64 = 0
@@ -958,13 +1319,29 @@ pub fn domain_tasks_compute_usage_json(
                                 WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
                                 ELSE 0.0
                             END), 0.0) AS TEXT)
-                     FROM usage
-                     WHERE task_run_id = ?1
-                     GROUP BY COALESCE(provider, ''), COALESCE(model, '')
-                     ORDER BY COALESCE(SUM(total), 0) DESC, COALESCE(provider, '') ASC, COALESCE(model, '') ASC;",
+                     FROM usage u
+                     WHERE u.task_run_id = ?1
+                        OR (u.task_run_id IS NULL
+                            AND (u.task_id = ?2 OR (u.task_id IS NULL AND u.session_id = ?3))
+                            AND ?1 = COALESCE(
+                              (SELECT o.id FROM task_run o
+                               WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                                 AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                                 AND u.at >= COALESCE(o.started_at, o.created_at)
+                                 AND (o.finished_at IS NULL OR u.at <= o.finished_at)
+                               ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1),
+                              (SELECT o.id FROM task_run o
+                               WHERE o.task_id = ?2 AND o.session_id IS NOT NULL
+                                 AND (u.task_id = o.task_id OR (u.task_id IS NULL AND u.session_id = o.session_id))
+                               ORDER BY COALESCE(o.started_at, o.created_at) ASC, o.id ASC LIMIT 1)
+                            ))
+                     GROUP BY COALESCE(u.provider, ''), COALESCE(u.model, '')
+                     ORDER BY COALESCE(SUM(u.total), 0) DESC, COALESCE(u.provider, '') ASC, COALESCE(u.model, '') ASC;",
                 )?
                 defer rms.finalize_quiet()
                 rms.bind_text(1, rid)?
+                rms.bind_text(2, rtid)?
+                rms.bind_opt_text(3, rsess)?
                 let rm_idx: u64 = 0
                 while rms.step()? is .Row {
                     if rm_idx > 0u64 { rmodels.push_byte(',') }
@@ -1073,8 +1450,11 @@ pub fn domain_tasks_compute_usage_json(
                         ELSE 0.0
                     END), 0.0) AS TEXT)
              FROM usage u
-             JOIN task_run r ON r.id = u.task_run_id
-             WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL;",
+             WHERE u.task_run_id IN (SELECT r.id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
+                OR (u.task_run_id IS NULL AND (
+                    u.task_id IN (SELECT id FROM tree)
+                    OR (u.task_id IS NULL AND u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL))
+                ));",
         )?
         defer tot_s.finalize_quiet()
         tot_s.bind_text(1, task_id)?
@@ -1118,8 +1498,11 @@ pub fn domain_tasks_compute_usage_json(
                         ELSE 0.0
                     END), 0.0) AS TEXT)
              FROM usage u
-             JOIN task_run r ON r.id = u.task_run_id
-             WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL
+             WHERE u.task_run_id IN (SELECT r.id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL)
+                OR (u.task_run_id IS NULL AND (
+                    u.task_id IN (SELECT id FROM tree)
+                    OR (u.task_id IS NULL AND u.session_id IN (SELECT r.session_id FROM task_run r WHERE r.task_id IN (SELECT id FROM tree) AND r.session_id IS NOT NULL))
+                ))
              GROUP BY COALESCE(u.provider, ''), COALESCE(u.model, '')
              ORDER BY COALESCE(SUM(u.total), 0) DESC, COALESCE(u.provider, '') ASC, COALESCE(u.model, '') ASC;",
         )?
@@ -1288,7 +1671,11 @@ pub fn domain_tasks_project_state(
         }
         let pairs: Vec<(str, str)> = [("task", detail_json)]
         if exec_conv.is_none() {
-            pairs.push(("timeline", "{\"messages\":[],\"hasMore\":false,\"held\":[]}"))
+            let legacy_tl = match try dt_encode_legacy_history(db, tid) {
+                .Ok(v) => v,
+                .Err(_) => "{\"messages\":[],\"hasMore\":false,\"held\":[]}",
+            }
+            pairs.push(("timeline", legacy_tl))
         }
         if compact {
             let rs_json = match try dt_encode_run_starts(db, tid) {

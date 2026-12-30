@@ -1505,3 +1505,133 @@ pub fn task_restart_recovery_action(inp: TaskRecoveryInput) -> TaskRecoveryActio
     }
     .AlreadyTerminal
 }
+
+// ============================================================================
+// Pure Status, Standing, Timeout & Failure Classification Helpers (M-065/067/069/071)
+// ============================================================================
+
+/// Default Bug Review run timeout (10 minutes, matching `apps/host/src/tasks/runner.ts`).
+pub const TASK_BUG_REVIEW_TIMEOUT_MS: i64 = 600_000
+
+/// Returns `true` iff a task in `status` can be worked on by an executor (`status.ts:workable`).
+pub fn task_status_workable(status: str) -> bool {
+    status == "todo"
+        || status == "in_progress"
+        || status == "in_review"
+        || status == "blocked"
+}
+
+/// Returns `true` iff `status` is a terminal finished board status (`done` or `cancelled`).
+pub fn task_status_finished(status: str) -> bool {
+    status == "done" || status == "cancelled"
+}
+
+/// Returns `true` iff `status` is a valid starting status for a newly created task (`todo` or `backlog`).
+pub fn task_is_starting_status(status: str) -> bool {
+    status == "todo" || status == "backlog"
+}
+
+/// Returns `true` iff a Bug Review run started at `started_at_ms` has exceeded the 10-minute budget.
+pub fn task_bug_review_timeout_expired(started_at_ms: i64, now_ms: i64) -> bool {
+    started_at_ms > 0i64 && now_ms - started_at_ms >= TASK_BUG_REVIEW_TIMEOUT_MS
+}
+
+/// Derives a task's high-level standing matching `apps/host/src/tasks/standing.ts:standingOf`.
+/// Returns `.None` for finished tasks (`done` or `cancelled`).
+pub fn task_standing_of(
+    status: str,
+    run_status: Option<str>,
+    waiting_on_count: i64,
+) -> Option<str> {
+    if task_status_finished(status) {
+        return .None
+    }
+    if run_status is .Some(rs) {
+        if rs == "starting" || rs == "running" {
+            return .Some("running")
+        }
+    }
+    if status == "later" {
+        return .Some("later")
+    }
+    if run_status is .Some(rs) && rs == "queued" {
+        return .Some("queued")
+    }
+    if status == "blocked" || waiting_on_count > 0i64 {
+        return .Some("waiting")
+    }
+    if status == "in_review" {
+        return .Some("review")
+    }
+    if run_status is .Some(rs) && (rs == "failed" || rs == "interrupted") {
+        return .Some("failed")
+    }
+    if status == "in_progress" {
+        return .Some("idle")
+    }
+    if status == "backlog" {
+        .Some("backlog")
+    } else {
+        .Some("todo")
+    }
+}
+
+/// Structured run failure classification matching `apps/host/src/tasks/runner.ts` (`RunFailure`).
+pub struct TaskRunFailureInfo {
+    pub error_code: str
+    pub retryable: bool
+    pub failure_source: Option<str>
+}
+
+/// Classifies a run failure message into canonical `(error_code, retryable, failure_source)`.
+pub fn task_classify_run_failure(error: str) -> TaskRunFailureInfo {
+    let lower = host_ascii_lower(error)
+    if lower.contains("worktree") || lower.contains("baseline") || lower.contains("base branch") || lower.contains("basegone") {
+        let is_transient = lower.contains("timed out") || lower.contains("timeout") || lower.contains("could not resolve") || lower.contains("network")
+        return TaskRunFailureInfo {
+            error_code: if lower.contains("basegone") || lower.contains("not found on remote") { "base_gone" } else { "worktree_failed" },
+            retryable: is_transient,
+            failure_source: .Some("worktree"),
+        }
+    }
+    if lower.contains("machine_offline") || lower.contains("offline") || lower.contains("ssh") {
+        return TaskRunFailureInfo {
+            error_code: "machine_offline",
+            retryable: true,
+            failure_source: .None,
+        }
+    }
+    if lower.contains("rate limit") || lower.contains("429") || lower.contains("overloaded") {
+        return TaskRunFailureInfo {
+            error_code: "rate_limited",
+            retryable: true,
+            failure_source: .None,
+        }
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return TaskRunFailureInfo {
+            error_code: "timeout",
+            retryable: true,
+            failure_source: .None,
+        }
+    }
+    if lower.contains("auth") || lower.contains("unauthenticated") || lower.contains("unauthorized") || lower.contains("api key") {
+        return TaskRunFailureInfo {
+            error_code: "auth_failed",
+            retryable: false,
+            failure_source: .None,
+        }
+    }
+    if lower.contains("host restarted") || lower.contains("restart") {
+        return TaskRunFailureInfo {
+            error_code: "host_restart",
+            retryable: true,
+            failure_source: .None,
+        }
+    }
+    TaskRunFailureInfo {
+        error_code: "run_failed",
+        retryable: false,
+        failure_source: .None,
+    }
+}

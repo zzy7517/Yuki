@@ -5,146 +5,6 @@ namespace yuki_server
 // (`native/server/domain_tasks_p0.blood` · Layer L5)
 // ============================================================================
 
-priv struct DtNewTaskDep {
-    task_ref: str
-    require_done: bool
-}
-
-priv struct DtNewTaskSpec {
-    title: str
-    description: str
-    assignee: str
-    model_override: Option<str>
-    branch_slug: Option<str>
-    base: Option<str>
-    under: Option<i64>
-    after: Vec<i64>
-    depends_on: Vec<DtNewTaskDep>
-    bug_review_enabled: bool
-    bug_review_assignee: Option<str>
-    bug_review_max_rounds: i64
-}
-
-priv fn dt_parse_new_tasks(doc: std.json.Cursor) -> Result<Vec<DtNewTaskSpec>, str> {
-    let .Some(arr_c) = acp_json_opt_field(doc, "tasks") else {
-        return .Err("tasks.create requires a non-empty 'tasks' array")
-    }
-    let kind = match try arr_c.kind() {
-        .Ok(k) => k,
-        .Err(_) => return .Err("invalid 'tasks' field"),
-    }
-    if kind != .Array {
-        return .Err("'tasks' must be an array")
-    }
-    let out: Vec<DtNewTaskSpec> = []
-    let arr = arr_c
-    loop {
-        let .Some(item) = acp_json_next_elem(mut arr) else { break }
-        let ik = match try item.kind() {
-            .Ok(k) => k,
-            .Err(_) => return .Err("each task item must be an object"),
-        }
-        if ik != .Object {
-            return .Err("each task item must be an object")
-        }
-        let title_raw = match host_json_opt_str_checked(item, "title")? {
-            .Some(v) => v.trim(),
-            .None => return .Err("each task requires a 'title'"),
-        }
-        if title_raw.is_empty() || title_raw.len() > 200 {
-            return .Err("task title must be 1..200 characters")
-        }
-        let assignee_raw = match host_json_opt_str_checked(item, "assignee")? {
-            .Some(v) => v.trim(),
-            .None => return .Err("each task requires an 'assignee'"),
-        }
-        if assignee_raw.is_empty() {
-            return .Err("task assignee must be non-empty")
-        }
-        let desc = host_json_opt_str_checked(item, "description")? ?? ""
-        let model_ov: Option<str> = match host_json_opt_str_checked(item, "modelOverride")? {
-            .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
-            _ => .None,
-        }
-        let slug: Option<str> = match host_json_opt_str_checked(item, "branchSlug")? {
-            .Some(v) if !v.trim().is_empty() => {
-                let s = v.trim()
-                if !dt_is_valid_branch_slug(s) {
-                    return .Err("invalid branchSlug '$s'")
-                }
-                .Some(s)
-            },
-            _ => .None,
-        }
-        let base: Option<str> = match host_json_opt_str_checked(item, "base")? {
-            .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
-            _ => .None,
-        }
-        let under = host_json_opt_i64_checked(item, "under")?
-        let after = dt_opt_i64_array(item, "after")? ?? []
-        let deps: Vec<DtNewTaskDep> = []
-        if acp_json_opt_field(item, "dependsOn") is .Some(dc) {
-            let dk = match try dc.kind() {
-                .Ok(k) => k,
-                .Err(_) => return .Err("invalid 'dependsOn'"),
-            }
-            if dk != .Array { return .Err("'dependsOn' must be an array") }
-            let darr = dc
-            loop {
-                let .Some(de) = acp_json_next_elem(mut darr) else { break }
-                let tref = match host_json_opt_str_checked(de, "task")? {
-                    .Some(v) if !v.trim().is_empty() => v.trim(),
-                    _ => return .Err("each dependsOn item requires 'task'"),
-                }
-                let rdone = host_json_opt_bool_checked(de, "requireDone")? ?? false
-                deps.push(DtNewTaskDep { task_ref: tref, require_done: rdone })
-                continue
-            }
-        }
-        let bug_review_enabled = false
-        let bug_review_assignee: Option<str> = .None
-        let bug_review_max_rounds: i64 = 2i64
-        if acp_json_opt_field(item, "bugReview") is .Some(brc) {
-            let brk = match try brc.kind() {
-                .Ok(k) => k,
-                .Err(_) => return .Err("invalid 'bugReview'"),
-            }
-            if brk == .Object {
-                if acp_json_bool_or(brc, "enabled", false) {
-                    bug_review_enabled = true
-                    bug_review_assignee = match host_json_opt_str_checked(brc, "assignee")? {
-                        .Some(a) if !a.trim().is_empty() => .Some(a.trim()),
-                        _ => .None,
-                    }
-                    let mr = host_json_opt_i64_checked(brc, "maxRounds")? ?? 2i64
-                    bug_review_max_rounds = if mr < 1 { 1i64 } else if mr > 2 { 2i64 } else { mr }
-                }
-            } else if brk != .Null {
-                return .Err("'bugReview' must be an object or null")
-            }
-        }
-        out.push(DtNewTaskSpec {
-            title: title_raw,
-            description: desc,
-            assignee: assignee_raw,
-            model_override: model_ov,
-            branch_slug: slug,
-            base,
-            under,
-            after,
-            depends_on: deps,
-            bug_review_enabled,
-            bug_review_assignee,
-            bug_review_max_rounds,
-        })
-        continue
-    }
-    if out.is_empty() {
-        return .Err("tasks.create requires at least one task")
-    }
-    .Ok(out)
-}
-
 
 priv fn dt_handle_create(
     db: SqliteDb,
@@ -192,9 +52,16 @@ priv fn dt_handle_create(
             if !dt_valid_status(st) {
                 return .Err { message: "invalid task status '$st'", problem_code: .Some("invalid_args") }
             }
+            if !task_is_starting_status(st) {
+                return .Err { message: "a new task starts in todo or backlog, not $st", problem_code: .Some("invalid_args") }
+            }
             st
         },
         .Ok(.None) => "todo",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let create_att_ids = match dt_opt_nonempty_str_array(doc, "attachments") {
+        .Ok(v) => v ?? [],
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
 
@@ -209,10 +76,18 @@ priv fn dt_handle_create(
             .None => .None,
         }
 
-        // Resolve parent if provided
+        // Resolve parent if provided (reject Bug Review & Swarm parents)
         let batch_parent_id: Option<str> = match parent_opt {
             .Some(p) if !p.trim().is_empty() => match domain_tasks_find_id(db, p)? {
-                .Some(pid) => .Some(pid),
+                .Some(pid) => {
+                    if dt_br_is_review_task(db, pid)? {
+                        return .Err(("invalid_parent", "Cannot add subtasks to a Bug Review subtask."))
+                    }
+                    if host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", pid)? == .Some("swarm") {
+                        return .Err(("swarm_no_subtasks", "Swarm tasks manage parallel work via Swarm workers and cannot have subtasks."))
+                    }
+                    .Some(pid)
+                },
                 .None => return .Err(("not_found", "parent task '$p' not found")),
             },
             _ => .None,
@@ -253,6 +128,7 @@ priv fn dt_handle_create(
         let machine_id = machine_opt.clone()
         let workspace_mode = "local"
         if resolved_project_id is .Some(pid) {
+            let proj_mode = host_sql_query_opt_text_1(db, "SELECT project_mode FROM project WHERE id = ?1 LIMIT 1;", pid)? ?? "local"
             if dir_ids.is_empty() {
                 let defaults = db.prepare(
                     "SELECT directory_id FROM task_workspace WHERE task_id = ?1 ORDER BY position;",
@@ -271,6 +147,14 @@ priv fn dt_handle_create(
                     source.bind_text(2, pid)?
                     while source.step()? is .Row { dir_ids.push(source.column_text(0)?) }
                 }
+                if dir_ids.is_empty() && proj_mode == "git" {
+                    let eff_m = machine_id ?? primary_mid.clone()
+                    let co_s = db.prepare("SELECT directory_id FROM project_repo_checkout WHERE project_id = ?1 AND machine_id = ?2 ORDER BY rowid ASC;")?
+                    defer co_s.finalize_quiet()
+                    co_s.bind_text(1, pid)?
+                    co_s.bind_text(2, eff_m)?
+                    while co_s.step()? is .Row { dir_ids.push(co_s.column_text(0)?) }
+                }
                 if dir_ids.is_empty() {
                     let primary = db.prepare("SELECT directory_id FROM project_directory WHERE project_id = ?1 ORDER BY position LIMIT 1;")?
                     defer primary.finalize_quiet()
@@ -278,11 +162,14 @@ priv fn dt_handle_create(
                     if primary.step()? is .Row { dir_ids.push(primary.column_text(0)?) }
                 }
             }
+            let all_git = !dir_ids.is_empty()
             for di in 0..dir_ids.len() {
                 let chosen = db.prepare(
                     "SELECT d.machine_id, d.git FROM directory d
-                     JOIN project_directory pd ON pd.directory_id = d.id
-                     WHERE d.id = ?1 AND pd.project_id = ?2;",
+                     LEFT JOIN project_directory pd ON pd.directory_id = d.id AND pd.project_id = ?2
+                     LEFT JOIN project_repo_checkout pc ON pc.directory_id = d.id AND pc.project_id = ?2
+                     WHERE d.id = ?1 AND (pd.directory_id IS NOT NULL OR pc.directory_id IS NOT NULL)
+                     LIMIT 1;",
                 )?
                 defer chosen.finalize_quiet()
                 chosen.bind_text(1, dir_ids[di])?
@@ -295,8 +182,9 @@ priv fn dt_handle_create(
                     return .Err(("machine_mismatch", "Task directory is on another machine"))
                 }
                 machine_id = .Some(mid)
-                if chosen.column_i64_opt(1)? != .Some(0i64) { workspace_mode = "worktree" }
+                if chosen.column_i64_opt(1)? == .Some(0i64) { all_git = false }
             }
+            workspace_mode = if all_git { "worktree" } else { "local" }
         }
 
         // Historical callers can confirm placement but cannot override isolation.
@@ -304,12 +192,30 @@ priv fn dt_handle_create(
             return .Err(("", "tasks.create: workspace must be $workspace_mode"))
         }
 
-        // Pre-validate ALL assignees, `under`, `after`, and external `dependsOn` BEFORE writing any row.
+        // Pre-validate ALL assignees, machine compatibility, `base`, `under`, `after`, and `dependsOn`.
         let resolved_assignees: Vec<str> = []
         for i in 0..specs.len() {
             let sp = specs[i]
-            let .Some(aid) = dt_resolve_agent_id(db, sp.assignee)? else {
-                return .Err(("not_found", "assignee agent '${sp.assignee}' not found"))
+            let aid = match dt_resolve_agent_id_strict(db, sp.assignee)? {
+                .Ok(id) => id,
+                .Err((c, m)) => return .Err((if c == "unknown_agent" { "not_found" } else { c }, m)),
+            }
+            if machine_id is .Some(tmid) {
+                if host_db_get_agent(db, aid)? is .Some(ag) {
+                    let ag_mid = dt_agent_machine_id(db, ag.id)? ?? primary_mid
+                    if !dt_same_machine(ag_mid, tmid, primary_mid) {
+                        return .Err(("agent_other_machine", "${ag.name} runs on another machine than this task targets."))
+                    }
+                }
+            }
+            if sp.base is .Some(braw) {
+                if dt_parse_base_task_number(braw) is .Some(bnum) {
+                    if domain_tasks_find_id(db, "#$bnum")? is .Some(btid) {
+                        if host_db_get_task(db, btid)? is .Some(bt) && bt.project_id != resolved_project_id {
+                            return .Err(("invalid_args", "base #$bnum belongs to a different project"))
+                        }
+                    }
+                }
             }
             resolved_assignees.push(aid)
             if sp.under is .Some(u) {
@@ -341,7 +247,7 @@ priv fn dt_handle_create(
             }
             let tid = dt_unique_id(db, "task", now_ms + i.to_i64())?
             let base_task_num: Option<i64> = match sp.base {
-                .Some(b) => dt_parse_task_number(b),
+                .Some(b) => dt_parse_base_task_number(b),
                 .None => .None,
             }
             let base_branch_str: Option<str> = match sp.base {
@@ -386,28 +292,40 @@ priv fn dt_handle_create(
             if resolved_project_id.is_some() && !dir_ids.is_empty() {
                 dt_create_execution_chat_tx(db, tid)?
             }
-            if sp.bug_review_enabled {
-                let rev_agent = match sp.bug_review_assignee {
-                    .Some(ref_a) => dt_resolve_agent_id(db, ref_a)? ?? assignee_id.clone(),
-                    .None => assignee_id.clone(),
+            if !create_att_ids.is_empty() && i == 0u64 {
+                match domain_attachments_keep_in_tx(db, "task", tid, create_att_ids, []) {
+                    .Ok(views) => {
+                        let aw = std.bytes.Bytes.with_capacity(128)
+                        aw.push_byte('[')
+                        for vi in 0..views.len() {
+                            if vi > 0u64 { aw.push_byte(',') }
+                            aw.push_str(domain_attachments_encode_view(views[vi]))
+                        }
+                        aw.push_byte(']')
+                        let uatt = db.prepare("UPDATE task SET description_attachments = ?1 WHERE id = ?2;")?
+                        defer uatt.finalize_quiet()
+                        uatt.bind_text(1, aw.into_str_lossy())?
+                        uatt.bind_text(2, tid)?
+                        let _ = uatt.step()?
+                    },
+                    .Err((msg, code)) => fail ServerError.InvalidArg { detail: "$code|$msg" },
                 }
-                let brw = std.json.Writer.with_capacity(96)
-                brw.begin_object()
-                brw.field_bool("enabled", true)
-                brw.field_str("assignee", rev_agent)
-                brw.field_i64("maxRounds", sp.bug_review_max_rounds)
-                brw.end_object()
-                let br_ins = db.prepare(
-                    "INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, updated_at)
-                     VALUES (?1, ?2, ?3, 'idle', 0, ?4, ?5);",
-                )?
-                defer br_ins.finalize_quiet()
-                br_ins.bind_text(1, tid)?
-                br_ins.bind_text(2, brw.finish())?
-                br_ins.bind_text(3, rev_agent)?
-                br_ins.bind_i64(4, sp.bug_review_max_rounds)?
-                br_ins.bind_i64(5, now_ms)?
-                let _ = br_ins.step()?
+            }
+            if sp.bug_review_enabled {
+                let (rev_agent, spec_json) = match dt_br_resolve_reviewer(
+                    db, sp.bug_review_assignee, .None, sp.bug_review_max_rounds, assignee_id, machine_id,
+                )? {
+                    .Ok(pair) => pair,
+                    .Err(msg) => fail ServerError.InvalidArg { detail: "invalid_args|$msg" },
+                }
+                let pnum = match host_db_get_task(db, tid)? { .Some(r) => r.number, .None => 0i64 }
+                match dt_br_create_subtask_tx(
+                    db, tid, pnum, sp.title, rev_agent, spec_json, sp.bug_review_max_rounds,
+                    conv_opt, resolved_project_id, machine_id, dir_ids, workspace_mode, .None, now_ms,
+                )? {
+                    .Ok(_) => (),
+                    .Err(msg) => fail ServerError.InvalidArg { detail: "invalid_args|$msg" },
+                }
             }
             let created_data = "{\"status\":${std.json.encode<str>(status_val)}}"
             let _ = domain_tasks_log_activity(db, tid, .None, "created", "user", .None, .None, created_data, .None, now_ms)?
@@ -436,6 +354,10 @@ priv fn dt_handle_create(
         }
 
         let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
+        // M-065: Auto-queue initial run for each workable executable created task.
+        for qi in 0..created_ids.len() {
+            let _ = dt_queue_initial_run_tx(db, created_ids[qi], now_ms + qi.to_i64())?
+        }
 
         let out = std.bytes.Bytes.with_capacity(512)
         out.push_str("{\"tasks\":[")
@@ -568,7 +490,7 @@ priv fn dt_handle_create_subtask(
         }
         let status_ok = p_status == "todo" || p_status == "in_progress" || p_status == "in_review" || p_status == "blocked" || p_status == "later"
         let has_children = (host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task WHERE parent_id = ?1;", parent_tid)? ?? 0i64) > 0
-        if p_archived.is_some() || !status_ok || !proj_ok || (has_children && !p_rwc) {
+        if p_archived.is_some() || !status_ok || !proj_ok || (has_children && !p_rwc) || dt_br_is_review_task(db, parent_tid)? {
             return .Err(("task_unavailable", "The parent task is unavailable."))
         }
 
@@ -615,7 +537,7 @@ priv fn dt_handle_create_subtask(
         ins.bind_i64(10, now_ms)?
         let _ = ins.step()?
 
-        // Inherit parent's workspace directories
+        // Inherit parent's workspace directories, create exec chat, and auto-queue (M-065)
         let cpws = db.prepare(
             "INSERT OR IGNORE INTO task_workspace (task_id, directory_id, position)
              SELECT ?1, directory_id, position FROM task_workspace WHERE task_id = ?2;",
@@ -624,8 +546,12 @@ priv fn dt_handle_create_subtask(
         cpws.bind_text(1, child_id)?
         cpws.bind_text(2, parent_tid)?
         let _ = cpws.step()?
+        if host_sql_exists_1(db, "SELECT 1 FROM task_workspace WHERE task_id = ?1 LIMIT 1;", child_id)? {
+            dt_create_execution_chat_tx(db, child_id)?
+        }
 
         let _ = domain_tasks_log_activity(db, child_id, .None, "created", "user", .None, .None, "{\"status\":\"todo\"}", .None, now_ms)?
+        let _ = dt_queue_initial_run_tx(db, child_id, now_ms)?
         let detail = domain_tasks_encode_detail(db, child_id)? ?? "{}"
         let resp_json = "{\"task\":$detail}"
         host_mutation_dedup_record(db, HostMutationDedupEntry {
@@ -736,8 +662,39 @@ priv fn dt_handle_confirm_draft(
         let draft_assignee = acp_json_opt_str(ddoc, "assignee")
         let draft_project = acp_json_opt_str(ddoc, "projectId")
         let draft_parent = acp_json_opt_str(ddoc, "parentId")
+        let draft_delegated = acp_json_bool_or(ddoc, "delegated", false)
         let draft_exec_mode = acp_json_opt_str(ddoc, "executionMode") ?? "single"
         let draft_turn_msg = acp_json_opt_str(ddoc, "turnMessageId")
+        let draft_base = acp_json_opt_str(ddoc, "base")
+        let draft_slug = acp_json_opt_str(ddoc, "branchSlug")
+        let draft_model = acp_json_opt_str(ddoc, "modelOverride")
+        let draft_dispatch: Option<str> = match acp_json_opt_field(ddoc, "dispatch") {
+            .Some(dc) if acp_json_kind_or_null(dc) == .Object => .Some(acp_cursor_raw_str(dc)?),
+            _ => .None,
+        }
+        let draft_deps: Vec<DtNewTaskDep> = []
+        if acp_json_opt_field(ddoc, "dependsOn") is .Some(dc) && acp_json_kind_or_null(dc) == .Array {
+            let darr = dc
+            loop {
+                let .Some(de) = acp_json_next_elem(mut darr) else { break }
+                let tref = (acp_json_opt_str(de, "taskId") ?? (acp_json_opt_str(de, "task") ?? "")).trim()
+                if !tref.is_empty() {
+                    draft_deps.push(DtNewTaskDep { task_ref: tref, require_done: acp_json_bool_or(de, "requireDone", false) })
+                }
+                continue
+            }
+        }
+        let br_enabled = false
+        let br_assignee: Option<str> = .None
+        let br_max_rounds: i64 = 2i64
+        if acp_json_opt_field(ddoc, "bugReview") is .Some(brc) && acp_json_kind_or_null(brc) == .Object {
+            if acp_json_bool_or(brc, "enabled", false) {
+                br_enabled = true
+                br_assignee = acp_json_opt_str(brc, "assignee")
+                let mr = acp_json_opt_i64(brc, "maxRounds") ?? 2i64
+                br_max_rounds = if mr < 1 { 1i64 } else if mr > 2 { 2i64 } else { mr }
+            }
+        }
 
         let final_title = draft_title
         let final_desc = draft_desc
@@ -748,6 +705,9 @@ priv fn dt_handle_confirm_draft(
         }
         let final_proj_opt = draft_project
         let final_pinned = false
+        let final_slug = draft_slug
+        let final_model: Option<str> = draft_model
+        let assignee_changed = false
 
         if edits_c is .Some(ec) {
             if acp_json_opt_str(ec, "title") is .Some(et) {
@@ -758,11 +718,34 @@ priv fn dt_handle_confirm_draft(
             if acp_json_opt_str(ec, "status") is .Some(es) {
                 if es == "backlog" || es == "todo" { final_status = es }
             }
-            if acp_json_opt_str(ec, "assignee") is .Some(ea) {
-                if !ea.trim().is_empty() { final_assignee_raw = ea.trim() }
+            if acp_json_opt_str(ec, "assignee") is .Some(ea) && !ea.trim().is_empty() {
+                if ea.trim() != final_assignee_raw { assignee_changed = true }
+                final_assignee_raw = ea.trim()
             }
-            if acp_json_opt_str(ec, "projectId") is .Some(ep) {
-                if !ep.trim().is_empty() { final_proj_opt = .Some(ep.trim()) }
+            if acp_json_opt_str(ec, "branchSlug") is .Some(esl) && !esl.trim().is_empty() {
+                if !dt_is_valid_branch_slug(esl.trim()) {
+                    return .Err(("invalid_args", "invalid branchSlug '${esl.trim()}'"))
+                }
+                final_slug = .Some(esl.trim())
+            }
+            if acp_json_opt_field(ec, "modelOverride") is .Some(mc) {
+                if acp_json_kind_or_null(mc) == .Null { final_model = .None }
+                else if (try mc.as_str()) is .Ok(ms) { final_model = if ms.trim().is_empty() { .None } else { .Some(ms.trim()) } }
+            } else if assignee_changed {
+                final_model = .None
+            }
+            if acp_json_opt_field(ec, "bugReview") is .Some(brc) {
+                if acp_json_kind_or_null(brc) == .Null {
+                    br_enabled = false
+                } else if acp_json_kind_or_null(brc) == .Object {
+                    br_enabled = acp_json_bool_or(brc, "enabled", false)
+                    br_assignee = acp_json_opt_str(brc, "assignee")
+                    let mr = acp_json_opt_i64(brc, "maxRounds") ?? 2i64
+                    br_max_rounds = if mr < 1 { 1i64 } else if mr > 2 { 2i64 } else { mr }
+                }
+            }
+            if acp_json_opt_str(ec, "projectId") is .Some(ep) && !ep.trim().is_empty() {
+                final_proj_opt = .Some(ep.trim())
             }
             if acp_json_opt_bool(ec, "pinned") is .Some(epin) {
                 final_pinned = epin
@@ -771,7 +754,10 @@ priv fn dt_handle_confirm_draft(
         if final_assignee_raw.is_empty() {
             return .Err(("draft_no_executor", "this draft names no executor"))
         }
-        let resolved_assignee = dt_resolve_agent_id(db, final_assignee_raw)? ?? final_assignee_raw
+        let resolved_assignee = match dt_resolve_agent_id_strict(db, final_assignee_raw)? {
+            .Ok(aid) => aid,
+            .Err((c, m)) => return .Err((c, m)),
+        }
 
         // Resolve target project
         let target_proj_id: Option<str> = match final_proj_opt {
@@ -795,37 +781,96 @@ priv fn dt_handle_confirm_draft(
                 .None => .None,
             },
         }
+        let primary_mid = host_sql_primary_machine_id(db)?
+        let eff_machine_id: Option<str> = match host_db_get_agent(db, resolved_assignee)? {
+            .Some(ag) => .Some(dt_agent_machine_id(db, ag.id)? ?? primary_mid.clone()),
+            .None => .Some(primary_mid.clone()),
+        }
+        let (ws_dirs, ws_mode): (Vec<str>, str) = match target_proj_id {
+            .Some(pid) => dt_resolve_project_dirs_and_mode(db, pid, eff_machine_id ?? primary_mid.clone())?,
+            .None => ([], "local"),
+        }
+        if draft_parent is .Some(dpid) && draft_delegated {
+            let up = db.prepare("UPDATE task SET runs_with_children = 1, updated_at = ?1 WHERE id = ?2;")?
+            defer up.finalize_quiet()
+            up.bind_i64(1, now_ms)?
+            up.bind_text(2, dpid)?
+            let _ = up.step()?
+        }
 
         let tid = dt_unique_id(db, "task", now_ms)?
         let eff_exec_mode = if draft_exec_mode == "swarm" { "swarm" } else { "single" }
+        let base_num: Option<i64> = match draft_base { .Some(b) => dt_parse_base_task_number(b), .None => .None }
+        let base_br: Option<str> = match draft_base { .Some(b) if base_num.is_none() && !b.trim().is_empty() => .Some(b.trim()), _ => .None }
         let ins = db.prepare(
             "INSERT INTO task
                (id, title, description, description_attachments, status, created_by_agent,
-                assignee_agent, conversation_id, origin_conversation_id, project_id,
-                workspace_mode, execution_mode, parent_id, pinned, created_at, updated_at)
-             VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?6, ?7, ?7, ?8, 'local', ?9, ?10, ?11, ?12, ?12);",
+                assignee_agent, model_override, conversation_id, origin_conversation_id, project_id,
+                machine_id, workspace_mode, execution_mode, base_branch, base_task_number,
+                branch_slug, dispatch, parent_id, pinned, created_at, updated_at)
+             VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19);",
         )?
         defer ins.finalize_quiet()
         ins.bind_text(1, tid)?
         ins.bind_text(2, final_title)?
         ins.bind_text(3, final_desc)?
         ins.bind_text(4, final_status)?
-        match m_agent { .Some(v) => ins.bind_text(5, v)?, .None => ins.bind_null(5)? }
+        ins.bind_opt_text(5, m_agent)?
         ins.bind_text(6, resolved_assignee)?
-        ins.bind_text(7, conv_id)?
-        match target_proj_id { .Some(v) => ins.bind_text(8, v)?, .None => ins.bind_null(8)? }
-        ins.bind_text(9, eff_exec_mode)?
-        match draft_parent { .Some(v) => ins.bind_text(10, v)?, .None => ins.bind_null(10)? }
-        ins.bind_i64(11, if final_pinned { 1 } else { 0 })?
-        ins.bind_i64(12, now_ms)?
+        ins.bind_opt_text(7, final_model)?
+        ins.bind_text(8, conv_id)?
+        ins.bind_opt_text(9, target_proj_id)?
+        ins.bind_opt_text(10, eff_machine_id)?
+        ins.bind_text(11, ws_mode)?
+        ins.bind_text(12, eff_exec_mode)?
+        ins.bind_opt_text(13, base_br)?
+        ins.bind_opt_i64(14, base_num)?
+        ins.bind_opt_text(15, final_slug)?
+        ins.bind_opt_text(16, draft_dispatch)?
+        ins.bind_opt_text(17, draft_parent)?
+        ins.bind_i64(18, if final_pinned { 1 } else { 0 })?
+        ins.bind_i64(19, now_ms)?
         let _ = ins.step()?
 
+        for di in 0..ws_dirs.len() {
+            let wi = db.prepare("INSERT OR IGNORE INTO task_workspace (task_id, directory_id, position) VALUES (?1, ?2, ?3);")?
+            defer wi.finalize_quiet()
+            wi.bind_text(1, tid)?
+            wi.bind_text(2, ws_dirs[di])?
+            wi.bind_i64(3, di.to_i64())?
+            let _ = wi.step()?
+        }
+        if target_proj_id.is_some() && !ws_dirs.is_empty() {
+            dt_create_execution_chat_tx(db, tid)?
+        }
+        for di in 0..draft_deps.len() {
+            let dspec = draft_deps[di]
+            if domain_tasks_find_id(db, dspec.task_ref)? is .Some(dep_id) {
+                dt_fail_on_dep_outcome(dt_check_edge_in_tx(db, tid, dep_id)?)?
+                host_db_add_task_dependency(db, tid, dep_id, dspec.require_done, now_ms)?
+            }
+        }
         let tnum = match host_db_get_task(db, tid)? {
             .Some(r) => r.number,
             .None => 0i64,
         }
+        if br_enabled {
+            let (rev_agent, spec_json) = match dt_br_resolve_reviewer(db, br_assignee, .None, br_max_rounds, resolved_assignee, eff_machine_id)? {
+                .Ok(pair) => pair,
+                .Err(msg) => fail ServerError.InvalidArg { detail: "invalid_args|$msg" },
+            }
+            match dt_br_create_subtask_tx(
+                db, tid, tnum, final_title, rev_agent, spec_json, br_max_rounds,
+                .Some(conv_id.clone()), target_proj_id, eff_machine_id, ws_dirs, ws_mode, m_agent, now_ms,
+            )? {
+                .Ok(_) => (),
+                .Err(msg) => fail ServerError.InvalidArg { detail: "invalid_args|$msg" },
+            }
+        }
         let act_data = "{\"status\":${std.json.encode<str>(final_status)},\"draftId\":${std.json.encode<str>(msg_id)}}"
         let _ = domain_tasks_log_activity(db, tid, .None, "created", "user", .None, .None, act_data, .None, now_ms)?
+        let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
+        let _ = dt_queue_initial_run_tx(db, tid, now_ms)?
 
         // Convert message row `task_draft` -> `task_card`
         let cw = std.json.Writer.with_capacity(256)
@@ -1035,6 +1080,10 @@ priv fn dt_handle_update(
         .Ok(v) => v,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
+    let initial_att = match host_json_opt_bool_checked(doc, "initialAttachments") {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
     let next_title = match title_opt {
         .Some(raw) => {
             let trimmed = raw.trim()
@@ -1054,6 +1103,32 @@ priv fn dt_handle_update(
         },
         .None => existing.status.clone(),
     }
+    // M-070 guards: Bug Review subtask & plan parent status cannot be manually moved (except cancel).
+    if status_opt.is_some() && next_status != existing.status && next_status != "cancelled" {
+        if (try dt_br_is_review_task(db, tid)) is .Ok(true) {
+            return .Err { message: "Bug Review subtask status is managed by the review gate.", problem_code: .Some("read_only") }
+        }
+        let child_cnt = match try host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task WHERE parent_id = ?1;", tid) {
+            .Ok(.Some(n)) => n,
+            _ => 0i64,
+        }
+        let rwc = match try host_sql_query_opt_i64_1(db, "SELECT runs_with_children FROM task WHERE id = ?1;", tid) {
+            .Ok(.Some(n)) => n,
+            _ => 0i64,
+        }
+        if child_cnt > 0i64 && rwc == 0i64 {
+            return .Err { message: "Plan parent status is derived from its subtasks.", problem_code: .Some("plan_task") }
+        }
+    }
+    if initial_att {
+        let cur_atts = match try host_sql_query_opt_text_1(db, "SELECT description_attachments FROM task WHERE id = ?1;", tid) {
+            .Ok(.Some(s)) => s,
+            _ => "[]",
+        }
+        if existing.status != "backlog" || cur_atts != "[]" || (desc_opt is .Some(d) && d != existing.description) {
+            return .Err { message: "initialAttachments requires an unmodified backlog task with no existing attachments", problem_code: .Some("conflict") }
+        }
+    }
     let next_archived: Option<i64> = if status_opt.is_some() && next_status != "done" && next_status != "cancelled" {
         .None
     } else {
@@ -1061,6 +1136,10 @@ priv fn dt_handle_update(
     }
     let raw_pinned = pinned_opt ?? existing.pinned
     let next_pinned = raw_pinned && domain_tasks_is_pinnable(next_status, next_archived)
+    // M-070 quiet transitions preserve `updated_at` when purely moving into later/done/cancelled.
+    let quiet_only = title_opt.is_none() && desc_opt.is_none() && att_ids_opt.is_none()
+        && status_opt.is_some() && (next_status == "later" || next_status == "done" || next_status == "cancelled")
+    let eff_updated_at = if quiet_only { existing.updated_at } else { now_ms }
 
     let next_desc = match desc_opt { .Some(d) => d.clone(), .None => existing.description.clone() }
     let update_inp = HostUpdateTaskInput {
@@ -1073,7 +1152,7 @@ priv fn dt_handle_update(
         pinned: next_pinned,
         archived_at: next_archived,
         model_override: match existing.model_override { .Some(v) => .Some(v.clone()), .None => .None },
-        at: now_ms,
+        at: eff_updated_at,
     }
 
     // PM 198: Atomic descendant cascade cancel with post-commit ACP reaping!
@@ -1170,49 +1249,73 @@ priv fn dt_handle_update(
         }
     }
 
-    let upd_res: Result<(str, Vec<(str, str)>), ServerError> = try db.with_transaction() {
+    let upd_res: Result<(str, Vec<(str, str)>, bool), ServerError> = try db.with_transaction() {
         let _ = host_db_update_task(db, update_inp)?
         if title_opt.is_some() && next_title != existing.title {
             let tdata = "{\"from\":${std.json.encode<str>(existing.title)},\"to\":${std.json.encode<str>(next_title)}}"
             let _ = domain_tasks_log_activity(db, tid, .None, "title", "user", .None, .None, tdata, .None, now_ms)?
         }
-        if desc_opt.is_some() {
+        if desc_opt.is_some() || att_ids_opt.is_some() {
             if att_ids_opt is .Some(att_ids) {
-                let aw = std.json.Writer.with_capacity(256)
-                aw.begin_array()
-                let astmt = db.prepare("SELECT id, name, content_type, size FROM attachment WHERE id = ?1 AND task_id = ?2 LIMIT 1;")?
-                defer astmt.finalize_quiet()
-                for ai in 0..att_ids.len() {
-                    astmt.reset()?
-                    astmt.bind_text(1, att_ids[ai])?
-                    astmt.bind_text(2, tid)?
-                    if astmt.step()? is .Row {
-                        aw.begin_object()
-                        aw.field_str("id", astmt.column_text(0)?)
-                        aw.field_str("name", astmt.column_text(1)?)
-                        aw.field_str("contentType", astmt.column_text(2)?)
-                        aw.field_i64("size", astmt.column_i64(3))
-                        aw.end_object()
+                // M-094: Delegate attachment claim/retention to `domain_attachments_keep_in_tx`!
+                let prev_ids: Vec<str> = []
+                if host_sql_query_opt_text_1(db, "SELECT description_attachments FROM task WHERE id = ?1;", tid)? is .Some(raw_prev) {
+                    let pb = host_str_bytes(if raw_prev.is_empty() { "[]" } else { raw_prev })
+                    let pc = std.json.Cursor.new(pb.view_of())
+                    if (try pc.next_doc()) is .Ok(.Some(parr_c)) && acp_json_kind_or_null(parr_c) == .Array {
+                        let parr = parr_c
+                        loop {
+                            let .Some(el) = acp_json_next_elem(mut parr) else { break }
+                            if acp_json_opt_str(el, "id") is .Some(pid) { prev_ids.push(pid) }
+                            continue
+                        }
                     }
                 }
-                aw.end_array()
-                let uatt = db.prepare("UPDATE task SET description_attachments = ?1, updated_at = ?2 WHERE id = ?3;")?
-                defer uatt.finalize_quiet()
-                uatt.bind_text(1, aw.finish())?
-                uatt.bind_i64(2, now_ms)?
-                uatt.bind_text(3, tid)?
-                let _ = uatt.step()?
+                match domain_attachments_keep_in_tx(db, "task", tid, att_ids, prev_ids) {
+                    .Ok(views) => {
+                        let aw = std.bytes.Bytes.with_capacity(128)
+                        aw.push_byte('[')
+                        for vi in 0..views.len() {
+                            if vi > 0u64 { aw.push_byte(',') }
+                            aw.push_str(domain_attachments_encode_view(views[vi]))
+                        }
+                        aw.push_byte(']')
+                        let uatt = db.prepare("UPDATE task SET description_attachments = ?1, updated_at = ?2 WHERE id = ?3;")?
+                        defer uatt.finalize_quiet()
+                        uatt.bind_text(1, aw.into_str_lossy())?
+                        uatt.bind_i64(2, now_ms)?
+                        uatt.bind_text(3, tid)?
+                        let _ = uatt.step()?
+                    },
+                    .Err((msg, code)) => fail ServerError.InvalidArg { detail: "$code|$msg" },
+                }
             }
-            let _ = domain_tasks_log_activity(db, tid, .None, "description", "user", .None, .None, "{}", .None, now_ms)?
+            if desc_opt.is_some() {
+                let _ = domain_tasks_log_activity(db, tid, .None, "description", "user", .None, .None, "{}", .None, now_ms)?
+            }
         }
         let extra_changed: Vec<(str, str)> = []
+        let moved_to_done = false
         if status_opt.is_some() && next_status != existing.status {
             let sdata = "{\"from\":${std.json.encode<str>(existing.status)},\"to\":${std.json.encode<str>(next_status)}}"
             let _ = domain_tasks_log_activity(db, tid, .None, "status", "user", .None, .None, sdata, .None, now_ms)?
             if next_status == "done" {
+                moved_to_done = true
+                let sr = db.prepare(
+                    "UPDATE task_run SET status = 'interrupted', error = COALESCE(error, 'Task marked done'),
+                     finished_at = COALESCE(finished_at, ?1), last_event_at = ?1, reported = 1
+                     WHERE task_id = ?2 AND status IN ('queued', 'starting', 'running');",
+                )?
+                defer sr.finalize_quiet()
+                sr.bind_i64(1, now_ms)?
+                sr.bind_text(2, tid)?
+                let _ = sr.step()?
                 dt_cancel_pending_questions_tx(db, tid, now_ms)?
                 dt_archive_inbox_for_task_tx(db, tid)?
                 let _ = dt_apply_bug_review_event_tx(db, tid, .ParentAccepted, now_ms)?
+                let _ = dt_orch_deliver_completion_tx(db, tid, now_ms)?
+            } else if !task_status_workable(existing.status) && task_status_workable(next_status) {
+                let _ = dt_queue_initial_run_tx(db, tid, now_ms)?
             }
             let extra_ids = domain_tasks_propagate_parents_tx(db, now_ms)?
             for ei in 0..extra_ids.len() {
@@ -1222,20 +1325,36 @@ priv fn dt_handle_update(
                 }
             }
         }
-        (domain_tasks_encode_detail(db, tid)? ?? "{}", move extra_changed)
+        (domain_tasks_encode_detail(db, tid)? ?? "{}", move extra_changed, moved_to_done)
     }
     match upd_res {
-        .Ok((detail, extra_changed)) => {
+        .Ok((detail, extra_changed, moved_to_done)) => {
             let evs: Vec<HostWireOutboundEvent> = [
                 HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
                 HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
             ]
+            if moved_to_done {
+                let _ = dt_stop_task_swarm_post_commit(db, mut rt, tid, true, "task_done", now_ms, mut evs)
+                let _ = host_api_reap_sessions_for_task(mut rt, tid, "done")
+            }
             for ei in 0..extra_changed.len() {
                 let (eid, ed) = extra_changed[ei]
                 evs.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: ed.clone(), at_ms: now_ms })
                 evs.push(HostWireOutboundEvent { target: "tasks.$eid", name: "task:updated", data_json: ed.clone(), at_ms: now_ms })
             }
             .Ok { result_json: "{\"task\":$detail}", events: move evs }
+        },
+        .Err(ServerError.InvalidArg { detail }) => {
+            let sep: Option<u64> = for i in 0..detail.len() {
+                if detail.byte(i) == '|' { break .Some(i) }
+            } else { .None }
+            match sep {
+                .Some(pos) => .Err {
+                    message: host_str_slice(detail, pos + 1, detail.len()),
+                    problem_code: .Some(host_str_slice(detail, 0, pos)),
+                },
+                .None => .Err { message: detail, problem_code: .Some("invalid_args") },
+            }
         },
         .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
     }
@@ -1271,11 +1390,33 @@ priv fn dt_handle_delete(
     }
     match try dt_check_open_runs_for_task(db, tid, rt.subs.cleanup_lock.is_taking(tid)) {
         .Ok(.Some("remote_running")) => return .Err { message: "task '$tid' has a remote running execution; wait or stop it first", problem_code: .Some("task_busy") },
-        .Ok(.Some(_)) => return .Err { message: "task '$tid' has an open task run; stop or cancel it first", problem_code: .Some("task_busy") },
-        .Ok(.None) => (),
+        .Ok(.Some("local_running")) | .Ok(.Some("hold_busy")) => return .Err { message: "task '$tid' has an active task run; stop or cancel it first", problem_code: .Some("task_busy") },
+        .Ok(_) => (),
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let del_res: Result<bool, ServerError> = try db.with_transaction() {
+        if host_db_get_task(db, tid)? is .Some(trow) {
+            let ref_json = "{\"taskId\":${std.json.encode<str>(trow.id)},\"number\":${trow.number},\"title\":${std.json.encode<str>(trow.title)}}"
+            let ch_s = db.prepare("SELECT id FROM task WHERE parent_id = ?1;")?
+            defer ch_s.finalize_quiet()
+            ch_s.bind_text(1, tid)?
+            let child_ids: Vec<str> = []
+            while ch_s.step()? is .Row { child_ids.push(ch_s.column_text(0)?) }
+            for ci in 0..child_ids.len() {
+                let _ = domain_tasks_log_activity(db, child_ids[ci], .None, "parent", "system", .None, .None, "{\"from\":$ref_json,\"to\":null,\"deleted\":true}", .None, now_ms)?
+            }
+            if trow.parent_id is .Some(pid) {
+                let _ = domain_tasks_log_activity(db, pid, .None, "subtask", "system", .None, .None, "{\"action\":\"deleted\",\"taskId\":${std.json.encode<str>(trow.id)},\"number\":${trow.number},\"title\":${std.json.encode<str>(trow.title)}}", .None, now_ms)?
+            }
+            let dep_s = db.prepare("SELECT task_id FROM task_dependency WHERE depends_on_id = ?1;")?
+            defer dep_s.finalize_quiet()
+            dep_s.bind_text(1, tid)?
+            let dep_tids: Vec<str> = []
+            while dep_s.step()? is .Row { dep_tids.push(dep_s.column_text(0)?) }
+            for di in 0..dep_tids.len() {
+                let _ = domain_tasks_log_activity(db, dep_tids[di], .None, "dependency", "system", .None, .None, "{\"action\":\"deleted\",\"taskId\":${std.json.encode<str>(trow.id)},\"number\":${trow.number},\"title\":${std.json.encode<str>(trow.title)}}", .None, now_ms)?
+            }
+        }
         dt_archive_inbox_for_task_tx(db, tid)?
         let ok = host_db_delete_task(db, tid)?
         if ok {
@@ -1288,12 +1429,13 @@ priv fn dt_handle_delete(
         .Ok(false) => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let _ = host_api_reap_sessions_for_task(mut rt, tid, "task_deleted")
     let json = "{\"taskId\":${std.json.encode<str>(tid)}}"
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "tasks", name: "task:deleted", data_json: json.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "tasks.$tid", name: "task:deleted", data_json: json.clone(), at_ms: now_ms },
     ]
+    let _ = dt_stop_task_swarm_post_commit(db, mut rt, tid, true, "task_deleted", now_ms, mut evs)
+    let _ = host_api_reap_sessions_for_task(mut rt, tid, "task_deleted")
     .Ok { result_json: json, events: move evs }
 }
 
@@ -1334,6 +1476,26 @@ priv fn dt_handle_add_dependency(
         .Ok(.Some(id)) => id,
         .Ok(.None) => return .Err { message: "dependency task '$dep_raw' not found", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    // M-071: Reject adding a new dependency targeting an already-cancelled task.
+    let dep_is_cancelled = match try host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1 LIMIT 1;", dep_id) {
+        .Ok(.Some(s)) if s == "cancelled" => true,
+        _ => false,
+    }
+    if dep_is_cancelled {
+        let already: bool = match try {
+            let cs = db.prepare("SELECT 1 FROM task_dependency WHERE task_id = ?1 AND depends_on_id = ?2 LIMIT 1;")?
+            defer cs.finalize_quiet()
+            cs.bind_text(1, tid)?
+            cs.bind_text(2, dep_id)?
+            cs.step()? is .Row
+        } {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+        if !already {
+            return .Err { message: "cannot add a dependency on a cancelled task", problem_code: .Some("invalid_dependency") }
+        }
     }
 
     match try host_db_add_task_dependency_checked(db, tid, dep_id, require_done, now_ms) {
@@ -1460,11 +1622,22 @@ priv fn dt_handle_set_parent(
         let .Some(task_row) = host_db_get_task(db, tid)? else {
             return .Err(("not_found", "task '$tid' not found"))
         }
+        if dt_br_is_review_task(db, tid)? {
+            return .Err(("invalid_parent", "Cannot reparent a Bug Review subtask."))
+        }
         let next_parent_id: Option<str> = match parent_arg {
             .None => .None,
             .Some(raw) if raw.trim().is_empty() => .None,
             .Some(raw) => match domain_tasks_find_id(db, raw)? {
-                .Some(pid) => .Some(pid),
+                .Some(pid) => {
+                    if dt_br_is_review_task(db, pid)? {
+                        return .Err(("invalid_parent", "Cannot move a task under a Bug Review subtask."))
+                    }
+                    if host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", pid)? == .Some("swarm") {
+                        return .Err(("swarm_no_subtasks", "Swarm tasks manage parallel work via Swarm workers and cannot have subtasks."))
+                    }
+                    .Some(pid)
+                },
                 .None => return .Err(("not_found", "parent task '$raw' not found")),
             },
         }

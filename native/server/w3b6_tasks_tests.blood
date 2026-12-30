@@ -1,0 +1,1156 @@
+namespace yuki_server
+
+// ============================================================================
+// Mega-Wave Track 7 (`w3b-6-tasks`) Revert-Fails Unit Tests
+// Covers M-065, M-067, M-068, M-069, M-070, M-071, M-094 in isolated TempDirs.
+// ZERO touches to `~/.yuki`!
+// ============================================================================
+
+priv fn w3b6_init_git_repo(dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let r1 = ws_git_run(dir, ["init", "-b", "main"], 15_000)?
+    assert r1.ok
+    let r2 = ws_git_run(dir, ["config", "user.email", "test@yuki.local"], 15_000)?
+    assert r2.ok
+    let r3 = ws_git_run(dir, ["config", "user.name", "Yuki Test"], 15_000)?
+    assert r3.ok
+    let fpath = std.path.join(dir, "a.txt")
+    let _ = try std.sys.Fs.write(fpath, std.bytes.of_str("initial-content\n"))
+    let r4 = ws_git_run(dir, ["add", "-A"], 15_000)?
+    assert r4.ok
+    let r5 = ws_git_run(dir, ["commit", "-m", "init"], 15_000)?
+    assert r5.ok
+}
+
+priv fn w3b6_extract_first_task_id(result_json: str) -> str {
+    let bytes = host_str_bytes(result_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return "" }
+    if acp_json_opt_field(doc, "tasks") is .Some(arr_c) {
+        let arr = arr_c
+        if acp_json_next_elem(mut arr) is .Some(el) {
+            return acp_json_opt_str(el, "id") ?? ""
+        }
+    }
+    if acp_json_opt_field(doc, "task") is .Some(tc) {
+        return acp_json_opt_str(tc, "id") ?? ""
+    }
+    ""
+}
+
+// ============================================================================
+// M-065: Auto-Queue & Terminal Run Status Transitions
+// ============================================================================
+
+test "W3B6 M-065 auto-queue on create/update/createSubtask and terminal run status semantics" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-m065")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let _ = try std.sys.Fs.make_dir_all(repo_dir)
+        w3b6_init_git_repo(repo_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d1', 'm1', '${repo_dir}', 1, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);",
+        )?
+
+        // 1. tasks.create with status='todo' auto-queues an initial run!
+        let r_todo = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"todo\",\"tasks\":[{\"title\":\"Task A\",\"assignee\":\"a1\"}]}",
+            caller, 2000i64,
+        )
+        let tid_a = match r_todo {
+            .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json),
+            _ => "",
+        }
+        assert !tid_a.is_empty()
+        let runs_a = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_run WHERE task_id = ?1 AND status = 'queued';", tid_a)? ?? 0i64
+        assert runs_a == 1i64
+        let run_a_id = host_sql_query_opt_text_1(db, "SELECT id FROM task_run WHERE task_id = ?1 LIMIT 1;", tid_a)? ?? ""
+        assert !run_a_id.is_empty()
+
+        // 2. tasks.create with status='backlog' does NOT queue a run.
+        let r_back = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"backlog\",\"tasks\":[{\"title\":\"Task B\",\"assignee\":\"a1\"}]}",
+            caller, 2100i64,
+        )
+        let tid_b = match r_back {
+            .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json),
+            _ => "",
+        }
+        assert !tid_b.is_empty()
+        let runs_b0 = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_run WHERE task_id = ?1;", tid_b)? ?? 0i64
+        assert runs_b0 == 0i64
+
+        // 3. tasks.update moving backlog -> todo auto-queues a run!
+        let r_up = domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":${std.json.encode<str>(tid_b)},\"status\":\"todo\"}",
+            caller, 2200i64,
+        )
+        assert r_up is .Some(.Ok { .. })
+        let runs_b1 = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_run WHERE task_id = ?1 AND status = 'queued';", tid_b)? ?? 0i64
+        assert runs_b1 == 1i64
+
+        // 4. Create downstream task C depending on A (requireDone=false -> unblocked on in_review).
+        let r_c = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"todo\",\"tasks\":[{\"title\":\"Task C\",\"assignee\":\"a1\",\"dependsOn\":[{\"task\":${std.json.encode<str>(tid_a)},\"requireDone\":false}]}]}",
+            caller, 2300i64,
+        )
+        let tid_c = match r_c {
+            .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json),
+            _ => "",
+        }
+        assert !tid_c.is_empty()
+        // Clear any initial queued run on C to verify downstream sync re-queues when A finishes!
+        host_sql_exec_1_text(db, "DELETE FROM task_run WHERE task_id = ?1;", tid_c)?
+
+        // 5. dt_finish_task_run_tx on 'failed' MUST ONLY update task_run.status — NEVER cancel task!
+        let fail_out = db.with_transaction() {
+            dt_finish_task_run_tx(db, tid_a, run_a_id, "failed", .Some("HTTP 429 rate limit exceeded"), .None, .None, 2400i64)?
+        }?
+        assert fail_out.run_status == "failed"
+        assert fail_out.next_task_status == "todo"
+        let st_a_after_fail = host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", tid_a)? ?? ""
+        assert st_a_after_fail == "todo"
+        let ec = host_sql_query_opt_text_1(db, "SELECT error_code FROM task_run WHERE id = ?1;", run_a_id)? ?? ""
+        let rty = host_sql_query_opt_i64_1(db, "SELECT retryable FROM task_run WHERE id = ?1;", run_a_id)? ?? 0i64
+        assert ec == "rate_limited"
+        assert rty == 1i64
+
+        // 6. Queue a second run on A and complete it -> transitions A to 'in_review' and wakes/queues downstream C!
+        let run_a2 = db.with_transaction() {
+            dt_queue_initial_run_tx(db, tid_a, 2500i64)?
+        }? ?? ""
+        assert !run_a2.is_empty()
+        let ok_out = db.with_transaction() {
+            dt_finish_task_run_tx(db, tid_a, run_a2, "completed", .None, .Some("All done"), .Some("in_review"), 2600i64)?
+        }?
+        assert ok_out.run_status == "completed"
+        assert ok_out.next_task_status == "in_review"
+        let st_a_done = host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", tid_a)? ?? ""
+        assert st_a_done == "in_review"
+        let runs_c_after = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_run WHERE task_id = ?1 AND status = 'queued';", tid_c)? ?? 0i64
+        assert runs_c_after == 1i64
+
+        // 7. tasks.createSubtask auto-queues the subtask run!
+        let exec_conv_a = dt_execution_conversation_id(db, tid_a)? ?? ""
+        assert !exec_conv_a.is_empty()
+        let r_sub = domain_tasks_dispatch(
+            db, mut rt, "tasks", "createSubtask",
+            "{\"conversationId\":${std.json.encode<str>(exec_conv_a)},\"description\":\"Sub 1\",\"expectedAgentId\":\"a1\",\"clientMutationId\":\"w3b6-sub-1\"}",
+            caller, 2700i64,
+        )
+        let tid_sub = match r_sub {
+            .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json),
+            _ => "",
+        }
+        assert !tid_sub.is_empty()
+        let sub_runs = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_run WHERE task_id = ?1 AND status = 'queued';", tid_sub)? ?? 0i64
+        assert sub_runs == 1i64
+    }
+}
+
+// ============================================================================
+// M-067: Bug Review Loop, Tamper-Revert Guard, Timeout & Startup Recovery
+// ============================================================================
+
+test "W3B6 M-067 bug review companion subtask, tamper revert guard, verdict loop, timeout, recovery" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-m067")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let _ = try std.sys.Fs.make_dir_all(repo_dir)
+        w3b6_init_git_repo(repo_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('a-exec', 'Exec', 'claude', 'claude-sonnet', 'm1', 100, 100),
+                      ('a-rev', 'Reviewer', 'codex', 'gpt-5', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d1', 'm1', '${repo_dir}', 1, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);",
+        )?
+
+        // 1. Create task with bugReview enabled -> companion Bug Review #N subtask + runs_with_children = 1 + heterogeneous reviewer!
+        let r_cr = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"todo\",\"tasks\":[{\"title\":\"Feature X\",\"assignee\":\"a-exec\",\"bugReview\":{\"enabled\":true,\"maxRounds\":2}}]}",
+            caller, 3000i64,
+        )
+        let tid = match r_cr {
+            .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json),
+            _ => "",
+        }
+        assert !tid.is_empty()
+        assert dt_task_runs_with_children(db, tid)?
+        let rev_tid = dt_br_review_task_of(db, tid)? ?? ""
+        assert !rev_tid.is_empty()
+        assert dt_br_is_review_task(db, rev_tid)?
+        let rev_assignee = host_sql_query_opt_text_1(db, "SELECT assignee_agent FROM task WHERE id = ?1;", rev_tid)? ?? ""
+        assert rev_assignee == "a-rev"
+        // Point task_workspace.path to our real TempDir git repo for snapshot/tamper guard testing!
+        let uws = db.prepare("UPDATE task_workspace SET path = ?1 WHERE task_id = ?2;")?
+        defer uws.finalize_quiet()
+        uws.bind_text(1, repo_dir)?
+        uws.bind_text(2, tid)?
+        let _ = uws.step()?
+
+        // 2. Completing executor run begins Bug Review (phase='reviewing', companion subtask in_progress, bug_review run queued).
+        let run1 = host_sql_query_opt_text_1(db, "SELECT id FROM task_run WHERE task_id = ?1 LIMIT 1;", tid)? ?? ""
+        let fin_out = db.with_transaction() {
+            dt_finish_task_run_tx(db, tid, run1, "completed", .None, .Some("Implemented Feature X"), .Some("in_review"), 3100i64)?
+        }?
+        assert fin_out.bug_review_started
+        let br_phase1 = host_sql_query_opt_text_1(db, "SELECT phase FROM task_bug_review WHERE task_id = ?1;", tid)? ?? ""
+        assert br_phase1 == "reviewing"
+        let rev_st1 = host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", rev_tid)? ?? ""
+        assert rev_st1 == "in_progress"
+        let br_runs = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_run WHERE task_id = ?1 AND role = 'bug_review' AND status = 'queued';", rev_tid)? ?? 0i64
+        assert br_runs == 1i64
+
+        // 3. Prepare review captures real temp-index snapshot WITHOUT mutating repo.
+        let prep_res = dt_br_prepare_review_tx(db, tid, 3200i64)?
+        assert prep_res is .Ok(_)
+        let snap_opt = host_sql_query_opt_text_1(db, "SELECT snapshot_json FROM task_bug_review WHERE task_id = ?1;", tid)?
+        assert snap_opt.is_some()
+
+        // 4. Simulate Bug Reviewer tampering with workspace: modify a.txt + create evil.txt!
+        let a_path = std.path.join(repo_dir, "a.txt")
+        let evil_path = std.path.join(repo_dir, "evil.txt")
+        let _ = try std.sys.Fs.write(a_path, std.bytes.of_str("TAMPERED-BY-REVIEWER\n"))
+        let _ = try std.sys.Fs.write(evil_path, std.bytes.of_str("untracked-evil\n"))
+
+        // 5. Verify-and-restore detects mutation, reverts a.txt, removes evil.txt, logs bug_review_write_reverted!
+        let reverted = match dt_br_verify_and_restore(db, tid, 3300i64)? {
+            .Ok(b) => b,
+            .Err(_) => { assert false; false },
+        }
+        assert reverted
+        let a_restored = match try std.sys.Fs.read(a_path) {
+            .Ok(b) => std.bytes.Bytes.from_vec(b).into_str_lossy(),
+            .Err(_) => "",
+        }
+        assert a_restored == "initial-content\n"
+        let evil_exists = match try std.sys.Fs.exists(evil_path) { .Ok(b) => b, .Err(_) => true }
+        assert !evil_exists
+        let rev_acts = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_activity WHERE task_id = ?1 AND kind = 'comment' AND json_extract(data, '$.code') = 'bug_review_write_reverted';", tid)? ?? 0i64
+        assert rev_acts == 1i64
+
+        // 6. submit_bug_review rejects nit-only needs_fix, accepts major finding -> waiting_fix + repair-delta run queued!
+        let bad_verdict = db.with_transaction() {
+            dt_br_submit_verdict_tx(db, tid, "{\"verdict\":\"needs_fix\",\"summary\":\"style\",\"findings\":[{\"severity\":\"nit\",\"title\":\"Spacing\",\"detail\":\"extra space\"}]}", 3400i64)?
+        }?
+        assert bad_verdict is .Err(_)
+
+        let fix_verdict = db.with_transaction() {
+            dt_br_submit_verdict_tx(db, tid, "{\"verdict\":\"needs_fix\",\"summary\":\"Null deref\",\"findings\":[{\"severity\":\"major\",\"title\":\"Null check missing\",\"evidence\":\"Guards null in parser\",\"file\":\"a.txt\",\"line\":1}]}", 3450i64)?
+        }?
+        assert fix_verdict is .Ok(_)
+        let settle1 = db.with_transaction() { dt_br_settle_tx(db, tid, .None, 3460i64)? }?
+        let fix_run_id = match settle1 {
+            .Some(s) => s.queued_fix_run_id ?? "",
+            .None => "",
+        }
+        assert !fix_run_id.is_empty()
+        let br_phase2 = host_sql_query_opt_text_1(db, "SELECT phase FROM task_bug_review WHERE task_id = ?1;", tid)? ?? ""
+        assert br_phase2 == "waiting_fix"
+
+        // 7. Round 2 clean verdict -> passed, companion subtask done, parent moves to in_review!
+        let _ = db.with_transaction() {
+            dt_finish_task_run_tx(db, tid, fix_run_id, "completed", .None, .Some("Fixed null check"), .Some("in_review"), 3500i64)?
+        }?
+        let clean_verdict = db.with_transaction() {
+            dt_br_submit_verdict_tx(db, tid, "{\"verdict\":\"clean\",\"summary\":\"Verified fix\",\"findings\":[]}", 3600i64)?
+        }?
+        assert clean_verdict is .Ok(_)
+        let settle2 = db.with_transaction() { dt_br_settle_tx(db, tid, .None, 3610i64)? }?
+        assert settle2.is_some()
+        let br_phase3 = host_sql_query_opt_text_1(db, "SELECT phase FROM task_bug_review WHERE task_id = ?1;", tid)? ?? ""
+        assert br_phase3 == "passed"
+        let parent_st = host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", tid)? ?? ""
+        let rev_st_done = host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", rev_tid)? ?? ""
+        assert parent_st == "in_review"
+        assert rev_st_done == "done"
+
+        // 8. 10-minute timeout escalation & startup guard recovery!
+        let r_cr2 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"todo\",\"tasks\":[{\"title\":\"Timeout Task\",\"assignee\":\"a-exec\",\"bugReview\":{\"enabled\":true,\"maxRounds\":1}}]}",
+            caller, 4000i64,
+        )
+        let tid2 = match r_cr2 {
+            .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json),
+            _ => "",
+        }
+        let uws2 = db.prepare("UPDATE task_workspace SET path = ?1 WHERE task_id = ?2;")?
+        defer uws2.finalize_quiet()
+        uws2.bind_text(1, repo_dir)?
+        uws2.bind_text(2, tid2)?
+        let _ = uws2.step()?
+        let br2_opt = db.with_transaction() { dt_br_begin_tx(db, tid2, "done", 4100i64)? }?
+        let br2_run_id = match br2_opt {
+            .Some((rid, _, _)) => rid,
+            .None => "",
+        }
+        assert !br2_run_id.is_empty()
+        host_sql_exec_1_text(db, "UPDATE task_run SET status = 'running', started_at = 4100 WHERE id = ?1;", br2_run_id)?
+        assert !dt_br_check_timeout_tx(db, tid2, 4100i64 + 60_000i64)?
+        assert dt_br_check_timeout_tx(db, tid2, 4100i64 + TASK_BUG_REVIEW_TIMEOUT_MS + 1i64)?
+        let ph_to = host_sql_query_opt_text_1(db, "SELECT phase FROM task_bug_review WHERE task_id = ?1;", tid2)? ?? ""
+        assert ph_to == "escalated"
+
+        // Startup recover_guards restores active snapshot after restart.
+        let r_cr3 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"todo\",\"tasks\":[{\"title\":\"Crash Task\",\"assignee\":\"a-exec\",\"bugReview\":{\"enabled\":true}}]}",
+            caller, 5000i64,
+        )
+        let tid3 = match r_cr3 {
+            .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json),
+            _ => "",
+        }
+        let uws3 = db.prepare("UPDATE task_workspace SET path = ?1 WHERE task_id = ?2;")?
+        defer uws3.finalize_quiet()
+        uws3.bind_text(1, repo_dir)?
+        uws3.bind_text(2, tid3)?
+        let _ = uws3.step()?
+        let _ = db.with_transaction() { dt_br_begin_tx(db, tid3, "ready", 5100i64)? }?
+        let _ = dt_br_prepare_review_tx(db, tid3, 5200i64)?
+        let _ = try std.sys.Fs.write(a_path, std.bytes.of_str("CRASH-TAMPER\n"))
+        let recovered = dt_br_recover_guards(db, 5300i64)?
+        assert recovered.len() == 1u64
+        assert recovered[0] == tid3
+        let a_after_rec = match try std.sys.Fs.read(a_path) {
+            .Ok(b) => std.bytes.Bytes.from_vec(b).into_str_lossy(),
+            .Err(_) => "",
+        }
+        assert a_after_rec == "initial-content\n"
+    }
+}
+
+// ============================================================================
+// M-068: tasks.list, Inherited Deps (`via`), confirmDraft, workspaceFor, Create Guards
+// ============================================================================
+
+test "W3B6 M-068 tasks.list, inherited deps via, full confirmDraft, workspaceFor all-dirs-git, create guards" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-m068")?
+        defer tmp.close_quiet()
+        let git_dir = std.path.join(tmp.path(), "git-repo")
+        let plain_dir = std.path.join(tmp.path(), "plain-dir")
+        let _ = try std.sys.Fs.make_dir_all(git_dir)
+        let _ = try std.sys.Fs.make_dir_all(plain_dir)
+        w3b6_init_git_repo(git_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at)
+               VALUES ('m1', 'primary', 'local', 'online', 100),
+                      ('m2', 'ssh', 'remote-box', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alpha', 'claude', 'm1', 100, 100),
+                      ('a2', 'RemoteAgent', 'claude', 'm2', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100),
+                      ('p2', 'm1', 'Proj2', 'project', 100, 100);
+             INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at)
+               VALUES ('pgit', 'git', NULL, 'GitProj', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d-git', 'm1', '${git_dir}', 1, 100, 100),
+                      ('d-plain', 'm1', '${plain_dir}', 0, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position)
+               VALUES ('p1', 'd-git', 0), ('p2', 'd-git', 0), ('p2', 'd-plain', 1);
+             INSERT INTO project_repo (id, project_id, position, name, remote_url, canonical_key, created_at, updated_at)
+               VALUES ('pr1', 'pgit', 0, 'repo', 'https://example.com/repo.git', 'example.com/repo', 100, 100);
+             INSERT INTO project_repo_checkout (project_id, repo_id, machine_id, directory_id, created_at, updated_at)
+               VALUES ('pgit', 'pr1', 'm1', 'd-git', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, created_at, updated_at)
+               VALUES ('c1', 'p1', 'group', 'Chat1', 'a1', 100, 100);",
+        )?
+
+        // 1. workspaceFor: p1 (single real git dir) -> worktree; p2 (git + non-git) -> local; pgit (project_repo_checkout) -> worktree!
+        let wf1 = domain_tasks_dispatch(db, mut rt, "tasks", "workspaceFor", "{\"projectId\":\"p1\"}", caller, 1100i64)
+        assert match wf1 { .Some(.Ok { result_json, .. }) => result_json.contains("\"worktree\""), _ => false }
+        let wf2 = domain_tasks_dispatch(db, mut rt, "tasks", "workspaceFor", "{\"projectId\":\"p2\"}", caller, 1100i64)
+        assert match wf2 { .Some(.Ok { result_json, .. }) => result_json.contains("\"local\""), _ => false }
+        let wf3 = domain_tasks_dispatch(db, mut rt, "tasks", "workspaceFor", "{\"projectId\":\"pgit\"}", caller, 1100i64)
+        assert match wf3 { .Some(.Ok { result_json, .. }) => result_json.contains("\"worktree\""), _ => false }
+
+        // 2. tasks.create guards: reject startingStatus='in_progress' and agent_other_machine; allow 40-digit SHA as commit.
+        let bad_st = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"in_progress\",\"tasks\":[{\"title\":\"Bad\",\"assignee\":\"a1\"}]}",
+            caller, 1200i64,
+        )
+        assert bad_st is .Some(.Err { .. })
+        let bad_mach = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"machineId\":\"m1\",\"tasks\":[{\"title\":\"WrongMach\",\"assignee\":\"a2\"}]}",
+            caller, 1200i64,
+        )
+        assert match bad_mach { .Some(.Err { problem_code, .. }) => problem_code == .Some("agent_other_machine"), _ => false }
+        assert dt_parse_base_task_number("#42") == .Some(42i64)
+        assert dt_parse_base_task_number("1234567890123456789012345678901234567890").is_none()
+
+        // 3. Inherited deps with `via`: #1 blocker, #2 parent depends on #1, #3 child under #2 inherits dep on #1 via #2!
+        let r_tree = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"status\":\"todo\",\"tasks\":[
+                {\"title\":\"Blocker\",\"assignee\":\"a1\"},
+                {\"title\":\"Parent\",\"assignee\":\"a1\",\"after\":[0]},
+                {\"title\":\"Child\",\"assignee\":\"a1\",\"under\":1}
+            ]}",
+            caller, 1300i64,
+        )
+        let (tid1, tid2, tid3) = match r_tree {
+            .Some(.Ok { result_json, .. }) => {
+                let b = host_str_bytes(result_json)
+                let c = std.json.Cursor.new(b.view_of())
+                let .Ok(.Some(d)) = try c.next_doc() else { assert false; ("", "", "") }
+                let .Some(ac) = acp_json_opt_field(d, "tasks") else { assert false; ("", "", "") }
+                let arr = ac
+                let i0 = acp_json_opt_str(acp_json_next_elem(mut arr) ?? d, "id") ?? ""
+                let i1 = acp_json_opt_str(acp_json_next_elem(mut arr) ?? d, "id") ?? ""
+                let i2 = acp_json_opt_str(acp_json_next_elem(mut arr) ?? d, "id") ?? ""
+                (i0, i1, i2)
+            },
+            _ => { assert false; ("", "", "") },
+        }
+        let parent_num = host_sql_query_opt_i64_1(db, "SELECT number FROM task WHERE id = ?1;", tid2)? ?? 0i64
+        let gate_c = dt_task_gate_inherited(db, tid3)?
+        assert gate_c.code == TASK_GATE_WAITING
+        assert gate_c.waiting_on.len() == 1u64
+        assert gate_c.waiting_on[0].task_id == tid1
+        assert gate_c.waiting_on[0].via == .Some(parent_num)
+        let detail_c = domain_tasks_encode_detail(db, tid3)? ?? ""
+        assert detail_c.contains("\"via\":$parent_num")
+
+        // 4. tasks.list: projectId filter + archived exclude/include/only + invalid archived rejection!
+        let r_p2 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p2\",\"status\":\"backlog\",\"tasks\":[{\"title\":\"OtherProj\",\"assignee\":\"a1\"}]}",
+            caller, 1400i64,
+        )
+        let tid_p2 = match r_p2 { .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json), _ => "" }
+        // Archive tid_p2 (move to done first)
+        let _ = domain_tasks_dispatch(db, mut rt, "tasks", "update", "{\"taskId\":${std.json.encode<str>(tid_p2)},\"status\":\"done\"}", caller, 1450i64)
+        let _ = domain_tasks_dispatch(db, mut rt, "tasks", "archive", "{\"taskId\":${std.json.encode<str>(tid_p2)}}", caller, 1500i64)
+
+        let l_excl = domain_tasks_dispatch(db, mut rt, "tasks", "list", "{\"projectId\":\"p2\",\"archived\":\"exclude\"}", caller, 1550i64)
+        assert match l_excl { .Some(.Ok { result_json, .. }) => result_json == "{\"tasks\":[]}", _ => false }
+        let l_only = domain_tasks_dispatch(db, mut rt, "tasks", "list", "{\"projectId\":\"p2\",\"archived\":\"only\"}", caller, 1550i64)
+        assert match l_only { .Some(.Ok { result_json, .. }) => result_json.contains("OtherProj"), _ => false }
+        let l_incl = domain_tasks_dispatch(db, mut rt, "tasks", "list", "{\"archived\":\"include\"}", caller, 1550i64)
+        assert match l_incl { .Some(.Ok { result_json, .. }) => result_json.contains("OtherProj") && result_json.contains("Child") && result_json.contains("\"via\":$parent_num"), _ => false }
+        let l_bad = domain_tasks_dispatch(db, mut rt, "tasks", "list", "{\"archived\":\"bogus\"}", caller, 1550i64)
+        assert l_bad is .Some(.Err { .. })
+
+        // 5. tasks.confirmDraft preserves ALL fields (base, dependsOn, branchSlug, modelOverride, dispatch, bugReview) + creates workspace & queues run!
+        let draft_data = "{\"kind\":\"task_draft\",\"title\":\"Drafted Work\",\"description\":\"Spec\",\"status\":\"todo\",\"assignee\":\"a1\",\"projectId\":\"p1\",\"base\":\"main\",\"branchSlug\":\"my-feat\",\"modelOverride\":\"claude-opus\",\"dispatch\":{\"tier\":\"complex\",\"runtime\":\"claude\"},\"dependsOn\":[{\"taskId\":${std.json.encode<str>(tid1)},\"requireDone\":true}],\"bugReview\":{\"enabled\":true,\"maxRounds\":2}}"
+        let ins_d = db.prepare(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                                  status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+             VALUES ('m-draft-1', 'c1', 1, 'task_draft', 'agent', 'a1', 'Draft', '', 'done', 1, '[]', 'm-draft-1', NULL, ?1, 1600, 1600);",
+        )?
+        defer ins_d.finalize_quiet()
+        ins_d.bind_text(1, draft_data)?
+        let _ = ins_d.step()?
+
+        // Reject unknown agent override on confirmDraft
+        let bad_cd = domain_tasks_dispatch(
+            db, mut rt, "tasks", "confirmDraft",
+            "{\"conversationId\":\"c1\",\"messageId\":\"m-draft-1\",\"edits\":{\"assignee\":\"nonexistent-agent\"}}",
+            caller, 1650i64,
+        )
+        assert bad_cd is .Some(.Err { .. })
+
+        let ok_cd = domain_tasks_dispatch(
+            db, mut rt, "tasks", "confirmDraft",
+            "{\"conversationId\":\"c1\",\"messageId\":\"m-draft-1\"}",
+            caller, 1700i64,
+        )
+        let tid_cd = match ok_cd {
+            .Some(.Ok { result_json, .. }) => w3b6_extract_first_task_id(result_json),
+            .Some(.Err { message, .. }) => { assert message == "EXPECTED_OK_CONFIRM_DRAFT"; "" },
+            .None => "",
+        }
+        assert !tid_cd.is_empty()
+        assert (host_sql_query_opt_text_1(db, "SELECT branch_slug FROM task WHERE id = ?1;", tid_cd)? ?? "") == "my-feat"
+        assert (host_sql_query_opt_text_1(db, "SELECT base_branch FROM task WHERE id = ?1;", tid_cd)? ?? "") == "main"
+        assert (host_sql_query_opt_text_1(db, "SELECT model_override FROM task WHERE id = ?1;", tid_cd)? ?? "") == "claude-opus"
+        assert (host_sql_query_opt_text_1(db, "SELECT dispatch FROM task WHERE id = ?1;", tid_cd)? ?? "").contains("\"complex\"")
+        let dep_cnt = {
+            let ds = db.prepare("SELECT COUNT(*) FROM task_dependency WHERE task_id = ?1 AND depends_on_id = ?2 AND require_done = 1;")?
+            defer ds.finalize_quiet()
+            ds.bind_text(1, tid_cd)?
+            ds.bind_text(2, tid1)?
+            if ds.step()? is .Row { ds.column_i64(0) } else { 0i64 }
+        }
+        assert dep_cnt == 1i64
+        assert dt_br_review_task_of(db, tid_cd)?.is_some()
+        assert (host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_workspace WHERE task_id = ?1;", tid_cd)? ?? 0i64) == 1i64
+        assert dt_execution_conversation_id(db, tid_cd)?.is_some()
+    }
+}
+
+// ============================================================================
+// M-069: Global Leader/Worker Orchestration & MCP Tool Registration/Execution
+// ============================================================================
+
+test "W3B6 M-069 leader outbox batcher, facts delta, survey budget, shared reports, worker guard, MCP tools" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-m069")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let _ = try std.sys.Fs.make_dir_all(repo_dir)
+        w3b6_init_git_repo(repo_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('a-leader', 'Leader', 'claude', 'claude-opus', 'm1', 100, 100),
+                      ('a-w1', 'Worker1', 'codex', 'gpt-5', 'm1', 100, 100),
+                      ('a-w2', 'Worker2', 'claude', 'claude-sonnet', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, share_reports, created_at, updated_at)
+               VALUES ('p-home', 'm1', 'Home', 'agent_home', 0, 100, 100),
+                      ('p1', 'm1', 'Alpha', 'project', 1, 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d1', 'm1', '${repo_dir}', 1, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, created_at, updated_at)
+               VALUES ('c-door', 'p-home', 'group', 'Global Leader', 'a-leader', 100, 100),
+                      ('c-free', 'p-home', 'group', 'Free Chat', 'a-leader', 100, 100);
+             INSERT INTO setting (key, value, updated_at) VALUES ('leader.globalChat', '\"c-door\"', 100);",
+        )?
+
+        // 1. Verify MCP tool registration counts across all 4 roles!
+        let srv_gl = HostMcpServer.new("yuki", .Yuki, .None, "t")?
+        domain_tasks_register_mcp_tools(mut srv_gl, db, .GlobalLeader)?
+        assert srv_gl.visible_tool_names().len() == 14u64
+        let srv_ch = HostMcpServer.new("yuki", .Yuki, .None, "t")?
+        domain_tasks_register_mcp_tools(mut srv_ch, db, .ProjectChat)?
+        assert srv_ch.visible_tool_names().len() == 7u64
+        let srv_wk = HostMcpServer.new("yuki", .Yuki, .None, "t")?
+        domain_tasks_register_mcp_tools(mut srv_wk, db, .TaskWorker)?
+        assert srv_wk.visible_tool_names().len() == 15u64
+        let srv_br = HostMcpServer.new("yuki", .Yuki, .None, "t")?
+        domain_tasks_register_mcp_tools(mut srv_br, db, .BugReviewer)?
+        assert srv_br.visible_tool_names().len() == 1u64
+
+        // Create two active tasks under p1
+        let r_t1 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"conversationId\":\"c-door\",\"tasks\":[{\"title\":\"W1 Task\",\"assignee\":\"a-w1\"},{\"title\":\"W2 Task\",\"assignee\":\"a-w2\"}]}",
+            caller, 2000i64,
+        )
+        let (tid1, tid2) = match r_t1 {
+            .Some(.Ok { result_json, .. }) => {
+                let b = host_str_bytes(result_json)
+                let c = std.json.Cursor.new(b.view_of())
+                let .Ok(.Some(d)) = try c.next_doc() else { assert false; ("", "") }
+                let .Some(ac) = acp_json_opt_field(d, "tasks") else { assert false; ("", "") }
+                let arr = ac
+                let i0 = acp_json_opt_str(acp_json_next_elem(mut arr) ?? d, "id") ?? ""
+                let i1 = acp_json_opt_str(acp_json_next_elem(mut arr) ?? d, "id") ?? ""
+                (i0, i1)
+            },
+            _ => { assert false; ("", "") },
+        }
+
+        // 2. leader_outbox 2s batcher, busy deferral, 3/60s rate limit, consume_reports!
+        let _ = db.with_transaction() {
+            let _ = dt_orch_enqueue_leader_outbox_tx(db, DtLeaderReportInput {
+                event_id: 0i64, task_id: tid1.clone(), task_number: 1i64, run_id: "", agent_id: "a-w1",
+                event: "worker_report", text: "Progress 1", report: .Some("Progress 1"), chain_depth: 0i64, created_at: 10_000i64,
+            }, 10_000i64)?
+            let _ = dt_orch_enqueue_leader_outbox_tx(db, DtLeaderReportInput {
+                event_id: 0i64, task_id: tid1.clone(), task_number: 1i64, run_id: "", agent_id: "a-w1",
+                event: "worker_question", text: "Need decision", report: .None, chain_depth: 0i64, created_at: 10_500i64,
+            }, 10_500i64)?
+        }?
+        // Busy defers
+        assert db.with_transaction() { dt_orch_flush_leader_outbox_tx(db, DtLeaderFlushOpts { leader_busy: true, force_flush: true }, 15_000i64)? }?.is_none()
+        // Inside 2s batch window defers
+        assert db.with_transaction() { dt_orch_flush_leader_outbox_tx(db, DtLeaderFlushOpts { leader_busy: false, force_flush: false }, 11_000i64)? }?.is_none()
+        // consume_reports removes worker_report while preserving worker_question!
+        let removed_r = db.with_transaction() { dt_orch_consume_reports_tx(db, "c-door", tid1)? }?
+        assert removed_r.len() == 1u64
+        // After 2s window, flushes the remaining worker_question!
+        let del1 = db.with_transaction() { dt_orch_flush_leader_outbox_tx(db, DtLeaderFlushOpts { leader_busy: false, force_flush: false }, 13_000i64)? }?
+        assert del1.is_some()
+        // Rate limit 3/60s: deliver 2 more (total 3), then 4th within 60s MUST defer!
+        for k in 0..2 {
+            let t_now = 14_000i64 + k.to_i64() * 3_000i64
+            let _ = db.with_transaction() {
+                let _ = dt_orch_enqueue_leader_outbox_tx(db, DtLeaderReportInput {
+                    event_id: 0i64, task_id: tid1.clone(), task_number: 1i64, run_id: "", agent_id: "a-w1",
+                    event: "worker_report", text: "Batch $k", report: .Some("Batch $k"), chain_depth: 0i64, created_at: t_now,
+                }, t_now)?
+                let d = dt_orch_flush_leader_outbox_tx(db, DtLeaderFlushOpts { leader_busy: false, force_flush: true }, t_now + 100i64)?
+                assert d.is_some()
+            }?
+        }
+        let _ = db.with_transaction() {
+            let _ = dt_orch_enqueue_leader_outbox_tx(db, DtLeaderReportInput {
+                event_id: 0i64, task_id: tid1.clone(), task_number: 1i64, run_id: "", agent_id: "a-w1",
+                event: "worker_report", text: "Batch 4", report: .Some("Batch 4"), chain_depth: 0i64, created_at: 21_000i64,
+            }, 21_000i64)?
+        }?
+        assert db.with_transaction() { dt_orch_flush_leader_outbox_tx(db, DtLeaderFlushOpts { leader_busy: false, force_flush: true }, 22_000i64)? }?.is_none()
+
+        // 3. <project_facts_delta> Top-8 / cursor commit / idempotency!
+        // Transition tasks to notable states (in_review / blocked) so delta surfaces them.
+        let _ = domain_tasks_dispatch(db, mut rt, "tasks", "update", "{\"taskId\":${std.json.encode<str>(tid1)},\"status\":\"in_review\"}", caller, 24_000i64)
+        let _ = domain_tasks_dispatch(db, mut rt, "tasks", "update", "{\"taskId\":${std.json.encode<str>(tid2)},\"status\":\"blocked\"}", caller, 24_500i64)
+        let fd1 = dt_orch_build_facts_delta(db, "c-door", 25_000i64)?
+        assert fd1.is_some()
+        if fd1 is .Some(dig) {
+            assert dig.text.contains("<project_facts_delta>")
+            assert dig.count >= 2u64
+            db.with_transaction() { dt_orch_commit_facts_cursor_tx(db, "c-door", dig.snaps, 25_000i64)? }?
+        }
+        assert dt_orch_build_facts_delta(db, "c-door", 25_100i64)?.is_none()
+
+        // 4. 3-round Global Leader survey reminder (silent on rounds 1..3, fires on round 4) + turn reset!
+        let budget = DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
+        assert dt_orch_survey_record_call(mut budget, "turn-1", .Some(1i64), "list_tasks", false).is_none()
+        assert dt_orch_survey_record_call(mut budget, "turn-1", .Some(2i64), "get_task", false).is_none()
+        assert dt_orch_survey_record_call(mut budget, "turn-1", .Some(3i64), "list_projects", false).is_none()
+        let rem4 = dt_orch_survey_record_call(mut budget, "turn-1", .Some(4i64), "list_agents", false)
+        assert rem4.is_some()
+        assert dt_orch_survey_record_call(mut budget, "turn-2", .Some(1i64), "list_tasks", false).is_none()
+
+        // 5. WorkerMessageGuard + reverse ping-pong + chain-depth 8/16!
+        let guard = DtWorkerMessageGuard.new()
+        assert guard.claim(tid1, tid2, "hello", 2i64, 30_000i64) is .Ok(())
+        assert guard.claim(tid1, tid2, "hello", 2i64, 30_100i64) is .Err(_) // duplicate
+        assert guard.claim(tid1, tid2, "msg 2", 2i64, 30_200i64) is .Ok(())
+        assert guard.claim(tid1, tid2, "msg 3", 2i64, 30_300i64) is .Ok(())
+        assert guard.claim(tid1, tid2, "msg 4", 2i64, 30_400i64) is .Err(_) // >3/target burst
+        assert dt_orch_assert_no_reverse_message_worker([tid2.clone()], tid2, 2i64) is .Err(_)
+        assert match dt_orch_check_chain_depth(8i64) { .Ok((9i64, .Some(_))) => true, _ => false }
+        assert dt_orch_check_chain_depth(16i64) is .Err(_)
+
+        // 6. SharedReports skips own-agent reports and delivers peer reports once!
+        let exec_c1 = dt_execution_conversation_id(db, tid1)? ?? ""
+        assert !exec_c1.is_empty()
+        let ins_rep = db.prepare(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking,
+                                  status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+             VALUES ('m-rep-1', ?1, 2, 'message', 'agent', 'a-w1', 'W1 finished API', '', 'done', 1, '[]', 'm-rep-1', NULL, '{\"taskReport\":true}', 31000, 31000);",
+        )?
+        defer ins_rep.finalize_quiet()
+        ins_rep.bind_text(1, exec_c1)?
+        let _ = ins_rep.step()?
+        let sr_own = dt_orch_shared_reports_for(db, "p1", "a-w1", "c-door", 0i64, 31_500i64)?
+        assert sr_own.is_none()
+        let sr_peer = dt_orch_shared_reports_for(db, "p1", "a-w2", "c-door", 0i64, 31_500i64)?
+        assert sr_peer.is_some()
+        if sr_peer is .Some(sd) {
+            assert sd.text.contains("W1 finished API")
+            db.with_transaction() { dt_orch_shared_reports_commit_tx(db, "p1", "a-w2", sd.seen_at, sd.seen_id)? }?
+        }
+        assert dt_orch_shared_reports_for(db, "p1", "a-w2", "c-door", 0i64, 31_600i64)?.is_none()
+
+        // 7. MCP tool execution end-to-end: locate_task_session, draft_task workspace rejection, message_worker, ask_user!
+        let ctx_gl = DtTaskMcpContext {
+            role: .GlobalLeader, conversation_id: "c-door", agent_id: "a-leader",
+            task_id: .None, run_id: .None, turn_id: "t-mcp", wave_seq: .Some(1i64),
+            chain_depth: 0i64, reverse_senders: [], now_ms: 32_000i64,
+        }
+        let loc_out = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "locate_task_session", "{\"task\":${std.json.encode<str>(tid1)}}")
+        assert !loc_out.is_error
+        assert loc_out.content_json.contains("contentReadGranted")
+        assert loc_out.content_json.contains("false")
+
+        let bad_ws = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "draft_task", "{\"title\":\"X\",\"workspace\":\"worktree\"}")
+        assert bad_ws.is_error
+
+        let ctx_w1 = DtTaskMcpContext {
+            role: .TaskWorker, conversation_id: dt_execution_conversation_id(db, tid1)? ?? "c-door", agent_id: "a-w1",
+            task_id: .Some(tid1.clone()), run_id: .None, turn_id: "t-w1", wave_seq: .Some(1i64),
+            chain_depth: 0i64, reverse_senders: [], now_ms: 32_100i64,
+        }
+        let ask_out = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_w1, "ask_user", "{\"question\":\"Which color?\"}")
+        assert !ask_out.is_error
+        let q_cnt = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM task_question WHERE task_id = ?1 AND status = 'pending';", tid1)? ?? 0i64
+        assert q_cnt == 1i64
+    }
+}
+
+// ============================================================================
+// M-094: Unified Attachments in Tasks (`tasks.attach/unattach` + `keep_in_tx`)
+// ============================================================================
+
+test "W3B6 M-094 tasks.attach delegates to unified domain_attachments, HTTP GET works, unattach respects sent=0" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-m094")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p1', 'm1', 'P1', 'project', 100, 100);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-att', 'Attach Task', 'Desc', 'backlog', 'a1', 'p1', 'local', 100, 100);",
+        )?
+
+        // Valid 1x1 PNG bytes encoded as base64: \x89PNG\r\n\x1a\n...
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        let r_up1 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "attach",
+            "{\"taskId\":\"t-att\",\"uploadId\":\"u1\",\"name\":\"shot.png\",\"contentType\":\"image/png\",\"index\":0,\"last\":true,\"data\":\"$png_b64\"}",
+            caller, 2000i64,
+        )
+        let att_id1 = match r_up1 {
+            .Some(.Ok { result_json, .. }) => {
+                let b = host_str_bytes(result_json)
+                let c = std.json.Cursor.new(b.view_of())
+                match try c.next_doc() {
+                    .Ok(.Some(d)) => match acp_json_opt_field(d, "attachment") {
+                        .Some(ac) => acp_json_opt_str(ac, "id") ?? "",
+                        .None => "",
+                    },
+                    _ => "",
+                }
+            },
+            _ => "",
+        }
+        assert !att_id1.is_empty()
+
+        // Must be served via unified HTTP GET /attachments/<id>!
+        let http_res = domain_attachments_http_get(db, tmp.path(), "GET", "/attachments/$att_id1")
+        assert match http_res { .Some(r) => r.status == 200u16 && r.content_type == "image/png", .None => false }
+
+        // Spoofed PNG magic header MUST be rejected!
+        let r_spoof = domain_tasks_dispatch(
+            db, mut rt, "tasks", "attach",
+            "{\"taskId\":\"t-att\",\"uploadId\":\"u-bad\",\"name\":\"fake.png\",\"contentType\":\"image/png\",\"index\":0,\"last\":true,\"data\":\"bm90LWEtcG5n\"}",
+            caller, 2050i64,
+        )
+        assert r_spoof is .Some(.Err { .. })
+
+        // Claim att_id1 via tasks.update(attachments: [att_id1]) -> sent=1!
+        let r_keep = domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"t-att\",\"attachments\":[${std.json.encode<str>(att_id1)}]}",
+            caller, 2100i64,
+        )
+        assert r_keep is .Some(.Ok { .. })
+        let sent_flag = host_sql_query_opt_i64_1(db, "SELECT sent FROM attachment WHERE id = ?1;", att_id1)? ?? 0i64
+        assert sent_flag == 1i64
+
+        // tasks.unattach MUST refuse to delete a claimed (sent=1) attachment!
+        let r_un_sent = domain_tasks_dispatch(
+            db, mut rt, "tasks", "unattach",
+            "{\"taskId\":\"t-att\",\"attachmentId\":${std.json.encode<str>(att_id1)}}",
+            caller, 2150i64,
+        )
+        assert match r_un_sent { .Some(.Ok { result_json, .. }) => result_json.contains("\"removed\":false"), _ => false }
+
+        // Unsent attachment CAN be removed via tasks.unattach!
+        let r_up2 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "attach",
+            "{\"taskId\":\"t-att\",\"uploadId\":\"u2\",\"name\":\"tmp.png\",\"contentType\":\"image/png\",\"index\":0,\"last\":true,\"data\":\"$png_b64\"}",
+            caller, 2200i64,
+        )
+        let att_id2 = match r_up2 {
+            .Some(.Ok { result_json, .. }) => {
+                let b = host_str_bytes(result_json)
+                let c = std.json.Cursor.new(b.view_of())
+                match try c.next_doc() {
+                    .Ok(.Some(d)) => match acp_json_opt_field(d, "attachment") {
+                        .Some(ac) => acp_json_opt_str(ac, "id") ?? "",
+                        .None => "",
+                    },
+                    _ => "",
+                }
+            },
+            _ => "",
+        }
+        assert !att_id2.is_empty()
+        let r_un_ok = domain_tasks_dispatch(
+            db, mut rt, "tasks", "unattach",
+            "{\"taskId\":\"t-att\",\"attachmentId\":${std.json.encode<str>(att_id2)}}",
+            caller, 2250i64,
+        )
+        assert match r_un_ok { .Some(.Ok { result_json, .. }) => result_json.contains("\"removed\":true"), _ => false }
+    }
+}
+
+// ============================================================================
+// M-070 & M-071: Parity Guards, Settings Cascade, Legacy Usage/History & Checkout
+// ============================================================================
+
+test "W3B6 M-070 & M-071 update guards, setSettings validation/cascade, usage legacy rows, detail fields, checkout" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-m070")?
+        defer tmp.close_quiet()
+        let bare_dir = std.path.join(tmp.path(), "origin.git")
+        let work_dir = std.path.join(tmp.path(), "work")
+        let _ = try std.sys.Fs.make_dir_all(bare_dir)
+        let _ = try std.sys.Fs.make_dir_all(work_dir)
+        let _ = ws_git_run(bare_dir, ["init", "--bare", "-b", "main"], 15_000)?
+        w3b6_init_git_repo(work_dir)?
+        let _ = ws_git_run(work_dir, ["remote", "add", "origin", bare_dir], 15_000)?
+        let _ = ws_git_run(work_dir, ["push", "-u", "origin", "main"], 15_000)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at)
+               VALUES ('m1', 'primary', 'local', 'online', 100),
+                      ('m2', 'ssh', 'ssh-host', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Dev1', 'claude', 'm1', 100, 100),
+                      ('a2', 'Dev2', 'codex', 'm2', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'P1', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d1', 'm1', '${work_dir}', 1, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);",
+        )?
+
+        // 1. tasks.setSettings validation, per-host merge, and defaultBugReviewer tier-emptying cascade!
+        let bad_set = domain_tasks_dispatch(
+            db, mut rt, "tasks", "setSettings",
+            "{\"dispatchTiersByHost\":{\"m1\":{\"normal\":[{\"agentId\":\"a2\"}]}}}",
+            caller, 1100i64,
+        )
+        match bad_set {
+            .Some(.Err { .. }) => (),
+            .Some(.Ok { result_json, .. }) => assert result_json == "EXPECTED_ERR_FOR_CROSS_MACHINE_AGENT",
+            .None => assert false,
+        }
+
+        let ok_set1 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "setSettings",
+            "{\"dispatchTiers\":{\"complex\":[{\"agentId\":\"a1\"}]},\"defaultBugReviewer\":{\"tier\":\"complex\"}}",
+            caller, 1200i64,
+        )
+        assert ok_set1 is .Some(.Ok { .. })
+        // Emptying 'complex' tier cascades defaultBugReviewer reset to null!
+        let ok_set2 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "setSettings",
+            "{\"dispatchTiers\":{\"complex\":[]}}",
+            caller, 1300i64,
+        )
+        assert ok_set2 is .Some(.Ok { .. })
+        let rev_after = dt_read_setting_json(db, "tasks.defaultBugReviewer")? ?? ""
+        assert rev_after == "null"
+
+        // 2. Plan parent manual status guard (`plan_task`), legacy usage (`task_run_id IS NULL`), artifacts & detail fields!
+        let r_plan = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"p1\",\"tasks\":[{\"title\":\"Plan\",\"assignee\":\"a1\"},{\"title\":\"Step 1\",\"assignee\":\"a1\",\"under\":0}]}",
+            caller, 1400i64,
+        )
+        let (plan_id, step_id) = match r_plan {
+            .Some(.Ok { result_json, .. }) => {
+                let b = host_str_bytes(result_json)
+                let c = std.json.Cursor.new(b.view_of())
+                let .Ok(.Some(d)) = try c.next_doc() else { assert false; ("", "") }
+                let .Some(ac) = acp_json_opt_field(d, "tasks") else { assert false; ("", "") }
+                let arr = ac
+                let i0 = acp_json_opt_str(acp_json_next_elem(mut arr) ?? d, "id") ?? ""
+                let i1 = acp_json_opt_str(acp_json_next_elem(mut arr) ?? d, "id") ?? ""
+                (i0, i1)
+            },
+            _ => { assert false; ("", "") },
+        }
+        let bad_plan_mv = domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":${std.json.encode<str>(plan_id)},\"status\":\"done\"}",
+            caller, 1450i64,
+        )
+        assert match bad_plan_mv { .Some(.Err { problem_code, .. }) => problem_code == .Some("plan_task"), _ => false }
+
+        // Insert a legacy usage row with task_run_id IS NULL and verify tasks.usage includes it!
+        db.exec(
+            "INSERT INTO usage (at, agent_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status)
+               VALUES (1500, 'a1', '${step_id}', NULL, 'claude', 'claude-sonnet', 500, 250, 0, 0, 750, 0, 0.05, 1, 0.05, 'ok');
+             INSERT INTO artifact (id, title, kind, current_version, task_id, created_by_kind, created_at, updated_at)
+               VALUES ('art-1', 'Design Doc', 'markdown', 2, '${step_id}', 'agent', 1500, 1600);",
+        )?
+        let r_use = domain_tasks_dispatch(db, mut rt, "tasks", "usage", "{\"taskId\":${std.json.encode<str>(step_id)}}", caller, 1600i64)
+        assert match r_use {
+            .Some(.Ok { result_json, .. }) => result_json.contains("\"input\":500") && result_json.contains("\"output\":250"),
+            _ => false,
+        }
+        let det_step = domain_tasks_encode_detail(db, step_id)? ?? ""
+        assert det_step.contains("\"artifacts\":[") && det_step.contains("Design Doc")
+        assert det_step.contains("\"waitPeriods\":[")
+        // Mark step's run as active local 'starting' and insert a remote 'running' run on m2 -> localRuns() returns ONLY local!
+        host_sql_exec_1_text(db, "UPDATE task_run SET status = 'starting' WHERE task_id = ?1;", step_id)?
+        db.exec("INSERT INTO task_run (id, task_id, machine_id, status, role, created_at) VALUES ('r-rem-1', '${step_id}', 'm2', 'running', 'executor', 1700);")?
+        let local_runs = domain_tasks_local_runs(db)?
+        assert local_runs.len() == 1u64
+
+        // 3. Checkout hooks: prepareGitRemoteBase (valid branch + baseGone detection) & prepareDeps!
+        let rb_ok = match checkout_prepare_git_remote_base(work_dir, "origin", "main") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; CheckoutRemoteBaseResult { base_ref: "", commit_oid: "", base_gone: true } },
+        }
+        assert !rb_ok.base_gone
+        assert !rb_ok.commit_oid.is_empty()
+        let rb_gone = match checkout_prepare_git_remote_base(work_dir, "origin", "deleted-branch-xyz") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; CheckoutRemoteBaseResult { base_ref: "", commit_oid: "", base_gone: false } },
+        }
+        assert rb_gone.base_gone
+
+        let wt_fake = std.path.join(tmp.path(), "wt-fake")
+        let _ = try std.sys.Fs.make_dir_all(wt_fake)
+        let _ = try std.sys.Fs.make_dir_all(std.path.join(work_dir, "node_modules"))
+        assert checkout_prepare_deps(wt_fake, work_dir).is_some()
+    }
+}
+
+
+// ============================================================================
+// Adversarial Audit Regressions (`#1088` — 5 Security/Correctness Fixes)
+// ============================================================================
+
+test "W3B6 #1088 regressions: internal gate auth, legacy usage no double-count, waitingOn.via precedence, remote/failing bug-review restore, MCP auth & inbox filters" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b6-1088")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let _ = try std.sys.Fs.make_dir_all(repo_dir)
+        w3b6_init_git_repo(repo_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at)
+               VALUES ('m1', 'primary', 'local', 'online', 100),
+                      ('m2', 'ssh', 'remote-ssh', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100),
+                      ('a-rem', 'RemDev', 'claude', 'm2', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+               VALUES ('d1', 'm1', '${repo_dir}', 1, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, created_at, updated_at)
+               VALUES ('c1', 'p1', 'group', 'Chat1', 'a1', 100, 100);",
+        )?
+
+        // 1. Spoofed paired/remote & non-zero local WS callers MUST get .None on tasks._internal_*!
+        let spoof_paired = CallerContext.paired(
+            1u64, "__yuki_internal_tasks__", .RelayE2ee, .Some(["*"]), .None, 1000i64,
+        )
+        assert domain_tasks_dispatch(db, mut rt, "tasks", "_internal_finish_run", "{}", spoof_paired, 1000i64).is_none()
+        assert domain_tasks_dispatch(db, mut rt, "tasks", "_internal_mcp", "{}", spoof_paired, 1000i64).is_none()
+        let ws_local = CallerContext.local(1u64, 1000i64)
+        assert domain_tasks_dispatch(db, mut rt, "tasks", "_internal_finish_run", "{}", ws_local, 1000i64).is_none()
+        assert domain_tasks_dispatch(db, mut rt, "tasks", "_internal_mcp", "{}", ws_local, 1000i64).is_none()
+
+        // 2. Legacy usage row attributed to ONLY 1 run (no double-counting) AND tasks.usage emits 0 events!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-u1', 10, 'UsageTask', '', 'in_progress', 'a1', 'p1', 'm1', 'local', 100, 100);
+             INSERT INTO session (id, agent_id, runtime, cwd, created_at, updated_at)
+               VALUES ('s-sh', 'a1', 'claude', '${repo_dir}', 100, 100);
+             INSERT INTO task_run (id, task_id, machine_id, status, session_id, role, created_at, started_at, finished_at)
+               VALUES ('run-1', 't-u1', 'm1', 'completed', 's-sh', 'executor', 1000, 1000, 2000),
+                      ('run-2', 't-u1', 'm1', 'completed', 's-sh', 'executor', 3000, 3000, 4000);
+             INSERT INTO usage (at, session_id, agent_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status)
+               VALUES (1500, 's-sh', 'a1', 't-u1', NULL, 'claude', 'claude-sonnet', 400, 100, 0, 0, 500, 0, 0.02, 1, 0.02, 'ok');",
+        )?
+        let r_use = domain_tasks_dispatch(db, mut rt, "tasks", "usage", "{\"taskId\":\"t-u1\"}", caller, 5000i64)
+        let (use_json, use_ev_cnt) = match r_use {
+            .Some(.Ok { result_json, events }) => (result_json, events.len()),
+            _ => ("", 99u64),
+        }
+        assert use_ev_cnt == 0u64
+        // Run 1 owns the legacy row (tokens.total == 500); Run 2 does NOT double-count it (tokens == null, runsWithoutData == 1)!
+        assert use_json.contains("\"runsWithoutData\":1")
+        assert use_json.contains("\"runId\":\"run-1\"") && use_json.contains("\"runId\":\"run-2\"")
+        assert use_json.contains("\"tokens\":null")
+        assert use_json.contains("\"total\":500") && !use_json.contains("\"total\":1000")
+
+        // 3. tasks.list waitingOn.via precedence:
+        //    (a) direct (#3 -> #1) + parent (#2 -> #1) yields via: null!
+        //    (b) parent (#20 -> #1) + grandparent (#5 -> #1) yields via: 20 (nearest ancestor, NOT 5)!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, parent_id, created_at, updated_at)
+               VALUES ('t-blk', 1, 'Blocker', '', 'todo', 'a1', 'p1', 'm1', 'local', NULL, 100, 100),
+                      ('t-p2',  2, 'Parent2', '', 'todo', 'a1', 'p1', 'm1', 'local', NULL, 100, 100),
+                      ('t-c3',  3, 'Child3',  '', 'todo', 'a1', 'p1', 'm1', 'local', 't-p2', 100, 100),
+                      ('t-gp5', 5, 'Grand5',  '', 'todo', 'a1', 'p1', 'm1', 'local', NULL, 100, 100),
+                      ('t-p20', 20, 'Parent20', '', 'todo', 'a1', 'p1', 'm1', 'local', 't-gp5', 100, 100),
+                      ('t-gc21', 21, 'GrandChild21', '', 'todo', 'a1', 'p1', 'm1', 'local', 't-p20', 100, 100);
+             INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at)
+               VALUES ('t-p2',  't-blk', 0, 100),
+                      ('t-c3',  't-blk', 0, 100),
+                      ('t-gp5', 't-blk', 0, 100),
+                      ('t-p20', 't-blk', 0, 100);",
+        )?
+        let list_res = domain_tasks_dispatch(db, mut rt, "tasks", "list", "{\"projectId\":\"p1\"}", caller, 5100i64)
+        let list_json = match list_res { .Some(.Ok { result_json, .. }) => result_json, _ => "" }
+        let lb = host_str_bytes(list_json)
+        let lc = std.json.Cursor.new(lb.view_of())
+        let .Ok(.Some(ldoc)) = try lc.next_doc() else { assert false; return }
+        let .Some(tarr_c) = acp_json_opt_field(ldoc, "tasks") else { assert false; return }
+        let tarr = tarr_c
+        let saw_c3_null_via = false
+        let saw_gc21_via_20 = false
+        loop {
+            let .Some(card) = acp_json_next_elem(mut tarr) else { break }
+            let cid = acp_json_opt_str(card, "id") ?? ""
+            if cid == "t-c3" || cid == "t-gc21" {
+                let .Some(warr_c) = acp_json_opt_field(card, "waitingOn") else { continue }
+                let warr = warr_c
+                let .Some(w0) = acp_json_next_elem(mut warr) else { continue }
+                let via_v = acp_json_opt_i64(w0, "via")
+                if cid == "t-c3" && via_v.is_none() { saw_c3_null_via = true }
+                if cid == "t-gc21" && via_v == .Some(20i64) { saw_gc21_via_20 = true }
+            }
+            continue
+        }
+        assert saw_c3_null_via
+        assert saw_gc21_via_20
+
+        // 4a. Remote SSH task fails closed in dt_br_prepare_review_tx & dt_br_verify_and_restore without touching local files!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-rem', 30, 'RemoteTask', '', 'in_progress', 'a-rem', 'p1', 'm2', 'worktree', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position, path)
+               VALUES ('t-rem', 'd1', 0, '${repo_dir}');
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, submission, updated_at)
+               VALUES ('t-rem', '{\"enabled\":true}', 'a-rem', 'reviewing', 1, 2, 'done', 100);",
+        )?
+        assert dt_br_prepare_review_tx(db, "t-rem", 5200i64)? is .Err(_)
+        assert host_sql_query_opt_text_1(db, "SELECT snapshot_json FROM task_bug_review WHERE task_id = ?1;", "t-rem")?.is_none()
+
+        // Pre-seed remote guard snapshot -> verify_and_restore MUST refuse & preserve snapshot_json and local file!
+        let a_path = std.path.join(repo_dir, "a.txt")
+        let _ = try std.sys.Fs.write(a_path, std.bytes.of_str("LOCAL-UNTOUCHED\n"))
+        let rem_guard = "{\"machineId\":\"m2\",\"paths\":[{\"path\":${std.json.encode<str>(repo_dir)},\"snapshot\":{\"indexPath\":\"\",\"headOid\":\"deadbeef\",\"branch\":\"main\",\"indexTreeOid\":\"deadbeef\",\"treeOid\":\"deadbeef\"}}]}"
+        let sg = db.prepare("UPDATE task_bug_review SET snapshot_json = ?1 WHERE task_id = 't-rem';")?
+        defer sg.finalize_quiet()
+        sg.bind_text(1, rem_guard)?
+        let _ = sg.step()?
+        assert dt_br_verify_and_restore(db, "t-rem", 5300i64)? is .Err(_)
+        assert host_sql_query_opt_text_1(db, "SELECT snapshot_json FROM task_bug_review WHERE task_id = ?1;", "t-rem")?.is_some()
+        let local_after = match try std.sys.Fs.read(a_path) { .Ok(b) => std.bytes.Bytes.from_vec(b).into_str_lossy(), .Err(_) => "" }
+        assert local_after == "LOCAL-UNTOUCHED\n"
+
+        // 4b. Non-zero git restore exit MUST fail closed and MUST NOT clear snapshot_json!
+        db.exec(
+            "INSERT INTO task (id, number, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, created_at, updated_at)
+               VALUES ('t-badgit', 31, 'BadGit', '', 'in_progress', 'a1', 'p1', 'm1', 'worktree', 100, 100);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, submission, snapshot_json, updated_at)
+               VALUES ('t-badgit', '{\"enabled\":true}', 'a1', 'reviewing', 1, 2, 'done',
+                       '{\"machineId\":\"m1\",\"paths\":[{\"path\":\"${repo_dir}\",\"snapshot\":{\"indexPath\":\"\",\"headOid\":\"\",\"branch\":\"main\",\"indexTreeOid\":\"0000000000000000000000000000000000000000\",\"treeOid\":\"0000000000000000000000000000000000000000\"}}]}', 100);",
+        )?
+        assert dt_br_verify_and_restore(db, "t-badgit", 5400i64)? is .Err(_)
+        assert host_sql_query_opt_text_1(db, "SELECT snapshot_json FROM task_bug_review WHERE task_id = ?1;", "t-badgit")?.is_some()
+
+        // 5. MCP Auth & Inbox fixes:
+        let guard = DtWorkerMessageGuard.new()
+        let budget = DtLeaderRoundBudget.new(DT_SURVEY_ROUND_THRESHOLD)
+        let ctx_w = DtTaskMcpContext {
+            role: .TaskWorker, conversation_id: "c1", agent_id: "a1",
+            task_id: .Some("t-c3"), run_id: .None, turn_id: "tw", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 5500i64,
+        }
+        // Worker cannot mutate another task!
+        let foreign_upd = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_w, "update_task", "{\"task\":\"t-blk\",\"title\":\"Hacked\"}")
+        assert foreign_upd.is_error
+        assert (host_sql_query_opt_text_1(db, "SELECT title FROM task WHERE id = ?1;", "t-blk")? ?? "") == "Blocker"
+        // Worker cannot set status="done", CAN set status="blocked" on its own task!
+        let bad_w_st = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_w, "update_task", "{\"status\":\"done\"}")
+        assert bad_w_st.is_error
+        let ok_w_st = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_w, "update_task", "{\"status\":\"blocked\"}")
+        assert !ok_w_st.is_error
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", "t-c3")? ?? "") == "blocked"
+
+        // ProjectChat rejected on update_task & link_pull_request; GlobalLeader rejected on link_pull_request!
+        let ctx_chat = DtTaskMcpContext {
+            role: .ProjectChat, conversation_id: "c1", agent_id: "a1",
+            task_id: .Some("t-p2"), run_id: .None, turn_id: "tc", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 5550i64,
+        }
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_chat, "update_task", "{\"task\":\"t-p2\",\"title\":\"No\"}").is_error
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_chat, "link_pull_request", "{\"url\":\"https://github.com/o/r/pull/1\"}").is_error
+
+        let ctx_gl = DtTaskMcpContext {
+            role: .GlobalLeader, conversation_id: "c1", agent_id: "a1",
+            task_id: .Some("t-p2"), run_id: .None, turn_id: "tg", wave_seq: .None,
+            chain_depth: 0i64, reverse_senders: [], now_ms: 5600i64,
+        }
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "link_pull_request", "{\"url\":\"https://github.com/o/r/pull/1\"}").is_error
+
+        // list_inbox filters by `kind`, and mark_inbox_read/archive_inbox reject empty `id` with is_error == true!
+        db.exec(
+            "INSERT INTO inbox_item (id, task_id, kind, unread, archived, title, number, detail, status, at, surfaced_at)
+               VALUES ('inb-q1', 't-blk', 'question', 1, 0, 'Q1', 1, 'Need answer', 'todo', 100, 100),
+                      ('inb-r1', 't-blk', 'report',   1, 0, 'R1', 1, 'Done work',   'in_review', 101, 101);",
+        )?
+        let li_q = domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "list_inbox", "{\"kind\":\"question\"}")
+        assert !li_q.is_error
+        assert li_q.content_json.contains("inb-q1")
+        assert !li_q.content_json.contains("inb-r1")
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "mark_inbox_read", "{}").is_error
+        assert domain_tasks_mcp_call_tool(db, mut rt, mut guard, mut budget, ctx_gl, "archive_inbox", "{\"id\":\"\"}").is_error
+    }
+}
