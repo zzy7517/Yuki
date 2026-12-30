@@ -124,6 +124,7 @@ priv struct DsshJobMeta {
     pinned_fp: Option<str>
     ssh_bin: str
     ssh_env: Vec<str>
+    config_dir: str
     cfg_opt: Option<str>
     keys: DsshHostKeys
     isolated_global_null: bool
@@ -687,7 +688,7 @@ priv fn dssh_handle_attempt_failure(
         match ssh_attempt_failure(att_u32, m.delay_index, ssh_is_retryable_kind(kind), kind, ladder.slice(0, ladder.len())) {
             .Retry { next_status, attempts, next_delay_index, wait_ms } => {
                 let next_at = now_ms + wait_ms.to_i64()
-                let cfg_dir = match m.cfg_opt { .Some(cf) => places_parent_path(cf) ?? "", .None => "" }
+                let cfg_dir = if !m.config_dir.is_empty() { m.config_dir.clone() } else { match m.cfg_opt { .Some(cf) => places_parent_path(cf) ?? "", .None => "" } }
                 dssh_persist_reconnect_wait_meta(db, m.host_id, DsshReconnectMeta {
                     next_retry_at_ms: next_at,
                     delay_index: next_delay_index,
@@ -696,6 +697,8 @@ priv fn dssh_handle_attempt_failure(
                     ssh_bin: m.ssh_bin.clone(),
                     env_path: dssh_extract_env_var(m.ssh_env, "PATH"),
                     env_home: dssh_extract_env_var(m.ssh_env, "HOME"),
+                    env_auth_sock: dssh_extract_env_var(m.ssh_env, "SSH_AUTH_SOCK"),
+                    isolated: m.isolated_global_null,
                 }, now_ms)
                 let _ = dssh_apply_and_emit(
                     db, m.host_id, m.conn_gen,
@@ -834,8 +837,11 @@ priv fn dssh_finalize_connect(
         mw.field_str("sshBin", m.ssh_bin)
         let ep = dssh_extract_env_var(m.ssh_env, "PATH")
         let eh = dssh_extract_env_var(m.ssh_env, "HOME")
+        let ea = dssh_extract_env_var(m.ssh_env, "SSH_AUTH_SOCK")
         if !ep.is_empty() { mw.field_str("envPath", ep) }
         if !eh.is_empty() { mw.field_str("envHome", eh) }
+        if !ea.is_empty() { mw.field_str("envAuthSock", ea) }
+        mw.field_bool("isolated", m.isolated_global_null)
         mw.field_u64("daemonPid", rh.pid)
         mw.field_u64("hostPid", std.sys.Process.pid().to_u64())
         mw.field_u64("remoteConnGen", rh.conn_gen)
@@ -848,7 +854,9 @@ priv fn dssh_finalize_connect(
         mw.field_u64("delayIndex", m.delay_index.to_u64())
         if m.control_socket is .Some(cs) && !cs.is_empty() { mw.field_str("controlSocket", cs) }
         if m.master_pid is .Some(mp) && mp > 0u64 { mw.field_u64("masterPid", mp) }
-        if m.cfg_opt is .Some(cf) {
+        if !m.config_dir.is_empty() {
+            mw.field_str("configDir", m.config_dir)
+        } else if m.cfg_opt is .Some(cf) {
             if places_parent_path(cf) is .Some(cd) { mw.field_str("configDir", cd) }
         }
         if rh.resources_json is .Some(rj) { mw.field_raw("resources", rj) ?? () }
@@ -1048,7 +1056,9 @@ priv fn dssh_start_connect_job_inner(
         has_askpass = true
         master_env.push("SSH_ASKPASS=${ch.helper_path}")
         master_env.push("SSH_ASKPASS_REQUIRE=force")
-        master_env.push("DISPLAY=:0")
+        if dssh_extract_env_var(ssh_env, "DISPLAY").is_empty() {
+            master_env.push("DISPLAY=:0")
+        }
         master_env.push("YUKI_SSH_ASKPASS=${ch.socket_path}")
     }
     let ready_clock = SshReadyClock.new(DSSH_READY_BUDGET_MS)
@@ -1119,13 +1129,12 @@ priv fn dssh_start_connect_job_inner(
             }
         },
     }
-    let _ = config_dir
     subs.ssh_connects.push(DsshConnectJob {
         meta: DsshJobMeta {
             host_id: host_id.clone(), conn_gen: my_gen,
             prior_attempts: if is_reconnect { prior_attempts_in } else { 0i64 },
             delay_index, is_reconnect, had_remote: cur.remote.is_some(), pinned_fp,
-            ssh_bin: ssh_bin.clone(), ssh_env: ssh_env.clone(), cfg_opt: cfg_opt.clone(),
+            ssh_bin: ssh_bin.clone(), ssh_env: ssh_env.clone(), config_dir: config_dir.clone(), cfg_opt: cfg_opt.clone(),
             keys: move keys, isolated_global_null: isolated, rec,
             base_args: direct_args, control_socket: ctrl_sock_opt, master_pid: master_pid_opt,
             ready_clock, askpass: move askpass_opt, deploy_bin_opt: deploy_bin_opt.clone(),
@@ -1218,19 +1227,29 @@ priv fn dssh_start_reconnect_job_no_env(
     let cfg_file = std.path.join(rm.config_dir, "config")
     let cfg_opt: Option<str> = if dssh_is_confined_regular_or_internal_symlink(rm.config_dir, cfg_file) { .Some(cfg_file) } else { .None }
     let own_file = dssh_ensure_own_known_hosts(subs.data_dir) ?? ""
-    let keys = DsshHostKeys {
-        own_file: own_file.clone(),
-        files: dssh_build_known_hosts_files(own_file, ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"]),
-        strict: dssh_effective_strict_mode(pinned_fp, .Ask),
-        hostname: rec.host.clone(),
-        port: rec.port,
+    let route_sig = "${rec.host}|${rec.port.to_u64()}|${rec.username}|${rm.config_dir}|${cfg_opt ?? ""}"
+    let keys = match dssh_read_cached_kh_route(db, rec.id, route_sig) {
+        .Some((chost, cport, cfiles, cstrict)) => DsshHostKeys {
+            own_file: own_file.clone(),
+            files: dssh_build_known_hosts_files(own_file, cfiles),
+            strict: dssh_effective_strict_mode(pinned_fp, cstrict),
+            hostname: chost,
+            port: cport,
+        },
+        .None => DsshHostKeys {
+            own_file: own_file.clone(),
+            files: dssh_build_known_hosts_files(own_file, ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"]),
+            strict: dssh_effective_strict_mode(pinned_fp, .Ask),
+            hostname: rec.host.clone(),
+            port: rec.port,
+        },
     }
     let deploy_bin_opt: Option<str> = if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 {
         dssh_self_is_yuki_server()
     } else { .None }
-    let ssh_env = dssh_build_reconnect_env(rm.env_path, rm.env_home)
+    let ssh_env = dssh_build_reconnect_env(rm.env_path, rm.env_home, rm.env_auth_sock)
     dssh_start_connect_job_inner(
-        db, mut subs, host_id, rm.config_dir, rm.ssh_bin, ssh_env, move keys, cfg_opt, false,
+        db, mut subs, host_id, rm.config_dir, rm.ssh_bin, ssh_env, move keys, cfg_opt, rm.isolated,
         .None, deploy_bin_opt, .None, .None,
         now_ms, true, rm.delay_index, rm.attempts, mut out_events, mut out_dirty,
     )

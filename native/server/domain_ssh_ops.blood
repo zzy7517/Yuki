@@ -535,14 +535,30 @@ priv fn dssh_try_idle_daemon_stop(
     let bin = acp_json_opt_str(doc, "binaryPath") ?? ""
     let dpid = acp_json_opt_u64(doc, "daemonPid") ?? 0u64
     let ctrl_sock = acp_json_opt_str(doc, "controlSocket") ?? ""
+    let saved_ssh_bin = acp_json_opt_str(doc, "sshBin") ?? ""
+    let saved_cfg_dir = acp_json_opt_str(doc, "configDir") ?? ""
+    let isolated = acp_json_bool_or(doc, "isolated", false)
     if sock.is_empty() || bin.is_empty() || dpid == 0u64 || ctrl_sock.is_empty() {
         return
     }
-    let .Some(ssh_bin) = places_find_in_path("ssh") else { return }
-    let keys = dssh_resolve_host_keys(db, .Some(ssh_bin.clone()), rec, data_dir, .None, data_dir, .Some("pinned"), host_now_ms())
-    let base = dssh_slave_base_args(rec, .None, keys, ctrl_sock, false)
-    let stop_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}"
-    if dssh_encode_bridge_requests([stop_req]) is .Ok(wire_in) {
+    let ssh_bin = if !saved_ssh_bin.is_empty() {
+        saved_ssh_bin
+    } else {
+        let .Some(found) = places_find_in_path("ssh") else { return }
+        found
+    }
+    let cfg_dir = if !saved_cfg_dir.is_empty() { saved_cfg_dir } else { data_dir.clone() }
+    let cfg_file = std.path.join(cfg_dir, "config")
+    let cfg_opt: Option<str> = if dssh_is_confined_regular_or_internal_symlink(cfg_dir, cfg_file) {
+        .Some(cfg_file)
+    } else {
+        .None
+    }
+    let keys = dssh_resolve_host_keys(db, .Some(ssh_bin.clone()), rec, cfg_dir, cfg_opt, data_dir, .Some("pinned"), host_now_ms())
+    let base = dssh_slave_base_args(rec, cfg_opt, keys, ctrl_sock, isolated)
+    let hello_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
+    let stop_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}"
+    if dssh_encode_bridge_requests([hello_req, stop_req]) is .Ok(wire_in) {
         let cmd = dssh_build_bridge_cmd(ssh_bin, base, bin, sock)
         dssh_apply_ssh_env(mut cmd, .None)
         if dssh_spawn_async_proc_stdin(cmd, wire_in.view_of(), 2_000u64, 16_384u64) is .Ok(proc) {
@@ -643,6 +659,9 @@ priv fn dssh_handle_submit_db(
             }
         }
         dssh_delete_prompt_by_id_tx(db, prompt.id)?
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:prompt_settled", data_json: "{}", at_ms: now_ms },
+        ]
         if declined {
             let fail_info = dssh_declined_failure()
             let ladder = ssh_default_ladder_ms()
@@ -652,18 +671,25 @@ priv fn dssh_handle_submit_db(
                 .Exhausted { next_status, .. } => dssh_status_str(next_status),
                 .Retry { next_status, .. } => dssh_status_str(next_status),
             }
-            if dssh_get_host(db, prompt.host_id)?.is_some() {
+            if dssh_get_host(db, prompt.host_id)? is .Some(rec) {
+                let _ = dssh_bump_conn_gen_tx(db, prompt.host_id, now_ms)?
                 dssh_upsert_connection_tx(db, prompt.host_id, next_status, .None, .Some(fail_info), 1i64, now_ms, false)?
+                {
+                    let upd_m = db.prepare("UPDATE machine SET status = 'offline' WHERE id = ?1;")?
+                    defer upd_m.finalize_quiet()
+                    upd_m.bind_text(1, rec.machine_id)?
+                    let _ = upd_m.step()?
+                }
                 dssh_append_log(db, prompt.host_id, "credential prompt declined", now_ms)?
+                let view = dssh_encode_host_view(db, rec)?
+                evs.push(HostWireOutboundEvent { target: "sshHosts", name: "sshHost:updated", data_json: view, at_ms: now_ms })
+                evs.push(HostWireOutboundEvent { target: "machines", name: "machine:updated", data_json: "{}", at_ms: now_ms })
             }
         } else {
             if dssh_get_host(db, prompt.host_id)?.is_some() {
                 dssh_append_log(db, prompt.host_id, "credential prompt answered", now_ms)?
             }
         }
-        let evs: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent { target: "sshHosts", name: "sshHost:prompt_settled", data_json: "{}", at_ms: now_ms },
-        ]
         HostApiCallResult.Ok { result_json: "{}", events: move evs }
     }) {
         .Ok(r) => r,

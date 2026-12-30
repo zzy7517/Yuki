@@ -1077,6 +1077,26 @@ priv fn dssh_set_remote_meta_best_effort(db: SqliteDb, host_id: str, value: str,
 }
 
 priv fn dssh_set_deploy_meta_best_effort(db: SqliteDb, host_id: str, value: str, now_ms: i64) needs { SqliteFfi } {
+    let to_store = value.clone()
+    if !value.contains("\"knownHostsCache\"") && value.len() >= 2u64 && value.byte(0) == '{' && value.byte(value.len() - 1u64) == '}' {
+        if (try host_sql_query_opt_text_1(
+            db,
+            "SELECT deploy_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+            host_id,
+        )) is .Ok(.Some(existing)) && existing.contains("\"knownHostsCache\"") {
+            let eb = host_str_bytes(existing)
+            let ecur = std.json.Cursor.new(eb.view_of())
+            if (try ecur.next_doc()) is .Ok(.Some(edoc)) {
+                if acp_json_opt_field(edoc, "knownHostsCache") is .Some(khc) {
+                    if (try acp_cursor_raw_str(khc)) is .Ok(kh_raw) && !kh_raw.is_empty() {
+                        let pfx = host_str_slice(value, 0u64, value.len() - 1u64)
+                        let sep = if pfx.len() > 1u64 { "," } else { "" }
+                        to_store = "$pfx$sep\"knownHostsCache\":$kh_raw}"
+                    }
+                }
+            }
+        }
+    }
     dssh_set_runtime_json_col_best_effort(
         db,
         "INSERT INTO ssh_host_runtime (host_id, deploy_meta_json, updated_at)
@@ -1085,7 +1105,7 @@ priv fn dssh_set_deploy_meta_best_effort(db: SqliteDb, host_id: str, value: str,
             deploy_meta_json = excluded.deploy_meta_json,
             updated_at = excluded.updated_at;",
         host_id,
-        value,
+        to_store,
         now_ms,
     )
 }

@@ -126,7 +126,7 @@ priv fn w3a6_make_master_mock_ssh(
     remote_home: str,
 ) needs { std.sys.Fs } fails { ServerError } {
     let ssh_path = std.path.join(bin_dir, "ssh")
-    let script = "#!/bin/sh\nset -eu\nCTRL=${ssh_shell_quote(ctrl_dir)}\nRHOME=${ssh_shell_quote(remote_home)}\nMODE=\"ok\"\n[ -r \"$$CTRL/mode\" ] && MODE=$$(cat \"$$CTRL/mode\")\nIS_MASTER=0\nIS_CHECK=0\nIS_EXIT=0\nIS_G=0\nSOCK=\"\"\nPREV=\"\"\nCMD=\"\"\nSEEN=0\nHOST=\"\"\nfor arg in \"$$@\"; do\n  if [ \"$$PREV\" = \"-S\" ]; then SOCK=\"$$arg\"; PREV=\"\"; continue; fi\n  if [ \"$$PREV\" = \"-O\" ]; then\n    [ \"$$arg\" = \"check\" ] && IS_CHECK=1\n    [ \"$$arg\" = \"exit\" ] && IS_EXIT=1\n    PREV=\"\"; continue\n  fi\n  case \"$$arg\" in\n    ControlMaster=yes) IS_MASTER=1 ;;\n    ControlPath=*) SOCK=\"$${arg#ControlPath=}\" ;;\n    -S|-O) PREV=\"$$arg\" ;;\n    -G) IS_G=1 ;;\n  esac\n  if [ \"$$SEEN\" = \"1\" ]; then\n    if [ -z \"$$HOST\" ]; then HOST=\"$$arg\"\n    elif [ -z \"$$CMD\" ]; then CMD=\"$$arg\"\n    else CMD=\"$$CMD $$arg\"; fi\n    continue\n  fi\n  [ \"$$arg\" = \"--\" ] && SEEN=1\ndone\nif [ \"$$IS_G\" = \"1\" ]; then\n  printf 'hostname %s\\nport 22\\nuser dev\\nstricthostkeychecking ask\\nuserknownhostsfile %s/known_hosts\\n' \"$$HOST\" \"$$CTRL\"\n  exit 0\nfi\nif [ \"$$IS_CHECK\" = \"1\" ]; then\n  echo check >> \"$$CTRL/checks.log\"\n  if [ -f \"$$CTRL/master_alive\" ] && [ -e \"$$SOCK\" ]; then exit 0; fi\n  printf 'Control socket connect(%s): No such file or directory\\n' \"$$SOCK\" >&2\n  exit 255\nfi\nif [ \"$$IS_EXIT\" = \"1\" ]; then\n  rm -f \"$$SOCK\" \"$$CTRL/master_alive\" 2>/dev/null || true\n  exit 0\nfi\nif [ \"$$MODE\" = \"refused\" ]; then\n  printf 'ssh: connect to host %s port 22: Connection refused\\n' \"$$HOST\" >&2\n  exit 255\nfi\nif [ \"$$IS_MASTER\" = \"1\" ]; then\n  if [ -n \"$$SOCK\" ]; then : > \"$$SOCK\"; : > \"$$CTRL/master_alive\"; fi\n  # Stay alive briefly until killed or exit\n  i=0\n  while [ \"$$i\" -lt 600 ] && [ -f \"$$CTRL/master_alive\" ]; do sleep 0.05; i=$$((i + 1)); done\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_HANDSHAKE'; then\n  CUR=\"\"\n  CSHA=\"\"\n  [ -r \"$$CTRL/cur_target\" ] && CUR=$$(cat \"$$CTRL/cur_target\")\n  [ -r \"$$CTRL/cur_sha\" ] && CSHA=$$(cat \"$$CTRL/cur_sha\")\n  OS=\"Linux\"; ARCH=\"x86_64\"; LDD=\"ldd (GNU libc) 2.39\"\n  [ -r \"$$CTRL/os\" ] && OS=$$(cat \"$$CTRL/os\")\n  [ -r \"$$CTRL/arch\" ] && ARCH=$$(cat \"$$CTRL/arch\")\n  [ -r \"$$CTRL/ldd\" ] && LDD=$$(cat \"$$CTRL/ldd\")\n  printf 'YUKI_HANDSHAKE\\t%s\\t%s\\t%s\\tfp-w3a6-01\\t%s\\tgit=yes\\t%s\\t%s\\n' \"$$RHOME\" \"$$OS\" \"$$ARCH\" \"$$LDD\" \"$$CUR\" \"$$CSHA\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_DEPLOY_OK'; then\n  echo deploy >> \"$$CTRL/deploy.log\"\n  cat >/dev/null\n  SHA=$$(cat \"$$CTRL/deploy.sha\")\n  printf 'YUKI_DEPLOY_OK\\t%s/.yuki-remote/versions/blood-%s/yuki-server\\t%s\\t\\n' \"$$RHOME\" \"$$SHA\" \"$$SHA\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_START_OK'; then\n  echo start >> \"$$CTRL/start.log\"\n  printf 'YUKI_START_OK\\t%s/.yuki-remote/versions/current/yuki-server\\n' \"$$RHOME\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'stdio-bridge'; then\n  cat >/dev/null\n  if [ -f \"$$CTRL/stale_once\" ]; then\n    rm -f \"$$CTRL/stale_once\"\n    printf 'YUKI-REMOTE v1 REFUSED no-daemon\\n'\n    exit 0\n  fi\n  cat \"$$CTRL/hello.wire\"\n  exit 0\nfi\nexit 0\n"
+    let script = "#!/bin/sh\nset -eu\nCTRL=${ssh_shell_quote(ctrl_dir)}\nRHOME=${ssh_shell_quote(remote_home)}\nMODE=\"ok\"\n[ -r \"$$CTRL/mode\" ] && MODE=$$(cat \"$$CTRL/mode\")\nIS_MASTER=0\nIS_CHECK=0\nIS_EXIT=0\nIS_G=0\nSOCK=\"\"\nPREV=\"\"\nCMD=\"\"\nSEEN=0\nHOST=\"\"\nfor arg in \"$$@\"; do\n  if [ \"$$PREV\" = \"-S\" ]; then SOCK=\"$$arg\"; PREV=\"\"; continue; fi\n  if [ \"$$PREV\" = \"-O\" ]; then\n    [ \"$$arg\" = \"check\" ] && IS_CHECK=1\n    [ \"$$arg\" = \"exit\" ] && IS_EXIT=1\n    PREV=\"\"; continue\n  fi\n  case \"$$arg\" in\n    ControlMaster=yes) IS_MASTER=1 ;;\n    ControlPath=*) SOCK=\"$${arg#ControlPath=}\" ;;\n    -S|-O) PREV=\"$$arg\" ;;\n    -G) IS_G=1 ;;\n  esac\n  if [ \"$$SEEN\" = \"1\" ]; then\n    if [ -z \"$$HOST\" ]; then HOST=\"$$arg\"\n    elif [ -z \"$$CMD\" ]; then CMD=\"$$arg\"\n    else CMD=\"$$CMD $$arg\"; fi\n    continue\n  fi\n  [ \"$$arg\" = \"--\" ] && SEEN=1\ndone\nif [ \"$$IS_G\" = \"1\" ]; then\n  STRICT=\"ask\"\n  [ -r \"$$CTRL/g_strict\" ] && STRICT=$$(cat \"$$CTRL/g_strict\")\n  printf 'hostname %s\\nport 22\\nuser dev\\nstricthostkeychecking %s\\nuserknownhostsfile %s/known_hosts\\n' \"$$HOST\" \"$$STRICT\" \"$$CTRL\"\n  exit 0\nfi\nif [ \"$$IS_CHECK\" = \"1\" ]; then\n  echo check >> \"$$CTRL/checks.log\"\n  if [ -f \"$$CTRL/master_alive\" ] && [ -e \"$$SOCK\" ]; then exit 0; fi\n  printf 'Control socket connect(%s): No such file or directory\\n' \"$$SOCK\" >&2\n  exit 255\nfi\nif [ \"$$IS_EXIT\" = \"1\" ]; then\n  rm -f \"$$SOCK\" \"$$CTRL/master_alive\" 2>/dev/null || true\n  exit 0\nfi\nif [ -f \"$$CTRL/log_reconn\" ] && [ \"$$IS_MASTER\" = \"1\" ]; then\n  printf 'SSH_AUTH_SOCK=%s\\nARGS=%s\\n' \"$${SSH_AUTH_SOCK:-}\" \"$$*\" > \"$$CTRL/reconnect.env\"\n  rm -f \"$$CTRL/log_reconn\"\nfi\nif [ \"$$MODE\" = \"refused\" ]; then\n  printf 'ssh: connect to host %s port 22: Connection refused\\n' \"$$HOST\" >&2\n  exit 255\nfi\nif [ \"$$IS_MASTER\" = \"1\" ]; then\n  if [ -n \"$$SOCK\" ]; then : > \"$$SOCK\"; : > \"$$CTRL/master_alive\"; fi\n  # Stay alive briefly until killed or exit\n  i=0\n  while [ \"$$i\" -lt 600 ] && [ -f \"$$CTRL/master_alive\" ]; do sleep 0.05; i=$$((i + 1)); done\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_HANDSHAKE'; then\n  CUR=\"\"\n  CSHA=\"\"\n  [ -r \"$$CTRL/cur_target\" ] && CUR=$$(cat \"$$CTRL/cur_target\")\n  [ -r \"$$CTRL/cur_sha\" ] && CSHA=$$(cat \"$$CTRL/cur_sha\")\n  OS=\"Linux\"; ARCH=\"x86_64\"; LDD=\"ldd (GNU libc) 2.39\"\n  [ -r \"$$CTRL/os\" ] && OS=$$(cat \"$$CTRL/os\")\n  [ -r \"$$CTRL/arch\" ] && ARCH=$$(cat \"$$CTRL/arch\")\n  [ -r \"$$CTRL/ldd\" ] && LDD=$$(cat \"$$CTRL/ldd\")\n  printf 'YUKI_HANDSHAKE\\t%s\\t%s\\t%s\\tfp-w3a6-01\\t%s\\tgit=yes\\t%s\\t%s\\n' \"$$RHOME\" \"$$OS\" \"$$ARCH\" \"$$LDD\" \"$$CUR\" \"$$CSHA\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_DEPLOY_OK'; then\n  echo deploy >> \"$$CTRL/deploy.log\"\n  cat >/dev/null\n  SHA=$$(cat \"$$CTRL/deploy.sha\")\n  printf 'YUKI_DEPLOY_OK\\t%s/.yuki-remote/versions/blood-%s/yuki-server\\t%s\\t\\n' \"$$RHOME\" \"$$SHA\" \"$$SHA\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_START_OK'; then\n  echo start >> \"$$CTRL/start.log\"\n  printf 'YUKI_START_OK\\t%s/.yuki-remote/versions/current/yuki-server\\n' \"$$RHOME\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'stdio-bridge'; then\n  if [ -f \"$$CTRL/capture_stop\" ]; then\n    rm -f \"$$CTRL/capture_stop\"\n    printf '%s' \"$$*\" > \"$$CTRL/stop.args\"\n    cat > \"$$CTRL/stop.stdin\"\n    printf 'YUKI-REMOTE v1 READY\\n'\n    exit 0\n  fi\n  cat >/dev/null\n  if [ -f \"$$CTRL/stale_once\" ]; then\n    rm -f \"$$CTRL/stale_once\"\n    printf 'YUKI-REMOTE v1 REFUSED no-daemon\\n'\n    exit 0\n  fi\n  cat \"$$CTRL/hello.wire\"\n  exit 0\nfi\nexit 0\n"
     w3a6_write_exec(ssh_path, script)?
 }
 
@@ -170,9 +170,11 @@ test "W3A-6 M-019: ControlMaster drop watcher, 9-rung reconnect ladder, stableMs
 
         let (hid, mid) = w3a6_add_host(db, rt, cfg_dir, "{\"name\":\"Master Box\",\"host\":\"dev@master.lab\"}", now)?
 
-        // 1. Connect establishes standing ControlMaster + connects cleanly.
+        // 1. Connect establishes standing ControlMaster + connects cleanly (with SSH_AUTH_SOCK & custom KnownHosts).
+        std.sys.write_text(std.path.join(ctrl_dir, "g_strict"), "yes")?
         let conn_res = provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("SSH_AUTH_SOCK", "/tmp/w3a6-test-agent.sock")
             std.sys.Env.Test.set("YUKI_SSH_BLOOD_BIN", fake_bin)
             std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", std.path.join(remote_home, ".yuki-remote"))
             dssh_dispatch_mut_with_config_dir(
@@ -215,6 +217,8 @@ test "W3A-6 M-019: ControlMaster drop watcher, 9-rung reconnect ladder, stableMs
         assert !evs_drop.is_empty()
 
         // 4. Walk all 9 reconnect rungs `[1,2,5,5,10,10,10,30,30]s` until exhaustion (`reconnection-failed`).
+        // Also verify `SSH_AUTH_SOCK` and cached `KnownHosts`/`StrictHostKeyChecking` survive automatic reconnect!
+        std.sys.write_text(std.path.join(ctrl_dir, "log_reconn"), "1")?
         let ladder = ssh_default_ladder_ms()
         assert ladder.len() == 9u64
         let sim_now = drop_now
@@ -225,6 +229,12 @@ test "W3A-6 M-019: ControlMaster drop watcher, 9-rung reconnect ladder, stableMs
             domain_ssh_poll(db, mut rt.subs, sim_now, mut evs_r, mut dirty_r)
             assert !rt.subs.ssh_connects.is_empty()
             let _ = w3a6_poll_until_idle(db, mut rt, sim_now)
+            if rung == 0u64 {
+                let renv = std.sys.Fs.read_text(std.path.join(ctrl_dir, "reconnect.env"))?
+                assert renv.contains("SSH_AUTH_SOCK=/tmp/w3a6-test-agent.sock")
+                assert renv.contains("$ctrl_dir/known_hosts")
+                assert renv.contains("StrictHostKeyChecking=yes")
+            }
             let cr = dssh_get_connection(db, hid, now)?
             assert cr.attempts == (rung + 1u64).to_i64()
             if rung + 1u64 < 9u64 {
@@ -412,17 +422,22 @@ test "W3A-6 M-020: SSH_ASKPASS sortQuestion, UDS CLI, FIFO queue, pauseable cloc
         let bin_dir = std.path.join(tmp.path(), "bin")
         std.sys.Fs.create_dir(bin_dir)?
         let hold_ssh = std.path.join(bin_dir, "ssh")
-        w3a6_write_exec(hold_ssh, "#!/bin/sh\nsleep 5\nexit 0\n")?
+        let disp_file = std.path.join(tmp.path(), "display.env")
+        w3a6_write_exec(hold_ssh, "#!/bin/sh\nenv | grep '^DISPLAY=' > ${ssh_shell_quote(disp_file)} || true\nsleep 5\nexit 0\n")?
 
         let caller = CallerContext.local(1u64, now)
         let r_start = provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
+            std.sys.Env.Test.set("DISPLAY", ":99")
             std.sys.Env.Test.set("YUKI_SSH_ASKPASS_BIN", mock_ask_bin)
             dssh_dispatch_mut_with_config_dir(
                 db, mut rt, "sshHosts", "connect", "{\"hostId\":\"$hid\"}", caller, cfg_dir, now,
             )
         }
         assert r_start is .Some(.Ok { .. })
+        // Existing non-empty `DISPLAY` MUST NOT be duplicated with `DISPLAY=:0`!
+        let disp_out = w3a6_wait_for_text_file(disp_file)
+        assert disp_out.trim() == "DISPLAY=:99"
         // Poll until askpass prompt opens in `ssh_credential_prompt`.
         let .Some(opened_p) = w3a6_poll_until_prompt(db, mut rt, now + 500i64)? else { assert false; return }
         let opened_id = opened_p.id
@@ -446,7 +461,8 @@ test "W3A-6 M-020: SSH_ASKPASS sortQuestion, UDS CLI, FIFO queue, pauseable cloc
         assert dssh_load_prompt(db, now + 1_000i64)?.is_none()
         dssh_cancel_host_connect(mut rt.subs, hid)
 
-        // 5. Decline kills the attempt immediately and sets `auth-failed`.
+        // 5. Decline kills the attempt immediately, bumps conn_gen, sets machine offline,
+        //    sets `auth-failed`, and emits `sshHost:updated` + `machine:updated` + `sshHost:prompt_settled`.
         let r_dec = provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
             std.sys.Env.Test.set("YUKI_SSH_ASKPASS_BIN", mock_ask_bin)
@@ -457,13 +473,21 @@ test "W3A-6 M-020: SSH_ASKPASS sortQuestion, UDS CLI, FIFO queue, pauseable cloc
         assert r_dec is .Some(.Ok { .. })
         let .Some(dec_p) = w3a6_poll_until_prompt(db, mut rt, now + 2_500i64)? else { assert false; return }
         let dec_id = dec_p.id
+        let gen_before_dec = domain_ssh_read_conn_gen(db, hid)?
+        let .Some(dec_host_row) = dssh_get_host(db, hid)? else { assert false; return }
+        db.exec("UPDATE machine SET status = 'online' WHERE id = '${dec_host_row.machine_id}';")?
         let dec_res = dssh_dispatch_mut_with_config_dir(
             db, mut rt, "sshHosts", "submit", "{\"promptId\":\"$dec_id\",\"value\":null}",
             caller, cfg_dir, now + 3_000i64,
         )
-        assert dec_res is .Some(.Ok { .. })
+        let .Some(.Ok { events: dec_evs, .. }) = dec_res else { assert false; return }
         assert rt.subs.ssh_connects.is_empty()
         assert dssh_get_connection(db, hid, now)?.status == "auth-failed"
+        assert domain_ssh_read_conn_gen(db, hid)? > gen_before_dec
+        assert (host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1;", dec_host_row.machine_id)? ?? "") == "offline"
+        let has_dec_upd = for i in 0..dec_evs.len() { if dec_evs[i].name == "sshHost:updated" { break true } } else { false }
+        let has_dec_mach = for i in 0..dec_evs.len() { if dec_evs[i].name == "machine:updated" { break true } } else { false }
+        assert has_dec_upd && has_dec_mach
 
         // 6. 120s prompt expiry kills the attempt cleanly (`auth-failed`).
         let r_exp = provide { std.sys.Env.Test } {
@@ -825,7 +849,10 @@ test "W3A-6 M-024: route move clears fingerprint, idempotent connect preserves g
         assert reconn is .Some(.Ok { .. })
         assert domain_ssh_read_conn_gen(db, hid)? == gen_connected
 
-        // `disconnect` clears `ssh_connection.remote_*` (no `COALESCE` stale version bug!).
+        // `disconnect` sends `[hello, daemon.stop({ifIdle: true})]` with `-F <cfg_dir>/config`
+        // AND clears `ssh_connection.remote_*` (no `COALESCE` stale version bug!).
+        std.sys.write_text(std.path.join(cfg_dir, "config"), "Host crud1.lab\n  User dev\n")?
+        std.sys.write_text(std.path.join(ctrl_dir, "capture_stop"), "1")?
         let disc = provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("PATH", "$bin_dir:/usr/bin:/bin")
             dssh_dispatch_mut_with_config_dir(
@@ -833,6 +860,23 @@ test "W3A-6 M-024: route move clears fingerprint, idempotent connect preserves g
             )
         }
         assert disc is .Some(.Ok { .. })
+        let stop_args = std.sys.Fs.read_text(std.path.join(ctrl_dir, "stop.args"))?
+        assert stop_args.contains("-F ${std.path.join(cfg_dir, "config")}")
+        let stop_buf = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(std.path.join(ctrl_dir, "stop.stdin"), mut stop_buf)?
+        let f1 = decode_wire_frame(stop_buf, WIRE_MAX_PAYLOAD_BYTES)?
+        let (p1_str, c1_n) = match move f1 {
+            .Ready { frame, consumed } => (frame.payload.into_str_lossy(), consumed),
+            .Incomplete => { assert false; return },
+        }
+        stop_buf.consume(c1_n)
+        let f2 = decode_wire_frame(stop_buf, WIRE_MAX_PAYLOAD_BYTES)?
+        let p2_str = match move f2 {
+            .Ready { frame, .. } => frame.payload.into_str_lossy(),
+            .Incomplete => { assert false; return },
+        }
+        assert p1_str.contains("\"method\":\"hello\"") && p1_str.contains("\"id\":1")
+        assert p2_str.contains("\"method\":\"daemon.stop\"") && p2_str.contains("\"id\":2") && p2_str.contains("\"ifIdle\":true")
         let c_disc = dssh_get_connection(db, hid, now)?
         assert c_disc.status == "disconnected"
         assert c_disc.remote.is_none()

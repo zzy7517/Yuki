@@ -1199,12 +1199,15 @@ priv fn dssh_extract_env_var(env: Vec<str>, key: str) -> str {
     ""
 }
 
-priv fn dssh_build_reconnect_env(env_path: str, env_home: str) -> Vec<str> {
+priv fn dssh_build_reconnect_env(env_path: str, env_home: str, env_auth_sock: str) -> Vec<str> {
     let out: Vec<str> = ["LC_ALL=C", "LANG=C"]
     let p = if !env_path.is_empty() { env_path.clone() } else { "/usr/local/bin:/usr/bin:/bin" }
     out.push("PATH=$p")
     if !env_home.is_empty() {
         out.push("HOME=$env_home")
+    }
+    if !env_auth_sock.is_empty() {
+        out.push("SSH_AUTH_SOCK=$env_auth_sock")
     }
     out
 }
@@ -1217,6 +1220,8 @@ priv struct DsshReconnectMeta {
     ssh_bin: str
     env_path: str
     env_home: str
+    env_auth_sock: str
+    isolated: bool
 }
 
 priv fn dssh_persist_reconnect_wait_meta(
@@ -1234,6 +1239,8 @@ priv fn dssh_persist_reconnect_wait_meta(
     w.field_str("sshBin", rm.ssh_bin)
     if !rm.env_path.is_empty() { w.field_str("envPath", rm.env_path) }
     if !rm.env_home.is_empty() { w.field_str("envHome", rm.env_home) }
+    if !rm.env_auth_sock.is_empty() { w.field_str("envAuthSock", rm.env_auth_sock) }
+    w.field_bool("isolated", rm.isolated)
     w.field_bool("want", true)
     w.end_object()
     dssh_set_remote_meta_best_effort(db, host_id, w.finish(), now_ms)
@@ -1251,6 +1258,8 @@ priv fn dssh_rewrite_meta_fields(raw: str, now_ms: i64, mark_stable: bool) -> st
     if acp_json_opt_str(doc, "sshBin") is .Some(v) { w.field_str("sshBin", v) }
     if acp_json_opt_str(doc, "envPath") is .Some(v) { w.field_str("envPath", v) }
     if acp_json_opt_str(doc, "envHome") is .Some(v) { w.field_str("envHome", v) }
+    if acp_json_opt_str(doc, "envAuthSock") is .Some(v) { w.field_str("envAuthSock", v) }
+    w.field_bool("isolated", acp_json_bool_or(doc, "isolated", false))
     if acp_json_opt_u64(doc, "daemonPid") is .Some(v) { w.field_u64("daemonPid", v) }
     if acp_json_opt_u64(doc, "hostPid") is .Some(v) { w.field_u64("hostPid", v) }
     if acp_json_opt_u64(doc, "remoteConnGen") is .Some(v) { w.field_u64("remoteConnGen", v) }
@@ -1328,6 +1337,8 @@ priv fn dssh_poll_standing_masters(
         let ssh_bin = acp_json_opt_str(mdoc, "sshBin") ?? ""
         let env_path = acp_json_opt_str(mdoc, "envPath") ?? ""
         let env_home = acp_json_opt_str(mdoc, "envHome") ?? ""
+        let env_auth_sock = acp_json_opt_str(mdoc, "envAuthSock") ?? ""
+        let isolated = acp_json_bool_or(mdoc, "isolated", false)
 
         if status_enum == .Connected && conn.kept {
             let ctrl_sock = acp_json_opt_str(mdoc, "controlSocket") ?? ""
@@ -1362,7 +1373,7 @@ priv fn dssh_poll_standing_masters(
             let alive = if !sock_exists || ssh_bin.is_empty() {
                 false
             } else {
-                dssh_check_master_alive_env(ssh_bin, rec, cfg_opt, ctrl_sock, dssh_build_reconnect_env(env_path, env_home))
+                dssh_check_master_alive_env(ssh_bin, rec, cfg_opt, ctrl_sock, dssh_build_reconnect_env(env_path, env_home, env_auth_sock))
             }
             if alive {
                 dssh_set_remote_meta_best_effort(db, rec.id, dssh_rewrite_meta_fields(meta_raw, now_ms, false), now_ms)
@@ -1391,6 +1402,8 @@ priv fn dssh_poll_standing_masters(
                         ssh_bin: ssh_bin.clone(),
                         env_path: env_path.clone(),
                         env_home: env_home.clone(),
+                        env_auth_sock: env_auth_sock.clone(),
+                        isolated,
                     }, now_ms)
                     let _ = dssh_apply_and_emit(
                         db, rec.id, new_gen,
@@ -1421,7 +1434,7 @@ priv fn dssh_poll_standing_masters(
                     db, mut subs, rec.id,
                     DsshReconnectMeta {
                         next_retry_at_ms: next_retry, delay_index: delay_idx, attempts,
-                        config_dir: use_cfg, ssh_bin: use_bin, env_path, env_home,
+                        config_dir: use_cfg, ssh_bin: use_bin, env_path, env_home, env_auth_sock, isolated,
                     },
                     now_ms, mut out_events, mut out_dirty,
                 )
