@@ -1,0 +1,1793 @@
+namespace yuki_server
+
+// ============================================================================
+// M-034: Remote Daemon Schedules Subsystem (7 RPCs + 1s Autonomous Runner)
+// (`native/server/remote_daemon_schedules.blood`)
+//
+// Faithful port of `apps/remote/src/daemon/{schedule-files,schedule-rpc,schedule-spec,
+// schedule-store,schedule-types,schedules}.ts` wired directly to `schedules_engine.blood`
+// and `schedules_engine_tz.blood`:
+// - Persistent `<root>/schedules/endpoint` UUID (`0600`, stable across restarts).
+// - Persistent `<root>/schedules/state.json` v2 snapshot (atomic temp+rename, v1 & v2
+//   compat, corrupt quarantine to `state.json.corrupt.<nowMs>`, preserves unknown receipts).
+// - 7 RPCs: `schedules.{bind,guard,sync,upsert,delete,runNow,pullRuns}`.
+// - 1s offline-capable autonomous runner (`remote_sched_tick`) with optional Git worktree
+//   isolation (`(dev, ino)`-verified cleanup, PM 040) & isolated profile preparation.
+// - Push notifications: `schedules.runUpdated`, `schedules.runDiscarded`.
+// - Disconnect cleanup: `remote_sched_on_disconnect` (`releaseGuards` + unbind client scope).
+// ============================================================================
+
+priv const REMOTE_SCHED_DEFAULT_MAX_CONCURRENT: i64 = 2
+
+pub struct RemoteSchedOwner {
+    pub project_id: str
+    pub directory_id: str
+    pub agent_id: Option<str>
+}
+
+pub struct RemoteSchedProfileRef {
+    pub id: str
+    pub shared_host_assets: bool
+}
+
+pub struct RemoteSchedSpec {
+    pub id: str
+    pub name: str
+    pub prompt: str
+    pub cwd: str
+    pub runtime_id: str
+    pub model: Option<str>
+    pub thinking_level: Option<str>
+    pub profile: Option<RemoteSchedProfileRef>
+    pub owner: Option<RemoteSchedOwner>
+    pub cron: str
+    pub timezone: str
+    pub isolation: str          // "local" | "worktree"
+    pub archive_on_finish: bool
+    pub max_runs: Option<i64>
+    pub status: str             // "active" | "paused" | "completed"
+    pub next_run_at: Option<i64>
+    pub run_count: i64
+    pub updated_at: i64
+}
+
+pub struct RemoteSchedRun {
+    pub id: str
+    pub schedule_id: str
+    pub profile_id: Option<str>
+    pub def_owner: Option<RemoteSchedOwner>
+    pub def_prompt: str
+    pub def_name: str
+    pub def_cwd: str
+    pub def_cron: str
+    pub def_timezone: str
+    pub def_max_runs: Option<i64>
+    pub def_archive_on_finish: bool
+    pub trigger: str            // "schedule" | "manual"
+    pub scheduled_for: i64
+    pub started_at: i64
+    pub finished_at: Option<i64>
+    pub status: str             // "running" | "succeeded" | "failed"
+    pub runtime_id: str
+    pub cwd: str
+    pub native_session_id: Option<str>
+    pub output: Option<str>
+    pub error: Option<str>
+    pub target_gone: bool
+    pub next_run_at: Option<i64>
+    pub schedule_status: str
+    pub run_count: i64
+}
+
+priv struct RemoteSchedHeldGuard {
+    scope: str
+    client_id: u64
+    token: str
+    operation: str              // "pause" | "archive" | "delete"
+    ids: Vec<str>
+    profile_id: Option<str>
+    applied: bool
+}
+
+pub struct RemoteSchedState {
+    pub root: str
+    pub sched_dir: str
+    pub state_file: str
+    pub endpoint_file: str
+    pub worktree_root: str
+    pub endpoint_cached: Option<str>
+    pub client_scopes: Map<u64, str>
+    pub owners: Map<str, str>
+    pub schedules: Vec<RemoteSchedSpec>
+    pub pending_runs: Vec<RemoteSchedRun>
+    pub raw_unknown_runs: Vec<str>
+    pub claims: Map<str, bool>          // schedule_id -> aborted flag
+    held: Vec<RemoteSchedHeldGuard>
+    pub max_concurrent_runs: i64
+    pub stopped: bool
+    pub next_run_seq: u64
+}
+
+pub fn remote_sched_state_new(root: str) -> RemoteSchedState {
+    let sched_dir = std.path.join(root, "schedules")
+    RemoteSchedState {
+        root: root.clone(),
+        sched_dir: sched_dir.clone(),
+        state_file: std.path.join(sched_dir, "state.json"),
+        endpoint_file: std.path.join(sched_dir, "endpoint"),
+        worktree_root: std.path.join(root, "schedule-worktrees"),
+        endpoint_cached: .None,
+        client_scopes: Map.new(),
+        owners: Map.new(),
+        schedules: [],
+        pending_runs: [],
+        raw_unknown_runs: [],
+        claims: Map.new(),
+        held: [],
+        max_concurrent_runs: REMOTE_SCHED_DEFAULT_MAX_CONCURRENT,
+        stopped: false,
+        next_run_seq: 1,
+    }
+}
+
+pub fn remote_sched_has_active_work(st: RemoteSchedState) -> bool {
+    if !st.claims.is_empty() || !st.pending_runs.is_empty() {
+        return true
+    }
+    for i in 0..st.schedules.len() {
+        if st.schedules[i].status == "active" {
+            return true
+        }
+    }
+    false
+}
+
+// ----------------------------------------------------------------------------
+// Endpoint UUID & Atomic File Persistence (`schedule-files.ts`)
+// ----------------------------------------------------------------------------
+
+priv fn remote_sched_is_valid_uuid36(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'f') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn remote_sched_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+/// Ensures or loads persistent `<root>/schedules/endpoint` UUID (`0600`).
+pub fn remote_sched_ensure_endpoint(mut st: RemoteSchedState) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    if st.endpoint_cached is .Some(ep) { return .Ok(ep.clone()) }
+    if (try broker_ensure_private_dir(st.sched_dir)) is .Err(err) { return .Err(err.format()) }
+    if remote_sched_read_text_opt(st.endpoint_file) is .Some(existing) {
+        let trimmed = existing.trim()
+        if !remote_sched_is_valid_uuid36(trimmed) {
+            return .Err("The remote schedule endpoint cannot be verified")
+        }
+        st.endpoint_cached = .Some(trimmed.clone())
+        return .Ok(trimmed)
+    }
+    let id = try { std.Uuid.v4()?.text() } catch {
+        std.os.Errno { .. } => return .Err("Failed to generate schedule endpoint UUID"),
+    }
+    let bytes = host_str_bytes(id)
+    let created: Result<bool, str> = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(st.endpoint_file), std.sys.OpenHow.CreateNew, BROKER_FILE_MODE)?
+        let werr: Option<str> = try {
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            .None
+        } catch {
+            err => .Some(io_err("schedules.endpoint_write", err).format()),
+        }
+        std.sys.Fs.close(move fd) ?? ()
+        match werr {
+            .Some(msg) => Result.Err(msg),
+            .None => Result.Ok(true),
+        }
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => Result.Ok(false),
+        err => Result.Err(io_err("schedules.endpoint_create", err).format()),
+    }
+    match created {
+        .Ok(true) => {
+            st.endpoint_cached = .Some(id.clone())
+            .Ok(id)
+        },
+        .Ok(false) => {
+            let .Some(raw_ep) = remote_sched_read_text_opt(st.endpoint_file) else {
+                return .Err("The remote schedule endpoint cannot be verified")
+            }
+            let stored = raw_ep.trim()
+            if !remote_sched_is_valid_uuid36(stored) {
+                return .Err("The remote schedule endpoint cannot be verified")
+            }
+            st.endpoint_cached = .Some(stored.clone())
+            .Ok(stored)
+        },
+        .Err(msg) => .Err(msg.clone()),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// JSON Serialization / Parsing (`schedule-spec.ts` & `schedule-store.ts`)
+// ----------------------------------------------------------------------------
+
+priv fn remote_sched_write_opt_str_field(mut w: std.json.Writer, key: str, v: Option<str>) {
+    match v { .Some(s) => w.field_str(key, s), .None => w.field_null(key) }
+}
+
+priv fn remote_sched_write_opt_i64_field(mut w: std.json.Writer, key: str, v: Option<i64>) {
+    match v { .Some(n) => w.field_i64(key, n), .None => w.field_null(key) }
+}
+
+priv fn remote_sched_write_owner(mut w: std.json.Writer, owner: RemoteSchedOwner) {
+    w.begin_object()
+    w.field_str("projectId", owner.project_id)
+    w.field_str("directoryId", owner.directory_id)
+    remote_sched_write_opt_str_field(mut w, "agentId", owner.agent_id)
+    w.end_object()
+}
+
+priv fn remote_sched_write_spec(mut w: std.json.Writer, s: RemoteSchedSpec) {
+    w.begin_object()
+    if s.owner is .Some(o) { w.key("owner"); remote_sched_write_owner(mut w, o) }
+    w.field_str("id", s.id)
+    w.field_str("name", s.name)
+    w.field_str("prompt", s.prompt)
+    w.field_str("cwd", s.cwd)
+    w.field_str("runtimeId", s.runtime_id)
+    remote_sched_write_opt_str_field(mut w, "model", s.model)
+    remote_sched_write_opt_str_field(mut w, "thinkingLevel", s.thinking_level)
+    if s.profile is .Some(p) {
+        w.key("profile"); w.begin_object()
+        w.field_str("id", p.id); w.field_bool("sharedHostAssets", p.shared_host_assets)
+        w.end_object()
+    }
+    w.field_str("cron", s.cron)
+    w.field_str("timezone", s.timezone)
+    w.field_str("isolation", s.isolation)
+    w.field_bool("archiveOnFinish", s.archive_on_finish)
+    remote_sched_write_opt_i64_field(mut w, "maxRuns", s.max_runs)
+    w.field_str("status", s.status)
+    remote_sched_write_opt_i64_field(mut w, "nextRunAt", s.next_run_at)
+    w.field_i64("runCount", s.run_count)
+    w.field_i64("updatedAt", s.updated_at)
+    w.end_object()
+}
+
+priv fn remote_sched_write_run(mut w: std.json.Writer, r: RemoteSchedRun) {
+    w.begin_object()
+    remote_sched_write_opt_str_field(mut w, "profileId", r.profile_id)
+    w.key("definition"); w.begin_object()
+    if r.def_owner is .Some(o) { w.key("owner"); remote_sched_write_owner(mut w, o) }
+    w.field_str("prompt", r.def_prompt)
+    w.field_str("name", r.def_name)
+    w.field_str("cwd", r.def_cwd)
+    w.field_str("cron", r.def_cron)
+    w.field_str("timezone", r.def_timezone)
+    remote_sched_write_opt_i64_field(mut w, "maxRuns", r.def_max_runs)
+    w.field_bool("archiveOnFinish", r.def_archive_on_finish)
+    w.end_object()
+    w.field_str("id", r.id)
+    w.field_str("scheduleId", r.schedule_id)
+    w.field_str("trigger", r.trigger)
+    w.field_i64("scheduledFor", r.scheduled_for)
+    w.field_i64("startedAt", r.started_at)
+    remote_sched_write_opt_i64_field(mut w, "finishedAt", r.finished_at)
+    w.field_str("status", r.status)
+    w.field_str("runtimeId", r.runtime_id)
+    w.field_str("cwd", r.cwd)
+    remote_sched_write_opt_str_field(mut w, "nativeSessionId", r.native_session_id)
+    remote_sched_write_opt_str_field(mut w, "output", r.output)
+    remote_sched_write_opt_str_field(mut w, "error", r.error)
+    w.field_bool("targetGone", r.target_gone)
+    remote_sched_write_opt_i64_field(mut w, "nextRunAt", r.next_run_at)
+    w.field_str("scheduleStatus", r.schedule_status)
+    w.field_i64("runCount", r.run_count)
+    w.end_object()
+}
+
+priv fn remote_sched_parse_owner(cur: std.json.Cursor) -> Option<RemoteSchedOwner> {
+    if acp_json_kind_or_null(cur) != .Object { return .None }
+    let pid = acp_json_opt_str(cur, "projectId") ?? ""
+    let did = acp_json_opt_str(cur, "directoryId") ?? ""
+    if pid.is_empty() || did.is_empty() { return .None }
+    let aid = acp_json_opt_str(cur, "agentId")
+    .Some(RemoteSchedOwner { project_id: pid, directory_id: did, agent_id: aid })
+}
+
+priv fn remote_sched_validate_timezone(tz: str) -> Result<(), str> needs { std.sys.Fs } {
+    let cron = match try sched_parse_cron("* * * * *") {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e.format()),
+    }
+    match try sched_next_run_zoned(cron, 1_700_000_000_000i64, tz) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e.format()),
+    }
+}
+
+priv fn remote_sched_parse_spec(raw: std.json.Cursor, now_ms: i64) -> Result<RemoteSchedSpec, str> needs { std.sys.Fs } {
+    if acp_json_kind_or_null(raw) != .Object {
+        return .Err("schedule must be an object")
+    }
+    let id = (acp_json_opt_str(raw, "id") ?? "").trim()
+    let prompt = (acp_json_opt_str(raw, "prompt") ?? "").trim()
+    let cwd = (acp_json_opt_str(raw, "cwd") ?? "").trim()
+    let runtime_id = (acp_json_opt_str(raw, "runtimeId") ?? "").trim()
+    let cron = (acp_json_opt_str(raw, "cron") ?? "").trim()
+    let raw_tz = (acp_json_opt_str(raw, "timezone") ?? "").trim()
+    let timezone = if raw_tz.is_empty() { "UTC" } else { raw_tz }
+
+    if id.is_empty() { return .Err("schedule id is required") }
+    if prompt.is_empty() { return .Err("schedule prompt is required") }
+    if cwd.is_empty() { return .Err("schedule cwd is required") }
+    if runtime_id.is_empty() { return .Err("schedule runtimeId is required") }
+    if (try sched_parse_cron(cron)) is .Err(err) {
+        return .Err(err.format())
+    }
+    if remote_sched_validate_timezone(timezone) is .Err(msg) {
+        return .Err(msg)
+    }
+
+    let isolation = if (acp_json_opt_str(raw, "isolation") ?? "") == "worktree" { "worktree" } else { "local" }
+    let raw_status = acp_json_opt_str(raw, "status") ?? ""
+    let status = if raw_status == "paused" || raw_status == "completed" { raw_status } else { "active" }
+    let max_runs: Option<i64> = match acp_json_opt_i64(raw, "maxRuns") {
+        .Some(v) if v > 0 => .Some(v),
+        _ => .None,
+    }
+    let run_count = match acp_json_opt_i64(raw, "runCount") {
+        .Some(v) if v >= 0 => v,
+        _ => 0i64,
+    }
+    let next_run_at = acp_json_opt_i64(raw, "nextRunAt")
+    let updated_at = acp_json_opt_i64(raw, "updatedAt") ?? now_ms
+
+    let profile: Option<RemoteSchedProfileRef> = match acp_json_opt_field(raw, "profile") {
+        .Some(pf) if acp_json_kind_or_null(pf) != .Null => {
+            if acp_json_kind_or_null(pf) != .Object {
+                return .Err("Invalid schedule profile reference")
+            }
+            let pid = acp_json_opt_str(pf, "id") ?? ""
+            if pid.is_empty() || !domain_attachments_valid_id(pid) {
+                return .Err("Invalid schedule profile reference")
+            }
+            .Some(RemoteSchedProfileRef {
+                id: pid,
+                shared_host_assets: acp_json_bool_or(pf, "sharedHostAssets", false),
+            })
+        },
+        _ => .None,
+    }
+    let owner: Option<RemoteSchedOwner> = match acp_json_opt_field(raw, "owner") {
+        .Some(oc) => remote_sched_parse_owner(oc),
+        .None => .None,
+    }
+    let model: Option<str> = match acp_json_opt_str(raw, "model") {
+        .Some(m) if !m.trim().is_empty() => .Some(m.trim()),
+        _ => .None,
+    }
+    let thinking_level: Option<str> = match acp_json_opt_str(raw, "thinkingLevel") {
+        .Some(t) if !t.trim().is_empty() => .Some(t.trim()),
+        _ => .None,
+    }
+
+    .Ok(RemoteSchedSpec {
+        id,
+        name: acp_json_opt_str(raw, "name") ?? "",
+        prompt,
+        cwd,
+        runtime_id,
+        model,
+        thinking_level,
+        profile,
+        owner,
+        cron,
+        timezone,
+        isolation,
+        archive_on_finish: acp_json_bool_or(raw, "archiveOnFinish", true),
+        max_runs,
+        status,
+        next_run_at,
+        run_count,
+        updated_at,
+    })
+}
+
+priv fn remote_sched_parse_run(raw: std.json.Cursor) -> Option<RemoteSchedRun> {
+    if acp_json_kind_or_null(raw) != .Object { return .None }
+    let id = acp_json_opt_str(raw, "id") ?? ""
+    let schedule_id = acp_json_opt_str(raw, "scheduleId") ?? ""
+    let trigger = acp_json_opt_str(raw, "trigger") ?? ""
+    let status = acp_json_opt_str(raw, "status") ?? ""
+    let runtime_id = acp_json_opt_str(raw, "runtimeId") ?? ""
+    let cwd = acp_json_opt_str(raw, "cwd") ?? ""
+    let .Some(scheduled_for) = acp_json_opt_i64(raw, "scheduledFor") else { return .None }
+    let .Some(started_at) = acp_json_opt_i64(raw, "startedAt") else { return .None }
+    if id.is_empty() || schedule_id.is_empty() || runtime_id.is_empty() || cwd.is_empty() { return .None }
+    if trigger != "schedule" && trigger != "manual" { return .None }
+    if status != "running" && status != "succeeded" && status != "failed" { return .None }
+
+    let (def_owner, def_prompt, def_name, def_cwd, def_cron, def_tz, def_max_runs, def_archive): (
+        Option<RemoteSchedOwner>, str, str, str, str, str, Option<i64>, bool,
+    ) = match acp_json_opt_field(raw, "definition") {
+        .Some(dc) if acp_json_kind_or_null(dc) == .Object => {
+            let o: Option<RemoteSchedOwner> = match acp_json_opt_field(dc, "owner") {
+                .Some(oc) => remote_sched_parse_owner(oc),
+                .None => .None,
+            }
+            (
+                o,
+                acp_json_opt_str(dc, "prompt") ?? "",
+                acp_json_opt_str(dc, "name") ?? "",
+                acp_json_opt_str(dc, "cwd") ?? cwd.clone(),
+                acp_json_opt_str(dc, "cron") ?? "* * * * *",
+                acp_json_opt_str(dc, "timezone") ?? "UTC",
+                acp_json_opt_i64(dc, "maxRuns"),
+                acp_json_bool_or(dc, "archiveOnFinish", true),
+            )
+        },
+        _ => (.None, "", "", cwd.clone(), "* * * * *", "UTC", .None, true),
+    }
+
+    .Some(RemoteSchedRun {
+        id,
+        schedule_id,
+        profile_id: acp_json_opt_str(raw, "profileId"),
+        def_owner,
+        def_prompt,
+        def_name,
+        def_cwd,
+        def_cron,
+        def_timezone: def_tz,
+        def_max_runs,
+        def_archive_on_finish: def_archive,
+        trigger,
+        scheduled_for,
+        started_at,
+        finished_at: acp_json_opt_i64(raw, "finishedAt"),
+        status,
+        runtime_id,
+        cwd,
+        native_session_id: acp_json_opt_str(raw, "nativeSessionId"),
+        output: acp_json_opt_str(raw, "output"),
+        error: acp_json_opt_str(raw, "error"),
+        target_gone: acp_json_bool_or(raw, "targetGone", false),
+        next_run_at: acp_json_opt_i64(raw, "nextRunAt"),
+        schedule_status: acp_json_opt_str(raw, "scheduleStatus") ?? "active",
+        run_count: acp_json_opt_i64(raw, "runCount") ?? 0i64,
+    })
+}
+
+priv fn remote_sched_live_ids(st: RemoteSchedState) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0..st.schedules.len() {
+        if !host_vec_contains_str(ids, st.schedules[i].id) {
+            ids.push(st.schedules[i].id.clone())
+        }
+    }
+    for i in 0..st.pending_runs.len() {
+        let sid = st.pending_runs[i].schedule_id
+        if !host_vec_contains_str(ids, sid) {
+            ids.push(sid.clone())
+        }
+    }
+    ids
+}
+
+priv fn remote_sched_persist(mut st: RemoteSchedState) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    if (try broker_ensure_private_dir(st.sched_dir)) is .Err(err) {
+        return .Err(err.format())
+    }
+    let active = remote_sched_live_ids(st)
+    let okeys = st.owners.keys()
+    for i in 0..okeys.len() {
+        if !host_vec_contains_str(active, okeys[i]) {
+            let _ = st.owners.remove(okeys[i])
+        }
+    }
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object(); w.field_i64("version", 2i64)
+    w.key("owners"); w.begin_object(); st.owners.for_each { k, v => w.field_str(k, v) }; w.end_object()
+    w.key("schedules"); w.begin_array()
+    for i in 0..st.schedules.len() { remote_sched_write_spec(mut w, st.schedules[i]) }
+    w.end_array()
+    w.key("pendingRuns"); w.begin_array()
+    for i in 0..st.pending_runs.len() { remote_sched_write_run(mut w, st.pending_runs[i]) }
+    for i in 0..st.raw_unknown_runs.len() { w.raw(st.raw_unknown_runs[i]) ?? () }
+    w.end_array(); w.end_object()
+    let json = w.finish()
+    let tag = host_random_id("", 4u64) ?? "tmp"
+    let tmp = "${st.state_file}.${std.os.current_pid()}.$tag.tmp"
+    let bytes = host_str_bytes(json)
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.Truncate, BROKER_FILE_MODE) {
+        .Ok(f) => f,
+        .Err(err) => return .Err(io_err("schedules.state_open", err).format()),
+    }
+    let werr: Option<str> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .None
+    } catch {
+        err => .Some(io_err("schedules.state_write", err).format()),
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    if werr is .Some(msg) {
+        std.sys.Fs.remove(tmp) ?? ()
+        return .Err(msg)
+    }
+    match try std.sys.Fs.rename(tmp, st.state_file) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => {
+            std.sys.Fs.remove(tmp) ?? ()
+            .Err(io_err("schedules.state_rename", err).format())
+        },
+    }
+}
+
+priv fn remote_sched_to_plan(s: RemoteSchedSpec, in_flight: bool, guarded: bool) -> SchedPlan {
+    let status = if s.status == "paused" {
+        SchedStatus.Paused
+    } else if s.status == "completed" {
+        SchedStatus.Completed
+    } else {
+        SchedStatus.Active
+    }
+    let proj_id = match s.owner { .Some(o) => o.project_id.clone(), .None => "" }
+    let prof_id: Option<str> = match s.profile { .Some(p) => .Some(p.id.clone()), .None => .None }
+    SchedPlan {
+        id: s.id.clone(), machine_id: "remote", project_id: proj_id, profile_id: prof_id,
+        cron_expr: s.cron.clone(), tz_offset_min: 0i32, status, max_runs: s.max_runs,
+        run_count: s.run_count, next_run_at: s.next_run_at, in_flight, guarded,
+    }
+}
+
+priv fn remote_sched_next_run(cron_expr: str, after_ms: i64, tz: str) -> Option<i64> needs { std.sys.Fs } {
+    let cron = match try sched_parse_cron(cron_expr) { .Ok(c) => c, .Err(_) => return .None }
+    match try sched_next_run_zoned(cron, after_ms, tz) { .Ok(v) => v, .Err(_) => .None }
+}
+
+/// Loads persisted v1/v2 `state.json`, fast-forwards stale schedules without catch-up replay,
+/// and marks interrupted `running` receipts as failed. Quarantines corrupt JSON.
+pub fn remote_sched_init(mut st: RemoteSchedState, now_ms: i64) needs { std.sys.Fs, std.sys.Random } {
+    let .Some(raw) = remote_sched_read_text_opt(st.state_file) else { return }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else {
+        let backup = "${st.state_file}.corrupt.$now_ms"
+        std.sys.Fs.rename(st.state_file, backup) ?? ()
+        return
+    }
+    if acp_json_kind_or_null(doc) != .Object {
+        let backup = "${st.state_file}.corrupt.$now_ms"
+        std.sys.Fs.rename(st.state_file, backup) ?? ()
+        return
+    }
+    let ver = acp_json_opt_i64(doc, "version")
+    if ver == .Some(2i64) {
+        if acp_json_opt_field(doc, "owners") is .Some(oc) && acp_json_kind_or_null(oc) == .Object {
+            let oobj = oc
+            loop {
+                let .Some(f) = (oobj.next_field() ?? .None) else { break }
+                let k = f.key_str() ?? ""
+                if !k.is_empty() {
+                    if acp_json_as_str_opt(f.value) is .Some(v) && !v.trim().is_empty() {
+                        st.owners.insert(k, v)
+                    }
+                }
+            }
+        } else {
+            return
+        }
+    } else if ver.is_some() && ver != .Some(1i64) {
+        return
+    }
+
+    let dirty = false
+    if acp_json_opt_field(doc, "schedules") is .Some(sc) && acp_json_kind_or_null(sc) == .Array {
+        let arr = sc
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            match remote_sched_parse_spec(el, now_ms) {
+                .Ok(spec) => {
+                    let plan = remote_sched_to_plan(spec, false, false)
+                    if (try sched_on_startup(plan, now_ms)) is .Ok(.Some(prog)) {
+                        spec.status = match prog.status {
+                            .Active => "active",
+                            .Paused => "paused",
+                            .Completed => "completed",
+                        }
+                        spec.next_run_at = if spec.status == "active" {
+                            remote_sched_next_run(spec.cron, now_ms, spec.timezone)
+                        } else {
+                            .None
+                        }
+                        dirty = true
+                    }
+                    st.schedules.push(spec)
+                },
+                .Err(_) => dirty = true,
+            }
+        }
+    }
+    if acp_json_opt_field(doc, "pendingRuns") is .Some(rc) && acp_json_kind_or_null(rc) == .Array {
+        let arr = rc
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            match remote_sched_parse_run(el) {
+                .Some(run) => {
+                    if run.status == "running" {
+                        run.status = "failed"
+                        run.finished_at = .Some(now_ms)
+                        run.error = .Some("Remote daemon restarted before the scheduled run completed")
+                        dirty = true
+                    }
+                    st.pending_runs.push(run)
+                },
+                .None => {
+                    if acp_json_kind_or_null(el) == .Object && acp_json_opt_str(el, "id").is_some() {
+                        st.raw_unknown_runs.push(ext_raw(el))
+                    }
+                },
+            }
+        }
+    }
+    if dirty {
+        let _ = remote_sched_persist(mut st)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Store Helpers, Guards & Notifications
+// ----------------------------------------------------------------------------
+
+priv fn remote_sched_is_guarded(st: RemoteSchedState, id: str) -> bool {
+    for i in 0..st.held.len() {
+        if host_vec_contains_str(st.held[i].ids, id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remote_sched_scope_has_guard(st: RemoteSchedState, scope: str) -> bool {
+    for i in 0..st.held.len() {
+        if st.held[i].scope == scope {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remote_sched_allow_write(st: RemoteSchedState, scope: str, id_opt: Option<str>) -> Result<(), str> {
+    if remote_sched_scope_has_guard(st, scope) {
+        return .Err("A protected schedule change is pending")
+    }
+    if id_opt is .Some(id) && remote_sched_is_guarded(st, id) {
+        return .Err("A protected schedule change is pending")
+    }
+    .Ok(())
+}
+
+priv fn remote_sched_find_idx(st: RemoteSchedState, id: str) -> Option<u64> {
+    for i in 0..st.schedules.len() {
+        if st.schedules[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remote_sched_abort_claim(mut st: RemoteSchedState, id: str) {
+    if st.claims.lookup(id).is_some() {
+        st.claims.insert(id.clone(), true)
+    }
+}
+
+priv fn remote_sched_remove_spec(mut st: RemoteSchedState, id: str) -> bool {
+    remote_sched_abort_claim(mut st, id)
+    let kept: Vec<RemoteSchedSpec> = []
+    let removed = false
+    for s in move std.mem.take(mut st.schedules) {
+        if s.id == id {
+            removed = true
+        } else {
+            kept.push(move s)
+        }
+    }
+    st.schedules = move kept
+    removed
+}
+
+priv fn remote_sched_merge_spec(mut st: RemoteSchedState, move incoming_in: RemoteSchedSpec) -> RemoteSchedSpec {
+    let incoming = move incoming_in
+    let .Some(idx) = remote_sched_find_idx(st, incoming.id) else {
+        return incoming
+    }
+    let existing = st.schedules[idx]
+    let run_count = if existing.run_count > incoming.run_count { existing.run_count } else { incoming.run_count }
+    let has_active_claim = match st.claims.lookup(incoming.id) {
+        .Some(aborted) => !aborted,
+        .None => false,
+    }
+    if incoming.status != "active" {
+        remote_sched_abort_claim(mut st, incoming.id)
+        incoming.run_count = run_count
+        return incoming
+    }
+    let same_cadence = existing.cron == incoming.cron && existing.timezone == incoming.timezone
+    if incoming.max_runs is .Some(mr) && run_count >= mr {
+        incoming.run_count = run_count
+        incoming.status = "completed"
+        incoming.next_run_at = .None
+        if existing.updated_at > incoming.updated_at {
+            incoming.updated_at = existing.updated_at
+        }
+        return incoming
+    }
+    let max_runs_increased = match (existing.max_runs, incoming.max_runs) {
+        (.Some(_), .None) => true,
+        (.Some(em), .Some(im)) => im > em,
+        _ => false,
+    }
+    let reopened = existing.status == "completed"
+        && (existing.cwd != incoming.cwd || !same_cadence || max_runs_increased)
+    if existing.updated_at > incoming.updated_at && existing.run_count > incoming.run_count && !reopened {
+        incoming.run_count = run_count
+        incoming.status = existing.status.clone()
+        incoming.next_run_at = if existing.status == "active" && !same_cadence {
+            incoming.next_run_at
+        } else {
+            existing.next_run_at
+        }
+        incoming.updated_at = existing.updated_at
+        return incoming
+    }
+    incoming.run_count = run_count
+    if has_active_claim && same_cadence {
+        incoming.next_run_at = existing.next_run_at
+    }
+    incoming
+}
+
+priv fn remote_sched_apply_spec(mut st: RemoteSchedState, move spec: RemoteSchedSpec, scope: str) {
+    st.owners.insert(spec.id.clone(), scope.clone())
+    let merged = remote_sched_merge_spec(mut st, move spec)
+    if remote_sched_find_idx(st, merged.id) is .Some(idx) {
+        st.schedules[idx] = merged
+    } else {
+        st.schedules.push(merged)
+    }
+}
+
+priv fn remote_sched_notify_scope(
+    mut state: BrokerState,
+    st: RemoteSchedState,
+    scope_opt: Option<str>,
+    method: str,
+    params_json: str,
+) {
+    let .Some(scope) = scope_opt else { return }
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            if !cli.closed && cli.kind == "host" && st.client_scopes.lookup(cli.id) == .Some(scope.clone()) {
+                broker_send_notify(mut state, mut cli, method, params_json)
+            }
+            state.clients.insert(fd, move cli)
+        }
+    }
+}
+
+priv fn remote_sched_notify_run_updated(
+    mut state: BrokerState,
+    st: RemoteSchedState,
+    scope_opt: Option<str>,
+    run: RemoteSchedRun,
+) {
+    let .Some(scope) = scope_opt else { return }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object(); w.key("run"); remote_sched_write_run(mut w, run); w.field_str("scope", scope); w.end_object()
+    remote_sched_notify_scope(mut state, st, .Some(scope.clone()), "schedules.runUpdated", w.finish())
+}
+
+priv fn remote_sched_notify_run_updated_active(
+    mut state: BrokerState,
+    st: RemoteSchedState,
+    mut client: BrokerClient,
+    scope_opt: Option<str>,
+    run: RemoteSchedRun,
+) {
+    let .Some(scope) = scope_opt else { return }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object(); w.key("run"); remote_sched_write_run(mut w, run); w.field_str("scope", scope); w.end_object()
+    let payload = w.finish()
+    if !client.closed && client.kind == "host" && st.client_scopes.lookup(client.id) == .Some(scope.clone()) {
+        broker_send_notify(mut state, mut client, "schedules.runUpdated", payload)
+    }
+    let active_id = client.id
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            if cli.id != active_id && !cli.closed && cli.kind == "host" && st.client_scopes.lookup(cli.id) == .Some(scope.clone()) {
+                broker_send_notify(mut state, mut cli, "schedules.runUpdated", payload)
+            }
+            state.clients.insert(fd, move cli)
+        }
+    }
+}
+
+priv fn remote_sched_notify_run_discarded(
+    mut state: BrokerState,
+    st: RemoteSchedState,
+    scope_opt: Option<str>,
+    run_id: str,
+) {
+    let .Some(scope) = scope_opt else { return }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object(); w.field_str("runId", run_id); w.field_str("scope", scope); w.end_object()
+    remote_sched_notify_scope(mut state, st, .Some(scope.clone()), "schedules.runDiscarded", w.finish())
+}
+
+/// Withdraws all held schedule guards owned by `client_id` and unbinds its scope on disconnect.
+pub fn remote_sched_on_disconnect(mut st: RemoteSchedState, client_id: u64) {
+    let _ = st.client_scopes.remove(client_id)
+    let kept: Vec<RemoteSchedHeldGuard> = []
+    for h in move std.mem.take(mut st.held) {
+        if h.client_id != client_id {
+            kept.push(move h)
+        }
+    }
+    st.held = move kept
+}
+
+pub fn remote_sched_shutdown(mut st: RemoteSchedState) needs { std.sys.Fs, std.sys.Random } {
+    st.stopped = true
+    let _ = remote_sched_persist(mut st)
+}
+
+// ----------------------------------------------------------------------------
+// Worktree Isolation & Scheduled Execution (`schedules.ts` + `schedule-worktree.ts`)
+// ----------------------------------------------------------------------------
+
+priv fn remote_sched_run_git(cwd: str, args: Vec<str>, env_pairs: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, cwd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let clean_env: Vec<str> = ["GIT_TERMINAL_PROMPT=0"]
+    for i in 0..env_pairs.len() {
+        let p = env_pairs[i]
+        if p.starts_with("GIT_DIR=") || p.starts_with("GIT_WORK_TREE=") || p.starts_with("GIT_INDEX_FILE=") { continue }
+        clean_env.push(p.clone())
+    }
+    cmd.env = .Some(clean_env)
+    std.sys.timeout(mut cmd, 60_000_000_000u64)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o,
+        .Err(err) => return .Err("git could not be run: ${io_err("schedules.git", err).format()}"),
+    }
+    let code: u8 = match out.status { .Code { code: c } => c, _ => 1u8 }
+    if code != 0u8 {
+        let se = out.stderr.trim()
+        return .Err(if se.is_empty() { "git exited with $code" } else { se })
+    }
+    .Ok(out.stdout.trim())
+}
+
+priv struct RemoteSchedWorktreeGuard {
+    source_cwd: str
+    target_cwd: str
+    file_id: std.sys.FileId
+    env_pairs: Vec<str>
+}
+
+priv fn remote_sched_create_worktree(
+    source_cwd: str,
+    worktree_root: str,
+    run_id: str,
+    env_pairs: Vec<str>,
+) -> Result<RemoteSchedWorktreeGuard, str> needs { std.sys.Fs, std.sys.Process } {
+    let repo_root = match remote_sched_run_git(source_cwd, ["rev-parse", "--show-toplevel"], env_pairs) {
+        .Ok(r) if !r.is_empty() => r,
+        .Ok(_) => return .Err("Cannot run worktree-isolated schedule in $source_cwd: directory is not inside a Git worktree"),
+        .Err(e) => return .Err("Cannot run worktree-isolated schedule in $source_cwd: $e"),
+    }
+    let pref_len = if run_id.len() < 12u64 { run_id.len() } else { 12u64 }
+    let prefix = host_str_slice(run_id, 0u64, pref_len)
+    if prefix.is_empty() || host_str_contains_byte(prefix, '/') || host_str_contains_byte(prefix, '\\') {
+        return .Err("Invalid schedule run ID")
+    }
+    if (try broker_ensure_private_dir(worktree_root)) is .Err(e) { return .Err(e.format()) }
+    let target = std.path.join(worktree_root, "sched-$prefix")
+    // Atomic exclusive directory reservation — collision fails before any cleanup path (PM 040).
+    if (try std.sys.Fs.create_dir_mode(target, HOST_DIR_MODE)) is .Err(err) {
+        return .Err("Failed to reserve schedule worktree directory '$target': ${io_err("schedules.wt_mkdir", err).format()}")
+    }
+    let st = match try std.sys.Fs.lstat(target) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(io_err("schedules.wt_lstat", err).format()),
+    }
+    let .Some(file_id) = st.file_id() else {
+        return .Err("Failed to capture schedule worktree identity")
+    }
+    if remote_sched_run_git(repo_root, ["worktree", "add", "--detach", target.clone(), "HEAD"], env_pairs) is .Err(err) {
+        if (try std.sys.Fs.lstat(target)) is .Ok(cur) && cur.kind == .Dir && cur.file_id() == .Some(file_id) {
+            std.sys.Fs.remove_tree(target) ?? ()
+        }
+        return .Err("Failed to create isolated Git worktree from $repo_root: $err")
+    }
+    .Ok(RemoteSchedWorktreeGuard { source_cwd: source_cwd.clone(), target_cwd: target, file_id, env_pairs: env_pairs.clone() })
+}
+
+priv fn remote_sched_cleanup_worktree(wt: RemoteSchedWorktreeGuard) needs { std.sys.Fs, std.sys.Process } {
+    let still_owned = match try std.sys.Fs.lstat(wt.target_cwd) {
+        .Ok(cur) => cur.kind == .Dir && cur.file_id() == .Some(wt.file_id),
+        .Err(_) => false,
+    }
+    if !still_owned { return }
+    if remote_sched_run_git(wt.source_cwd, ["worktree", "remove", "--force", wt.target_cwd.clone()], wt.env_pairs) is .Err(_) {
+        if (try std.sys.Fs.lstat(wt.target_cwd)) is .Ok(cur) && cur.kind == .Dir && cur.file_id() == .Some(wt.file_id) {
+            std.sys.Fs.remove_tree(wt.target_cwd) ?? ()
+        }
+    }
+}
+
+priv fn remote_sched_set_pending_run(mut st: RemoteSchedState, move run: RemoteSchedRun) {
+    for i in 0..st.pending_runs.len() {
+        if st.pending_runs[i].id == run.id {
+            st.pending_runs[i] = move run
+            return
+        }
+    }
+    st.pending_runs.push(move run)
+}
+
+priv fn remote_sched_delete_pending_run(mut st: RemoteSchedState, run_id: str) {
+    let kept: Vec<RemoteSchedRun> = []
+    for r in move std.mem.take(mut st.pending_runs) {
+        if r.id != run_id { kept.push(move r) }
+    }
+    st.pending_runs = move kept
+}
+
+priv fn remote_sched_can_start(st: RemoteSchedState, spec: RemoteSchedSpec, manual: bool) -> bool {
+    let .Some(idx) = remote_sched_find_idx(st, spec.id) else { return false }
+    let latest = st.schedules[idx]
+    if latest.cwd != spec.cwd { return false }
+    if manual { return true }
+    let aborted = st.claims.lookup(spec.id) ?? true
+    !aborted && latest.status == "active"
+}
+
+priv fn remote_sched_execute_prompt(
+    spec: RemoteSchedSpec,
+    effective_cwd: str,
+    env_pairs: Vec<str>,
+) -> (Option<str>, Option<str>, Option<str>) needs { std.sys.Process, std.sys.Fs } {
+    // Built-in deterministic test/local runtimes for fast in-process & offline autonomous execution.
+    if spec.runtime_id == "blood-echo" || spec.runtime_id == "blood-script" {
+        let out = "echo:${spec.prompt} @ $effective_cwd"
+        return (.Some(out), .None, .Some("sched-native-${spec.id}"))
+    }
+    // Real installed CLI execution when present on the remote machine.
+    let .Some(item) = remote_rt_lookup_runtime(spec.runtime_id) else {
+        return (.None, .Some("Runtime '${spec.runtime_id}' is not installed on this remote machine"), .None)
+    }
+    let env_map = remote_rt_pairs_to_map(env_pairs)
+    let .Some(cli_path) = remote_rt_find_cli(item, env_map) else {
+        return (.None, .Some("Runtime '${spec.runtime_id}' CLI binary was not found on this remote machine"), .None)
+    }
+    let cmd = std.sys.command(cli_path)
+    if spec.runtime_id == "claude" {
+        std.sys.arg(mut cmd, "-p")
+        std.sys.arg(mut cmd, spec.prompt)
+    } else if spec.runtime_id == "codex" {
+        std.sys.arg(mut cmd, "exec")
+        std.sys.arg(mut cmd, spec.prompt)
+    } else {
+        std.sys.arg(mut cmd, spec.prompt)
+    }
+    std.sys.in_dir(mut cmd, effective_cwd)
+    cmd.env = .Some(env_pairs.clone())
+    std.sys.timeout(mut cmd, 60_000_000_000u64)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => {
+            let code: u8 = match o.status { .Code { code: c } => c, _ => 1u8 }
+            if code == 0u8 {
+                (.Some(o.stdout.trim()), .None, .None)
+            } else {
+                let err_txt = o.stderr.trim()
+                (.None, .Some(if err_txt.is_empty() { "Scheduled command exited with $code" } else { err_txt }), .None)
+            }
+        },
+        .Err(err) => (.None, .Some("Failed to spawn scheduled runtime: ${io_err("schedules.spawn", err).format()}"), .None),
+    }
+}
+
+priv fn remote_sched_execute_run(
+    mut state: BrokerState,
+    mut st: RemoteSchedState,
+    login_env: LoginShellCapture,
+    spec: RemoteSchedSpec,
+    trigger: str,
+    scheduled_for: i64,
+    now_ms: i64,
+) -> Result<RemoteSchedRun, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let manual = trigger == "manual"
+    let schedule_id = spec.id.clone()
+    st.claims.insert(schedule_id.clone(), false)
+    defer { let _ = st.claims.remove(schedule_id) }
+
+    let run_id = try { std.Uuid.v4()?.text() } catch {
+        std.os.Errno { .. } => {
+            let seq = st.next_run_seq
+            st.next_run_seq += 1
+            "run-$now_ms-$seq"
+        },
+    }
+    let next_after_claim: Option<i64> = if manual {
+        spec.next_run_at
+    } else {
+        let floor = if scheduled_for > now_ms { scheduled_for } else { now_ms }
+        let at_limit = match spec.max_runs {
+            .Some(mr) => spec.run_count + 1 >= mr,
+            .None => false,
+        }
+        if at_limit { .None } else { remote_sched_next_run(spec.cron, floor, spec.timezone) }
+    }
+    if !manual {
+        if remote_sched_find_idx(st, schedule_id) is .Some(idx) {
+            st.schedules[idx].next_run_at = next_after_claim
+        }
+    }
+    let running = RemoteSchedRun {
+        id: run_id.clone(),
+        schedule_id: schedule_id.clone(),
+        profile_id: match spec.profile { .Some(p) => .Some(p.id.clone()), .None => .None },
+        def_owner: spec.owner.clone(),
+        def_prompt: spec.prompt.clone(),
+        def_name: spec.name.clone(),
+        def_cwd: spec.cwd.clone(),
+        def_cron: spec.cron.clone(),
+        def_timezone: spec.timezone.clone(),
+        def_max_runs: spec.max_runs,
+        def_archive_on_finish: spec.archive_on_finish,
+        trigger: trigger.clone(),
+        scheduled_for,
+        started_at: now_ms,
+        finished_at: .None,
+        status: "running",
+        runtime_id: spec.runtime_id.clone(),
+        cwd: spec.cwd.clone(),
+        native_session_id: .None,
+        output: .None,
+        error: .None,
+        target_gone: false,
+        next_run_at: next_after_claim,
+        schedule_status: spec.status.clone(),
+        run_count: spec.run_count,
+    }
+    remote_sched_set_pending_run(mut st, move running.clone())
+    if remote_sched_persist(mut st) is .Err(err) {
+        remote_sched_delete_pending_run(mut st, run_id)
+        return .Err(err)
+    }
+    let scope_opt = st.owners.lookup(schedule_id)
+    remote_sched_notify_run_updated(mut state, st, scope_opt, running)
+
+    let effective_cwd = spec.cwd.clone()
+    let wt_guard: Option<RemoteSchedWorktreeGuard> = .None
+    defer {
+        if move wt_guard is .Some(wt) {
+            remote_sched_cleanup_worktree(wt)
+        }
+    }
+
+    // Verify cwd exists and is a directory (ENOENT/ENOTDIR -> targetGone = true).
+    let setup_err: Option<(str, bool)> = match try std.sys.Fs.stat(spec.cwd) {
+        .Ok(cst) => if cst.kind == .Dir { .None } else { .Some(("Working directory is not a directory: ${spec.cwd}", true)) },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Some(("Working directory no longer exists: ${spec.cwd}", true)),
+        .Err(err) => .Some(("Working directory could not be accessed (${spec.cwd}): ${io_err("schedules.stat_cwd", err).format()}", false)),
+    }
+
+    let env_pairs = login_env_build_child_env_pairs(login_env_current_map(), login_env, [], true)
+    if setup_err.is_none() && spec.isolation == "worktree" {
+        match remote_sched_create_worktree(spec.cwd, st.worktree_root, run_id, env_pairs) {
+            .Ok(wt) => {
+                effective_cwd = wt.target_cwd.clone()
+                wt_guard = .Some(wt)
+            },
+            .Err(msg) => setup_err = .Some((msg, false)),
+        }
+    }
+    if setup_err.is_none() && spec.profile is .Some(prof) {
+        if !rp_is_isolated_runtime(spec.runtime_id) {
+            setup_err = .Some(("Runtime '${spec.runtime_id}' does not support isolated account profiles on this machine", false))
+        } else if (try rp_prepare_local_dir(st.root, spec.runtime_id, prof.id)) is .Err(err) {
+            setup_err = .Some((err.format(), false))
+        } else {
+            let home = std.sys.Env.var("HOME") ?? state.config.home
+            remote_rt_sync_shared_assets(RemoteRtSharedAssetsSync {
+                data_dir: st.root.clone(),
+                runtime_id: spec.runtime_id.clone(),
+                profile_id: prof.id.clone(),
+                host_home: home,
+                enabled: prof.shared_host_assets,
+            })
+            match domain_runtime_profiles_exec_env(st.root, spec.runtime_id, .Some(prof.id.clone()), .None) {
+                .Some(penv) => {
+                    env_pairs = if login_env.overlay.is_empty() { penv } else { login_env_overlay_path_only(penv, login_env) }
+                },
+                .None => setup_err = .Some(("Failed to prepare isolated profile environment", false)),
+            }
+        }
+    }
+
+    // Re-check `canStart` before delivering prompt (PM 017 / PM 018 / PM 068).
+    if !remote_sched_can_start(st, spec, manual) {
+        let disc_scope = st.owners.lookup(schedule_id)
+        remote_sched_delete_pending_run(mut st, run_id)
+        let _ = remote_sched_persist(mut st)
+        remote_sched_notify_run_discarded(mut state, st, disc_scope, run_id)
+        let latest_opt: Option<RemoteSchedSpec> = match remote_sched_find_idx(st, schedule_id) {
+            .Some(idx) => .Some(st.schedules[idx].clone()),
+            .None => .None,
+        }
+        let disc_run = move running
+        disc_run.finished_at = .Some(host_now_ms())
+        disc_run.status = "failed"
+        disc_run.cwd = effective_cwd
+        disc_run.error = .Some(if latest_opt.is_none() { "Schedule was deleted before run started" } else { "Schedule was revoked before run started" })
+        disc_run.next_run_at = match latest_opt { .Some(l) => l.next_run_at, .None => .None }
+        disc_run.schedule_status = match latest_opt { .Some(l) => l.status.clone(), .None => "paused" }
+        disc_run.run_count = match latest_opt { .Some(l) => l.run_count, .None => disc_run.run_count }
+        return .Ok(disc_run)
+    }
+
+    let (output, err_opt, native_sid, target_gone): (Option<str>, Option<str>, Option<str>, bool) = match setup_err {
+        .Some((emsg, tg)) => (.None, .Some(emsg), .None, tg),
+        .None => {
+            let (o, e, nsid) = remote_sched_execute_prompt(spec, effective_cwd, env_pairs)
+            (o, e, nsid, false)
+        },
+    }
+
+    let finished_at = host_now_ms()
+    let latest_idx = remote_sched_find_idx(st, schedule_id)
+    let base_count = match latest_idx {
+        .Some(idx) => st.schedules[idx].run_count,
+        .None => spec.run_count,
+    }
+    let new_count = base_count + (if trigger == "schedule" { 1i64 } else { 0i64 })
+    let new_status = spec.status.clone()
+    let new_next: Option<i64> = .None
+
+    if target_gone {
+        new_status = "completed"
+        new_next = .None
+    } else if latest_idx is .Some(idx) {
+        let latest = st.schedules[idx]
+        let plan = remote_sched_to_plan(latest, false, false)
+        let trig_enum = if manual { SchedTrigger.Manual } else { SchedTrigger.Schedule }
+        let claim_floor: Option<i64> = match latest.next_run_at {
+            .Some(v) => .Some(v),
+            .None => running.next_run_at,
+        }
+        match try sched_after_run(plan, spec.cron, 0i32, trig_enum, new_count, finished_at, claim_floor) {
+            .Ok(prog) => {
+                new_status = match prog.status {
+                    .Active => "active",
+                    .Paused => "paused",
+                    .Completed => "completed",
+                }
+                if new_status == "active" && !manual {
+                    let computed = remote_sched_next_run(latest.cron, finished_at, latest.timezone)
+                    let same_cad = latest.cron == spec.cron && latest.timezone == spec.timezone
+                    let floor_opt = if same_cad { claim_floor } else { latest.next_run_at }
+                    new_next = match (computed, floor_opt) {
+                        (.Some(c), .Some(f)) => .Some(if f > c { f } else { c }),
+                        (.Some(c), .None) => .Some(c),
+                        (.None, _) => .None,
+                    }
+                } else {
+                    new_next = prog.next_run_at
+                }
+            },
+            .Err(_) => {
+                new_status = latest.status.clone()
+                new_next = latest.next_run_at
+            },
+        }
+    }
+
+    if latest_idx is .Some(idx) {
+        st.schedules[idx].status = new_status.clone()
+        st.schedules[idx].next_run_at = new_next
+        st.schedules[idx].run_count = new_count
+        st.schedules[idx].updated_at = finished_at
+    }
+
+    let receipt = move running
+    receipt.cwd = effective_cwd
+    receipt.native_session_id = native_sid
+    receipt.output = output
+    receipt.error = err_opt.clone()
+    receipt.target_gone = target_gone
+    receipt.finished_at = .Some(finished_at)
+    receipt.status = if err_opt.is_none() { "succeeded" } else { "failed" }
+    receipt.next_run_at = new_next
+    receipt.schedule_status = new_status
+    receipt.run_count = new_count
+
+    remote_sched_set_pending_run(mut st, move receipt.clone())
+    let final_scope = st.owners.lookup(schedule_id)
+    let _ = remote_sched_persist(mut st)
+    remote_sched_notify_run_updated(mut state, st, final_scope, receipt.clone())
+    .Ok(receipt)
+}
+
+/// 1s offline-capable autonomous schedule runner tick (`M-034`).
+pub fn remote_sched_tick(
+    mut state: BrokerState,
+    mut st: RemoteSchedState,
+    login_env: LoginShellCapture,
+    now_ms: i64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if st.stopped || st.schedules.is_empty() {
+        return
+    }
+    // Order candidate IDs deterministically by (next_run_at ASC, updated_at ASC).
+    let order: Vec<str> = []
+    for i in 0..st.schedules.len() {
+        order.push(st.schedules[i].id.clone())
+    }
+    for i in 0..order.len() {
+        let best = i
+        for j in (i + 1)..order.len() {
+            let a_idx = remote_sched_find_idx(st, order[best]) ?? 0u64
+            let b_idx = remote_sched_find_idx(st, order[j]) ?? 0u64
+            let a = st.schedules[a_idx]
+            let b = st.schedules[b_idx]
+            let a_due = a.next_run_at ?? 9_223_372_036_854_775_807i64
+            let b_due = b.next_run_at ?? 9_223_372_036_854_775_807i64
+            if b_due < a_due || (b_due == a_due && b.updated_at < a.updated_at) {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = order[i].clone()
+            order[i] = order[best].clone()
+            order[best] = tmp
+        }
+    }
+
+    let executed_this_tick: i64 = 0
+    for i in 0..order.len() {
+        if st.stopped { return }
+        let .Some(idx) = remote_sched_find_idx(st, order[i]) else { continue }
+        let spec = st.schedules[idx].clone()
+        let in_flight = st.claims.lookup(spec.id).is_some()
+        let guarded = remote_sched_is_guarded(st, spec.id)
+        let plan = remote_sched_to_plan(spec, in_flight, guarded)
+        let decision = sched_tick_decision(
+            plan,
+            now_ms,
+            st.claims.len().to_i64() + executed_this_tick,
+            st.max_concurrent_runs,
+        )
+        match decision {
+            .Skip => continue,
+            .Full => break,
+            .Complete => {
+                st.schedules[idx].status = "completed"
+                st.schedules[idx].next_run_at = .None
+                st.schedules[idx].updated_at = now_ms
+                let _ = remote_sched_persist(mut st)
+                continue
+            },
+            .Run { scheduled_for } => {
+                executed_this_tick += 1
+                let _ = remote_sched_execute_run(mut state, mut st, login_env, spec, "schedule", scheduled_for, now_ms)
+            },
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7 `schedules.*` RPC Handlers (`schedule-rpc.ts`)
+// ----------------------------------------------------------------------------
+
+priv fn remote_sched_parse_nonempty_str_array(params: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    let .Some(arr) = acp_json_opt_field(params, key) else { return .Err("missing $key") }
+    if acp_json_kind_or_null(arr) != .Array { return .Err("$key must be an array") }
+    let out: Vec<str> = []
+    let cur = arr
+    loop {
+        let .Some(el) = acp_json_next_elem(mut cur) else { break }
+        let .Some(s) = acp_json_as_str_opt(el) else { return .Err("$key must contain non-empty strings") }
+        if s.trim().is_empty() { return .Err("$key must contain non-empty strings") }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+priv fn remote_sched_guard_reply(token: str, status: str) -> str {
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("token", token)
+    w.field_str("status", status)
+    w.end_object()
+    w.finish()
+}
+
+priv fn remote_sched_handle_guard(
+    mut state: BrokerState,
+    mut st: RemoteSchedState,
+    mut client: BrokerClient,
+    req_id: i64,
+    scope: str,
+    params: std.json.Cursor,
+) needs { std.sys.Fs, std.sys.Random } {
+    let token = (acp_json_opt_str(params, "token") ?? "").trim()
+    if token.is_empty() {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Missing schedule change token", .None)
+        return
+    }
+    let phase = acp_json_opt_str(params, "phase") ?? ""
+    if phase == "release" || phase == "apply" {
+        let hit: Option<u64> = .None
+        for i in 0..st.held.len() {
+            if st.held[i].scope == scope {
+                if st.held[i].client_id == client.id && st.held[i].token == token { hit = .Some(i) }
+                break
+            }
+        }
+        let .Some(idx) = hit else {
+            remote_send_result(mut state, mut client, req_id, remote_sched_guard_reply(token, "unknown"))
+            return
+        }
+        if phase == "release" {
+            let kept: Vec<RemoteSchedHeldGuard> = []
+            for h in move std.mem.take(mut st.held) {
+                if h.scope != scope { kept.push(move h) }
+            }
+            st.held = move kept
+            remote_send_result(mut state, mut client, req_id, remote_sched_guard_reply(token, "released"))
+            return
+        }
+        if !st.held[idx].applied {
+            let op = st.held[idx].operation.clone()
+            let ids = st.held[idx].ids.clone()
+            for i in 0..ids.len() {
+                let id = ids[i]
+                if op == "pause" {
+                    remote_sched_abort_claim(mut st, id)
+                    if remote_sched_find_idx(st, id) is .Some(sidx) {
+                        st.schedules[sidx].status = "paused"
+                        st.schedules[sidx].next_run_at = .None
+                    }
+                } else {
+                    let _ = remote_sched_remove_spec(mut st, id)
+                }
+            }
+            st.held[idx].applied = true
+            if remote_sched_persist(mut st) is .Err(err) {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err, .None)
+                return
+            }
+        }
+        remote_send_result(mut state, mut client, req_id, remote_sched_guard_reply(token, "applied"))
+        return
+    }
+
+    if phase != "prepare" {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid schedule change", .None)
+        return
+    }
+    let op = acp_json_opt_str(params, "operation") ?? ""
+    if op != "archive" && op != "delete" && op != "pause" {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid schedule change", .None)
+        return
+    }
+    let ids = match remote_sched_parse_nonempty_str_array(params, "ids") {
+        .Ok(v) => v,
+        .Err(_) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid schedule change", .None)
+            return
+        },
+    }
+    let profile_id: Option<str> = match acp_json_opt_field(params, "profileId") {
+        .Some(pf) if acp_json_kind_or_null(pf) != .Null => {
+            let .Some(ps) = acp_json_as_str_opt(pf) else {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid schedule change", .None)
+                return
+            }
+            if op != "delete" || ps.trim().is_empty() {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid schedule change", .None)
+                return
+            }
+            .Some(ps)
+        },
+        _ => .None,
+    }
+    if ids.is_empty() && profile_id.is_none() {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid schedule change", .None)
+        return
+    }
+
+    let reply_status = "ready"
+    if remote_sched_scope_has_guard(st, scope) {
+        reply_status = "busy"
+    } else {
+        if profile_id is .Some(pid) {
+            for i in 0..st.schedules.len() {
+                if st.schedules[i].profile is .Some(p) && p.id == pid && !host_vec_contains_str(ids, st.schedules[i].id) {
+                    ids.push(st.schedules[i].id.clone())
+                }
+            }
+        }
+        let known = remote_sched_live_ids(st)
+        for i in 0..ids.len() {
+            let id = ids[i]
+            if host_vec_contains_str(known, id) && st.owners.lookup(id) != .Some(scope.clone()) {
+                reply_status = "unknown"; break
+            }
+            if remote_sched_is_guarded(st, id) || (op == "delete" && st.claims.lookup(id).is_some()) {
+                reply_status = "busy"; break
+            }
+        }
+        if reply_status == "ready" {
+            for i in 0..st.pending_runs.len() {
+                let run = st.pending_runs[i]
+                let linked = host_vec_contains_str(ids, run.schedule_id)
+                let prof_hit = match (profile_id, run.profile_id) { (.Some(a), .Some(b)) => a == b, _ => false }
+                if !linked && !prof_hit { continue }
+                if st.owners.lookup(run.schedule_id) != .Some(scope.clone()) { reply_status = "unknown"; break }
+                if op == "delete" && run.status == "running" { reply_status = "busy"; break }
+            }
+        }
+        if reply_status == "ready" {
+            st.held.push(RemoteSchedHeldGuard {
+                scope: scope.clone(), client_id: client.id, token: token.clone(),
+                operation: op, ids, profile_id, applied: false,
+            })
+        }
+    }
+    remote_send_result(mut state, mut client, req_id, remote_sched_guard_reply(token, reply_status))
+}
+
+/// Top-level dispatcher for ALL 7 `schedules.*` RPCs (`M-034`).
+pub fn remote_sched_handle_rpc(
+    mut state: BrokerState,
+    mut st: RemoteSchedState,
+    login_env: LoginShellCapture,
+    mut client: BrokerClient,
+    req_id: i64,
+    method: str,
+    params: std.json.Cursor,
+    now_ms: i64,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if method == "schedules.bind" {
+        let scope = (acp_json_opt_str(params, "scope") ?? "").trim()
+        let local_ids = match remote_sched_parse_nonempty_str_array(params, "localIds") {
+            .Ok(v) => v,
+            .Err(_) => {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid schedule binding", .None)
+                return true
+            },
+        }
+        if scope.is_empty() {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid schedule binding", .None)
+            return true
+        }
+        let endpoint = match remote_sched_ensure_endpoint(mut st) {
+            .Ok(ep) => ep,
+            .Err(msg) => {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, msg, .None)
+                return true
+            },
+        }
+        if acp_json_opt_str(params, "expectedEndpoint") is .Some(exp) && exp != endpoint {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
+                "This is not the original schedule endpoint", .None,
+            )
+            return true
+        }
+        if st.client_scopes.lookup(client.id) is .Some(existing_scope) && existing_scope != scope {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Schedule host already bound", .None)
+            return true
+        }
+        st.client_scopes.insert(client.id, scope.clone())
+        let live = remote_sched_live_ids(st)
+        let changed = false
+        for i in 0..local_ids.len() {
+            let lid = local_ids[i]
+            if host_vec_contains_str(live, lid) && st.owners.lookup(lid).is_none() {
+                st.owners.insert(lid.clone(), scope.clone())
+                changed = true
+            }
+        }
+        if changed {
+            let _ = remote_sched_persist(mut st)
+        }
+        let w = std.json.Writer.with_capacity(96)
+        w.begin_object()
+        w.field_bool("bound", true)
+        w.field_str("endpoint", endpoint)
+        w.end_object()
+        remote_send_result(mut state, mut client, req_id, w.finish())
+        return true
+    }
+
+    if !method.starts_with("schedules.") {
+        return false
+    }
+    let .Some(scope) = st.client_scopes.lookup(client.id) else {
+        remote_send_error(
+            mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
+            "Bind schedules to this host before using them", .None,
+        )
+        return true
+    }
+
+    if method == "schedules.guard" {
+        remote_sched_handle_guard(mut state, mut st, mut client, req_id, scope, params)
+        return true
+    }
+
+    if method == "schedules.sync" {
+        if remote_sched_allow_write(st, scope, .None) is .Err(msg) {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+            return true
+        }
+        let .Some(arr) = acp_json_opt_field(params, "schedules") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Missing schedule snapshot", .None)
+            return true
+        }
+        if acp_json_kind_or_null(arr) != .Array {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Missing schedule snapshot", .None)
+            return true
+        }
+        let known = remote_sched_live_ids(st)
+        let parsed: Vec<RemoteSchedSpec> = []
+        let seen: Vec<str> = []
+        let cur = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut cur) else { break }
+            let spec = match remote_sched_parse_spec(el, now_ms) {
+                .Ok(s) => s,
+                .Err(msg) => {
+                    remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+                    return true
+                },
+            }
+            if remote_sched_allow_write(st, scope, .Some(spec.id.clone())) is .Err(msg) {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+                return true
+            }
+            if host_vec_contains_str(known, spec.id) && st.owners.lookup(spec.id) != .Some(scope.clone()) {
+                remote_send_error(
+                    mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
+                    "Schedule belongs to another host or has not been claimed", .None,
+                )
+                return true
+            }
+            if host_vec_contains_str(seen, spec.id) {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Duplicate schedule id", .None)
+                return true
+            }
+            seen.push(spec.id.clone())
+            parsed.push(spec)
+        }
+        for spec in move parsed {
+            remote_sched_apply_spec(mut st, move spec, scope)
+        }
+        let existing_ids: Vec<str> = []
+        for i in 0..st.schedules.len() { existing_ids.push(st.schedules[i].id.clone()) }
+        for i in 0..existing_ids.len() {
+            let eid = existing_ids[i]
+            if st.owners.lookup(eid) == .Some(scope.clone()) && !host_vec_contains_str(seen, eid) {
+                let _ = remote_sched_remove_spec(mut st, eid)
+            }
+        }
+        if remote_sched_persist(mut st) is .Err(err) {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err, .None)
+            return true
+        }
+        remote_send_result(mut state, mut client, req_id, "{\"synced\":${seen.len()}}")
+        return true
+    }
+
+    if method == "schedules.upsert" {
+        let .Some(sc) = acp_json_opt_field(params, "schedule") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "schedule must be an object", .None)
+            return true
+        }
+        let spec = match remote_sched_parse_spec(sc, now_ms) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+                return true
+            },
+        }
+        if remote_sched_allow_write(st, scope, .Some(spec.id.clone())) is .Err(msg) {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+            return true
+        }
+        let known = remote_sched_live_ids(st)
+        if host_vec_contains_str(known, spec.id) && st.owners.lookup(spec.id) != .Some(scope.clone()) {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
+                "Schedule belongs to another host or has not been claimed", .None,
+            )
+            return true
+        }
+        remote_sched_apply_spec(mut st, move spec, scope)
+        if remote_sched_persist(mut st) is .Err(err) {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err, .None)
+            return true
+        }
+        remote_send_result(mut state, mut client, req_id, "{\"synced\":true}")
+        return true
+    }
+
+    if method == "schedules.delete" {
+        let id = (acp_json_opt_str(params, "id") ?? "").trim()
+        if id.is_empty() {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "A schedule id is required", .None)
+            return true
+        }
+        if remote_sched_allow_write(st, scope, .Some(id.clone())) is .Err(msg) {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+            return true
+        }
+        if st.owners.lookup(id) != .Some(scope.clone()) {
+            remote_send_result(mut state, mut client, req_id, "{\"deleted\":false}")
+            return true
+        }
+        let deleted = remote_sched_remove_spec(mut st, id)
+        if deleted {
+            if remote_sched_persist(mut st) is .Err(err) {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err, .None)
+                return true
+            }
+        }
+        remote_send_result(mut state, mut client, req_id, if deleted { "{\"deleted\":true}" } else { "{\"deleted\":false}" })
+        return true
+    }
+
+    if method == "schedules.runNow" {
+        let id = (acp_json_opt_str(params, "id") ?? "").trim()
+        if id.is_empty() {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "A schedule id is required", .None)
+            return true
+        }
+        let .Some(idx) = remote_sched_find_idx(st, id) else {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
+                "Schedule '$id' is not registered on this remote machine", .None,
+            )
+            return true
+        }
+        if st.owners.lookup(id) != .Some(scope.clone()) {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
+                "Schedule '$id' is not registered on this remote machine", .None,
+            )
+            return true
+        }
+        let spec = st.schedules[idx].clone()
+        if spec.status == "completed" {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
+                "Schedule '$id' is already completed", .None,
+            )
+            return true
+        }
+        if st.claims.lookup(id).is_some() || remote_sched_is_guarded(st, id) {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BUSY, "Schedule '$id' is already running", .None)
+            return true
+        }
+        match remote_sched_execute_run(mut state, mut st, login_env, spec, "manual", now_ms, now_ms) {
+            .Ok(run) => {
+                remote_sched_notify_run_updated_active(mut state, st, mut client, .Some(scope), run)
+                let w = std.json.Writer.with_capacity(512)
+                w.begin_object()
+                w.key("run")
+                remote_sched_write_run(mut w, run)
+                w.end_object()
+                remote_send_result(mut state, mut client, req_id, w.finish())
+            },
+            .Err(err) => remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, err, .None),
+        }
+        return true
+    }
+
+    if method == "schedules.pullRuns" {
+        let ack_ids: Vec<str> = []
+        if acp_json_opt_field(params, "ackRunIds") is .Some(ac) && acp_json_kind_or_null(ac) != .Null {
+            match remote_sched_parse_nonempty_str_array(params, "ackRunIds") {
+                .Ok(v) => ack_ids = v,
+                .Err(_) => {
+                    remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid schedule acknowledgements", .None)
+                    return true
+                },
+            }
+        }
+        let dirty = false
+        if !ack_ids.is_empty() {
+            let kept: Vec<RemoteSchedRun> = []
+            for r in move std.mem.take(mut st.pending_runs) {
+                let should_drop = host_vec_contains_str(ack_ids, r.id)
+                    && st.owners.lookup(r.schedule_id) == .Some(scope.clone())
+                    && r.status != "running"
+                if should_drop {
+                    dirty = true
+                } else {
+                    kept.push(move r)
+                }
+            }
+            st.pending_runs = move kept
+        }
+        if dirty {
+            let _ = remote_sched_persist(mut st)
+        }
+        let owned_runs: Vec<RemoteSchedRun> = []
+        for i in 0..st.pending_runs.len() {
+            if st.owners.lookup(st.pending_runs[i].schedule_id) == .Some(scope.clone()) {
+                owned_runs.push(st.pending_runs[i].clone())
+            }
+        }
+        // Sort owned_runs by `started_at` ASC.
+        for i in 0..owned_runs.len() {
+            let best = i
+            for j in (i + 1)..owned_runs.len() {
+                if owned_runs[j].started_at < owned_runs[best].started_at {
+                    best = j
+                }
+            }
+            if best != i {
+                let tmp = owned_runs[i].clone()
+                owned_runs[i] = owned_runs[best].clone()
+                owned_runs[best] = tmp
+            }
+        }
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.key("runs")
+        w.begin_array()
+        for i in 0..owned_runs.len() {
+            remote_sched_write_run(mut w, owned_runs[i])
+        }
+        w.end_array()
+        w.key("schedules")
+        w.begin_array()
+        for i in 0..st.schedules.len() {
+            if st.owners.lookup(st.schedules[i].id) == .Some(scope.clone()) {
+                remote_sched_write_spec(mut w, st.schedules[i])
+            }
+        }
+        w.end_array()
+        w.end_object()
+        remote_send_result(mut state, mut client, req_id, w.finish())
+        return true
+    }
+
+    false
+}

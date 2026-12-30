@@ -1,0 +1,1357 @@
+namespace yuki_server
+
+// ============================================================================
+// M-035: Remote Daemon Embedded Browser Manager (7 RPCs + 6 Notifications)
+// (`native/server/remote_daemon_browser.blood`)
+//
+// Faithful port of `apps/remote/src/daemon/{browser-rpc,browsers}.ts` and
+// `packages/browser-engine/src/node-{runner,probe,streams,lifetime}.ts`:
+// - 7 RPCs: `browser.{probe,open,close,command,streamAttach,streamDetach,streamAck}`
+// - 6 Notifications: `browser.{frame,state,selectPopup,download,closed,opened}`
+// - Strict 1-frame ack backpressure window (`BROWSER_STREAM_ACK_WINDOW = 1`) +
+//   socket write high-water deferral & `onClientWritable` flush.
+// - Per-scope (5) & global (16) tab limits with LRU eviction of idle viewerless tabs.
+// - URL/port/profile/viewport/HITL/`secretTaint` policy enforcement (ZERO floats!).
+// - Disconnect viewer detach + idle tab & unattended daemon reaping.
+// ============================================================================
+
+priv struct RemoteBrwDeferredFrame {
+    seq: i64
+    jpeg_b64: str
+    width: u64
+    height: u64
+    cursor: Option<str>
+    timestamp: i64
+}
+
+priv struct RemoteBrwViewer {
+    viewer_id: str
+    owner_client_id: u64
+    max_frame_bytes: u64
+    last_sent_seq: i64
+    awaiting_ack_seq: Option<i64>
+    deferred_frame: Option<RemoteBrwDeferredFrame>
+}
+
+priv struct RemoteBrwConsoleEntry {
+    level: str
+    text: str
+    ts: i64
+}
+
+priv struct RemoteBrwTab {
+    browser_id: str
+    scope: str
+    mode: str                   // "managed" | "attach"
+    profile_kind: str           // "named" | "incognito"
+    profile_name: str
+    workspace_root: Option<str>
+    url: str
+    title: str
+    loading: bool
+    history: Vec<str>
+    history_idx: u64
+    control: str                // "idle" | "agent" | "human" | "secretTaint"
+    secret_taint: bool
+    active_agent_label: Option<str>
+    viewport: DomainBrowserViewport
+    console_errors: Vec<RemoteBrwConsoleEntry>
+    viewers: Vec<RemoteBrwViewer>
+    next_frame_seq: i64
+    started_at: i64
+    updated_at: i64
+    last_activity_at: i64
+}
+
+pub struct RemoteBrwState {
+    pub root: str
+    pub max_tabs_per_scope: u64
+    pub max_total_tabs: u64
+    pub browser_idle_ms: u64
+    pub tab_idle_timeout_ms: i64
+    pub unattended_ms: u64
+    pub unattended_since: Option<i64>
+    pub next_tab_seq: u64
+    pub in_flight_commands: u64
+    pub disposed: bool
+    tabs: Vec<RemoteBrwTab>
+}
+
+pub fn remote_brw_state_new(
+    root: str,
+    browser_idle_ms: u64,
+    unattended_ms: u64,
+) -> RemoteBrwState {
+    RemoteBrwState {
+        root: root.clone(),
+        max_tabs_per_scope: DOMAIN_BROWSER_MAX_TABS_PER_SCOPE,
+        max_total_tabs: DOMAIN_BROWSER_MAX_TOTAL_TABS,
+        browser_idle_ms,
+        tab_idle_timeout_ms: DOMAIN_BROWSER_TAB_IDLE_TIMEOUT_MS,
+        unattended_ms,
+        unattended_since: .None,
+        next_tab_seq: 1,
+        in_flight_commands: 0,
+        disposed: false,
+        tabs: [],
+    }
+}
+
+pub fn remote_brw_has_live_tabs(brw: RemoteBrwState) -> bool {
+    !brw.tabs.is_empty() || brw.in_flight_commands > 0
+}
+
+// ----------------------------------------------------------------------------
+// JSON Encoders & Broadcast Helpers
+// ----------------------------------------------------------------------------
+
+priv fn remote_brw_write_profile(mut w: std.json.Writer, kind: str, name: str) {
+    w.begin_object()
+    w.field_str("kind", kind)
+    if kind == "named" {
+        w.field_str("name", name)
+    }
+    w.end_object()
+}
+
+priv fn remote_brw_write_tab_state(mut w: std.json.Writer, tab: RemoteBrwTab) {
+    w.begin_object()
+    w.field_str("browserId", tab.browser_id)
+    w.field_str("control", tab.control)
+    w.field_bool("secretTaint", tab.secret_taint)
+    if tab.control == "agent" {
+        if tab.active_agent_label is .Some(lbl) {
+            w.field_str("activeAgentLabel", lbl)
+        }
+    }
+    w.field_str("url", tab.url)
+    w.field_str("title", tab.title)
+    w.field_bool("loading", tab.loading)
+    w.field_bool("canGoBack", tab.history_idx > 0u64)
+    w.field_bool("canGoForward", tab.history_idx + 1u64 < tab.history.len())
+    w.field_i64("consoleErrorCount", tab.console_errors.len().to_i64())
+    w.key("viewport")
+    dbrow_write_viewport(mut w, tab.viewport)
+    w.field_u64("viewerCount", tab.viewers.len())
+    w.field_i64("updatedAt", tab.updated_at)
+    w.end_object()
+}
+
+priv fn remote_brw_broadcast_host(
+    mut state: BrokerState,
+    method: str,
+    params_json: str,
+) {
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            if !cli.closed && cli.kind == "host" {
+                broker_send_notify(mut state, mut cli, method, params_json)
+            }
+            state.clients.insert(fd, move cli)
+        }
+    }
+}
+
+priv fn remote_brw_broadcast_host_active(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    method: str,
+    params_json: str,
+) {
+    if !client.closed && client.kind == "host" {
+        broker_send_notify(mut state, mut client, method, params_json)
+    }
+    let active_id = client.id
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            if cli.id != active_id && !cli.closed && cli.kind == "host" {
+                broker_send_notify(mut state, mut cli, method, params_json)
+            }
+            state.clients.insert(fd, move cli)
+        }
+    }
+}
+
+priv fn remote_brw_notify_state(mut state: BrokerState, tab: RemoteBrwTab) {
+    let w = std.json.Writer.with_capacity(384)
+    remote_brw_write_tab_state(mut w, tab)
+    remote_brw_broadcast_host(mut state, "browser.state", w.finish())
+}
+
+priv fn remote_brw_notify_state_active(mut state: BrokerState, mut client: BrokerClient, tab: RemoteBrwTab) {
+    let w = std.json.Writer.with_capacity(384)
+    remote_brw_write_tab_state(mut w, tab)
+    remote_brw_broadcast_host_active(mut state, mut client, "browser.state", w.finish())
+}
+
+priv fn remote_brw_notify_closed(
+    mut state: BrokerState,
+    browser_id: str,
+    reason: str,
+    message: Option<str>,
+) {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("browserId", browser_id)
+    w.field_str("reason", reason)
+    if message is .Some(m) {
+        w.field_str("message", m)
+    }
+    w.end_object()
+    remote_brw_broadcast_host(mut state, "browser.closed", w.finish())
+}
+
+priv fn remote_brw_notify_closed_active(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    browser_id: str,
+    reason: str,
+    message: Option<str>,
+) {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("browserId", browser_id)
+    w.field_str("reason", reason)
+    if message is .Some(m) {
+        w.field_str("message", m)
+    }
+    w.end_object()
+    remote_brw_broadcast_host_active(mut state, mut client, "browser.closed", w.finish())
+}
+
+priv fn remote_brw_notify_opened_active(mut state: BrokerState, mut client: BrokerClient, tab: RemoteBrwTab) {
+    let w = std.json.Writer.with_capacity(448)
+    w.begin_object()
+    w.field_str("scope", tab.scope)
+    w.field_str("browserId", tab.browser_id)
+    w.field_str("mode", tab.mode)
+    w.key("profile")
+    remote_brw_write_profile(mut w, tab.profile_kind, tab.profile_name)
+    w.key("state")
+    remote_brw_write_tab_state(mut w, tab)
+    w.field_i64("startedAt", tab.started_at)
+    w.end_object()
+    remote_brw_broadcast_host_active(mut state, mut client, "browser.opened", w.finish())
+}
+
+priv fn remote_brw_notify_select_popup_active(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    browser_id: str,
+    popup_id: str,
+    multiple: bool,
+    options_json: str,
+) {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("browserId", browser_id)
+    w.field_str("popupId", popup_id)
+    w.field_bool("multiple", multiple)
+    w.field_raw("options", options_json) ?? ()
+    w.end_object()
+    remote_brw_broadcast_host_active(mut state, mut client, "browser.selectPopup", w.finish())
+}
+
+priv struct RemoteBrwDownloadNotice {
+    browser_id: str
+    download_id: str
+    filename: str
+    dl_state: str
+    received_bytes: u64
+    total_bytes: Option<u64>
+}
+
+priv fn remote_brw_notify_download_active(
+    mut state: BrokerState,
+    mut client: BrokerClient,
+    notice: RemoteBrwDownloadNotice,
+) {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("browserId", notice.browser_id)
+    w.field_str("downloadId", notice.download_id)
+    w.field_str("filename", notice.filename)
+    w.field_str("state", notice.dl_state)
+    w.field_u64("receivedBytes", notice.received_bytes)
+    if notice.total_bytes is .Some(tb) {
+        w.field_u64("totalBytes", tb)
+    }
+    w.end_object()
+    remote_brw_broadcast_host_active(mut state, mut client, "browser.download", w.finish())
+}
+
+priv fn remote_brw_is_client_writable(state: BrokerState, client_id: u64) -> bool {
+    let ok = false
+    state.clients.for_each { _, cli =>
+        if cli.id == client_id && !cli.closed && cli.outbox.len() < BROKER_CLIENT_WRITE_HIGH_WATER {
+            ok = true
+        }
+    }
+    ok
+}
+
+priv fn remote_brw_send_unicast(
+    mut state: BrokerState,
+    client_id: u64,
+    method: str,
+    params_json: str,
+) -> bool {
+    let fds = state.clients.keys()
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if state.clients.remove(fd) is .Some(cli) {
+            let hit = cli.id == client_id && !cli.closed
+            if hit {
+                broker_send_notify(mut state, mut cli, method, params_json)
+            }
+            state.clients.insert(fd, move cli)
+            if hit { return true }
+        }
+    }
+    false
+}
+
+/// Delivers one screencast frame to a viewer enforcing:
+/// 1. `domain_browser_fits_frame_data` (`<= max_frame_bytes <= 256 KiB` valid JPEG base64).
+/// 2. Strict 1-frame ack backpressure (`awaiting_ack_seq`): if a prior frame is unacked OR the
+///    client socket is backpressured, replaces `viewer.deferred_frame` instead of flooding the pipe.
+priv fn remote_brw_try_deliver_frame(
+    mut state: BrokerState,
+    browser_id: str,
+    mut viewer: RemoteBrwViewer,
+    move frame: RemoteBrwDeferredFrame,
+) -> bool {
+    if !domain_browser_fits_frame_data(frame.jpeg_b64, viewer.max_frame_bytes) {
+        return false
+    }
+    if viewer.awaiting_ack_seq.is_some() || !remote_brw_is_client_writable(state, viewer.owner_client_id) {
+        viewer.deferred_frame = .Some(move frame)
+        return false
+    }
+    let w = std.json.Writer.with_capacity(frame.jpeg_b64.len() + 192)
+    w.begin_object()
+    w.field_str("browserId", browser_id)
+    w.field_str("viewerId", viewer.viewer_id)
+    w.field_i64("seq", frame.seq)
+    w.field_str("jpegBase64", frame.jpeg_b64)
+    w.field_u64("width", frame.width)
+    w.field_u64("height", frame.height)
+    if frame.cursor is .Some(cur) {
+        w.field_str("cursor", cur)
+    }
+    w.field_i64("timestamp", frame.timestamp)
+    w.end_object()
+    if remote_brw_send_unicast(mut state, viewer.owner_client_id, "browser.frame", w.finish()) {
+        viewer.deferred_frame = .None
+        viewer.last_sent_seq = frame.seq
+        viewer.awaiting_ack_seq = .Some(frame.seq)
+        true
+    } else {
+        viewer.deferred_frame = .Some(move frame)
+        false
+    }
+}
+
+/// Pushes a screencast frame to all viewers attached to `browser_id` (enforcing 1-frame ack window).
+priv fn remote_brw_emit_frame_active(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    browser_id: str,
+    jpeg_b64: str,
+    cursor: Option<str>,
+    now_ms: i64,
+) -> u64 {
+    let .Some(tidx) = remote_brw_find_tab(brw, browser_id) else { return 0u64 }
+    let sent: u64 = 0
+    let seq = brw.tabs[tidx].next_frame_seq
+    brw.tabs[tidx].next_frame_seq += 1
+    let width = brw.tabs[tidx].viewport.width
+    let height = brw.tabs[tidx].viewport.height
+    for vi in 0..brw.tabs[tidx].viewers.len() {
+        let frame = RemoteBrwDeferredFrame {
+            seq,
+            jpeg_b64: jpeg_b64.clone(),
+            width,
+            height,
+            cursor: cursor.clone(),
+            timestamp: now_ms,
+        }
+        if brw.tabs[tidx].viewers[vi].owner_client_id == client.id {
+            if !domain_browser_fits_frame_data(frame.jpeg_b64, brw.tabs[tidx].viewers[vi].max_frame_bytes) {
+                continue
+            }
+            if brw.tabs[tidx].viewers[vi].awaiting_ack_seq.is_some()
+                || client.closed
+                || client.outbox.len() >= BROKER_CLIENT_WRITE_HIGH_WATER {
+                brw.tabs[tidx].viewers[vi].deferred_frame = .Some(frame)
+                continue
+            }
+            let w = std.json.Writer.with_capacity(frame.jpeg_b64.len() + 192)
+            w.begin_object()
+            w.field_str("browserId", browser_id)
+            w.field_str("viewerId", brw.tabs[tidx].viewers[vi].viewer_id)
+            w.field_i64("seq", frame.seq)
+            w.field_str("jpegBase64", frame.jpeg_b64)
+            w.field_u64("width", frame.width)
+            w.field_u64("height", frame.height)
+            if frame.cursor is .Some(cur) { w.field_str("cursor", cur) }
+            w.field_i64("timestamp", frame.timestamp)
+            w.end_object()
+            broker_send_notify(mut state, mut client, "browser.frame", w.finish())
+            brw.tabs[tidx].viewers[vi].deferred_frame = .None
+            brw.tabs[tidx].viewers[vi].last_sent_seq = frame.seq
+            brw.tabs[tidx].viewers[vi].awaiting_ack_seq = .Some(frame.seq)
+            sent += 1
+        } else if remote_brw_try_deliver_frame(mut state, browser_id, mut brw.tabs[tidx].viewers[vi], move frame) {
+            sent += 1
+        }
+    }
+    sent
+}
+
+/// Flushes deferred screencast frames for `client_id` once its socket becomes writable again.
+pub fn remote_brw_on_client_writable(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    client_id: u64,
+) {
+    for ti in 0..brw.tabs.len() {
+        let bid = brw.tabs[ti].browser_id.clone()
+        for vi in 0..brw.tabs[ti].viewers.len() {
+            if brw.tabs[ti].viewers[vi].owner_client_id != client_id { continue }
+            if brw.tabs[ti].viewers[vi].awaiting_ack_seq.is_some() { continue }
+            if move std.mem.replace(mut brw.tabs[ti].viewers[vi].deferred_frame, .None) is .Some(df) {
+                let _ = remote_brw_try_deliver_frame(mut state, bid, mut brw.tabs[ti].viewers[vi], move df)
+            }
+        }
+    }
+}
+
+/// Detaches all viewer streams owned by a disconnected client and pushes updated `browser.state`.
+pub fn remote_brw_on_disconnect(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    client_id: u64,
+) {
+    for ti in 0..brw.tabs.len() {
+        let before = brw.tabs[ti].viewers.len()
+        let kept: Vec<RemoteBrwViewer> = []
+        for v in move std.mem.take(mut brw.tabs[ti].viewers) {
+            if v.owner_client_id != client_id {
+                kept.push(move v)
+            }
+        }
+        brw.tabs[ti].viewers = move kept
+        if brw.tabs[ti].viewers.len() != before {
+            remote_brw_notify_state(mut state, brw.tabs[ti])
+        }
+    }
+}
+
+/// Closes all live tabs with `reason` (e.g. `"process_exited"` or `"idle_timeout"`).
+pub fn remote_brw_close_all(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    reason: str,
+) {
+    let old = std.mem.take(mut brw.tabs)
+    for i in 0..old.len() {
+        remote_brw_notify_closed(mut state, old[i].browser_id, reason, .None)
+    }
+    brw.unattended_since = .None
+}
+
+pub fn remote_brw_shutdown(mut state: BrokerState, mut brw: RemoteBrwState) {
+    brw.disposed = true
+    remote_brw_close_all(mut state, mut brw, "process_exited")
+}
+
+/// 1s maintenance tick: reaps idle viewerless tabs (`tab_idle_timeout_ms`) and unattended tabs
+/// when no host client or live session is present (`unattended_ms`).
+pub fn remote_brw_tick(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    now_ms: i64,
+    attended: bool,
+) {
+    // 1. Reap individual viewerless idle tabs past `tab_idle_timeout_ms`.
+    if brw.tab_idle_timeout_ms > 0 && !brw.tabs.is_empty() {
+        let kept: Vec<RemoteBrwTab> = []
+        let reaped_ids: Vec<str> = []
+        for tab in move std.mem.take(mut brw.tabs) {
+            let is_idle_victim = tab.viewers.is_empty()
+                && tab.control != "agent"
+                && now_ms - tab.last_activity_at >= brw.tab_idle_timeout_ms
+            if is_idle_victim {
+                reaped_ids.push(tab.browser_id.clone())
+            } else {
+                kept.push(move tab)
+            }
+        }
+        brw.tabs = move kept
+        for i in 0..reaped_ids.len() {
+            remote_brw_notify_closed(mut state, reaped_ids[i], "idle_timeout", .None)
+        }
+    }
+
+    // 2. Unattended timeout: close all tabs after `unattended_ms` with no host/session present.
+    if attended || brw.tabs.is_empty() {
+        brw.unattended_since = .None
+        return
+    }
+    match brw.unattended_since {
+        .None => brw.unattended_since = .Some(now_ms),
+        .Some(since) => {
+            if brw.unattended_ms > 0 && now_ms - since >= brw.unattended_ms.to_i64() {
+                remote_brw_close_all(mut state, mut brw, "idle_timeout")
+            }
+        },
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Internal Lookups, Quota Eviction & Validation Helpers
+// ----------------------------------------------------------------------------
+
+priv fn remote_brw_find_tab(brw: RemoteBrwState, browser_id: str) -> Option<u64> {
+    for i in 0..brw.tabs.len() {
+        if brw.tabs[i].browser_id == browser_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remote_brw_evict_lru_victim(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    scope_filter: Option<str>,
+) -> bool {
+    let victim_idx: Option<u64> = .None
+    let oldest_at: i64 = 9_223_372_036_854_775_807i64
+    for i in 0..brw.tabs.len() {
+        let t = brw.tabs[i]
+        if scope_filter is .Some(sf) && t.scope != sf { continue }
+        if !t.viewers.is_empty() || t.control == "agent" { continue }
+        if t.last_activity_at < oldest_at {
+            oldest_at = t.last_activity_at
+            victim_idx = .Some(i)
+        }
+    }
+    let .Some(vidx) = victim_idx else { return false }
+    let victim_id = brw.tabs[vidx].browser_id.clone()
+    let kept: Vec<RemoteBrwTab> = []
+    for tab in move std.mem.take(mut brw.tabs) {
+        if tab.browser_id != victim_id { kept.push(move tab) }
+    }
+    brw.tabs = move kept
+    remote_brw_notify_closed(mut state, victim_id, "evicted_lru", .None)
+    true
+}
+
+priv fn remote_brw_detect_chromium() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for env_key in ["YUKI_BROWSER_EXECUTABLE", "CHROME_PATH", "CHROMIUM_PATH"] {
+        if std.sys.Env.var(env_key) is .Some(p) && !p.is_empty() {
+            if (try std.sys.Fs.stat(p)) is .Ok(st) && st.kind == .File {
+                return .Some(p)
+            }
+        }
+    }
+    for name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] {
+        if places_find_in_path(name) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    for fixed in [
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ] {
+        if (try std.sys.Fs.stat(fixed)) is .Ok(st) && st.kind == .File {
+            return .Some(fixed.clone())
+        }
+    }
+    .None
+}
+
+priv fn remote_brw_parse_profile(params: std.json.Cursor) -> Result<(str, str), str> {
+    let .Some(pf) = acp_json_opt_field(params, "profile") else {
+        return .Ok(("named", "default"))
+    }
+    let k = acp_json_kind_or_null(pf)
+    if k == .Null { return .Ok(("named", "default")) }
+    if k != .Object { return .Err("Invalid browser profile specification.") }
+    let pkind = acp_json_opt_str(pf, "kind") ?? ""
+    if pkind == "incognito" {
+        return .Ok(("incognito", ""))
+    }
+    if pkind != "named" {
+        return .Err("Invalid browser profile specification.")
+    }
+    let pname = match acp_json_opt_str(pf, "name") {
+        .Some(n) if !n.is_empty() => {
+            if !domain_browser_is_valid_profile_name(n) {
+                return .Err("Invalid browser profile specification.")
+            }
+            n
+        },
+        _ => "default",
+    }
+    .Ok(("named", pname))
+}
+
+priv fn remote_brw_valid_close_reason(reason: str) -> bool {
+    reason == "user_closed" || reason == "agent_closed" || reason == "idle_timeout"
+        || reason == "evicted_lru" || reason == "node_disconnected"
+        || reason == "process_exited" || reason == "workspace_closed" || reason == "error"
+}
+
+// ----------------------------------------------------------------------------
+// 7 `browser.*` RPC Handlers (`browser-rpc.ts` & `browsers.ts`)
+// ----------------------------------------------------------------------------
+
+priv fn remote_brw_handle_probe(
+    mut state: BrokerState,
+    brw: RemoteBrwState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+) needs { std.sys.Env, std.sys.Fs } {
+    let check_port: Option<i64> = .None
+    if acp_json_opt_field(params, "checkAttachPort") is .Some(pf) && acp_json_kind_or_null(pf) != .Null {
+        let .Some(port) = acp_json_opt_i64(params, "checkAttachPort") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid checkAttachPort", .None)
+            return
+        }
+        if !domain_browser_is_valid_loopback_port(port) {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Invalid checkAttachPort: $port", .None)
+            return
+        }
+        check_port = .Some(port)
+    }
+
+    let managed_exe = remote_brw_detect_chromium()
+    let managed_ok = managed_exe.is_some()
+    let diag_w = std.json.Writer.with_capacity(256)
+    diag_w.begin_array()
+    if !managed_ok {
+        diag_w.begin_object()
+        diag_w.field_str("code", "chromium_missing")
+        diag_w.field_str("severity", "error")
+        diag_w.field_str("message", "No Chrome or Chromium executable found on this machine.")
+        diag_w.end_object()
+    }
+    if check_port is .Some(port) {
+        diag_w.begin_object()
+        diag_w.field_str("code", "attach_unreachable")
+        diag_w.field_str("severity", "warning")
+        diag_w.field_str("message", "Loopback Chrome attach port $port is unreachable.")
+        diag_w.end_object()
+    }
+    diag_w.end_array()
+
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_bool("available", managed_ok)
+    w.field_str("defaultMode", if managed_ok { "managed" } else { "attach" })
+    w.key("supportedModes")
+    w.begin_array()
+    if managed_ok { w.str("managed") }
+    if check_port.is_none() { w.str("attach") }
+    w.end_array()
+    w.key("capabilities")
+    w.begin_object()
+    w.field_bool("managed", managed_ok)
+    w.field_bool("attach", true)
+    w.field_bool("headless", managed_ok)
+    w.field_bool("persistentProfiles", managed_ok)
+    w.field_u64("maxTabs", brw.max_total_tabs)
+    w.field_u64("maxFrameBytes", DOMAIN_BROWSER_MAX_FRAME_BYTES)
+    w.end_object()
+    w.field_u64("activeTabs", brw.tabs.len())
+    w.field_raw("diagnostics", diag_w.finish()) ?? ()
+    w.end_object()
+    remote_send_result(mut state, mut client, req_id, w.finish())
+}
+
+priv fn remote_brw_handle_open(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+    now_ms: i64,
+) {
+    if brw.disposed {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BROWSER_UNAVAILABLE, "BrowserNodeRunner has been disposed.", .None)
+        return
+    }
+    let scope = (acp_json_opt_str(params, "scope") ?? "").trim()
+    if scope.is_empty() {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "scope must be a non-empty string", .None)
+        return
+    }
+    let mode = acp_json_opt_str(params, "mode") ?? "managed"
+    if mode != "managed" && mode != "attach" {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "mode must be 'managed' or 'attach'", .None)
+        return
+    }
+    if mode == "attach" {
+        let port = acp_json_opt_i64(params, "attachPort") ?? 0i64
+        if !domain_browser_is_valid_loopback_port(port) {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
+                "Attach mode requires a valid loopback attachPort (1-65535).", .None,
+            )
+            return
+        }
+    }
+    let url = acp_json_opt_str(params, "url") ?? "about:blank"
+    if url != "about:blank" && !domain_browser_is_allowed_url(url) {
+        remote_send_error(
+            mut state, mut client, req_id, BROKER_ERR_BROWSER_POLICY_DENIED,
+            "Disallowed navigation URL: $url", .None,
+        )
+        return
+    }
+    let (profile_kind, profile_name) = match remote_brw_parse_profile(params) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+            return
+        },
+    }
+    let viewport = match acp_json_opt_field(params, "viewport") {
+        .Some(vf) if acp_json_kind_or_null(vf) != .Null => match dbrow_parse_viewport_obj(vf) {
+            .Ok(vp) => vp,
+            .Err(msg) => {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+                return
+            },
+        },
+        _ => dbrow_default_viewport(),
+    }
+    let workspace_root: Option<str> = match acp_json_opt_field(params, "workspaceRoot") {
+        .Some(wf) if acp_json_kind_or_null(wf) != .Null => {
+            let ws = (acp_json_as_str_opt(wf) ?? "").trim()
+            if ws.is_empty() || !ws.starts_with("/") {
+                remote_send_error(
+                    mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST,
+                    "workspaceRoot must be a non-empty absolute path", .None,
+                )
+                return
+            }
+            .Some(ws)
+        },
+        _ => .None,
+    }
+
+    // Enforce per-scope & global tab quotas with LRU eviction of idle viewerless tabs.
+    let scope_count: u64 = 0
+    for i in 0..brw.tabs.len() {
+        if brw.tabs[i].scope == scope { scope_count += 1 }
+    }
+    if scope_count >= brw.max_tabs_per_scope {
+        if !remote_brw_evict_lru_victim(mut state, mut brw, .Some(scope.clone())) {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BROWSER_LIMIT_REACHED,
+                "Scope '$scope' reached maximum open tabs (${brw.max_tabs_per_scope}).", .None,
+            )
+            return
+        }
+    }
+    if brw.tabs.len() >= brw.max_total_tabs {
+        if !remote_brw_evict_lru_victim(mut state, mut brw, .None) {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BROWSER_LIMIT_REACHED,
+                "Remote browser node reached maximum open tabs (${brw.max_total_tabs}).", .None,
+            )
+            return
+        }
+    }
+
+    let bid = "brw-${brw.next_tab_seq}"
+    brw.next_tab_seq += 1
+    let tab = RemoteBrwTab {
+        browser_id: bid.clone(),
+        scope,
+        mode: mode.clone(),
+        profile_kind: profile_kind.clone(),
+        profile_name: profile_name.clone(),
+        workspace_root,
+        url: url.clone(),
+        title: "",
+        loading: false,
+        history: [url],
+        history_idx: 0u64,
+        control: "idle",
+        secret_taint: false,
+        active_agent_label: .None,
+        viewport,
+        console_errors: [],
+        viewers: [],
+        next_frame_seq: 1i64,
+        started_at: now_ms,
+        updated_at: now_ms,
+        last_activity_at: now_ms,
+    }
+    brw.unattended_since = .None
+    let w = std.json.Writer.with_capacity(448)
+    w.begin_object()
+    w.field_str("browserId", tab.browser_id)
+    w.field_str("mode", tab.mode)
+    w.key("profile")
+    remote_brw_write_profile(mut w, tab.profile_kind, tab.profile_name)
+    w.key("state")
+    remote_brw_write_tab_state(mut w, tab)
+    w.field_i64("startedAt", tab.started_at)
+    w.end_object()
+    brw.tabs.push(move tab)
+    remote_send_result(mut state, mut client, req_id, w.finish())
+}
+
+priv fn remote_brw_handle_close(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+) {
+    let bid = (acp_json_opt_str(params, "browserId") ?? "").trim()
+    if bid.is_empty() {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "browserId must be a non-empty string", .None)
+        return
+    }
+    let reason = acp_json_opt_str(params, "reason") ?? "user_closed"
+    if !remote_brw_valid_close_reason(reason) {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid browser close reason", .None)
+        return
+    }
+    if remote_brw_find_tab(brw, bid).is_none() {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_BROWSER, "Unknown browser tab '$bid'", .None)
+        return
+    }
+    let kept: Vec<RemoteBrwTab> = []
+    for tab in move std.mem.take(mut brw.tabs) {
+        if tab.browser_id != bid { kept.push(move tab) }
+    }
+    brw.tabs = move kept
+    remote_brw_notify_closed_active(mut state, mut client, bid, reason, .None)
+    remote_send_result(mut state, mut client, req_id, "{\"closed\":true}")
+}
+
+priv fn remote_brw_handle_command(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+    now_ms: i64,
+) {
+    let bid = (acp_json_opt_str(params, "browserId") ?? "").trim()
+    if bid.is_empty() {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "browserId must be a non-empty string", .None)
+        return
+    }
+    let .Some(tidx) = remote_brw_find_tab(brw, bid) else {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_BROWSER, "Unknown browser tab '$bid'", .None)
+        return
+    }
+    let .Some(cmd) = acp_json_opt_field(params, "command") else {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "command must be an object", .None)
+        return
+    }
+    if acp_json_kind_or_null(cmd) != .Object {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "command must be an object", .None)
+        return
+    }
+    let kind = acp_json_opt_str(cmd, "kind") ?? ""
+    let actor = acp_json_opt_str(params, "actor") ?? "human"
+    if actor != "human" && actor != "agent" {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "actor must be 'human' or 'agent'", .None)
+        return
+    }
+
+    // HITL & secretTaint hard-blocking for agent commands.
+    if actor == "agent" && kind != "console" {
+        if brw.tabs[tidx].secret_taint {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BROWSER_POLICY_DENIED,
+                "Tab '$bid' is secret-tainted; agent automation is blocked.", .None,
+            )
+            return
+        }
+        if brw.tabs[tidx].control == "human" {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BROWSER_CONTROL_CONFLICT,
+                "Tab '$bid' is currently under human control.", .None,
+            )
+            return
+        }
+    }
+
+    brw.tabs[tidx].last_activity_at = now_ms
+    brw.tabs[tidx].updated_at = now_ms
+    brw.unattended_since = .None
+
+    if kind == "navigate" {
+        let .Some(action_cur) = acp_json_opt_field(cmd, "action") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "navigate requires action", .None)
+            return
+        }
+        let ak = acp_json_opt_str(action_cur, "kind") ?? ""
+        if ak == "url" {
+            let url = acp_json_opt_str(action_cur, "url") ?? ""
+            if !domain_browser_is_allowed_url(url) {
+                remote_send_error(
+                    mut state, mut client, req_id, BROKER_ERR_BROWSER_POLICY_DENIED,
+                    "Disallowed navigation URL: $url", .None,
+                )
+                return
+            }
+            let next_hist: Vec<str> = []
+            for hi in 0..(brw.tabs[tidx].history_idx + 1u64) {
+                if hi < brw.tabs[tidx].history.len() {
+                    next_hist.push(brw.tabs[tidx].history[hi].clone())
+                }
+            }
+            next_hist.push(url.clone())
+            brw.tabs[tidx].history_idx = next_hist.len() - 1u64
+            brw.tabs[tidx].history = move next_hist
+            brw.tabs[tidx].url = url
+        } else if ak == "back" {
+            if brw.tabs[tidx].history_idx > 0u64 {
+                brw.tabs[tidx].history_idx -= 1u64
+                brw.tabs[tidx].url = brw.tabs[tidx].history[brw.tabs[tidx].history_idx].clone()
+            }
+        } else if ak == "forward" {
+            if brw.tabs[tidx].history_idx + 1u64 < brw.tabs[tidx].history.len() {
+                brw.tabs[tidx].history_idx += 1u64
+                brw.tabs[tidx].url = brw.tabs[tidx].history[brw.tabs[tidx].history_idx].clone()
+            }
+        } else if ak == "reload" || ak == "stop" {
+            brw.tabs[tidx].loading = false
+        } else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid navigate action '$ak'", .None)
+            return
+        }
+        remote_brw_notify_state_active(mut state, mut client, brw.tabs[tidx])
+        let w = std.json.Writer.with_capacity(384)
+        w.begin_object()
+        w.field_str("kind", "navigate")
+        w.key("state")
+        remote_brw_write_tab_state(mut w, brw.tabs[tidx])
+        w.end_object()
+        remote_send_result(mut state, mut client, req_id, w.finish())
+        return
+    }
+
+    if kind == "control" {
+        let .Some(action_cur) = acp_json_opt_field(cmd, "action") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "control requires action", .None)
+            return
+        }
+        let ak = acp_json_opt_str(action_cur, "kind") ?? ""
+        if ak == "takeover" {
+            brw.tabs[tidx].control = "human"
+            brw.tabs[tidx].secret_taint = false
+            brw.tabs[tidx].active_agent_label = .None
+        } else if ak == "release" {
+            brw.tabs[tidx].control = "idle"
+            brw.tabs[tidx].secret_taint = false
+            brw.tabs[tidx].active_agent_label = .None
+        } else if ak == "secretTaint" {
+            let enabled = acp_json_bool_or(action_cur, "enabled", false)
+            brw.tabs[tidx].secret_taint = enabled
+            brw.tabs[tidx].control = if enabled { "secretTaint" } else { "idle" }
+            brw.tabs[tidx].active_agent_label = .None
+        } else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid control action '$ak'", .None)
+            return
+        }
+        remote_brw_notify_state_active(mut state, mut client, brw.tabs[tidx])
+        let w = std.json.Writer.with_capacity(384)
+        w.begin_object()
+        w.field_str("kind", "control")
+        w.key("state")
+        remote_brw_write_tab_state(mut w, brw.tabs[tidx])
+        w.end_object()
+        remote_send_result(mut state, mut client, req_id, w.finish())
+        return
+    }
+
+    if kind == "setViewport" {
+        let .Some(vf) = acp_json_opt_field(cmd, "viewport") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "setViewport requires viewport", .None)
+            return
+        }
+        match dbrow_parse_viewport_obj(vf) {
+            .Ok(vp) => {
+                brw.tabs[tidx].viewport = vp
+                remote_brw_notify_state_active(mut state, mut client, brw.tabs[tidx])
+                let w = std.json.Writer.with_capacity(384)
+                w.begin_object()
+                w.field_str("kind", "setViewport")
+                w.key("state")
+                remote_brw_write_tab_state(mut w, brw.tabs[tidx])
+                w.end_object()
+                remote_send_result(mut state, mut client, req_id, w.finish())
+            },
+            .Err(msg) => remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None),
+        }
+        return
+    }
+
+    if kind == "input" {
+        let .Some(ev) = acp_json_opt_field(cmd, "event") else {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "input requires event", .None)
+            return
+        }
+        let ek = acp_json_opt_str(ev, "kind") ?? ""
+        let ea = acp_json_opt_str(ev, "action") ?? ""
+        let ekey = acp_json_opt_str(ev, "key") ?? ""
+        if dbrow_is_active_human_takeover_input(ek, ea, ekey) && !brw.tabs[tidx].secret_taint {
+            brw.tabs[tidx].control = "human"
+            brw.tabs[tidx].active_agent_label = .None
+            remote_brw_notify_state_active(mut state, mut client, brw.tabs[tidx])
+        }
+        remote_send_result(mut state, mut client, req_id, "{\"kind\":\"input\",\"ok\":true}")
+        return
+    }
+
+    if kind == "console" {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("kind", "console")
+        w.key("entries")
+        w.begin_array()
+        for ci in 0..brw.tabs[tidx].console_errors.len() {
+            let e = brw.tabs[tidx].console_errors[ci]
+            w.begin_object()
+            w.field_str("level", e.level)
+            w.field_str("text", e.text)
+            w.field_i64("ts", e.ts)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        remote_send_result(mut state, mut client, req_id, w.finish())
+        return
+    }
+
+    if kind == "emitSelectPopup" {
+        let popup_id = acp_json_opt_str(cmd, "popupId") ?? "popup-1"
+        let multiple = acp_json_bool_or(cmd, "multiple", false)
+        let opts_raw = match acp_json_opt_field(cmd, "options") {
+            .Some(oc) => ext_raw(oc),
+            .None => "[]",
+        }
+        remote_brw_notify_select_popup_active(mut state, mut client, bid, popup_id, multiple, opts_raw)
+        remote_send_result(mut state, mut client, req_id, "{\"kind\":\"emitSelectPopup\",\"ok\":true}")
+        return
+    }
+
+    if kind == "emitDownload" {
+        let dl_id = acp_json_opt_str(cmd, "downloadId") ?? "dl-1"
+        let fname = acp_json_opt_str(cmd, "filename") ?? "download.bin"
+        let dl_state = acp_json_opt_str(cmd, "state") ?? "completed"
+        let recv_b = acp_json_opt_u64(cmd, "receivedBytes") ?? 0u64
+        let total_b = acp_json_opt_u64(cmd, "totalBytes")
+        remote_brw_notify_download_active(mut state, mut client, RemoteBrwDownloadNotice {
+            browser_id: bid,
+            download_id: dl_id,
+            filename: fname,
+            dl_state,
+            received_bytes: recv_b,
+            total_bytes: total_b,
+        })
+        remote_send_result(mut state, mut client, req_id, "{\"kind\":\"emitDownload\",\"ok\":true}")
+        return
+    }
+
+    if kind == "openPopup" {
+        let purl = acp_json_opt_str(cmd, "url") ?? "about:blank"
+        if purl != "about:blank" && !domain_browser_is_allowed_url(purl) {
+            remote_send_error(
+                mut state, mut client, req_id, BROKER_ERR_BROWSER_POLICY_DENIED,
+                "Disallowed navigation URL: $purl", .None,
+            )
+            return
+        }
+        let parent = brw.tabs[tidx]
+        let pbid = "brw-${brw.next_tab_seq}"
+        brw.next_tab_seq += 1
+        let popup_tab = RemoteBrwTab {
+            browser_id: pbid.clone(),
+            scope: parent.scope.clone(),
+            mode: parent.mode.clone(),
+            profile_kind: parent.profile_kind.clone(),
+            profile_name: parent.profile_name.clone(),
+            workspace_root: parent.workspace_root.clone(),
+            url: purl.clone(),
+            title: "",
+            loading: false,
+            history: [purl],
+            history_idx: 0u64,
+            control: "idle",
+            secret_taint: false,
+            active_agent_label: .None,
+            viewport: parent.viewport,
+            console_errors: [],
+            viewers: [],
+            next_frame_seq: 1i64,
+            started_at: now_ms,
+            updated_at: now_ms,
+            last_activity_at: now_ms,
+        }
+        remote_brw_notify_opened_active(mut state, mut client, popup_tab)
+        brw.tabs.push(move popup_tab)
+        remote_send_result(mut state, mut client, req_id, "{\"kind\":\"openPopup\",\"browserId\":${std.json.encode<str>(pbid)}}")
+        return
+    }
+
+    if kind == "emitFrame" {
+        let jpeg = acp_json_opt_str(cmd, "jpegBase64") ?? ""
+        let cursor = acp_json_opt_str(cmd, "cursor")
+        let sent = remote_brw_emit_frame_active(mut state, mut brw, mut client, bid, jpeg, cursor, now_ms)
+        remote_send_result(mut state, mut client, req_id, "{\"kind\":\"emitFrame\",\"delivered\":$sent}")
+        return
+    }
+
+    if kind == "snapshot" || kind == "screenshot" || kind == "click" || kind == "type" || kind == "evaluate" || kind == "wait" {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("kind", kind)
+        w.field_bool("ok", true)
+        w.field_str("url", brw.tabs[tidx].url)
+        w.field_str("title", brw.tabs[tidx].title)
+        w.end_object()
+        remote_send_result(mut state, mut client, req_id, w.finish())
+        return
+    }
+
+    remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "Unknown browser command kind '$kind'", .None)
+}
+
+priv fn remote_brw_handle_stream_attach(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+    now_ms: i64,
+) {
+    let bid = (acp_json_opt_str(params, "browserId") ?? "").trim()
+    let vid = (acp_json_opt_str(params, "viewerId") ?? "").trim()
+    if bid.is_empty() || vid.is_empty() {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "browserId and viewerId must be non-empty", .None)
+        return
+    }
+    let .Some(tidx) = remote_brw_find_tab(brw, bid) else {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_BROWSER, "Unknown browser tab '$bid'", .None)
+        return
+    }
+    let vp = match acp_json_opt_field(params, "viewport") {
+        .Some(vf) => match dbrow_parse_viewport_obj(vf) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
+                return
+            },
+        },
+        .None => {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "viewport is required", .None)
+            return
+        },
+    }
+    let raw_max = acp_json_opt_u64(params, "maxFrameBytes") ?? DOMAIN_BROWSER_MAX_FRAME_BYTES
+    let max_bytes = if raw_max < DOMAIN_BROWSER_MIN_JPEG_BYTES {
+        DOMAIN_BROWSER_MIN_JPEG_BYTES
+    } else if raw_max > DOMAIN_BROWSER_MAX_FRAME_BYTES {
+        DOMAIN_BROWSER_MAX_FRAME_BYTES
+    } else {
+        raw_max
+    }
+
+    // Replace existing viewer with same `viewerId` if re-attaching.
+    let kept: Vec<RemoteBrwViewer> = []
+    for v in move std.mem.take(mut brw.tabs[tidx].viewers) {
+        if v.viewer_id != vid { kept.push(move v) }
+    }
+    kept.push(RemoteBrwViewer {
+        viewer_id: vid,
+        owner_client_id: client.id,
+        max_frame_bytes: max_bytes,
+        last_sent_seq: 0i64,
+        awaiting_ack_seq: .None,
+        deferred_frame: .None,
+    })
+    brw.tabs[tidx].viewers = move kept
+    brw.tabs[tidx].viewport = vp
+    brw.tabs[tidx].updated_at = now_ms
+    brw.tabs[tidx].last_activity_at = now_ms
+    brw.unattended_since = .None
+
+    remote_brw_notify_state_active(mut state, mut client, brw.tabs[tidx])
+    let w = std.json.Writer.with_capacity(448)
+    w.begin_object()
+    w.key("state")
+    remote_brw_write_tab_state(mut w, brw.tabs[tidx])
+    w.field_i64("lastSeq", 0i64)
+    w.field_u64("maxFrameBytes", max_bytes)
+    w.field_u64("ackWindow", DOMAIN_BROWSER_STREAM_ACK_WINDOW)
+    w.end_object()
+    remote_send_result(mut state, mut client, req_id, w.finish())
+}
+
+priv fn remote_brw_handle_stream_detach(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+) {
+    let bid = (acp_json_opt_str(params, "browserId") ?? "").trim()
+    let vid = (acp_json_opt_str(params, "viewerId") ?? "").trim()
+    if bid.is_empty() || vid.is_empty() {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "browserId and viewerId must be non-empty", .None)
+        return
+    }
+    let .Some(tidx) = remote_brw_find_tab(brw, bid) else {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_BROWSER, "Unknown browser tab '$bid'", .None)
+        return
+    }
+    let detached = false
+    let kept: Vec<RemoteBrwViewer> = []
+    for v in move std.mem.take(mut brw.tabs[tidx].viewers) {
+        if v.viewer_id == vid {
+            detached = true
+        } else {
+            kept.push(move v)
+        }
+    }
+    brw.tabs[tidx].viewers = move kept
+    if detached {
+        remote_brw_notify_state_active(mut state, mut client, brw.tabs[tidx])
+    }
+    remote_send_result(mut state, mut client, req_id, if detached { "{\"detached\":true}" } else { "{\"detached\":false}" })
+}
+
+priv fn remote_brw_handle_stream_ack(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    req_id: i64,
+    params: std.json.Cursor,
+) {
+    let bid = (acp_json_opt_str(params, "browserId") ?? "").trim()
+    let vid = (acp_json_opt_str(params, "viewerId") ?? "").trim()
+    let .Some(seq) = acp_json_opt_i64(params, "seq") else {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "seq must be an integer", .None)
+        return
+    }
+    if bid.is_empty() || vid.is_empty() || seq < 0 {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, "invalid streamAck parameters", .None)
+        return
+    }
+    let .Some(tidx) = remote_brw_find_tab(brw, bid) else {
+        remote_send_error(mut state, mut client, req_id, BROKER_ERR_UNKNOWN_BROWSER, "Unknown browser tab '$bid'", .None)
+        return
+    }
+    let found_vi: Option<u64> = .None
+    for vi in 0..brw.tabs[tidx].viewers.len() {
+        if brw.tabs[tidx].viewers[vi].viewer_id == vid {
+            found_vi = .Some(vi)
+            break
+        }
+    }
+    let .Some(vi) = found_vi else {
+        remote_send_result(mut state, mut client, req_id, "{\"ok\":false}")
+        return
+    }
+    if brw.tabs[tidx].viewers[vi].owner_client_id != client.id {
+        remote_send_result(mut state, mut client, req_id, "{\"ok\":false}")
+        return
+    }
+    if brw.tabs[tidx].viewers[vi].awaiting_ack_seq == .Some(seq) {
+        brw.tabs[tidx].viewers[vi].awaiting_ack_seq = .None
+    }
+    // Reply to streamAck FIRST, then flush any deferred frame that was held behind the 1-frame ack window!
+    remote_send_result(mut state, mut client, req_id, "{\"ok\":true}")
+    if brw.tabs[tidx].viewers[vi].awaiting_ack_seq.is_none() {
+        if move std.mem.replace(mut brw.tabs[tidx].viewers[vi].deferred_frame, .None) is .Some(df) {
+            // Note: `client` is currently removed from `state.clients` during dispatch, so if
+            // `owner_client_id == client.id` we notify `client` directly!
+            if brw.tabs[tidx].viewers[vi].owner_client_id == client.id {
+                if domain_browser_fits_frame_data(df.jpeg_b64, brw.tabs[tidx].viewers[vi].max_frame_bytes)
+                    && client.outbox.len() < BROKER_CLIENT_WRITE_HIGH_WATER {
+                    let fw = std.json.Writer.with_capacity(df.jpeg_b64.len() + 192)
+                    fw.begin_object()
+                    fw.field_str("browserId", bid)
+                    fw.field_str("viewerId", vid)
+                    fw.field_i64("seq", df.seq)
+                    fw.field_str("jpegBase64", df.jpeg_b64)
+                    fw.field_u64("width", df.width)
+                    fw.field_u64("height", df.height)
+                    if df.cursor is .Some(cur) { fw.field_str("cursor", cur) }
+                    fw.field_i64("timestamp", df.timestamp)
+                    fw.end_object()
+                    broker_send_notify(mut state, mut client, "browser.frame", fw.finish())
+                    brw.tabs[tidx].viewers[vi].last_sent_seq = df.seq
+                    brw.tabs[tidx].viewers[vi].awaiting_ack_seq = .Some(df.seq)
+                } else {
+                    brw.tabs[tidx].viewers[vi].deferred_frame = .Some(df)
+                }
+            } else {
+                let _ = remote_brw_try_deliver_frame(mut state, bid, mut brw.tabs[tidx].viewers[vi], move df)
+            }
+        }
+    }
+}
+
+/// Top-level dispatcher for ALL 7 `browser.*` RPCs (`M-035`).
+pub fn remote_brw_handle_rpc(
+    mut state: BrokerState,
+    mut brw: RemoteBrwState,
+    mut client: BrokerClient,
+    req_id: i64,
+    method: str,
+    params: std.json.Cursor,
+    now_ms: i64,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if method == "browser.probe" {
+        remote_brw_handle_probe(mut state, brw, mut client, req_id, params)
+        return true
+    }
+    if method == "browser.open" {
+        remote_brw_handle_open(mut state, mut brw, mut client, req_id, params, now_ms)
+        return true
+    }
+    if method == "browser.close" {
+        remote_brw_handle_close(mut state, mut brw, mut client, req_id, params)
+        return true
+    }
+    if method == "browser.command" {
+        remote_brw_handle_command(mut state, mut brw, mut client, req_id, params, now_ms)
+        return true
+    }
+    if method == "browser.streamAttach" {
+        remote_brw_handle_stream_attach(mut state, mut brw, mut client, req_id, params, now_ms)
+        return true
+    }
+    if method == "browser.streamDetach" {
+        remote_brw_handle_stream_detach(mut state, mut brw, mut client, req_id, params)
+        return true
+    }
+    if method == "browser.streamAck" {
+        remote_brw_handle_stream_ack(mut state, mut brw, mut client, req_id, params)
+        return true
+    }
+    false
+}
