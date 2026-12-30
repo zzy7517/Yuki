@@ -145,10 +145,10 @@ test "W13-04 multimodal images and attachments survive sanitization, persistence
         assert transcript_json.contains("\"details\":{\"exitCode\":0,\"tag\":\"kept-details\"}")
         assert !transcript_json.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
 
-        // `sessions.image` still returns the full original base64 image after reload.
+        // `sessions.image` returns the full original base64 image at raw content[2] ([text, attachment, image]).
         let img_res = domain_sessions_dispatch(
             db2, mut rt2, "sessions", "image",
-            "{\"session\":\"sess-1\",\"entryId\":\"e-big-img\",\"index\":0}",
+            "{\"session\":\"sess-1\",\"entryId\":\"e-big-img\",\"index\":2}",
             caller, 3005i64,
         )
         let .Some(.Ok { result_json: img_json, .. }) = img_res else { assert false; return }
@@ -854,15 +854,14 @@ test "D13 P1 sessions nativeActions, fork, exportVoyage redaction, and structure
         let .Some(.Err { problem_code: .Some(c_sch), .. }) = r_bad_schema else { assert false; return }
         assert c_sch == "invalid_schema"
 
-        // Valid schema with deterministic test response
+        // M-051: mock setting is ignored; without an attached runtime driver, structuredOutput fails cleanly.
         host_db_set_setting(db, "sessions.structuredOutput.s1", "{\"ok\":true}", 1300i64)?
         let r_so = domain_sessions_dispatch(
             db, mut rt, "sessions", "structuredOutput",
             "{\"session\":\"s1\",\"prompt\":\"check\",\"schema\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"ok\\\":{\\\"type\\\":\\\"boolean\\\"}},\\\"required\\\":[\\\"ok\\\"],\\\"additionalProperties\\\":false}\"}",
             caller, 1300i64,
         )
-        let .Some(.Ok { result_json: so_json, .. }) = r_so else { assert false; return }
-        assert so_json.contains("\"json\":\"{\\\"ok\\\":true}\"")
+        assert r_so is .Some(.Err { problem_code: .Some("structured_failed"), .. })
     }
 }
 
