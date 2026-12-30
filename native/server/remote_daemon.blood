@@ -78,6 +78,18 @@ priv fn remote_dispatch_json_frame(
     mut client: BrokerClient,
     payload: [u8],
 ) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    // W3B-1A
+    remote_dispatch_json_frame_inner(mut state, mut drivers, mut remote, mut client, payload, false)
+}
+
+priv fn remote_dispatch_json_frame_inner(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut remote: RemoteDaemonExt,
+    mut client: BrokerClient,
+    payload: [u8],
+    has_pending_ws: bool,
+) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let now_ms = host_now_ms()
     let now_ns = std.sys.Clock.now()
     // Reconcile any completed async ACP `session.start` opens before routing RPCs (M-004).
@@ -199,6 +211,8 @@ priv fn remote_dispatch_json_frame(
         let is_idle = broker_can_idle_stop(live_sessions, unread_sessions, state.starting_or_controlling, pending_requests)
             && state.starting_host_ids.len() == 0
             && active_ptys == 0
+            // W3B-1A
+            && !has_pending_ws
         let w = std.json.Writer.with_capacity(160)
         w.begin_object()
         w.field_bool("draining", true)
@@ -230,7 +244,9 @@ priv fn remote_dispatch_json_frame(
         let can_idle = broker_can_idle_stop(live_sessions, unread_sessions, state.starting_or_controlling, pending_requests)
             && starting_count == 0
             && active_ptys == 0
-        if (if_idle && !can_idle) || (!force && !if_idle && (live_sessions > 0 || starting_count > 0 || active_ptys > 0)) {
+            // W3B-1A
+            && !has_pending_ws
+        if (if_idle && !can_idle) || (!force && !if_idle && (live_sessions > 0 || starting_count > 0 || active_ptys > 0 || has_pending_ws)) {
             let bw = std.json.Writer.with_capacity(192)
             bw.begin_object()
             bw.key("sessions")
@@ -339,20 +355,25 @@ priv fn remote_dispatch_json_frame(
             }
         }
         let before_ids = state.sessions.keys()
-        // W3B-1A
-        let rust_injected_opt = remote_rust_inject_session_start(state.paths.root, remote.login_env, payload)
-        let start_payload_buf = match rust_injected_opt {
-            .Some(rb) => move rb,
+        // W3B-1A: run login_env first, then Rust overlay so cargo-fork stays ahead of login PATH
+        let login_injected_opt = login_env_inject_acp_session_start(payload, remote.login_env)
+        let after_login_buf = match login_injected_opt {
+            .Some(lb) => move lb,
             .None => {
                 let b = std.bytes.Bytes.with_capacity(payload.len)
                 b.push_bytes(payload)
                 b
             },
         }
-        let injected_opt = login_env_inject_acp_session_start(start_payload_buf.view_of(), remote.login_env)
-        match injected_opt {
+        let rust_injected_opt = remote_rust_inject_session_start(
+            state.paths.root,
+            remote.login_env,
+            payload,
+            after_login_buf.view_of(),
+        )
+        match rust_injected_opt {
             .Some(rewritten) => broker_dispatch_json_frame(mut state, mut drivers, mut client, rewritten.view_of()),
-            .None => broker_dispatch_json_frame(mut state, mut drivers, mut client, start_payload_buf.view_of()),
+            .None => broker_dispatch_json_frame(mut state, mut drivers, mut client, after_login_buf.view_of()),
         }
         let after_ids = state.sessions.keys()
         let owner_gen = if client.conn_gen > 0 { client.conn_gen } else { state.conn_gen }
@@ -640,7 +661,11 @@ priv fn remote_process_client_frames(
                 if frame.kind == FRAME_TYPE_REGULAR || frame.kind == FRAME_TYPE_HANDSHAKE {
                     // W3B-1A
                     if !remote_w3b1a_try_dispatch(mut state, remote, mut ws_state, mut client, frame.payload.view_of()) {
-                        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut client, frame.payload.view_of())
+                        if remote_ws_has_pending(ws_state) {
+                            remote_dispatch_json_frame_inner(mut state, mut drivers, mut remote, mut client, frame.payload.view_of(), true)
+                        } else {
+                            remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut client, frame.payload.view_of())
+                        }
                     }
                     broker_pump_client(mut state, mut client)
                 }
@@ -1002,7 +1027,8 @@ priv fn remote_run_server(
                             mut state,
                             mut drivers,
                             now_ms,
-                            remote_has_live_ptys(remote),
+                            // W3B-1A
+                            remote_has_live_ptys(remote) || remote_ws_has_pending(ws_state),
                         )
                         remote_prune_forgotten_sessions(mut remote, state)
                         // W3B-1A
@@ -1013,7 +1039,9 @@ priv fn remote_run_server(
                             let (live_c, unread_c, pending_c) = broker_work_counts(state)
                             if broker_can_idle_stop(live_c, unread_c, state.starting_or_controlling, pending_c)
                                 && state.starting_host_ids.len() == 0
-                                && remote_active_pty_count(remote) == 0 {
+                                && remote_active_pty_count(remote) == 0
+                                // W3B-1A
+                                && !remote_ws_has_pending(ws_state) {
                                 state.stopping = true
                                 state.stop_reason = "drain"
                             }
@@ -1174,7 +1202,9 @@ priv fn remote_run_server(
         if !state.stopping && remote.draining && remote.stop_when_idle {
             let (live_c, unread_c, pending_c) = broker_work_counts(state)
             if broker_can_idle_stop(live_c, unread_c, state.starting_or_controlling, pending_c)
-                && remote_active_pty_count(remote) == 0 {
+                && remote_active_pty_count(remote) == 0
+                // W3B-1A
+                && !remote_ws_has_pending(ws_state) {
                 state.stopping = true
                 state.stop_reason = "drain"
             }

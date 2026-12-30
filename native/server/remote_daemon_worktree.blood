@@ -1175,6 +1175,89 @@ pub fn remote_wt_maybe_tidy_deps(
 // Public Dispatcher for All 13 `worktree.*` RPCs
 // ============================================================================
 
+priv fn rwt_layer_valid_tar_entry(name: str) -> bool {
+    if name.is_empty() { return false }
+    let ok_prefix = name.starts_with("bin/") || name.starts_with("bundle/") || name == "LICENSE"
+    if !ok_prefix || dws_contains_substr(name, "\\") { return false }
+    if name == ".." || name.starts_with("../") || dws_contains_substr(name, "/../") || name.ends_with("/..") {
+        return false
+    }
+    true
+}
+
+priv fn rwt_layer_unpack_package(
+    wt_root: str,
+    daemon_root: str,
+    pin: (str, str),
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (url, sha256) = pin
+    let tools = std.path.join(rwt_layer_dir(wt_root), "tools")
+    let final_dir = std.path.join(tools, sha256)
+    if (try std.sys.Fs.make_dir_all(tools)) is .Err(_) { return .Err("downloadFailed") }
+    let rand_hex = host_str_slice(host_sha256_str("${std.sys.Clock.now()}-$sha256"), 0u64, 16u64)
+    let tmp = std.path.join(tools, "download-$rand_hex")
+    if (try std.sys.Fs.make_dir_all(tmp)) is .Err(_) { return .Err("downloadFailed") }
+    defer std.sys.Fs.remove_tree(tmp) ?? ()
+    let archive = std.path.join(tmp, "layerfs.tar.gz")
+    let build = std.path.join(tmp, "build")
+
+    let bytes = if url.is_empty() {
+        let pkg_path = std.path.join(std.path.join(std.path.join(daemon_root, "tools"), "layerfs"), "$sha256.tar.gz")
+        match try std.sys.Fs.read_regular_bounded_nofollow(pkg_path, REMOTE_RUST_MAX_ARCHIVE_BYTES) {
+            .Ok(b) => move b,
+            .Err(_) => return .Err("downloadFailed"),
+        }
+    } else {
+        match remote_rust_download_bytes(url, login_env_current_map(), 900_000u64) {
+            .Ok((b, _)) => move b,
+            .Err(_) => return .Err("downloadFailed"),
+        }
+    }
+    if host_sha256_hex(bytes.view_of()) != sha256 {
+        return .Err("checksumFailed")
+    }
+    if (try std.sys.Fs.write(archive, bytes.into_vec())) is .Err(_) {
+        return .Err("downloadFailed")
+    }
+    let tar_env = login_env_current_map()
+    tar_env.insert("TAR_OPTIONS", "")
+    tar_env.insert("LC_ALL", "C")
+    let listing = remote_rust_run_cmd("tar", ["-tzf", archive.clone()], tar_env, 180_000u64, 8_388_608u64)
+    let types = remote_rust_run_cmd("tar", ["-tvzf", archive.clone()], tar_env, 180_000u64, 8_388_608u64)
+    if listing.code != .Some(0) || types.code != .Some(0) {
+        return .Err("checksumFailed")
+    }
+    let list_s = listing.stdout.into_str_lossy()
+    let list_lines = art_dom_split_lines(list_s)
+    for i in 0..list_lines.len() {
+        let ln = list_lines[i]
+        if ln.is_empty() { continue }
+        if !rwt_layer_valid_tar_entry(ln) { return .Err("checksumFailed") }
+    }
+    let type_s = types.stdout.into_str_lossy()
+    let type_lines = art_dom_split_lines(type_s)
+    for i in 0..type_lines.len() {
+        let ln = type_lines[i]
+        if ln.is_empty() { continue }
+        let lead = ln.byte(0)
+        if lead != '-' && lead != 'd' { return .Err("checksumFailed") }
+    }
+    if (try std.sys.Fs.make_dir_all(build)) is .Err(_) { return .Err("downloadFailed") }
+    let ext = remote_rust_run_cmd("tar", ["-xzf", archive, "-C", build.clone()], tar_env, 180_000u64, 1_048_576u64)
+    if ext.code != .Some(0) { return .Err("checksumFailed") }
+    let staged_bin = std.path.join(std.path.join(build, "bin"), "layerfs")
+    let ok_bin = match try std.sys.Fs.stat(staged_bin) {
+        .Ok(st) => st.kind == .File && (st.mode & 73u16) != 0u16,
+        .Err(_) => false,
+    }
+    if !ok_bin { return .Err("checksumFailed") }
+    std.sys.Fs.remove_tree(final_dir) ?? ()
+    if (try std.sys.Fs.rename(build, final_dir)) is .Err(_) {
+        return .Err("downloadFailed")
+    }
+    .Ok(std.path.join(std.path.join(final_dir, "bin"), "layerfs"))
+}
+
 pub fn remote_wt_dispatch(
     mut state: BrokerState,
     mut ws: RemoteWsState,
@@ -1284,16 +1367,26 @@ pub fn remote_wt_dispatch(
             return true
         }
         let key = "${server_platform()}-${broker_arch_str()}"
-        if bin_opt.is_none() {
-            if packages.lookup(key).is_none() {
+        let eff_pkg_id = pkg_id
+        let eff_bin_opt = bin_opt
+        if eff_bin_opt.is_none() {
+            let .Some((pkg_url, pkg_sha)) = packages.lookup(key) else {
                 remote_send_result(mut state, mut client, req_id, "\"noPackage\"")
                 return true
             }
-            remote_send_result(mut state, mut client, req_id, "\"downloadFailed\"")
-            return true
+            match rwt_layer_unpack_package(default_wt_root, daemon_root, (pkg_url, pkg_sha.clone())) {
+                .Ok(unpacked_bin) => {
+                    eff_bin_opt = .Some(unpacked_bin)
+                    eff_pkg_id = .Some(pkg_sha)
+                },
+                .Err(code) => {
+                    remote_send_result(mut state, mut client, req_id, std.json.encode<str>(code))
+                    return true
+                },
+            }
         }
         // Verify installed binary via `home get` if present
-        let .Some(bin) = bin_opt else {
+        let .Some(bin) = eff_bin_opt else {
             remote_send_result(mut state, mut client, req_id, "\"noPackage\"")
             return true
         }
@@ -1301,7 +1394,7 @@ pub fn remote_wt_dispatch(
             remote_send_result(mut state, mut client, req_id, "\"verifyFailed\"")
             return true
         }
-        match rwt_layer_write_settings(default_wt_root, true, pkg_id) {
+        match rwt_layer_write_settings(default_wt_root, true, eff_pkg_id) {
             .Ok(_) => remote_send_result(mut state, mut client, req_id, "\"enabled\""),
             .Err(_) => remote_send_result(mut state, mut client, req_id, "\"failed\""),
         }
@@ -1635,6 +1728,39 @@ pub fn remote_wt_dispatch(
             .Err(m) => { remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, m, .None); return true },
         }
         let wt_root = rwt_root_of(params, daemon_root)
+        // Verify wt_path is a valid non-symlink worktree dir confined under wt_root (flat or legacy <projectId>/task-<N>),
+        // never under internal `.deps` / `.layerfs` dirs or via symlink escape — BEFORE invoking git.
+        let norm_wt = places_normalize_posix_abs(wt_path)
+        let norm_root = places_normalize_posix_abs(wt_root)
+        let base_nm = dws_basename(norm_wt)
+        let parent = dws_dirname(norm_wt)
+        let parent_nm = dws_basename(parent)
+        let flat = parent == norm_root && rwt_parse_worktree_dir_num(base_nm).is_some()
+        let nested = dws_dirname(parent) == norm_root
+            && parent_nm != ".deps"
+            && parent_nm != ".layerfs"
+            && !parent_nm.starts_with(".")
+            && rwt_parse_worktree_dir_num(base_nm).is_some()
+        if !flat && !nested {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, "not a worktree of $norm_root: $norm_wt", .None)
+            return true
+        }
+        let wt_is_real_dir = match try std.sys.Fs.lstat(norm_wt) {
+            .Ok(st) => st.kind == .Dir,
+            .Err(_) => false,
+        }
+        let parent_is_real_dir = !nested || match try std.sys.Fs.lstat(parent) {
+            .Ok(st) => st.kind == .Dir,
+            .Err(_) => false,
+        }
+        let confined = wt_is_real_dir && parent_is_real_dir && match (try std.sys.Fs.resolve(norm_root), try std.sys.Fs.resolve(parent)) {
+            (.Ok(rr), .Ok(rp)) => if flat { rp == rr } else { host_starts_with(rp, "$rr/") },
+            _ => false,
+        }
+        if !confined {
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, "not a worktree of $norm_root: $norm_wt", .None)
+            return true
+        }
         let (st_str, _) = rwt_inspect_worktree_facts(wt_path, .None, .None)
         if st_str != "unreadable" {
             let msg = if st_str == "missing" {
@@ -1643,17 +1769,6 @@ pub fn remote_wt_dispatch(
                 "git reads this worktree: it is not removed as plain files"
             }
             remote_send_error(mut state, mut client, req_id, BROKER_ERR_BAD_REQUEST, msg, .None)
-            return true
-        }
-        // Verify wt_path is a valid worktree dir directly under wt_root (flat or legacy <projectId>/task-<N>)
-        let norm_wt = places_normalize_posix_abs(wt_path)
-        let norm_root = places_normalize_posix_abs(wt_root)
-        let base_nm = dws_basename(norm_wt)
-        let parent = dws_dirname(norm_wt)
-        let flat = parent == norm_root && rwt_parse_worktree_dir_num(base_nm).is_some()
-        let nested = dws_dirname(parent) == norm_root && rwt_parse_worktree_dir_num(base_nm).is_some()
-        if !flat && !nested {
-            remote_send_error(mut state, mut client, req_id, BROKER_ERR_RUNTIME_ERROR, "not a worktree of $norm_root: $norm_wt", .None)
             return true
         }
         if rwt_layer_read_record(norm_wt) is .Some((_, _, src, ready)) {

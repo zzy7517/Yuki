@@ -1449,20 +1449,57 @@ priv fn remote_rust_write_cursor_raw(mut w: std.json.Writer, cur: std.json.Curso
 /// Injects `huacnlee/cargo` session env (`PATH`, `CARGO`, `CARGO_FORK_AUTO_UPDATE=0`,
 /// `CARGO_DEV_CRANELIFT=0`, `YUKI_RUST_CARGO`) and optional `appendSystemPrompt` note into
 /// `session.start` payloads when `params.rustAcceleration.enabled == true`.
-/// Pure over `payload`: explicit `blood.envPairs` always win over Rust env entries.
+/// Aligns with `session-environment.ts` (`{ ...login.overlay, ...rust.env, ...given.env }`):
+/// `orig_payload` identifies true caller-supplied `blood.envPairs` and isolated-profile guards
+/// (fail-closed when empty `envPairs`), while `current_payload` carries any already-merged
+/// `login.overlay` so `cargo-fork` always stays ahead of login-shell `PATH`.
 pub fn remote_rust_inject_session_start(
     root: str,
     login: LoginShellCapture,
-    payload: [u8],
+    orig_payload: [u8],
+    current_payload: [u8],
 ) -> Option<std.bytes.Bytes> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let cur = std.json.Cursor.new(payload)
-    let .Some(params) = acp_json_opt_field(cur, "params") else { return .None }
-    let .Some(ra) = acp_json_opt_field(params, "rustAcceleration") else { return .None }
+    let orig_cur = std.json.Cursor.new(orig_payload)
+    let .Some(orig_params) = acp_json_opt_field(orig_cur, "params") else { return .None }
+    let .Some(ra) = acp_json_opt_field(orig_params, "rustAcceleration") else { return .None }
     if !acp_json_bool_or(ra, "enabled", false) {
         return .None
     }
     let include_hint = acp_json_bool_or(ra, "includePromptHint", true)
-    let runtime_id = acp_json_opt_str(params, "runtimeId") ?? ""
+    let runtime_id = acp_json_opt_str(orig_params, "runtimeId") ?? ""
+
+    // Inspect original payload for isolated-profile flags & strict caller `blood.envPairs`.
+    // Fail-closed: malformed `envPairs` or isolated profile with empty `envPairs` returns `.None`.
+    let is_isolated_profile = acp_json_opt_str(orig_params, "profileId").is_some()
+        || acp_json_opt_field(orig_params, "profile").is_some()
+    if acp_json_opt_field(orig_params, "options") is .Some(opts_c) {
+        if acp_json_opt_str(opts_c, "profileId").is_some() || acp_json_opt_field(opts_c, "profile").is_some() {
+            is_isolated_profile = true
+        }
+    }
+    let caller_keys: Set<str> = Set.new()
+    let caller_pair_count: u64 = 0
+    if acp_json_opt_field(orig_params, "blood") is .Some(bopts) {
+        if acp_json_bool_or(bopts, "hasProfileEnv", false) {
+            is_isolated_profile = true
+        }
+        if acp_json_opt_field(bopts, "envPairs") is .Some(ep) {
+            let it = ep
+            let is_arr = try { it.kind()? is .Array } catch { std.json.Bad { .. } => false }
+            if !is_arr { return .None }
+            loop {
+                let .Some(el) = acp_json_next_elem(mut it) else { break }
+                let .Some(pair) = acp_json_as_str_opt(el) else { return .None }
+                let .Some(eq) = host_str_find_byte(pair, '=', 0u64) else { return .None }
+                if eq == 0 { return .None }
+                let _ = caller_keys.insert(host_str_slice(pair, 0u64, eq))
+                caller_pair_count += 1
+            }
+        }
+    }
+    if is_isolated_profile && caller_pair_count == 0 {
+        return .None
+    }
 
     let base_env = login_env_current_map()
     login.overlay.for_each { k, v =>
@@ -1480,57 +1517,80 @@ pub fn remote_rust_inject_session_start(
         repo_url: REMOTE_RUST_REPO_DEFAULT,
         probe_login_shell: probe_shell,
     })
-    let (rust_env, note_opt): (Map<str, str>, Option<str>) = match resolved {
+    let (rust_env, bin_dir, note_opt): (Map<str, str>, str, Option<str>) = match resolved {
         .Active { binary_path, env, path_shadowed, .. } => {
             let note: Option<str> = if include_hint && (path_shadowed || runtime_id == "codex") {
                 .Some(remote_rust_prompt_note(binary_path, path_shadowed))
             } else {
                 .None
             }
-            (env, note)
+            (env, dws_dirname(binary_path), note)
         },
         .Missing { .. } => return .None,
     }
 
-    // Collect existing `blood.envPairs` so explicit user pairs win over Rust overlay.
-    // Fail-closed: if `blood.envPairs` is malformed (not an array, non-string element, or
-    // invalid `KEY=VALUE`), return `.None` so the broker's strict validator rejects it intact.
-    let existing_pairs: Vec<str> = []
-    let existing_keys: Set<str> = Set.new()
-    let has_profile_env = false
-    if acp_json_opt_field(params, "blood") is .Some(bopts) {
-        has_profile_env = acp_json_bool_or(bopts, "hasProfileEnv", false)
-        if acp_json_opt_field(bopts, "envPairs") is .Some(ep) {
-            let it = ep
-            let is_arr = try { it.kind()? is .Array } catch { std.json.Bad { .. } => false }
-            if !is_arr { return .None }
+    // Read base `blood.envPairs` from `current_payload` (after `login_env_inject_acp_session_start`).
+    let cur = std.json.Cursor.new(current_payload)
+    let .Some(cur_params) = acp_json_opt_field(cur, "params") else { return .None }
+    let base_pairs: Vec<str> = []
+    let cur_path_opt: Option<str> = .None
+    if acp_json_opt_field(cur_params, "blood") is .Some(cbopts) {
+        if acp_json_opt_field(cbopts, "envPairs") is .Some(cep) {
+            let cit = cep
             loop {
-                let .Some(el) = acp_json_next_elem(mut it) else { break }
-                let .Some(pair) = acp_json_as_str_opt(el) else { return .None }
-                let .Some(eq) = host_str_find_byte(pair, '=', 0u64) else { return .None }
-                if eq == 0 { return .None }
-                let _ = existing_keys.insert(host_str_slice(pair, 0u64, eq))
-                existing_pairs.push(pair)
+                let .Some(el) = acp_json_next_elem(mut cit) else { break }
+                if acp_json_as_str_opt(el) is .Some(pair) {
+                    if host_str_find_byte(pair, '=', 0u64) is .Some(eq) && eq > 0 {
+                        let k = host_str_slice(pair, 0u64, eq)
+                        if k == "PATH" {
+                            cur_path_opt = .Some(host_str_slice(pair, eq + 1u64, pair.len()))
+                        }
+                    }
+                    base_pairs.push(pair)
+                }
             }
         }
     }
-    if has_profile_env && existing_pairs.is_empty() {
-        return .None
-    }
-    let merged_pairs: Vec<str> = []
-    rust_env.for_each { k, v =>
-        if !existing_keys.contains(k) {
-            merged_pairs.push("$k=$v")
+
+    // Precedence: `{ ...login.overlay, ...rust.env, ...given.env }`
+    // - Non-caller keys in `rust_env` override login-overlay entries (and `PATH` prepends `bin_dir`
+    //   ahead of login-injected `PATH`).
+    // - Caller keys (`caller_keys`) from `orig_payload` always win intact.
+    let override_keys: Set<str> = Set.new()
+    rust_env.for_each { k, _ =>
+        if !caller_keys.contains(k) {
+            let _ = override_keys.insert(k.clone())
         }
     }
-    for i in 0..existing_pairs.len() {
-        merged_pairs.push(existing_pairs[i].clone())
+    let merged_pairs: Vec<str> = []
+    for i in 0..base_pairs.len() {
+        let pair = base_pairs[i]
+        let keep = match host_str_find_byte(pair, '=', 0u64) {
+            .Some(eq) if eq > 0 => !override_keys.contains(host_str_slice(pair, 0u64, eq)),
+            _ => true,
+        }
+        if keep {
+            merged_pairs.push(pair.clone())
+        }
+    }
+    rust_env.for_each { k, v =>
+        if !caller_keys.contains(k) {
+            if k == "PATH" {
+                let eff_path = match cur_path_opt {
+                    .Some(cp) => remote_rust_prepend_path(bin_dir, .Some(cp.clone())),
+                    .None => v.clone(),
+                }
+                merged_pairs.push("PATH=$eff_path")
+            } else {
+                merged_pairs.push("$k=$v")
+            }
+        }
     }
 
-    // Rebuild JSON request with injected `blood.envPairs` and optional `options.appendSystemPrompt`.
-    let w = std.json.Writer.with_capacity(payload.len + 512)
+    // Rebuild JSON request from `current_payload` with merged `blood.envPairs` and optional `options.appendSystemPrompt`.
+    let w = std.json.Writer.with_capacity(current_payload.len + 512)
     w.begin_object()
-    let top_it = std.json.Cursor.new(payload)
+    let top_it = std.json.Cursor.new(current_payload)
     loop {
         let entry_opt = try { top_it.next_field()? } catch { std.json.Bad { .. } => .None }
         let .Some(entry) = entry_opt else { break }
