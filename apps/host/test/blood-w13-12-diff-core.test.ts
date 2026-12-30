@@ -684,11 +684,9 @@ describe.skipIf(!hasBloodBin)(
         Array.isArray(bloodRecent) ? bloodRecent.length : 0,
       ).toBeGreaterThan(0);
 
-      // W13-12 KNOWN DISCREPANCY (D-05, remaining `places.*` half for Stage 2): non-literal primary machine UUID
-      // in `machine` table. Node-created DBs store a UUID primary machine id (`kind = 'primary'`), and Node's
-      // `places.capabilities({ machineId })` resolves it as primary, while `native/server/domain_places.blood`
-      // still checks `machine_id == "primary"` literally (failing with `offline`).
-      // Meanwhile `runtimeProfiles.create({ machineId })` was fixed in W13-01 and now has strict Node == Blood parity!
+      // D-05 fixed in W13-01 (`runtimeProfiles.*`) & W13-09 (`places.*`): non-literal primary machine UUID
+      // in `machine` table (`kind = 'primary'`). Both Node and Blood resolve it as the primary machine
+      // with strict parity across `places.capabilities` and `runtimeProfiles.create`!
       const uuidHarness = await DifferentialHarness.create({
         seedDb: (db) => {
           db.prepare(
@@ -697,12 +695,15 @@ describe.skipIf(!hasBloodBin)(
         },
       });
       activeHarnesses.push(uuidHarness);
-      const uuidCaps = await uuidHarness.refuseBoth("places", "capabilities", {
+      const uuidCaps = await uuidHarness.callBoth("places", "capabilities", {
         machineId: "mach-primary-uuid",
       });
-      expect(uuidCaps.nodeErr).toBeNull();
-      expect(uuidCaps.bloodErr).toBeInstanceOf(WireError);
-      expect(uuidCaps.bloodErr?.problem?.code).toBe("offline");
+      expect(uuidCaps.argErrors).toEqual([]);
+      expect(uuidCaps.nodeResultErrors).toEqual([]);
+      expect(uuidCaps.bloodResultErrors).toEqual([]);
+      expect(isRecord(uuidCaps.blood) && uuidCaps.blood.flavor).toBe(
+        isRecord(uuidCaps.node) ? uuidCaps.node.flavor : undefined,
+      );
 
       const uuidProf = await uuidHarness.callBoth("runtimeProfiles", "create", {
         machineId: "mach-primary-uuid",

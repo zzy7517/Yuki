@@ -987,7 +987,7 @@ priv fn ws_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
     true
 }
 
-priv fn ws_is_under_dir(path: str, dir: str) -> bool {
+pub fn ws_is_under_dir(path: str, dir: str) -> bool {
     let norm_path = match ws_normalize_dir_path(path) {
         .Some(p) => p,
         .None => return false,
@@ -1563,9 +1563,9 @@ pub fn ws_safe_take_away_worktree_live(
         .Ok { dir_identity } => dir_identity,
         .Stop { outcome } => return outcome,
     }
-    // Live dirty / untracked check (fail-closed on any read/timeout/git error).
+    // Live dirty / untracked check (fail-closed on any read/timeout/git error; `--untracked-files=all` per PM 039).
     let status = try {
-        ws_git_run(wt_path, ["status", "--porcelain", "--untracked-files=normal"], timeout_ms)?
+        ws_git_run(wt_path, ["status", "--porcelain", "--untracked-files=all"], timeout_ms)?
     } catch {
         ServerError.Io { .. } | ServerError.Process { .. } | ServerError.Timeout { .. } => return .KeptUnreadable,
         err => fail err,
@@ -1595,10 +1595,34 @@ pub fn ws_safe_take_away_worktree_live(
             .Stop { outcome } => return outcome,
         }
         allow_force = allow_force && current.discard_changes
+        // PM 131 / PM 039: Re-check live working tree & newly created untracked files right before delete.
+        let recheck_status = try {
+            ws_git_run(wt_path, ["status", "--porcelain", "--untracked-files=all"], timeout_ms)?
+        } catch {
+            ServerError.Io { .. } | ServerError.Process { .. } | ServerError.Timeout { .. } => return .KeptUnreadable,
+            err => fail err,
+        }
+        if !recheck_status.ok { return .KeptUnreadable }
+        dirty = recheck_status.stdout.len() != 0
         if dirty && !allow_force { return .KeptUncommitted }
-        if scan_ignored || !current.keep_ignored_files { break allow_force }
-        // Retention was enabled mid-status. Scan once, then recheck everything.
-        scan_ignored = true
+        if !scan_ignored && current.keep_ignored_files {
+            // Retention was enabled mid-status. Scan once, then recheck everything.
+            scan_ignored = true
+            continue
+        }
+        if current.keep_ignored_files {
+            // Final pre-delete re-scan right after the last live check so an ignored file
+            // created during the live check / preceding pass can never be deleted!
+            let final_risk = ws_at_risk_ignored_files(wt_path, checkout, timeout_ms)?
+            if final_risk.count > 0 || !final_risk.complete {
+                return .KeptIgnoredFiles {
+                    count: final_risk.count,
+                    sample_paths: final_risk.sample_paths,
+                    complete: final_risk.complete,
+                }
+            }
+        }
+        break allow_force
     }
 
     // Execute real `git worktree remove -- <path>`.
@@ -1608,7 +1632,7 @@ pub fn ws_safe_take_away_worktree_live(
     }
     let rm_args: Vec<str> = [
         "-c",
-        "status.showUntrackedFiles=normal",
+        "status.showUntrackedFiles=all",
         "worktree",
         "remove",
     ]
