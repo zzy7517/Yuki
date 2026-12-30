@@ -1,23 +1,490 @@
 namespace yuki_server
 
-// CPU deltas belong to the broker, not the requesting client. Keep only the
-// previous snapshot and match the full process identity before using a delta.
+// ============================================================================
+// Machine & Session Resource Monitor (`native/server/broker_resources.blood`)
+//
+// Implements M-007 parity with `apps/remote/src/monitor/*` & `daemon-monitor.ts`:
+// - Cross-platform Linux + macOS sampling (macOS `ri_phys_footprint` with RSS fallback).
+// - POSIX `statvfs` disk snapshot + `cpu.loadAvg1m`.
+// - 1s (`minCpuWindowMs`) CPU delta quantization guard preserving prior reading within 1s.
+// - Linux per-session cgroup v2 (`exact-cgroup`, `cgroup-current`) accounting.
+// - Single-pass exclusive process-tree attribution with multi-root & MCP-shim-PID resolution
+//   and shared-root detection.
+// - Daemon self-usage (`daemon: { memoryBytes, cpuCores }`).
+// - Change-gated 15s `machine.resources` push comparator (`broker_resources_meaningfully_changed`).
+// ============================================================================
+
+pub const BROKER_MIN_CPU_WINDOW_NS: u64 = 1_000_000_000
+pub const BROKER_RESOURCE_PUSH_INTERVAL_MS: i64 = 15_000
+
+/// Snapshot of whole-machine resources (`MachineResourcesView`).
+pub struct BrokerMachineSnapshot {
+    pub sampled_at_ms: i64
+    pub logical_cores: u32
+    pub used_cores: f64
+    pub cpu_percent: i64
+    pub load_avg_1m: Option<f64>
+    pub mem_used_bytes: u64
+    pub mem_total_bytes: u64
+    pub mem_available_bytes: u64
+    pub mem_used_percent: u64
+    pub mem_pressure: str
+    pub disk: Option<SysmonDiskSnapshot>
+}
+
+/// CPU deltas belong to the broker, not the requesting client. Keep only the
+/// previous snapshot and match the full process identity before using a delta.
 pub struct BrokerResourceBaseline {
     at_ns: u64
     machine: Option<SysmonCpuTicks>
-    trees: Map<u32, (u64, u64)>
+    last_cpu_cores: f64
+    daemon_at_ns: u64
+    daemon_cpu_micros: Option<u64>
+    trees: Map<str, (u64, u64)>
+    root_starts: Map<str, u64>
+    pub last_push_at_ms: i64
+    pub last_pushed: Option<BrokerMachineSnapshot>
 }
 
 pub fn BrokerResourceBaseline.new() -> BrokerResourceBaseline {
-    BrokerResourceBaseline { at_ns: 0, machine: .None, trees: Map.new() }
+    BrokerResourceBaseline {
+        at_ns: 0,
+        machine: .None,
+        last_cpu_cores: -1.0,
+        daemon_at_ns: 0,
+        daemon_cpu_micros: .None,
+        trees: Map.new(),
+        root_starts: Map.new(),
+        last_push_at_ms: 0,
+        last_pushed: .None,
+    }
 }
 
 pub fn broker_child_identity(pid: u32) -> SysmonProcId needs { PtyFfi, std.sys.Fs } {
-    if std.os.target() is .Linux {
+    if std.os.target() is .Linux || std.os.target() is .MacOs {
         let proc = sysmon_read_proc_stat(pid)
         if proc is .Some(entry) { return entry.id }
     }
     SysmonProcId { pid, starttime_ticks: 0 }
+}
+
+/// Per-session Linux cgroup v2 reading (`exact-cgroup`).
+@derive(Copy)
+pub struct BrokerCgroupSessionReading {
+    pub memory_bytes: u64
+    pub cpu_micros: Option<u64>
+    pub process_count: Option<u64>
+}
+
+/// Parses `usage_usec <N>` from Linux cgroup v2 `cpu.stat`.
+pub fn broker_parse_cgroup_cpu_usec(raw: str) -> Option<u64> {
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.starts_with("usage_usec") {
+            let rest = t[10..t.len()].trim()
+            if !rest.is_empty() {
+                let parsed: Option<u64> = try {
+                    .Some(std.num.parse_u64(rest)?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => .None,
+                }
+                if parsed.is_some() { return parsed }
+            }
+        }
+    }
+    .None
+}
+
+/// Reads exact Linux cgroup v2 usage for `root_pid` when running in a dedicated cgroup
+/// distinct from `"/"` and `daemon_cgroup_path`.
+pub fn broker_read_cgroup_session_usage(
+    root_pid: u32,
+    daemon_cgroup_path: Option<str>,
+    proc_root: str,
+    cgroup_root: str,
+) -> Option<BrokerCgroupSessionReading> needs { std.sys.Fs } {
+    if root_pid <= 1 { return .None }
+    let cg_raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("$proc_root/$root_pid/cgroup")?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(cg_raw) = cg_raw_opt else { return .None }
+    let .Some(cg_path) = sysmon_parse_cgroup_v2_path(cg_raw) else { return .None }
+    if cg_path == "/" || !cg_path.starts_with("/") || cg_path.contains("/../") || cg_path.ends_with("/..") {
+        return .None
+    }
+    if daemon_cgroup_path is .Some(dcg) && cg_path == dcg {
+        return .None
+    }
+    let prefix = "$cgroup_root$cg_path"
+    let mem_raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("$prefix/memory.current")?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(mem_raw) = mem_raw_opt else { return .None }
+    let mem_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(mem_raw.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    let .Some(memory_bytes) = mem_opt else { return .None }
+    let cpu_raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("$prefix/cpu.stat")?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let cpu_micros: Option<u64> = match cpu_raw_opt {
+        .Some(raw) => broker_parse_cgroup_cpu_usec(raw),
+        .None => .None,
+    }
+    let pids_raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("$prefix/pids.current")?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let process_count: Option<u64> = match pids_raw_opt {
+        .Some(raw) => try {
+            .Some(std.num.parse_u64(raw.trim())?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        },
+        .None => .None,
+    }
+    .Some(BrokerCgroupSessionReading { memory_bytes, cpu_micros, process_count })
+}
+
+/// Input describing one monitored session's root PIDs and/or MCP shim PID hints.
+pub struct BrokerTreeTarget {
+    pub session_id: str
+    pub root_pids: Vec<SysmonProcId>
+    pub shim_pid: Option<u32>
+    pub shim_ppid: Option<u32>
+}
+
+/// Exclusive process-tree aggregate for one `BrokerTreeTarget`.
+@derive(Copy)
+pub struct BrokerTreeUsage {
+    pub resolved_root: u32
+    pub shared_root: bool
+    pub process_count: u64
+    pub cpu_micros: u64
+    pub memory_bytes: u64
+    pub all_footprint: bool
+}
+
+priv fn br_parent_safe(cur: SysmonProcEntry, table: Map<u32, SysmonProcEntry>) -> Option<SysmonProcEntry> {
+    if cur.ppid <= 1 { return .None }
+    let .Some(parent) = table.lookup(cur.ppid) else { return .None }
+    if parent.id.starttime_ticks > cur.id.starttime_ticks { return .None }
+    .Some(parent)
+}
+
+/// Resolves a session's root runtime PID from an MCP shim's `(shim_pid, shim_ppid)`
+/// by walking up ancestors until reaching the direct child of `daemon_pid`
+/// (matching `native/core/sysmon.blood` `resolve()`).
+pub fn broker_resolve_session_root_pid(
+    table: Map<u32, SysmonProcEntry>,
+    shim_pid: Option<u32>,
+    shim_ppid: Option<u32>,
+    daemon_pid: u32,
+) -> Option<u32> {
+    let start = shim_ppid ?? 0u32
+    if start <= 1 || start == daemon_pid {
+        let sp = shim_pid ?? 0u32
+        if sp <= 1 || sp == daemon_pid { return .None }
+        let .Some(shim) = table.lookup(sp) else { return .None }
+        let .Some(parent) = br_parent_safe(shim, table) else { return .None }
+        start = parent.id.pid
+    }
+    if start <= 1 || start == daemon_pid { return .None }
+    let .Some(cur) = table.lookup(start) else { return .None }
+    let seen: Set<u32> = Set.new()
+    while cur.ppid != daemon_pid && seen.insert(cur.id.pid) {
+        let .Some(parent) = br_parent_safe(cur, table) else { break }
+        if seen.contains(parent.id.pid) { break }
+        cur = parent
+    }
+    .Some(cur.id.pid)
+}
+
+priv fn br_find_exclusive_owner(
+    entry: SysmonProcEntry,
+    root_owner: Map<u32, (u64, u64)>,
+    table: Map<u32, SysmonProcEntry>,
+) -> Option<u64> {
+    if root_owner.lookup(entry.id.pid) is .Some((idx, exp_start)) {
+        if exp_start == 0 || entry.id.starttime_ticks == exp_start {
+            return .Some(idx)
+        }
+        return .None
+    }
+    if root_owner.lookup(entry.pgid) is .Some((idx, exp_start)) {
+        if exp_start == 0 || entry.id.starttime_ticks >= exp_start {
+            return .Some(idx)
+        }
+    }
+    if root_owner.lookup(entry.sid) is .Some((idx, exp_start)) {
+        if exp_start == 0 || entry.id.starttime_ticks >= exp_start {
+            return .Some(idx)
+        }
+    }
+    let cur = entry
+    let seen: Set<u32> = Set.new()
+    while seen.insert(cur.id.pid) {
+        let .Some(parent) = br_parent_safe(cur, table) else { break }
+        if root_owner.lookup(parent.id.pid) is .Some((idx, exp_start)) {
+            if exp_start == 0 || parent.id.starttime_ticks == exp_start {
+                return .Some(idx)
+            }
+            return .None
+        }
+        cur = parent
+    }
+    .None
+}
+
+/// Single-pass exclusive process-tree attribution across multiple sessions, supporting
+/// multi-root sessions, MCP-shim-PID tracing, PID-reuse guards, and shared-root detection.
+pub fn broker_attribute_trees_exclusive(
+    table: Map<u32, SysmonProcEntry>,
+    targets: Vec<BrokerTreeTarget>,
+    daemon_pid: u32,
+) -> Vec<BrokerTreeUsage> {
+    let root_owner: Map<u32, (u64, u64)> = Map.new()
+    let root_ref_counts: Map<u32, u64> = Map.new()
+    let target_roots: Vec<Vec<u32>> = Vec.with_capacity(targets.len())
+    let rows: Vec<BrokerTreeUsage> = Vec.with_capacity(targets.len())
+
+    for i in 0..targets.len() {
+        let t = targets[i]
+        let resolved_list: Vec<u32> = []
+        let primary_root = 0u32
+        for r in 0..t.root_pids.len() {
+            let rid = t.root_pids[r]
+            if rid.pid <= 1 || rid.pid == daemon_pid { continue }
+            // Verify root still matches starttime if starttime was recorded.
+            if table.lookup(rid.pid) is .Some(entry) {
+                if rid.starttime_ticks > 0 && entry.id.starttime_ticks != rid.starttime_ticks {
+                    continue
+                }
+            } else {
+                continue
+            }
+            if !root_owner.contains(rid.pid) {
+                root_owner.insert(rid.pid, (i, rid.starttime_ticks))
+            }
+            let c = root_ref_counts.lookup(rid.pid) ?? 0u64
+            root_ref_counts.insert(rid.pid, c + 1u64)
+            resolved_list.push(rid.pid)
+            if primary_root == 0 { primary_root = rid.pid }
+        }
+        if resolved_list.is_empty() && (t.shim_pid.is_some() || t.shim_ppid.is_some()) {
+            if broker_resolve_session_root_pid(table, t.shim_pid, t.shim_ppid, daemon_pid) is .Some(rpid) {
+                let start = match table.lookup(rpid) {
+                    .Some(e) => e.id.starttime_ticks,
+                    .None => 0u64,
+                }
+                if !root_owner.contains(rpid) {
+                    root_owner.insert(rpid, (i, start))
+                }
+                let c = root_ref_counts.lookup(rpid) ?? 0u64
+                root_ref_counts.insert(rpid, c + 1u64)
+                resolved_list.push(rpid)
+                primary_root = rpid
+            }
+        }
+        target_roots.push(move resolved_list)
+        rows.push(BrokerTreeUsage {
+            resolved_root: primary_root,
+            shared_root: false,
+            process_count: 0,
+            cpu_micros: 0,
+            memory_bytes: 0,
+            all_footprint: true,
+        })
+    }
+
+    for i in 0..target_roots.len() {
+        for j in 0..target_roots[i].len() {
+            let pid = target_roots[i][j]
+            if (root_ref_counts.lookup(pid) ?? 0u64) > 1u64 {
+                rows[i].shared_root = true
+            }
+        }
+    }
+
+    for pid in table.keys_view() {
+        let .Some(item) = table.lookup(pid) else { continue }
+        let .Some(owner_idx) = br_find_exclusive_owner(item, root_owner, table) else { continue }
+        rows[owner_idx].process_count += 1
+        rows[owner_idx].cpu_micros += item.cpu_micros
+        rows[owner_idx].memory_bytes += item.rss_bytes
+        if !item.is_footprint {
+            rows[owner_idx].all_footprint = false
+        }
+    }
+    rows
+}
+
+priv fn round_2dp(v: f64) -> f64 {
+    ((v * 100.0 + 0.5).to_u64()).to_f64() / 100.0
+}
+
+priv fn write_cpu(mut w: std.json.Writer, cores: f64, logical: u32, machine: bool, load_avg_1m: Option<f64>) {
+    let used = if machine { "usedCores" } else { "cpuCores" }
+    let percent = if machine { "percent" } else { "cpuPercentOfMachine" }
+    if cores < 0.0 {
+        w.field_null(used)
+        w.field_null(percent)
+    } else {
+        let pct = cores / logical.to_f64() * 100.0
+        w.field_f64(used, round_2dp(cores))
+        w.field_u64(percent, if pct >= 100.0 { 100u64 } else { (pct + 0.5).to_u64() })
+    }
+    if machine {
+        if load_avg_1m is .Some(la) {
+            w.field_f64("loadAvg1m", round_2dp(la))
+        }
+    }
+}
+
+/// Samples whole-machine resources (`MachineResourcesView`) enforcing the 1s `minCpuWindowMs`
+/// quantization guard, `loadAvg1m`, and optional `statvfs` disk snapshot.
+pub fn broker_sample_machine_view(
+    mut baseline: BrokerResourceBaseline,
+    disk_path: str,
+    now_ms: i64,
+    now_ns: u64,
+) -> BrokerMachineSnapshot needs { PtyFfi, std.sys.Fs } fails { ServerError } {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) {
+        fail ServerError.Io {
+            context: "sysmon.platform",
+            detail: "native machine.resources sampling requires Linux or macOS",
+        }
+    }
+    let machine = sysmon_sample_machine()?
+    let ticks = machine.cpu_ticks
+    let cores = baseline.last_cpu_cores
+    match baseline.machine {
+        .None => {
+            baseline.machine = .Some(ticks)
+            baseline.at_ns = now_ns
+        },
+        .Some(prev) => {
+            if now_ns >= baseline.at_ns + BROKER_MIN_CPU_WINDOW_NS {
+                if ticks.total > prev.total && ticks.busy >= prev.busy {
+                    let computed = sysmon_cpu_cores(
+                        (ticks.busy - prev.busy).to_f64(),
+                        (ticks.total - prev.total).to_f64(),
+                        machine.logical_cores,
+                    )
+                    if computed >= 0.0 {
+                        cores = computed
+                        baseline.last_cpu_cores = computed
+                    }
+                }
+                baseline.machine = .Some(ticks)
+                baseline.at_ns = now_ns
+            }
+        },
+    }
+    let used = machine.mem_total_bytes - machine.mem_available_bytes
+    let used_pct = (used * 100u64 + machine.mem_total_bytes / 2u64) / machine.mem_total_bytes
+    let cpu_pct = if cores < 0.0 {
+        -1i64
+    } else {
+        let p = cores / machine.logical_cores.to_f64() * 100.0
+        if p >= 100.0 { 100i64 } else { (p + 0.5).to_i64() }
+    }
+    let pressure = match machine.pressure_level { 2 => "critical", 1 => "warning", _ => "normal" }
+    let load_avg_1m = sysmon_read_loadavg_1m()
+    let disk: Option<SysmonDiskSnapshot> = if disk_path.is_empty() { .None } else { sysmon_read_disk(disk_path) }
+
+    BrokerMachineSnapshot {
+        sampled_at_ms: now_ms,
+        logical_cores: machine.logical_cores,
+        used_cores: cores,
+        cpu_percent: cpu_pct,
+        load_avg_1m,
+        mem_used_bytes: used,
+        mem_total_bytes: machine.mem_total_bytes,
+        mem_available_bytes: machine.mem_available_bytes,
+        mem_used_percent: if used_pct > 100u64 { 100u64 } else { used_pct },
+        mem_pressure: pressure,
+        disk,
+    }
+}
+
+/// Writes `MachineResourcesView` object into an open JSON writer.
+pub fn broker_write_machine_view(mut w: std.json.Writer, snap: BrokerMachineSnapshot) {
+    w.begin_object()
+    w.field_i64("sampledAt", snap.sampled_at_ms)
+    w.key("cpu")
+    w.begin_object()
+    w.field_u64("logicalCores", snap.logical_cores.to_u64())
+    write_cpu(mut w, snap.used_cores, snap.logical_cores, true, snap.load_avg_1m)
+    w.end_object()
+    w.key("memory")
+    w.begin_object()
+    w.field_u64("usedBytes", snap.mem_used_bytes)
+    w.field_u64("totalBytes", snap.mem_total_bytes)
+    w.field_u64("availableBytes", snap.mem_available_bytes)
+    w.field_u64("usedPercent", snap.mem_used_percent)
+    w.field_str("pressure", snap.mem_pressure)
+    w.end_object()
+    if snap.disk is .Some(d) {
+        w.key("disk")
+        w.begin_object()
+        w.field_u64("freeBytes", d.free_bytes)
+        w.field_u64("totalBytes", d.total_bytes)
+        w.field_u64("usedPercent", d.used_percent)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+/// Encodes `MachineResourcesView` as a standalone JSON string (for `hello.resources` and `machine.resources` push).
+pub fn broker_encode_machine_view_json(snap: BrokerMachineSnapshot) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    broker_write_machine_view(mut w, snap)
+    w.finish()
+}
+
+/// Determines whether two machine snapshots differ meaningfully enough to push `machine.resources`
+/// (exact match to `apps/remote/src/monitor/machine-resources.ts:268-300`).
+pub fn broker_resources_meaningfully_changed(
+    prev_opt: Option<BrokerMachineSnapshot>,
+    next: BrokerMachineSnapshot,
+) -> bool {
+    let .Some(prev) = prev_opt else { return true }
+    if prev.cpu_percent != next.cpu_percent {
+        if prev.cpu_percent < 0 || next.cpu_percent < 0 {
+            return true
+        }
+        let diff = if prev.cpu_percent > next.cpu_percent {
+            prev.cpu_percent - next.cpu_percent
+        } else {
+            next.cpu_percent - prev.cpu_percent
+        }
+        if diff >= 2i64 {
+            return true
+        }
+    }
+    if prev.mem_used_percent != next.mem_used_percent {
+        return true
+    }
+    if prev.mem_pressure != next.mem_pressure {
+        return true
+    }
+    if prev.disk.is_some() != next.disk.is_some() {
+        return true
+    }
+    if prev.disk is .Some(pd) && next.disk is .Some(nd) && pd.used_percent != nd.used_percent {
+        return true
+    }
+    next.sampled_at_ms - prev.sampled_at_ms >= 60_000i64
 }
 
 priv struct ResourceRow {
@@ -26,73 +493,194 @@ priv struct ResourceRow {
     started: i64
     rss: i64
     cores: f64
-    processes: u64
+    processes: i64
+    memory_kind: str
+    quality: str
+    shared: bool
 }
 
-priv fn write_cpu(mut w: std.json.Writer, cores: f64, logical: u32, machine: bool) {
-    let used = if machine { "usedCores" } else { "cpuCores" }
-    let percent = if machine { "percent" } else { "cpuPercentOfMachine" }
-    if cores < 0.0 {
-        w.field_null(used)
-        w.field_null(percent)
-    } else {
-        let pct = cores / logical.to_f64() * 100.0
-        w.field_f64(used, ((cores * 100.0 + 0.5).to_u64()).to_f64() / 100.0)
-        w.field_u64(percent, if pct >= 100.0 { 100u64 } else { (pct + 0.5).to_u64() })
-    }
-}
-
-pub fn broker_resources(
+/// Full on-demand machine + daemon self-usage + per-session resource snapshot
+/// supporting Linux & macOS, `statvfs` disk, cgroup v2 (`exact-cgroup`), and
+/// single-pass exclusive process-tree attribution.
+pub fn broker_resources_with_disk(
     mut baseline: BrokerResourceBaseline,
     sessions: Map<str, BrokerSession>,
+    disk_path: str,
     now_ms: i64,
     now_ns: u64,
 ) -> str needs { PtyFfi, std.sys.Fs } fails { ServerError } {
-    if !(std.os.target() is .Linux) {
-        fail ServerError.Io {
-            context: "sysmon.platform",
-            detail: "native machine.resources sampling requires Linux /proc",
-        }
-    }
-    let machine = sysmon_sample_machine()?
-    let ticks = machine.cpu_ticks
-    let cores = match baseline.machine {
-        .Some(prev) if ticks.total > prev.total && ticks.busy >= prev.busy =>
-            sysmon_cpu_cores((ticks.busy - prev.busy).to_f64(), (ticks.total - prev.total).to_f64(), machine.logical_cores),
-        _ => -1.0,
-    }
+    let machine = broker_sample_machine_view(mut baseline, disk_path, now_ms, now_ns)?
+    let own_pid = std.os.current_pid()
+    let is_linux = std.os.target() is .Linux
+    let is_macos = std.os.target() is .MacOs
+
+    let warnings: Vec<str> = []
     let table = sysmon_read_proc_table()
-    let next: Map<u32, (u64, u64)> = Map.new()
-    let rows: Vec<ResourceRow> = []
-    sessions.for_each { id, session =>
-        if !session.dead {
-            let rss = -1i64
-            let cpu = -1.0
-            let count = 0u64
-            if session.acp_child is .Some(root) {
-                let sample = sysmon_aggregate_tree(table, root)
-                if sample.root_alive && root.starttime_ticks > 0 {
-                    rss = sample.rss_bytes.to_i64()
-                    count = sample.process_count
-                    let micros = sample.cpu_micros
-                    if baseline.trees.lookup(root.pid) is .Some(prev) {
-                        let (start, old) = prev
-                        if start == root.starttime_ticks && micros >= old && now_ns > baseline.at_ns {
-                            cpu = (micros - old).to_f64() * 1000.0 / (now_ns - baseline.at_ns).to_f64()
-                        }
-                    }
-                    next.insert(root.pid, (root.starttime_ticks, micros))
-                }
+    if table.len() == 0 {
+        warnings.push("process_table_unavailable")
+    }
+
+    // Daemon self-usage (memoryBytes + CPU delta cores).
+    let daemon_mem = 0u64
+    let daemon_cpu_cores = -1.0
+    let own_stat: Option<SysmonProcEntry> = match table.lookup(own_pid) {
+        .Some(e) => .Some(e),
+        .None => sysmon_read_proc_stat(own_pid),
+    }
+    if own_stat is .Some(own_e) {
+        daemon_mem = own_e.rss_bytes
+        if baseline.daemon_cpu_micros is .Some(prev_us) {
+            if own_e.cpu_micros >= prev_us && now_ns > baseline.daemon_at_ns {
+                daemon_cpu_cores = (own_e.cpu_micros - prev_us).to_f64() * 1000.0 / (now_ns - baseline.daemon_at_ns).to_f64()
             }
-            rows.push(ResourceRow {
-                id: id.clone(), running: session.running, started: session.started_at_ms,
-                rss, cores: cpu, processes: count,
+        }
+        baseline.daemon_cpu_micros = .Some(own_e.cpu_micros)
+        baseline.daemon_at_ns = now_ns
+    }
+
+    // Collect live sessions and build targets for exclusive tree attribution.
+    let live_ids: Vec<str> = []
+    let targets: Vec<BrokerTreeTarget> = []
+    sessions.for_each { id, s =>
+        if !s.dead {
+            live_ids.push(id.clone())
+            let roots: Vec<SysmonProcId> = []
+            if s.acp_child is .Some(child) && child.pid > 1 {
+                roots.push(child)
+            }
+            targets.push(BrokerTreeTarget {
+                session_id: id.clone(),
+                root_pids: roots,
+                shim_pid: .None,
+                shim_ppid: .None,
             })
         }
     }
-    baseline.at_ns = now_ns
-    baseline.machine = .Some(ticks)
-    baseline.trees = next
+
+    // On Linux, try exact per-session cgroup v2 accounting first.
+    let daemon_cg: Option<str> = if is_linux && !targets.is_empty() {
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text("/proc/self/cgroup")?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        match raw_opt {
+            .Some(raw) => sysmon_parse_cgroup_v2_path(raw),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let cg_readings: Map<str, BrokerCgroupSessionReading> = Map.new()
+    if is_linux {
+        for i in 0..targets.len() {
+            if targets[i].root_pids.len() == 1 {
+                if broker_read_cgroup_session_usage(
+                    targets[i].root_pids[0].pid,
+                    daemon_cg,
+                    "/proc",
+                    "/sys/fs/cgroup",
+                ) is .Some(reading) {
+                    cg_readings.insert(targets[i].session_id.clone(), reading)
+                }
+            }
+        }
+    }
+
+    // Single-pass exclusive process-tree attribution for all targets not covered by cgroup.
+    let tree_targets: Vec<BrokerTreeTarget> = []
+    for i in 0..targets.len() {
+        if !cg_readings.contains(targets[i].session_id) {
+            tree_targets.push(BrokerTreeTarget {
+                session_id: targets[i].session_id.clone(),
+                root_pids: targets[i].root_pids.clone(),
+                shim_pid: targets[i].shim_pid,
+                shim_ppid: targets[i].shim_ppid,
+            })
+        }
+    }
+    let tree_results = broker_attribute_trees_exclusive(table, tree_targets, own_pid)
+    let tree_by_id: Map<str, BrokerTreeUsage> = Map.new()
+    let macos_footprint_missing = false
+    for i in 0..tree_targets.len() {
+        let u = tree_results[i]
+        if is_macos && u.process_count > 0 && !u.all_footprint {
+            macos_footprint_missing = true
+        }
+        tree_by_id.insert(tree_targets[i].session_id.clone(), u)
+    }
+    if macos_footprint_missing {
+        warnings.push("macos_footprint_unavailable")
+    }
+
+    let next_trees: Map<str, (u64, u64)> = Map.new()
+    let next_starts: Map<str, u64> = Map.new()
+    let rows: Vec<ResourceRow> = Vec.with_capacity(live_ids.len())
+
+    for i in 0..live_ids.len() {
+        let id = live_ids[i]
+        let .Some(session) = sessions.get_view(id) else { continue }
+        let rss = -1i64
+        let cpu = -1.0
+        let procs = -1i64
+        let mem_kind = "unavailable"
+        let quality = "unavailable"
+        let shared = session.driver_kind == .Oar
+        let cur_micros: Option<u64> = .None
+        let cur_start = match session.acp_child {
+            .Some(c) => c.starttime_ticks,
+            .None => 0u64,
+        }
+
+        if cg_readings.lookup(id) is .Some(cg) {
+            rss = cg.memory_bytes.to_i64()
+            procs = match cg.process_count {
+                .Some(pc) => pc.to_i64(),
+                .None => -1i64,
+            }
+            cur_micros = cg.cpu_micros
+            mem_kind = "cgroup-current"
+            quality = "exact-cgroup"
+        } else if tree_by_id.lookup(id) is .Some(tr) && tr.process_count > 0 {
+            rss = tr.memory_bytes.to_i64()
+            procs = tr.process_count.to_i64()
+            cur_micros = .Some(tr.cpu_micros)
+            mem_kind = if is_macos && tr.all_footprint { "physical-footprint-sum" } else { "rss-sum" }
+            quality = "estimated-tree"
+            if tr.shared_root { shared = true }
+        }
+
+        if cur_micros is .Some(micros) {
+            let start_ok = match baseline.root_starts.lookup(id) {
+                .Some(ps) => ps == cur_start,
+                .None => true,
+            }
+            if start_ok {
+                if baseline.trees.lookup(id) is .Some((prev_ns, prev_us)) {
+                    if micros >= prev_us && now_ns > prev_ns {
+                        cpu = (micros - prev_us).to_f64() * 1000.0 / (now_ns - prev_ns).to_f64()
+                    }
+                }
+            }
+            next_trees.insert(id.clone(), (now_ns, micros))
+            next_starts.insert(id.clone(), cur_start)
+        }
+
+        rows.push(ResourceRow {
+            id: id.clone(),
+            running: session.running,
+            started: session.started_at_ms,
+            rss,
+            cores: cpu,
+            processes: procs,
+            memory_kind: mem_kind,
+            quality,
+            shared,
+        })
+    }
+    baseline.trees = next_trees
+    baseline.root_starts = next_starts
+
     rows.sort_by { a, b =>
         if a.running != b.running {
             if a.running { .Less } else { .Greater }
@@ -108,63 +696,60 @@ pub fn broker_resources(
     let w = std.json.Writer.with_capacity(1024)
     w.begin_object()
     w.field_i64("sampledAt", now_ms)
-    w.field_str("platform", "linux")
+    w.field_str("platform", server_platform())
     w.key("machine")
+    broker_write_machine_view(mut w, machine)
+    w.key("daemon")
     w.begin_object()
-    w.field_i64("sampledAt", now_ms)
-    w.key("cpu")
-    w.begin_object()
-    w.field_u64("logicalCores", machine.logical_cores.to_u64())
-    write_cpu(mut w, cores, machine.logical_cores, true)
-    w.end_object()
-    w.key("memory")
-    w.begin_object()
-    let used = machine.mem_total_bytes - machine.mem_available_bytes
-    w.field_u64("usedBytes", used)
-    w.field_u64("totalBytes", machine.mem_total_bytes)
-    w.field_u64("availableBytes", machine.mem_available_bytes)
-    w.field_u64("usedPercent", (used * 100 + machine.mem_total_bytes / 2) / machine.mem_total_bytes)
-    w.field_str("pressure", match machine.pressure_level { 2 => "critical", 1 => "warning", _ => "normal" })
-    w.end_object()
+    w.field_u64("memoryBytes", daemon_mem)
+    if daemon_cpu_cores < 0.0 {
+        w.field_null("cpuCores")
+    } else {
+        w.field_f64("cpuCores", round_2dp(daemon_cpu_cores))
+    }
     w.end_object()
     w.key("sessions")
     w.begin_array()
     let n = if rows.len() > 50 { 50u64 } else { rows.len() }
     for i in 0..n {
         let row = rows[i]
-        let .Some(s) = sessions.lookup(row.id) else { continue }
+        let .Some(s) = sessions.get_view(row.id) else { continue }
         w.begin_object()
         w.field_str("sessionId", row.id)
         w.field_str("hostId", s.host_id)
         w.field_str("runtimeId", s.runtime_id)
-        match s.cwd {
-            .Some(cwd) => w.field_str("cwd", cwd),
-            .None => w.field_null("cwd"),
-        }
+        host_json_write_opt_str(mut w, "cwd", s.cwd)
         w.field_bool("running", row.running)
         w.field_i64("startedAt", row.started)
         if row.rss >= 0 {
             w.field_i64("memoryBytes", row.rss)
-            w.field_u64("processCount", row.processes)
-            w.field_str("memoryKind", "rss-sum")
-            w.field_str("quality", "estimated-tree")
         } else {
             w.field_null("memoryBytes")
-            w.field_null("processCount")
-            w.field_str("memoryKind", "unavailable")
-            w.field_str("quality", "unavailable")
         }
-        if s.driver_kind == .Oar { w.field_bool("shared", true) }
-        write_cpu(mut w, row.cores, machine.logical_cores, false)
+        if row.processes >= 0 {
+            w.field_i64("processCount", row.processes)
+        } else {
+            w.field_null("processCount")
+        }
+        w.field_str("memoryKind", row.memory_kind)
+        w.field_str("quality", row.quality)
+        if row.shared { w.field_bool("shared", true) }
+        write_cpu(mut w, row.cores, machine.logical_cores, false, .None)
         w.end_object()
     }
     w.end_array()
     w.field_bool("sessionsTruncated", rows.len() > n)
     w.field_u64("totalLiveSessions", rows.len())
-    w.key("warnings")
-    w.begin_array()
-    if table.len() == 0 { w.str("process_table_unavailable") }
-    w.end_array()
+    host_json_write_str_array(mut w, "warnings", warnings)
     w.end_object()
     w.finish()
+}
+
+pub fn broker_resources(
+    mut baseline: BrokerResourceBaseline,
+    sessions: Map<str, BrokerSession>,
+    now_ms: i64,
+    now_ns: u64,
+) -> str needs { PtyFfi, std.sys.Fs } fails { ServerError } {
+    broker_resources_with_disk(mut baseline, sessions, "", now_ms, now_ns)?
 }

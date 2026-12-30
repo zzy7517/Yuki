@@ -1,0 +1,785 @@
+namespace yuki_server
+
+// ============================================================================
+// Login-Shell Environment & PATH Capture (`native/server/login_env.blood`)
+//
+// Mirrors `apps/remote/src/login-env.ts` & `daemon/{daemon-services,session-environment}.ts`:
+// - Probes `$SHELL -ilc` (or `-lc` for sh/dash/ash) with `YUKI_SHELL_PROBE=1` and
+//   `ORCA_SHELL_PATH_PROBE=1` markers.
+// - NUL-framed `env -0` capture preserving multi-line values.
+// - ANSI-stripped PATH-only fallback when PATH contains prompt noise or is absent.
+// - Detached process group killed cleanly at `timeout_ms` (default 5s) without hanging.
+// - Login-first deduplicated PATH merge + env overlay applied BELOW explicit `envPairs`.
+// ============================================================================
+
+pub const LOGIN_ENV_DEFAULT_TIMEOUT_MS: u64 = 5_000
+priv const LOGIN_ENV_MAX_STDOUT: u64 = 4_194_304
+priv const LOGIN_ENV_START: str = "__YUKI_LOGIN_SHELL_ENV_START__"
+priv const LOGIN_ENV_END: str = "__YUKI_LOGIN_SHELL_ENV_END__"
+priv const LOGIN_ENV_PATH_DELIM: str = "__YUKI_SHELL_PATH__"
+
+/// Result of capturing the user's login-shell environment.
+/// Values in `overlay` and `env` are NEVER logged or sent over the wire.
+pub struct LoginShellCapture {
+    pub status: str
+    pub shell: str
+    pub ms: u64
+    pub timed_out: bool
+    pub changed: Vec<str>
+    pub path_segments: Vec<str>
+    pub problem: Option<str>
+    pub overlay: Map<str, str>
+    pub env: Map<str, str>
+}
+
+pub fn login_env_skipped() -> LoginShellCapture {
+    LoginShellCapture {
+        status: "fallback",
+        shell: "",
+        ms: 0,
+        timed_out: false,
+        changed: [],
+        path_segments: [],
+        problem: .Some("not asked"),
+        overlay: Map.new(),
+        env: Map.new(),
+    }
+}
+
+priv fn login_env_is_probe_marker(name: str) -> bool {
+    name == "YUKI_SHELL_PROBE" || name == "ORCA_SHELL_PATH_PROBE"
+}
+
+/// Captures the current process environment as a `Map<str, str>`.
+pub fn login_env_current_map() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    let entries = std.sys.Env.vars_bytes()
+    for i in 0..entries.len() {
+        let kb = std.bytes.Bytes.with_capacity(entries[i].key.len())
+        kb.push_bytes(entries[i].key.view_of())
+        let vb = std.bytes.Bytes.with_capacity(entries[i].value.len())
+        vb.push_bytes(entries[i].value.view_of())
+        out.insert(kb.into_str_lossy(), vb.into_str_lossy())
+    }
+    out
+}
+
+/// Classifies the shell basename (`bash|zsh|sh|fish|nu|csh|unknown`).
+pub fn login_env_shell_name(shell: str) -> str {
+    let base = shell.clone()
+    let last_slash: Option<u64> = .None
+    for i in 0..shell.len() {
+        if shell.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(idx) {
+        base = host_str_slice(shell, idx + 1u64, shell.len())
+    }
+    if base == "bash" {
+        "bash"
+    } else if base == "zsh" {
+        "zsh"
+    } else if base == "sh" || base == "dash" || base == "ash" {
+        "sh"
+    } else if base == "fish" {
+        "fish"
+    } else if base == "nu" {
+        "nu"
+    } else if base == "csh" || base == "tcsh" {
+        "csh"
+    } else {
+        "unknown"
+    }
+}
+
+/// Chooses the user's login shell from `env["SHELL"]` or OS default (`/bin/zsh` on macOS, `/bin/bash` on Linux).
+pub fn login_env_profile_shell(env: Map<str, str>) -> str {
+    if env.lookup("SHELL") is .Some(sh) && !sh.is_empty() {
+        return sh
+    }
+    if std.os.target() is .MacOs {
+        "/bin/zsh"
+    } else {
+        "/bin/bash"
+    }
+}
+
+priv fn login_env_find_subslice(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0 {
+        return .Some(from)
+    }
+    if from >= haystack.len || needle.len > haystack.len - from {
+        return .None
+    }
+    let last = haystack.len - needle.len
+    let i = from
+    while i <= last {
+        let ok = for j in 0..needle.len {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses a NUL-framed `\0__YUKI_LOGIN_SHELL_ENV_START__\0 ... \0__YUKI_LOGIN_SHELL_ENV_END__\0` payload.
+pub fn login_env_parse_nul_env(output: [u8]) -> Option<Map<str, str>> {
+    let start_m = std.bytes.Bytes.with_capacity(LOGIN_ENV_START.len() + 2)
+    start_m.push_byte(0u8)
+    start_m.push_str(LOGIN_ENV_START)
+    start_m.push_byte(0u8)
+    let end_m = std.bytes.Bytes.with_capacity(LOGIN_ENV_END.len() + 2)
+    end_m.push_byte(0u8)
+    end_m.push_str(LOGIN_ENV_END)
+    end_m.push_byte(0u8)
+
+    let .Some(s_idx) = login_env_find_subslice(output, start_m.view_of(), 0u64) else { return .None }
+    let body_start = s_idx + start_m.len()
+    let .Some(e_idx) = login_env_find_subslice(output, end_m.view_of(), body_start) else { return .None }
+
+    let env: Map<str, str> = Map.new()
+    let pos = body_start
+    while pos < e_idx {
+        let seg_end = pos
+        while seg_end < e_idx && output[seg_end] != 0u8 {
+            seg_end += 1
+        }
+        let eq: Option<u64> = .None
+        for k in pos..seg_end {
+            if output[k] == '=' {
+                eq = .Some(k)
+                break
+            }
+        }
+        if eq is .Some(cut) && cut > pos {
+            let kb = std.bytes.Bytes.with_capacity(cut - pos)
+            for j in pos..cut { kb.push_byte(output[j]) }
+            let vb = std.bytes.Bytes.with_capacity(seg_end - cut - 1)
+            for j in (cut + 1)..seg_end { vb.push_byte(output[j]) }
+            env.insert(kb.into_str_lossy(), vb.into_str_lossy())
+        }
+        pos = seg_end + 1
+    }
+    if env.len() == 0 { .None } else { .Some(env) }
+}
+
+/// Strips ANSI/VT escape sequences (CSI, OSC, 2-byte ESC) and non-printable control characters
+/// while retaining `\t`, `\n`, printable ASCII, and UTF-8 bytes.
+pub fn login_env_strip_ansi(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 0x1bu8 {
+            if i + 1 < n {
+                let next = text.byte(i + 1)
+                if next == '[' {
+                    // CSI: ESC [ <param/intermediate>* <final 0x40..0x7e>
+                    i += 2
+                    while i < n {
+                        let c = text.byte(i)
+                        i += 1
+                        if c >= 0x40u8 && c <= 0x7eu8 { break }
+                    }
+                    continue
+                } else if next == ']' {
+                    // OSC: ESC ] ... (BEL or ST `ESC \`)
+                    i += 2
+                    while i < n {
+                        let c = text.byte(i)
+                        if c == 0x07u8 {
+                            i += 1
+                            break
+                        }
+                        if c == 0x1bu8 && i + 1 < n && text.byte(i + 1) == '\\' {
+                            i += 2
+                            break
+                        }
+                        i += 1
+                    }
+                    continue
+                } else {
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        if b == 9u8 || b == 10u8 || (b >= 32u8 && b != 127u8) {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Validates PATH contains only safe path characters (rejecting ANSI/prompt noise) and splits on `:`.
+pub fn login_env_clean_segments(path_opt: Option<str>) -> Vec<str> {
+    let .Some(path) = path_opt else { return [] }
+    if path.is_empty() { return [] }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '.' || b == '/' || b == ':' || b == '+'
+            || b == '@' || b == '%' || b == '-' || b == ',' || b == '=' || b == '^'
+            || b >= 0x80u8
+        if !ok {
+            return []
+        }
+    }
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < path.len() {
+        let end = pos
+        while end < path.len() && path.byte(end) != ':' {
+            end += 1
+        }
+        if end > pos {
+            out.push(host_str_slice(path, pos, end))
+        }
+        pos = end + 1
+    }
+    out
+}
+
+/// Parses delimited PATH fallback output after stripping ANSI escapes, deduplicating in order.
+pub fn login_env_parse_captured_path(stdout: str, delimiter: u8) -> Vec<str> {
+    let cleaned = login_env_strip_ansi(stdout)
+    let cb = host_str_bytes(cleaned)
+    let db = host_str_bytes(LOGIN_ENV_PATH_DELIM)
+    let .Some(first) = login_env_find_subslice(cb.view_of(), db.view_of(), 0u64) else { return [] }
+    let val_start = first + db.len()
+    let .Some(second) = login_env_find_subslice(cb.view_of(), db.view_of(), val_start) else { return [] }
+    let value = host_str_slice(cleaned, val_start, second).trim()
+    if value.is_empty() { return [] }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < value.len() {
+        let end = pos
+        while end < value.len() && value.byte(end) != delimiter {
+            end += 1
+        }
+        let part = host_str_slice(value, pos, end).trim()
+        if !part.is_empty() && seen.insert(part.clone()) {
+            out.push(part)
+        }
+        pos = end + 1
+    }
+    out
+}
+
+/// Merges PATH with login-shell segments first, followed by remaining current segments without duplicates.
+pub fn login_env_merge_path(segments: Vec<str>, current: Option<str>, delimiter: str) -> str {
+    let delim_byte = if delimiter.is_empty() { ':' } else { delimiter.byte(0) }
+    let seen: Set<str> = Set.new()
+    let merged: Vec<str> = []
+    for i in 0..segments.len() {
+        let s = segments[i]
+        if !s.is_empty() && seen.insert(s.clone()) {
+            merged.push(s.clone())
+        }
+    }
+    if current is .Some(cur) {
+        let pos: u64 = 0
+        while pos < cur.len() {
+            let end = pos
+            while end < cur.len() && cur.byte(end) != delim_byte {
+                end += 1
+            }
+            if end > pos {
+                let seg = host_str_slice(cur, pos, end)
+                if !seg.is_empty() && seen.insert(seg.clone()) {
+                    merged.push(seg)
+                }
+            }
+            pos = end + 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..merged.len() {
+        if i > 0 { out.push_str(delimiter) }
+        out.push_str(merged[i])
+    }
+    out.into_str_lossy()
+}
+
+/// Computes the environment overlay: non-empty variables set differently by the login shell,
+/// excluding `PATH` (merged separately) and probe markers.
+pub fn login_env_overlay_of(captured: Map<str, str>, current: Map<str, str>) -> Map<str, str> {
+    let overlay: Map<str, str> = Map.new()
+    captured.for_each { k, v =>
+        if k != "PATH" && !v.is_empty() && !login_env_is_probe_marker(k) && current.lookup(k) != .Some(v.clone()) {
+            overlay.insert(k.clone(), v.clone())
+        }
+    }
+    overlay
+}
+
+priv fn login_env_env_probe_args(shell: str) -> Option<Vec<str>> {
+    let name = login_env_shell_name(shell)
+    if name == "bash" || name == "zsh" || name == "sh" {
+        let cmd = "printf '\\0$LOGIN_ENV_START\\0'; /usr/bin/env -0 2>/dev/null || env -0; printf '\\0$LOGIN_ENV_END\\0'"
+        return .Some(if name == "sh" { ["-lc", cmd] } else { ["-ilc", cmd] })
+    }
+    if name == "fish" {
+        let cmd = "printf '\\0$LOGIN_ENV_START\\0'; /usr/bin/env -0 2>/dev/null; printf '\\0$LOGIN_ENV_END\\0'"
+        return .Some(["-ilc", cmd])
+    }
+    if name == "csh" {
+        let cmd = "printf '\\0$LOGIN_ENV_START\\0'; /usr/bin/env | tr '\\n' '\\0'; printf '\\0$LOGIN_ENV_END\\0'"
+        return .Some(["-ilc", cmd])
+    }
+    .None
+}
+
+priv fn login_env_path_probe_args(shell: str) -> Option<Vec<str>> {
+    let name = login_env_shell_name(shell)
+    let cmd = "printf '%s' '$LOGIN_ENV_PATH_DELIM'; printf '%s' \"$$PATH\"; printf '%s' '$LOGIN_ENV_PATH_DELIM'"
+    if name == "bash" || name == "zsh" {
+        return .Some(["-ilc", cmd])
+    }
+    if name == "sh" {
+        return .Some(["-lc", cmd])
+    }
+    if name == "fish" {
+        let fcmd = "printf '%s' '$LOGIN_ENV_PATH_DELIM'; printf '%s' (string join : $$PATH); printf '%s' '$LOGIN_ENV_PATH_DELIM'"
+        return .Some(["-ilc", fcmd])
+    }
+    if name == "nu" {
+        let ncmd = "print -n '$LOGIN_ENV_PATH_DELIM'; print -n ($$env.PATH | str join (char esep)); print -n '$LOGIN_ENV_PATH_DELIM'"
+        return .Some(["-ilc", ncmd])
+    }
+    .None
+}
+
+priv struct LoginProbeRun {
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+    exit_code: Option<i32>
+    timed_out: bool
+    ms: u64
+}
+
+priv fn login_env_run_probe(
+    shell: str,
+    args: Vec<str>,
+    env_pairs: Vec<str>,
+    timeout_ms: u64,
+) -> LoginProbeRun needs { PtyFfi, std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let eff_timeout = if timeout_ms == 0 { 1u64 } else { timeout_ms }
+    let deadline = start_ns + eff_timeout * 1_000_000u64
+
+    let cmd = std.sys.command(shell)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(env_pairs.clone())
+
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        })?)
+    } catch {
+        err => .Err(err),
+    }
+    let child = match move child_res {
+        .Ok(c) => move c,
+        .Err(err) => {
+            let err_b = host_str_bytes(err.kind.message())
+            let elapsed = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+            return LoginProbeRun {
+                stdout: std.bytes.Bytes.new(),
+                stderr: err_b,
+                exit_code: .None,
+                timed_out: false,
+                ms: elapsed,
+            }
+        },
+    }
+
+    let cpid = child.pid()
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let err_buf = std.bytes.Bytes.with_capacity(512)
+    let stdout_eof = false
+    let stderr_eof = false
+    let timed_out = false
+
+    loop {
+        if std.sys.Clock.now() >= deadline {
+            timed_out = true
+            break
+        }
+        if !stdout_eof && out.len() < LOGIN_ENV_MAX_STDOUT {
+            let rem_ns = if deadline > std.sys.Clock.now() { deadline - std.sys.Clock.now() } else { 0u64 }
+            let slice_ns = if rem_ns > 15_000_000u64 { 15_000_000u64 } else { rem_ns }
+            let got: i64 = try {
+                child.read_stdout_within(mut out, slice_ns)?.to_i64()
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                std.sys.IoError { .. } => 0i64,
+            }
+            if got == 0 { stdout_eof = true }
+        }
+        if !stderr_eof && err_buf.len() < 8192u64 {
+            let got_e: i64 = try {
+                child.read_stderr_within(mut err_buf, 0u64)?.to_i64()
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                std.sys.IoError { .. } => 0i64,
+            }
+            if got_e == 0 { stderr_eof = true }
+        }
+        if (stdout_eof || out.len() >= LOGIN_ENV_MAX_STDOUT) && stderr_eof {
+            break
+        }
+        if stdout_eof && !stderr_eof {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        continue
+    }
+
+    let exit_code: Option<i32> = if timed_out {
+        if cpid > 1 {
+            let _ = PtyFfi.kill_group(cpid.to_i32(), 9)
+        }
+        child.abort()
+        .None
+    } else {
+        let waited = try child.wait_within(150_000_000u64)
+        match waited {
+            .Ok(.Some(.Code { code })) => {
+                child.abort()
+                .Some(code.to_i32())
+            },
+            .Ok(.Some(_)) => {
+                child.abort()
+                .None
+            },
+            _ => {
+                if cpid > 1 {
+                    let _ = PtyFfi.kill_group(cpid.to_i32(), 9)
+                }
+                child.abort()
+                .None
+            },
+        }
+    }
+    let elapsed = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+    LoginProbeRun { stdout: out, stderr: err_buf, exit_code, timed_out, ms: elapsed }
+}
+
+/// Captures the user's login-shell environment and PATH with bounded detached-group timeout.
+pub fn login_env_capture(
+    shell_override: Option<str>,
+    current_override: Option<Map<str, str>>,
+    timeout_ms: u64,
+    set_markers: bool,
+) -> LoginShellCapture needs { PtyFfi, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let eff_timeout = if timeout_ms == 0 { LOGIN_ENV_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let current = match current_override {
+        .Some(m) => m.clone(),
+        .None => login_env_current_map(),
+    }
+    let shell = match shell_override {
+        .Some(s) if !s.is_empty() => s.clone(),
+        _ => login_env_profile_shell(current),
+    }
+
+    let probe_pairs: Vec<str> = Vec.with_capacity(current.len() + 2)
+    current.for_each { k, v =>
+        if !set_markers || !login_env_is_probe_marker(k) {
+            probe_pairs.push("$k=$v")
+        }
+    }
+    if set_markers {
+        probe_pairs.push("YUKI_SHELL_PROBE=1")
+        probe_pairs.push("ORCA_SHELL_PATH_PROBE=1")
+    }
+
+    let .Some(env_args) = login_env_env_probe_args(shell) else {
+        return LoginShellCapture {
+            status: "fallback",
+            shell,
+            ms: 0,
+            timed_out: false,
+            changed: [],
+            path_segments: [],
+            problem: .Some("no environment probe for shell"),
+            overlay: Map.new(),
+            env: current,
+        }
+    }
+
+    let whole = login_env_run_probe(shell, env_args, probe_pairs, eff_timeout)
+    let parsed_opt: Option<Map<str, str>> = if whole.timed_out { .None } else { login_env_parse_nul_env(whole.stdout.view_of()) }
+    let .Some(parsed) = parsed_opt else {
+        let stderr_clean = login_env_strip_ansi(whole.stderr.into_str_lossy()).trim()
+        let last_line = ""
+        for line in stderr_clean.lines() {
+            if !line.trim().is_empty() { last_line = line.trim().clone() }
+        }
+        let clipped = if last_line.len() > 200 { host_str_slice(last_line, 0u64, 200u64) } else { last_line }
+        let code_str = match whole.exit_code {
+            .Some(c) => "$c",
+            .None => "nothing",
+        }
+        let problem = if whole.timed_out {
+            "the login shell did not answer within $eff_timeout ms"
+        } else if clipped.is_empty() {
+            "the login shell answered without the markers (exit $code_str)"
+        } else {
+            "the login shell answered without the markers (exit $code_str: $clipped)"
+        }
+        return LoginShellCapture {
+            status: "fallback",
+            shell,
+            ms: whole.ms,
+            timed_out: whole.timed_out,
+            changed: [],
+            path_segments: [],
+            problem: .Some(problem),
+            overlay: Map.new(),
+            env: current,
+        }
+    }
+
+    let segments = login_env_clean_segments(parsed.lookup("PATH"))
+    let total_ms = whole.ms
+    let problem: Option<str> = .None
+    if segments.is_empty() {
+        if login_env_path_probe_args(shell) is .Some(p_args) {
+            let prun = login_env_run_probe(shell, p_args, probe_pairs, eff_timeout)
+            if !prun.timed_out {
+                segments = login_env_parse_captured_path(prun.stdout.into_str_lossy(), ':')
+            }
+            if !segments.is_empty() {
+                total_ms += prun.ms
+            } else {
+                problem = .Some("the login shell's PATH was not read")
+            }
+        } else {
+            problem = .Some("the login shell's PATH was not read")
+        }
+    }
+
+    let overlay = login_env_overlay_of(parsed, current)
+    if !segments.is_empty() {
+        overlay.insert("PATH", login_env_merge_path(segments, current.lookup("PATH"), ":"))
+    }
+    let changed: Vec<str> = []
+    parsed.for_each { k, v =>
+        if !login_env_is_probe_marker(k) && current.lookup(k) != .Some(v.clone()) {
+            changed.push(k.clone())
+        }
+    }
+    changed.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+    LoginShellCapture {
+        status: "captured",
+        shell,
+        ms: total_ms,
+        timed_out: false,
+        changed,
+        path_segments: segments,
+        problem,
+        overlay,
+        env: parsed,
+    }
+}
+
+priv fn login_env_is_forbidden_acp_key(key: str) -> bool {
+    key.starts_with("LD_")
+        || key.starts_with("DYLD_")
+        || key == "NODE_OPTIONS"
+        || key == "NODE_PATH"
+        || key == "BASH_ENV"
+        || key == "ENV"
+        || key == "SHELLOPTS"
+        || key == "BASHOPTS"
+        || key == "PS4"
+        || key == "IFS"
+        || key == "ZDOTDIR"
+        || key == "PYTHONPATH"
+        || key == "PYTHONSTARTUP"
+        || key == "PERL5OPT"
+        || key == "RUBYOPT"
+        || key == "GCONV_PATH"
+        || key == "LOCPATH"
+}
+
+/// Builds a child `KEY=VALUE` environment vector:
+/// `base_env` -> `login.overlay` (below explicit) -> `explicit_pairs` (highest precedence).
+pub fn login_env_build_child_env_pairs(
+    base_env: Map<str, str>,
+    login: LoginShellCapture,
+    explicit_pairs: Vec<str>,
+    filter_acp_forbidden: bool,
+) -> Vec<str> {
+    let merged: Map<str, str> = Map.new()
+    base_env.for_each { k, v =>
+        if !k.is_empty() && !login_env_is_probe_marker(k) && (!filter_acp_forbidden || !login_env_is_forbidden_acp_key(k)) {
+            merged.insert(k.clone(), v.clone())
+        }
+    }
+    login.overlay.for_each { k, v =>
+        if !k.is_empty() && !login_env_is_probe_marker(k) && (!filter_acp_forbidden || !login_env_is_forbidden_acp_key(k)) {
+            merged.insert(k.clone(), v.clone())
+        }
+    }
+    // Explicit caller pairs ALWAYS override base and login overlay (and preserve any invalid entries
+    // verbatim so downstream validation still rejects forbidden keys explicitly passed by callers).
+    let raw_passthrough: Vec<str> = []
+    for i in 0..explicit_pairs.len() {
+        let pair = explicit_pairs[i]
+        if host_str_find_byte(pair, '=', 0u64) is .Some(eq) && eq > 0 {
+            let k = host_str_slice(pair, 0u64, eq)
+            let v = host_str_slice(pair, eq + 1u64, pair.len())
+            if filter_acp_forbidden && login_env_is_forbidden_acp_key(k) {
+                raw_passthrough.push(pair.clone())
+            } else {
+                merged.insert(k, v)
+            }
+        } else {
+            raw_passthrough.push(pair.clone())
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(merged.len() + raw_passthrough.len())
+    merged.for_each { k, v =>
+        out.push("$k=$v")
+    }
+    for i in 0..raw_passthrough.len() {
+        out.push(raw_passthrough[i].clone())
+    }
+    out
+}
+
+/// Overlays `login.overlay` BELOW explicit `blood.envPairs` on ACP `session.start` requests.
+/// Returns `.None` if no rewrite is needed (empty overlay, non-ACP session, or malformed `envPairs`).
+pub fn login_env_inject_acp_session_start(
+    payload: [u8],
+    login: LoginShellCapture,
+) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    if login.overlay.is_empty() {
+        return .None
+    }
+    let root = std.json.Cursor.new(payload)
+    let .Some(params) = acp_json_opt_field(root, "params") else { return .None }
+    let runtime_id = acp_json_opt_str(params, "runtimeId") ?? ""
+    let driver_proto: Option<str> = .None
+    let has_acp_cmd = false
+    if acp_json_opt_field(params, "options") is .Some(opts) {
+        if acp_json_opt_str(opts, "driverProtocol") is .Some(dp) { driver_proto = .Some(dp) }
+        if acp_json_opt_str(opts, "acpCommand").is_some() { has_acp_cmd = true }
+    }
+    let existing_pairs: Vec<str> = []
+    if acp_json_opt_field(params, "blood") is .Some(bopts) {
+        if acp_json_opt_str(bopts, "driverProtocol") is .Some(dp) { driver_proto = .Some(dp) }
+        if acp_json_opt_str(bopts, "acpCommand").is_some() { has_acp_cmd = true }
+        if acp_json_opt_field(bopts, "envPairs") is .Some(ep) {
+            let ep_cur = ep
+            let is_arr = try { ep_cur.kind()? is .Array } catch { std.json.Bad { .. } => false }
+            if !is_arr { return .None }
+            loop {
+                let .Some(el) = acp_json_next_elem(mut ep_cur) else { break }
+                let .Some(s) = acp_json_as_str_opt(el) else { return .None }
+                existing_pairs.push(s)
+            }
+        }
+    }
+    let is_acp = match driver_proto {
+        .Some(p) => p == "acp",
+        .None => runtime_id == "acp" || runtime_id.starts_with("acp.") || has_acp_cmd,
+    }
+    if !is_acp {
+        return .None
+    }
+
+    let merged_pairs = login_env_build_child_env_pairs(login_env_current_map(), login, existing_pairs, true)
+    let w = std.json.Writer.with_capacity(payload.len + merged_pairs.len() * 24 + 128)
+    w.begin_object()
+    let top_iter = std.json.Cursor.new(payload)
+    loop {
+        let entry_opt = try { top_iter.next_field()? } catch { std.json.Bad { .. } => .None }
+        let .Some(entry) = entry_opt else { break }
+        let k = entry.key_str() ?? ""
+        if k == "params" {
+            w.key("params")
+            w.begin_object()
+            let saw_blood = false
+            let p_iter = entry.value
+            loop {
+                let pe_opt = try { p_iter.next_field()? } catch { std.json.Bad { .. } => .None }
+                let .Some(pe) = pe_opt else { break }
+                let pk = pe.key_str() ?? ""
+                if pk == "blood" {
+                    saw_blood = true
+                    w.key("blood")
+                    w.begin_object()
+                    let b_iter = pe.value
+                    loop {
+                        let be_opt = try { b_iter.next_field()? } catch { std.json.Bad { .. } => .None }
+                        let .Some(be) = be_opt else { break }
+                        let bk = be.key_str() ?? ""
+                        if bk != "envPairs" {
+                            w.field_raw(bk, ext_raw(be.value)) ?? ()
+                        }
+                    }
+                    host_json_write_str_array(mut w, "envPairs", merged_pairs)
+                    w.end_object()
+                } else {
+                    w.field_raw(pk, ext_raw(pe.value)) ?? ()
+                }
+            }
+            if !saw_blood {
+                w.key("blood")
+                w.begin_object()
+                host_json_write_str_array(mut w, "envPairs", merged_pairs)
+                w.end_object()
+            }
+            w.end_object()
+        } else {
+            w.field_raw(k, ext_raw(entry.value)) ?? ()
+        }
+    }
+    w.end_object()
+    .Some(host_str_bytes(w.finish()))
+}
+
+/// Writes `loginShell` summary object for `hello` and `daemon.status`.
+/// Never writes any variable values — only counts and (for `daemon.status`) variable names.
+pub fn login_env_write_json(mut w: std.json.Writer, login: LoginShellCapture, include_overlay_names: bool) {
+    w.begin_object()
+    w.field_str("status", login.status)
+    w.field_str("shell", login.shell)
+    w.field_u64("ms", login.ms)
+    w.field_bool("timedOut", login.timed_out)
+    if login.problem is .Some(prob) {
+        w.field_str("problem", prob)
+    }
+    w.field_u64("pathSegments", login.path_segments.len())
+    if include_overlay_names {
+        let names = login.overlay.keys()
+        names.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        host_json_write_str_array(mut w, "overlayNames", names)
+    }
+    w.end_object()
+}

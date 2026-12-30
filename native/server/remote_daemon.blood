@@ -79,6 +79,10 @@ priv fn remote_dispatch_json_frame(
     payload: [u8],
 ) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let now_ms = host_now_ms()
+    let now_ns = std.sys.Clock.now()
+    // Reconcile any completed async ACP `session.start` opens before routing RPCs (M-004).
+    remote_reconcile_pending_starts(mut remote, state)
+
     let c = std.json.Cursor.new(payload)
     let jsonrpc = try {
         c.str_or("jsonrpc", "")?
@@ -93,13 +97,29 @@ priv fn remote_dispatch_json_frame(
     let params_opt = acp_json_opt_field(c, "params")
 
     let .Some(req_id) = id_opt else {
+        if method == "client.hello" && params_opt is .Some(pc) {
+            let raw_kind = acp_json_opt_str(pc, "kind") ?? "host"
+            remote.client_wire_kinds.insert(client.id, raw_kind.clone())
+            client.kind = if raw_kind == "shim" { "shim" } else { "host" }
+            client.pid = acp_json_opt_i64(pc, "pid")
+            client.ppid = acp_json_opt_i64(pc, "ppid")
+            let lw = std.json.Writer.with_capacity(128)
+            lw.begin_object()
+            lw.field_u64("id", client.id)
+            lw.field_str("kind", raw_kind)
+            host_json_write_opt_i64(mut lw, "pid", client.pid)
+            host_json_write_opt_i64(mut lw, "ppid", client.ppid)
+            lw.end_object()
+            broker_append_daemon_log(remote.log_file, now_ms, "client", "hello", .Some(lw.finish()))
+            return
+        }
         // Snapshot finished dispatch outcomes before `session.commitAck` notification clears `pending_final_end`.
         if method == "session.commitAck" && params_opt is .Some(pc) {
             if acp_json_opt_str(pc, "nativeId") is .Some(nid) && !nid.is_empty() {
                 remote_snapshot_session_dispatches_finished(mut remote, state, nid, .None)
             }
         }
-        // Delegate notifications (`client.hello`, `session.commitAck`, `session.flushCommit`).
+        // Delegate notifications (`session.commitAck`, `session.flushCommit`).
         broker_dispatch_json_frame(mut state, mut drivers, mut client, payload)
         return
     }
@@ -119,14 +139,45 @@ priv fn remote_dispatch_json_frame(
     }
 
     if method == "hello" {
-        state.conn_gen += 1
-        client.conn_gen = state.conn_gen
-        remote_send_result(mut state, mut client, req_id, remote_hello_result_json(state, remote, client.conn_gen))
+        let is_probe = acp_json_bool_or(params, "readOnly", false)
+            || acp_json_bool_or(params, "probe", false)
+            || acp_json_opt_str(params, "mode") == .Some("probe")
+            || remote.client_wire_kinds.lookup(client.id) == .Some("probe")
+        if !is_probe {
+            state.conn_gen += 1
+            client.conn_gen = state.conn_gen
+        } else if client.conn_gen == 0 {
+            client.conn_gen = state.conn_gen
+        }
+        remote_send_result(
+            mut state,
+            mut client,
+            req_id,
+            remote_hello_result_json(mut state, remote, client.conn_gen, now_ms, now_ns),
+        )
         return
     }
 
-    if method == "status" {
+    if method == "status" || method == "daemon.status" {
         remote_send_result(mut state, mut client, req_id, remote_status_result_json(state, remote, client, now_ms))
+        return
+    }
+
+    if method == "machine.resources" && (std.os.target() is .Linux || std.os.target() is .MacOs) {
+        match try broker_resources_with_disk(mut state.resources, state.sessions, state.paths.root, now_ms, now_ns) {
+            .Ok(snap) => remote_send_result(mut state, mut client, req_id, snap),
+            .Err(err) => {
+                let msg = err.format()
+                remote_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BROKER_ERR_RUNTIME_ERROR,
+                    msg,
+                    .Some(broker_runtime_error_data_json("Error", msg)),
+                )
+            },
+        }
         return
     }
 
@@ -143,6 +194,7 @@ priv fn remote_dispatch_json_frame(
         let (live_sessions, unread_sessions, pending_requests) = broker_work_counts(state)
         let active_ptys = remote_active_pty_count(remote)
         let is_idle = broker_can_idle_stop(live_sessions, unread_sessions, state.starting_or_controlling, pending_requests)
+            && state.starting_host_ids.len() == 0
             && active_ptys == 0
         let w = std.json.Writer.with_capacity(160)
         w.begin_object()
@@ -171,28 +223,32 @@ priv fn remote_dispatch_json_frame(
         let if_idle = acp_json_bool_or(params, "ifIdle", false)
         let (live_sessions, unread_sessions, pending_requests) = broker_work_counts(state)
         let active_ptys = remote_active_pty_count(remote)
+        let starting_count = state.starting_host_ids.len()
         let can_idle = broker_can_idle_stop(live_sessions, unread_sessions, state.starting_or_controlling, pending_requests)
+            && starting_count == 0
             && active_ptys == 0
-        if if_idle && !can_idle {
-            remote_send_error(
-                mut state,
-                mut client,
-                req_id,
-                BROKER_ERR_BUSY,
-                "Work active: sessions or PTYs still running or unread.",
-                .None,
-            )
-            return
-        }
-        if !force && !if_idle && (live_sessions > 0 || active_ptys > 0) {
-            remote_send_error(
-                mut state,
-                mut client,
-                req_id,
-                BROKER_ERR_BUSY,
-                "$live_sessions session(s) and $active_ptys PTY(s) still active",
-                .None,
-            )
+        if (if_idle && !can_idle) || (!force && !if_idle && (live_sessions > 0 || starting_count > 0 || active_ptys > 0)) {
+            let bw = std.json.Writer.with_capacity(192)
+            bw.begin_object()
+            bw.key("sessions")
+            bw.begin_array()
+            state.sessions.for_each { _, s =>
+                if !s.dead { bw.str(s.session_id) }
+            }
+            bw.end_array()
+            bw.key("ptys")
+            bw.begin_array()
+            for pi in 0..remote.ptys.len() {
+                if !remote.ptys[pi].exited { bw.str(remote.ptys[pi].pty_id) }
+            }
+            bw.end_array()
+            bw.end_object()
+            let msg = if if_idle {
+                "Work active: sessions or PTYs still running or unread."
+            } else {
+                "$live_sessions session(s) and $active_ptys PTY(s) still active"
+            }
+            remote_send_error(mut state, mut client, req_id, BROKER_ERR_BUSY, msg, .Some(bw.finish()))
             return
         }
         let w = std.json.Writer.with_capacity(96)
@@ -207,7 +263,7 @@ priv fn remote_dispatch_json_frame(
         return
     }
 
-    if method.starts_with("pty.") && std.os.target() is .Linux {
+    if method.starts_with("pty.") && (std.os.target() is .Linux || std.os.target() is .MacOs) {
         remote_handle_pty_rpc(mut state, mut remote, mut client, req_id, method, params)
         return
     }
@@ -280,10 +336,15 @@ priv fn remote_dispatch_json_frame(
             }
         }
         let before_ids = state.sessions.keys()
-        broker_dispatch_json_frame(mut state, mut drivers, mut client, payload)
+        let injected_opt = login_env_inject_acp_session_start(payload, remote.login_env)
+        match injected_opt {
+            .Some(rewritten) => broker_dispatch_json_frame(mut state, mut drivers, mut client, rewritten.view_of()),
+            .None => broker_dispatch_json_frame(mut state, mut drivers, mut client, payload),
+        }
         let after_ids = state.sessions.keys()
         let owner_gen = if client.conn_gen > 0 { client.conn_gen } else { state.conn_gen }
         let host_id_val = acp_json_opt_str(params, "hostId") ?? ""
+        let created_sync = false
         for i in 0..after_ids.len() {
             let sid = after_ids[i]
             let existed = for j in 0..before_ids.len() {
@@ -294,6 +355,7 @@ priv fn remote_dispatch_json_frame(
                 false
             }
             if !existed {
+                created_sync = true
                 remote.session_owner_gens.insert(sid.clone(), owner_gen)
                 if dk_opt is .Some(dk) && rt_opt is .Some(rtok) && !dk.is_empty() && !rtok.is_empty() {
                     // Opening a session alone does NOT mark input_delivered (W13-00).
@@ -314,6 +376,21 @@ priv fn remote_dispatch_json_frame(
                 }
             }
         }
+        // Async ACP `session.start` (`handoff_async = true`): track pending start metadata so
+        // `remote_reconcile_pending_starts` registers `session_owner_gens` and `remote.dispatches`
+        // as soon as `broker_complete_pending_acp_open` publishes the session (M-004 / G36).
+        if !created_sync && !host_id_val.is_empty() && state.starting_host_ids.contains(host_id_val) {
+            remote.pending_starts.insert(
+                host_id_val.clone(),
+                RemotePendingStartMeta {
+                    host_id: host_id_val.clone(),
+                    owner_conn_gen: owner_gen,
+                    dispatch_key: dk_opt,
+                    run_token: rt_opt,
+                    host_owner: ho_opt,
+                },
+            )
+        }
         return
     }
 
@@ -332,9 +409,15 @@ priv fn remote_dispatch_json_frame(
                 )
                 return
             }
+            let outbox_before = client.outbox.len()
             broker_dispatch_json_frame(mut state, mut drivers, mut client, payload)
             if client.attached.lookup(sid).is_some() && client.conn_gen > owner_gen {
                 remote.session_owner_gens.insert(sid.clone(), client.conn_gen)
+            }
+            if state.sessions.get_view(sid) is .Some(s) {
+                if remote_attach_native_work_prefix_json(s) is .Some(prefix_json) {
+                    remote_patch_attach_native_work_prefix(mut state, mut client, req_id, outbox_before, prefix_json)
+                }
             }
             return
         }
@@ -344,10 +427,7 @@ priv fn remote_dispatch_json_frame(
         if acp_json_opt_str(params, "sessionId") is .Some(sid) {
             let owner_gen = remote_session_owner_gen(state, remote, sid)
             let explicit_gen = remote_explicit_conn_gen(params)
-            if remote_check_stale_min_gen(client.conn_gen, explicit_gen, state.conn_gen) is .Some((cg, og)) {
-                remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
-                return
-            }
+            // Fence strictly against per-session `owner_gen` (never global `state.conn_gen`, M-003).
             if remote_check_stale_owner(client.conn_gen, explicit_gen, owner_gen) is .Some((cg, og)) {
                 remote_send_result(mut state, mut client, req_id, remote_stale_owner_json(cg, og))
                 return
@@ -380,6 +460,7 @@ priv fn remote_dispatch_json_frame(
                 }
                 remote_snapshot_session_dispatches_finished(mut remote, state, sid, forced)
                 broker_dispatch_json_frame(mut state, mut drivers, mut client, payload)
+                remote_prune_forgotten_sessions(mut remote, state)
                 return
             }
             if dk_opt is .Some(dk) && rt_opt is .Some(rtok) && !dk.is_empty() && !rtok.is_empty() {
@@ -629,9 +710,20 @@ priv fn remote_ensure_socket_parent(socket_path: str) needs { std.sys.Fs } fails
     }
 }
 
+priv struct RemoteServerOpts {
+    login_shell: bool
+    login_timeout_ms: u64
+    log_file_override: Option<str>
+    resource_push_ms: i64
+    mcp_hold_ms: u64
+    browser_idle_ms: u64
+    browser_unattended_ms: u64
+}
+
 priv fn remote_run_server(
     move config: BrokerConfig,
     move paths: BrokerPaths,
+    server_opts: RemoteServerOpts,
 ) -> u8 needs {
     SqliteFfi,
     PtyFfi,
@@ -693,9 +785,30 @@ priv fn remote_run_server(
         },
     }
 
-    // 3. Write PID file before listening.
+    // 2.5. Capture login-shell env and log startup before binding socket so the
+    // socket never appears half-ready while the login shell probe is still running.
     let started_at_ms = host_now_ms()
     let started_at_ns = std.sys.Clock.now()
+    let log_file = match server_opts.log_file_override {
+        .Some(lf) => lf,
+        .None => std.path.join(paths.logs_dir, "daemon.log"),
+    }
+    let login_capture = if server_opts.login_shell {
+        login_env_capture(.None, .None, server_opts.login_timeout_ms, true)
+    } else {
+        login_env_skipped()
+    }
+    let start_log = std.json.Writer.with_capacity(256)
+    start_log.begin_object()
+    start_log.field_u64("pid", own_pid.to_u64())
+    start_log.field_str("socket", paths.socket_path)
+    start_log.field_str("sha256", config.fingerprint)
+    start_log.key("loginShell")
+    login_env_write_json(mut start_log, login_capture, true)
+    start_log.end_object()
+    broker_append_daemon_log(log_file, started_at_ms, "daemon", "starting", .Some(start_log.finish()))
+
+    // 3. Write PID file before listening.
     let pid_text = match try broker_write_pid_file(paths.pid_file, own_pid, started_at_ms, config.fingerprint) {
         .Ok(t) => t,
         .Err(err) => {
@@ -791,6 +904,12 @@ priv fn remote_run_server(
     let state = BrokerState.new(move config, move paths, own_pid, started_at_ms, started_at_ns)
     let drivers = BrokerDrivers.new()
     let remote = remote_new_ext()
+    remote.login_env = move login_capture
+    remote.log_file = log_file.clone()
+    remote.resource_push_ms = server_opts.resource_push_ms
+    remote.mcp_hold_ms = server_opts.mcp_hold_ms
+    remote.browser_idle_ms = server_opts.browser_idle_ms
+    remote.browser_unattended_ms = server_opts.browser_unattended_ms
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
 
     loop {
@@ -824,13 +943,18 @@ priv fn remote_run_server(
                         }
                         match got {
                             .None => break,
-                            .Some(.Hup) => continue,
+                            .Some(.Hup) => {
+                                broker_append_daemon_log(remote.log_file, host_now_ms(), "signal", "SIGHUP ignored", .None)
+                                continue
+                            },
                             .Some(.Term) => {
+                                broker_append_daemon_log(remote.log_file, host_now_ms(), "signal", "SIGTERM received", .None)
                                 state.stopping = true
                                 state.stop_reason = "signal SIGTERM"
                                 break
                             },
                             .Some(.Int) => {
+                                broker_append_daemon_log(remote.log_file, host_now_ms(), "signal", "SIGINT received", .None)
                                 state.stopping = true
                                 state.stop_reason = "signal SIGINT"
                                 break
@@ -844,12 +968,21 @@ priv fn remote_run_server(
                     let now_ns = std.sys.Clock.now()
                     let now_ms = host_now_ms()
                     if slot == REMOTE_TIMER_MAINT {
-                        if !remote_has_live_ptys(remote) {
-                            broker_maintenance_tick(mut state, now_ms)
-                        }
+                        // Always run 1s maintenance (evict dead WALs, reap unattended ACP children)
+                        // even when PTYs are open; live PTYs only gate idle-exit (M-005).
+                        let _ = broker_maintenance_tick_with_drivers(
+                            mut state,
+                            mut drivers,
+                            now_ms,
+                            remote_has_live_ptys(remote),
+                        )
+                        remote_prune_forgotten_sessions(mut remote, state)
+                        remote_tick_resource_push(mut state, mut remote, now_ms, now_ns)
+                        remote_flush_all_clients(mut poll, mut state, remote)
                         if !state.stopping && remote.draining && remote.stop_when_idle {
                             let (live_c, unread_c, pending_c) = broker_work_counts(state)
                             if broker_can_idle_stop(live_c, unread_c, state.starting_or_controlling, pending_c)
+                                && state.starting_host_ids.len() == 0
                                 && remote_active_pty_count(remote) == 0 {
                                 state.stopping = true
                                 state.stop_reason = "drain"
@@ -981,6 +1114,7 @@ priv fn remote_run_server(
         }
         if drivers.has_live() {
             broker_poll_live_drivers(mut state, mut drivers)
+            remote_reconcile_pending_starts(mut remote, state)
             remote_sync_finished_dispatches(mut remote, state)
             remote_flush_all_clients(mut poll, mut state, remote)
         }
@@ -1014,6 +1148,8 @@ priv fn remote_run_server(
     stop_w.field_str("why", stop_why)
     stop_w.end_object()
     let stop_params = stop_w.finish()
+    let final_log_file = remote.log_file.clone()
+    broker_append_daemon_log(final_log_file, host_now_ms(), "daemon", "stopping", .Some(stop_params.clone()))
 
     let fds = state.clients.keys()
     for i in 0..fds.len() {
@@ -1050,10 +1186,11 @@ priv fn remote_run_server(
     std.sys.Poll.close(mut poll) ?? ()
     host_fd_close(listener_raw)
     broker_take_away(state.paths, pid_text, socket_id)
+    broker_append_daemon_log(final_log_file, host_now_ms(), "daemon", "stopped", .Some(stop_params))
     0u8
 }
 
-// ---------------------------------------------------------------- Thin stdio-to-UDS bridge
+// ---------------------------------------------------------------- Thin stdio-to-UDS bridge helpers
 
 priv fn remote_write_stdout(data: [u8]) -> bool needs { std.sys.Stdio } {
     if data.len == 0 {
@@ -1078,246 +1215,6 @@ priv fn remote_shutdown_uds_write(fd: i32) needs { std.sys.Net } {
     let _ = std.os.into_raw(move f)
 }
 
-/// Thin SSH stdio-to-UDS forwarder (`yuki-server remote-daemon --stdio-bridge <socket>`).
-/// Owns zero daemon state: killing this process (even via `SIGKILL`) only closes the bridge's
-/// socket descriptor; the remote daemon and its running ACP/PTY children keep running undisturbed.
-priv fn remote_run_stdio_bridge(
-    socket_path: str,
-    raw_mode: bool,
-) -> u8 needs {
-    std.sys.Unix,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Process,
-    std.sys.Signals,
-    std.sys.Stdio,
-} {
-    std.sys.Process.ignore_sigpipe()
-    let uds_fd = match try std.sys.Unix.connect(socket_path) {
-        .Ok(fd) => fd,
-        .Err(err) => {
-            if !raw_mode {
-                let _ = remote_write_stdout_str("$REMOTE_SENTINEL_REFUSED no-daemon ${err.kind.message()}\n")
-            }
-            return 2u8
-        },
-    }
-    let nb_ok = try {
-        std.sys.Net.set_nonblocking(uds_fd, true)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    let uds_raw = std.os.into_raw(move uds_fd)
-    if !nb_ok {
-        host_fd_close(uds_raw)
-        return 1u8
-    }
-
-    if !raw_mode {
-        if !remote_write_stdout_str(REMOTE_SENTINEL_READY) {
-            host_fd_close(uds_raw)
-            return 0u8
-        }
-    }
-
-    let poll = match try std.sys.Poll.open() {
-        .Ok(p) => p,
-        .Err(_) => {
-            host_fd_close(uds_raw)
-            return 1u8
-        },
-    }
-    // `epoll_ctl(ADD, 0)` returns `EPERM` when stdin is `/dev/null` or a regular file;
-    // record `stdin_pollable` so non-pollable stdin is read directly without hanging.
-    let stdin_pollable = remote_watch(mut poll, 0i32, REMOTE_BRIDGE_TOKEN_STDIN, std.sys.Interest.of(.Readable))
-    let stdin_watched = stdin_pollable
-    let uds_watched = remote_watch(mut poll, uds_raw, REMOTE_BRIDGE_TOKEN_UDS, std.sys.Interest.of(.Readable))
-    if !uds_watched {
-        std.sys.Poll.close(mut poll) ?? ()
-        host_fd_close(uds_raw)
-        return 1u8
-    }
-
-    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
-        let sigs: Vec<std.sys.Signal> = [.Term, .Int, .Hup]
-        let sw = std.sys.Signals.open(sigs)?
-        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
-            let _ = remote_watch(mut poll, sfd.raw_fd(), REMOTE_BRIDGE_TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
-        }
-        .Some(move sw)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-
-    let to_uds = std.bytes.Bytes.with_capacity(8192)
-    let from_uds = std.bytes.Bytes.with_capacity(8192)
-    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
-    let stdin_eof = false
-    let uds_write_shutdown = false
-    let uds_want_write = false
-    let exit_code: u8 = 0u8
-
-    loop {
-        // Non-pollable stdin (e.g. `/dev/null` or redirected regular file) never blocks on read.
-        if !stdin_pollable && !stdin_eof && to_uds.len() < REMOTE_BRIDGE_HIGH_WATER {
-            let got = try {
-                std.sys.Stdio.read_in_max(mut to_uds, REMOTE_READ_CHUNK)?
-            } catch {
-                std.sys.IoError { .. } => 0u64,
-            }
-            if got == 0 {
-                stdin_eof = true
-            }
-        }
-
-        // Flush any queued bytes to the UDS daemon before considering half-close.
-        if to_uds.len() > 0 {
-            let sent: HostFdIoStep = loop (at: u64 = 0) {
-                if at == to_uds.len() {
-                    break .Done { n: at }
-                }
-                match host_fd_write(uds_raw, to_uds, at) {
-                    .Done { n } => continue(at + n),
-                    .WouldBlock => break .Done { n: at },
-                    _ => break .Err { msg: "io" },
-                }
-            }
-            match sent {
-                .Done { n } => {
-                    if n > 0 {
-                        to_uds.consume(n)
-                    }
-                },
-                _ => {
-                    exit_code = 1u8
-                    break
-                },
-            }
-        }
-
-        // On stdin EOF with all buffered bytes written, half-close the UDS write side (`SHUT_WR`)
-        // so the daemon finishes flushing any in-flight response before closing the socket.
-        if stdin_eof && to_uds.len() == 0 && !uds_write_shutdown {
-            remote_shutdown_uds_write(uds_raw)
-            uds_write_shutdown = true
-        }
-
-        // Backpressure pollable stdin when UDS send buffer is full.
-        if stdin_pollable && !stdin_eof {
-            if stdin_watched && to_uds.len() >= REMOTE_BRIDGE_HIGH_WATER {
-                std.sys.Poll.deregister(mut poll, 0i32) ?? ()
-                stdin_watched = false
-            } else if !stdin_watched && to_uds.len() <= REMOTE_BRIDGE_LOW_WATER {
-                stdin_watched = remote_watch(mut poll, 0i32, REMOTE_BRIDGE_TOKEN_STDIN, std.sys.Interest.of(.Readable))
-            }
-        }
-        let need_write = to_uds.len() > 0
-        if need_write != uds_want_write {
-            let interest = if need_write {
-                std.sys.Interest.of(.Readable).with(.Writable)
-            } else {
-                std.sys.Interest.of(.Readable)
-            }
-            if !remote_watch(mut poll, uds_raw, REMOTE_BRIDGE_TOKEN_UDS, interest) {
-                exit_code = 1u8
-                break
-            }
-            uds_want_write = need_write
-        }
-
-        let wait_ns = if !stdin_pollable && !stdin_eof { 1_000_000u64 } else { 50_000_000u64 }
-        ready.clear()
-        let waited_ok = try {
-            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))?
-            true
-        } catch {
-            err => err.is_interrupted(),
-        }
-        if !waited_ok {
-            exit_code = 1u8
-            break
-        }
-
-        let stop_now = false
-        for i in 0..ready.len() {
-            let ev = ready[i]
-            if ev.token.raw == REMOTE_BRIDGE_TOKEN_SIGNAL {
-                stop_now = true
-                break
-            } else if ev.token.raw == REMOTE_BRIDGE_TOKEN_STDIN {
-                if ev.readable || ev.hangup {
-                    let got = try {
-                        std.sys.Stdio.read_in(mut to_uds)?
-                    } catch {
-                        std.sys.IoError { .. } => 0u64,
-                    }
-                    if got == 0 {
-                        stdin_eof = true
-                        if stdin_watched {
-                            std.sys.Poll.deregister(mut poll, 0i32) ?? ()
-                            stdin_watched = false
-                        }
-                    }
-                } else if ev.error {
-                    stdin_eof = true
-                    if stdin_watched {
-                        std.sys.Poll.deregister(mut poll, 0i32) ?? ()
-                        stdin_watched = false
-                    }
-                }
-            } else if ev.token.raw == REMOTE_BRIDGE_TOKEN_UDS {
-                if ev.readable || ev.hangup {
-                    let uds_ended = false
-                    loop {
-                        from_uds.clear()
-                        match host_fd_read(uds_raw, mut from_uds) {
-                            .Done { n } if n > 0 => {
-                                if !remote_write_stdout(from_uds.view_of()) {
-                                    stop_now = true
-                                    break
-                                }
-                                continue
-                            },
-                            .Done { .. } | .WouldBlock => break,
-                            .Eof => {
-                                uds_ended = true
-                                break
-                            },
-                            .Err { .. } => {
-                                exit_code = 1u8
-                                uds_ended = true
-                                break
-                            },
-                        }
-                    }
-                    if stop_now || uds_ended {
-                        stop_now = true
-                        break
-                    }
-                }
-                if ev.error {
-                    exit_code = 1u8
-                    stop_now = true
-                    break
-                }
-            }
-        }
-        if stop_now {
-            break
-        }
-        continue
-    }
-
-    match move sig_watcher_opt {
-        .Some(sw) => std.sys.Signals.close(move sw) ?? (),
-        .None => (),
-    }
-    std.sys.Poll.close(mut poll) ?? ()
-    host_fd_close(uds_raw)
-    exit_code
-}
-
 // ---------------------------------------------------------------- CLI entrypoint
 
 priv fn remote_parse_u64_flag(name: str, raw: str) -> u64 fails { ServerError } {
@@ -1329,8 +1226,8 @@ priv fn remote_parse_u64_flag(name: str, raw: str) -> u64 fails { ServerError } 
 }
 
 /// CLI entrypoint for `yuki-server remote-daemon`:
-/// - `yuki-server remote-daemon --socket <path> [--root <dir>] [--fingerprint <fp>] [...]`
-/// - `yuki-server remote-daemon --stdio-bridge <socket> [--raw]`
+/// - `yuki-server remote-daemon [--socket <path>] [--root <dir>] [--fingerprint <fp>] [--no-login-shell] [--login-timeout-ms <ms>] [--log-file <path>] [...]`
+/// - `yuki-server remote-daemon --stdio-bridge <socket> [--root <dir>] [--raw] [--timeout-ms <ms>] [--guard-ms <ms>] [--silent-ms <ms>] [--no-guard]`
 pub fn remote_daemon_run_cli(
     args: Vec<str>,
 ) -> u8 needs {
@@ -1351,79 +1248,119 @@ pub fn remote_daemon_run_cli(
     let root_opt: Option<str> = .None
     let bridge_opt: Option<str> = .None
     let raw_mode = false
-    let fingerprint = "blood-remote"
+    let fingerprint_opt: Option<str> = .None
     let idle_ms = BROKER_DEFAULT_IDLE_MS
     let unattended_ms = BROKER_DEFAULT_UNATTENDED_MS
     let retain_bytes = BROKER_DEFAULT_RETAIN_BYTES
     let journal_bytes = BROKER_DEFAULT_JOURNAL_BYTES
     let segment_bytes = BROKER_DEFAULT_SEGMENT_BYTES
     let ack_window = BROKER_DEFAULT_ACK_WINDOW
+    let login_shell = true
+    let login_timeout_ms = LOGIN_ENV_DEFAULT_TIMEOUT_MS
+    let log_file_override: Option<str> = .None
+    let mcp_hold_ms = 25_000u64
+    let browser_idle_ms = 600_000u64
+    let browser_unattended_ms = 600_000u64
+    let resource_push_ms = BROKER_RESOURCE_PUSH_INTERVAL_MS
+    let bridge_timeout_ms = 10_000u64
+    let bridge_guard_ms = 1_000u64
+    let bridge_silent_ms = 60_000u64
+    let bridge_no_guard = false
 
     let parse_err: Option<ServerError> = try {
         let idx: u64 = 1
         while idx < args.len() {
             let a = args[idx]
             if a == "--socket" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--socket requires a path" }
-                }
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--socket requires a path" } }
                 socket_opt = .Some(args[idx + 1].clone())
                 idx += 2
             } else if a == "--root" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--root requires a directory path" }
-                }
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--root requires a directory path" } }
                 root_opt = .Some(args[idx + 1].clone())
                 idx += 2
             } else if a == "--stdio-bridge" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--stdio-bridge requires a socket path" }
+                if idx + 1 < args.len() && !args[idx + 1].starts_with("--") {
+                    bridge_opt = .Some(args[idx + 1].clone())
+                    idx += 2
+                } else {
+                    bridge_opt = .Some("")
+                    idx += 1
                 }
-                bridge_opt = .Some(args[idx + 1].clone())
-                idx += 2
             } else if a == "--raw" {
                 raw_mode = true
                 idx += 1
+            } else if a == "--no-guard" {
+                bridge_no_guard = true
+                idx += 1
+            } else if a == "--no-login-shell" {
+                login_shell = false
+                idx += 1
+            } else if a == "--login-timeout-ms" {
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--login-timeout-ms requires a number" } }
+                login_timeout_ms = remote_parse_u64_flag("--login-timeout-ms", args[idx + 1])?
+                idx += 2
+            } else if a == "--log-file" {
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--log-file requires a path" } }
+                log_file_override = .Some(args[idx + 1].clone())
+                idx += 2
+            } else if a == "--mcp-hold-ms" {
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--mcp-hold-ms requires a number" } }
+                mcp_hold_ms = remote_parse_u64_flag("--mcp-hold-ms", args[idx + 1])?
+                idx += 2
+            } else if a == "--browser-idle-ms" {
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--browser-idle-ms requires a number" } }
+                browser_idle_ms = remote_parse_u64_flag("--browser-idle-ms", args[idx + 1])?
+                idx += 2
+            } else if a == "--browser-unattended-ms" {
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--browser-unattended-ms requires a number" } }
+                browser_unattended_ms = remote_parse_u64_flag("--browser-unattended-ms", args[idx + 1])?
+                idx += 2
+            } else if a == "--resource-push-ms" {
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--resource-push-ms requires a number" } }
+                resource_push_ms = remote_parse_u64_flag("--resource-push-ms", args[idx + 1])?.to_i64()
+                idx += 2
+            } else if a == "--with-runtimes" {
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--with-runtimes requires a path" } }
+                idx += 2
+            } else if a == "--timeout-ms" {
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--timeout-ms requires a number" } }
+                bridge_timeout_ms = remote_parse_u64_flag("--timeout-ms", args[idx + 1])?
+                idx += 2
+            } else if a == "--guard-ms" {
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--guard-ms requires a number" } }
+                bridge_guard_ms = remote_parse_u64_flag("--guard-ms", args[idx + 1])?
+                idx += 2
+            } else if a == "--silent-ms" {
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--silent-ms requires a number" } }
+                bridge_silent_ms = remote_parse_u64_flag("--silent-ms", args[idx + 1])?
+                idx += 2
             } else if a == "--fingerprint" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--fingerprint requires a value" }
-                }
-                fingerprint = args[idx + 1].clone()
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--fingerprint requires a value" } }
+                fingerprint_opt = .Some(args[idx + 1].clone())
                 idx += 2
             } else if a == "--idle-ms" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--idle-ms requires a number" }
-                }
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--idle-ms requires a number" } }
                 idle_ms = remote_parse_u64_flag("--idle-ms", args[idx + 1])?
                 idx += 2
             } else if a == "--unattended-ms" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--unattended-ms requires a number" }
-                }
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--unattended-ms requires a number" } }
                 unattended_ms = remote_parse_u64_flag("--unattended-ms", args[idx + 1])?
                 idx += 2
             } else if a == "--retain-bytes" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--retain-bytes requires a number" }
-                }
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--retain-bytes requires a number" } }
                 retain_bytes = remote_parse_u64_flag("--retain-bytes", args[idx + 1])?
                 idx += 2
             } else if a == "--journal-bytes" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--journal-bytes requires a number" }
-                }
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--journal-bytes requires a number" } }
                 journal_bytes = remote_parse_u64_flag("--journal-bytes", args[idx + 1])?
                 idx += 2
             } else if a == "--segment-bytes" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--segment-bytes requires a number" }
-                }
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--segment-bytes requires a number" } }
                 segment_bytes = remote_parse_u64_flag("--segment-bytes", args[idx + 1])?
                 idx += 2
             } else if a == "--ack-window" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--ack-window requires a number" }
-                }
+                if idx + 1 >= args.len() { fail ServerError.InvalidArg { detail: "--ack-window requires a number" } }
                 ack_window = remote_parse_u64_flag("--ack-window", args[idx + 1])?
                 idx += 2
             } else {
@@ -1440,27 +1377,49 @@ pub fn remote_daemon_run_cli(
         return 2u8
     }
 
-    if bridge_opt is .Some(sock) {
-        if sock.is_empty() {
-            std.sys.Stdio.eprintln("yuki-server remote-daemon: --stdio-bridge requires a non-empty socket path")
+    let home = std.sys.Env.var("HOME") ?? ""
+    if bridge_opt is .Some(raw_sock) {
+        let eff_root: Option<str> = match root_opt {
+            .Some(r) => .Some(r.clone()),
+            .None => if !home.is_empty() { .Some(std.path.join(home, ".yuki-remote")) } else { .None },
+        }
+        let sock = if !raw_sock.is_empty() {
+            raw_sock
+        } else if eff_root is .Some(r) {
+            BrokerPaths.for_root(r).socket_path
+        } else {
+            std.sys.Stdio.eprintln("yuki-server remote-daemon: --stdio-bridge requires a socket path or --root")
             return 2u8
         }
-        return remote_run_stdio_bridge(sock, raw_mode)
+        let pid_file: Option<str> = match root_opt {
+            .Some(r) => .Some(BrokerPaths.for_root(r).pid_file),
+            .None => .None,
+        }
+        return remote_run_stdio_bridge(RemoteBridgeOptions {
+            socket_path: sock,
+            pid_file,
+            raw_mode,
+            timeout_ms: bridge_timeout_ms,
+            guard_ms: bridge_guard_ms,
+            silent_ms: bridge_silent_ms,
+            no_guard: bridge_no_guard,
+        })
     }
 
+    // Default root to `$HOME/.yuki-remote` when neither `--socket` nor `--root` is given (M-006 / G47).
     if socket_opt.is_none() && root_opt.is_none() {
-        std.sys.Stdio.eprintln("yuki-server remote-daemon: requires --socket <path>, --root <dir>, or --stdio-bridge <socket>")
-        return 2u8
+        if home.is_empty() {
+            std.sys.Stdio.eprintln("yuki-server remote-daemon: requires --socket <path>, --root <dir>, or HOME")
+            return 2u8
+        }
+        root_opt = .Some(std.path.join(home, ".yuki-remote"))
     }
 
     let paths = remote_paths_for(root_opt, socket_opt)
-    let home = match std.sys.Env.var("HOME") {
-        .Some(h) => h,
-        .None => "",
-    }
-    let exec_path = match std.sys.Env.arg(0) {
-        .Some(p) => p,
-        .None => "yuki-server",
+    let exec_path = std.sys.Env.arg(0) ?? "yuki-server"
+    let fingerprint = match fingerprint_opt {
+        .Some(fp) => fp,
+        .None => broker_binary_sha256(exec_path) ?? "blood-remote",
     }
     let cfg = BrokerConfig.default_for(paths.root, fingerprint)
     cfg.idle_ms = idle_ms
@@ -1471,8 +1430,17 @@ pub fn remote_daemon_run_cli(
     cfg.ack_window = ack_window
     cfg.exec_path = exec_path
     cfg.home = home
+    let server_opts = RemoteServerOpts {
+        login_shell,
+        login_timeout_ms,
+        log_file_override,
+        resource_push_ms,
+        mcp_hold_ms,
+        browser_idle_ms,
+        browser_unattended_ms,
+    }
     try {
-        remote_run_server(move cfg, move paths)?
+        remote_run_server(move cfg, move paths, server_opts)?
     } catch {
         err => {
             std.sys.Stdio.eprintln("yuki-server remote-daemon: ${err.format()}")

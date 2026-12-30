@@ -1,0 +1,753 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3A Track 2 Revert-Fails Unit Tests (`w3a2_remote_core_tests.blood`)
+//
+// Covers M-002, M-003, M-004, M-005, M-006, M-007 + `yuki_pty_spawn` envp.
+// Uses isolated temp dirs ONLY — NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3a2_dispatch_and_pop(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut remote: RemoteDaemonExt,
+    mut cli: BrokerClient,
+    req_json: str,
+) -> str needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { ServerError } {
+    let b = host_str_bytes(req_json)
+    remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli, b.view_of())
+    let last = ""
+    loop {
+        match decode_wire_frame(cli.outbox, WIRE_MAX_PAYLOAD_BYTES)? {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                cli.outbox.consume(consumed)
+                last = frame.payload.into_str_lossy()
+                continue
+            },
+        }
+    }
+    last
+}
+
+priv fn w3a2_poll_until_session(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut remote: RemoteDaemonExt,
+    session_id: str,
+    timeout_ns: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while std.sys.Clock.now() < deadline && !state.sessions.contains(session_id) {
+        broker_poll_live_drivers(mut state, mut drivers)
+        remote_reconcile_pending_starts(mut remote, state)
+        if state.sessions.contains(session_id) { break }
+        ready.clear()
+        let _ = try { std.sys.Poll.wait(mut poll, mut ready, .Some(10_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+priv fn w3a2_write_exec_file(path: str, body: str) needs { std.sys.Fs } fails { ServerError } {
+    let bytes = host_str_bytes(body)
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 493u32)?
+    } catch {
+        err => fail io_err("w3a2.open_exec", err),
+    }
+    let write_err: Option<ServerError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .None
+    } catch {
+        err => .Some(io_err("w3a2.write_exec", err)),
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    if write_err is .Some(err) { fail err }
+}
+
+priv fn w3a2_write_mock_acp_script(dir: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    let script_path = std.path.join(dir, "mock-acp.sh")
+    let body = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *'\"method\":\"initialize\"'*)\n      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}\\n'\n      ;;\n    *'\"method\":\"session/new\"'*)\n      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"acp-async-sess-1\"}}\\n'\n      ;;\n  esac\ndone\n"
+    w3a2_write_exec_file(script_path, body)?
+    script_path
+}
+
+// ============================================================================
+// M-002: Login-Shell Environment & PATH Capture
+// ============================================================================
+
+test "M-002: login_env parsers handle NUL framing, multiline values, ANSI PATH fallback, and login-first PATH dedup" {
+    // NUL-framed environment capture with banner noise & multiline value.
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("motd noise\n")
+    buf.push_byte(0u8)
+    buf.push_str("__YUKI_LOGIN_SHELL_ENV_START__")
+    buf.push_byte(0u8)
+    buf.push_str("PATH=/opt/nvm/bin:/usr/bin")
+    buf.push_byte(0u8)
+    buf.push_str("API_KEY=line1\nline2")
+    buf.push_byte(0u8)
+    buf.push_str("YUKI_SHELL_PROBE=1")
+    buf.push_byte(0u8)
+    buf.push_str("ORCA_SHELL_PATH_PROBE=1")
+    buf.push_byte(0u8)
+    buf.push_str("EMPTY_VAR=")
+    buf.push_byte(0u8)
+    buf.push_str("__YUKI_LOGIN_SHELL_ENV_END__")
+    buf.push_byte(0u8)
+    buf.push_str("trailing prompt")
+
+    let .Some(parsed) = login_env_parse_nul_env(buf.view_of()) else { assert false; return }
+    assert parsed.lookup("API_KEY") == .Some("line1\nline2")
+    assert parsed.lookup("PATH") == .Some("/opt/nvm/bin:/usr/bin")
+    assert login_env_parse_nul_env(host_str_bytes("no markers").view_of()).is_none()
+
+    // Overlay excludes PATH, empty values, unchanged vars, and probe markers.
+    let cur: Map<str, str> = Map.new()
+    cur.insert("PATH", "/usr/bin:/bin")
+    cur.insert("UNCHANGED", "same")
+    parsed.insert("UNCHANGED", "same")
+    let ov = login_env_overlay_of(parsed, cur)
+    assert ov.lookup("API_KEY") == .Some("line1\nline2")
+    assert ov.lookup("PATH").is_none()
+    assert ov.lookup("YUKI_SHELL_PROBE").is_none()
+    assert ov.lookup("ORCA_SHELL_PATH_PROBE").is_none()
+    assert ov.lookup("EMPTY_VAR").is_none()
+    assert ov.lookup("UNCHANGED").is_none()
+
+    // ANSI stripping + PATH fallback dedup + login-first merge.
+    let noisy = "\u{1b}[32mhello\u{1b}[0m\u{1b}]0;title\u{7}__YUKI_SHELL_PATH__\u{1b}[1m/opt/volta/bin:/usr/local/bin:/opt/volta/bin\u{1b}[0m__YUKI_SHELL_PATH__"
+    let segs = login_env_parse_captured_path(noisy, ':')
+    assert segs.len() == 2
+    assert segs[0] == "/opt/volta/bin"
+    assert segs[1] == "/usr/local/bin"
+    assert login_env_clean_segments(.Some("/bin:\u{1b}[31m/bad")).is_empty()
+    assert login_env_clean_segments(.Some("/a:/b")).len() == 2
+    let merged = login_env_merge_path(segs, .Some("/usr/local/bin:/usr/bin:/bin"), ":")
+    assert merged == "/opt/volta/bin:/usr/local/bin:/usr/bin:/bin"
+
+    // Shell name classification.
+    assert login_env_shell_name("/bin/bash") == "bash"
+    assert login_env_shell_name("/usr/local/bin/zsh") == "zsh"
+    assert login_env_shell_name("/bin/dash") == "sh"
+    assert login_env_shell_name("/usr/bin/fish") == "fish"
+    assert login_env_shell_name("/bin/tcsh") == "csh"
+    assert login_env_shell_name("/usr/bin/unknown-sh") == "unknown"
+}
+
+test "M-002: live login_env_capture discovers rc vars/PATH, respects probe marker, kills on timeout, and overlays below explicit envPairs" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a2-login")?
+        defer tmp.close_quiet()
+
+        // 1. Live bash login-shell capture with isolated fake HOME/.bash_profile & .bashrc.
+        let fake_home = std.path.join(tmp.path(), "home")
+        std.sys.Fs.make_dir_all(fake_home)?
+        let rc = "export YUKI_W3A2_RC_SECRET=\"from-login-rc\"\nexport YUKI_W3A2_SEEN_MARKER=\"$$YUKI_SHELL_PROBE:$$ORCA_SHELL_PATH_PROBE\"\nexport PATH=\"/tmp/yuki-w3a2-nvm-bin:$$PATH\"\n"
+        std.sys.Fs.write(std.path.join(fake_home, ".bash_profile"), std.bytes.of_str(rc))?
+        std.sys.Fs.write(std.path.join(fake_home, ".bashrc"), std.bytes.of_str(rc))?
+
+        let base_env: Map<str, str> = Map.new()
+        base_env.insert("HOME", fake_home.clone())
+        base_env.insert("PATH", "/usr/bin:/bin")
+        base_env.insert("SHELL", "/bin/bash")
+
+        let cap = login_env_capture(.Some("/bin/bash"), .Some(base_env.clone()), 5000u64, true)
+        assert cap.status == "captured"
+        assert !cap.timed_out
+        assert cap.overlay.lookup("YUKI_W3A2_RC_SECRET") == .Some("from-login-rc")
+        assert cap.overlay.lookup("YUKI_W3A2_SEEN_MARKER") == .Some("1:1")
+        assert cap.overlay.lookup("YUKI_SHELL_PROBE").is_none()
+        let path_val = cap.overlay.lookup("PATH") ?? ""
+        assert path_val.starts_with("/tmp/yuki-w3a2-nvm-bin:")
+
+        // 2. Explicit envPairs win over login.overlay while non-overridden login vars still pass through.
+        let child_pairs = login_env_build_child_env_pairs(
+            base_env,
+            cap,
+            ["YUKI_W3A2_RC_SECRET=explicit-wins", "EXPLICIT_ONLY=yes"],
+            true,
+        )
+        assert host_vec_contains_str(child_pairs, "YUKI_W3A2_RC_SECRET=explicit-wins")
+        assert !host_vec_contains_str(child_pairs, "YUKI_W3A2_RC_SECRET=from-login-rc")
+        assert host_vec_contains_str(child_pairs, "YUKI_W3A2_SEEN_MARKER=1:1")
+        assert host_vec_contains_str(child_pairs, "EXPLICIT_ONLY=yes")
+
+        // ACP session.start JSON rewrite injects overlay below explicit blood.envPairs.
+        let acp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h1\",\"runtimeId\":\"acp\",\"options\":{\"acpCommand\":\"/bin/true\"},\"blood\":{\"envPairs\":[\"YUKI_W3A2_RC_SECRET=override\"]}}}"
+        let .Some(rewritten) = login_env_inject_acp_session_start(host_str_bytes(acp_req).view_of(), cap) else {
+            assert false
+            return
+        }
+        let rw_str = rewritten.into_str_lossy()
+        assert rw_str.contains("YUKI_W3A2_RC_SECRET=override")
+        assert !rw_str.contains("YUKI_W3A2_RC_SECRET=from-login-rc")
+        assert rw_str.contains("YUKI_W3A2_SEEN_MARKER=1:1")
+
+        // 3. Timeout detached-group kill test: hanging shell script named "bash" settles at deadline.
+        let hang_dir = std.path.join(tmp.path(), "hang")
+        std.sys.Fs.make_dir_all(hang_dir)?
+        let hang_sh = std.path.join(hang_dir, "bash")
+        w3a2_write_exec_file(hang_sh, "#!/bin/sh\nsleep 30 &\nsleep 30\n")?
+        let t0 = std.sys.Clock.now()
+        let hung = login_env_capture(.Some(hang_sh), .None, 120u64, true)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert hung.status == "fallback"
+        assert hung.timed_out
+        assert elapsed_ms < 2500u64
+    }
+}
+
+// ============================================================================
+// M-003: Global `state.conn_gen` Over-Fencing
+// ============================================================================
+
+test "M-003: read-only probe hello does not bump conn_gen, and session.control / pty.* fence strictly against per-resource owner_gen" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a2-fence")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-fence")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 3333u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+
+        let cli1 = BrokerClient.new(1u64, 10i32, now_ms)
+        let h1 = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?
+        assert h1.contains("\"connGen\":1")
+        assert cli1.conn_gen == 1u64 && state.conn_gen == 1u64
+
+        // Open Session S1 and PTY P1 owned by cli1 (owner_gen = 1).
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli1, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-s1\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-fence-1\"}}}")?
+        let p_res = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli1, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"pty.spawn\",\"params\":{\"ptyId\":\"p-fence-1\",\"file\":\"/bin/sh\",\"args\":[\"-c\",\"cat\"],\"cols\":80,\"rows\":24}}")?
+        assert p_res.contains("\"ptyId\":\"p-fence-1\"")
+
+        // Transient read-only/probe hello MUST NOT advance state.conn_gen!
+        let probe = BrokerClient.new(2u64, 11i32, now_ms)
+        let hp = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut probe, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"hello\",\"params\":{\"readOnly\":true,\"probe\":true}}")?
+        assert hp.contains("\"connGen\":1")
+        assert state.conn_gen == 1u64
+        let st_p = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut probe, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"daemon.status\",\"params\":{}}")?
+        assert st_p.contains("\"name\":\"yuki-remote-blood\"")
+
+        // Even when a second real host `cli2` calls `hello` (bumping global state.conn_gen to 2)
+        // WITHOUT attaching to S1 or P1, cli1 (owner_gen = 1) MUST STILL control S1 and P1!
+        let cli2 = BrokerClient.new(3u64, 12i32, now_ms)
+        let h2 = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli2, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"hello\",\"params\":{}}")?
+        assert h2.contains("\"connGen\":2")
+        assert state.conn_gen == 2u64
+
+        let ctrl_ok = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli1, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-fence-1\",\"op\":\"prompt\",\"args\":{\"input\":\"still mine\"}}}")?
+        assert !ctrl_ok.contains("stale_owner")
+
+        let pw_ok = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli1, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"pty.write\",\"params\":{\"ptyId\":\"p-fence-1\",\"data\":\"hi\\n\"}}")?
+        assert pw_ok.contains("\"ok\":true")
+        assert !pw_ok.contains("stale_owner")
+
+        let pr_ok = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli1, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"pty.resize\",\"params\":{\"ptyId\":\"p-fence-1\",\"cols\":100,\"rows\":30}}")?
+        assert pr_ok.contains("\"ok\":true")
+        assert !pr_ok.contains("stale_owner")
+
+        // Now cli2 takes over S1 via `session.attach` and P1 via `pty.attach` -> owner_gen becomes 2.
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli2, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session.attach\",\"params\":{\"sessionId\":\"s-fence-1\",\"afterSeq\":-1}}")?
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli2, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"pty.attach\",\"params\":{\"ptyId\":\"p-fence-1\",\"afterSeq\":-1}}")?
+
+        // Now cli1 (gen 1 != owner 2) MUST be fenced out on both S1 and P1!
+        let ctrl_stale = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli1, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session.control\",\"params\":{\"sessionId\":\"s-fence-1\",\"op\":\"prompt\",\"args\":{\"input\":\"stale\"}}}")?
+        assert ctrl_stale.contains("\"code\":\"stale_owner\"")
+
+        let pty_stale = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli1, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"pty.write\",\"params\":{\"ptyId\":\"p-fence-1\",\"data\":\"stale\"}}")?
+        assert pty_stale.contains("\"code\":\"stale_owner\"")
+
+        // cli2 (owner 2) cleanly closes P1.
+        let pc_ok = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli2, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"pty.close\",\"params\":{\"ptyId\":\"p-fence-1\"}}")?
+        assert pc_ok.contains("\"ok\":true")
+
+        for sid in state.sessions.keys() {
+            if state.sessions.remove(sid) is .Some(s) { s.ring.forget() }
+        }
+    }
+}
+
+// ============================================================================
+// M-004: Async ACP `session.start` Dispatch & Owner Registration
+// ============================================================================
+
+test "M-004: async ACP session.start registers session_owner_gens and pre-input remote.dispatches" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a2-acpdisp")?
+        defer tmp.close_quiet()
+        let mock_acp = w3a2_write_mock_acp_script(tmp.path())?
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-acpdisp")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 4444u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+
+        let cli = BrokerClient.new(1u64, 20i32, now_ms)
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?
+
+        // Start real async ACP session with dispatch metadata.
+        let start_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-acp-async\",\"runtimeId\":\"acp\",\"dispatchKey\":\"dk-acp-1\",\"runToken\":\"rt-acp-1\",\"hostOwner\":\"host-owner-1\",\"options\":{\"acpCommand\":\"/bin/sh\",\"acpArgs\":[${std.json.encode<str>(mock_acp)}],\"cwd\":${std.json.encode<str>(tmp.path())}}}}"
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, start_req)?
+        assert state.starting_host_ids.contains("h-acp-async")
+        assert remote.pending_starts.contains("h-acp-async")
+
+        // Insert client into state.clients so `broker_complete_pending_acp_open` can publish to it.
+        state.clients.insert(20i32, move cli)
+        w3a2_poll_until_session(mut state, mut drivers, mut remote, "acp-async-sess-1", 3_000_000_000u64)?
+        assert state.sessions.contains("acp-async-sess-1")
+        assert remote.session_owner_gens.lookup("acp-async-sess-1") == .Some(1u64)
+
+        let .Some(cli_back) = state.clients.remove(20i32) else { assert false; return }
+        cli_back.outbox.clear()
+
+        // `session.queryDispatch` MUST return `not_accepted` + `sealed: true`, NEVER `dispatch_record_missing`!
+        let q_res = w3a2_dispatch_and_pop(
+            mut state,
+            mut drivers,
+            mut remote,
+            mut cli_back,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-acp-1\",\"runToken\":\"rt-acp-1\",\"hostOwner\":\"host-owner-1\"}}",
+        )?
+        assert q_res.contains("\"status\":\"not_accepted\"")
+        assert q_res.contains("\"sealed\":true")
+        assert q_res.contains("\"verified\":true")
+        assert !q_res.contains("dispatch_record_missing")
+
+        // Late control reusing the sealed runToken MUST be rejected!
+        let late_res = w3a2_dispatch_and_pop(
+            mut state,
+            mut drivers,
+            mut remote,
+            mut cli_back,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.control\",\"params\":{\"sessionId\":\"acp-async-sess-1\",\"op\":\"prompt\",\"runToken\":\"rt-acp-1\",\"args\":{\"input\":\"late\"}}}",
+        )?
+        assert late_res.contains("sealed_run_token")
+
+        for sid in state.sessions.keys() {
+            if state.sessions.remove(sid) is .Some(s) { s.ring.forget() }
+        }
+    }
+}
+
+// ============================================================================
+// M-005: Unattended Reap Child Leak & PTY-Blocks-Maintenance
+// ============================================================================
+
+test "M-005: maintenance runs while PTY is open, reaps unattended ACP child PID, evicts dead WAL, and gates only idle-exit on live PTY" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a2-reap")?
+        defer tmp.close_quiet()
+        let mock_acp = w3a2_write_mock_acp_script(tmp.path())?
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-reap")
+        cfg.unattended_ms = 50u64
+        cfg.idle_ms = 100u64
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 5555u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+
+        let cli = BrokerClient.new(1u64, 30i32, now_ms)
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?
+
+        // 1. Open a live PTY so `remote_has_live_ptys(remote) == true`.
+        let p_res = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pty.spawn\",\"params\":{\"ptyId\":\"p-keepalive\",\"file\":\"/bin/sh\",\"args\":[\"-c\",\"cat\"],\"cols\":80,\"rows\":24}}")?
+        assert p_res.contains("\"ptyId\":\"p-keepalive\"")
+        assert remote_has_live_ptys(remote)
+
+        // 2. Create a dead + fully-read session with a WAL directory to verify eviction while PTY is open.
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-dead-wal\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-dead-wal\"}}}")?
+        let dead_jdir = ""
+        if state.sessions.remove("s-dead-wal") is .Some(ds) {
+            dead_jdir = ds.ring.journal_dir.clone() ?? ""
+            ds.dead = true
+            ds.died_at_ms = .Some(now_ms - 120_000i64)
+            ds.read_to = ds.ring.last_seq
+            state.sessions.insert("s-dead-wal", move ds)
+        }
+        assert !dead_jdir.is_empty() && std.sys.Fs.exists(dead_jdir)?
+
+        // 3. Start a real live ACP child session.
+        let start_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-unatt-acp\",\"runtimeId\":\"acp\",\"options\":{\"acpCommand\":\"/bin/sh\",\"acpArgs\":[${std.json.encode<str>(mock_acp)}],\"cwd\":${std.json.encode<str>(tmp.path())}}}}"
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, start_req)?
+        state.clients.insert(30i32, move cli)
+        w3a2_poll_until_session(mut state, mut drivers, mut remote, "acp-async-sess-1", 3_000_000_000u64)?
+        let acp_pid: u32 = match state.sessions.get_view("acp-async-sess-1") {
+            .Some(s) => match s.acp_child { .Some(c) => c.pid, .None => 0u32 },
+            .None => 0u32,
+        }
+        assert acp_pid > 1
+        // Mark ACP session read so unattended reap advances read_to cleanly.
+        if state.sessions.remove("acp-async-sess-1") is .Some(acps) {
+            acps.read_to = acps.ring.last_seq
+            state.sessions.insert("acp-async-sess-1", move acps)
+        }
+
+        // Disconnect the host client (`state.clients` now has 0 hosts) while PTY stays open!
+        let _ = state.clients.remove(30i32)
+
+        // Tick 1: starts unattended quiet clock AND evicts `s-dead-wal` even though PTY is open!
+        let _ = broker_maintenance_tick_with_drivers(mut state, mut drivers, now_ms + 1_000i64, remote_has_live_ptys(remote))
+        remote_prune_forgotten_sessions(mut remote, state)
+        assert !state.sessions.contains("s-dead-wal")
+        assert !std.sys.Fs.exists(dead_jdir)?
+        assert !remote.session_owner_gens.contains("s-dead-wal")
+
+        // Tick 2 (past `unattended_ms = 50`): reaps unattended ACP child PID and keeps daemon alive because PTY is open!
+        let reaped = broker_maintenance_tick_with_drivers(mut state, mut drivers, now_ms + 2_000i64, remote_has_live_ptys(remote))
+        assert reaped == 1u64
+        assert wait_pid_gone(acp_pid, 1500)
+        assert !drivers.has_live()
+        let acp_is_dead = match state.sessions.get_view("acp-async-sess-1") {
+            .Some(s) => s.dead && s.read_to >= s.ring.last_seq,
+            .None => false,
+        }
+        assert acp_is_dead
+        // Live PTY gates idle-exit!
+        assert !state.stopping
+
+        // Tick 3 with `has_live_ptys = false` (after PTY closes): idle-exit now triggers cleanly.
+        let _ = broker_maintenance_tick_with_drivers(mut state, mut drivers, now_ms + 3_000i64, false)
+        let _ = broker_maintenance_tick_with_drivers(mut state, mut drivers, now_ms + 4_000i64, false)
+        assert state.stopping && state.stop_reason == "idle"
+
+        for sid in state.sessions.keys() {
+            if state.sessions.remove(sid) is .Some(s) { s.ring.forget() }
+        }
+    }
+}
+
+// ============================================================================
+// M-006: `--stdio-bridge` Watchdog, `hello`/`daemon.status`/`session.attach`, `daemon.log`, `daemon.stop`
+// ============================================================================
+
+test "M-006: bridge watchdog, refused classification, client.hello handshake, hello/status/attach/stop metadata, and daemon.log" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a2-meta")?
+        defer tmp.close_quiet()
+
+        // 1. Bridge orphan watchdog pure checks (ppid change, dead daemon PID, 60s silence, healthy).
+        assert remote_bridge_check_orphan(100, 1, .Some(500), true, 10_000_000_000u64, 15_000_000_000u64, 60_000u64) == .Some("the ssh session is gone")
+        assert remote_bridge_check_orphan(100, 100, .Some(500), false, 10_000_000_000u64, 15_000_000_000u64, 60_000u64) == .Some("the daemon is gone")
+        let silent_why = remote_bridge_check_orphan(100, 100, .Some(500), true, 10_000_000_000u64, 72_000_000_000u64, 60_000u64)
+        assert silent_why is .Some(_)
+        assert remote_bridge_check_orphan(100, 100, .Some(500), true, 10_000_000_000u64, 20_000_000_000u64, 60_000u64).is_none()
+
+        // Refused classification: no-daemon vs socket timeout.
+        assert remote_bridge_refused_reason(-std.os.ENOENT) == "no-daemon ENOENT"
+        assert remote_bridge_refused_reason(-std.os.ECONNREFUSED) == "no-daemon ECONNREFUSED"
+        assert remote_bridge_refused_reason(-std.os.ETIMEDOUT) == "socket ETIMEDOUT"
+
+        // Libc classifier covers darwin, glibc, musl, unknown, and other OS.
+        assert broker_classify_libc(BrokerLibcProbe { is_darwin: true, is_linux: false, has_glibc: false, has_musl: false }) == .Some("darwin")
+        assert broker_classify_libc(BrokerLibcProbe { is_darwin: false, is_linux: true, has_glibc: true, has_musl: false }) == .Some("glibc")
+        assert broker_classify_libc(BrokerLibcProbe { is_darwin: false, is_linux: true, has_glibc: false, has_musl: true }) == .Some("musl")
+        assert broker_classify_libc(BrokerLibcProbe { is_darwin: false, is_linux: true, has_glibc: false, has_musl: false }) == .Some("unknown")
+        assert broker_classify_libc(BrokerLibcProbe { is_darwin: false, is_linux: false, has_glibc: false, has_musl: false }).is_none()
+
+        // Bridge `client.hello` handshake frame encodes kind:"relay" and logs to daemon.log.
+        let own = broker_own_process(std.os.current_pid())
+        assert own.pid == std.os.current_pid().to_u64()
+        let hframe = remote_bridge_encode_client_hello(own)
+        let .Ready { frame: decoded_h, .. } = decode_wire_frame(hframe, WIRE_MAX_PAYLOAD_BYTES)? else {
+            assert false
+            return
+        }
+        assert decoded_h.kind == FRAME_TYPE_HANDSHAKE
+        let hpayload = decoded_h.payload.into_str_lossy()
+        assert hpayload.contains("\"method\":\"client.hello\"")
+        assert hpayload.contains("\"kind\":\"relay\"")
+
+        // 2. Daemon RPC metadata: hello, daemon.status, daemon.log, daemon.stop busy {sessions, ptys}, runtimeErrorData.
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let log_path = std.path.join(paths.logs_dir, "daemon.log")
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-meta")
+        let now_ms = host_now_ms()
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        remote.log_file = log_path.clone()
+        remote.login_env = LoginShellCapture {
+            status: "captured",
+            shell: "/bin/bash",
+            ms: 12u64,
+            timed_out: false,
+            changed: ["MY_KEY"],
+            path_segments: ["/opt/bin", "/usr/bin"],
+            problem: .None,
+            overlay: Map.new(),
+            env: Map.new(),
+        }
+        remote.login_env.overlay.insert("MY_KEY", "super-secret-value")
+
+        let cli = BrokerClient.new(1u64, 40i32, now_ms)
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, hpayload)?
+        assert cli.kind == "host"
+        assert remote.client_wire_kinds.lookup(1u64) == .Some("relay")
+        let log_text = std.sys.Fs.read_text(log_path)?
+        assert log_text.contains("[client] hello")
+        assert log_text.contains("\"kind\":\"relay\"")
+
+        let hello_res = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")?
+        let h_cur = std.json.Cursor.new(host_str_bytes(hello_res).view_of())
+        let h_res = h_cur.field("result")?
+        let runtimes = remote_parse_str_array(h_res, "runtimes")
+        assert host_vec_contains_str(runtimes, "acp")
+        assert !host_vec_contains_str(runtimes, "oar")
+        assert !hello_res.contains("\"oar\"")
+        assert hello_res.contains("\"session.acpEnvV1\"")
+        assert hello_res.contains("\"session.acpTaskMcpV1\"")
+        assert hello_res.contains("\"status\":\"captured\"")
+        assert hello_res.contains("\"pathSegments\":2")
+        assert !hello_res.contains("super-secret-value")
+        assert hello_res.contains("\"resources\":")
+
+        // Open a session + PTY so daemon.status and daemon.stop busy payload report both.
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-st\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-st-1\"}}}")?
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"pty.spawn\",\"params\":{\"ptyId\":\"p-st-1\",\"file\":\"/bin/sh\",\"args\":[\"-c\",\"cat\"],\"cols\":80,\"rows\":24}}")?
+
+        let status_res = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"daemon.status\",\"params\":{}}")?
+        assert status_res.contains("\"name\":\"yuki-remote-blood\"")
+        assert status_res.contains("\"draining\":false")
+        assert status_res.contains("\"ptys\":[")
+        assert status_res.contains("\"p-st-1\"")
+        assert status_res.contains("\"own\":{")
+        assert status_res.contains("\"overlayNames\":[\"MY_KEY\"]")
+        assert !status_res.contains("super-secret-value")
+        assert status_res.contains("\"ageMs\":")
+        assert status_res.contains("\"attached\":[")
+
+        // `daemon.stop` without force returns busy with `{ sessions, ptys }` in `error.data`.
+        let stop_busy = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"daemon.stop\",\"params\":{}}")?
+        assert stop_busy.contains("\"code\":-32007")
+        assert stop_busy.contains("\"sessions\":[\"s-st-1\"]")
+        assert stop_busy.contains("\"ptys\":[\"p-st-1\"]")
+
+        // `session.attach` emits `nativeWorkPrefix` when ring has evicted records (`first_seq > 0`).
+        if state.sessions.remove("s-st-1") is .Some(s_ev) {
+            s_ev.ring.first_seq = 5i64
+            s_ev.ring.last_seq = 5i64
+            state.sessions.insert("s-st-1", move s_ev)
+        }
+        let att_res = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session.attach\",\"params\":{\"sessionId\":\"s-st-1\",\"afterSeq\":5}}")?
+        assert att_res.contains("\"nativeWorkPrefix\":[")
+
+        // `runtimeErrorData` attached on runtime errors (e.g. spawning nonexistent PTY binary).
+        let err_pty = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"pty.spawn\",\"params\":{\"ptyId\":\"p-bad\",\"file\":\"/nonexistent/yuki-no-such-bin\",\"cols\":80,\"rows\":24}}")?
+        assert err_pty.contains("\"code\":-32005")
+        assert err_pty.contains("\"data\":{\"kind\":\"error\"")
+
+        let _ = w3a2_dispatch_and_pop(mut state, mut drivers, mut remote, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"pty.close\",\"params\":{\"ptyId\":\"p-st-1\"}}")?
+        for sid in state.sessions.keys() {
+            if state.sessions.remove(sid) is .Some(s) { s.ring.forget() }
+        }
+    }
+}
+
+// ============================================================================
+// M-007: Machine & Session Resource Monitor + `c/pty_shim.c` Explicit `envp`
+// ============================================================================
+
+test "M-007: yuki_pty_spawn explicit envp enforces whitelisted env, resolves custom PATH, and injects default TERM" {
+    provide { std.sys.Host, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a2-envp")?
+        defer tmp.close_quiet()
+
+        // 1. Explicit envp passes ONLY whitelisted vars (does not leak parent PATH/HOME) and adds TERM=xterm-256color.
+        let pty = PtySession.spawn_with_env(
+            "/bin/sh",
+            ["-c", "printf 'KEEP=%s|HOME=%s|TERM=%s\\n' \"$$YUKI_KEEP\" \"$$HOME\" \"$$TERM\""],
+            tmp.path(),
+            .Some(["PATH=/usr/bin:/bin", "YUKI_KEEP=allowed-42"]),
+            80u16,
+            24u16,
+        )?
+        defer { let _ = pty.cancel_and_close() }
+        let out = std.bytes.Bytes.with_capacity(256)
+        let deadline = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < deadline {
+            match pty.read_within(mut out, 50)? {
+                .Data { .. } | .Timeout => continue,
+                .Eof => break,
+            }
+        }
+        let text = out.into_str_lossy()
+        assert text.contains("KEEP=allowed-42|HOME=|TERM=xterm-256color")
+
+        // 2. Resolving executable by basename uses explicit envp's PATH!
+        let custom_bin = std.path.join(tmp.path(), "custom-bin")
+        std.sys.Fs.make_dir_all(custom_bin)?
+        let exe = std.path.join(custom_bin, "yuki-envp-hello")
+        w3a2_write_exec_file(exe, "#!/bin/sh\nprintf 'CUSTOM_BIN_OK\\n'\n")?
+
+        let pty2 = PtySession.spawn_with_env(
+            "yuki-envp-hello",
+            [],
+            tmp.path(),
+            .Some(["PATH=$custom_bin:/usr/bin:/bin", "TERM=vt100"]),
+            80u16,
+            24u16,
+        )?
+        defer { let _ = pty2.cancel_and_close() }
+        let out2 = std.bytes.Bytes.with_capacity(128)
+        let d2 = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < d2 {
+            match pty2.read_within(mut out2, 50)? {
+                .Data { .. } | .Timeout => continue,
+                .Eof => break,
+            }
+        }
+        assert out2.into_str_lossy().contains("CUSTOM_BIN_OK")
+    }
+}
+
+test "M-007: bare 0:: cgroup, statvfs disk, loadAvg1m, 1s CPU window guard, cgroup v2 session, exclusive tree & 15s change-gated push" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a2-sysmon")?
+        defer tmp.close_quiet()
+
+        // 1. Bare `0::` cgroup v2 path handling.
+        assert sysmon_parse_cgroup_v2_path("0::\n") == .Some("/")
+        assert sysmon_parse_cgroup_v2_path("0::/\n") == .Some("/")
+        assert sysmon_parse_cgroup_v2_path("0::/user.slice/s1\n") == .Some("/user.slice/s1")
+        assert sysmon_parse_cgroup_v2_path("1:name=systemd:/foo\n").is_none()
+
+        // 2. Real `statvfs` disk probe & `loadAvg1m` probe.
+        let .Some(disk) = sysmon_read_disk(tmp.path()) else { assert false; return }
+        assert disk.total_bytes > 0u64 && disk.used_percent <= 100u64
+        let .Some(la1) = sysmon_read_loadavg_1m() else { assert false; return }
+        assert la1 >= 0.0
+
+        // 3. Linux per-session cgroup v2 (`exact-cgroup`) reader using fake proc/cgroup roots in temp dir.
+        let fake_proc = std.path.join(tmp.path(), "proc")
+        let fake_cg = std.path.join(tmp.path(), "cgroup")
+        std.sys.Fs.make_dir_all("$fake_proc/4242")?
+        std.sys.Fs.make_dir_all("$fake_cg/yuki.slice/sess-a")?
+        std.sys.Fs.write("$fake_proc/4242/cgroup", std.bytes.of_str("0::/yuki.slice/sess-a\n"))?
+        std.sys.Fs.write("$fake_cg/yuki.slice/sess-a/memory.current", std.bytes.of_str("12345678\n"))?
+        std.sys.Fs.write("$fake_cg/yuki.slice/sess-a/cpu.stat", std.bytes.of_str("usage_usec 987654\nuser_usec 500000\n"))?
+        std.sys.Fs.write("$fake_cg/yuki.slice/sess-a/pids.current", std.bytes.of_str("3\n"))?
+
+        let .Some(cg_read) = broker_read_cgroup_session_usage(4242u32, .Some("/yuki.slice/daemon"), fake_proc, fake_cg) else {
+            assert false
+            return
+        }
+        assert cg_read.memory_bytes == 12_345_678u64
+        assert cg_read.cpu_micros == .Some(987_654u64)
+        assert cg_read.process_count == .Some(3u64)
+        // Same cgroup as daemon -> must return None (fall back to tree).
+        assert broker_read_cgroup_session_usage(4242u32, .Some("/yuki.slice/sess-a"), fake_proc, fake_cg).is_none()
+
+        // 4. Multi-root, MCP-shim-PID tracing, single-pass exclusive attribution, shared-root detection.
+        let ptable: Map<u32, SysmonProcEntry> = Map.new()
+        ptable.insert(10u32, SysmonProcEntry {
+            id: SysmonProcId { pid: 10, starttime_ticks: 100 }, ppid: 2, pgid: 10, sid: 10,
+            cpu_ticks: 1, cpu_micros: 1000, rss_bytes: 100, pss_bytes: 0, has_pss: false, is_footprint: true,
+        })
+        ptable.insert(11u32, SysmonProcEntry {
+            id: SysmonProcId { pid: 11, starttime_ticks: 105 }, ppid: 10, pgid: 11, sid: 10,
+            cpu_ticks: 2, cpu_micros: 2000, rss_bytes: 200, pss_bytes: 0, has_pss: false, is_footprint: true,
+        })
+        ptable.insert(12u32, SysmonProcEntry {
+            id: SysmonProcId { pid: 12, starttime_ticks: 110 }, ppid: 11, pgid: 11, sid: 10,
+            cpu_ticks: 4, cpu_micros: 4000, rss_bytes: 400, pss_bytes: 0, has_pss: false, is_footprint: true,
+        })
+        // Shim PID 12 traces up to root 10 (child of daemon PID 2).
+        assert broker_resolve_session_root_pid(ptable, .Some(12u32), .None, 2u32) == .Some(10u32)
+
+        let attrs = broker_attribute_trees_exclusive(
+            ptable,
+            [
+                BrokerTreeTarget { session_id: "s-shim", root_pids: [], shim_pid: .Some(12u32), shim_ppid: .None },
+                BrokerTreeTarget { session_id: "s-shared", root_pids: [SysmonProcId { pid: 10, starttime_ticks: 100 }], shim_pid: .None, shim_ppid: .None },
+            ],
+            2u32,
+        )
+        assert attrs[0].resolved_root == 10u32
+        assert attrs[0].process_count == 3u64
+        assert attrs[0].memory_bytes == 700u64
+        assert attrs[0].shared_root
+        assert attrs[1].shared_root
+        // Exclusive attribution: PID 10/11/12 counted ONLY ONCE (in attrs[0]), never double-counted in attrs[1]!
+        assert attrs[1].process_count == 0u64
+
+        // 5. 1s `minCpuWindowMs` guard + `daemon` self-usage + `disk` + `loadAvg1m` in `broker_resources_with_disk`.
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-res")
+        let now_ms = host_now_ms()
+        let base_ns = std.sys.Clock.now()
+        let state = BrokerState.new(move cfg, move paths, std.os.current_pid(), now_ms, base_ns)
+
+        let snap0 = broker_sample_machine_view(mut state.resources, tmp.path(), now_ms, base_ns)?
+        assert snap0.used_cores < 0.0
+        assert snap0.disk.is_some()
+        assert snap0.load_avg_1m.is_some()
+        // Within 1s (< 1_000_000_000ns): baseline MUST NOT advance, used_cores stays uncomputed (-1.0).
+        let snap_fast = broker_sample_machine_view(mut state.resources, tmp.path(), now_ms + 200, base_ns + 200_000_000u64)?
+        assert snap_fast.used_cores < 0.0
+        // Full snapshot includes `daemon` self-usage, `disk`, and `loadAvg1m`.
+        let full_json = broker_resources_with_disk(mut state.resources, state.sessions, tmp.path(), now_ms + 1500, base_ns + 1_500_000_000u64)?
+        assert full_json.contains("\"daemon\":{\"memoryBytes\":")
+        assert full_json.contains("\"disk\":{\"freeBytes\":")
+        assert full_json.contains("\"loadAvg1m\":")
+
+        // 6. Change-gated 15s `machine.resources` push comparator & tick emission.
+        let s_a = BrokerMachineSnapshot {
+            sampled_at_ms: 100_000, logical_cores: 4, used_cores: 1.0, cpu_percent: 25, load_avg_1m: .Some(0.5),
+            mem_used_bytes: 500, mem_total_bytes: 1000, mem_available_bytes: 500, mem_used_percent: 50,
+            mem_pressure: "normal", disk: .Some(SysmonDiskSnapshot { free_bytes: 500, total_bytes: 1000, used_percent: 50 }),
+        }
+        let s_minor = BrokerMachineSnapshot {
+            sampled_at_ms: 115_000, logical_cores: 4, used_cores: 1.04, cpu_percent: 26, load_avg_1m: .Some(0.5),
+            mem_used_bytes: 500, mem_total_bytes: 1000, mem_available_bytes: 500, mem_used_percent: 50,
+            mem_pressure: "normal", disk: .Some(SysmonDiskSnapshot { free_bytes: 500, total_bytes: 1000, used_percent: 50 }),
+        }
+        assert !broker_resources_meaningfully_changed(.Some(s_a.clone()), s_minor)
+        let s_cpu_jump = BrokerMachineSnapshot {
+            sampled_at_ms: 115_000, logical_cores: 4, used_cores: 1.12, cpu_percent: 28, load_avg_1m: .Some(0.5),
+            mem_used_bytes: 500, mem_total_bytes: 1000, mem_available_bytes: 500, mem_used_percent: 50,
+            mem_pressure: "normal", disk: .Some(SysmonDiskSnapshot { free_bytes: 500, total_bytes: 1000, used_percent: 50 }),
+        }
+        assert broker_resources_meaningfully_changed(.Some(s_a.clone()), s_cpu_jump)
+        let s_heartbeat = BrokerMachineSnapshot {
+            sampled_at_ms: 160_000, logical_cores: 4, used_cores: 1.0, cpu_percent: 25, load_avg_1m: .Some(0.5),
+            mem_used_bytes: 500, mem_total_bytes: 1000, mem_available_bytes: 500, mem_used_percent: 50,
+            mem_pressure: "normal", disk: .Some(SysmonDiskSnapshot { free_bytes: 500, total_bytes: 1000, used_percent: 50 }),
+        }
+        assert broker_resources_meaningfully_changed(.Some(s_a), s_heartbeat)
+
+        // Verify `remote_tick_resource_push` queues a `machine.resources` notification to connected host clients.
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let host_cli = BrokerClient.new(1u64, 50i32, now_ms)
+        state.clients.insert(50i32, move host_cli)
+        remote_tick_resource_push(mut state, mut remote, now_ms + 20_000, base_ns + 20_000_000_000u64)
+        let .Some(hc) = state.clients.remove(50i32) else { assert false; return }
+        let .Ready { frame: push_f, .. } = decode_wire_frame(hc.outbox, WIRE_MAX_PAYLOAD_BYTES)? else {
+            assert false
+            return
+        }
+        let push_str = push_f.payload.into_str_lossy()
+        assert push_str.contains("\"method\":\"machine.resources\"")
+        assert push_str.contains("\"disk\":")
+    }
+}

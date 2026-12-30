@@ -173,8 +173,8 @@ pub fn broker_probe_live_socket(
     }
     let raw_fd = std.os.into_raw(move fd)
 
-    // Send framed JSON-RPC `hello` request.
-    let req_bytes = broker_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
+    // Send read-only probe `hello` request so probing a live socket NEVER advances `state.conn_gen` (M-003).
+    let req_bytes = broker_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"readOnly\":true,\"probe\":true}}")
     let out = std.bytes.Bytes.with_capacity(WIRE_HEADER_BYTES + req_bytes.len())
     let enc_ok = try {
         encode_wire_frame(mut out, FRAME_TYPE_REGULAR, 1, 0, req_bytes.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
@@ -583,4 +583,171 @@ pub fn broker_can_idle_stop(
         && unread_sessions == 0
         && starting_or_controlling == 0
         && pending_requests == 0
+}
+
+// ============================================================================
+// Daemon Identity, Libc Detection, Structured Runtime Errors & `daemon.log`
+// ============================================================================
+
+/// OS & loader probe inputs for pure libc classification.
+@derive(Copy)
+pub struct BrokerLibcProbe {
+    pub is_darwin: bool
+    pub is_linux: bool
+    pub has_glibc: bool
+    pub has_musl: bool
+}
+
+/// Pure libc classifier matching `apps/remote/src/self.ts:libc()`.
+pub fn broker_classify_libc(p: BrokerLibcProbe) -> Option<str> {
+    if p.is_darwin {
+        return .Some("darwin")
+    }
+    if !p.is_linux {
+        return .None
+    }
+    if p.has_glibc {
+        return .Some("glibc")
+    }
+    if p.has_musl {
+        return .Some("musl")
+    }
+    .Some("unknown")
+}
+
+/// Detects the host's C library (`"darwin"`, `"glibc"`, `"musl"`, `"unknown"`, or `null`).
+pub fn broker_detect_libc() -> Option<str> needs { std.sys.Fs } {
+    let is_darwin = std.os.target() is .MacOs
+    let is_linux = std.os.target() is .Linux
+    if !is_linux {
+        return broker_classify_libc(BrokerLibcProbe { is_darwin, is_linux: false, has_glibc: false, has_musl: false })
+    }
+    let has_glibc = (try std.sys.Fs.exists("/lib64/ld-linux-x86-64.so.2")) is .Ok(true)
+        || (try std.sys.Fs.exists("/lib/ld-linux-aarch64.so.1")) is .Ok(true)
+        || (try std.sys.Fs.exists("/lib/x86_64-linux-gnu/libc.so.6")) is .Ok(true)
+        || (try std.sys.Fs.exists("/lib/aarch64-linux-gnu/libc.so.6")) is .Ok(true)
+        || (try std.sys.Fs.exists("/usr/lib64/libc.so.6")) is .Ok(true)
+    let has_musl = (try std.sys.Fs.exists("/lib/ld-musl-x86_64.so.1")) is .Ok(true)
+        || (try std.sys.Fs.exists("/lib/ld-musl-aarch64.so.1")) is .Ok(true)
+        || (try std.sys.Fs.exists("/lib/ld-musl-armhf.so.1")) is .Ok(true)
+    broker_classify_libc(BrokerLibcProbe { is_darwin: false, is_linux: true, has_glibc, has_musl })
+}
+
+/// Own process tree identity (`pid`, `ppid`, `pgrp`, `session`) for `hello.own`, `daemon.status`, and `client.hello`.
+@derive(Copy)
+pub struct BrokerOwnProcess {
+    pub pid: u64
+    pub ppid: Option<u64>
+    pub pgrp: Option<u64>
+    pub session: Option<u64>
+}
+
+pub fn broker_own_process(pid: u32) -> BrokerOwnProcess needs { PtyFfi, std.sys.Fs } {
+    match sysmon_read_proc_stat(pid) {
+        .Some(st) => BrokerOwnProcess {
+            pid: pid.to_u64(),
+            ppid: if st.ppid > 0 { .Some(st.ppid.to_u64()) } else { .None },
+            pgrp: if st.pgid > 0 { .Some(st.pgid.to_u64()) } else { .None },
+            session: if st.sid > 0 { .Some(st.sid.to_u64()) } else { .None },
+        },
+        .None => {
+            let ppid_raw = PtyFfi.getppid()
+            BrokerOwnProcess {
+                pid: pid.to_u64(),
+                ppid: if ppid_raw > 0 { .Some(ppid_raw.to_u64()) } else { .None },
+                pgrp: .None,
+                session: .None,
+            }
+        },
+    }
+}
+
+pub fn broker_write_own_process_json(mut w: std.json.Writer, own: BrokerOwnProcess) {
+    w.begin_object()
+    w.field_u64("pid", own.pid)
+    match own.ppid {
+        .Some(v) => w.field_u64("ppid", v),
+        .None => w.field_null("ppid"),
+    }
+    match own.pgrp {
+        .Some(v) => w.field_u64("pgrp", v),
+        .None => w.field_null("pgrp"),
+    }
+    match own.session {
+        .Some(v) => w.field_u64("session", v),
+        .None => w.field_null("session"),
+    }
+    w.end_object()
+}
+
+/// Computes SHA-256 hex digest of the running executable (for `hello.sha256` when `--fingerprint` omitted).
+pub fn broker_binary_sha256(exec_path: str) -> Option<str> needs { std.sys.Fs } {
+    let candidate = if std.os.target() is .Linux && (try std.sys.Fs.exists("/proc/self/exe")) is .Ok(true) {
+        "/proc/self/exe"
+    } else if !exec_path.is_empty() {
+        exec_path.clone()
+    } else {
+        return .None
+    }
+    let raw = match try std.sys.Fs.read(candidate) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    if raw.len() == 0 { return .None }
+    .Some(host_sha256_hex(raw.view_of()))
+}
+
+/// Formats a structured log line matching `apps/remote/src/self.ts:logLine()`:
+/// `<ISO-8601-ms> [<scope>] <message> <extra_json>\n`
+pub fn broker_format_log_line(now_ms: i64, scope: str, message: str, extra_json: Option<str>) -> str {
+    let ts = magpie_format_rfc3339_ms(now_ms)
+    match extra_json {
+        .Some(ej) if !ej.is_empty() => "$ts [$scope] $message $ej\n",
+        _ => "$ts [$scope] $message\n",
+    }
+}
+
+/// Appends one line to `log_file` (`0o600`), failing open so a full disk never interrupts RPCs.
+pub fn broker_append_daemon_log(
+    log_file: str,
+    now_ms: i64,
+    scope: str,
+    message: str,
+    extra_json: Option<str>,
+) needs { std.sys.Fs } {
+    if log_file.is_empty() { return }
+    let line = broker_format_log_line(now_ms, scope, message, extra_json)
+    let bytes = broker_str_bytes(line)
+    let fd = match try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(log_file),
+        std.sys.OpenHow.Append,
+        BROKER_FILE_MODE,
+    ) {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    let _ = std.sys.Fs.write_all(fd, bytes.view_of()) ?? ()
+    std.sys.Fs.close(move fd) ?? ()
+}
+
+/// Builds structured `RuntimeErrorData` JSON matching `packages/remote-protocol/src/runtime-errors.ts`
+/// to attach as `error.data` on `BROKER_ERR_RUNTIME_ERROR` refusals (M-006 / G53).
+pub fn broker_runtime_error_data_json(error_name: str, message: str) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    if message.contains("session_not_found") || error_name == "SessionNotFoundError" {
+        w.field_str("kind", "session_not_found")
+        w.field_str("sessionId", "")
+    } else if error_name == "UnsupportedOptionError" {
+        w.field_str("kind", "unsupported_option")
+        w.field_str("option", "unknown")
+    } else if error_name == "RuntimeFailureError" {
+        w.field_str("kind", "runtime_failure")
+        w.field_str("failure", "provider")
+    } else {
+        w.field_str("kind", "error")
+        w.field_str("name", if error_name.is_empty() { "Error" } else { error_name })
+    }
+    w.end_object()
+    w.finish()
 }
