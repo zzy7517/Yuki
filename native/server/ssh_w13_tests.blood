@@ -182,6 +182,7 @@ test "W13-07 ssh_conn_gen fencing rejects stale callbacks (PM 083) and preserves
         assert disc_res is .Some(.Ok { .. })
         let gen2 = domain_ssh_read_conn_gen(db, host_id)?
         assert gen2 == 2u64
+        assert execution_resolve_target(db, machine_id, .None, 1i64)? is .TemporarilyOffline { .. }
 
         // Reconnect bumps generation to 3 and marks online again.
         let gen3 = db.with_transaction() {
@@ -208,6 +209,10 @@ test "W13-07 ssh_conn_gen fencing rejects stale callbacks (PM 083) and preserves
             now + 21i64,
         )?
         assert applied3
+        let target = execution_resolve_target(db, machine_id, .Some("fp-devbox-1"), 1i64)?
+        let .RemoteSsh { ssh_conn_gen, owner_host_id, .. } = target else { assert false; return }
+        assert ssh_conn_gen == gen3
+        assert owner_host_id == host_db_primary_machine_id(db)?
 
         // Pinned fingerprint MUST NOT be silently overwritten!
         assert dssh_get_machine_fingerprint(db, machine_id)? == .Some("fp-devbox-1")
@@ -253,7 +258,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
             old_caps,
             true,
             "{\"status\":\"not_accepted\",\"sealedToken\":\"rt-old\",\"sealed\":true,\"verified\":true}",
-            .None,
+            .None, "key", "rt-ok",
         )
         assert old_res.status == .Unknown
         assert old_res.reason == "remote_lacks_query_dispatch_capability"
@@ -261,22 +266,20 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
 
         // 2. RPC error (-32601 method not found) or unverified/unsealed not_accepted ALWAYS fails closed to `unknown`!
         let new_caps: Vec<str> = ["hello", "session.queryDispatch"]
-        let err_res = remote_parse_query_dispatch_response(new_caps, false, "", .Some(-32_601i64))
+        let err_res = remote_parse_query_dispatch_response(new_caps, false, "", .Some(-32_601i64), "key", "rt-ok")
         assert err_res.status == .Unknown
         let unsealed_res = remote_parse_query_dispatch_response(
             new_caps,
             true,
-            "{\"status\":\"not_accepted\",\"sealedToken\":\"rt-unsealed\",\"sealed\":false,\"verified\":true}",
-            .None,
+            "{\"status\":\"not_accepted\",\"dispatchKey\":\"key\",\"runToken\":\"rt-ok\",\"sealedToken\":\"rt-ok\",\"sealed\":false,\"verified\":true}",
+            .None, "key", "rt-ok",
         )
         assert unsealed_res.status == .Unknown
-        let ok_na = remote_parse_query_dispatch_response(
-            new_caps,
-            true,
-            "{\"status\":\"not_accepted\",\"sealedToken\":\"rt-ok\",\"sealed\":true,\"verified\":true}",
-            .None,
-        )
+        let sealed = "{\"status\":\"not_accepted\",\"dispatchKey\":\"key\",\"runToken\":\"rt-ok\",\"sealedToken\":\"rt-ok\",\"sealed\":true,\"verified\":true}"
+        let ok_na = remote_parse_query_dispatch_response(new_caps, true, sealed, .None, "key", "rt-ok")
         assert ok_na.status == .NotAccepted && ok_na.sealed && ok_na.verified
+        assert remote_parse_query_dispatch_response(new_caps, true, sealed, .None, "other", "rt-ok").status == .Unknown
+        assert remote_parse_query_dispatch_response(new_caps, true, sealed, .None, "key", "other").status == .Unknown
 
         // 3. In-process `remote_dispatch_json_frame` tests:
         let tmp = std.r#test.TempDir.with_prefix("ys-w13-07-qdisp")?
@@ -326,7 +329,7 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         assert no_own_reply.contains("\"status\":\"unknown\"")
         assert no_own_reply.contains("missing_host_owner")
 
-        // Verified absent dispatch with valid `hostOwner` -> returns canonical `not_accepted` + `sealedToken` + SEALS token!
+        // A cold daemon has no proof of prior delivery, even with an owner.
         let req_na = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-seal\",\"runToken\":\"rt-seal-1\",\"hostOwner\":\"mac-1\"}}"
         let b4 = dssh_str_bytes(req_na)
         remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b4.view_of())
@@ -334,18 +337,8 @@ test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verifica
         let .Ready { frame: f4, consumed: c4 } = move dec4 else { assert false; return }
         cli1.outbox.consume(c4)
         let na_reply = f4.payload.into_str_lossy()
-        assert na_reply.contains("\"status\":\"not_accepted\"")
-        assert na_reply.contains("\"sealedToken\":\"rt-seal-1\"")
-        assert na_reply.contains("\"sealed\":true")
-        assert na_reply.contains("\"verified\":true")
-        // Cross-track contract verification: W13-00 canonical `dispatch_query_result_from_json` decodes remote_daemon reply!
-        {
-            let na_b = dssh_str_bytes(na_reply)
-            let na_c = std.json.Cursor.new(na_b.view_of())
-            let .Some(na_doc) = na_c.next_doc()? else { assert false; return }
-            let .Some(na_res_c) = acp_json_opt_field(na_doc, "result") else { assert false; return }
-            assert dispatch_query_result_from_json(na_res_c) == .NotAccepted { sealed_token: "rt-seal-1" }
-        }
+        assert na_reply.contains("\"status\":\"unknown\"")
+        assert !na_reply.contains("not_accepted")
 
         // Late `session.start` reusing the sealed `runToken` MUST be rejected (`sealed_run_token`)
         // even when `dispatchKey` is omitted OR changed to a different `dispatchKey`!

@@ -440,6 +440,10 @@ test "W13-01 single-flight dedup, single-waiter cancel, interrupted download, di
             caller, 2013i64,
         ) else { assert false; return }
         let .Some(job_ok) = mcli_test_parse_field_str(up_ok, "jobId") else { assert false; return }
+        assert domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallCancel",
+            "{\"jobId\":\"$job_bad\",\"cancelAll\":true}", caller, 2014i64,
+        ) is .Some(.Err { .. })
         let .Some(conn_ok) = mcli_test_server_accept(srv) else { assert false; return }
         mcli_test_server_send_raw(conn_ok, "HTTP/1.1 200 OK\r\nContent-Length: ${body_v2.len()}\r\nConnection: close\r\n\r\n$body_v2")
         mcli_test_server_close_client(conn_ok)
@@ -466,6 +470,14 @@ test "W13-01 single-flight dedup, single-waiter cancel, interrupted download, di
             caller, 2016i64,
         ) else { assert false; return }
         assert mcli_test_parse_field_bool(rel_res, "released") == .Some(true)
+        let root = std.path.join(tmp.path(), "managed-clis/codex")
+        let unrelated = std.path.join(root, "versions/user-files")
+        std.sys.Fs.make_dir_all(unrelated)?
+        assert mcli_gc_unreferenced(tmp.path(), "codex") is .Ok(_)
+        assert std.sys.Fs.exists(unrelated)?
+        std.sys.Fs.write(std.path.join(root, "leases.json"), std.bytes.of_str("{"))?
+        assert mcli_gc_unreferenced(tmp.path(), "codex") is .Err(_)
+        assert mcli_gc_unreferenced(tmp.path(), "../other") is .Err(_)
     }
 }
 

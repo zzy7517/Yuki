@@ -2124,6 +2124,25 @@ priv fn host_table_has_col(host_db: SqliteDb, table: str, col: str) -> bool need
     false
 }
 
+priv fn mem_sync_conversation(mem_db: SqliteDb, c: HostConvRow, sid: str, scope: str) needs { SqliteFfi } fails { ServerError } {
+    let kind = match c.task_id { .Some(t) => if !t.is_empty() { "task" } else { "chat" }, .None => "chat" }
+    upsert_memory_session(
+        mem_db, sid, scope, .Some(c.project_id.clone()), c.project_name,
+        .Some(c.id.clone()), c.task_id, c.name, kind, c.created_at, c.updated_at, false, false,
+    )?
+}
+
+priv fn mem_conversation_scope(c: HostConvRow, global_leader_conv_id: Option<str>) -> Option<str> {
+    mem_resolve_scope(MemScopeInput {
+        conv_id: c.id.clone(), conv_scope: c.scope.clone(), project_id: c.project_id.clone(),
+        project_kind: c.project_kind.clone(), task_id: c.task_id.clone(),
+        swarm_id: c.swarm_id.clone(), workspace_task_id: c.workspace_task_id.clone(),
+        is_main: c.is_main, archived: c.archived, deleted: c.deleted,
+        project_archived: c.project_archived, project_deleted: c.project_deleted,
+        task_archived: c.task_archived, global_leader_conv_id: global_leader_conv_id.clone(),
+    })
+}
+
 priv fn load_host_conversations(host_db: SqliteDb) -> Vec<HostConvRow> needs { SqliteFfi } fails { ServerError } {
     let scope_col = if host_table_has_col(host_db, "conversation", "scope")? { "c.scope" } else { "NULL" }
     let pname_col = if host_table_has_col(host_db, "project", "name")? { "p.name" } else { "NULL" }
@@ -2309,25 +2328,13 @@ pub fn mem_sync_from_host(
             let c = conv_rows[i]
             host_conv_ids.push(c.id.clone())
             let sid = "conv:${c.id}"
-            let scope_opt = mem_resolve_scope(MemScopeInput {
-                conv_id: c.id.clone(), conv_scope: c.scope.clone(), project_id: c.project_id.clone(),
-                project_kind: c.project_kind.clone(), task_id: c.task_id.clone(),
-                swarm_id: c.swarm_id.clone(), workspace_task_id: c.workspace_task_id.clone(),
-                is_main: c.is_main, archived: c.archived, deleted: c.deleted,
-                project_archived: c.project_archived, project_deleted: c.project_deleted,
-                task_archived: c.task_archived, global_leader_conv_id: global_leader_conv_id.clone(),
-            })
-            match scope_opt {
+            match mem_conversation_scope(c, global_leader_conv_id) {
                 .Some(scope) => {
                     visible_ids.push(c.id.clone())
                     if before_cursor > 0 && session_needs_backfill(mem_db, sid, scope)? {
                         backfill_ids.push(c.id.clone())
                     }
-                    let kind = match c.task_id { .Some(t) => if !t.is_empty() { "task" } else { "chat" }, .None => "chat" }
-                    upsert_memory_session(
-                        mem_db, sid, scope, .Some(c.project_id.clone()), c.project_name.clone(),
-                        .Some(c.id.clone()), c.task_id.clone(), c.name, kind, c.created_at, c.updated_at, false, false,
-                    )?
+                    mem_sync_conversation(mem_db, c, sid, scope)?
                 },
                 .None => {
                     // Fail closed: mark individually archived tasks as archived and any unscoped/deleted/swarm chat as deleted.

@@ -313,15 +313,19 @@ priv fn dusage_strip_date_suffix(s: str) -> str {
 
 priv fn dusage_strip_trailing_bracket(s: str) -> str {
     let cur = s.trim()
-    if cur.len() >= 3u64 && cur.byte(cur.len() - 1u64) == ']' {
-        let open: Option<u64> = for i in 0..cur.len() {
-            if cur.byte(i) == '[' { break .Some(i) }
-        } else {
-            .None
+    let n = cur.len()
+    if n < 4 || !(cur.ends_with("k]") || cur.ends_with("m]")) { return cur }
+    let i = n - 2
+    let decimal = false
+    while i > 0 {
+        let b = cur.byte(i - 1)
+        if b == '[' && i < n - 2 { return cur[0..(i - 1)].trim() }
+        if b == '.' && !decimal && i < n - 2 && i >= 2 && cur.byte(i - 2) >= '0' && cur.byte(i - 2) <= '9' {
+            decimal = true
+        } else if b < '0' || b > '9' {
+            break
         }
-        if open is .Some(idx) && idx > 0u64 {
-            return cur[0..idx].trim()
-        }
+        i -= 1
     }
     cur.clone()
 }

@@ -34,6 +34,7 @@ import {
   type StandaloneBloodHostHandle,
 } from "../src/blood-host-launcher";
 import { openDatabase } from "../src/db";
+import { mockLeaderEnv } from "./fixtures/blood-cli";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
   /\/$/u,
@@ -247,12 +248,13 @@ describe.skipIf(!hasBloodBin)(
       const repoDir = makeTempDir("yuki-w1304-repo-");
       writeFileSync(join(repoDir, "README.md"), "# W13-04\n", "utf8");
 
+      const leaderEnv = { ...isolatedEnv(homeDir), ...mockLeaderEnv(dataDir) };
       const host1 = await launchStandaloneBloodHost({
         dataDir,
         port: 0,
         bloodServerBin,
         sqliteLib: resolveTestSqliteLib(),
-        env: isolatedEnv(homeDir),
+        env: leaderEnv,
         acpCmd: process.execPath,
         acpArgs: [mockAcpPath, "--load-session"],
       });
@@ -407,7 +409,7 @@ describe.skipIf(!hasBloodBin)(
         port: 0,
         bloodServerBin,
         sqliteLib: resolveTestSqliteLib(),
-        env: isolatedEnv(homeDir),
+        env: leaderEnv,
         acpCmd: process.execPath,
         acpArgs: [mockAcpPath, "--load-session"],
       });
@@ -513,12 +515,13 @@ describe.skipIf(!hasBloodBin)(
       const repoDir = makeTempDir("yuki-w1304-b-repo-");
       writeFileSync(join(repoDir, "README.md"), "# W13-04 B\n", "utf8");
 
+      const leaderEnv = { ...isolatedEnv(homeDir), ...mockLeaderEnv(dataDir) };
       const host1 = await launchStandaloneBloodHost({
         dataDir,
         port: 0,
         bloodServerBin,
         sqliteLib: resolveTestSqliteLib(),
-        env: isolatedEnv(homeDir),
+        env: leaderEnv,
         acpCmd: process.execPath,
         acpArgs: [mockAcpPath, "--load-session"],
       });
@@ -934,7 +937,7 @@ describe.skipIf(!hasBloodBin)(
         port: 0,
         bloodServerBin,
         sqliteLib: resolveTestSqliteLib(),
-        env: isolatedEnv(homeDir),
+        env: leaderEnv,
         acpCmd: process.execPath,
         acpArgs: [mockAcpPath, "--load-session"],
       });

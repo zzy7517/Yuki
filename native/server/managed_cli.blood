@@ -854,6 +854,9 @@ pub fn mcli_verify_managed_version(
     let .Some(doc) = doc_opt else {
         return .Err(("corrupt_cache", "managed CLI manifest is empty"))
     }
+    if acp_json_opt_str(doc, "runtime") != .Some(runtime.clone()) || acp_json_opt_str(doc, "version") != .Some(version.clone()) {
+        return .Err(("corrupt_cache", "managed CLI manifest does not match its directory"))
+    }
     let .Some(bin_name) = acp_json_opt_str(doc, "binaryName") else {
         return .Err(("corrupt_cache", "managed CLI manifest missing binaryName"))
     }
@@ -929,6 +932,12 @@ priv fn mcli_atomic_install_verified(
         ))
     }
 
+    let leases = mcli_read_leases(data_dir, spec.runtime)?
+    for lease in leases {
+        if lease.version == spec.version {
+            return .Err(("version_in_use", "cannot replace a managed CLI used by a running session"))
+        }
+    }
     let nonce = mcli_nonce(now_ms)
     let vroot = mcli_versions_dir(data_dir, spec.runtime)
     let tmp_vdir = std.path.join(vroot, ".tmp-${spec.version}-$nonce")
@@ -1000,10 +1009,6 @@ priv fn mcli_atomic_install_verified(
         std.sys.Fs.remove_tree(tmp_vdir) ?? ()
         return .Err(("io_error", "atomic version swap failed: ${err.kind.message()}"))
     }
-    if old_aside is .Some(aside) {
-        std.sys.Fs.remove_tree(aside) ?? ()
-    }
-
     let active_rec = McliActiveRecord {
         current_version: spec.version.clone(),
         last_known_good_version: lkg,
@@ -1013,26 +1018,38 @@ priv fn mcli_atomic_install_verified(
         source_url: spec.url.clone(),
         installed_at: now_ms,
     }
-    mcli_write_active(data_dir, spec.runtime, active_rec)?
-    mcli_verify_managed_version(data_dir, spec.runtime, spec.version, .Some(actual_sha))
+    let result = match mcli_verify_managed_version(data_dir, spec.runtime, spec.version, .Some(actual_sha)) {
+        .Ok(v) => match mcli_write_active(data_dir, spec.runtime, active_rec) {
+            .Ok(_) => {
+                if old_aside is .Some(aside) { std.sys.Fs.remove_tree(aside) ?? () }
+                return .Ok(move v)
+            },
+            .Err(e) => e,
+        },
+        .Err(e) => e,
+    }
+    std.sys.Fs.remove_tree(final_vdir) ?? ()
+    if old_aside is .Some(aside) { std.sys.Fs.rename(aside, final_vdir) ?? () }
+    .Err(result)
 }
 
-priv fn mcli_read_leases(data_dir: str, runtime: str) -> Vec<McliLeaseRecord> needs { std.sys.Fs } {
-    let out: Vec<McliLeaseRecord> = []
-    if !mcli_valid_segment(runtime) { return out }
-    let .Ok(bytes) = mcli_read_file_bytes(mcli_leases_path(data_dir, runtime)) else { return out }
+priv fn mcli_read_leases(data_dir: str, runtime: str) -> Result<Vec<McliLeaseRecord>, (str, str)> needs { std.sys.Fs } {
+    if !mcli_valid_segment(runtime) { return .Err(("invalid_args", "invalid runtime")) }
+    let path = mcli_leases_path(data_dir, runtime)
+    if (try std.sys.Fs.lstat(path)) is .Err(std.sys.IoError { kind: .NotFound, .. }) { return .Ok([]) }
+    let bytes = mcli_read_file_bytes(path)?
+    let invalid = ("corrupt_cache", "cannot read managed CLI leases")
     let cur = std.json.Cursor.new(bytes.view_of())
-    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
-    let .Some(doc) = doc_opt else { return out }
-    let .Some(arr) = acp_json_opt_field(doc, "leases") else { return out }
-    let iter = arr
-    loop {
-        let .Some(el) = acp_json_next_elem(mut iter) else { break }
-        if acp_json_opt_str(el, "leaseId") is .Some(lid)
-            && acp_json_opt_str(el, "sessionId") is .Some(sid)
-            && acp_json_opt_str(el, "version") is .Some(ver)
-            && acp_json_opt_str(el, "binaryPath") is .Some(bp)
-        {
+    let out: Vec<McliLeaseRecord> = []
+    try {
+        let .Some(doc) = cur.next_doc()? else { return .Err(invalid) }
+        let .Some(arr) = acp_json_opt_field(doc, "leases") else { return .Err(invalid) }
+        while arr.next_elem()? is .Some(el) {
+            let .Some(lid) = acp_json_opt_str(el, "leaseId") else { return .Err(invalid) }
+            let .Some(sid) = acp_json_opt_str(el, "sessionId") else { return .Err(invalid) }
+            let .Some(ver) = acp_json_opt_str(el, "version") else { return .Err(invalid) }
+            let .Some(bp) = acp_json_opt_str(el, "binaryPath") else { return .Err(invalid) }
+            if !mcli_valid_segment(ver) { return .Err(invalid) }
             out.push(McliLeaseRecord {
                 lease_id: lid,
                 session_id: sid,
@@ -1041,9 +1058,10 @@ priv fn mcli_read_leases(data_dir: str, runtime: str) -> Vec<McliLeaseRecord> ne
                 acquired_at: acp_json_opt_i64(el, "acquiredAt") ?? 0i64,
             })
         }
-        continue
+    } catch {
+        std.json.Bad { .. } => return .Err(invalid),
     }
-    out
+    .Ok(out)
 }
 
 priv fn mcli_write_leases(
@@ -1094,13 +1112,21 @@ pub fn mcli_lease_acquire(
         },
     }
     let verified = mcli_verify_managed_version(data_dir, runtime, version, .None)?
-    let leases = mcli_read_leases(data_dir, runtime)
+    mcli_record_lease(data_dir, runtime, session_id, (verified.version, verified.binary_path), now_ms)
+}
+
+// The Host already checked this binary's digest when selecting its launch command.
+priv fn mcli_record_lease(
+    data_dir: str, runtime: str, session_id: str, install: (str, str), now_ms: i64,
+) -> Result<McliLeaseRecord, (str, str)> needs { std.sys.Fs, std.sys.Random } {
+    let leases = mcli_read_leases(data_dir, runtime)?
+    let (version, path) = install
     let lid = "lease-${mcli_nonce(now_ms)}"
     let rec = McliLeaseRecord {
         lease_id: lid,
         session_id: session_id.trim(),
-        version: verified.version.clone(),
-        binary_path: verified.binary_path.clone(),
+        version: version.clone(),
+        binary_path: path.clone(),
         acquired_at: now_ms,
     }
     leases.push(McliLeaseRecord {
@@ -1120,7 +1146,7 @@ pub fn mcli_lease_release(
     runtime: str,
     lease_id: str,
 ) -> Result<(bool, u64), (str, str)> needs { std.sys.Fs } {
-    let leases = mcli_read_leases(data_dir, runtime)
+    let leases = mcli_read_leases(data_dir, runtime)?
     let next: Vec<McliLeaseRecord> = Vec.with_capacity(leases.len())
     let removed = false
     for i in 0..leases.len() {
@@ -1150,6 +1176,7 @@ pub fn mcli_gc_unreferenced(
     data_dir: str,
     runtime: str,
 ) -> Result<(Vec<str>, Vec<str>), (str, str)> needs { std.sys.Fs } {
+    mcli_ensure_runtime_dirs(data_dir, runtime)?
     let vroot = mcli_versions_dir(data_dir, runtime)
     let entries = match try std.sys.Fs.list(vroot) {
         .Ok(e) => e,
@@ -1157,13 +1184,12 @@ pub fn mcli_gc_unreferenced(
         .Err(err) => return .Err(("io_error", "failed to list managed versions: ${err.kind.message()}")),
     }
     let keep: Vec<str> = []
-    if mcli_read_active(data_dir, runtime) is .Some(a) {
-        keep.push(a.current_version.clone())
-        if a.last_known_good_version is .Some(lkg) {
-            keep.push(lkg.clone())
-        }
+    let .Some(active) = mcli_read_active(data_dir, runtime) else {
+        return .Err(("not_installed", "cannot determine active CLI version"))
     }
-    let leases = mcli_read_leases(data_dir, runtime)
+    keep.push(active.current_version.clone())
+    if active.last_known_good_version is .Some(lkg) { keep.push(lkg.clone()) }
+    let leases = mcli_read_leases(data_dir, runtime)?
     for i in 0..leases.len() {
         if !mcli_vec_contains(keep, leases[i].version) {
             keep.push(leases[i].version.clone())
@@ -1178,10 +1204,12 @@ pub fn mcli_gc_unreferenced(
             retained.push(name.clone())
         } else {
             let full = std.path.join(vroot, name)
-            if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .Dir {
-                if (try std.sys.Fs.remove_tree(full)) is .Ok(_) {
-                    removed.push(name.clone())
-                }
+            if mcli_verify_managed_version(data_dir, runtime, name, .None) is .Ok(_)
+                && (try std.sys.Fs.remove_tree(full)) is .Ok(_)
+            {
+                removed.push(name.clone())
+            } else {
+                retained.push(name.clone())
             }
         }
     }
@@ -1978,7 +2006,8 @@ priv fn mcli_load_job_by_key(db: SqliteDb, flight_key: str) -> Option<McliJobSta
 
 priv fn mcli_load_job_by_id(db: SqliteDb, job_id: str) -> Option<McliJobState> needs { SqliteFfi } fails { ServerError } {
     let .Some(idx_row) = host_db_get_setting(db, mcli_job_index_key(job_id))? else { return .None }
-    mcli_load_job_by_key(db, idx_row.value.trim())?
+    let .Some(job) = mcli_load_job_by_key(db, idx_row.value.trim())? else { return .None }
+    if job.job_id == job_id { .Some(move job) } else { .None }
 }
 
 priv fn mcli_load_latest_job_for_runtime(

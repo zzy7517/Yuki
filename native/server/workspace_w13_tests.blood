@@ -258,6 +258,10 @@ test "W13-09 remote machine workspace descriptors validate SSH identity and neve
              INSERT INTO ssh_host(id,machine_id,host,source,last_test_ok,created_at,updated_at) VALUES
                ('sh-ok','m-ok','devbox.internal','manual',1,1,1),
                ('sh-off','m-off','off.internal','manual',0,1,1);
+             INSERT INTO ssh_connection(host_id,status,stage,attempts,at,kept) VALUES
+               ('sh-ok','connected',NULL,1,1,0);
+             INSERT INTO setting(key,value,updated_at) VALUES
+               ('ssh.gen.sh-ok','1',1);
              INSERT INTO project(id,machine_id,name,created_at,updated_at) VALUES
                ('p-ok','m-ok','RemoteProj',1,1),
                ('p-off','m-off','OffProj',1,1);

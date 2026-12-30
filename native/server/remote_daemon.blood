@@ -139,115 +139,56 @@ pub fn remote_supports_query_dispatch(caps: Vec<str>) -> bool {
         || remote_has_capability(caps, "session.queryDispatchV1")
 }
 
-/// Parses a remote `session.queryDispatch` passthrough response with fail-closed semantics:
-/// - If the remote's `hello.capabilities` lacks `session.queryDispatch` / `session.queryDispatchV1`, ALWAYS returns `Unknown`.
-/// - If the RPC failed (e.g. `-32601` method not found, transport drop, bad JSON), ALWAYS returns `Unknown`.
-/// - Only accepts `NotAccepted` when BOTH `sealed == true` AND `verified == true`.
+priv fn remote_dispatch_unknown(reason: str) -> RemoteDispatchQueryResult {
+    RemoteDispatchQueryResult {
+        status: .Unknown, reason: reason.clone(), session_id: .None, host_id: .None,
+        first_seq: .None, last_seq: .None, sealed: false, verified: false,
+    }
+}
+
+/// Only a verified answer for this exact dispatch and run can authorize recovery.
 pub fn remote_parse_query_dispatch_response(
     caps: Vec<str>,
     rpc_ok: bool,
     result_json: str,
     err_code: Option<i64>,
+    dispatch_key: str,
+    run_token: str,
 ) -> RemoteDispatchQueryResult {
     if !remote_supports_query_dispatch(caps) {
-        return RemoteDispatchQueryResult {
-            status: .Unknown,
-            reason: "remote_lacks_query_dispatch_capability",
-            session_id: .None,
-            host_id: .None,
-            first_seq: .None,
-            last_seq: .None,
-            sealed: false,
-            verified: false,
-        }
+        return remote_dispatch_unknown("remote_lacks_query_dispatch_capability")
     }
     if !rpc_ok {
-        let why = match err_code {
+        return remote_dispatch_unknown(match err_code {
             .Some(c) => "remote_rpc_error_$c",
             .None => "remote_rpc_failed",
-        }
-        return RemoteDispatchQueryResult {
-            status: .Unknown,
-            reason: why,
-            session_id: .None,
-            host_id: .None,
-            first_seq: .None,
-            last_seq: .None,
-            sealed: false,
-            verified: false,
-        }
+        })
     }
     let buf = std.bytes.Bytes.with_capacity(result_json.len())
     buf.push_str(result_json)
     let cur = std.json.Cursor.new(buf.view_of())
     let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
-    let .Some(doc) = doc_opt else {
-        return RemoteDispatchQueryResult {
-            status: .Unknown,
-            reason: "malformed_query_dispatch_response",
-            session_id: .None,
-            host_id: .None,
-            first_seq: .None,
-            last_seq: .None,
-            sealed: false,
-            verified: false,
-        }
+    let .Some(doc) = doc_opt else { return remote_dispatch_unknown("malformed_query_dispatch_response") }
+    if dispatch_key.is_empty() || run_token.is_empty()
+        || acp_json_opt_str(doc, "dispatchKey") != .Some(dispatch_key.clone())
+        || acp_json_opt_str(doc, "runToken") != .Some(run_token.clone()) {
+        return remote_dispatch_unknown("dispatch_identity_mismatch")
     }
-    let status_raw = acp_json_opt_str(doc, "status") ?? ""
     let reason = acp_json_opt_str(doc, "reason") ?? ""
-    let session_id = acp_json_opt_str(doc, "sessionId")
-    let host_id = acp_json_opt_str(doc, "hostId")
-    let first_seq = acp_json_opt_i64(doc, "firstSeq")
-    let last_seq = acp_json_opt_i64(doc, "lastSeq")
+    if !acp_json_bool_or(doc, "verified", false) {
+        return remote_dispatch_unknown(if reason.is_empty() { "unverified_or_unknown_status" } else { reason })
+    }
     let sealed = acp_json_bool_or(doc, "sealed", false)
-    let verified = acp_json_bool_or(doc, "verified", false)
-    if status_raw == "not_accepted" && sealed && verified {
-        return RemoteDispatchQueryResult {
-            status: .NotAccepted,
-            reason,
-            session_id,
-            host_id,
-            first_seq,
-            last_seq,
-            sealed: true,
-            verified: true,
-        }
-    }
-    if status_raw == "running" && verified {
-        if session_id is .Some(sid) && !sid.is_empty() {
-            return RemoteDispatchQueryResult {
-                status: .Running,
-                reason,
-                session_id: .Some(sid.clone()),
-                host_id,
-                first_seq,
-                last_seq,
-                sealed,
-                verified: true,
-            }
-        }
-    }
-    if status_raw == "finished" && verified {
-        return RemoteDispatchQueryResult {
-            status: .Finished,
-            reason,
-            session_id,
-            host_id,
-            first_seq,
-            last_seq,
-            sealed,
-            verified: true,
-        }
+    let status = match dispatch_query_result_from_json(doc) {
+        .NotAccepted { sealed_token } if sealed && sealed_token == run_token => RemoteDispatchQueryStatus.NotAccepted,
+        .Running { .. } => RemoteDispatchQueryStatus.Running,
+        .Finished { .. } => RemoteDispatchQueryStatus.Finished,
+        _ => return remote_dispatch_unknown("unverified_or_unknown_status"),
     }
     RemoteDispatchQueryResult {
-        status: .Unknown,
-        reason: if reason.is_empty() { "unverified_or_unknown_status" } else { reason },
-        session_id,
-        host_id,
-        first_seq,
-        last_seq,
-        sealed: false,
-        verified: false,
+        status, reason, session_id: acp_json_opt_str(doc, "sessionId"), host_id: acp_json_opt_str(doc, "hostId"),
+        first_seq: acp_json_opt_i64(doc, "firstSeq"), last_seq: acp_json_opt_i64(doc, "lastSeq"),
+        sealed, verified: true,
     }
 }
 
@@ -371,7 +312,7 @@ priv fn remote_record_dispatch(mut remote: RemoteDaemonExt, inp: RemoteDispatchI
                 remote.dispatches[i].input_delivered = true
                 remote.dispatches[i].delivery_uncertain = false
                 remote.dispatches[i].is_active_turn = inp.is_active_turn
-            } else if inp.delivery_uncertain {
+            } else if inp.delivery_uncertain && !remote.dispatches[i].input_delivered {
                 remote.dispatches[i].delivery_uncertain = true
             }
             return
@@ -493,7 +434,7 @@ priv fn remote_handle_query_dispatch(
 
     if found_idx is .Some(idx) {
         let rec = remote.dispatches[idx]
-        if !rec.host_owner.is_empty() && rec.host_owner != req_host_owner {
+        if rec.host_owner.is_empty() || rec.host_owner != req_host_owner {
             remote_send_result(
                 mut state,
                 mut client,
@@ -639,76 +580,16 @@ priv fn remote_handle_query_dispatch(
         return
     }
 
-    // No dispatch record found for (dispatchKey, runToken).
-    // First check if a matching dispatchKey exists under a DIFFERENT runToken or owner (cannot assume NotAccepted!).
-    for i in 0..remote.dispatches.len() {
-        let r = remote.dispatches[i]
-        if r.dispatch_key == dispatch_key && r.input_delivered {
-            if !r.host_owner.is_empty() && r.host_owner != req_host_owner {
-                remote_send_result(
-                    mut state,
-                    mut client,
-                    req_id,
-                    remote_encode_query_dispatch_unknown(dispatch_key, run_token, "ownership_mismatch"),
-                )
-                return
-            }
-            remote_send_result(
-                mut state,
-                mut client,
-                req_id,
-                remote_encode_query_dispatch_unknown(dispatch_key, run_token, "different_run_token_delivered"),
-            )
-            return
-        }
+    // The in-memory history is bounded and does not survive daemon restarts.
+    // Sealing stops a late request here, but cannot prove it never ran elsewhere.
+    let reason = if req_host_owner.trim().is_empty() {
+        "missing_host_owner"
+    } else {
+        remote.sealed_tokens.insert(run_token.clone(), now_ms)
+        "dispatch_record_missing"
     }
+    remote_send_result(mut state, mut client, req_id, remote_encode_query_dispatch_unknown(dispatch_key, run_token, reason))
 
-    // Check if an untracked session exists for the requested sessionId or hostId.
-    let untracked_found = false
-    if !req_session_id.is_empty() && state.sessions.get_view(req_session_id).is_some() {
-        untracked_found = true
-    }
-    if !untracked_found && !req_host_id.is_empty() {
-        state.sessions.for_each { _, s =>
-            if s.host_id == req_host_id {
-                untracked_found = true
-            }
-        }
-    }
-    if untracked_found {
-        remote_send_result(
-            mut state,
-            mut client,
-            req_id,
-            remote_encode_query_dispatch_unknown(dispatch_key, run_token, "untracked_session_present"),
-        )
-        return
-    }
-
-    // Ownership MUST be asserted (`hostOwner` non-empty) before returning `NotAccepted` + sealing!
-    if req_host_owner.trim().is_empty() {
-        remote_send_result(
-            mut state,
-            mut client,
-            req_id,
-            remote_encode_query_dispatch_unknown(dispatch_key, run_token, "missing_host_owner"),
-        )
-        return
-    }
-
-    // Verified absent on this authoritative daemon: seal `runToken` directly so late replays
-    // carrying `runToken` (with any or no `dispatchKey`) cannot execute!
-    remote.sealed_tokens.insert(run_token.clone(), now_ms)
-    let w = std.json.Writer.with_capacity(224)
-    w.begin_object()
-    w.field_str("status", "not_accepted")
-    w.field_str("sealedToken", run_token)
-    w.field_str("dispatchKey", dispatch_key)
-    w.field_str("runToken", run_token)
-    w.field_bool("sealed", true)
-    w.field_bool("verified", true)
-    w.end_object()
-    remote_send_result(mut state, mut client, req_id, w.finish())
 }
 
 priv fn remote_step_of_io(err: std.sys.IoError) -> RemoteIoStep {

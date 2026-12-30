@@ -505,17 +505,6 @@ priv fn rp_machine_exists(db: SqliteDb, machine_id: str) -> bool needs { SqliteF
     stmt.step()? is .Row
 }
 
-/// Resolves the primary machine's persisted `machine.id` (e.g. a Node-created UUID with `kind = 'primary'`),
-/// falling back to `"primary"` when no primary machine row has been seeded yet (D-05).
-priv fn rp_primary_machine_id(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare("SELECT id FROM machine WHERE kind = 'primary' ORDER BY created_at ASC, id ASC LIMIT 1;")?
-    defer stmt.finalize_quiet()
-    match stmt.step()? {
-        .Row => stmt.column_text(0)?,
-        .Done => "primary",
-    }
-}
-
 /// Returns `true` iff `machine_id` identifies the local primary machine (`machine.kind == 'primary'`,
 /// or literal `"primary"` when no `machine` row exists yet) (D-05).
 priv fn rp_is_primary_machine(db: SqliteDb, machine_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
@@ -631,7 +620,7 @@ priv fn rp_handle_create(
     }
     let machine_id = match rp_opt_nullable_str(doc, "machineId") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
-        .Ok(_) => match try rp_primary_machine_id(db) {
+        .Ok(_) => match try host_db_primary_machine_id(db) {
             .Ok(pid) => pid,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         },
@@ -1148,12 +1137,17 @@ priv fn rp_handle_delete(
 // ============================================================================
 
 priv fn rp_machine_arg(db: SqliteDb, doc: std.json.Cursor) -> Result<str, HostApiCallResult> needs { SqliteFfi } {
+    let primary = match try host_db_primary_machine_id(db) {
+        .Ok(pid) => pid,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
     match rp_opt_nullable_str(doc, "machineId") {
-        .Ok(.Some(.Some(m))) if !m.trim().is_empty() => .Ok(m.trim()),
-        .Ok(_) => match try rp_primary_machine_id(db) {
-            .Ok(pid) => .Ok(pid),
-            .Err(err) => .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
-        },
+        .Ok(.Some(.Some(m))) if !m.trim().is_empty() && m.trim() != "primary" && m.trim() != primary =>
+            .Err(.Err {
+                message: "Managed CLI operations must run on the target machine.",
+                problem_code: .Some("remote_runtime_unavailable"),
+            }),
+        .Ok(_) => .Ok(primary),
         .Err(m) => .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
     }
 }

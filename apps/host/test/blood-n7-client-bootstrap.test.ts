@@ -25,6 +25,7 @@ import {
   validateOperationResult,
   validateStateSnapshot,
 } from "../../../packages/client-contracts/test/runtime-schema-validator";
+import { mockLeaderEnv } from "./fixtures/blood-cli";
 import { openDatabase } from "../src/db";
 import {
   launchStandaloneBloodHost,
@@ -380,12 +381,9 @@ describe.skipIf(!hasBloodBin)(
       const repoDir = makeTempDir("yuki-w11b-boot-repo-");
       writeFileSync(join(repoDir, "README.md"), "# Bootstrap Repo\n", "utf8");
 
+      const leaderEnv = { ...process.env, ...mockLeaderEnv(dataDir) };
       const host1 = await launchStandaloneBloodHost({
-        acpCmd: process.execPath,
-        acpArgs: [
-          new URL("fixtures/mock-acp-agent.mjs", import.meta.url).pathname,
-          "--load-session",
-        ],
+        env: leaderEnv,
         dataDir,
         port: 0,
         bloodServerBin,
@@ -730,11 +728,7 @@ describe.skipIf(!hasBloodBin)(
       expect(exit1.code).toBe(0);
 
       const host2 = await launchStandaloneBloodHost({
-        acpCmd: process.execPath,
-        acpArgs: [
-          new URL("fixtures/mock-acp-agent.mjs", import.meta.url).pathname,
-          "--load-session",
-        ],
+        env: leaderEnv,
         dataDir,
         port: 0,
         bloodServerBin,

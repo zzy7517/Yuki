@@ -1062,6 +1062,19 @@ describe.skipIf(process.platform === "win32")(
           db.prepare("SELECT status FROM schedule WHERE id = ?").get(s1),
         ).toMatchObject({ status: "completed" });
 
+        // The first run creates the default agent. Its dispatch must carry that actual version.
+        expect(
+          db
+            .prepare(`
+          SELECT count(*) AS n FROM setting s JOIN agent a
+          ON a.id = json_extract(s.value, '$.configRef.agentId')
+          WHERE s.key LIKE 'execution.dispatch.%'
+            AND json_extract(s.value, '$.configRef.configVersion') = a.updated_at
+            AND json_extract(s.value, '$.configRef.role') = 'schedule'
+        `)
+            .get(),
+        ).toMatchObject({ n: 1 });
+
         // ADR-0013 offline remote machine guard
         db.prepare(
           "UPDATE schedule SET machine_id = 'ssh-offline' WHERE id = ?",

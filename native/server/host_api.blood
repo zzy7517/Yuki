@@ -51,6 +51,7 @@ priv struct HostLiveSession {
     last_commit_ack_json: Option<str>
     engine: SessionEngine
     client: AcpClient
+    cli_lease_id: Option<str>
     active_turn_id: Option<str>
     active_user_text: str
     active_assistant_text: std.bytes.Bytes
@@ -271,6 +272,15 @@ pub fn host_api_project_sessions(
     .Ok(move idle)
 }
 
+priv fn api_reap_session(
+    move sess: HostLiveSession, mut registry: DriverRegistry, data_dir: str, reason: str, grace_ms: u64,
+) -> DriverCancelReceipt needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let HostLiveSession { client, provider, cli_lease_id, .. } = move sess
+    let (receipt, _) = client.cancel_and_reap(mut registry, reason, grace_ms)
+    if cli_lease_id is .Some(id) { let _ = mcli_lease_release(data_dir, provider, id) }
+    receipt
+}
+
 pub fn host_api_reap_sessions_for_agent(
     mut rt: HostRuntimeState,
     agent_id: str,
@@ -280,10 +290,7 @@ pub fn host_api_reap_sessions_for_agent(
     let prev = std.mem.replace(mut rt.sessions, [])
     for sess in move prev {
         if sess.agent_id == agent_id && sess.pending_commit.is_none() {
-            let sid = sess.session_id.clone()
-            let HostLiveSession { client, .. } = move sess
-            let _ = client.cancel_and_reap(mut rt.driver_registry, reason, 200u64)
-            let _ = rt.driver_registry.release(sid)
+            let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, reason, 200u64)
             reaped += 1
         } else {
             rt.sessions.push(move sess)
@@ -305,11 +312,8 @@ pub fn host_api_reap_sessions_for_task(
             .None => false,
         }
         if matches {
-            let sid = sess.session_id.clone()
             let _ = sess.engine.cancel_active_turn()
-            let HostLiveSession { client, .. } = move sess
-            let _ = client.cancel_and_reap(mut rt.driver_registry, reason, 250u64)
-            let _ = rt.driver_registry.release(sid)
+            let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, reason, 250u64)
             reaped += 1
         } else {
             rt.sessions.push(move sess)
@@ -347,10 +351,7 @@ priv fn host_reap_conversation_turn(
             .None => false,
         }
         if matches {
-            let sid = sess.session_id.clone()
-            let HostLiveSession { client, .. } = move sess
-            let _ = client.cancel_and_reap(mut rt.driver_registry, reason, 200u64)
-            let _ = rt.driver_registry.release(sid)
+            let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, reason, 200u64)
             reaped += 1
         } else {
             rt.sessions.push(move sess)
@@ -381,9 +382,7 @@ pub fn host_api_cancel_session_live(
     let reply: Option<str> = match sess.active_turn_id { .Some(id) => .Some(id.clone()), _ => .None }
     let cancel_dk: Option<str> = match sess.active_dispatch_key { .Some(k) => .Some(k.clone()), .None => .None }
     let cancel_fence: Option<ExecutionFence> = match sess.active_fence { .Some(f) => .Some(f.clone_fence()), .None => .None }
-    let HostLiveSession { client, .. } = move sess
-    let (receipt, _evs) = client.cancel_and_reap(mut rt.driver_registry, reason, 250u64)
-    let _ = rt.driver_registry.release(session_id)
+    let receipt = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, reason, 250u64)
     if cancel_dk is .Some(dk) {
         if (try host_db_dispatch_mark_failed(db, dk, cancel_fence, now_ms)) is .Err(err) {
             return .SettlementFailed { message: err.format() }
@@ -461,9 +460,7 @@ pub fn host_api_prepare_delete_session_live(
         rt_put_session(mut rt, move sess)
         return .Busy
     }
-    let HostLiveSession { client, .. } = move sess
-    let _ = client.cancel_and_reap(mut rt.driver_registry, "session_deleted", 200u64)
-    let _ = rt.driver_registry.release(session_id)
+    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "session_deleted", 200u64)
     .Ready
 }
 
@@ -537,62 +534,84 @@ priv fn api_open_live_session(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     row: HostSessionRow,
-    program: str,
-    args: Vec<str>,
-    extra_env: Vec<str>,
-    cwd: str,
     purpose: SessionPurpose,
     task_run_id: Option<str>,
     schedule_id: Option<str>,
     schedule_run_id: Option<str>,
     now_ms: i64,
-) -> HostLiveSession needs { std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostLiveSession needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     if row.last_seq > 0 && row.native_id.is_none() {
         fail ServerError.InvalidArg { detail: "cannot resume session without native id" }
     }
-    let env: Vec<str> = []
-    let isolated = false
+    let profile_id: Option<str> = .None
+    let effort: Option<str> = .None
+    let instructions: Option<str> = .None
+    let managed: Option<(str, str)> = .None
+    let primary = host_db_primary_machine_id(db)?
     if host_db_get_agent(db, row.agent_id)? is .Some(agent) {
+        effort = agent.thinking_level.clone()
+        if !agent.instructions.is_empty() { instructions = .Some(agent.instructions.clone()) }
         if agent.profile_id is .Some(id) {
-            if domain_runtime_profiles_require_for(db, id, "primary", row.runtime)? is .Err(_) {
+            if domain_runtime_profiles_require_for(db, id, primary, row.runtime)? is .Err(_) {
                 fail ServerError.InvalidArg { detail: "account profile unavailable for this runtime" }
             }
-            let .Some(profile_env) = rp_adapter_env(rt.subs.data_dir, row.runtime, id) else {
-                fail ServerError.InvalidArg { detail: "isolated adapter environment unavailable" }
+            profile_id = .Some(id.clone())
+        }
+    }
+    let leader = if row.conversation_id is .Some(cid) && domain_conv_get_global_leader(db)? is .Some((global_id, _)) {
+        cid == global_id
+    } else { false }
+    let (open_req, program, args) = if !leader && rt.default_acp_cmd is .Some(program) {
+        let env = match profile_id {
+            .Some(id) => {
+                let .Some(pairs) = rp_adapter_env(rt.subs.data_dir, row.runtime, id) else {
+                    fail ServerError.InvalidArg { detail: "isolated adapter environment unavailable" }
+                }
+                pairs
+            },
+            .None => rt.child_env.clone(),
+        }
+        let req = DriverOpenRequest {
+            host_id: row.id.clone(), runtime_id: row.runtime.clone(), cwd: row.cwd.clone(),
+            additional_directories: [], model: row.model.clone(), effort: .None, open_options: "",
+            resume_native_id: row.native_id.clone(), append_system_prompt: .None,
+            user_questions: true, goals: false, end_turn_processes_on_abort: true,
+            has_profile_env: profile_id.is_some(), has_injected_env: false, has_given_env: false,
+            restricted: false, env_pairs: env,
+        }
+        (req, program.clone(), rt.default_acp_args.clone())
+    } else {
+        let request = adapter_launch_request(row.runtime, "primary", profile_id, rt.subs.data_dir, row.id, row.cwd)
+        request.model = row.model.clone()
+        request.effort = effort
+        request.system_prompt = instructions
+        request.resume_native_id = row.native_id.clone()
+        request.launch_kind = if row.native_id.is_some() { .Reconnect } else if schedule_id.is_some() {
+            .Schedule
+        } else if task_run_id.is_some() { .Task } else { .Chat }
+        if leader { request.role = .RestrictedLeader }
+        let cfg = mcli_load_config(db, primary, row.runtime)?
+        if mcli_is_managed_vendor_runtime(row.runtime) || cfg.explicit_cli_path.is_some() || cfg.custom_acp_command.is_some() {
+            let resolved = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, now_ms)
+            let .Some(bin) = resolved.binary_path else {
+                let reason = resolved.detail ?? "runtime unavailable"
+                fail ServerError.InvalidArg { detail: "$reason. Next step: install or configure '${row.runtime}' in Settings." }
             }
-            env = profile_env
-            isolated = true
+            if resolved.source == "custom_acp" {
+                request.explicit_command = .Some(bin)
+                request.explicit_args = resolved.args
+            } else {
+                if resolved.source == "managed" && resolved.version is .Some(v) { managed = .Some((v, bin.clone())) }
+                request.vendor_cli_path = .Some(bin)
+            }
         }
-    }
-    if !isolated {
-        if extra_env.len() > 0 {
-            for pair in extra_env { env.push(pair.clone()) }
-        } else {
-            for pair in rt.child_env { env.push(pair.clone()) }
+        let launch = match adapter_build_launch_config(move request) {
+            .Ok(c) => c,
+            .Err(e) => fail ServerError.InvalidArg { detail: "${e.message()}. Next step: install or configure '${row.runtime}' in Settings." },
         }
+        (launch.to_driver_open_request(row.id), launch.executable, launch.argv)
     }
-    let open_req = DriverOpenRequest {
-        host_id: row.id.clone(),
-        runtime_id: row.runtime.clone(),
-        cwd: cwd.clone(),
-        additional_directories: [],
-        model: match row.model {
-            .Some(m) => .Some(m.clone()),
-            .None => .None,
-        },
-        effort: .None,
-        open_options: "",
-        resume_native_id: match row.native_id { .Some(id) => .Some(id.clone()), .None => .None },
-        append_system_prompt: .None,
-        user_questions: true,
-        goals: false,
-        end_turn_processes_on_abort: true,
-        has_profile_env: isolated,
-        has_injected_env: false,
-        has_given_env: false,
-        restricted: false,
-        env_pairs: env,
-    }
+    let restricted = open_req.restricted
     let (client, _init_events) = AcpClient.spawn(mut rt.driver_registry, open_req, program, args, 10_000u64)?
     let native_id = client.machine.native_id.clone()
     if (try host_db_update_session_native_id(db, row.id, native_id, now_ms)) is .Err(err) {
@@ -600,6 +619,15 @@ priv fn api_open_live_session(
         fail err
     }
 
+    let cli_lease_id: Option<str> = if managed is .Some(install) {
+        match mcli_record_lease(rt.subs.data_dir, row.runtime, row.id, install, now_ms) {
+            .Ok(lease) => .Some(lease.lease_id),
+            .Err((_, reason)) => {
+                let _ = client.cancel_and_reap(mut rt.driver_registry, "cli_lease_failed", 100u64)
+                fail ServerError.InvalidArg { detail: reason }
+            },
+        }
+    } else { .None }
     let (base_in, base_out) = api_parse_charged_root(row.charged_usage)
     let baseline: Option<SessionChargedBaseline> = if base_in > 0 || base_out > 0 {
         .Some(SessionChargedBaseline {
@@ -644,7 +672,7 @@ priv fn api_open_live_session(
             instance_id: rt.next_id,
         },
         purpose,
-        restricted: false,
+        restricted,
         capabilities: caps,
         model: model_name.clone(),
         scope: if purpose == .Task { .Task } else { .Solo },
@@ -690,6 +718,7 @@ priv fn api_open_live_session(
         last_commit_ack_json: .None,
         engine,
         client,
+        cli_lease_id,
         active_turn_id: .None,
         active_user_text: "",
         active_assistant_text: std.bytes.Bytes.new(),
@@ -742,7 +771,11 @@ pub fn host_api_reconcile_delivered_dispatches(
                     buf.push_str(raw)
                     let cur = std.json.Cursor.new(buf.view_of())
                     match try cur.next_doc() {
-                        .Ok(.Some(doc)) => dispatch_query_result_from_json(doc),
+                        .Ok(.Some(doc)) => match dispatch_query_result_from_json(doc) {
+                            .NotAccepted { sealed_token } if sealed_token != rec.run_token =>
+                                .Unknown { reason: "dispatch token mismatch" },
+                            result => move result,
+                        },
                         _ => .Unknown { reason: "malformed queryDispatch response" },
                     }
                 },
@@ -1174,10 +1207,7 @@ pub fn host_api_poll_live_sessions(
                 api_process_driver_events(db, mut sess, inc_fence, rt.writer_epoch, move evs, now_ms, mut out)
             }
             if (sess.client.exited || ((sess.schedule_id.is_some() || sess.task_id.is_some()) && sess.active_turn_id.is_none())) && sess.pending_commit.is_none() {
-                let sid = sess.session_id.clone()
-                let HostLiveSession { client, .. } = move sess
-                let _ = client.cancel_and_reap(mut rt.driver_registry, "exited", 10u64)
-                let _ = rt.driver_registry.release(sid)
+                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "exited", 10u64)
             } else {
                 rt.sessions.push(move sess)
             }
@@ -1204,8 +1234,7 @@ pub fn host_api_shutdown_all(
                 }
             }
         }
-        let HostLiveSession { client, .. } = move sess
-        let _ = client.cancel_and_reap(mut driver_registry, "host_shutdown", 200u64)
+        let _ = api_reap_session(move sess, mut driver_registry, subs.data_dir, "host_shutdown", 200u64)
     }
     host_subsystems_shutdown_all(move subs)
     failure
@@ -1255,13 +1284,12 @@ priv fn api_start_acp_turn(
     schedule_id: Option<str>,
     schedule_run_id: Option<str>,
     now_ms: i64,
-) -> HostApiCallResult needs { std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } {
     let sid = session_row.id.clone()
     let live_opt: Option<HostLiveSession> = match move rt_take_session(mut rt, sid) {
         .Some(existing) => {
             if existing.client.exited {
-                let HostLiveSession { client, .. } = move existing
-                let _ = client.cancel_and_reap(mut rt.driver_registry, "reopen", 10u64)
+                let _ = api_reap_session(move existing, mut rt.driver_registry, rt.subs.data_dir, "reopen", 10u64)
                 .None
             } else {
                 .Some(move existing)
@@ -1285,42 +1313,7 @@ priv fn api_start_acp_turn(
             move existing
         },
         .None => {
-            let (cmd, args, extra_env): (str, Vec<str>, Vec<str>) = match rt.default_acp_cmd {
-                .Some(program) => {
-                    let a: Vec<str> = []
-                    for arg in rt.default_acp_args { a.push(arg.clone()) }
-                    (program.clone(), a, [])
-                },
-                .None => {
-                    let prof_opt: Option<str> = match try host_db_get_agent(db, session_row.agent_id) {
-                        .Ok(.Some(ag)) => ag.profile_id,
-                        _ => .None,
-                    }
-                    match adapter_resolve_host_launch(AdapterHostLaunchInput {
-                        runtime: session_row.runtime.clone(),
-                        machine_id: "primary",
-                        session_id: session_row.id.clone(),
-                        data_dir: rt.subs.data_dir.clone(),
-                        profile_id: prof_opt,
-                        cwd: session_row.cwd.clone(),
-                        model: match session_row.model { .Some(m) => .Some(m.clone()), .None => .None },
-                        resume_native_id: match session_row.native_id { .Some(r) => .Some(r.clone()), .None => .None },
-                    }) {
-                        .Ok(cfg) => (cfg.executable, cfg.argv, cfg.env_pairs),
-                        .Err(err) => {
-                            let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
-                                .Ok(_) => "",
-                                .Err(e) => " (ledger: ${e.format()})",
-                            }
-                            return .Err {
-                                message: "${err.message()}. Next step: install or configure '${session_row.runtime}' in Settings, or pass --acp-cmd.$note",
-                                problem_code: .Some(err.code()),
-                            }
-                        },
-                    }
-                },
-            }
-            match try api_open_live_session(db, mut rt, session_row, cmd, args, extra_env, session_row.cwd, purpose, task_run_id, schedule_id, schedule_run_id, now_ms) {
+            match try api_open_live_session(db, mut rt, session_row, purpose, task_run_id, schedule_id, schedule_run_id, now_ms) {
                 .Ok(s) => move s,
                 .Err(err) => {
                     let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
@@ -1423,7 +1416,7 @@ priv fn api_dispatch_acp_turn(
     schedule_id: Option<str>,
     schedule_run_id: Option<str>,
     now_ms: i64,
-) -> HostApiCallResult needs { std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     let target = execution_resolve_target(db, config_ref.machine_id, .None, rt.writer_epoch)?
     if target.reject_code() is .Some(code) {
         return .Err {
@@ -1475,12 +1468,10 @@ priv fn api_dispatch_acp_turn(
             live_config_version = if live_agent.updated_at > 0i64 { live_agent.updated_at.to_u64() } else { 1u64 }
         },
         .Ok(.None) => {
-            if config_ref.agent_id != "agent-blood-default" {
-                stager.abort_scope(db, "agent deleted before dispatch claim")
-                return .Err {
-                    message: "agent '${config_ref.agent_id}' no longer exists before dispatch claim",
-                    problem_code: .Some("agent_deleted"),
-                }
+            stager.abort_scope(db, "agent deleted before dispatch claim")
+            return .Err {
+                message: "agent '${config_ref.agent_id}' no longer exists before dispatch claim",
+                problem_code: .Some("agent_deleted"),
             }
         },
         .Err(err) => {
@@ -1606,7 +1597,7 @@ priv fn api_dispatch_acp_turn(
 // Both kinds of schedule have already claimed a run before opening an ACP process.
 priv fn api_run_schedule(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, run_id: str, at: i64,
-) -> HostApiCallResult needs { std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     let .Some(row) = host_db_get_schedule(db, id)? else {
         fail ServerError.InvalidArg { detail: "schedule no longer exists" }
     }
@@ -1628,37 +1619,33 @@ priv fn api_run_schedule(
     }
     let runtime = row.runtime_id ?? match agent { .Some(a) => a.runtime.clone(), _ => "acp" }
     let model = row.model ?? "acp-default"
-    let profile_id: Option<str> = match agent {
-        .Some(a) => match a.profile_id { .Some(p) => .Some(p.clone()), .None => .None },
-        .None => .None,
-    }
-    let config_version: u64 = match agent {
-        .Some(a) if a.updated_at > 0 => a.updated_at.to_u64(),
-        _ => 1u64,
-    }
     let sid = "sess-$run_id"
     let run_ref = RunRef {
         session_id: sid.clone(),
         source: .Schedule { schedule_run_id: run_id.clone() },
         turn_id: run_id.clone(),
     }
-    let config_ref = RuntimeConfigRef {
-        machine_id: row.machine_id.clone(),
-        agent_id: agent_id.clone(),
-        runtime_id: runtime.clone(),
-        profile_id,
-        model: model.clone(),
-        role: "schedule",
-        config_version,
-    }
-    let session = db.with_transaction() {
+    let (session, config_ref) = db.with_transaction() {
         let srow = host_db_ensure_session(db, HostEnsureSessionInput {
             session_id: sid.clone(), agent_id: .Some(agent_id.clone()), conversation_id: .None,
             project_id: .Some(row.project_id.clone()), task_id: .None, runtime: runtime.clone(), cwd: cwd.clone(),
             model: model.clone(), purpose: "chat", at,
         })?
-        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
-        srow
+        // The first unattended run creates its default agent along with the session.
+        let .Some(owner) = host_db_get_agent(db, agent_id)? else {
+            fail ServerError.InvalidArg { detail: "schedule agent no longer exists" }
+        }
+        let config = RuntimeConfigRef {
+            machine_id: row.machine_id.clone(),
+            agent_id: agent_id.clone(),
+            runtime_id: runtime.clone(),
+            profile_id: owner.profile_id,
+            model: model.clone(),
+            role: "schedule",
+            config_version: if owner.updated_at > 0 { owner.updated_at.to_u64() } else { 1u64 },
+        }
+        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config, rt.writer_epoch, at)?
+        (srow, config)
     }?
     api_dispatch_acp_turn(
         db,
@@ -1910,7 +1897,7 @@ pub fn host_api_tick_schedules(
 // withdrawn or stopped between the acknowledgement and the previous turn ending.
 priv fn api_run_reply(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, at: i64,
-) -> HostApiCallResult needs { std.sys.Env, SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
     if rt.cancelled_turns.contains(id) {
         let _ = rt.cancelled_turns.remove(id)
         let _ = host_db_dispatch_cancel_pending_by_turn_id(db, id, at)?
@@ -2011,7 +1998,7 @@ priv fn api_run_reply(
 
 priv fn api_run_task(
     db: SqliteDb, mut rt: HostRuntimeState, run: str, tid: str, at: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
     let gate = host_task_gate(db, tid)?
     if gate.code == TASK_GATE_WAITING { return .Ok { result_json: "{}", events: [] } }
     if gate.code == TASK_GATE_BROKEN { fail ServerError.InvalidArg { detail: "dependency cancelled" } }
@@ -2107,7 +2094,7 @@ priv fn api_start_error(
 
 pub fn host_api_dispatch_ready(
     db: SqliteDb, mut rt: HostRuntimeState, at: i64, scan_tasks: bool,
-) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) needs { std.sys.Net, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
     // Flush any cancel-before-claim tombstones into SQLite so cancelled Pending rows survive restarts.
     if !rt.cancelled_turns.is_empty() {
         let cancelled = std.mem.replace(mut rt.cancelled_turns, Set.new())

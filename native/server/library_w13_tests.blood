@@ -554,6 +554,9 @@ test "W13-10 Req 4: hand-edited .claude.json & .codex/config.toml preserved, fai
 
         let sym_parent = std.path.join(tmp.path(), "sym-parent")
         std.sys.Fs.symlink(outside, sym_parent)?
+        let outside_copy = std.path.join(outside, "s1")
+        std.sys.Fs.make_dir_all(outside_copy)?
+        std.sys.Fs.write(std.path.join(outside_copy, ".yuki-skill.json"), std.bytes.of_str("{\"id\":\"sk-1\"}"))?
         let place_sym_parent = lib_skill_place(
             db,
             LibSkillPlaceReq {
@@ -566,10 +569,11 @@ test "W13-10 Req 4: hand-edited .claude.json & .codex/config.toml preserved, fai
                 target_path: std.path.join(sym_parent, "s1"),
                 backup_dir: .Some(std.path.join(tmp.path(), "backups")),
                 strategy: .CopyFallback,
-                rewrite: false,
+                rewrite: true,
                 now_ms: 200i64,
             },
         )?
+        assert std.sys.Fs.exists(outside_copy)?
         assert place_sym_parent.standing is .Error { detail: "symlink_blocked" }
     }
 }

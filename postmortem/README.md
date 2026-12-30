@@ -261,3 +261,9 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 210  | 2026-12-30 | [刷新订阅额度后本机没有读数，在线 SSH 主机显示离线](210-subscription-quota-probe.md)                                                   | Wave 12 复核      |
 | 211  | 2026-12-30 | [创建任务后缺少工作目录和执行会话](211-blood-task-create-workspace.md)                                                                 | Wave 12 复核      |
 | 212  | 2026-12-30 | [聊天、任务重跑和手动计划提交后没有启动](212-host-turn-dispatch.md)                                                                    | Wave 12 复核      |
+| 213  | 2026-12-30 | [丢失派发记录后误判为可以重发](213-dispatch-history-loss.md)                                                                           | Wave 13 复核      |
+| 214  | 2026-12-30 | [未指定 Agent 的定时计划首次执行失败](214-first-scheduled-agent.md)                                                                    | Wave 13 复核      |
+| 215  | 2026-12-30 | [SSH 握手失败时覆盖了并发部署](215-ssh-concurrent-publish.md)                                                                          | Wave 13 复核      |
+| 216  | 2026-12-30 | [已安装的 Adapter 未用于真实会话](216-managed-adapter-launch.md)                                                                       | Wave 13 复核      |
+| 217  | 2026-12-30 | [资源同步可能覆盖手改配置或移走链接外文件](217-library-ownership-check.md)                                                             | Wave 13 复核      |
+| 218  | 2026-12-30 | [暂停索引后记忆仍归原项目](218-paused-memory-visibility.md)                                                                            | Wave 13 复核      |

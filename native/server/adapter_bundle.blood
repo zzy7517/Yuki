@@ -2705,6 +2705,7 @@ pub fn adapter_runtime_admin_check(
     runtime: str,
     machine_id: str,
     data_dir: str,
+    vendor_cli: Option<str>,
 ) -> (str, str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Some(entry) = adapter_catalog_lookup(runtime) else {
         return ("unknown", "unknown", false)
@@ -2713,7 +2714,6 @@ pub fn adapter_runtime_admin_check(
         return ("installed", "installed", false)
     }
     let inherited = ab_collect_safe_process_env()
-    let managed_cli = ab_resolve_managed_cli_path(data_dir, runtime)
     match entry.transport {
         .BundledLodyAdapter => {
             let latest = match entry.pinned_version {
@@ -2734,7 +2734,7 @@ pub fn adapter_runtime_admin_check(
                         runtime,
                         entry.primary_cmd,
                         entry.alt_cmd,
-                        managed_cli,
+                        vendor_cli,
                         inherited,
                     ).is_some()
                     if cli_ok {
@@ -2752,7 +2752,7 @@ pub fn adapter_runtime_admin_check(
                 runtime,
                 entry.primary_cmd,
                 entry.alt_cmd,
-                managed_cli,
+                vendor_cli,
                 inherited,
             ).is_some()
             let st = if found { "installed" } else { "missing" }
@@ -2764,7 +2764,7 @@ pub fn adapter_runtime_admin_check(
                 runtime,
                 entry.primary_cmd,
                 entry.alt_cmd,
-                managed_cli,
+                vendor_cli,
                 inherited,
             ).is_some()
             let st = if found { "installed" } else { "missing" }
@@ -2773,66 +2773,39 @@ pub fn adapter_runtime_admin_check(
     }
 }
 
-priv fn ab_resolve_managed_cli_path(data_dir: str, runtime: str) -> Option<str> needs { std.sys.Fs } {
-    let .Some(active) = mcli_read_active(data_dir, runtime) else {
-        return .None
-    }
-    match mcli_verify_managed_version(data_dir, runtime, active.current_version, .Some(active.sha256)) {
-        .Ok(verified) => .Some(verified.binary_path),
-        .Err(_) => .None,
-    }
-}
-
-/// Named input for `adapter_resolve_host_launch`.
-pub struct AdapterHostLaunchInput {
-    pub runtime: str
-    pub machine_id: str
-    pub session_id: str
-    pub data_dir: str
-    pub profile_id: Option<str>
-    pub cwd: str
-    pub model: Option<str>
-    pub resume_native_id: Option<str>
-}
-
-/// Resolves a live standalone host launch configuration via W13-01 managed CLI +
-/// W13-02 unified bundled adapter builder (used when `--acp-cmd` / `YUKI_ACP_COMMAND` is unset).
-pub fn adapter_resolve_host_launch(
-    inp: AdapterHostLaunchInput,
-) -> Result<AdapterLaunchConfig, AdapterError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let deployment = adapter_locate_deployment_from_env(inp.machine_id, inp.data_dir)
+pub fn adapter_launch_request(
+    runtime: str, machine_id: str, profile_id: Option<str>, data_dir: str, session_id: str, cwd: str,
+) -> AdapterLaunchRequest needs { std.sys.Env } {
+    let deployment = adapter_locate_deployment_from_env(machine_id, data_dir)
     let inherited = ab_collect_safe_process_env()
-    let managed_cli = ab_resolve_managed_cli_path(inp.data_dir, inp.runtime)
-    let safe_cwd = if ab_is_safe_abs_dir(inp.cwd) { inp.cwd.clone() } else if ab_is_safe_abs_dir(inp.data_dir) { inp.data_dir.clone() } else { "/tmp" }
-    let req = AdapterLaunchRequest {
-        machine_id: inp.machine_id.clone(),
+    AdapterLaunchRequest {
+        machine_id: machine_id.clone(),
         platform: server_platform(),
         arch: broker_arch_str(),
-        runtime_id: inp.runtime.clone(),
-        launch_kind: if inp.resume_native_id.is_some() { .Reconnect } else { .Chat },
+        runtime_id: runtime.clone(),
+        launch_kind: .Chat,
         role: .Standard,
-        session_id: inp.session_id.clone(),
-        data_dir: inp.data_dir.clone(),
-        profile_id: match inp.profile_id { .Some(p) => .Some(p.clone()), .None => .None },
+        session_id: session_id.clone(),
+        data_dir: data_dir.clone(),
+        profile_id: match profile_id { .Some(p) => .Some(p.clone()), .None => .None },
         profile_home_override: .None,
-        cwd: safe_cwd,
+        cwd: cwd.clone(),
         additional_dirs: [],
-        model: match inp.model { .Some(m) => .Some(m.clone()), .None => .None },
+        model: .None,
         effort: .None,
         system_prompt: .None,
         tools: [],
         explicit_command: .None,
         explicit_args: [],
-        vendor_cli_path: managed_cli,
+        vendor_cli_path: .None,
         blood_server_bin: .None,
-        resume_native_id: match inp.resume_native_id { .Some(r) => .Some(r.clone()), .None => .None },
+        resume_native_id: .None,
         inherited_env: inherited,
         deployment,
         verify_node_version: true,
         allow_leader_asks: false,
         leader_verified_override: false,
     }
-    adapter_build_launch_config(move req)
 }
 
 /// Builds a sanitized plan summary (`steps`, `source`) for `agents.runtimeAdmin` `action: "plan"`,
@@ -2842,6 +2815,7 @@ pub fn adapter_runtime_admin_plan(
     machine_id: str,
     profile_id: Option<str>,
     data_dir: str,
+    vendor_cli: Option<str>,
 ) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let steps: Vec<str> = []
     let .Some(entry) = adapter_catalog_lookup(runtime) else {
@@ -2852,38 +2826,9 @@ pub fn adapter_runtime_admin_plan(
         steps.push("Bundled runtime '${entry.label}' is ready without external installation.")
         return (steps, "builtin")
     }
-    let deployment = adapter_locate_deployment_from_env(machine_id, data_dir)
-    let inherited = ab_collect_safe_process_env()
-    let managed_cli = ab_resolve_managed_cli_path(data_dir, runtime)
     let safe_cwd = if ab_is_safe_abs_dir(data_dir) { data_dir.clone() } else { "/tmp" }
-    let req = AdapterLaunchRequest {
-        machine_id: machine_id.clone(),
-        platform: server_platform(),
-        arch: broker_arch_str(),
-        runtime_id: runtime.clone(),
-        launch_kind: .Chat,
-        role: .Standard,
-        session_id: "plan-probe",
-        data_dir: data_dir.clone(),
-        profile_id: match profile_id { .Some(p) => .Some(p.clone()), .None => .None },
-        profile_home_override: .None,
-        cwd: safe_cwd,
-        additional_dirs: [],
-        model: .None,
-        effort: .None,
-        system_prompt: .None,
-        tools: [],
-        explicit_command: .None,
-        explicit_args: [],
-        vendor_cli_path: managed_cli,
-        blood_server_bin: .None,
-        resume_native_id: .None,
-        inherited_env: inherited,
-        deployment,
-        verify_node_version: true,
-        allow_leader_asks: false,
-        leader_verified_override: false,
-    }
+    let req = adapter_launch_request(runtime, machine_id, profile_id, data_dir, "plan-probe", safe_cwd)
+    req.vendor_cli_path = vendor_cli.clone()
     match adapter_build_launch_config(move req) {
         .Ok(cfg) => {
             let open_req = cfg.to_driver_open_request("plan-probe")

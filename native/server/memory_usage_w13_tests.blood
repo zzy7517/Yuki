@@ -299,6 +299,20 @@ test "W13-11 memory: identical two-project isolation, incremental cursor sync, r
 
         // Unarchive `conv-alpha` & re-enable indexing, then archive Beta project -> hides Beta.
         host_db.exec("UPDATE conversation SET archived = 0 WHERE id = 'conv-alpha';")?
+        let .Some(.Ok { result_json: restored, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readEvents",
+            "{\"scope\":\"project:proj-alpha\",\"eventIds\":[$alpha_long_id]}",
+            caller, now + 61,
+        ) else { assert false; return }
+        assert std.json.Value.parse(restored)?.get("events")?.len() == 1
+        host_db.exec("UPDATE conversation SET project_id = 'proj-beta' WHERE id = 'conv-alpha';")?
+        let .Some(.Ok { result_json: moved, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readEvents",
+            "{\"scope\":\"project:proj-alpha\",\"eventIds\":[$alpha_long_id]}",
+            caller, now + 61,
+        ) else { assert false; return }
+        assert std.json.Value.parse(moved)?.get("events")?.len() == 0
+        host_db.exec("UPDATE conversation SET project_id = 'proj-alpha' WHERE id = 'conv-alpha';")?
         let _ = host_db_set_setting(host_db, "memory.logIndexEnabled", "true", now + 61)?
         host_db.exec("UPDATE project SET archived = 1 WHERE id = 'proj-beta';")?
         assert domain_memory_dispatch(
@@ -474,6 +488,9 @@ test "W13-11 usage: cache savings parity, model normalization, rollback & replay
         assert ev2.cost == 0.0
 
         // Model normalization parity: `[1m]` before `:high` tag (`claude-sonnet-4-6[1m]:high`) MUST match catalog!
+        assert dusage_strip_model_prefix("gpt-5[custom]") == "gpt-5[custom]"
+        assert dusage_strip_model_prefix("gpt-5[1.5m]") == "gpt-5"
+        assert dusage_strip_model_prefix("gpt-5[100]") == "gpt-5[100]"
         assert dusage_strip_model_prefix("claude-sonnet-4-6[1m]:high") == "claude-sonnet-4-6"
         assert dusage_match_catalog_index(cat, "anthropic", "claude-sonnet-4-6[1m]:high").is_some()
 

@@ -29,6 +29,7 @@ import { createConnection, type Socket } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { mockLeaderEnv } from "./fixtures/blood-cli";
 import { openDatabase } from "../src/db";
 import {
   launchStandaloneBloodHost,
@@ -386,9 +387,7 @@ describe.skipIf(!hasBloodBin)(
         port: 0,
         bloodServerBin,
         sqliteLib: resolveTestSqliteLib(),
-        env: isolatedEnv(homeDir),
-        acpCmd: process.execPath,
-        acpArgs: [mockAcpPath, "--load-session", "--context-file", ctxFile],
+        env: { ...isolatedEnv(homeDir), ...mockLeaderEnv(dataDir, ctxFile) },
       });
       hosts.push(host);
 
@@ -883,16 +882,14 @@ describe.skipIf(!hasBloodBin)(
         typeof started.sessionId === "string" ? started.sessionId : "";
       expect(nativeId).not.toBe("");
 
-      // 2. session.queryDispatch BEFORE prompt delivery MUST return `not_accepted` (NEVER `running`!)
-      //    and MUST seal `tok-open-only`.
+      // Opening a session does not prove a missing dispatch was never delivered.
       const qOpenOnly = await c1.call("session.queryDispatch", {
         dispatchKey: "dk-open-only",
         runToken: "tok-open-only",
         hostId: "host-w13-1",
       });
       const qOpenRes = isRecord(qOpenOnly.result) ? qOpenOnly.result : {};
-      expect(qOpenRes.status).toBe("not_accepted");
-      expect(qOpenRes.sealedToken).toBe("tok-open-only");
+      expect(qOpenRes.status).toBe("unknown");
 
       // 3. Attempting prompt delivery with sealed `tok-open-only` MUST be rejected with ZERO delivery!
       const sealedAttempt = await c1.call("session.control", {

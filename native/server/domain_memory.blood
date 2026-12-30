@@ -126,23 +126,18 @@ priv fn mem_dom_refresh_visibility_only(
             let c = conv_rows[i]
             host_conv_ids.push(c.id.clone())
             let sid = "conv:${c.id}"
-            let scope_opt = mem_resolve_scope(MemScopeInput {
-                conv_id: c.id.clone(),
-                conv_scope: c.scope.clone(),
-                project_id: c.project_id.clone(),
-                project_kind: c.project_kind.clone(),
-                task_id: c.task_id.clone(),
-                swarm_id: c.swarm_id.clone(),
-                workspace_task_id: c.workspace_task_id.clone(),
-                is_main: c.is_main,
-                archived: c.archived,
-                deleted: c.deleted,
-                project_archived: c.project_archived,
-                project_deleted: c.project_deleted,
-                task_archived: c.task_archived,
-                global_leader_conv_id: leader_id.clone(),
-            })
-            if scope_opt.is_none() {
+            if mem_conversation_scope(c, leader_id) is .Some(scope) {
+                // Only refresh existing rows while indexing is paused.
+                let changed = mdb.prepare(
+                    "SELECT 1 FROM memory_sessions WHERE id = ?1
+                     AND (archived OR deleted OR scope <> ?2 OR project_id IS NOT ?3);",
+                )?
+                defer changed.finalize_quiet()
+                changed.bind_text(1, sid)?
+                changed.bind_text(2, scope)?
+                changed.bind_text(3, c.project_id)?
+                if changed.step()? is .Row { mem_sync_conversation(mdb, c, sid, scope)? }
+            } else {
                 let is_arch = c.archived || c.project_archived || c.task_archived
                 hide_memory_session(mdb, sid, is_arch, c.deleted || c.project_deleted || !is_arch)?
             }

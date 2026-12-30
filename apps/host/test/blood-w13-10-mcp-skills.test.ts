@@ -921,6 +921,21 @@ describe("Wave 13 (W13-10): MCP & Skills L0-L3 Target-Machine Lifecycle", () => 
         { name: "delete_all", description: "Dangerous delete", off: true },
       ]);
 
+      const edited = claudeSynced.replace(
+        JSON.stringify(process.execPath),
+        '"user-command"',
+      );
+      expect(edited).not.toBe(claudeSynced);
+      writeFileSync(claudeJson, edited);
+      await expect(
+        client.call("mcp", "update", { id: srvId, command: "replacement" }),
+      ).rejects.toThrow(/conflict/u);
+      await expect(client.call("mcp", "remove", { id: srvId })).rejects.toThrow(
+        /retract|conflict/u,
+      );
+      expect(readFileSync(claudeJson, "utf8")).toBe(edited);
+      writeFileSync(claudeJson, claudeSynced);
+
       // 3. Symlink swap race before revocation -> mcp.remove MUST fail closed, leave victim untouched & retain server!
       const savedClaude = join(dir, "saved-claude.json");
       renameSync(claudeJson, savedClaude);

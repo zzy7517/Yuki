@@ -228,13 +228,16 @@ pub fn execution_resolve_target(
             }
         }
     }
-    if m.status == "online" && m.ssh_last_test_ok == .Some(true) {
-        if m.fingerprint is .Some(fp) && !fp.is_empty() {
-            return .RemoteSsh {
-                machine_id: m.id.clone(),
-                host_fingerprint: fp.clone(),
-                owner_host_id: "primary",
-                ssh_conn_gen: 1u64,
+    if m.status == "online" && m.fingerprint is .Some(fp) && !fp.is_empty() {
+        if dssh_find_host_by_machine(db, m.id)? is .Some(host) {
+            let gen = domain_ssh_read_conn_gen(db, host.id)?
+            if gen > 0u64 && dssh_get_connection(db, host.id, host.created_at)?.status == "connected" {
+                return .RemoteSsh {
+                    machine_id: m.id.clone(),
+                    host_fingerprint: fp.clone(),
+                    owner_host_id: host_db_primary_machine_id(db)?,
+                    ssh_conn_gen: gen,
+                }
             }
         }
     }
@@ -358,9 +361,13 @@ pub fn dispatch_query_result_from_json(cur: std.json.Cursor) -> DispatchQueryRes
         }
     }
     if status == "finished" {
-        let run_status = acp_json_opt_str(cur, "runStatus") ?? "completed"
+        let .Some(run_status) = acp_json_opt_str(cur, "runStatus") else {
+            return .Unknown { reason: "finished response missing outcome" }
+        }
+        let .Some(last_seq) = acp_json_opt_i64(cur, "lastSeq") else {
+            return .Unknown { reason: "finished response missing lastSeq" }
+        }
         let err = acp_json_opt_str(cur, "error")
-        let last_seq = acp_json_opt_i64(cur, "lastSeq") ?? -1i64
         return .Finished { status: run_status, error: err, last_seq }
     }
     let reason = acp_json_opt_str(cur, "reason") ?? "unrecognized queryDispatch status"

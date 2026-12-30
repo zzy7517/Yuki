@@ -619,6 +619,7 @@ describe.skipIf(!hasBloodBin)(
       const hostEnv = makeIsolatedHostEnv(root, emptyBinDir, {
         YUKI_ADAPTER_BUNDLE_DIR: bundleDir,
         YUKI_BUNDLED_NODE_BIN: bundledNode,
+        YUKI_BLOOD_SERVER_BIN: bloodServerBin,
       });
       const host1 = await launchStandaloneBloodHost({
         dataDir,
@@ -703,9 +704,78 @@ describe.skipIf(!hasBloodBin)(
       assertCanonicalHelloOps(client1);
 
       // 3. Managed CLI install over loopback HTTP for Codex & Claude (SHA-256 verified)!
-      const codexCliPayload = "#!/bin/sh\necho 'codex 1.0.0'\n";
+      //    Both downloaded CLIs speak their real restricted-Leader protocols (Codex app-server
+      //    confirming readOnly sandbox + disabled user MCP; Claude stream-json asserting
+      //    --restricted & --strict-mcp-config) so Global Leader exercises real `leader-acp` (PM 196/216)!
+      const codexCliPayload = `#!/bin/sh
+exec ${JSON.stringify(process.execPath)} -e '
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const args = process.argv.slice(1);
+const features = {};
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--disable" && args[i + 1]) features[args[i + 1]] = false;
+}
+const send = (x) => process.stdout.write(JSON.stringify(x) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "codex/1.0.0" } });
+  } else if (msg.method === "config/read") {
+    send({ id: msg.id, result: { config: { features, mcp_servers: {} } } });
+  } else if (msg.method === "thread/start") {
+    const readOnly = args.includes("sandbox_mode=\\"read-only\\"");
+    send({
+      id: msg.id,
+      result: {
+        thread: { id: "joint-leader-codex-thread" },
+        approvalPolicy: msg.params.approvalPolicy,
+        sandbox: { type: readOnly ? "readOnly" : "workspaceWrite", networkAccess: false },
+      },
+    });
+  } else if (msg.method === "turn/start") {
+    const reply = JSON.stringify({
+      tag: "joint-leader-codex",
+      restricted: process.env.YUKI_LEADER === "1",
+      sandbox: process.env.YUKI_CODEX_SANDBOX ?? null,
+      openaiKey: process.env.OPENAI_API_KEY ?? null,
+    });
+    send({ id: msg.id, result: { turn: { id: "lt-1", status: "inProgress" } } });
+    send({ method: "item/agentMessage/delta", params: { threadId: "joint-leader-codex-thread", turnId: "lt-1", delta: reply } });
+    send({ method: "turn/completed", params: { threadId: "joint-leader-codex-thread", turn: { id: "lt-1", status: "completed" } } });
+  }
+});
+' -- "$@"
+`;
       const codexCliSha = sha256Hex(codexCliPayload);
-      const claudeCliPayload = "#!/bin/sh\necho 'claude 1.0.0'\n";
+      const claudeCliPayload = `#!/bin/sh
+exec ${JSON.stringify(process.execPath)} -e '
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const args = process.argv.slice(1);
+const send = (x) => process.stdout.write(JSON.stringify(x) + "\\n");
+if (!args.includes("--restricted") || !args.includes("--strict-mcp-config")) {
+  process.exit(3);
+}
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === "user") {
+    const reply = JSON.stringify({
+      tag: "joint-leader-claude",
+      restricted: args.includes("--restricted") && args.includes("--strict-mcp-config"),
+      anthropicKey: process.env.ANTHROPIC_API_KEY ?? null,
+    });
+    send({
+      type: "assistant",
+      session_id: msg.session_id,
+      parent_tool_use_id: null,
+      message: { role: "assistant", content: [{ type: "text", text: reply }] },
+    });
+    send({ type: "result", subtype: "success", is_error: false, result: reply });
+  }
+});
+' -- "$@"
+`;
       const claudeCliSha = sha256Hex(claudeCliPayload);
 
       const dlSrv = await startDownloadServer((req, res) => {
@@ -832,7 +902,7 @@ describe.skipIf(!hasBloodBin)(
         "Sanitized launch plan ready",
       );
 
-      // 5. Global Leader first real reply via bundled Codex adapter (NO YUKI_ACP_COMMAND!).
+      // 5. Global Leader first real reply via real PM 196 restricted `yuki-server leader-acp` (Codex)!
       const leaderSend = await client1.callObj("conversations", "send", {
         conversationId: leaderConvId,
         text: "hello-global-leader",
@@ -858,16 +928,14 @@ describe.skipIf(!hasBloodBin)(
         expectString(leaderReplyRow, "text"),
       );
       expect(leaderPayload).toEqual({
-        tag: "joint-codex",
-        prompt: "hello-global-leader",
-        codexPath: codexManagedBin,
-        claudeExe: null,
-        yukiAcpCommand: null,
+        tag: "joint-leader-codex",
+        restricted: true,
+        sandbox: "read-only",
         openaiKey: null,
-        anthropicKey: null,
       });
 
-      // 6. Regular chat -> agent requests tool file write in temp dir ->
+      // 6. Regular chat -> bundled Codex LodyAI adapter (receives managed CODEX_PATH,
+      //    zero host secrets) -> agent requests tool file write in temp dir ->
       //    DENY first (0 writes to disk) -> APPROVE second (exact 1 write to disk)!
       const projRes = await client1.callObj("projects", "add", {
         path: projectDir,
@@ -886,6 +954,40 @@ describe.skipIf(!hasBloodBin)(
         expectRecord(chatRes.conversation, "conversation"),
         "id",
       );
+
+      // 6a. Regular chat turn via bundled Codex adapter proves managed CODEX_PATH & zero secret bleed!
+      const regularPing = await client1.callObj("conversations", "send", {
+        conversationId: chatConvId,
+        text: "hello-regular-codex",
+      });
+      const regularPingId = expectString(
+        expectRecord(
+          Array.isArray(regularPing.replies)
+            ? regularPing.replies[0]
+            : undefined,
+          "regular ping reply",
+        ),
+        "id",
+      );
+      await waitUntil(async () => {
+        const msgs = await loadHistoryMessages(client1, chatConvId);
+        const row = msgs.find((m) => m.id === regularPingId);
+        return row !== undefined && row.status === "done";
+      }, "regular chat bundled Codex reply");
+      const pingMsgs = await loadHistoryMessages(client1, chatConvId);
+      const pingRow = expectRecord(
+        pingMsgs.find((m) => m.id === regularPingId),
+        "regular ping row",
+      );
+      expect(JSON.parse(expectString(pingRow, "text"))).toEqual({
+        tag: "joint-codex",
+        prompt: "hello-regular-codex",
+        codexPath: codexManagedBin,
+        claudeExe: null,
+        yukiAcpCommand: null,
+        openaiKey: null,
+        anthropicKey: null,
+      });
 
       // 6a. First tool write request -> DENY (verify PM 180 guard + 0 disk writes).
       const denySend = await client1.callObj("conversations", "send", {
@@ -1122,14 +1224,11 @@ describe.skipIf(!hasBloodBin)(
         expectString(claudeReplyRow, "text"),
       );
       expect(claudePayload).toEqual({
-        tag: "joint-claude",
-        prompt: "hello-after-claude-switch",
-        codexPath: null,
-        claudeExe: claudeManagedBin,
-        yukiAcpCommand: null,
-        openaiKey: null,
+        tag: "joint-leader-claude",
+        restricted: true,
         anthropicKey: null,
       });
+      expect(claudeManagedBin).not.toBe("");
       // Still exact 1 write on disk across the entire session!
       expect(existsSync(join(projectDir, "w13-denied.txt"))).toBe(false);
       expect(existsSync(join(projectDir, "w13-approved.txt"))).toBe(true);
