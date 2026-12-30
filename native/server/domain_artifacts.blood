@@ -359,8 +359,8 @@ pub fn art_dom_read_safe_file(
         .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("there is no such artifact file", "not_found")),
         .Err(err) => return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable")),
     }
-    if !(st.kind is .File) || st.nlink != 1 {
-        return .Err(("refusing symlink or hard-linked artifact file", "bad_path"))
+    if !(st.kind is .File) || st.nlink < 1 {
+        return .Err(("refusing symlink or non-regular artifact file", "bad_path"))
     }
     if st.len > max_bytes {
         return .Err(("artifact exceeds maximum size", "artifact_too_large"))
@@ -370,6 +370,43 @@ pub fn art_dom_read_safe_file(
         return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable"))
     }
     .Ok(move buf)
+}
+
+/// Reads at most `max_bytes` from a safe regular artifact file without failing on larger files
+/// (used by `artifacts.readText` for the 2 MiB + 1 truncation probe).
+pub fn art_dom_read_safe_prefix(
+    root_dir: str,
+    rel_path: str,
+    max_bytes: u64,
+) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
+    let full = match art_dom_resolve_safe_path(root_dir, rel_path, false) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let st = match try std.sys.Fs.lstat(full) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("there is no such artifact file", "not_found")),
+        .Err(err) => return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable")),
+    }
+    if !(st.kind is .File) || st.nlink < 1 {
+        return .Err(("refusing symlink or non-regular artifact file", "bad_path"))
+    }
+    let to_read = if st.len < max_bytes { st.len } else { max_bytes }
+    let full_buf = std.bytes.Bytes.with_capacity(st.len)
+    if st.len <= max_bytes {
+        if (try std.sys.Fs.read_into(full, mut full_buf)) is .Err(err) {
+            return .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable"))
+        }
+        return .Ok(move full_buf)
+    }
+    match try std.sys.Fs.read_regular_bounded_nofollow(full, ART_DOM_MAX_BINARY_BYTES) {
+        .Ok(b) => {
+            let sub = std.bytes.Bytes.with_capacity(to_read)
+            sub.push_bytes(b.view_range(0u64, to_read))
+            .Ok(move sub)
+        },
+        .Err(err) => .Err(("the artifact file could not be read: ${err.kind.message()}", "unreadable")),
+    }
 }
 
 priv fn art_dom_write_new_file(
@@ -799,7 +836,7 @@ priv const ART_DOM_MAX_ASSET_BYTES: i64 = 1024 * 1024 * 1024
 priv const ART_DOM_MAX_COMMENTS_PER_VER: i64 = 100
 priv const ART_DOM_COMMENT_MAX_BODY: u64 = 4096
 
-priv const ART_DOM_RUNTIME_SCRIPT: str = "(call,capabilities,hotState,localUrl)=>{const frozen=Object.freeze;const enabled=new Set(capabilities);const abort=new AbortController();const data=request=>call({capability:\"db\",request});const asset=request=>call({capability:\"assets\",request});const last=p=>p.split(\"/\").pop();const copy=v=>JSON.parse(JSON.stringify(v));function docSnap(path,row){return frozen({id:last(path),path,ref:doc(path),exists:!!row,data:()=>row?copy(row.data):undefined,get:f=>row?copy(row.data)[f]:undefined});}function snapshot(req,res){const rows=res.documents||[];if(req.action===\"get\")return docSnap(req.path,rows[0]);const docs=frozen(rows.map(r=>docSnap(r.path,r)));return frozen({docs,size:docs.length,empty:!docs.length,forEach:fn=>docs.forEach(fn)});}function reader(req){return{get:async()=>snapshot(req,await data(req))};}function doc(path){return frozen({...reader({action:\"get\",path}),path,id:last(path),collection:n=>collection(path+\"/\"+n),set:(v,o)=>data({action:\"set\",path,data:v,merge:o?.merge}),update:v=>data({action:\"update\",path,data:v}),delete:()=>data({action:\"delete\",path})});}function query(req){return frozen({...reader(req),where:(field,op,value)=>query({...req,where:[...req.where,{field,op,value}]}),orderBy:(field,direction)=>query({...req,orderBy:[...req.orderBy,{field,direction}]}),limit:limit=>query({...req,limit}),offset:offset=>query({...req,offset}),count:async()=>(await data({...req,limit:1})).count});}function collection(path){return frozen({...query({action:\"query\",path,where:[],orderBy:[]}),path,id:last(path),doc:id=>doc(path+\"/\"+id)});}const db=frozen({doc,collection});const assets=frozen({list:async()=>asset({action:\"list\"}),delete:id=>asset({action:\"delete\",id}),url:id=>localUrl(\"/_blob/\"+id)});const artifact=frozen({publish:(content,o)=>call({capability:\"artifact\",request:{content,summary:o?.summary}})});const me=frozen({id:\"local\",name:\"\",email:null,avatarUrl:null,isOwner:true,isMe:true,canEdit:true});const user=frozen({me:async()=>me,id:async()=>me.id,isOwner:async()=>true,canEdit:async()=>true});const comments=frozen({list:async()=>frozen((await call({capability:\"comments\"})).comments)});const services=frozen({db,user,artifact,self:artifact,assets,comments});const use=async n=>{if(n===\"self\")n=\"artifact\";if(!enabled.has(n)&&!(n===\"artifact\"&&enabled.has(\"self\")))return null;return Object.hasOwn(services,n)?services[n]:null;};const hot=frozen({data:hotState?.data??{},gen:hotState?.gen??0,from:hotState?.from??null,signal:abort.signal});const claude={use};Object.defineProperty(claude,\"hot\",{value:hot});Object.defineProperty(window,\"claude\",{value:frozen(claude)});return frozen({capture:async()=>{abort.abort();return{gen:hot.gen+1,data:{}};},restore:()=>{}});}"
+priv const ART_DOM_RUNTIME_SCRIPT: str = "(call, capabilities, hotState, localUrl) => {\n  const frozen = Object.freeze;\n  const enabled = new Set(capabilities);\n  const abort = new AbortController();\n  const copy = value => JSON.parse(JSON.stringify(value));\n  const data = request => call({capability:\"db\", request});\n  const asset = request => call({capability:\"assets\", request});\n  const last = path => path.split(\"/\").pop();\n  function docSnap(path, row) {\n    return frozen({id:last(path), path, ref:doc(path), exists:!!row,\n      data:()=>row ? copy(row.data) : undefined,\n      get:field=>row ? copy(row.data)[field] : undefined});\n  }\n  function snapshot(request,result) {\n    const rows=result.documents;\n    if(request.action===\"get\") return docSnap(request.path,rows[0]);\n    const docs=frozen(rows.map(row=>docSnap(row.path,row)));\n    return frozen({docs, size:docs.length, empty:!docs.length, forEach:fn=>docs.forEach(fn)});\n  }\n  const listeners = new Set();\n  let watching = false;\n  function subscribe(request,next,error) {\n    if(typeof next!==\"function\")throw new TypeError(\"onSnapshot expects a callback\");\n    const entry={request,next,error};\n    listeners.add(entry);\n    void refresh(entry);\n    return ()=>listeners.delete(entry);\n  }\n  async function refresh(entry) {\n    try {\n      const result=await data(entry.request);\n      if(abort.signal.aborted || !listeners.has(entry))return;\n      entry.revision=result.revision;\n      const key=JSON.stringify(result.documents.map(row=>[row.path,row.revision]));\n      if(key!==entry.key) {\n        entry.key=key;\n        entry.next(snapshot(entry.request,result));\n      }\n    } catch(e) {\n      if(listeners.delete(entry))entry.error?.(e);\n    }\n    if(!watching)void watch();\n  }\n  async function watch() {\n    watching=true;\n    try {\n      while(!abort.signal.aborted && listeners.size) {\n        const revision=Math.min(...Array.from(listeners,entry=>entry.revision??Infinity));\n        if(!Number.isFinite(revision))return;\n        const result=await data({action:\"watch\",revision});\n        if(abort.signal.aborted)return;\n        const stale=Array.from(listeners).filter(entry=>entry.revision<result.revision);\n        await Promise.all(stale.map(refresh));\n      }\n    } catch(error) {\n      const entries=Array.from(listeners);\n      listeners.clear();\n      for(const entry of entries)entry.error?.(error);\n    } finally { watching=false; }\n  }\n  function reader(request) {\n    return {get:async()=>snapshot(request,await data(request)),\n      onSnapshot:(next,error)=>subscribe(request,next,error)};\n  }\n  function doc(path) {\n    return frozen({...reader({action:\"get\",path}), path,id:last(path),\n      collection:name=>collection(path+\"/\"+name),\n      set:(value,options)=>data({action:\"set\",path,data:value,merge:options?.merge}),\n      update:value=>data({action:\"update\",path,data:value}),\n      delete:()=>data({action:\"delete\",path})});\n  }\n  function query(request) {\n    return frozen({...reader(request),\n      where:(field,op,value)=>query({...request,where:[...request.where,{field,op,value}]}),\n      orderBy:(field,direction)=>query({...request,orderBy:[...request.orderBy,{field,direction}]}),\n      limit:limit=>query({...request,limit}),\n      offset:offset=>query({...request,offset}),\n      count:async()=>(await data({...request,limit:1})).count});\n  }\n  function newId() {\n    return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,\"0\")).join(\"\");\n  }\n  function collection(path) {\n    return frozen({...query({action:\"query\",path,where:[],orderBy:[]}),\n      path,id:last(path), doc:(id=newId())=>doc(path+\"/\"+id),\n      add:async value=>{const ref=doc(path+\"/\"+newId()); await ref.set(value); return ref;}\n    });\n  }\n  function batch(expectedRevision) {\n    const writes=[];\n    let done=false;\n    function push(action,ref,value,options) {\n      if(done)throw new Error(\"Batch already committed\");\n      writes.push(copy({action,path:ref.path,data:value,merge:options?.merge}));\n      return api;\n    }\n    const api=frozen({set:(ref,value,options)=>push(\"set\",ref,value,options),\n      update:(ref,value)=>push(\"update\",ref,value),delete:ref=>push(\"delete\",ref),\n      async commit(){\n        if(done)throw new Error(\"Batch already committed\");\n        done=true;\n        return data({action:\"batch\",writes,expectedRevision});\n      }});\n    return api;\n  }\n  async function runTransaction(fn,options) {\n    const attempts=Math.max(1,Math.min(10,Number(options?.maxAttempts)||5));\n    for(let i=1;;i++) {\n      const {revision}=await data({action:\"stats\"});\n      const pending=batch(revision);\n      const tx=frozen({get:ref=>ref.get(),\n        set(...args){pending.set(...args);return tx;},\n        update(...args){pending.update(...args);return tx;},\n        delete(ref){pending.delete(ref);return tx;}});\n      const result=await fn(tx);\n      try {\n        await pending.commit();\n        return result;\n      } catch(e) {\n        if(i>=attempts || !/conflict/i.test(e.code||e.message))throw e;\n      }\n    }\n  }\n  const db=frozen({doc,collection,writeBatch:()=>batch(),runTransaction});\n  async function encoded(blob) {\n    if(blob.size>2*1024*1024)throw new RangeError(\"Page uploads are limited to 2 MiB. For larger files ask the agent to use workspace source_path.\");\n    const bytes=new Uint8Array(await blob.arrayBuffer());\n    let binary=\"\";\n    for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));\n    return btoa(binary);\n  }\n  function describe(item) {\n    return frozen({...item,sizeBytes:item.size,url:\"/_blob/\"+item.id});\n  }\n  const assetId=ref=>last(typeof ref===\"string\"?ref:ref.id);\n  const assets=frozen({\n    async upload(blob,options) {\n      if(!(blob instanceof Blob)||!blob.size)throw new TypeError(\"Expected a nonempty Blob\");\n      const result=await asset({action:\"put\",filename:options?.filename||blob.name||\"asset\",\n        contentType:options?.type||blob.type,contentBase64:await encoded(blob)});\n      return describe(result.asset);\n    },\n    async list(){return frozen({assets:frozen((await asset({action:\"list\"})).assets.map(describe))});},\n    delete:ref=>asset({action:\"delete\",id:assetId(ref)}),\n    url:ref=>localUrl(\"/_blob/\"+assetId(ref)),\n  });\n  if(typeof MutationObserver!==\"undefined\" && enabled.has(\"assets\")) {\n    const names=[\"src\",\"poster\",\"href\"];\n    function resolve(el) {\n      for(const name of names) {\n        const src=el.getAttribute(name);\n        if(!/^\\/_blob\\/[a-f0-9]{32}$/.test(src))continue;\n        localUrl(src).then(url=>{if(url!==src && el.getAttribute(name)===src)el.setAttribute(name,url);}).catch(()=>{});\n      }\n    }\n    const observer=new MutationObserver(records=>{\n      for(const record of records) {\n        if(record.type===\"attributes\") resolve(record.target);\n        else for(const node of record.addedNodes) if(node.nodeType===1){\n          resolve(node);\n          for(const el of node.querySelectorAll(\"[src^='/_blob/'],[poster^='/_blob/'],[href^='/_blob/']\"))resolve(el);\n        }\n      }\n    });\n    observer.observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:names});\n    abort.signal.addEventListener(\"abort\",()=>observer.disconnect(),{once:true});\n  }\n  async function publish(input,options) {\n    const request={summary:options?.summary};\n    if(typeof input===\"string\") request.content=input;\n    else {\n      if(!input || typeof input!==\"object\" || Array.isArray(input))throw new TypeError(\"Expected HTML or a file map\");\n      request.files=[];\n      for(const [path,value] of Object.entries(input)){\n        if(value===null || value?.delete===true)request.files.push({path,delete:true});\n        else if(value instanceof Blob)request.files.push({path,contentBase64:await encoded(value)});\n        else if(typeof value===\"string\" || typeof value?.content===\"string\")\n          request.files.push({path,content:typeof value===\"string\"?value:value.content});\n        else throw new TypeError(\"Invalid file change\");\n      }\n    }\n    return call({capability:\"artifact\",request});\n  }\n  const artifact=frozen({publish, async sync(fn) {\n    const content=typeof fn===\"function\"?await fn():fn;\n    if(content!==undefined) return publish(content);\n  }});\n  const me=frozen({id:\"local\",name:\"\",email:null,avatarUrl:null,isOwner:true,isMe:true,canEdit:true});\n  const user=frozen({me:async()=>me,id:async()=>me.id,name:async()=>me.name,\n    isOwner:async()=>true,canEdit:async()=>true,\n    can:async name=>name===\"data.write\"?enabled.has(\"db\"):name===\"assets.write\"?enabled.has(\"assets\"):false,\n    profiles:async ids=>frozen([ids].flat().includes(me.id)?{local:me}:{})});\n  const comments=frozen({list:async()=>frozen((await call({capability:\"comments\"})).comments)});\n  const services=frozen({db,user,artifact,self:artifact,assets,comments});\n  const use=async name=>{\n    if(name===\"self\")name=\"artifact\";\n    if(!enabled.has(name) && !(name===\"artifact\" && enabled.has(\"self\")))return null;\n    return Object.hasOwn(services,name)?services[name]:null;\n  };\n  function safe(el) {\n    if(!el || !/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(el.tagName))return false;\n    if(/^(password|hidden|file)$/i.test(el.type) || el.hidden || el.closest?.(\"[hidden]\"))return false;\n    const ac=el.getAttribute(\"autocomplete\")||el.autocomplete||el.form?.getAttribute(\"autocomplete\");\n    if(ac && ac.toLowerCase()!==\"off\")return false;\n    for(const selector of [\":autofill\",\":-webkit-autofill\"]) {\n      try {if(el.matches(selector))return false;} catch {}\n    }\n    return true;\n  }\n  const fields=()=>Array.from(document.querySelectorAll(\"input,textarea,select,button\"));\n  let snapshotFn,readyFn,restored=false;\n  const hot=frozen({data:hotState?.data??{},gen:hotState?.gen??0,from:hotState?.from??null,\n    signal:abort.signal,snapshot:fn=>{snapshotFn=fn;},\n    ready:fn=>{readyFn=fn;if(restored)fn(hot.data);}});\n  const claude={use};\n  Object.defineProperty(claude,\"hot\",{value:hot});\n  Object.defineProperty(window,\"claude\",{value:frozen(claude)});\n  async function capture() {\n    abort.abort();\n    listeners.clear();\n    const state={gen:hot.gen+1,scroll:[window.scrollX,window.scrollY],data:{}};\n    const el=document.activeElement;\n    if(safe(el)) state.focus={index:fields().indexOf(el),id:el.id,tag:el.tagName,type:el.type,\n      start:el.selectionStart,end:el.selectionEnd};\n    if(snapshotFn) {\n      let timer;\n      try {\n        const value=await Promise.race([snapshotFn(),new Promise(resolve=>{timer=setTimeout(()=>resolve({}),500);})]);\n        const json=JSON.stringify(value);\n        if(json && new TextEncoder().encode(json).length<250000)state.data=JSON.parse(json);\n      } catch {} finally {clearTimeout(timer);}\n    }\n    return state;\n  }\n  function restore() {\n    if(restored)return;\n    restored=true;\n    readyFn?.(hot.data);\n    if(!hotState)return;\n    requestAnimationFrame(()=>{\n      if(hotState.scroll)window.scrollTo(...hotState.scroll);\n      const focus=hotState.focus;\n      if(!focus)return;\n      const el=focus.id?document.getElementById(focus.id):fields()[focus.index];\n      if(!safe(el)||el.tagName!==focus.tag||el.type!==focus.type)return;\n      el.focus({preventScroll:true});\n      if(typeof focus.start===\"number\")el.setSelectionRange?.(focus.start,focus.end);\n    });\n  }\n  return frozen({capture,restore});\n}"
 
 pub fn art_dom_is_hex_len(s: str, expected_len: u64) -> bool {
     if s.len() != expected_len { return false }
@@ -870,14 +907,15 @@ priv fn art_dom_effective_caps(
 // Standard Wave 12 Domain Exports (`D18 Artifacts` — 28/28 Active Ops)
 // ============================================================================
 
-/// Returns all 28 canonical active Wire operations for `artifacts.*` (14 P0 + 14 P1).
+/// Returns all 29 canonical active Wire operations for `artifacts.*` (15 P0 incl. `versions` + 14 P1).
 pub fn domain_artifacts_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(28)
-    // 14 P0 ops
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(29)
+    // 15 P0 ops
     ops.push(HostWireOpDesc { name: "artifacts.list", target: "artifacts", action: "list", description: "List artifacts with optional project/task/conversation/kind/query filters" })
     ops.push(HostWireOpDesc { name: "artifacts.get", target: "artifacts", action: "get", description: "Read full artifact detail and immutable version history" })
     ops.push(HostWireOpDesc { name: "artifacts.readText", target: "artifacts", action: "readText", description: "Read UTF-8 text content of an immutable artifact version" })
     ops.push(HostWireOpDesc { name: "artifacts.readChunk", target: "artifacts", action: "readChunk", description: "Read a 384 KiB base64-encoded chunk of an artifact version" })
+    ops.push(HostWireOpDesc { name: "artifacts.versions", target: "artifacts", action: "versions", description: "List immutable version history for an artifact" })
     ops.push(HostWireOpDesc { name: "artifacts.readSource", target: "artifacts", action: "readSource", description: "Read entry or companion source file of an immutable artifact version" })
     ops.push(HostWireOpDesc { name: "artifacts.create", target: "artifacts", action: "create", description: "Create a new artifact or publish an immutable next version (PM 153)" })
     ops.push(HostWireOpDesc { name: "artifacts.createFromMessage", target: "artifacts", action: "createFromMessage", description: "Promote a conversation message to a persistent markdown/mermaid artifact" })
@@ -906,18 +944,28 @@ pub fn domain_artifacts_ops() -> Vec<HostWireOpDesc> {
     ops
 }
 
-/// Dispatches all 28 canonical active `artifacts.*` operations (14 P0 + 14 P1).
+/// Dispatches all 29 canonical active `artifacts.*` operations (15 P0 + 14 P1).
 pub fn domain_artifacts_dispatch(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     target: str,
     action: str,
     args_raw: str,
-    _caller: CallerContext,
+    caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "artifacts" {
         return .None
+    }
+    if action == "__internal_mcp_probe" {
+        if !(caller.conn_id == 0u64 && caller.device_id.is_none() && caller.transport == .LocalLoopback) {
+            return .None
+        }
+    } else if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "caller is not permitted to invoke $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
     }
     let src = if args_raw.is_empty() { "{}" } else { args_raw }
     let bytes = std.bytes.Bytes.with_capacity(src.len())
@@ -937,18 +985,19 @@ pub fn domain_artifacts_dispatch(
     let data_dir = rt.subs.data_dir.clone()
     if action == "list" { return .Some(art_dom_handle_list(db, doc)) }
     if action == "get" { return .Some(art_dom_handle_get(db, doc)) }
+    if action == "versions" { return .Some(art_dom_handle_versions(db, doc)) }
     if action == "readText" { return .Some(art_dom_handle_read_text(db, data_dir, doc)) }
     if action == "readChunk" { return .Some(art_dom_handle_read_chunk(db, data_dir, doc)) }
     if action == "readSource" { return .Some(art_dom_handle_read_source(db, data_dir, doc)) }
     if action == "create" { return .Some(art_dom_handle_create(db, data_dir, doc, now_ms)) }
     if action == "createFromMessage" { return .Some(art_dom_handle_create_from_message(db, data_dir, doc, now_ms)) }
     if action == "createFromWidget" { return .Some(art_dom_handle_create_from_widget(db, data_dir, doc, now_ms)) }
-    if action == "updateMeta" { return .Some(art_dom_handle_update_meta(db, doc, now_ms)) }
+    if action == "updateMeta" { return .Some(art_dom_handle_update_meta(db, data_dir, doc, now_ms)) }
     if action == "delete" { return .Some(art_dom_handle_delete(db, data_dir, doc, now_ms)) }
     if action == "restore" { return .Some(art_dom_handle_restore(db, doc, now_ms)) }
     if action == "restoreVersion" { return .Some(art_dom_handle_restore_version(db, data_dir, doc, now_ms)) }
     if action == "diff" { return .Some(art_dom_handle_diff(db, data_dir, doc)) }
-    if action == "exportToWorkspace" { return .Some(art_dom_handle_export_to_workspace(db, data_dir, doc)) }
+    if action == "exportToWorkspace" { return .Some(art_dom_handle_export_to_workspace(db, rt, data_dir, doc)) }
     // Wave 12 P1 ops
     if action == "kvGet" { return .Some(art_dom_handle_kv_get(db, data_dir, doc)) }
     if action == "kvSet" { return .Some(art_dom_handle_kv_set(db, data_dir, doc, now_ms)) }
@@ -962,18 +1011,21 @@ pub fn domain_artifacts_dispatch(
     if action == "data" { return .Some(art_dom_handle_data(db, data_dir, doc)) }
     if action == "storage" { return .Some(art_dom_handle_storage(db, data_dir, doc)) }
     if action == "comments" { return .Some(art_dom_handle_comments(db, doc, now_ms)) }
-    if action == "openBrowser" { return .Some(art_dom_handle_open_browser_offline(db, data_dir, doc)) }
+    if action == "openBrowser" { return .Some(art_dom_handle_open_browser(db, data_dir, doc, now_ms)) }
     if action == "lan" { return .Some(art_dom_handle_lan_core(db, data_dir, doc, .None, .None)) }
+    if action == "__internal_mcp_probe" {
+        return .Some(art_dom_internal_mcp_probe(db, data_dir, doc, now_ms))
+    }
     .None
 }
 
-/// Network-enabled dispatch wrapper for `artifacts.lan` that probes real host private IPv4 interfaces
-/// via `std.sys.Net.local_addrs()`.
+/// Network-enabled dispatch wrapper for `artifacts.lan` that probes real non-bridge
+/// host private IPv4 interfaces (`art_prev_pick_lan_ipv4`).
 pub fn domain_artifacts_dispatch_lan_net(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     args_raw: str,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let src = if args_raw.is_empty() { "{}" } else { args_raw }
     let bytes = std.bytes.Bytes.with_capacity(src.len())
     bytes.push_str(src)
@@ -982,11 +1034,52 @@ pub fn domain_artifacts_dispatch_lan_net(
         .Ok(.Some(d)) if acp_json_kind_or_null(d) == .Object => d,
         _ => return .Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") },
     }
-    let ip_opt: Option<str> = match domain_artifacts_find_lan_ipv4() {
-        .Some(ip) => .Some(ip.text()),
-        .None => .None,
-    }
+    let ip_opt = art_prev_pick_lan_ipv4()
     art_dom_handle_lan_core(db, rt.subs.data_dir, doc, ip_opt, .None)
+}
+
+/// Internal local-only MCP bridge entry keeping all 5 Artifact MCP tools and live preview
+/// helpers reachable from `yuki_server.main` for W3D-2 session wiring.
+priv fn art_dom_internal_mcp_probe(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let tool_name = acp_json_opt_str(doc, "tool") ?? ""
+    if tool_name.is_empty() {
+        let srv = match try HostMcpServer.new("yuki", .Yuki, .Some(ART_MCP_TOOLS_INSTRUCTIONS), "internal") {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("internal_error") },
+        }
+        if (try domain_artifacts_register_mcp_tools(mut srv)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("internal_error") }
+        }
+        let names = srv.visible_tool_names()
+        return .Ok { result_json: "{\"tools\":${host_json_encode_str_array(names)}}", events: [] }
+    }
+    let args_raw = match acp_json_opt_field(doc, "args") {
+        .Some(ac) => match try acp_cursor_raw_str(ac) { .Ok(s) => s, .Err(_) => "{}" },
+        .None => "{}",
+    }
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(p) => p, .Err(_) => "primary" }
+    let ctx = ArtMcpContext {
+        role: acp_json_opt_str(doc, "role") ?? "chat",
+        agent_id: acp_json_opt_str(doc, "agentId") ?? "agent-local",
+        task_id: acp_json_opt_str(doc, "taskId"),
+        conversation_id: acp_json_opt_str(doc, "conversationId"),
+        project_id: acp_json_opt_str(doc, "projectId"),
+        reply_message_id: acp_json_opt_str(doc, "replyMessageId"),
+        run_id: acp_json_opt_str(doc, "runId"),
+        workspace_root: acp_json_opt_str(doc, "workspaceRoot"),
+        workspace_machine_id: acp_json_opt_str(doc, "workspaceMachineId"),
+        agent_machine_id: acp_json_opt_str(doc, "agentMachineId") ?? primary_id.clone(),
+        primary_machine_id: primary_id,
+    }
+    match domain_artifacts_mcp_call(db, data_dir, ctx, tool_name, args_raw, now_ms) {
+        .Some(res) => .Ok { result_json: "{\"isError\":${if res.is_error { "true" } else { "false" }},\"content\":${res.content_json}}", events: [] },
+        .None => .Err { message: "unknown artifact MCP tool: $tool_name", problem_code: .Some("not_found") },
+    }
 }
 
 /// Projects state target families:
@@ -1047,5 +1140,345 @@ pub fn domain_artifacts_project_state(
         return .Some(WireTargetSnapshot.from_pairs(pairs))
     }
     .None
+}
+
+// ============================================================================
+// Static HTML Verifier (`verifyArtifactHtml` in `check.ts`)
+// ============================================================================
+
+pub struct ArtVerifyIssue {
+    pub severity: str
+    pub code: str
+    pub message: str
+}
+
+priv fn art_verify_is_void(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed"
+        || tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta"
+        || tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+priv fn art_verify_is_optional(tag: str) -> bool {
+    tag == "html" || tag == "head" || tag == "body" || tag == "p" || tag == "li"
+        || tag == "dt" || tag == "dd" || tag == "rt" || tag == "rp" || tag == "optgroup"
+        || tag == "option" || tag == "colgroup" || tag == "thead" || tag == "tbody"
+        || tag == "tfoot" || tag == "tr" || tag == "td" || tag == "th"
+}
+
+priv fn art_verify_is_raw(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "textarea" || tag == "title"
+}
+
+priv fn art_verify_push(
+    mut issues: Vec<ArtVerifyIssue>,
+    mut seen: Vec<str>,
+    code: str,
+    message: str,
+    severity: str,
+) {
+    if issues.len() >= ART_VERIFY_MAX_ISSUES { return }
+    let detail = if message.len() > ART_VERIFY_MAX_DETAIL {
+        host_str_slice(message, 0u64, ART_VERIFY_MAX_DETAIL)
+    } else {
+        message.clone()
+    }
+    if host_vec_contains_str(seen, detail) { return }
+    seen.push(detail.clone())
+    issues.push(ArtVerifyIssue { severity: severity.clone(), code: code.clone(), message: detail })
+}
+
+priv fn art_verify_is_external_scheme(ref_val: str) -> bool {
+    if host_starts_with(ref_val, "//") { return true }
+    let n = ref_val.len()
+    if n < 2u64 { return false }
+    let c0 = ref_val.byte(0)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false }
+    for i in 1..n {
+        let c = ref_val.byte(i)
+        if c == ':' { return true }
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'
+        if !ok { return false }
+    }
+    false
+}
+
+priv fn art_verify_check_ref(
+    ref_raw: str,
+    paths: Vec<str>,
+    assets: Vec<str>,
+    mut issues: Vec<ArtVerifyIssue>,
+    mut seen: Vec<str>,
+) {
+    if ref_raw.is_empty() { return }
+    let c0 = ref_raw.byte(0)
+    if c0 == '?' || c0 == '#' { return }
+    let lower = host_ascii_lower(ref_raw)
+    if host_starts_with(lower, "data:") || host_starts_with(lower, "blob:")
+        || host_starts_with(lower, "mailto:") || host_starts_with(lower, "tel:")
+    {
+        return
+    }
+    if art_verify_is_external_scheme(ref_raw) {
+        if !host_starts_with(lower, "https://cdnjs.cloudflare.com/")
+            && !host_starts_with(lower, "https://cdn.jsdelivr.net/npm/")
+        {
+            art_verify_push(mut issues, mut seen, "external_url", "External URL outside the sandbox allowlist: $ref_raw", "warning")
+        }
+        return
+    }
+    let cut = for i in 0..ref_raw.len() {
+        if ref_raw.byte(i) == '?' || ref_raw.byte(i) == '#' { break i }
+    } else { ref_raw.len() }
+    let path_enc = host_str_slice(ref_raw, 0u64, cut)
+    let .Some(path_dec) = art_svg_url_decode(path_enc) else {
+        art_verify_push(mut issues, mut seen, "invalid_url", "Malformed URL: $ref_raw", "warning")
+        return
+    }
+    let path = if host_starts_with(path_dec, "./") {
+        host_str_slice(path_dec, 2u64, path_dec.len())
+    } else if host_starts_with(path_dec, "/") {
+        host_str_slice(path_dec, 1u64, path_dec.len())
+    } else {
+        path_dec
+    }
+    let local = if host_starts_with(path, "artifacts/") {
+        host_str_slice(path, 10u64, path.len())
+    } else if host_starts_with(path, "a/") {
+        host_str_slice(path, 2u64, path.len())
+    } else {
+        path.clone()
+    }
+    if host_starts_with(local, "_blob/") {
+        let bid = host_str_slice(local, 6u64, local.len())
+        if !host_vec_contains_str(assets, bid) {
+            art_verify_push(mut issues, mut seen, "missing_asset", "Missing asset: $path", "error")
+        }
+    } else if host_starts_with(local, "_libs/") {
+        let lib = host_str_slice(local, 6u64, local.len())
+        if !art_is_library_name(lib) {
+            art_verify_push(mut issues, mut seen, "missing_library", "Unknown offline library: $path", "error")
+        }
+    } else if !host_vec_contains_str(paths, path) {
+        art_verify_push(mut issues, mut seen, "missing_file", "Missing file: $path", "error")
+    }
+}
+
+priv fn art_verify_find_close_raw_ci(html: str, tag: str, from: u64) -> Option<(u64, u64)> {
+    let lower = host_ascii_lower(html)
+    let needle = "</$tag"
+    let pos = from
+    while pos < lower.len() {
+        let .Some(idx) = art_svg_find_substr(lower, needle, pos) else { return .None }
+        let j = idx + needle.len()
+        while j < lower.len() && art_svg_is_xml_ws(lower.byte(j)) { j += 1 }
+        if j < lower.len() && lower.byte(j) == '>' {
+            return .Some((idx, j + 1))
+        }
+        pos = idx + 1
+    }
+    .None
+}
+
+priv fn art_verify_scan_claude_use(body: str, caps: Vec<str>, mut issues: Vec<ArtVerifyIssue>, mut seen: Vec<str>) {
+    let n = body.len()
+    let pos: u64 = 0
+    while pos < n {
+        let .Some(idx) = art_svg_find_substr(body, "claude", pos) else { break }
+        let prev_ok = idx == 0u64 || !art_jsx_is_ident_char(body.byte(idx - 1))
+        let j = idx + 6
+        if prev_ok {
+            j = art_jsx_skip_ws(body, j)
+            if j < n && body.byte(j) == '.' {
+                j = art_jsx_skip_ws(body, j + 1)
+                if j + 3u64 <= n && host_str_slice(body, j, j + 3) == "use" {
+                    j = art_jsx_skip_ws(body, j + 3)
+                    if j < n && body.byte(j) == '(' {
+                        j = art_jsx_skip_ws(body, j + 1)
+                        if j < n && (body.byte(j) == '"' || body.byte(j) == '\'') {
+                            let q = body.byte(j)
+                            let cs = j + 1
+                            let ce = cs
+                            while ce < n && body.byte(ce) != q { ce += 1 }
+                            if ce < n {
+                                let cap = host_str_slice(body, cs, ce)
+                                if !cap.is_empty() && !host_vec_contains_str(caps, cap) {
+                                    art_verify_push(mut issues, mut seen, "undeclared_capability", "Undeclared claude.use capability: $cap", "warning")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = idx + 1
+    }
+}
+
+/// Static HTML verifier matching `verifyArtifactHtml` in `apps/host/src/artifacts/check.ts`.
+pub fn art_verify_html(
+    html: str,
+    filename: str,
+    companion_paths: Vec<str>,
+    capabilities: Vec<str>,
+    asset_ids: Vec<str>,
+) -> Vec<ArtVerifyIssue> {
+    let issues: Vec<ArtVerifyIssue> = []
+    let seen: Vec<str> = []
+    if html.trim().is_empty() {
+        art_verify_push(mut issues, mut seen, "empty_page", "HTML is empty", "error")
+    }
+    let paths: Vec<str> = [filename.clone()]
+    for i in 0..companion_paths.len() { paths.push(companion_paths[i].clone()) }
+    let caps: Vec<str> = []
+    for i in 0..capabilities.len() {
+        let c = capabilities[i]
+        if !host_vec_contains_str(caps, c) { caps.push(c.clone()) }
+    }
+    if host_vec_contains_str(caps, "self") && !host_vec_contains_str(caps, "artifact") { caps.push("artifact") }
+    if host_vec_contains_str(caps, "artifact") && !host_vec_contains_str(caps, "self") { caps.push("self") }
+
+    let stack: Vec<str> = []
+    let n = html.len()
+    let pos: u64 = 0
+    while pos < n && issues.len() < ART_VERIFY_MAX_ISSUES {
+        let .Some(lt) = host_str_find_byte(html, '<', pos) else { break }
+        if lt + 4u64 <= n && host_str_slice(html, lt, lt + 4) == "<!--" {
+            let .Some(end_c) = art_svg_find_substr(html, "-->", lt + 4) else {
+                art_verify_push(mut issues, mut seen, "unclosed_comment", "Unclosed HTML comment", "error")
+                break
+            }
+            pos = end_c + 3
+            continue
+        }
+        let i = lt + 1
+        if i >= n { break }
+        let closing = html.byte(i) == '/'
+        if closing { i += 1 }
+        if i >= n { break }
+        let c0 = html.byte(i)
+        if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+            pos = lt + 1
+            continue
+        }
+        let ns = i
+        while i < n {
+            let c = html.byte(i)
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '_' || c == ':' || c == '-'
+            if !ok { break }
+            i += 1
+        }
+        if i >= n || !(art_svg_is_xml_ws(html.byte(i)) || html.byte(i) == '/' || html.byte(i) == '>') {
+            pos = lt + 1
+            continue
+        }
+        let tag_name = host_ascii_lower(host_str_slice(html, ns, i))
+        let attr_start = i
+        let end = i
+        while end < n {
+            let ch = html.byte(end)
+            if ch == '>' { break }
+            if ch == '"' || ch == '\'' {
+                let qend = host_str_find_byte(html, ch, end + 1) ?? n
+                end = qend
+                if end >= n { break }
+            }
+            end += 1
+        }
+        if end >= n {
+            art_verify_push(mut issues, mut seen, "unclosed_tag", "Unterminated tag: $tag_name", "error")
+            break
+        }
+        pos = end + 1
+        if closing {
+            while !stack.is_empty() && stack[stack.len() - 1] != tag_name && art_verify_is_optional(stack[stack.len() - 1]) {
+                match try stack.pop() { .Ok(_) | .Err(_) => () }
+            }
+            if stack.is_empty() || stack[stack.len() - 1] != tag_name {
+                art_verify_push(mut issues, mut seen, "unbalanced_tag", "Unexpected closing tag: $tag_name", "error")
+            } else {
+                match try stack.pop() { .Ok(_) | .Err(_) => () }
+            }
+            continue
+        }
+
+        // Scan attributes inside `html[attr_start..end]`
+        let attrs_raw = host_str_slice(html, attr_start, end)
+        let script_type = ""
+        let ai: u64 = 0
+        while ai < attrs_raw.len() {
+            while ai < attrs_raw.len() && art_svg_is_xml_ws(attrs_raw.byte(ai)) { ai += 1 }
+            if ai >= attrs_raw.len() || attrs_raw.byte(ai) == '/' { break }
+            let ks = ai
+            while ai < attrs_raw.len() {
+                let ch = attrs_raw.byte(ai)
+                if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == ':' || ch == '-') { break }
+                ai += 1
+            }
+            if ai == ks { ai += 1; continue }
+            let akey = host_ascii_lower(host_str_slice(attrs_raw, ks, ai))
+            while ai < attrs_raw.len() && art_svg_is_xml_ws(attrs_raw.byte(ai)) { ai += 1 }
+            if ai >= attrs_raw.len() || attrs_raw.byte(ai) != '=' { continue }
+            ai += 1
+            while ai < attrs_raw.len() && art_svg_is_xml_ws(attrs_raw.byte(ai)) { ai += 1 }
+            if ai >= attrs_raw.len() { break }
+            let val = if attrs_raw.byte(ai) == '"' || attrs_raw.byte(ai) == '\'' {
+                let q = attrs_raw.byte(ai)
+                let vs = ai + 1
+                let ve = host_str_find_byte(attrs_raw, q, vs) ?? attrs_raw.len()
+                ai = if ve < attrs_raw.len() { ve + 1 } else { attrs_raw.len() }
+                host_str_slice(attrs_raw, vs, ve).trim()
+            } else {
+                let vs = ai
+                while ai < attrs_raw.len() && !art_svg_is_xml_ws(attrs_raw.byte(ai)) && attrs_raw.byte(ai) != '"' && attrs_raw.byte(ai) != '\'' {
+                    ai += 1
+                }
+                host_str_slice(attrs_raw, vs, ai).trim()
+            }
+            if akey == "type" { script_type = host_ascii_lower(val) }
+            if akey == "src" || akey == "href" || akey == "poster" {
+                art_verify_check_ref(val, paths, asset_ids, mut issues, mut seen)
+            }
+        }
+
+        let trimmed_attrs = attrs_raw.trim()
+        if art_verify_is_void(tag_name) || (!trimmed_attrs.is_empty() && trimmed_attrs.byte(trimmed_attrs.len() - 1) == '/') {
+            continue
+        }
+        if !art_verify_is_raw(tag_name) {
+            stack.push(tag_name)
+            continue
+        }
+        let .Some((close_idx, after_close)) = art_verify_find_close_raw_ci(html, tag_name, pos) else {
+            art_verify_push(mut issues, mut seen, "unbalanced_tag", "Unclosed tag: $tag_name", "error")
+            break
+        }
+        let body = host_str_slice(html, pos, close_idx)
+        pos = after_close
+        if tag_name != "script" { continue }
+        if script_type == "application/json" || script_type == "application/ld+json" || script_type == "importmap" {
+            let jb = host_str_bytes(body)
+            let jc = std.json.Cursor.new(jb.view_of())
+            let ok = try {
+                let first = jc.next_doc()?
+                if first.is_none() { false } else { (jc.next_doc()?).is_none() }
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if !ok {
+                art_verify_push(mut issues, mut seen, "invalid_json_script", "Invalid JSON script at offset $attr_start", "error")
+            }
+        } else {
+            art_verify_scan_claude_use(body, caps, mut issues, mut seen)
+        }
+    }
+
+    for i in 0..stack.len() {
+        if !art_verify_is_optional(stack[i]) {
+            art_verify_push(mut issues, mut seen, "unbalanced_tag", "Unclosed tag: ${stack[i]}", "error")
+        }
+    }
+    issues
 }
 
