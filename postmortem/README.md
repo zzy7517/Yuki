@@ -259,3 +259,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 208  | 2026-12-30 | [本机启停误中断远端任务](208-host-restart-remote-runs.md)                                                                              | Wave 12 复核      |
 | 209  | 2026-12-30 | [独立 Blood 主机重建插件进程，定向事件可能发给其他订阅者](209-blood-plugin-runtime.md)                                                 | Wave 12 复核      |
 | 210  | 2026-12-30 | [刷新订阅额度后本机没有读数，在线 SSH 主机显示离线](210-subscription-quota-probe.md)                                                   | Wave 12 复核      |
+| 211  | 2026-12-30 | [创建任务后缺少工作目录和执行会话](211-blood-task-create-workspace.md)                                                                 | Wave 12 复核      |

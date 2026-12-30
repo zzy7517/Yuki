@@ -2892,7 +2892,7 @@ priv fn domain_conv_handle_create(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let .Some((proj_name, proj_kind, proj_archived)) = proj_info else {
-        return .Err { message: "Project not found", problem_code: .Some("not_found") }
+        return .Err { message: "Project not found", problem_code: .Some("unknown_project") }
     }
     if proj_kind == "project" && proj_archived {
         return .Err { message: "Restore the project first.", problem_code: .Some("project_archived") }

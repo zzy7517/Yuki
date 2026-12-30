@@ -31,6 +31,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
+  validateOperationResult,
   validateStateSection,
   validateStateSnapshot,
   type SchemaValidationError,
@@ -966,6 +967,13 @@ describe.skipIf(!hasBloodBin)(
 
         // Also validate dynamic `sessions.<id>` on a persisted session in yuki.sqlite
         const firstSessionId = "sess-catalog-dyn-1";
+        const step = {
+          seq: 1,
+          round: 1,
+          at: Date.now(),
+          kind: "text",
+          text: "scanning",
+        };
         const seededDb = openDatabase(join(dataDir, "yuki.sqlite"));
         try {
           const ts = Date.now();
@@ -995,6 +1003,14 @@ describe.skipIf(!hasBloodBin)(
               }),
               ts,
             );
+          seededDb
+            .prepare(
+              `INSERT INTO session_native_child
+               (session_id, child_key, name, status, runtime, step_count, seq,
+                source_seq, steps_json, started_at, updated_at)
+             VALUES (?, 'explorer', 'Explorer', 'completed', 'codex', 1, 1, 1, ?, ?, ?)`,
+            )
+            .run(firstSessionId, JSON.stringify([step]), ts, ts);
         } finally {
           seededDb.close();
         }
@@ -1012,6 +1028,39 @@ describe.skipIf(!hasBloodBin)(
           ).toEqual([]);
         } finally {
           unsubSess();
+        }
+
+        const detail = await client.wire.call("sessions", "nativeChildDetail", {
+          session: firstSessionId,
+          conversationId: convId,
+          childKey: "explorer",
+        });
+        expect(
+          validateOperationResult("sessions", "nativeChildDetail", detail),
+        ).toEqual([]);
+        if (!isRecord(detail) || typeof detail.streamTarget !== "string") {
+          throw new Error("Missing native child stream target");
+        }
+        const childTarget = detail.streamTarget;
+        expect(childTarget).toBe(`${sessTarget}.nativeChild.explorer`);
+        const unsubChild = client.wire.subscribe(childTarget);
+        try {
+          await waitUntil(
+            () => (client.state().targets[childTarget]?.version ?? 0) >= 1,
+            `dynamic snapshot ${childTarget}`,
+          );
+          const child = client.state().targets[childTarget]?.sections ?? {};
+          expect(validateStateSnapshot(childTarget, child)).toEqual([]);
+          expect(child.meta).toMatchObject({
+            sessionId: firstSessionId,
+            childKey: "explorer",
+            live: false,
+            seq: 1,
+          });
+          expect(child.committed).toEqual([step]);
+          expect(child.tail).toEqual([]);
+        } finally {
+          unsubChild();
         }
 
         // 6. Validate non-eager static targets (`subscription`, `plugins`, `places`, `usage`, `archivedConversations`)

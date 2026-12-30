@@ -18,7 +18,7 @@ import {
   initialWireState,
   type WireState,
 } from "@yuki/client-transport";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -31,7 +31,6 @@ import { WebSocket } from "ws";
 import {
   validateOperationArgs,
   validateOperationResult,
-  type SchemaValidationError,
 } from "../../../packages/client-contracts/test/runtime-schema-validator";
 import {
   launchStandaloneBloodHost,
@@ -192,6 +191,13 @@ const TIMESTAMP_KEYS = new Set([
 const ID_KEYS = new Set([
   "id",
   "agentId",
+  "machineId",
+  "directAgentId",
+  "stewardId",
+  "leaderId",
+  "executionConversationId",
+  "projectIds",
+  "directoryIds",
   "assigneeAgentId",
   "projectId",
   "homeProjectId",
@@ -265,10 +271,16 @@ export function normalizeDifferentialValue(
       if (key !== undefined && ID_KEYS.has(key) && node !== "") {
         return mapId(node);
       }
+      if (key === "home") {
+        return scrubString(node).replace(
+          /(\/agents\/)([^/]+)$/u,
+          (_, prefix: string, id: string) => prefix + mapId(id),
+        );
+      }
       return scrubString(node);
     }
     if (Array.isArray(node)) {
-      return node.map((item) => walk(item));
+      return node.map((item) => walk(item, key));
     }
     if (isRecord(node)) {
       const out: Record<string, unknown> = {};
@@ -323,6 +335,8 @@ class DifferentialHarness {
       mkdirSync(harness.bloodDataDir, { recursive: true, mode: 0o700 });
       mkdirSync(harness.projectWorkDir, { recursive: true, mode: 0o700 });
 
+      execFileSync("git", ["init", "--quiet", harness.projectWorkDir]);
+
       // Build ONE canonical `0084` SQLite seed DB and clone it identically to both hosts.
       const seedDbPath = `${harness.seedDir}/yuki.sqlite`;
       const db = openDatabase(seedDbPath);
@@ -350,7 +364,6 @@ class DifferentialHarness {
       taskRuns: false,
       localDaemon: false,
       runtimes: registryOf(CLAUDE),
-      isRepository: async () => false,
     });
     this.bloodHost = await launchStandaloneBloodHost({
       dataDir: this.bloodDataDir,
@@ -460,23 +473,11 @@ class DifferentialHarness {
   }
 }
 
-/**
- * Unwraps either a canonical `{ [key]: entity }` envelope OR Blood `0a373505`'s bare entity reply
- * so semantic field-level differential assertions run cleanly today while `validateOperationResult`
- * explicitly tracks the remaining `0a373505` envelope drift until Wave 11B closes it.
- */
-function unwrapEntity(
-  reply: unknown,
-  envelopeKey: string,
-): Record<string, unknown> {
-  if (!isRecord(reply)) {
-    throw new TypeError(`expected object reply, got ${typeof reply}`);
+function entityId(reply: unknown, key: string): string {
+  if (!isRecord(reply) || !isRecord(reply[key])) {
+    throw new TypeError(`expected '${key}' in reply`);
   }
-  const inner = reply[envelopeKey];
-  if (isRecord(inner)) {
-    return inner;
-  }
-  return reply;
+  return requireStringField(reply[key], "id");
 }
 
 function requireStringField(obj: Record<string, unknown>, key: string): string {
@@ -509,50 +510,6 @@ function queryRows(dbPath: string, sql: string): Record<string, unknown>[] {
     return db.prepare(sql).all();
   } finally {
     db.close();
-  }
-}
-
-function extractFirstTask(reply: unknown): Record<string, unknown> {
-  if (!isRecord(reply)) {
-    return {};
-  }
-  const tasksField = reply.tasks;
-  if (Array.isArray(tasksField)) {
-    const first: unknown = tasksField[0];
-    return isRecord(first) ? first : {};
-  }
-  return reply;
-}
-
-/**
- * Explicit baseline `0a373505` contract-drift tracker for Blood's 5 overlapping create ops.
- * Once Wave 11B aligns an op's response/arg shape to `@yuki/client-contracts`, its Blood
- * `validateOperationResult` errors drop to `[]` and its entry here should be removed.
- */
-const KNOWN_BLOOD_0A373505_RESULT_DRIFT: Readonly<Record<string, boolean>> = {
-  "agents.create": true,
-  "projects.create": true,
-  "conversations.create": true,
-  "tasks.create": true,
-  "schedules.create": true,
-};
-
-function assertBloodResultContractOrKnownDrift(
-  target: string,
-  action: string,
-  reply: unknown,
-): void {
-  const errors: SchemaValidationError[] = validateOperationResult(
-    target,
-    action,
-    reply,
-  );
-  const opKey = `${target}.${action}`;
-  if (KNOWN_BLOOD_0A373505_RESULT_DRIFT[opKey] !== true) {
-    expect(
-      errors,
-      `Blood ${opKey} reply drifted from @yuki/client-contracts`,
-    ).toEqual([]);
   }
 }
 
@@ -599,6 +556,26 @@ describe("differential normalization utility", () => {
   });
 });
 
+interface TaskRefs {
+  projectId: string;
+  agentId: string;
+}
+const conversationArgs = ({ projectId, agentId }: TaskRefs) => ({
+  projectId,
+  name: "Kickoff",
+  agentIds: [agentId],
+});
+const taskArgs = ({ projectId, agentId }: TaskRefs) => ({
+  projectId,
+  tasks: [
+    {
+      title: "Ship differential oracle",
+      description: "Compare Node and Blood side by side",
+      assignee: agentId,
+    },
+  ],
+});
+
 const hasBloodBin =
   process.platform !== "win32" &&
   (requireBloodBin || existsSync(bloodServerBin));
@@ -610,262 +587,107 @@ describe.skipIf(!hasBloodBin)(
       const harness = await DifferentialHarness.create();
       activeHarnesses.push(harness);
 
-      // ------------------------------------------------------------------
-      // 1. agents.create
-      // ------------------------------------------------------------------
-      const agentArgs = { name: "Kuro", runtime: "claude" };
-      expect(validateOperationArgs("agents", "create", agentArgs)).toEqual([]);
-
-      const [nodeAgentReply, bloodAgentReply] = await Promise.all([
-        harness.callNode("agents", "create", agentArgs),
-        harness.callBlood("agents", "create", agentArgs),
-      ]);
-      expect(
-        validateOperationResult("agents", "create", nodeAgentReply),
-      ).toEqual([]);
-      assertBloodResultContractOrKnownDrift(
+      const targets = [
         "agents",
-        "create",
-        bloodAgentReply,
-      );
-
-      const nodeAgent = unwrapEntity(nodeAgentReply, "agent");
-      const bloodAgent = unwrapEntity(bloodAgentReply, "agent");
-      const nodeAgentId = requireStringField(nodeAgent, "id");
-      const bloodAgentId = requireStringField(bloodAgent, "id");
-
-      expect(
-        harness.normalize({
-          name: bloodAgent.name,
-          runtime: bloodAgent.runtime,
-          model: bloodAgent.model,
-          createdAt: bloodAgent.createdAt,
-          updatedAt: bloodAgent.updatedAt,
-        }),
-      ).toEqual(
-        harness.normalize({
-          name: nodeAgent.name,
-          runtime: nodeAgent.runtime,
-          model: nodeAgent.model,
-          createdAt: nodeAgent.createdAt,
-          updatedAt: nodeAgent.updatedAt,
-        }),
-      );
-
-      // ------------------------------------------------------------------
-      // 2. projects.create
-      // ------------------------------------------------------------------
-      const projectArgs = { path: harness.projectWorkDir, name: "Alpha" };
-      expect(validateOperationArgs("projects", "create", projectArgs)).toEqual(
-        [],
-      );
-
-      const [nodeProjectReply, bloodProjectReply] = await Promise.all([
-        harness.callNode("projects", "create", projectArgs),
-        harness.callBlood("projects", "create", projectArgs),
-      ]);
-      expect(
-        validateOperationResult("projects", "create", nodeProjectReply),
-      ).toEqual([]);
-      assertBloodResultContractOrKnownDrift(
         "projects",
-        "create",
-        bloodProjectReply,
-      );
-
-      const nodeProject = unwrapEntity(nodeProjectReply, "project");
-      const bloodProject = unwrapEntity(bloodProjectReply, "project");
-      const nodeProjectId = requireStringField(nodeProject, "id");
-      const bloodProjectId = requireStringField(bloodProject, "id");
-
-      expect(
-        harness.normalize({
-          name: bloodProject.name,
-          archived: bloodProject.archived,
-          createdAt: bloodProject.createdAt,
-          updatedAt: bloodProject.updatedAt,
-        }),
-      ).toEqual(
-        harness.normalize({
-          name: nodeProject.name,
-          archived: nodeProject.archived,
-          createdAt: nodeProject.createdAt,
-          updatedAt: nodeProject.updatedAt,
-        }),
-      );
-
-      // ------------------------------------------------------------------
-      // 3. conversations.create
-      // ------------------------------------------------------------------
-      const nodeConvArgs = {
-        projectId: nodeProjectId,
-        name: "Kickoff",
-        agentIds: [nodeAgentId],
-      };
-      const bloodConvArgs = {
-        projectId: bloodProjectId,
-        name: "Kickoff",
-        agentIds: [bloodAgentId],
-      };
-      expect(
-        validateOperationArgs("conversations", "create", nodeConvArgs),
-      ).toEqual([]);
-
-      const [nodeConvReply, bloodConvReply] = await Promise.all([
-        harness.callNode("conversations", "create", nodeConvArgs),
-        harness.callBlood("conversations", "create", bloodConvArgs),
-      ]);
-      expect(
-        validateOperationResult("conversations", "create", nodeConvReply),
-      ).toEqual([]);
-      assertBloodResultContractOrKnownDrift(
         "conversations",
-        "create",
-        bloodConvReply,
-      );
-
-      const nodeConv = unwrapEntity(nodeConvReply, "conversation");
-      const bloodConv = unwrapEntity(bloodConvReply, "conversation");
-      expect(requireStringField(nodeConv, "id")).not.toBe("");
-      expect(requireStringField(bloodConv, "id")).not.toBe("");
-
-      expect(
-        harness.normalize({
-          name: bloodConv.name,
-          archived: bloodConv.archived,
-          createdAt: bloodConv.createdAt,
-          updatedAt: bloodConv.updatedAt,
-        }),
-      ).toEqual(
-        harness.normalize({
-          name: nodeConv.name,
-          archived: nodeConv.archived,
-          createdAt: nodeConv.createdAt,
-          updatedAt: nodeConv.updatedAt,
-        }),
-      );
-
-      // ------------------------------------------------------------------
-      // 4. tasks.create
-      // ------------------------------------------------------------------
-      const nodeTaskArgs = {
-        projectId: nodeProjectId,
-        tasks: [
-          {
-            title: "Ship differential oracle",
-            description: "Compare Node and Blood side by side",
-            assignee: nodeAgentId,
-          },
-        ],
-      };
-      expect(validateOperationArgs("tasks", "create", nodeTaskArgs)).toEqual(
-        [],
-      );
-      const nodeTaskReply = await harness.callNode(
         "tasks",
-        "create",
-        nodeTaskArgs,
-      );
-      expect(validateOperationResult("tasks", "create", nodeTaskReply)).toEqual(
-        [],
-      );
-
-      // Try canonical `tasks.create` args on Blood first; fall back to `0a373505` flat arg shape
-      // only while Blood has not yet migrated `tasks.create` in Wave 11B.
-      let bloodTaskReply: unknown = undefined;
-      const canonicalBloodTaskArgs = {
-        projectId: bloodProjectId,
-        tasks: [
-          {
-            title: "Ship differential oracle",
-            description: "Compare Node and Blood side by side",
-            assignee: bloodAgentId,
-          },
-        ],
-      };
-      const canonicalTaskAttempt = await captureRefusal(async () => {
-        bloodTaskReply = await harness.callBlood(
-          "tasks",
-          "create",
-          canonicalBloodTaskArgs,
-        );
-      });
-      if (canonicalTaskAttempt !== null) {
-        expect(KNOWN_BLOOD_0A373505_RESULT_DRIFT["tasks.create"]).toBe(true);
-        bloodTaskReply = await harness.callBlood("tasks", "create", {
-          title: "Ship differential oracle",
-          description: "Compare Node and Blood side by side",
-          projectId: bloodProjectId,
-          assigneeAgent: bloodAgentId,
-        });
-      }
-      assertBloodResultContractOrKnownDrift("tasks", "create", bloodTaskReply);
-
-      const nodeTaskObj = extractFirstTask(nodeTaskReply);
-      const bloodTaskObj = extractFirstTask(bloodTaskReply);
-      expect(bloodTaskObj.title).toBe(nodeTaskObj.title);
-      expect(bloodTaskObj.description).toBe(nodeTaskObj.description);
-      expect(bloodTaskObj.number).toBe(nodeTaskObj.number);
-
-      // ------------------------------------------------------------------
-      // 5. schedules.create
-      // ------------------------------------------------------------------
-      const nodeScheduleArgs = {
-        name: "Morning Check",
-        prompt: "Report repository status",
-        projectId: nodeProjectId,
-        agentId: nodeAgentId,
-        cron: "0 9 * * *",
-        timezone: "UTC",
-      };
-      const bloodScheduleArgs = {
-        name: "Morning Check",
-        prompt: "Report repository status",
-        projectId: bloodProjectId,
-        agentId: bloodAgentId,
-        cron: "0 9 * * *",
-        timezone: "UTC",
-      };
-      expect(
-        validateOperationArgs("schedules", "create", nodeScheduleArgs),
-      ).toEqual([]);
-
-      const [nodeScheduleReply, bloodScheduleReply] = await Promise.all([
-        harness.callNode("schedules", "create", nodeScheduleArgs),
-        harness.callBlood("schedules", "create", bloodScheduleArgs),
-      ]);
-      expect(
-        validateOperationResult("schedules", "create", nodeScheduleReply),
-      ).toEqual([]);
-      assertBloodResultContractOrKnownDrift(
         "schedules",
-        "create",
-        bloodScheduleReply,
+      ];
+      for (const target of targets) {
+        harness.nodeWire?.wire.subscribe(target);
+        harness.bloodWire?.wire.subscribe(target);
+      }
+      async function create(
+        target: string,
+        nodeArgs: unknown,
+        bloodArgs = nodeArgs,
+      ) {
+        for (const args of [nodeArgs, bloodArgs]) {
+          expect(validateOperationArgs(target, "create", args)).toEqual([]);
+        }
+        const [node, blood] = await Promise.all([
+          harness.callNode(target, "create", nodeArgs),
+          harness.callBlood(target, "create", bloodArgs),
+        ]);
+        for (const reply of [node, blood]) {
+          expect
+            .soft(validateOperationResult(target, "create", reply), target)
+            .toEqual([]);
+        }
+        expect
+          .soft(harness.normalize(blood), target)
+          .toEqual(harness.normalize(node));
+        return { node, blood };
+      }
+
+      const agent = await create("agents", { name: "Kuro", runtime: "claude" });
+      const nodeAgentId = entityId(agent.node, "agent");
+      const bloodAgentId = entityId(agent.blood, "agent");
+      const project = await create("projects", {
+        path: harness.projectWorkDir,
+        name: "Alpha",
+      });
+      const nodeProjectId = entityId(project.node, "project");
+      const bloodProjectId = entityId(project.blood, "project");
+      const nodeRefs = { projectId: nodeProjectId, agentId: nodeAgentId };
+      const bloodRefs = { projectId: bloodProjectId, agentId: bloodAgentId };
+      await create(
+        "conversations",
+        conversationArgs(nodeRefs),
+        conversationArgs(bloodRefs),
+      );
+      await create("tasks", taskArgs(nodeRefs), taskArgs(bloodRefs));
+      const localPath = `${harness.rootDir}/plain/subdir`;
+      mkdirSync(localPath, { recursive: true });
+      mkdirSync(`${harness.rootDir}/plain/.git`);
+      const local = await create("projects", {
+        path: localPath,
+        name: "Plain",
+      });
+      await create(
+        "tasks",
+        taskArgs({ ...nodeRefs, projectId: entityId(local.node, "project") }),
+        taskArgs({ ...bloodRefs, projectId: entityId(local.blood, "project") }),
+      );
+      const schedule = {
+        name: "Morning Check",
+        prompt: "Report repository status",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+      };
+      await create(
+        "schedules",
+        { ...schedule, ...nodeRefs },
+        { ...schedule, ...bloodRefs },
       );
 
-      const nodeSchedule = unwrapEntity(nodeScheduleReply, "schedule");
-      const bloodSchedule = unwrapEntity(bloodScheduleReply, "schedule");
-      expect(
-        harness.normalize({
-          name: bloodSchedule.name,
-          prompt: bloodSchedule.prompt,
-          cron: bloodSchedule.cron,
-          timezone: bloodSchedule.timezone,
-          status: bloodSchedule.status,
-          nextRunAt: bloodSchedule.nextRunAt,
-        }),
-      ).toEqual(
-        harness.normalize({
-          name: nodeSchedule.name,
-          prompt: nodeSchedule.prompt,
-          cron: nodeSchedule.cron,
-          timezone: nodeSchedule.timezone,
-          status: nodeSchedule.status,
-          nextRunAt: nodeSchedule.nextRunAt,
+      await Promise.all(
+        targets.map(async (target) => {
+          await expect
+            .poll(
+              () => {
+                for (const client of [harness.nodeWire, harness.bloodWire]) {
+                  const list = client?.state().targets[target]?.sections.list;
+                  if (!Array.isArray(list) || list.length === 0) {
+                    return false;
+                  }
+                }
+                return true;
+              },
+              { message: target },
+            )
+            .toBe(true);
+          const keys = (client: RealWireHandle | undefined) =>
+            Object.keys(
+              client?.state().targets[target]?.sections ?? {},
+            ).toSorted();
+          expect
+            .soft(keys(harness.bloodWire), target)
+            .toEqual(keys(harness.nodeWire));
         }),
       );
 
-      // ------------------------------------------------------------------
       // 6. Invalid-arg refusal equivalence (BOTH hosts must refuse cleanly)
       // ------------------------------------------------------------------
       const refusalCases: readonly {
@@ -898,6 +720,13 @@ describe.skipIf(!hasBloodBin)(
           },
         },
         {
+          label: "tasks.create cannot override Git isolation",
+          target: "tasks",
+          action: "create",
+          nodeArgs: { ...taskArgs(nodeRefs), workspace: "local" },
+          bloodArgs: { ...taskArgs(bloodRefs), workspace: "local" },
+        },
+        {
           label: "tasks.create with empty/missing title",
           target: "tasks",
           action: "create",
@@ -907,7 +736,7 @@ describe.skipIf(!hasBloodBin)(
           },
           bloodArgs: {
             projectId: bloodProjectId,
-            title: "",
+            tasks: [{ title: "", assignee: bloodAgentId }],
           },
         },
         {
@@ -950,6 +779,9 @@ describe.skipIf(!hasBloodBin)(
         );
         expect(nodeErr?.code).toBe("server");
         expect(bloodErr?.code).toBe("server");
+        expect
+          .soft(bloodErr?.problem?.code, rc.label)
+          .toBe(nodeErr?.problem?.code);
       }
 
       // ------------------------------------------------------------------
@@ -1036,6 +868,19 @@ describe.skipIf(!hasBloodBin)(
         {
           label: "task",
           sql: "SELECT number, title, description FROM task WHERE archived_at IS NULL ORDER BY number;",
+        },
+        {
+          label: "task workspace, executor and initial request",
+          sql: `SELECT t.number, t.workspace_mode, d.path, a.name, m.text, m.status
+                  FROM task t
+                  JOIN task_workspace w ON w.task_id = t.id
+                  JOIN directory d ON d.id = w.directory_id AND d.machine_id = t.machine_id
+                  JOIN conversation c ON c.task_id = t.id AND c.scope = 'task'
+                  JOIN conversation_directory cd ON cd.conversation_id = c.id AND cd.directory_id = d.id
+                  JOIN participant p ON p.conversation_id = c.id AND p.agent_id = t.assignee_agent
+                  JOIN agent a ON a.id = p.agent_id
+                  JOIN message m ON m.conversation_id = c.id AND m.seq = 1 AND m.author = 'user'
+                 ORDER BY t.number`,
         },
         {
           label: "schedule",

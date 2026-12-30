@@ -1146,8 +1146,8 @@ pub fn domain_tasks_encode_detail(
         ww.field_str("directoryId", did)
         ww.field_str("mode", workspace_mode)
         match base_branch { .Some(b) => ww.field_str("base", b), .None => ww.field_null("base") }
-        match wbase_ref { .Some(v) => ww.field_str("baseRef", v), .None => ww.field_null("baseRef") }
-        match wbase_commit { .Some(v) => ww.field_str("baseCommit", v), .None => ww.field_null("baseCommit") }
+        if wbase_ref is .Some(v) { ww.field_str("baseRef", v) }
+        if wbase_commit is .Some(v) { ww.field_str("baseCommit", v) }
         match wpath { .Some(v) => ww.field_str("path", v), .None => ww.field_null("path") }
         match wbranch { .Some(v) => ww.field_str("branch", v), .None => ww.field_null("branch") }
         ww.end_object()
@@ -1164,11 +1164,12 @@ pub fn domain_tasks_encode_detail(
     }
 
     // Comment count & pending question
-    let c_stmt = db.prepare("SELECT COUNT(*) FROM task_activity WHERE task_id = ?1 AND kind = 'comment';")?
+    let c_stmt = db.prepare("SELECT COUNT(*) FILTER (WHERE kind = 'comment'), MAX(created_at) FROM task_activity WHERE task_id = ?1;")?
     defer c_stmt.finalize_quiet()
     c_stmt.bind_text(1, id)?
     let comments_count = if c_stmt.step()? is .Row { c_stmt.column_i64(0) } else { 0i64 }
 
+    let last_activity_at = c_stmt.column_i64_opt(1)? ?? created_at
     let q_stmt = db.prepare("SELECT 1 FROM task_question WHERE task_id = ?1 AND status = 'pending' LIMIT 1;")?
     defer q_stmt.finalize_quiet()
     q_stmt.bind_text(1, id)?
@@ -1186,8 +1187,10 @@ pub fn domain_tasks_encode_detail(
     out.push_str(std.json.encode<str>(title))
     out.push_str(",\"description\":")
     out.push_str(std.json.encode<str>(description))
-    out.push_str(",\"descriptionAttachments\":")
-    out.push_str(if !desc_att_raw.is_empty() && desc_att_raw.byte(0) == '[' { desc_att_raw } else { "[]" })
+    if !desc_att_raw.is_empty() && desc_att_raw != "[]" && desc_att_raw.byte(0) == '[' {
+        out.push_str(",\"descriptionAttachments\":")
+        out.push_str(desc_att_raw)
+    }
     out.push_str(",\"status\":")
     out.push_str(std.json.encode<str>(status))
     out.push_str(",\"createdBy\":{\"kind\":")
@@ -1225,8 +1228,14 @@ pub fn domain_tasks_encode_detail(
     }
     out.push_str("],\"workspaceMode\":")
     out.push_str(std.json.encode<str>(workspace_mode))
-    out.push_str(",\"executionMode\":")
-    out.push_str(std.json.encode<str>(execution_mode))
+    if execution_mode != "single" {
+        out.push_str(",\"executionMode\":")
+        out.push_str(std.json.encode<str>(execution_mode))
+    }
+    out.push_str(",\"projectIds\":[")
+    if project_id is .Some(pid) { out.push_str(std.json.encode<str>(pid)) }
+    out.push_str("],\"lastActivityAt\":")
+    out.push_i64(last_activity_at)
     out.push_str(",\"workspace\":{\"mode\":")
     out.push_str(std.json.encode<str>(workspace_mode))
     out.push_str(",\"base\":")
@@ -1240,12 +1249,16 @@ pub fn domain_tasks_encode_detail(
         if i > 0 { out.push_byte(',') }
         out.push_str(ws_jsons[i])
     }
-    out.push_str("],\"artifacts\":[],\"pullRequestLinks\":[")
-    for i in 0..pr_urls.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str(std.json.encode<str>(pr_urls[i]))
+    out.push_str("],\"artifacts\":[]")
+    if !pr_urls.is_empty() {
+        out.push_str(",\"pullRequestLinks\":[")
+        for i in 0..pr_urls.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(std.json.encode<str>(pr_urls[i]))
+        }
+        out.push_byte(']')
     }
-    out.push_str("],\"runId\":")
+    out.push_str(",\"runId\":")
     match latest_run_id { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
     out.push_str(",\"runStatus\":")
     match latest_run_status { .Some(v) => out.push_str(std.json.encode<str>(v)), .None => out.push_str("null") }
@@ -2195,6 +2208,48 @@ priv fn dt_stop_task_swarm_post_commit(
     .Ok(move stopped_workers)
 }
 
+// ADR-0002: a new execution chat owns the request, without starting a turn.
+priv fn dt_create_execution_chat_tx(db: SqliteDb, tid: str) needs { SqliteFfi } fails { ServerError } {
+    let cid = "chat-$tid"
+    let chat = db.prepare(
+        "INSERT INTO conversation (id, task_id, project_id, scope, kind, name, name_source,
+                                   steward_id, last_seq, created_at, updated_at)
+         SELECT ?1, id, project_id, 'task', 'group', '#' || number || ' ' || title,
+                'user', assignee_agent, 1, created_at, created_at FROM task WHERE id = ?2;",
+    )?
+    defer chat.finalize_quiet()
+    chat.bind_text(1, cid)?
+    chat.bind_text(2, tid)?
+    let _ = chat.step()?
+    let dirs = db.prepare(
+        "INSERT INTO conversation_directory (conversation_id, directory_id, position)
+         SELECT ?1, directory_id, position FROM task_workspace WHERE task_id = ?2;",
+    )?
+    defer dirs.finalize_quiet()
+    dirs.bind_text(1, cid)?
+    dirs.bind_text(2, tid)?
+    let _ = dirs.step()?
+    let member = db.prepare(
+        "INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+         SELECT ?1, assignee_agent, 0, created_at FROM task WHERE id = ?2;",
+    )?
+    defer member.finalize_quiet()
+    member.bind_text(1, cid)?
+    member.bind_text(2, tid)?
+    let _ = member.step()?
+    let request = db.prepare(
+        "INSERT INTO message (id, conversation_id, seq, kind, author, text, status, revision, root_message_id, data, created_at, updated_at)
+         SELECT ?1, ?2, 1, 'message', 'user', COALESCE(NULLIF(trim(description), ''), title), 'done', 1, ?1,
+                json_object('woke', json_array(assignee_agent), 'attachments', json(description_attachments)),
+                created_at, created_at FROM task WHERE id = ?3;",
+    )?
+    defer request.finalize_quiet()
+    request.bind_text(1, "request-$tid")?
+    request.bind_text(2, cid)?
+    request.bind_text(3, tid)?
+    let _ = request.step()?
+}
+
 priv fn dt_handle_create(
     db: SqliteDb,
     doc: std.json.Cursor,
@@ -2213,7 +2268,8 @@ priv fn dt_handle_create(
     }
     let specs = match dt_parse_new_tasks(doc) {
         .Ok(s) => s,
-        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        // Like newTasksOf, malformed task specs are plain wire argument errors.
+        .Err(m) => return .Err { message: m, problem_code: .None },
     }
     let parent_opt = match dt_opt_str_checked(doc, "parent") {
         .Ok(v) => v,
@@ -2227,7 +2283,7 @@ priv fn dt_handle_create(
         .Ok(v) => v,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let dir_ids = match dt_opt_str_array(doc, "directoryIds", false) {
+    let requested_dirs = match dt_opt_str_array(doc, "directoryIds", false) {
         .Ok(v) => v ?? [],
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
@@ -2296,6 +2352,61 @@ priv fn dt_handle_create(
             },
         }
 
+        let dir_ids = requested_dirs.clone()
+        let machine_id = machine_opt.clone()
+        let workspace_mode = "local"
+        if resolved_project_id is .Some(pid) {
+            if dir_ids.is_empty() {
+                let defaults = db.prepare(
+                    "SELECT directory_id FROM task_workspace WHERE task_id = ?1 ORDER BY position;",
+                )?
+                defer defaults.finalize_quiet()
+                defaults.bind_text(1, batch_parent_id ?? "")?
+                while defaults.step()? is .Row { dir_ids.push(defaults.column_text(0)?) }
+                if dir_ids.is_empty() && conv_opt.is_some() {
+                    let source = db.prepare(
+                        "SELECT d.directory_id FROM effective_conversation_directory d
+                         JOIN conversation c ON d.conversation_id = c.id
+                         WHERE c.id = ?1 AND c.project_id = ?2 ORDER BY d.position;",
+                    )?
+                    defer source.finalize_quiet()
+                    source.bind_text(1, conv_opt ?? "")?
+                    source.bind_text(2, pid)?
+                    while source.step()? is .Row { dir_ids.push(source.column_text(0)?) }
+                }
+                if dir_ids.is_empty() {
+                    let primary = db.prepare("SELECT directory_id FROM project_directory WHERE project_id = ?1 ORDER BY position LIMIT 1;")?
+                    defer primary.finalize_quiet()
+                    primary.bind_text(1, pid)?
+                    if primary.step()? is .Row { dir_ids.push(primary.column_text(0)?) }
+                }
+            }
+            for di in 0..dir_ids.len() {
+                let chosen = db.prepare(
+                    "SELECT d.machine_id, d.git FROM directory d
+                     JOIN project_directory pd ON pd.directory_id = d.id
+                     WHERE d.id = ?1 AND pd.project_id = ?2;",
+                )?
+                defer chosen.finalize_quiet()
+                chosen.bind_text(1, dir_ids[di])?
+                chosen.bind_text(2, pid)?
+                if chosen.step()? is .Done {
+                    return .Err(("unknown_directory", "Directory does not belong to this project"))
+                }
+                let mid = chosen.column_text(0)?
+                if machine_id.is_some() && (machine_id ?? "") != mid {
+                    return .Err(("machine_mismatch", "Task directory is on another machine"))
+                }
+                machine_id = .Some(mid)
+                if chosen.column_i64_opt(1)? != .Some(0i64) { workspace_mode = "worktree" }
+            }
+        }
+
+        // Historical callers can confirm placement but cannot override isolation.
+        if acp_json_opt_str(doc, "workspace") is .Some(asked) && asked != workspace_mode {
+            return .Err(("", "tasks.create: workspace must be $workspace_mode"))
+        }
+
         // Pre-validate ALL assignees, `under`, `after`, and external `dependsOn` BEFORE writing any row.
         let resolved_assignees: Vec<str> = []
         for i in 0..specs.len() {
@@ -2346,7 +2457,7 @@ priv fn dt_handle_create(
                     assignee_agent, model_override, conversation_id, origin_conversation_id,
                     project_id, machine_id, workspace_mode, execution_mode, base_branch,
                     base_task_number, branch_slug, parent_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, '[]', ?4, NULL, ?5, ?6, ?7, ?7, ?8, ?9, 'local', 'single', ?10, ?11, ?12, ?13, ?14, ?14);",
+                 VALUES (?1, ?2, ?3, '[]', ?4, NULL, ?5, ?6, ?7, ?7, ?8, ?9, ?15, 'single', ?10, ?11, ?12, ?13, ?14, ?14);",
             )?
             defer ins.finalize_quiet()
             ins.bind_text(1, tid)?
@@ -2357,12 +2468,13 @@ priv fn dt_handle_create(
             match sp.model_override { .Some(v) => ins.bind_text(6, v)?, .None => ins.bind_null(6)? }
             match conv_opt { .Some(v) if !v.is_empty() => ins.bind_text(7, v)?, _ => ins.bind_null(7)? }
             match resolved_project_id { .Some(v) => ins.bind_text(8, v)?, .None => ins.bind_null(8)? }
-            match machine_opt { .Some(v) if !v.is_empty() => ins.bind_text(9, v)?, _ => ins.bind_null(9)? }
+            match machine_id { .Some(v) if !v.is_empty() => ins.bind_text(9, v)?, _ => ins.bind_null(9)? }
             match base_branch_str { .Some(v) => ins.bind_text(10, v)?, .None => ins.bind_null(10)? }
             match base_task_num { .Some(v) => ins.bind_i64(11, v)?, .None => ins.bind_null(11)? }
             match sp.branch_slug { .Some(v) => ins.bind_text(12, v)?, .None => ins.bind_null(12)? }
             match this_parent { .Some(v) => ins.bind_text(13, v)?, .None => ins.bind_null(13)? }
             ins.bind_i64(14, now_ms)?
+            ins.bind_text(15, workspace_mode)?
             let _ = ins.step()?
 
             for di in 0..dir_ids.len() {
@@ -2374,6 +2486,9 @@ priv fn dt_handle_create(
                 let _ = ws_ins.step()?
             }
 
+            if resolved_project_id.is_some() && !dir_ids.is_empty() {
+                dt_create_execution_chat_tx(db, tid)?
+            }
             let created_data = "{\"status\":${std.json.encode<str>(status_val)}}"
             let _ = domain_tasks_log_activity(db, tid, .None, "created", "user", .None, .None, created_data, .None, now_ms)?
             created_ids.push(tid)
@@ -2431,6 +2546,7 @@ priv fn dt_handle_create(
 
     match outcome {
         .Ok(.Ok((result_json, events))) => .Ok { result_json, events: move events },
+        .Ok(.Err((code, message))) if code.is_empty() => .Err { message, problem_code: .None },
         .Ok(.Err((code, message))) => .Err { message, problem_code: .Some(code) },
         .Err(ServerError.InvalidArg { detail }) => {
             let sep: Option<u64> = for i in 0..detail.len() {

@@ -450,7 +450,20 @@ priv fn dp_handle_create(
         .Ok(p) => p,
         .Err(e) => return e,
     }
-    let is_git = places_find_git_root(dir_path).is_some()
+    // A parent may contain an empty .git mount (including isolated test roots).
+    // Only inherit a worktree from a gitfile or an initialized parent repository.
+    let is_git = match places_find_git_root(dir_path) {
+        .None => false,
+        .Some(root) if root == dir_path => true,
+        .Some(root) => {
+            let marker = std.path.join(root, ".git")
+            match try std.sys.Fs.lstat(marker) {
+                .Ok(st) if st.kind == .File => true,
+                .Ok(_) => std.sys.Fs.exists(std.path.join(marker, "HEAD")) ?? true,
+                .Err(_) => true,
+            }
+        },
+    }
     let (rec, existed) = match try dp_ensure_project_at(db, machine_id, dir_path, name_opt, is_git, false, now_ms) {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },

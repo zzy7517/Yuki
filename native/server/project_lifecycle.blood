@@ -373,10 +373,9 @@ pub fn project_lifecycle_encode_view(
         .Some(did) => out.push_str(std.json.encode<str>(did)),
         .None => out.push_str("null"),
     }
-    out.push_str(",\"mainConversationId\":")
-    match main_conv {
-        .Some(cid) => out.push_str(std.json.encode<str>(cid)),
-        .None => out.push_str("null"),
+    if main_conv is .Some(cid) {
+        out.push_str(",\"mainConversationId\":")
+        out.push_str(std.json.encode<str>(cid))
     }
     if is_git {
         out.push_str(",\"repos\":[],\"checkouts\":[],\"machineConfigs\":[]")
