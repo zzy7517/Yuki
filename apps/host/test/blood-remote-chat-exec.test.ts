@@ -312,7 +312,12 @@ describe.skipIf(!hasBloodBin)(
       }
       remotePids.clear();
       for (const dir of tempDirs.splice(0)) {
-        rmSync(dir, { recursive: true, force: true });
+        rmSync(dir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 50,
+        });
       }
     });
 
@@ -548,13 +553,17 @@ process.stdout.write("echo:" + prompt + "\\n");
           Array.isArray(send2.replies) && isRecord(send2.replies[0])
             ? strOf(send2.replies[0], "id")
             : "";
-        await waitUntil(
-          () =>
-            db
-              .prepare("SELECT status, text FROM message WHERE id=?")
-              .get(reply2Id)?.text === "echo:second-turn-on-devbox",
-          "remote chat Turn 2 committed",
-        );
+        await waitUntil(() => {
+          const row = db
+            .prepare("SELECT status, text FROM message WHERE id=?")
+            .get(reply2Id);
+          return (
+            row?.status === "done" &&
+            typeof row.text === "string" &&
+            row.text.startsWith("echo:") &&
+            row.text.includes("second-turn-on-devbox")
+          );
+        }, "remote chat Turn 2 committed");
 
         // 4. Stop/Cancel active remote chat turn!
         const slowSend = await wireCall(client1, "conversations", "send", {

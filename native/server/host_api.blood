@@ -228,6 +228,7 @@ pub fn HostRuntimeState.new(
 pub fn HostRuntimeState.has_active_sessions(rt: HostRuntimeState) -> bool {
     !rt.sessions.is_empty()
         || !rt.recovered_events.is_empty()
+        || !rt.away_replies.pending.is_empty()
         || rt.subs.has_active_ptys()
 }
 

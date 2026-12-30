@@ -605,7 +605,7 @@ describe.skipIf(!hasBloodBin)(
               .prepare(
                 "SELECT status, output FROM schedule_run WHERE schedule_id=? AND trigger='manual'",
               )
-              .get(schedId)?.status === "completed",
+              .get(schedId)?.status === "succeeded",
           "manual schedule run completes",
         );
         expect(
@@ -627,7 +627,7 @@ describe.skipIf(!hasBloodBin)(
               .prepare(
                 "SELECT status FROM schedule_run WHERE schedule_id=? AND trigger='schedule'",
               )
-              .get(schedId)?.status === "completed",
+              .get(schedId)?.status === "succeeded",
           "auto schedule run completes",
         );
         const nextAfterAuto = Number(
@@ -648,7 +648,7 @@ describe.skipIf(!hasBloodBin)(
           () =>
             db
               .prepare(
-                "SELECT COUNT(*) AS n FROM schedule_run WHERE schedule_id=? AND trigger='manual' AND status='completed' AND output='echo:sched-check'",
+                "SELECT COUNT(*) AS n FROM schedule_run WHERE schedule_id=? AND trigger='manual' AND status='succeeded' AND output='echo:sched-check'",
               )
               .get(schedId)?.n === 2,
           "manual run on a paused schedule reaches ACP",
@@ -900,7 +900,7 @@ describe.skipIf(!hasBloodBin)(
               .prepare(
                 "SELECT status, output FROM schedule_run WHERE schedule_id=?",
               )
-              .get(schedId)?.status === "completed",
+              .get(schedId)?.status === "succeeded",
           "UUID primary schedule runNow completes",
         );
         expect(

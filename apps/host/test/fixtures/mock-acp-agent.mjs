@@ -139,10 +139,17 @@ function extractDirective(raw) {
   ) {
     return trimmed;
   }
-  const match =
-    /(?:create-file|usage-tool|delayed-turn|slow-subchild|fragmented|out-of-order):[^\s\r\n]+/u.exec(
-      raw,
-    );
+  const directiveRe =
+    /(?:create-file|usage-tool|delayed-turn|slow-subchild|fragmented|out-of-order):[^\s\r\n]+/u;
+  // Briefing-wrapped chat prompts start with `[conversation: <auto-truncated-title>]`,
+  // so prefer any directive inside the actual message body after the last `says:\n`.
+  const saysIdx = raw.lastIndexOf("says:\n");
+  if (saysIdx !== -1) {
+    const body = raw.slice(saysIdx + "says:\n".length);
+    const bodyMatch = directiveRe.exec(body);
+    return bodyMatch === null ? raw : bodyMatch[0];
+  }
+  const match = directiveRe.exec(raw);
   return match === null ? raw : match[0];
 }
 

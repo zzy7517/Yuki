@@ -1113,10 +1113,40 @@ pub fn host_api_poll_away_replies(
             .Ok(.None) => .Some(false),
             .Ok(.Some(m)) => if m.status == "online" {
                 .Some(true)
-            } else if m.status == "offline" || m.status == "error" || m.status == "disconnected" {
-                .Some(false)
             } else {
-                .None
+                // PM 180 / PM 208: keep waiting while an active remote dispatch lease exists
+                // or while the SSH host is still trying/kept; only settle down on terminal failure.
+                let has_lease = (try host_sql_exists_1(
+                    db,
+                    "SELECT 1 FROM execution_dispatch WHERE machine_id = ?1 AND phase IN ('pending','claimed','delivered') LIMIT 1;",
+                    mid,
+                )) is .Ok(true)
+                if has_lease {
+                    .None
+                } else {
+                    let ssh_st: Result<Option<(str, i64)>, ServerError> = try {
+                        let ss = db.prepare(
+                            "SELECT COALESCE(c.status, 'disconnected'), COALESCE(c.kept, 0)
+                             FROM ssh_host h LEFT JOIN ssh_connection c ON c.host_id = h.id
+                             WHERE h.machine_id = ?1 AND h.removed_at IS NULL LIMIT 1;",
+                        )?
+                        defer ss.finalize_quiet()
+                        ss.bind_text(1, mid)?
+                        match ss.step()? {
+                            .Row => Option.Some((ss.column_text(0)?, ss.column_i64(1))),
+                            .Done => Option.None,
+                        }
+                    }
+                    match ssh_st {
+                        .Ok(.Some((st, kept))) => if st == "auth-failed" || st == "reconnection-failed" || st == "error" || (st == "disconnected" && kept == 0i64) {
+                            .Some(false)
+                        } else {
+                            .None
+                        },
+                        .Ok(.None) => if m.status == "error" { .Some(false) } else { .None },
+                        .Err(_) => .None,
+                    }
+                }
             },
             .Err(_) => .None,
         }

@@ -1583,7 +1583,8 @@ priv fn api_run_task_with_mem(
                 COALESCE(p.archived,0), COALESCE(p.machine_id,'primary'), t.archived_at, t.status,
                 a.profile_id, a.updated_at, COALESCE(p.project_mode,'local'),
                 (SELECT r.role FROM task_run r WHERE r.id=?2 LIMIT 1),
-                COALESCE(w.allocated_branch, t.worktree_branch)
+                COALESCE(w.allocated_branch, t.worktree_branch),
+                (SELECT r.continues_run_id FROM task_run r WHERE r.id=?2 LIMIT 1)
          FROM task t LEFT JOIN project p ON p.id=t.project_id
          LEFT JOIN agent a ON a.id=COALESCE(t.assignee_agent,t.created_by_agent) AND a.deleted_at IS NULL
          LEFT JOIN task_workspace w ON w.task_id=t.id AND w.position=0
@@ -1646,16 +1647,35 @@ priv fn api_run_task_with_mem(
     let task_title = q.column_text(0)?
     let proj_id_opt = q.column_text_opt(1)?
     let branch_opt = q.column_text_opt(18)?
-    // Session reuse (`M-066`): reuse an existing non-retired task session for this agent & cwd.
-    let prior_sid: Option<str> = {
-        let ps = db.prepare(
-            "SELECT id FROM session WHERE task_id=?1 AND agent_id=?2 AND cwd=?3 AND retired=0 AND purpose='task' ORDER BY updated_at DESC LIMIT 1;",
-        )?
-        defer ps.finalize_quiet()
-        ps.bind_text(1, tid)?
-        ps.bind_text(2, aid)?
-        ps.bind_text(3, cwd)?
-        if ps.step()? is .Row { .Some(ps.column_text(0)?) } else { .None }
+    let continues_run_opt = q.column_text_opt(19)?
+    // Session reuse (`M-066`): only continuation runs (`continues_run_id IS NOT NULL`) reuse a prior task session;
+    // a first run or `tasks.rerun` (`continues_run_id IS NULL`) opens a fresh session with the full task brief.
+    let prior_sid: Option<str> = match continues_run_opt {
+        .Some(crid) if !crid.is_empty() => {
+            let ps = db.prepare(
+                "SELECT s.id FROM task_run tr JOIN session s ON s.id = tr.session_id
+                 WHERE tr.id=?1 AND s.task_id=?2 AND s.agent_id=?3 AND s.cwd=?4 AND s.retired=0 AND s.purpose='task'
+                 LIMIT 1;",
+            )?
+            defer ps.finalize_quiet()
+            ps.bind_text(1, crid)?
+            ps.bind_text(2, tid)?
+            ps.bind_text(3, aid)?
+            ps.bind_text(4, cwd)?
+            if ps.step()? is .Row {
+                .Some(ps.column_text(0)?)
+            } else {
+                let fb = db.prepare(
+                    "SELECT id FROM session WHERE task_id=?1 AND agent_id=?2 AND cwd=?3 AND retired=0 AND purpose='task' ORDER BY updated_at DESC LIMIT 1;",
+                )?
+                defer fb.finalize_quiet()
+                fb.bind_text(1, tid)?
+                fb.bind_text(2, aid)?
+                fb.bind_text(3, cwd)?
+                if fb.step()? is .Row { .Some(fb.column_text(0)?) } else { .None }
+            }
+        },
+        _ => .None,
     }
     let carries_on = prior_sid.is_some()
     let sid = prior_sid ?? "sess-$run"

@@ -1488,7 +1488,7 @@ pub fn domain_ssh_boot_resume(
     let resumed: Vec<str> = []
     for i in 0..to_resume.len() {
         let hid = to_resume[i]
-        if dssh_start_connect_job(db, mut subs, hid, config_dir, now_ms, true, 0u32, 0i64, mut out_events, mut out_dirty) {
+        if dssh_start_connect_job(db, mut subs, hid, config_dir, now_ms, false, 0u32, 0i64, mut out_events, mut out_dirty) {
             resumed.push(hid.clone())
         }
     }

@@ -457,15 +457,19 @@ describe.skipIf(!hasBloodBin)(
           text: "hello-w13",
           clientMutationId: "w13-mut-1",
         });
-        await waitUntil(
-          () =>
-            db
-              .prepare(
-                "SELECT status, text FROM message WHERE conversation_id=? AND author='agent' ORDER BY seq DESC LIMIT 1",
-              )
-              .get(convId)?.text === "echo:hello-w13",
-          "first reply committed",
-        );
+        await waitUntil(() => {
+          const row = db
+            .prepare(
+              "SELECT status, text FROM message WHERE conversation_id=? AND author='agent' ORDER BY seq DESC LIMIT 1",
+            )
+            .get(convId);
+          return (
+            row?.status === "done" &&
+            typeof row.text === "string" &&
+            row.text.startsWith("echo:") &&
+            row.text.includes("hello-w13")
+          );
+        }, "first reply committed");
 
         // Exact same key + same payload => identical original response, ZERO duplicate delivery or usage!
         const send1Replay = await wireCallRecord(
