@@ -15,7 +15,7 @@ priv fn sshp_make_mock_ssh(
 ) needs { std.sys.Fs } fails { ServerError } {
     let ssh_path = std.path.join(bin_dir, "ssh")
     let script = "#!/bin/sh\nset -eu\nCTRL=${ssh_shell_quote(control_dir)}\nRHOME=${ssh_shell_quote(remote_home)}\nMODE=\"ok\"\nif [ -r \"$$CTRL/mode\" ]; then MODE=$$(cat \"$$CTRL/mode\"); fi\nCMD=\"\"\nSEEN=0\nHOST=\"\"\nfor arg in \"$$@\"; do\n  if [ \"$$SEEN\" = \"1\" ]; then\n    if [ -z \"$$HOST\" ]; then HOST=\"$$arg\"\n    elif [ -z \"$$CMD\" ]; then CMD=\"$$arg\"\n    else CMD=\"$$CMD $$arg\"; fi\n    continue\n  fi\n  if [ \"$$arg\" = \"--\" ]; then SEEN=1; fi\ndone\nif [ \"$$MODE\" = \"auth\" ]; then\n  printf 'Permission denied (publickey).\\n' >&2\n  exit 255\nfi\nif [ \"$$MODE\" = \"refused\" ]; then\n  printf 'ssh: connect to host %s port 22: Connection refused\\n' \"$$HOST\" >&2\n  exit 255\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_HANDSHAKE'; then\n  : > \"$$CTRL/handshake.started\"\n  while [ ! -f \"$$CTRL/handshake.go\" ]; do sleep 0.01; done\n  printf 'YUKI_HANDSHAKE\\t%s\\tLinux\\tx86_64\\tfp-progress-unit-01\\tldd (GNU libc) 2.39\\n' \"$$RHOME\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_DEPLOY_OK'; then\n  : > \"$$CTRL/deploy.started\"\n  while [ ! -f \"$$CTRL/deploy.go\" ]; do sleep 0.01; done\n  cat >/dev/null\n  SHA=$$(cat \"$$CTRL/deploy.sha\")\n  printf 'YUKI_DEPLOY_OK\\t%s/.yuki-remote/versions/blood-%s/yuki-server\\t%s\\t\\n' \"$$RHOME\" \"$$SHA\" \"$$SHA\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'YUKI_START_OK'; then\n  : > \"$$CTRL/start.started\"\n  while [ ! -f \"$$CTRL/start.go\" ]; do sleep 0.01; done\n  printf 'YUKI_START_OK\\t%s/.yuki-remote/versions/current/yuki-server\\n' \"$$RHOME\"\n  exit 0\nfi\nif printf '%s' \"$$CMD\" | grep -q 'stdio-bridge'; then\n  : > \"$$CTRL/hello.started\"\n  while [ ! -f \"$$CTRL/hello.go\" ]; do sleep 0.01; done\n  cat \"$$CTRL/hello.wire\"\n  exit 0\nfi\nexit 0\n"
-    let script_bytes = dssh_str_bytes(script)
+    let script_bytes = host_str_bytes(script)
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(ssh_path), .CreateNew, 448u32)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -27,7 +27,7 @@ priv fn sshp_make_mock_ssh(
 
 priv fn sshp_write_hello_wire(path: str) needs { std.sys.Fs } fails { ServerError } {
     let payload_str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0-test\",\"node\":\"blood-0.0.25\",\"platform\":\"linux\",\"arch\":\"x64\",\"libc\":\"glibc\",\"pid\":4242,\"connGen\":7,\"home\":\"/remote\",\"capabilities\":[\"hello\",\"session.queryDispatch\"]}}"
-    let payload = dssh_str_bytes(payload_str)
+    let payload = host_str_bytes(payload_str)
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("YUKI-REMOTE v1 READY\n")
     encode_wire_frame(mut out, FRAME_TYPE_REGULAR, 1u32, 0u32, payload.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
@@ -92,7 +92,7 @@ test "P0 SSH progress: connect returns immediately in connecting and domain_ssh_
 
         let fake_bin = std.path.join(tmp.path(), "fake-yuki-server")
         let fake_bin_text = "#!/bin/sh\necho yuki-server 0.1.0\n"
-        let fake_bin_bytes = dssh_str_bytes(fake_bin_text)
+        let fake_bin_bytes = host_str_bytes(fake_bin_text)
         std.sys.write_text(fake_bin, fake_bin_text)?
         let fake_sha = host_sha256_hex(fake_bin_bytes.view_of())
         std.sys.write_text(std.path.join(ctrl_dir, "deploy.sha"), fake_sha)?
@@ -110,7 +110,7 @@ test "P0 SSH progress: connect returns immediately in connecting and domain_ssh_
             now,
         )
         let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
-        let add_b = dssh_str_bytes(add_json)
+        let add_b = host_str_bytes(add_json)
         let add_c = std.json.Cursor.new(add_b.view_of())
         let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
         let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
@@ -201,6 +201,8 @@ test "P0 SSH progress: connect returns immediately in connecting and domain_ssh_
         }
         assert final_snap.sections[0].json.contains("\"status\":\"connected\"")
         assert final_snap.sections[0].json.contains("\"stage\":null")
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_host_runtime WHERE host_id = '${host_id}' AND conn_gen > 0 AND remote_meta_json IS NOT NULL AND deploy_meta_json IS NOT NULL;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'ssh.%';")? == 0
     }
 }
 
@@ -237,7 +239,7 @@ test "P0 SSH progress: mid-connect disconnect aborts child & fences stale state;
             now,
         )
         let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
-        let add_b = dssh_str_bytes(add_json)
+        let add_b = host_str_bytes(add_json)
         let add_c = std.json.Cursor.new(add_b.view_of())
         let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
         let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
