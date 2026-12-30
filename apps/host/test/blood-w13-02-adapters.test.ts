@@ -36,7 +36,7 @@ import {
   launchStandaloneBloodHost,
   type StandaloneBloodHostHandle,
 } from "../src/blood-host-launcher";
-import { openDatabase } from "../src/db";
+import { openDatabase } from "./host-database";
 
 const repoRoot = resolvePath(import.meta.dirname, "../../..");
 const bloodServerBin =
@@ -1314,10 +1314,7 @@ rl.on("line", (line) => {
           ? firstTask.id
           : "";
       expect(taskId).not.toBe("");
-      await call("tasks", "rerun", {
-        taskId,
-        clientMutationId: "w13-02-task-run",
-      });
+      // `tasks.create` auto-queues the initial run for assigned non-backlog tasks (M-065).
 
       const { schedule } = await call("schedules", "create", {
         projectId,
@@ -1338,15 +1335,19 @@ rl.on("line", (line) => {
       try {
         await waitUntil(() => {
           const row: unknown = db
-            .prepare("SELECT status FROM task_run WHERE task_id = ?")
+            .prepare(
+              "SELECT status FROM task_run WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            )
             .get(taskId);
           return isRecord(row) && row.status === "completed";
         }, "task run completed");
         await waitUntil(() => {
           const row: unknown = db
-            .prepare("SELECT status FROM schedule_run WHERE schedule_id = ?")
+            .prepare(
+              "SELECT status FROM schedule_run WHERE schedule_id = ? ORDER BY rowid DESC LIMIT 1",
+            )
             .get(scheduleId);
-          return isRecord(row) && row.status === "completed";
+          return isRecord(row) && row.status === "succeeded";
         }, "schedule run completed");
         const entryCount: unknown = db
           .prepare(
@@ -1771,9 +1772,21 @@ done
           ? createdProf.profile.id
           : "";
       expect(profId).not.toBe("");
+      const symPlanIsolated = await locClient.wire.call(
+        "agents",
+        "runtimeAdmin",
+        {
+          runtime: "codex",
+          profileId: profId,
+          request: { action: "plan" },
+        },
+      );
+      expect(symPlanIsolated).toEqual({
+        kind: "failed",
+        reason: "unsupported",
+      });
       const symPlan = await locClient.wire.call("agents", "runtimeAdmin", {
         runtime: "codex",
-        profileId: profId,
         request: { action: "plan" },
       });
       expect(JSON.stringify(symPlan)).toContain(

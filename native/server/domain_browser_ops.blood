@@ -211,11 +211,11 @@ priv fn dbrow_handle_host_register(
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
 
-    // Auto-subscribe registering WS connection to `browserHost.commands.<nodeId>` (`M-095`).
+    // Auto-subscribe registering WS connection to `browserHost.commands.<nodeId>` (`M-095`)
+    // without setting a baseline snapshot so explicit `subscribe` still emits the snapshot.
     let cmd_target = dbrow_cmd_target(node_id)
-    let snap_opt = domain_browser_project_state(db, rt, cmd_target, false, now_ms)
     let now_ns = (if now_ms > 0i64 { now_ms.to_u64() } else { 0u64 }) * 1_000_000u64
-    let _ = rt.wire.subscribe(caller.conn_id, cmd_target, .None, false, snap_opt, now_ns)
+    let _ = rt.wire.auto_subscribe(caller.conn_id, cmd_target, now_ns)
 
     let w = std.json.Writer.with_capacity(160)
     w.begin_object()

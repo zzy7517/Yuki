@@ -440,8 +440,9 @@ pub fn places_find_git_root(dir_path: str) -> Option<str> needs { std.sys.Fs } {
         if !places_path_is_inside_dot_git(cur, norm) {
             let marker = std.path.join(cur, ".git")
             let has_dot_git = match try std.sys.Fs.lstat(marker) {
-                .Ok(st) => st.kind == .Dir || st.kind == .File,
-                .Err(_) => false,
+                .Ok(st) if st.kind == .File => true,
+                .Ok(st) if st.kind == .Dir => cur == norm || (std.sys.Fs.exists(std.path.join(marker, "HEAD")) ?? false),
+                _ => false,
             }
             if has_dot_git {
                 return .Some(cur)

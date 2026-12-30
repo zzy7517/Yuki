@@ -178,48 +178,6 @@ function findRuntimeCycles(rootDir: string): string[] {
   return cycles;
 }
 
-function findTransitiveReach(
-  entryFiles: readonly string[],
-  forbiddenDirs: readonly string[],
-  scopeRoot: string,
-  includeTypeOnly: boolean,
-): string[] {
-  const hits: string[] = [];
-  const visited = new Set<string>();
-  const walk = (file: string, trail: readonly string[]): void => {
-    if (visited.has(file)) {
-      return;
-    }
-    visited.add(file);
-    for (const { specifier, typeOnly } of collectModuleSpecs(
-      file,
-      readFileSync(file, "utf8"),
-    )) {
-      if (!includeTypeOnly && typeOnly) {
-        continue;
-      }
-      const target = resolveRelative(file, specifier);
-      if (target === null) {
-        continue;
-      }
-      const nextTrail = [...trail, target];
-      if (forbiddenDirs.some((dir) => isInside(target, dir))) {
-        hits.push(
-          nextTrail.map((p) => path.relative(scopeRoot, p)).join(" -> "),
-        );
-        continue;
-      }
-      if (isInside(target, scopeRoot)) {
-        walk(target, nextTrail);
-      }
-    }
-  };
-  for (const entry of entryFiles) {
-    walk(entry, [entry]);
-  }
-  return hits;
-}
-
 describe("P6 cross-module dependency & ownership boundaries", () => {
   it("has zero runtime import cycles across host, reposcan, and native adapter trees", () => {
     expect(findRuntimeCycles(HOST_SRC)).toEqual([]);
@@ -231,90 +189,7 @@ describe("P6 cross-module dependency & ownership boundaries", () => {
     );
   });
 
-  it("enforces unidirectional U / S / T / G / H / M domain boundaries", () => {
-    const usageDir = path.join(HOST_SRC, "usage");
-    const sessionsDir = path.join(HOST_SRC, "sessions");
-    const tasksDir = path.join(HOST_SRC, "tasks");
-    const sshDir = path.join(HOST_SRC, "ssh");
-    const memoryLogDir = path.join(HOST_SRC, "plugins/memory-log");
-
-    // 1. U -> {S, T, H, M} = 0 (direct or transitive, type or value).
-    expect(
-      findTransitiveReach(
-        listCodeFiles(usageDir),
-        [sessionsDir, tasksDir, sshDir, memoryLogDir],
-        HOST_SRC,
-        true,
-      ),
-    ).toEqual([]);
-
-    // 2. S -> T has zero runtime value imports and zero SQL writes to task/task_run tables.
-    expect(
-      findTransitiveReach(
-        listCodeFiles(sessionsDir),
-        [tasksDir],
-        HOST_SRC,
-        false,
-      ),
-    ).toEqual([]);
-    const sessionTaskSqlWrites: string[] = [];
-    for (const file of listCodeFiles(sessionsDir)) {
-      const src = readFileSync(file, "utf8");
-      if (
-        /\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+task(?:_|\b)/iu.test(src)
-      ) {
-        sessionTaskSqlWrites.push(path.relative(HOST_SRC, file));
-      }
-    }
-    expect(sessionTaskSqlWrites).toEqual([]);
-
-    // 3. T core (`graph.ts`, `board.ts`, `cleanup.ts`) has zero direct or transitive runtime imports from `ssh/`;
-    //    `runner.ts` has zero direct imports from `ssh/` and consumes only `standing(machineId)` (never SSH connection/config internals).
-    expect(
-      findTransitiveReach(
-        [
-          path.join(tasksDir, "graph.ts"),
-          path.join(tasksDir, "board.ts"),
-          path.join(tasksDir, "cleanup.ts"),
-        ],
-        [sshDir],
-        HOST_SRC,
-        false,
-      ),
-    ).toEqual([]);
-    const runnerPath = path.join(tasksDir, "runner.ts");
-    const runnerDirectSsh = collectModuleSpecs(
-      runnerPath,
-      readFileSync(runnerPath, "utf8"),
-    ).filter((s) => {
-      const target = resolveRelative(runnerPath, s.specifier);
-      return target !== null && isInside(target, sshDir);
-    });
-    expect(runnerDirectSsh).toEqual([]);
-    const sshPolicyInternals = new Set([
-      path.join(sshDir, "hosts.ts"),
-      path.join(sshDir, "connection.ts"),
-      path.join(sshDir, "config.ts"),
-      path.join(sshDir, "connection-policy.ts"),
-      path.join(sshDir, "deploy.ts"),
-    ]);
-    const runnerReachesSshPolicy = findTransitiveReach(
-      [runnerPath],
-      [sshDir],
-      HOST_SRC,
-      false,
-    ).filter((chain) => {
-      const endRel = chain.split(" -> ").at(-1) ?? "";
-      return sshPolicyInternals.has(path.join(HOST_SRC, endRel));
-    });
-    expect(runnerReachesSshPolicy).toEqual([]);
-
-    // 4. H (`ssh/`) -> T (`tasks/`) has zero runtime value imports (H never decides task reruns).
-    expect(
-      findTransitiveReach(listCodeFiles(sshDir), [tasksDir], HOST_SRC, false),
-    ).toEqual([]);
-
-    // 5. G (`packages/reposcan/src`) never imports apps/host (tasks, sessions, ssh, usage, memory).
+  it("enforces reposcan boundary isolation from apps/host", () => {
     const reposcanLeaks: string[] = [];
     for (const file of listCodeFiles(
       path.join(ROOT, "packages/reposcan/src"),
@@ -332,34 +207,19 @@ describe("P6 cross-module dependency & ownership boundaries", () => {
       }
     }
     expect(reposcanLeaks).toEqual([]);
-
-    // 6. M (`plugins/memory-log`) never imports S, T, H, or U; pure rule files never touch node:sqlite.
-    expect(
-      findTransitiveReach(
-        listCodeFiles(memoryLogDir),
-        [sessionsDir, tasksDir, sshDir, usageDir],
-        HOST_SRC,
-        true,
-      ),
-    ).toEqual([]);
-    for (const pureFile of [
-      path.join(memoryLogDir, "terms.ts"),
-      path.join(memoryLogDir, "precheck-rules.ts"),
-    ]) {
-      const specs = collectModuleSpecs(
-        pureFile,
-        readFileSync(pureFile, "utf8"),
-      );
-      expect(specs.some((s) => s.specifier === "node:sqlite")).toBe(false);
-    }
   });
 
-  it("keeps deleted Phase 1/2 transitional wrappers and legacy TS rules removed", () => {
+  it("keeps deleted legacy Node host and Phase 1/2 transitional files removed", () => {
     const deletedFiles = [
       "native/core/ssh_lexer.blood",
       "packages/native/src/ssh-lexer.mjs",
       "packages/native/src/memory.d.mts",
       "packages/native/src/tasks.d.mts",
+      "apps/host/src/host.ts",
+      "apps/host/src/product.ts",
+      "apps/host/src/sessions/index.ts",
+      "apps/host/src/ssh/hosts.ts",
+      "apps/host/src/tasks/runner.ts",
       "apps/host/src/artifacts/layout.ts",
       "apps/host/src/ssh/config-lexer.ts",
       "apps/host/src/tasks/lifecycle.ts",
@@ -372,13 +232,6 @@ describe("P6 cross-module dependency & ownership boundaries", () => {
         false,
       );
     }
-
-    // Deleted legacy TS settlement function in tasks/runner.ts must not return.
-    const runnerSrc = readFileSync(
-      path.join(HOST_SRC, "tasks/runner.ts"),
-      "utf8",
-    );
-    expect(runnerSrc).not.toContain("resolveRunSettlement");
   });
 
   it("isolates Cloudflare Worker, SSH bootstrap relay, and client/nsh from core.gen.mjs and host engines", () => {

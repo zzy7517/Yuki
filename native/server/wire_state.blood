@@ -131,6 +131,7 @@ pub struct WireSubBaseline {
     pub replay_through_ms: i64
     pub timer_slot: u64
     pub baseline_gen: u64
+    pub auto_subscribed: bool = false
 }
 
 pub fn WireSubBaseline.clone_sub(sub: WireSubBaseline) -> WireSubBaseline {
@@ -156,6 +157,7 @@ pub fn WireSubBaseline.clone_sub(sub: WireSubBaseline) -> WireSubBaseline {
         replay_through_ms: sub.replay_through_ms,
         timer_slot: sub.timer_slot,
         baseline_gen: sub.baseline_gen,
+        auto_subscribed: sub.auto_subscribed,
     }
 }
 
@@ -1161,9 +1163,9 @@ pub fn HostStateEngine.subscribe(
         return .Enqueued { bytes: 0u64 }
     }
 
-    // Check idempotent re-subscribe (same `compact` and already holds baseline `version >= 1`).
+    // Check idempotent re-subscribe (same `compact`, explicit subscription, and already holds baseline `version >= 1`).
     if conn.subs.remove(target) is .Some(existing) {
-        if existing.compact == compact && existing.has_baseline && existing.version >= 1i64 {
+        if !existing.auto_subscribed && existing.compact == compact && existing.has_baseline && existing.version >= 1i64 {
             let filter_changed = !ws_opt_str_eq(existing.filter, filter)
             existing.filter = match filter {
                 .Some(f) => .Some(f.clone()),
@@ -1212,6 +1214,27 @@ pub fn HostStateEngine.subscribe(
         return .Enqueued { bytes: 0u64 }
     }
     eng.flush_paced_target(conn_id, target, current_snap_opt, now_ns)
+}
+
+/// Auto-subscribes a connection to a target (e.g. `browserHost.commands.<nodeId>` on `browserHost.register`)
+/// without suppressing snapshot delivery if the client later sends an explicit `subscribe` frame.
+pub fn HostStateEngine.auto_subscribe(
+    mut eng: HostStateEngine,
+    conn_id: u64,
+    target: str,
+    now_ns: u64,
+) -> WireEnqueueOutcome {
+    let outcome = eng.subscribe(conn_id, target, .None, false, .None, now_ns)
+    if eng.conns.remove(conn_id) is .Some(conn) {
+        if conn.subs.remove(target) is .Some(sub) {
+            if !sub.has_baseline {
+                sub.auto_subscribed = true
+            }
+            conn.subs.insert(target.clone(), move sub)
+        }
+        eng.conns.insert(conn_id, move conn)
+    }
+    outcome
 }
 
 /// Removes `target` from `conn_id`'s subscriptions and disarms its pacer timer.

@@ -204,7 +204,7 @@ priv fn api_process_driver_events(
         .None => false,
     }
     for ev in move events {
-        let at = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
+        let at = if now_ms > 0 { now_ms } else if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
         let is_session_level = match ev.payload {
             .Exited { .. } | .ProtocolError { .. } | .CommandsUpdated { .. } | .TitleUpdated { .. } => true,
             _ => false,
@@ -426,8 +426,12 @@ priv fn api_process_driver_events(
                     SessionRunEnd.aborted()
                 } else if status == "failed" {
                     let raw_err = error.clone() ?? "turn failed"
-                    let (fcls, cred) = session_classify_error_text(raw_err)
-                    let friendly = session_explain_failure(fcls, cred, sess.provider, .None)
+                    let keep_raw = raw_err == CODEX_CONNECTION_FAILED || raw_err == CODEX_AUTH_FAILED
+                        || raw_err == CODEX_TURN_FAILED || raw_err == "agent exited before turn completed"
+                    let friendly = if keep_raw { raw_err } else {
+                        let (fcls, cred) = session_classify_error_text(raw_err)
+                        session_explain_failure(fcls, cred, sess.provider, .None)
+                    }
                     SessionRunEnd.failed(friendly, .Some("failed"), .None)
                 } else {
                     SessionRunEnd.completed()
@@ -540,7 +544,8 @@ pub fn host_api_poll_live_sessions(
             let evs: Vec<DriverEvent> = match move b_poll {
                 .Closed => [],
                 .Local { client } => {
-                    let got = client.poll_events(1u64)
+                    let got = std.mem.replace(mut sess.local_pending_events, [])
+                    for ev in move client.poll_events(1u64) { got.push(move ev) }
                     api_restore_backend(mut sess, .Local { client: move client })
                     move got
                 },
@@ -1529,6 +1534,7 @@ priv fn api_run_reply_with_mem(
         project_id: q.column_text_opt(4)?, task_id: .None, runtime: runtime.clone(),
         cwd: resolved_cwd, model: model.clone(), purpose: "chat", at,
     }) { .Ok(row) => row, .Err(err) => return err }
+    if host_api_has_active_chat_turn(rt, cid, aid) { return .Ok { result_json: "{}", events: [] } }
     session.conversation_id = .Some(cid.clone())
     let run_ref = RunRef { session_id: sid.clone(), source: .Reply { reply_id: id.clone() }, turn_id: id.clone() }
     let config_ref = RuntimeConfigRef { machine_id: owner_machine, agent_id: aid.clone(), runtime_id: runtime, profile_id, model, role, config_version }
@@ -1756,7 +1762,7 @@ pub fn host_api_dispatch_ready(
             .None => try api_run_reply(db, mut rt, id, at),
         }
         if api_start_error(move res) is .Some(reason) {
-            host_db_finish_reply(db, id, "failed", "The reply could not be started: $reason", at)?
+            host_api_fail_reply_and_notify(db, mut rt, id, reason, at)?
         }
     }
     let schedules = std.mem.replace(mut rt.pending_schedules, [])

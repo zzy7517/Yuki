@@ -12,7 +12,7 @@ import { expectPresent } from "../../../test/expect-present";
 import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { applyMigrations, loadMigrations, openDatabase } from "./host-database";
 
 /** The directory the host reads its own migrations from (`db.ts`, `host.ts`). */
 const shippedDir = fileURLToPath(

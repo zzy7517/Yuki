@@ -37,7 +37,7 @@ import {
 import {
   parseCompanionCliArgs,
   runBrowserCompanionStdio,
-} from "../src/browser-companion";
+} from "@yuki/browser-engine/companion";
 import { FakeCdpSocket } from "./browser-fake-socket";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
@@ -52,8 +52,9 @@ const domainBrowserBloodPath = join(
 );
 const browserAgentEntryPath = join(
   repoRoot,
-  "apps",
-  "host",
+  "packages",
+  "browser-engine",
+  "bin",
   "browser-agent.mjs",
 );
 
@@ -648,10 +649,10 @@ describe("S3 Blood browser domain (`domain_browser.blood`) & companion protocol"
   });
 
   it("drives real browser-companion.ts over the exact 5-frame NDJSON stdio protocol (ready/command/result/event/shutdown) compatible with browser-agent.mjs", async () => {
-    // Verify `apps/host/browser-agent.mjs` entrypoint and CLI arg parsing
+    // Verify `packages/browser-engine/bin/browser-agent.mjs` entrypoint and CLI arg parsing
     expect(existsSync(browserAgentEntryPath)).toBe(true);
     const agentSrc = readFileSync(browserAgentEntryPath, "utf8");
-    expect(agentSrc).toContain("browser-companion.ts");
+    expect(agentSrc).toContain("runBrowserCompanionCli");
     expect(agentSrc).toContain("runBrowserCompanionCli");
 
     const dir = mkdtempSync(join(tmpdir(), "yuki-s3-comp-"));

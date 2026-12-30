@@ -106,7 +106,19 @@ CREATE TABLE IF NOT EXISTS swarm (
   stop_epoch INTEGER NOT NULL DEFAULT 0,
   stop_board_tail INTEGER NOT NULL DEFAULT 0,
   is_current_for_task INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
+  machine_id TEXT NOT NULL DEFAULT '',
+  coordinator_skill_injected INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  done_at INTEGER,
+  done_summary TEXT,
+  channels_json TEXT NOT NULL DEFAULT '[{"name":"main"}]',
+  plan_json TEXT,
+  monitor_alerts INTEGER NOT NULL DEFAULT 0,
+  monitor_last_alert_at INTEGER,
+  monitor_quiet_since INTEGER,
+  revision INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_swarm_updated
@@ -139,6 +151,14 @@ CREATE TABLE IF NOT EXISTS swarm_member (
   has_intro INTEGER NOT NULL DEFAULT 0,
   intro_through INTEGER NOT NULL DEFAULT 0,
   ordinal INTEGER NOT NULL DEFAULT 0,
+  runtime TEXT NOT NULL DEFAULT 'acp',
+  model TEXT,
+  channels_json TEXT NOT NULL DEFAULT '["main"]',
+  brief_seq INTEGER,
+  intro_text TEXT,
+  branch TEXT,
+  joined_at INTEGER NOT NULL DEFAULT 0,
+  answered_seq INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (swarm_id, name)
 );
 
@@ -153,6 +173,9 @@ CREATE TABLE IF NOT EXISTS swarm_post (
   text TEXT NOT NULL,
   to_json TEXT NOT NULL DEFAULT '[]',
   kind TEXT NOT NULL DEFAULT '',
+  time_ms INTEGER NOT NULL DEFAULT 0,
+  all_flag INTEGER NOT NULL DEFAULT 0,
+  channel TEXT,
   PRIMARY KEY (swarm_id, seq)
 );
 

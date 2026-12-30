@@ -36,7 +36,7 @@ import {
   launchStandaloneBloodHost,
   type StandaloneBloodHostHandle,
 } from "../src/blood-host-launcher";
-import { openDatabase } from "../src/db";
+import { openDatabase } from "./host-database";
 import { mockLeaderEnv } from "./fixtures/blood-cli";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(

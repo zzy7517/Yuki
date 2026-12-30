@@ -435,6 +435,34 @@ priv fn broker_cli_handle_notify(
         }
         return
     }
+    if method == "session.controlResult" {
+        let op = acp_json_opt_str(params, "operation") ?? ""
+        if op == "steer" {
+            let turn_id = acp_json_opt_str(params, "turnId") ?? ""
+            let steer_id = acp_json_opt_str(params, "requestId") ?? ""
+            let outcome = acp_json_opt_str(params, "outcome") ?? ""
+            let nid = acp_json_opt_str(params, "nativeId") ?? ""
+            let payload: DriverEventPayload = if outcome == "applied" {
+                .SteerApplied { turn_id, steer_id, text: "" }
+            } else {
+                let sw = std.json.Writer.with_capacity(128)
+                sw.begin_object()
+                sw.field_str("turnId", turn_id)
+                sw.field_str("steerId", steer_id)
+                sw.field_str("outcome", outcome)
+                sw.end_object()
+                .Signal { name: "steer_receipt", data: sw.finish() }
+            }
+            events.push(DriverEvent {
+                session_id: host_session_id.clone(),
+                native_id: nid,
+                seq: 0u64,
+                received_at_ms: host_now_ms().to_u64(),
+                payload,
+            })
+        }
+        return
+    }
     if method == "session.closed" {
         events.push(DriverEvent {
             session_id: host_session_id.clone(),

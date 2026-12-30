@@ -1226,6 +1226,16 @@ pub fn host_api_after_turn_settled(
                 }
             }
         }
+        if (try {
+            let qs = db.prepare("SELECT id FROM message WHERE conversation_id = ?1 AND author = 'agent' AND status = 'queued' ORDER BY seq ASC LIMIT 1;")?
+            defer qs.finalize_quiet()
+            qs.bind_text(1, cid)?
+            if qs.step()? is .Row {
+                let qid = qs.column_text(0)?
+                if !host_vec_contains_str(rt.pending_replies, qid) { rt.pending_replies.push(qid) }
+            }
+            ()
+        }) is .Err(_) { () }
         let ch_rt = ChannelRuntimeState.new(ChannelEndpoints.production())
         let ch_dirty: Vec<str> = []
         if status == "completed" {
@@ -1278,6 +1288,30 @@ pub fn host_api_after_turn_settled(
     }
     if sched_ws_opt is .Some(ws) {
         let _ = dsched_cleanup_run_workspace(ws)
+    }
+}
+
+pub fn host_api_has_active_chat_turn(rt: HostRuntimeState, cid: str, aid: str) -> bool {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.conversation_id == .Some(cid.clone()) && s.agent_id == aid && s.active_turn_id.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn host_api_fail_reply_and_notify(
+    db: SqliteDb, mut rt: HostRuntimeState, id: str, reason: str, at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    host_db_finish_reply(db, id, "failed", "The reply could not be started: $reason", at)?
+    if host_sql_query_opt_text_1(db, "SELECT conversation_id FROM message WHERE id = ?1 LIMIT 1;", id)? is .Some(cid) && !cid.is_empty() {
+        rt.recovered_events.push(HostWireOutboundEvent {
+            target: "conversations.$cid",
+            name: "chat:turn_ended",
+            data_json: "{}",
+            at_ms: at,
+        })
     }
 }
 

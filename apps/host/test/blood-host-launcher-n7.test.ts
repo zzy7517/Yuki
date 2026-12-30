@@ -32,7 +32,7 @@ import {
   type ResolveHostBackendOptions,
   type StandaloneBloodHostHandle,
 } from "../src/blood-host-launcher";
-import { openDatabase } from "../src/db";
+import { openDatabase } from "./host-database";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
   /\/$/u,
@@ -99,21 +99,36 @@ afterEach(async () => {
 });
 
 describe("N7 Standalone Blood Host Launcher — resolveHostBackend", () => {
-  it("defaults to node when YUKI_HOST_BACKEND is unset, blank, or node", () => {
-    expect(resolveHostBackend({})).toEqual({ backend: "node" });
-    expect(resolveHostBackend({ YUKI_HOST_BACKEND: "  " })).toEqual({
-      backend: "node",
-    });
-    expect(resolveHostBackend({ YUKI_HOST_BACKEND: "node" })).toEqual({
-      backend: "node",
-    });
-    expect(resolveHostBackend({ YUKI_HOST_BACKEND: " NODE " })).toEqual({
-      backend: "node",
-    });
+  it("defaults to blood when YUKI_HOST_BACKEND is unset, blank, or blood", () => {
+    const dir = makeTempDir("yuki-n7-default-");
+    const fakeBin = join(dir, "yuki-server");
+    writeFileSync(fakeBin, "#!/bin/sh\nexit 0\n");
+    for (const env of [
+      {},
+      { YUKI_HOST_BACKEND: "  " },
+      { YUKI_HOST_BACKEND: "blood" },
+      { YUKI_HOST_BACKEND: " BLOOD " },
+    ]) {
+      expect(
+        resolveHostBackend(env, { bloodServerBin: fakeBin, platform: "linux" }),
+      ).toEqual({
+        backend: "blood",
+        binaryPath: fakeBin,
+        sqliteLib: undefined,
+      });
+    }
   });
 
-  it("fails closed on invalid YUKI_HOST_BACKEND values", () => {
-    for (const bad of ["auto", "rust", "invalid", "true", "1"]) {
+  it("fails closed on retired node or invalid YUKI_HOST_BACKEND values", () => {
+    for (const bad of [
+      "node",
+      " NODE ",
+      "auto",
+      "rust",
+      "invalid",
+      "true",
+      "1",
+    ]) {
       expect(() => resolveHostBackend({ YUKI_HOST_BACKEND: bad })).toThrow(
         /Invalid YUKI_HOST_BACKEND/u,
       );
@@ -542,16 +557,48 @@ liveDescribe(
         sqliteLib: resolveTestSqliteLib(),
       });
       handles.push(host);
-      const health = async (origin: string): Promise<number> => {
+      const health = async (
+        origin: string,
+      ): Promise<{ status: number; allowOrigin: string | null }> => {
         const response = await fetch(`${host.baseUrl}/health`, {
           headers: { origin },
         });
         await response.text();
-        return response.status;
+        return {
+          status: response.status,
+          allowOrigin: response.headers.get("access-control-allow-origin"),
+        };
       };
-      expect(await health(host.baseUrl)).toBe(200);
-      expect(await health("https://example.invalid")).toBe(403);
-      expect(await health("null")).toBe(403);
+      expect(await health(host.baseUrl)).toEqual({
+        status: 200,
+        allowOrigin: host.baseUrl,
+      });
+      // M-016: plain HTTP routes allow foreign origins without CORS headers; WS upgrades reject with 403.
+      expect(await health("https://example.invalid")).toEqual({
+        status: 200,
+        allowOrigin: null,
+      });
+      expect(await health("null")).toEqual({
+        status: 200,
+        allowOrigin: null,
+      });
+      for (const badOrigin of ["https://example.invalid", "null"]) {
+        const status = await new Promise<number>((resolve, reject) => {
+          const ws = new WebSocket(host.wsUrl, {
+            headers: { origin: badOrigin },
+          });
+          ws.once("unexpected-response", (_req, res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          });
+          ws.once("open", () => {
+            ws.close();
+            resolve(101);
+          });
+          ws.once("error", reject);
+        });
+        expect(status).toBe(403);
+      }
     });
 
     it("boots standalone yuki-server host, serves /up + 292 canonical WS hello.ops, and shuts down cleanly with 0 orphans", async () => {
@@ -654,8 +701,8 @@ liveDescribe(
       const opNames = ops.map((entry) =>
         isRecord(entry) && typeof entry.name === "string" ? entry.name : "",
       );
-      expect(opNames.length).toBe(292);
-      expect(new Set(opNames).size).toBe(292);
+      expect(opNames.length).toBe(331);
+      expect(new Set(opNames).size).toBe(331);
       expect(opNames).toContain("agents.resolveRuntime");
       expect(opNames).toContain("conversations.ensureGlobalLeader");
       expect(opNames).toContain("sshHosts.add");

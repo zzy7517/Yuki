@@ -62,13 +62,51 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
-import { readOffer } from "../src/devbox/offer";
 import {
   spawnBloodProcess,
   startLoopbackTlsProxy,
   type ChildProcess,
   type SpawnedProc,
 } from "./blood-relay-process-helpers";
+
+const devboxHostPattern = /^[A-Za-z0-9_-]{8,64}$/u;
+function readOffer(stdout: string): {
+  relayHostId: string;
+  hostX25519PubB64: string;
+  hostEd25519PubB64: string;
+  pairNonce: string;
+  hostName: string;
+  expiresAt: number;
+  relayEpoch: number;
+  url: string;
+} {
+  const offer: unknown = JSON.parse(stdout);
+  if (
+    !isRecord(offer) ||
+    typeof offer.relayHostId !== "string" ||
+    !devboxHostPattern.test(offer.relayHostId) ||
+    typeof offer.hostX25519PubB64 !== "string" ||
+    typeof offer.hostEd25519PubB64 !== "string" ||
+    typeof offer.pairNonce !== "string" ||
+    typeof offer.hostName !== "string" ||
+    typeof offer.expiresAt !== "number" ||
+    typeof offer.relayEpoch !== "number" ||
+    typeof offer.url !== "string" ||
+    (offer.url !== "" && !/^wss?:\/\//u.test(offer.url))
+  ) {
+    throw new Error("Invalid Devbox pairing response");
+  }
+  return {
+    relayHostId: offer.relayHostId,
+    hostX25519PubB64: offer.hostX25519PubB64,
+    hostEd25519PubB64: offer.hostEd25519PubB64,
+    pairNonce: offer.pairNonce,
+    hostName: offer.hostName,
+    expiresAt: offer.expiresAt,
+    relayEpoch: offer.relayEpoch,
+    url: offer.url,
+  };
+}
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
   /\/$/u,
@@ -2530,7 +2568,10 @@ describe.skipIf(process.platform === "win32")(
         "--snapshot",
         snapPath,
       ]);
-      expect(await finalCheckProc.exited).toEqual({ code: 0, signal: null });
+      expect(await finalCheckProc.exited, finalCheckProc.output()).toEqual({
+        code: 0,
+        signal: null,
+      });
       const finalCheck = parseJsonRecord(finalCheckProc.output().trim());
       expect(finalCheck.ok).toBe(true);
       expect(finalCheck.downgradeSafe).toBe(true);

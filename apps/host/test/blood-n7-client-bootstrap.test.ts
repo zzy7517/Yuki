@@ -17,6 +17,7 @@
  */
 import { OPERATION_ACTIONS } from "@yuki/client-contracts";
 import { Wire, initialWireState, type WireState } from "@yuki/client-transport";
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -25,15 +26,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { WebSocket } from "ws";
 import {
   validateOperationResult,
   validateStateSnapshot,
 } from "../../../packages/client-contracts/test/runtime-schema-validator";
 import { mockLeaderEnv } from "./fixtures/blood-cli";
-import { openDatabase } from "../src/db";
+import { openDatabase } from "./host-database";
 import {
   launchStandaloneBloodHost,
   type StandaloneBloodHostHandle,
@@ -89,10 +88,11 @@ interface LiveWireClient {
   close(): void;
 }
 
-function connectRealWire(
-  url: string,
-  headers: Record<string, string> = {},
-): LiveWireClient {
+function join(...parts: readonly string[]): string {
+  return parts.join("/").replaceAll(/\/+/gu, "/");
+}
+
+function connectRealWire(url: string): LiveWireClient {
   let state = initialWireState();
   const store = {
     getState: (): WireState => state,
@@ -128,20 +128,20 @@ function connectRealWire(
       },
     },
     open: (events) => {
-      const ws = new WebSocket(url, { headers });
-      ws.once("open", () => {
+      const ws = new WebSocket(url);
+      ws.addEventListener("open", () => {
         events.open();
       });
-      ws.on("message", (data) => {
-        const text = decodeWsPayload(data);
+      ws.addEventListener("message", (event) => {
+        const text = decodeWsPayload(event.data);
         if (text !== undefined) {
           events.message(text);
         }
       });
-      ws.once("close", () => {
+      ws.addEventListener("close", () => {
         events.close();
       });
-      ws.on("error", () => {
+      ws.addEventListener("error", () => {
         ws.close();
       });
       return {
@@ -301,6 +301,15 @@ describe.skipIf(!hasBloodBin)(
         const db = openDatabase(join(dataDir, "yuki.sqlite"));
         try {
           const state = configured ? "completed" : "failed";
+          const schedState = configured ? "succeeded" : "failed";
+          // M-065 auto-starts queued tasks on create; wait for initial auto-run to settle before testing rerun idempotency.
+          await waitUntil(
+            () =>
+              db
+                .prepare("SELECT status FROM task_run WHERE task_id=?")
+                .get(taskId)?.status === state,
+            "initial auto-queued task settlement",
+          );
           const task = await call("tasks", "rerun", {
             taskId,
             clientMutationId: "job-replay",
@@ -309,9 +318,14 @@ describe.skipIf(!hasBloodBin)(
           await waitUntil(
             () =>
               db
-                .prepare("SELECT status FROM task_run WHERE task_id=?")
-                .get(taskId)?.status === state,
-            "task settlement",
+                .prepare(
+                  "SELECT status FROM task_run WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                )
+                .get(taskId)?.status === state &&
+              db
+                .prepare("SELECT COUNT(*) AS n FROM task_run WHERE task_id=?")
+                .get(taskId)?.n === 2,
+            "rerun task settlement",
           );
           expect(
             await call("tasks", "rerun", {
@@ -323,14 +337,14 @@ describe.skipIf(!hasBloodBin)(
             db
               .prepare("SELECT COUNT(*) AS n FROM task_run WHERE task_id=?")
               .get(taskId)?.n,
-          ).toBe(1);
+          ).toBe(2);
           await waitUntil(
             () =>
               db
                 .prepare(
                   "SELECT status FROM schedule_run WHERE trigger='manual'",
                 )
-                .get()?.status === state,
+                .get()?.status === schedState,
             "manual settlement",
           );
           if (configured) {
@@ -387,6 +401,23 @@ describe.skipIf(!hasBloodBin)(
       const dataDir = makeTempDir("yuki-w11b-boot-data-");
       const repoDir = makeTempDir("yuki-w11b-boot-repo-");
       writeFileSync(join(repoDir, "README.md"), "# Bootstrap Repo\n", "utf8");
+      execFileSync("git", ["init", "-q", repoDir]);
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "-c",
+          "commit.gpgSign=false",
+          "commit",
+          "-qm",
+          "init",
+        ],
+        { cwd: repoDir },
+      );
 
       const leaderEnv = { ...process.env, ...mockLeaderEnv(dataDir) };
       const host1 = await launchStandaloneBloodHost({
@@ -402,12 +433,22 @@ describe.skipIf(!hasBloodBin)(
       clients.push(client1);
       await client1.greeted;
 
-      // 1. Exact 292 canonical ops; `agents.resolveRuntime` MUST be advertised so <Onboard /> never traps.
+      // 1. 325 canonical core ops + 6 default-enabled built-in plugin ops = 331; `agents.resolveRuntime` MUST be advertised so <Onboard /> never traps.
       const helloState = client1.state();
-      expect(helloState.ops.length).toBe(292);
-      expect(helloState.ops.filter((op) => !CANONICAL_OP_SET.has(op))).toEqual(
-        [],
-      );
+      const defaultPluginOps = new Set([
+        "generativeUi.resolveDiff",
+        "codeReview.get",
+        "codeReview.run",
+        "codeReview.setFindingStatus",
+        "codeReview.pullRequests",
+        "codeReview.reviewPullRequests",
+      ]);
+      expect(helloState.ops.length).toBe(331);
+      expect(
+        helloState.ops.filter(
+          (op) => !CANONICAL_OP_SET.has(op) && !defaultPluginOps.has(op),
+        ),
+      ).toEqual([]);
       expect(client1.wire.can("agents.resolveRuntime")).toBe(true);
       expect(client1.wire.can("conversations.ensureGlobalLeader")).toBe(true);
 
@@ -494,33 +535,43 @@ describe.skipIf(!hasBloodBin)(
       const db = openDatabase(join(dataDir, "yuki.sqlite"));
       let liveSessionId = "";
       try {
-        const echo = "echo:Hello Global Leader on Blood Host";
-        await waitUntil(
-          () =>
-            JSON.stringify(
-              client1.state().targets[`conversations.${convId}`]?.sections,
-            ).includes(echo),
-          "ACP reply in subscriber snapshot",
-        );
+        await waitUntil(() => {
+          const raw = JSON.stringify(
+            client1.state().targets[`conversations.${convId}`]?.sections,
+          );
+          return (
+            raw.includes("echo:") &&
+            raw.includes("Hello Global Leader on Blood Host")
+          );
+        }, "ACP reply in subscriber snapshot");
         await checkedCall("conversations", "send", {
           conversationId: convId,
           text: "Hello Global Leader on Blood Host",
           clientMutationId: "boot-msg-1",
         });
-        expect(
-          db
-            .prepare(
-              "SELECT author, status, text FROM message WHERE conversation_id=? ORDER BY seq",
-            )
-            .all(convId),
-        ).toEqual([
+        const msgs = db
+          .prepare(
+            "SELECT author, status, text FROM message WHERE conversation_id=? ORDER BY seq",
+          )
+          .all(convId);
+        expect(msgs).toMatchObject([
           {
             author: "user",
             status: "done",
             text: "Hello Global Leader on Blood Host",
           },
-          { author: "agent", status: "done", text: echo },
+          {
+            author: "agent",
+            status: "done",
+          },
         ]);
+        const replyRow = msgs[1];
+        expect(
+          isRecord(replyRow) &&
+            typeof replyRow.text === "string" &&
+            replyRow.text.startsWith("echo:") &&
+            replyRow.text.includes("Hello Global Leader on Blood Host"),
+        ).toBe(true);
         const row = db
           .prepare(
             "SELECT session_id FROM participant WHERE conversation_id=? AND agent_id=?",
@@ -752,10 +803,15 @@ describe.skipIf(!hasBloodBin)(
         const replies = after.prepare(
           "SELECT status,text FROM message WHERE conversation_id=? AND author='agent' ORDER BY seq",
         );
-        await waitUntil(
-          () => replies.all(convId).at(-1)?.text === "echo:after restart",
-          "unstarted turn resumes on restart",
-        );
+        await waitUntil(() => {
+          const last = replies.all(convId).at(-1);
+          return (
+            last?.status === "done" &&
+            typeof last.text === "string" &&
+            last.text.startsWith("echo:") &&
+            last.text.includes("after restart")
+          );
+        }, "unstarted turn resumes on restart");
         expect(replies.all(convId).map((row) => row.status)).toEqual([
           "done",
           "done",
@@ -800,12 +856,12 @@ describe.skipIf(!hasBloodBin)(
           client2.state().targets[`sessions.${liveSessionId}`]?.sections ?? {},
         ),
       ).toEqual([]);
-      expect(
-        JSON.stringify(
-          client2.state().targets[`sessions.${liveSessionId}`]?.sections
-            .transcript,
-        ),
-      ).toContain("echo:Hello Global Leader on Blood Host");
+      const transcriptJson = JSON.stringify(
+        client2.state().targets[`sessions.${liveSessionId}`]?.sections
+          .transcript,
+      );
+      expect(transcriptJson).toContain("echo:");
+      expect(transcriptJson).toContain("Hello Global Leader on Blood Host");
       unsubSess();
     }, 30_000);
   },

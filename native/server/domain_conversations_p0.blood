@@ -1615,17 +1615,24 @@ priv fn domain_conv_handle_reset_context(
             let tcid = target_cids[i]
             let .Some(tc) = domain_conv_load_persisted(db, tcid)? else { continue }
             let cnt = {
-                let cs = db.prepare("SELECT COUNT(*) FROM session WHERE conversation_id = ?1 AND purpose = 'chat' AND retired = 0;")?
+                let cs = db.prepare(
+                    "SELECT COUNT(*) FROM session WHERE purpose = 'chat' AND retired = 0
+                     AND (conversation_id = ?1 OR id IN (SELECT session_id FROM participant WHERE conversation_id = ?1 AND session_id IS NOT NULL));",
+                )?
                 defer cs.finalize_quiet()
                 cs.bind_text(1, tcid)?
                 match cs.step()? { .Row => cs.column_i64(0), .Done => 0i64 }
             }
             total_cleared += cnt
-            let ret = db.prepare("UPDATE session SET retired = 1, updated_at = ?1 WHERE conversation_id = ?2 AND purpose = 'chat' AND retired = 0;")?
+            let ret = db.prepare(
+                "UPDATE session SET retired = 1, updated_at = ?1 WHERE purpose = 'chat' AND retired = 0
+                 AND (conversation_id = ?2 OR id IN (SELECT session_id FROM participant WHERE conversation_id = ?2 AND session_id IS NOT NULL));",
+            )?
             defer ret.finalize_quiet()
             ret.bind_i64(1, now_ms)?
             ret.bind_text(2, tcid)?
             let _ = ret.step()?
+            db.exec("DELETE FROM agent_context WHERE session_id IN (SELECT id FROM session WHERE retired = 1);")?
 
             let parts = domain_conv_participants(db, tc)?
             let agent_ids: Vec<str> = []

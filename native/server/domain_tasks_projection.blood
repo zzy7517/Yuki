@@ -189,7 +189,7 @@ priv fn dt_snapshot_board_list_filtered(
     } else {
         "ORDER BY t.updated_at DESC, t.number DESC"
     }
-    let sql = "SELECT COALESCE(json_group_array(json(card)), '[]') FROM (SELECT json_object(
+    let sql = "SELECT COALESCE(json_group_array(CASE WHEN json_type(card, '$.completedAt') = 'null' THEN json(json_remove(card, '$.completedAt')) ELSE json(card) END), '[]') FROM (SELECT json_object(
        'id', t.id,
        'number', t.number,
        'title', t.title,

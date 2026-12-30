@@ -33,7 +33,7 @@ import {
 } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
-import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { applyMigrations, loadMigrations, openDatabase } from "./host-database";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
   /\/$/u,
@@ -50,7 +50,7 @@ const requireBloodBin =
 const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
 const tempBaseDir = process.env.TMPDIR ?? "/tmp";
 
-const EXPECTED_TOTAL_CANONICAL_OPS = 292;
+const EXPECTED_TOTAL_CANONICAL_OPS = 325;
 const EXPECTED_EAGER_TARGETS = [
   "agents",
   "projects",
@@ -763,9 +763,18 @@ suite("Wave 11B Standalone Blood Host Client Ops Parity E2E", () => {
       "project",
     );
     const projectId = stringField(proj, "id");
+    const agent = recordField(
+      await client.callOk("agents", "create", {
+        name: "SchedAgent",
+        runtime: "codex",
+      }),
+      "agent",
+    );
+    const agentId = stringField(agent, "id");
     const sched = recordField(
       await client.callOk("schedules", "create", {
         projectId,
+        agentId,
         name: "Nightly",
         prompt: "ping",
         cron: "0 0 1 1 *",
