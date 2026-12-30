@@ -269,7 +269,7 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         guard,
         `import { registerHooks } from "node:module";
       registerHooks({resolve(name, context, next) {
-        if (name.startsWith("@botiverse/oar")) throw Error("loaded OAR");
+        if (name.startsWith("@yuki/runtimes") || name === "./host") throw Error("loaded Node runtimes");
         return next(name, context);
       }});`,
       );

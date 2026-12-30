@@ -71,7 +71,9 @@ for (const name of [
   "pnpm-lock.yaml",
   "pnpm-workspace.yaml",
   "LICENSE",
-  ...readdirSync(join(root, "patches")).map((file) => `patches/${file}`),
+  ...(existsSync(join(root, "patches"))
+    ? readdirSync(join(root, "patches")).map((file) => `patches/${file}`)
+    : []),
 ]) {
   input(name);
 }

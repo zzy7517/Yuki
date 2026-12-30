@@ -27,17 +27,16 @@
 
 **目标架构**。Blood 负责启动、客户端连接、存储、会话、任务、远端执行和恢复。仅使用 ACP Agent 时，关闭 Yuki 的 Node Host 仍能聊天、执行工具和任务、重启续聊。JS 插件可按需使用独立进程，插件进程退出不能中断其他会话。外部 Agent 自身的运行时与 Yuki 的服务端分开核算。
 
-**进度快照 · 2026-12-30 · Wave 8 [`c01de9d6`](https://github.com/zzy7517/Yuki/tree/c01de9d6) 及后续修复**（Linux x64 临时目录 + 离线夹具 + 本机回环实测）。
+**进度快照 · 2026-12-30 · Wave 9（`@botiverse/oar` 全仓清零）**（Linux x64 临时目录 + 离线夹具 + 本机回环实测）。
 
 - **已验证并接入生产路径（Linux x64）**：
   - **N0–N1**：Linux x64 `LocalDaemon` 默认选用 Blood `yuki-server broker`（`ece59c47`），已补齐并发 ACP `session.start` 与 `N=1/20/100` 配对基准（`f99ad500`、[运行基线](blood-n0-baseline.md)）、版本代次隔离及握手超时回收测试（[blood-broker-n1.test.ts](../apps/host/test/blood-broker-n1.test.ts)、[blood-cutover-default-n3.test.ts](../apps/host/test/blood-cutover-default-n3.test.ts)）。
-  - **N2**：正式 `startHost()` 已将 Lody 厂商 Adapter（`codex`、`claude`）、Tier-1 原生 ACP CLI（`opencode`、`antigravity`、`grok`、`vibe`、`codebuddy`、`devin`、`kimi`）及 `acp` / `acp.<slug>` 路由到 Blood ACP Client + Lody 扩展（`52edc06c`、`778b15cf`，见[blood-oar-exit-n2.test.ts](../apps/host/test/blood-oar-exit-n2.test.ts) 与[OAR 退场台账](blood-oar-exit-ledger.md)）；缺依赖失败关闭且不回退 OAR。
+  - **N2（Wave 9 完成 OAR 全仓退场）**：正式 `startHost()` 已将 Lody 厂商 Adapter（`codex`、`claude`）、Tier-1 原生 ACP CLI（`opencode`、`antigravity`、`grok`、`vibe`、`codebuddy`、`devin`、`kimi`）及 `acp` / `acp.<slug>` 路由到 Blood ACP Client + Lody 扩展（`52edc06c`、`778b15cf`，见[blood-oar-exit-n2.test.ts](../apps/host/test/blood-oar-exit-n2.test.ts) 与[OAR 退场台账](blood-oar-exit-ledger.md)）。Wave 9 已彻底删除 `apps/remote/src/daemon/oar-adapter.ts`、`packages/runtimes/src/oar-boundary.ts`、Blood Broker 过渡 OAR 分支、`patches/@botiverse__oar@0.159.1.patch` 及 `pnpm-workspace.yaml` / `pnpm-lock.yaml` 中的全部 `@botiverse/oar` 记录（全仓代码、测试、脚本、配置与锁文件 **0** 处依赖/引用）；缺依赖或旧 `"oar"` 协议均失败关闭。
   - **N3**：完成正式 Host 会话语义对照、6 行故障注入矩阵、任务审批重启恢复与 `sessions/blood/*` 拆分（`27544391`、`8838aaeb`，见[blood-n3-parity.test.ts](../apps/host/test/blood-n3-parity.test.ts)、[blood-cp1-formal-host.test.ts](../apps/host/test/blood-cp1-formal-host.test.ts)）。
   - **N4–N6**：Linux x64 Host 生产装配已接入 `yuki-server` 的 `tasks-serve`、`workspace-serve`、`pty-serve`、`memory-serve`、`library-serve`、`remote-daemon`（含 SSH 原子部署）及按需隔离的 `blood-plugin-host.ts`（见[blood-n4-n5-prod-wire.test.ts](../apps/host/test/blood-n4-n5-prod-wire.test.ts)、[blood-n5-remote-ssh.test.ts](../apps/host/test/blood-n5-remote-ssh.test.ts)、[blood-n6-prod-wire.test.ts](../apps/host/test/blood-n6-prod-wire.test.ts)、[blood-terminal-n5.test.ts](../apps/host/test/blood-terminal-n5.test.ts)、[blood-memory-n5.test.ts](../apps/host/test/blood-memory-n5.test.ts)、[blood-schedules-t12.test.ts](../apps/host/test/blood-schedules-t12.test.ts)、[blood-cross-path-e2e.test.ts](../apps/host/test/blood-cross-path-e2e.test.ts)）。
-  - **N7**：独立 `yuki-server host` 已在 84 个迁移的 `yuki.sqlite` 上收口 RFC 6455 WebSocket Wire 与 60 项 `hello.ops`（聊天、任务、蜂群、定时、记忆、资源库、PTY 终端、隔离 JS 插件、设置、工作区），支持零 Node Host / 零 OAR 独立启动与优雅停机重启恢复（`6ee2895a`、`d6b69fa2`、`d326a21b`，见[blood-n7-full-host-e2e.test.ts](../apps/host/test/blood-n7-full-host-e2e.test.ts)、[blood-n7-host-db.test.ts](../apps/host/test/blood-n7-host-db.test.ts)、[blood-n7-standalone-e2e.test.ts](../apps/host/test/blood-n7-standalone-e2e.test.ts)），Wave 8 增加工件、附件、渠道、协作和配对。本次复审后接通 [Host CLI](../apps/host/src/main.ts) 的 `YUKI_HOST_BACKEND=blood` 入口（[blood-host-launcher.ts](../apps/host/src/blood-host-launcher.ts)、[blood-host-launcher-n7.test.ts](../apps/host/test/blood-host-launcher-n7.test.ts)）。
+  - **N7**：独立 `yuki-server host` 已在 84 个迁移的 `yuki.sqlite` 上收口 RFC 6455 WebSocket Wire 与 60 项 `hello.ops`（聊天、任务、蜂群、定时、记忆、资源库、PTY 终端、隔离 JS 插件、设置、工作区），支持零 Node Host / 零 OAR 独立启动与优雅停机重启恢复（`6ee2895a`、`d6b69fa2`、`d326a21b`，见[blood-n7-full-host-e2e.test.ts](../apps/host/test/blood-n7-full-host-e2e.test.ts)、[blood-n7-host-db.test.ts](../apps/host/test/blood-n7-host-db.test.ts)、[blood-n7-standalone-e2e.test.ts](../apps/host/test/blood-n7-standalone-e2e.test.ts)），Wave 8 增加工件、附件、渠道、协作和配对，并已接通 [Host CLI](../apps/host/src/main.ts) 的 `YUKI_HOST_BACKEND=blood` 入口（[blood-host-launcher.ts](../apps/host/src/blood-host-launcher.ts)、[blood-host-launcher-n7.test.ts](../apps/host/test/blood-host-launcher-n7.test.ts)）。
 - **尚未完成 / 尚未真机验证的边界**：
   - 默认主机入口仍为 `YUKI_HOST_BACKEND=node`：独立 `yuki-server host` 目前声明 60 项 `hello.ops`，尚未覆盖全量 nsh 客户端操作，故默认主进程尚未切换。
-  - `@botiverse/oar` 尚未从 `package.json` 与 `pnpm-lock.yaml` 彻底卸载（剩余 Tier-2/3 运行时、远端 OAR 适配路径与测试夹具见[OAR 退场台账](blood-oar-exit-ledger.md)）。
   - 真实在线厂商 CLI、真实远端 OpenSSH 机器（`YUKI_SSH_LAB`）、真实手机 Relay 配对、macOS Apple Silicon / Intel Mac / Linux arm64 / Windows 原生编译与签名/公证/升级包均**未实测**。**首批跨平台与全量切主联合验收尚未通过。**
 
 **验证独立主机**。先用 `node scripts/native.mjs server:build` 构建本机二进制，再用私有临时数据目录启动。以下命令适用于 macOS 和 Linux 的源码检出。
@@ -356,7 +355,7 @@ Yuki 是 ACP 客户端，连接外部 Agent。优先评估 [phil65/acp-blood](ht
 - [x] 过渡期从[执行端](../apps/remote/src/daemon/session-options.ts)分离 OAR 适配器，验证账号与 Leader 权限、启动参数及接回身份。当前 Blood 路径会拒绝显式图片输入。
 - [ ] 以[原运行时清单](oar-coverage.md)逐项记录可用的 ACP 命令、版本、认证、模型、图文、工具、审批、取消、子会话、用量和恢复。对其余缺少原生 ACP 入口的 Agent，优先复用已有 Lody Adapter，未覆盖时再评估独立 ACP 桥。保持账号隔离，未通过对照的运行时列明缺口，不静默降级或删除能力。
 - [ ] 在隔离目录使用真实本地 ACP CLI 和模拟模型服务，按下方验收对照旧版本。核对流式输出、错误、进程退出、工具调用次数和恢复。无法离线验证的 CLI 单列。
-- [ ] 每个运行时切换后删除 OAR 注册、探测、启动、查询和类型引用。最后删除 `apps/remote/src/daemon/oar-adapter.ts`、Broker 的 OAR 分支、安装与打包脚本中的相关入口，以及 Host、Client、Remote、`packages/runtimes` 等包的依赖和锁文件记录。历史对照使用旧提交，当前测试、基准和 CI 均须脱离 OAR。
+- [x] 每个运行时切换后删除 OAR 注册、探测、启动、查询和类型引用。Wave 9 已彻底删除 `apps/remote/src/daemon/oar-adapter.ts`、`packages/runtimes/src/oar-boundary.ts`、Broker 的 OAR 分支、安装与打包脚本中的相关入口、`patches/@botiverse__oar@0.159.1.patch`，以及 Host、Client、Remote、`packages/runtimes` 等包的全部 `@botiverse/oar` 依赖与 `pnpm-lock.yaml` 记录（见[OAR 退场台账](blood-oar-exit-ledger.md)）。历史对照使用旧提交，当前测试、基准和 CI 均已脱离 OAR。
 
 **验收**。在未安装 OAR 且禁用旧会话入口的环境，从已有聊天入口和任务入口各跑一轮。授权后工具只在临时目录生成一份文件，拒绝后文件不存在。中途取消后没有遗留进程或挂起审批。核对实际由哪个进程处理每一步，确认没有绕回旧的 TS 会话主流程。
 
