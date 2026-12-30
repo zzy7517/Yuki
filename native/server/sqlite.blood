@@ -137,9 +137,9 @@ pub fn SqliteDb.open(path: str, busy_timeout_ms: i32) -> SqliteDb needs { Sqlite
     db
 }
 
-/// Opens an existing SQLite database strictly read-only via `yuki_sqlite_open_readonly`
-/// (`live_wal_reader = 1` for live concurrent readers such as `memory-serve` and `tasks-serve`,
-/// enforcing `PRAGMA query_only = ON` and a C-level read-only authorizer without mutating disk).
+/// Opens an existing SQLite database for live readers such as `memory-serve` and `tasks-serve`.
+/// SQLite may create WAL sidecars for coordination. The shim blocks SQL writes and disables
+/// checkpointing on close so the reader cannot write committed WAL frames back to the database.
 pub fn SqliteDb.open_readonly(path: str, busy_timeout_ms: i32) -> SqliteDb needs { SqliteFfi } fails { ServerError } {
     let init_rc = SqliteFfi.init()
     if init_rc != SQLITE_OK {
@@ -376,6 +376,26 @@ pub fn SqliteStmt.finalize(move stmt: SqliteStmt) needs { SqliteFfi } fails { Se
 pub fn SqliteStmt.finalize_quiet(move stmt: SqliteStmt) needs { SqliteFfi } {
     let SqliteStmt { raw, db_raw: _ } = move stmt
     let _ = SqliteFfi.finalize(raw)
+}
+
+test "sqlite open_readonly preserves the process's existing exclusive lock" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-sqlock")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "host.lock")
+        let lock = host_acquire_exclusive_lock(path)?
+        defer lock.release()
+        let probe = SqliteDb.open_readonly(path, 0)?
+        probe.close_quiet()
+
+        // Only another process can detect lost POSIX locks. SQLite also tracks locks in memory.
+        let cmd = std.sys.command("node")
+        std.sys.arg(mut cmd, "-e")
+        std.sys.arg(mut cmd, "const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]); try { db.exec('BEGIN EXCLUSIVE'); console.log('acquired') } catch (e) { if (e.errcode !== 5) throw e; console.log('busy') } finally { db.close() }")
+        std.sys.arg(mut cmd, path)
+        let result = std.sys.Process.run(cmd)?
+        assert result.stdout.trim() == "busy"
+    }
 }
 
 test "sqlite open_readonly handles clean WAL (zero sidecars + special URI chars), active WAL visibility, and C authorizer write denial" {

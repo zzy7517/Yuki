@@ -1455,6 +1455,25 @@ s.setTimeout(3000, () => { s.destroy(); });`,
         expect(String(liveJson.reason)).toContain(
           "unknown migration '0099-wal-uncheckpointed'",
         );
+
+        // Model a stopped writer that left committed frames in WAL. The checker
+        // is the last connection and must not checkpoint even on failed validation.
+        const orphan = `${liveDir}/orphan.sqlite`;
+        copyFileSync(liveDbPath, orphan);
+        copyFileSync(`${liveDbPath}-wal`, `${orphan}-wal`);
+        const before = readFileSync(orphan);
+        const walBefore = readFileSync(`${orphan}-wal`);
+        const check = spawnSync(bloodServerBin, ["db-check", "--db", orphan], {
+          cwd: liveDir,
+          env: bloodEnv(),
+          encoding: "utf8",
+        });
+        expect(check.status).toBe(1);
+        expect(parseJsonRecord(check.stdout.trim()).reason).toContain(
+          "unknown migration '0099-wal-uncheckpointed'",
+        );
+        expect(readFileSync(orphan).equals(before)).toBe(true);
+        expect(readFileSync(`${orphan}-wal`).equals(walBefore)).toBe(true);
       } finally {
         writer.close();
       }

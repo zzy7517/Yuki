@@ -20,7 +20,6 @@
 
 #include <dlfcn.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -51,6 +50,20 @@ typedef void (*sqlite3_destructor_type)(void *);
 #define YUKI_SQLITE_OPEN_URI 0x00000040
 #define YUKI_SQLITE_OPEN_FULLMUTEX 0x00010000
 
+#define YUKI_SQLITE_FCNTL_FILE_POINTER 7
+#define YUKI_SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE 1006
+
+/* Stable prefix of SQLite's public VFS interface through sqlite3_io_methods.xRead. */
+typedef struct sqlite3_file sqlite3_file;
+typedef struct {
+    int iVersion;
+    int (*xClose)(sqlite3_file *);
+    int (*xRead)(sqlite3_file *, void *, int, int64_t);
+} sqlite_io_prefix;
+struct sqlite3_file {
+    const sqlite_io_prefix *pMethods;
+};
+
 #define YUKI_SQLITE_PRAGMA 19
 #define YUKI_SQLITE_READ 20
 #define YUKI_SQLITE_SELECT 21
@@ -70,6 +83,8 @@ typedef void (*sqlite3_destructor_type)(void *);
 typedef const char *(*fn_libversion)(void);
 typedef int (*fn_libversion_number)(void);
 typedef int (*fn_open_v2)(const char *, sqlite3 **, int, const char *);
+typedef int (*fn_file_control)(sqlite3 *, const char *, int, void *);
+typedef int (*fn_db_config)(sqlite3 *, int, ...);
 typedef int (*fn_close_v2)(sqlite3 *);
 typedef int (*fn_busy_timeout)(sqlite3 *, int);
 typedef int (*fn_exec)(sqlite3 *, const char *, int (*)(void *, int, char **, char **), void *, char **);
@@ -96,6 +111,8 @@ typedef struct {
     fn_libversion libversion;
     fn_libversion_number libversion_number;
     fn_open_v2 open_v2;
+    fn_file_control file_control;
+    fn_db_config db_config;
     fn_close_v2 close_v2;
     fn_busy_timeout busy_timeout;
     fn_exec exec;
@@ -135,6 +152,8 @@ static int try_load_candidate(const char *path) {
     tmp.libversion = (fn_libversion)load_sym(h, "sqlite3_libversion");
     tmp.libversion_number = (fn_libversion_number)load_sym(h, "sqlite3_libversion_number");
     tmp.open_v2 = (fn_open_v2)load_sym(h, "sqlite3_open_v2");
+    tmp.file_control = (fn_file_control)load_sym(h, "sqlite3_file_control");
+    tmp.db_config = (fn_db_config)load_sym(h, "sqlite3_db_config");
     tmp.close_v2 = (fn_close_v2)load_sym(h, "sqlite3_close_v2");
     tmp.busy_timeout = (fn_busy_timeout)load_sym(h, "sqlite3_busy_timeout");
     tmp.exec = (fn_exec)load_sym(h, "sqlite3_exec");
@@ -155,7 +174,7 @@ static int try_load_candidate(const char *path) {
     tmp.set_authorizer = (fn_set_authorizer)load_sym(h, "sqlite3_set_authorizer");
 
     if (tmp.libversion && tmp.libversion_number && tmp.open_v2 && tmp.close_v2 &&
-        tmp.busy_timeout && tmp.exec && tmp.free &&
+        tmp.file_control && tmp.db_config && tmp.busy_timeout && tmp.exec && tmp.free &&
         tmp.prepare_v2 && tmp.step && tmp.reset &&
         tmp.clear_bindings && tmp.finalize &&
         tmp.bind_int64 && tmp.bind_text && tmp.bind_null &&
@@ -477,30 +496,16 @@ static int yuki_sqlite_ro_authorizer(
     }
 }
 
-/* Returns 1 if file begins with "SQLite format 3\0" and header bytes 18..19 are 0x02, 0x02 (WAL). */
-static int is_wal_header_file(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        return 0;
-    }
+/*
+ * Read through SQLite's own handle. Closing a separate POSIX fd for the same inode
+ * would release every database lock held by this process, including other connections'.
+ */
+static int is_wal_header_file(sqlite3 *db) {
+    sqlite3_file *file = NULL;
     uint8_t hdr[20];
-    size_t got = 0;
-    while (got < sizeof(hdr)) {
-        ssize_t n = read(fd, hdr + got, sizeof(hdr) - got);
-        if (n == 0) {
-            break;
-        }
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            close(fd);
-            return 0;
-        }
-        got += (size_t)n;
-    }
-    close(fd);
-    if (got < sizeof(hdr)) {
+    if (g_api.file_control(db, "main", YUKI_SQLITE_FCNTL_FILE_POINTER, &file) != YUKI_SQLITE_OK ||
+        file == NULL || file->pMethods == NULL || file->pMethods->xRead == NULL ||
+        file->pMethods->xRead(file, hdr, sizeof(hdr), 0) != YUKI_SQLITE_OK) {
         return 0;
     }
     static const uint8_t magic[16] = {
@@ -595,7 +600,12 @@ static char *build_immutable_ro_uri(const char *abs_path) {
 
 static int enforce_readonly_guards(sqlite3 *db) {
     char *raw_err = NULL;
-    int rc = g_api.exec(db, "PRAGMA query_only = ON;", NULL, NULL, &raw_err);
+    /* query_only and the authorizer govern SQL, not the last connection's WAL cleanup. */
+    int rc = g_api.db_config(db, YUKI_SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, (int *)NULL);
+    if (rc != YUKI_SQLITE_OK) {
+        return rc;
+    }
+    rc = g_api.exec(db, "PRAGMA query_only = ON;", NULL, NULL, &raw_err);
     if (raw_err != NULL) {
         g_api.free(raw_err);
     }
@@ -637,14 +647,14 @@ int32_t yuki_sqlite_open_readonly(
     }
 
     sqlite3 *db = NULL;
-    int rc = YUKI_SQLITE_OK;
+    int rc = g_api.open_v2(
+        cpath, &db, YUKI_SQLITE_OPEN_READONLY | YUKI_SQLITE_OPEN_FULLMUTEX, NULL
+    );
 
     int special = (cpath[0] == '\0' ||
                    strcmp(cpath, ":memory:") == 0 ||
                    strncmp(cpath, "file:", 5) == 0);
-    int is_wal = (!special && is_wal_header_file(cpath)) ? 1 : 0;
-
-    if (is_wal) {
+    if (rc == YUKI_SQLITE_OK && db != NULL && !special && is_wal_header_file(db)) {
         char resolved[PATH_MAX];
         const char *canon = realpath(cpath, resolved);
         int sidecars_active = wal_sidecars_active_at(cpath);
@@ -657,6 +667,8 @@ int32_t yuki_sqlite_open_readonly(
             const char *uri_target = canon != NULL ? canon : (cpath[0] == '/' ? cpath : NULL);
             char *uri = uri_target != NULL ? build_immutable_ro_uri(uri_target) : NULL;
             if (uri != NULL) {
+                (void)g_api.close_v2(db);
+                db = NULL;
                 rc = g_api.open_v2(
                     uri,
                     &db,
@@ -664,16 +676,11 @@ int32_t yuki_sqlite_open_readonly(
                     NULL
                 );
                 free(uri);
-            } else {
-                rc = g_api.open_v2(
-                    cpath,
-                    &db,
-                    YUKI_SQLITE_OPEN_READONLY | YUKI_SQLITE_OPEN_FULLMUTEX,
-                    NULL
-                );
             }
         } else {
             /* Branch B: active/uncheckpointed WAL or live concurrent reader. */
+            (void)g_api.close_v2(db);
+            db = NULL;
             errno = 0;
             rc = g_api.open_v2(
                 cpath,
@@ -699,14 +706,6 @@ int32_t yuki_sqlite_open_readonly(
                 );
             }
         }
-    } else {
-        /* Branch C: rollback journal (0x01, 0x01) or non-WAL file. */
-        rc = g_api.open_v2(
-            cpath,
-            &db,
-            YUKI_SQLITE_OPEN_READONLY | YUKI_SQLITE_OPEN_FULLMUTEX,
-            NULL
-        );
     }
 
     free(cpath);
