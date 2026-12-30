@@ -13,7 +13,7 @@
  * Zero `~/.yuki` access; temp dirs and loopback TCP only.
  */
 import { OPERATION_ACTIONS } from "@yuki/client-contracts";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -507,6 +507,182 @@ describe.skipIf(!hasBloodBin)(
       expect(
         harness.normalize(stripKnownArtifactDiffs(getAfter.blood)),
       ).toEqual(harness.normalize(stripKnownArtifactDiffs(getAfter.node)));
+
+      // Ungranted `assets` capability must refuse with `not_granted` on both hosts
+      const ungrantedAssets = await harness.refuseBoth(
+        "artifacts",
+        "page",
+        {
+          artifactId: nodeHtmlId,
+          version: 1,
+          call: { capability: "assets", request: { action: "list" } },
+        },
+        {
+          artifactId: bloodHtmlId,
+          version: 1,
+          call: { capability: "assets", request: { action: "list" } },
+        },
+      );
+      expect(ungrantedAssets.nodeErr).toBeInstanceOf(WireError);
+      expect(ungrantedAssets.bloodErr).toBeInstanceOf(WireError);
+      expect(ungrantedAssets.bloodErr?.problem?.code).toBe(
+        ungrantedAssets.nodeErr?.problem?.code,
+      );
+    }, 30_000);
+
+    it("artifacts assets: put/list/read/delete, storage byte accounting, and PM 008 historical-version mutation refusal", async () => {
+      const now = Date.now();
+      const htmlV1 =
+        "<!doctype html><html><body><h1>Assets v1</h1></body></html>";
+      const harness = await DifferentialHarness.create({
+        seedDb: (db) => {
+          db.prepare(
+            "INSERT INTO artifact (id, title, kind, current_version, created_by_kind, pinned, kv_bytes, created_at, updated_at) VALUES ('art-assets-1', 'Assets App', 'html', 1, 'user', 0, 0, ?, ?)",
+          ).run(now, now);
+          db.prepare(
+            "INSERT INTO artifact_version (artifact_id, version, filename, content_type, size, sha256, summary, created_by_kind, created_at, capabilities) VALUES ('art-assets-1', 1, 'index.html', 'text/html; charset=utf-8', ?, '0000000000000000000000000000000000000000000000000000000000000000', 'Initial', 'user', ?, '[\"db\",\"assets\",\"comments\"]')",
+          ).run(Buffer.byteLength(htmlV1, "utf8"), now);
+        },
+      });
+      activeHarnesses.push(harness);
+      mkdirSync(`${harness.nodeDataDir}/artifacts/art-assets-1`, {
+        recursive: true,
+        mode: 0o700,
+      });
+      mkdirSync(`${harness.bloodDataDir}/artifacts/art-assets-1`, {
+        recursive: true,
+        mode: 0o700,
+      });
+
+      // Put PNG asset via `artifacts.page` (`assets` capability)
+      const putRes = await harness.callBoth("artifacts", "page", {
+        artifactId: "art-assets-1",
+        version: 1,
+        call: {
+          capability: "assets",
+          request: {
+            action: "put",
+            filename: "logo.png",
+            contentType: "image/png",
+            contentBase64: SAMPLE_PNG_BYTES.toString("base64"),
+          },
+        },
+      });
+      expect(putRes.argErrors).toEqual([]);
+      expect(putRes.nodeResultErrors).toEqual([]);
+      expect(putRes.bloodResultErrors).toEqual([]);
+      expect(harness.normalize(putRes.blood)).toEqual(
+        harness.normalize(putRes.node),
+      );
+      const nodeAssetId = entityId(putRes.node, "asset");
+      const bloodAssetId = entityId(putRes.blood, "asset");
+
+      // List & read back asset chunk
+      const listRes = await harness.callBoth("artifacts", "page", {
+        artifactId: "art-assets-1",
+        version: 1,
+        call: { capability: "assets", request: { action: "list" } },
+      });
+      expect(harness.normalize(listRes.blood)).toEqual(
+        harness.normalize(listRes.node),
+      );
+
+      const readRes = await harness.callBoth(
+        "artifacts",
+        "page",
+        {
+          artifactId: "art-assets-1",
+          version: 1,
+          call: {
+            capability: "assets",
+            request: { action: "read", id: nodeAssetId, offset: 0 },
+          },
+        },
+        {
+          artifactId: "art-assets-1",
+          version: 1,
+          call: {
+            capability: "assets",
+            request: { action: "read", id: bloodAssetId, offset: 0 },
+          },
+        },
+      );
+      expect(harness.normalize(readRes.blood)).toEqual(
+        harness.normalize(readRes.node),
+      );
+
+      // Storage accounting reflects PNG asset bytes on both hosts
+      const storageBefore = await harness.callBoth("artifacts", "storage", {
+        artifactId: "art-assets-1",
+      });
+      expect(storageBefore.nodeResultErrors).toEqual([]);
+      expect(storageBefore.bloodResultErrors).toEqual([]);
+      expect(
+        isRecord(storageBefore.node) && storageBefore.node.assetBytes,
+      ).toBe(SAMPLE_PNG_BYTES.byteLength);
+      expect(
+        isRecord(storageBefore.blood) && storageBefore.blood.assetBytes,
+      ).toBe(SAMPLE_PNG_BYTES.byteLength);
+
+      // Delete asset & verify assetBytes returns to 0
+      const delRes = await harness.callBoth(
+        "artifacts",
+        "page",
+        {
+          artifactId: "art-assets-1",
+          version: 1,
+          call: {
+            capability: "assets",
+            request: { action: "delete", id: nodeAssetId },
+          },
+        },
+        {
+          artifactId: "art-assets-1",
+          version: 1,
+          call: {
+            capability: "assets",
+            request: { action: "delete", id: bloodAssetId },
+          },
+        },
+      );
+      expect(delRes.node).toEqual({ deleted: true });
+      expect(delRes.blood).toEqual({ deleted: true });
+
+      const storageAfter = await harness.callBoth("artifacts", "storage", {
+        artifactId: "art-assets-1",
+      });
+      expect(isRecord(storageAfter.node) && storageAfter.node.assetBytes).toBe(
+        0,
+      );
+      expect(
+        isRecord(storageAfter.blood) && storageAfter.blood.assetBytes,
+      ).toBe(0);
+
+      // Publish v2 -> historical v1 cannot mutate assets (PM 008 / version_conflict or not_granted)
+      await harness.callBoth("artifacts", "create", {
+        artifactId: "art-assets-1",
+        expectedVersion: 1,
+        content: "<!doctype html><html><body><h1>Assets v2</h1></body></html>",
+        summary: "v2",
+      });
+      const histMut = await harness.refuseBoth("artifacts", "page", {
+        artifactId: "art-assets-1",
+        version: 1,
+        call: {
+          capability: "assets",
+          request: {
+            action: "put",
+            filename: "stale.png",
+            contentType: "image/png",
+            contentBase64: SAMPLE_PNG_BYTES.toString("base64"),
+          },
+        },
+      });
+      expect(histMut.nodeErr).toBeInstanceOf(WireError);
+      expect(histMut.bloodErr).toBeInstanceOf(WireError);
+      expect(histMut.bloodErr?.problem?.code).toBe(
+        histMut.nodeErr?.problem?.code,
+      );
     }, 30_000);
 
     it("attachments: chunked upload, attachments.readChunk, HTTP GET /attachments/<id> nosniff/SVG sandbox/404, and unattach", async () => {

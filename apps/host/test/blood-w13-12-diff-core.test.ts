@@ -34,6 +34,36 @@ afterEach(async () => {
   }
 });
 
+function modelUsageByName(
+  models: unknown,
+): Map<string, Record<string, unknown>> {
+  const out = new Map<string, Record<string, unknown>>();
+  if (!Array.isArray(models)) {
+    return out;
+  }
+  for (const item of models) {
+    if (isRecord(item) && typeof item.model === "string") {
+      out.set(item.model, item);
+    }
+  }
+  return out;
+}
+
+function projectPrimaryDirectoryId(reply: unknown): string {
+  if (!isRecord(reply) || !isRecord(reply.project)) {
+    throw new TypeError("expected project in reply");
+  }
+  const dirs = reply.project.directories;
+  if (!Array.isArray(dirs) || dirs.length === 0) {
+    throw new TypeError("expected non-empty project.directories");
+  }
+  const first: unknown = dirs[0];
+  if (!isRecord(first)) {
+    throw new TypeError("expected directory record");
+  }
+  return requireStringField(first, "id");
+}
+
 function findPrimaryId(list: unknown): string {
   if (!Array.isArray(list)) {
     throw new TypeError("expected machines.list array");
@@ -234,7 +264,53 @@ describe.skipIf(!hasBloodBin)(
         Object.keys(nodeSections).toSorted(),
       );
 
-      // Set custom price on unpriced model
+      // PM 200 value assertions: authoritative provider_cost (including 0) wins over stored cost.
+      const nodeModels = modelUsageByName(nodeSections.models);
+      const bloodModels = modelUsageByName(bloodSections.models);
+      for (const [label, map] of [
+        ["Node", nodeModels],
+        ["Blood", bloodModels],
+      ] as const) {
+        expect(map.get("reported"), `${label} reported`).toMatchObject({
+          provider: "meter",
+          cost: 1.25,
+          providerCost: 1.25,
+          unpriced: 0,
+        });
+        expect(map.get("free"), `${label} free (PM 200)`).toMatchObject({
+          provider: "meter",
+          cost: 0,
+          providerCost: 0,
+          unpriced: 0,
+        });
+        expect(map.get("unknown"), `${label} unknown`).toMatchObject({
+          provider: "meter",
+          cost: 0,
+          unpriced: 1,
+        });
+      }
+      // W13-12 KNOWN DISCREPANCY (D-06): `usage` state projection for `price_known = 1, provider_cost = NULL`
+      // Node (`apps/host/src/usage/aggregate.ts:144-174`) always re-prices against live catalog/custom overrides
+      // (never falling back to stored `cost`), returning `{ cost: 0, unpriced: 1 }` for unknown catalog models;
+      // Blood (`native/server/domain_usage.blood:350-358`) falls back to `stored_cost` when `price_known = 1`,
+      // returning `{ cost: 0.125, unpriced: 0 }`. Pin both exact values and assert exact parity on the other 3 rows.
+      expect(nodeModels.get("stored"), "Node stored (D-06)").toMatchObject({
+        provider: "meter",
+        cost: 0,
+        unpriced: 1,
+      });
+      expect(bloodModels.get("stored"), "Blood stored (D-06)").toMatchObject({
+        provider: "meter",
+        cost: 0.125,
+        unpriced: 0,
+      });
+      for (const modelName of ["reported", "free", "unknown"] as const) {
+        expect(harness.normalize(bloodModels.get(modelName))).toEqual(
+          harness.normalize(nodeModels.get(modelName)),
+        );
+      }
+
+      // Set custom price on unpriced model and verify live state push updates cost (1000*2 + 500*4)/1e6 = 0.004
       const setPrice = await harness.callBoth("usage", "setCustomPrice", {
         provider: "meter",
         model: "unknown",
@@ -247,6 +323,23 @@ describe.skipIf(!hasBloodBin)(
       expect(harness.normalize(setPrice.blood)).toEqual(
         harness.normalize(setPrice.node),
       );
+
+      await expect
+        .poll(() => {
+          const nm = modelUsageByName(
+            harness.nodeWire?.state().targets.usage?.sections.models,
+          ).get("unknown");
+          const bm = modelUsageByName(
+            harness.bloodWire?.state().targets.usage?.sections.models,
+          ).get("unknown");
+          return (
+            nm?.unpriced === 0 &&
+            bm?.unpriced === 0 &&
+            nm.cost === 0.004 &&
+            bm.cost === 0.004
+          );
+        })
+        .toBe(true);
 
       // Refusal on negative price
       const negPrice = await harness.refuseBoth("usage", "setCustomPrice", {
@@ -539,6 +632,26 @@ describe.skipIf(!hasBloodBin)(
       expect(imported.argErrors).toEqual([]);
       expect(imported.nodeResultErrors).toEqual([]);
       expect(imported.bloodResultErrors).toEqual([]);
+
+      const searched = await harness.callBoth(
+        "places",
+        "search",
+        { query: `${nodeParent}/sand`, limit: 10 },
+        { query: `${bloodParent}/sand`, limit: 10 },
+      );
+      expect(searched.argErrors).toEqual([]);
+      expect(searched.nodeResultErrors).toEqual([]);
+      expect(searched.bloodResultErrors).toEqual([]);
+      expect(
+        isRecord(searched.node) && Array.isArray(searched.node.matches)
+          ? searched.node.matches.length
+          : 0,
+      ).toBeGreaterThan(0);
+      expect(
+        isRecord(searched.blood) && Array.isArray(searched.blood.matches)
+          ? searched.blood.matches.length
+          : 0,
+      ).toBeGreaterThan(0);
 
       // Refusals: invalid folder name & relative path
       const badMkdir = await harness.refuseBoth(
@@ -850,6 +963,57 @@ describe.skipIf(!hasBloodBin)(
         harness.normalize(updProj.node),
       );
 
+      // Project directory lifecycle: addDirectory -> setPrimaryDirectory -> restore primary -> removeDirectory
+      const nodePrimaryDirId = projectPrimaryDirectoryId(projMain.node);
+      const bloodPrimaryDirId = projectPrimaryDirectoryId(projMain.blood);
+
+      const addedDir = await harness.callBoth(
+        "projects",
+        "addDirectory",
+        { projectId: nodeProjMain, path: extraDir },
+        { projectId: bloodProjMain, path: extraDir },
+      );
+      expect(addedDir.argErrors).toEqual([]);
+      expect(addedDir.nodeResultErrors).toEqual([]);
+      expect(addedDir.bloodResultErrors).toEqual([]);
+      expect(harness.normalize(addedDir.blood)).toEqual(
+        harness.normalize(addedDir.node),
+      );
+      const nodeExtraDirId = entityId(addedDir.node, "directory");
+      const bloodExtraDirId = entityId(addedDir.blood, "directory");
+
+      const setPrimaryExtra = await harness.callBoth(
+        "projects",
+        "setPrimaryDirectory",
+        { projectId: nodeProjMain, directoryId: nodeExtraDirId },
+        { projectId: bloodProjMain, directoryId: bloodExtraDirId },
+      );
+      expect(setPrimaryExtra.argErrors).toEqual([]);
+      expect(setPrimaryExtra.nodeResultErrors).toEqual([]);
+      expect(setPrimaryExtra.bloodResultErrors).toEqual([]);
+      expect(harness.normalize(setPrimaryExtra.blood)).toEqual(
+        harness.normalize(setPrimaryExtra.node),
+      );
+
+      await harness.callBoth(
+        "projects",
+        "setPrimaryDirectory",
+        { projectId: nodeProjMain, directoryId: nodePrimaryDirId },
+        { projectId: bloodProjMain, directoryId: bloodPrimaryDirId },
+      );
+      const removedDir = await harness.callBoth(
+        "projects",
+        "removeDirectory",
+        { projectId: nodeProjMain, directoryId: nodeExtraDirId },
+        { projectId: bloodProjMain, directoryId: bloodExtraDirId },
+      );
+      expect(removedDir.argErrors).toEqual([]);
+      expect(removedDir.nodeResultErrors).toEqual([]);
+      expect(removedDir.bloodResultErrors).toEqual([]);
+      expect(harness.normalize(removedDir.blood)).toEqual(
+        harness.normalize(removedDir.node),
+      );
+
       // Active (unarchived) project cannot be deleted
       const delActiveProj = await harness.refuseBoth(
         "projects",
@@ -948,6 +1112,41 @@ describe.skipIf(!hasBloodBin)(
       expect(remDep.argErrors).toEqual([]);
       expect(remDep.nodeResultErrors).toEqual([]);
       expect(remDep.bloodResultErrors).toEqual([]);
+
+      // tasks.archive -> tasks.unarchive -> tasks.setSettings
+      const archivedTask = await harness.callBoth(
+        "tasks",
+        "archive",
+        { taskId: nodeT2 },
+        { taskId: bloodT2 },
+      );
+      expect(archivedTask.argErrors).toEqual([]);
+      expect(archivedTask.nodeResultErrors).toEqual([]);
+      expect(archivedTask.bloodResultErrors).toEqual([]);
+      expect(harness.normalize(archivedTask.blood)).toEqual(
+        harness.normalize(archivedTask.node),
+      );
+
+      const unarchivedTask = await harness.callBoth(
+        "tasks",
+        "unarchive",
+        { taskId: nodeT2 },
+        { taskId: bloodT2 },
+      );
+      expect(unarchivedTask.argErrors).toEqual([]);
+      expect(unarchivedTask.nodeResultErrors).toEqual([]);
+      expect(unarchivedTask.bloodResultErrors).toEqual([]);
+      expect(harness.normalize(unarchivedTask.blood)).toEqual(
+        harness.normalize(unarchivedTask.node),
+      );
+
+      const taskSettings = await harness.callBoth("tasks", "setSettings", {
+        autoApproveDrafts: true,
+      });
+      expect(taskSettings.argErrors).toEqual([]);
+      expect(taskSettings.nodeResultErrors).toEqual([]);
+      expect(taskSettings.bloodResultErrors).toEqual([]);
+      expect(taskSettings.blood).toEqual(taskSettings.node);
 
       const delTask = await harness.callBoth(
         "tasks",
