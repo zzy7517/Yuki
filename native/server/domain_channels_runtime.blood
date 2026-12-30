@@ -1,0 +1,1185 @@
+namespace yuki_server
+
+// ============================================================================
+// External Channels Runtime Orchestrator (`M-099`)
+// (`native/server/domain_channels_runtime.blood` · Layer L5)
+//
+// Direct Blood port of `apps/host/src/channels/service.ts` runtime loops:
+//   - Per-channel backoff loops & `account_hash` pinning
+//   - Pairing code capture (`pairing: bool` dropped_count suppression)
+//   - Auto-`createDirect` private free chats for agent-bound channels
+//   - Inbound & outbound attachment bridge (`domain_attachments_save` / `read_all`)
+//   - ADR-0004 bounce-back (`agent_busy` / `leader_required`)
+//   - Turn hooks (`domain_channels_working`, `domain_channels_deliver`, `domain_channels_done`)
+//   - Non-blocking `domain_channels_poll` & graceful `domain_channels_stop_all`
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum ChannelLoopPhase {
+    Connecting
+    Connected
+    Backoff
+    Stopped
+}
+
+pub struct ChannelLoopEntry {
+    pub channel_id: str
+    pub platform: str
+    pub token: str
+    pub app_key: Option<str>
+    pub phase: ChannelLoopPhase
+    pub delay_ms: i64
+    pub next_action_ms: i64
+    pub ws: Option<ChannelWsClient>
+    pub discord_seq: Option<i64>
+    pub expected_account: str
+    pub slack_team_id: str
+    pub account_verified: bool
+}
+
+/// In-memory runtime state for active channel connectors, backoff loops,
+/// DingTalk OAuth token cache, and typing/delivery tracking.
+pub struct ChannelRuntimeState {
+    pub endpoints: ChannelEndpoints
+    pub loops: Vec<ChannelLoopEntry>
+    pub dingtalk_tokens: Map<str, DingtalkCachedToken>
+    pub typing_sent: Set<str>
+    pub delivery_retry_after: Map<str, i64>
+}
+
+pub fn ChannelRuntimeState.new(move endpoints: ChannelEndpoints) -> ChannelRuntimeState {
+    ChannelRuntimeState {
+        endpoints: move endpoints,
+        loops: [],
+        dingtalk_tokens: Map.new(),
+        typing_sent: Set.new(),
+        delivery_retry_after: Map.new(),
+    }
+}
+
+priv fn ch_close_loop_entry(move entry: ChannelLoopEntry) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+    let ChannelLoopEntry { ws, .. } = move entry
+    match move ws {
+        .Some(w) => ChannelWsClient.close_and_drop(move w),
+        .None => (),
+    }
+}
+
+priv fn ch_replace_ws(mut slot: Option<ChannelWsClient>, move next: Option<ChannelWsClient>) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+    let old = std.mem.replace(mut slot, move next)
+    match move old {
+        .Some(w) => ChannelWsClient.close_and_drop(move w),
+        .None => (),
+    }
+}
+
+priv fn ch_replace_loops(mut slot: Vec<ChannelLoopEntry>, move next: Vec<ChannelLoopEntry>) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+    let old = std.mem.replace(mut slot, move next)
+    for e in move old {
+        ch_close_loop_entry(move e)
+    }
+}
+
+/// Stops all active channel connectors and consumes `state`, closing all open WebSockets cleanly.
+pub fn domain_channels_stop_all(move state: ChannelRuntimeState) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+    let ChannelRuntimeState { loops, .. } = move state
+    for entry in move loops {
+        ch_close_loop_entry(move entry)
+    }
+}
+
+priv fn ch_set_status_quiet(
+    db: SqliteDb,
+    channel_id: str,
+    status: str,
+    last_error: Option<str>,
+    now_ms: i64,
+) -> Result<(), str> needs { SqliteFfi } {
+    try { ch_set_status_tx(db, channel_id, status, last_error, now_ms)?; .Ok(()) } catch { err => .Err(err.format()) }
+}
+
+priv fn ch_set_cursor_quiet(db: SqliteDb, channel_id: str, cursor: str, now_ms: i64) -> Result<(), str> needs { SqliteFfi } {
+    try { ch_set_cursor_tx(db, channel_id, cursor, now_ms)?; .Ok(()) } catch { err => .Err(err.format()) }
+}
+
+priv fn ch_set_reply_error_quiet(
+    db: SqliteDb,
+    channel_id: str,
+    error: Option<str>,
+    now_ms: i64,
+) -> Result<(), str> needs { SqliteFfi } {
+    try { ch_set_reply_error_tx(db, channel_id, error, now_ms)?; .Ok(()) } catch { err => .Err(err.format()) }
+}
+
+priv fn ch_record_dropped_quiet(
+    db: SqliteDb,
+    channel_id: str,
+    fingerprint: str,
+    pairing: bool,
+    now_ms: i64,
+) -> Result<(), str> needs { SqliteFfi } {
+    try { domain_channels_record_dropped_tx(db, channel_id, fingerprint, pairing, now_ms)?; .Ok(()) } catch { err => .Err(err.format()) }
+}
+
+priv fn ch_mark_dirty(mut out_dirty: Vec<str>, target: str) {
+    if !host_vec_contains_str(out_dirty, target) {
+        out_dirty.push(target.clone())
+    }
+}
+
+priv fn ch_build_outbound_pieces(platform: str, text: str) -> Vec<ChannelOutboundPiece> {
+    if text.is_empty() { return [] }
+    let chunks = ch_split_markdown(text, ch_platform_limit(platform), platform)
+    let pieces: Vec<ChannelOutboundPiece> = Vec.with_capacity(chunks.len())
+    for i in 0..chunks.len() {
+        pieces.push(ChannelOutboundPiece {
+            source: chunks[i].clone(),
+            body: ch_render_platform(platform, chunks[i]),
+        })
+    }
+    pieces
+}
+
+priv fn ch_extract_reply_file_refs(data_json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let b = host_str_bytes(if data_json.is_empty() { "{}" } else { data_json })
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return out }
+    let .Some(att_cur) = acp_json_opt_field(doc, "attachments") else { return out }
+    if acp_json_kind_or_null(att_cur) != .Array { return out }
+    let iter = att_cur
+    loop {
+        let .Some(el) = acp_json_next_elem(mut iter) else { break }
+        if acp_json_kind_or_null(el) != .Object { continue }
+        let id = acp_json_opt_str(el, "id") ?? ""
+        let name = acp_json_opt_str(el, "name") ?? "file"
+        if !id.is_empty() { out.push((id, name)) }
+    }
+    out
+}
+
+priv fn ch_ensure_agent_home_tx(
+    db: SqliteDb,
+    inp: AgentHomeProjectInput,
+) -> (str, str) needs { SqliteFfi, std.sys.Random } fails { ServerError } {
+    let existing_pid = host_sql_query_opt_text_1(
+        db,
+        "SELECT id FROM project WHERE kind = 'agent_home' AND owner_agent_id = ?1 AND deleted_at IS NULL LIMIT 1;",
+        inp.agent_id,
+    )?
+    let pid = match existing_pid {
+        .Some(id) if !id.is_empty() => id,
+        _ => {
+            let new_pid = host_random_id("proj-", 8u64)?
+            let ins_p = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, share_reports, follows_home)
+                 VALUES (?1, 'local', ?2, ?3, 'agent_home', ?4, 0, '', ?5, ?5, 0, 0);",
+            )?
+            defer ins_p.finalize_quiet()
+            ins_p.bind_text(1, new_pid)?
+            ins_p.bind_text(2, inp.machine_id)?
+            ins_p.bind_text(3, inp.agent_name)?
+            ins_p.bind_text(4, inp.agent_id)?
+            ins_p.bind_i64(5, inp.now_ms)?
+            let _ = ins_p.step()?
+            new_pid
+        },
+    }
+    let existing_did = host_sql_query_opt_text_1(
+        db,
+        "SELECT directory_id FROM project_directory WHERE project_id = ?1 ORDER BY position ASC LIMIT 1;",
+        pid,
+    )?
+    let did = match existing_did {
+        .Some(id) if !id.is_empty() => id,
+        _ => {
+            let by_path: Option<str> = {
+                let s = db.prepare("SELECT id FROM directory WHERE machine_id = ?1 AND path = ?2 LIMIT 1;")?
+                defer s.finalize_quiet()
+                s.bind_text(1, inp.machine_id)?
+                s.bind_text(2, inp.home_path)?
+                let found: Option<str> = match s.step()? { .Row => .Some(s.column_text(0)?), .Done => .None }
+                found
+            }
+            let dir_id = match by_path {
+                .Some(id) => id,
+                .None => {
+                    let nd = host_random_id("dir-", 8u64)?
+                    let ins_d = db.prepare(
+                        "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?4);",
+                    )?
+                    defer ins_d.finalize_quiet()
+                    ins_d.bind_text(1, nd)?
+                    ins_d.bind_text(2, inp.machine_id)?
+                    ins_d.bind_text(3, inp.home_path)?
+                    ins_d.bind_i64(4, inp.now_ms)?
+                    let _ = ins_d.step()?
+                    nd
+                },
+            }
+            let link = db.prepare(
+                "INSERT OR IGNORE INTO project_directory (project_id, directory_id, position) VALUES (?1, ?2, 0);",
+            )?
+            defer link.finalize_quiet()
+            link.bind_text(1, pid)?
+            link.bind_text(2, dir_id)?
+            let _ = link.step()?
+            dir_id
+        },
+    }
+    (pid, did)
+}
+
+priv fn ch_create_direct_tx(
+    db: SqliteDb,
+    data_dir: str,
+    agent_id: str,
+    name: str,
+    now_ms: i64,
+) -> str needs { SqliteFfi, std.sys.Random } fails { ServerError } {
+    let (ag_name, ag_mid) = {
+        let s = db.prepare("SELECT name, COALESCE(machine_id, '') FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, agent_id)?
+        match s.step()? {
+            .Row => (s.column_text(0)?, s.column_text(1)?),
+            .Done => fail ServerError.InvalidArg { detail: "agent not found" },
+        }
+    }
+    let mid = if ag_mid.is_empty() { host_sql_primary_machine_id(db)? } else { ag_mid }
+    let home_path = std.path.join(std.path.join(data_dir, "agents"), agent_id)
+    let (home_pid, home_did) = ch_ensure_agent_home_tx(db, AgentHomeProjectInput {
+        agent_id: agent_id.clone(),
+        agent_name: ag_name,
+        machine_id: mid,
+        home_path,
+        now_ms,
+    })?
+    let conv_id = host_random_id("conv-", 8u64)?
+    let ins_c = db.prepare(
+        "INSERT INTO conversation
+         (id, project_id, kind, name, name_source, goal, decided, steward_id, direct_agent_id,
+          archived, read_seq, last_seq, scope, main, own_context, created_at, updated_at)
+         VALUES (?1, ?2, 'group', ?3, 'user', '', '', ?4, NULL, 0, 0, 0, 'free', 0, 1, ?5, ?5);",
+    )?
+    defer ins_c.finalize_quiet()
+    ins_c.bind_text(1, conv_id)?
+    ins_c.bind_text(2, home_pid)?
+    ins_c.bind_text(3, name)?
+    ins_c.bind_text(4, agent_id)?
+    ins_c.bind_i64(5, now_ms)?
+    let _ = ins_c.step()?
+
+    if !home_did.is_empty() {
+        let ins_d = db.prepare(
+            "INSERT OR IGNORE INTO conversation_directory (conversation_id, directory_id, position) VALUES (?1, ?2, 0);",
+        )?
+        defer ins_d.finalize_quiet()
+        ins_d.bind_text(1, conv_id)?
+        ins_d.bind_text(2, home_did)?
+        let _ = ins_d.step()?
+    }
+    let ins_p = db.prepare(
+        "INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+         VALUES (?1, ?2, NULL, 0, ?3);",
+    )?
+    defer ins_p.finalize_quiet()
+    ins_p.bind_text(1, conv_id)?
+    ins_p.bind_text(2, agent_id)?
+    ins_p.bind_i64(3, now_ms)?
+    let _ = ins_p.step()?
+    conv_id
+}
+
+priv enum ChInboundSendOutcome {
+    Inserted { reply_id: str }
+    AlreadyExists
+    NotTaken { code: str, message: str }
+}
+
+priv fn ch_insert_inbound_turn_tx(
+    db: SqliteDb,
+    cid: str,
+    client_id: str,
+    formatted_text: str,
+    mark: ChannelMark,
+    attachment_ids: Vec<str>,
+    now_ms: i64,
+) -> ChInboundSendOutcome needs { SqliteFfi, std.sys.Random } fails { ServerError } {
+    {
+        let chk = db.prepare(
+            "SELECT 1 FROM message WHERE id = ?1 OR (conversation_id = ?2 AND json_extract(data, '$.clientId') = ?1) LIMIT 1;",
+        )?
+        defer chk.finalize_quiet()
+        chk.bind_text(1, client_id)?
+        chk.bind_text(2, cid)?
+        if chk.step()? is .Row { return .AlreadyExists }
+    }
+
+    let c_stmt = db.prepare(
+        "SELECT project_id, steward_id, direct_agent_id, archived, deleted_at, scope, last_seq, COALESCE(own_context, 0)
+         FROM conversation WHERE id = ?1 LIMIT 1;",
+    )?
+    defer c_stmt.finalize_quiet()
+    c_stmt.bind_text(1, cid)?
+    if !(c_stmt.step()? is .Row) {
+        return .NotTaken { code: "not_found", message: "Conversation not found." }
+    }
+    let proj_id = c_stmt.column_text(0)?
+    let steward_opt = c_stmt.column_text_opt(1)?
+    let direct_opt = c_stmt.column_text_opt(2)?
+    let archived = c_stmt.column_i64(3) == 1
+    let deleted = c_stmt.column_i64_opt(4)?.is_some()
+    let scope = c_stmt.column_text(5)?
+    let last_seq = c_stmt.column_i64(6)
+    let own_ctx = c_stmt.column_i64(7) == 1
+    if archived || deleted {
+        return .NotTaken { code: "archived", message: "Conversation is archived." }
+    }
+
+    let target_agent: Option<str> = match steward_opt {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => match direct_opt {
+            .Some(d) if !d.is_empty() => .Some(d),
+            _ => {
+                let ps = db.prepare("SELECT agent_id FROM participant WHERE conversation_id = ?1 LIMIT 2;")?
+                defer ps.finalize_quiet()
+                ps.bind_text(1, cid)?
+                let found: Vec<str> = []
+                while ps.step()? is .Row { found.push(ps.column_text(0)?) }
+                if found.len() == 1u64 { .Some(found[0].clone()) } else { .None }
+            },
+        },
+    }
+    let .Some(aid) = target_agent else {
+        return .NotTaken { code: "leader_required", message: "No agent is assigned to this conversation." }
+    }
+
+    // ADR-0004: shared-context project chat cannot take a message while agent is busy in another topic.
+    if scope == "project" && !own_ctx && !proj_id.is_empty() {
+        let busy_s = db.prepare(
+            "SELECT c.name FROM message m
+             JOIN conversation c ON c.id = m.conversation_id
+             WHERE m.author = 'agent' AND m.agent_id = ?1
+               AND m.status IN ('working', 'waiting_for_input')
+               AND c.project_id = ?2 AND c.id <> ?3
+               AND c.archived = 0 AND c.deleted_at IS NULL AND COALESCE(c.own_context, 0) = 0
+             LIMIT 1;",
+        )?
+        defer busy_s.finalize_quiet()
+        busy_s.bind_text(1, aid)?
+        busy_s.bind_text(2, proj_id)?
+        busy_s.bind_text(3, cid)?
+        if busy_s.step()? is .Row {
+            let other_name = busy_s.column_text(0)?
+            return .NotTaken { code: "agent_busy", message: "Agent is busy in '$other_name'." }
+        }
+    }
+
+    let claimed_views: Vec<DomainAttachmentView> = if !attachment_ids.is_empty() {
+        match domain_attachments_claim_in_tx(db, "conversation", cid, attachment_ids) {
+            .Ok(vs) => vs,
+            .Err(_) => [],
+        }
+    } else { [] }
+
+    let user_seq = last_seq + 1i64
+    let reply_seq = last_seq + 2i64
+    let reply_id = host_random_id("msg-", 8u64)?
+
+    let dw = std.json.Writer.with_capacity(384u64)
+    dw.begin_object()
+    dw.field_str("delivery", "queue")
+    dw.field_str("clientId", client_id)
+    dw.key("woke")
+    dw.begin_array()
+    dw.str(aid)
+    dw.end_array()
+    dw.field_raw("channel", ch_encode_channel_mark(mark)) ?? ()
+    if !claimed_views.is_empty() {
+        dw.key("attachments")
+        dw.begin_array()
+        for i in 0..claimed_views.len() {
+            dw.raw(domain_attachments_encode_view(claimed_views[i])) ?? ()
+        }
+        dw.end_array()
+    }
+    dw.end_object()
+    let data_json = dw.finish()
+
+    let ins_u = db.prepare(
+        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'message', 'user', NULL, ?4, '', 'done', 1, '[]', NULL, NULL, ?5, ?6, ?6);",
+    )?
+    defer ins_u.finalize_quiet()
+    ins_u.bind_text(1, client_id)?
+    ins_u.bind_text(2, cid)?
+    ins_u.bind_i64(3, user_seq)?
+    ins_u.bind_text(4, formatted_text)?
+    ins_u.bind_text(5, data_json)?
+    ins_u.bind_i64(6, now_ms)?
+    let _ = ins_u.step()?
+
+    let ins_r = db.prepare(
+        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'message', 'agent', ?4, '', '', 'queued', 1, '[]', ?5, ?5, '{}', ?6, ?6);",
+    )?
+    defer ins_r.finalize_quiet()
+    ins_r.bind_text(1, reply_id)?
+    ins_r.bind_text(2, cid)?
+    ins_r.bind_i64(3, reply_seq)?
+    ins_r.bind_text(4, aid)?
+    ins_r.bind_text(5, client_id)?
+    ins_r.bind_i64(6, now_ms)?
+    let _ = ins_r.step()?
+
+    let ins_q = db.prepare(
+        "INSERT INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh)
+         VALUES (?1, ?2, ?3, ?4, NULL, 0);",
+    )?
+    defer ins_q.finalize_quiet()
+    ins_q.bind_text(1, cid)?
+    ins_q.bind_text(2, client_id)?
+    ins_q.bind_text(3, reply_id)?
+    ins_q.bind_text(4, aid)?
+    let _ = ins_q.step()?
+
+    let upd_c = db.prepare("UPDATE conversation SET last_seq = ?1, updated_at = ?2 WHERE id = ?3;")?
+    defer upd_c.finalize_quiet()
+    upd_c.bind_i64(1, reply_seq)?
+    upd_c.bind_i64(2, now_ms)?
+    upd_c.bind_text(3, cid)?
+    let _ = upd_c.step()?
+
+    .Inserted { reply_id }
+}
+
+priv fn ch_load_marked_reply(
+    db: SqliteDb,
+    reply_id: str,
+) -> Option<(str, str, str, str, ChannelMark, ChannelDbRow)> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT r.conversation_id, r.author, r.status, r.text, r.data, r.root_message_id,
+                u.conversation_id, u.data
+         FROM message r
+         LEFT JOIN message u ON u.id = r.root_message_id
+         WHERE r.id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, reply_id)?
+    if !(stmt.step()? is .Row) { return .None }
+    let cid = stmt.column_text(0)?
+    let author = stmt.column_text(1)?
+    let status = stmt.column_text(2)?
+    let text = stmt.column_text(3)?
+    let rdata = stmt.column_text(4)?
+    let root_id_opt = stmt.column_text_opt(5)?
+    let root_cid = stmt.column_text_opt(6)? ?? ""
+    let root_data = stmt.column_text_opt(7)? ?? ""
+    if author != "agent" || root_id_opt.is_none() || root_cid != cid { return .None }
+    let .Some(mark) = ch_parse_channel_mark(root_data) else { return .None }
+    let .Some(ch) = domain_channels_verify_outbound_send(db, mark.channel_id, cid, mark.sender_id)? else {
+        return .None
+    }
+    .Some((cid, status, text, rdata, mark, ch))
+}
+
+/// Turn-start hook (`service.ts::working`): sends typing indicator / Slack eyes reaction.
+pub fn domain_channels_working(
+    db: SqliteDb,
+    mut state: ChannelRuntimeState,
+    reply_id: str,
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if state.typing_sent.contains(reply_id) { return false }
+    let loaded = match try ch_load_marked_reply(db, reply_id) {
+        .Ok(.Some(v)) => v,
+        _ => return false,
+    }
+    let (_cid, _status, _text, _rdata, mark, ch) = loaded
+    state.typing_sent.insert(reply_id.clone())
+    ch_platform_typing(state.endpoints, ch.platform, ch.token, mark) is .Ok(())
+}
+
+/// Turn-end hook (`service.ts::done`): clears persistent typing indicator (Slack eyes reaction).
+pub fn domain_channels_done(
+    db: SqliteDb,
+    mut state: ChannelRuntimeState,
+    reply_id: str,
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    state.typing_sent.remove(reply_id)
+    let loaded = match try ch_load_marked_reply(db, reply_id) {
+        .Ok(.Some(v)) => v,
+        _ => return false,
+    }
+    let (_cid, _status, _text, _rdata, mark, ch) = loaded
+    ch_platform_clear_typing(state.endpoints, ch.platform, ch.token, mark) is .Ok(())
+}
+
+/// Turn-completion hook (`service.ts::deliver`): renders & splits markdown, attaches files,
+/// verifies outbound auth + `status == "connected"`, sends to platform, and ONLY AFTER verified
+/// delivery records `channel_outbound_dedup` + `last_reply_at` (`M-100`).
+pub fn domain_channels_deliver(
+    db: SqliteDb,
+    mut state: ChannelRuntimeState,
+    data_dir: str,
+    reply_id: str,
+    now_ms: i64,
+    mut out_dirty: Vec<str>,
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let loaded = match try ch_load_marked_reply(db, reply_id) {
+        .Ok(.Some(v)) => v,
+        _ => return false,
+    }
+    let (cid, status, raw_text, rdata, mark, ch) = loaded
+    if status != "done" { return false }
+    let already = match try ch_is_outbound_delivered(db, ch.id, reply_id) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if already { return false }
+
+    let text = raw_text.trim()
+    let file_refs = ch_extract_reply_file_refs(rdata)
+    if text.is_empty() && file_refs.is_empty() { return false }
+    let pieces = ch_build_outbound_pieces(ch.platform, text)
+    let out_files: Vec<ChannelOutboundFile> = []
+    if !file_refs.is_empty() && ch_cap_has(ch_platform_caps(ch.platform), CH_CAP_ATTACHMENT) {
+        for i in 0..file_refs.len() {
+            let (att_id, _att_name) = file_refs[i]
+            if domain_attachments_read_all(db, data_dir, att_id) is .Ok((view, data)) {
+                out_files.push(ChannelOutboundFile {
+                    name: view.name,
+                    content_type: view.content_type,
+                    bytes: move data,
+                })
+            }
+        }
+    }
+    if pieces.is_empty() && out_files.is_empty() {
+        let _ = ch_set_reply_error_quiet(db, ch.id, .Some("No attachment could be sent"), now_ms)
+        ch_mark_dirty(mut out_dirty, "channels")
+        return false
+    }
+
+    let fresh = match try domain_channels_verify_outbound_send(db, ch.id, cid, mark.sender_id) {
+        .Ok(.Some(c)) => c,
+        _ => return false,
+    }
+    if fresh.token != ch.token || fresh.app_key != ch.app_key { return false }
+
+    let quote_id: Option<str> = if ch_cap_has(ch_platform_caps(ch.platform), CH_CAP_QUOTE) {
+        mark.message_id.clone()
+    } else { .None }
+    let expected_files = file_refs.len()
+    let actual_files = out_files.len()
+    let outbound = ChannelOutbound {
+        reply_to: mark.reply_to.clone(),
+        quote_id,
+        pieces,
+        files: out_files,
+    }
+
+    match ch_platform_send(state.endpoints, ch.platform, ch.token, outbound) {
+        .Ok(()) => {
+            let rec_res: Result<bool, str> = try {
+                let _ = domain_channels_claim_outbound_tx(db, ch.id, cid, reply_id, now_ms)?
+                if expected_files != actual_files {
+                    ch_set_reply_error_tx(db, ch.id, .Some("Some attachments could not be sent"), now_ms)?
+                }
+                if ch_count_unclaimed_done_replies(db, ch.id)? == 0i64 {
+                    let _ = domain_channels_reconcile_outbound_tx(db, ch.id, now_ms)?
+                }
+                .Ok(true)
+            } catch { err => .Err(err.format()) }
+            let _ = state.delivery_retry_after.remove(reply_id)
+            ch_mark_dirty(mut out_dirty, "channels")
+            rec_res is .Ok(true)
+        },
+        .Err(err) => {
+            let scrubbed = ch_scrub_secret(.Some(err.message()), ch.token, ch.app_key)
+            let _ = ch_set_reply_error_quiet(db, ch.id, scrubbed, now_ms)
+            state.delivery_retry_after.insert(reply_id.clone(), now_ms + state.endpoints.backoff_initial_ms)
+            ch_mark_dirty(mut out_dirty, "channels")
+            false
+        },
+    }
+}
+
+/// Processes one inbound message from any platform connector (`service.ts::#accept`):
+/// 2-tuple fingerprint dedup, pairing capture (`pairing: bool`), auto-`createDirect`,
+/// inbound attachment bridge (`domain_attachments_save`), and ADR-0004 bounce-back.
+pub fn domain_channels_accept_inbound(
+    db: SqliteDb,
+    mut state: ChannelRuntimeState,
+    data_dir: str,
+    channel_id: str,
+    msg: ChannelInbound,
+    now_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) -> Result<(), str> needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let ch = match try ch_db_get(db, channel_id) {
+        .Ok(.Some(c)) => c,
+        _ => return .Ok(()),
+    }
+    if !ch.enabled { return .Ok(()) }
+
+    let fp = domain_channels_inbound_fingerprint(msg.sender_id, msg.id)
+    let key_part = if ch.agent_id.is_some() { fp.clone() } else { msg.id.clone() }
+    let client_id = domain_channels_client_id(channel_id, key_part)
+
+    let skip = match try {
+        let r = db.prepare("SELECT 1 FROM channel_rejection WHERE channel_id = ?1 AND fingerprint = ?2 LIMIT 1;")?
+        defer r.finalize_quiet()
+        r.bind_text(1, channel_id)?
+        r.bind_text(2, fp)?
+        if r.step()? is .Row {
+            true
+        } else {
+            host_sql_exists_1(db, "SELECT 1 FROM message WHERE id = ?1 LIMIT 1;", client_id)?
+        }
+    } {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(()),
+    }
+    if skip { return .Ok(()) }
+
+    let code = ch_ascii_upper(msg.text.trim())
+    let senders = ch_parse_senders_json(ch.allowed_senders_json)
+    let allowed = host_vec_contains_str(senders, msg.sender_id)
+    let is_agent_code = ch.agent_id.is_some() && ch_is_pairing_code(code)
+    if !allowed || is_agent_code {
+        let pairing_match = false
+        if (try ch_get_pairing(db, channel_id)) is .Ok(.Some(pair)) {
+            if pair.code == code {
+                pairing_match = true
+                let no_sender = match pair.sender_id { .Some(s) => s.is_empty(), .None => true }
+                if no_sender && pair.expires_at > now_ms {
+                    let up_res: Result<(), str> = try { ch_upsert_pairing(db, channel_id, pair.code, pair.expires_at, .Some(msg.sender_id.clone()))?; .Ok(()) } catch { err => .Err(err.format()) }
+                    if up_res is .Err(_) { ch_mark_dirty(mut out_dirty, "channels") }
+                }
+            }
+        }
+        let _ = ch_record_dropped_quiet(db, channel_id, fp, pairing_match, now_ms)
+        ch_mark_dirty(mut out_dirty, "channels")
+        return .Ok(())
+    }
+
+    let target_cid = ch.conversation_id.clone()
+    if ch.agent_id is .Some(aid) {
+        let has_ag = match try ch_has_active_agent(db, aid) { .Ok(v) => v, .Err(_) => false }
+        if !has_ag { return .Err("target_unavailable") }
+        let existing_chat: Option<str> = match try {
+            let s = db.prepare("SELECT conversation_id FROM channel_chat WHERE channel_id = ?1 AND sender_id = ?2 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, channel_id)?
+            s.bind_text(2, msg.sender_id)?
+            let found: Option<str> = match s.step()? {
+                .Row => .Some(s.column_text(0)?),
+                .Done => .None,
+            }
+            found
+        } {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        match existing_chat {
+            .Some(cid) if !cid.is_empty() => target_cid = cid,
+            _ => {
+                let created = match try ch_create_direct_tx(db, data_dir, aid, "${ch.name} · ${msg.sender_id}", now_ms) {
+                    .Ok(cid) => cid,
+                    .Err(_) => return .Err("target_unavailable"),
+                }
+                let bind_res: Result<(), str> = try {
+                    let ins = db.prepare("INSERT OR IGNORE INTO channel_chat (channel_id, sender_id, conversation_id) VALUES (?1, ?2, ?3);")?
+                    defer ins.finalize_quiet()
+                    ins.bind_text(1, channel_id)?
+                    ins.bind_text(2, msg.sender_id)?
+                    ins.bind_text(3, created)?
+                    let _ = ins.step()?
+                    .Ok(())
+                } catch { err => .Err(err.format()) }
+                if bind_res is .Err(_) { return .Err("target_unavailable") }
+                target_cid = created
+                ch_mark_dirty(mut out_dirty, "channels")
+                ch_mark_dirty(mut out_dirty, "conversations")
+            },
+        }
+    }
+
+    let conv_ok = match try {
+        let s = db.prepare("SELECT archived, deleted_at, steward_id FROM conversation WHERE id = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, target_cid)?
+        match s.step()? {
+            .Row => {
+                let arch = s.column_i64(0) == 1
+                let del = s.column_i64_opt(1)?.is_some()
+                let st = s.column_text_opt(2)?
+                if arch || del { false }
+                else if ch.agent_id is .Some(aid) { st == .Some(aid.clone()) }
+                else { true }
+            },
+            .Done => false,
+        }
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !conv_ok {
+        if ch.agent_id.is_none() { return .Err("target_unavailable") }
+        let _ = ch_record_dropped_quiet(db, channel_id, fp, false, now_ms)
+        ch_mark_dirty(mut out_dirty, "channels")
+        return .Ok(())
+    }
+
+    let sender_name = ch_platform_sender_name(state.endpoints, ch, msg.sender_id, msg.sender_name)
+    let notes: Vec<str> = []
+    let attachment_ids: Vec<str> = []
+    for i in 0..msg.files.len() {
+        let f = msg.files[i]
+        let too_big = match f.size { .Some(sz) => sz > DOMAIN_ATTACH_MAX_BYTES.to_i64(), .None => false }
+        let saved_opt: Option<str> = if too_big {
+            .None
+        } else {
+            match move ch_platform_pull(state.endpoints, mut state.dingtalk_tokens, ch.platform, ch.token, ch.app_key, f, now_ms) {
+                .Some(pulled) if pulled.bytes.len() > 0u64 && pulled.bytes.len() <= DOMAIN_ATTACH_MAX_BYTES => {
+                    let fname = if pulled.name.is_empty() { f.name.clone() } else { pulled.name.clone() }
+                    match domain_attachments_save(
+                        db,
+                        data_dir,
+                        DomainAttachmentSaveInput {
+                            owner_kind: "conversation",
+                            owner_id: target_cid.clone(),
+                            attachment_id: .None,
+                            name: fname,
+                            content_type: .Some(pulled.content_type.clone()),
+                            now_ms,
+                            persist_db: true,
+                        },
+                        pulled.bytes.view_of(),
+                    ) {
+                        .Ok(view) => .Some(view.id),
+                        .Err(_) => .None,
+                    }
+                },
+                _ => .None,
+            }
+        }
+        match saved_opt {
+            .Some(aid_s) => attachment_ids.push(aid_s),
+            .None => notes.push(ch_file_note(f)),
+        }
+    }
+
+    let parts: Vec<str> = []
+    let trimmed_text = msg.text.trim()
+    if !trimmed_text.is_empty() { parts.push(trimmed_text) }
+    for i in 0..notes.len() {
+        if !notes[i].is_empty() { parts.push(notes[i].clone()) }
+    }
+    let body = ch_join_lines(parts)
+    if body.is_empty() && attachment_ids.is_empty() { return .Ok(()) }
+
+    let mark = ChannelMark {
+        channel_id: channel_id.clone(),
+        platform: ch.platform.clone(),
+        sender_id: msg.sender_id.clone(),
+        sender_name,
+        reply_to: msg.reply_to.clone(),
+        message_id: msg.quote_id.clone(),
+    }
+    let formatted = ch_format_inbound_text(mark, body)
+    let plain_preview = ch_strip_channel_mark(formatted)
+
+    let outcome = match try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let inner = try ch_insert_inbound_turn_tx(db, target_cid, client_id, formatted, mark, attachment_ids, now_ms)
+        match inner {
+            .Ok(res) => {
+                if res is .Inserted { .. } {
+                    let upd = db.prepare("UPDATE channel SET last_message_at = ?1, updated_at = ?1 WHERE id = ?2;")?
+                    defer upd.finalize_quiet()
+                    upd.bind_i64(1, now_ms)?
+                    upd.bind_text(2, channel_id)?
+                    let _ = upd.step()?
+                }
+                db.exec("COMMIT;")?
+                res
+            },
+            .Err(err) => {
+                db.exec("ROLLBACK;") ?? ()
+                fail err
+            },
+        }
+    } {
+        .Ok(o) => o,
+        .Err(_) => return .Ok(()),
+    }
+
+    match outcome {
+        .AlreadyExists => (),
+        .Inserted { .. } => {
+            ch_mark_dirty(mut out_dirty, "channels")
+            ch_mark_dirty(mut out_dirty, "conversations.$target_cid")
+            out_events.push(HostWireOutboundEvent {
+                target: "channels",
+                name: "channel:inbound",
+                data_json: "{\"channelId\":${std.json.encode<str>(channel_id)},\"conversationId\":${std.json.encode<str>(target_cid)},\"preview\":${std.json.encode<str>(plain_preview)}}",
+                at_ms: now_ms,
+            })
+        },
+        .NotTaken { code: refusal_code, message: refusal_msg } => {
+            if refusal_code == "agent_busy" || refusal_code == "leader_required" {
+                let _ = ch_record_dropped_quiet(db, channel_id, fp, false, now_ms)
+                ch_mark_dirty(mut out_dirty, "channels")
+                let bounce = "Not delivered: $refusal_msg Nothing was kept: send it again once it can be taken."
+                let bounce_pieces = ch_build_outbound_pieces(ch.platform, bounce)
+                if !bounce_pieces.is_empty() && ch.mirror && ch.status == "connected" {
+                    let qid: Option<str> = if ch_cap_has(ch_platform_caps(ch.platform), CH_CAP_QUOTE) {
+                        mark.message_id.clone()
+                    } else { .None }
+                    let _ = ch_platform_send(state.endpoints, ch.platform, ch.token, ChannelOutbound {
+                        reply_to: mark.reply_to.clone(),
+                        quote_id: qid,
+                        pieces: bounce_pieces,
+                        files: [],
+                    })
+                }
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn ch_loop_handle_error(
+    db: SqliteDb,
+    mut entry: ChannelLoopEntry,
+    err: ChannelConnError,
+    ep: ChannelEndpoints,
+    now_ms: i64,
+    mut out_dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Net, std.sys.Process, std.sys.Random } {
+    ch_replace_ws(mut entry.ws, .None)
+    entry.account_verified = false
+    match err {
+        .Auth { .. } => {
+            entry.phase = .Stopped
+            let _ = ch_set_status_quiet(db, entry.channel_id, "needs_reauth", .Some("the platform refused the token"), now_ms)
+            ch_mark_dirty(mut out_dirty, "channels")
+        },
+        .Transient { message } => {
+            let scrubbed = ch_scrub_secret(.Some(message.clone()), entry.token, entry.app_key)
+            let _ = ch_set_status_quiet(db, entry.channel_id, "error", scrubbed, now_ms)
+            entry.phase = .Backoff
+            entry.next_action_ms = now_ms + entry.delay_ms
+            let doubled = entry.delay_ms * 2i64
+            entry.delay_ms = if doubled > ep.backoff_max_ms { ep.backoff_max_ms } else { doubled }
+            ch_mark_dirty(mut out_dirty, "channels")
+        },
+    }
+}
+
+priv fn ch_verify_and_mark_connected(
+    db: SqliteDb,
+    ch: ChannelDbRow,
+    account: str,
+    now_ms: i64,
+    mut out_dirty: Vec<str>,
+) -> bool needs { SqliteFfi } {
+    if ch.agent_id.is_some() {
+        let verified = match try domain_channels_verify_account_hash(db, ch.id, account) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !verified {
+            let _ = ch_set_status_quiet(
+                db,
+                ch.id,
+                "needs_reauth",
+                .Some("Different or already connected bot. Restore the original credentials or add a separate account."),
+                now_ms,
+            )
+            ch_mark_dirty(mut out_dirty, "channels")
+            return false
+        }
+    }
+    let _ = ch_set_status_quiet(db, ch.id, "connected", .None, now_ms)
+    ch_mark_dirty(mut out_dirty, "channels")
+    true
+}
+
+/// Non-blocking tick advancing all 4 external channel connectors, backoff retries,
+/// inbound message ingestion, and outbound turn hooks (`working`/`deliver`/`done`).
+pub fn domain_channels_poll(
+    db: SqliteDb,
+    mut state: ChannelRuntimeState,
+    data_dir: str,
+    now_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let rows = match try ch_db_list(db) {
+        .Ok(r) => r,
+        .Err(_) => return,
+    }
+    let enabled_ids: Map<str, ChannelDbRow> = Map.new()
+    for i in 0..rows.len() {
+        if rows[i].enabled {
+            enabled_ids.insert(rows[i].id.clone(), rows[i].clone())
+        }
+    }
+
+    // 1. Retire loops for removed, disabled, or credential-rotated channels.
+    let existing = std.mem.take(mut state.loops)
+    let kept: Vec<ChannelLoopEntry> = []
+    let kept_ids: Set<str> = Set.new()
+    for entry in move existing {
+        let keep = match enabled_ids.lookup(entry.channel_id) {
+            .Some(row) => entry.token == row.token && entry.app_key == row.app_key && entry.platform == row.platform,
+            .None => false,
+        }
+        if keep {
+            kept_ids.insert(entry.channel_id.clone())
+            kept.push(move entry)
+        } else {
+            ch_close_loop_entry(move entry)
+        }
+    }
+
+    // 2. Arm newly enabled channels.
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if !row.enabled { continue }
+        if row.status == "needs_reauth" || row.status == "target_unavailable" { continue }
+        if !kept_ids.contains(row.id) {
+            kept_ids.insert(row.id.clone())
+            kept.push(ChannelLoopEntry {
+                channel_id: row.id.clone(),
+                platform: row.platform.clone(),
+                token: row.token.clone(),
+                app_key: row.app_key.clone(),
+                phase: .Connecting,
+                delay_ms: state.endpoints.backoff_initial_ms,
+                next_action_ms: now_ms,
+                ws: .None,
+                discord_seq: .None,
+                expected_account: "",
+                slack_team_id: "",
+                account_verified: false,
+            })
+        }
+    }
+
+    // 3. Step each active connector loop.
+    let next_loops: Vec<ChannelLoopEntry> = []
+    let inbound_queue: Vec<(str, Vec<ChannelInbound>, str)> = []
+    for entry in move kept {
+        let cid = entry.channel_id.clone()
+        let .Some(ch) = enabled_ids.lookup(cid) else {
+            ch_close_loop_entry(move entry)
+            continue
+        }
+        if entry.phase == .Stopped {
+            next_loops.push(move entry)
+            continue
+        }
+        if entry.phase == .Backoff {
+            if now_ms < entry.next_action_ms {
+                next_loops.push(move entry)
+                continue
+            }
+            entry.phase = .Connecting
+            let _ = ch_set_status_quiet(db, cid, "connecting", .None, now_ms)
+            ch_mark_dirty(mut out_dirty, "channels")
+        }
+
+        let inbound_batch: Vec<ChannelInbound> = []
+        let batch_cursor = ""
+
+        if entry.platform == "telegram" {
+            if entry.phase == .Connecting {
+                match ch_telegram_verify(state.endpoints, entry.token) {
+                    .Ok(acct) => {
+                        if ch_verify_and_mark_connected(db, ch, acct, now_ms, mut out_dirty) {
+                            entry.phase = .Connected
+                            entry.account_verified = true
+                            entry.delay_ms = state.endpoints.backoff_initial_ms
+                            entry.next_action_ms = now_ms
+                        } else {
+                            entry.phase = .Stopped
+                        }
+                    },
+                    .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                }
+            }
+            if entry.phase == .Connected && now_ms >= entry.next_action_ms {
+                let cur_opt = match try ch_db_get(db, cid) { .Ok(.Some(r)) => r.cursor, _ => ch.cursor.clone() }
+                match ch_telegram_get_updates(state.endpoints, entry.token, cur_opt) {
+                    .Ok((msgs, next_cur)) => {
+                        inbound_batch = msgs
+                        batch_cursor = next_cur
+                        entry.delay_ms = state.endpoints.backoff_initial_ms
+                        entry.next_action_ms = now_ms
+                    },
+                    .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                }
+            }
+        } else {
+            if entry.ws.is_none() && entry.phase == .Connecting {
+                if entry.platform == "discord" {
+                    match move ch_discord_open_ws(state.endpoints, entry.token) {
+                        .Ok(ws) => { ch_replace_ws(mut entry.ws, .Some(move ws)); entry.discord_seq = .None },
+                        .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                    }
+                } else if entry.platform == "slack" {
+                    match move ch_slack_open_ws(state.endpoints, entry.token, entry.app_key) {
+                        .Ok((ws, acct, tid)) => {
+                            ch_replace_ws(mut entry.ws, .Some(move ws))
+                            entry.expected_account = acct
+                            entry.slack_team_id = tid
+                        },
+                        .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                    }
+                } else if entry.platform == "dingtalk" {
+                    match move ch_dingtalk_open_ws(state.endpoints, entry.token, entry.app_key) {
+                        .Ok((ws, acct)) => {
+                            ch_replace_ws(mut entry.ws, .Some(move ws))
+                            entry.expected_account = acct
+                        },
+                        .Err(err) => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                    }
+                }
+            }
+            let ws_taken = std.mem.replace(mut entry.ws, .None)
+            match move ws_taken {
+                .Some(ws_owned) => {
+                    let ws_mut = move ws_owned
+                    let step = if entry.platform == "discord" {
+                        ch_discord_ws_step(mut ws_mut, entry.token, mut entry.discord_seq, now_ms)
+                    } else if entry.platform == "slack" {
+                        ch_slack_ws_step(mut ws_mut, entry.expected_account, entry.slack_team_id)
+                    } else {
+                        ch_dingtalk_ws_step(mut ws_mut, entry.expected_account)
+                    }
+                    ch_replace_ws(mut entry.ws, .Some(move ws_mut))
+                    match step {
+                        .Failed { err } => ch_loop_handle_error(db, mut entry, err, state.endpoints, now_ms, mut out_dirty),
+                        .Continue { ready_account, messages } => {
+                            if ready_account is .Some(acct) && !entry.account_verified {
+                                if ch_verify_and_mark_connected(db, ch, acct, now_ms, mut out_dirty) {
+                                    entry.phase = .Connected
+                                    entry.account_verified = true
+                                    entry.delay_ms = state.endpoints.backoff_initial_ms
+                                } else {
+                                    ch_replace_ws(mut entry.ws, .None)
+                                    entry.phase = .Stopped
+                                }
+                            }
+                            if entry.phase == .Connected {
+                                inbound_batch = messages
+                            }
+                        },
+                    }
+                },
+                .None => (),
+            }
+        }
+
+        next_loops.push(move entry)
+        if !inbound_batch.is_empty() || !batch_cursor.is_empty() {
+            inbound_queue.push((cid, inbound_batch, batch_cursor))
+        }
+    }
+    ch_replace_loops(mut state.loops, move next_loops)
+
+    // Process inbound messages & mark any target_unavailable loops stopped.
+    let unavail_cids: Set<str> = Set.new()
+    for qi in 0..inbound_queue.len() {
+        let (cid, msgs, batch_cursor) = inbound_queue[qi]
+        let target_unavail = for m_i in 0..msgs.len() {
+            let msg = msgs[m_i]
+            let mcur = msg.cursor.clone()
+            match domain_channels_accept_inbound(db, mut state, data_dir, cid, msg, now_ms, mut out_events, mut out_dirty) {
+                .Ok(()) => {
+                    if !mcur.is_empty() { let _ = ch_set_cursor_quiet(db, cid, mcur, now_ms) }
+                },
+                .Err(_) => break true,
+            }
+        } else { false }
+        if !target_unavail && msgs.is_empty() && !batch_cursor.is_empty() {
+            let _ = ch_set_cursor_quiet(db, cid, batch_cursor, now_ms)
+        }
+        if target_unavail {
+            unavail_cids.insert(cid.clone())
+            let _ = ch_set_status_quiet(
+                db,
+                cid,
+                "target_unavailable",
+                .Some("the conversation this channel writes into is not there"),
+                now_ms,
+            )
+            ch_mark_dirty(mut out_dirty, "channels")
+        }
+    }
+    if !unavail_cids.is_empty() {
+        let cur_loops = std.mem.take(mut state.loops)
+        let after: Vec<ChannelLoopEntry> = []
+        for entry in move cur_loops {
+            if unavail_cids.contains(entry.channel_id) {
+                ch_replace_ws(mut entry.ws, .None)
+                entry.phase = .Stopped
+            }
+            after.push(move entry)
+        }
+        ch_replace_loops(mut state.loops, move after)
+    }
+
+    // 4. Drive outbound turn hooks (`working` / `deliver` / `done`).
+    let pending_replies: Vec<(str, str)> = match try {
+        let stmt = db.prepare(
+            "SELECT r.id, r.status
+             FROM message r
+             JOIN message u ON u.id = r.root_message_id
+             WHERE r.author = 'agent'
+               AND json_extract(u.data, '$.channel.channelId') IS NOT NULL
+               AND (
+                 r.status = 'working'
+                 OR (r.status = 'done' AND NOT EXISTS (
+                   SELECT 1 FROM channel_outbound_dedup d
+                   WHERE d.channel_id = json_extract(u.data, '$.channel.channelId')
+                     AND d.reply_message_id = r.id
+                 ))
+                 OR r.status IN ('stopped', 'error')
+               )
+             ORDER BY r.seq ASC;",
+        )?
+        defer stmt.finalize_quiet()
+        let out: Vec<(str, str)> = []
+        while stmt.step()? is .Row {
+            out.push((stmt.column_text(0)?, stmt.column_text(1)?))
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+
+    for i in 0..pending_replies.len() {
+        let (rid, st) = pending_replies[i]
+        if st == "working" {
+            let _ = domain_channels_working(db, mut state, rid)
+        } else if st == "done" {
+            let retry_at = state.delivery_retry_after.lookup(rid) ?? 0i64
+            if now_ms >= retry_at {
+                let _ = domain_channels_deliver(db, mut state, data_dir, rid, now_ms, mut out_dirty)
+            }
+            if state.typing_sent.contains(rid) {
+                let _ = domain_channels_done(db, mut state, rid)
+            }
+        } else if state.typing_sent.contains(rid) {
+            let _ = domain_channels_done(db, mut state, rid)
+        }
+    }
+}

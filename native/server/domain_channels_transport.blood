@@ -1,0 +1,915 @@
+namespace yuki_server
+
+// ============================================================================
+// External Channel HTTP/TLS & Non-Blocking WebSocket Transport
+// (`native/server/domain_channels_transport.blood` · Layer L5)
+//
+// Direct Blood port of `apps/host/src/channels/{http,socket,outbound}.ts`:
+//   - Native non-blocking TCP HTTP/1.1 & RFC 6455 WebSocket for loopback/IP endpoints.
+//   - Verified TLS 1.2+ + DNS for `https://` (`curl --config -` over stdin, zero secrets
+//     in argv) and `wss://` (`openssl s_client -verify_return_error` over piped stdio).
+//   - Secret-safe error reporting (never quotes URLs containing bot tokens).
+// ============================================================================
+
+pub const CH_MAX_JSON_HTTP_BYTES: u64 = 4_194_304u64
+pub const CH_MAX_WS_FRAME_BYTES: u64 = 4_194_304u64
+pub const CH_DISCORD_INTENT_DM: i64 = 4096i64
+pub const CH_DINGTALK_TOPIC: str = "/v1.0/im/bot/messages/get"
+
+/// Configurable platform base URLs and timeouts (production HTTPS by default;
+/// loopback HTTP/WS overrides enabled strictly for isolated mock-server tests).
+pub struct ChannelEndpoints {
+    pub telegram_api_base: str
+    pub discord_api_base: str
+    pub slack_api_base: str
+    pub dingtalk_api_base: str
+    pub allow_http_loopback: bool
+    pub http_timeout_ms: i64
+    pub telegram_poll_timeout_s: i64
+    pub backoff_initial_ms: i64
+    pub backoff_max_ms: i64
+}
+
+pub fn ChannelEndpoints.production() -> ChannelEndpoints {
+    ChannelEndpoints {
+        telegram_api_base: "https://api.telegram.org",
+        discord_api_base: "https://discord.com/api/v10",
+        slack_api_base: "https://slack.com/api",
+        dingtalk_api_base: "https://api.dingtalk.com",
+        allow_http_loopback: false,
+        http_timeout_ms: 15_000i64,
+        telegram_poll_timeout_s: 25i64,
+        backoff_initial_ms: 2_000i64,
+        backoff_max_ms: 60_000i64,
+    }
+}
+
+pub fn ChannelEndpoints.for_loopback(base_http_url: str) -> ChannelEndpoints {
+    let clean = host_trim_trailing_slash(base_http_url)
+    ChannelEndpoints {
+        telegram_api_base: "$clean/telegram",
+        discord_api_base: "$clean/discord/api/v10",
+        slack_api_base: "$clean/slack/api",
+        dingtalk_api_base: "$clean/dingtalk",
+        allow_http_loopback: true,
+        http_timeout_ms: 3_000i64,
+        telegram_poll_timeout_s: 1i64,
+        backoff_initial_ms: 50i64,
+        backoff_max_ms: 400i64,
+    }
+}
+
+/// One rendered outbound piece plus its original markdown source (for Telegram 400 fallback).
+pub struct ChannelOutboundPiece {
+    pub source: str
+    pub body: str
+}
+
+/// One outbound attachment payload.
+pub struct ChannelOutboundFile {
+    pub name: str
+    pub content_type: str
+    pub bytes: std.bytes.Bytes
+}
+
+/// Complete outbound payload sent to a platform connector (`outbound.ts`).
+pub struct ChannelOutbound {
+    pub reply_to: str
+    pub quote_id: Option<str>
+    pub pieces: Vec<ChannelOutboundPiece>
+    pub files: Vec<ChannelOutboundFile>
+}
+
+/// Classified connector failure.
+@derive(Eq)
+pub enum ChannelConnError {
+    Auth { message: str }
+    Transient { message: str }
+}
+
+pub fn ChannelConnError.message(err: ChannelConnError) -> str {
+    match err {
+        .Auth { message } => message.clone(),
+        .Transient { message } => message.clone(),
+    }
+}
+
+/// Cached DingTalk OAuth access token.
+pub struct DingtalkCachedToken {
+    pub token: str
+    pub until_ms: i64
+}
+
+// ============================================================================
+// URL Parsing & URL Safety Checks
+// ============================================================================
+
+priv struct ChParsedUrl {
+    host: str
+    port: u16
+    use_tls: bool
+    path_and_query: str
+    host_header: str
+}
+
+priv fn ch_url_is_loopback(url: str) -> bool {
+    host_starts_with_ci(url, "http://127.0.0.1:")
+        || host_starts_with_ci(url, "http://127.0.0.1/")
+        || host_starts_with_ci(url, "http://localhost:")
+        || host_starts_with_ci(url, "http://localhost/")
+        || host_starts_with_ci(url, "http://[::1]:")
+}
+
+pub fn ch_url_allowed_external(ep: ChannelEndpoints, url: str) -> bool {
+    if host_starts_with(url, "https://") {
+        return true
+    }
+    ep.allow_http_loopback && ch_url_is_loopback(url)
+}
+
+priv fn ch_parse_url(raw: str) -> Result<ChParsedUrl, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || relay_has_crlf_or_nul(trimmed) {
+        return .Err("empty or malformed URL")
+    }
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == ' ' || c == '\t' || c == '#' {
+            return .Err("URL contains whitespace or fragment")
+        }
+    }
+    let use_tls = false
+    let rest = if host_starts_with_ci(trimmed, "https://") {
+        use_tls = true
+        host_str_slice(trimmed, 8u64, trimmed.len())
+    } else if host_starts_with_ci(trimmed, "wss://") {
+        use_tls = true
+        host_str_slice(trimmed, 6u64, trimmed.len())
+    } else if host_starts_with_ci(trimmed, "http://") {
+        host_str_slice(trimmed, 7u64, trimmed.len())
+    } else if host_starts_with_ci(trimmed, "ws://") {
+        host_str_slice(trimmed, 5u64, trimmed.len())
+    } else {
+        return .Err("unsupported URL scheme")
+    }
+    if rest.is_empty() {
+        return .Err("URL missing host")
+    }
+    let slash_pos = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' {
+            slash_pos = i
+            break
+        }
+    }
+    let authority = host_str_slice(rest, 0u64, slash_pos)
+    if host_str_contains_byte(authority, '@') {
+        return .Err("URL must not contain userinfo")
+    }
+    let path_and_query = if slash_pos >= rest.len() {
+        "/"
+    } else if rest.byte(slash_pos) == '?' {
+        "/${host_str_slice(rest, slash_pos, rest.len())}"
+    } else {
+        host_str_slice(rest, slash_pos, rest.len())
+    }
+
+    let default_port: u16 = if use_tls { 443u16 } else { 80u16 }
+    let port: u16 = default_port
+    let has_port = false
+    let is_v6 = false
+    let host = ""
+    if authority.byte(0u64) == '[' {
+        is_v6 = true
+        let close_br: u64 = 0u64
+        for i in 1..authority.len() {
+            if authority.byte(i) == ']' {
+                close_br = i
+                break
+            }
+        }
+        if close_br <= 1u64 { return .Err("unterminated IPv6 host") }
+        host = host_str_slice(authority, 1u64, close_br)
+        if close_br + 1u64 < authority.len() {
+            if authority.byte(close_br + 1u64) != ':' { return .Err("unexpected char after IPv6 host") }
+            let pnum_opt: Option<u64> = try std.num.parse_u64(host_str_slice(authority, close_br + 2u64, authority.len()))
+            let .Some(pnum) = pnum_opt else { return .Err("invalid port") }
+            if pnum == 0u64 || pnum > 65_535u64 { return .Err("port out of range") }
+            port = pnum.to_u16()
+            has_port = true
+        }
+    } else {
+        let colon = host_str_find_byte(authority, ':', 0u64) ?? authority.len()
+        host = host_str_slice(authority, 0u64, colon)
+        if colon < authority.len() {
+            let pnum_opt: Option<u64> = try std.num.parse_u64(host_str_slice(authority, colon + 1u64, authority.len()))
+            let .Some(pnum) = pnum_opt else { return .Err("invalid port") }
+            if pnum == 0u64 || pnum > 65_535u64 { return .Err("port out of range") }
+            port = pnum.to_u16()
+            has_port = true
+        }
+    }
+    if host.is_empty() { return .Err("URL missing host") }
+    let host_fmt = if is_v6 { "[$host]" } else { host.clone() }
+    let host_header = if has_port && port != default_port { "$host_fmt:$port" } else { host_fmt }
+    .Ok(ChParsedUrl { host, port, use_tls, path_and_query, host_header })
+}
+
+priv fn ch_try_parse_direct_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let lo = host_ascii_lower(host)
+    if lo == "localhost" || lo == "127.0.0.1" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    match try std.sys.SocketAddr.parse_ip(host, port) {
+        .Ok(addr) => .Some(addr),
+        .Err(_) => .None,
+    }
+}
+
+pub fn ch_encode_path_segments(raw_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw_path.len() * 2u64)
+    let start: u64 = 0u64
+    let n = raw_path.len()
+    for i in 0..n {
+        if raw_path.byte(i) == '/' {
+            out.push_str(ch_url_encode_component(host_str_slice(raw_path, start, i), true))
+            out.push_byte('/')
+            start = i + 1u64
+        }
+    }
+    out.push_str(ch_url_encode_component(host_str_slice(raw_path, start, n), true))
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// HTTP/1.1 Transport (Direct TCP for loopback/IP, Verified TLS curl for HTTPS)
+// ============================================================================
+
+pub struct ChHttpRawResponse {
+    pub status: u16
+    pub body: std.bytes.Bytes
+}
+
+priv fn ch_decode_chunked_bytes(raw: [u8], max_bytes: u64) -> Result<std.bytes.Bytes, str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let pos: u64 = 0u64
+    let n = raw.len
+    loop {
+        if pos >= n { return .Err("truncated chunked body") }
+        let cr_opt: Option<u64> = .None
+        let i = pos
+        while i + 1u64 < n {
+            if raw[i] == '\r' && raw[i + 1u64] == '\n' { cr_opt = .Some(i); break }
+            i += 1u64
+        }
+        let .Some(cr) = cr_opt else { return .Err("missing chunk size CRLF") }
+        let sz_bytes = std.bytes.Bytes.with_capacity(cr - pos)
+        for k in pos..cr {
+            if raw[k] == ';' { break }
+            sz_bytes.push_byte(raw[k])
+        }
+        let sz_str = sz_bytes.into_str_lossy().trim()
+        if sz_str.is_empty() { return .Err("empty chunk size") }
+        let sz: u64 = 0u64
+        for j in 0..sz_str.len() {
+            let b = sz_str.byte(j)
+            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
+                else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
+                else { return .Err("invalid chunk hex") }
+            if sz > max_bytes { return .Err("chunk size overflow") }
+            sz = (sz << 4) | d
+        }
+        let data_start = cr + 2u64
+        if sz == 0u64 { return .Ok(move out) }
+        if out.len() + sz > max_bytes { return .Err("response body exceeds limit") }
+        if data_start + sz + 2u64 > n { return .Err("truncated chunk payload") }
+        for k in 0..sz { out.push_byte(raw[data_start + k]) }
+        pos = data_start + sz + 2u64
+    }
+}
+
+priv fn ch_http_parse_response(rx: std.bytes.Bytes, max_bytes: u64) -> Result<ChHttpRawResponse, str> {
+    let .Some(sep) = relay_find_hdr_end(rx) else {
+        return .Err("malformed HTTP response")
+    }
+    let hb = std.bytes.Bytes.with_capacity(sep)
+    hb.push_bytes(rx.view_range(0u64, sep))
+    let head = hb.into_str_lossy()
+
+    let nl = host_str_find_byte(head, '\n', 0u64) ?? head.len()
+    let status_line = host_str_slice(head, 0u64, nl).trim()
+    let .Some(sp1) = host_str_find_byte(status_line, ' ', 0u64) else {
+        return .Err("malformed HTTP status line")
+    }
+    let rest_s = host_str_slice(status_line, sp1 + 1u64, status_line.len()).trim()
+    let sp2 = host_str_find_byte(rest_s, ' ', 0u64) ?? rest_s.len()
+    let code_opt: Option<u64> = try std.num.parse_u64(host_str_slice(rest_s, 0u64, sp2))
+    let .Some(code_u64) = code_opt else { return .Err("invalid HTTP status code") }
+    let status = if code_u64 > 999u64 { 0u16 } else { code_u64.to_u16() }
+
+    let is_chunked = false
+    let content_len: Option<u64> = .None
+    let pos = nl + 1u64
+    while pos < head.len() {
+        let eol = host_str_find_byte(head, '\n', pos) ?? head.len()
+        let hline = host_str_slice(head, pos, eol).trim()
+        if host_starts_with_ci(hline, "transfer-encoding:") && host_ascii_lower(hline).contains("chunked") {
+            is_chunked = true
+        } else if host_starts_with_ci(hline, "content-length:") {
+            let val = host_str_slice(hline, 15u64, hline.len()).trim()
+            let cl_opt: Option<u64> = try std.num.parse_u64(val)
+            if cl_opt is .Some(cl) {
+                content_len = .Some(cl)
+            }
+        }
+        pos = eol + 1u64
+    }
+
+    let body_start = sep + 4u64
+    let raw_len = if rx.len() > body_start { rx.len() - body_start } else { 0u64 }
+    let body = if is_chunked {
+        match move ch_decode_chunked_bytes(rx.view_range(body_start, rx.len()), max_bytes) {
+            .Ok(b) => move b,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        let take = match content_len {
+            .Some(cl) => if cl < raw_len { cl } else { raw_len },
+            .None => raw_len,
+        }
+        if take > max_bytes { return .Err("response body exceeds limit") }
+        let out = std.bytes.Bytes.with_capacity(take)
+        if take > 0u64 {
+            out.push_bytes(rx.view_range(body_start, body_start + take))
+        }
+        move out
+    }
+    .Ok(ChHttpRawResponse { status, body: move body })
+}
+
+priv fn ch_curl_escape(val: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(val.len() + 8u64)
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b != '\r' && b != '\n' && b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Verified TLS/DNS HTTPS request via `curl --config -` (secrets stay on stdin, NEVER in argv).
+priv fn ch_http_via_curl(
+    url: str,
+    method: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    max_resp_bytes: u64,
+    timeout_ms: i64,
+) -> Result<ChHttpRawResponse, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let eff_ms = if timeout_ms > 0i64 { timeout_ms } else { 15_000i64 }
+    let sec = (eff_ms + 999i64) / 1000i64
+    let tmp_body: Option<str> = .None
+    if body.len > 0u64 {
+        let rid = match try host_random_id("b-", 8u64) { .Ok(v) => v, .Err(_) => "req" }
+        let fname = "/tmp/yuki-ch-req-$rid"
+        if (try std.sys.Fs.write_atomic(fname, body)) is .Err(_) {
+            return .Err("failed staging request body")
+        }
+        tmp_body = .Some(fname)
+    }
+    defer {
+        if tmp_body is .Some(p) {
+            std.sys.Fs.remove(p) ?? ()
+        }
+    }
+
+    let cfg = std.bytes.Bytes.with_capacity(512u64)
+    cfg.push_str("url = \"${ch_curl_escape(url)}\"\n")
+    cfg.push_str("request = \"${ch_curl_escape(method)}\"\n")
+    cfg.push_str("user-agent = \"yuki\"\n")
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if !k.is_empty() && !relay_has_crlf_or_nul(k) && !relay_has_crlf_or_nul(v) {
+            cfg.push_str("header = \"${ch_curl_escape("$k: $v")}\"\n")
+        }
+    }
+    if tmp_body is .Some(p) {
+        cfg.push_str("data-binary = \"@${ch_curl_escape(p)}\"\n")
+    }
+
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--http1.1")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "${if sec > 0i64 { sec } else { 1i64 }}")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "$max_resp_bytes")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+
+    let child = match try std.sys.spawn_io(cmd, piped_own_group_options()) {
+        .Ok(c) => move c,
+        .Err(_) => return .Err("curl spawn failed"),
+    }
+    defer child.abort()
+    if (try child.write_all(cfg.view_of())) is .Err(_) {
+        return .Err("curl config write failed")
+    }
+    child.close_stdin()
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let scratch = std.bytes.Bytes.with_capacity(16_384u64)
+    let max_total = max_resp_bytes + 32_768u64
+    let deadline_ns = std.sys.Clock.now() + (eff_ms + 2000i64).to_u64() * 1_000_000u64
+    loop {
+        if std.sys.Clock.now() > deadline_ns {
+            return .Err("HTTPS request timed out")
+        }
+        scratch.clear()
+        let got: i64 = try {
+            child.read_stdout_within(mut scratch, 25_000_000u64)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            std.sys.IoError { .. } => 0i64,
+        }
+        if got < 0i64 { continue }
+        if got == 0i64 { break }
+        rx.push_bytes(scratch.view_of())
+        if rx.len() > max_total { return .Err("response too large") }
+    }
+    // Strip any leading `HTTP/1.1 100 Continue\r\n\r\n` preamble.
+    while rx.len() >= 12u64 {
+        let pfx = std.bytes.Bytes.with_capacity(12u64)
+        pfx.push_bytes(rx.view_range(0u64, 12u64))
+        if pfx.into_str_lossy() == "HTTP/1.1 100" {
+            if relay_find_hdr_end(rx) is .Some(end100) {
+                rx.consume(end100 + 4u64)
+                continue
+            }
+        }
+        break
+    }
+    ch_http_parse_response(rx, max_resp_bytes)
+}
+
+pub fn ch_http_exchange(
+    url: str,
+    method: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    max_resp_bytes: u64,
+    timeout_ms: i64,
+) -> Result<ChHttpRawResponse, str> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let parsed = match ch_parse_url(url) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    if parsed.use_tls {
+        return ch_http_via_curl(url, method, headers, body, max_resp_bytes, timeout_ms)
+    }
+    let addr = match ch_try_parse_direct_addr(parsed.host, parsed.port) {
+        .Some(a) => a,
+        .None => return ch_http_via_curl(url, method, headers, body, max_resp_bytes, timeout_ms),
+    }
+    let eff_ms = if timeout_ms > 0i64 { timeout_ms } else { 15_000i64 }
+    let sec = (eff_ms + 999i64) / 1000i64
+    let timeout = std.os.Timespec { sec: if sec > 0i64 { sec } else { 1i64 }, nsec: 0i64 }
+    let sock = match try std.sys.Net.connect(addr, .Some(timeout)) {
+        .Ok(f) => move f,
+        .Err(_) => return .Err("connect failed"),
+    }
+    std.sys.Net.set_nonblocking(sock, true) ?? ()
+    let raw_fd = std.os.into_raw(move sock)
+    defer host_fd_close(raw_fd)
+
+    let req = std.bytes.Bytes.with_capacity(body.len + 256u64)
+    req.push_str("$method ${parsed.path_and_query} HTTP/1.1\r\n")
+    req.push_str("Host: ${parsed.host_header}\r\n")
+    req.push_str("User-Agent: yuki\r\n")
+    req.push_str("Connection: close\r\n")
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if !k.is_empty() && !relay_has_crlf_or_nul(k) && !relay_has_crlf_or_nul(v) {
+            req.push_str("$k: $v\r\n")
+        }
+    }
+    if body.len > 0u64 || method == "POST" {
+        req.push_str("Content-Length: ${body.len}\r\n")
+    }
+    req.push_str("\r\n")
+    if body.len > 0u64 {
+        req.push_bytes(body)
+    }
+
+    let max_total = max_resp_bytes + 32_768u64
+    let deadline_ns = std.sys.Clock.now() + eff_ms.to_u64() * 1_000_000u64
+    let sent: u64 = 0u64
+    while sent < req.len() {
+        if std.sys.Clock.now() > deadline_ns { return .Err("write timeout") }
+        match host_fd_write(raw_fd, req, sent) {
+            .Done { n } => sent += n,
+            .WouldBlock => std.sys.Clock.sleep(std.time.millis(2i64)),
+            .Eof | .Err { .. } => return .Err("write failed"),
+        }
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if std.sys.Clock.now() > deadline_ns { return .Err("read timeout") }
+        match host_fd_read(raw_fd, mut rx) {
+            .Done { .. } => {
+                if rx.len() > max_total { return .Err("response too large") }
+            },
+            .WouldBlock => std.sys.Clock.sleep(std.time.millis(2i64)),
+            .Eof => break,
+            .Err { .. } => return .Err("read failed"),
+        }
+    }
+    ch_http_parse_response(rx, max_resp_bytes)
+}
+
+priv fn ch_http_told_auth(body_str: str, token: str) -> bool {
+    if !token.is_empty() && body_str.contains(token) {
+        return true
+    }
+    let b = host_str_bytes(body_str)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return false }
+    if acp_json_opt_str(doc, "description") is .Some(desc) {
+        if host_ascii_lower(desc).contains("unauthorized") { return true }
+    }
+    if acp_json_opt_str(doc, "error") is .Some(err) {
+        if err == "invalid_auth" || err == "not_authed" { return true }
+    }
+    false
+}
+
+/// Secret-safe platform JSON HTTP request (`http.ts::platformFetch`).
+/// Never quotes the URL in errors (Telegram embeds the token in the path).
+pub fn ch_platform_fetch_json(
+    url: str,
+    method: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    token: str,
+    timeout_ms: i64,
+) -> Result<str, ChannelConnError> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let resp = match move ch_http_exchange(url, method, headers, body, CH_MAX_JSON_HTTP_BYTES, timeout_ms) {
+        .Ok(r) => move r,
+        .Err(_) => return .Err(.Transient { message: "the platform could not be reached" }),
+    }
+    if resp.status == 401u16 || resp.status == 403u16 {
+        return .Err(.Auth { message: "the platform refused the token" })
+    }
+    let body_str = resp.body.into_str_lossy()
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err(.Transient { message: "the platform answered ${resp.status}" })
+    }
+    if ch_http_told_auth(body_str, token) {
+        return .Err(.Auth { message: "the platform refused the token" })
+    }
+    .Ok(body_str)
+}
+
+/// Downloads up to `max_bytes` bytes from `url` (`http.ts::platformBytes`).
+pub fn ch_platform_download_bytes(
+    url: str,
+    headers: Vec<(str, str)>,
+    max_bytes: u64,
+    timeout_ms: i64,
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let empty = std.bytes.Bytes.new()
+    match move ch_http_exchange(url, "GET", headers, empty.view_of(), max_bytes, timeout_ms) {
+        .Ok(resp) if resp.status >= 200u16 && resp.status < 300u16 && resp.body.len() > 0u64 && resp.body.len() <= max_bytes => {
+            .Some(move resp.body)
+        },
+        _ => .None,
+    }
+}
+
+priv fn ch_sanitize_header_filename(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '"' || b == '\r' || b == '\n' || b == '\\' { out.push_byte('_') } else { out.push_byte(b) }
+    }
+    let s = out.into_str_lossy()
+    if s.is_empty() { "file" } else { s }
+}
+
+/// Builds a `multipart/form-data` request body for Telegram & Discord file uploads.
+pub fn ch_multipart_build(
+    boundary: str,
+    text_fields: Vec<(str, str)>,
+    file_fields: Vec<(str, str, str, std.bytes.Bytes)>,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0..text_fields.len() {
+        let (name, val) = text_fields[i]
+        out.push_str("--$boundary\r\n")
+        out.push_str("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
+        out.push_str(val)
+        out.push_str("\r\n")
+    }
+    for i in 0..file_fields.len() {
+        let (field_name, filename, content_type, data) = file_fields[i]
+        let safe_name = ch_sanitize_header_filename(filename)
+        let ct = if content_type.is_empty() || relay_has_crlf_or_nul(content_type) {
+            "application/octet-stream"
+        } else {
+            content_type
+        }
+        out.push_str("--$boundary\r\n")
+        out.push_str("Content-Disposition: form-data; name=\"$field_name\"; filename=\"$safe_name\"\r\n")
+        out.push_str("Content-Type: $ct\r\n\r\n")
+        out.push_bytes(data.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    move out
+}
+
+// ============================================================================
+// Non-Blocking RFC 6455 WebSocket Client (`socket.ts`)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum ChannelWsPhase {
+    Handshake
+    Open
+    Closed
+}
+
+pub enum ChannelWsEvent {
+    Opened
+    Text { payload: str }
+    Closed { code: u16, reason: str }
+    Error { detail: str }
+}
+
+pub enum ChannelWsTransport {
+    Closed
+    Tcp { fd: i32 }
+    TlsPipe { child: std.sys.IoChild }
+}
+
+pub struct ChannelWsClient {
+    pub transport: ChannelWsTransport
+    pub phase: ChannelWsPhase
+    pub expected_accept: str
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub tx_off: u64
+    pub frag: RelayWsFragmenter
+    pub heartbeat_interval_ms: i64
+    pub next_heartbeat_ms: i64
+    pub close_code: u16
+}
+
+pub fn ChannelWsClient.open(
+    url: str,
+    timeout_ms: i64,
+) -> Result<ChannelWsClient, str> needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+    let parsed = match ch_parse_url(url) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let (req_bytes, expected_accept) = match try host_ws_client_build_upgrade_request(
+        parsed.path_and_query,
+        parsed.host_header,
+        [],
+    ) {
+        .Ok(pair) => move pair,
+        .Err(_) => return .Err("WebSocket upgrade request invalid"),
+    }
+
+    let transport: ChannelWsTransport = if parsed.use_tls {
+        let cmd = std.sys.command("openssl")
+        std.sys.arg(mut cmd, "s_client")
+        std.sys.arg(mut cmd, "-quiet")
+        std.sys.arg(mut cmd, "-no_ign_eof")
+        std.sys.arg(mut cmd, "-connect")
+        std.sys.arg(mut cmd, "${parsed.host}:${parsed.port}")
+        std.sys.arg(mut cmd, "-servername")
+        std.sys.arg(mut cmd, parsed.host)
+        std.sys.arg(mut cmd, "-verify_return_error")
+        match try std.sys.spawn_io(cmd, piped_own_group_options()) {
+            .Ok(child) => .TlsPipe { child: move child },
+            .Err(_) => return .Err("WebSocket TLS tunnel spawn failed"),
+        }
+    } else {
+        let .Some(addr) = ch_try_parse_direct_addr(parsed.host, parsed.port) else {
+            return .Err("ws:// requires loopback or IP address")
+        }
+        let eff_ms = if timeout_ms > 0i64 { timeout_ms } else { 10_000i64 }
+        let sec = (eff_ms + 999i64) / 1000i64
+        let timeout = std.os.Timespec { sec: if sec > 0i64 { sec } else { 1i64 }, nsec: 0i64 }
+        let sock = match try std.sys.Net.connect(addr, .Some(timeout)) {
+            .Ok(f) => move f,
+            .Err(_) => return .Err("WebSocket TCP connect failed"),
+        }
+        std.sys.Net.set_nonblocking(sock, true) ?? ()
+        .Tcp { fd: std.os.into_raw(move sock) }
+    }
+
+    let ws = ChannelWsClient {
+        transport: move transport,
+        phase: .Handshake,
+        expected_accept,
+        rx: std.bytes.Bytes.with_capacity(4096u64),
+        tx: move req_bytes,
+        tx_off: 0u64,
+        frag: RelayWsFragmenter.new(),
+        heartbeat_interval_ms: 0i64,
+        next_heartbeat_ms: 0i64,
+        close_code: 0u16,
+    }
+    ch_ws_flush_tx(mut ws)
+    .Ok(move ws)
+}
+
+priv fn ch_ws_put_transport(mut slot: ChannelWsTransport, move next: ChannelWsTransport) needs { std.sys.Net, std.sys.Process } {
+    let old = std.mem.replace(mut slot, move next)
+    match move old {
+        .Closed => (),
+        .Tcp { fd } => if fd >= 0 { host_fd_close(fd) },
+        .TlsPipe { child } => { let c = move child; c.abort() },
+    }
+}
+
+priv fn ch_ws_flush_tx(mut ws: ChannelWsClient) needs { std.sys.Net, std.sys.Process } {
+    if ws.tx_off >= ws.tx.len() { return }
+    let t = std.mem.replace(mut ws.transport, .Closed)
+    match move t {
+        .Closed => (),
+        .Tcp { fd } => {
+            while ws.tx_off < ws.tx.len() {
+                match host_fd_write(fd, ws.tx, ws.tx_off) {
+                    .Done { n } if n > 0u64 => ws.tx_off += n,
+                    .Done { .. } | .WouldBlock => break,
+                    .Eof | .Err { .. } => { ws.phase = .Closed; break },
+                }
+            }
+            ch_ws_put_transport(mut ws.transport, .Tcp { fd })
+        },
+        .TlsPipe { child } => {
+            let c_mut = move child
+            let slice = ws.tx.view_range(ws.tx_off, ws.tx.len())
+            if (try c_mut.write_all(slice)) is .Ok(_) {
+                ws.tx_off = ws.tx.len()
+            } else {
+                ws.phase = .Closed
+            }
+            ch_ws_put_transport(mut ws.transport, .TlsPipe { child: move c_mut })
+        },
+    }
+    if ws.tx_off >= ws.tx.len() {
+        ws.tx.clear()
+        ws.tx_off = 0u64
+    } else if ws.tx_off > 4096u64 {
+        ws.tx.consume(ws.tx_off)
+        ws.tx_off = 0u64
+    }
+}
+
+pub fn ChannelWsClient.send_text(
+    mut ws: ChannelWsClient,
+    text: str,
+) -> bool needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+    if ws.phase != .Open { return false }
+    let ok = host_ws_client_queue_text(mut ws.tx, text, CH_MAX_WS_FRAME_BYTES)
+    if ok {
+        ch_ws_flush_tx(mut ws)
+    }
+    ok
+}
+
+pub fn ChannelWsClient.close(mut ws: ChannelWsClient) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+    if ws.phase == .Open {
+        host_ws_client_encode_close(mut ws.tx, HOST_WS_CLOSE_NORMAL, "")
+        ch_ws_flush_tx(mut ws)
+    }
+    ch_ws_put_transport(mut ws.transport, .Closed)
+    ws.phase = .Closed
+}
+
+pub fn ChannelWsClient.close_and_drop(move ws: ChannelWsClient) needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+    ws.close()
+    let ChannelWsClient { transport, .. } = move ws
+    match move transport {
+        .Closed => (),
+        .Tcp { fd } => if fd >= 0 { host_fd_close(fd) },
+        .TlsPipe { child } => { let c = move child; c.abort() },
+    }
+}
+
+pub fn ChannelWsClient.poll(
+    mut ws: ChannelWsClient,
+) -> Vec<ChannelWsEvent> needs { std.sys.Net, std.sys.Process, std.sys.Random } {
+    let out: Vec<ChannelWsEvent> = []
+    if ws.phase == .Closed { return out }
+    ch_ws_flush_tx(mut ws)
+    if ws.phase == .Closed {
+        ws.close()
+        out.push(.Closed { code: 1006u16, reason: "write failed" })
+        return out
+    }
+
+    let eof_hit = false
+    let read_err = false
+    let t = std.mem.replace(mut ws.transport, .Closed)
+    match move t {
+        .Closed => { eof_hit = true },
+        .Tcp { fd } => {
+            for _ in 0..8 {
+                match host_fd_read(fd, mut ws.rx) {
+                    .Done { n } if n > 0u64 => (),
+                    .Done { .. } | .WouldBlock => break,
+                    .Eof => { eof_hit = true; break },
+                    .Err { .. } => { read_err = true; break },
+                }
+            }
+            ch_ws_put_transport(mut ws.transport, .Tcp { fd })
+        },
+        .TlsPipe { child } => {
+            let c_mut = move child
+            let scratch = std.bytes.Bytes.with_capacity(8192u64)
+            for _ in 0..8 {
+                scratch.clear()
+                let got: i64 = try {
+                    c_mut.read_stdout_within(mut scratch, 0u64)?.to_i64()
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+                    std.sys.IoError { .. } => 0i64,
+                }
+                if got < 0i64 { break }
+                if got == 0i64 { eof_hit = true; break }
+                ws.rx.push_bytes(scratch.view_of())
+            }
+            ch_ws_put_transport(mut ws.transport, .TlsPipe { child: move c_mut })
+        },
+    }
+
+    if ws.phase == .Handshake {
+        match host_ws_client_check_response(ws.rx, ws.expected_accept) {
+            .Incomplete => (),
+            .Ready { consumed } => {
+                ws.rx.consume(consumed)
+                ws.phase = .Open
+                out.push(.Opened)
+            },
+            .Failed { detail } => {
+                ws.close()
+                out.push(.Error { detail })
+                return out
+            },
+        }
+    }
+
+    if ws.phase == .Open {
+        loop {
+            match host_ws_client_decode_frame(ws.rx, CH_MAX_WS_FRAME_BYTES) {
+                .Incomplete => break,
+                .Error { reason, .. } => {
+                    ws.close()
+                    out.push(.Error { detail: reason })
+                    return out
+                },
+                .Frame { fin, opcode, payload, consumed } => {
+                    ws.rx.consume(consumed)
+                    match ws.frag.feed(fin, opcode, move payload, CH_MAX_WS_FRAME_BYTES) {
+                        .NeedMore | .Pong | .Binary { .. } => (),
+                        .Text { text } => out.push(.Text { payload: text }),
+                        .Ping { payload: p } => {
+                            let _ = host_ws_client_queue_pong(mut ws.tx, p.view_of(), CH_MAX_WS_FRAME_BYTES)
+                            ch_ws_flush_tx(mut ws)
+                        },
+                        .Close { code, reason } => {
+                            ws.close_code = code
+                            ws.close()
+                            out.push(.Closed { code, reason })
+                            return out
+                        },
+                        .Error { reason, .. } => {
+                            ws.close()
+                            out.push(.Error { detail: reason })
+                            return out
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    if eof_hit || read_err {
+        ws.close()
+        out.push(.Closed { code: 1006u16, reason: if eof_hit { "eof" } else { "read error" } })
+    }
+    out
+}
