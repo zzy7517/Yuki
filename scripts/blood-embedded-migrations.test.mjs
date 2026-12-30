@@ -47,12 +47,12 @@ function copyMigrationSources(destRoot) {
   );
 }
 
-test("loadProductMigrations merges all 84 product and library migrations in contiguous 0001..0084 order with exact SHA-256 parity", () => {
+test("loadProductMigrations merges all 85 product and library migrations in contiguous 0001..0085 order with exact SHA-256 parity", () => {
   const loaded = loadProductMigrations(REPO_ROOT);
-  assert.equal(loaded.count, 84);
-  assert.equal(loaded.migrations.length, 84);
+  assert.equal(loaded.count, 85);
+  assert.equal(loaded.migrations.length, 85);
   assert.equal(loaded.migrations[0].id, "0001-init");
-  assert.equal(loaded.migrations[83].id, "0084-swarm-delivery");
+  assert.equal(loaded.migrations[84].id, "0085-blood-native-tables");
 
   const hostDir = join(REPO_ROOT, "apps", "host", "src", "migrations");
   const libDir = join(
@@ -89,7 +89,7 @@ test("loadProductMigrations merges all 84 product and library migrations in cont
     const checksum = createHash("sha256").update(sql, "utf8").digest("hex");
     expectedById.set(name, { sql, checksum });
   }
-  assert.equal(expectedById.size, 84);
+  assert.equal(expectedById.size, 85);
 
   const digestHash = createHash("sha256");
   for (let index = 0; index < loaded.migrations.length; index += 1) {
@@ -128,11 +128,11 @@ test("loadProductMigrations merges all 84 product and library migrations in cont
 test("checked-in host_migrations_embedded.gen.blood matches source files and has zero monorepo path dependencies", () => {
   const loaded = loadProductMigrations(REPO_ROOT);
   const checked = checkEmbeddedMigrations({ repoRoot: REPO_ROOT });
-  assert.equal(checked.count, 84);
+  assert.equal(checked.count, 85);
   assert.equal(checked.digest, loaded.digest);
 
   const source = readFileSync(EMBEDDED_FILE, "utf8");
-  assert.ok(source.includes("pub const EMBEDDED_MIGRATIONS_COUNT: u64 = 84\n"));
+  assert.ok(source.includes("pub const EMBEDDED_MIGRATIONS_COUNT: u64 = 85\n"));
   assert.ok(
     source.includes(
       `pub const EMBEDDED_MIGRATIONS_DIGEST: str = "${loaded.digest}"\n`,
@@ -177,7 +177,7 @@ test("checkEmbeddedMigrations detects missing, tampered, and stale .gen.blood fi
   );
 
   const generated = generateEmbeddedMigrations({ repoRoot: tmpRepo });
-  assert.equal(generated.count, 84);
+  assert.equal(generated.count, 85);
   const ok = checkEmbeddedMigrations({ repoRoot: tmpRepo });
   assert.equal(ok.digest, generated.digest);
 
@@ -258,7 +258,7 @@ test("loadProductMigrations fails closed on malformed filenames, duplicate prefi
   unlinkSync(join(hostDir, removed));
   assert.throws(
     () => loadProductMigrations(tmpRepo),
-    /incomplete product migrations through 0084/u,
+    /incomplete product migrations through 0085/u,
   );
 });
 
@@ -275,5 +275,5 @@ test("server:gen-migrations CLI runs without blood on PATH and is deterministic"
   );
   const after = readFileSync(EMBEDDED_FILE, "utf8");
   assert.equal(after, before);
-  assert.match(output, /Generated 84 embedded migrations \([0-9a-f]{64}\)/u);
+  assert.match(output, /Generated 85 embedded migrations \([0-9a-f]{64}\)/u);
 });

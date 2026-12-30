@@ -684,7 +684,7 @@ liveDescribe(
       const sqliteLib = resolveTestSqliteLib();
       const masterToken = "w11a-master-token-for-kernel-regression-test-01234";
 
-      // 1. Boot cleanly WITHOUT `--migrations-dir` (using compile-time embedded 84 migrations!).
+      // 1. Boot cleanly WITHOUT `--migrations-dir` (using compile-time embedded 85 migrations!).
       const host = await launchStandaloneBloodHost({
         dataDir,
         port: 0,
@@ -908,7 +908,7 @@ liveDescribe(
         integrityOk: true,
         foreignKeysOk: true,
         migrationsValid: true,
-        migrations: 84,
+        migrations: 85,
       });
     }, 30_000);
   },

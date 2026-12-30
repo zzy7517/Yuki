@@ -679,3 +679,676 @@ it("keeps pre-0035 channels on their original group and preserves permissions, c
     db.close();
   }
 });
+
+it("0085 backfills all 22 blood-native tables, guards orphan FKs and corrupt JSON, preserves scalar settings, and is idempotent", () => {
+  const db = openDatabase(":memory:");
+  try {
+    applyMigrations(db, shipped.slice(0, at("0085-blood-native-tables")));
+    db.exec(`
+      INSERT INTO machine (id, kind, name, created_at) VALUES ('m-primary', 'primary', 'Mac', 100);
+      INSERT INTO machine (id, kind, name, created_at) VALUES ('m-ssh', 'ssh', 'Box', 100);
+      INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('a1', 'Ada', 'claude', 100, 100);
+      INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES ('p1', 'm-primary', 'Proj', 100, 100);
+      INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('c1', 'p1', 'group', 'Chat', 100, 100);
+      INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, created_at, updated_at)
+        VALUES ('s1', 'a1', 'c1', 'p1', 'claude', 'nat1', '/tmp', 100, 100);
+      INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at)
+        VALUES ('dev1', 'Phone', 'ed25519:abc', 100, 100),
+               ('dev2', 'DevboxClient', 'ed25519:def', 100, 100),
+               ('dev3', 'DualClient', 'ed25519:ghi', 100, 100);
+      INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at)
+        VALUES ('h1', 'm-ssh', 'Devbox', '10.0.0.2', 22, 'dev', 'manual', 100, 100);
+      INSERT INTO channel (id, platform, name, conversation_id, allowed_senders, enabled, token, mirror, created_at, updated_at)
+        VALUES ('ch1', 'telegram', 'Ops', 'c1', '[]', 1, 'tok', 1, 100, 100);
+      INSERT INTO agent_request (id, kind, status, text, depth, from_agent_id, to_agent_id, created_at, updated_at)
+        VALUES ('req1', 'consult', 'queued', 'help', 0, 'a1', 'a1', 100, 100);
+      INSERT INTO mcp_server (id, name, enabled, direct, transport, args, env, url, headers, agents, disabled_tools, auth_required, created_at, updated_at)
+        VALUES ('mcp1', 'Linear', 1, 0, 'http', '[]', '{}', 'https://example.test/mcp', '{}', '[]', '[]', 0, 100, 100);
+    `);
+
+    const put = db.prepare(
+      "INSERT INTO setting (key, value, updated_at) VALUES (?, ?, ?)",
+    );
+    // Scalar settings that must remain untouched.
+    put.run("host.writer_epoch", "4", 100);
+    put.run("chat.defaultAgent", '"a1"', 100);
+    put.run("leader.globalChat", '"c1"', 100);
+    put.run("relay.config", '{"mode":"auto"}', 100);
+    put.run("places.recent", '[{"path":"/tmp","usedAt":100}]', 100);
+    put.run("subscription.magpie.m-primary", "true", 100);
+
+    // Valid structured setting rows for every migrated domain.
+    put.run(
+      "execution.dispatch.dk1",
+      JSON.stringify({
+        dispatchKey: "dk1",
+        runRef: {
+          sessionId: "s1",
+          sourceKind: "reply",
+          sourceId: "m1",
+          turnId: "t1",
+        },
+        configRef: {
+          machineId: "m-primary",
+          agentId: "a1",
+          runtimeId: "claude",
+          profileId: "prof-a",
+          model: "sonnet",
+          role: "worker",
+          configVersion: 3,
+        },
+        phase: "delivered",
+        hostEpoch: 4,
+        turnGen: 2,
+        runToken: "tok1",
+        connGen: 1,
+        nativeId: "nat1",
+        committedRemoteSeq: null,
+        committedEntrySeq: 0,
+        ackJson: '{"ok":true}',
+        deliveryAttempts: 2,
+        updatedAt: 300,
+      }),
+      300,
+    );
+    put.run(
+      "swarm.state.sw1",
+      JSON.stringify({
+        id: "sw1",
+        taskId: "tk1",
+        taskRunId: "tr1",
+        title: "Refactor",
+        projectCwd: "/p",
+        taskCwd: "/t",
+        paused: false,
+        retired: false,
+        doneSeq: null,
+        nextSeq: 2,
+        stopEpoch: 1,
+        stopBoardTail: 1,
+        members: [
+          {
+            name: "coord",
+            role: "coordinator",
+            conversationId: "c1",
+            sessionId: "s1",
+            agentId: "a1",
+            cwd: "/t",
+            killed: false,
+            done: false,
+            running: true,
+            lastReadSeq: 1,
+            wokeAt: 100,
+            nudgedAt: 0,
+            hasIntro: true,
+            introThrough: 1,
+          },
+        ],
+        posts: [
+          {
+            seq: 1,
+            agent: "coord",
+            text: "start",
+            to: ["all"],
+            kind: "post",
+          },
+        ],
+      }),
+      200,
+    );
+    put.run(
+      "swarm.fence.sw1",
+      JSON.stringify({
+        swarmId: "sw1",
+        taskId: "tk1",
+        stopEpoch: 5,
+        boardTail: 8,
+        paused: true,
+        retired: false,
+        updatedAt: 260,
+      }),
+      260,
+    );
+    put.run("swarm.task.tk1", "sw1", 260);
+    put.run(
+      "paired_device.meta.dev1",
+      JSON.stringify({
+        scopes: ["read", "write"],
+        transport: "bearer",
+        tokenHash: "th-1",
+        expiresAt: 999,
+        inviteId: "inv1",
+      }),
+      200,
+    );
+    put.run(
+      "paired_device.meta.dev2",
+      JSON.stringify({
+        scopes: ["*"],
+        transport: "devbox",
+        tokenHash: null,
+        expiresAt: null,
+        inviteId: null,
+      }),
+      200,
+    );
+    put.run(
+      "paired_device.meta.dev3",
+      JSON.stringify({
+        scopes: ["*"],
+        transport: "relay+devbox",
+        tokenHash: null,
+        expiresAt: null,
+        inviteId: null,
+      }),
+      200,
+    );
+    put.run(
+      "pairing.invite.inv1",
+      JSON.stringify({
+        inviteId: "inv1",
+        inviteHash: "ih-1",
+        label: "Phone",
+        scopes: ["*"],
+        maxUses: 1,
+        usesLeft: 0,
+        expiresAt: 999,
+        revokedAt: null,
+        redeemedAt: 200,
+        redeemedDeviceId: "dev1",
+        createdAt: 150,
+      }),
+      200,
+    );
+    put.run(
+      "pairing.invite.inv-orphan-dev",
+      JSON.stringify({
+        inviteId: "inv-orphan-dev",
+        inviteHash: "ih-2",
+        label: "Orphan redeemed",
+        scopes: ["read"],
+        maxUses: 1,
+        usesLeft: 0,
+        expiresAt: 999,
+        redeemedAt: 200,
+        redeemedDeviceId: "missing-device",
+        createdAt: 160,
+      }),
+      200,
+    );
+    put.run(
+      "relay.live_state",
+      JSON.stringify({
+        connected: true,
+        url: "wss://relay.test",
+        relayEpoch: 3,
+        relayHostId: "rh1",
+        connectedDeviceIds: ["dev1"],
+        updatedAt: 210,
+      }),
+      210,
+    );
+    put.run(
+      "relay.pending_invite.rq1",
+      JSON.stringify({
+        reqId: "rq1",
+        inviteHash: "ih-1",
+        pairNonce: "pn-1",
+        expiresAt: 999,
+        maxUses: 2,
+        scopes: ["read"],
+        registered: true,
+      }),
+      200,
+    );
+    put.run(
+      "relay.pending_revoke.dev1",
+      JSON.stringify({
+        reqId: "rv1",
+        deviceId: "dev1",
+        revokedAt: 220,
+      }),
+      220,
+    );
+    put.run(
+      "devbox.autosetup.h1",
+      JSON.stringify({
+        hostId: "h1",
+        machineId: "m-ssh",
+        sshHostUpdatedAt: 100,
+        relayUrl: "wss://relay.test",
+        relayEpoch: 3,
+        devboxDataDir: "/var/dbx",
+        socketPath: "/var/dbx/host.sock",
+        launchArgs: ["host", "--devbox"],
+        macOwnerHostId: "mac1",
+        preserveMacSshRuns: false,
+        preservedMacRunIds: ["r1"],
+        plannedAt: 200,
+      }),
+      200,
+    );
+    put.run(
+      "devbox.ticket.tkh1",
+      JSON.stringify({
+        hostId: "h1",
+        pairedHostId: "ph1",
+        fallback: true,
+        createdAt: 200,
+      }),
+      200,
+    );
+    put.run("ssh.gen.h1", "9", 200);
+    put.run("ssh.log.h1", "100 ok", 210);
+    put.run("ssh.remote.h1", '{"v":1}', 220);
+    put.run("ssh.deploy.h1", '{"d":2}', 230);
+    put.run("ssh.pending_dispatch.h1", '{"p":3}', 240);
+    put.run("ssh.dispatch_state.h1", '{"s":4}', 250);
+    put.run(
+      "ssh.prompt",
+      JSON.stringify({
+        id: "pr1",
+        hostId: "h1",
+        kind: "password",
+        detail: "enter pw",
+        expiresAt: 999,
+      }),
+      200,
+    );
+    put.run(
+      "managedCli.config.m-primary.claude",
+      JSON.stringify({
+        explicitCliPath: "/bin/claude",
+        reuseLocalCli: true,
+        autoInstall: false,
+        pinnedVersion: "1.2.3",
+        customAcpArgs: ["--stdio"],
+        sourceOverride: { version: "1.2.3", url: "https://x", sha256: "aa" },
+      }),
+      200,
+    );
+    put.run("runtimeProfile.selected.m-primary.claude", "prof-a", 240);
+    put.run(
+      "managedCli.job.fk1",
+      JSON.stringify({
+        jobId: "job1",
+        flightKey: "fk1",
+        machineId: "m-primary",
+        runtime: "claude",
+        platform: "linux",
+        arch: "x64",
+        version: "1.2.3",
+        binaryName: "claude",
+        url: "https://x/c",
+        expectedSha256: "aa",
+        state: "running",
+        phase: "download",
+        waiters: ["w1"],
+        startedAt: 100,
+        updatedAt: 200,
+      }),
+      200,
+    );
+    put.run("managedCli.jobId.job1", "fk1", 200);
+    put.run("managedCli.activeJob.m-primary.claude", "job1", 200);
+    put.run(
+      "runtimeProfile.probe.m-primary.claude.default",
+      JSON.stringify({
+        state: "ready",
+        checkedAt: 200,
+        accountHint: "ada",
+      }),
+      200,
+    );
+    put.run(
+      "channel.outbound.ch1.deadbeef",
+      JSON.stringify({
+        channelId: "ch1",
+        conversationId: "c1",
+        replyMessageId: "rm1",
+        deliveredAt: 200,
+      }),
+      200,
+    );
+    put.run("collab.inbound.hash1", "req1", 200);
+    put.run(
+      "mcp.oauth.pending.mcp1",
+      JSON.stringify({
+        pendingId: "pnd1",
+        serverId: "mcp1",
+        state: "st1",
+        verifier: "v1",
+        challenge: "c1",
+        resource: "https://example.test/mcp",
+        tokenEndpoint: "https://example.test/token",
+        redirectUri: "http://127.0.0.1/cb",
+        clientId: "yuki",
+        createdAt: 100,
+        expiresAt: 999,
+      }),
+      200,
+    );
+    put.run(
+      "session.goal.s1",
+      JSON.stringify({
+        objective: "Ship 0085",
+        status: "active",
+        tokenBudget: 8000,
+      }),
+      200,
+    );
+    put.run(
+      "subscription.cache.m-primary",
+      JSON.stringify({
+        magpieDetected: true,
+        magpieUnread: true,
+        readings: [{ provider: "claude" }],
+        magpieAccounts: [{ provider: "codex" }],
+      }),
+      200,
+    );
+    put.run(
+      "places.clones",
+      JSON.stringify([
+        {
+          id: "cl1",
+          machineId: "m-primary",
+          repo: "org/repo",
+          target: { path: "/tmp/r", display: "~/r" },
+          status: "running",
+          startedAt: 100,
+        },
+        "not-an-object",
+      ]),
+      200,
+    );
+    put.run(
+      "places.clone_pids",
+      JSON.stringify([{ cloneId: "cl1", pid: 9876, targetPath: "/tmp/r" }]),
+      200,
+    );
+
+    // Orphan FK rows and corrupt / wrong-shape JSON rows must never abort migration 0085.
+    put.run(
+      "paired_device.meta.ghost",
+      '{"scopes":["*"],"transport":"relay"}',
+      200,
+    );
+    put.run("devbox.autosetup.ghost", '{"hostId":"ghost"}', 200);
+    put.run("ssh.gen.ghost", "3", 200);
+    put.run(
+      "channel.outbound.ghost.abc",
+      '{"channelId":"ghost","replyMessageId":"r1"}',
+      200,
+    );
+    put.run("collab.inbound.ghost", "missing-req", 200);
+    put.run(
+      "mcp.oauth.pending.ghost",
+      '{"pendingId":"p-ghost","serverId":"ghost","state":"s"}',
+      200,
+    );
+    put.run("session.goal.ghost", '{"objective":"orphan"}', 200);
+    put.run("swarm.state.corrupt", "{bad json", 200);
+    put.run("swarm.fence.corrupt", "{bad json", 200);
+    put.run("execution.dispatch.corrupt", "{bad json", 200);
+    put.run("execution.dispatch.scalar", "123", 200);
+    put.run("subscription.cache.scalar", "123", 200);
+
+    expect(applyMigrations(db, shipped)).toEqual(["0085-blood-native-tables"]);
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(db.prepare("PRAGMA integrity_check").get()).toEqual({
+      integrity_check: "ok",
+    });
+
+    // Verify all 22 tables exist and hold exact backfilled rows.
+    const expectedTables = [
+      "execution_dispatch",
+      "swarm",
+      "swarm_member",
+      "swarm_post",
+      "paired_device_meta",
+      "pairing_invite",
+      "relay_live_state",
+      "relay_pending_invite",
+      "relay_pending_revoke",
+      "devbox_autosetup",
+      "devbox_ticket",
+      "ssh_host_runtime",
+      "ssh_credential_prompt",
+      "managed_cli_config",
+      "managed_cli_job",
+      "runtime_profile_probe",
+      "channel_outbound_dedup",
+      "collab_inbound_dedup",
+      "mcp_oauth_pending",
+      "session_goal",
+      "subscription_machine_cache",
+      "places_clone",
+    ];
+    for (const table of expectedTables) {
+      const exists = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .get(table);
+      expect(exists).toEqual({ name: table });
+    }
+
+    expect(
+      db
+        .prepare(
+          "SELECT dispatch_key, phase, profile_id FROM execution_dispatch",
+        )
+        .all(),
+    ).toEqual([
+      { dispatch_key: "dk1", phase: "delivered", profile_id: "prof-a" },
+    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT id, stop_epoch, stop_board_tail, paused, is_current_for_task FROM swarm",
+        )
+        .all(),
+    ).toEqual([
+      {
+        id: "sw1",
+        stop_epoch: 5,
+        stop_board_tail: 8,
+        paused: 1,
+        is_current_for_task: 1,
+      },
+    ]);
+    expect(
+      db
+        .prepare("SELECT swarm_id, name, role, ordinal FROM swarm_member")
+        .all(),
+    ).toEqual([
+      { swarm_id: "sw1", name: "coord", role: "coordinator", ordinal: 0 },
+    ]);
+    expect(
+      db.prepare("SELECT swarm_id, seq, to_json FROM swarm_post").all(),
+    ).toEqual([{ swarm_id: "sw1", seq: 1, to_json: '["all"]' }]);
+    expect(
+      db
+        .prepare(
+          "SELECT device_id, transport, token_hash FROM paired_device_meta ORDER BY device_id",
+        )
+        .all(),
+    ).toEqual([
+      { device_id: "dev1", transport: "bearer", token_hash: "th-1" },
+      { device_id: "dev2", transport: "devbox", token_hash: null },
+      { device_id: "dev3", transport: "relay+devbox", token_hash: null },
+    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT invite_id, redeemed_device_id FROM pairing_invite ORDER BY invite_id",
+        )
+        .all(),
+    ).toEqual([
+      { invite_id: "inv-orphan-dev", redeemed_device_id: null },
+      { invite_id: "inv1", redeemed_device_id: "dev1" },
+    ]);
+    expect(
+      db
+        .prepare("SELECT id, connected, relay_epoch FROM relay_live_state")
+        .all(),
+    ).toEqual([{ id: 1, connected: 1, relay_epoch: 3 }]);
+    expect(
+      db.prepare("SELECT req_id, registered FROM relay_pending_invite").all(),
+    ).toEqual([{ req_id: "rq1", registered: 1 }]);
+    expect(
+      db.prepare("SELECT device_id, req_id FROM relay_pending_revoke").all(),
+    ).toEqual([{ device_id: "dev1", req_id: "rv1" }]);
+    expect(
+      db
+        .prepare("SELECT host_id, preserve_mac_ssh_runs FROM devbox_autosetup")
+        .all(),
+    ).toEqual([{ host_id: "h1", preserve_mac_ssh_runs: 0 }]);
+    expect(
+      db.prepare("SELECT token_hash, fallback FROM devbox_ticket").all(),
+    ).toEqual([{ token_hash: "tkh1", fallback: 1 }]);
+    expect(
+      db
+        .prepare(
+          "SELECT host_id, conn_gen, log_text, remote_meta_json, deploy_meta_json, pending_dispatch_json, dispatch_state_json FROM ssh_host_runtime",
+        )
+        .all(),
+    ).toEqual([
+      {
+        host_id: "h1",
+        conn_gen: 9,
+        log_text: "100 ok",
+        remote_meta_json: '{"v":1}',
+        deploy_meta_json: '{"d":2}',
+        pending_dispatch_json: '{"p":3}',
+        dispatch_state_json: '{"s":4}',
+      },
+    ]);
+    expect(
+      db.prepare("SELECT id, host_id, kind FROM ssh_credential_prompt").all(),
+    ).toEqual([{ id: "pr1", host_id: "h1", kind: "password" }]);
+    expect(
+      db
+        .prepare(
+          "SELECT machine_id, runtime, auto_install, selected_profile_id FROM managed_cli_config",
+        )
+        .all(),
+    ).toEqual([
+      {
+        machine_id: "m-primary",
+        runtime: "claude",
+        auto_install: 0,
+        selected_profile_id: "prof-a",
+      },
+    ]);
+    expect(
+      db
+        .prepare("SELECT flight_key, job_id, waiters_json FROM managed_cli_job")
+        .all(),
+    ).toEqual([{ flight_key: "fk1", job_id: "job1", waiters_json: '["w1"]' }]);
+    expect(
+      db
+        .prepare(
+          "SELECT machine_id, runtime, profile_key, state FROM runtime_profile_probe",
+        )
+        .all(),
+    ).toEqual([
+      {
+        machine_id: "m-primary",
+        runtime: "claude",
+        profile_key: "default",
+        state: "ready",
+      },
+    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT channel_id, reply_message_id FROM channel_outbound_dedup",
+        )
+        .all(),
+    ).toEqual([{ channel_id: "ch1", reply_message_id: "rm1" }]);
+    expect(
+      db
+        .prepare("SELECT dedup_hash, request_id FROM collab_inbound_dedup")
+        .all(),
+    ).toEqual([{ dedup_hash: "hash1", request_id: "req1" }]);
+    expect(
+      db.prepare("SELECT server_id, pending_id FROM mcp_oauth_pending").all(),
+    ).toEqual([{ server_id: "mcp1", pending_id: "pnd1" }]);
+    expect(
+      db
+        .prepare("SELECT session_id, objective, token_budget FROM session_goal")
+        .all(),
+    ).toEqual([
+      { session_id: "s1", objective: "Ship 0085", token_budget: 8000 },
+    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT machine_id, magpie_detected, magpie_unread FROM subscription_machine_cache",
+        )
+        .all(),
+    ).toEqual([
+      { machine_id: "m-primary", magpie_detected: 1, magpie_unread: 1 },
+    ]);
+    expect(
+      db.prepare("SELECT id, pid, target_display FROM places_clone").all(),
+    ).toEqual([{ id: "cl1", pid: 9876, target_display: "~/r" }]);
+
+    // Scalar settings survived untouched; all migrated prefixes were removed.
+    expect(
+      db.prepare("SELECT key, value FROM setting ORDER BY key").all(),
+    ).toEqual([
+      { key: "chat.defaultAgent", value: '"a1"' },
+      { key: "host.writer_epoch", value: "4" },
+      { key: "leader.globalChat", value: '"c1"' },
+      { key: "places.recent", value: '[{"path":"/tmp","usedAt":100}]' },
+      { key: "relay.config", value: '{"mode":"auto"}' },
+      { key: "subscription.magpie.m-primary", value: "true" },
+    ]);
+
+    // Re-running migration 0085 SQL directly is idempotent and preserves rows.
+    const mig0085 = expectPresent(shipped[at("0085-blood-native-tables")]);
+    db.exec(mig0085.sql);
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(db.prepare("SELECT id, pid FROM places_clone").all()).toEqual([
+      { id: "cl1", pid: 9876 },
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
+it("0085 defaults missing or null relay.live_state relayEpoch to 1 without NOT NULL failure", () => {
+  for (const payload of [
+    JSON.stringify({ connected: false, url: "wss://relay.test" }),
+    JSON.stringify({
+      connected: true,
+      url: "wss://relay.test",
+      relayEpoch: null,
+    }),
+    JSON.stringify({
+      connected: true,
+      url: "wss://relay.test",
+      relayEpoch: 0,
+    }),
+  ]) {
+    const db = openDatabase(":memory:");
+    try {
+      applyMigrations(db, shipped.slice(0, at("0085-blood-native-tables")));
+      db.prepare(
+        "INSERT INTO setting (key, value, updated_at) VALUES (?, ?, ?)",
+      ).run("relay.live_state", payload, 123);
+      expect(applyMigrations(db, shipped)).toEqual([
+        "0085-blood-native-tables",
+      ]);
+      expect(
+        db.prepare("SELECT id, relay_epoch FROM relay_live_state").all(),
+      ).toEqual([{ id: 1, relay_epoch: 1 }]);
+      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  }
+});
