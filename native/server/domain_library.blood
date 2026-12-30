@@ -311,25 +311,8 @@ priv struct LibDomFileUndo {
     content: std.bytes.Bytes
 }
 
-priv fn lib_dom_mcp_native_targets() -> Vec<LibMcpRuntimeTarget> needs { std.sys.Env } {
-    let out: Vec<LibMcpRuntimeTarget> = []
-    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(cdir) && !cdir.trim().is_empty() {
-        out.push(LibMcpRuntimeTarget {
-            runtime: "claude",
-            file_path: std.path.join(cdir.trim().clone(), ".claude.json"),
-            format: "json",
-            writable: true,
-        })
-    }
-    if std.sys.Env.var("CODEX_HOME") is .Some(xdir) && !xdir.trim().is_empty() {
-        out.push(LibMcpRuntimeTarget {
-            runtime: "codex",
-            file_path: std.path.join(xdir.trim().clone(), "config.toml"),
-            format: "toml",
-            writable: true,
-        })
-    }
-    out
+priv fn lib_dom_mcp_native_targets(db: SqliteDb) -> Vec<LibMcpRuntimeTarget> needs { SqliteFfi, std.sys.Env } {
+    lib_dom_all_mcp_targets(lib_dom_effective_home(db))
 }
 
 priv fn lib_dom_mcp_find_native_target(
@@ -337,7 +320,7 @@ priv fn lib_dom_mcp_find_native_target(
     runtime: str,
 ) -> Option<LibMcpRuntimeTarget> {
     for t in targets {
-        if t.runtime == runtime {
+        if t.runtime == runtime && t.writable {
             return .Some(LibMcpRuntimeTarget {
                 runtime: t.runtime.clone(),
                 file_path: t.file_path.clone(),
@@ -494,11 +477,13 @@ priv fn lib_dom_mcp_check_command_exists(cmd: str) -> bool needs { std.sys.Fs, s
 }
 
 /// Evaluates real `McpHealth` + discovered `LibMcpRemoteTool[]` for a catalog server.
-/// For stdio servers, executes a real MCP `initialize` + `tools/list` probe via `library_engine`.
+/// Executes real MCP `initialize` + `tools/list` probing for stdio, Streamable HTTP, and Legacy SSE
+/// transports, with OAuth token refresh and 401 `auth_required` detection.
 priv fn lib_dom_mcp_probe_server(
+    db: SqliteDb,
     row: LibDomMcpRow,
     now_ms: i64,
-) -> (str, Vec<LibMcpRemoteTool>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> (str, Vec<LibMcpRemoteTool>) needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     if !row.enabled {
@@ -563,19 +548,52 @@ priv fn lib_dom_mcp_probe_server(
         w.end_object()
         return (w.finish(), [])
     }
-    // http / sse
-    if row.auth_required && !row.has_auth {
-        w.field_str("state", "auth")
-        w.field_str("detail", "sign in required")
+    // Real Streamable HTTP / Legacy SSE MCP probing (M-107)
+    let url = row.url ?? ""
+    if url.is_empty() {
+        w.field_str("state", "error")
+        w.field_str("why", "http")
+        w.field_str("detail", "the server has no URL")
         w.field_i64("at", now_ms)
         w.end_object()
         return (w.finish(), [])
     }
-    w.field_str("state", "ok")
-    w.field_i64("tools", 0i64)
-    w.field_i64("ms", 0i64)
-    w.field_str("name", row.name)
-    w.field_null("version")
+    let bearer_opt = lib_mcp_oauth_get_token(db, row.id, now_ms)
+    let probe = if row.transport == "sse" {
+        lib_mcp_sse_probe_and_list(url, row.headers, bearer_opt, 10_000u64)
+    } else {
+        lib_mcp_http_probe_and_list(url, row.headers, bearer_opt, 10_000u64)
+    }
+    if probe.ok {
+        w.field_str("state", "ok")
+        w.field_i64("tools", probe.tools.len().to_i64())
+        w.field_i64("ms", probe.elapsed_ms)
+        match probe.server_name {
+            .Some(sn) => w.field_str("name", sn),
+            .None => w.field_str("name", row.name),
+        }
+        match probe.server_version {
+            .Some(sv) => w.field_str("version", sv),
+            .None => w.field_null("version"),
+        }
+        w.field_i64("at", now_ms)
+        w.end_object()
+        return (w.finish(), probe.tools)
+    }
+    if probe.why == "auth" {
+        lib_mcp_oauth_mark_rejected(db, row.id, now_ms)
+        w.field_str("state", "auth")
+        w.field_str("detail", if probe.detail.is_empty() { "the server asked for a sign-in" } else { probe.detail })
+        w.field_i64("at", now_ms)
+        w.end_object()
+        return (w.finish(), [])
+    }
+    w.field_str("state", "error")
+    w.field_str("why", if probe.why.is_empty() { "unreachable" } else { probe.why })
+    w.field_str("detail", probe.detail)
+    if !probe.step.is_empty() {
+        w.field_str("step", probe.step)
+    }
     w.field_i64("at", now_ms)
     w.end_object()
     (w.finish(), [])
@@ -717,7 +735,7 @@ priv fn lib_dom_mcp_encode_view_plain(
 
 // A path alone does not establish ownership after a user edits a managed entry.
 priv fn lib_dom_mcp_check_applied(db: SqliteDb, row: LibDomMcpRow) needs { SqliteFfi, std.sys.Fs, std.sys.Env } fails { ServerError } {
-    let targets = lib_dom_mcp_native_targets()
+    let targets = lib_dom_mcp_native_targets(db)
     let expected = lib_dom_mcp_build_def(row.transport, row.command, row.args, row.env, row.url, row.headers)
     let applied = lib_dom_mcp_list_applied_for_server(db, row.id)?
     for rec in applied {
@@ -751,7 +769,7 @@ priv fn lib_dom_mcp_sync_applied_rows(
     now_ms: i64,
     mut undos: Vec<LibDomFileUndo>,
 ) -> Vec<(str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
-    let native_targets = lib_dom_mcp_native_targets()
+    let native_targets = lib_dom_mcp_native_targets(db)
     let sync_errors: Vec<(str, str)> = []
     let existing_applied = lib_dom_mcp_list_applied_for_server(db, server_id)?
 
@@ -921,68 +939,40 @@ priv fn lib_dom_mcp_sync_applied_rows(
 // State Projection Helpers (`mcp` & `skills`)
 // ============================================================================
 
-priv fn lib_dom_encode_skills_roots(data_dir: str) -> str needs { std.sys.Env } {
-    let home = match std.sys.Env.var("HOME") {
-        .Some(h) if !h.is_empty() => h,
-        _ => data_dir.clone(),
+priv fn lib_dom_encode_skills_roots(db: SqliteDb, data_dir: str) -> str needs { SqliteFfi, std.sys.Env } {
+    let home = match lib_dom_effective_home(db) {
+        .Some(h) => h,
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) if !h.is_empty() => h,
+            _ => data_dir.clone(),
+        },
+    }
+    let machine_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(_) => "primary",
     }
     let shared_dir = std.path.join(home, ".agents/skills")
-    let w = std.json.Writer.with_capacity(384)
+    let roots = lib_dom_all_skill_roots(home)
+    let w = std.json.Writer.with_capacity(1024)
     w.begin_object()
-    w.field_str("machineId", "primary")
+    w.field_str("machineId", machine_id)
     w.key("runtimes")
     w.begin_array()
-    // Standard primary machine runtime skill roots
-    w.begin_object()
-    w.field_str("runtime", "claude")
-    w.field_str("directory", std.path.join(home, ".claude/skills"))
-    w.field_bool("readsShared", false)
-    w.end_object()
-    w.begin_object()
-    w.field_str("runtime", "codex")
-    w.field_str("directory", std.path.join(home, ".codex/skills"))
-    w.field_bool("readsShared", true)
-    w.end_object()
+    for r in roots {
+        w.begin_object()
+        w.field_str("runtime", r.runtime)
+        w.field_str("directory", r.directory)
+        w.field_bool("readsShared", r.reads_shared)
+        w.end_object()
+    }
     w.end_array()
     w.field_str("sharedDirectory", shared_dir)
     w.end_object()
     w.finish()
 }
 
-priv fn lib_dom_encode_skills_projects(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "SELECT project_id, skill_id FROM project_skill ORDER BY project_id ASC, created_at ASC;",
-    )?
-    defer stmt.finalize_quiet()
-    let pairs: Vec<(str, str)> = []
-    while stmt.step()? is .Row {
-        pairs.push((stmt.column_text(0)?, stmt.column_text(1)?))
-    }
-    let out = std.bytes.Bytes.with_capacity(64 + pairs.len() * 64)
-    out.push_byte('{')
-    let i: u64 = 0
-    let first_proj = true
-    while i < pairs.len() {
-        let (pid, _) = pairs[i]
-        if !first_proj { out.push_byte(',') }
-        first_proj = false
-        out.push_str(std.json.encode<str>(pid))
-        out.push_str(":[")
-        let first_skill = true
-        while i < pairs.len() {
-            let (cur_pid, sid) = pairs[i]
-            if cur_pid != pid { break }
-            if !first_skill { out.push_byte(',') }
-            first_skill = false
-            out.push_str("{\"skillId\":")
-            out.push_str(std.json.encode<str>(sid))
-            out.push_str(",\"placements\":[]}")
-            i += 1
-        }
-        out.push_byte(']')
-    }
-    out.push_byte('}')
-    out.into_str_lossy()
+priv fn lib_dom_encode_skills_projects(db: SqliteDb, data_dir: str) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    lib_dom_skill_encode_projects_full(db, data_dir)?
 }
 
 // ============================================================================
@@ -1034,7 +1024,7 @@ pub fn domain_library_dispatch(
     args_raw: str,
     _caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "mcp" && target != "skills" {
         return .None
     }
@@ -1064,7 +1054,7 @@ pub fn domain_library_dispatch(
         if action == "login" { return .Some(lib_dom_mcp_handle_login(db, doc, now_ms)) }
         if action == "completeLogin" { return .Some(lib_dom_mcp_handle_complete_login(db, doc, now_ms)) }
         if action == "logout" { return .Some(lib_dom_mcp_handle_logout(db, doc, now_ms)) }
-        if action == "market" { return .Some(lib_dom_mcp_handle_market(db, doc)) }
+        if action == "market" { return .Some(lib_dom_mcp_handle_market(db, data_dir, doc, now_ms)) }
         return .None
     }
     if target == "skills" {
@@ -1085,15 +1075,15 @@ pub fn domain_library_dispatch(
         if action == "applyUpdate" { return .Some(lib_dom_skill_handle_apply_update(db, data_dir, doc, now_ms)) }
         if action == "checkUpdates" { return .Some(lib_dom_skill_handle_check_updates(db, data_dir, now_ms)) }
         if action == "updateAll" { return .Some(lib_dom_skill_handle_update_all(db, data_dir, doc, now_ms)) }
-        if action == "market" { return .Some(lib_dom_skill_handle_market(db, doc)) }
+        if action == "market" { return .Some(lib_dom_skill_handle_market(db, data_dir, doc, now_ms)) }
         return .None
     }
     .None
 }
 
 /// Projects state targets:
-/// - `mcp` -> `{ list, unread }`
-/// - `skills` -> `{ list, roots, projects }`
+/// - `mcp` -> `{ list, unread }` (catalog enriched + `native:*` discovered servers)
+/// - `skills` -> `{ list, roots, projects }` (catalog with live disk placements + `native:*` skills)
 pub fn domain_library_project_state(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -1102,35 +1092,11 @@ pub fn domain_library_project_state(
     _now_ms: i64,
 ) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     if target == "mcp" {
-        let rows = match try lib_dom_mcp_list_rows(db) {
-            .Ok(r) => r,
+        let (list_json, unread_json) = match try lib_dom_mcp_project_full_state(db) {
+            .Ok(p) => p,
             .Err(_) => return .None,
         }
-        let out = std.bytes.Bytes.with_capacity(64 + rows.len() * 384)
-        out.push_byte('[')
-        for i in 0..rows.len() {
-            if i > 0 { out.push_byte(',') }
-            let vj = match try lib_dom_mcp_encode_view_plain(db, rows[i], .None) {
-                .Ok(j) => j,
-                .Err(_) => return .None,
-            }
-            out.push_str(vj)
-        }
-        out.push_byte(']')
-        let unread_w = std.json.Writer.with_capacity(64)
-        unread_w.begin_array()
-        let native_targets = lib_dom_mcp_native_targets()
-        for t in native_targets {
-            let disc = lib_mcp_discover_file(t.runtime, t.file_path, t.format)
-            if disc.unread {
-                unread_w.begin_object()
-                unread_w.field_str("runtime", t.runtime)
-                unread_w.field_str("file", t.file_path)
-                unread_w.end_object()
-            }
-        }
-        unread_w.end_array()
-        let pairs: Vec<(str, str)> = [("list", out.into_str_lossy()), ("unread", unread_w.finish())]
+        let pairs: Vec<(str, str)> = [("list", list_json), ("unread", unread_json)]
         return .Some(WireTargetSnapshot.from_pairs(pairs))
     }
     if target == "skills" {
@@ -1139,19 +1105,43 @@ pub fn domain_library_project_state(
             .Err(_) => return .None,
         }
         let data_dir = rt.subs.data_dir.clone()
-        let out = std.bytes.Bytes.with_capacity(64 + rows.len() * 384)
-        out.push_byte('[')
+        let natives = lib_dom_skill_discover_native(db, data_dir)
+        // Collect (name, json) pairs and sort by name for unified deterministic list.
+        let items: Vec<(str, str)> = Vec.with_capacity(rows.len() + natives.len())
         for i in 0..rows.len() {
-            if i > 0 { out.push_byte(',') }
             let vj = match try lib_dom_skill_encode_view(db, data_dir, rows[i]) {
                 .Ok(j) => j,
                 .Err(_) => return .None,
             }
-            out.push_str(vj)
+            items.push((rows[i].name.clone(), vj))
+        }
+        for n in natives {
+            let nj = lib_dom_skill_encode_native_view(db, n)
+            items.push((n.name.clone(), nj))
+        }
+        // Sort by name ascending
+        let n_items = items.len()
+        for i in 0..n_items {
+            let best = i
+            for j in (i + 1)..n_items {
+                if items[j].0 < items[best].0 { best = j }
+            }
+            if best != i {
+                let a = (items[i].0.clone(), items[i].1.clone())
+                let b = (items[best].0.clone(), items[best].1.clone())
+                items[i] = b
+                items[best] = a
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(64 + items.len() * 384)
+        out.push_byte('[')
+        for i in 0..items.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(items[i].1)
         }
         out.push_byte(']')
-        let roots_json = lib_dom_encode_skills_roots(data_dir)
-        let projects_json = match try lib_dom_encode_skills_projects(db) {
+        let roots_json = lib_dom_encode_skills_roots(db, data_dir)
+        let projects_json = match try lib_dom_encode_skills_projects(db, data_dir) {
             .Ok(p) => p,
             .Err(_) => return .None,
         }

@@ -802,3 +802,573 @@ pub fn lib_run_cli(args: Vec<str>) -> u8 needs {
     tmp.close_quiet()
     outcome
 }
+
+
+// ============================================================================
+// Part 5: Shared HTTP/1.1 + HTTPS Client for Library OAuth, MCP Probing & Market
+// (`std.sys.Net` for loopback/IPv4 HTTP, `curl -K -` with TLS 1.2+ for HTTPS/DNS,
+//  strictly offline-guarded for non-loopback hosts when `BLOOD_OFFLINE=1`).
+// ============================================================================
+
+priv const LIB_HTTP_MAX_BODY_BYTES: u64 = 4_194_304
+priv const LIB_HTTP_DEFAULT_TIMEOUT_MS: u64 = 15_000
+
+pub struct LibHttpUrl {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub origin: str
+    pub path: str
+    pub path_and_query: str
+}
+
+pub struct LibHttpResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
+pub fn lib_http_is_offline_env() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_OFFLINE") == .Some("1")
+}
+
+pub fn lib_http_is_loopback_host(host: str) -> bool {
+    let low = host_ascii_lower(host.trim().clone())
+    low == "127.0.0.1" || low == "localhost" || low == "::1" || low == "[::1]"
+}
+
+pub fn lib_http_parse_url(raw: str) -> Result<LibHttpUrl, str> {
+    let t = raw.trim().clone()
+    let (scheme, default_port, rest_start): (str, u16, u64) = if host_starts_with_ci(t, "https://") {
+        ("https", 443u16, 8u64)
+    } else if host_starts_with_ci(t, "http://") {
+        ("http", 80u16, 7u64)
+    } else {
+        return .Err("URL must start with http:// or https://")
+    }
+    if t.len() <= rest_start {
+        return .Err("URL is missing host")
+    }
+    for i in rest_start..t.len() {
+        let c = t.byte(i)
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return .Err("URL contains invalid control or whitespace characters")
+        }
+    }
+    let auth_end = for i in rest_start..t.len() {
+        let c = t.byte(i)
+        if c == '/' || c == '?' || c == '#' { break i }
+    } else { t.len() }
+    let authority = host_str_slice(t, rest_start, auth_end)
+    if authority.is_empty() {
+        return .Err("URL is missing host")
+    }
+    let (host, port): (str, u16) = if authority.starts_with("[") {
+        let .Some(cb) = host_str_find_byte(authority, ']', 1u64) else {
+            return .Err("malformed IPv6 host")
+        }
+        let h = host_str_slice(authority, 0u64, cb + 1)
+        if cb + 1 < authority.len() {
+            if authority.byte(cb + 1) != ':' { return .Err("malformed port after IPv6 host") }
+            let pstr = host_str_slice(authority, cb + 2, authority.len())
+            let parsed: Option<u64> = try std.num.parse_u64(pstr)
+            let .Some(pv) = parsed else { return .Err("invalid port") }
+            if pv == 0 || pv > 65535 { return .Err("port out of range") }
+            (h, pv.to_u16())
+        } else {
+            (h, default_port)
+        }
+    } else {
+        match host_str_find_byte(authority, ':', 0u64) {
+            .Some(ci) => {
+                let h = host_str_slice(authority, 0u64, ci)
+                let pstr = host_str_slice(authority, ci + 1, authority.len())
+                let parsed: Option<u64> = try std.num.parse_u64(pstr)
+                let .Some(pv) = parsed else { return .Err("invalid port") }
+                if pv == 0 || pv > 65535 { return .Err("port out of range") }
+                (h, pv.to_u16())
+            },
+            .None => (authority.clone(), default_port),
+        }
+    }
+    if host.is_empty() {
+        return .Err("URL is missing host")
+    }
+    let origin = "$scheme://$authority"
+    let frag_pos = host_str_find_byte(t, '#', auth_end) ?? t.len()
+    let raw_pq = host_str_slice(t, auth_end, frag_pos)
+    let path_and_query = if raw_pq.is_empty() {
+        "/"
+    } else if raw_pq.starts_with("?") {
+        "/$raw_pq"
+    } else {
+        raw_pq
+    }
+    let q_pos = host_str_find_byte(path_and_query, '?', 0u64) ?? path_and_query.len()
+    let path = host_str_slice(path_and_query, 0u64, q_pos)
+    .Ok(LibHttpUrl { scheme, host, port, origin, path, path_and_query })
+}
+
+pub fn lib_http_is_loopback_url(url: str) -> bool {
+    match lib_http_parse_url(url) {
+        .Ok(u) => lib_http_is_loopback_host(u.host),
+        .Err(_) => false,
+    }
+}
+
+pub fn lib_http_resolve_url(base_url: str, target: str) -> Result<str, str> {
+    let t = target.trim().clone()
+    if host_starts_with_ci(t, "http://") || host_starts_with_ci(t, "https://") {
+        return .Ok(t)
+    }
+    let base = lib_http_parse_url(base_url)?
+    if t.starts_with("//") {
+        return .Ok("${base.scheme}:$t")
+    }
+    if t.starts_with("/") {
+        return .Ok("${base.origin}$t")
+    }
+    let slash: Option<u64> = .None
+    for i in 0..base.path.len() {
+        if base.path.byte(i) == '/' { slash = .Some(i) }
+    }
+    let dir = match slash {
+        .Some(idx) => host_str_slice(base.path, 0u64, idx + 1),
+        .None => "/",
+    }
+    .Ok("${base.origin}$dir$t")
+}
+
+pub fn lib_http_header_get(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if host_eq_ci(k, name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+pub fn lib_http_find_hdr_sep(buf: std.bytes.Bytes) -> Option<(u64, u64)> {
+    let n = buf.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 3 < n && buf.byte(i) == '\r' && buf.byte(i + 1) == '\n'
+            && buf.byte(i + 2) == '\r' && buf.byte(i + 3) == '\n'
+        {
+            return .Some((i, 4u64))
+        }
+        if i + 1 < n && buf.byte(i) == '\n' && buf.byte(i + 1) == '\n' {
+            return .Some((i, 2u64))
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn lib_http_parse_head_block(raw_head: str) -> Result<(u16, Vec<(str, str)>), str> {
+    let lines = lib_split_lines(raw_head)
+    if lines.is_empty() {
+        return .Err("empty HTTP response")
+    }
+    let status_line = lines[0]
+    if !host_starts_with_ci(status_line, "HTTP/") {
+        return .Err("malformed HTTP status line")
+    }
+    let .Some(sp1) = host_str_find_byte(status_line, ' ', 0u64) else {
+        return .Err("malformed HTTP status line")
+    }
+    let p = sp1 + 1
+    while p < status_line.len() && status_line.byte(p) == ' ' { p += 1 }
+    let p_end = p
+    while p_end < status_line.len() && host_is_ascii_digit(status_line.byte(p_end)) {
+        p_end += 1
+    }
+    let code_opt: Option<u64> = try std.num.parse_u64(host_str_slice(status_line, p, p_end))
+    let .Some(code) = code_opt else { return .Err("non-numeric HTTP status code") }
+    if code < 100 || code > 599 {
+        return .Err("HTTP status code out of range")
+    }
+    let hdrs: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let ln = lines[i]
+        if ln.is_empty() { continue }
+        if host_str_find_byte(ln, ':', 0u64) is .Some(ci) {
+            let k = host_ascii_lower(lib_trim_str(host_str_slice(ln, 0u64, ci)))
+            let v = lib_trim_str(host_str_slice(ln, ci + 1, ln.len()))
+            if !k.is_empty() {
+                hdrs.push((k, v))
+            }
+        }
+    }
+    .Ok((code.to_u16(), hdrs))
+}
+
+priv fn lib_http_parse_hex_u64(raw: str) -> Option<u64> {
+    let s = lib_trim_str(raw)
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ';' { break }
+        let .Some(nib) = lib_dom_hex_nibble(c) else { return .None }
+        if acc > 0x0FFF_FFFF_FFFF_FFFFu64 { return .None }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn lib_http_decode_chunked(raw_body: [u8]) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(raw_body.len)
+    let pos: u64 = 0
+    let n = raw_body.len
+    while pos < n {
+        let line_end: Option<u64> = for i in pos..n {
+            if raw_body[i] == '\n' { break .Some(i) }
+        } else { .None }
+        let .Some(le) = line_end else { break }
+        let sz_end = if le > pos && raw_body[le - 1] == '\r' { le - 1 } else { le }
+        let sz_b = std.bytes.Bytes.with_capacity(sz_end - pos)
+        for k in pos..sz_end { sz_b.push_byte(raw_body[k]) }
+        let .Some(chunk_len) = lib_http_parse_hex_u64(sz_b.into_str_lossy()) else {
+            return .Err("malformed chunked size")
+        }
+        pos = le + 1
+        if chunk_len == 0u64 { break }
+        if pos + chunk_len > n || out.len() + chunk_len > LIB_HTTP_MAX_BODY_BYTES {
+            return .Err("truncated or oversized chunked body")
+        }
+        for k in 0..chunk_len { out.push_byte(raw_body[pos + k]) }
+        pos += chunk_len
+        if pos < n && raw_body[pos] == '\r' { pos += 1 }
+        if pos < n && raw_body[pos] == '\n' { pos += 1 }
+    }
+    .Ok(out.into_str_lossy())
+}
+
+pub fn lib_http_write_all(raw_fd: i32, data: std.bytes.Bytes, deadline_ns: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        match host_fd_write(raw_fd, data, sent) {
+            .Done { n } => {
+                if n == 0u64 { return .Err("socket closed while writing") }
+                sent += n
+            },
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline_ns { return .Err("timed out writing HTTP request") }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            },
+            .Eof => return .Err("socket closed while writing"),
+            .Err { msg } => return .Err(msg),
+        }
+    }
+    .Ok(())
+}
+
+pub fn lib_http_connect_addr(u: LibHttpUrl) -> Result<std.sys.SocketAddr, str> {
+    if lib_http_is_loopback_host(u.host) {
+        return .Ok(std.sys.SocketAddr.localhost(u.port))
+    }
+    match try std.sys.SocketAddr.parse_ip(u.host, u.port) {
+        .Ok(addr) => .Ok(addr),
+        .Err(_) => .Err("cannot directly resolve non-IP host"),
+    }
+}
+
+pub fn lib_http_classify_connect_err(err: std.sys.IoError) -> (str, str) {
+    let msg = err.kind.message()
+    if err.kind is .TimedOut {
+        return ("timeout", "the server did not answer in time")
+    }
+    if lib_dom_contains_str(host_ascii_lower(msg), "refused") {
+        return ("refused", "nothing is listening at that address")
+    }
+    ("unreachable", msg)
+}
+
+priv fn lib_http_request_tcp(
+    method: str,
+    u: LibHttpUrl,
+    headers: Vec<(str, str)>,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Net, std.sys.Clock } {
+    let addr = match lib_http_connect_addr(u) {
+        .Ok(a) => a,
+        .Err(m) => return .Err(("unreachable", m)),
+    }
+    let eff_ms = if timeout_ms == 0 { LIB_HTTP_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let deadline_ns = std.sys.Clock.now() + eff_ms * 1_000_000u64
+    let conn_sec = ((eff_ms + 999u64) / 1000u64).to_i64()
+    let sock = match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: conn_sec, nsec: 0i64 })) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(lib_http_classify_connect_err(err)),
+    }
+    let raw_fd = std.os.into_raw(move sock)
+    defer host_fd_close(raw_fd)
+    let sf = std.os.from_raw(raw_fd)
+    std.sys.Net.set_nonblocking(sf, true) ?? ()
+    let _ = std.os.into_raw(move sf)
+
+    let body_str = body ?? ""
+    let host_hdr = if (u.scheme == "http" && u.port == 80u16) || (u.scheme == "https" && u.port == 443u16) {
+        u.host.clone()
+    } else {
+        "${u.host}:${u.port}"
+    }
+    let req = std.bytes.Bytes.with_capacity(256 + body_str.len())
+    req.push_str("$method ${u.path_and_query} HTTP/1.1\r\n")
+    req.push_str("Host: $host_hdr\r\n")
+    req.push_str("Connection: close\r\n")
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if host_eq_ci(k, "host") || host_eq_ci(k, "connection") || host_eq_ci(k, "content-length") {
+            continue
+        }
+        req.push_str("$k: $v\r\n")
+    }
+    if body.is_some() || method == "POST" || method == "PUT" {
+        req.push_str("Content-Length: ${body_str.len()}\r\n")
+    }
+    req.push_str("\r\n")
+    if !body_str.is_empty() {
+        req.push_str(body_str)
+    }
+    if lib_http_write_all(raw_fd, req, deadline_ns) is .Err(m) {
+        return .Err(("unreachable", m))
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if rx.len() > LIB_HTTP_MAX_BODY_BYTES + 65_536 {
+            return .Err(("http", "HTTP response exceeded 4 MiB cap"))
+        }
+        match host_fd_read(raw_fd, mut rx) {
+            .Done { .. } => continue,
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    return .Err(("timeout", "the server did not answer in time"))
+                }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            },
+            .Eof => break,
+            .Err { msg } => {
+                if rx.len() > 0 { break }
+                return .Err(("unreachable", msg))
+            },
+        }
+    }
+    let .Some((sep_at, sep_len)) = lib_http_find_hdr_sep(rx) else {
+        return .Err(("protocol", "incomplete HTTP response"))
+    }
+    let head_b = std.bytes.Bytes.with_capacity(sep_at)
+    for k in 0..sep_at { head_b.push_byte(rx.byte(k)) }
+    let (status, resp_hdrs) = match lib_http_parse_head_block(head_b.into_str_lossy()) {
+        .Ok(p) => p,
+        .Err(m) => return .Err(("protocol", m)),
+    }
+    let body_start = sep_at + sep_len
+    let body_len = if rx.len() > body_start { rx.len() - body_start } else { 0u64 }
+    let raw_body = rx.view_range(body_start, rx.len())
+    let is_chunked = match lib_http_header_get(resp_hdrs, "transfer-encoding") {
+        .Some(te) => lib_dom_contains_str(host_ascii_lower(te), "chunked"),
+        .None => false,
+    }
+    let final_body = if is_chunked {
+        match lib_http_decode_chunked(raw_body) {
+            .Ok(b) => b,
+            .Err(m) => return .Err(("protocol", m)),
+        }
+    } else {
+        let bb = std.bytes.Bytes.with_capacity(body_len)
+        bb.push_bytes(raw_body)
+        bb.into_str_lossy()
+    }
+    .Ok(LibHttpResponse { status, headers: resp_hdrs, body: final_body })
+}
+
+/// Validates an HTTP/1.1 header name (RFC 9110 tchar) and value (no CR, LF, NUL, or control bytes),
+/// preventing HTTP request splitting / CRLF header injection across TCP and `curl -K -`.
+pub fn lib_http_validate_header(name: str, val: str) -> Result<(), str> {
+    if name.is_empty() {
+        return .Err("HTTP header name cannot be empty")
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '!' || c == '#' || c == '$' || c == '%' || c == '&'
+            || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.'
+            || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+        if !ok {
+            return .Err("invalid character in HTTP header name")
+        }
+    }
+    for i in 0..val.len() {
+        let c = val.byte(i)
+        if c == '\r' || c == '\n' || c == 0u8 || (c < 0x20u8 && c != '\t') || c == 0x7Fu8 {
+            return .Err("invalid control or CRLF byte in HTTP header value")
+        }
+    }
+    .Ok(())
+}
+
+pub fn lib_http_validate_headers(headers: Vec<(str, str)>) -> Result<(), str> {
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        lib_http_validate_header(k, v)?
+    }
+    .Ok(())
+}
+
+pub fn lib_http_curl_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\r' || c == '\n' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+priv fn lib_http_request_curl(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(curl_bin) = places_find_in_path("curl") else {
+        return .Err(("unreachable", "curl is unavailable for HTTPS request"))
+    }
+    let eff_ms = if timeout_ms == 0 { LIB_HTTP_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let max_sec = ((eff_ms + 999u64) / 1000u64).to_i64()
+    let cmd = std.sys.command(curl_bin)
+    for arg in [
+        "-q", "--silent", "--show-error", "--tlsv1.2",
+        "--include", "--max-filesize", "4194304",
+        "--max-time", "$max_sec",
+        "-X", method.clone(),
+        "-K", "-",
+    ] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.env = .Some(domain_upgrade_sanitized_child_env())
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }) {
+        .Ok(c) => move c,
+        .Err(err) => return .Err(("unreachable", err.kind.message())),
+    }
+    let cfg = std.bytes.Bytes.with_capacity(256)
+    cfg.push_str("url = ${lib_http_curl_quote(url)}\n")
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        cfg.push_str("header = ${lib_http_curl_quote("$k: $v")}\n")
+    }
+    if body is .Some(b) {
+        cfg.push_str("data-raw = ${lib_http_curl_quote(b)}\n")
+    }
+    if (try child.write_all(cfg.view_of())) is .Err(err) {
+        child.abort()
+        return .Err(("unreachable", err.kind.message()))
+    }
+    child.close_stdin()
+
+    let out_buf = std.bytes.Bytes.with_capacity(4096)
+    let err_buf = BoundedStderr.new(1024)
+    let deadline_ns = std.sys.Clock.now() + (eff_ms + 2_000u64) * 1_000_000u64
+    loop {
+        drain_stderr_nonblocking(mut child, mut err_buf)
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            child.abort()
+            return .Err(("timeout", "the server did not answer in time"))
+        }
+        let rem = deadline_ns - now
+        let step = if rem > 50_000_000u64 { 50_000_000u64 } else { rem }
+        let got: i64 = try {
+            child.read_stdout_within(mut out_buf, step)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => -1i64,
+            err => {
+                child.abort()
+                return .Err(("unreachable", err.kind.message()))
+            },
+        }
+        if out_buf.len() > LIB_HTTP_MAX_BODY_BYTES + 65_536 {
+            child.abort()
+            return .Err(("http", "HTTP response exceeded 4 MiB cap"))
+        }
+        if got == 0i64 { break }
+    }
+    drain_stderr_nonblocking(mut child, mut err_buf)
+    let exit_code = lib_mcp_reap_child(move child)
+    if exit_code != .Some(0u8) && out_buf.len() == 0 {
+        let eb = std.bytes.Bytes.with_capacity(err_buf.retained.len())
+        eb.push_bytes(err_buf.retained.view_of())
+        let msg = lib_trim_str(eb.into_str_lossy())
+        let why = if exit_code == .Some(7u8) {
+            "refused"
+        } else if exit_code == .Some(28u8) {
+            "timeout"
+        } else {
+            "unreachable"
+        }
+        return .Err((why, if msg.is_empty() { "HTTP request failed" } else { msg }))
+    }
+    let parsed_resp: Option<LibHttpResponse> = .None
+    loop {
+        let .Some((sep_at, sep_len)) = lib_http_find_hdr_sep(out_buf) else {
+            return .Err(("protocol", "incomplete HTTP response"))
+        }
+        let head_b = std.bytes.Bytes.with_capacity(sep_at)
+        for k in 0..sep_at { head_b.push_byte(out_buf.byte(k)) }
+        let (st, hdrs) = match lib_http_parse_head_block(head_b.into_str_lossy()) {
+            .Ok(p) => p,
+            .Err(m) => return .Err(("protocol", m)),
+        }
+        out_buf.consume(sep_at + sep_len)
+        if st >= 100u16 && st < 200u16 { continue }
+        parsed_resp = .Some(LibHttpResponse { status: st, headers: hdrs, body: out_buf.into_str_lossy() })
+        break
+    }
+    match parsed_resp {
+        .Some(r) => .Ok(r),
+        .None => .Err(("protocol", "empty HTTP response")),
+    }
+}
+
+pub fn lib_http_request(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Result<LibHttpResponse, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if lib_http_validate_headers(headers) is .Err(m) {
+        return .Err(("protocol", m))
+    }
+    let parsed = match lib_http_parse_url(url) {
+        .Ok(u) => u,
+        .Err(m) => return .Err(("unreachable", m)),
+    }
+    let is_lo = lib_http_is_loopback_host(parsed.host)
+    if !is_lo && lib_http_is_offline_env() {
+        return .Err(("unreachable", "offline mode blocks non-loopback network request"))
+    }
+    if parsed.scheme == "http" && (is_lo || (try std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)) is .Ok(_)) {
+        return lib_http_request_tcp(method, parsed, headers, body, timeout_ms)
+    }
+    lib_http_request_curl(method, url, headers, body, timeout_ms)
+}

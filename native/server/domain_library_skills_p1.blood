@@ -1068,6 +1068,9 @@ priv fn lib_dom_skill_apply_one_update(
         return .Err((err.format(), "db_error"))
     }
     if had_old { lib_dom_rm_tree_quiet(backup) }
+    if (try lib_dom_skill_get_row(db, row.id)) is .Ok(.Some(after_row)) {
+        lib_dom_skill_reconcile(db, data_dir, after_row, .Some(row.name.clone()), true, now_ms)
+    }
     .Ok(())
 }
 
@@ -1109,7 +1112,7 @@ priv fn lib_dom_skill_handle_apply_update(
 priv fn lib_dom_skill_encode_all_views(
     db: SqliteDb,
     data_dir: str,
-) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
     let rows = lib_dom_skill_list_rows(db)?
     let out = std.bytes.Bytes.with_capacity(64 + rows.len() * 384)
     out.push_byte('[')
@@ -1224,17 +1227,242 @@ priv fn lib_dom_skill_market_catalog() -> Vec<LibDomSkillMarketItem> {
     ]
 }
 
+priv const LIB_SKILL_MARKET_TTL_MS: i64 = 10 * 60_000
+priv const LIB_SKILL_MARKET_DEFAULT_BASE: str = "https://www.skills.sh"
+
+priv fn lib_skill_market_base(db: SqliteDb) -> str needs { SqliteFfi, std.sys.Env } {
+    if (try host_db_get_setting(db, "library.skills.marketUrl")) is .Ok(.Some(u)) {
+        let t = host_trim_trailing_slash(u.value.trim().clone())
+        if !t.is_empty() { return t }
+    }
+    if std.sys.Env.var("YUKI_SKILLS_MARKET_URL") is .Some(u) {
+        let t = host_trim_trailing_slash(u.trim().clone())
+        if !t.is_empty() { return t }
+    }
+    LIB_SKILL_MARKET_DEFAULT_BASE
+}
+
+priv fn lib_skill_market_parse_items_array(raw_json: str, from_field: Option<str>) -> Vec<LibDomSkillMarketItem> {
+    let out: Vec<LibDomSkillMarketItem> = []
+    let b = host_str_bytes(raw_json)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try c.next_doc() else { return out }
+    let arr_opt: Option<std.json.Cursor> = match from_field {
+        .Some(k) => acp_json_opt_field(doc, k),
+        .None => .Some(doc),
+    }
+    let .Some(arr_init) = arr_opt else { return out }
+    if acp_json_kind_or_null(arr_init) != .Array { return out }
+    let arr = arr_init
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        let source = acp_json_opt_str(el, "source") ?? ""
+        let skill_id = acp_json_opt_str(el, "skillId") ?? ""
+        if source.is_empty() || skill_id.is_empty() { continue }
+        let installs: i64 = match acp_json_opt_field(el, "installs") {
+            .Some(inf) => match try inf.as_i64() { .Ok(v) => v, .Err(_) => 0i64 },
+            .None => 0i64,
+        }
+        out.push(LibDomSkillMarketItem { source, skill_id, installs })
+    }
+    out
+}
+
+priv fn lib_skill_market_extract_embedded_html(html: str) -> Vec<LibDomSkillMarketItem> {
+    let marker = "initialSkills\\\":["
+    if marker.len() > html.len() { return [] }
+    let lim = html.len() - marker.len() + 1
+    let found_at: Option<u64> = for i in 0..lim {
+        let ok = for j in 0..marker.len() {
+            if html.byte(i + j) != marker.byte(j) { break false }
+        } else { true }
+        if ok { break .Some(i) }
+    } else { .None }
+    let .Some(at) = found_at else { return [] }
+    let .Some(start) = host_str_find_byte(html, '[', at) else { return [] }
+    let depth: i64 = 0
+    let in_str = false
+    let i = start
+    while i < html.len() {
+        let ch = html.byte(i)
+        if ch == '\\' {
+            if i + 1 < html.len() && html.byte(i + 1) == '"' {
+                in_str = !in_str
+            }
+            i += 2
+            continue
+        }
+        if in_str {
+            i += 1
+            continue
+        }
+        if ch == '[' {
+            depth += 1
+        } else if ch == ']' {
+            depth -= 1
+            if depth == 0i64 {
+                let raw_slice = host_str_slice(html, start, i + 1)
+                let wrapped = "\"$raw_slice\""
+                let unescaped_opt: Option<str> = try {
+                    std.json.Value.parse(wrapped)?.as_str()
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if unescaped_opt is .Some(arr_json) {
+                    let items = lib_skill_market_parse_items_array(arr_json, .None)
+                    if items.len() > 12 {
+                        let top: Vec<LibDomSkillMarketItem> = []
+                        for k in 0..12 {
+                            top.push(LibDomSkillMarketItem {
+                                source: items[k].source.clone(),
+                                skill_id: items[k].skill_id.clone(),
+                                installs: items[k].installs,
+                            })
+                        }
+                        return top
+                    }
+                    return items
+                }
+                return []
+            }
+        }
+        i += 1
+    }
+    []
+}
+
+priv fn lib_skill_market_fetch_live(
+    db: SqliteDb,
+    data_dir: str,
+    q: str,
+    now_ms: i64,
+) -> Option<(Vec<LibDomSkillMarketItem>, Option<str>)> needs {
+    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock
+} {
+    let base = lib_skill_market_base(db)
+    let is_lo = lib_http_is_loopback_url(base)
+    if !is_lo && lib_http_is_offline_env() {
+        return .None
+    }
+    let cache_dir = std.path.join(data_dir, "cache/market")
+    let cache_file = std.path.join(cache_dir, "skills-${host_str_slice(host_sha256_str("$base\n$q"), 0u64, 16u64)}.json")
+    let cached_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cache_file)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if cached_opt is .Some(cached_val) {
+        let cb = host_str_bytes(cached_val)
+        let cc = std.json.Cursor.new(cb.view_of())
+        if (try cc.next_doc()) is .Ok(.Some(cdoc)) {
+            let at_ms = match acp_json_opt_field(cdoc, "at") {
+                .Some(af) => match try af.as_i64() { .Ok(v) => v, .Err(_) => 0i64 },
+                .None => 0i64,
+            }
+            if at_ms > 0i64 && now_ms >= at_ms && now_ms - at_ms < LIB_SKILL_MARKET_TTL_MS {
+                let items_json = acp_json_opt_str(cdoc, "itemsJson") ?? "[]"
+                return .Some((lib_skill_market_parse_items_array(items_json, .None), .None))
+            }
+        }
+    }
+
+    let url = if q.is_empty() {
+        "$base/"
+    } else {
+        "$base/api/search?q=${lib_dom_url_encode_component(q)}&limit=30"
+    }
+    let resp = match lib_http_request("GET", url, [], .None, 8_000u64) {
+        .Ok(r) => r,
+        .Err((_, msg)) => return .Some(([], .Some(msg))),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Some(([], .Some("skills.sh answered ${resp.status}")))
+    }
+    let items = if q.is_empty() {
+        lib_skill_market_extract_embedded_html(resp.body)
+    } else {
+        lib_skill_market_parse_items_array(resp.body, .Some("skills"))
+    }
+    if q.is_empty() && items.is_empty() {
+        return .Some(([], .Some("skills.sh did not say which skills are the most installed")))
+    }
+    let iw = std.json.Writer.with_capacity(64 + items.len() * 80)
+    iw.begin_array()
+    for it in items {
+        iw.begin_object()
+        iw.field_str("source", it.source)
+        iw.field_str("skillId", it.skill_id)
+        iw.field_i64("installs", it.installs)
+        iw.end_object()
+    }
+    iw.end_array()
+    let items_json = iw.finish()
+    let cw = std.json.Writer.with_capacity(64 + items_json.len())
+    cw.begin_object()
+    cw.field_i64("at", now_ms)
+    cw.field_str("itemsJson", items_json)
+    cw.end_object()
+    let payload_b = host_str_bytes(cw.finish())
+    match try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write_atomic(cache_file, payload_b.view_of())?
+        ()
+    } {
+        .Ok(()) | .Err(_) => (),
+    }
+    .Some((items, .None))
+}
+
 priv fn lib_dom_skill_handle_market(
     db: SqliteDb,
+    data_dir: str,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let q = host_ascii_lower((acp_json_opt_str(doc, "query") ?? "").trim().clone())
     let rows = match try lib_dom_skill_list_rows(db) {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let items = lib_dom_skill_market_catalog()
+    let natives = lib_dom_skill_discover_native(db, data_dir)
     let featured = q.is_empty()
+    let items: Vec<LibDomSkillMarketItem> = []
+    let market_err: Option<str> = .None
+    match lib_skill_market_fetch_live(db, data_dir, q, now_ms) {
+        .Some((live_items, err_opt)) => {
+            market_err = err_opt
+            if !live_items.is_empty() {
+                items = live_items
+            } else {
+                let bundled = lib_dom_skill_market_catalog()
+                for i in 0..bundled.len() {
+                    let it = bundled[i]
+                    let full_id = "${it.source}/${it.skill_id}"
+                    if q.is_empty() || lib_dom_contains_str(host_ascii_lower(full_id), q) {
+                        items.push(LibDomSkillMarketItem {
+                            source: it.source.clone(),
+                            skill_id: it.skill_id.clone(),
+                            installs: it.installs,
+                        })
+                    }
+                }
+            }
+        },
+        .None => {
+            let bundled = lib_dom_skill_market_catalog()
+            for i in 0..bundled.len() {
+                let it = bundled[i]
+                let full_id = "${it.source}/${it.skill_id}"
+                if q.is_empty() || lib_dom_contains_str(host_ascii_lower(full_id), q) {
+                    items.push(LibDomSkillMarketItem {
+                        source: it.source.clone(),
+                        skill_id: it.skill_id.clone(),
+                        installs: it.installs,
+                    })
+                }
+            }
+        },
+    }
     let w = std.json.Writer.with_capacity(1024)
     w.begin_object()
     w.key("skills")
@@ -1242,10 +1470,6 @@ priv fn lib_dom_skill_handle_market(
     for i in 0..items.len() {
         let it = items[i]
         let full_id = "${it.source}/${it.skill_id}"
-        if !q.is_empty() {
-            let hay = host_ascii_lower(full_id)
-            if !lib_dom_contains_str(hay, q) { continue }
-        }
         let have_name: Option<str> = for r in 0..rows.len() {
             let row = rows[r]
             if row.name == it.skill_id {
@@ -1258,20 +1482,22 @@ priv fn lib_dom_skill_handle_market(
                 break .Some(row.name.clone())
             }
         } else { .None }
+        if have_name.is_none() {
+            have_name = for n in natives {
+                if n.name == it.skill_id { break .Some(n.name.clone()) }
+            } else { .None }
+        }
         w.begin_object()
         w.field_str("id", full_id)
         w.field_str("name", it.skill_id)
         w.field_str("by", it.source)
         w.field_i64("installs", it.installs)
-        match have_name {
-            .Some(h) => w.field_str("have", h),
-            .None => w.field_null("have"),
-        }
+        host_json_write_opt_str(mut w, "have", have_name)
         w.field_bool("featured", featured)
         w.end_object()
     }
     w.end_array()
-    w.field_null("error")
+    host_json_write_opt_str(mut w, "error", market_err)
     w.end_object()
     .Ok { result_json: w.finish(), events: [] }
 }

@@ -1,0 +1,1762 @@
+namespace yuki_server
+
+// ============================================================================
+// M-108: Multi-Runtime Native MCP & Skills Discovery (`native:*`) and
+//        Real Disk Skill Placement / Retraction / Conflict Resolution
+//        (PM 086 / PM 103 / PM 217 + `skill_applied` + `.git/info/exclude`)
+//        (`library_skills_place.blood`).
+// ============================================================================
+
+// ============================================================================
+// PART 1: Effective Home & Multi-Runtime Target Tables (14 MCP / 15 Skills)
+// ============================================================================
+
+priv fn lib_dom_env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t = v.trim().clone()
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+}
+
+/// Resolves the effective user home directory for multi-runtime native discovery & placement.
+/// - Checks DB `setting('library.home')` first (per-DB isolated test / host override)
+/// - Checks `YUKI_LIBRARY_HOME` env var second
+/// - When `BLOOD_OFFLINE=1` with neither override set, returns `.None` so offline unit tests
+///   NEVER read or mutate the live developer's `~/.claude`, `~/.codex`, or `~/.agents`!
+/// - Otherwise returns `$HOME` (production!).
+pub fn lib_dom_effective_home(db: SqliteDb) -> Option<str> needs { SqliteFfi, std.sys.Env } {
+    if (try host_db_get_setting(db, "library.home")) is .Ok(.Some(h)) {
+        let t = h.value.trim().clone()
+        if !t.is_empty() { return .Some(t) }
+    }
+    if lib_dom_env_nonempty("YUKI_LIBRARY_HOME") is .Some(h) {
+        return .Some(h)
+    }
+    if lib_http_is_offline_env() {
+        return .None
+    }
+    lib_dom_env_nonempty("HOME")
+}
+
+pub struct LibDomSkillRootSpec {
+    pub runtime: str
+    pub directory: str
+    pub reads_shared: bool
+    pub requires_copy: bool
+}
+
+priv fn lib_dom_xdg_config(home: str) -> str needs { std.sys.Env } {
+    lib_dom_env_nonempty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+}
+
+/// All 15 supported runtime skill roots matching `NATIVE_SKILL_SPECS` in `@yuki/runtimes`.
+pub fn lib_dom_all_skill_roots(home: str) -> Vec<LibDomSkillRootSpec> needs { std.sys.Env } {
+    let xdg = lib_dom_xdg_config(home)
+    let claude_d = lib_dom_env_nonempty("CLAUDE_CONFIG_DIR") ?? std.path.join(home, ".claude")
+    let codex_d = lib_dom_env_nonempty("CODEX_HOME") ?? std.path.join(home, ".codex")
+    let pi_d = lib_dom_env_nonempty("OAR_PI_AGENT_DIR")
+        ?? (lib_dom_env_nonempty("PI_CODING_AGENT_DIR") ?? std.path.join(home, ".pi/agent"))
+    let opencode_d = lib_dom_env_nonempty("OPENCODE_CONFIG_DIR") ?? std.path.join(xdg, "opencode")
+    let grok_d = lib_dom_env_nonempty("GROK_HOME") ?? std.path.join(home, ".grok")
+    let qwen_d = lib_dom_env_nonempty("QWEN_HOME") ?? std.path.join(home, ".qwen")
+    let vibe_d = lib_dom_env_nonempty("VIBE_HOME") ?? std.path.join(home, ".vibe")
+    let codebuddy_d = lib_dom_env_nonempty("CODEBUDDY_CONFIG_DIR") ?? std.path.join(home, ".codebuddy")
+    let devin_d = std.path.join(xdg, "devin")
+    let dsh_d = lib_dom_env_nonempty("DSH_HOME") ?? std.path.join(home, ".dsh")
+    let kimi_d = lib_dom_env_nonempty("KIMI_CODE_HOME") ?? std.path.join(home, ".kimi-code")
+
+    [
+        LibDomSkillRootSpec { runtime: "claude", directory: std.path.join(claude_d, "skills"), reads_shared: false, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "codex", directory: std.path.join(codex_d, "skills"), reads_shared: true, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "pi", directory: std.path.join(pi_d, "skills"), reads_shared: true, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "opencode", directory: std.path.join(opencode_d, "skills"), reads_shared: true, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "antigravity", directory: std.path.join(home, ".gemini/config/skills"), reads_shared: false, requires_copy: true },
+        LibDomSkillRootSpec { runtime: "grok", directory: std.path.join(grok_d, "skills"), reads_shared: true, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "qwen", directory: std.path.join(qwen_d, "skills"), reads_shared: false, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "cursor", directory: std.path.join(home, ".cursor/skills"), reads_shared: false, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "vibe", directory: std.path.join(vibe_d, "skills"), reads_shared: true, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "codebuddy", directory: std.path.join(codebuddy_d, "skills"), reads_shared: false, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "devin", directory: std.path.join(devin_d, "skills"), reads_shared: true, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "dsh", directory: std.path.join(dsh_d, "skills"), reads_shared: true, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "factory", directory: std.path.join(home, ".factory/skills"), reads_shared: true, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "kimi", directory: std.path.join(kimi_d, "skills"), reads_shared: true, requires_copy: false },
+        LibDomSkillRootSpec { runtime: "qoder", directory: std.path.join(home, ".qoder/skills"), reads_shared: false, requires_copy: false },
+    ]
+}
+
+/// All 14 supported runtime MCP config targets matching `NATIVE_MCP_SPECS` in `@yuki/runtimes`.
+/// When `home_opt` is `.None` (offline test isolation), returns ONLY explicitly env-overridden paths.
+pub fn lib_dom_all_mcp_targets(home_opt: Option<str>) -> Vec<LibMcpRuntimeTarget> needs { std.sys.Env } {
+    let out: Vec<LibMcpRuntimeTarget> = []
+    match home_opt {
+        .Some(home) => {
+            let xdg = lib_dom_xdg_config(home)
+            let claude_root = lib_dom_env_nonempty("CLAUDE_CONFIG_DIR") ?? home.clone()
+            let codex_d = lib_dom_env_nonempty("CODEX_HOME") ?? std.path.join(home, ".codex")
+            let pi_d = lib_dom_env_nonempty("OAR_PI_AGENT_DIR")
+                ?? (lib_dom_env_nonempty("PI_CODING_AGENT_DIR") ?? std.path.join(home, ".pi/agent"))
+            let opencode_d = lib_dom_env_nonempty("OPENCODE_CONFIG_DIR") ?? std.path.join(xdg, "opencode")
+            let grok_d = lib_dom_env_nonempty("GROK_HOME") ?? std.path.join(home, ".grok")
+            let qwen_d = lib_dom_env_nonempty("QWEN_HOME") ?? std.path.join(home, ".qwen")
+            let vibe_d = lib_dom_env_nonempty("VIBE_HOME") ?? std.path.join(home, ".vibe")
+            let codebuddy_d = lib_dom_env_nonempty("CODEBUDDY_CONFIG_DIR") ?? std.path.join(home, ".codebuddy")
+            let devin_d = std.path.join(xdg, "devin")
+            let kimi_d = lib_dom_env_nonempty("KIMI_CODE_HOME") ?? std.path.join(home, ".kimi-code")
+
+            out.push(LibMcpRuntimeTarget { runtime: "claude", file_path: std.path.join(claude_root, ".claude.json"), format: "json", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "codex", file_path: std.path.join(codex_d, "config.toml"), format: "toml", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "cursor", file_path: std.path.join(home, ".cursor/mcp.json"), format: "json", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "pi", file_path: std.path.join(pi_d, "mcp.json"), format: "json", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "opencode", file_path: std.path.join(opencode_d, "opencode.json"), format: "json", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "opencode", file_path: std.path.join(opencode_d, "opencode.jsonc"), format: "jsonc", writable: false })
+            out.push(LibMcpRuntimeTarget { runtime: "antigravity", file_path: std.path.join(home, ".gemini/config/mcp_config.json"), format: "json", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "antigravity", file_path: std.path.join(home, ".gemini/settings.json"), format: "json", writable: false })
+            out.push(LibMcpRuntimeTarget { runtime: "grok", file_path: std.path.join(grok_d, "config.toml"), format: "toml", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "qwen", file_path: std.path.join(qwen_d, "settings.json"), format: "json", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "vibe", file_path: std.path.join(vibe_d, "config.toml"), format: "toml", writable: false })
+            out.push(LibMcpRuntimeTarget { runtime: "codebuddy", file_path: std.path.join(codebuddy_d, ".mcp.json"), format: "json", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "devin", file_path: std.path.join(devin_d, "mcp_config.json"), format: "json", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "factory", file_path: std.path.join(home, ".factory/mcp.json"), format: "json", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "kimi", file_path: std.path.join(kimi_d, "mcp.json"), format: "json", writable: true })
+            out.push(LibMcpRuntimeTarget { runtime: "qoder", file_path: std.path.join(home, ".qoder/settings.json"), format: "json", writable: true })
+        },
+        .None => {
+            if lib_dom_env_nonempty("CLAUDE_CONFIG_DIR") is .Some(d) {
+                out.push(LibMcpRuntimeTarget { runtime: "claude", file_path: std.path.join(d, ".claude.json"), format: "json", writable: true })
+            }
+            if lib_dom_env_nonempty("CODEX_HOME") is .Some(d) {
+                out.push(LibMcpRuntimeTarget { runtime: "codex", file_path: std.path.join(d, "config.toml"), format: "toml", writable: true })
+            }
+            if lib_dom_env_nonempty("OPENCODE_CONFIG_DIR") is .Some(d) {
+                out.push(LibMcpRuntimeTarget { runtime: "opencode", file_path: std.path.join(d, "opencode.json"), format: "json", writable: true })
+            }
+            if lib_dom_env_nonempty("GROK_HOME") is .Some(d) {
+                out.push(LibMcpRuntimeTarget { runtime: "grok", file_path: std.path.join(d, "config.toml"), format: "toml", writable: true })
+            }
+            if lib_dom_env_nonempty("QWEN_HOME") is .Some(d) {
+                out.push(LibMcpRuntimeTarget { runtime: "qwen", file_path: std.path.join(d, "settings.json"), format: "json", writable: true })
+            }
+            if lib_dom_env_nonempty("VIBE_HOME") is .Some(d) {
+                out.push(LibMcpRuntimeTarget { runtime: "vibe", file_path: std.path.join(d, "config.toml"), format: "toml", writable: false })
+            }
+            if lib_dom_env_nonempty("CODEBUDDY_CONFIG_DIR") is .Some(d) {
+                out.push(LibMcpRuntimeTarget { runtime: "codebuddy", file_path: std.path.join(d, ".mcp.json"), format: "json", writable: true })
+            }
+            if lib_dom_env_nonempty("KIMI_CODE_HOME") is .Some(d) {
+                out.push(LibMcpRuntimeTarget { runtime: "kimi", file_path: std.path.join(d, "mcp.json"), format: "json", writable: true })
+            }
+        },
+    }
+    out
+}
+
+// ============================================================================
+// PART 2: Multi-Runtime Native MCP Discovery (`native:*`) & Promotion
+// ============================================================================
+
+pub struct LibDomMcpNativeScan {
+    pub clusters: Vec<LibMcpCluster>
+    pub unread: Vec<(str, str)>
+}
+
+priv fn lib_dom_mcp_all_applied_keys(db: SqliteDb) -> Vec<str> needs { SqliteFfi } {
+    let out: Vec<str> = []
+    let stmt = match try db.prepare("SELECT runtime, server_name, file_path FROM mcp_applied;") {
+        .Ok(s) => s,
+        .Err(_) => return out,
+    }
+    defer stmt.finalize_quiet()
+    while (try stmt.step()) is .Ok(.Row) {
+        let rt = match try stmt.column_text(0) { .Ok(v) => v, .Err(_) => "" }
+        let nm = match try stmt.column_text(1) { .Ok(v) => v, .Err(_) => "" }
+        let fp = match try stmt.column_text(2) { .Ok(v) => v, .Err(_) => "" }
+        if !fp.is_empty() {
+            out.push("$rt\u{0000}$nm\u{0000}$fp")
+        }
+    }
+    out
+}
+
+/// Scans all native MCP config files, excluding entries Yuki itself applied (`mcp_applied`).
+pub fn lib_dom_mcp_scan_native(db: SqliteDb) -> LibDomMcpNativeScan needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let home_opt = lib_dom_effective_home(db)
+    let targets = lib_dom_all_mcp_targets(home_opt)
+    let applied_keys = lib_dom_mcp_all_applied_keys(db)
+    let all_entries: Vec<LibMcpDiscoveredEntry> = []
+    let unread: Vec<(str, str)> = []
+    for t in targets {
+        let disc = lib_mcp_discover_file(t.runtime, t.file_path, t.format)
+        if disc.unread {
+            unread.push((t.runtime.clone(), t.file_path.clone()))
+        }
+        for e in disc.entries {
+            let key = "${e.runtime}\u{0000}${e.name}\u{0000}${e.file_path}"
+            if !host_vec_contains_str(applied_keys, key) {
+                all_entries.push(lib_mcp_clone_entry(e))
+            }
+        }
+    }
+    LibDomMcpNativeScan {
+        clusters: lib_mcp_cluster_found(all_entries),
+        unread,
+    }
+}
+
+pub fn lib_dom_mcp_cluster_key(cluster: LibMcpCluster) -> str {
+    let d = cluster.primary.def
+    let tr = lib_mcp_transport_to_str(d.transport)
+    let cmd = d.command ?? ""
+    let url = d.url ?? ""
+    let payload = "${cluster.name}\u{0000}$tr\u{0000}$cmd\u{0000}$url\u{0000}${host_json_encode_str_array(d.args)}"
+    host_str_slice(host_sha256_str(payload), 0u64, 16u64)
+}
+
+priv fn lib_dom_mcp_encode_native_origin(rt: str, file_path: str, name: str) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("runtime", rt)
+    w.field_str("file", file_path)
+    w.field_str("name", name)
+    w.end_object()
+    w.finish()
+}
+
+priv fn lib_dom_mcp_encode_runtime_diff(entry: LibMcpDiscoveredEntry) -> str {
+    let is_stdio = entry.def.transport == .Stdio
+    let env_names: Vec<str> = []
+    if is_stdio {
+        for kv in entry.def.env { env_names.push(kv.key.clone()) }
+    }
+    let header_names: Vec<str> = []
+    if !is_stdio {
+        for kv in entry.def.headers { header_names.push(kv.key.clone()) }
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("runtime", entry.runtime)
+    w.field_str("file", entry.file_path)
+    w.field_str("name", entry.name)
+    w.field_str("transport", lib_mcp_transport_to_str(entry.def.transport))
+    if is_stdio {
+        host_json_write_opt_str(mut w, "command", entry.def.command)
+        host_json_write_str_array(mut w, "args", entry.def.args)
+        w.field_null("url")
+    } else {
+        w.field_null("command")
+        host_json_write_str_array(mut w, "args", [])
+        host_json_write_opt_str(mut w, "url", entry.def.url)
+    }
+    host_json_write_str_array(mut w, "envNames", env_names)
+    host_json_write_str_array(mut w, "headerNames", header_names)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a purely native MCP cluster as a view-safe `McpServerView` (`id: "native:<key>"`,
+/// `origin: "native"`, zero env/header secret values exposed!).
+pub fn lib_dom_mcp_encode_native_cluster_view(cluster: LibMcpCluster) -> str {
+    let key = lib_dom_mcp_cluster_key(cluster)
+    let def = cluster.primary.def
+    let is_stdio = def.transport == .Stdio
+    let env_names: Vec<str> = []
+    if is_stdio {
+        for kv in def.env { env_names.push(kv.key.clone()) }
+    }
+    let header_names: Vec<str> = []
+    if !is_stdio {
+        for kv in def.headers { header_names.push(kv.key.clone()) }
+    }
+    let agents: Vec<str> = []
+    for rt in cluster.from_runtimes {
+        agents.push("runtime:$rt")
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>("$LIB_DOM_NATIVE_PREFIX$key"))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(cluster.name))
+    out.push_str(",\"enabled\":true,\"direct\":false,\"transport\":")
+    out.push_str(std.json.encode<str>(lib_mcp_transport_to_str(def.transport)))
+    out.push_str(",\"command\":")
+    if is_stdio {
+        match def.command {
+            .Some(c) => out.push_str(std.json.encode<str>(c)),
+            .None => out.push_str("null"),
+        }
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"args\":")
+    out.push_str(if is_stdio { host_json_encode_str_array(def.args) } else { "[]" })
+    out.push_str(",\"hasEnv\":")
+    out.push_str(if is_stdio && !env_names.is_empty() { "true" } else { "false" })
+    out.push_str(",\"envNames\":")
+    out.push_str(host_json_encode_str_array(env_names))
+    out.push_str(",\"url\":")
+    if !is_stdio {
+        match def.url {
+            .Some(u) => out.push_str(std.json.encode<str>(u)),
+            .None => out.push_str("null"),
+        }
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"headerNames\":")
+    out.push_str(host_json_encode_str_array(header_names))
+    out.push_str(",\"agents\":")
+    out.push_str(host_json_encode_str_array(agents))
+    out.push_str(",\"disabledTools\":[],\"auth\":\"none\",\"about\":null,\"health\":null,\"checking\":false,\"running\":false,\"retryAt\":null,\"signIn\":null,\"updatedAt\":0,\"origin\":\"native\",\"nativeRuntimes\":[")
+    for i in 0..cluster.from_runtimes.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(lib_dom_mcp_encode_native_origin(cluster.from_runtimes[i], cluster.primary.file_path, cluster.primary.name))
+    }
+    out.push_str("],\"diffRuntimes\":[")
+    for i in 0..cluster.others.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(lib_dom_mcp_encode_runtime_diff(cluster.others[i]))
+    }
+    out.push_str("],\"syncedRuntimes\":[]}")
+    out.into_str_lossy()
+}
+
+/// Projects the full `mcp` state target (`list` = catalog enriched + unmatched `native:*`, `unread`).
+pub fn lib_dom_mcp_project_full_state(
+    db: SqliteDb,
+) -> (str, str) needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
+    let rows = lib_dom_mcp_list_rows(db)?
+    let scan = lib_dom_mcp_scan_native(db)
+    let srv_recs: Vec<LibMcpServerRec> = []
+    for r in rows {
+        srv_recs.push(LibMcpServerRec {
+            machine_id: "primary",
+            server_id: r.id.clone(),
+            name: r.name.clone(),
+            enabled: r.enabled,
+            def: lib_dom_mcp_build_def(r.transport, r.command, r.args, r.env, r.url, r.headers),
+            targets: r.agents.clone(),
+            disabled_tools: r.disabled_tools.clone(),
+        })
+    }
+    let (matches, unmatched) = lib_mcp_match_catalog(srv_recs, scan.clusters)
+    let list_buf = std.bytes.Bytes.with_capacity(128 + (rows.len() + unmatched.len()) * 384)
+    list_buf.push_byte('[')
+    let emitted: u64 = 0
+    for i in 0..rows.len() {
+        if emitted > 0 { list_buf.push_byte(',') }
+        let native_rts = if i < matches.len() { matches[i].native_runtimes } else { [] }
+        let base_json = lib_dom_mcp_encode_view_plain(db, rows[i], .None)?
+        // Enrich with nativeRuntimes when discovered on disk
+        if !native_rts.is_empty() && base_json.ends_with("}") {
+            let nbuf = std.bytes.Bytes.with_capacity(128)
+            nbuf.push_str("[")
+            for ni in 0..native_rts.len() {
+                if ni > 0 { nbuf.push_byte(',') }
+                nbuf.push_str(lib_dom_mcp_encode_native_origin(native_rts[ni], "", rows[i].name))
+            }
+            nbuf.push_byte(']')
+            // Replace `"nativeRuntimes":[]` with discovered native origins
+            let needle = "\"nativeRuntimes\":[]"
+            let replaced = lib_dom_replace_first(base_json, needle, "\"nativeRuntimes\":${nbuf.into_str_lossy()}")
+            list_buf.push_str(replaced)
+        } else {
+            list_buf.push_str(base_json)
+        }
+        emitted += 1
+    }
+    for u in unmatched {
+        if emitted > 0 { list_buf.push_byte(',') }
+        list_buf.push_str(lib_dom_mcp_encode_native_cluster_view(u))
+        emitted += 1
+    }
+    list_buf.push_byte(']')
+
+    let unread_w = std.json.Writer.with_capacity(64 + scan.unread.len() * 64)
+    unread_w.begin_array()
+    for i in 0..scan.unread.len() {
+        let (rt, fp) = scan.unread[i]
+        unread_w.begin_object()
+        unread_w.field_str("runtime", rt)
+        unread_w.field_str("file", fp)
+        unread_w.end_object()
+    }
+    unread_w.end_array()
+    (list_buf.into_str_lossy(), unread_w.finish())
+}
+
+priv fn lib_dom_replace_first(haystack: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() || needle.len() > haystack.len() { return haystack.clone() }
+    let lim = haystack.len() - needle.len() + 1
+    for i in 0..lim {
+        let ok = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok {
+            let out = std.bytes.Bytes.with_capacity(haystack.len() + replacement.len())
+            out.push_str(host_str_slice(haystack, 0u64, i))
+            out.push_str(replacement)
+            out.push_str(host_str_slice(haystack, i + needle.len(), haystack.len()))
+            return out.into_str_lossy()
+        }
+    }
+    haystack.clone()
+}
+
+/// Promotes a native-only MCP server (`native:<key>`) into `mcp_server` so it can be shared
+/// to additional runtimes without overwriting the original native file.
+pub fn lib_dom_mcp_promote_native(
+    db: SqliteDb,
+    native_key: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let scan = lib_dom_mcp_scan_native(db)
+    let found_idx: Option<u64> = .None
+    for i in 0..scan.clusters.len() {
+        if lib_dom_mcp_cluster_key(scan.clusters[i]) == native_key {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(cidx) = found_idx else {
+        return .Err(("no runtime's configuration has that server any more", "not_found"))
+    }
+    let cluster = scan.clusters[cidx]
+    let def = cluster.primary.def
+    let req_name = (acp_json_opt_str(doc, "name") ?? "").trim().clone()
+    let base_name = if req_name.is_empty() { cluster.name.clone() } else { req_name }
+    let name = base_name.clone()
+    let suffix: u64 = 2
+    while (try host_sql_exists_1(db, "SELECT 1 FROM mcp_server WHERE name = ?1 LIMIT 1;", name)) is .Ok(true) {
+        name = "$base_name-$suffix"
+        suffix += 1
+    }
+    let transport = acp_json_opt_str(doc, "transport") ?? lib_mcp_transport_to_str(def.transport)
+    let is_stdio = transport == "stdio"
+    let cmd_opt: Option<str> = if is_stdio {
+        match acp_json_opt_str(doc, "command") {
+            .Some(v) => .Some(v),
+            .None => def.command.clone(),
+        }
+    } else {
+        .None
+    }
+    let url_opt: Option<str> = if !is_stdio {
+        match acp_json_opt_str(doc, "url") {
+            .Some(v) => .Some(v),
+            .None => def.url.clone(),
+        }
+    } else {
+        .None
+    }
+    let args: Vec<str> = match host_json_opt_str_array(doc, "args") {
+        .Ok(.Some(v)) => v,
+        _ => if is_stdio { def.args.clone() } else { [] },
+    }
+    let base_env: Vec<(str, str)> = []
+    for kv in def.env { base_env.push((kv.key.clone(), kv.value.clone())) }
+    let base_hdrs: Vec<(str, str)> = []
+    for kv in def.headers { base_hdrs.push((kv.key.clone(), kv.value.clone())) }
+    let env = match lib_dom_mcp_merge_secret_map(base_env, doc, "env", false) {
+        .Ok(m) => if is_stdio { m } else { [] },
+        .Err(msg) => return .Err((msg, "bad_args")),
+    }
+    let headers = match lib_dom_mcp_merge_secret_map(base_hdrs, doc, "headers", false) {
+        .Ok(m) => if !is_stdio { m } else { [] },
+        .Err(msg) => return .Err((msg, "bad_args")),
+    }
+    let default_agents: Vec<str> = []
+    for rt in cluster.from_runtimes { default_agents.push("runtime:$rt") }
+    let agents = match host_json_opt_str_array(doc, "agents") {
+        .Ok(.Some(v)) => lib_dom_dedup_strs(v),
+        _ => default_agents,
+    }
+    let tok = match try host_relay_random_token(6u64) { .Ok(t) => t, .Err(_) => "$now_ms" }
+    let id = "mcp-$now_ms-$tok"
+    let res: Result<(), ServerError> = try {
+        let ins = db.prepare(
+            "INSERT INTO mcp_server
+             (id, name, enabled, direct, transport, command, args, env, url, headers,
+              agents, disabled_tools, auth_required, auth, about, created_at, updated_at)
+             VALUES (?1, ?2, 1, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '[]', 0, NULL, NULL, ?10, ?10);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, id)?
+        ins.bind_text(2, name)?
+        ins.bind_text(3, transport)?
+        ins.bind_opt_text(4, cmd_opt)?
+        ins.bind_text(5, host_json_encode_str_array(args))?
+        ins.bind_text(6, lib_dom_encode_str_map(env))?
+        ins.bind_opt_text(7, url_opt)?
+        ins.bind_text(8, lib_dom_encode_str_map(headers))?
+        ins.bind_text(9, host_json_encode_str_array(agents))?
+        ins.bind_i64(10, now_ms)?
+        let _ = ins.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(()) => .Ok(id),
+        .Err(err) => .Err((err.format(), "db_error")),
+    }
+}
+
+// ============================================================================
+// PART 3: Real Disk Skill Placement, Retraction, Conflict Resolution & `skill_applied`
+// ============================================================================
+
+pub struct LibDomSkillWanted {
+    pub where_key: str
+    pub scope: str
+    pub runtime: Option<str>
+    pub directory: str
+    pub agents: Vec<str>
+    pub requires_copy: bool
+    pub project_id: Option<str>
+    pub project_dir: Option<str>
+}
+
+pub struct LibDomSkillAppliedRec {
+    pub source_path: str
+    pub skill_name: str
+    pub runtime: str
+    pub target_path: str
+    pub mode: str
+    pub updated_at: i64
+}
+
+priv struct LibDomDiskTarget {
+    skill_id: str
+    skill_name: str
+    runtime_key: str
+    library_dir: str
+    target_path: str
+}
+
+priv fn lib_dom_skill_applied_record(
+    db: SqliteDb,
+    tgt: LibDomDiskTarget,
+    mode: str,
+    now_ms: i64,
+) needs { SqliteFfi } {
+    match try {
+        let s = db.prepare(
+            "INSERT INTO skill_applied (source_path, skill_name, runtime, target_path, mode, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(runtime, target_path) DO UPDATE SET
+               source_path = excluded.source_path,
+               skill_name = excluded.skill_name,
+               mode = excluded.mode,
+               updated_at = excluded.updated_at;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, tgt.library_dir)?
+        s.bind_text(2, tgt.skill_name)?
+        s.bind_text(3, tgt.runtime_key)?
+        s.bind_text(4, tgt.target_path)?
+        s.bind_text(5, mode)?
+        s.bind_i64(6, now_ms)?
+        let _ = s.step()?
+        ()
+    } {
+        .Ok(()) | .Err(_) => (),
+    }
+}
+
+priv fn lib_dom_skill_applied_forget(db: SqliteDb, runtime: str, target_path: str) needs { SqliteFfi } {
+    match try {
+        let s = db.prepare("DELETE FROM skill_applied WHERE runtime = ?1 AND target_path = ?2;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, runtime)?
+        s.bind_text(2, target_path)?
+        let _ = s.step()?
+        ()
+    } {
+        .Ok(()) | .Err(_) => (),
+    }
+}
+
+priv fn lib_dom_skill_applied_list(db: SqliteDb) -> Vec<LibDomSkillAppliedRec> needs { SqliteFfi } {
+    let out: Vec<LibDomSkillAppliedRec> = []
+    let s = match try db.prepare(
+        "SELECT source_path, skill_name, runtime, target_path, mode, updated_at
+         FROM skill_applied ORDER BY runtime ASC, target_path ASC;",
+    ) {
+        .Ok(st) => st,
+        .Err(_) => return out,
+    }
+    defer s.finalize_quiet()
+    while (try s.step()) is .Ok(.Row) {
+        out.push(LibDomSkillAppliedRec {
+            source_path: match try s.column_text(0) { .Ok(v) => v, .Err(_) => "" },
+            skill_name: match try s.column_text(1) { .Ok(v) => v, .Err(_) => "" },
+            runtime: match try s.column_text(2) { .Ok(v) => v, .Err(_) => "" },
+            target_path: match try s.column_text(3) { .Ok(v) => v, .Err(_) => "" },
+            mode: match try s.column_text(4) { .Ok(v) => v, .Err(_) => "link" },
+            updated_at: s.column_i64(5),
+        })
+    }
+    out
+}
+
+priv fn lib_dom_skill_applied_for_source(db: SqliteDb, source_path: str) -> Vec<LibDomSkillAppliedRec> needs { SqliteFfi } {
+    let out: Vec<LibDomSkillAppliedRec> = []
+    let s = match try db.prepare(
+        "SELECT source_path, skill_name, runtime, target_path, mode, updated_at
+         FROM skill_applied WHERE source_path = ?1 ORDER BY runtime ASC, target_path ASC;",
+    ) {
+        .Ok(st) => st,
+        .Err(_) => return out,
+    }
+    defer s.finalize_quiet()
+    if (try s.bind_text(1, source_path)) is .Err(_) { return out }
+    while (try s.step()) is .Ok(.Row) {
+        out.push(LibDomSkillAppliedRec {
+            source_path: match try s.column_text(0) { .Ok(v) => v, .Err(_) => "" },
+            skill_name: match try s.column_text(1) { .Ok(v) => v, .Err(_) => "" },
+            runtime: match try s.column_text(2) { .Ok(v) => v, .Err(_) => "" },
+            target_path: match try s.column_text(3) { .Ok(v) => v, .Err(_) => "" },
+            mode: match try s.column_text(4) { .Ok(v) => v, .Err(_) => "link" },
+            updated_at: s.column_i64(5),
+        })
+    }
+    out
+}
+
+/// Resolves all local directories on the primary machine for `project_id` across
+/// `project_directory` and `project_repo_checkout`.
+pub fn lib_dom_skill_project_local_dirs(db: SqliteDb, project_id: str) -> Vec<str> needs { SqliteFfi } {
+    let out: Vec<str> = []
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(_) => "primary",
+    }
+    if (try db.prepare(
+        "SELECT d.path FROM project_directory pd
+         JOIN directory d ON d.id = pd.directory_id
+         WHERE pd.project_id = ?1 AND (d.machine_id = ?2 OR d.machine_id = 'primary')
+         ORDER BY pd.position ASC;",
+    )) is .Ok(s1) {
+        defer s1.finalize_quiet()
+        if (try s1.bind_text(1, project_id)) is .Ok(()) && (try s1.bind_text(2, primary_id)) is .Ok(()) {
+            while (try s1.step()) is .Ok(.Row) {
+                let raw_p = match try s1.column_text(0) { .Ok(v) => v, .Err(_) => "" }
+                let p = raw_p.trim().clone()
+                if !p.is_empty() && !host_vec_contains_str(out, p) { out.push(p) }
+            }
+        }
+    }
+    if (try db.prepare(
+        "SELECT d.path FROM project_repo_checkout pc
+         JOIN directory d ON d.id = pc.directory_id
+         WHERE pc.project_id = ?1 AND (pc.machine_id = ?2 OR pc.machine_id = 'primary')
+         ORDER BY pc.created_at ASC;",
+    )) is .Ok(s2) {
+        defer s2.finalize_quiet()
+        if (try s2.bind_text(1, project_id)) is .Ok(()) && (try s2.bind_text(2, primary_id)) is .Ok(()) {
+            while (try s2.step()) is .Ok(.Row) {
+                let raw_p = match try s2.column_text(0) { .Ok(v) => v, .Err(_) => "" }
+                let p = raw_p.trim().clone()
+                if !p.is_empty() && !host_vec_contains_str(out, p) { out.push(p) }
+            }
+        }
+    }
+    out
+}
+
+/// Checks whether `<home>/.agents/skills/<skill_name>/SKILL.md` exists on disk.
+pub fn lib_dom_skill_in_shared_dir(home: str, skill_name: str) -> bool needs { std.sys.Fs } {
+    let cand = std.path.join(std.path.join(home, ".agents/skills"), skill_name)
+    let md = std.path.join(cand, "SKILL.md")
+    match try std.sys.Fs.stat(md) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+/// Resolves an agent list (mixing `runtime:<rt>` and agent IDs) into `(runtime, original_keys[])`
+/// for the primary machine.
+priv fn lib_dom_skill_resolve_agent_runtimes(
+    db: SqliteDb,
+    agents: Vec<str>,
+) -> Vec<(str, str)> needs { SqliteFfi } {
+    let out: Vec<(str, str)> = []
+    for a in agents {
+        if a.starts_with("runtime:") && a.len() > 8 {
+            out.push((host_str_slice(a, 8u64, a.len()), a.clone()))
+            continue
+        }
+        if (try db.prepare("SELECT runtime, machine_id FROM agent WHERE id = ?1 LIMIT 1;")) is .Ok(s) {
+            defer s.finalize_quiet()
+            if (try s.bind_text(1, a)) is .Ok(()) && (try s.step()) is .Ok(.Row) {
+                let rt = match try s.column_text(0) { .Ok(v) => v, .Err(_) => "" }
+                let mid: Option<str> = match try s.column_text_opt(1) { .Ok(v) => v, .Err(_) => .None }
+                let is_primary = match mid {
+                    .Some(m) if !m.is_empty() => (try host_sql_is_primary_machine(db, m)) is .Ok(true),
+                    _ => true,
+                }
+                if is_primary && !rt.is_empty() {
+                    out.push((rt, a.clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Plans all wanted user-scope and project-scope disk placements for a catalog skill.
+pub fn lib_dom_skill_wanted_placements(
+    db: SqliteDb,
+    row: LibDomSkillRow,
+    projects: Vec<str>,
+) -> Vec<LibDomSkillWanted> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let wanted: Vec<LibDomSkillWanted> = []
+    if lib_dom_effective_home(db) is .Some(home) {
+        let roots = lib_dom_all_skill_roots(home)
+        let in_shared = lib_dom_skill_in_shared_dir(home, row.name)
+        let rt_pairs = lib_dom_skill_resolve_agent_runtimes(db, row.agents)
+        for root in roots {
+            let grouped: Vec<str> = []
+            for i in 0..rt_pairs.len() {
+                let (rt, key) = rt_pairs[i]
+                if rt == root.runtime && !host_vec_contains_str(grouped, key) {
+                    grouped.push(key.clone())
+                }
+            }
+            if grouped.is_empty() { continue }
+            if in_shared && root.reads_shared { continue }
+            wanted.push(LibDomSkillWanted {
+                where_key: "user:${root.runtime}",
+                scope: "user",
+                runtime: .Some(root.runtime.clone()),
+                directory: std.path.join(root.directory, row.name),
+                agents: grouped,
+                requires_copy: root.requires_copy,
+                project_id: .None,
+                project_dir: .None,
+            })
+        }
+    }
+    for pid in projects {
+        let dirs = lib_dom_skill_project_local_dirs(db, pid)
+        for d in dirs {
+            wanted.push(LibDomSkillWanted {
+                where_key: "project:$pid:.claude/skills",
+                scope: "project",
+                runtime: .Some("claude"),
+                directory: std.path.join(std.path.join(d, ".claude/skills"), row.name),
+                agents: [],
+                requires_copy: false,
+                project_id: .Some(pid.clone()),
+                project_dir: .Some(d.clone()),
+            })
+            wanted.push(LibDomSkillWanted {
+                where_key: "project:$pid:.agents/skills",
+                scope: "project",
+                runtime: .None,
+                directory: std.path.join(std.path.join(d, ".agents/skills"), row.name),
+                agents: [],
+                requires_copy: false,
+                project_id: .Some(pid.clone()),
+                project_dir: .Some(d.clone()),
+            })
+        }
+    }
+    wanted
+}
+
+priv fn lib_dom_skill_backups_dir(data_dir: str) -> str {
+    std.path.join(lib_dom_skills_root(data_dir), ".backups")
+}
+
+/// Checks every ancestor of `target_path` relative to `base_root` (or immediate parent) for symlinks
+/// before placing, moving, or retracting (PM 086 / PM 217).
+priv fn lib_dom_skill_parent_safe(target_path: str, within_opt: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    if within_opt is .Some(wdir) {
+        match try std.sys.Fs.lstat(wdir) {
+            .Ok(st) if st.kind is .Dir => (),
+            .Ok(st) if st.kind is .Symlink => return .Err("symlink_blocked: project directory is a symlink"),
+            _ => return .Err("$wdir is not a folder: the project's folder is gone"),
+        }
+        // Check intermediate components between `wdir` and `target_path`
+        if target_path.starts_with(wdir) && target_path.len() > wdir.len() + 1 {
+            let rel = host_str_slice(target_path, wdir.len() + 1, target_path.len())
+            let cur = wdir.clone()
+            let seg_start: u64 = 0
+            for i in 0..rel.len() {
+                if rel.byte(i) == '/' {
+                    let seg = host_str_slice(rel, seg_start, i)
+                    cur = std.path.join(cur, seg)
+                    match try std.sys.Fs.lstat(cur) {
+                        .Ok(st) if st.kind is .Symlink => return .Err("symlink_blocked: parent directory is a symlink"),
+                        .Ok(st) if !(st.kind is .Dir) => return .Err("parent_not_a_dir"),
+                        _ => (),
+                    }
+                    seg_start = i + 1
+                }
+            }
+        }
+    }
+    if (try std.path.parent(target_path)) is .Ok(parent) && !parent.is_empty() {
+        match try std.sys.Fs.lstat(parent) {
+            .Ok(st) if st.kind is .Symlink => return .Err("symlink_blocked: parent directory is a symlink"),
+            .Ok(st) if !(st.kind is .Dir) => return .Err("parent_not_a_dir"),
+            _ => (),
+        }
+    }
+    .Ok(())
+}
+
+priv fn lib_dom_safe_backup_seg(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '/' || c == '\\' || c == ':' || c <= 0x20u8 || c == 0x7Fu8 {
+            out.push_byte('-')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Safely places `tgt.library_dir` at `tgt.target_path` (symlink-first or marked copy for `requires_copy` / fallback),
+/// enforcing PM 086 / PM 103 / PM 217 and updating `skill_applied`.
+priv fn lib_dom_skill_ensure_placed_disk(
+    db: SqliteDb,
+    data_dir: str,
+    tgt: LibDomDiskTarget,
+    requires_copy: bool,
+    rewrite: bool,
+    within_opt: Option<str>,
+    now_ms: i64,
+) -> LibSkillStanding needs { SqliteFfi, std.sys.Fs } {
+    if lib_dom_skill_parent_safe(tgt.target_path, within_opt) is .Err(msg) {
+        return .Error { detail: msg }
+    }
+    let lib_ok = match try std.sys.Fs.lstat(tgt.library_dir) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+    if !lib_ok {
+        return .Error { detail: "the library's folder of the skill is gone" }
+    }
+    let standing = lib_skill_standing_at(tgt.skill_id, tgt.library_dir, tgt.target_path)
+    match standing {
+        .Linked => {
+            if !requires_copy {
+                lib_dom_skill_applied_record(db, tgt, "link", now_ms)
+                return .Linked
+            }
+            // Runtime requires copy, replace our own symlink safely
+            if (try std.sys.Fs.remove(tgt.target_path)) is .Err(err) {
+                return .Error { detail: err.kind.message() }
+            }
+        },
+        .Copied => {
+            if !rewrite {
+                lib_dom_skill_applied_record(db, tgt, "copy", now_ms)
+                return .Copied
+            }
+            // PM 103: backup own copy before rewriting!
+            let bdir = lib_dom_skill_backups_dir(data_dir)
+            let bdest = std.path.join(bdir, "${lib_dom_safe_backup_seg(tgt.runtime_key)}-${lib_dom_safe_backup_seg(tgt.skill_name)}-$now_ms")
+            let bk_err: Option<str> = try {
+                std.sys.Fs.make_dir_all(bdir)?
+                std.sys.Fs.rename(tgt.target_path, bdest)?
+                .None
+            } catch {
+                err => .Some(err.kind.message()),
+            }
+            if bk_err is .Some(m) {
+                return .Error { detail: m }
+            }
+        },
+        .Absent => (),
+        other => return other,
+    }
+
+    let parent = match try std.path.parent(tgt.target_path) {
+        .Ok(p) => p,
+        .Err(_) => return .Error { detail: "target_path lacks parent" },
+    }
+    if (try std.sys.Fs.make_dir_all(parent)) is .Err(err) {
+        return .Error { detail: err.kind.message() }
+    }
+    if lib_dom_skill_parent_safe(tgt.target_path, within_opt) is .Err(msg) {
+        return .Error { detail: msg }
+    }
+
+    if !requires_copy {
+        let link_code = try {
+            std.sys.Fs.symlink(tgt.library_dir, tgt.target_path)?
+            0u8
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => 1u8,
+            std.sys.IoError { .. } => 2u8,
+        }
+        if link_code == 0u8 {
+            lib_dom_skill_applied_record(db, tgt, "link", now_ms)
+            return .Linked
+        }
+        if link_code == 1u8 {
+            return lib_skill_standing_at(tgt.skill_id, tgt.library_dir, tgt.target_path)
+        }
+    }
+
+    // Staged marked copy (PM 103)
+    let stage = match try std.r#test.TempDir.new_in(parent, ".yuki-skill-copy-") {
+        .Ok(s) => s,
+        .Err(err) => return .Error { detail: err.kind.message() },
+    }
+    defer stage.close_quiet()
+    let stage_copy = std.path.join(stage.path(), "copy")
+    if (try std.sys.Fs.create_dir_mode(stage_copy, HOST_DIR_MODE)) is .Err(err) {
+        return .Error { detail: err.kind.message() }
+    }
+    if (try lib_dom_skill_copy_no_symlinks(tgt.library_dir, stage_copy)) is .Err(err) {
+        return .Error { detail: err.format() }
+    }
+    let marker_b = host_str_bytes("{\"id\":${std.json.encode<str>(tgt.skill_id)}}\n")
+    if (try std.sys.Fs.write_atomic(std.path.join(stage_copy, LIB_SKILL_MARKER), marker_b.view_of())) is .Err(err) {
+        return .Error { detail: err.kind.message() }
+    }
+    let pre = lib_skill_standing_at(tgt.skill_id, tgt.library_dir, tgt.target_path)
+    if !(pre is .Absent) {
+        return pre
+    }
+    if (try std.sys.Fs.rename(stage_copy, tgt.target_path)) is .Err(err) {
+        let cur = lib_skill_standing_at(tgt.skill_id, tgt.library_dir, tgt.target_path)
+        return if cur is .Absent { .Error { detail: err.kind.message() } } else { cur }
+    }
+    lib_dom_skill_applied_record(db, tgt, "copy", now_ms)
+    .Copied
+}
+
+/// Ownership-verified retraction of a single placement (never touches user files/folders/links!).
+priv fn lib_dom_skill_retract_one_disk(
+    db: SqliteDb,
+    data_dir: str,
+    tgt: LibDomDiskTarget,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Fs } {
+    if lib_dom_skill_parent_safe(tgt.target_path, .None) is .Err(_) {
+        return
+    }
+    let standing = lib_skill_standing_at(tgt.skill_id, tgt.library_dir, tgt.target_path)
+    match standing {
+        .Linked => {
+            if (try std.sys.Fs.remove(tgt.target_path)) is .Ok(()) {
+                lib_dom_skill_applied_forget(db, tgt.runtime_key, tgt.target_path)
+            }
+        },
+        .Copied => {
+            let bdir = lib_dom_skill_backups_dir(data_dir)
+            let bdest = std.path.join(bdir, "${lib_dom_safe_backup_seg(tgt.runtime_key)}-${lib_dom_safe_backup_seg(tgt.skill_name)}-retract-$now_ms")
+            let ok = try {
+                std.sys.Fs.make_dir_all(bdir)?
+                std.sys.Fs.rename(tgt.target_path, bdest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok {
+                lib_dom_skill_applied_forget(db, tgt.runtime_key, tgt.target_path)
+            }
+        },
+        .Absent => {
+            lib_dom_skill_applied_forget(db, tgt.runtime_key, tgt.target_path)
+        },
+        _ => (),
+    }
+}
+
+/// Updates `.git/info/exclude` for a project's local directories with all currently Yuki-owned skill folders.
+pub fn lib_dom_skill_sync_project_excludes(
+    db: SqliteDb,
+    data_dir: str,
+    project_id: str,
+) needs { SqliteFfi, std.sys.Fs } {
+    let dirs = lib_dom_skill_project_local_dirs(db, project_id)
+    if dirs.is_empty() { return }
+    let skill_ids: Vec<str> = []
+    if (try db.prepare("SELECT skill_id FROM project_skill WHERE project_id = ?1;")) is .Ok(s) {
+        defer s.finalize_quiet()
+        if (try s.bind_text(1, project_id)) is .Ok(()) {
+            while (try s.step()) is .Ok(.Row) {
+                if (try s.column_text(0)) is .Ok(sid) { skill_ids.push(sid) }
+            }
+        }
+    }
+    for dir in dirs {
+        // Only write `.git/info/exclude` if `<dir>/.git` is a directory.
+        let is_git = match try std.sys.Fs.lstat(std.path.join(dir, ".git")) {
+            .Ok(st) => st.kind is .Dir,
+            .Err(_) => false,
+        }
+        if !is_git { continue }
+        let entries: Vec<str> = []
+        for sid in skill_ids {
+            if (try lib_dom_skill_get_row(db, sid)) is .Ok(.Some(row)) {
+                let folder = lib_dom_skill_folder(data_dir, sid)
+                for pdir in [".claude/skills", ".agents/skills"] {
+                    let target = std.path.join(std.path.join(dir, pdir), row.name)
+                    let st = lib_skill_standing_at(sid, folder, target)
+                    if st is .Linked || st is .Copied {
+                        entries.push("$pdir/${row.name}")
+                    }
+                }
+            }
+        }
+        match try lib_skill_sync_project_exclude(dir, entries) {
+            .Ok(()) | .Err(_) => (),
+        }
+    }
+}
+
+/// Reconciles disk placements for catalog skill `row`:
+/// - Retracts `old_name_opt` if renamed
+/// - Materializes all wanted user & project placements
+/// - Retracts any previously placed user/project links no longer wanted
+/// - Updates `.git/info/exclude` for affected projects
+pub fn lib_dom_skill_reconcile(
+    db: SqliteDb,
+    data_dir: str,
+    row: LibDomSkillRow,
+    old_name_opt: Option<str>,
+    rewrite: bool,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let folder = lib_dom_skill_folder(data_dir, row.id)
+    let projects: Vec<str> = match try lib_dom_skill_projects_for(db, row.id) { .Ok(v) => v, .Err(_) => [] }
+    let wanted = lib_dom_skill_wanted_placements(db, row, projects)
+
+    // 1. If renamed, retract old_name everywhere first.
+    if old_name_opt is .Some(old_name) && old_name != row.name {
+        lib_dom_skill_retract_all(db, data_dir, row.id, old_name, now_ms)
+    }
+
+    // 2. Materialize all wanted placements.
+    let wanted_targets: Vec<str> = []
+    let touched_projects: Vec<str> = []
+    for w in wanted {
+        wanted_targets.push(w.directory.clone())
+        let rt_key = match w.runtime {
+            .Some(rt) => if w.scope == "user" { rt.clone() } else { w.where_key.clone() },
+            .None => w.where_key.clone(),
+        }
+        let _ = lib_dom_skill_ensure_placed_disk(
+            db,
+            data_dir,
+            LibDomDiskTarget {
+                skill_id: row.id.clone(),
+                skill_name: row.name.clone(),
+                runtime_key: rt_key,
+                library_dir: folder.clone(),
+                target_path: w.directory.clone(),
+            },
+            w.requires_copy,
+            rewrite,
+            w.project_dir,
+            now_ms,
+        )
+        if w.project_id is .Some(pid) && !host_vec_contains_str(touched_projects, pid) {
+            touched_projects.push(pid.clone())
+        }
+    }
+
+    // 3. Retract any `skill_applied` records for this skill folder that are no longer wanted.
+    let applied = lib_dom_skill_applied_for_source(db, folder)
+    for rec in applied {
+        if !host_vec_contains_str(wanted_targets, rec.target_path) {
+            lib_dom_skill_retract_one_disk(
+                db,
+                data_dir,
+                LibDomDiskTarget {
+                    skill_id: row.id.clone(),
+                    skill_name: rec.skill_name.clone(),
+                    runtime_key: rec.runtime.clone(),
+                    library_dir: folder.clone(),
+                    target_path: rec.target_path.clone(),
+                },
+                now_ms,
+            )
+        }
+    }
+
+    // 4. Also scan runtime roots for any unmarked/legacy Yuki links under `row.name` no longer wanted.
+    if lib_dom_effective_home(db) is .Some(home) {
+        let roots = lib_dom_all_skill_roots(home)
+        for root in roots {
+            let target = std.path.join(root.directory, row.name)
+            if !host_vec_contains_str(wanted_targets, target) {
+                lib_dom_skill_retract_one_disk(
+                    db,
+                    data_dir,
+                    LibDomDiskTarget {
+                        skill_id: row.id.clone(),
+                        skill_name: row.name.clone(),
+                        runtime_key: root.runtime.clone(),
+                        library_dir: folder.clone(),
+                        target_path: target,
+                    },
+                    now_ms,
+                )
+            }
+        }
+    }
+
+    for pid in touched_projects {
+        lib_dom_skill_sync_project_excludes(db, data_dir, pid)
+    }
+}
+
+/// Retracts all Yuki-owned disk placements (all runtime roots + all applied + all project dirs)
+/// for `skill_id` / `skill_name`, never touching user-owned entries.
+pub fn lib_dom_skill_retract_all(
+    db: SqliteDb,
+    data_dir: str,
+    skill_id: str,
+    skill_name: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let folder = lib_dom_skill_folder(data_dir, skill_id)
+    let applied = lib_dom_skill_applied_for_source(db, folder)
+    for rec in applied {
+        lib_dom_skill_retract_one_disk(
+            db,
+            data_dir,
+            LibDomDiskTarget {
+                skill_id: skill_id.clone(),
+                skill_name: rec.skill_name.clone(),
+                runtime_key: rec.runtime.clone(),
+                library_dir: folder.clone(),
+                target_path: rec.target_path.clone(),
+            },
+            now_ms,
+        )
+    }
+    if lib_dom_effective_home(db) is .Some(home) {
+        let roots = lib_dom_all_skill_roots(home)
+        for root in roots {
+            let target = std.path.join(root.directory, skill_name)
+            lib_dom_skill_retract_one_disk(
+                db,
+                data_dir,
+                LibDomDiskTarget {
+                    skill_id: skill_id.clone(),
+                    skill_name: skill_name.clone(),
+                    runtime_key: root.runtime.clone(),
+                    library_dir: folder.clone(),
+                    target_path: target,
+                },
+                now_ms,
+            )
+        }
+    }
+    let projects: Vec<str> = match try lib_dom_skill_projects_for(db, skill_id) { .Ok(v) => v, .Err(_) => [] }
+    for pid in projects {
+        let dirs = lib_dom_skill_project_local_dirs(db, pid)
+        for d in dirs {
+            lib_dom_skill_retract_one_disk(
+                db,
+                data_dir,
+                LibDomDiskTarget {
+                    skill_id: skill_id.clone(),
+                    skill_name: skill_name.clone(),
+                    runtime_key: "project:$pid:.claude/skills",
+                    library_dir: folder.clone(),
+                    target_path: std.path.join(std.path.join(d, ".claude/skills"), skill_name),
+                },
+                now_ms,
+            )
+            lib_dom_skill_retract_one_disk(
+                db,
+                data_dir,
+                LibDomDiskTarget {
+                    skill_id: skill_id.clone(),
+                    skill_name: skill_name.clone(),
+                    runtime_key: "project:$pid:.agents/skills",
+                    library_dir: folder.clone(),
+                    target_path: std.path.join(std.path.join(d, ".agents/skills"), skill_name),
+                },
+                now_ms,
+            )
+        }
+        lib_dom_skill_sync_project_excludes(db, data_dir, pid)
+    }
+}
+
+/// Retracts placements for one project when detached via `skills.removeFromProject`.
+pub fn lib_dom_skill_retract_project(
+    db: SqliteDb,
+    data_dir: str,
+    project_id: str,
+    row: LibDomSkillRow,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Fs } {
+    let folder = lib_dom_skill_folder(data_dir, row.id)
+    let dirs = lib_dom_skill_project_local_dirs(db, project_id)
+    for d in dirs {
+        lib_dom_skill_retract_one_disk(
+            db,
+            data_dir,
+            LibDomDiskTarget {
+                skill_id: row.id.clone(),
+                skill_name: row.name.clone(),
+                runtime_key: "project:$project_id:.claude/skills",
+                library_dir: folder.clone(),
+                target_path: std.path.join(std.path.join(d, ".claude/skills"), row.name),
+            },
+            now_ms,
+        )
+        lib_dom_skill_retract_one_disk(
+            db,
+            data_dir,
+            LibDomDiskTarget {
+                skill_id: row.id.clone(),
+                skill_name: row.name.clone(),
+                runtime_key: "project:$project_id:.agents/skills",
+                library_dir: folder.clone(),
+                target_path: std.path.join(std.path.join(d, ".agents/skills"), row.name),
+            },
+            now_ms,
+        )
+    }
+    lib_dom_skill_sync_project_excludes(db, data_dir, project_id)
+}
+
+/// Moves a user-owned conflict at `where_key` safely into `<dataDir>/skills/.backups/`
+/// with an explanatory note before `skills.resolve(choice: "library")` places the library skill.
+pub fn lib_dom_skill_backup_conflict(
+    db: SqliteDb,
+    data_dir: str,
+    row: LibDomSkillRow,
+    where_key: str,
+    now_ms: i64,
+) -> Result<(), str> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let projects: Vec<str> = match try lib_dom_skill_projects_for(db, row.id) { .Ok(v) => v, .Err(_) => [] }
+    let wanted = lib_dom_skill_wanted_placements(db, row, projects)
+    let folder = lib_dom_skill_folder(data_dir, row.id)
+    for w in wanted {
+        if w.where_key != where_key { continue }
+        if lib_dom_skill_parent_safe(w.directory, w.project_dir) is .Err(msg) {
+            return .Err(msg)
+        }
+        let standing = lib_skill_standing_at(row.id, folder, w.directory)
+        let is_conflict = standing is .ConflictFolder || standing is .ConflictFile || standing is .ConflictLink
+        if !is_conflict { return .Ok(()) }
+        let bdir = lib_dom_skill_backups_dir(data_dir)
+        let label = match w.runtime {
+            .Some(rt) => "${lib_dom_safe_backup_seg(rt)}-${lib_dom_safe_backup_seg(row.name)}",
+            .None => "project-${lib_dom_safe_backup_seg(row.name)}",
+        }
+        let bdest = std.path.join(bdir, "$label-$now_ms")
+        let note_path = "$bdest.txt"
+        let note = host_str_bytes("${row.name} was at ${w.directory}.\nIt was moved here to make way for the skill \"${row.name}\" of Yuki's library.\n")
+        try {
+            std.sys.Fs.make_dir_all(bdir)?
+            std.sys.Fs.rename(w.directory, bdest)?
+            match try std.sys.Fs.write_atomic(note_path, note.view_of()) {
+                .Ok(()) | .Err(_) => (),
+            }
+        } catch {
+            err => return .Err(err.kind.message()),
+        }
+        return .Ok(())
+    }
+    .Ok(())
+}
+
+/// Encodes one `SkillPlacementView` JSON object from a live `LibSkillStanding` and `kept` flag.
+priv fn lib_dom_skill_encode_one_placement(
+    where_key: str,
+    scope: str,
+    runtime: Option<str>,
+    directory: str,
+    agents: Vec<str>,
+    standing: LibSkillStanding,
+    kept: bool,
+) -> str {
+    let (state, conflict_opt, detail_opt): (str, Option<str>, Option<str>) = match standing {
+        .Linked => ("linked", .None, .None),
+        .Copied => ("copied", .None, .None),
+        .ConflictFolder => if kept { ("kept", .None, .None) } else { ("conflict", .Some("folder"), .None) },
+        .ConflictFile => if kept { ("kept", .None, .None) } else { ("conflict", .Some("file"), .None) },
+        .ConflictLink => if kept { ("kept", .None, .None) } else { ("conflict", .Some("link"), .None) },
+        .Error { detail } => ("error", .None, .Some(detail.clone())),
+        .Absent => ("error", .None, .Some("nothing is placed there")),
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("where", where_key)
+    w.field_str("scope", scope)
+    host_json_write_opt_str(mut w, "runtime", runtime)
+    w.field_str("directory", directory)
+    host_json_write_str_array(mut w, "agents", agents)
+    w.field_str("state", state)
+    host_json_write_opt_str(mut w, "conflict", conflict_opt)
+    host_json_write_opt_str(mut w, "detail", detail_opt)
+    w.end_object()
+    w.finish()
+}
+
+/// Computes `(placements_json, shared_runtimes, synced_runtimes)` for a catalog skill.
+pub fn lib_dom_skill_project_placements(
+    db: SqliteDb,
+    data_dir: str,
+    row: LibDomSkillRow,
+    projects: Vec<str>,
+    kept: Vec<str>,
+    missing: bool,
+) -> (str, Vec<str>, Vec<str>) needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let home_opt = lib_dom_effective_home(db)
+    let folder = lib_dom_skill_folder(data_dir, row.id)
+    let wanted = lib_dom_skill_wanted_placements(db, row, projects)
+
+    let shared_rts: Vec<str> = []
+    if home_opt is .Some(home) {
+        if lib_dom_skill_in_shared_dir(home, row.name) {
+            for r in lib_dom_all_skill_roots(home) {
+                if r.reads_shared { shared_rts.push(r.runtime.clone()) }
+            }
+        }
+    }
+
+    let synced_rts: Vec<str> = []
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let emitted: u64 = 0
+
+    if wanted.is_empty() && home_opt.is_none() {
+        // Offline test isolation mode without user home: preserve `skill_kept` rows & runtime:* synced list.
+        for a in row.agents {
+            if a.starts_with("runtime:") && a.len() > 8 {
+                synced_rts.push(host_str_slice(a, 8u64, a.len()))
+            }
+        }
+        for place in kept {
+            if emitted > 0 { out.push_byte(',') }
+            out.push_str("{\"where\":")
+            out.push_str(std.json.encode<str>(place))
+            out.push_str(",\"scope\":\"user\",\"runtime\":null,\"directory\":")
+            out.push_str(std.json.encode<str>(place))
+            out.push_str(",\"agents\":[],\"state\":\"kept\",\"conflict\":null,\"detail\":null}")
+            emitted += 1
+        }
+    } else {
+        for w in wanted {
+            let standing = if missing {
+                LibSkillStanding.Error { detail: "the library's folder of the skill is gone" }
+            } else {
+                match lib_dom_skill_parent_safe(w.directory, w.project_dir) {
+                    .Err(msg) => LibSkillStanding.Error { detail: msg },
+                    .Ok(()) => lib_skill_standing_at(row.id, folder, w.directory),
+                }
+            }
+            if w.scope == "user" && (standing is .Linked || standing is .Copied) {
+                if w.runtime is .Some(rt) && !host_vec_contains_str(synced_rts, rt) {
+                    synced_rts.push(rt.clone())
+                }
+            }
+            let is_kept = host_vec_contains_str(kept, w.where_key)
+            if emitted > 0 { out.push_byte(',') }
+            out.push_str(lib_dom_skill_encode_one_placement(
+                w.where_key, w.scope, w.runtime, w.directory, w.agents, standing, is_kept,
+            ))
+            emitted += 1
+        }
+    }
+    out.push_byte(']')
+    (out.into_str_lossy(), shared_rts, synced_rts)
+}
+
+/// Projects `skills.projects` (`Record<string, ProjectSkillView[]>`) with real on-disk placements.
+pub fn lib_dom_skill_encode_projects_full(
+    db: SqliteDb,
+    data_dir: str,
+) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT project_id, skill_id FROM project_skill ORDER BY project_id ASC, created_at ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let pairs: Vec<(str, str)> = []
+    while stmt.step()? is .Row {
+        pairs.push((stmt.column_text(0)?, stmt.column_text(1)?))
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + pairs.len() * 128)
+    out.push_byte('{')
+    let i: u64 = 0
+    let first_proj = true
+    while i < pairs.len() {
+        let (pid, _) = pairs[i]
+        if !first_proj { out.push_byte(',') }
+        first_proj = false
+        out.push_str(std.json.encode<str>(pid))
+        out.push_str(":[")
+        let first_skill = true
+        while i < pairs.len() {
+            let (cur_pid, sid) = pairs[i]
+            if cur_pid != pid { break }
+            if !first_skill { out.push_byte(',') }
+            first_skill = false
+            out.push_str("{\"skillId\":")
+            out.push_str(std.json.encode<str>(sid))
+            out.push_str(",\"placements\":[")
+            if lib_dom_skill_get_row(db, sid)? is .Some(row) {
+                let folder = lib_dom_skill_folder(data_dir, sid)
+                let kept = lib_dom_skill_kept_places(db, sid)?
+                let dirs = lib_dom_skill_project_local_dirs(db, pid)
+                let emitted_p: u64 = 0
+                for d in dirs {
+                    for (sub_dir, rt_opt) in [(".claude/skills", Option.Some("claude")), (".agents/skills", Option.None)] {
+                        let wk = "project:$pid:$sub_dir"
+                        let target = std.path.join(std.path.join(d, sub_dir), row.name)
+                        let st = match lib_dom_skill_parent_safe(target, .Some(d.clone())) {
+                            .Err(msg) => LibSkillStanding.Error { detail: msg },
+                            .Ok(()) => lib_skill_standing_at(sid, folder, target),
+                        }
+                        if emitted_p > 0 { out.push_byte(',') }
+                        out.push_str(lib_dom_skill_encode_one_placement(
+                            wk, "project", rt_opt, target, [], st, host_vec_contains_str(kept, wk),
+                        ))
+                        emitted_p += 1
+                    }
+                }
+            }
+            out.push_str("]}")
+            i += 1
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// PART 4: Multi-Runtime Native Skill Discovery (`native:*`) & Cross-Runtime Sync
+// ============================================================================
+
+pub struct LibDomNativeSkill {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub frontmatter: str
+    pub real_path: str
+    pub places: Vec<(str, str)>
+    pub in_shared: bool
+    pub native_runtimes: Vec<str>
+    pub shared_runtimes: Vec<str>
+}
+
+pub fn lib_dom_native_skill_id(real_path: str) -> str {
+    let hex = host_sha256_str(std.path.normalize(real_path))
+    "$LIB_DOM_NATIVE_PREFIX${host_str_slice(hex, 0u64, 16u64)}"
+}
+
+priv fn lib_dom_is_catalog_marked_copy(real_path: str) -> bool needs { std.sys.Fs } {
+    let mp = std.path.join(real_path, LIB_SKILL_MARKER)
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(mp)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return false }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    if (try c.next_doc()) is .Ok(.Some(doc)) {
+        if acp_json_opt_str(doc, "id") is .Some(id) && !id.is_empty() {
+            return !id.starts_with(LIB_DOM_NATIVE_PREFIX)
+        }
+    }
+    false
+}
+
+/// Discovers native skills across all 15 runtime roots and `<home>/.agents/skills`,
+/// skipping Yuki's library folder, catalog-taken names, and Yuki-applied synced links (`skill_applied`).
+pub fn lib_dom_skill_discover_native(
+    db: SqliteDb,
+    data_dir: str,
+) -> Vec<LibDomNativeSkill> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let out: Vec<LibDomNativeSkill> = []
+    let .Some(home) = lib_dom_effective_home(db) else { return out }
+    let roots = lib_dom_all_skill_roots(home)
+    let shared_dir = std.path.join(home, ".agents/skills")
+    let lib_dir = lib_dom_skills_root(data_dir)
+    let lib_real = match try std.sys.Fs.resolve(lib_dir) {
+        .Ok(r) => r,
+        .Err(_) => std.path.normalize(lib_dir),
+    }
+    let shared_real = match try std.sys.Fs.resolve(shared_dir) {
+        .Ok(r) => r,
+        .Err(_) => std.path.normalize(shared_dir),
+    }
+    let applied = lib_dom_skill_applied_list(db)
+
+    let scan_places: Vec<(str, str)> = []
+    for r in roots { scan_places.push((r.runtime.clone(), r.directory.clone())) }
+    scan_places.push(("agents", shared_dir.clone()))
+
+    // Collect deduplicated by real_path
+    let real_paths: Vec<str> = []
+    for i in 0..scan_places.len() {
+        let (where_rt, dir_path) = scan_places[i]
+        let entries = match try std.sys.Fs.list(dir_path) {
+            .Ok(es) => es,
+            .Err(_) => continue,
+        }
+        for de in entries {
+            let target = std.path.join(dir_path, de.name)
+            // Skip Yuki-applied synced links/copies
+            let is_applied = for rec in applied {
+                if rec.runtime == where_rt && std.path.normalize(rec.target_path) == std.path.normalize(target) {
+                    let st = lib_skill_standing_at(lib_dom_native_skill_id(rec.source_path), rec.source_path, target)
+                    if st is .Linked || st is .Copied { break true }
+                }
+            } else { false }
+            if is_applied { continue }
+            // Skip if catalog already owns this name
+            if lib_dom_skill_name_taken(db, de.name) { continue }
+            // Must contain SKILL.md
+            let real = match try std.sys.Fs.resolve(target) {
+                .Ok(rp) => rp,
+                .Err(_) => continue,
+            }
+            if lib_path_within(real, lib_real) || lib_dom_is_catalog_marked_copy(real) { continue }
+            let md_text = match lib_skill_preview_file(real, "SKILL.md", LIB_DOM_SKILL_MAX_TEXT_BYTES) {
+                .Ok { content } => content,
+                .Rejected { .. } => continue,
+            }
+            let in_sh = where_rt == "agents" || lib_path_within(real, shared_real)
+            let existing_idx: Option<u64> = for idx in 0..real_paths.len() {
+                if real_paths[idx] == real { break .Some(idx) }
+            } else { .None }
+            match existing_idx {
+                .Some(idx) => {
+                    out[idx].places.push((where_rt.clone(), target))
+                    if in_sh { out[idx].in_shared = true }
+                    if where_rt != "agents" && !host_vec_contains_str(out[idx].native_runtimes, where_rt) {
+                        out[idx].native_runtimes.push(where_rt.clone())
+                    }
+                },
+                .None => {
+                    let fm = lib_skill_parse_frontmatter(md_text)
+                    let name = match try lib_skill_resolve_identity(fm, de.name) {
+                        .Ok(n) => n,
+                        .Err(_) => de.name.clone(),
+                    }
+                    let desc = fm.description ?? ""
+                    let fm_label = if fm.status != 2 { "ok" } else { "unreadable" }
+                    let nrts: Vec<str> = if where_rt != "agents" { [where_rt.clone()] } else { [] }
+                    real_paths.push(real.clone())
+                    out.push(LibDomNativeSkill {
+                        id: lib_dom_native_skill_id(real),
+                        name,
+                        description: desc,
+                        frontmatter: fm_label,
+                        real_path: real,
+                        places: [(where_rt.clone(), target)],
+                        in_shared: in_sh,
+                        native_runtimes: nrts,
+                        shared_runtimes: [],
+                    })
+                },
+            }
+        }
+    }
+    // Fill `shared_runtimes` for skills present in `~/.agents/skills`
+    for i in 0..out.len() {
+        if out[i].in_shared {
+            for r in roots {
+                if r.reads_shared && !host_vec_contains_str(out[i].shared_runtimes, r.runtime) {
+                    out[i].shared_runtimes.push(r.runtime.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Encodes one native skill as a `SkillView` JSON object (`origin: "native"`).
+pub fn lib_dom_skill_encode_native_view(
+    db: SqliteDb,
+    one: LibDomNativeSkill,
+) -> str needs { SqliteFfi, std.sys.Fs } {
+    let applied = lib_dom_skill_applied_for_source(db, one.real_path)
+    let synced_rts: Vec<str> = []
+    let pl_buf = std.bytes.Bytes.with_capacity(128)
+    pl_buf.push_byte('[')
+    let emitted_p: u64 = 0
+    for rec in applied {
+        let st = lib_skill_standing_at(one.id, one.real_path, rec.target_path)
+        if (st is .Linked || st is .Copied) && !host_vec_contains_str(synced_rts, rec.runtime) {
+            synced_rts.push(rec.runtime.clone())
+        }
+        if emitted_p > 0 { pl_buf.push_byte(',') }
+        pl_buf.push_str(lib_dom_skill_encode_one_placement(
+            "user:${rec.runtime}", "user", .Some(rec.runtime.clone()),
+            rec.target_path, ["runtime:${rec.runtime}"], st, false,
+        ))
+        emitted_p += 1
+    }
+    pl_buf.push_byte(']')
+
+    let agents: Vec<str> = []
+    for rt in one.native_runtimes {
+        let k = "runtime:$rt"
+        if !host_vec_contains_str(agents, k) { agents.push(k) }
+    }
+    for rt in one.shared_runtimes {
+        let k = "runtime:$rt"
+        if !host_vec_contains_str(agents, k) { agents.push(k) }
+    }
+    for rt in synced_rts {
+        let k = "runtime:$rt"
+        if !host_vec_contains_str(agents, k) { agents.push(k) }
+    }
+
+    let missing = match try std.sys.Fs.lstat(one.real_path) {
+        .Ok(st) => !(st.kind is .Dir),
+        .Err(_) => true,
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(one.id))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(one.name))
+    out.push_str(",\"description\":")
+    out.push_str(std.json.encode<str>(one.description))
+    out.push_str(",\"source\":{\"kind\":\"folder\",\"path\":")
+    out.push_str(std.json.encode<str>(one.real_path))
+    out.push_str("},\"agents\":")
+    out.push_str(host_json_encode_str_array(agents))
+    out.push_str(",\"edited\":false,\"missing\":")
+    out.push_str(if missing { "true" } else { "false" })
+    out.push_str(",\"frontmatter\":")
+    out.push_str(std.json.encode<str>(one.frontmatter))
+    out.push_str(",\"update\":null,\"placements\":")
+    out.push_str(pl_buf.into_str_lossy())
+    out.push_str(",\"projects\":[],\"origin\":\"native\",\"nativePlaces\":[")
+    for i in 0..one.places.len() {
+        if i > 0 { out.push_byte(',') }
+        let (pw, pp) = one.places[i]
+        out.push_str("{\"where\":")
+        out.push_str(std.json.encode<str>(pw))
+        out.push_str(",\"path\":")
+        out.push_str(std.json.encode<str>(pp))
+        out.push_byte('}')
+    }
+    out.push_str("],\"nativeRuntimes\":")
+    out.push_str(host_json_encode_str_array(one.native_runtimes))
+    out.push_str(",\"sharedRuntimes\":")
+    out.push_str(host_json_encode_str_array(one.shared_runtimes))
+    out.push_str(",\"syncedRuntimes\":")
+    out.push_str(host_json_encode_str_array(synced_rts))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Shares or retracts a `native:*` skill across runtimes using `skill_applied`. Never touches originals.
+pub fn lib_dom_skill_sync_native_agents(
+    db: SqliteDb,
+    data_dir: str,
+    native_id: str,
+    asked_agents: Vec<str>,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let natives = lib_dom_skill_discover_native(db, data_dir)
+    let found_idx: Option<u64> = .None
+    for i in 0..natives.len() {
+        if natives[i].id == native_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(nidx) = found_idx else {
+        return .Err(("no skill is $native_id", "not_found"))
+    }
+    let native = natives[nidx]
+    let .Some(home) = lib_dom_effective_home(db) else {
+        return .Ok(lib_dom_skill_encode_native_view(db, native))
+    }
+    let roots = lib_dom_all_skill_roots(home)
+    let rt_pairs = lib_dom_skill_resolve_agent_runtimes(db, asked_agents)
+    let wanted_rts: Vec<str> = []
+    for i in 0..rt_pairs.len() {
+        let (rt, _) = rt_pairs[i]
+        if !host_vec_contains_str(wanted_rts, rt) { wanted_rts.push(rt.clone()) }
+    }
+    // 1. Retract synced links for runtimes no longer wanted (or natively/shared covered).
+    let existing = lib_dom_skill_applied_for_source(db, native.real_path)
+    for rec in existing {
+        let still_needed = host_vec_contains_str(wanted_rts, rec.runtime)
+            && !host_vec_contains_str(native.native_runtimes, rec.runtime)
+            && !host_vec_contains_str(native.shared_runtimes, rec.runtime)
+        if !still_needed {
+            lib_dom_skill_retract_one_disk(
+                db,
+                data_dir,
+                LibDomDiskTarget {
+                    skill_id: native.id.clone(),
+                    skill_name: native.name.clone(),
+                    runtime_key: rec.runtime.clone(),
+                    library_dir: native.real_path.clone(),
+                    target_path: rec.target_path.clone(),
+                },
+                now_ms,
+            )
+        }
+    }
+    // 2. Place symlinks/copies for newly wanted runtimes not already natively/shared covered.
+    for rt in wanted_rts {
+        if host_vec_contains_str(native.native_runtimes, rt) || host_vec_contains_str(native.shared_runtimes, rt) {
+            continue
+        }
+        for root in roots {
+            if root.runtime == rt {
+                let target = std.path.join(root.directory, native.name)
+                let _ = lib_dom_skill_ensure_placed_disk(
+                    db,
+                    data_dir,
+                    LibDomDiskTarget {
+                        skill_id: native.id.clone(),
+                        skill_name: native.name.clone(),
+                        runtime_key: rt.clone(),
+                        library_dir: native.real_path.clone(),
+                        target_path: target,
+                    },
+                    root.requires_copy,
+                    false,
+                    .None,
+                    now_ms,
+                )
+                break
+            }
+        }
+    }
+    .Ok(lib_dom_skill_encode_native_view(db, native))
+}
+
+/// Resolves a readable on-disk folder for either a catalog skill ID or a `native:*` skill ID.
+pub fn lib_dom_skill_readable_folder(
+    db: SqliteDb,
+    data_dir: str,
+    id: str,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        let natives = lib_dom_skill_discover_native(db, data_dir)
+        for n in natives {
+            if n.id == id { return .Ok(n.real_path.clone()) }
+        }
+        return .Err(("no such skill: $id", "not_found"))
+    }
+    match try lib_dom_skill_get_row(db, id) {
+        .Ok(.Some(_)) => .Ok(lib_dom_skill_folder(data_dir, id)),
+        .Ok(.None) => .Err(("no such skill: $id", "not_found")),
+        .Err(err) => .Err((err.format(), "db_error")),
+    }
+}
