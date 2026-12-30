@@ -1,0 +1,275 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 12 P1 Real-Git & Temp-DB Unit Tests (`D15 Workspace` P1, ZERO `~/.yuki`!)
+// ============================================================================
+
+test "D15 P1 domain_workspace_ops exports exact 19 canonical non-browser ops (15 taskWorkspace + 4 workspaces)" {
+    let ops = domain_workspace_ops()
+    assert ops.len() == 19u64
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        seen.insert(ops[i].name.clone(), true)
+    }
+    assert seen.lookup("taskWorkspace.pullRequest").is_some()
+    assert seen.lookup("taskWorkspace.pullRequestDetails").is_some()
+    assert seen.lookup("taskWorkspace.delivery").is_some()
+    assert seen.lookup("taskWorkspace.requestDelivery").is_some()
+}
+
+test "D15 P1 taskWorkspace pullRequest, pullRequestDetails, delivery, and requestDelivery lifecycle" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d15-p1")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let _ = ws_git_run(repo_dir, ["init", "-b", "feat/demo"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.email", "test@example.com"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.name", "Test"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["remote", "add", "origin", "https://github.com/acme/demo.git"], DWS_GIT_TIMEOUT_MS)?
+        let f_bytes = host_str_bytes("hello\n")
+        std.sys.Fs.write(std.path.join(repo_dir, "README.md"), f_bytes.into_vec())?
+        let _ = ws_git_run(repo_dir, ["add", "README.md"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["commit", "-m", "init"], DWS_GIT_TIMEOUT_MS)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Demo', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at)
+               VALUES ('d1', 'm1', '$repo_dir', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, created_at, updated_at)
+               VALUES ('t1', 'Ship PR', 'desc', 'in_progress', 'a1', 'p1', 'worktree', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position, path, branch)
+               VALUES ('t1', 'd1', 0, '$repo_dir', 'feat/demo');",
+        )?
+
+        // 1. pullRequest before any PR returns null; bad linkedUrl rejected
+        let r_pr0 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequest",
+            "{\"taskId\":\"t1\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: pr0, .. }) = r_pr0 else { assert false; return }
+        assert pr0 == "{\"pullRequest\":null}"
+
+        let r_bad_link = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequest",
+            "{\"taskId\":\"t1\",\"linkedUrl\":\"https://github.com/acme/demo/pull/99\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_bl), .. }) = r_bad_link else { assert false; return }
+        assert c_bl == "bad_args"
+
+        // 2. pullRequestDetails on wrong branch returns branch_changed; right branch w/ no PR returns unavailable
+        let r_det_wrong = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequestDetails",
+            "{\"taskId\":\"t1\",\"branch\":\"other-branch\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: dw, .. }) = r_det_wrong else { assert false; return }
+        assert dw.contains("\"error\":\"branch_changed\"")
+
+        let r_det_unavail = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequestDetails",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: du, .. }) = r_det_unavail else { assert false; return }
+        assert du.contains("\"error\":\"unavailable\"")
+
+        // 3. Seed saved PR link + open_pull_request -> pullRequest & pullRequestDetails resolve
+        db.exec(
+            "INSERT INTO task_pull_request (task_id, url) VALUES ('t1', 'https://github.com/acme/demo/pull/17');
+             INSERT INTO open_pull_request (id, repo, number, title, body, url, state, discovered_at, checked_at)
+               VALUES ('acme/demo#17', 'acme/demo', 17, 'Add feature', NULL, 'https://github.com/acme/demo/pull/17', 'OPEN', 900, 950);",
+        )?
+        let r_pr1 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequest",
+            "{\"taskId\":\"t1\",\"linkedUrl\":\"https://github.com/acme/demo/pull/17\"}",
+            caller, 1100i64,
+        )
+        let .Some(.Ok { result_json: pr1, .. }) = r_pr1 else { assert false; return }
+        assert pr1.contains("\"number\":17")
+        assert pr1.contains("\"title\":\"Add feature\"")
+
+        let r_det1 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequestDetails",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\"}",
+            caller, 1100i64,
+        )
+        let .Some(.Ok { result_json: d1_json, .. }) = r_det1 else { assert false; return }
+        assert d1_json.contains("\"number\":17")
+        assert d1_json.contains("\"worktree\":\"clean\"")
+        assert d1_json.contains("\"repo\":\"acme/demo\"")
+
+        // 4. delivery pure read + requestDelivery (stale token rejected, valid start persisted, pause transitions to paused)
+        let r_del = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "delivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\"}",
+            caller, 1200i64,
+        )
+        let .Some(.Ok { result_json: del_json, .. }) = r_del else { assert false; return }
+        assert del_json.contains("\"dirty\":false")
+        assert del_json.contains("\"push\"")
+        assert del_json.contains("\"start\"")
+        let db_bytes = host_str_bytes(del_json)
+        let dcur = std.json.Cursor.new(db_bytes.view_of())
+        let .Ok(.Some(ddoc)) = try dcur.next_doc() else { assert false; return }
+        let obs_token = acp_json_opt_str(ddoc, "token") ?? ""
+        assert !obs_token.is_empty()
+
+        let r_stale = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"push\",\"token\":\"wrong-token\"}",
+            caller, 1250i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_st), .. }) = r_stale else { assert false; return }
+        assert c_st == "stale_delivery"
+
+        let r_req = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"push\",\"token\":${std.json.encode<str>(obs_token)}}",
+            caller, 1300i64,
+        )
+        let .Some(.Ok { result_json: req_json, .. }) = r_req else { assert false; return }
+        assert req_json.contains("\"phase\":\"pushing\"")
+        assert req_json.contains("\"actions\":[\"pause\"]")
+
+        let rb_bytes = host_str_bytes(req_json)
+        let rcur = std.json.Cursor.new(rb_bytes.view_of())
+        let .Ok(.Some(rdoc)) = try rcur.next_doc() else { assert false; return }
+        let grant_token = acp_json_opt_str(rdoc, "token") ?? ""
+        assert !grant_token.is_empty()
+
+        let r_pause = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"pause\",\"token\":${std.json.encode<str>(grant_token)}}",
+            caller, 1350i64,
+        )
+        let .Some(.Ok { result_json: pause_json, .. }) = r_pause else { assert false; return }
+        assert pause_json.contains("\"phase\":\"paused\"")
+
+        // 5. Security & action-set enforcement regressions:
+        // (a) Leading '-' branch rejected (`bad_args`)
+        let r_dash_br = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "delivery",
+            "{\"taskId\":\"t1\",\"branch\":\"--upload-pack=evil\"}",
+            caller, 1400i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_db), .. }) = r_dash_br else { assert false; return }
+        assert c_db == "bad_args"
+
+        // (b) Re-enter checking state, then attempt `push` while `actions == ["pause"]` -> MUST refuse `stale_delivery`!
+        let r_del2 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "delivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\"}",
+            caller, 1410i64,
+        )
+        let .Some(.Ok { result_json: del2_j, .. }) = r_del2 else { assert false; return }
+        let d2b = host_str_bytes(del2_j)
+        let d2c = std.json.Cursor.new(d2b.view_of())
+        let .Ok(.Some(d2doc)) = try d2c.next_doc() else { assert false; return }
+        let tok2 = acp_json_opt_str(d2doc, "token") ?? ""
+        let r_req2 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"push\",\"token\":${std.json.encode<str>(tok2)}}",
+            caller, 1420i64,
+        )
+        let .Some(.Ok { result_json: req2_j, .. }) = r_req2 else { assert false; return }
+        let r2b = host_str_bytes(req2_j)
+        let r2c = std.json.Cursor.new(r2b.view_of())
+        let .Ok(.Some(r2doc)) = try r2c.next_doc() else { assert false; return }
+        let gtok2 = acp_json_opt_str(r2doc, "token") ?? ""
+
+        let r_overwrite = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"push\",\"token\":${std.json.encode<str>(gtok2)}}",
+            caller, 1430i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_ow), .. }) = r_overwrite else { assert false; return }
+        assert c_ow == "stale_delivery"
+
+        // (c) Merged PR (`actions == []`) refuses `push` with valid observed token (`stale_delivery`)!
+        let _ = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"pause\",\"token\":${std.json.encode<str>(gtok2)}}",
+            caller, 1440i64,
+        )
+        db.exec("UPDATE open_pull_request SET state = 'MERGED' WHERE id = 'acme/demo#17';")?
+        let r_del_m = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "delivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\"}",
+            caller, 1450i64,
+        )
+        let .Some(.Ok { result_json: delm_j, .. }) = r_del_m else { assert false; return }
+        assert delm_j.contains("\"actions\":[]")
+        let dmb = host_str_bytes(delm_j)
+        let dmc = std.json.Cursor.new(dmb.view_of())
+        let .Ok(.Some(dmdoc)) = try dmc.next_doc() else { assert false; return }
+        let tokm = acp_json_opt_str(dmdoc, "token") ?? ""
+        let r_push_merged = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"push\",\"token\":${std.json.encode<str>(tokm)}}",
+            caller, 1460i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_pm), .. }) = r_push_merged else { assert false; return }
+        assert c_pm == "stale_delivery"
+    }
+}
+
+test "D15 0085 execution_dispatch table blocks claimed and leftover cleanup while committed unblocks" {
+    provide { SqliteFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d15-0085")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let wt = std.path.join(tmp.path(), "wt-0085")
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 1);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Dev', 'claude', 'primary', 1, 1);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'primary', 'Demo', 'project', 1, 1);
+             INSERT INTO task (id, title, status, assignee_agent, project_id, workspace_mode, created_at, updated_at)
+               VALUES ('t1', 'Task', 'done', 'a1', 'p1', 'worktree', 1, 1);
+             INSERT INTO conversation (id, project_id, kind, name, scope, task_id, created_at, updated_at)
+               VALUES ('c1', 'p1', 'group', 'Chat', 'task', 't1', 1, 1);
+             INSERT INTO session (id, agent_id, conversation_id, task_id, runtime, cwd, created_at, updated_at)
+               VALUES ('s1', 'a1', 'c1', 't1', 'claude', '$wt', 1, 1);
+             INSERT INTO execution_dispatch (
+               dispatch_key, session_id, source_kind, source_id, turn_id,
+               machine_id, agent_id, runtime_id, profile_id, model, role, config_version,
+               phase, host_epoch, turn_gen, run_token, conn_gen,
+               native_id, committed_remote_seq, committed_entry_seq, ack_json,
+               delivery_attempts, updated_at
+             ) VALUES (
+               'disp-norm-1', 's1', 'task', 'tr-1', 'turn-1',
+               'primary', 'a1', 'claude', NULL, 'claude-sonnet', 'task', 1,
+               'claimed', 1, 1, 'tok-1', 1,
+               NULL, NULL, 0, NULL,
+               1, 100
+             );",
+        )?
+
+        assert dws_has_active_dispatch_occupancy(db, .Some("t1"), wt)
+        assert dws_leftover_has_live_occupancy(db, wt)
+
+        db.exec("UPDATE execution_dispatch SET phase = 'committed' WHERE dispatch_key = 'disp-norm-1';")?
+        assert !dws_has_active_dispatch_occupancy(db, .Some("t1"), wt)
+        assert !dws_leftover_has_live_occupancy(db, wt)
+    }
+}
+

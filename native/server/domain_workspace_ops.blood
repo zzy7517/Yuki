@@ -1,0 +1,1390 @@
+namespace yuki_server
+
+// ============================================================================
+// `taskWorkspace.*` P0 Handlers (11 Ops)
+// ============================================================================
+
+priv fn dws_handle_status_for_where(
+    db: SqliteDb,
+    where: DomainWorkspaceWhere,
+    refresh_remote: bool,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !where.is_git {
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        w.field_bool("isGit", false)
+        w.field_null("branch")
+        w.field_str("path", where.path)
+        w.key("changes")
+        w.begin_array()
+        w.end_array()
+        w.field_i64("plus", 0)
+        w.field_i64("minus", 0)
+        w.field_bool("truncated", false)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    let status_res = match try ws_git_run(
+        where.path,
+        ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all", "--", "."],
+        DWS_GIT_TIMEOUT_MS,
+    ) {
+        .Ok(r) => r,
+        .Err(_) => return .Err { message: "Could not read git status.", problem_code: .Some("git_failed") },
+    }
+    if !status_res.ok {
+        return .Err { message: "Could not read git status.", problem_code: .Some("git_failed") }
+    }
+    let parsed = dws_parse_porcelain_z(status_res.stdout.view_of())
+
+    let head_sha: Option<str> = match try ws_git_run(where.path, ["rev-parse", "--verify", "--quiet", "HEAD"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => {
+            let h = r.stdout.into_str_lossy().trim()
+            if h.is_empty() { .None } else { .Some(h) }
+        },
+        _ => .None,
+    }
+
+    let counted: Map<str, (i64, i64)> = if head_sha.is_some() {
+        match try ws_git_run(
+            where.path,
+            [
+                "--literal-pathspecs",
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--numstat",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--no-color",
+                "HEAD",
+            ],
+            DWS_GIT_TIMEOUT_MS,
+        ) {
+            .Ok(r) if r.ok => dws_parse_numstat_z(r.stdout.view_of()),
+            _ => Map.new(),
+        }
+    } else {
+        Map.new()
+    }
+
+    let changes: Vec<DwsChangeItem> = []
+    let truncated = parsed.entries.len() > DWS_CHANGES_MAX
+    let total_plus: i64 = 0
+    let total_minus: i64 = 0
+    let complete = !truncated
+    let limit = if truncated { DWS_CHANGES_MAX } else { parsed.entries.len() }
+    for i in 0..limit {
+        let item = parsed.entries[i]
+        let (p, m) = match counted.lookup(item.path) {
+            .Some(pair) => pair,
+            .None => if item.change == "untracked" || (head_sha.is_none() && item.change == "added") {
+                match dws_count_file_lines_local(where.path, item.path) {
+                    .Some(pair) => pair,
+                    .None => { complete = false; (0i64, 0i64) },
+                }
+            } else {
+                (0i64, 0i64)
+            },
+        }
+        if p > 0 { total_plus += p }
+        if m > 0 { total_minus += m }
+        changes.push(DwsChangeItem {
+            path: item.path.clone(),
+            from: match item.from { .Some(f) => .Some(f.clone()), .None => .None },
+            change: item.change.clone(),
+            staged: item.staged,
+            unstaged: item.unstaged,
+            plus: p,
+            minus: m,
+        })
+    }
+
+    // Branch comparison
+    let saved_cmp = dws_saved_comparison(db, where.compare_key)
+    let (cmp_branches, cmp_target, cmp_oid, cmp_freshness, cmp_pre_state, cmp_cause, cmp_range_opt) =
+        dws_resolve_comparison_range(where, saved_cmp, refresh_remote)
+
+    let cmp_state = cmp_pre_state
+    let cmp_ahead: Option<i64> = .None
+    let cmp_behind: Option<i64> = .None
+    let committed_json: Option<str> = .None
+    let summary_scope = "working"
+    let summary_files: u64 = parsed.entries.len()
+    let summary_plus: i64 = total_plus
+    let summary_minus: i64 = total_minus
+    let summary_complete: bool = complete
+
+    if cmp_range_opt is .Some(range) {
+        summary_scope = "branch"
+        // Committed changes between base and head
+        let raw_changes: Vec<DwsChangeItem> = if range.base != range.head {
+            let raw_res = try ws_git_run(
+                where.path,
+                ["--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--raw", "-z", range.base.clone(), range.head.clone(), "--"],
+                DWS_GIT_TIMEOUT_MS,
+            )
+            let num_res = try ws_git_run(
+                where.path,
+                ["--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--numstat", "-z", range.base.clone(), range.head.clone(), "--"],
+                DWS_GIT_TIMEOUT_MS,
+            )
+            let rlist = match raw_res {
+                .Ok(r) if r.ok => dws_parse_raw_z(r.stdout.view_of()),
+                _ => [],
+            }
+            let nmap = match num_res {
+                .Ok(r) if r.ok => dws_parse_numstat_z(r.stdout.view_of()),
+                _ => Map.new(),
+            }
+            let merged: Vec<DwsChangeItem> = Vec.with_capacity(rlist.len())
+            for ri in 0..rlist.len() {
+                let it = rlist[ri]
+                let (p, m) = nmap.lookup(it.path) ?? (0, 0)
+                merged.push(DwsChangeItem {
+                    path: it.path.clone(),
+                    from: match it.from { .Some(f) => .Some(f.clone()), .None => .None },
+                    change: it.change.clone(),
+                    staged: false,
+                    unstaged: false,
+                    plus: p,
+                    minus: m,
+                })
+            }
+            merged
+        } else {
+            []
+        }
+
+        // Compute net branch-to-disk summary (`netSummary` parity in workspace-status.ts):
+        // tracks net diff from comparison `range.base` to disk plus any untracked files.
+        let has_tracked_working = false
+        let untracked_count: u64 = 0
+        for wi in 0..parsed.entries.len() {
+            if parsed.entries[wi].change == "untracked" {
+                untracked_count += 1
+            } else {
+                has_tracked_working = true
+            }
+        }
+        let net_paths: Map<str, bool> = Map.new()
+        let net_plus: i64 = 0
+        let net_minus: i64 = 0
+        let net_ok = true
+        if !has_tracked_working {
+            for ri in 0..raw_changes.len() {
+                let it = raw_changes[ri]
+                net_paths.insert(it.path.clone(), true)
+                if it.plus > 0 { net_plus += it.plus }
+                if it.minus > 0 { net_minus += it.minus }
+            }
+        } else {
+            match try ws_git_run(
+                where.path,
+                ["--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--numstat", "-z", range.base.clone(), "--"],
+                DWS_GIT_TIMEOUT_MS,
+            ) {
+                .Ok(nr) if nr.ok => {
+                    let net_map = dws_parse_numstat_z(nr.stdout.view_of())
+                    let nkeys = net_map.keys()
+                    for ni in 0..nkeys.len() {
+                        let k = nkeys[ni]
+                        net_paths.insert(k.clone(), true)
+                        if net_map.lookup(k) is .Some((p, m)) {
+                            if p > 0 { net_plus += p }
+                            if m > 0 { net_minus += m }
+                        }
+                    }
+                },
+                _ => {
+                    net_ok = false
+                },
+            }
+        }
+        if net_ok {
+            for wi in 0..changes.len() {
+                let ch = changes[wi]
+                if ch.change == "untracked" {
+                    net_paths.insert(ch.path.clone(), true)
+                    if ch.plus > 0 { net_plus += ch.plus }
+                    if ch.minus > 0 { net_minus += ch.minus }
+                }
+            }
+            summary_files = net_paths.keys().len()
+            summary_plus = net_plus
+            summary_minus = net_minus
+            summary_complete = complete && (untracked_count == 0 || !truncated)
+        } else {
+            summary_complete = false
+        }
+
+        // Ahead / behind counts
+        if range.oid == range.head {
+            cmp_ahead = .Some(0)
+            cmp_behind = .Some(0)
+        } else if (try ws_git_run(
+            where.path,
+            ["--no-replace-objects", "rev-list", "--left-right", "--count", "${range.oid}...${range.head}"],
+            DWS_GIT_TIMEOUT_MS,
+        )) is .Ok(cnt_res) && cnt_res.ok {
+            let txt = cnt_res.stdout.into_str_lossy().trim()
+            if dws_find_byte(txt, 0, '\t') is .Some(tab) {
+                cmp_behind = dws_parse_i64(host_str_slice(txt, 0, tab))
+                cmp_ahead = dws_parse_i64(host_str_slice(txt, tab + 1, txt.len()))
+            }
+        }
+
+        let freshness_enum: WsFreshness = if cmp_freshness == "fetched" {
+            .Fetched
+        } else if cmp_freshness == "failed" {
+            .Failed
+        } else {
+            .Cached
+        }
+        let pre = ws_classify_compare_state(WsCompareStateInput {
+            freshness: freshness_enum,
+            branch: parsed.branch.clone(),
+            target: range.target.clone(),
+            base: range.base.clone(),
+            head: range.head.clone(),
+            oid: range.oid.clone(),
+            has_committed_changes: !raw_changes.is_empty(),
+            trees_equal: false,
+        })
+        let final_st = if pre.needs_tree && !raw_changes.is_empty() {
+            let trees_equal = match try ws_git_run(
+                where.path,
+                ["--no-replace-objects", "rev-parse", "${range.head}^{tree}", "${range.oid}^{tree}"],
+                DWS_GIT_TIMEOUT_MS,
+            ) {
+                .Ok(tr) if tr.ok => {
+                    let tl = tr.stdout.into_str_lossy().trim().lines()
+                    tl.len() == 2 && tl[0].trim() == tl[1].trim()
+                },
+                _ => false,
+            }
+            ws_classify_compare_state(WsCompareStateInput {
+                freshness: freshness_enum,
+                branch: parsed.branch.clone(),
+                target: range.target.clone(),
+                base: range.base.clone(),
+                head: range.head.clone(),
+                oid: range.oid.clone(),
+                has_committed_changes: true,
+                trees_equal,
+            }).state
+        } else {
+            pre.state
+        }
+        cmp_state = dws_compare_state_str(final_st)
+
+        let c_trunc = raw_changes.len() > DWS_CHANGES_MAX
+        let c_lim = if c_trunc { DWS_CHANGES_MAX } else { raw_changes.len() }
+        let cb = std.bytes.Bytes.with_capacity(256)
+        cb.push_str("{\"snapshot\":")
+        cb.push_str(std.json.encode<str>(range.snapshot))
+        cb.push_str(",\"changes\":[")
+        for ci in 0..c_lim {
+            if ci > 0 { cb.push_byte(',') }
+            cb.push_str(dws_encode_change_view(raw_changes[ci]))
+        }
+        cb.push_str("],\"truncated\":")
+        cb.push_str(if c_trunc { "true" } else { "false" })
+        cb.push_byte('}')
+        committed_json = .Some(cb.into_str_lossy())
+    }
+
+    // Build exact WorkspaceStatusView JSON
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"isGit\":true")
+    if head_sha is .Some(hs) {
+        out.push_str(",\"headSha\":")
+        out.push_str(std.json.encode<str>(hs))
+    }
+    out.push_str(",\"branch\":")
+    match parsed.branch {
+        .Some(br) => out.push_str(std.json.encode<str>(br)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"path\":")
+    out.push_str(std.json.encode<str>(where.path))
+    out.push_str(",\"changes\":[")
+    for i in 0..changes.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(dws_encode_change_view(changes[i]))
+    }
+    out.push_str("],\"plus\":")
+    out.push_i64(total_plus)
+    out.push_str(",\"minus\":")
+    out.push_i64(total_minus)
+    out.push_str(",\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_str(",\"summary\":{\"files\":")
+    out.push_u64(summary_files)
+    out.push_str(",\"plus\":")
+    out.push_i64(summary_plus)
+    out.push_str(",\"minus\":")
+    out.push_i64(summary_minus)
+    out.push_str(",\"complete\":")
+    out.push_str(if summary_complete { "true" } else { "false" })
+    out.push_str(",\"scope\":")
+    out.push_str(std.json.encode<str>(summary_scope))
+    out.push_str("},\"comparison\":{\"branches\":[")
+    for bi in 0..cmp_branches.len() {
+        if bi > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(cmp_branches[bi]))
+    }
+    out.push_str("],\"target\":")
+    match cmp_target {
+        .Some(t) => out.push_str(std.json.encode<str>(t)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"custom\":")
+    out.push_str(if saved_cmp.is_some() { "true" } else { "false" })
+    out.push_str(",\"freshness\":")
+    out.push_str(std.json.encode<str>(cmp_freshness))
+    out.push_str(",\"state\":")
+    out.push_str(std.json.encode<str>(cmp_state))
+    if cmp_cause is .Some(cs) {
+        out.push_str(",\"cause\":")
+        out.push_str(std.json.encode<str>(cs))
+    }
+    if cmp_oid is .Some(o) {
+        out.push_str(",\"targetOid\":")
+        out.push_str(std.json.encode<str>(o))
+    }
+    if cmp_ahead is .Some(ah) {
+        out.push_str(",\"ahead\":")
+        out.push_i64(ah)
+    }
+    if cmp_behind is .Some(bh) {
+        out.push_str(",\"behind\":")
+        out.push_i64(bh)
+    }
+    if committed_json is .Some(cj) {
+        out.push_str(",\"committed\":")
+        out.push_str(cj)
+    }
+    out.push_str("}}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn dws_handle_status(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let refresh_remote = acp_json_opt_bool(doc, "refreshRemote") ?? false
+    dws_handle_status_for_where(db, where, refresh_remote)
+}
+
+priv fn dws_handle_set_comparison(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if !where.is_git {
+        return .Err { message: "No repository here", problem_code: .Some("not_a_repository") }
+    }
+    let branch_opt = acp_json_opt_str(doc, "branch")
+    match branch_opt {
+        .Some(br) => {
+            let refs_res = match try ws_git_run(
+                where.path,
+                [
+                    "--literal-pathspecs",
+                    "--no-replace-objects",
+                    "for-each-ref",
+                    "--format=%(refname)%09%(objectname)%09%(symref)",
+                    "refs/remotes/",
+                ],
+                DWS_GIT_TIMEOUT_MS,
+            ) {
+                .Ok(r) => r,
+                .Err(_) => return .Err { message: "Could not read remote refs", problem_code: .Some("git_failed") },
+            }
+            if !refs_res.ok {
+                return .Err { message: "Could not read remote refs", problem_code: .Some("git_failed") }
+            }
+            let parsed = ws_parse_remote_refs(refs_res.stdout.into_str_lossy())
+            if parsed.ref_oids.lookup(br).is_none() {
+                return .Err { message: "Unknown remote branch", problem_code: .Some("bad_args") }
+            }
+            if (try host_db_set_setting(db, where.compare_key, std.json.encode<str>(br), now_ms)) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("db_error") }
+            }
+        },
+        .None => {
+            if (try host_db_delete_setting(db, where.compare_key)) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("db_error") }
+            }
+        },
+    }
+    dws_handle_status_for_where(db, where, false)
+}
+
+priv fn dws_compute_single_diff(
+    db: SqliteDb,
+    where: DomainWorkspaceWhere,
+    rel_path: str,
+    from_opt: Option<str>,
+    committed_opt: Option<str>,
+) -> Result<DwsDiffView, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !domain_workspace_valid_rel_path(rel_path) {
+        return .Err(("bad_path", "Invalid workspace path"))
+    }
+    if from_opt is .Some(fp) && !fp.is_empty() {
+        if !domain_workspace_valid_rel_path(fp) {
+            return .Err(("bad_path", "Invalid workspace path"))
+        }
+    }
+    if !where.is_git {
+        return .Err(("not_a_repository", "No repository here"))
+    }
+
+    // Committed diff path (NEVER pass client snapshot token directly to git!)
+    if committed_opt is .Some(snap_tok) && !snap_tok.is_empty() {
+        let saved_cmp = dws_saved_comparison(db, where.compare_key)
+        let (_b, _t, _o, _f, _s, _c, range_opt) = dws_resolve_comparison_range(where, saved_cmp, false)
+        let .Some(range) = range_opt else {
+            return .Err(("stale_comparison", "Refresh the comparison"))
+        }
+        if range.snapshot != snap_tok {
+            return .Err(("stale_comparison", "Refresh the comparison"))
+        }
+        if range.base == range.head {
+            return .Err(("no_such_change", "No committed change for this path"))
+        }
+        let args: Vec<str> = [
+            "--literal-pathspecs",
+            "--no-replace-objects",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--find-renames",
+            "--unified=3",
+            range.base.clone(),
+            range.head.clone(),
+            "--",
+        ]
+        if from_opt is .Some(fp) && !fp.is_empty() && fp != rel_path {
+            args.push(fp.clone())
+        }
+        args.push(rel_path.clone())
+        let dres = match try ws_git_run(where.path, args, DWS_GIT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => return .Err(("git_failed", "Could not read committed diff")),
+        }
+        if !dres.ok {
+            return .Err(("git_failed", "Could not read committed diff"))
+        }
+        let .Some(parsed) = dws_parse_unified_diff(rel_path, dres.stdout.into_str_lossy()) else {
+            return .Err(("no_such_change", "No committed change for this path"))
+        }
+        return .Ok(parsed)
+    }
+
+    // Working diff against HEAD
+    let args: Vec<str> = [
+        "--literal-pathspecs",
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--unified=3",
+        "HEAD",
+        "--",
+    ]
+    if from_opt is .Some(fp) && !fp.is_empty() && fp != rel_path {
+        args.push(fp.clone())
+    }
+    args.push(rel_path.clone())
+    let diff_res = match try ws_git_run(where.path, args, DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(_) => return .Err(("git_failed", "Could not read this diff")),
+    }
+    if diff_res.ok {
+        if dws_parse_unified_diff(rel_path, diff_res.stdout.into_str_lossy()) is .Some(dv) {
+            return .Ok(dv)
+        }
+    } else {
+        // Only unborn branch has no HEAD.
+        let head_ok = match try ws_git_run(where.path, ["rev-parse", "--verify", "HEAD"], DWS_GIT_TIMEOUT_MS) {
+            .Ok(r) => r.ok,
+            .Err(_) => false,
+        }
+        if head_ok {
+            return .Err(("git_failed", "Could not read this diff"))
+        }
+    }
+
+    // Check file status for untracked/added or cancelled-out staged/unstaged edits
+    let st_res = match try ws_git_run(
+        where.path,
+        ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", rel_path.clone()],
+        DWS_GIT_TIMEOUT_MS,
+    ) {
+        .Ok(r) if r.ok => r,
+        _ => return .Err(("git_failed", "Could not read file status")),
+    }
+    let st_parsed = dws_parse_porcelain_z(st_res.stdout.view_of())
+    let entry_opt: Option<DwsChangeItem> = .None
+    for i in 0..st_parsed.entries.len() {
+        if st_parsed.entries[i].path == rel_path {
+            let e = st_parsed.entries[i]
+            entry_opt = .Some(DwsChangeItem {
+                path: e.path.clone(),
+                from: match e.from { .Some(f) => .Some(f.clone()), .None => .None },
+                change: e.change.clone(),
+                staged: e.staged,
+                unstaged: e.unstaged,
+                plus: e.plus,
+                minus: e.minus,
+            })
+            break
+        }
+    }
+    let .Some(entry) = entry_opt else {
+        return .Err(("no_such_change", "that file has no change to read in the task's workspace"))
+    }
+    if entry.change == "deleted" {
+        return .Err(("no_such_change", "that file has no change to read in the task's workspace"))
+    }
+    if entry.change != "added" && entry.change != "untracked" {
+        return .Ok(DwsDiffView {
+            path: rel_path.clone(),
+            from: entry.from,
+            change: entry.change,
+            binary: false,
+            truncated: false,
+            hunks: [],
+            plus: 0,
+            minus: 0,
+        })
+    }
+    let snap = dws_snapshot_file(where, rel_path, false)?
+    if snap.kind == "missing" {
+        return .Err(("no_such_change", "that file is not in the task's workspace"))
+    }
+    if snap.kind == "binary" {
+        return .Ok(DwsDiffView {
+            path: rel_path.clone(),
+            from: entry.from,
+            change: entry.change,
+            binary: true,
+            truncated: false,
+            hunks: [],
+            plus: -1,
+            minus: -1,
+        })
+    }
+    let truncated = snap.truncated || snap.lines.len() > DWS_DIFF_LINES_MAX
+    let lim = if snap.lines.len() > DWS_DIFF_LINES_MAX { DWS_DIFF_LINES_MAX } else { snap.lines.len() }
+    let dlines: Vec<DwsDiffLine> = Vec.with_capacity(lim)
+    for i in 0..lim {
+        dlines.push(DwsDiffLine { kind: "add", text: snap.lines[i].clone() })
+    }
+    let hunks: Vec<DwsDiffHunk> = [
+        DwsDiffHunk {
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: lim.to_i64(),
+            heading: "",
+            lines: dlines,
+        },
+    ]
+    .Ok(DwsDiffView {
+        path: rel_path.clone(),
+        from: entry.from,
+        change: entry.change,
+        binary: false,
+        truncated,
+        hunks,
+        plus: lim.to_i64(),
+        minus: 0,
+    })
+}
+
+priv fn dws_handle_diff(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rel_path = acp_json_opt_str(doc, "path") ?? ""
+    let from_opt = acp_json_opt_str(doc, "from")
+    let committed_opt = acp_json_opt_str(doc, "committed")
+    if !domain_workspace_valid_rel_path(rel_path) {
+        return .Err { message: "Invalid workspace path", problem_code: .Some("bad_path") }
+    }
+    if from_opt is .Some(fp) && !domain_workspace_valid_rel_path(fp) {
+        return .Err { message: "Invalid workspace path", problem_code: .Some("bad_path") }
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    match dws_compute_single_diff(db, where, rel_path, from_opt, committed_opt) {
+        .Ok(dv) => .Ok { result_json: dws_encode_diff_view(dv), events: [] },
+        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+priv fn dws_diff_batch_key(path: str, from_opt: Option<str>) -> str {
+    let b = std.bytes.Bytes.with_capacity(path.len() + 32)
+    b.push_byte('[')
+    b.push_str(std.json.encode<str>(path))
+    b.push_byte(',')
+    match from_opt {
+        .Some(f) => b.push_str(std.json.encode<str>(f)),
+        .None => b.push_str("null"),
+    }
+    b.push_byte(']')
+    b.into_str_lossy()
+}
+
+priv fn dws_handle_diff_batch(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let .Some(items_field) = acp_json_opt_field(doc, "items") else {
+        return .Err { message: "items must be an array", problem_code: .Some("bad_args") }
+    }
+    if acp_json_kind_or_null(items_field) != .Array {
+        return .Err { message: "items must be an array", problem_code: .Some("bad_args") }
+    }
+    let committed_opt = acp_json_opt_str(doc, "committed")
+    let raw_items: Vec<(str, Option<str>)> = []
+    let arr = items_field
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        if acp_json_kind_or_null(el) != .Object {
+            continue
+        }
+        if acp_json_opt_str(el, "path") is .Some(p) {
+            let f = acp_json_opt_str(el, "from")
+            raw_items.push((p, f))
+        }
+    }
+    if raw_items.is_empty() {
+        return .Ok { result_json: "{\"results\":{}}", events: [] }
+    }
+    if !where.is_git {
+        return .Err { message: "No repository here", problem_code: .Some("not_a_repository") }
+    }
+
+    let truncated = raw_items.len() > DWS_BATCH_ITEMS_MAX
+    let lim = if truncated { DWS_BATCH_ITEMS_MAX } else { raw_items.len() }
+    let seen: Map<str, bool> = Map.new()
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"results\":{")
+    let written: u64 = 0
+    let used_bytes: u64 = 64
+
+    for i in 0..lim {
+        let (path, from_opt) = raw_items[i]
+        let key = dws_diff_batch_key(path, from_opt)
+        if seen.lookup(key).is_some() {
+            continue
+        }
+        seen.insert(key.clone(), true)
+        let entry_json = match dws_compute_single_diff(db, where, path, from_opt, committed_opt) {
+            .Ok(dv) => {
+                let djson = dws_encode_diff_view(dv)
+                let eb = std.bytes.Bytes.with_capacity(16 + djson.len())
+                eb.push_str("{\"ok\":true,\"diff\":")
+                eb.push_str(djson)
+                eb.push_byte('}')
+                eb.into_str_lossy()
+            },
+            .Err((code, msg)) => {
+                if code == "stale_comparison" {
+                    return .Err { message: msg, problem_code: .Some(code) }
+                }
+                let w = std.json.Writer.with_capacity(96 + msg.len())
+                w.begin_object()
+                w.field_bool("ok", false)
+                w.field_str("code", code)
+                w.field_str("message", msg)
+                w.end_object()
+                w.finish()
+            },
+        }
+        let key_enc = std.json.encode<str>(key)
+        let add_bytes = key_enc.len() + entry_json.len() + 2
+        if used_bytes + add_bytes > DWS_BATCH_BYTES_MAX {
+            truncated = true
+            break
+        }
+        if written > 0 { out.push_byte(',') }
+        out.push_str(key_enc)
+        out.push_byte(':')
+        out.push_str(entry_json)
+        written += 1
+        used_bytes += add_bytes
+    }
+    out.push_byte('}')
+    if truncated {
+        out.push_str(",\"truncated\":true")
+    }
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn dws_handle_file(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let rel_path = acp_json_opt_str(doc, "path") ?? ""
+    if !domain_workspace_valid_rel_path(rel_path) {
+        return .Err { message: "Invalid workspace path", problem_code: .Some("bad_path") }
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    match dws_snapshot_file(where, rel_path, true) {
+        .Ok(snap) => .Ok { result_json: dws_encode_file_view(snap), events: [] },
+        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+priv fn dws_handle_tree(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (files, truncated) = dws_walk_tree(where.path, DWS_TREE_FILES_MAX)
+    let w = std.json.Writer.with_capacity(256 + files.len() * 24)
+    w.begin_object()
+    w.key("files")
+    w.begin_array()
+    for i in 0..files.len() {
+        w.str(files[i])
+    }
+    w.end_array()
+    w.field_bool("truncated", truncated)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dws_handle_search(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let query = acp_json_opt_str(doc, "query") ?? ""
+    let mode = acp_json_opt_str(doc, "mode") ?? ""
+    if mode != "text" && mode != "definition" && mode != "references" {
+        return .Err { message: "Unknown search mode", problem_code: .Some("bad_args") }
+    }
+    if query.trim().is_empty() || query.len() > 256 {
+        return .Err { message: "Invalid workspace search", problem_code: .Some("bad_args") }
+    }
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        if b == 0u8 || b == '\r' || b == '\n' {
+            return .Err { message: "Invalid workspace search", problem_code: .Some("bad_args") }
+        }
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (files, tree_trunc) = dws_walk_tree(where.path, DWS_TREE_FILES_MAX)
+    let truncated = tree_trunc
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"matches\":[")
+    let match_count: u64 = 0
+
+    for fi in 0..files.len() {
+        let rel = files[fi]
+        let snap = match dws_snapshot_file(where, rel, false) {
+            .Ok(s) => s,
+            .Err(_) => { truncated = true; continue },
+        }
+        if snap.kind != "text" {
+            continue
+        }
+        if snap.truncated {
+            truncated = true
+        }
+        for li in 0..snap.lines.len() {
+            let line = snap.lines[li]
+            if dws_match_line(line, query, mode) is .Some(byte_col) {
+                if match_count >= DWS_SEARCH_MATCH_LIMIT {
+                    truncated = true
+                    break
+                }
+                let col_u16 = dws_utf16_len(line, byte_col)
+                let ex_start = if byte_col > 60 { byte_col - 60 } else { 0 }
+                // Snap ex_start forward to UTF-8 boundary
+                while ex_start < line.len() && (line.byte(ex_start) & 0xC0u8) == 0x80u8 {
+                    ex_start += 1
+                }
+                let ex_end = byte_col + query.len() + 100
+                if ex_end > line.len() { ex_end = line.len() }
+                while ex_end > ex_start && ex_end < line.len() && (line.byte(ex_end) & 0xC0u8) == 0x80u8 {
+                    ex_end -= 1
+                }
+                let excerpt = host_str_slice(line, ex_start, ex_end).trim()
+                if match_count > 0 { out.push_byte(',') }
+                let mw = std.json.Writer.with_capacity(128 + excerpt.len())
+                mw.begin_object()
+                mw.field_str("path", rel)
+                mw.field_u64("line", li + 1)
+                mw.field_u64("column", col_u16)
+                mw.field_str("text", excerpt)
+                mw.end_object()
+                out.push_str(mw.finish())
+                match_count += 1
+            }
+        }
+        if match_count >= DWS_SEARCH_MATCH_LIMIT && truncated {
+            break
+        }
+    }
+    out.push_str("],\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn dws_handle_save(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let rel_path = acp_json_opt_str(doc, "path") ?? ""
+    if !domain_workspace_valid_rel_path(rel_path) {
+        return .Err { message: "Invalid workspace path", problem_code: .Some("bad_path") }
+    }
+    let version = acp_json_opt_str(doc, "version") ?? ""
+    let .Some(text) = acp_json_opt_str(doc, "text") else {
+        return .Err { message: "Missing text", problem_code: .Some("bad_args") }
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if where.read_only {
+        return .Err { message: "Workspace is read-only", problem_code: .Some("read_only") }
+    }
+    let base = match dws_snapshot_file(where, rel_path, true) {
+        .Ok(s) => s,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let .Some(base_ver) = base.edit_version else {
+        return .Err { message: "File is read-only", problem_code: .Some("read_only") }
+    }
+    if base_ver != version {
+        return .Err { message: "File changed on disk", problem_code: .Some("file_changed") }
+    }
+    // Reject NUL, CR, or unexpected BOM
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 0u8 || b == '\r' {
+            return .Err { message: "Unsupported characters for workspace save", problem_code: .Some("read_only") }
+        }
+    }
+    if !base.has_bom && text.len() >= 3 && text.byte(0) == 0xEFu8 && text.byte(1) == 0xBBu8 && text.byte(2) == 0xBFu8 {
+        return .Err { message: "Unexpected BOM in workspace save", problem_code: .Some("read_only") }
+    }
+
+    // Re-encode with original BOM / CRLF conventions
+    let out_bytes = std.bytes.Bytes.with_capacity(text.len() + 64)
+    if base.has_bom {
+        out_bytes.push_byte(0xEFu8)
+        out_bytes.push_byte(0xBBu8)
+        out_bytes.push_byte(0xBFu8)
+    }
+    let line_count: u64 = 1
+    let cur_line_len: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '\n' {
+            if base.crlf { out_bytes.push_byte('\r') }
+            out_bytes.push_byte('\n')
+            line_count += 1
+            cur_line_len = 0
+        } else {
+            out_bytes.push_byte(b)
+            cur_line_len += 1
+            if cur_line_len > DWS_LINE_CHARS_MAX {
+                return .Err { message: "Line exceeds maximum length", problem_code: .Some("too_large") }
+            }
+        }
+    }
+    if out_bytes.len() > DWS_FILE_BYTES_MAX || line_count > DWS_FILE_LINES_MAX + 1 {
+        return .Err { message: "File exceeds maximum editable size", problem_code: .Some("too_large") }
+    }
+
+    let full_path = std.path.join(where.path, rel_path)
+    let parent_dir = dws_dirname(full_path)
+    let (pid, nonce) = std.sys.Fs.temp_seed(full_path)
+    let tmp_path = std.path.join(parent_dir, ".yuki-save-$pid-$nonce")
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    // Preserve existing file mode (`base.mode`, e.g. 0o755 / 0o644) instead of clobbering to 0o600!
+    let base_perm = base.mode & 511u32
+    let preserve_mode = if base_perm != 0u32 { base_perm } else { 420u32 }
+    let fd = match try std.sys.Fs.open_mode_os(tmp_os, .CreateNew, preserve_mode) {
+        .Ok(f) => move f,
+        .Err(_) => return .Err { message: "Could not create temp file for save", problem_code: .Some("file_io") },
+    }
+    defer std.sys.Fs.remove_os(tmp_os) ?? ()
+    let write_err: Option<str> = try {
+        defer std.sys.Fs.close(move fd) ?? ()
+        std.sys.Fs.write_all(fd, out_bytes.view_of())?
+        std.sys.Fs.sync(fd, .Ordered)?
+        .None
+    } catch {
+        err => .Some(err.kind.message()),
+    }
+    if write_err is .Some(msg) {
+        return .Err { message: "Write failed: $msg", problem_code: .Some("file_io") }
+    }
+
+    // Re-check version immediately before atomic rename (CAS against external editors).
+    let recheck = match dws_snapshot_file(where, rel_path, true) {
+        .Ok(s) => s,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if recheck.edit_version != .Some(version.clone()) {
+        return .Err { message: "File changed on disk", problem_code: .Some("file_changed") }
+    }
+    if (try std.sys.Fs.rename(tmp_path, full_path)) is .Err(_) {
+        return .Err { message: "Could not replace workspace file", problem_code: .Some("file_io") }
+    }
+
+    match dws_snapshot_file(where, rel_path, true) {
+        .Ok(after) => .Ok { result_json: dws_encode_file_view(after), events: [] },
+        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+priv fn dws_handle_commit(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let task_id = acp_json_opt_str(doc, "taskId") ?? ""
+    if task_id.is_empty() {
+        return .Err { message: "taskWorkspace.commit requires taskId", problem_code: .Some("bad_args") }
+    }
+    let raw_msg = acp_json_opt_str(doc, "message") ?? ""
+    let words = raw_msg.trim()
+    if words.is_empty() {
+        return .Err { message: "a commit needs its message", problem_code: .Some("empty_message") }
+    }
+    if words.len() > DWS_COMMIT_MSG_MAX {
+        return .Err { message: "that commit message is too long to send", problem_code: .Some("message_too_long") }
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if where.read_only {
+        return .Err { message: "Bug Review workspace is read-only", problem_code: .Some("read_only") }
+    }
+    if !where.is_git {
+        return .Err { message: "No repository here", problem_code: .Some("not_a_repository") }
+    }
+
+    let add_res = match try ws_git_run(where.path, ["add", "-A"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(_) => return .Err { message: "Git could not stage changes.", problem_code: .Some("git_failed") },
+    }
+    if !add_res.ok {
+        return .Err { message: "Git could not stage changes.", problem_code: .Some("git_failed") }
+    }
+    let st_res = match try ws_git_run(where.path, ["status", "--porcelain=v1", "-z"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(_) => return .Err { message: "Could not inspect git status.", problem_code: .Some("git_failed") },
+    }
+    if !st_res.ok {
+        return .Err { message: "Could not inspect git status.", problem_code: .Some("git_failed") }
+    }
+    if dws_parse_porcelain_z(st_res.stdout.view_of()).entries.is_empty() {
+        return .Err {
+            message: "there is nothing to commit in the task's workspace",
+            problem_code: .Some("nothing_to_commit"),
+        }
+    }
+
+    let commit_res = match try ws_git_run(where.path, ["commit", "-m", words], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(_) => return .Err { message: "The commit could not be made.", problem_code: .Some("git_failed") },
+    }
+    if !commit_res.ok {
+        let lower_err = host_ascii_lower(commit_res.stderr_retained)
+        if dws_contains_substr(lower_err, "author identity unknown")
+            || dws_contains_substr(lower_err, "please tell me who you are")
+            || dws_contains_substr(lower_err, "unable to auto-detect email")
+        {
+            return .Err {
+                message: "Git has no author configured on that machine.",
+                problem_code: .Some("git_identity_missing"),
+            }
+        }
+        return .Err { message: "The commit could not be made.", problem_code: .Some("git_failed") }
+    }
+
+    let hash = match try ws_git_run(where.path, ["rev-parse", "--short", "HEAD"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy().trim(),
+        _ => "",
+    }
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_str("commit", hash)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dws_valid_resume_id(id: str) -> bool {
+    // Format: `workspace-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (len = 46)
+    if id.len() != 46 || !host_starts_with(id, "workspace-") {
+        return false
+    }
+    for i in 10..46 {
+        let b = id.byte(i)
+        if i == 18 || i == 23 || i == 28 || i == 33 {
+            if b != '-' { return false }
+        } else {
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if !is_hex { return false }
+        }
+    }
+    true
+}
+
+priv fn dws_generate_workspace_uuid(now_ms: i64) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = match try std.sys.Random.bytes(16u64) {
+        .Ok(b) => b,
+        .Err(_) => {
+            let fb: Vec<u8> = Vec.with_capacity(16)
+            for k in 0..16 { fb.push(((now_ms + k.to_i64()) & 255i64).to_u8()) }
+            fb
+        },
+    }
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(46)
+    out.push_str("workspace-")
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let v0 = raw[i]
+        let v = if i == 6 {
+            (v0 & 0x0Fu8) | 0x40u8
+        } else if i == 8 {
+            (v0 & 0x3Fu8) | 0x80u8
+        } else {
+            v0
+        }
+        out.push_byte(hex_digits.byte((v >> 4).to_u64()))
+        out.push_byte(hex_digits.byte((v & 0x0Fu8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv struct DwsSessionInfoView {
+    conv_id: str
+    task_id: str
+    dir_id: str
+    machine_id: str
+    agent_id: Option<str>
+    name: str
+    name_source: str
+    created_at: i64
+    updated_at: i64
+    is_draft: bool
+}
+
+priv fn dws_encode_session_info(info: DwsSessionInfoView) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if info.is_draft {
+        w.field_bool("draft", true)
+    }
+    w.field_str("nameSource", info.name_source)
+    w.field_str("conversationId", info.conv_id)
+    w.field_str("taskId", info.task_id)
+    w.field_str("directoryId", info.dir_id)
+    w.field_str("machineId", info.machine_id)
+    match info.agent_id {
+        .Some(aid) => w.field_str("agentId", aid),
+        .None => w.field_null("agentId"),
+    }
+    w.field_str("name", info.name)
+    w.field_i64("createdAt", info.created_at)
+    w.field_i64("updatedAt", info.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn dws_handle_session_create(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let task_id = acp_json_opt_str(doc, "taskId") ?? ""
+    if task_id.is_empty() {
+        return .Err { message: "taskWorkspace.sessionCreate requires taskId", problem_code: .Some("bad_args") }
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let req_name = acp_json_opt_str(doc, "name")
+    let clean_name: Option<str> = match req_name {
+        .Some(rn) => {
+            let trimmed = rn.trim()
+            if trimmed.len() > 160 {
+                return .Err { message: "Use a name of up to 160 characters", problem_code: .Some("invalid_name") }
+            }
+            for i in 0..trimmed.len() {
+                if trimmed.byte(i) == 0u8 {
+                    return .Err { message: "Use a name of up to 160 characters", problem_code: .Some("invalid_name") }
+                }
+            }
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+
+    let req_agent = acp_json_opt_str(doc, "agentId")
+    let chosen_agent: Option<str> = match req_agent {
+        .Some(aid) if !aid.is_empty() => {
+            match try host_db_get_agent(db, aid) {
+                .Ok(.Some(ag)) => {
+                    if ag.system_role.is_some() {
+                        return .Err { message: "Choose a regular agent.", problem_code: .Some("unknown_agent") }
+                    }
+                    .Some(ag.id)
+                },
+                .Ok(.None) => return .Err { message: "Unknown agent '$aid'", problem_code: .Some("unknown_agent") },
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+        _ => {
+            // Try task assignee first, else first non-system agent.
+            let assignee: Option<str> = match try host_db_get_task(db, task_id) {
+                .Ok(.Some(t)) => t.assignee_agent,
+                _ => .None,
+            }
+            let picked: Option<str> = match assignee {
+                .Some(aid) if !aid.is_empty() => match try host_db_get_agent(db, aid) {
+                    .Ok(.Some(ag)) if ag.system_role.is_none() => .Some(ag.id),
+                    _ => .None,
+                },
+                _ => .None,
+            }
+            if picked.is_none() {
+                if (try host_db_list_agents(db)) is .Ok(agents) {
+                    for i in 0..agents.len() {
+                        if agents[i].system_role.is_none() {
+                            picked = .Some(agents[i].id.clone())
+                            break
+                        }
+                    }
+                }
+            }
+            if picked.is_none() {
+                return .Err { message: "No available agent on this workspace's machine.", problem_code: .Some("no_agent") }
+            }
+            picked
+        },
+    }
+
+    if (try dws_ensure_temp_tables(db)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let resume_id_opt = acp_json_opt_str(doc, "resumeId")
+    if resume_id_opt is .Some(rid) {
+        if !dws_valid_resume_id(rid) {
+            return .Err { message: "Invalid workspace draft id", problem_code: .Some("bad_args") }
+        }
+        // Check existing draft in temp table
+        let draft_hit: Result<Option<(str, str, str, str, Option<str>, str, str, i64, i64)>, ServerError> = try {
+            let s = db.prepare(
+                "SELECT conversation_id, task_id, directory_id, machine_id, agent_id, name, name_source, created_at, updated_at
+                 FROM _domain_workspace_drafts WHERE conversation_id = ?1 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, rid)?
+            match s.step()? {
+                .Done => Option.None,
+                .Row => Option.Some((
+                    s.column_text(0)?,
+                    s.column_text(1)?,
+                    s.column_text(2)?,
+                    s.column_text(3)?,
+                    s.column_text_opt(4)?,
+                    s.column_text(5)?,
+                    s.column_text(6)?,
+                    s.column_i64(7),
+                    s.column_i64(8),
+                )),
+            }
+        }
+        if draft_hit is .Ok(.Some((dcid, dtid, ddid, dmid, daid, dname, dns, dca, dua))) {
+            if dtid != task_id || ddid != where.directory_id {
+                return .Err { message: "This workspace is unavailable", problem_code: .Some("no_workspace") }
+            }
+            let sess_json = dws_encode_session_info(DwsSessionInfoView {
+                conv_id: dcid, task_id: dtid, dir_id: ddid, machine_id: dmid, agent_id: daid,
+                name: dname, name_source: dns, created_at: dca, updated_at: dua, is_draft: true,
+            })
+            return .Ok { result_json: "{\"session\":$sess_json}", events: [] }
+        }
+        // Check existing saved conversation in `conversation` table
+        let saved_hit: Result<Option<(str, Option<str>, Option<str>, Option<str>, str, str, i64, i64)>, ServerError> = try {
+            let s = db.prepare(
+                "SELECT id, workspace_task_id, workspace_directory_id, steward_id, name, name_source, created_at, updated_at
+                 FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, rid)?
+            match s.step()? {
+                .Done => Option.None,
+                .Row => Option.Some((
+                    s.column_text(0)?,
+                    s.column_text_opt(1)?,
+                    s.column_text_opt(2)?,
+                    s.column_text_opt(3)?,
+                    s.column_text(4)?,
+                    s.column_text(5)?,
+                    s.column_i64(6),
+                    s.column_i64(7),
+                )),
+            }
+        }
+        if saved_hit is .Ok(.Some((scid, stid_opt, sdid_opt, said, sname, sns, sca, sua))) {
+            if stid_opt != .Some(task_id.clone()) || sdid_opt != .Some(where.directory_id.clone()) {
+                return .Err { message: "This workspace is unavailable", problem_code: .Some("no_workspace") }
+            }
+            let sess_json = dws_encode_session_info(DwsSessionInfoView {
+                conv_id: scid, task_id, dir_id: where.directory_id, machine_id: where.machine_id, agent_id: said,
+                name: sname, name_source: sns, created_at: sca, updated_at: sua, is_draft: false,
+            })
+            return .Ok { result_json: "{\"session\":$sess_json}", events: [] }
+        }
+    }
+
+    let conv_id = match resume_id_opt {
+        .Some(rid) => rid,
+        .None => dws_generate_workspace_uuid(now_ms),
+    }
+    let name_source = if clean_name.is_some() { "user" } else { "agent" }
+    let name = match clean_name {
+        .Some(n) => n,
+        .None => dws_basename(where.path),
+    }
+    let ins_err: Option<ServerError> = try {
+        let ins = db.prepare(
+            "INSERT INTO _domain_workspace_drafts
+                (conversation_id, task_id, directory_id, machine_id, agent_id, name, name_source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, conv_id)?
+        ins.bind_text(2, task_id)?
+        ins.bind_text(3, where.directory_id)?
+        ins.bind_text(4, where.machine_id)?
+        match chosen_agent {
+            .Some(aid) => ins.bind_text(5, aid)?,
+            .None => ins.bind_null(5)?,
+        }
+        ins.bind_text(6, name)?
+        ins.bind_text(7, name_source)?
+        ins.bind_i64(8, now_ms)?
+        ins.bind_i64(9, now_ms)?
+        let _ = ins.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if ins_err is .Some(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let sess_json = dws_encode_session_info(DwsSessionInfoView {
+        conv_id,
+        task_id,
+        dir_id: where.directory_id,
+        machine_id: where.machine_id,
+        agent_id: chosen_agent,
+        name,
+        name_source,
+        created_at: now_ms,
+        updated_at: now_ms,
+        is_draft: true,
+    })
+    .Ok { result_json: "{\"session\":$sess_json}", events: [] }
+}
+
+priv fn dws_handle_session_discard(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let task_id = acp_json_opt_str(doc, "taskId") ?? ""
+    let conv_id = acp_json_opt_str(doc, "conversationId") ?? ""
+    if task_id.is_empty() || conv_id.is_empty() {
+        return .Err { message: "taskWorkspace.sessionDiscard requires taskId and conversationId", problem_code: .Some("bad_args") }
+    }
+    if !dws_has_temp_table(db, "_domain_workspace_drafts") {
+        return .Ok { result_json: "{\"discarded\":false}", events: [] }
+    }
+    let discarded = match try {
+        let del = db.prepare(
+            "DELETE FROM _domain_workspace_drafts WHERE conversation_id = ?1 AND task_id = ?2;",
+        )?
+        defer del.finalize_quiet()
+        del.bind_text(1, conv_id)?
+        del.bind_text(2, task_id)?
+        let _ = del.step()?
+        db.query_i64("SELECT changes();")? > 0
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok { result_json: if discarded { "{\"discarded\":true}" } else { "{\"discarded\":false}" }, events: [] }
+}
+

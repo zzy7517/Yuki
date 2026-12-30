@@ -1,0 +1,1577 @@
+namespace yuki_server
+
+// ============================================================================
+// `workspaces.*` Cleanup Settings, Inspection, Verdict, & Two-Phase Removal
+// ============================================================================
+
+@derive(Copy)
+priv struct DwsCleanupSettings {
+    finished: bool
+    merged: Option<i64>
+    idle: Option<i64>
+    keep_ignored_files: bool
+    delete_merged_branch: bool
+}
+
+priv fn dws_default_settings() -> DwsCleanupSettings {
+    DwsCleanupSettings {
+        finished: true,
+        merged: .Some(1),
+        idle: .None,
+        keep_ignored_files: true,
+        delete_merged_branch: false,
+    }
+}
+
+priv fn dws_is_valid_merged_days(v: i64) -> bool {
+    v == 1 || v == 3 || v == 7 || v == 14
+}
+
+priv fn dws_is_valid_idle_days(v: i64) -> bool {
+    v == 7 || v == 14 || v == 30 || v == 60 || v == 90
+}
+
+priv fn dws_read_settings(db: SqliteDb) -> DwsCleanupSettings needs { SqliteFfi } {
+    let def = dws_default_settings()
+    let raw = match try host_db_get_setting(db, DWS_SETTINGS_KEY) {
+        .Ok(.Some(row)) => row.value,
+        _ => return def,
+    }
+    let raw_b = dws_str_bytes(raw)
+    let raw_cur = std.json.Cursor.new(raw_b.view_of())
+    let doc = match host_json_parse_object(mut raw_cur) {
+        .Ok(d) => d,
+        .Err(_) => return def,
+    }
+    let finished = acp_json_opt_bool(doc, "finished") ?? def.finished
+    let keep_ignored_files = acp_json_opt_bool(doc, "keepIgnoredFiles") ?? def.keep_ignored_files
+    let delete_merged_branch = acp_json_opt_bool(doc, "deleteMergedBranch") ?? def.delete_merged_branch
+    let merged: Option<i64> = match acp_json_opt_field(doc, "merged") {
+        .None => def.merged,
+        .Some(f) => if acp_json_kind_or_null(f) == .Null {
+            .None
+        } else {
+            match acp_json_opt_i64(doc, "merged") {
+                .Some(v) if dws_is_valid_merged_days(v) => .Some(v),
+                _ => .None,
+            }
+        },
+    }
+    let idle: Option<i64> = match acp_json_opt_field(doc, "idle") {
+        .None => def.idle,
+        .Some(f) => if acp_json_kind_or_null(f) == .Null {
+            .None
+        } else {
+            match acp_json_opt_i64(doc, "idle") {
+                .Some(v) if dws_is_valid_idle_days(v) => .Some(v),
+                _ => .None,
+            }
+        },
+    }
+    DwsCleanupSettings { finished, merged, idle, keep_ignored_files, delete_merged_branch }
+}
+
+priv fn dws_encode_settings(s: DwsCleanupSettings) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_bool("finished", s.finished)
+    host_json_write_opt_i64(mut w, "merged", s.merged)
+    host_json_write_opt_i64(mut w, "idle", s.idle)
+    w.field_bool("keepIgnoredFiles", s.keep_ignored_files)
+    w.field_bool("deleteMergedBranch", s.delete_merged_branch)
+    w.end_object()
+    w.finish()
+}
+
+priv fn dws_any_rule_on(s: DwsCleanupSettings) -> bool {
+    s.finished || s.merged.is_some() || s.idle.is_some()
+}
+
+priv struct DwsClaimedRow {
+    task_id: str
+    task_number: i64
+    title: str
+    status: str
+    archived: bool
+    project_id: Option<str>
+    directory_id: str
+    directory_path: str
+    machine_id: str
+    machine_name: str
+    machine_online: bool
+    path: str
+    branch: Option<str>
+    branch_changed: bool
+    allocated_branch: Option<str>
+    base: Option<str>
+    updated_at: i64
+    has_children: bool
+}
+
+priv fn dws_task_key(task_id: str, directory_id: str) -> str {
+    "task:$task_id:$directory_id"
+}
+
+priv fn dws_leftover_key(machine_id: str, path: str) -> str {
+    "leftover:$machine_id:$path"
+}
+
+priv fn dws_list_claimed_worktrees(db: SqliteDb) -> Vec<DwsClaimedRow> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<DwsClaimedRow> = []
+    let stmt = db.prepare(
+        "SELECT tw.task_id, t.number, t.title, t.status, t.archived_at, t.project_id,
+                tw.directory_id, d.path, d.machine_id, COALESCE(m.name, d.machine_id),
+                COALESCE(m.status, 'offline'), tw.path, tw.branch, tw.branch_changed,
+                tw.allocated_branch, COALESCE(tw.base_ref, tw.base_commit, t.base_branch),
+                t.updated_at,
+                EXISTS (SELECT 1 FROM task c WHERE c.parent_id = t.id)
+         FROM task_workspace tw
+         JOIN task t ON t.id = tw.task_id
+         JOIN directory d ON d.id = tw.directory_id
+         LEFT JOIN machine m ON m.id = d.machine_id
+         WHERE tw.path IS NOT NULL AND tw.path <> ''
+         ORDER BY t.number ASC, tw.position ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    while stmt.step()? is .Row {
+        out.push(DwsClaimedRow {
+            task_id: stmt.column_text(0)?,
+            task_number: stmt.column_i64(1),
+            title: stmt.column_text(2)?,
+            status: stmt.column_text(3)?,
+            archived: stmt.column_i64_opt(4)?.is_some(),
+            project_id: stmt.column_text_opt(5)?,
+            directory_id: stmt.column_text(6)?,
+            directory_path: stmt.column_text(7)?,
+            machine_id: stmt.column_text(8)?,
+            machine_name: stmt.column_text(9)?,
+            machine_online: stmt.column_text(10)? == "online",
+            path: stmt.column_text(11)?,
+            branch: stmt.column_text_opt(12)?,
+            branch_changed: stmt.column_i64(13) != 0,
+            allocated_branch: stmt.column_text_opt(14)?,
+            base: stmt.column_text_opt(15)?,
+            updated_at: stmt.column_i64(16),
+            has_children: stmt.column_i64(17) != 0,
+        })
+    }
+    out
+}
+
+/// Checks active execution dispatch ledger rows (`pending` / `claimed` / `delivered`)
+/// against normalized `execution_dispatch` first, with a temporary fallback to
+/// `setting('execution.dispatch.%')` until Wave 2 Track 1 merges.
+priv fn dws_has_active_dispatch_occupancy(
+    db: SqliteDb,
+    task_id_opt: Option<str>,
+    wt_path: str,
+) -> bool needs { SqliteFfi } {
+    let table_busy = match try {
+        let s = db.prepare(
+            "SELECT s.task_id, s.cwd
+             FROM execution_dispatch ed
+             JOIN session s ON s.id = ed.session_id AND s.retired = 0
+             WHERE ed.phase IN ('pending', 'claimed', 'delivered');",
+        )?
+        defer s.finalize_quiet()
+        let found = false
+        while s.step()? is .Row {
+            let stid = s.column_text_opt(0)?
+            let scwd = s.column_text(1)?
+            let match_task = match task_id_opt {
+                .Some(tid) => stid == .Some(tid.clone()),
+                .None => false,
+            }
+            if match_task || (!wt_path.is_empty() && ws_is_under_dir(scwd, wt_path)) {
+                found = true
+                break
+            }
+        }
+        found
+    } {
+        .Ok(v) => v,
+        .Err(_) => true, // Fail-closed on DB read error!
+    }
+    if table_busy {
+        return true
+    }
+    // TODO(w2-integrator): remove setting fallback
+    let disp_pat = "$EXECUTION_DISPATCH_SETTING_PREFIX%"
+    match try {
+        let s = db.prepare("SELECT value FROM setting WHERE key LIKE ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, disp_pat)?
+        let found = false
+        while s.step()? is .Row {
+            let raw = s.column_text(0)?
+            if dispatch_ledger_from_json(raw) is .Some(rec) {
+                if rec.phase is .Pending | .Claimed | .Delivered {
+                    let ss = db.prepare("SELECT task_id, cwd FROM session WHERE id = ?1 AND retired = 0 LIMIT 1;")?
+                    defer ss.finalize_quiet()
+                    ss.bind_text(1, rec.run_ref.session_id)?
+                    if ss.step()? is .Row {
+                        let stid = ss.column_text_opt(0)?
+                        let scwd = ss.column_text(1)?
+                        let match_task = match task_id_opt {
+                            .Some(tid) => stid == .Some(tid.clone()),
+                            .None => false,
+                        }
+                        if match_task || (!wt_path.is_empty() && ws_is_under_dir(scwd, wt_path)) {
+                            found = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        found
+    } {
+        .Ok(v) => v,
+        .Err(_) => true,
+    }
+}
+
+/// Returns `true` iff any live task run, active agent reply, in-flight execution dispatch,
+/// or live PTY process occupies `task_id` or `wt_path` (PM 131 pre-delete occupancy check).
+/// When `include_own_pty` is `true` (automatic cleanup), the task's own open PTY also blocks;
+/// when `false` (manual removal), foreign-scope PTYs still block while the task's own PTY
+/// is closed cleanly only after pre-delete verification and removal succeed.
+priv fn dws_has_live_occupancy(
+    db: SqliteDb,
+    task_id: str,
+    wt_path: str,
+    scope: str,
+    include_own_pty: bool,
+) -> bool needs { SqliteFfi } {
+    let run_busy = match try host_task_running(db, task_id) {
+        .Ok(v) => v,
+        .Err(_) => true, // Fail-closed on DB read error!
+    }
+    if run_busy {
+        return true
+    }
+    // Check active agent reply turns in any conversation bound to this task.
+    let reply_busy = match try {
+        let s = db.prepare(
+            "SELECT 1 FROM message m
+             JOIN conversation c ON c.id = m.conversation_id
+             WHERE (c.task_id = ?1 OR c.workspace_task_id = ?1)
+               AND m.author = 'agent'
+               AND m.status IN ('working', 'waiting_for_input')
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, task_id)?
+        s.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => true,
+    }
+    if reply_busy {
+        return true
+    }
+    // Check active execution dispatch ledger rows (`pending` / `claimed` / `delivered`).
+    if dws_has_active_dispatch_occupancy(db, .Some(task_id.clone()), wt_path) {
+        return true
+    }
+    // Check live open PTY terminals occupying this scope or path.
+    if dws_has_temp_table(db, "_domain_live_terminals") {
+        let pty_busy = match try {
+            let ts = db.prepare("SELECT scope, cwd FROM _domain_live_terminals WHERE open = 1;")?
+            defer ts.finalize_quiet()
+            let found = false
+            while ts.step()? is .Row {
+                let tscope = ts.column_text(0)?
+                let tcwd = ts.column_text(1)?
+                let under_wt = !wt_path.is_empty() && ws_is_under_dir(tcwd, wt_path)
+                if include_own_pty {
+                    if tscope == scope || under_wt {
+                        found = true
+                        break
+                    }
+                } else if tscope != scope && under_wt {
+                    found = true
+                    break
+                }
+            }
+            found
+        } {
+            .Ok(v) => v,
+            .Err(_) => true,
+        }
+        if pty_busy {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether any active session dispatch or open PTY occupies an unclaimed leftover path.
+priv fn dws_leftover_has_live_occupancy(db: SqliteDb, lpath: str) -> bool needs { SqliteFfi } {
+    if lpath.is_empty() {
+        return false
+    }
+    if dws_has_active_dispatch_occupancy(db, .None, lpath) {
+        return true
+    }
+    if dws_has_temp_table(db, "_domain_live_terminals") {
+        let pty_busy = match try {
+            let ts = db.prepare("SELECT cwd FROM _domain_live_terminals WHERE open = 1;")?
+            defer ts.finalize_quiet()
+            let found = false
+            while ts.step()? is .Row {
+                let tcwd = ts.column_text(0)?
+                if ws_is_under_dir(tcwd, lpath) {
+                    found = true
+                    break
+                }
+            }
+            found
+        } {
+            .Ok(v) => v,
+            .Err(_) => true,
+        }
+        if pty_busy {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dws_read_live_ws_claims_for_mode(db: SqliteDb, include_own_pty: bool) -> Vec<WsClaim> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<WsClaim> = []
+    let claimed = dws_list_claimed_worktrees(db)?
+    for i in 0..claimed.len() {
+        let c = claimed[i]
+        let scope = dws_make_scope(DwsScopeParts {
+            owner_kind: "task",
+            owner_id: c.task_id.clone(),
+            directory_id: c.directory_id.clone(),
+            machine_id: c.machine_id.clone(),
+        })
+        let is_run = dws_has_live_occupancy(db, c.task_id, c.path, scope, include_own_pty)
+        let is_fin = c.status == "done" || c.status == "cancelled" || c.archived
+        out.push(WsClaim {
+            task_id: c.task_id.clone(),
+            directory_id: c.directory_id.clone(),
+            path: c.path.clone(),
+            finished: is_fin,
+            running: is_run,
+        })
+    }
+    out
+}
+
+priv struct DwsFacts {
+    state: str   // "present" | "missing" | "unreadable"
+    branch: Option<str>
+    staged: i64
+    unstaged: i64
+    untracked: i64
+    has_changes: bool
+    ahead: Option<i64>
+    at_risk_count: u64
+    at_risk_samples: Vec<str>
+    at_risk_complete: bool
+    has_at_risk: bool
+    size_bytes: Option<i64>
+}
+
+priv fn dws_dir_size_bounded(root: str) -> Option<i64> needs { std.sys.Fs } {
+    let total: i64 = 0
+    let seen: u64 = 0
+    let queue: Vec<str> = [root.clone()]
+    while !queue.is_empty() && seen < 10_000 {
+        let next: Vec<str> = []
+        for qi in 0..queue.len() {
+            let cur = queue[qi]
+            let entries = match try std.sys.Fs.list(cur) {
+                .Ok(es) => es,
+                .Err(_) => continue,
+            }
+            for ei in 0..entries.len() {
+                seen += 1
+                if seen >= 10_000 { break }
+                let full = std.path.join(cur, entries[ei].name)
+                let st = match try std.sys.Fs.lstat(full) {
+                    .Ok(s) => s,
+                    .Err(_) => continue,
+                }
+                if st.kind == .Symlink { continue }
+                if st.kind == .Dir {
+                    next.push(full)
+                } else if st.kind == .File {
+                    total += st.len.to_i64()
+                }
+            }
+        }
+        queue = next
+    }
+    .Some(total)
+}
+
+priv fn dws_inspect_local_worktree(
+    wt_path: str,
+    project_path: Option<str>,
+    base_opt: Option<str>,
+) -> DwsFacts needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let exists = try { std.sys.Fs.exists(wt_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return DwsFacts {
+            state: "missing",
+            branch: .None,
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            has_changes: false,
+            ahead: .None,
+            at_risk_count: 0,
+            at_risk_samples: [],
+            at_risk_complete: true,
+            has_at_risk: false,
+            size_bytes: .None,
+        }
+    }
+    let st_res = match try ws_git_run(wt_path, ["status", "--porcelain", "--untracked-files=all"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => r,
+        _ => return DwsFacts {
+            state: "unreadable",
+            branch: .None,
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            has_changes: false,
+            ahead: .None,
+            at_risk_count: 0,
+            at_risk_samples: [],
+            at_risk_complete: false,
+            has_at_risk: false,
+            size_bytes: dws_dir_size_bounded(wt_path),
+        },
+    }
+    let counts = ws_cleanup_counts(st_res.stdout.into_str_lossy())
+    let branch: Option<str> = match try ws_git_run(wt_path, ["branch", "--show-current"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => {
+            let b = r.stdout.into_str_lossy().trim()
+            if b.is_empty() { .None } else { .Some(b) }
+        },
+        _ => .None,
+    }
+    let ahead: Option<i64> = match base_opt {
+        .Some(b_raw) => {
+            let b = b_raw.trim()
+            if !b.is_empty() && !host_starts_with(b, "-") && ws_is_valid_branch_ref(b) {
+                match try ws_git_run(wt_path, ["rev-list", "--count", "--end-of-options", "$b..HEAD"], DWS_GIT_TIMEOUT_MS) {
+                    .Ok(r) if r.ok => dws_parse_i64(r.stdout.into_str_lossy()),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let risk = match try ws_at_risk_ignored_files(wt_path, project_path, DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(_) => WsAtRiskFiles { count: 0, sample_paths: [], complete: false },
+    }
+    let size_bytes = dws_dir_size_bounded(wt_path)
+    DwsFacts {
+        state: "present",
+        branch,
+        staged: counts.staged.to_i64(),
+        unstaged: counts.unstaged.to_i64(),
+        untracked: counts.untracked.to_i64(),
+        has_changes: true,
+        ahead,
+        at_risk_count: risk.count,
+        at_risk_samples: risk.sample_paths,
+        at_risk_complete: risk.complete,
+        has_at_risk: true,
+        size_bytes,
+    }
+}
+
+priv fn dws_encode_facts(f: DwsFacts) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("state", f.state)
+    match f.branch {
+        .Some(b) => w.field_str("branch", b),
+        .None => w.field_null("branch"),
+    }
+    if f.has_changes {
+        w.key("changes")
+        w.begin_object()
+        w.field_i64("staged", f.staged)
+        w.field_i64("unstaged", f.unstaged)
+        w.field_i64("untracked", f.untracked)
+        w.end_object()
+    } else {
+        w.field_null("changes")
+    }
+    match f.ahead {
+        .Some(a) => w.field_i64("ahead", a),
+        .None => w.field_null("ahead"),
+    }
+    if f.has_at_risk {
+        w.key("atRisk")
+        w.begin_object()
+        w.field_u64("count", f.at_risk_count)
+        w.key("samplePaths")
+        w.begin_array()
+        for i in 0..f.at_risk_samples.len() {
+            w.str(f.at_risk_samples[i])
+        }
+        w.end_array()
+        w.field_bool("complete", f.at_risk_complete)
+        w.end_object()
+    } else {
+        w.field_null("atRisk")
+    }
+    match f.size_bytes {
+        .Some(sb) => w.field_i64("sizeBytes", sb),
+        .None => w.field_null("sizeBytes"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn dws_parse_cached_facts(raw: str) -> Option<DwsFacts> {
+    let raw_b = dws_str_bytes(raw)
+    let raw_cur = std.json.Cursor.new(raw_b.view_of())
+    let doc = match host_json_parse_object(mut raw_cur) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let state = acp_json_opt_str(doc, "state") ?? return .None
+    let branch = acp_json_opt_str(doc, "branch")
+    let (has_changes, staged, unstaged, untracked) = match acp_json_opt_field(doc, "changes") {
+        .Some(cf) if acp_json_kind_or_null(cf) == .Object => (
+            true,
+            acp_json_opt_i64(cf, "staged") ?? 0,
+            acp_json_opt_i64(cf, "unstaged") ?? 0,
+            acp_json_opt_i64(cf, "untracked") ?? 0,
+        ),
+        _ => (false, 0i64, 0i64, 0i64),
+    }
+    let ahead = acp_json_opt_i64(doc, "ahead")
+    let (has_at_risk, at_risk_count, at_risk_complete, at_risk_samples) = match acp_json_opt_field(doc, "atRisk") {
+        .Some(af) if acp_json_kind_or_null(af) == .Object => {
+            let samples: Vec<str> = []
+            if acp_json_opt_field(af, "samplePaths") is .Some(sp_f) {
+                let arr = sp_f
+                loop {
+                    let .Some(el) = acp_json_next_elem(mut arr) else { break }
+                    if acp_json_as_str_opt(el) is .Some(s) {
+                        samples.push(s)
+                    }
+                }
+            }
+            (
+                true,
+                acp_json_opt_u64(af, "count") ?? 0u64,
+                acp_json_opt_bool(af, "complete") ?? false,
+                samples,
+            )
+        },
+        _ => {
+            let empty_samples: Vec<str> = []
+            (false, 0u64, true, empty_samples)
+        },
+    }
+    let size_bytes = acp_json_opt_i64(doc, "sizeBytes")
+    .Some(DwsFacts {
+        state,
+        branch,
+        staged,
+        unstaged,
+        untracked,
+        has_changes,
+        ahead,
+        at_risk_count,
+        at_risk_samples,
+        at_risk_complete,
+        has_at_risk,
+        size_bytes,
+    })
+}
+
+priv fn dws_facts_state_code(state: str) -> u32 {
+    if state == "present" { return TASK_FACTS_PRESENT }
+    if state == "missing" { return TASK_FACTS_MISSING }
+    if state == "unreadable" { return TASK_FACTS_UNREADABLE }
+    0u32
+}
+
+priv fn dws_task_status_code(status: str) -> u32 {
+    if status == "backlog" { return TASK_STATUS_BACKLOG }
+    if status == "todo" { return TASK_STATUS_TODO }
+    if status == "in_progress" { return TASK_STATUS_IN_PROGRESS }
+    if status == "in_review" { return TASK_STATUS_IN_REVIEW }
+    if status == "later" { return TASK_STATUS_LATER }
+    if status == "done" { return TASK_STATUS_DONE }
+    if status == "blocked" { return TASK_STATUS_BLOCKED }
+    if status == "cancelled" { return TASK_STATUS_CANCELLED }
+    99u32
+}
+
+priv fn dws_facts_clean(f: DwsFacts) -> bool {
+    f.has_changes && f.staged == 0 && f.unstaged == 0 && f.untracked == 0
+}
+
+priv fn dws_facts_ignored_at_risk(f: DwsFacts) -> bool {
+    f.has_at_risk && (f.at_risk_count > 0 || !f.at_risk_complete)
+}
+
+priv fn dws_quiet_days(updated_at: i64, now_ms: i64) -> f64 {
+    if now_ms <= updated_at { 0.0 } else { ((now_ms - updated_at) / DWS_MS_PER_DAY).to_f64() }
+}
+
+priv fn dws_auto_verdict_code(
+    is_leftover: bool,
+    machine_online: bool,
+    facts: DwsFacts,
+    status: str,
+    archived: bool,
+    has_children: bool,
+    running: bool,
+    updated_at: i64,
+    settings: DwsCleanupSettings,
+    now_ms: i64,
+) -> u32 {
+    task_workspace_auto_verdict(TaskAutoCleanupInput {
+        is_leftover,
+        machine_online,
+        facts_state: dws_facts_state_code(facts.state),
+        has_task: !is_leftover,
+        task_status: dws_task_status_code(status),
+        archived,
+        has_children,
+        running,
+        finished_on: settings.finished,
+        has_merged: settings.merged.is_some(),
+        merged_days: (settings.merged ?? 0).to_f64(),
+        has_idle: settings.idle.is_some(),
+        idle_days: (settings.idle ?? 0).to_f64(),
+        keep_ignored: settings.keep_ignored_files,
+        ahead_zero: facts.ahead == .Some(0),
+        clean: dws_facts_clean(facts),
+        ignored_at_risk: dws_facts_ignored_at_risk(facts),
+        quiet_days: if is_leftover { 0.0 } else { dws_quiet_days(updated_at, now_ms) },
+    })
+}
+
+priv fn dws_rule_name(code: u32) -> Option<str> {
+    if code == 0 || code == 10 || code == 13 { return .Some("finished") }
+    if code == 1 || code == 11 || code == 14 || code == 16 { return .Some("merged") }
+    if code == 2 || code == 12 || code == 15 || code == 17 { return .Some("idle") }
+    .None
+}
+
+priv fn dws_keep_cause_for_auto(code: u32) -> str {
+    if code == 3 { return "machine-offline" }
+    if code == 4 { return "missing" }
+    if code == 5 { return "run-going" }
+    if code == 6 { return "unreadable" }
+    if code == 7 { return "leftover" }
+    if code == 8 { return "rules-off" }
+    if code == 9 { return "no-rule-matched" }
+    if code >= 10 && code <= 12 { return "uncommitted" }
+    if code >= 13 && code <= 15 { return "ignored-files" }
+    if code == 16 || code == 17 { return "waiting" }
+    "unreadable"
+}
+
+priv fn dws_encode_verdict(
+    code: u32,
+    updated_at: i64,
+    settings: DwsCleanupSettings,
+    now_ms: i64,
+) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    if code <= 2 {
+        w.field_str("action", "remove")
+        w.field_str("rule", dws_rule_name(code) ?? "finished")
+    } else {
+        w.field_str("action", "keep")
+        w.field_str("cause", dws_keep_cause_for_auto(code))
+        if dws_rule_name(code) is .Some(r) {
+            w.field_str("rule", r)
+        }
+        if code == 16 || code == 17 {
+            let elapsed = dws_quiet_days(updated_at, now_ms).to_i64()
+            let after = if code == 16 { settings.merged ?? 1 } else { settings.idle ?? 7 }
+            w.key("waiting")
+            w.begin_object()
+            w.field_i64("elapsedDays", elapsed)
+            w.field_i64("afterDays", after)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn dws_clear_worktree_path(
+    db: SqliteDb,
+    task_id: str,
+    directory_id: str,
+    expected_path: str,
+    clear_branch: bool,
+) needs { SqliteFfi } fails { ServerError } {
+    if clear_branch {
+        let s = db.prepare(
+            "UPDATE task_workspace SET path = NULL, branch = NULL WHERE task_id = ?1 AND directory_id = ?2 AND path = ?3;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, task_id)?
+        s.bind_text(2, directory_id)?
+        s.bind_text(3, expected_path)?
+        let _ = s.step()?
+        let t = db.prepare(
+            "UPDATE task SET worktree_path = NULL, worktree_branch = NULL WHERE id = ?1 AND worktree_path = ?2;",
+        )?
+        defer t.finalize_quiet()
+        t.bind_text(1, task_id)?
+        t.bind_text(2, expected_path)?
+        let _ = t.step()?
+    } else {
+        let s = db.prepare(
+            "UPDATE task_workspace SET path = NULL WHERE task_id = ?1 AND directory_id = ?2 AND path = ?3;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, task_id)?
+        s.bind_text(2, directory_id)?
+        s.bind_text(3, expected_path)?
+        let _ = s.step()?
+        let t = db.prepare(
+            "UPDATE task SET worktree_path = NULL WHERE id = ?1 AND worktree_path = ?2;",
+        )?
+        defer t.finalize_quiet()
+        t.bind_text(1, task_id)?
+        t.bind_text(2, expected_path)?
+        let _ = t.step()?
+    }
+}
+
+priv fn dws_cache_facts(db: SqliteDb, key: str, f: DwsFacts, now_ms: i64) -> bool needs { SqliteFfi } {
+    match try {
+        dws_ensure_temp_tables(db)?
+        let s = db.prepare(
+            "INSERT INTO _domain_workspace_facts (ws_key, facts_json, checked_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(ws_key) DO UPDATE SET facts_json = excluded.facts_json, checked_at = excluded.checked_at;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, key)?
+        s.bind_text(2, dws_encode_facts(f))?
+        s.bind_i64(3, now_ms)?
+        let _ = s.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dws_forget_cached_key(db: SqliteDb, key: str) -> bool needs { SqliteFfi } {
+    if !dws_has_temp_table(db, "_domain_workspace_facts") {
+        return false
+    }
+    match try {
+        let s = db.prepare("DELETE FROM _domain_workspace_facts WHERE ws_key = ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, key)?
+        let _ = s.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dws_delete_leftover_row(db: SqliteDb, key: str) -> bool needs { SqliteFfi } {
+    if !dws_has_temp_table(db, "_domain_workspace_leftovers") {
+        return false
+    }
+    match try {
+        let d = db.prepare("DELETE FROM _domain_workspace_leftovers WHERE ws_key = ?1;")?
+        defer d.finalize_quiet()
+        d.bind_text(1, key)?
+        let _ = d.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn dws_encode_run_row(
+    key: str,
+    outcome: str,
+    rule: Option<str>,
+    cause: Option<str>,
+    branch: Option<str>,
+    error: Option<str>,
+) -> str {
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_str("key", key)
+    w.field_str("outcome", outcome)
+    if rule is .Some(r) { w.field_str("rule", r) }
+    if cause is .Some(c) { w.field_str("cause", c) }
+    if branch is .Some(b) { w.field_str("branch", b) }
+    if error is .Some(e) { w.field_str("error", e) }
+    w.end_object()
+    w.finish()
+}
+
+/// Two-phase PM 131 / PM 143 / PM 147 worktree removal for a claimed task worktree.
+/// Only closes bound PTY terminals AFTER pre-delete live rechecks & removal succeed,
+/// and returns emitted terminal `exit` events for caller propagation.
+priv fn dws_take_one_claimed(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    one: DwsClaimedRow,
+    rule_opt: Option<str>,
+    delete_branch: bool,
+    discard_changes: bool,
+    discard_ignored_files: bool,
+    include_own_pty: bool,
+    now_ms: i64,
+) -> (str, str, Vec<HostWireOutboundEvent>) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let key = dws_task_key(one.task_id, one.directory_id)
+    // PM 131: Non-reentrant per-task cleanup mutex on `rt.subs.cleanup_lock`.
+    let .Some(lock_tok) = rt.subs.cleanup_lock.try_acquire(one.task_id) else {
+        return ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("run-going"), .None, .None), [])
+    }
+    defer {
+        let _ = rt.subs.cleanup_lock.release(one.task_id, lock_tok)
+    }
+
+    let scope = dws_make_scope(DwsScopeParts { owner_kind: "task", owner_id: one.task_id.clone(), directory_id: one.directory_id.clone(), machine_id: one.machine_id.clone() })
+    let guard = WsCleanupGuard.new()
+    let live_settings = dws_read_settings(db)
+    let eff_keep_ignored = task_effective_keep_ignored(TaskKeepIgnoredPolicy {
+        setting_keep_ignored: live_settings.keep_ignored_files,
+        discard_ignored_files,
+    })
+    let req = WsTakeRequest {
+        task_id: one.task_id.clone(),
+        directory_id: one.directory_id.clone(),
+        worktree_path: one.path.clone(),
+        project_path: .Some(one.directory_path.clone()),
+        expected_dir_identity: .None,
+        discard_changes,
+        keep_ignored_files: eff_keep_ignored,
+        delete_branch,
+        branch: one.branch.clone(),
+    }
+
+    // PM 131 / PM 143 / PM 147: `read_live` re-queries `task_workspace` claims, live process/session/PTY
+    // occupancy, and live `setting('workspaces.cleanup')` BEFORE AND AFTER Git status / ignored scans!
+    let outcome = match try ws_safe_take_away_worktree_live(
+        mut guard,
+        req,
+        { =>
+            let cur_settings = dws_read_settings(db)
+            let cur_keep = task_effective_keep_ignored(TaskKeepIgnoredPolicy {
+                setting_keep_ignored: cur_settings.keep_ignored_files,
+                discard_ignored_files,
+            })
+            WsLivePreDeleteSnapshot {
+                claims: dws_read_live_ws_claims_for_mode(db, include_own_pty)?,
+                keep_ignored_files: cur_keep,
+                discard_changes,
+            }
+        },
+        DWS_GIT_TIMEOUT_MS,
+    ) {
+        .Ok(o) => o,
+        .Err(err) => {
+            return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())), [])
+        },
+    }
+
+    match outcome {
+        .Removed { branch_deleted } => {
+            // Only close bound PTYs AFTER pre-delete rechecks & removal succeeded!
+            let term_evs = domain_terminal_close_for_scope(db, mut rt, scope, now_ms)
+            if (try dws_clear_worktree_path(db, one.task_id, one.directory_id, one.path, branch_deleted)) is .Err(err) {
+                return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())), move term_evs)
+            }
+            let _ = dws_forget_cached_key(db, key)
+            let br_state = if branch_deleted { "deleted" } else if one.branch.is_some() { "kept" } else { "none" }
+            ("removed", dws_encode_run_row(key, "removed", rule_opt, .None, .Some(br_state), .None), move term_evs)
+        },
+        .Absent => {
+            let term_evs = domain_terminal_close_for_scope(db, mut rt, scope, now_ms)
+            if (try dws_clear_worktree_path(db, one.task_id, one.directory_id, one.path, false)) is .Err(err) {
+                return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())), move term_evs)
+            }
+            let _ = dws_forget_cached_key(db, key)
+            ("removed", dws_encode_run_row(key, "removed", rule_opt, .None, .Some("none"), .None), move term_evs)
+        },
+        .SkippedBusy | .AbortedRunning => {
+            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("run-going"), .None, .None), [])
+        },
+        .AbortedReclaimed | .AbortedIdentityChanged | .AbortedProjectRoot => {
+            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("missing"), .None, .None), [])
+        },
+        .KeptUncommitted => {
+            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("uncommitted"), .None, .None), [])
+        },
+        .KeptIgnoredFiles { .. } => {
+            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("ignored-files"), .None, .None), [])
+        },
+        .KeptUnreadable => {
+            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("unreadable"), .None, .None), [])
+        },
+    }
+}
+
+priv fn dws_handle_workspaces_scan(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if (try dws_ensure_temp_tables(db)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let primary_id = dws_primary_machine_id(db)
+    let claimed = match try dws_list_claimed_worktrees(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let claimed_paths: Map<str, bool> = Map.new()
+    let scanned: u64 = 0
+    let done: u64 = 0
+    let total: u64 = 0
+    for i in 0..claimed.len() {
+        claimed_paths.insert(claimed[i].path.clone(), true)
+        if claimed[i].machine_id == primary_id && claimed[i].machine_online {
+            total += 1
+        }
+    }
+
+    for i in 0..claimed.len() {
+        let one = claimed[i]
+        if one.machine_id != primary_id || !one.machine_online {
+            continue
+        }
+        let key = dws_task_key(one.task_id, one.directory_id)
+        let facts = dws_inspect_local_worktree(one.path, .Some(one.directory_path.clone()), one.base.clone())
+        let _ = dws_cache_facts(db, key, facts, now_ms)
+        if facts.state == "missing" {
+            let is_run = match try host_task_running(db, one.task_id) { .Ok(v) => v, .Err(_) => true }
+            if !is_run && !rt.subs.cleanup_lock.is_taking(one.task_id) {
+                if (try dws_clear_worktree_path(db, one.task_id, one.directory_id, one.path, false)) is .Err(err) {
+                    return .Err { message: err.format(), problem_code: .Some("db_error") }
+                }
+            }
+        }
+        scanned += 1
+        done += 1
+    }
+
+    // Discover unclaimed leftovers under `<data_dir>/worktrees/<dirId>/<wt>`
+    if (try db.exec("DELETE FROM _domain_workspace_leftovers;")) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let wt_root = std.path.join(rt.subs.data_dir, "worktrees")
+    if (try std.sys.Fs.lstat(wt_root)) is .Ok(rst) && rst.kind == .Dir {
+        if (try std.sys.Fs.list(wt_root)) is .Ok(dir_buckets) {
+            for bi in 0..dir_buckets.len() {
+                let bucket_name = dir_buckets[bi].name
+                let bucket_path = std.path.join(wt_root, bucket_name)
+                if (try std.sys.Fs.lstat(bucket_path)) is .Ok(bst) && bst.kind == .Dir {
+                    if (try std.sys.Fs.list(bucket_path)) is .Ok(wt_dirs) {
+                        for wi in 0..wt_dirs.len() {
+                            let cand = std.path.join(bucket_path, wt_dirs[wi].name)
+                            if claimed_paths.lookup(cand).is_some() {
+                                continue
+                            }
+                            if (try std.sys.Fs.lstat(cand)) is .Ok(cst) && cst.kind == .Dir {
+                                let lkey = dws_leftover_key(primary_id, cand)
+                                let lproj_path: Option<str> = match try dws_get_directory(db, bucket_name) {
+                                    .Ok(.Some(dir_rec)) => .Some(dir_rec.path),
+                                    _ => .None,
+                                }
+                                let lfacts = dws_inspect_local_worktree(cand, lproj_path, .None)
+                                let _ = dws_cache_facts(db, lkey, lfacts, now_ms)
+                                let ins_err: Option<ServerError> = try {
+                                    let ins = db.prepare(
+                                        "INSERT OR REPLACE INTO _domain_workspace_leftovers (ws_key, machine_id, project_dir_id, path)
+                                         VALUES (?1, ?2, ?3, ?4);",
+                                    )?
+                                    defer ins.finalize_quiet()
+                                    ins.bind_text(1, lkey)?
+                                    ins.bind_text(2, primary_id)?
+                                    ins.bind_text(3, bucket_name)?
+                                    ins.bind_text(4, cand)?
+                                    let _ = ins.step()?
+                                    .None
+                                } catch {
+                                    err => .Some(err),
+                                }
+                                if ins_err is .Some(err) {
+                                    return .Err { message: err.format(), problem_code: .Some("db_error") }
+                                }
+                                scanned += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let meta_err: Option<ServerError> = try {
+        let up = db.prepare(
+            "INSERT INTO _domain_workspace_scan_meta (id, going, done, total, at) VALUES (1, 0, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET going = 0, done = excluded.done, total = excluded.total, at = excluded.at;",
+        )?
+        defer up.finalize_quiet()
+        up.bind_i64(1, done.to_i64())?
+        up.bind_i64(2, total.to_i64())?
+        up.bind_i64(3, now_ms)?
+        let _ = up.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if meta_err is .Some(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let w = std.json.Writer.with_capacity(48)
+    w.begin_object()
+    w.field_u64("scanned", scanned)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dws_handle_workspaces_set_settings(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cur = dws_read_settings(db)
+    let finished = match host_json_opt_bool_checked(doc, "finished") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => cur.finished,
+        .Err(_) => return .Err { message: "workspaces.setSettings: finished is a boolean", problem_code: .Some("invalid_args") },
+    }
+    let keep_ignored = match host_json_opt_bool_checked(doc, "keepIgnoredFiles") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => cur.keep_ignored_files,
+        .Err(_) => return .Err { message: "workspaces.setSettings: keepIgnoredFiles is a boolean", problem_code: .Some("invalid_args") },
+    }
+    let del_branch = match host_json_opt_bool_checked(doc, "deleteMergedBranch") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => cur.delete_merged_branch,
+        .Err(_) => return .Err { message: "workspaces.setSettings: deleteMergedBranch is a boolean", problem_code: .Some("invalid_args") },
+    }
+    let merged: Option<i64> = match host_json_opt_nullable_i64(doc, "merged") {
+        .Ok(.None) => cur.merged,
+        .Ok(.Some(.None)) => .None,
+        .Ok(.Some(.Some(v))) if dws_is_valid_merged_days(v) => .Some(v),
+        _ => return .Err {
+            message: "workspaces.setSettings: merged is one of 1, 3, 7, 14 or null",
+            problem_code: .Some("invalid_args"),
+        },
+    }
+    let idle: Option<i64> = match host_json_opt_nullable_i64(doc, "idle") {
+        .Ok(.None) => cur.idle,
+        .Ok(.Some(.None)) => .None,
+        .Ok(.Some(.Some(v))) if dws_is_valid_idle_days(v) => .Some(v),
+        _ => return .Err {
+            message: "workspaces.setSettings: idle is one of 7, 14, 30, 60, 90 or null",
+            problem_code: .Some("invalid_args"),
+        },
+    }
+
+    let next = DwsCleanupSettings {
+        finished,
+        merged,
+        idle,
+        keep_ignored_files: keep_ignored,
+        delete_merged_branch: del_branch,
+    }
+    let sjson = dws_encode_settings(next)
+    if (try host_db_set_setting(db, DWS_SETTINGS_KEY, sjson, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    .Ok { result_json: "{\"settings\":$sjson}", events: [] }
+}
+
+priv fn dws_generate_run_id(now_ms: i64) -> str needs { std.sys.Random } {
+    match try host_random_id("wcr-$now_ms-", 4u64) {
+        .Ok(id) => id,
+        .Err(_) => "wcr-$now_ms-11223344",
+    }
+}
+
+priv fn dws_handle_workspaces_run_now(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let primary_id = dws_primary_machine_id(db)
+    let snapshot_list = match try dws_list_claimed_worktrees(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let run_id = dws_generate_run_id(now_ms)
+    let rows_json: Vec<str> = []
+    let out_events: Vec<HostWireOutboundEvent> = []
+    let removed_n: i64 = 0
+    let kept_n: i64 = 0
+    let failed_n: i64 = 0
+
+    for i in 0..snapshot_list.len() {
+        let snap = snapshot_list[i]
+        let key = dws_task_key(snap.task_id, snap.directory_id)
+        // Re-read live claim before acting (PM 131 / PM 143)
+        let cur_claimed = match try dws_list_claimed_worktrees(db) {
+            .Ok(r) => r,
+            .Err(_) => {
+                rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("unreadable"), .None, .None))
+                kept_n += 1
+                continue
+            },
+        }
+        let live_idx: Option<u64> = .None
+        for ci in 0..cur_claimed.len() {
+            if cur_claimed[ci].task_id == snap.task_id
+                && cur_claimed[ci].directory_id == snap.directory_id
+                && cur_claimed[ci].path == snap.path
+            {
+                live_idx = .Some(ci)
+                break
+            }
+        }
+        let .Some(li) = live_idx else {
+            rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None))
+            kept_n += 1
+            continue
+        }
+        let live = cur_claimed[li]
+        if !live.machine_online || live.machine_id != primary_id {
+            rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("machine-offline"), .None, .None))
+            kept_n += 1
+            continue
+        }
+        let live_scope = dws_make_scope(DwsScopeParts {
+            owner_kind: "task",
+            owner_id: live.task_id.clone(),
+            directory_id: live.directory_id.clone(),
+            machine_id: live.machine_id.clone(),
+        })
+        let is_run = dws_has_live_occupancy(db, live.task_id, live.path, live_scope, true)
+        if is_run {
+            rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("run-going"), .None, .None))
+            kept_n += 1
+            continue
+        }
+        let settings = dws_read_settings(db)
+        if !dws_any_rule_on(settings) {
+            rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("rules-off"), .None, .None))
+            kept_n += 1
+            continue
+        }
+
+        // Two consecutive live reads & verdicts before removing (cleanup.ts parity).
+        let should_remove = false
+        let matched_rule: Option<str> = .None
+        let kept_row_str: Option<str> = .None
+        let live_proj_path: Option<str> = .Some(live.directory_path.clone())
+        let live_base: Option<str> = match live.base { .Some(b) => .Some(b.clone()), .None => .None }
+        for pass in 0..2 {
+            let facts = dws_inspect_local_worktree(live.path, live_proj_path, live_base)
+            let _ = dws_cache_facts(db, key, facts, now_ms)
+            let is_run_now = dws_has_live_occupancy(db, live.task_id, live.path, live_scope, true)
+            let cur_settings = dws_read_settings(db)
+            let vcode = dws_auto_verdict_code(
+                false,
+                true,
+                facts,
+                live.status,
+                live.archived,
+                live.has_children,
+                is_run_now,
+                live.updated_at,
+                cur_settings,
+                now_ms,
+            )
+            if vcode > 2 {
+                kept_row_str = .Some(dws_encode_run_row(
+                    key,
+                    "kept",
+                    dws_rule_name(vcode),
+                    .Some(dws_keep_cause_for_auto(vcode)),
+                    .None,
+                    .None,
+                ))
+                break
+            }
+            matched_rule = dws_rule_name(vcode)
+            if pass == 1 {
+                should_remove = true
+            }
+        }
+        if !should_remove {
+            rows_json.push(kept_row_str ?? dws_encode_run_row(key, "kept", .None, .Some("unreadable"), .None, .None))
+            kept_n += 1
+            continue
+        }
+        let live_settings = dws_read_settings(db)
+        let (outcome, row_str, term_evs) = dws_take_one_claimed(
+            db,
+            mut rt,
+            live,
+            matched_rule,
+            live_settings.delete_merged_branch,
+            false,
+            false,
+            true,
+            now_ms,
+        )
+        for tev in move term_evs {
+            out_events.push(move tev)
+        }
+        rows_json.push(row_str)
+        if outcome == "removed" {
+            removed_n += 1
+        } else if outcome == "failed" {
+            failed_n += 1
+        } else {
+            kept_n += 1
+        }
+    }
+
+    let rows_arr = std.bytes.Bytes.with_capacity(128 + rows_json.len() * 96)
+    rows_arr.push_byte('[')
+    for i in 0..rows_json.len() {
+        if i > 0 { rows_arr.push_byte(',') }
+        rows_arr.push_str(rows_json[i])
+    }
+    rows_arr.push_byte(']')
+    let rows_str = rows_arr.into_str_lossy()
+
+    // Persist run in `workspace_cleanup_run` (keeping newest DWS_RUNS_KEPT).
+    let save_err: Option<ServerError> = try {
+        let ins = db.prepare(
+            "INSERT INTO workspace_cleanup_run
+                (id, trigger, started_at, finished_at, removed, kept, failed, rows)
+             VALUES (?1, 'run-now', ?2, ?3, ?4, ?5, ?6, ?7);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, run_id)?
+        ins.bind_i64(2, now_ms)?
+        ins.bind_i64(3, now_ms)?
+        ins.bind_i64(4, removed_n)?
+        ins.bind_i64(5, kept_n)?
+        ins.bind_i64(6, failed_n)?
+        ins.bind_text(7, rows_str)?
+        let _ = ins.step()?
+
+        let trim = db.prepare(
+            "DELETE FROM workspace_cleanup_run WHERE id NOT IN (
+                SELECT id FROM workspace_cleanup_run ORDER BY started_at DESC LIMIT ?1
+             );",
+        )?
+        defer trim.finalize_quiet()
+        trim.bind_i64(1, DWS_RUNS_KEPT)?
+        let _ = trim.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if save_err is .Some(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256 + rows_str.len())
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode<str>(run_id))
+    out.push_str(",\"trigger\":\"run-now\",\"startedAt\":")
+    out.push_i64(now_ms)
+    out.push_str(",\"finishedAt\":")
+    out.push_i64(now_ms)
+    out.push_str(",\"counts\":{\"removed\":")
+    out.push_i64(removed_n)
+    out.push_str(",\"kept\":")
+    out.push_i64(kept_n)
+    out.push_str(",\"failed\":")
+    out.push_i64(failed_n)
+    out.push_str("},\"rows\":")
+    out.push_str(rows_str)
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: move out_events }
+}
+
+priv fn dws_manual_cause_str(code: u32) -> str {
+    if code == 2 { return "machine-offline" }
+    if code == 3 { return "run-going" }
+    if code == 4 || code == 9 { return "missing" }
+    if code == 6 { return "uncommitted" }
+    if code == 7 { return "ignored-files" }
+    "unreadable"
+}
+
+priv fn dws_handle_workspaces_remove(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(keys_field) = acp_json_opt_field(doc, "keys") else {
+        return .Err { message: "workspaces.remove requires keys array", problem_code: .Some("invalid_args") }
+    }
+    if acp_json_kind_or_null(keys_field) != .Array {
+        return .Err { message: "workspaces.remove keys must be an array", problem_code: .Some("invalid_args") }
+    }
+    let keys: Vec<str> = []
+    let arr = keys_field
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        match acp_json_as_str_opt(el) {
+            .Some(s) => keys.push(s),
+            .None => return .Err { message: "workspaces.remove keys must be strings", problem_code: .Some("invalid_args") },
+        }
+    }
+    let discard_changes = acp_json_opt_bool(doc, "discardChanges") ?? false
+    let discard_ignored = acp_json_opt_bool(doc, "discardIgnoredFiles") ?? false
+    let delete_branches = acp_json_opt_bool(doc, "deleteBranches") ?? false
+    let primary_id = dws_primary_machine_id(db)
+
+    let rows_json: Vec<str> = []
+    let out_events: Vec<HostWireOutboundEvent> = []
+    for ki in 0..keys.len() {
+        let key = keys[ki]
+        if host_starts_with(key, "task:") {
+            let claimed = match try dws_list_claimed_worktrees(db) {
+                .Ok(r) => r,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+            let found_idx: Option<u64> = .None
+            for ci in 0..claimed.len() {
+                if dws_task_key(claimed[ci].task_id, claimed[ci].directory_id) == key {
+                    found_idx = .Some(ci)
+                    break
+                }
+            }
+            let .Some(fi) = found_idx else {
+                rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None))
+                continue
+            }
+            let one = claimed[fi]
+            if !one.machine_online || one.machine_id != primary_id {
+                rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("machine-offline"), .None, .None))
+                continue
+            }
+            let one_scope = dws_make_scope(DwsScopeParts {
+                owner_kind: "task",
+                owner_id: one.task_id.clone(),
+                directory_id: one.directory_id.clone(),
+                machine_id: one.machine_id.clone(),
+            })
+            let is_run = dws_has_live_occupancy(db, one.task_id, one.path, one_scope, false)
+            if is_run {
+                rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("run-going"), .None, .None))
+                continue
+            }
+            // Live inspect + manual verdict check before taking lock & removing.
+            let facts = dws_inspect_local_worktree(one.path, .Some(one.directory_path.clone()), one.base.clone())
+            let _ = dws_cache_facts(db, key, facts, now_ms)
+            let live_settings = dws_read_settings(db)
+            let is_run_now = dws_has_live_occupancy(db, one.task_id, one.path, one_scope, false)
+            let decision = task_workspace_manual_verdict(TaskManualCleanupInput {
+                is_leftover: false,
+                claimed_now: true,
+                machine_online: true,
+                identity_known: !one.path.is_empty(),
+                running: is_run_now,
+                facts_state: dws_facts_state_code(facts.state),
+                clean: dws_facts_clean(facts),
+                keep_ignored: live_settings.keep_ignored_files,
+                ignored_at_risk: dws_facts_ignored_at_risk(facts),
+                discard_changes,
+                discard_ignored,
+            })
+            if decision != 0 {
+                rows_json.push(dws_encode_run_row(key, "kept", .None, .Some(dws_manual_cause_str(decision)), .None, .None))
+                continue
+            }
+            let (_outcome, row_str, term_evs) = dws_take_one_claimed(
+                db,
+                mut rt,
+                one,
+                .None,
+                delete_branches,
+                discard_changes,
+                discard_ignored,
+                false,
+                now_ms,
+            )
+            for tev in move term_evs {
+                out_events.push(move tev)
+            }
+            rows_json.push(row_str)
+        } else if host_starts_with(key, "leftover:") {
+            let leftover_info_opt: Option<(str, str)> = if dws_has_temp_table(db, "_domain_workspace_leftovers") {
+                let lres: Result<Option<(str, str)>, ServerError> = try {
+                    let s = db.prepare("SELECT path, project_dir_id FROM _domain_workspace_leftovers WHERE ws_key = ?1 LIMIT 1;")?
+                    defer s.finalize_quiet()
+                    s.bind_text(1, key)?
+                    if s.step()? is .Row { Option.Some((s.column_text(0)?, s.column_text(1)?)) } else { Option.None }
+                }
+                match lres {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+            } else {
+                .None
+            }
+            let .Some((lpath, lproj_dir_id)) = leftover_info_opt else {
+                rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None))
+                continue
+            }
+            let lproj_path: Option<str> = match try dws_get_directory(db, lproj_dir_id) {
+                .Ok(.Some(dir_rec)) => .Some(dir_rec.path),
+                _ => .None,
+            }
+            // Check if reclaimed by any task since scan!
+            let live_claims = match try dws_read_live_ws_claims_for_mode(db, true) {
+                .Ok(v) => v,
+                .Err(err) => {
+                    rows_json.push(dws_encode_run_row(key, "failed", .None, .None, .None, .Some(err.format())))
+                    continue
+                },
+            }
+            let reclaimed = for ci in 0..live_claims.len() {
+                if live_claims[ci].path == lpath { break true }
+            } else { false }
+            if reclaimed {
+                let _ = dws_delete_leftover_row(db, key)
+                rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None))
+                continue
+            }
+            if dws_leftover_has_live_occupancy(db, lpath) {
+                rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("run-going"), .None, .None))
+                continue
+            }
+            let facts = dws_inspect_local_worktree(lpath, lproj_path, .None)
+            let live_settings = dws_read_settings(db)
+            let decision = task_workspace_manual_verdict(TaskManualCleanupInput {
+                is_leftover: true,
+                claimed_now: false,
+                machine_online: true,
+                identity_known: !lpath.is_empty(),
+                running: false,
+                facts_state: dws_facts_state_code(facts.state),
+                clean: dws_facts_clean(facts),
+                keep_ignored: live_settings.keep_ignored_files,
+                ignored_at_risk: dws_facts_ignored_at_risk(facts),
+                discard_changes,
+                discard_ignored,
+            })
+            if decision == 8 {
+                let _ = dws_forget_cached_key(db, key)
+                let _ = dws_delete_leftover_row(db, key)
+                rows_json.push(dws_encode_run_row(key, "removed", .None, .None, .Some("none"), .None))
+            } else if decision == 1 {
+                // Dead unreadable leftover with discardChanges: safe dev:ino rollback removal
+                let id_opt = ws_directory_identity(lpath)
+                match id_opt {
+                    .Some(dir_id_tok) => match try ws_safe_rollback_directory(lpath, dir_id_tok) {
+                        .Ok(.Removed) | .Ok(.Absent) => {
+                            let _ = dws_forget_cached_key(db, key)
+                            let _ = dws_delete_leftover_row(db, key)
+                            rows_json.push(dws_encode_run_row(key, "removed", .None, .None, .Some("none"), .None))
+                        },
+                        .Ok(.AbortedIdentityChanged) => {
+                            rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None))
+                        },
+                        .Err(err) => {
+                            rows_json.push(dws_encode_run_row(key, "failed", .None, .None, .None, .Some(err.format())))
+                        },
+                    },
+                    .None => rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None)),
+                }
+            } else if decision != 0 {
+                rows_json.push(dws_encode_run_row(key, "kept", .None, .Some(dws_manual_cause_str(decision)), .None, .None))
+            } else {
+                // Present leftover: remove via `ws_safe_take_away_worktree_live` with live claim recheck
+                // and resolved project_path so `ws_at_risk_ignored_files` compares against main checkout!
+                let guard = WsCleanupGuard.new()
+                let req = WsTakeRequest {
+                    task_id: key.clone(),
+                    directory_id: "",
+                    worktree_path: lpath.clone(),
+                    project_path: match lproj_path { .Some(p) => .Some(p.clone()), .None => .None },
+                    expected_dir_identity: .None,
+                    discard_changes,
+                    keep_ignored_files: task_effective_keep_ignored(TaskKeepIgnoredPolicy {
+                        setting_keep_ignored: live_settings.keep_ignored_files,
+                        discard_ignored_files: discard_ignored,
+                    }),
+                    delete_branch: false,
+                    branch: .None,
+                }
+                match try ws_safe_take_away_worktree_live(
+                    mut guard,
+                    req,
+                    { =>
+                        let cs = dws_read_settings(db)
+                        let claims = dws_read_live_ws_claims_for_mode(db, true)?
+                        if dws_leftover_has_live_occupancy(db, lpath) {
+                            claims.push(WsClaim {
+                                task_id: key.clone(),
+                                directory_id: "",
+                                path: lpath.clone(),
+                                finished: false,
+                                running: true,
+                            })
+                        }
+                        WsLivePreDeleteSnapshot {
+                            claims,
+                            keep_ignored_files: task_effective_keep_ignored(TaskKeepIgnoredPolicy {
+                                setting_keep_ignored: cs.keep_ignored_files,
+                                discard_ignored_files: discard_ignored,
+                            }),
+                            discard_changes,
+                        }
+                    },
+                    DWS_GIT_TIMEOUT_MS,
+                ) {
+                    .Ok(.Removed { .. }) | .Ok(.Absent) => {
+                        let _ = dws_forget_cached_key(db, key)
+                        let _ = dws_delete_leftover_row(db, key)
+                        rows_json.push(dws_encode_run_row(key, "removed", .None, .None, .Some("none"), .None))
+                    },
+                    .Ok(.KeptIgnoredFiles { .. }) => rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("ignored-files"), .None, .None)),
+                    .Ok(.KeptUncommitted) => rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("uncommitted"), .None, .None)),
+                    .Ok(.AbortedRunning) | .Ok(.SkippedBusy) => rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("run-going"), .None, .None)),
+                    .Ok(_) => rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None)),
+                    .Err(err) => rows_json.push(dws_encode_run_row(key, "failed", .None, .None, .None, .Some(err.format()))),
+                }
+            }
+        } else {
+            rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None))
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64 + rows_json.len() * 96)
+    out.push_str("{\"rows\":[")
+    for i in 0..rows_json.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(rows_json[i])
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: move out_events }
+}
+
