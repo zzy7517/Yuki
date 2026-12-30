@@ -172,9 +172,10 @@ export function parseOtoolDependencies(stdout, binaryPath = "") {
     if (!libPath) {
       continue;
     }
-    // Skip self install-name if otool prints it on dylibs
+    // Skip self install-name only when inspecting a .dylib (never hide executable deps)
     if (
       binaryPath &&
+      binaryPath.endsWith(".dylib") &&
       (libPath === binaryPath || (binaryBase && libPath === binaryBase))
     ) {
       continue;
@@ -517,8 +518,9 @@ export function inspectBinaryLinkage(
     execCommand = defaultExecCommand,
   } = {},
 ) {
+  const cLocaleEnv = { ...env, LC_ALL: "C", LANG: "C" };
   if (platform === "darwin") {
-    const res = execCommand("otool", ["-L", binPath], env);
+    const res = execCommand("otool", ["-L", binPath], cLocaleEnv);
     if (!res.ok) {
       return {
         ok: false,
@@ -530,7 +532,7 @@ export function inspectBinaryLinkage(
     return parseOtoolDependencies(res.stdout, binPath);
   }
   if (platform === "linux") {
-    const res = execCommand("readelf", ["-d", binPath], env);
+    const res = execCommand("readelf", ["-d", binPath], cLocaleEnv);
     if (!res.ok) {
       return {
         ok: false,
@@ -547,6 +549,56 @@ export function inspectBinaryLinkage(
     libraries: [],
     unexpected: [],
     errors: [`Unsupported platform for linkage inspection: ${platform}`],
+  };
+}
+
+const activeChildren = new Set();
+const activeTempDirs = new Set();
+let signalGuardRefCount = 0;
+
+function cleanupActiveResourcesSync() {
+  for (const child of activeChildren) {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+  }
+  activeChildren.clear();
+  for (const dir of activeTempDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort temp cleanup.
+    }
+  }
+  activeTempDirs.clear();
+}
+
+function handleTerminationSignal(signal) {
+  cleanupActiveResourcesSync();
+  process.exit(signal === "SIGINT" ? 130 : 143);
+}
+
+function acquireSignalGuard() {
+  if (signalGuardRefCount === 0) {
+    process.on("SIGINT", handleTerminationSignal);
+    process.on("SIGTERM", handleTerminationSignal);
+  }
+  signalGuardRefCount += 1;
+  let released = false;
+  return () => {
+    if (released) {
+      return;
+    }
+    released = true;
+    signalGuardRefCount -= 1;
+    if (signalGuardRefCount === 0) {
+      process.removeListener("SIGINT", handleTerminationSignal);
+      process.removeListener("SIGTERM", handleTerminationSignal);
+    }
   };
 }
 
@@ -611,11 +663,13 @@ export async function probeBrokerBinary(binPath, env = process.env) {
   }
   const versionLine = versionRes.stdout.split(/\r?\n/u)[0];
 
+  const releaseSignals = acquireSignalGuard();
   const baseTmp =
     process.platform !== "win32" && tmpdir().length > 40 && existsSync("/tmp")
       ? "/tmp"
       : tmpdir();
   const tempDir = mkdtempSync(join(baseTmp, "ys-brk-"));
+  activeTempDirs.add(tempDir);
   const brokerRoot = join(tempDir, "b");
   mkdirSync(brokerRoot, { recursive: true, mode: 0o700 });
   let child = null;
@@ -628,6 +682,7 @@ export async function probeBrokerBinary(binPath, env = process.env) {
       XDG_CONFIG_HOME: join(tempDir, "xdg-config"),
       XDG_DATA_HOME: join(tempDir, "xdg-data"),
     };
+    delete childEnv.YUKI_DATA_DIR;
     child = spawn(
       binPath,
       [
@@ -644,15 +699,18 @@ export async function probeBrokerBinary(binPath, env = process.env) {
         env: childEnv,
       },
     );
+    activeChildren.add(child);
     child.stderr.on("data", (chunk) => {
       stderr += chunk.toString("utf8");
     });
     child.stdout.on("data", () => {});
     exitPromise = new Promise((resolve) => {
       child.once("exit", (code, signal) => {
+        activeChildren.delete(child);
         resolve({ code, signal, stderr: stderr.trim() });
       });
       child.once("error", (err) => {
+        activeChildren.delete(child);
         resolve({ code: null, signal: null, stderr: err.message });
       });
     });
@@ -705,7 +763,12 @@ export async function probeBrokerBinary(binPath, env = process.env) {
     ) {
       await stopChildCleanly(child, exitPromise, 2000).catch(() => {});
     }
+    if (child) {
+      activeChildren.delete(child);
+    }
     rmSync(tempDir, { recursive: true, force: true });
+    activeTempDirs.delete(tempDir);
+    releaseSignals();
   }
 }
 
@@ -794,6 +857,7 @@ export function wsWireHelloAndAuthStatus({
 
     let settled = false;
     let socket = null;
+    let req = null;
     const timer = setTimeout(() => {
       finishError(
         new Error(
@@ -811,6 +875,9 @@ export function wsWireHelloAndAuthStatus({
           // Ignore close write errors.
         }
         socket.destroy();
+      }
+      if (req && !req.destroyed) {
+        req.destroy();
       }
     };
 
@@ -832,7 +899,7 @@ export function wsWireHelloAndAuthStatus({
       reject(err);
     };
 
-    const req = http.request({
+    req = http.request({
       host: "127.0.0.1",
       port,
       path: "/ws",
@@ -991,7 +1058,9 @@ export async function runStandaloneHostSmoke({
     throw new Error(`migrationsDir not found at ${migrationsDir}`);
   }
 
+  const releaseSignals = acquireSignalGuard();
   const tempDir = mkdtempSync(join(tmpdir(), "yuki-blood-host-smoke-"));
+  activeTempDirs.add(tempDir);
   const dataDir = join(tempDir, "data");
   const readyFile = join(tempDir, "ready.json");
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -1007,6 +1076,7 @@ export async function runStandaloneHostSmoke({
       XDG_CONFIG_HOME: join(tempDir, "xdg-config"),
       XDG_DATA_HOME: join(tempDir, "xdg-data"),
     };
+    delete childEnv.YUKI_DATA_DIR;
     child = spawn(
       binPath,
       [
@@ -1027,15 +1097,18 @@ export async function runStandaloneHostSmoke({
         env: childEnv,
       },
     );
+    activeChildren.add(child);
     child.stderr.on("data", (chunk) => {
       stderr += chunk.toString("utf8");
     });
     child.stdout.on("data", () => {});
     exitPromise = new Promise((resolve) => {
       child.once("exit", (code, signal) => {
+        activeChildren.delete(child);
         resolve({ code, signal, stderr: stderr.trim() });
       });
       child.once("error", (err) => {
+        activeChildren.delete(child);
         resolve({ code: null, signal: null, stderr: err.message });
       });
     });
@@ -1062,7 +1135,9 @@ export async function runStandaloneHostSmoke({
     }
 
     const baseUrl = `http://127.0.0.1:${ready.port}`;
-    const upRes = await fetch(`${baseUrl}/up`);
+    const upRes = await fetch(`${baseUrl}/up`, {
+      signal: AbortSignal.timeout(5000),
+    });
     if (upRes.status !== 200) {
       throw new Error(`GET /up returned HTTP ${upRes.status}`);
     }
@@ -1070,6 +1145,7 @@ export async function runStandaloneHostSmoke({
 
     const versionRes = await fetch(`${baseUrl}/version`, {
       headers: { authorization: `Bearer ${authToken}` },
+      signal: AbortSignal.timeout(5000),
     });
     if (versionRes.status !== 200) {
       throw new Error(`GET /version returned HTTP ${versionRes.status}`);
@@ -1129,7 +1205,12 @@ export async function runStandaloneHostSmoke({
     ) {
       await stopChildCleanly(child, exitPromise, 3000).catch(() => {});
     }
+    if (child) {
+      activeChildren.delete(child);
+    }
     rmSync(tempDir, { recursive: true, force: true });
+    activeTempDirs.delete(tempDir);
+    releaseSignals();
   }
 }
 

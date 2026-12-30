@@ -1,22 +1,34 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   checkPrerequisites,
   compareVersionTuples,
   formatSummaryTable,
+  inspectBinaryLinkage,
   parseArgs,
   parseNodeMajor,
   parseOtoolDependencies,
   parseReadelfDependencies,
   parseSqliteVersion,
   selectBuildEnv,
+  wsWireHelloAndAuthStatus,
 } from "./blood-macos-smoke.mjs";
 
-const repoRoot = resolve(import.meta.dirname, "..");
+const repoRoot = resolvePath(import.meta.dirname, "..");
 const defaultLinuxSqlite = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
 const builtBinary = join(repoRoot, "native", "server", "dist", "yuki-server");
 
@@ -106,6 +118,194 @@ native/server/dist/yuki-server:
   // Fail closed on empty or unparseable output
   assert.equal(parseOtoolDependencies("").ok, false);
   assert.equal(parseOtoolDependencies("yuki-server:\n").ok, false);
+
+  // Executable must NOT hide a dependency matching its own basename, while .dylib skips its install name
+  const spoofedExe = `
+/tmp/yuki-server:
+\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)
+\tyuki-server (compatibility version 0.0.0, current version 0.0.0)
+`;
+  const exeRes = parseOtoolDependencies(spoofedExe, "/tmp/yuki-server");
+  assert.equal(exeRes.ok, false);
+  assert.deepEqual(exeRes.unexpected, ["yuki-server"]);
+
+  const selfDylib = `
+/tmp/libfoo.dylib:
+\t/tmp/libfoo.dylib (compatibility version 1.0.0, current version 1.0.0)
+\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)
+`;
+  assert.equal(parseOtoolDependencies(selfDylib, "/tmp/libfoo.dylib").ok, true);
+});
+
+test("inspectBinaryLinkage forces LC_ALL=C and LANG=C when invoking readelf/otool", () => {
+  const seenEnvs = [];
+  const resLinux = inspectBinaryLinkage("/tmp/yuki-server", {
+    platform: "linux",
+    env: { LC_ALL: "zh_CN.UTF-8", LANG: "fr_FR.UTF-8" },
+    execCommand: (_cmd, _args, execEnv) => {
+      seenEnvs.push(execEnv);
+      return {
+        ok: true,
+        stdout: " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]",
+        stderr: "",
+      };
+    },
+  });
+  assert.equal(resLinux.ok, true);
+  assert.equal(seenEnvs[0].LC_ALL, "C");
+  assert.equal(seenEnvs[0].LANG, "C");
+
+  const resMac = inspectBinaryLinkage("/tmp/yuki-server", {
+    platform: "darwin",
+    env: { LC_ALL: "ja_JP.UTF-8", LANG: "ja_JP.UTF-8" },
+    execCommand: (_cmd, _args, execEnv) => {
+      seenEnvs.push(execEnv);
+      return {
+        ok: true,
+        stdout:
+          "/tmp/yuki-server:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n",
+        stderr: "",
+      };
+    },
+  });
+  assert.equal(resMac.ok, true);
+  assert.equal(seenEnvs[1].LC_ALL, "C");
+  assert.equal(seenEnvs[1].LANG, "C");
+});
+
+test("wsWireHelloAndAuthStatus aborts stalled pre-upgrade TCP requests cleanly on timeout", async () => {
+  const sockets = new Set();
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.once("close", () => {
+      sockets.delete(sock);
+    });
+    // Intentionally never respond to HTTP upgrade.
+  });
+  await new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  try {
+    const t0 = Date.now();
+    await assert.rejects(
+      wsWireHelloAndAuthStatus({ port, authToken: "tok", timeoutMs: 150 }),
+      /Timed out after 150ms/u,
+    );
+    assert.ok(Date.now() - t0 < 2000, "timeout should abort promptly");
+  } finally {
+    for (const sock of sockets) {
+      sock.destroy();
+    }
+    await new Promise((resolve) => {
+      server.close(resolve);
+    });
+  }
+});
+
+test("SIGINT during probeBrokerBinary reaps child process, removes temp dir, and strips YUKI_DATA_DIR", {
+  skip: process.platform === "win32",
+}, async () => {
+  const workDir = mkdtempSync(join(tmpdir(), "yuki-smoke-sigint-"));
+  const markerFile = join(workDir, "child-info.json");
+  const stubBin = join(workDir, "stub-yuki-server");
+  const runnerScript = join(workDir, "run-probe.mjs");
+  writeFileSync(
+    stubBin,
+    `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("yuki-server 0.1.0-stub");
+  process.exit(0);
+}
+writeFileSync(
+  ${JSON.stringify(markerFile)},
+  JSON.stringify({
+    pid: process.pid,
+    home: process.env.HOME ?? null,
+    yukiDataDir: process.env.YUKI_DATA_DIR ?? null,
+  }),
+);
+setInterval(() => {}, 1000);
+`,
+  );
+  chmodSync(stubBin, 0o755);
+  const smokeModuleUrl = pathToFileURL(
+    join(repoRoot, "scripts", "blood-macos-smoke.mjs"),
+  ).href;
+  writeFileSync(
+    runnerScript,
+    `import { probeBrokerBinary } from ${JSON.stringify(smokeModuleUrl)};
+await probeBrokerBinary(${JSON.stringify(stubBin)});
+`,
+  );
+
+  const parent = spawn(process.execPath, [runnerScript], {
+    cwd: repoRoot,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      YUKI_DATA_DIR: "/should/not/bleed/into/child",
+    },
+  });
+  const parentExit = new Promise((resolve) => {
+    parent.once("exit", (code, signal) => {
+      resolve({ code, signal });
+    });
+  });
+
+  try {
+    const deadline = Date.now() + 5000;
+    while (!existsSync(markerFile) && Date.now() < deadline) {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 25);
+      });
+    }
+    assert.equal(
+      existsSync(markerFile),
+      true,
+      "stub child should have started",
+    );
+    const info = JSON.parse(readFileSync(markerFile, "utf8"));
+    assert.equal(info.yukiDataDir, null, "YUKI_DATA_DIR must be stripped");
+    assert.equal(existsSync(info.home), true, "temp dir exists before SIGINT");
+
+    parent.kill("SIGINT");
+    const res = await parentExit;
+    assert.equal(res.code, 130);
+
+    // Verify child process was reaped and temp dir removed synchronously.
+    const reapDeadline = Date.now() + 2000;
+    let alive = true;
+    while (Date.now() < reapDeadline) {
+      try {
+        process.kill(info.pid, 0);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 25);
+        });
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    assert.equal(
+      alive,
+      false,
+      `child PID ${info.pid} must be reaped on SIGINT`,
+    );
+    assert.equal(
+      existsSync(info.home),
+      false,
+      `temp dir ${info.home} must be removed on SIGINT`,
+    );
+  } finally {
+    if (parent.exitCode === null && parent.signalCode === null) {
+      parent.kill("SIGKILL");
+    }
+    rmSync(workDir, { recursive: true, force: true });
+  }
 });
 
 test("parseReadelfDependencies accepts pure libc.so.6 and rejects extra NEEDED or RPATH/RUNPATH", () => {

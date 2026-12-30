@@ -11,7 +11,7 @@
 | --------------------------------------------------------------------------------- | ----------: | ---------------------------------------------------------------------------------------------------------------------------------- |
 | Node Host Wire RPC ops (`op(wire, target, action)`)                               |     **325** | Across **30** targets; 1:1 parity with `@yuki/client-contracts` `OPERATION_ACTIONS`                                                |
 | Node Host Reactive State Targets (`publish` / `wire.stateOf`)                     |      **33** | **25** static (`STATE_TARGET_SECTIONS`) + **8** dynamic (`DYNAMIC_STATE_TARGET_SECTIONS`)                                          |
-| `apps/client/src` Direct Op References (`host.can` ∪ `host.call`)                 |     **278** | 236 via `host.can(...)`, 213 via `host.call(...)` (+ dynamic action dispatches)                                                    |
+| `apps/client/src` Op References (`host.can` / `host.call` / op strings)           |     **282** | 278 via direct `host.can(...)` (236) ∪ `host.call(...)` (213), plus 4 additional op string references (matches Section 2 & 7 sums) |
 | Standalone Blood `yuki-server host` Honest `hello.ops`                            |      **60** | Defined in [`native/server/host_api.blood`](../native/server/host_api.blood)                                                       |
 | **Bucket A** — Exact Wire Name Parity (`yuki-server host` ∩ Node Host)            |      **12** | `3.7%` of 325 ops match `target.action` verbatim                                                                                   |
 | **Bucket B** — Required by `apps/client` before default `YUKI_HOST_BACKEND=blood` |     **282** | **33** already have Blood engines (Wire name/envelope alignment) + **249** need new Blood Host handlers                            |
@@ -63,7 +63,7 @@
 | `upgrade`          |         4 |                4 |                      0 |                         0 |                       4 |                              0 | P1 — Full Cutover                           |
 | `usage`            |         3 |                3 |                      0 |                         0 |                       3 |                              0 | P1 — Full Cutover                           |
 | `workspaces`       |         5 |                4 |                      0 |                         1 |                       4 |                              0 | P1 — Full Cutover                           |
-| **TOTAL**          |   **325** |          **278** |                 **12** |                    **33** |                 **249** |                         **31** | **325 / 325 accounted**                     |
+| **TOTAL**          |   **325** |          **282** |                 **12** |                    **33** |                 **249** |                         **31** | **325 / 325 accounted**                     |
 
 ---
 
