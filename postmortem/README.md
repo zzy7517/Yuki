@@ -262,3 +262,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 211  | 2026-12-30 | [创建任务后缺少工作目录和执行会话](211-blood-task-create-workspace.md)                                                                 | Wave 12 复核      |
 | 212  | 2026-12-30 | [聊天、任务重跑和手动计划提交后没有启动](212-host-turn-dispatch.md)                                                                    | Wave 12 复核      |
 | 213  | 2026-12-30 | [丢失派发记录后误判为可以重发](213-dispatch-history-loss.md)                                                                           | Wave 13 复核      |
+| 214  | 2026-12-30 | [未指定 Agent 的定时计划首次执行失败](214-first-scheduled-agent.md)                                                                    | Wave 13 复核      |

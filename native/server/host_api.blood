@@ -1387,12 +1387,10 @@ priv fn api_dispatch_acp_turn(
             live_config_version = if live_agent.updated_at > 0i64 { live_agent.updated_at.to_u64() } else { 1u64 }
         },
         .Ok(.None) => {
-            if config_ref.agent_id != "agent-blood-default" {
-                stager.abort_scope(db, "agent deleted before dispatch claim")
-                return .Err {
-                    message: "agent '${config_ref.agent_id}' no longer exists before dispatch claim",
-                    problem_code: .Some("agent_deleted"),
-                }
+            stager.abort_scope(db, "agent deleted before dispatch claim")
+            return .Err {
+                message: "agent '${config_ref.agent_id}' no longer exists before dispatch claim",
+                problem_code: .Some("agent_deleted"),
             }
         },
         .Err(err) => {
@@ -1540,37 +1538,33 @@ priv fn api_run_schedule(
     }
     let runtime = row.runtime_id ?? match agent { .Some(a) => a.runtime.clone(), _ => "acp" }
     let model = row.model ?? "acp-default"
-    let profile_id: Option<str> = match agent {
-        .Some(a) => match a.profile_id { .Some(p) => .Some(p.clone()), .None => .None },
-        .None => .None,
-    }
-    let config_version: u64 = match agent {
-        .Some(a) if a.updated_at > 0 => a.updated_at.to_u64(),
-        _ => 1u64,
-    }
     let sid = "sess-$run_id"
     let run_ref = RunRef {
         session_id: sid.clone(),
         source: .Schedule { schedule_run_id: run_id.clone() },
         turn_id: run_id.clone(),
     }
-    let config_ref = RuntimeConfigRef {
-        machine_id: row.machine_id.clone(),
-        agent_id: agent_id.clone(),
-        runtime_id: runtime.clone(),
-        profile_id,
-        model: model.clone(),
-        role: "schedule",
-        config_version,
-    }
-    let session = db.with_transaction() {
+    let (session, config_ref) = db.with_transaction() {
         let srow = host_db_ensure_session(db, HostEnsureSessionInput {
             session_id: sid.clone(), agent_id: .Some(agent_id.clone()), conversation_id: .None,
             project_id: .Some(row.project_id.clone()), task_id: .None, runtime: runtime.clone(), cwd: cwd.clone(),
             model: model.clone(), purpose: "chat", at,
         })?
-        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
-        srow
+        // The first unattended run creates its default agent along with the session.
+        let .Some(owner) = host_db_get_agent(db, agent_id)? else {
+            fail ServerError.InvalidArg { detail: "schedule agent no longer exists" }
+        }
+        let config = RuntimeConfigRef {
+            machine_id: row.machine_id.clone(),
+            agent_id: agent_id.clone(),
+            runtime_id: runtime.clone(),
+            profile_id: owner.profile_id,
+            model: model.clone(),
+            role: "schedule",
+            config_version: if owner.updated_at > 0 { owner.updated_at.to_u64() } else { 1u64 },
+        }
+        let _ = host_db_dispatch_put_pending_tx(db, run_ref, config, rt.writer_epoch, at)?
+        (srow, config)
     }?
     api_dispatch_acp_turn(
         db,
