@@ -1238,6 +1238,82 @@ pub fn art_prev_handle_http(
     art_prev_http_404()
 }
 
+priv fn art_prev_hex_nibble(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10u32) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10u32) }
+    .None
+}
+
+priv fn art_prev_parse_proc_ipv4_hex(hex8: str) -> Option<u32> {
+    if hex8.len() != 8u64 { return .None }
+    let b0 = (art_prev_hex_nibble(hex8.byte(0))? << 4u32) | art_prev_hex_nibble(hex8.byte(1))?
+    let b1 = (art_prev_hex_nibble(hex8.byte(2))? << 4u32) | art_prev_hex_nibble(hex8.byte(3))?
+    let b2 = (art_prev_hex_nibble(hex8.byte(4))? << 4u32) | art_prev_hex_nibble(hex8.byte(5))?
+    let b3 = (art_prev_hex_nibble(hex8.byte(6))? << 4u32) | art_prev_hex_nibble(hex8.byte(7))?
+    // `/proc/net/tcp` prints `in_addr.s_addr` as host-order u32 hex (little-endian: b3.b2.b1.b0).
+    .Some((b3 << 24u32) | (b2 << 16u32) | (b1 << 8u32) | b0)
+}
+
+priv fn art_prev_proc_tcp_peer_for_inode(proc_path: str, inode: str, is_v6: bool) -> Option<u32> needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(proc_path)
+    let .Some(txt) = txt_opt else { return .None }
+    let n = txt.len()
+    let ls: u64 = 0
+    while ls < n {
+        let le = host_str_find_byte(txt, '\n', ls) ?? n
+        let line = host_str_slice(txt, ls, le)
+        ls = if le < n { le + 1u64 } else { n }
+        // Split whitespace tokens: col[2] is rem_address, col[9] is inode.
+        let tok_idx: u64 = 0
+        let rem_tok = ""
+        let ino_tok = ""
+        let i: u64 = 0
+        while i < line.len() && tok_idx <= 9u64 {
+            while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+            let ts = i
+            while i < line.len() && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
+            if i > ts {
+                if tok_idx == 2u64 { rem_tok = host_str_slice(line, ts, i) }
+                else if tok_idx == 9u64 { ino_tok = host_str_slice(line, ts, i) }
+                tok_idx += 1
+            }
+        }
+        if ino_tok == inode {
+            let .Some(colon) = host_str_find_byte(rem_tok, ':', 0u64) else { return .None }
+            let ip_hex = host_str_slice(rem_tok, 0u64, colon)
+            if !is_v6 {
+                return art_prev_parse_proc_ipv4_hex(ip_hex)
+            }
+            // IPv4-mapped IPv6 in `/proc/net/tcp6`: `0000000000000000FFFF0000<8hex>`
+            if ip_hex.len() == 32u64 && host_ascii_lower(host_str_slice(ip_hex, 0u64, 24u64)) == "0000000000000000ffff0000" {
+                return art_prev_parse_proc_ipv4_hex(host_str_slice(ip_hex, 24u64, 32u64))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Reads the real kernel TCP peer IPv4 address for an accepted socket fd via Linux procfs
+/// (`/proc/self/fd/<fd>` -> socket inode -> `/proc/net/tcp{,6}`). Fails closed (`0u32`) on error.
+priv fn art_prev_kernel_peer_ipv4(raw_fd: i32) -> u32 needs { std.sys.Fs } {
+    if raw_fd < 0 { return 0u32 }
+    let link = match try std.sys.Fs.read_link("/proc/self/fd/$raw_fd") {
+        .Ok(s) => s,
+        .Err(_) => return 0u32,
+    }
+    if !host_starts_with(link, "socket:[") || !host_ends_with(link, "]") {
+        return 0u32
+    }
+    let inode = host_str_slice(link, 8u64, link.len() - 1u64)
+    if inode.is_empty() { return 0u32 }
+    if art_prev_proc_tcp_peer_for_inode("/proc/net/tcp", inode, false) is .Some(bits) {
+        return bits
+    }
+    art_prev_proc_tcp_peer_for_inode("/proc/net/tcp6", inode, true) ?? 0u32
+}
+
 /// Accepts and serves one HTTP/1.1 request on a live `ArtSharingViewer` TCP socket.
 pub fn art_prev_serve_one(
     db: SqliteDb,
@@ -1263,6 +1339,8 @@ pub fn art_prev_serve_one(
         std.sys.Clock.sleep(std.time.millis(5))
     }
     if client_fd < 0 { return false }
+    // Read kernel peer IPv4 immediately while socket is open & established (fails closed to 0u32).
+    let peer_bits = art_prev_kernel_peer_ipv4(client_fd)
     let client = std.os.from_raw(client_fd)
     defer std.sys.Net.close_quiet(move client)
 
@@ -1311,11 +1389,6 @@ pub fn art_prev_serve_one(
         }
     }
 
-    let peer_bits = if viewer.is_lan {
-        art_prev_parse_ipv4_bits(viewer.host) ?? 0x0A00_0001u32
-    } else {
-        0x7F00_0001u32
-    }
     let resp = art_prev_handle_http(db, mut viewer, rx.view_of(), peer_bits, now_ms)
     match try std.sys.Net.send(client, resp.view_of()) { .Ok(_) | .Err(_) => () }
     true

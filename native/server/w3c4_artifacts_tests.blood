@@ -997,3 +997,159 @@ test "w3c4 M-093: watch long-poll wakeup, query validation, packageOf TSX wrap, 
         assert art_dom_str_contains_ci(wf_bytes.into_str_lossy(), "Full Widget From Transcript")
     }
 }
+
+test "w3c4 #1092 fixes: live kernel peer_addr, dispatch auth/probe gating, remote SSH source_path fail-closed, honest preview error, unchanged companion d3 preservation" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c4-1092")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec("INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 1);")?
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-rem-1092', 'ssh', 'Rem1092', 'offline', 1);")?
+        db.exec("INSERT INTO project (id, machine_id, name, kind, archived, created_at, updated_at) VALUES ('p-1092', 'primary', 'P1092', 'project', 0, 1, 1);")?
+        db.exec("INSERT INTO task (id, project_id, number, title, description, status, workspace_mode, created_at, updated_at) VALUES ('t-1092', 'p-1092', 10, 'T1092', '', 'in_progress', 'local', 1, 1);")?
+
+        // (1) Live kernel `peer_addr`: bind on 127.0.0.1 but configure viewer as `is_lan: true`.
+        // Real loopback peer (127.0.0.1) is NOT RFC1918 private -> MUST be rejected (404), proving zero peer spoofing!
+        let c1 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Peer Test\",\"kind\":\"html\",\"filename\":\"index.html\",\"content\":\"<!doctype html><p>hi</p>\",\"projectId\":\"p-1092\",\"taskId\":\"t-1092\",\"capabilities\":[\"assets\"]}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: c1_json, .. }) = c1 else { assert false; return }
+        let aid = std.json.Value.parse(c1_json)?.get("artifact")?.get("id")?.as_str() ?? ""
+        let lan_spoof_check = match art_prev_bind_viewer("127.0.0.1", 0u16, tmp.path(), true) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; return },
+        }
+        lan_spoof_check.grants = [ArtShareGrant {
+            id: aid.clone(),
+            shell: "cccccccccccccccccccccccccccccccccccccccccccccccc",
+            session: "dddddddddddddddddddddddddddddddddddddddddddddddd",
+            pages: Map.new(),
+            writes: [],
+        }]
+        let lport = lan_spoof_check.port
+        defer art_prev_viewer_close(mut lan_spoof_check)
+        let peer_resp = ""
+        scope {
+            let cli = fork {
+                w3c4_http_exchange(lport, "GET /s/cccccccccccccccccccccccccccccccccccccccccccccccc/comments HTTP/1.1\r\nHost: 127.0.0.1:$lport\r\nConnection: close\r\n\r\n").into_str_lossy()
+            }
+            assert art_prev_serve_one(db, mut lan_spoof_check, 2000u64, 1001i64)
+            peer_resp = cli.join_ok()
+        }
+        assert peer_resp.starts_with("HTTP/1.1 404")
+
+        // (2) Authorization & `__internal_mcp_probe` gating:
+        // WS local caller (`conn_id >= 1`) & paired caller MUST get `.None` on `__internal_mcp_probe`!
+        let ws_probe = domain_artifacts_dispatch(db, mut rt, "artifacts", "__internal_mcp_probe", "{}", CallerContext.local(1u64, 1002i64), 1002i64)
+        assert ws_probe.is_none()
+        let paired_ro = CallerContext {
+            conn_id: 0u64,
+            device_id: .Some("dev-ro"),
+            transport: .ScopedBearer,
+            scopes: .Some(["read"]),
+            peer_uid: .None,
+            authenticated_at_ms: 1002i64,
+        }
+        let paired_probe = domain_artifacts_dispatch(db, mut rt, "artifacts", "__internal_mcp_probe", "{}", paired_ro, 1002i64)
+        assert paired_probe.is_none()
+        // Read-only scoped device calling `artifacts.create` MUST be denied with `insufficient_scope`!
+        let ro_create = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Denied\",\"kind\":\"markdown\",\"content\":\"nope\"}",
+            paired_ro, 1003i64,
+        )
+        assert ro_create is .Some(.Err { problem_code: .Some("insufficient_scope"), .. })
+        // In-process internal caller (`conn_id == 0`, `device_id == .None`, `.LocalLoopback`) works:
+        let internal_probe = domain_artifacts_dispatch(db, mut rt, "artifacts", "__internal_mcp_probe", "{}", CallerContext.local(0u64, 1003i64), 1003i64)
+        assert internal_probe is .Some(.Ok { .. })
+
+        // (3) Remote SSH `workspace_machine_id != primary_machine_id` MUST fail closed without reading local disk!
+        let ws = std.path.join(tmp.path(), "ws-local-trap")
+        std.sys.Fs.create_dir_mode(ws, HOST_DIR_MODE)?
+        std.sys.Fs.write_atomic(std.path.join(ws, "secret.md"), host_str_bytes("LOCAL_HOST_SECRET").view_of())?
+        let png_b = host_base64_decode(w3c4_make_minimal_png_b64())?
+        std.sys.Fs.write_atomic(std.path.join(ws, "pic.png"), png_b.view_of())?
+        let remote_ctx = ArtMcpContext {
+            role: "worker",
+            agent_id: "ag-rem",
+            project_id: .Some("p-1092"),
+            task_id: .Some("t-1092"),
+            conversation_id: .None,
+            reply_message_id: .None,
+            run_id: .None,
+            workspace_root: .Some(ws.clone()),
+            workspace_machine_id: .Some("m-rem-1092"),
+            agent_machine_id: "m-rem-1092",
+            primary_machine_id: "primary",
+        }
+        let (rw_err, rw_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), remote_ctx, "write_artifact",
+            "{\"title\":\"Remote Read\",\"kind\":\"markdown\",\"source_path\":\"secret.md\"}",
+            1004i64,
+        ))
+        assert rw_err && art_dom_str_contains_ci(rw_txt, "machine_offline")
+        // Also test `assets.put(source_path)` on remote machine fails closed with `machine_offline` (never reads local `pic.png`):
+        let (ra_err, ra_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), remote_ctx, "write_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(aid)},\"assets\":{\"action\":\"put\",\"source_path\":\"pic.png\"}}",
+            1005i64,
+        ))
+        assert ra_err && art_dom_str_contains_ci(ra_txt, "machine_offline")
+
+        // (4) `check_artifact(action="preview")` returns honest error (never synthetic `consoleErrors: []` / `"ok":true`)!
+        let local_ctx = ArtMcpContext {
+            role: "worker",
+            agent_id: "ag-loc",
+            project_id: .Some("p-1092"),
+            task_id: .Some("t-1092"),
+            conversation_id: .None,
+            reply_message_id: .None,
+            run_id: .None,
+            workspace_root: .Some(ws.clone()),
+            workspace_machine_id: .Some("primary"),
+            agent_machine_id: "primary",
+            primary_machine_id: "primary",
+        }
+        let (pv_err, pv_txt) = w3c4_mcp_unwrap(domain_artifacts_mcp_call(
+            db, tmp.path(), local_ctx, "check_artifact",
+            "{\"artifact_id\":${std.json.encode<str>(aid)},\"action\":\"preview\",\"widths\":[1280]}",
+            1006i64,
+        ))
+        assert pv_err && !art_dom_str_contains_ci(pv_txt, "consoleErrors") && art_dom_str_contains_ci(pv_txt, "unavailable")
+
+        // (5) `packageOf` TSX v2 edit preserves `_libs/d3.js` from an UNCHANGED v1 companion script (`chart.ts`)!
+        let c_tsx = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"D3 App\",\"kind\":\"html\",\"filename\":\"App.tsx\",\"content\":\"import { draw } from './chart.ts'; export default function App() { return <div>{draw()}</div>; }\",\"files\":[{\"path\":\"chart.ts\",\"content\":\"import * as d3 from 'd3'; export function draw() { return d3.version; }\"}]}",
+            caller, 1010i64,
+        )
+        let .Some(.Ok { result_json: ct_json, .. }) = c_tsx else { assert false; return }
+        let tsx_id = std.json.Value.parse(ct_json)?.get("artifact")?.get("id")?.as_str() ?? ""
+        let v1_hb = match art_dom_read_safe_file(tmp.path(), "artifacts/$tsx_id/v1/index.html", ART_DOM_MAX_TEXT_BYTES) {
+            .Ok(b) => move b,
+            .Err(_) => { assert false; return },
+        }
+        assert art_dom_str_contains_ci(v1_hb.into_str_lossy(), "_libs/d3.js")
+
+        // Update ONLY `App.tsx` (do NOT touch `chart.ts`!) -> v2 `index.html` MUST STILL include `_libs/d3.js`!
+        let u_tsx = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(tsx_id)},\"expectedVersion\":1,\"files\":[{\"path\":\"App.tsx\",\"content\":\"import { draw } from './chart.ts'; export default function App() { return <section>{draw()}</section>; }\"}]}",
+            caller, 1011i64,
+        )
+        assert u_tsx is .Some(.Ok { .. })
+        let v2_hb = match art_dom_read_safe_file(tmp.path(), "artifacts/$tsx_id/v2/index.html", ART_DOM_MAX_TEXT_BYTES) {
+            .Ok(b) => move b,
+            .Err(_) => { assert false; return },
+        }
+        assert art_dom_str_contains_ci(v2_hb.into_str_lossy(), "_libs/d3.js")
+    }
+}

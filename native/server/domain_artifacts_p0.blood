@@ -1343,3 +1343,28 @@ pub fn art_dom_write_meta_sidecar(data_dir: str, artifact_id: str, detail_json: 
     match try std.sys.Fs.write_atomic(meta_path, b.view_of()) { .Ok(_) | .Err(_) => () }
 }
 
+/// Records an `'artifact'` entry on `task_activity` matching `TaskBoard.recordArtifact`.
+pub fn art_dom_record_task_artifact_activity(
+    db: SqliteDb,
+    task_id: str,
+    actor_kind: str,
+    actor_agent: Option<str>,
+    run_id: Option<str>,
+    a: ArtDomRow,
+    v: ArtDomVersionRow,
+    now_ms: i64,
+) needs { SqliteFfi } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("artifactId", a.id)
+    w.field_str("title", a.title)
+    w.field_i64("version", v.version)
+    w.field_str("kind", a.kind)
+    w.field_str("summary", v.summary)
+    w.end_object()
+    let data_j = w.finish()
+    match try domain_tasks_log_activity(db, task_id, run_id, "artifact", actor_kind, actor_agent, .None, data_j, .None, now_ms) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+

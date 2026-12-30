@@ -957,6 +957,16 @@ pub fn domain_artifacts_dispatch(
     if target != "artifacts" {
         return .None
     }
+    if action == "__internal_mcp_probe" {
+        if !(caller.conn_id == 0u64 && caller.device_id.is_none() && caller.transport == .LocalLoopback) {
+            return .None
+        }
+    } else if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "caller is not permitted to invoke $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
     let src = if args_raw.is_empty() { "{}" } else { args_raw }
     let bytes = std.bytes.Bytes.with_capacity(src.len())
     bytes.push_str(src)
@@ -1003,7 +1013,7 @@ pub fn domain_artifacts_dispatch(
     if action == "comments" { return .Some(art_dom_handle_comments(db, doc, now_ms)) }
     if action == "openBrowser" { return .Some(art_dom_handle_open_browser(db, data_dir, doc, now_ms)) }
     if action == "lan" { return .Some(art_dom_handle_lan_core(db, data_dir, doc, .None, .None)) }
-    if caller.device_id.is_none() && action == "__internal_mcp_probe" {
+    if action == "__internal_mcp_probe" {
         return .Some(art_dom_internal_mcp_probe(db, data_dir, doc, now_ms))
     }
     .None
