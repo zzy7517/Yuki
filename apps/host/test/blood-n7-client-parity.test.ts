@@ -551,6 +551,26 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
     }
   });
 
+  it("drains a large initial state before resuming the remaining subscriptions", async () => {
+    const { connect } = await fixture((db) => {
+      db.exec(
+        "INSERT INTO setting(key,value,updated_at) VALUES('fixture.large',hex(zeroblob(1100000)),1)",
+      );
+    });
+    const client = await connect();
+    client.send({ op: "hello", protocolVersion: PROTOCOL_VERSION });
+    client.subscribe("settings");
+    client.subscribe("agents");
+    const hello = await client.waitForFrame((f) => f.type === "hello", 4000);
+    expect(JSON.stringify(hello).length).toBeGreaterThan(4 * 1024 * 1024);
+    for (const target of ["settings", "agents"]) {
+      const first = await client.waitForFrame(
+        (f) => f.type === "state" && f.target === target,
+      );
+      expect(first).toMatchObject({ version: 1, snapshot: { sections: {} } });
+    }
+  }, 20_000);
+
   it("reconnects to a board larger than the outbox without loading task details", async () => {
     const { connect } = await fixture((db) => {
       db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 1100)

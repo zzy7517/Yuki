@@ -27,7 +27,7 @@ pub struct HostBootConfig {
     pub http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
     pub ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
     pub ws_max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
-    pub ws_max_outbox_bytes: u64 = HOST_WS_MAX_OUTBOX_BYTES
+    pub ws_max_outbox_bytes: u64 = WIRE_OUTBOX_HARD_CAP_BYTES
     pub auth_token: Option<str> = .None
     pub acp_cmd: Option<str> = .None
     pub acp_args: Vec<str> = []
@@ -51,7 +51,6 @@ priv struct HostHttpConn {
     ws_negotiated: bool
     ws_closing: bool
     ws_frag: HostWsFragmenter
-    ws_subs: Map<str, str>
     ws_deferred: Vec<str>
     auth_device_id: Option<str>
     auth_scopes: Option<Vec<str>>
@@ -69,7 +68,6 @@ priv fn HostHttpConn.new(conn_id: u64, now_ns: u64) -> HostHttpConn {
         ws_negotiated: false,
         ws_closing: false,
         ws_frag: HostWsFragmenter.new(),
-        ws_subs: Map.new(),
         ws_deferred: [],
         auth_device_id: .None,
         auth_scopes: .None,
@@ -177,6 +175,7 @@ priv fn host_close_conn(
     fd: i32,
     conn_id: u64,
 ) needs { std.sys.Poll, std.sys.Net } {
+    rt.wire.drop_conn(conn_id)
     host_api_drop_conn_invokes(mut rt, conn_id)
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     host_close_fd(fd)
@@ -1515,43 +1514,6 @@ priv fn host_dispatch_http(
 // WebSocket Wire Connection Processing & Event Fan-out
 // ============================================================================
 
-priv fn host_str_contains(haystack: str, needle: str) -> bool {
-    if needle.is_empty() {
-        return true
-    }
-    if needle.len() > haystack.len() {
-        return false
-    }
-    let limit = haystack.len() - needle.len()
-    for i in 0..(limit + 1) {
-        let matched = for j in 0..needle.len() {
-            if haystack.byte(i + j) != needle.byte(j) {
-                break false
-            }
-        } else {
-            true
-        }
-        if matched {
-            return true
-        }
-    }
-    false
-}
-
-priv fn host_ws_matches_sub(conn: HostHttpConn, target: str, event_name: str) -> bool {
-    if conn.ws_subs.lookup(target) is .Some(filter) {
-        if host_str_contains(event_name, filter) {
-            return true
-        }
-    }
-    if conn.ws_subs.lookup("*") is .Some(filter) {
-        if host_str_contains(event_name, filter) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn host_ws_handle_text(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1589,12 +1551,7 @@ priv fn host_ws_handle_text(
         match parsed {
             .Hello { protocol_version } if protocol_version == HOST_WIRE_PROTOCOL_VERSION => {
                 let caller = host_conn_caller_context(conn, hello_now_ms)
-                let state_res = if conn.auth_scopes.is_none() && conn.ws_deferred.is_empty() {
-                    try host_api_initial_state_json(db)
-                } else {
-                    try host_api_initial_state_json_filtered(db, caller, conn.ws_deferred)
-                }
-                let state_json = match state_res {
+                let snapshots = match try host_eager_snapshots(db, caller, conn.ws_deferred) {
                     .Ok(s) => s,
                     .Err(err) => {
                         let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error(err.format()), max_out)
@@ -1604,19 +1561,8 @@ priv fn host_ws_handle_text(
                     },
                 }
                 conn.ws_negotiated = true
-                let all_ops = host_api_ops()
-                let ops: Vec<HostWireOpDesc> = if conn.auth_scopes.is_some() {
-                    let filtered: Vec<HostWireOpDesc> = Vec.with_capacity(all_ops.len())
-                    for op in move all_ops {
-                        if caller_permits_op(caller, op.target, op.action) {
-                            filtered.push(move op)
-                        }
-                    }
-                    filtered
-                } else {
-                    move all_ops
-                }
-                let hello = host_wire_encode_hello(ops, state_json)
+                rt.wire.register_conn(conn.conn_id, caller, conn.ws_deferred)
+                let .Some(hello) = rt.wire.build_hello_frame(conn.conn_id, snapshots) else { return false }
                 // Allow the one-time initial `hello` catalog + state snapshot up to at least 64 KiB
                 // when the outbox is empty, while every subsequent frame enforces `max_out` strictly.
                 let hello_cap = if conn.outbox.len() == 0 && max_out < 65_536u64 {
@@ -1640,6 +1586,7 @@ priv fn host_ws_handle_text(
         let check_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
         if !host_boot_is_device_still_active(db, mut rt.subs, dev_id, check_now_ms) {
             host_api_drop_conn_invokes(mut rt, conn.conn_id)
+            conn.outbox.clear()
             match parsed {
                 .Call { request_id: .Some(rid), .. } => {
                     let reply = host_wire_encode_reply_err(
@@ -1666,52 +1613,37 @@ priv fn host_ws_handle_text(
         .Ping => {
             host_ws_queue_text(mut conn.outbox, host_wire_encode_pong(), max_out)
         },
-        .Subscribe { target, filter, compact: _ } => {
-            if conn.auth_scopes is .Some(scopes) {
-                if target != "*" && !host_subsystems_check_event_scope(scopes, target) {
-                    return host_ws_queue_text(
-                        mut conn.outbox,
-                        host_wire_encode_error("insufficient_scope: cannot subscribe to $target"),
-                        max_out,
-                    )
+        .Subscribe { target, filter, compact } => {
+            let caller = host_conn_caller_context(conn, 0i64)
+            if !caller_permits_target_read(caller, target) {
+                return host_ws_queue_text(mut conn.outbox, host_wire_encode_error("insufficient_scope: cannot subscribe to $target"), max_out)
+            }
+            let snap: Option<WireTargetSnapshot> = if conn.outbox.len() >= WIRE_OUTBOX_SOFT_HIGH_BYTES {
+                .None // The engine queues only the target until the socket drains.
+            } else {
+                match try host_api_target_snapshot(db, target) {
+                    .Ok(s) => s,
+                    .Err(err) => return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(err.format()), max_out),
                 }
             }
-            conn.ws_subs.insert(target.clone(), filter ?? "")
-            if target == "*" {
-                return true
-            }
-            match try host_api_target_snapshot_parts(db, target) {
-                .Ok(.Some((sections_json, revisions_json))) => {
-                    let snap_frame = host_wire_encode_state_snapshot(target, 1i64, sections_json, revisions_json)
-                    let snap_cap = if conn.outbox.len() == 0 && max_out < 65_536u64 {
-                        65_536u64
-                    } else {
-                        max_out
-                    }
-                    host_ws_queue_text(mut conn.outbox, snap_frame, snap_cap)
-                },
-                .Ok(.None) => {
-                    host_ws_queue_text(mut conn.outbox, host_wire_encode_target_missing(target), max_out)
-                },
-                .Err(err) => {
-                    host_ws_queue_text(mut conn.outbox, host_wire_encode_error(err.format()), max_out)
-                },
-            }
+            let cap = if conn.outbox.len() == 0 && max_out < 65_536u64 { 65_536u64 } else { max_out }
+            rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
+            let result = rt.wire.subscribe(conn.conn_id, target, filter, compact, snap, std.sys.Clock.now())
+            rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
+            !(result is .HardCapOverflow) && conn.outbox.len() <= cap
         },
         .Unsubscribe { target } => {
-            let _ = conn.ws_subs.remove(target)
+            rt.wire.unsubscribe(conn.conn_id, target)
             true
         },
         .Call { target, action, args_raw, request_id } => {
-            if conn.auth_scopes is .Some(scopes) {
-                if !host_subsystems_check_scope(scopes, target, action) {
-                    let msg = "device token scope does not permit $target.$action"
-                    if request_id is .Some(rid) {
-                        let reply = host_wire_encode_reply_err(rid, msg, .Some("insufficient_scope"))
-                        return host_ws_queue_text(mut conn.outbox, reply, max_out)
-                    }
-                    return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(msg), max_out)
+            if !caller_permits_op(host_conn_caller_context(conn, 0i64), target, action) {
+                let msg = "device token scope does not permit $target.$action"
+                if request_id is .Some(rid) {
+                    let reply = host_wire_encode_reply_err(rid, msg, .Some("insufficient_scope"))
+                    return host_ws_queue_text(mut conn.outbox, reply, max_out)
                 }
+                return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(msg), max_out)
             }
             // Non-blocking async dispatch for `plugins.invoke` so slow plugins never stall HTTP/WS/PTY/ACP!
             if target == "plugins" && action == "invoke" {
@@ -2122,10 +2054,14 @@ priv fn host_try_handle_http(
 }
 
 priv fn host_flush_conn(
+    db: SqliteDb,
+    mut wire: HostStateEngine,
+    now_ns: u64,
+    max_out: u64,
     mut poll: std.sys.Poller,
     fd: i32,
     mut conn: HostHttpConn,
-) -> bool needs { std.sys.Poll, std.sys.Net } {
+) -> bool needs { SqliteFfi, std.sys.Poll, std.sys.Net } {
     let sent: HostIoStep = loop (at: u64 = 0) {
         if at == conn.outbox.len() {
             break .Moved { n: at }
@@ -2145,6 +2081,7 @@ priv fn host_flush_conn(
                 }
                 return host_watch_client(mut poll, fd, conn.outbox.len() > 0, false)
             }
+            if !host_resume_state(db, mut wire, mut conn, now_ns, max_out) { return false }
             // WebSocket mode: close after draining close frame; otherwise watch read (+ write if pending).
             if conn.ws_closing && conn.outbox.len() == 0 {
                 return false
@@ -2158,11 +2095,13 @@ priv fn host_flush_conn(
 /// Actively closes open WebSocket connections belonging to newly revoked device IDs and drops
 /// any pending in-flight async plugin invocations owned by those connections.
 priv fn host_evict_revoked_conns(
+    db: SqliteDb,
+    max_out: u64,
     mut poll: std.sys.Poller,
     mut rt: HostRuntimeState,
     mut conns: Map<i32, HostHttpConn>,
     now_ns: u64,
-) needs { std.sys.Poll, std.sys.Net } {
+) needs { SqliteFfi, std.sys.Poll, std.sys.Net } {
     let revoked = host_subsystems_take_revoked_devices(mut rt.subs)
     if revoked.is_empty() || conns.is_empty() {
         return
@@ -2185,11 +2124,12 @@ priv fn host_evict_revoked_conns(
             }
             if is_revoked {
                 host_api_drop_conn_invokes(mut rt, conn.conn_id)
+                conn.outbox.clear()
                 if conn.mode == .WebSocket && !conn.ws_closing {
                     host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
                     conn.ws_closing = true
                     let before_out = conn.outbox.len()
-                    if host_flush_conn(mut poll, fd, mut conn) {
+                    if host_flush_conn(db, mut rt.wire, now_ns, max_out, mut poll, fd, mut conn) {
                         if conn.outbox.len() < before_out {
                             conn.last_activity_ns = now_ns
                         }
@@ -2207,6 +2147,32 @@ priv fn host_evict_revoked_conns(
     }
 }
 
+// Reproject deferred targets only after the socket has drained. A pending
+// subscription can otherwise stall indefinitely when the last write emptied it.
+priv fn host_resume_state(
+    db: SqliteDb,
+    mut wire: HostStateEngine,
+    mut conn: HostHttpConn,
+    now_ns: u64,
+    max_out: u64,
+) -> bool needs { SqliteFfi } {
+    if !conn.ws_negotiated || conn.ws_closing || conn.outbox.len() >= WIRE_OUTBOX_LOW_WATERMARK_BYTES { return true }
+    let targets = wire.conn_pending_targets(conn.conn_id)
+    if targets.is_empty() { return true }
+    let fresh: Map<str, WireTargetSnapshot> = Map.new()
+    for target in targets {
+        match try host_api_target_snapshot(db, target) {
+            .Ok(.Some(snap)) => { fresh.insert(target.clone(), move snap) },
+            .Ok(.None) => (),
+            .Err(_) => return false,
+        }
+    }
+    wire.swap_outbox(conn.conn_id, mut conn.outbox)
+    let result = wire.on_outbox_drained(conn.conn_id, 0u64, fresh, now_ns)
+    wire.swap_outbox(conn.conn_id, mut conn.outbox)
+    result.is_some() && conn.outbox.len() <= max_out
+}
+
 priv fn host_fanout_events(
     db: SqliteDb,
     mut poll: std.sys.Poller,
@@ -2220,6 +2186,11 @@ priv fn host_fanout_events(
     if events.len() == 0 || conns.len() == 0 {
         return
     }
+    // The existing API emits events after commit. Coalesce duplicate targets,
+    // sharing each public projection for this batch only, across its subscribers.
+    let dirty = DirtySet.new()
+    for ev in events { dirty.mark_immediate(ev.target) }
+    let snapshots: Map<str, WireTargetSnapshot> = Map.new()
     let fds = conns.keys()
     for i in 0..fds.len() {
         let fd = fds[i]
@@ -2232,18 +2203,15 @@ priv fn host_fanout_events(
                 }
                 if revoked_now {
                     host_api_drop_conn_invokes(mut rt, conn.conn_id)
+                    conn.outbox.clear()
                     host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
                     conn.ws_closing = true
-                    keep = host_flush_conn(mut poll, fd, mut conn)
+                    keep = host_flush_conn(db, mut rt.wire, now_ns, max_outbox, mut poll, fd, mut conn)
                 } else {
                     let queued_any = false
                     for j in 0..events.len() {
                         let ev = events[j]
-                        let scope_ok = match conn.auth_scopes {
-                            .Some(scopes) => host_subsystems_check_event_scope(scopes, ev.target),
-                            .None => true,
-                        }
-                        if scope_ok && host_ws_matches_sub(conn, ev.target, ev.name) {
+                        if rt.wire.matches_event(conn.conn_id, ev.target, ev.name) {
                             let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
                             if !host_ws_queue_text(mut conn.outbox, frame, max_outbox) {
                                 keep = false
@@ -2252,9 +2220,33 @@ priv fn host_fanout_events(
                             queued_any = true
                         }
                     }
+                    if keep {
+                        for target in dirty.immediate {
+                            if !rt.wire.conn_is_subscribed(conn.conn_id, target) { continue }
+                            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && snapshots.lookup(target).is_none() {
+                                match try host_api_target_snapshot(db, target) {
+                                    .Ok(.Some(snap)) => { snapshots.insert(target.clone(), move snap) },
+                                    .Ok(.None) => continue,
+                                    .Err(_) => {
+                                        keep = false
+                                        break
+                                    },
+                                }
+                            }
+                            let before = conn.outbox.len()
+                            rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
+                            let res = rt.wire.flush_paced_target(conn.conn_id, target, snapshots.lookup(target), now_ns)
+                            rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
+                            if res is .HardCapOverflow || conn.outbox.len() > max_outbox {
+                                keep = false
+                                break
+                            }
+                            queued_any = queued_any || conn.outbox.len() > before
+                        }
+                    }
                     if keep && queued_any {
                         let before_out = conn.outbox.len()
-                        keep = host_flush_conn(mut poll, fd, mut conn)
+                        keep = host_flush_conn(db, mut rt.wire, now_ns, max_outbox, mut poll, fd, mut conn)
                         if conn.outbox.len() < before_out {
                             conn.last_activity_ns = now_ns
                         }
@@ -2732,7 +2724,7 @@ pub fn host_boot_server(
                     }
                     if keep && conn.outbox.len() > 0 {
                         let before_out = conn.outbox.len()
-                        keep = host_flush_conn(mut poll, cfd, mut conn)
+                        keep = host_flush_conn(db, mut runtime.wire, now_ns, meta.ws_max_outbox_bytes, mut poll, cfd, mut conn)
                         if conn.outbox.len() < before_out {
                             conn.last_activity_ns = now_ns
                         }
@@ -2754,7 +2746,7 @@ pub fn host_boot_server(
         // Immediately evict any live WebSocket connections whose device was just revoked,
         // BEFORE delivering deferred async replies or fanning out Wire events!
         if !stopping {
-            host_evict_revoked_conns(mut poll, mut runtime, mut conns, now_ns)
+            host_evict_revoked_conns(db, meta.ws_max_outbox_bytes, mut poll, mut runtime, mut conns, now_ns)
         }
 
         if !stopping && now_ns >= next_schedule_poll {
@@ -2787,12 +2779,12 @@ pub fn host_boot_server(
                             host_api_drop_conn_invokes(mut runtime, c.conn_id)
                             host_ws_encode_close(mut c.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
                             c.ws_closing = true
-                            keep_c = host_flush_conn(mut poll, rep.conn_fd, mut c)
+                            keep_c = host_flush_conn(db, mut runtime.wire, now_ns, meta.ws_max_outbox_bytes, mut poll, rep.conn_fd, mut c)
                         } else if !host_ws_queue_text(mut c.outbox, rep.frame_text, meta.ws_max_outbox_bytes) {
                             keep_c = false
                         } else {
                             let before_out = c.outbox.len()
-                            keep_c = host_flush_conn(mut poll, rep.conn_fd, mut c)
+                            keep_c = host_flush_conn(db, mut runtime.wire, now_ns, meta.ws_max_outbox_bytes, mut poll, rep.conn_fd, mut c)
                             if c.outbox.len() < before_out {
                                 c.last_activity_ns = now_ns
                             }
@@ -2916,7 +2908,7 @@ pub fn host_run_cli(
     let http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
     let ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
     let ws_max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
-    let ws_max_outbox_bytes: u64 = HOST_WS_MAX_OUTBOX_BYTES
+    let ws_max_outbox_bytes: u64 = WIRE_OUTBOX_HARD_CAP_BYTES
     let auth_token: Option<str> = .None
     let acp_cmd: Option<str> = .None
     let acp_args: Vec<str> = []

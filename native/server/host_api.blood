@@ -44,6 +44,7 @@ priv struct HostLiveSession {
 /// Owns live `AcpClient` child process groups plus all in-process subsystems (PTY, JS plugin host,
 /// Memory/Library/Extensions SQLite handles, Tasks/Swarms), guaranteeing clean reaping on shutdown.
 pub struct HostRuntimeState {
+    pub wire: HostStateEngine
     pub driver_registry: DriverRegistry
     priv sessions: Vec<HostLiveSession>
     priv recovered_events: Vec<HostWireOutboundEvent>
@@ -68,7 +69,11 @@ pub fn HostRuntimeState.new(
     for i in 0..default_acp_args.len() {
         args_copy.push(default_acp_args[i].clone())
     }
+    let wire = HostStateEngine.new()
+    let core_ops = host_api_ops()
+    for op in move core_ops { wire.catalog.register_core_op(op) }
     HostRuntimeState {
+        wire: move wire,
         driver_registry: DriverRegistry.new(),
         sessions: [],
         recovered_events: [],

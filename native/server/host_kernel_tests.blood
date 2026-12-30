@@ -488,14 +488,14 @@ test "F3 dual-watermark backpressure preserves baseline until drain and allows 1
     let partial_drain = cur_len - (WIRE_OUTBOX_LOW_WATERMARK_BYTES + 10_000u64)
     let fresh_snaps: Map<str, WireTargetSnapshot> = Map.new()
     fresh_snaps.insert("agents", agents_v2.clone_snap())
-    assert eng.on_outbox_drained(20u64, partial_drain, fresh_snaps, 1_300_000_000u64) == 0u64
+    assert eng.on_outbox_drained(20u64, partial_drain, fresh_snaps, 1_300_000_000u64) == .Some(0u64)
     assert eng.conn_pending_targets(20u64).len() == 1u64
 
     // 4. Drain below 512 KiB (LOW watermark) -> pulls "agents" with FRESH snapshot and commits v1!
     let remaining = eng.conn_outbox_len(20u64)
     let fresh_snaps2: Map<str, WireTargetSnapshot> = Map.new()
     fresh_snaps2.insert("agents", agents_v2)
-    assert eng.on_outbox_drained(20u64, remaining, fresh_snaps2, 1_400_000_000u64) == 1u64
+    assert eng.on_outbox_drained(20u64, remaining, fresh_snaps2, 1_400_000_000u64) == .Some(1u64)
     assert eng.conn_pending_targets(20u64).is_empty()
     let .Some(ba2) = eng.conn_baseline(20u64, "agents") else {
         assert false
@@ -922,7 +922,7 @@ test "F3 regression: on_outbox_drained and flush_paced_target clear pending_flus
     // MUST send ONE target:missing, clear pending_flush, reset next_allowed_ns=0, and leave due_paced_targets empty!
     let empty_snaps: Map<str, WireTargetSnapshot> = Map.new()
     let drain_n = eng.conn_outbox_len(60u64)
-    assert eng.on_outbox_drained(60u64, drain_n, empty_snaps, t0 + 300_000_000u64) == 1u64
+    assert eng.on_outbox_drained(60u64, drain_n, empty_snaps, t0 + 300_000_000u64) == .Some(1u64)
     let .Some(b_missing) = eng.conn_baseline(60u64, "agents") else {
         assert false
         return
@@ -942,7 +942,7 @@ test "F3 regression: on_outbox_drained and flush_paced_target clear pending_flus
     assert eng.on_target_dirty("projects", .Some(snap_p2.clone_snap()), false, t0 + 460_000_000u64) == 0u64
     let snaps_p: Map<str, WireTargetSnapshot> = Map.new()
     snaps_p.insert("projects", snap_p2)
-    assert eng.on_outbox_drained(60u64, eng.conn_outbox_len(60u64), snaps_p, t0 + 500_000_000u64) == 1u64
+    assert eng.on_outbox_drained(60u64, eng.conn_outbox_len(60u64), snaps_p, t0 + 500_000_000u64) == .Some(1u64)
     let .Some(b_proj) = eng.conn_baseline(60u64, "projects") else {
         assert false
         return
@@ -955,11 +955,111 @@ test "F3 regression: on_outbox_drained and flush_paced_target clear pending_flus
     assert eng.enqueue_text(60u64, "{\"type\":\"pong\",\"pad\":\"$filler\"}")
     assert eng.on_target_dirty("projects", .Some(WireTargetSnapshot.from_pairs([("list", "[{\"id\":\"p2\"}]")])), true, t0 + 600_000_000u64) == 0u64
     assert eng.conn_pending_targets(60u64).len() == 1u64
-    let _ = eng.flush_paced_target(60u64, "projects", .None, t0 + 1_200_000_000u64)
+    assert eng.flush_paced_target(60u64, "projects", .None, t0 + 1_200_000_000u64) is .DeferredBackpressure
+    let _ = eng.conn_take_outbox(60u64)
+    assert eng.flush_paced_target(60u64, "projects", .None, t0 + 1_300_000_000u64) is .Enqueued { .. }
     let .Some(b_flushed_none) = eng.conn_baseline(60u64, "projects") else {
         assert false
         return
     }
     assert !b_flushed_none.has_baseline && b_flushed_none.next_allowed_ns == 0u64
     assert eng.conn_pending_targets(60u64).is_empty()
+}
+
+test "F3 blocked explicit commit and missing retry never advance the delivered baseline" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(77u64, CallerContext.local(77u64, 0i64), [])
+    let first = WireTargetSnapshot.from_pairs([("list", "[1]")])
+    let next = WireTargetSnapshot.from_pairs([("list", "[2]")])
+    let _ = eng.subscribe(77u64, "agents", .None, false, .Some(first), 1u64)
+    let _ = eng.conn_take_outbox(77u64)
+    let .Some(before) = eng.conn_baseline(77u64, "agents") else {
+        assert false
+        return
+    }
+    let .Some(frame) = wire_compute_pending_diff(77u64, "agents", next, before) else {
+        assert false
+        return
+    }
+    assert eng.enqueue_text(77u64, kernel_make_large_string(WIRE_OUTBOX_SOFT_HIGH_BYTES, 'a'))
+    assert !eng.commit_pending(move frame, 2u64)
+    let .Some(held) = eng.conn_baseline(77u64, "agents") else {
+        assert false
+        return
+    }
+    assert held.version == 1i64 && held.revisions.lookup("list") == before.revisions.lookup("list")
+    assert eng.flush_paced_target(77u64, "agents", .None, 3u64) is .DeferredBackpressure
+    let .Some(still_held) = eng.conn_baseline(77u64, "agents") else {
+        assert false
+        return
+    }
+    assert still_held.has_baseline && still_held.version == 1i64
+    assert eng.conn_pending_targets(77u64).len() == 1u64
+    let none: Map<str, WireTargetSnapshot> = Map.new()
+    let _ = eng.on_outbox_drained(77u64, eng.conn_outbox_len(77u64), none, 4u64)
+    let frames = kernel_decode_ws_server_texts(eng.conn_take_outbox(77u64))?
+    assert frames.len() == 1u64 && kernel_str_contains(frames[0], "target:missing")
+    assert eng.conn_pending_targets(77u64).is_empty()
+}
+
+test "F3 exact and wildcard subscriptions independently match events without duplicate delivery" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(78u64, CallerContext.local(78u64, 0i64), [])
+    let _ = eng.subscribe(78u64, "*", .Some("  TOOL "), false, .None, 1u64)
+    assert eng.conn_outbox_len(78u64) == 0u64
+    let _ = eng.subscribe(78u64, "tasks", .Some("run"), false, .None, 2u64)
+    let _ = eng.conn_take_outbox(78u64)
+    assert eng.emit_event("tasks", "tool:start", "{}", 3i64, false) == 1u64
+    assert eng.emit_event("tasks", "tool:run", "{}", 4i64, false) == 1u64
+    assert eng.emit_event("tasks", "step", "{}", 5i64, false) == 0u64
+    assert kernel_decode_ws_server_texts(eng.conn_take_outbox(78u64))?.len() == 2u64
+}
+
+test "F3 socket queue defers state, discards replaced subscriptions and reports oversized frames" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(79u64, CallerContext.local(79u64, 0i64), [])
+    let socket = std.bytes.Bytes.new()
+    host_ws_encode_text(mut socket, kernel_make_large_string(WIRE_OUTBOX_SOFT_HIGH_BYTES, 'a'))
+    let queued = socket.len()
+    eng.swap_outbox(79u64, mut socket)
+    let snap = WireTargetSnapshot.from_pairs([("list", "[]")])
+    assert eng.subscribe(79u64, "tasks", .None, false, .Some(snap.clone_snap()), 1u64) is .DeferredBackpressure
+    assert eng.subscribe(79u64, "agents", .None, false, .Some(snap.clone_snap()), 1u64) is .DeferredBackpressure
+    eng.unsubscribe(79u64, "agents")
+    eng.swap_outbox(79u64, mut socket)
+    assert socket.len() == queued
+    socket.clear()
+    eng.swap_outbox(79u64, mut socket)
+    assert eng.subscribe(79u64, "tasks", .None, true, .Some(snap), 2u64) is .Enqueued { .. }
+    assert eng.conn_pending_targets(79u64).is_empty()
+    let _ = eng.conn_take_outbox(79u64)
+    assert eng.enqueue_text(79u64, kernel_make_large_string(WIRE_OUTBOX_SOFT_HIGH_BYTES, 'b'))
+    assert eng.flush_paced_target(79u64, "tasks", .None, 3u64) is .DeferredBackpressure
+    let fresh: Map<str, WireTargetSnapshot> = Map.new()
+    let oversized = kernel_make_large_string(WIRE_OUTBOX_HARD_CAP_BYTES, 'x')
+    fresh.insert("tasks", WireTargetSnapshot.from_pairs([("list", "\"$oversized\"")]))
+    assert eng.on_outbox_drained(79u64, eng.conn_outbox_len(79u64), fresh, 4u64).is_none()
+    let .Some(held) = eng.conn_baseline(79u64, "tasks") else {
+        assert false
+        return
+    }
+    assert held.has_baseline && held.version == 1i64
+}
+
+test "F3 delayed first snapshot replays retained events without duplicating live delivery" {
+    let eng = HostStateEngine.new()
+    eng.register_conn(80u64, CallerContext.local(80u64, 0i64), [])
+    assert eng.emit_event("tasks", "run:past", "{}", 1i64, true) == 0u64
+    assert eng.enqueue_text(80u64, kernel_make_large_string(WIRE_OUTBOX_SOFT_HIGH_BYTES, 'x'))
+    let snap = WireTargetSnapshot.from_pairs([("list", "[]")])
+    assert eng.subscribe(80u64, "tasks", .None, false, .Some(snap.clone_snap()), 2u64) is .DeferredBackpressure
+    assert eng.emit_event("tasks", "run:live", "{}", 3i64, true) == 1u64
+    let _ = eng.conn_take_outbox(80u64)
+    let fresh: Map<str, WireTargetSnapshot> = Map.new()
+    fresh.insert("tasks", move snap)
+    assert eng.on_outbox_drained(80u64, 0u64, fresh, 4u64) == .Some(1u64)
+    let frames = kernel_decode_ws_server_texts(eng.conn_take_outbox(80u64))?
+    assert frames.len() == 2u64
+    assert kernel_str_contains(frames[0], "\"snapshot\"")
+    assert kernel_str_contains(frames[1], "run:past")
 }

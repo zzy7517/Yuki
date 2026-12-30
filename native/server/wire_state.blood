@@ -128,6 +128,7 @@ pub struct WireSubBaseline {
     pub compact: bool
     pub next_allowed_ns: u64
     pub pending_flush: bool
+    pub replay_through_ms: i64
     pub timer_slot: u64
     pub baseline_gen: u64
 }
@@ -152,6 +153,7 @@ pub fn WireSubBaseline.clone_sub(sub: WireSubBaseline) -> WireSubBaseline {
         compact: sub.compact,
         next_allowed_ns: sub.next_allowed_ns,
         pending_flush: sub.pending_flush,
+        replay_through_ms: sub.replay_through_ms,
         timer_slot: sub.timer_slot,
         baseline_gen: sub.baseline_gen,
     }
@@ -962,6 +964,32 @@ pub fn HostStateEngine.conn_outbox_len(eng: HostStateEngine, conn_id: u64) -> u6
     }
 }
 
+/// Use the socket's actual queue for the duration of a state write, including any unsent replies.
+pub fn HostStateEngine.swap_outbox(
+    mut eng: HostStateEngine,
+    conn_id: u64,
+    mut outbox: std.bytes.Bytes,
+) {
+    let .Some(conn) = eng.conns.remove(conn_id) else { return }
+    let socket_bytes = std.mem.replace(mut outbox, std.bytes.Bytes.new())
+    outbox = std.mem.replace(mut conn.outbox, move socket_bytes)
+    eng.conns.insert(conn_id, move conn)
+}
+
+/// Either subscription can match, but an event is delivered at most once per connection.
+pub fn HostStateEngine.matches_event(eng: HostStateEngine, conn_id: u64, target: str, name: str) -> bool {
+    let .Some(conn) = eng.conns.lookup(conn_id) else { return false }
+    if conn.subs.lookup(target) is .Some(sub) {
+        if wire_event_matches_filter(name, sub.filter) {
+            return true
+        }
+    }
+    if conn.subs.lookup("*") is .Some(wild) {
+        return caller_is_owner(conn.caller) && wire_event_matches_filter(name, wild.filter)
+    }
+    false
+}
+
 /// Extracts and clears the queued RFC 6455 bytes from `conn_id`'s outbox.
 pub fn HostStateEngine.conn_take_outbox(mut eng: HostStateEngine, conn_id: u64) -> std.bytes.Bytes {
     let .Some(conn) = eng.conns.remove(conn_id) else { return std.bytes.Bytes.new() }
@@ -1006,27 +1034,49 @@ priv fn HostStateEngine.alloc_baseline_gen(mut eng: HostStateEngine) -> u64 {
     gen
 }
 
-priv fn ws_commit_baseline_in_place(
-    mut sub: WireSubBaseline,
-    move pending: PendingStateFrame,
-    next_baseline_gen: u64,
-    now_ns: u64,
-    min_interval_ms: u64,
-    bytes_per_sec: u64,
+priv fn ws_replay_events(
+    ring: WireEventRing,
+    mut outbox: std.bytes.Bytes,
+    target: str,
+    filter: Option<str>,
+    through: i64,
 ) -> bool {
-    if sub.baseline_gen != pending.baseline_gen {
-        return false
+    let replay = ring.tail(target, filter)
+    for ev in replay {
+        if ev.at_ms > through { break }
+        let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
+        if !host_ws_queue_text(mut outbox, frame, WIRE_OUTBOX_HARD_CAP_BYTES) { return false }
     }
-    sub.has_baseline = true
-    sub.version = pending.next_version
-    sub.revisions = move pending.next_revisions
-    sub.baseline_gen = next_baseline_gen
-    let quiet_ms = wire_pacer_quiet_ms(pending.frame_bytes, min_interval_ms, bytes_per_sec)
-    sub.next_allowed_ns = now_ns + quiet_ms * 1_000_000u64
     true
 }
 
-/// Explicitly commits a `PendingStateFrame` to `conn_id`'s baseline iff `baseline_gen` still matches.
+priv fn HostStateEngine.enqueue_diff(
+    mut eng: HostStateEngine,
+    mut outbox: std.bytes.Bytes,
+    mut sub: WireSubBaseline,
+    move pending: PendingStateFrame,
+    now_ns: u64,
+) -> WireEnqueueOutcome {
+    let result = wire_try_enqueue_state_frame(mut outbox, pending.frame_json)
+    if !(result is .Enqueued { .. }) { return result }
+
+    let first = !sub.has_baseline
+    sub.has_baseline = true
+    sub.version = pending.next_version
+    sub.revisions = move pending.next_revisions
+    sub.baseline_gen = eng.alloc_baseline_gen()
+    let quiet_ms = wire_pacer_quiet_ms(pending.frame_bytes, eng.pacer_min_interval_ms, eng.pacer_bytes_per_sec)
+    sub.next_allowed_ns = now_ns + quiet_ms * 1_000_000u64
+    if first && sub.replay_through_ms > 0i64 {
+        // Live events since subscribe were already sent, even if the initial snapshot was blocked.
+        if !ws_replay_events(eng.event_ring, mut outbox, pending.target, sub.filter, sub.replay_through_ms) {
+            return .HardCapOverflow
+        }
+    }
+    result
+}
+
+/// Enqueue first. Neither stale nor blocked frames can advance the client baseline.
 pub fn HostStateEngine.commit_pending(
     mut eng: HostStateEngine,
     move pending: PendingStateFrame,
@@ -1036,15 +1086,21 @@ pub fn HostStateEngine.commit_pending(
     let tgt = pending.target.clone()
     let .Some(conn) = eng.conns.remove(cid) else { return false }
     let committed = if conn.subs.remove(tgt) is .Some(sub) {
-        let next_gen = eng.alloc_baseline_gen()
-        let ok = ws_commit_baseline_in_place(
-            mut sub,
-            move pending,
-            next_gen,
-            now_ns,
-            eng.pacer_min_interval_ms,
-            eng.pacer_bytes_per_sec,
-        )
+        let ok = if sub.baseline_gen != pending.baseline_gen {
+            false
+        } else {
+            match eng.enqueue_diff(mut conn.outbox, mut sub, move pending, now_ns) {
+                .Enqueued { .. } => {
+                    host_tx_vec_remove(mut conn.pending_state_targets, tgt)
+                    true
+                },
+                .DeferredBackpressure => {
+                    ws_queue_pending_target(mut conn.pending_state_targets, tgt)
+                    false
+                },
+                .HardCapOverflow => false,
+            }
+        }
         conn.subs.insert(tgt, move sub)
         ok
     } else {
@@ -1073,8 +1129,9 @@ pub fn HostStateEngine.subscribe(
     }
     if !caller_permits_target_read(conn.caller, target) {
         let err_frame = host_wire_encode_error("insufficient_scope: cannot subscribe to $target")
-        let _ = host_ws_queue_text(mut conn.outbox, err_frame, WIRE_OUTBOX_HARD_CAP_BYTES)
+        let sent = host_ws_queue_text(mut conn.outbox, err_frame, WIRE_OUTBOX_HARD_CAP_BYTES)
         eng.conns.insert(conn_id, move conn)
+        if !sent { return .HardCapOverflow }
         return .Enqueued { bytes: 0u64 }
     }
 
@@ -1088,11 +1145,10 @@ pub fn HostStateEngine.subscribe(
             }
             conn.subs.insert(target.clone(), move existing)
             if filter_changed {
-                let replay = eng.event_ring.tail(target, filter)
-                for i in 0..replay.len() {
-                    let ev = replay[i]
-                    let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
-                    let _ = host_ws_queue_text(mut conn.outbox, frame, WIRE_OUTBOX_HARD_CAP_BYTES)
+                let through = eng.event_ring.last_at.lookup(target) ?? 0i64
+                if !ws_replay_events(eng.event_ring, mut conn.outbox, target, filter, through) {
+                    eng.conns.insert(conn_id, move conn)
+                    return .HardCapOverflow
                 }
             }
             eng.conns.insert(conn_id, move conn)
@@ -1117,57 +1173,19 @@ pub fn HostStateEngine.subscribe(
         compact,
         next_allowed_ns: 0u64,
         pending_flush: false,
+        replay_through_ms: eng.event_ring.last_at.lookup(target) ?? 0i64,
         timer_slot,
         baseline_gen,
     }
 
-    let outcome = match current_snap_opt {
-        .None => {
-            // Retain `conn.subs[target]` across `target:missing` so creation auto-pushes `v1` snapshot!
-            let miss_frame = host_wire_encode_target_missing(target)
-            let bytes = miss_frame.len()
-            let _ = host_ws_queue_text(mut conn.outbox, miss_frame, WIRE_OUTBOX_HARD_CAP_BYTES)
-            .Enqueued { bytes }
-        },
-        .Some(snap) => {
-            match wire_compute_pending_diff(conn_id, target, snap, sub) {
-                .None => .Enqueued { bytes: 0u64 },
-                .Some(pending) => {
-                    let res = wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json)
-                    match res {
-                        .Enqueued { bytes } => {
-                            let next_gen = eng.alloc_baseline_gen()
-                            let _ = ws_commit_baseline_in_place(
-                                mut sub,
-                                move pending,
-                                next_gen,
-                                now_ns,
-                                eng.pacer_min_interval_ms,
-                                eng.pacer_bytes_per_sec,
-                            )
-                            // Replay retained target events matching filter after initial snapshot.
-                            let replay = eng.event_ring.tail(target, filter)
-                            for i in 0..replay.len() {
-                                let ev = replay[i]
-                                let ef = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
-                                let _ = host_ws_queue_text(mut conn.outbox, ef, WIRE_OUTBOX_HARD_CAP_BYTES)
-                            }
-                            .Enqueued { bytes }
-                        },
-                        .DeferredBackpressure => {
-                            ws_queue_pending_target(mut conn.pending_state_targets, target)
-                            .DeferredBackpressure
-                        },
-                        .HardCapOverflow => .HardCapOverflow,
-                    }
-                },
-            }
-        },
-    }
-
+    host_tx_vec_remove(mut conn.pending_state_targets, target)
     conn.subs.insert(target.clone(), move sub)
     eng.conns.insert(conn_id, move conn)
-    outcome
+    if target == "*" {
+        // A wildcard watches events only. It never names a state projection.
+        return .Enqueued { bytes: 0u64 }
+    }
+    eng.flush_paced_target(conn_id, target, current_snap_opt, now_ns)
 }
 
 /// Removes `target` from `conn_id`'s subscriptions and disarms its pacer timer.
@@ -1202,60 +1220,21 @@ pub fn HostStateEngine.on_target_dirty(
     for i in 0..ids.len() {
         let cid = ids[i]
         let .Some(conn) = eng.conns.remove(cid) else { continue }
+        let pace = false
         if conn.subs.remove(target) is .Some(sub) {
-            match snap_opt {
-                .None => {
-                    eng.timers.set(sub.timer_slot, .None)
-                    let _ = eng.timers.take_fired(sub.timer_slot)
-                    sub.has_baseline = false
-                    sub.version = 0i64
-                    sub.revisions = Map.new()
-                    sub.pending_flush = false
-                    sub.next_allowed_ns = 0u64
-                    sub.baseline_gen = eng.alloc_baseline_gen()
-                    host_tx_vec_remove(mut conn.pending_state_targets, target)
-                    let miss_frame = host_wire_encode_target_missing(target)
-                    if host_ws_queue_text(mut conn.outbox, miss_frame, WIRE_OUTBOX_HARD_CAP_BYTES) {
-                        enqueued_frames += 1u64
-                    }
-                },
-                .Some(snap) => {
-                    let must_pace = !immediate && sub.has_baseline && now_ns < sub.next_allowed_ns
-                    if must_pace {
-                        sub.pending_flush = true
-                        eng.timers.set(sub.timer_slot, .Some(sub.next_allowed_ns))
-                    } else {
-                        sub.pending_flush = false
-                        eng.timers.set(sub.timer_slot, .None)
-                        let snap_copy = snap.clone_snap()
-                        if wire_compute_pending_diff(cid, target, snap_copy, sub) is .Some(pending) {
-                            match wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json) {
-                                .Enqueued { bytes: _ } => {
-                                    let next_gen = eng.alloc_baseline_gen()
-                                    let _ = ws_commit_baseline_in_place(
-                                        mut sub,
-                                        move pending,
-                                        next_gen,
-                                        now_ns,
-                                        eng.pacer_min_interval_ms,
-                                        eng.pacer_bytes_per_sec,
-                                    )
-                                    host_tx_vec_remove(mut conn.pending_state_targets, target)
-                                    enqueued_frames += 1u64
-                                },
-                                .DeferredBackpressure => {
-                                    // Baseline intentionally UNTOUCHED!
-                                    ws_queue_pending_target(mut conn.pending_state_targets, target)
-                                },
-                                .HardCapOverflow => (),
-                            }
-                        }
-                    }
-                },
+            if snap_opt.is_some() && !immediate && sub.has_baseline && now_ns < sub.next_allowed_ns {
+                pace = true
+                sub.pending_flush = true
+                eng.timers.set(sub.timer_slot, .Some(sub.next_allowed_ns))
             }
             conn.subs.insert(target.clone(), move sub)
         }
         eng.conns.insert(cid, move conn)
+        if !pace {
+            if eng.flush_paced_target(cid, target, snap_opt, now_ns) is .Enqueued { bytes } {
+                if bytes > 0u64 { enqueued_frames += 1u64 }
+            }
+        }
     }
     enqueued_frames
 }
@@ -1294,45 +1273,30 @@ pub fn HostStateEngine.flush_paced_target(
         sub.pending_flush = false
         eng.timers.set(sub.timer_slot, .None)
         let _ = eng.timers.take_fired(sub.timer_slot)
-        let res = match snap_opt {
-            .None => {
+        let res: WireEnqueueOutcome = if conn.outbox.len() >= WIRE_OUTBOX_SOFT_HIGH_BYTES {
+            .DeferredBackpressure
+        } else if snap_opt is .Some(snap) {
+            match wire_compute_pending_diff(conn_id, target, snap, sub) {
+                .None => .Enqueued { bytes: 0u64 },
+                .Some(pending) => eng.enqueue_diff(mut conn.outbox, mut sub, move pending, now_ns),
+            }
+        } else {
+            let miss = host_wire_encode_target_missing(target)
+            let enq = wire_try_enqueue_state_frame(mut conn.outbox, miss)
+            if enq is .Enqueued { .. } {
                 sub.has_baseline = false
                 sub.version = 0i64
                 sub.revisions = Map.new()
                 sub.next_allowed_ns = 0u64
+                sub.replay_through_ms = 0i64
                 sub.baseline_gen = eng.alloc_baseline_gen()
-                host_tx_vec_remove(mut conn.pending_state_targets, target)
-                let miss = host_wire_encode_target_missing(target)
-                let bytes = miss.len()
-                let _ = host_ws_queue_text(mut conn.outbox, miss, WIRE_OUTBOX_HARD_CAP_BYTES)
-                .Enqueued { bytes }
-            },
-            .Some(snap) => match wire_compute_pending_diff(conn_id, target, snap, sub) {
-                .None => .Enqueued { bytes: 0u64 },
-                .Some(pending) => {
-                    let enq = wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json)
-                    match enq {
-                        .Enqueued { bytes } => {
-                            let next_gen = eng.alloc_baseline_gen()
-                            let _ = ws_commit_baseline_in_place(
-                                mut sub,
-                                move pending,
-                                next_gen,
-                                now_ns,
-                                eng.pacer_min_interval_ms,
-                                eng.pacer_bytes_per_sec,
-                            )
-                            host_tx_vec_remove(mut conn.pending_state_targets, target)
-                            .Enqueued { bytes }
-                        },
-                        .DeferredBackpressure => {
-                            ws_queue_pending_target(mut conn.pending_state_targets, target)
-                            .DeferredBackpressure
-                        },
-                        .HardCapOverflow => .HardCapOverflow,
-                    }
-                },
-            },
+            }
+            enq
+        }
+        if res is .DeferredBackpressure {
+            ws_queue_pending_target(mut conn.pending_state_targets, target)
+        } else {
+            host_tx_vec_remove(mut conn.pending_state_targets, target)
         }
         conn.subs.insert(target.clone(), move sub)
         res
@@ -1352,88 +1316,31 @@ pub fn HostStateEngine.on_outbox_drained(
     drained_bytes: u64,
     fresh_snaps: Map<str, WireTargetSnapshot>,
     now_ns: u64,
-) -> u64 {
-    let .Some(conn) = eng.conns.remove(conn_id) else { return 0u64 }
+) -> Option<u64> {
+    let .Some(conn) = eng.conns.remove(conn_id) else { return .None }
     let to_consume = if drained_bytes > conn.outbox.len() { conn.outbox.len() } else { drained_bytes }
     if to_consume > 0u64 {
         conn.outbox.consume(to_consume)
     }
-    let flushed: u64 = 0
-    if conn.outbox.len() >= WIRE_OUTBOX_LOW_WATERMARK_BYTES {
-        eng.conns.insert(conn_id, move conn)
-        return 0u64
-    }
-    let pending_queue = std.mem.take(mut conn.pending_state_targets)
-    let remaining: Vec<str> = []
-    let idx: u64 = 0
-    while idx < pending_queue.len() && conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES {
-        let target = pending_queue[idx].clone()
-        if conn.subs.remove(target) is .Some(sub) {
-            let requeue = false
-            match fresh_snaps.lookup(target) {
-                .None => {
-                    sub.pending_flush = false
-                    eng.timers.set(sub.timer_slot, .None)
-                    let _ = eng.timers.take_fired(sub.timer_slot)
-                    sub.has_baseline = false
-                    sub.version = 0i64
-                    sub.revisions = Map.new()
-                    sub.next_allowed_ns = 0u64
-                    sub.baseline_gen = eng.alloc_baseline_gen()
-                    let miss = host_wire_encode_target_missing(target)
-                    let _ = host_ws_queue_text(mut conn.outbox, miss, WIRE_OUTBOX_HARD_CAP_BYTES)
-                    flushed += 1u64
-                },
-                .Some(snap) => {
-                    let snap_copy = snap.clone_snap()
-                    match wire_compute_pending_diff(conn_id, target, snap_copy, sub) {
-                        .None => {
-                            sub.pending_flush = false
-                            eng.timers.set(sub.timer_slot, .None)
-                            let _ = eng.timers.take_fired(sub.timer_slot)
-                        },
-                        .Some(pending) => {
-                            match wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json) {
-                                .Enqueued { bytes: _ } => {
-                                    sub.pending_flush = false
-                                    eng.timers.set(sub.timer_slot, .None)
-                                    let _ = eng.timers.take_fired(sub.timer_slot)
-                                    let next_gen = eng.alloc_baseline_gen()
-                                    let _ = ws_commit_baseline_in_place(
-                                        mut sub,
-                                        move pending,
-                                        next_gen,
-                                        now_ns,
-                                        eng.pacer_min_interval_ms,
-                                        eng.pacer_bytes_per_sec,
-                                    )
-                                    flushed += 1u64
-                                },
-                                .DeferredBackpressure => {
-                                    requeue = true
-                                },
-                                .HardCapOverflow => (),
-                            }
-                        },
-                    }
-                },
-            }
-            conn.subs.insert(target.clone(), move sub)
-            if requeue {
-                remaining.push(target)
-                idx += 1
-                break
-            }
-        }
-        idx += 1
-    }
-    while idx < pending_queue.len() {
-        remaining.push(pending_queue[idx].clone())
-        idx += 1
-    }
-    conn.pending_state_targets = remaining
+    let low = conn.outbox.len() < WIRE_OUTBOX_LOW_WATERMARK_BYTES
     eng.conns.insert(conn_id, move conn)
-    flushed
+    if !low { return .Some(0u64) }
+
+    // The send path removes satisfied targets (including no-op diffs) and retains blocked ones.
+    let pending_queue = eng.conn_pending_targets(conn_id)
+    let flushed: u64 = 0
+    for i in 0..pending_queue.len() {
+        if eng.conn_outbox_len(conn_id) >= WIRE_OUTBOX_SOFT_HIGH_BYTES { break }
+        let target = pending_queue[i]
+        match eng.flush_paced_target(conn_id, target, fresh_snaps.lookup(target), now_ns) {
+            .Enqueued { bytes } => {
+                if bytes > 0u64 { flushed += 1u64 }
+            },
+            .DeferredBackpressure => break,
+            .HardCapOverflow => return .None,
+        }
+    }
+    .Some(flushed)
 }
 
 /// Emits an ephemeral target event: records in `EventRing` (when `retain == true`) and delivers
@@ -1453,15 +1360,9 @@ pub fn HostStateEngine.emit_event(
     ws_sort_u64(mut ids)
     for i in 0..ids.len() {
         let cid = ids[i]
+        if !eng.matches_event(cid, target, ev.name) { continue }
         let .Some(conn) = eng.conns.remove(cid) else { continue }
-        let matched = if conn.subs.lookup(target) is .Some(sub) {
-            wire_event_matches_filter(ev.name, sub.filter)
-        } else if conn.subs.lookup("*") is .Some(wild) {
-            caller_is_owner(conn.caller) && wire_event_matches_filter(ev.name, wild.filter)
-        } else {
-            false
-        }
-        if matched && host_ws_queue_text(mut conn.outbox, frame, WIRE_OUTBOX_HARD_CAP_BYTES) {
+        if host_ws_queue_text(mut conn.outbox, frame, WIRE_OUTBOX_HARD_CAP_BYTES) {
             delivered += 1u64
         }
         eng.conns.insert(cid, move conn)

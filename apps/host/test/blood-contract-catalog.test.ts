@@ -488,6 +488,13 @@ const READ_ACTIONS = new Set([
   "read",
   "history",
   "search",
+  "devices",
+  "resources",
+  "files",
+  "versions",
+  "readText",
+  "readChunk",
+  "resolve",
 ]);
 
 function isAdminOnlyOp(target: string, action: string): boolean {
@@ -501,7 +508,7 @@ function isAdminOnlyOp(target: string, action: string): boolean {
   );
 }
 
-/** Reference scope matcher mirroring `host_subsystems_check_scope` / F1 CallerContext. */
+/** Reference scope matcher mirroring `caller_permits_op` / F1 CallerContext. */
 export function callerPermitsOp(
   scopes: readonly string[] | null,
   opName: string,
@@ -772,6 +779,51 @@ const hasBloodBin =
 describe.skipIf(!hasBloodBin)(
   "F4 Live Blood Host Three-Layer Contract Catalog Gate",
   () => {
+    it("publishes committed changes to live subscribers and refreshes after unsubscribe", async () => {
+      const host = await launchStandaloneBloodHost({
+        dataDir: makeTempDir("yuki-state-"),
+        port: 0,
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+      });
+      hosts.push(host);
+      const writer = connectRealWire(host.wsUrl);
+      const reader = connectRealWire(host.wsUrl);
+      clients.push(writer, reader);
+      await Promise.all([writer.greeted, reader.greeted]);
+      const agents = () => reader.state().targets.agents;
+      const leave = reader.wire.subscribe("agents");
+      await waitUntil(() => agents()?.version === 1, "first snapshot");
+      await writer.wire.call("agents", "create", {
+        id: "a",
+        name: "First",
+        runtime: "codex",
+      });
+      await waitUntil(
+        () => agents()?.version === 2,
+        "agent creation patch",
+        2000,
+      );
+      expect(agents()?.sections.list).toContainEqual(
+        expect.objectContaining({ name: "First" }),
+      );
+      expect(writer.state().targets.agents?.version).toBe(0);
+      leave();
+      await reader.wire.call("agents", "update", {
+        agentId: "a",
+        name: "Second",
+      });
+      const release = reader.wire.subscribe("agents");
+      await waitUntil(
+        () => agents()?.version === 1,
+        "fresh snapshot after resubscription",
+      );
+      expect(agents()?.sections.list).toContainEqual(
+        expect.objectContaining({ name: "Second" }),
+      );
+      release();
+    });
+
     it("Layer 1 & 2: enforces static op catalog, state target/section catalog, and zero undeclared plugin ops on live yuki-server host", async () => {
       const dataDir = makeTempDir("yuki-blood-catalog-l1-");
       const host = await launchStandaloneBloodHost({
@@ -990,10 +1042,6 @@ describe.skipIf(!hasBloodBin)(
       // 3. Audit scoped `hello.ops` and `hello.state` against Layer 3 invariants:
       //    - NEVER drops any authorized op or target.
       //    - NEVER exposes any op/target outside the host's full catalog.
-      //    - NOTE: At baseline `0a373505`, `host_boot.blood` does not yet filter `hello.ops`/`hello.state`
-      //      by `conn.auth_scopes` (Wave 11A-Track2 implements F1/F4 hello filtering). Once Track 11A-2
-      //      lands, `audit.leakedOps` and `audit.leakedStateTargets` drop to `[]` and this assertion
-      //      can be tightened to `expect(audit.leakedOps).toEqual([])` & `expect(audit.leakedStateTargets).toEqual([])`.
       const scopedOps = scoped.state().ops;
       const scopedTargets = Object.keys(scoped.state().targets);
       const audit = auditScopedHello(
@@ -1003,6 +1051,8 @@ describe.skipIf(!hasBloodBin)(
         scopedTargets,
         scopes,
       );
+      expect(audit.leakedOps).toEqual([]);
+      expect(audit.leakedStateTargets).toEqual([]);
       expect(audit.droppedAuthorizedOps).toEqual([]);
       expect(audit.droppedAuthorizedTargets).toEqual([]);
       const fullOpSet = new Set(fullOps);

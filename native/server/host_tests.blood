@@ -1,5 +1,10 @@
 namespace yuki_server
 
+priv fn host_api_initial_state_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let caller = CallerContext.local(0u64, 0i64)
+    wire_build_hello_state_json(caller, [], host_eager_snapshots(db, caller, [])?)
+}
+
 priv fn host_test_migrations_dir() -> str needs { std.sys.Fs } {
     let up = "../../apps/host/src/migrations"
     let has_up = try {

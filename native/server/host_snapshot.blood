@@ -1,28 +1,5 @@
 namespace yuki_server
 
-// Revisions identify the serialized sections the client actually receives.
-// An edit can change a value without changing the number of rows.
-priv fn snapshot_encode_parts(sections: Vec<(str, str)>) -> (str, str) {
-    let sec = std.bytes.Bytes.with_capacity(256)
-    sec.push_byte('{')
-    let rev = std.bytes.Bytes.with_capacity(128)
-    rev.push_byte('{')
-    for i in 0..sections.len() {
-        if i > 0 {
-            sec.push_byte(',')
-            rev.push_byte(',')
-        }
-        let (key, json) = sections[i]
-        sec.push_str("\"$key\":")
-        sec.push_str(json)
-        let revision = host_sha256_str(json)
-        rev.push_str("\"$key\":\"$revision\"")
-    }
-    sec.push_byte('}')
-    rev.push_byte('}')
-    (sec.into_str_lossy(), rev.into_str_lossy())
-}
-
 priv fn snapshot_array(rows: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_byte('[')
@@ -64,12 +41,11 @@ priv fn snapshot_board(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerEr
     )?
 }
 
-/// Returns `(sections_json, revisions_json)` for one known state snapshot target,
-/// or `.None` if `target` is unknown/not currently present.
-pub fn host_api_target_snapshot_parts(
+/// The same projection supplies hello, first subscription and subsequent patches.
+pub fn host_api_target_snapshot(
     db: SqliteDb,
     target: str,
-) -> Option<(str, str)> needs { SqliteFfi } fails { ServerError } {
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } fails { ServerError } {
     if target == "agents" {
         let default_agent = host_db_get_default_agent(db)?
         let agents: Vec<str> = []
@@ -78,20 +54,20 @@ pub fn host_api_target_snapshot_parts(
             .Some(id) => std.json.encode<str>(id),
             .None => "null",
         }
-        return .Some(snapshot_encode_parts([("list", snapshot_array(agents)), ("defaultAgentId", default_id)]))
+        return .Some(WireTargetSnapshot.from_pairs([("list", snapshot_array(agents)), ("defaultAgentId", default_id)]))
     }
     if target == "projects" {
         let projects: Vec<str> = []
         for p in host_db_list_projects(db)? { projects.push(host_client_encode_project(p)) }
-        return .Some(snapshot_encode_parts([("list", snapshot_array(projects))]))
+        return .Some(WireTargetSnapshot.from_pairs([("list", snapshot_array(projects))]))
     }
     if target == "conversations" {
         let conversations: Vec<str> = []
         for c in host_db_list_conversations(db, .None)? { conversations.push(host_client_encode_conversation(c)) }
-        return .Some(snapshot_encode_parts([("list", snapshot_array(conversations))]))
+        return .Some(WireTargetSnapshot.from_pairs([("list", snapshot_array(conversations))]))
     }
     if target == "tasks" {
-        return .Some(snapshot_encode_parts([("list", snapshot_board(db)?)]))
+        return .Some(WireTargetSnapshot.from_pairs([("list", snapshot_board(db)?)]))
     }
     if target == "machines" {
         let machines: Vec<str> = []
@@ -105,21 +81,21 @@ pub fn host_api_target_snapshot_parts(
             }))
         }
         for m in rows { machines.push(host_client_encode_machine(m)) }
-        return .Some(snapshot_encode_parts([("list", snapshot_array(machines))]))
+        return .Some(WireTargetSnapshot.from_pairs([("list", snapshot_array(machines))]))
     }
     if target == "runtimes" {
         let runtimes: Vec<str> = []
         for runtime in host_client_runtime_catalog_static() {
             runtimes.push(host_client_encode_runtime(runtime, .None, .None))
         }
-        return .Some(snapshot_encode_parts([("items", snapshot_array(runtimes))]))
+        return .Some(WireTargetSnapshot.from_pairs([("items", snapshot_array(runtimes))]))
     }
     if target == "usage" {
         let usage = host_db_usage_summary(db, HostUsageFilter {
             since: .None, until: .None, session_id: .None, agent_id: .None, conversation_id: .None,
             task_id: .None, provider: .None, model: .None, status: .None,
         })?
-        return .Some(snapshot_encode_parts([("summary", host_client_encode_usage_summary(usage))]))
+        return .Some(WireTargetSnapshot.from_pairs([("summary", host_client_encode_usage_summary(usage))]))
     }
     if target == "settings" {
         let items: Vec<str> = []
@@ -136,17 +112,17 @@ pub fn host_api_target_snapshot_parts(
             values.field_str(setting.key, setting.value)
         }
         values.end_object()
-        return .Some(snapshot_encode_parts([("items", snapshot_array(items)), ("values", values.finish())]))
+        return .Some(WireTargetSnapshot.from_pairs([("items", snapshot_array(items)), ("values", values.finish())]))
     }
     .None
 }
 
 /// Builds eager `hello.state` JSON filtered by both `?defer=<targets>` and `caller` scopes.
-pub fn host_api_initial_state_json_filtered(
+pub fn host_eager_snapshots(
     db: SqliteDb,
     caller: CallerContext,
     deferred: Vec<str>,
-) -> str needs { SqliteFfi } fails { ServerError } {
+) -> Vec<(str, WireTargetSnapshot)> needs { SqliteFfi } fails { ServerError } {
     let eager_targets = [
         "agents",
         "projects",
@@ -157,29 +133,13 @@ pub fn host_api_initial_state_json_filtered(
         "usage",
         "settings",
     ]
-    let out = std.bytes.Bytes.with_capacity(4096)
-    out.push_byte('{')
-    for i in 0..eager_targets.len() {
-        let target = eager_targets[i]
-        if wire_is_target_deferred(deferred, target) {
-            continue
-        }
-        if !caller_permits_target_read(caller, target) {
-            continue
-        }
-        if host_api_target_snapshot_parts(db, target)? is .Some((sections_json, revisions_json)) {
-            if out.len() > 1 { out.push_byte(',') }
-            out.push_str("\"$target\":{\"sections\":")
-            out.push_str(sections_json)
-            out.push_str(",\"revisions\":")
-            out.push_str(revisions_json)
-            out.push_byte('}')
+    let snapshots: Vec<(str, WireTargetSnapshot)> = []
+    for target in eager_targets {
+        if !wire_is_target_deferred(deferred, target) && caller_permits_target_read(caller, target) {
+            if host_api_target_snapshot(db, target)? is .Some(snap) {
+                snapshots.push((target.clone(), move snap))
+            }
         }
     }
-    out.push_byte('}')
-    out.into_str_lossy()
-}
-
-pub fn host_api_initial_state_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
-    host_api_initial_state_json_filtered(db, CallerContext.local(0u64, 0i64), [])?
+    snapshots
 }
