@@ -1,0 +1,707 @@
+namespace yuki_server
+
+// ============================================================================
+// L5: ProjectLifecycle (PM 199 & ADR-0013 Archive / Delete Coordinator + ProjectView Encoding)
+//
+// Preserves all Postmortem 199 and ADR-0013 invariants:
+// - `projects.update({ archived: true })`: refuses if project has remote schedules (ADR-0013),
+//   and pauses all active local project schedules atomically in the SAME SQLite transaction!
+// - `projects.delete`: requires archived, refuses `agent_home`, resolves live session ownership
+//   ONCE fail-closed inside the transaction (`host_api_project_sessions`), checks active
+//   `schedule_run`/`task_run` + remote schedules, commits soft-delete + schedule pause,
+//   and ONLY AFTER COMMIT reaps verified idle live sessions!
+// ============================================================================
+
+pub const PROJECT_MAX_DESCRIPTION_LEN: u64 = 10_000
+
+/// Full directory record as joined through `project_directory`.
+pub struct ProjectDirRecord {
+    pub id: str
+    pub machine_id: str
+    pub path: str
+    pub git: Option<bool>
+    pub default_branch: Option<str>
+    pub position: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Full persisted `project` row including mode, machineId, ownerAgentId, and timestamps.
+pub struct FullProjectRecord {
+    pub id: str
+    pub mode: str
+    pub machine_id: Option<str>
+    pub name: str
+    pub kind: str
+    pub owner_agent_id: Option<str>
+    pub archived: bool
+    pub description: str
+    pub share_reports: bool
+    pub rust_acceleration: str
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+/// Soft-deleted project metadata for `projects.deleted` section (`DeletedProjectView`).
+pub struct DeletedProjectRecord {
+    pub id: str
+    pub name: str
+    pub mode: str
+    pub deleted_at: i64
+}
+
+@derive(Copy)
+priv struct PlTaskFacts {
+    total: i64
+    done: i64
+    last_updated: Option<i64>
+}
+
+priv fn pl_opt_str(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(s)),
+                .Err(_) => .Err("'$key' must be a string"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn pl_opt_bool(doc: std.json.Cursor, key: str) -> Result<Option<bool>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_bool() {
+                .Ok(b) => .Ok(.Some(b)),
+                .Err(_) => .Err("'$key' must be a boolean"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn pl_str_array_strict(doc: std.json.Cursor, key: str) -> Result<Option<Vec<str>>, str> {
+    let out: Vec<str> = []
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") != key {
+            continue
+        }
+        let kind = match try entry.value.kind() {
+            .Ok(k) => k,
+            .Err(_) => return .Err("invalid JSON value for '$key'"),
+        }
+        if kind != .Array {
+            return .Err("'$key' must be an array of strings")
+        }
+        let arr = entry.value
+        loop {
+            let .Some(elem) = acp_json_next_elem(mut arr) else { break }
+            match try elem.as_str() {
+                .Ok(s) if !s.trim().is_empty() => out.push(s.trim()),
+                _ => return .Err("'$key' must contain only non-empty strings"),
+            }
+            continue
+        }
+        return .Ok(.Some(out))
+    }
+}
+
+priv fn pl_valid_rust_accel(val: str) -> bool {
+    val == "inherit" || val == "enabled" || val == "disabled"
+}
+
+priv fn pl_read_full_project(stmt: SqliteStmt) -> FullProjectRecord needs { SqliteFfi } fails { ServerError } {
+    FullProjectRecord {
+        id: stmt.column_text(0)?,
+        mode: stmt.column_text(1)?,
+        machine_id: if stmt.column_is_null(2)? { .None } else { .Some(stmt.column_text(2)?) },
+        name: stmt.column_text(3)?,
+        kind: stmt.column_text(4)?,
+        owner_agent_id: if stmt.column_is_null(5)? { .None } else { .Some(stmt.column_text(5)?) },
+        archived: stmt.column_i64(6) != 0,
+        description: stmt.column_text(7)?,
+        share_reports: stmt.column_i64(8) != 0,
+        rust_acceleration: stmt.column_text(9)?,
+        created_at: stmt.column_i64(10),
+        updated_at: stmt.column_i64(11),
+    }
+}
+
+/// Fetches a single non-deleted project with all columns needed for `ProjectView`.
+pub fn project_lifecycle_get_full(
+    db: SqliteDb,
+    project_id: str,
+) -> Option<FullProjectRecord> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, project_mode, machine_id, name, kind, owner_agent_id, archived,
+                description, share_reports, rust_acceleration, created_at, updated_at
+         FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(pl_read_full_project(stmt)?),
+    }
+}
+
+/// Lists all non-deleted projects ordered by creation time.
+pub fn project_lifecycle_list_full(db: SqliteDb) -> Vec<FullProjectRecord> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<FullProjectRecord> = []
+    let stmt = db.prepare(
+        "SELECT id, project_mode, machine_id, name, kind, owner_agent_id, archived,
+                description, share_reports, rust_acceleration, created_at, updated_at
+         FROM project WHERE deleted_at IS NULL ORDER BY created_at ASC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    while stmt.step()? is .Row {
+        out.push(pl_read_full_project(stmt)?)
+    }
+    out
+}
+
+/// Lists all soft-deleted projects for `projects.deleted`.
+pub fn project_lifecycle_list_deleted(db: SqliteDb) -> Vec<DeletedProjectRecord> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<DeletedProjectRecord> = []
+    let stmt = db.prepare(
+        "SELECT id, name, project_mode, deleted_at
+         FROM project WHERE deleted_at IS NOT NULL ORDER BY deleted_at ASC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    while stmt.step()? is .Row {
+        out.push(DeletedProjectRecord {
+            id: stmt.column_text(0)?,
+            name: stmt.column_text(1)?,
+            mode: stmt.column_text(2)?,
+            deleted_at: stmt.column_i64(3),
+        })
+    }
+    out
+}
+
+/// Loads all directories linked to `project_id` ordered by `position ASC`.
+pub fn project_lifecycle_list_dirs(
+    db: SqliteDb,
+    project_id: str,
+) -> Vec<ProjectDirRecord> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<ProjectDirRecord> = []
+    let stmt = db.prepare(
+        "SELECT d.id, d.machine_id, d.path, d.git, pd.default_branch, pd.position, d.created_at, d.updated_at
+         FROM project_directory pd
+         JOIN directory d ON d.id = pd.directory_id
+         WHERE pd.project_id = ?1
+         ORDER BY pd.position ASC, d.id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    while stmt.step()? is .Row {
+        out.push(ProjectDirRecord {
+            id: stmt.column_text(0)?,
+            machine_id: stmt.column_text(1)?,
+            path: stmt.column_text(2)?,
+            git: if stmt.column_is_null(3)? { .None } else { .Some(stmt.column_i64(3) != 0) },
+            default_branch: if stmt.column_is_null(4)? { .None } else { .Some(stmt.column_text(4)?) },
+            position: stmt.column_i64(5),
+            created_at: stmt.column_i64(6),
+            updated_at: stmt.column_i64(7),
+        })
+    }
+    out
+}
+
+priv fn pl_task_facts(db: SqliteDb, project_id: str) -> PlTaskFacts needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT
+            COUNT(*) FILTER (WHERE archived_at IS NULL AND status <> 'cancelled'),
+            COUNT(*) FILTER (WHERE archived_at IS NULL AND status = 'done'),
+            MAX(updated_at)
+         FROM task WHERE project_id = ?1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    match stmt.step()? {
+        .Done => PlTaskFacts { total: 0, done: 0, last_updated: .None },
+        .Row => PlTaskFacts {
+            total: stmt.column_i64(0),
+            done: stmt.column_i64(1),
+            last_updated: if stmt.column_is_null(2)? { .None } else { .Some(stmt.column_i64(2)) },
+        },
+    }
+}
+
+priv fn pl_main_conversation_id(db: SqliteDb, project_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id FROM conversation
+         WHERE project_id = ?1 AND deleted_at IS NULL AND archived = 0
+           AND kind = 'group' AND scope = 'project' AND direct_agent_id IS NULL
+         ORDER BY created_at ASC LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(stmt.column_text(0)?),
+    }
+}
+
+priv fn pl_primary_repo_canonical_key(db: SqliteDb, project_id: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT canonical_key FROM project_repo WHERE project_id = ?1 ORDER BY position ASC LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    match stmt.step()? {
+        .Done => "",
+        .Row => stmt.column_text(0)?,
+    }
+}
+
+/// Encodes one `ProjectDirectoryView` matching `packages/client-contracts/src/product.ts`.
+pub fn project_lifecycle_encode_directory_view(d: ProjectDirRecord, home: str) -> str {
+    let w = std.json.Writer.with_capacity(224)
+    w.begin_object()
+    w.field_str("id", d.id)
+    w.field_str("machineId", d.machine_id)
+    w.field_str("path", d.path)
+    w.field_str("display", places_display_path(d.path, home))
+    w.field_str("name", places_basename(d.path))
+    match d.git {
+        .Some(g) => w.field_bool("git", g),
+        .None => w.field_null("git"),
+    }
+    if d.default_branch is .Some(br) && !br.is_empty() {
+        w.field_str("defaultBranch", br)
+    }
+    w.field_i64("position", d.position)
+    w.field_i64("createdAt", d.created_at)
+    w.field_i64("updatedAt", d.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a complete, contract-compliant `ProjectView` (`packages/client-contracts/src/product.ts`).
+pub fn project_lifecycle_encode_view(
+    db: SqliteDb,
+    p: FullProjectRecord,
+    home: str,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let dirs = project_lifecycle_list_dirs(db, p.id)?
+    let facts = pl_task_facts(db, p.id)?
+    let is_git = p.mode == "git"
+    let primary_path = if dirs.is_empty() { "" } else { dirs[0].path.clone() }
+    let primary_id: Option<str> = if dirs.is_empty() { .None } else { .Some(dirs[0].id.clone()) }
+    let display = if is_git {
+        pl_primary_repo_canonical_key(db, p.id)?
+    } else if dirs.is_empty() {
+        ""
+    } else {
+        places_display_path(dirs[0].path, home)
+    }
+    let git_flag = if is_git {
+        true
+    } else if dirs.is_empty() {
+        false
+    } else {
+        dirs[0].git ?? false
+    }
+    let last_activity = match facts.last_updated {
+        .Some(ts) if ts > p.updated_at => ts,
+        _ => p.updated_at,
+    }
+    let main_conv: Option<str> = if p.kind == "project" {
+        pl_main_conversation_id(db, p.id)?
+    } else {
+        .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"mode\":")
+    out.push_str(std.json.encode<str>(p.mode))
+    out.push_str(",\"id\":")
+    out.push_str(std.json.encode<str>(p.id))
+    out.push_str(",\"machineId\":")
+    match p.machine_id {
+        .Some(mid) => out.push_str(std.json.encode<str>(mid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"path\":")
+    out.push_str(std.json.encode<str>(primary_path))
+    out.push_str(",\"display\":")
+    out.push_str(std.json.encode<str>(display))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(p.name))
+    out.push_str(",\"kind\":")
+    out.push_str(std.json.encode<str>(p.kind))
+    out.push_str(",\"ownerAgentId\":")
+    match p.owner_agent_id {
+        .Some(aid) => out.push_str(std.json.encode<str>(aid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"shareReports\":")
+    out.push_str(if p.share_reports { "true" } else { "false" })
+    out.push_str(",\"rustAcceleration\":")
+    out.push_str(std.json.encode<str>(p.rust_acceleration))
+    out.push_str(",\"archived\":")
+    out.push_str(if p.archived { "true" } else { "false" })
+    out.push_str(",\"git\":")
+    out.push_str(if git_flag { "true" } else { "false" })
+    out.push_str(",\"description\":")
+    out.push_str(std.json.encode<str>(p.description))
+    out.push_str(",\"tasks\":{\"total\":")
+    out.push_i64(facts.total)
+    out.push_str(",\"done\":")
+    out.push_i64(facts.done)
+    out.push_str("},\"lastActivityAt\":")
+    out.push_i64(last_activity)
+    out.push_str(",\"directories\":[")
+    for i in 0..dirs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(project_lifecycle_encode_directory_view(dirs[i], home))
+    }
+    out.push_str("],\"primaryDirectoryId\":")
+    match primary_id {
+        .Some(did) => out.push_str(std.json.encode<str>(did)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"mainConversationId\":")
+    match main_conv {
+        .Some(cid) => out.push_str(std.json.encode<str>(cid)),
+        .None => out.push_str("null"),
+    }
+    if is_git {
+        out.push_str(",\"repos\":[],\"checkouts\":[],\"machineConfigs\":[]")
+    }
+    out.push_str(",\"createdAt\":")
+    out.push_i64(p.created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(p.updated_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Encodes one `DeletedProjectView` (`id, name, mode, deletedAt`).
+pub fn project_lifecycle_encode_deleted(d: DeletedProjectRecord) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("id", d.id)
+    w.field_str("name", d.name)
+    w.field_str("mode", d.mode)
+    w.field_i64("deletedAt", d.deleted_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn pl_pause_project_schedules_tx(
+    db: SqliteDb,
+    project_id: str,
+    now_ms: i64,
+    mut events: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi } fails { ServerError } {
+    let paused_ids = host_db_pause_project_schedules_tx(db, project_id, now_ms)?
+    for i in 0..paused_ids.len() {
+        let sid = paused_ids[i]
+        let .Some(row) = host_db_get_schedule(db, sid)? else {
+            fail ServerError.Assertion { detail: "schedule '$sid' disappeared during pause" }
+        }
+        let runs = host_db_list_schedule_runs(db, sid)?
+        let json = host_subsystems_encode_schedule(row, runs)
+        events.push(HostWireOutboundEvent {
+            target: "schedules",
+            name: "schedule:paused",
+            data_json: json.clone(),
+            at_ms: now_ms,
+        })
+        events.push(HostWireOutboundEvent {
+            target: "schedules.$sid",
+            name: "schedule:paused",
+            data_json: json,
+            at_ms: now_ms,
+        })
+    }
+}
+
+priv fn pl_remote_schedule_refusal() -> HostApiCallResult {
+    .Err {
+        message: "remote schedule requires a verified machine connection (ADR-0013)",
+        problem_code: .Some("remote_offline"),
+    }
+}
+
+priv fn pl_update_project_tx(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    project_id: str,
+    home: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } fails { ServerError } {
+    let .Some(existing) = project_lifecycle_get_full(db, project_id)? else {
+        return .Err { message: "project '$project_id' not found", problem_code: .Some("unknown_project") }
+    }
+    let name_opt = match pl_opt_str(doc, "name") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let desc_opt = match pl_opt_str(doc, "description") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let archived_opt = match pl_opt_bool(doc, "archived") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let share_opt = match pl_opt_bool(doc, "shareReports") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let rust_opt = match pl_opt_str(doc, "rustAcceleration") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    if existing.kind == "agent_home" && (share_opt.is_some() || rust_opt.is_some()) {
+        return .Err {
+            message: "an agent's home directory cannot change report or acceleration settings",
+            problem_code: .Some("not_your_home"),
+        }
+    }
+    let next_name = match name_opt {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                return .Err { message: "a project needs a name", problem_code: .Some("name_required") }
+            }
+            if trimmed.len() > 120 {
+                return .Err { message: "project name must be at most 120 characters", problem_code: .Some("invalid_args") }
+            }
+            trimmed
+        },
+        .None => existing.name.clone(),
+    }
+    if desc_opt is .Some(d) && d.len() > PROJECT_MAX_DESCRIPTION_LEN {
+        return .Err {
+            message: "a project's description is at most 10000 characters",
+            problem_code: .Some("description_too_long"),
+        }
+    }
+    let next_rust = match rust_opt {
+        .Some(r) => {
+            if !pl_valid_rust_accel(r) {
+                return .Err {
+                    message: "rustAcceleration must be inherit, enabled, or disabled",
+                    problem_code: .Some("invalid_rust_acceleration"),
+                }
+            }
+            r
+        },
+        .None => existing.rust_acceleration.clone(),
+    }
+
+    let next_desc = desc_opt ?? existing.description.clone()
+    let next_archived = archived_opt ?? existing.archived
+    let next_share = share_opt ?? existing.share_reports
+    let mark_reports = !existing.share_reports && next_share
+
+    if next_name == existing.name
+        && next_desc == existing.description
+        && next_archived == existing.archived
+        && next_share == existing.share_reports
+        && next_rust == existing.rust_acceleration
+    {
+        let view = project_lifecycle_encode_view(db, existing, home)?
+        return .Ok { result_json: "{\"project\":$view}", events: [] }
+    }
+
+    let archiving = !existing.archived && next_archived
+    if archiving && host_db_project_has_remote_schedule(db, project_id)? {
+        return pl_remote_schedule_refusal()
+    }
+
+    let _ = host_db_update_project_tx(
+        db,
+        HostUpdateProjectInput {
+            id: project_id.clone(),
+            name: next_name,
+            description: next_desc,
+            archived: next_archived,
+            share_reports: next_share,
+            rust_acceleration: next_rust,
+            mark_reports_since: mark_reports,
+            at: now_ms,
+        },
+    )?
+
+    let .Some(updated) = project_lifecycle_get_full(db, project_id)? else {
+        return .Err { message: "project '$project_id' disappeared", problem_code: .Some("db_error") }
+    }
+    let view_json = project_lifecycle_encode_view(db, updated, home)?
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "projects",
+            name: "project:updated",
+            data_json: view_json.clone(),
+            at_ms: now_ms,
+        },
+        HostWireOutboundEvent {
+            target: "projects.$project_id",
+            name: "project:updated",
+            data_json: view_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    if archiving {
+        pl_pause_project_schedules_tx(db, project_id, now_ms, mut evs)?
+    }
+    .Ok { result_json: "{\"project\":$view_json}", events: move evs }
+}
+
+/// Implements `projects.update` with atomic PM 199 local-schedule pausing and ADR-0013 remote refusal.
+pub fn project_lifecycle_update(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env } {
+    let project_id = match pl_opt_str(doc, "projectId") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
+        .Ok(_) => return .Err { message: "projects.update requires projectId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let home = places_primary_home(rt.default_cwd)
+    match (try db.with_transaction() {
+        pl_update_project_tx(db, doc, project_id, home, now_ms)?
+    }) {
+        .Ok(reply) => reply,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn pl_delete_projects_tx(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    ids: Vec<str>,
+    now_ms: i64,
+) -> (HostApiCallResult, Vec<str>) needs { SqliteFfi } fails { ServerError } {
+    let idle = match host_api_project_sessions(db, rt, ids)? {
+        .Ok(list) => list,
+        .Err(err_reply) => return (err_reply, []),
+    }
+    for i in 0..ids.len() {
+        let pid = ids[i]
+        let .Some(proj) = project_lifecycle_get_full(db, pid)? else {
+            return (.Err { message: "project '$pid' not found", problem_code: .Some("unknown_project") }, [])
+        }
+        if proj.kind == "agent_home" {
+            return (.Err { message: "An agent's home directory cannot be deleted.", problem_code: .Some("not_your_home") }, [])
+        }
+        if !proj.archived {
+            return (.Err { message: "${proj.name} is not archived. Archive it before deleting.", problem_code: .Some("project_not_archived") }, [])
+        }
+        if host_db_project_has_remote_schedule(db, pid)? {
+            return (pl_remote_schedule_refusal(), [])
+        }
+        if host_db_project_has_active_work(db, pid)? {
+            return (.Err { message: "${proj.name} still has active work in flight. Wait for it to finish or stop it before deleting.", problem_code: .Some("project_in_use") }, [])
+        }
+    }
+    let deleted = host_db_soft_delete_projects_tx(db, ids, now_ms)?
+    let evs: Vec<HostWireOutboundEvent> = []
+    for i in 0..deleted.len() {
+        let pid = deleted[i]
+        pl_pause_project_schedules_tx(db, pid, now_ms, mut evs)?
+        let ev_json = "{\"projectId\":${std.json.encode<str>(pid)},\"deleted\":true}"
+        evs.push(HostWireOutboundEvent {
+            target: "projects",
+            name: "project:deleted",
+            data_json: ev_json.clone(),
+            at_ms: now_ms,
+        })
+        evs.push(HostWireOutboundEvent {
+            target: "projects.$pid",
+            name: "project:deleted",
+            data_json: ev_json,
+            at_ms: now_ms,
+        })
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.key("deleted")
+    w.begin_array()
+    for i in 0..deleted.len() {
+        w.str(deleted[i])
+    }
+    w.end_array()
+    w.end_object()
+    (.Ok { result_json: w.finish(), events: move evs }, move idle)
+}
+
+/// Implements `projects.delete` with PM 199 archived/active-work/session-ownership guards & ADR-0013 refusal.
+pub fn project_lifecycle_delete(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ids: Vec<str> = []
+    match pl_opt_str(doc, "projectId") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => ids.push(v.trim()),
+        .Ok(.Some(_)) => return .Err { message: "projectId must be non-empty", problem_code: .Some("bad_args") },
+        .Ok(.None) => (),
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let extra = match pl_str_array_strict(doc, "projectIds") {
+        .Ok(arr) => arr ?? [],
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    for i in 0..extra.len() {
+        let item = extra[i]
+        let dup = for j in 0..ids.len() { if ids[j] == item { break true } } else { false }
+        if !dup {
+            ids.push(item.clone())
+        }
+    }
+    if ids.is_empty() {
+        return .Err {
+            message: "Choose at least one archived project to delete.",
+            problem_code: .Some("bad_args"),
+        }
+    }
+
+    let (reply, idle_sessions) = match (try db.with_transaction() {
+        pl_delete_projects_tx(db, rt, ids, now_ms)?
+    }) {
+        .Ok(pair) => pair,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    for sid in idle_sessions {
+        let _ = host_api_prepare_delete_session_live(mut rt, sid)
+    }
+    reply
+}
+
+/// Clean L5 entrypoint invoked by `domain_projects.blood` for `projects.update` and `projects.delete`.
+pub fn project_lifecycle_archive_or_delete(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    action: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if action == "update" {
+        return .Some(project_lifecycle_update(db, rt, doc, now_ms))
+    }
+    if action == "delete" {
+        return .Some(project_lifecycle_delete(db, mut rt, doc, now_ms))
+    }
+    .None
+}

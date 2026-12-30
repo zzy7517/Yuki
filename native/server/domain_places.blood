@@ -1,0 +1,1723 @@
+namespace yuki_server
+
+// ============================================================================
+// D07: Places (`places.*` — 6/10 P0 Canonical Ops + `places` State Target)
+//
+// Implements:
+// - `places.capabilities`, `places.resolve`, `places.list`, `places.clone`,
+//   `places.cancelClone`, `places.remember`
+// - `places` state target (`sections: { recent, clones }`)
+// - Reads/writes `setting('places.recent')` and `setting('places.clones')`
+// - Safe POSIX path normalization & canonicalization, local directory browsing,
+//   bounded `git clone` with flag-injection protection (`--`, `GIT_TERMINAL_PROMPT=0`).
+// Strictly aligned with `packages/client-contracts/src/places/types.ts` and `apps/host/src/places.ts`.
+// ============================================================================
+
+priv const PLACES_MAX_RECENT: u64 = 50
+priv const PLACES_MAX_LISTED: u64 = 1000
+priv const PLACES_CLONE_SHOWN_MS: i64 = 600_000
+priv const PLACES_RECENT_KEY: str = "places.recent"
+priv const PLACES_CLONES_KEY: str = "places.clones"
+
+pub fn domain_places_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(6)
+    ops.push(HostWireOpDesc {
+        name: "places.capabilities",
+        target: "places",
+        action: "capabilities",
+        description: "Report machine path flavor, home directory, git/gh availability, and default clone parent",
+    })
+    ops.push(HostWireOpDesc {
+        name: "places.resolve",
+        target: "places",
+        action: "resolve",
+        description: "Normalize and stat a path on a machine",
+    })
+    ops.push(HostWireOpDesc {
+        name: "places.list",
+        target: "places",
+        action: "list",
+        description: "List subdirectories (and optionally files) of a directory on a machine",
+    })
+    ops.push(HostWireOpDesc {
+        name: "places.clone",
+        target: "places",
+        action: "clone",
+        description: "Clone a Git repository into a validated parent directory",
+    })
+    ops.push(HostWireOpDesc {
+        name: "places.cancelClone",
+        target: "places",
+        action: "cancelClone",
+        description: "Cancel an in-flight clone by id",
+    })
+    ops.push(HostWireOpDesc {
+        name: "places.remember",
+        target: "places",
+        action: "remember",
+        description: "Record a recently used local directory in setting('places.recent')",
+    })
+    ops
+}
+
+// ============================================================================
+// Shared POSIX Path & Git Probe Helpers (also reused by `domain_projects.blood`)
+// ============================================================================
+
+priv fn dpl_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let cap = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(cap - start)
+    for i in start..cap {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn dpl_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dpl_ends_with(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dpl_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn dpl_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves the primary machine's home directory (`HOME` env, fallback to `default_cwd` or `"/"`).
+pub fn places_primary_home(default_cwd: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        let t = h.trim()
+        if !t.is_empty() && t.byte(0) == '/' {
+            return places_normalize_posix_abs(t)
+        }
+    }
+    let fallback = default_cwd.trim()
+    if !fallback.is_empty() && fallback.byte(0) == '/' {
+        return places_normalize_posix_abs(fallback)
+    }
+    "/"
+}
+
+/// Lexically normalizes an absolute POSIX path (`..`, `.`, repeated `/`, trailing `/`).
+pub fn places_normalize_posix_abs(raw: str) -> str {
+    let parts: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && raw.byte(i) == '/' {
+            i += 1
+        }
+        let start = i
+        while i < n && raw.byte(i) != '/' {
+            i += 1
+        }
+        if i > start {
+            let seg = dpl_slice(raw, start, i)
+            if seg == "." {
+                ()
+            } else if seg == ".." {
+                if !parts.is_empty() {
+                    let _ = parts.pop() ?? ""
+                }
+            } else {
+                parts.push(seg)
+            }
+        }
+    }
+    if parts.is_empty() {
+        return "/"
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1)
+    for k in 0..parts.len() {
+        out.push_byte('/')
+        out.push_str(parts[k])
+    }
+    out.into_str_lossy()
+}
+
+priv fn dpl_looks_like_win32_abs(s: str) -> bool {
+    if s.len() >= 2 && s.byte(0) == '\\' && s.byte(1) == '\\' {
+        return true
+    }
+    if s.len() >= 3 {
+        let c0 = s.byte(0)
+        let is_alpha = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')
+        if is_alpha && s.byte(1) == ':' && (s.byte(2) == '\\' || s.byte(2) == '/') {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves a user-typed POSIX path against `home` (`~` / `~/...`), rejecting relative/invalid paths.
+/// Returns `.Ok(normalized_abs)` or `.Err((problem_code, message))`.
+pub fn places_resolve_posix_path(raw: str, home: str) -> Result<str, (str, str)> {
+    let typed = raw.trim()
+    if typed.is_empty() || dpl_has_nul(typed) {
+        return .Err(("invalid", "path cannot be empty or contain NUL"))
+    }
+    let expanded = if typed == "~" {
+        home.clone()
+    } else if typed.len() >= 2 && typed.byte(0) == '~' && (typed.byte(1) == '/' || typed.byte(1) == '\\') {
+        let rest = dpl_slice(typed, 2, typed.len())
+        "$home/$rest"
+    } else {
+        typed.clone()
+    }
+    if expanded.byte(0) == '/' {
+        return .Ok(places_normalize_posix_abs(expanded))
+    }
+    if dpl_looks_like_win32_abs(expanded) {
+        return .Err(("invalid", "Windows path is not valid on a POSIX machine"))
+    }
+    .Err(("not_absolute", "path must be absolute or start with '~'"))
+}
+
+/// Formats `path` for display under `home` (`~` or `~/...`), matching `@yuki/places` `PathRules.display`.
+pub fn places_display_path(path: str, home: str) -> str {
+    let norm_home = places_normalize_posix_abs(home)
+    let norm_path = places_normalize_posix_abs(path)
+    if norm_home == "/" {
+        return norm_path
+    }
+    if norm_path == norm_home {
+        return "~"
+    }
+    if dpl_starts_with(norm_path, "$norm_home/") {
+        let rest = dpl_slice(norm_path, norm_home.len() + 1, norm_path.len())
+        return "~/$rest"
+    }
+    norm_path
+}
+
+/// Returns parent POSIX directory or `.None` at `/`.
+pub fn places_parent_path(path: str) -> Option<str> {
+    let norm = places_normalize_posix_abs(path)
+    if norm == "/" {
+        return .None
+    }
+    let idx = norm.len()
+    while idx > 0 {
+        idx -= 1
+        if norm.byte(idx) == '/' {
+            if idx == 0 {
+                return .Some("/")
+            }
+            return .Some(dpl_slice(norm, 0, idx))
+        }
+    }
+    .None
+}
+
+/// Returns basename of a normalized POSIX path (or `"/"` at root).
+pub fn places_basename(path: str) -> str {
+    let norm = places_normalize_posix_abs(path)
+    if norm == "/" {
+        return "/"
+    }
+    let idx = norm.len()
+    while idx > 0 {
+        idx -= 1
+        if norm.byte(idx) == '/' {
+            return dpl_slice(norm, idx + 1, norm.len())
+        }
+    }
+    norm
+}
+
+/// Validates a single folder name (matching `PathRules.validName`: no `/`, `\`, control chars, `.`, `..`, `.git`, reserved Windows names).
+pub fn places_valid_folder_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    let lower = dpl_ascii_lower(name)
+    if lower == ".git"
+        || lower == "con"
+        || lower == "prn"
+        || lower == "aux"
+        || lower == "nul"
+    {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
+            return false
+        }
+    }
+    // Trailing dot or space is invalid across platforms.
+    let last = name.byte(name.len() - 1)
+    if last == '.' || last == ' ' {
+        return false
+    }
+    true
+}
+
+/// Checks if a regular executable file exists at `path` (`S_IFREG + 0o111`).
+pub fn places_is_exec_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    (st.mode & 0xf000u16) == 0x8000u16 && (st.mode & 0x0049u16) != 0u16
+}
+
+/// Searches `PATH` for an executable binary matching `command` (zero subprocesses).
+pub fn places_find_in_path(command: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if command.is_empty() {
+        return .None
+    }
+    for i in 0..command.len() {
+        if command.byte(i) == '/' {
+            return if places_is_exec_file(command) { .Some(command.clone()) } else { .None }
+        }
+    }
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
+    let n = path_env.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && path_env.byte(end) != ':' {
+            end += 1
+        }
+        let dir = dpl_slice(path_env, pos, end)
+        if !dir.is_empty() {
+            let cand = std.path.join(dir, command)
+            if places_is_exec_file(cand) {
+                return .Some(cand)
+            }
+        }
+        pos = end + 1
+    }
+    .None
+}
+
+/// Returns `true` iff `dir_path` directly contains a `.git` file or directory.
+pub fn places_has_git_marker(dir_path: str) -> bool needs { std.sys.Fs } {
+    let marker = std.path.join(dir_path, ".git")
+    match try std.sys.Fs.lstat(marker) {
+        .Ok(st) => st.kind == .Dir || st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// Walks upward from `dir_path` to find an enclosing Git worktree root (returns `.Some(root)` or `.None`).
+pub fn places_find_git_root(dir_path: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = places_normalize_posix_abs(dir_path)
+    loop {
+        if places_has_git_marker(cur) {
+            return .Some(cur)
+        }
+        let .Some(up) = places_parent_path(cur) else { return .None }
+        cur = up
+        continue
+    }
+}
+
+// ============================================================================
+// Git URL Validation & Shorthand Expansion (`isCloneable` / `repoName` / `cloneUrlOf`)
+// ============================================================================
+
+priv fn dpl_has_ws_or_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dpl_is_safe_github_segment(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dpl_parse_github_shorthand(raw: str) -> Option<(str, str)> {
+    let t = raw.trim()
+    let body = if dpl_starts_with(dpl_ascii_lower(t), "github:") {
+        dpl_slice(t, 7, t.len())
+    } else {
+        t.clone()
+    }
+    if body.is_empty() || dpl_has_ws_or_ctrl(body) {
+        return .None
+    }
+    let slash: Option<u64> = .None
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == ':' {
+            return .None
+        }
+        if b == '/' {
+            if slash.is_some() {
+                return .None
+            }
+            slash = .Some(i)
+        }
+    }
+    let .Some(pos) = slash else { return .None }
+    let owner = dpl_slice(body, 0, pos)
+    let repo_raw = dpl_slice(body, pos + 1, body.len())
+    let repo = if dpl_ends_with(dpl_ascii_lower(repo_raw), ".git") && repo_raw.len() > 4 {
+        dpl_slice(repo_raw, 0, repo_raw.len() - 4)
+    } else {
+        repo_raw
+    }
+    if dpl_is_safe_github_segment(owner) && dpl_is_safe_github_segment(repo) {
+        return .Some((owner, repo))
+    }
+    .None
+}
+
+priv fn dpl_is_cloneable_url(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || t.byte(0) == '-' || dpl_has_ws_or_ctrl(t) {
+        return false
+    }
+    let lower = dpl_ascii_lower(t)
+    // Reject git remote helpers (`ext::`, `fd::`) unconditionally!
+    if dpl_starts_with(lower, "ext::") || dpl_starts_with(lower, "fd::") {
+        return false
+    }
+    if dpl_starts_with(lower, "https://")
+        || dpl_starts_with(lower, "http://")
+        || dpl_starts_with(lower, "ssh://")
+        || dpl_starts_with(lower, "git://")
+        || dpl_starts_with(lower, "file://")
+    {
+        return t.len() > 8
+    }
+    if dpl_parse_github_shorthand(t).is_some() {
+        return true
+    }
+    // SCP-like SSH syntax: [user@]host:path
+    let colon: Option<u64> = .None
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '/' {
+            break
+        }
+        if b == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    if colon is .Some(cpos) && cpos > 0 && cpos + 1 < t.len() {
+        // Disallow double colon (`ext::...` already blocked, also block any `foo::bar`).
+        if t.byte(cpos + 1) == ':' {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn dpl_repo_name_from_url(raw: str) -> str {
+    let t = raw.trim()
+    if dpl_parse_github_shorthand(t) is .Some((_, repo)) {
+        return repo
+    }
+    // Strip trailing slashes.
+    let end = t.len()
+    while end > 0 && t.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed = dpl_slice(t, 0, end)
+    let start: u64 = 0
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '/' || trimmed.byte(i) == ':' {
+            start = i + 1
+        }
+    }
+    let last = dpl_slice(trimmed, start, trimmed.len())
+    if dpl_ends_with(dpl_ascii_lower(last), ".git") && last.len() > 4 {
+        return dpl_slice(last, 0, last.len() - 4)
+    }
+    last
+}
+
+priv fn dpl_expand_clone_url(raw: str, protocol: Option<str>) -> str {
+    let t = raw.trim()
+    if dpl_parse_github_shorthand(t) is .Some((owner, repo)) {
+        return match protocol {
+            .Some("ssh") => "git@github.com:$owner/$repo.git",
+            _ => "https://github.com/$owner/$repo.git",
+        }
+    }
+    t
+}
+
+// ============================================================================
+// JSON Parsing & Encoding Helpers
+// ============================================================================
+
+priv fn dpl_str_bytes(raw: str) -> std.bytes.Bytes {
+    let src = if raw.is_empty() { "{}" } else { raw }
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_str(src)
+    b
+}
+
+priv fn dpl_opt_str(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(s)),
+                .Err(_) => .Err("'$key' must be a string"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dpl_opt_nullable_str(doc: std.json.Cursor, key: str) -> Result<Option<Option<str>>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Err("invalid JSON value for '$key'"),
+            }
+            if kind == .Null {
+                return .Ok(.Some(.None))
+            }
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(.Some(s))),
+                .Err(_) => .Err("'$key' must be a string or null"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dpl_opt_bool(doc: std.json.Cursor, key: str) -> Result<Option<bool>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_bool() {
+                .Ok(b) => .Ok(.Some(b)),
+                .Err(_) => .Err("'$key' must be a boolean"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dpl_check_machine(db: SqliteDb, doc: std.json.Cursor) -> Result<str, HostApiCallResult> needs { SqliteFfi } {
+    let machine_id = match dpl_opt_nullable_str(doc, "machineId") {
+        .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
+        .Ok(_) => "primary",
+        .Err(m) => return .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
+    }
+    if machine_id == "primary" {
+        return .Ok("primary")
+    }
+    let exists = match (try {
+        let stmt = db.prepare("SELECT 1 FROM machine WHERE id = ?1 LIMIT 1;")?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, machine_id)?
+        stmt.step()? is .Row
+    }) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    if !exists {
+        return .Err(.Err {
+            message: "Unknown machine $machine_id",
+            problem_code: .Some("unknown_machine"),
+        })
+    }
+    .Err(.Err {
+        message: "Machine $machine_id is offline.",
+        problem_code: .Some("offline"),
+    })
+}
+
+priv fn dpl_write_ref(mut w: std.json.Writer, path: str, home: str) {
+    w.begin_object()
+    w.field_str("path", path)
+    w.field_str("display", places_display_path(path, home))
+    w.end_object()
+}
+
+priv fn dpl_build_crumbs(path: str, home: str) -> Vec<(str, str)> {
+    let norm_home = places_normalize_posix_abs(home)
+    let norm_path = places_normalize_posix_abs(path)
+    let under_home = norm_home != "/" && (norm_path == norm_home || dpl_starts_with(norm_path, "$norm_home/"))
+    let rev: Vec<(str, str)> = []
+    let cur = norm_path
+    loop {
+        if under_home && cur == norm_home {
+            rev.push(("~", cur.clone()))
+            break
+        }
+        if cur == "/" {
+            rev.push(("/", "/"))
+            break
+        }
+        rev.push((places_basename(cur), cur.clone()))
+        let .Some(up) = places_parent_path(cur) else { break }
+        cur = up
+        continue
+    }
+    let out: Vec<(str, str)> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push((rev[i].0.clone(), rev[i].1.clone()))
+    }
+    out
+}
+
+priv fn dpl_project_id_at(db: SqliteDb, machine_id: str, path: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT p.id FROM project p
+         JOIN project_directory pd ON pd.project_id = p.id
+         JOIN directory d ON d.id = pd.directory_id
+         WHERE p.deleted_at IS NULL AND p.project_mode = 'local'
+           AND d.machine_id = ?1 AND d.path = ?2
+         ORDER BY pd.position ASC, p.created_at ASC LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    stmt.bind_text(2, path)?
+    match stmt.step()? {
+        .Done => .None,
+        .Row => .Some(stmt.column_text(0)?),
+    }
+}
+
+priv struct DplRemembered {
+    path: str
+    used_at: i64
+}
+
+priv fn dpl_load_recent(db: SqliteDb) -> Vec<DplRemembered> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<DplRemembered> = []
+    let .Some(row) = host_db_get_setting(db, PLACES_RECENT_KEY)? else { return out }
+    let bytes = dpl_str_bytes(row.value)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(doc) = doc_opt else { return out }
+    let arr = doc
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        if acp_json_opt_str(item, "path") is .Some(p) {
+            if acp_json_opt_i64(item, "usedAt") is .Some(ts) && !p.is_empty() {
+                out.push(DplRemembered { path: p, used_at: ts })
+            }
+        }
+        continue
+    }
+    out
+}
+
+priv fn dpl_save_recent(db: SqliteDb, items: Vec<DplRemembered>, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    for i in 0..items.len() {
+        w.begin_object()
+        w.field_str("path", items[i].path)
+        w.field_i64("usedAt", items[i].used_at)
+        w.end_object()
+    }
+    w.end_array()
+    let _ = host_db_set_setting(db, PLACES_RECENT_KEY, w.finish(), now_ms)?
+}
+
+priv struct DplCloneRecord {
+    id: str
+    machine_id: str
+    repo: str
+    target_path: str
+    target_display: str
+    status: str
+    failure_code: Option<str>
+    failure_detail: Option<str>
+    started_at: i64
+    ended_at: Option<i64>
+}
+
+priv fn dpl_encode_clone(c: DplCloneRecord) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_str("machineId", c.machine_id)
+    w.field_str("repo", c.repo)
+    w.key("target")
+    w.begin_object()
+    w.field_str("path", c.target_path)
+    w.field_str("display", c.target_display)
+    w.end_object()
+    w.field_str("status", c.status)
+    w.field_null("progress")
+    match c.failure_code {
+        .Some(code) => {
+            w.key("failure")
+            w.begin_object()
+            w.field_str("code", code)
+            if c.failure_detail is .Some(det) && !det.is_empty() {
+                w.field_str("detail", det)
+            }
+            w.end_object()
+        },
+        .None => w.field_null("failure"),
+    }
+    w.field_i64("startedAt", c.started_at)
+    match c.ended_at {
+        .Some(ts) => w.field_i64("endedAt", ts),
+        .None => w.field_null("endedAt"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn dpl_load_clones(db: SqliteDb, now_ms: i64) -> Vec<DplCloneRecord> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<DplCloneRecord> = []
+    let .Some(row) = host_db_get_setting(db, PLACES_CLONES_KEY)? else { return out }
+    let bytes = dpl_str_bytes(row.value)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(doc) = doc_opt else { return out }
+    let arr = doc
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        let .Some(id) = acp_json_opt_str(item, "id") else { continue }
+        let .Some(mid) = acp_json_opt_str(item, "machineId") else { continue }
+        let .Some(repo) = acp_json_opt_str(item, "repo") else { continue }
+        let .Some(status) = acp_json_opt_str(item, "status") else { continue }
+        let started_at = acp_json_opt_i64(item, "startedAt") ?? 0i64
+        let ended_at = acp_json_opt_i64(item, "endedAt")
+        if ended_at is .Some(ea) && now_ms > ea + PLACES_CLONE_SHOWN_MS {
+            continue
+        }
+        let target_path = match acp_json_opt_field(item, "target") {
+            .Some(tf) => acp_json_opt_str(tf, "path") ?? "",
+            .None => "",
+        }
+        let target_display = match acp_json_opt_field(item, "target") {
+            .Some(tf) => acp_json_opt_str(tf, "display") ?? target_path.clone(),
+            .None => target_path.clone(),
+        }
+        let failure_code: Option<str> = match acp_json_opt_field(item, "failure") {
+            .Some(ff) => acp_json_opt_str(ff, "code"),
+            .None => .None,
+        }
+        let failure_detail: Option<str> = match acp_json_opt_field(item, "failure") {
+            .Some(ff) => acp_json_opt_str(ff, "detail"),
+            .None => .None,
+        }
+        out.push(DplCloneRecord {
+            id,
+            machine_id: mid,
+            repo,
+            target_path,
+            target_display,
+            status: status.clone(),
+            failure_code,
+            failure_detail,
+            started_at,
+            ended_at,
+        })
+        continue
+    }
+    out
+}
+
+priv fn dpl_save_clones(db: SqliteDb, clones: Vec<DplCloneRecord>, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    for i in 0..clones.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(dpl_encode_clone(clones[i]))
+    }
+    out.push_byte(']')
+    let _ = host_db_set_setting(db, PLACES_CLONES_KEY, out.into_str_lossy(), now_ms)?
+}
+
+priv fn dpl_new_clone_id(now_ms: i64) -> str needs { std.sys.Random } {
+    match try std.sys.Random.bytes(8) {
+        .Ok(raw) => {
+            let out = std.bytes.Bytes.with_capacity(22)
+            out.push_str("clone-")
+            for i in 0..raw.len() {
+                let b = raw[i]
+                let hi = (b >> 4) & 15u8
+                let lo = b & 15u8
+                out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+                out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+            }
+            out.into_str_lossy()
+        },
+        .Err(_) => "clone-$now_ms",
+    }
+}
+
+// ============================================================================
+// P0 Op Handlers (`places.*`)
+// ============================================================================
+
+priv fn dpl_handle_capabilities(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    if dpl_check_machine(db, doc) is .Err(e) {
+        return e
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let has_git = places_find_in_path("git").is_some()
+    let has_gh = places_find_in_path("gh").is_some()
+    let gh_state = if !has_gh {
+        "missing"
+    } else {
+        let gh_hosts = std.path.join(std.path.join(std.path.join(home, ".config"), "gh"), "hosts.yml")
+        if std.sys.Fs.exists(gh_hosts) ?? false { "ready" } else { "signed_out" }
+    }
+    let w = std.json.Writer.with_capacity(224)
+    w.begin_object()
+    w.field_str("flavor", "posix")
+    w.field_str("home", home)
+    w.field_bool("git", has_git)
+    w.field_str("gh", gh_state)
+    w.field_bool("mkdir", true)
+    w.key("cloneParent")
+    w.begin_object()
+    w.field_str("path", home)
+    w.field_str("display", "~")
+    w.end_object()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dpl_handle_resolve(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    if dpl_check_machine(db, doc) is .Err(e) {
+        return e
+    }
+    let raw_path = match dpl_opt_str(doc, "path") {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Err { message: "places.resolve requires path", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let norm = match places_resolve_posix_path(raw_path, home) {
+        .Ok(p) => p,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (exists, is_dir, real_path): (bool, bool, Option<str>) = match try std.sys.Fs.stat(norm) {
+        .Ok(st) => {
+            let dir = st.kind == .Dir
+            let rp: Option<str> = if dir {
+                match try std.sys.Fs.resolve(norm) {
+                    .Ok(r) => .Some(r),
+                    .Err(_) => .None,
+                }
+            } else {
+                .None
+            }
+            (true, dir, rp)
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => (false, false, Option.None),
+        .Err(err) => {
+            if err.kind.message() == "permission denied" {
+                return .Err { message: "permission denied: $norm", problem_code: .Some("denied") }
+            }
+            (false, false, Option.None)
+        },
+    }
+
+    let w = std.json.Writer.with_capacity(224)
+    w.begin_object()
+    w.field_str("path", norm)
+    w.field_str("display", places_display_path(norm, home))
+    w.field_bool("exists", exists)
+    w.field_bool("directory", is_dir)
+    if real_path is .Some(rp) {
+        w.field_str("realPath", rp)
+    }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv struct DplListedEntry {
+    name: str
+    lower_name: str
+    path: str
+    is_file: bool
+    hidden: bool
+    git: bool
+    project_id: Option<str>
+}
+
+priv fn dpl_handle_list(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let machine_id = match dpl_check_machine(db, doc) {
+        .Ok(m) => m,
+        .Err(e) => return e,
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let include_files = match dpl_opt_bool(doc, "files") {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let raw_path_opt = match dpl_opt_str(doc, "path") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let target_path = match raw_path_opt {
+        .Some(raw) if !raw.trim().is_empty() => match places_resolve_posix_path(raw, home) {
+            .Ok(p) => p,
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        },
+        _ => home.clone(),
+    }
+    match try std.sys.Fs.stat(target_path) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return .Err {
+                    message: "$target_path is not a directory",
+                    problem_code: .Some("not_directory"),
+                }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            return .Err {
+                message: "directory not found: $target_path",
+                problem_code: .Some("not_found"),
+            }
+        },
+        .Err(err) => {
+            let msg = err.kind.message()
+            let code = if msg == "permission denied" { "denied" } else { "other" }
+            return .Err { message: "$msg: $target_path", problem_code: .Some(code) }
+        },
+    }
+
+    let raw_entries = match try std.sys.Fs.list(target_path) {
+        .Ok(list) => list,
+        .Err(err) => {
+            let msg = err.kind.message()
+            let code = if msg == "permission denied" { "denied" } else { "other" }
+            return .Err { message: "$msg: $target_path", problem_code: .Some(code) }
+        },
+    }
+
+    let candidates: Vec<DplListedEntry> = []
+    for i in 0..raw_entries.len() {
+        let name = raw_entries[i].name
+        if name.is_empty() || name == "." || name == ".." {
+            continue
+        }
+        let full = if target_path == "/" { "/$name" } else { "$target_path/$name" }
+        let is_dir = match try std.sys.Fs.stat(full) {
+            .Ok(st) => st.kind == .Dir,
+            .Err(_) => false,
+        }
+        let is_file = !is_dir
+        if is_file && !include_files {
+            continue
+        }
+        let hidden = name.byte(0) == '.'
+        candidates.push(DplListedEntry {
+            name: name.clone(),
+            lower_name: dpl_ascii_lower(name),
+            path: full,
+            is_file,
+            hidden,
+            git: false,
+            project_id: .None,
+        })
+    }
+
+    // Sort: directories before files, visible before hidden, case-insensitive alphabetical.
+    candidates.sort_by { a, b =>
+        if a.is_file != b.is_file {
+            if a.is_file { .Greater } else { .Less }
+        } else if a.hidden != b.hidden {
+            if a.hidden { .Greater } else { .Less }
+        } else if a.lower_name != b.lower_name {
+            a.lower_name.cmp(b.lower_name)
+        } else {
+            a.name.cmp(b.name)
+        }
+    }
+
+    let truncated = candidates.len() > PLACES_MAX_LISTED
+    let take_n = if truncated { PLACES_MAX_LISTED } else { candidates.len() }
+    let retained: Vec<DplListedEntry> = Vec.with_capacity(take_n)
+    for i in 0..take_n {
+        let c = candidates[i]
+        let git = if c.is_file { false } else { places_has_git_marker(c.path) }
+        let pid: Option<str> = if c.is_file {
+            .None
+        } else {
+            match try dpl_project_id_at(db, machine_id, c.path) { .Ok(v) => v, .Err(_) => .None }
+        }
+        retained.push(DplListedEntry {
+            name: c.name.clone(),
+            lower_name: c.lower_name.clone(),
+            path: c.path.clone(),
+            is_file: c.is_file,
+            hidden: c.hidden,
+            git,
+            project_id: pid,
+        })
+    }
+
+    // Final display order: directories before files, alphabetical within each kind.
+    retained.sort_by { a, b =>
+        if a.is_file != b.is_file {
+            if a.is_file { .Greater } else { .Less }
+        } else if a.lower_name != b.lower_name {
+            a.lower_name.cmp(b.lower_name)
+        } else {
+            a.name.cmp(b.name)
+        }
+    }
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("path", target_path)
+    w.field_str("display", places_display_path(target_path, home))
+    w.key("parent")
+    match places_parent_path(target_path) {
+        .Some(p) => dpl_write_ref(mut w, p, home),
+        .None => w.null(),
+    }
+    w.key("crumbs")
+    w.begin_array()
+    let crumbs = dpl_build_crumbs(target_path, home)
+    for i in 0..crumbs.len() {
+        w.begin_object()
+        w.field_str("name", crumbs[i].0)
+        w.field_str("path", crumbs[i].1)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("entries")
+    w.begin_array()
+    for i in 0..retained.len() {
+        let e = retained[i]
+        w.begin_object()
+        w.field_str("path", e.path)
+        w.field_str("display", places_display_path(e.path, home))
+        w.field_str("name", e.name)
+        if e.is_file {
+            w.field_str("kind", "file")
+        }
+        w.field_bool("hidden", e.hidden)
+        w.field_bool("git", e.git)
+        match e.project_id {
+            .Some(pid) => w.field_str("projectId", pid),
+            .None => w.field_null("projectId"),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("truncated", truncated)
+    w.key("drives")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dpl_handle_clone(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let machine_id = match dpl_check_machine(db, doc) {
+        .Ok(m) => m,
+        .Err(e) => return e,
+    }
+    let url = match dpl_opt_str(doc, "url") {
+        .Ok(.Some(u)) => u.trim(),
+        .Ok(.None) => return .Err { message: "places.clone requires url", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let parent_raw = match dpl_opt_str(doc, "parent") {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Err { message: "places.clone requires parent", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let name_opt = match dpl_opt_str(doc, "name") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let protocol_opt = match dpl_opt_str(doc, "protocol") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let branch_opt = match dpl_opt_str(doc, "branch") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let shallow = match dpl_opt_bool(doc, "shallow") {
+        .Ok(v) => v ?? false,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    if name_opt is .Some(n) {
+        if !places_valid_folder_name(n) {
+            return .Err {
+                message: "a clone's name is one folder's name, not '$n'",
+                problem_code: .Some("invalid"),
+            }
+        }
+    }
+    if !dpl_is_cloneable_url(url) {
+        return .Err {
+            message: "$url is not a repository git can clone",
+            problem_code: .Some("invalid"),
+        }
+    }
+    if protocol_opt is .Some(proto) {
+        if proto != "https" && proto != "ssh" {
+            return .Err {
+                message: "$proto is not a way to reach a repository",
+                problem_code: .Some("unknown_protocol"),
+            }
+        }
+    }
+    let branch: Option<str> = match branch_opt {
+        .Some(b) => {
+            let trimmed = b.trim()
+            if trimmed.is_empty() {
+                .None
+            } else if trimmed.byte(0) == '-' {
+                return .Err {
+                    message: "Enter a valid Git branch name.",
+                    problem_code: .Some("invalid_branch"),
+                }
+            } else {
+                .Some(trimmed)
+            }
+        },
+        .None => .None,
+    }
+
+    let home = places_primary_home(rt.default_cwd)
+    let parent_path = match places_resolve_posix_path(parent_raw, home) {
+        .Ok(p) => p,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    match try std.sys.Fs.stat(parent_path) {
+        .Ok(st) if st.kind == .Dir => (),
+        .Ok(_) => return .Err { message: "$parent_path is not a directory", problem_code: .Some("not_directory") },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            return .Err { message: "directory not found: $parent_path", problem_code: .Some("not_found") }
+        },
+        .Err(err) => return .Err { message: io_err("places.clone.stat", err).format(), problem_code: .Some("other") },
+    }
+
+    let folder_name = match name_opt {
+        .Some(n) => n.clone(),
+        .None => dpl_repo_name_from_url(url),
+    }
+    if !places_valid_folder_name(folder_name) {
+        return .Err {
+            message: "invalid clone folder name '$folder_name'",
+            problem_code: .Some("invalid"),
+        }
+    }
+    let target_path = if parent_path == "/" { "/$folder_name" } else { "$parent_path/$folder_name" }
+    if std.sys.Fs.exists(target_path) ?? false {
+        return .Err {
+            message: "there is already something at that path",
+            problem_code: .Some("exists"),
+        }
+    }
+
+    let .Some(git_bin) = places_find_in_path("git") else {
+        return .Err {
+            message: "git is not installed on this machine",
+            problem_code: .Some("no_git"),
+        }
+    }
+
+    let clone_id = dpl_new_clone_id(now_ms)
+    let clone_url = dpl_expand_clone_url(url, protocol_opt)
+    let cmd = std.sys.command(git_bin)
+    std.sys.arg(mut cmd, "clone")
+    if shallow {
+        std.sys.arg(mut cmd, "--depth")
+        std.sys.arg(mut cmd, "1")
+    }
+    if branch is .Some(b) {
+        std.sys.arg(mut cmd, "--branch")
+        std.sys.arg(mut cmd, b)
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, clone_url)
+    std.sys.arg(mut cmd, target_path)
+    // Pass minimal non-interactive git env preserving PATH/HOME.
+    let env_vars: Vec<str> = ["GIT_TERMINAL_PROMPT=0"]
+    if std.sys.Env.var("PATH") is .Some(pv) { env_vars.push("PATH=$pv") }
+    if std.sys.Env.var("HOME") is .Some(hv) { env_vars.push("HOME=$hv") }
+    cmd.env = .Some(env_vars)
+
+    let (status, failure_code, failure_detail): (str, Option<str>, Option<str>) = try {
+        let _ = std.sys.Process.run(cmd)?
+        ("done", Option.None, Option.None)
+    } catch {
+        std.sys.Nonzero { output } => {
+            let _ = std.sys.Fs.remove_tree(target_path) ?? ()
+            let detail = output.stderr.trim()
+            let lower_err = dpl_ascii_lower(detail)
+            let code = if lower_err.contains("authentication failed") || lower_err.contains("permission denied") {
+                "auth"
+            } else if lower_err.contains("repository not found") || lower_err.contains("does not appear to be a git repository") {
+                "repo_not_found"
+            } else if lower_err.contains("could not resolve host") || lower_err.contains("failed to connect") {
+                "network"
+            } else {
+                "other"
+            }
+            ("failed", Option.Some(code), Option.Some(detail))
+        },
+        err => {
+            let _ = std.sys.Fs.remove_tree(target_path) ?? ()
+            ("failed", Option.Some("other"), Option.Some(io_err("places.clone.git", err).format()))
+        },
+    }
+
+    let rec = DplCloneRecord {
+        id: clone_id,
+        machine_id,
+        repo: url.clone(),
+        target_path: target_path.clone(),
+        target_display: places_display_path(target_path, home),
+        status: status.clone(),
+        failure_code,
+        failure_detail,
+        started_at: now_ms,
+        ended_at: .Some(now_ms),
+    }
+
+    let clone_json = dpl_encode_clone(rec)
+    let persist_res = try {
+        let clones = dpl_load_clones(db, now_ms)?
+        clones.push(rec)
+        dpl_save_clones(db, clones, now_ms)?
+        if status == "done" {
+            let recent = dpl_load_recent(db)?
+            let next: Vec<DplRemembered> = [DplRemembered { path: target_path.clone(), used_at: now_ms }]
+            for item in move recent {
+                if item.path != target_path && next.len() < PLACES_MAX_RECENT {
+                    next.push(move item)
+                }
+            }
+            dpl_save_recent(db, next, now_ms)?
+        }
+    }
+    if persist_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "places",
+            name: "place:clone_updated",
+            data_json: clone_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json: "{\"clone\":$clone_json}", events: move evs }
+}
+
+priv fn dpl_handle_cancel_clone(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let clone_id = match dpl_opt_str(doc, "cloneId") {
+        .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
+        .Ok(_) => return .Err { message: "places.cancelClone requires cloneId", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let cancelled = match (try {
+        let clones = dpl_load_clones(db, now_ms)?
+        let found = false
+        let next: Vec<DplCloneRecord> = Vec.with_capacity(clones.len())
+        for c in move clones {
+            if c.id == clone_id && c.status == "running" {
+                found = true
+                next.push(DplCloneRecord {
+                    id: c.id,
+                    machine_id: c.machine_id,
+                    repo: c.repo,
+                    target_path: c.target_path,
+                    target_display: c.target_display,
+                    status: "cancelled",
+                    failure_code: .Some("cancelled"),
+                    failure_detail: .None,
+                    started_at: c.started_at,
+                    ended_at: .Some(now_ms),
+                })
+            } else {
+                next.push(move c)
+            }
+        }
+        if found {
+            dpl_save_clones(db, next, now_ms)?
+        }
+        found
+    }) {
+        .Ok(b) => b,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let json = if cancelled { "{\"cancelled\":true}" } else { "{\"cancelled\":false}" }
+    let evs: Vec<HostWireOutboundEvent> = if cancelled {
+        [HostWireOutboundEvent { target: "places", name: "place:clone_cancelled", data_json: json.clone(), at_ms: now_ms }]
+    } else {
+        []
+    }
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn dpl_handle_remember(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    if dpl_check_machine(db, doc) is .Err(e) {
+        return e
+    }
+    let raw_path = match dpl_opt_str(doc, "path") {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Err { message: "places.remember requires path", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let norm = match places_resolve_posix_path(raw_path, home) {
+        .Ok(p) => p,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    match try std.sys.Fs.stat(norm) {
+        .Ok(st) if st.kind == .Dir => (),
+        .Ok(_) => return .Err { message: "$norm is not a directory", problem_code: .Some("not_directory") },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            return .Err { message: "directory not found: $norm", problem_code: .Some("not_found") }
+        },
+        .Err(err) => {
+            let msg = err.kind.message()
+            let code = if msg == "permission denied" { "denied" } else { "other" }
+            return .Err { message: "$msg: $norm", problem_code: .Some(code) }
+        },
+    }
+
+    let save_res = try {
+        db.with_transaction() {
+            let prev = dpl_load_recent(db)?
+            let next: Vec<DplRemembered> = [DplRemembered { path: norm.clone(), used_at: now_ms }]
+            for item in move prev {
+                if item.path != norm && next.len() < PLACES_MAX_RECENT {
+                    next.push(move item)
+                }
+            }
+            dpl_save_recent(db, next, now_ms)?
+        }?
+    }
+    if save_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "places",
+            name: "place:remembered",
+            data_json: "{\"path\":${std.json.encode<str>(norm)}}",
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json: "{}", events: move evs }
+}
+
+/// Standard Wave 11B domain dispatch entrypoint for `places.*`.
+pub fn domain_places_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    _caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if target != "places" {
+        return .None
+    }
+    let bytes = dpl_str_bytes(args_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => {
+            return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") })
+        },
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "expected JSON object arguments", problem_code: .Some("invalid_args") })
+    }
+    let kind = match try doc.kind() {
+        .Ok(k) => k,
+        .Err(_) => return .Some(.Err { message: "expected JSON object arguments", problem_code: .Some("invalid_args") }),
+    }
+    if kind != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") })
+    }
+    if action == "capabilities" {
+        return .Some(dpl_handle_capabilities(db, rt, doc))
+    }
+    if action == "resolve" {
+        return .Some(dpl_handle_resolve(db, rt, doc))
+    }
+    if action == "list" {
+        return .Some(dpl_handle_list(db, rt, doc))
+    }
+    if action == "clone" {
+        return .Some(dpl_handle_clone(db, rt, doc, now_ms))
+    }
+    if action == "cancelClone" {
+        return .Some(dpl_handle_cancel_clone(db, doc, now_ms))
+    }
+    if action == "remember" {
+        return .Some(dpl_handle_remember(db, rt, doc, now_ms))
+    }
+    .None
+}
+
+priv struct DplRecentProjectEntry {
+    path: str
+    project_id: Option<str>
+    used_at: i64
+}
+
+/// Standard Wave 11B state target projector for `places` (`sections: { recent, clones }`).
+pub fn domain_places_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    _compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Env } {
+    if target != "places" {
+        return .None
+    }
+    let home = places_primary_home(rt.default_cwd)
+    let recent_rows = match try dpl_load_recent(db) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let merged: Vec<DplRecentProjectEntry> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..recent_rows.len() {
+        let r = recent_rows[i]
+        if seen.lookup(r.path).is_some() {
+            continue
+        }
+        seen.insert(r.path.clone(), true)
+        let pid: Option<str> = match try dpl_project_id_at(db, "primary", r.path) { .Ok(v) => v, .Err(_) => .None }
+        merged.push(DplRecentProjectEntry {
+            path: r.path.clone(),
+            project_id: pid,
+            used_at: r.used_at,
+        })
+    }
+    // Include local non-deleted projects' primary directories on `primary` (matching `Places.recent()`).
+    let proj_query = try {
+        let stmt = db.prepare(
+            "SELECT p.id, d.path, p.created_at
+             FROM project p
+             JOIN project_directory pd ON pd.project_id = p.id AND pd.position = 0
+             JOIN directory d ON d.id = pd.directory_id
+             WHERE p.deleted_at IS NULL AND p.project_mode = 'local' AND p.machine_id = 'primary'
+             ORDER BY p.created_at DESC;",
+        )?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            let pid = stmt.column_text(0)?
+            let ppath = stmt.column_text(1)?
+            let created = stmt.column_i64(2)
+            if seen.lookup(ppath).is_none() {
+                seen.insert(ppath.clone(), true)
+                merged.push(DplRecentProjectEntry {
+                    path: ppath,
+                    project_id: .Some(pid),
+                    used_at: created,
+                })
+            }
+        }
+    }
+    if proj_query is .Err(_) {
+        return .None
+    }
+    merged.sort_by { a, b => b.used_at.cmp(a.used_at) }
+
+    let rw = std.json.Writer.with_capacity(256)
+    rw.begin_array()
+    for i in 0..merged.len() {
+        let m = merged[i]
+        rw.begin_object()
+        rw.field_str("path", m.path)
+        rw.field_str("display", places_display_path(m.path, home))
+        rw.field_str("machineId", "primary")
+        match m.project_id {
+            .Some(pid) => rw.field_str("projectId", pid),
+            .None => rw.field_null("projectId"),
+        }
+        rw.key("parent")
+        match places_parent_path(m.path) {
+            .Some(up) => dpl_write_ref(mut rw, up, home),
+            .None => rw.null(),
+        }
+        rw.field_i64("usedAt", m.used_at)
+        rw.end_object()
+    }
+    rw.end_array()
+    let recent_json = rw.finish()
+
+    let clones = match try dpl_load_clones(db, now_ms) {
+        .Ok(c) => c,
+        .Err(_) => return .None,
+    }
+    let cb = std.bytes.Bytes.with_capacity(128)
+    cb.push_byte('[')
+    for i in 0..clones.len() {
+        if i > 0 { cb.push_byte(',') }
+        cb.push_str(dpl_encode_clone(clones[i]))
+    }
+    cb.push_byte(']')
+    let clones_json = cb.into_str_lossy()
+
+    .Some(WireTargetSnapshot.from_pairs([
+        ("recent", recent_json),
+        ("clones", clones_json),
+    ]))
+}
+
+// ============================================================================
+// Unit Tests (`D07 Places`)
+// ============================================================================
+
+test "domain_places_ops exports exact 6 canonical P0 ops" {
+    let ops = domain_places_ops()
+    assert ops.len() == 6
+    assert ops[0].name == "places.capabilities"
+    assert ops[1].name == "places.resolve"
+    assert ops[2].name == "places.list"
+    assert ops[3].name == "places.clone"
+    assert ops[4].name == "places.cancelClone"
+    assert ops[5].name == "places.remember"
+}
+
+test "domain_places: capabilities, resolve, list, remember, clone, cancelClone and state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d07-pl")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+
+        // Empty DB state projection has exact sections `recent` and `clones`.
+        let .Some(empty_snap) = domain_places_project_state(db, rt, "places", false, 1000i64) else {
+            assert false
+            return
+        }
+        assert empty_snap.sections.len() == 2
+        assert empty_snap.sections[0].name == "recent"
+        assert empty_snap.sections[0].json == "[]"
+        assert empty_snap.sections[1].name == "clones"
+        assert empty_snap.sections[1].json == "[]"
+
+        // 1. capabilities
+        let .Some(cap_res) = domain_places_dispatch(db, mut rt, "places", "capabilities", "{}", caller, 1001i64) else {
+            assert false; return
+        }
+        let .Ok { result_json: cap_json, .. } = cap_res else { assert false; return }
+        assert cap_json.contains("\"flavor\":\"posix\"")
+        assert cap_json.contains("\"mkdir\":true")
+        assert cap_json.contains("\"cloneParent\"")
+
+        // Prepare test directory structure under tmp.
+        let sub_a = std.path.join(tmp.path(), "alpha-repo")
+        let sub_b = std.path.join(tmp.path(), ".hidden-dir")
+        let file_c = std.path.join(tmp.path(), "readme.txt")
+        std.sys.Fs.make_dir_all(std.path.join(sub_a, ".git"))?
+        std.sys.Fs.make_dir_all(sub_b)?
+        std.sys.Fs.write(file_c, std.bytes.of_str("hello"))?
+
+        // 2. resolve (existing dir + relative path refusal)
+        let .Some(res_ok) = domain_places_dispatch(
+            db, mut rt, "places", "resolve",
+            "{\"path\":${std.json.encode<str>(sub_a)}}", caller, 1002i64,
+        ) else { assert false; return }
+        let .Ok { result_json: rjson, .. } = res_ok else { assert false; return }
+        assert rjson.contains("\"exists\":true")
+        assert rjson.contains("\"directory\":true")
+        assert rjson.contains("\"realPath\"")
+
+        let .Some(res_rel) = domain_places_dispatch(
+            db, mut rt, "places", "resolve",
+            "{\"path\":\"relative/path\"}", caller, 1003i64,
+        ) else { assert false; return }
+        assert res_rel is .Err { problem_code: .Some("not_absolute"), .. }
+
+        // 3. list (directories only vs with files; git detection & hidden flag)
+        let .Some(list_dirs) = domain_places_dispatch(
+            db, mut rt, "places", "list",
+            "{\"path\":${std.json.encode<str>(tmp.path())}}", caller, 1004i64,
+        ) else { assert false; return }
+        let .Ok { result_json: ld_json, .. } = list_dirs else { assert false; return }
+        assert ld_json.contains("\"name\":\"alpha-repo\"")
+        assert ld_json.contains("\"git\":true")
+        assert ld_json.contains("\"name\":\".hidden-dir\"")
+        assert ld_json.contains("\"hidden\":true")
+        assert !ld_json.contains("\"name\":\"readme.txt\"")
+
+        let .Some(list_files) = domain_places_dispatch(
+            db, mut rt, "places", "list",
+            "{\"path\":${std.json.encode<str>(tmp.path())},\"files\":true}", caller, 1005i64,
+        ) else { assert false; return }
+        let .Ok { result_json: lf_json, .. } = list_files else { assert false; return }
+        assert lf_json.contains("\"name\":\"readme.txt\"")
+        assert lf_json.contains("\"kind\":\"file\"")
+
+        // 4. remember persists into `setting('places.recent')` and shows in `places.recent` state.
+        let .Some(rem_res) = domain_places_dispatch(
+            db, mut rt, "places", "remember",
+            "{\"path\":${std.json.encode<str>(sub_a)}}", caller, 1006i64,
+        ) else { assert false; return }
+        assert rem_res is .Ok { result_json: "{}", .. }
+        let .Some(pop_snap) = domain_places_project_state(db, rt, "places", false, 1007i64) else {
+            assert false; return
+        }
+        assert pop_snap.sections[0].json.contains(sub_a)
+
+        // 5. clone rejects remote helpers (`ext::`), bad folder names, and existing targets.
+        let .Some(clone_ext) = domain_places_dispatch(
+            db, mut rt, "places", "clone",
+            "{\"url\":\"ext::sh -c echo\",\"parent\":${std.json.encode<str>(tmp.path())}}", caller, 1008i64,
+        ) else { assert false; return }
+        assert clone_ext is .Err { problem_code: .Some("invalid"), .. }
+
+        let .Some(clone_exists) = domain_places_dispatch(
+            db, mut rt, "places", "clone",
+            "{\"url\":\"owner/repo\",\"parent\":${std.json.encode<str>(tmp.path())},\"name\":\"alpha-repo\"}", caller, 1009i64,
+        ) else { assert false; return }
+        assert clone_exists is .Err { problem_code: .Some("exists"), .. }
+
+        // Real bounded local `file://` git clone when git is installed on PATH.
+        if places_find_in_path("git") is .Some(git_bin) {
+            let src_repo = std.path.join(tmp.path(), "src-bare")
+            std.sys.Fs.make_dir_all(src_repo)?
+            let init_cmd = std.sys.command(git_bin)
+            std.sys.arg(mut init_cmd, "init")
+            std.sys.arg(mut init_cmd, "--bare")
+            std.sys.arg(mut init_cmd, src_repo)
+            let _ = std.sys.Process.run(init_cmd)?
+            let clone_res = domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"url\":\"file://$src_repo\",\"parent\":${std.json.encode<str>(tmp.path())},\"name\":\"cloned-copy\"}", caller, 1010i64,
+            )
+            let .Some(.Ok { result_json: cjson, .. }) = clone_res else { assert false; return }
+            assert cjson.contains("\"status\":\"done\"")
+            assert std.sys.Fs.exists(std.path.join(std.path.join(tmp.path(), "cloned-copy"), ".git"))?
+        }
+
+        // 6. cancelClone cancels a tracked running clone and returns false for unknown ids.
+        let running_clone = DplCloneRecord {
+            id: "clone-test-run",
+            machine_id: "primary",
+            repo: "owner/demo",
+            target_path: std.path.join(tmp.path(), "demo"),
+            target_display: "~/demo",
+            status: "running",
+            failure_code: .None,
+            failure_detail: .None,
+            started_at: 1011i64,
+            ended_at: .None,
+        }
+        dpl_save_clones(db, [running_clone], 1011i64)?
+        let .Some(cancel_ok) = domain_places_dispatch(
+            db, mut rt, "places", "cancelClone",
+            "{\"cloneId\":\"clone-test-run\"}", caller, 1012i64,
+        ) else { assert false; return }
+        assert cancel_ok is .Ok { result_json: "{\"cancelled\":true}", .. }
+        let .Some(cancel_miss) = domain_places_dispatch(
+            db, mut rt, "places", "cancelClone",
+            "{\"cloneId\":\"clone-missing\"}", caller, 1013i64,
+        ) else { assert false; return }
+        assert cancel_miss is .Ok { result_json: "{\"cancelled\":false}", .. }
+    }
+}
