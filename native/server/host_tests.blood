@@ -533,7 +533,7 @@ test "host_api honest hello.ops and standalone 84-migration SQLite CRUD + full-s
         assert b64_dec2.into_str_lossy() == "Hello!"
 
         let ops = host_api_ops()
-        assert ops.len() == 60
+        assert ops.len() == 83
         for i in 0..ops.len() {
             assert ops[i].name == "${ops[i].target}.${ops[i].action}"
         }
@@ -927,5 +927,361 @@ test "wave 8 N7 wire ops: artifacts PM 153, attachments safety/symlink, channels
         assert host_subsystems_verify_device_token(db, mut rt.subs, dev_tok, now).is_none()
 
         host_verify_integrity(db)?
+    }
+}
+
+
+test "wave 10 client lifecycle CRUD, usage, machines, runtimes, settings, and eager hello.state + restart persistence" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w10cops")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let migs = host_load_migrations(host_test_migrations_dir())?
+
+        // ---- Phase 1: Full CRUD lifecycle + validation + broadcasts ----
+        {
+            let db = SqliteDb.open(db_path, 5000)?
+            defer db.close_quiet()
+            let _ = host_apply_migrations(db, migs)?
+            let rt = HostRuntimeState.new(true, .Some("/bin/sh"), [], tmp.path(), .None, [])
+            defer { let _ = host_api_shutdown_all(db, move rt) }
+
+            // 1. Agents lifecycle: create -> update -> setDefault -> delete guard -> switch default -> delete.
+            assert host_api_dispatch_call(db, mut rt, "agents", "create", "{\"id\":\"ag1\",\"name\":\"Alpha\",\"runtime\":\"claude\",\"model\":\"claude:sonnet\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "agents", "create", "{\"id\":\"ag2\",\"name\":\"Beta\",\"runtime\":\"codex\"}") is .Ok { .. }
+            // Duplicate name (case-insensitive) & invalid thinkingLevel rejected fail-closed.
+            assert host_api_dispatch_call(db, mut rt, "agents", "update", "{\"agentId\":\"ag1\",\"name\":\"beta\"}") is .Err { problem_code: .Some("name_taken"), .. }
+            assert host_api_dispatch_call(db, mut rt, "agents", "update", "{\"agentId\":\"ag1\",\"thinkingLevel\":\"turbo\"}") is .Err { problem_code: .Some("invalid_args"), .. }
+            assert host_api_dispatch_call(db, mut rt, "agents", "update", "{\"agentId\":\"missing\",\"name\":\"X\"}") is .Err { problem_code: .Some("not_found"), .. }
+            match host_api_dispatch_call(
+                db, mut rt, "agents", "update",
+                "{\"agentId\":\"ag1\",\"name\":\"Alpha Prime\",\"instructions\":\"Be concise\",\"persona\":\"Reviewer\",\"thinkingLevel\":\"high\",\"model\":null}",
+            ) {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"name\":\"Alpha Prime\"")
+                    assert result_json.contains("\"thinkingLevel\":\"high\"")
+                    assert result_json.contains("\"model\":null")
+                    assert events.len() == 2 && events[0].name == "agent:updated"
+                },
+                _ => assert false,
+            }
+            assert host_api_dispatch_call(db, mut rt, "agents", "setDefault", "{\"agentId\":\"missing\"}") is .Err { problem_code: .Some("not_found"), .. }
+            assert host_api_dispatch_call(db, mut rt, "agents", "setDefault", "{}") is .Err { problem_code: .Some("invalid_args"), .. }
+            match host_api_dispatch_call(db, mut rt, "agents", "setDefault", "{\"agentId\":\"ag1\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"agentId\":\"ag1\"")
+                    assert events.len() == 2 && events[0].name == "agent:default_changed"
+                },
+                _ => assert false,
+            }
+            // Default agent cannot be deleted until default is changed/cleared.
+            assert host_api_dispatch_call(db, mut rt, "agents", "delete", "{\"agentId\":\"ag1\"}") is .Err { problem_code: .Some("agent_in_use"), .. }
+            assert host_api_dispatch_call(db, mut rt, "agents", "setDefault", "{\"agentId\":\"ag2\"}") is .Ok { .. }
+            match host_api_dispatch_call(db, mut rt, "agents", "delete", "{\"agentId\":\"ag1\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"deleted\":true")
+                    assert events.len() == 2 && events[0].name == "agent:deleted"
+                },
+                _ => assert false,
+            }
+            assert host_api_dispatch_call(db, mut rt, "agents", "delete", "{\"agentId\":\"ag1\"}") is .Err { problem_code: .Some("not_found"), .. }
+
+            // 2. Projects lifecycle: create -> update -> delete (with PM 187 bad array check).
+            assert host_api_dispatch_call(db, mut rt, "projects", "create", "{\"id\":\"p1\",\"name\":\"Core\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "projects", "create", "{\"id\":\"p2\",\"name\":\"Temp\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "projects", "update", "{\"projectId\":\"p1\",\"rustAcceleration\":\"bogus\"}") is .Err { problem_code: .Some("invalid_args"), .. }
+            assert host_api_dispatch_call(db, mut rt, "projects", "update", "{\"projectId\":\"p1\",\"archived\":\"yes\"}") is .Err { problem_code: .Some("invalid_args"), .. }
+            match host_api_dispatch_call(
+                db, mut rt, "projects", "update",
+                "{\"projectId\":\"p1\",\"name\":\"Core v2\",\"description\":\"Primary\",\"shareReports\":true,\"rustAcceleration\":\"enabled\"}",
+            ) {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"name\":\"Core v2\"")
+                    assert result_json.contains("\"shareReports\":true")
+                    assert result_json.contains("\"rustAcceleration\":\"enabled\"")
+                    assert events.len() == 2 && events[0].name == "project:updated"
+                },
+                _ => assert false,
+            }
+            assert host_api_dispatch_call(db, mut rt, "projects", "delete", "{\"projectIds\":[\"p2\",123]}") is .Err { problem_code: .Some("invalid_args"), .. }
+            assert host_api_dispatch_call(db, mut rt, "conversations", "create", "{\"id\":\"c-temp\",\"projectId\":\"p2\",\"name\":\"Temp Chat\"}") is .Ok { .. }
+            match host_api_dispatch_call(db, mut rt, "projects", "delete", "{\"projectId\":\"p2\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"p2\"")
+                    assert events.len() == 2 && events[0].name == "project:deleted"
+                },
+                _ => assert false,
+            }
+            // Cascaded conversation under deleted project p2 must no longer be active.
+            assert host_api_dispatch_call(db, mut rt, "conversations", "update", "{\"conversationId\":\"c-temp\",\"name\":\"Ghost\"}") is .Err { problem_code: .Some("not_found"), .. }
+
+            // 3. Conversations lifecycle: update (title/goal/steward/archived) -> archive -> unarchive -> delete.
+            assert host_api_dispatch_call(db, mut rt, "conversations", "create", "{\"id\":\"c1\",\"projectId\":\"p1\",\"name\":\"Kickoff\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "conversations", "create", "{\"id\":\"c2\",\"projectId\":\"p1\",\"name\":\"Scratch\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "conversations", "update", "{\"conversationId\":\"c1\",\"defaultAgent\":\"nonexistent\"}") is .Err { problem_code: .Some("not_found"), .. }
+            match host_api_dispatch_call(
+                db, mut rt, "conversations", "update",
+                "{\"conversationId\":\"c1\",\"title\":\"Design Review\",\"goal\":\"Ship parity\",\"defaultAgent\":\"ag2\"}",
+            ) {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"name\":\"Design Review\"")
+                    assert result_json.contains("\"stewardId\":\"ag2\"")
+                    assert events.len() == 2 && events[0].name == "conversation:updated"
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "conversations", "archive", "{\"conversationId\":\"c1\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"archived\":true")
+                    assert events.len() == 2 && events[0].name == "conversation:archived"
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "conversations", "unarchive", "{\"conversationId\":\"c1\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"archived\":false")
+                    assert events.len() == 2 && events[0].name == "conversation:unarchived"
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "conversations", "delete", "{\"conversationId\":\"c2\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"deleted\":true")
+                    assert events.len() == 2 && events[0].name == "conversation:deleted"
+                },
+                _ => assert false,
+            }
+
+            // 4. Tasks lifecycle: update, dependencies add/remove + 3-node cycle rejection, cancel, delete.
+            assert host_api_dispatch_call(db, mut rt, "tasks", "create", "{\"id\":\"t1\",\"projectId\":\"p1\",\"title\":\"Step 1\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "tasks", "create", "{\"id\":\"t2\",\"projectId\":\"p1\",\"title\":\"Step 2\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "tasks", "create", "{\"id\":\"t3\",\"projectId\":\"p1\",\"title\":\"Step 3\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "tasks", "create", "{\"id\":\"t-del\",\"projectId\":\"p1\",\"title\":\"Delete me\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "tasks", "update", "{\"taskId\":\"t1\",\"status\":\"invalid_status\"}") is .Err { problem_code: .Some("invalid_args"), .. }
+            match host_api_dispatch_call(
+                db, mut rt, "tasks", "update",
+                "{\"taskId\":\"t1\",\"title\":\"Step 1 Refined\",\"status\":\"in_progress\",\"assigneeAgent\":\"ag2\",\"pinned\":true}",
+            ) {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"title\":\"Step 1 Refined\"")
+                    assert result_json.contains("\"pinned\":true")
+                    assert result_json.contains("\"assigneeAgent\":\"ag2\"")
+                    assert events.len() == 2 && events[0].name == "task:updated"
+                },
+                _ => assert false,
+            }
+            // Self-dependency & 3-node cycle MUST fail closed!
+            assert host_api_dispatch_call(db, mut rt, "tasks.dependencies", "add", "{\"taskId\":\"t1\",\"dependsOnId\":\"t1\"}") is .Err { problem_code: .Some("self_dependency"), .. }
+            assert host_api_dispatch_call(db, mut rt, "tasks.dependencies", "add", "{\"taskId\":\"t2\",\"dependsOnId\":\"t1\",\"requireDone\":true}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "tasks.dependencies", "add", "{\"taskId\":\"t3\",\"dependsOnId\":\"t2\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "tasks.dependencies", "add", "{\"taskId\":\"t1\",\"dependsOnId\":\"t3\"}") is .Err { problem_code: .Some("dependency_cycle"), .. }
+            match host_api_dispatch_call(db, mut rt, "tasks.dependencies", "remove", "{\"taskId\":\"t3\",\"dependsOnId\":\"t2\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"removed\":true")
+                    assert events.len() == 2 && events[1].name == "task:dependency_removed"
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "tasks", "cancel", "{\"taskId\":\"t3\",\"reason\":\"superseded\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"status\":\"cancelled\"")
+                    assert events.len() == 2 && events[0].name == "task:cancelled"
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "tasks", "delete", "{\"taskId\":\"t-del\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"deleted\":true")
+                    assert events.len() == 2 && events[0].name == "task:deleted"
+                },
+                _ => assert false,
+            }
+
+            // 5. Sessions & Usage: seed real session + usage rows -> cancel -> summary & paginated requests -> delete session (usage preserved!).
+            let _ = host_db_ensure_session(
+                db,
+                HostEnsureSessionInput {
+                    session_id: "sess-u1",
+                    agent_id: .Some("ag2"),
+                    conversation_id: .Some("c1"),
+                    project_id: .Some("p1"),
+                    task_id: .None,
+                    runtime: "codex",
+                    cwd: tmp.path(),
+                    model: "gpt-5",
+                    purpose: "chat",
+                    at: 1000,
+                },
+            )?
+            let _ = host_commit_session_turn(
+                db,
+                HostTurnCommit {
+                    session_id: "sess-u1",
+                    entry_id: "e-u1",
+                    text: "usage turn 1",
+                    turn_id: "turn-u1",
+                    thread_id: "th-u1",
+                    task_run_id: "run-u1",
+                    request_key: "rk-u1",
+                    provider: "openai",
+                    model: "gpt-5",
+                    input: 100,
+                    output: 40,
+                    remote_seq: 1,
+                    usage_seq: 1,
+                    charged_input: 100,
+                    charged_output: 40,
+                    at: 2000,
+                },
+            )?
+            let _ = host_commit_session_turn(
+                db,
+                HostTurnCommit {
+                    session_id: "sess-u1",
+                    entry_id: "e-u2",
+                    text: "usage turn 2",
+                    turn_id: "turn-u2",
+                    thread_id: "th-u1",
+                    task_run_id: "run-u2",
+                    request_key: "rk-u2",
+                    provider: "anthropic",
+                    model: "claude-sonnet",
+                    input: 250,
+                    output: 50,
+                    remote_seq: 2,
+                    usage_seq: 2,
+                    charged_input: 350,
+                    charged_output: 90,
+                    at: 3000,
+                },
+            )?
+            assert host_api_dispatch_call(db, mut rt, "sessions", "cancel", "{\"sessionId\":\"missing\"}") is .Err { problem_code: .Some("not_found"), .. }
+            match host_api_dispatch_call(db, mut rt, "sessions", "cancel", "{\"sessionId\":\"sess-u1\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"cancelled\":true") && result_json.contains("\"wasLive\":false")
+                    assert events.len() == 2
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "usage", "summary", "{}") {
+                .Ok { result_json, .. } => {
+                    assert result_json.contains("\"requestCount\":2")
+                    assert result_json.contains("\"inputTokens\":350")
+                    assert result_json.contains("\"outputTokens\":90")
+                    assert result_json.contains("\"totalTokens\":440")
+                    assert result_json.contains("\"turnCount\":2")
+                    assert result_json.contains("\"openai\"") && result_json.contains("\"anthropic\"")
+                },
+                _ => assert false,
+            }
+            // Pagination & filter bounds checks.
+            assert host_api_dispatch_call(db, mut rt, "usage", "requests", "{\"limit\":0}") is .Err { problem_code: .Some("invalid_args"), .. }
+            assert host_api_dispatch_call(db, mut rt, "usage", "requests", "{\"limit\":501}") is .Err { problem_code: .Some("invalid_args"), .. }
+            assert host_api_dispatch_call(db, mut rt, "usage", "requests", "{\"offset\":-1}") is .Err { problem_code: .Some("invalid_args"), .. }
+            assert host_api_dispatch_call(db, mut rt, "usage", "requests", "{\"since\":5000,\"until\":1000}") is .Err { problem_code: .Some("invalid_args"), .. }
+            match host_api_dispatch_call(db, mut rt, "usage", "requests", "{\"limit\":1,\"offset\":0}") {
+                .Ok { result_json, .. } => {
+                    assert result_json.contains("\"total\":2") && result_json.contains("\"hasMore\":true") && result_json.contains("\"anthropic\"")
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "usage", "requests", "{\"provider\":\"openai\"}") {
+                .Ok { result_json, .. } => {
+                    assert result_json.contains("\"total\":1") && result_json.contains("\"hasMore\":false") && result_json.contains("\"gpt-5\"")
+                },
+                _ => assert false,
+            }
+            // Delete session -> session gone, billed usage records preserved!
+            match host_api_dispatch_call(db, mut rt, "sessions", "delete", "{\"sessionId\":\"sess-u1\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"deleted\":true") && events.len() == 2
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "usage", "summary", "{}") {
+                .Ok { result_json, .. } => assert result_json.contains("\"requestCount\":2"),
+                _ => assert false,
+            }
+
+            // 6. Machines & Runtimes: primary machine + persisted SSH machine + zero-OAR runtime catalog.
+            db.exec(
+                "INSERT INTO machine (id, kind, name, status, os, created_at, last_seen_at) VALUES ('m-ssh-1', 'ssh', 'gpu-box', 'offline', 'linux', 500, 900);",
+            )?
+            db.exec(
+                "INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at) VALUES ('sh-1', 'm-ssh-1', 'GPU Box', '10.0.0.9', 2222, 'ubuntu', 'manual', 500, 900);",
+            )?
+            match host_api_dispatch_call(db, mut rt, "machines", "list", "{}") {
+                .Ok { result_json, .. } => {
+                    assert result_json.contains("\"primaryId\":\"primary\"")
+                    assert result_json.contains("\"count\":2")
+                    assert result_json.contains("\"gpu-box\"") && result_json.contains("\"port\":2222")
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "machines", "status", "{}") {
+                .Ok { result_json, .. } => {
+                    assert result_json.contains("\"total\":2") && result_json.contains("\"sshCount\":1")
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "machines", "status", "{\"machineId\":\"m-ssh-1\"}") {
+                .Ok { result_json, .. } => assert result_json.contains("\"host\":\"10.0.0.9\""),
+                _ => assert false,
+            }
+            assert host_api_dispatch_call(db, mut rt, "machines", "status", "{\"machineId\":\"no-such-machine\"}") is .Err { problem_code: .Some("not_found"), .. }
+
+            match host_api_dispatch_call(db, mut rt, "runtimes", "list", "{}") {
+                .Ok { result_json, .. } => {
+                    assert result_json.contains("\"oarFree\":true")
+                    assert result_json.contains("\"acpConfigured\":true")
+                    assert result_json.contains("\"claude\"") && result_json.contains("\"codex\"") && result_json.contains("\"cursor\"")
+                },
+                _ => assert false,
+            }
+            assert host_api_dispatch_call(db, mut rt, "runtimes", "list", "{\"runtime\":\"oar-legacy\"}") is .Err { problem_code: .Some("not_found"), .. }
+
+            // 7. Settings list & delete.
+            assert host_api_dispatch_call(db, mut rt, "settings", "set", "{\"key\":\"ui.theme\",\"value\":\"dark\"}") is .Ok { .. }
+            assert host_api_dispatch_call(db, mut rt, "settings", "set", "{\"key\":\"ui.locale\",\"value\":\"en\"}") is .Ok { .. }
+            match host_api_dispatch_call(db, mut rt, "settings", "list", "{\"prefix\":\"ui.\"}") {
+                .Ok { result_json, .. } => {
+                    assert result_json.contains("\"count\":2") && result_json.contains("\"ui.theme\"") && !result_json.contains("chat.defaultAgent")
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "settings", "delete", "{\"key\":\"ui.locale\"}") {
+                .Ok { result_json, events } => {
+                    assert result_json.contains("\"deleted\":true") && events.len() == 1 && events[0].name == "setting:deleted"
+                },
+                _ => assert false,
+            }
+            match host_api_dispatch_call(db, mut rt, "settings", "delete", "{\"key\":\"ui.locale\"}") {
+                .Ok { result_json, events } => assert result_json.contains("\"deleted\":false") && events.is_empty(),
+                _ => assert false,
+            }
+
+            host_checkpoint_wal(db)?
+            host_verify_integrity(db)?
+        }
+
+        // ---- Phase 2: Reopen DB fresh (restart simulation) & verify eager `hello.state` has all 8 real snapshots ----
+        {
+            let db2 = SqliteDb.open(db_path, 5000)?
+            defer db2.close_quiet()
+            let state_json = host_api_initial_state_json(db2)?
+            assert state_json.contains("\"agents\":") && state_json.contains("\"defaultAgentId\":\"ag2\"") && !state_json.contains("\"Alpha Prime\"")
+            assert state_json.contains("\"projects\":") && state_json.contains("\"Core v2\"") && !state_json.contains("\"Temp\"")
+            assert state_json.contains("\"conversations\":") && state_json.contains("\"Design Review\"") && !state_json.contains("\"Scratch\"")
+            assert state_json.contains("\"tasks\":") && state_json.contains("\"Step 1 Refined\"") && state_json.contains("\"dependsOnId\":\"t1\"") && !state_json.contains("\"t-del\"")
+            assert state_json.contains("\"machines\":") && state_json.contains("\"gpu-box\"") && state_json.contains("\"primary\"")
+            assert state_json.contains("\"runtimes\":") && state_json.contains("\"oarFree\":true")
+            assert state_json.contains("\"usage\":") && state_json.contains("\"totalTokens\":440")
+            assert state_json.contains("\"settings\":") && state_json.contains("\"ui.theme\"") && !state_json.contains("\"ui.locale\"")
+            host_verify_integrity(db2)?
+        }
     }
 }

@@ -141,10 +141,257 @@ priv fn api_now_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000i64
 }
 
+pub fn host_api_live_session_count(rt: HostRuntimeState) -> u64 {
+    rt.sessions.len()
+}
+
+pub fn host_api_has_active_turn_for_agent(rt: HostRuntimeState, agent_id: str) -> bool {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.agent_id == agent_id && !s.client.exited && s.active_turn_id.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn host_api_has_active_turn_for_conversation(rt: HostRuntimeState, conversation_id: str) -> bool {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if !s.client.exited && s.active_turn_id.is_some() {
+            if s.conversation_id is .Some(cid) && cid == conversation_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn host_api_has_active_turn_for_task(rt: HostRuntimeState, task_id: str) -> bool {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if !s.client.exited && s.active_turn_id.is_some() {
+            if s.task_id is .Some(tid) && tid == task_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn host_api_has_pending_commit_for_task(rt: HostRuntimeState, task_id: str) -> bool {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if s.pending_commit.is_some() {
+            if s.task_id is .Some(tid) && tid == task_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn host_api_has_active_turn_for_project(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    project_id: str,
+) -> bool needs { SqliteFfi } {
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        if !s.client.exited && s.active_turn_id.is_some() {
+            match try host_db_get_session(db, s.session_id) {
+                .Ok(.Some(row)) => {
+                    if row.project_id is .Some(pid) && pid == project_id {
+                        return true
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+pub fn host_api_reap_sessions_for_task(
+    mut rt: HostRuntimeState,
+    task_id: str,
+    reason: str,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let reaped: u64 = 0
+    let prev = std.mem.replace(mut rt.sessions, [])
+    for sess in move prev {
+        let matches = match sess.task_id {
+            .Some(tid) => tid == task_id,
+            .None => false,
+        }
+        if matches {
+            let sid = sess.session_id.clone()
+            let _ = sess.engine.cancel_active_turn()
+            let HostLiveSession { client, .. } = move sess
+            let _ = client.cancel_and_reap(mut rt.driver_registry, reason, 250u64)
+            let _ = rt.driver_registry.release(sid)
+            reaped += 1
+        } else {
+            rt.sessions.push(move sess)
+        }
+    }
+    reaped
+}
+
+pub fn host_api_reap_sessions_for_conversation(
+    mut rt: HostRuntimeState,
+    conversation_id: str,
+    reason: str,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let reaped: u64 = 0
+    let prev = std.mem.replace(mut rt.sessions, [])
+    for sess in move prev {
+        let matches = match sess.conversation_id {
+            .Some(cid) => cid == conversation_id,
+            .None => false,
+        }
+        if matches {
+            let sid = sess.session_id.clone()
+            let HostLiveSession { client, .. } = move sess
+            let _ = client.cancel_and_reap(mut rt.driver_registry, reason, 200u64)
+            let _ = rt.driver_registry.release(sid)
+            reaped += 1
+        } else {
+            rt.sessions.push(move sess)
+        }
+    }
+    reaped
+}
+
+pub fn host_api_reap_sessions_for_project(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    project_id: str,
+    reason: str,
+) -> u64 needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let reaped: u64 = 0
+    let prev = std.mem.replace(mut rt.sessions, [])
+    for sess in move prev {
+        let matches = match try host_db_get_session(db, sess.session_id) {
+            .Ok(.Some(row)) => match row.project_id {
+                .Some(pid) => pid == project_id,
+                .None => false,
+            },
+            _ => false,
+        }
+        if matches {
+            let sid = sess.session_id.clone()
+            let HostLiveSession { client, .. } = move sess
+            let _ = client.cancel_and_reap(mut rt.driver_registry, reason, 200u64)
+            let _ = rt.driver_registry.release(sid)
+            reaped += 1
+        } else {
+            rt.sessions.push(move sess)
+        }
+    }
+    reaped
+}
+
+pub fn host_api_cancel_session_live(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    session_id: str,
+    reason: str,
+    now_ms: i64,
+) -> HostSessionCancelOutcome needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sess_opt = rt_take_session(mut rt, session_id)
+    let .Some(sess) = move sess_opt else { return .NotLive }
+    if sess.pending_commit.is_some() {
+        rt_put_session(mut rt, move sess)
+        return .CommitPending
+    }
+    let _ = sess.engine.cancel_active_turn()
+    let conv_id_opt: Option<str> = match sess.conversation_id { .Some(c) => .Some(c.clone()), .None => .None }
+    let task_id_opt: Option<str> = match sess.task_id { .Some(t) => .Some(t.clone()), .None => .None }
+    let task_run_id_opt: Option<str> = match sess.task_run_id { .Some(r) => .Some(r.clone()), .None => .None }
+    let schedule_id_opt: Option<str> = match sess.schedule_id { .Some(s) => .Some(s.clone()), .None => .None }
+    let schedule_run_id_opt: Option<str> = match sess.schedule_run_id { .Some(r) => .Some(r.clone()), .None => .None }
+    let HostLiveSession { client, .. } = move sess
+    let (receipt, _evs) = client.cancel_and_reap(mut rt.driver_registry, reason, 250u64)
+    let _ = rt.driver_registry.release(session_id)
+    if task_id_opt is .Some(tid) {
+        if !tid.is_empty() {
+            let _ = match try host_db_complete_task(db, tid, "cancelled", task_run_id_opt, now_ms) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+    }
+    if schedule_run_id_opt is .Some(srun_id) {
+        if api_fail_schedule(db, mut rt, srun_id, reason, now_ms) is .Some(err) {
+            return .SettlementFailed { message: err }
+        }
+    }
+    let receipt_json = receipt.to_json()
+    let out_events: Vec<HostWireOutboundEvent> = []
+    if conv_id_opt is .Some(cid) {
+        if !cid.is_empty() {
+            out_events.push(HostWireOutboundEvent {
+                target: "conversations.$cid",
+                name: "chat:cancelled",
+                data_json: receipt_json.clone(),
+                at_ms: now_ms,
+            })
+        }
+    }
+    if task_id_opt is .Some(tid) {
+        if !tid.is_empty() {
+            out_events.push(HostWireOutboundEvent {
+                target: "tasks.$tid",
+                name: "chat:cancelled",
+                data_json: receipt_json.clone(),
+                at_ms: now_ms,
+            })
+        }
+    }
+    if schedule_id_opt is .Some(sch_id) {
+        if !sch_id.is_empty() {
+            out_events.push(HostWireOutboundEvent {
+                target: "schedules",
+                name: "schedule:run_completed",
+                data_json: receipt_json.clone(),
+                at_ms: now_ms,
+            })
+            out_events.push(HostWireOutboundEvent {
+                target: "schedules.$sch_id",
+                name: "schedule:run_completed",
+                data_json: receipt_json.clone(),
+                at_ms: now_ms,
+            })
+        }
+    }
+    .Cancelled { receipt_json, events: move out_events }
+}
+
+pub fn host_api_prepare_delete_session_live(
+    mut rt: HostRuntimeState,
+    session_id: str,
+) -> HostSessionDeletePrecheck needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sess_opt = rt_take_session(mut rt, session_id)
+    let .Some(sess) = move sess_opt else { return .Ready }
+    if sess.pending_commit.is_some() {
+        rt_put_session(mut rt, move sess)
+        return .CommitPending
+    }
+    if !sess.client.exited && sess.active_turn_id.is_some() {
+        rt_put_session(mut rt, move sess)
+        return .Busy
+    }
+    let HostLiveSession { client, .. } = move sess
+    let _ = client.cancel_and_reap(mut rt.driver_registry, "session_deleted", 200u64)
+    let _ = rt.driver_registry.release(session_id)
+    .Ready
+}
+
 /// Returns the EXACT, HONEST list of Wire ops implemented by standalone `yuki-server host` (ADR-0012).
 /// Every op published here is implemented in `host_api_dispatch_call`; zero unimplemented ops are advertised.
 pub fn host_api_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(60)
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(83)
     ops.push(HostWireOpDesc { name: "auth.status", target: "auth", action: "status", description: "Return authentication and protocol status" })
     ops.push(HostWireOpDesc { name: "devices.list", target: "devices", action: "list", description: "List paired devices" })
     ops.push(HostWireOpDesc { name: "devices.register", target: "devices", action: "register", description: "Register a paired device" })
@@ -205,6 +452,7 @@ pub fn host_api_ops() -> Vec<HostWireOpDesc> {
     ops.push(HostWireOpDesc { name: "pairing.redeem", target: "pairing", action: "redeem", description: "Redeem a valid pairing invite to register a paired device and issue a scoped device token" })
     ops.push(HostWireOpDesc { name: "pairing.revoke", target: "pairing", action: "revoke", description: "Revoke a pairing invite or paired device token immediately" })
     ops.push(HostWireOpDesc { name: "pairing.status", target: "pairing", action: "status", description: "Return active pairing invites, paired devices, and relay/devbox pairing status" })
+    host_client_ops_register(mut ops)
     ops
 }
 
@@ -212,19 +460,8 @@ pub fn host_api_ops() -> Vec<HostWireOpDesc> {
 // JSON Serializers
 // ============================================================================
 
-priv fn api_encode_agent(a: HostAgentRow) -> str {
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_object()
-    w.field_str("id", a.id)
-    w.field_str("name", a.name)
-    w.field_str("runtime", a.runtime)
-    match a.model {
-        .Some(m) => w.field_str("model", m),
-        .None => w.field_null("model"),
-    }
-    w.field_i64("createdAt", a.created_at)
-    w.end_object()
-    w.finish()
+priv fn api_encode_agent(a: HostAgentRow, default_agent_id: Option<str>) -> str {
+    host_client_encode_agent(a, default_agent_id)
 }
 
 priv fn api_encode_device(d: HostDeviceRow) -> str {
@@ -243,29 +480,11 @@ priv fn api_encode_device(d: HostDeviceRow) -> str {
 }
 
 priv fn api_encode_project(p: HostProjectRow) -> str {
-    let w = std.json.Writer.with_capacity(160)
-    w.begin_object()
-    w.field_str("id", p.id)
-    w.field_str("name", p.name)
-    w.field_str("description", p.description)
-    w.field_i64("createdAt", p.created_at)
-    w.field_i64("updatedAt", p.updated_at)
-    w.end_object()
-    w.finish()
+    host_client_encode_project(p)
 }
 
 priv fn api_encode_conversation(c: HostConversationRow) -> str {
-    let w = std.json.Writer.with_capacity(192)
-    w.begin_object()
-    w.field_str("id", c.id)
-    w.field_str("projectId", c.project_id)
-    w.field_str("name", c.name)
-    w.field_str("scope", c.scope)
-    w.field_i64("lastSeq", c.last_seq)
-    w.field_i64("createdAt", c.created_at)
-    w.field_i64("updatedAt", c.updated_at)
-    w.end_object()
-    w.finish()
+    host_client_encode_conversation(c)
 }
 
 priv fn api_encode_message(m: HostMessageRow) -> str {
@@ -366,115 +585,13 @@ priv fn api_encode_session_entry(e: HostSessionEntryRow) -> str {
     out.into_str_lossy()
 }
 
-priv fn api_encode_task_run(r: HostTaskRunRow) -> str {
-    let w = std.json.Writer.with_capacity(192)
-    w.begin_object()
-    w.field_str("id", r.id)
-    w.field_str("taskId", r.task_id)
-    match r.agent_id {
-        .Some(aid) => w.field_str("agentId", aid),
-        .None => w.field_null("agentId"),
-    }
-    w.field_str("status", r.status)
-    match r.session_id {
-        .Some(sid) => w.field_str("sessionId", sid),
-        .None => w.field_null("sessionId"),
-    }
-    match r.workspace {
-        .Some(ws) => w.field_str("workspace", ws),
-        .None => w.field_null("workspace"),
-    }
-    match r.error {
-        .Some(e) => w.field_str("error", e),
-        .None => w.field_null("error"),
-    }
-    w.field_i64("createdAt", r.created_at)
-    match r.started_at {
-        .Some(v) => w.field_i64("startedAt", v),
-        .None => w.field_null("startedAt"),
-    }
-    match r.finished_at {
-        .Some(v) => w.field_i64("finishedAt", v),
-        .None => w.field_null("finishedAt"),
-    }
-    w.end_object()
-    w.finish()
-}
-
-priv fn api_encode_task(t: HostTaskRow, runs: Vec<HostTaskRunRow>) -> str {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"number\":")
-    out.push_i64(t.number)
-    out.push_str(",\"id\":")
-    out.push_str(std.json.encode<str>(t.id))
-    out.push_str(",\"title\":")
-    out.push_str(std.json.encode<str>(t.title))
-    out.push_str(",\"description\":")
-    out.push_str(std.json.encode<str>(t.description))
-    out.push_str(",\"status\":")
-    out.push_str(std.json.encode<str>(t.status))
-    out.push_str(",\"projectId\":")
-    match t.project_id {
-        .Some(pid) => out.push_str(std.json.encode<str>(pid)),
-        .None => out.push_str("null"),
-    }
-    out.push_str(",\"assigneeAgent\":")
-    match t.assignee_agent {
-        .Some(aid) => out.push_str(std.json.encode<str>(aid)),
-        .None => out.push_str("null"),
-    }
-    out.push_str(",\"runs\":[")
-    for i in 0..runs.len() {
-        if i > 0 {
-            out.push_byte(',')
-        }
-        out.push_str(api_encode_task_run(runs[i]))
-    }
-    out.push_str("],\"createdAt\":")
-    out.push_i64(t.created_at)
-    out.push_str(",\"updatedAt\":")
-    out.push_i64(t.updated_at)
-    out.push_byte('}')
-    out.into_str_lossy()
+priv fn api_encode_task(t: HostTaskRow, runs: Vec<HostTaskRunRow>, deps: Vec<HostTaskDepRow>) -> str {
+    host_client_encode_task(t, runs, deps)
 }
 
 /// Builds eager ADR-0012 initial `hello.state` snapshot from real 84-migration SQLite tables.
 pub fn host_api_initial_state_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
-    let agents = host_db_list_agents(db)?
-    let projects = host_db_list_projects(db)?
-    let convs = host_db_list_conversations(db, .None)?
-    let tasks = host_db_list_tasks(db)?
-
-    let out = std.bytes.Bytes.with_capacity(1024)
-    out.push_str("{\"agents\":{\"sections\":{\"items\":[")
-    for i in 0..agents.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str(api_encode_agent(agents[i]))
-    }
-    out.push_str("]},\"revisions\":{\"items\":\"${agents.len()}\"}}")
-
-    out.push_str(",\"projects\":{\"sections\":{\"items\":[")
-    for i in 0..projects.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str(api_encode_project(projects[i]))
-    }
-    out.push_str("]},\"revisions\":{\"items\":\"${projects.len()}\"}}")
-
-    out.push_str(",\"conversations\":{\"sections\":{\"items\":[")
-    for i in 0..convs.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str(api_encode_conversation(convs[i]))
-    }
-    out.push_str("]},\"revisions\":{\"items\":\"${convs.len()}\"}}")
-
-    out.push_str(",\"tasks\":{\"sections\":{\"items\":[")
-    for i in 0..tasks.len() {
-        if i > 0 { out.push_byte(',') }
-        let runs = host_db_list_task_runs(db, tasks[i].id)?
-        out.push_str(api_encode_task(tasks[i], runs))
-    }
-    out.push_str("]},\"revisions\":{\"items\":\"${tasks.len()}\"}}}")
-    out.into_str_lossy()
+    host_client_initial_state_json(db)?
 }
 
 // ============================================================================
@@ -1376,11 +1493,20 @@ pub fn host_api_dispatch_call(
             .Ok(r) => r,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
+        let default_agent = match try host_db_get_default_agent(db) {
+            .Ok(d) => d,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
         let out = std.bytes.Bytes.with_capacity(256)
-        out.push_str("{\"agents\":[")
+        out.push_str("{\"defaultAgentId\":")
+        match default_agent {
+            .Some(did) => out.push_str(std.json.encode<str>(did)),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"agents\":[")
         for i in 0..rows.len() {
             if i > 0 { out.push_byte(',') }
-            out.push_str(api_encode_agent(rows[i]))
+            out.push_str(api_encode_agent(rows[i], default_agent))
         }
         out.push_str("]}")
         return .Ok { result_json: out.into_str_lossy(), events: [] }
@@ -1394,7 +1520,11 @@ pub fn host_api_dispatch_call(
             .Ok(r) => r,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
         }
-        return .Ok { result_json: api_encode_agent(row), events: [] }
+        let json = api_encode_agent(row, .None)
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "agents", name: "agent:created", data_json: json.clone(), at_ms: now_ms },
+        ]
+        return .Ok { result_json: json, events: move evs }
     }
 
     // ---- projects ----
@@ -1801,7 +1931,11 @@ pub fn host_api_dispatch_call(
                 .Ok(r) => r,
                 .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
             }
-            out.push_str(api_encode_task(rows[i], runs))
+            let deps = match try host_db_list_task_deps_for(db, rows[i].id) {
+                .Ok(d) => d,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+            out.push_str(api_encode_task(rows[i], runs, deps))
         }
         out.push_str("]}")
         return .Ok { result_json: out.into_str_lossy(), events: [] }
@@ -1816,7 +1950,7 @@ pub fn host_api_dispatch_call(
             .Ok(r) => r,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
         }
-        let json = api_encode_task(row, [])
+        let json = api_encode_task(row, [], [])
         let evs: Vec<HostWireOutboundEvent> = [
             HostWireOutboundEvent { target: "tasks", name: "task:created", data_json: json.clone(), at_ms: now_ms },
         ]
@@ -1929,7 +2063,11 @@ pub fn host_api_dispatch_call(
             .Ok(r) => r,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
-        let json = api_encode_task(row, runs)
+        let deps = match try host_db_list_task_deps_for(db, row.id) {
+            .Ok(d) => d,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let json = api_encode_task(row, runs, deps)
         let evs: Vec<HostWireOutboundEvent> = [
             HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: json.clone(), at_ms: now_ms },
         ]
@@ -2177,6 +2315,11 @@ pub fn host_api_dispatch_call(
         return res
     }
 
+    // ---- Wave 10 client lifecycle CRUD & inspection ops (`host_client_ops.blood`) ----
+    if host_client_ops_try_dispatch(db, mut rt, target, action, doc, now_ms) is .Some(res) {
+        return res
+    }
+
     // ---- Modular in-process subsystems (`host_subsystems.blood`) ----
     if host_subsystems_try_dispatch(db, mut rt.subs, target, action, doc, now_ms) is .Some(res) {
         return res
@@ -2217,7 +2360,9 @@ pub fn host_api_try_http(
         out.push_str("]}")
         return .Some((200u16, "OK", out.into_str_lossy()))
     }
-    let route: Option<(str, str)> = if method == "GET" && path == "/api/v1/projects" {
+    let route: Option<(str, str)> = if method == "GET" && path == "/api/v1/agents" {
+        .Some(("agents", "list"))
+    } else if method == "GET" && path == "/api/v1/projects" {
         .Some(("projects", "list"))
     } else if method == "POST" && path == "/api/v1/projects" {
         .Some(("projects", "create"))
@@ -2231,6 +2376,16 @@ pub fn host_api_try_http(
         .Some(("tasks", "create"))
     } else if method == "GET" && path == "/api/v1/sessions" {
         .Some(("sessions", "list"))
+    } else if method == "GET" && path == "/api/v1/machines" {
+        .Some(("machines", "list"))
+    } else if method == "GET" && path == "/api/v1/runtimes" {
+        .Some(("runtimes", "list"))
+    } else if method == "GET" && path == "/api/v1/usage/summary" {
+        .Some(("usage", "summary"))
+    } else if method == "GET" && path == "/api/v1/usage/requests" {
+        .Some(("usage", "requests"))
+    } else if method == "GET" && path == "/api/v1/settings" {
+        .Some(("settings", "list"))
     } else if method == "GET" && path == "/api/v1/devices" {
         .Some(("devices", "list"))
     } else if method == "POST" && path == "/api/v1/devices" {

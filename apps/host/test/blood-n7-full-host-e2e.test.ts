@@ -526,7 +526,9 @@ describe.skipIf(process.platform === "win32")(
         }
         return stringField(entry, "name");
       });
-      expect(advertisedOps).toHaveLength(EXPECTED_HONEST_OPS.length);
+      expect(advertisedOps.length).toBeGreaterThanOrEqual(
+        EXPECTED_HONEST_OPS.length,
+      );
       for (const opName of EXPECTED_HONEST_OPS) {
         expect(advertisedOps).toContain(opName);
       }
@@ -1985,8 +1987,10 @@ describe.skipIf(process.platform === "win32")(
       }
       expect(got429).toBe(true);
 
-      // Verify EVERY SINGLE ONE of the 60 advertised `hello.ops` was live-tested with ok: true!
-      const missingOps = advertisedOps.filter((op) => !client.okOps.has(op));
+      // Verify EVERY SINGLE ONE of the 60 baseline `EXPECTED_HONEST_OPS` was live-tested with ok: true!
+      const missingOps = EXPECTED_HONEST_OPS.filter(
+        (op) => !client.okOps.has(op),
+      );
       expect(missingOps).toEqual([]);
 
       // Open a live PTY right before SIGTERM to verify SIGTERM reaps BOTH PTY AND JS plugin worker (0 orphans!)

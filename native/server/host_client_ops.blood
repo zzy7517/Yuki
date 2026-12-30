@@ -1,0 +1,2336 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 10 Client Lifecycle CRUD, Inspection Ops & Eager ADR-0012 `hello.state`
+// ============================================================================
+
+/// Outcome of attempting to cancel a live in-process ACP session.
+pub enum HostSessionCancelOutcome {
+    NotLive
+    CommitPending
+    Cancelled { receipt_json: str, events: Vec<HostWireOutboundEvent> }
+    SettlementFailed { message: str }
+}
+
+/// Outcome of pre-checking and reaping an idle live session before `sessions.delete`.
+@derive(Copy, Eq)
+pub enum HostSessionDeletePrecheck {
+    Ready
+    Busy
+    CommitPending
+}
+
+/// Honest descriptor for a runtime in Yuki's zero-OAR registry (`packages/runtimes/src/builtin-runtimes.ts`).
+pub struct HostRuntimeDescriptor {
+    pub id: str
+    pub name: str
+    pub command: str
+    pub transport: str
+    pub steer: bool
+    pub images: bool
+    pub stop_task: bool
+    pub bundled: bool
+}
+
+/// Returns the honest, zero-OAR built-in Yuki runtime catalog (matching `packages/runtimes/src/builtin-runtimes.ts`).
+pub fn host_client_runtime_catalog_static() -> Vec<HostRuntimeDescriptor> {
+    let out: Vec<HostRuntimeDescriptor> = Vec.with_capacity(17)
+    out.push(HostRuntimeDescriptor { id: "acp", name: "Blood ACP", command: "", transport: "blood-acp", steer: true, images: true, stop_task: true, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "claude", name: "Claude Code", command: "claude", transport: "blood-acp", steer: true, images: true, stop_task: true, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "codex", name: "Codex", command: "codex", transport: "blood-acp", steer: true, images: true, stop_task: true, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "antigravity", name: "Antigravity", command: "agy", transport: "blood-acp", steer: true, images: false, stop_task: false, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "cursor", name: "Cursor", command: "cursor-agent", transport: "external-cli", steer: true, images: true, stop_task: false, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "opencode", name: "OpenCode", command: "opencode", transport: "blood-acp", steer: false, images: false, stop_task: false, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "dsh", name: "DeepSeek Harness", command: "dsh", transport: "blood-acp", steer: false, images: false, stop_task: true, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "kimi", name: "Kimi Code", command: "kimi", transport: "blood-acp", steer: false, images: false, stop_task: false, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "qwen", name: "Qwen Code", command: "qwen", transport: "blood-acp", steer: false, images: false, stop_task: false, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "qoder", name: "Qoder", command: "qodercli", transport: "blood-acp", steer: true, images: false, stop_task: true, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "factory", name: "Factory Droid", command: "droid", transport: "blood-acp", steer: true, images: true, stop_task: false, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "grok", name: "Grok Build", command: "grok", transport: "blood-acp", steer: true, images: true, stop_task: false, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "devin", name: "Devin", command: "devin", transport: "blood-acp", steer: false, images: false, stop_task: false, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "codebuddy", name: "CodeBuddy Code", command: "codebuddy", transport: "blood-acp", steer: false, images: false, stop_task: false, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "muse", name: "Muse Code", command: "muse", transport: "blood-acp", steer: true, images: true, stop_task: true, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "bottega", name: "Bottega", command: "bottega", transport: "blood-acp", steer: true, images: false, stop_task: false, bundled: false })
+    out.push(HostRuntimeDescriptor { id: "pi", name: "Pi", command: "pi", transport: "blood-acp", steer: true, images: true, stop_task: false, bundled: true })
+    out
+}
+
+/// Appends the 23 Wave 10 honest client lifecycle & read ops to `host_api_ops()`.
+pub fn host_client_ops_register(mut ops: Vec<HostWireOpDesc>) {
+    ops.push(HostWireOpDesc { name: "agents.update", target: "agents", action: "update", description: "Update an agent's persisted metadata, runtime, or model" })
+    ops.push(HostWireOpDesc { name: "agents.delete", target: "agents", action: "delete", description: "Soft-delete an idle agent after verifying default/channel/schedule invariants" })
+    ops.push(HostWireOpDesc { name: "agents.setDefault", target: "agents", action: "setDefault", description: "Set or clear the persisted default agent in settings" })
+    ops.push(HostWireOpDesc { name: "projects.update", target: "projects", action: "update", description: "Update a project's name, description, archive, or report settings" })
+    ops.push(HostWireOpDesc { name: "projects.delete", target: "projects", action: "delete", description: "Soft-delete idle projects and safely cascade to their conversations and sessions" })
+    ops.push(HostWireOpDesc { name: "conversations.update", target: "conversations", action: "update", description: "Update conversation title, goal, steward, model override, or archived state" })
+    ops.push(HostWireOpDesc { name: "conversations.delete", target: "conversations", action: "delete", description: "Soft-delete an idle conversation and retire its sessions" })
+    ops.push(HostWireOpDesc { name: "conversations.archive", target: "conversations", action: "archive", description: "Archive a conversation in yuki.sqlite" })
+    ops.push(HostWireOpDesc { name: "conversations.unarchive", target: "conversations", action: "unarchive", description: "Unarchive a conversation in yuki.sqlite" })
+    ops.push(HostWireOpDesc { name: "tasks.update", target: "tasks", action: "update", description: "Update a task's title, description, status, assignee, project, or pinned state" })
+    ops.push(HostWireOpDesc { name: "tasks.delete", target: "tasks", action: "delete", description: "Delete an idle task and cascade its persisted runs and dependencies" })
+    ops.push(HostWireOpDesc { name: "tasks.cancel", target: "tasks", action: "cancel", description: "Cancel a task, interrupt active runs, and reap live ACP sessions" })
+    ops.push(HostWireOpDesc { name: "tasks.dependencies.add", target: "tasks.dependencies", action: "add", description: "Add a cycle-checked dependency edge between two tasks" })
+    ops.push(HostWireOpDesc { name: "tasks.dependencies.remove", target: "tasks.dependencies", action: "remove", description: "Remove a persisted task dependency edge" })
+    ops.push(HostWireOpDesc { name: "sessions.delete", target: "sessions", action: "delete", description: "Delete an idle persisted session while preserving billed usage records" })
+    ops.push(HostWireOpDesc { name: "sessions.cancel", target: "sessions", action: "cancel", description: "Cancel a live session turn and reap its ACP child process group" })
+    ops.push(HostWireOpDesc { name: "usage.summary", target: "usage", action: "summary", description: "Aggregate persisted usage counters by provider, model, and agent from yuki.sqlite" })
+    ops.push(HostWireOpDesc { name: "usage.requests", target: "usage", action: "requests", description: "List paginated and filtered persisted usage records from yuki.sqlite" })
+    ops.push(HostWireOpDesc { name: "machines.list", target: "machines", action: "list", description: "List the primary local machine and persisted SSH/daemon machines from yuki.sqlite" })
+    ops.push(HostWireOpDesc { name: "machines.status", target: "machines", action: "status", description: "Inspect live primary or persisted SSH machine status and session counts" })
+    ops.push(HostWireOpDesc { name: "runtimes.list", target: "runtimes", action: "list", description: "List Yuki's zero-OAR runtime catalog with honest live CLI and Blood ACP availability" })
+    ops.push(HostWireOpDesc { name: "settings.list", target: "settings", action: "list", description: "List persisted host settings from yuki.sqlite with optional prefix filter" })
+    ops.push(HostWireOpDesc { name: "settings.delete", target: "settings", action: "delete", description: "Delete a persisted host setting key from yuki.sqlite" })
+}
+
+// ============================================================================
+// Strict JSON Parsing Helpers (Fail-Closed on Wrong Types per PM 187)
+// ============================================================================
+
+priv fn cops_opt_str_checked(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(s)),
+                .Err(_) => .Err("'$key' must be a string"),
+            }
+        }
+        continue
+    }
+}
+
+/// Distinguishes absent (`.Ok(.None)`), explicit `null` (`.Ok(.Some(.None))`), string (`.Ok(.Some(.Some(s)))`),
+/// and invalid JSON type (`.Err(...)`).
+priv fn cops_opt_nullable_str(doc: std.json.Cursor, key: str) -> Result<Option<Option<str>>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Err("invalid JSON value for '$key'"),
+            }
+            if kind == .Null {
+                return .Ok(.Some(.None))
+            }
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(.Some(s))),
+                .Err(_) => .Err("'$key' must be a string or null"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn cops_opt_bool_checked(doc: std.json.Cursor, key: str) -> Result<Option<bool>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_bool() {
+                .Ok(b) => .Ok(.Some(b)),
+                .Err(_) => .Err("'$key' must be a boolean"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn cops_opt_i64_checked(doc: std.json.Cursor, key: str) -> Result<Option<i64>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_i64() {
+                .Ok(v) => .Ok(.Some(v)),
+                .Err(_) => .Err("'$key' must be an integer"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn cops_str_array_strict(doc: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(out) }
+        let .Some(entry) = entry_opt else { return .Ok(out) }
+        if (entry.key_str() ?? "") != key {
+            continue
+        }
+        let kind = match try entry.value.kind() {
+            .Ok(k) => k,
+            .Err(_) => return .Err("invalid JSON value for '$key'"),
+        }
+        if kind != .Array {
+            return .Err("'$key' must be an array of strings")
+        }
+        let arr = entry.value
+        loop {
+            let .Some(elem) = acp_json_next_elem(mut arr) else { break }
+            match try elem.as_str() {
+                .Ok(s) if !s.trim().is_empty() => out.push(s.trim()),
+                _ => return .Err("'$key' must contain only non-empty strings"),
+            }
+            continue
+        }
+        return .Ok(out)
+    }
+}
+
+priv fn cops_valid_thinking_level(level: str) -> bool {
+    level == "off"
+        || level == "minimal"
+        || level == "low"
+        || level == "medium"
+        || level == "high"
+        || level == "xhigh"
+        || level == "max"
+}
+
+priv fn cops_valid_task_status(status: str) -> bool {
+    status == "backlog"
+        || status == "todo"
+        || status == "in_progress"
+        || status == "in_review"
+        || status == "later"
+        || status == "done"
+        || status == "blocked"
+        || status == "cancelled"
+}
+
+priv fn cops_valid_usage_status(status: str) -> bool {
+    status == "ok" || status == "error" || status == "aborted"
+}
+
+priv fn cops_valid_rust_accel(val: str) -> bool {
+    val == "inherit" || val == "enabled" || val == "disabled"
+}
+
+priv fn cops_starts_with(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn cops_slice(text: str, start: u64, end: u64) -> str {
+    if end <= start || start >= text.len() { return "" }
+    let capped = if end > text.len() { text.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(capped - start)
+    for i in start..capped { b.push_byte(text.byte(i)) }
+    b.into_str_lossy()
+}
+
+/// Probes `PATH` for `command` without invoking any subprocess.
+priv fn cops_find_in_path(command: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if command.is_empty() { return .None }
+    // Absolute or relative path supplied directly.
+    for i in 0..command.len() {
+        if command.byte(i) == '/' {
+            let exists = try { std.sys.Fs.exists(command)? } catch { std.sys.IoError { .. } => false }
+            return if exists { .Some(command.clone()) } else { .None }
+        }
+    }
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
+    let n = path_env.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && path_env.byte(end) != ':' { end += 1 }
+        let dir = cops_slice(path_env, pos, end)
+        if !dir.is_empty() {
+            let cand = std.path.join(dir, command)
+            let exists = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                return .Some(cand)
+            }
+        }
+        pos = end + 1
+    }
+    .None
+}
+
+// ============================================================================
+// Rich Entity & Snapshot JSON Encoders
+// ============================================================================
+
+pub fn host_client_encode_agent(a: HostAgentRow, default_agent_id: Option<str>) -> str {
+    let is_default = match default_agent_id {
+        .Some(did) => did == a.id,
+        .None => false,
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("id", a.id)
+    w.field_str("name", a.name)
+    w.field_str("instructions", a.instructions)
+    w.field_str("persona", a.persona)
+    w.field_str("runtime", a.runtime)
+    match a.model {
+        .Some(m) => w.field_str("model", m),
+        .None => w.field_null("model"),
+    }
+    match a.thinking_level {
+        .Some(tl) => w.field_str("thinkingLevel", tl),
+        .None => w.field_null("thinkingLevel"),
+    }
+    match a.avatar_seed {
+        .Some(av) => w.field_str("avatarSeed", av),
+        .None => w.field_null("avatarSeed"),
+    }
+    match a.profile_id {
+        .Some(pid) => w.field_str("profileId", pid),
+        .None => w.field_null("profileId"),
+    }
+    w.field_bool("isDefault", is_default)
+    w.field_i64("createdAt", a.created_at)
+    w.field_i64("updatedAt", a.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+pub fn host_client_encode_project(p: HostProjectRow) -> str {
+    let w = std.json.Writer.with_capacity(224)
+    w.begin_object()
+    w.field_str("id", p.id)
+    w.field_str("name", p.name)
+    w.field_str("kind", p.kind)
+    w.field_str("description", p.description)
+    w.field_bool("archived", p.archived)
+    w.field_bool("shareReports", p.share_reports)
+    w.field_str("rustAcceleration", p.rust_acceleration)
+    w.field_i64("createdAt", p.created_at)
+    w.field_i64("updatedAt", p.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+pub fn host_client_encode_conversation(c: HostConversationRow) -> str {
+    let w = std.json.Writer.with_capacity(288)
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_str("projectId", c.project_id)
+    w.field_str("name", c.name)
+    w.field_str("goal", c.goal)
+    w.field_str("decided", c.decided)
+    match c.steward_id {
+        .Some(s) => w.field_str("stewardId", s),
+        .None => w.field_null("stewardId"),
+    }
+    match c.model_override {
+        .Some(m) => w.field_str("modelOverride", m),
+        .None => w.field_null("modelOverride"),
+    }
+    w.field_bool("archived", c.archived)
+    match c.archived_at {
+        .Some(ts) => w.field_i64("archivedAt", ts),
+        .None => w.field_null("archivedAt"),
+    }
+    w.field_str("scope", c.scope)
+    w.field_i64("lastSeq", c.last_seq)
+    w.field_i64("createdAt", c.created_at)
+    w.field_i64("updatedAt", c.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn cops_encode_task_run(r: HostTaskRunRow) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("id", r.id)
+    w.field_str("taskId", r.task_id)
+    match r.agent_id {
+        .Some(aid) => w.field_str("agentId", aid),
+        .None => w.field_null("agentId"),
+    }
+    w.field_str("status", r.status)
+    match r.session_id {
+        .Some(sid) => w.field_str("sessionId", sid),
+        .None => w.field_null("sessionId"),
+    }
+    match r.workspace {
+        .Some(ws) => w.field_str("workspace", ws),
+        .None => w.field_null("workspace"),
+    }
+    match r.error {
+        .Some(e) => w.field_str("error", e),
+        .None => w.field_null("error"),
+    }
+    w.field_i64("createdAt", r.created_at)
+    match r.started_at {
+        .Some(v) => w.field_i64("startedAt", v),
+        .None => w.field_null("startedAt"),
+    }
+    match r.finished_at {
+        .Some(v) => w.field_i64("finishedAt", v),
+        .None => w.field_null("finishedAt"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn host_client_encode_task(
+    t: HostTaskRow,
+    runs: Vec<HostTaskRunRow>,
+    deps: Vec<HostTaskDepRow>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"number\":")
+    out.push_i64(t.number)
+    out.push_str(",\"id\":")
+    out.push_str(std.json.encode<str>(t.id))
+    out.push_str(",\"title\":")
+    out.push_str(std.json.encode<str>(t.title))
+    out.push_str(",\"description\":")
+    out.push_str(std.json.encode<str>(t.description))
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode<str>(t.status))
+    out.push_str(",\"projectId\":")
+    match t.project_id {
+        .Some(pid) => out.push_str(std.json.encode<str>(pid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"assigneeAgent\":")
+    match t.assignee_agent {
+        .Some(aid) => out.push_str(std.json.encode<str>(aid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"parentId\":")
+    match t.parent_id {
+        .Some(pid) => out.push_str(std.json.encode<str>(pid)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"pinned\":")
+    out.push_str(if t.pinned { "true" } else { "false" })
+    out.push_str(",\"archivedAt\":")
+    match t.archived_at {
+        .Some(ts) => out.push_i64(ts),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"modelOverride\":")
+    match t.model_override {
+        .Some(mo) => out.push_str(std.json.encode<str>(mo)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"dependencies\":[")
+    for i in 0..deps.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"dependsOnId\":")
+        out.push_str(std.json.encode<str>(deps[i].depends_on_id))
+        out.push_str(",\"requireDone\":")
+        out.push_str(if deps[i].require_done { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str("],\"runs\":[")
+    for i in 0..runs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(cops_encode_task_run(runs[i]))
+    }
+    out.push_str("],\"createdAt\":")
+    out.push_i64(t.created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(t.updated_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn host_client_encode_machine(m: HostMachineRow) -> str {
+    let w = std.json.Writer.with_capacity(288)
+    w.begin_object()
+    w.field_str("id", m.id)
+    w.field_str("kind", m.kind)
+    w.field_str("name", m.name)
+    w.field_str("status", m.status)
+    w.field_bool("isPrimary", m.kind == "primary")
+    match m.fingerprint {
+        .Some(v) => w.field_str("fingerprint", v),
+        .None => w.field_null("fingerprint"),
+    }
+    match m.home {
+        .Some(v) => w.field_str("home", v),
+        .None => w.field_null("home"),
+    }
+    match m.os {
+        .Some(v) => w.field_str("os", v),
+        .None => w.field_null("os"),
+    }
+    w.field_i64("createdAt", m.created_at)
+    match m.last_seen_at {
+        .Some(v) => w.field_i64("lastSeenAt", v),
+        .None => w.field_null("lastSeenAt"),
+    }
+    if m.ssh_host is .Some(shost) {
+        w.key("ssh")
+        w.begin_object()
+        w.field_str("host", shost)
+        w.field_i64("port", m.ssh_port ?? 22)
+        w.field_str("username", m.ssh_username ?? "")
+        w.field_str("label", m.ssh_label ?? "")
+        w.field_str("source", m.ssh_source ?? "manual")
+        match m.ssh_last_test_at {
+            .Some(t) => w.field_i64("lastTestAt", t),
+            .None => w.field_null("lastTestAt"),
+        }
+        match m.ssh_last_test_ok {
+            .Some(ok) => w.field_bool("lastTestOk", ok),
+            .None => w.field_null("lastTestOk"),
+        }
+        w.end_object()
+    } else {
+        w.field_null("ssh")
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn host_client_encode_runtime(
+    d: HostRuntimeDescriptor,
+    installed: Option<bool>,
+    command_path: Option<str>,
+) -> str {
+    let w = std.json.Writer.with_capacity(224)
+    w.begin_object()
+    w.field_str("id", d.id)
+    w.field_str("name", d.name)
+    if d.command.is_empty() {
+        w.field_null("command")
+    } else {
+        w.field_str("command", d.command)
+    }
+    w.field_str("transport", d.transport)
+    w.field_bool("oarFree", true)
+    w.field_bool("bundled", d.bundled)
+    match installed {
+        .Some(v) => w.field_bool("installed", v),
+        .None => w.field_null("installed"),
+    }
+    match command_path {
+        .Some(p) => w.field_str("commandPath", p),
+        .None => w.field_null("commandPath"),
+    }
+    w.key("capabilities")
+    w.begin_object()
+    w.field_bool("steer", d.steer)
+    w.field_bool("images", d.images)
+    w.field_bool("stopTask", d.stop_task)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn host_client_encode_usage_summary(agg: HostUsageAggregate) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_i64("requestCount", agg.request_count)
+    w.field_i64("okCount", agg.ok_count)
+    w.field_i64("errorCount", agg.error_count)
+    w.field_i64("abortedCount", agg.aborted_count)
+    w.field_i64("inputTokens", agg.input_tokens)
+    w.field_i64("outputTokens", agg.output_tokens)
+    w.field_i64("cacheReadTokens", agg.cache_read_tokens)
+    w.field_i64("cacheWriteTokens", agg.cache_write_tokens)
+    w.field_i64("reasoningTokens", agg.reasoning_tokens)
+    w.field_i64("totalTokens", agg.total_tokens)
+    w.field_i64("costMicros", agg.cost_micros)
+    w.field_i64("turnCount", agg.turn_count)
+
+    w.key("byProvider")
+    w.begin_array()
+    for i in 0..agg.by_provider.len() {
+        let p = agg.by_provider[i]
+        w.begin_object()
+        w.field_str("provider", p.provider)
+        w.field_i64("requestCount", p.request_count)
+        w.field_i64("inputTokens", p.input_tokens)
+        w.field_i64("outputTokens", p.output_tokens)
+        w.field_i64("totalTokens", p.total_tokens)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("byModel")
+    w.begin_array()
+    for i in 0..agg.by_model.len() {
+        let m = agg.by_model[i]
+        w.begin_object()
+        w.field_str("provider", m.provider)
+        w.field_str("model", m.model)
+        w.field_i64("requestCount", m.request_count)
+        w.field_i64("inputTokens", m.input_tokens)
+        w.field_i64("outputTokens", m.output_tokens)
+        w.field_i64("totalTokens", m.total_tokens)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("byAgent")
+    w.begin_array()
+    for i in 0..agg.by_agent.len() {
+        let a = agg.by_agent[i]
+        w.begin_object()
+        match a.agent_id {
+            .Some(aid) => w.field_str("agentId", aid),
+            .None => w.field_null("agentId"),
+        }
+        w.field_i64("requestCount", a.request_count)
+        w.field_i64("inputTokens", a.input_tokens)
+        w.field_i64("outputTokens", a.output_tokens)
+        w.field_i64("totalTokens", a.total_tokens)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn host_client_encode_usage_request(r: HostUsageRequestRow) -> str {
+    let w = std.json.Writer.with_capacity(320)
+    w.begin_object()
+    w.field_i64("id", r.id)
+    w.field_i64("at", r.at)
+    match r.session_id { .Some(v) => w.field_str("sessionId", v), .None => w.field_null("sessionId") }
+    match r.agent_id { .Some(v) => w.field_str("agentId", v), .None => w.field_null("agentId") }
+    match r.conversation_id { .Some(v) => w.field_str("conversationId", v), .None => w.field_null("conversationId") }
+    match r.task_id { .Some(v) => w.field_str("taskId", v), .None => w.field_null("taskId") }
+    match r.task_run_id { .Some(v) => w.field_str("taskRunId", v), .None => w.field_null("taskRunId") }
+    match r.turn_id { .Some(v) => w.field_str("turnId", v), .None => w.field_null("turnId") }
+    match r.request_key { .Some(v) => w.field_str("requestKey", v), .None => w.field_null("requestKey") }
+    w.field_str("provider", r.provider)
+    w.field_str("model", r.model)
+    w.field_i64("input", r.input)
+    w.field_i64("output", r.output)
+    w.field_i64("cacheRead", r.cache_read)
+    w.field_i64("cacheWrite", r.cache_write)
+    w.field_i64("reasoning", r.reasoning)
+    w.field_i64("total", r.total)
+    w.field_i64("costMicros", r.cost_micros)
+    w.field_str("status", r.status)
+    match r.error { .Some(v) => w.field_str("error", v), .None => w.field_null("error") }
+    w.field_str("usageSource", r.usage_source)
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Eager ADR-0012 `hello.state` Projection (All 8 Real SQLite Targets)
+// ============================================================================
+
+/// Builds accurate eager ADR-0012 `hello.state` snapshots for `agents`, `projects`, `conversations`,
+/// `tasks`, `machines`, `runtimes`, `usage`, and `settings` from real `yuki.sqlite` tables.
+pub fn host_client_initial_state_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let default_agent = host_db_get_default_agent(db)?
+    let agents = host_db_list_agents(db)?
+    let projects = host_db_list_projects(db)?
+    let convs = host_db_list_conversations(db, .None)?
+    let tasks = host_db_list_tasks(db)?
+    let machines = host_db_list_machines(db)?
+    let runtimes = host_client_runtime_catalog_static()
+    let usage_agg = host_db_usage_summary(
+        db,
+        HostUsageFilter {
+            since: .None,
+            until: .None,
+            session_id: .None,
+            agent_id: .None,
+            conversation_id: .None,
+            task_id: .None,
+            provider: .None,
+            model: .None,
+            status: .None,
+        },
+    )?
+    let settings = host_db_list_settings(db)?
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+
+    // 1. agents
+    out.push_str("{\"agents\":{\"sections\":{\"items\":[")
+    for i in 0..agents.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(host_client_encode_agent(agents[i], default_agent))
+    }
+    out.push_str("],\"defaultAgentId\":")
+    match default_agent {
+        .Some(did) => out.push_str(std.json.encode<str>(did)),
+        .None => out.push_str("null"),
+    }
+    out.push_str("},\"revisions\":{\"items\":\"${agents.len()}\"}}")
+
+    // 2. projects
+    out.push_str(",\"projects\":{\"sections\":{\"items\":[")
+    for i in 0..projects.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(host_client_encode_project(projects[i]))
+    }
+    out.push_str("]},\"revisions\":{\"items\":\"${projects.len()}\"}}")
+
+    // 3. conversations
+    out.push_str(",\"conversations\":{\"sections\":{\"items\":[")
+    for i in 0..convs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(host_client_encode_conversation(convs[i]))
+    }
+    out.push_str("]},\"revisions\":{\"items\":\"${convs.len()}\"}}")
+
+    // 4. tasks (with runs + dependency edges)
+    out.push_str(",\"tasks\":{\"sections\":{\"items\":[")
+    for i in 0..tasks.len() {
+        if i > 0 { out.push_byte(',') }
+        let runs = host_db_list_task_runs(db, tasks[i].id)?
+        let deps = host_db_list_task_deps_for(db, tasks[i].id)?
+        out.push_str(host_client_encode_task(tasks[i], runs, deps))
+    }
+    out.push_str("]},\"revisions\":{\"items\":\"${tasks.len()}\"}}")
+
+    // 5. machines (persisted machine + ssh_host rows, plus honest default primary fallback before first write)
+    let has_primary = false
+    for i in 0..machines.len() {
+        if machines[i].kind == "primary" { has_primary = true }
+    }
+    let machine_count = machines.len() + (if has_primary { 0u64 } else { 1u64 })
+    out.push_str(",\"machines\":{\"sections\":{\"items\":[")
+    let wrote_m = false
+    if !has_primary {
+        let fallback_primary = HostMachineRow {
+            id: "primary",
+            kind: "primary",
+            name: "local",
+            status: "online",
+            fingerprint: .None,
+            home: .None,
+            os: .Some("linux"),
+            created_at: 0,
+            last_seen_at: .None,
+            ssh_host: .None,
+            ssh_port: .None,
+            ssh_username: .None,
+            ssh_label: .None,
+            ssh_source: .None,
+            ssh_last_test_at: .None,
+            ssh_last_test_ok: .None,
+        }
+        out.push_str(host_client_encode_machine(fallback_primary))
+        wrote_m = true
+    }
+    for i in 0..machines.len() {
+        if wrote_m { out.push_byte(',') }
+        wrote_m = true
+        out.push_str(host_client_encode_machine(machines[i]))
+    }
+    out.push_str("]},\"revisions\":{\"items\":\"$machine_count\"}}")
+
+    // 6. runtimes (honest zero-OAR Yuki runtime registry)
+    out.push_str(",\"runtimes\":{\"sections\":{\"items\":[")
+    for i in 0..runtimes.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(host_client_encode_runtime(runtimes[i], .None, .None))
+    }
+    out.push_str("]},\"revisions\":{\"items\":\"${runtimes.len()}\"}}")
+
+    // 7. usage (real aggregated counters from `usage` & `usage_turn` tables)
+    let usage_rev = "${usage_agg.request_count}:${usage_agg.total_tokens}"
+    out.push_str(",\"usage\":{\"sections\":{\"summary\":")
+    out.push_str(host_client_encode_usage_summary(usage_agg))
+    out.push_str("},\"revisions\":{\"summary\":\"$usage_rev\"}}")
+
+    // 8. settings (real persisted rows from `setting` table)
+    out.push_str(",\"settings\":{\"sections\":{\"items\":[")
+    for i in 0..settings.len() {
+        if i > 0 { out.push_byte(',') }
+        let sw = std.json.Writer.with_capacity(96)
+        sw.begin_object()
+        sw.field_str("key", settings[i].key)
+        sw.field_str("value", settings[i].value)
+        sw.field_i64("updatedAt", settings[i].updated_at)
+        sw.end_object()
+        out.push_str(sw.finish())
+    }
+    out.push_str("],\"values\":{")
+    for i in 0..settings.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(settings[i].key))
+        out.push_byte(':')
+        out.push_str(std.json.encode<str>(settings[i].value))
+    }
+    out.push_str("}},\"revisions\":{\"items\":\"${settings.len()}\"}}}")
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Wave 10 Domain Handlers
+// ============================================================================
+
+priv fn cops_handle_agents_update(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let agent_id = match cops_opt_str_checked(doc, "agentId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if agent_id.is_empty() {
+        return .Err { message: "agents.update requires agentId", problem_code: .Some("invalid_args") }
+    }
+    let existing = match try host_db_get_agent(db, agent_id) {
+        .Ok(.Some(row)) => row,
+        .Ok(.None) => return .Err { message: "agent '$agent_id' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let name_opt = match cops_opt_str_checked(doc, "name") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let instructions_opt = match cops_opt_str_checked(doc, "instructions") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let persona_opt = match cops_opt_str_checked(doc, "persona") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let runtime_opt = match cops_opt_str_checked(doc, "runtime") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let model_opt = match cops_opt_nullable_str(doc, "model") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let tl_opt = match cops_opt_nullable_str(doc, "thinkingLevel") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let avatar_opt = match cops_opt_nullable_str(doc, "avatarSeed") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let profile_opt = match cops_opt_nullable_str(doc, "profileId") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    let next_name = match name_opt {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() || trimmed.len() > 80 {
+                return .Err { message: "agent name must be 1..80 characters", problem_code: .Some("invalid_args") }
+            }
+            match try host_db_agent_name_taken(db, trimmed, agent_id) {
+                .Ok(true) => return .Err { message: "another agent is already called '$trimmed'", problem_code: .Some("name_taken") },
+                .Ok(false) => trimmed,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+        .None => existing.name.clone(),
+    }
+    let next_runtime = match runtime_opt {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if trimmed.is_empty() {
+                return .Err { message: "agent runtime must be non-empty", problem_code: .Some("invalid_args") }
+            }
+            trimmed
+        },
+        .None => existing.runtime.clone(),
+    }
+    let next_model: Option<str> = match model_opt {
+        .Some(.Some(m)) => if m.trim().is_empty() { .None } else { .Some(m.trim()) },
+        .Some(.None) => .None,
+        .None => match existing.model { .Some(v) => .Some(v.clone()), .None => .None },
+    }
+    let next_tl: Option<str> = match tl_opt {
+        .Some(.Some(tl)) => {
+            if !cops_valid_thinking_level(tl) {
+                return .Err { message: "unknown thinkingLevel '$tl'", problem_code: .Some("invalid_args") }
+            }
+            .Some(tl.clone())
+        },
+        .Some(.None) => .None,
+        .None => match existing.thinking_level { .Some(v) => .Some(v.clone()), .None => .None },
+    }
+    let next_avatar: Option<str> = match avatar_opt {
+        .Some(.Some(av)) => if av.trim().is_empty() { .None } else { .Some(av.trim()) },
+        .Some(.None) => .None,
+        .None => match existing.avatar_seed { .Some(v) => .Some(v.clone()), .None => .None },
+    }
+    let next_profile: Option<str> = match profile_opt {
+        .Some(.Some(p)) => if p.trim().is_empty() { .None } else { .Some(p.trim()) },
+        .Some(.None) => .None,
+        .None => match existing.profile_id { .Some(v) => .Some(v.clone()), .None => .None },
+    }
+    let next_instructions = match instructions_opt { .Some(v) => v.clone(), .None => existing.instructions.clone() }
+    let next_persona = match persona_opt { .Some(v) => v.clone(), .None => existing.persona.clone() }
+
+    let changes_execution = runtime_opt.is_some()
+        || model_opt.is_some()
+        || tl_opt.is_some()
+        || instructions_opt.is_some()
+        || profile_opt.is_some()
+    if changes_execution && host_api_has_active_turn_for_agent(rt, agent_id) {
+        return .Err {
+            message: "agent '$agent_id' is currently answering; stop its replies first",
+            problem_code: .Some("busy"),
+        }
+    }
+
+    let updated = match try host_db_update_agent(
+        db,
+        HostUpdateAgentInput {
+            id: agent_id.clone(),
+            name: next_name,
+            instructions: next_instructions,
+            persona: next_persona,
+            runtime: next_runtime,
+            model: next_model,
+            thinking_level: next_tl,
+            avatar_seed: next_avatar,
+            profile_id: next_profile,
+            at: now_ms,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let default_id = match try host_db_get_default_agent(db) {
+        .Ok(d) => d,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let agent_json = host_client_encode_agent(updated, default_id)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "agents", name: "agent:updated", data_json: agent_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "agents.$agent_id", name: "agent:updated", data_json: agent_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"agent\":$agent_json}", events: move evs }
+}
+
+priv fn cops_handle_agents_delete(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let agent_id = match cops_opt_str_checked(doc, "agentId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if agent_id.is_empty() {
+        return .Err { message: "agents.delete requires agentId", problem_code: .Some("invalid_args") }
+    }
+    let existing = match try host_db_get_agent(db, agent_id) {
+        .Ok(.Some(row)) => row,
+        .Ok(.None) => return .Err { message: "agent '$agent_id' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if existing.system_role.is_some() {
+        return .Err {
+            message: "built-in system agents cannot be deleted",
+            problem_code: .Some("agent_in_use"),
+        }
+    }
+    match try host_db_get_default_agent(db) {
+        .Ok(.Some(did)) if did == agent_id => {
+            return .Err {
+                message: "agent '$agent_id' is the default agent; choose another default first",
+                problem_code: .Some("agent_in_use"),
+            }
+        },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        _ => (),
+    }
+    if host_api_has_active_turn_for_agent(rt, agent_id) {
+        return .Err {
+            message: "agent '$agent_id' is currently working on a live session",
+            problem_code: .Some("agent_in_use"),
+        }
+    }
+    match try host_db_agent_blocking_ref(db, agent_id) {
+        .Ok(.Some(reason)) => return .Err { message: reason, problem_code: .Some("agent_in_use") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        .Ok(.None) => (),
+    }
+    match try host_db_soft_delete_agent(db, agent_id, now_ms) {
+        .Ok(true) => (),
+        .Ok(false) => return .Err { message: "agent '$agent_id' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("agentId", agent_id)
+    w.field_bool("deleted", true)
+    w.end_object()
+    let json = w.finish()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "agents", name: "agent:deleted", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "agents.$agent_id", name: "agent:deleted", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn cops_handle_agents_set_default(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let parsed = match cops_opt_nullable_str(doc, "agentId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err { message: "agents.setDefault requires agentId (string or null)", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if parsed is .Some(aid) {
+        if aid.trim().is_empty() {
+            return .Err { message: "agentId must be a non-empty string or null", problem_code: .Some("invalid_args") }
+        }
+        match try host_db_get_agent(db, aid) {
+            .Ok(.Some(_)) => (),
+            .Ok(.None) => return .Err { message: "agent '$aid' not found", problem_code: .Some("not_found") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+    if (try host_db_set_default_agent(db, parsed, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    match parsed {
+        .Some(aid) => w.field_str("agentId", aid),
+        .None => w.field_null("agentId"),
+    }
+    w.end_object()
+    let json = w.finish()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "agents", name: "agent:default_changed", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "settings", name: "setting:updated", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn cops_handle_projects_update(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let project_id = match cops_opt_str_checked(doc, "projectId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if project_id.is_empty() {
+        return .Err { message: "projects.update requires projectId", problem_code: .Some("invalid_args") }
+    }
+    let existing = match try host_db_get_project(db, project_id) {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Err { message: "project '$project_id' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let name_opt = match cops_opt_str_checked(doc, "name") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let desc_opt = match cops_opt_str_checked(doc, "description") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let archived_opt = match cops_opt_bool_checked(doc, "archived") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let share_opt = match cops_opt_bool_checked(doc, "shareReports") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let rust_opt = match cops_opt_str_checked(doc, "rustAcceleration") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    let next_name = match name_opt {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() || trimmed.len() > 120 {
+                return .Err { message: "project name must be 1..120 characters", problem_code: .Some("invalid_args") }
+            }
+            trimmed
+        },
+        .None => existing.name.clone(),
+    }
+    let next_rust = match rust_opt {
+        .Some(r) => {
+            if !cops_valid_rust_accel(r) {
+                return .Err { message: "rustAcceleration must be inherit, enabled, or disabled", problem_code: .Some("invalid_args") }
+            }
+            r
+        },
+        .None => existing.rust_acceleration.clone(),
+    }
+    let next_share = share_opt ?? existing.share_reports
+    let mark_reports = !existing.share_reports && next_share
+    let updated = match try host_db_update_project(
+        db,
+        HostUpdateProjectInput {
+            id: project_id.clone(),
+            name: next_name,
+            description: desc_opt ?? existing.description,
+            archived: archived_opt ?? existing.archived,
+            share_reports: next_share,
+            rust_acceleration: next_rust,
+            mark_reports_since: mark_reports,
+            at: now_ms,
+        },
+    ) {
+        .Ok(p) => p,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let proj_json = host_client_encode_project(updated)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "projects", name: "project:updated", data_json: proj_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "projects.$project_id", name: "project:updated", data_json: proj_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"project\":$proj_json}", events: move evs }
+}
+
+priv fn cops_handle_projects_delete(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ids: Vec<str> = []
+    match cops_opt_str_checked(doc, "projectId") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => ids.push(v.trim()),
+        .Ok(.Some(_)) => return .Err { message: "projectId must be non-empty", problem_code: .Some("invalid_args") },
+        .Ok(.None) => (),
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    match cops_opt_str_checked(doc, "id") {
+        .Ok(.Some(v)) if !v.trim().is_empty() => {
+            let trimmed = v.trim()
+            let dup = for i in 0..ids.len() { if ids[i] == trimmed { break true } } else { false }
+            if !dup { ids.push(trimmed) }
+        },
+        .Ok(.Some(_)) => return .Err { message: "id must be non-empty", problem_code: .Some("invalid_args") },
+        .Ok(.None) => (),
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let extra = match cops_str_array_strict(doc, "projectIds") {
+        .Ok(arr) => arr,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    for i in 0..extra.len() {
+        let item = extra[i]
+        let dup = for j in 0..ids.len() { if ids[j] == item { break true } } else { false }
+        if !dup { ids.push(item.clone()) }
+    }
+    if ids.is_empty() {
+        return .Err { message: "projects.delete requires projectId or projectIds", problem_code: .Some("invalid_args") }
+    }
+
+    for i in 0..ids.len() {
+        let pid = ids[i]
+        let proj = match try host_db_get_project(db, pid) {
+            .Ok(.Some(p)) => p,
+            .Ok(.None) => return .Err { message: "project '$pid' not found", problem_code: .Some("not_found") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if proj.kind == "agent_home" {
+            return .Err {
+                message: "an agent's home directory cannot be deleted",
+                problem_code: .Some("not_your_home"),
+            }
+        }
+        if host_api_has_active_turn_for_project(db, rt, pid) {
+            return .Err {
+                message: "project '$pid' has an active live session; stop it before deleting",
+                problem_code: .Some("project_in_use"),
+            }
+        }
+        match try host_db_project_has_active_work(db, pid) {
+            .Ok(true) => return .Err {
+                message: "project '$pid' has active task runs or schedules",
+                problem_code: .Some("project_in_use"),
+            },
+            .Ok(false) => (),
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+
+    let deleted = match try host_db_soft_delete_projects(db, ids, now_ms) {
+        .Ok(d) => d,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let evs: Vec<HostWireOutboundEvent> = []
+    for i in 0..deleted.len() {
+        let pid = deleted[i]
+        let _ = host_api_reap_sessions_for_project(db, mut rt, pid, "project_deleted")
+        let ev_json = "{\"projectId\":${std.json.encode<str>(pid)},\"deleted\":true}"
+        evs.push(HostWireOutboundEvent { target: "projects", name: "project:deleted", data_json: ev_json.clone(), at_ms: now_ms })
+        evs.push(HostWireOutboundEvent { target: "projects.$pid", name: "project:deleted", data_json: ev_json, at_ms: now_ms })
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.key("deleted")
+    w.begin_array()
+    for i in 0..deleted.len() { w.str(deleted[i]) }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: move evs }
+}
+
+priv fn cops_handle_conversations_update(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = match cops_opt_str_checked(doc, "conversationId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if cid.is_empty() {
+        return .Err { message: "conversations.update requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let existing = match try host_db_get_conversation(db, cid) {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => return .Err { message: "conversation '$cid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let name_opt: Option<str> = match cops_opt_str_checked(doc, "name") {
+        .Ok(.Some(v)) => .Some(v.clone()),
+        .Ok(.None) => match cops_opt_str_checked(doc, "title") {
+            .Ok(v) => v,
+            .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let goal_opt = match cops_opt_str_checked(doc, "goal") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let decided_opt = match cops_opt_str_checked(doc, "decided") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let archived_opt = match cops_opt_bool_checked(doc, "archived") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let steward_opt: Option<Option<str>> = match cops_opt_nullable_str(doc, "stewardId") {
+        .Ok(.Some(v)) => .Some(v),
+        .Ok(.None) => match cops_opt_nullable_str(doc, "defaultAgent") {
+            .Ok(v) => v,
+            .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let model_opt = match cops_opt_nullable_str(doc, "modelOverride") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    let next_name = match name_opt {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() || trimmed.len() > 160 {
+                return .Err { message: "conversation name must be 1..160 characters", problem_code: .Some("invalid_args") }
+            }
+            trimmed
+        },
+        .None => existing.name.clone(),
+    }
+    let next_steward: Option<str> = match steward_opt {
+        .Some(.Some(aid)) => {
+            if aid.trim().is_empty() {
+                .None
+            } else {
+                match try host_db_get_agent(db, aid) {
+                    .Ok(.Some(_)) => .Some(aid),
+                    .Ok(.None) => return .Err { message: "steward agent '$aid' not found", problem_code: .Some("not_found") },
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+            }
+        },
+        .Some(.None) => .None,
+        .None => existing.steward_id,
+    }
+    let next_model: Option<str> = match model_opt {
+        .Some(.Some(m)) => if m.trim().is_empty() { .None } else { .Some(m.trim()) },
+        .Some(.None) => .None,
+        .None => existing.model_override,
+    }
+    let next_archived = archived_opt ?? existing.archived
+    let next_archived_at: Option<i64> = match archived_opt {
+        .Some(true) => .Some(existing.archived_at ?? now_ms),
+        .Some(false) => .None,
+        .None => existing.archived_at,
+    }
+
+    let updated = match try host_db_update_conversation(
+        db,
+        HostUpdateConversationInput {
+            id: cid.clone(),
+            name: next_name,
+            renamed_by_user: name_opt.is_some(),
+            goal: goal_opt ?? existing.goal,
+            decided: decided_opt ?? existing.decided,
+            steward_id: next_steward,
+            model_override: next_model,
+            archived: next_archived,
+            archived_at: next_archived_at,
+            at: now_ms,
+        },
+    ) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let conv_json = host_client_encode_conversation(updated)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "conversations", name: "conversation:updated", data_json: conv_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:updated", data_json: conv_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"conversation\":$conv_json}", events: move evs }
+}
+
+priv fn cops_handle_conversations_archive(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    archived: bool,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = match cops_opt_str_checked(doc, "conversationId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if cid.is_empty() {
+        return .Err { message: "conversationId is required", problem_code: .Some("invalid_args") }
+    }
+    if archived && host_api_has_active_turn_for_conversation(rt, cid) {
+        return .Err {
+            message: "conversation '$cid' has an active turn; cancel it before archiving",
+            problem_code: .Some("conversation_busy"),
+        }
+    }
+    let updated = match try host_db_set_conversation_archived(db, cid, archived, now_ms) {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => return .Err { message: "conversation '$cid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let conv_json = host_client_encode_conversation(updated)
+    let ev_name = if archived { "conversation:archived" } else { "conversation:unarchived" }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "conversations", name: ev_name.clone(), data_json: conv_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "conversations.$cid", name: ev_name, data_json: conv_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"conversation\":$conv_json}", events: move evs }
+}
+
+priv fn cops_handle_conversations_delete(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cid = match cops_opt_str_checked(doc, "conversationId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if cid.is_empty() {
+        return .Err { message: "conversations.delete requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    if host_api_has_active_turn_for_conversation(rt, cid) {
+        return .Err {
+            message: "conversation '$cid' has an active turn; cancel it before deleting",
+            problem_code: .Some("conversation_busy"),
+        }
+    }
+    match try host_db_soft_delete_conversation(db, cid, now_ms) {
+        .Ok(true) => (),
+        .Ok(false) => return .Err { message: "conversation '$cid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let _ = host_api_reap_sessions_for_conversation(mut rt, cid, "conversation_deleted")
+    let json = "{\"conversationId\":${std.json.encode<str>(cid)},\"deleted\":true}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "conversations", name: "conversation:deleted", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "conversations.$cid", name: "conversation:deleted", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn cops_handle_tasks_update(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let tid = match cops_opt_str_checked(doc, "taskId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if tid.is_empty() {
+        return .Err { message: "tasks.update requires taskId", problem_code: .Some("invalid_args") }
+    }
+    let existing = match try host_db_get_task(db, tid) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let title_opt = match cops_opt_str_checked(doc, "title") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let desc_opt = match cops_opt_str_checked(doc, "description") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let status_opt = match cops_opt_str_checked(doc, "status") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let project_opt = match cops_opt_nullable_str(doc, "projectId") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let assignee_opt = match cops_opt_nullable_str(doc, "assigneeAgent") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let pinned_opt = match cops_opt_bool_checked(doc, "pinned") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let archived_opt = match cops_opt_bool_checked(doc, "archived") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let model_opt = match cops_opt_nullable_str(doc, "modelOverride") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+
+    let next_title = match title_opt {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() || trimmed.len() > 200 {
+                return .Err { message: "task title must be 1..200 characters", problem_code: .Some("invalid_args") }
+            }
+            trimmed
+        },
+        .None => existing.title.clone(),
+    }
+    let next_status = match status_opt {
+        .Some(st) => {
+            if !cops_valid_task_status(st) {
+                return .Err { message: "invalid task status '$st'", problem_code: .Some("invalid_args") }
+            }
+            st
+        },
+        .None => existing.status.clone(),
+    }
+    let next_project: Option<str> = match project_opt {
+        .Some(.Some(pid)) => {
+            if pid.trim().is_empty() {
+                .None
+            } else {
+                match try host_db_get_project(db, pid) {
+                    .Ok(.Some(_)) => .Some(pid),
+                    .Ok(.None) => return .Err { message: "project '$pid' not found", problem_code: .Some("not_found") },
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+            }
+        },
+        .Some(.None) => .None,
+        .None => existing.project_id,
+    }
+    let next_assignee: Option<str> = match assignee_opt {
+        .Some(.Some(aid)) => {
+            if aid.trim().is_empty() {
+                .None
+            } else {
+                match try host_db_get_agent(db, aid) {
+                    .Ok(.Some(_)) => .Some(aid),
+                    .Ok(.None) => return .Err { message: "assignee agent '$aid' not found", problem_code: .Some("not_found") },
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+            }
+        },
+        .Some(.None) => .None,
+        .None => existing.assignee_agent,
+    }
+    let next_archived_at: Option<i64> = match archived_opt {
+        .Some(true) => .Some(existing.archived_at ?? now_ms),
+        .Some(false) => .None,
+        .None => existing.archived_at,
+    }
+    let next_model: Option<str> = match model_opt {
+        .Some(.Some(m)) => if m.trim().is_empty() { .None } else { .Some(m.trim()) },
+        .Some(.None) => .None,
+        .None => existing.model_override,
+    }
+
+    let updated = match try host_db_update_task(
+        db,
+        HostUpdateTaskInput {
+            id: tid.clone(),
+            title: next_title,
+            description: desc_opt ?? existing.description,
+            status: next_status,
+            project_id: next_project,
+            assignee_agent: next_assignee,
+            pinned: pinned_opt ?? existing.pinned,
+            archived_at: next_archived_at,
+            model_override: next_model,
+            at: now_ms,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let runs = match try host_db_list_task_runs(db, tid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let deps = match try host_db_list_task_deps_for(db, tid) {
+        .Ok(d) => d,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let task_json = host_client_encode_task(updated, runs, deps)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: task_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: task_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"task\":$task_json}", events: move evs }
+}
+
+priv fn cops_handle_tasks_delete(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let tid = match cops_opt_str_checked(doc, "taskId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if tid.is_empty() {
+        return .Err { message: "tasks.delete requires taskId", problem_code: .Some("invalid_args") }
+    }
+    match try host_db_get_task(db, tid) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if rt.subs.cleanup_lock.is_taking(tid) {
+        return .Err { message: "task '$tid' is currently locked for cleanup", problem_code: .Some("cleanup_locked") }
+    }
+    if host_api_has_active_turn_for_task(rt, tid) {
+        return .Err { message: "task '$tid' has an active live session; cancel it first", problem_code: .Some("task_busy") }
+    }
+    match try host_task_running(db, tid) {
+        .Ok(true) => return .Err { message: "task '$tid' has a running task run; cancel it first", problem_code: .Some("task_busy") },
+        .Ok(false) => (),
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    match try host_db_delete_task(db, tid) {
+        .Ok(true) => (),
+        .Ok(false) => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let json = "{\"taskId\":${std.json.encode<str>(tid)},\"deleted\":true}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "tasks", name: "task:deleted", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "tasks.$tid", name: "task:deleted", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn cops_handle_tasks_cancel(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tid = match cops_opt_str_checked(doc, "taskId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if tid.is_empty() {
+        return .Err { message: "tasks.cancel requires taskId", problem_code: .Some("invalid_args") }
+    }
+    let reason = match cops_opt_str_checked(doc, "reason") {
+        .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
+        .Ok(_) => "cancelled",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    match try host_db_get_task(db, tid) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if host_api_has_pending_commit_for_task(rt, tid) {
+        return .Err { message: "task '$tid' has a pending turn commit", problem_code: .Some("commit_pending") }
+    }
+    let reaped = host_api_reap_sessions_for_task(mut rt, tid, reason)
+    let (updated, interrupted_runs) = match try host_db_cancel_task(db, tid, reason, now_ms) {
+        .Ok(pair) => pair,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let runs = match try host_db_list_task_runs(db, tid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let deps = match try host_db_list_task_deps_for(db, tid) {
+        .Ok(d) => d,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let task_json = host_client_encode_task(updated, runs, deps)
+    let out = "{\"task\":$task_json,\"interruptedRuns\":$interrupted_runs,\"reapedSessions\":$reaped}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "tasks", name: "task:cancelled", data_json: task_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "tasks.$tid", name: "task:cancelled", data_json: task_json, at_ms: now_ms },
+    ]
+    .Ok { result_json: out, events: move evs }
+}
+
+priv fn cops_handle_tasks_dep_add(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let tid = match cops_opt_str_checked(doc, "taskId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let dep_id = match cops_opt_str_checked(doc, "dependsOnId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "dependsOn") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if tid.is_empty() || dep_id.is_empty() {
+        return .Err { message: "tasks.dependencies.add requires taskId and dependsOnId", problem_code: .Some("invalid_args") }
+    }
+    let require_done = match cops_opt_bool_checked(doc, "requireDone") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => false,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+
+    let nodes = match try host_db_list_task_graph_nodes(db) {
+        .Ok(n) => n,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let idx_by_id: Map<str, u32> = Map.new()
+    for i in 0..nodes.len() {
+        idx_by_id.insert(nodes[i].id.clone(), i.to_u32())
+    }
+    let .Some(subject_idx) = idx_by_id.lookup(tid) else {
+        return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") }
+    }
+    let .Some(target_idx) = idx_by_id.lookup(dep_id) else {
+        return .Err { message: "dependency task '$dep_id' not found", problem_code: .Some("not_found") }
+    }
+
+    let n = nodes.len()
+    let parents: Vec<u32> = Vec.with_capacity(n)
+    let runs_with_children: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p_idx = match nodes[i].parent_id {
+            .Some(pid) => idx_by_id.lookup(pid) ?? TASK_NO_PARENT,
+            .None => TASK_NO_PARENT,
+        }
+        parents.push(p_idx)
+        runs_with_children.push(if nodes[i].runs_with_children { 1u32 } else { 0u32 })
+    }
+    let existing_deps = match try host_db_list_task_dependencies(db) {
+        .Ok(d) => d,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let graph_edges: Vec<u32> = []
+    for i in 0..existing_deps.len() {
+        if idx_by_id.lookup(existing_deps[i].task_id) is .Some(si) {
+            if idx_by_id.lookup(existing_deps[i].depends_on_id) is .Some(ti) {
+                graph_edges.push(si)
+                graph_edges.push(ti)
+            }
+        }
+    }
+    let out_cycle: Vec<u32> = Vec.with_capacity(n + 2)
+    for _ in 0..(n + 2) { out_cycle.push(0u32) }
+    let out_len: Vec<u32> = [0u32]
+    let mut_rc = task_graph_check_edge(
+        parents.slice(0, parents.len()),
+        runs_with_children.slice(0, runs_with_children.len()),
+        graph_edges.slice(0, graph_edges.len()),
+        subject_idx,
+        target_idx,
+        mut out_cycle.slice_mut(0, out_cycle.len()),
+        mut out_len.slice_mut(0, 1),
+    )
+    if mut_rc != TASK_MUT_OK && mut_rc != TASK_MUT_ALREADY {
+        let (code, msg) = if mut_rc == TASK_MUT_CYCLE {
+            ("dependency_cycle", "dependency would introduce a cycle")
+        } else if mut_rc == TASK_MUT_SELF {
+            ("self_dependency", "task cannot depend on itself")
+        } else if mut_rc == TASK_MUT_ANCESTOR || mut_rc == TASK_MUT_DESCENDANT {
+            ("invalid_dependency", "task cannot depend on an ancestor or descendant")
+        } else {
+            ("invalid_dependency", "invalid task dependency edge")
+        }
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+
+    if (try host_db_add_task_dependency(db, tid, dep_id, require_done, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let task_row = match try host_db_get_task(db, tid) {
+        .Ok(.Some(t)) => t,
+        _ => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
+    }
+    let runs = match try host_db_list_task_runs(db, tid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let deps = match try host_db_list_task_deps_for(db, tid) {
+        .Ok(d) => d,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let gate = match try host_task_gate(db, tid) {
+        .Ok(g) => g,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let gate_label = if gate.code == TASK_GATE_BROKEN {
+        "broken"
+    } else if gate.code == TASK_GATE_WAITING {
+        "waiting"
+    } else {
+        "resolved"
+    }
+    let task_json = host_client_encode_task(task_row, runs, deps)
+    let out = "{\"taskId\":${std.json.encode<str>(tid)},\"dependsOnId\":${std.json.encode<str>(dep_id)},\"requireDone\":${if require_done { "true" } else { "false" }},\"gate\":\"$gate_label\",\"task\":$task_json}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: task_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "tasks.$tid", name: "task:dependency_added", data_json: out.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: out, events: move evs }
+}
+
+priv fn cops_handle_tasks_dep_remove(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let tid = match cops_opt_str_checked(doc, "taskId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let dep_id = match cops_opt_str_checked(doc, "dependsOnId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "dependsOn") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if tid.is_empty() || dep_id.is_empty() {
+        return .Err { message: "tasks.dependencies.remove requires taskId and dependsOnId", problem_code: .Some("invalid_args") }
+    }
+    let task_row = match try host_db_get_task(db, tid) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let removed = match try host_db_remove_task_dependency(db, tid, dep_id) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let runs = match try host_db_list_task_runs(db, tid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let deps = match try host_db_list_task_deps_for(db, tid) {
+        .Ok(d) => d,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let gate = match try host_task_gate(db, tid) {
+        .Ok(g) => g,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let gate_label = if gate.code == TASK_GATE_BROKEN {
+        "broken"
+    } else if gate.code == TASK_GATE_WAITING {
+        "waiting"
+    } else {
+        "resolved"
+    }
+    let task_json = host_client_encode_task(task_row, runs, deps)
+    let out = "{\"taskId\":${std.json.encode<str>(tid)},\"dependsOnId\":${std.json.encode<str>(dep_id)},\"removed\":${if removed { "true" } else { "false" }},\"gate\":\"$gate_label\",\"task\":$task_json}"
+    let evs: Vec<HostWireOutboundEvent> = if removed {
+        [
+            HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: task_json.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "tasks.$tid", name: "task:dependency_removed", data_json: out.clone(), at_ms: now_ms },
+        ]
+    } else {
+        []
+    }
+    .Ok { result_json: out, events: move evs }
+}
+
+priv fn cops_handle_sessions_cancel(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sid = match cops_opt_str_checked(doc, "sessionId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if sid.is_empty() {
+        return .Err { message: "sessions.cancel requires sessionId", problem_code: .Some("invalid_args") }
+    }
+    let reason = match cops_opt_str_checked(doc, "reason") {
+        .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
+        .Ok(_) => "cancelled",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    match try host_db_get_session(db, sid) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return .Err { message: "session '$sid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    match host_api_cancel_session_live(db, mut rt, sid, reason, now_ms) {
+        .CommitPending => .Err {
+            message: "session '$sid' is awaiting commit",
+            problem_code: .Some("commit_pending"),
+        },
+        .SettlementFailed { message } => .Err {
+            message,
+            problem_code: .Some("commit_pending"),
+        },
+        .Cancelled { receipt_json, events } => {
+            let out = "{\"sessionId\":${std.json.encode<str>(sid)},\"cancelled\":true,\"wasLive\":true,\"receipt\":$receipt_json}"
+            let all_evs = move events
+            all_evs.push(HostWireOutboundEvent { target: "sessions", name: "session:cancelled", data_json: out.clone(), at_ms: now_ms })
+            all_evs.push(HostWireOutboundEvent { target: "sessions.$sid", name: "session:cancelled", data_json: out.clone(), at_ms: now_ms })
+            .Ok { result_json: out, events: move all_evs }
+        },
+        .NotLive => {
+            let out = "{\"sessionId\":${std.json.encode<str>(sid)},\"cancelled\":true,\"wasLive\":false,\"receipt\":null}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "sessions", name: "session:cancelled", data_json: out.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "sessions.$sid", name: "session:cancelled", data_json: out.clone(), at_ms: now_ms },
+            ]
+            .Ok { result_json: out, events: move evs }
+        },
+    }
+}
+
+priv fn cops_handle_sessions_delete(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sid = match cops_opt_str_checked(doc, "sessionId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => "",
+            .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if sid.is_empty() {
+        return .Err { message: "sessions.delete requires sessionId", problem_code: .Some("invalid_args") }
+    }
+    match try host_db_get_session(db, sid) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return .Err { message: "session '$sid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    match host_api_prepare_delete_session_live(mut rt, sid) {
+        .CommitPending => return .Err { message: "session '$sid' is awaiting commit", problem_code: .Some("commit_pending") },
+        .Busy => return .Err { message: "session '$sid' has an active turn; cancel it before deleting", problem_code: .Some("session_busy") },
+        .Ready => (),
+    }
+    match try host_db_delete_session(db, sid) {
+        .Ok(true) => (),
+        .Ok(false) => return .Err { message: "session '$sid' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let json = "{\"sessionId\":${std.json.encode<str>(sid)},\"deleted\":true}"
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "sessions", name: "session:deleted", data_json: json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "sessions.$sid", name: "session:deleted", data_json: json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json: json, events: move evs }
+}
+
+priv fn cops_parse_usage_filter(doc: std.json.Cursor) -> Result<HostUsageFilter, str> {
+    let since = cops_opt_i64_checked(doc, "since")?
+    let until = cops_opt_i64_checked(doc, "until")?
+    if since is .Some(s) {
+        if until is .Some(u) {
+            if u < s { return .Err("'until' must be >= 'since'") }
+        }
+    }
+    let session_id = cops_opt_str_checked(doc, "sessionId")?
+    let agent_id = cops_opt_str_checked(doc, "agentId")?
+    let conversation_id = cops_opt_str_checked(doc, "conversationId")?
+    let task_id = cops_opt_str_checked(doc, "taskId")?
+    let provider = cops_opt_str_checked(doc, "provider")?
+    let model = cops_opt_str_checked(doc, "model")?
+    let status = cops_opt_str_checked(doc, "status")?
+    if status is .Some(st) {
+        if !st.is_empty() && !cops_valid_usage_status(st) {
+            return .Err("status must be ok, error, or aborted")
+        }
+    }
+    .Ok(HostUsageFilter { since, until, session_id, agent_id, conversation_id, task_id, provider, model, status })
+}
+
+priv fn cops_handle_usage_summary(db: SqliteDb, doc: std.json.Cursor) -> HostApiCallResult needs { SqliteFfi } {
+    let filter = match cops_parse_usage_filter(doc) {
+        .Ok(f) => f,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let agg = match try host_db_usage_summary(db, filter) {
+        .Ok(a) => a,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok { result_json: host_client_encode_usage_summary(agg), events: [] }
+}
+
+priv fn cops_handle_usage_requests(db: SqliteDb, doc: std.json.Cursor) -> HostApiCallResult needs { SqliteFfi } {
+    let filter = match cops_parse_usage_filter(doc) {
+        .Ok(f) => f,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let limit = match cops_opt_i64_checked(doc, "limit") {
+        .Ok(.Some(v)) => {
+            if v < 1 || v > 500 {
+                return .Err { message: "limit must be between 1 and 500", problem_code: .Some("invalid_args") }
+            }
+            v
+        },
+        .Ok(.None) => 50,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let offset = match cops_opt_i64_checked(doc, "offset") {
+        .Ok(.Some(v)) => {
+            if v < 0 || v > 1_000_000 {
+                return .Err { message: "offset must be between 0 and 1000000", problem_code: .Some("invalid_args") }
+            }
+            v
+        },
+        .Ok(.None) => 0,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let (rows, total) = match try host_db_usage_requests(db, filter, limit, offset) {
+        .Ok(pair) => pair,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let has_more = (offset + rows.len().to_i64()) < total
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"requests\":[")
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(host_client_encode_usage_request(rows[i]))
+    }
+    out.push_str("],\"total\":")
+    out.push_i64(total)
+    out.push_str(",\"limit\":")
+    out.push_i64(limit)
+    out.push_str(",\"offset\":")
+    out.push_i64(offset)
+    out.push_str(",\"hasMore\":")
+    out.push_str(if has_more { "true" } else { "false" })
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn cops_ensure_primary_machine(db: SqliteDb, now_ms: i64) -> str needs { SqliteFfi, std.sys.Env } fails { ServerError } {
+    let host_name = std.sys.Env.var("HOSTNAME") ?? "local"
+    let home = std.sys.Env.var("HOME")
+    host_db_ensure_primary_machine(db, host_name, home, "linux", now_ms)?
+}
+
+priv fn cops_handle_machines_list(db: SqliteDb, now_ms: i64) -> HostApiCallResult needs { SqliteFfi, std.sys.Env } {
+    let primary_id = match try cops_ensure_primary_machine(db, now_ms) {
+        .Ok(pid) => pid,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let rows = match try host_db_list_machines(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"primaryId\":")
+    out.push_str(std.json.encode<str>(primary_id))
+    out.push_str(",\"count\":")
+    out.push_u64(rows.len())
+    out.push_str(",\"machines\":[")
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(host_client_encode_machine(rows[i]))
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn cops_handle_machines_status(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env } {
+    let primary_id = match try cops_ensure_primary_machine(db, now_ms) {
+        .Ok(pid) => pid,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let filter_id: Option<str> = match cops_opt_str_checked(doc, "machineId") {
+        .Ok(.Some(v)) => .Some(v.clone()),
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(v) => v,
+            .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    if filter_id is .Some(mid) {
+        if mid.trim().is_empty() {
+            return .Err { message: "machineId must be non-empty", problem_code: .Some("invalid_args") }
+        }
+        let mrow = match try host_db_get_machine(db, mid) {
+            .Ok(.Some(m)) => m,
+            .Ok(.None) => return .Err { message: "machine '$mid' not found", problem_code: .Some("not_found") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let live_sessions = if mrow.kind == "primary" { host_api_live_session_count(rt) } else { 0u64 }
+        let mjson = host_client_encode_machine(mrow)
+        return .Ok {
+            result_json: "{\"machine\":$mjson,\"liveSessions\":$live_sessions}",
+            events: [],
+        }
+    }
+    let rows = match try host_db_list_machines(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let online: u64 = 0
+    let offline: u64 = 0
+    let pending: u64 = 0
+    let ssh_count: u64 = 0
+    let primary_json = "null"
+    for i in 0..rows.len() {
+        let m = rows[i]
+        if m.status == "online" { online += 1 }
+        else if m.status == "offline" { offline += 1 }
+        else { pending += 1 }
+        if m.kind == "ssh" { ssh_count += 1 }
+        if m.id == primary_id {
+            primary_json = host_client_encode_machine(m)
+        }
+    }
+    let live_sessions = host_api_live_session_count(rt)
+    let active_ptys = rt.subs.has_active_ptys()
+    let out = "{\"primaryId\":${std.json.encode<str>(primary_id)},\"primary\":$primary_json,\"total\":${rows.len()},\"online\":$online,\"offline\":$offline,\"pending\":$pending,\"sshCount\":$ssh_count,\"liveSessions\":$live_sessions,\"hasActivePtys\":${if active_ptys { "true" } else { "false" }}}"
+    .Ok { result_json: out, events: [] }
+}
+
+priv fn cops_handle_runtimes_list(
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { std.sys.Env, std.sys.Fs } {
+    let filter_id: Option<str> = match cops_opt_str_checked(doc, "runtime") {
+        .Ok(.Some(v)) => .Some(v.clone()),
+        .Ok(.None) => match cops_opt_str_checked(doc, "id") {
+            .Ok(v) => v,
+            .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+        },
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let installed_only = match cops_opt_bool_checked(doc, "installedOnly") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => false,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") },
+    }
+    let catalog = host_client_runtime_catalog_static()
+    let items: Vec<str> = []
+    let matched_filter = false
+    for i in 0..catalog.len() {
+        let d = catalog[i]
+        if filter_id is .Some(fid) {
+            if !fid.is_empty() && d.id != fid {
+                continue
+            }
+            matched_filter = true
+        }
+        let (is_installed, cmd_path): (bool, Option<str>) = if d.id == "acp" {
+            match rt.default_acp_cmd {
+                .Some(c) if !c.is_empty() => match cops_find_in_path(c) {
+                    .Some(p) => (true, .Some(p)),
+                    .None => (false, .Some(c.clone())),
+                },
+                _ => (false, .None),
+            }
+        } else if d.bundled {
+            let p = cops_find_in_path(d.command)
+            (true, p)
+        } else {
+            let p = cops_find_in_path(d.command)
+            (p.is_some(), p)
+        }
+        if installed_only && !is_installed {
+            continue
+        }
+        items.push(host_client_encode_runtime(d, .Some(is_installed), cmd_path))
+    }
+    if filter_id is .Some(fid) {
+        if !fid.is_empty() && !matched_filter {
+            return .Err { message: "unknown runtime '$fid'", problem_code: .Some("not_found") }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"oarFree\":true,\"acpConfigured\":")
+    out.push_str(if rt.default_acp_cmd.is_some() { "true" } else { "false" })
+    out.push_str(",\"count\":")
+    out.push_u64(items.len())
+    out.push_str(",\"runtimes\":[")
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(items[i])
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn cops_handle_settings_list(db: SqliteDb, doc: std.json.Cursor) -> HostApiCallResult needs { SqliteFfi } {
+    let prefix = match cops_opt_str_checked(doc, "prefix") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let rows = match try host_db_list_settings(db) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let kept: Vec<HostSettingRow> = []
+    for i in 0..rows.len() {
+        let keep = match prefix {
+            .Some(pfx) if !pfx.is_empty() => cops_starts_with(rows[i].key, pfx),
+            _ => true,
+        }
+        if keep {
+            kept.push(HostSettingRow {
+                key: rows[i].key.clone(),
+                value: rows[i].value.clone(),
+                updated_at: rows[i].updated_at,
+            })
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"count\":")
+    out.push_u64(kept.len())
+    out.push_str(",\"items\":[")
+    for i in 0..kept.len() {
+        if i > 0 { out.push_byte(',') }
+        let w = std.json.Writer.with_capacity(96)
+        w.begin_object()
+        w.field_str("key", kept[i].key)
+        w.field_str("value", kept[i].value)
+        w.field_i64("updatedAt", kept[i].updated_at)
+        w.end_object()
+        out.push_str(w.finish())
+    }
+    out.push_str("],\"settings\":{")
+    for i in 0..kept.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode<str>(kept[i].key))
+        out.push_byte(':')
+        out.push_str(std.json.encode<str>(kept[i].value))
+    }
+    out.push_str("}}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn cops_handle_settings_delete(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let key = match cops_opt_str_checked(doc, "key") {
+        .Ok(.Some(k)) => k,
+        .Ok(.None) => "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if key.is_empty() {
+        return .Err { message: "settings.delete requires key", problem_code: .Some("invalid_args") }
+    }
+    let deleted = match try host_db_delete_setting(db, key) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("key", key)
+    w.field_bool("deleted", deleted)
+    w.end_object()
+    let json = w.finish()
+    let evs: Vec<HostWireOutboundEvent> = []
+    if deleted {
+        evs.push(HostWireOutboundEvent { target: "settings", name: "setting:deleted", data_json: json.clone(), at_ms: now_ms })
+        if key == "chat.defaultAgent" {
+            evs.push(HostWireOutboundEvent { target: "agents", name: "agent:default_changed", data_json: "{\"agentId\":null}", at_ms: now_ms })
+        }
+    }
+    .Ok { result_json: json, events: move evs }
+}
+
+// ============================================================================
+// Central Wave 10 Dispatch Entrypoint
+// ============================================================================
+
+/// Dispatches the 23 Wave 10 client lifecycle CRUD & inspection ops.
+/// Returns `.None` if `(target, action)` is not owned by this module.
+pub fn host_client_ops_try_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if target == "agents" && action == "update" {
+        return .Some(cops_handle_agents_update(db, rt, doc, now_ms))
+    }
+    if target == "agents" && action == "delete" {
+        return .Some(cops_handle_agents_delete(db, rt, doc, now_ms))
+    }
+    if target == "agents" && action == "setDefault" {
+        return .Some(cops_handle_agents_set_default(db, doc, now_ms))
+    }
+    if target == "projects" && action == "update" {
+        return .Some(cops_handle_projects_update(db, doc, now_ms))
+    }
+    if target == "projects" && action == "delete" {
+        return .Some(cops_handle_projects_delete(db, mut rt, doc, now_ms))
+    }
+    if target == "conversations" && action == "update" {
+        return .Some(cops_handle_conversations_update(db, doc, now_ms))
+    }
+    if target == "conversations" && action == "archive" {
+        return .Some(cops_handle_conversations_archive(db, rt, doc, true, now_ms))
+    }
+    if target == "conversations" && action == "unarchive" {
+        return .Some(cops_handle_conversations_archive(db, rt, doc, false, now_ms))
+    }
+    if target == "conversations" && action == "delete" {
+        return .Some(cops_handle_conversations_delete(db, mut rt, doc, now_ms))
+    }
+    if target == "tasks" && action == "update" {
+        return .Some(cops_handle_tasks_update(db, doc, now_ms))
+    }
+    if target == "tasks" && action == "delete" {
+        return .Some(cops_handle_tasks_delete(db, rt, doc, now_ms))
+    }
+    if target == "tasks" && action == "cancel" {
+        return .Some(cops_handle_tasks_cancel(db, mut rt, doc, now_ms))
+    }
+    if target == "tasks.dependencies" && action == "add" {
+        return .Some(cops_handle_tasks_dep_add(db, doc, now_ms))
+    }
+    if target == "tasks.dependencies" && action == "remove" {
+        return .Some(cops_handle_tasks_dep_remove(db, doc, now_ms))
+    }
+    if target == "sessions" && action == "cancel" {
+        return .Some(cops_handle_sessions_cancel(db, mut rt, doc, now_ms))
+    }
+    if target == "sessions" && action == "delete" {
+        return .Some(cops_handle_sessions_delete(db, mut rt, doc, now_ms))
+    }
+    if target == "usage" && action == "summary" {
+        return .Some(cops_handle_usage_summary(db, doc))
+    }
+    if target == "usage" && action == "requests" {
+        return .Some(cops_handle_usage_requests(db, doc))
+    }
+    if target == "machines" && action == "list" {
+        return .Some(cops_handle_machines_list(db, now_ms))
+    }
+    if target == "machines" && action == "status" {
+        return .Some(cops_handle_machines_status(db, rt, doc, now_ms))
+    }
+    if target == "runtimes" && action == "list" {
+        return .Some(cops_handle_runtimes_list(rt, doc))
+    }
+    if target == "settings" && action == "list" {
+        return .Some(cops_handle_settings_list(db, doc))
+    }
+    if target == "settings" && action == "delete" {
+        return .Some(cops_handle_settings_delete(db, doc, now_ms))
+    }
+    .None
+}
