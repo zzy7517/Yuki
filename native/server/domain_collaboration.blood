@@ -15,6 +15,238 @@ namespace yuki_server
 // ============================================================================
 
 priv const COLLAB_LIST_LIMIT: i64 = 200
+pub const COLLAB_MAX_PER_TURN: i64 = 5
+pub const COLLAB_MAX_DEPTH: i64 = 2
+pub const COLLAB_INBOUND_DEDUP_PREFIX: str = "collab.inbound."
+
+/// Input for deduplicated inbound collaboration request creation (`agent_request`).
+@derive(Eq)
+pub struct CollabSubmitInput {
+    pub kind: str
+    pub text: str
+    pub depth: i64
+    pub from_agent_id: str
+    pub from_project_id: Option<str>
+    pub from_conversation_id: Option<str>
+    pub from_reply_id: Option<str>
+    pub to_agent_id: str
+    pub to_project_id: Option<str>
+    pub dedup_key: Option<str>
+}
+
+/// Outcome of submitting an inbound collaboration request with idempotent deduplication.
+@derive(Eq)
+pub struct CollabSubmitOutcome {
+    pub request_id: str
+    pub deduplicated: bool
+}
+
+/// Outcome of atomically delivering a terminal collaboration answer/cancellation once.
+@derive(Eq)
+pub enum CollabDeliveryOutcome {
+    Delivered { message_id: str }
+    AlreadyDelivered
+    NoTargetConversation
+}
+
+priv fn collab_inbound_dedup_key(input: CollabSubmitInput) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    w.str(input.from_agent_id)
+    match input.dedup_key {
+        .Some(dk) if !dk.is_empty() => {
+            w.str(input.to_agent_id)
+            w.str(input.kind)
+            w.str(dk)
+        },
+        _ => {
+            w.str(input.from_reply_id ?? "")
+            w.str(input.to_agent_id)
+            w.str(input.kind)
+            w.str(input.text)
+        },
+    }
+    w.end_array()
+    let h = host_sha256_str(w.finish())
+    "$COLLAB_INBOUND_DEDUP_PREFIX$h"
+}
+
+/// Atomically submits an inbound consult/delegate collaboration request inside the caller's write tx.
+/// Deduplicates retries/replays via `setting('collab.inbound.<hash>')` so duplicate tool retries
+/// NEVER create duplicate `agent_request` rows, while enforcing `COLLAB_MAX_DEPTH = 2` and
+/// `COLLAB_MAX_PER_TURN = 5`.
+pub fn domain_collab_submit_request_tx(
+    db: SqliteDb,
+    input: CollabSubmitInput,
+    now_ms: i64,
+) -> CollabSubmitOutcome needs { SqliteFfi } fails { ServerError } {
+    if input.kind != "consult" && input.kind != "delegate" {
+        fail ServerError.InvalidArg { detail: "collaboration request kind must be consult or delegate" }
+    }
+    if input.text.trim().is_empty() || input.from_agent_id.is_empty() || input.to_agent_id.is_empty() {
+        fail ServerError.InvalidArg { detail: "collaboration request requires non-empty text, from_agent_id, and to_agent_id" }
+    }
+    if input.depth < 0i64 || input.depth > COLLAB_MAX_DEPTH {
+        fail ServerError.InvalidArg { detail: "collaboration depth exceeds limit ($COLLAB_MAX_DEPTH)" }
+    }
+
+    let dkey = collab_inbound_dedup_key(input)
+    if host_db_get_setting(db, dkey)? is .Some(existing) {
+        let existing_id = existing.value.trim()
+        if !existing_id.is_empty() && collab_db_get(db, existing_id)?.is_some() {
+            return CollabSubmitOutcome { request_id: existing_id, deduplicated: true }
+        }
+    }
+
+    if input.from_reply_id is .Some(frid) && !frid.is_empty() {
+        let cnt_stmt = db.prepare("SELECT COUNT(*) FROM agent_request WHERE from_reply_id = ?1;")?
+        defer cnt_stmt.finalize_quiet()
+        cnt_stmt.bind_text(1, frid)?
+        let asked = match cnt_stmt.step()? {
+            .Row => cnt_stmt.column_i64(0),
+            .Done => 0i64,
+        }
+        if asked >= COLLAB_MAX_PER_TURN {
+            fail ServerError.InvalidArg { detail: "turn already reached collaboration limit ($COLLAB_MAX_PER_TURN)" }
+        }
+    }
+
+    let req_hash = host_sha256_str("$dkey:$now_ms")
+    let short_h = if req_hash.len() > 16u64 { req_hash[0..16].clone() } else { req_hash.clone() }
+    let req_id = "creq-$now_ms-$short_h"
+
+    let ins = db.prepare(
+        "INSERT INTO agent_request (
+            id, kind, status, text, result, detail, depth,
+            from_agent_id, from_project_id, from_conversation_id, from_reply_id,
+            to_agent_id, to_project_id, to_conversation_id, task_id, task_number,
+            created_at, updated_at, brought_at
+         ) VALUES (?1, ?2, 'queued', ?3, NULL, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, NULL, ?11, ?11, NULL);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, req_id)?
+    ins.bind_text(2, input.kind)?
+    ins.bind_text(3, input.text.trim())?
+    ins.bind_i64(4, input.depth)?
+    ins.bind_text(5, input.from_agent_id)?
+    match input.from_project_id {
+        .Some(pid) if !pid.is_empty() => ins.bind_text(6, pid)?,
+        _ => ins.bind_null(6)?,
+    }
+    match input.from_conversation_id {
+        .Some(cid) if !cid.is_empty() => ins.bind_text(7, cid)?,
+        _ => ins.bind_null(7)?,
+    }
+    match input.from_reply_id {
+        .Some(rid) if !rid.is_empty() => ins.bind_text(8, rid)?,
+        _ => ins.bind_null(8)?,
+    }
+    ins.bind_text(9, input.to_agent_id)?
+    match input.to_project_id {
+        .Some(pid) if !pid.is_empty() => ins.bind_text(10, pid)?,
+        _ => ins.bind_null(10)?,
+    }
+    ins.bind_i64(11, now_ms)?
+    let _ = ins.step()?
+
+    let _ = host_db_set_setting(db, dkey, req_id, now_ms)?
+    CollabSubmitOutcome { request_id: req_id, deduplicated: false }
+}
+
+/// Atomically delivers a terminal collaboration result (`answered` / `failed` / `cancelled`)
+/// at most ONCE into `from_conversation_id` inside the caller's write tx.
+/// Uses BOTH `agent_request.brought_at IS NULL` atomic claim AND deterministic message
+/// `clientId = "collab-result:<request_id>"` so restart recovery or duplicate callbacks
+/// NEVER duplicate outbound collaboration messages.
+pub fn domain_collab_deliver_result_tx(
+    db: SqliteDb,
+    request_id: str,
+    now_ms: i64,
+) -> CollabDeliveryOutcome needs { SqliteFfi } fails { ServerError } {
+    let claim = db.prepare(
+        "UPDATE agent_request
+         SET brought_at = ?1
+         WHERE id = ?2 AND status IN ('answered', 'failed', 'cancelled') AND brought_at IS NULL;",
+    )?
+    defer claim.finalize_quiet()
+    claim.bind_i64(1, now_ms)?
+    claim.bind_text(2, request_id)?
+    let _ = claim.step()?
+    if db.query_i64("SELECT changes();")? == 0i64 {
+        return .AlreadyDelivered
+    }
+    let .Some(row) = collab_db_get(db, request_id)? else {
+        return .NoTargetConversation
+    }
+    let .Some(cid) = row.from_conversation_id else {
+        return .NoTargetConversation
+    }
+    if cid.is_empty() {
+        return .NoTargetConversation
+    }
+
+    // Belt-and-suspenders dedup against `message` table by deterministic `clientId`.
+    let client_id = "collab-result:$request_id"
+    let dup_chk = db.prepare(
+        "SELECT 1 FROM message
+         WHERE conversation_id = ?1 AND json_extract(data, '$.clientId') = ?2
+         LIMIT 1;",
+    )?
+    defer dup_chk.finalize_quiet()
+    dup_chk.bind_text(1, cid)?
+    dup_chk.bind_text(2, client_id)?
+    if dup_chk.step()? is .Row {
+        return .AlreadyDelivered
+    }
+
+    let c_stmt = db.prepare(
+        "SELECT last_seq FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+    )?
+    defer c_stmt.finalize_quiet()
+    c_stmt.bind_text(1, cid)?
+    let next_seq = match c_stmt.step()? {
+        .Row => c_stmt.column_i64(0) + 1i64,
+        .Done => return .NoTargetConversation,
+    }
+
+    let body = if row.status == "answered" {
+        let ans = row.result ?? ""
+        "[collaboration answer for ${row.id}]: $ans"
+    } else {
+        let det = row.detail ?? "no answer"
+        "[collaboration ${row.status} for ${row.id}]: $det"
+    }
+    let dw = std.json.Writer.with_capacity(160)
+    dw.begin_object()
+    dw.field_str("event", "agent_request_result")
+    dw.field_str("requestId", row.id)
+    dw.field_str("clientId", client_id)
+    dw.end_object()
+    let data_json = dw.finish()
+    let msg_id = "collab-msg-${row.id}-$next_seq"
+
+    let ins = db.prepare(
+        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'system', 'system', NULL, ?4, '', 'done', 1, '[]', ?1, NULL, ?5, ?6, ?6);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, msg_id)?
+    ins.bind_text(2, cid)?
+    ins.bind_i64(3, next_seq)?
+    ins.bind_text(4, body)?
+    ins.bind_text(5, data_json)?
+    ins.bind_i64(6, now_ms)?
+    let _ = ins.step()?
+
+    let upd_c = db.prepare("UPDATE conversation SET last_seq = ?1, updated_at = ?2 WHERE id = ?3;")?
+    defer upd_c.finalize_quiet()
+    upd_c.bind_i64(1, next_seq)?
+    upd_c.bind_i64(2, now_ms)?
+    upd_c.bind_text(3, cid)?
+    let _ = upd_c.step()?
+
+    .Delivered { message_id: msg_id }
+}
 
 priv struct CollabRequestRow {
     id: str
@@ -232,8 +464,7 @@ priv fn collab_handle_cancel(
                          SET status = 'cancelled',
                              result = NULL,
                              detail = 'cancelled from the project''s page',
-                             updated_at = ?1,
-                             brought_at = COALESCE(brought_at, ?1)
+                             updated_at = ?1
                          WHERE id = ?2 AND status IN ('queued', 'working');",
                     )?
                     defer upd.finalize_quiet()
@@ -246,6 +477,7 @@ priv fn collab_handle_cancel(
                             "request_finished",
                         )))
                     } else {
+                        let _ = domain_collab_deliver_result_tx(db, request_id, now_ms)?
                         match collab_db_get(db, request_id)? {
                             .Some(updated) => .Ok(.Ok(updated)),
                             .None => .Ok(.Err(("no request is $request_id", "no_request"))),

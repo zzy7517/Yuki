@@ -165,7 +165,7 @@ pub fn domain_sessions_dispatch(
     }
 
     if action == "resync" {
-        return .Some(domain_sess_handle_resync(db, rt, doc, now_ms))
+        return .Some(domain_sess_handle_resync(db, mut rt, doc, now_ms))
     }
     if action == "nativeChildDetail" {
         return .Some(domain_sess_handle_native_child_detail(db, doc))
@@ -407,6 +407,14 @@ priv fn domain_sess_has_active_persisted_turn(
         s3.bind_text(2, rec.agent_id)?
         if s3.step()? is .Row { return true }
     }
+    // Any unverified `Delivered` dispatch for this session holds its lease (`running = true`)
+    // until `session.queryDispatch` resolves it (`NotAccepted`/`Running`/`Finished`).
+    let delivered = host_db_list_dispatches_by_phase(db, .Delivered)?
+    for i in 0..delivered.len() {
+        if delivered[i].run_ref.session_id == rec.id {
+            return true
+        }
+    }
     false
 }
 
@@ -491,6 +499,16 @@ priv fn domain_sess_sanitize_message_images(raw_msg_json: str) -> str {
             }
             pw.end_object()
             parts_out.push_str(pw.finish())
+        } else if ptype == "attachment" {
+            let pw = std.json.Writer.with_capacity(192)
+            pw.begin_object()
+            pw.field_str("type", "attachment")
+            if acp_json_opt_str(part, "id") is .Some(aid) { pw.field_str("id", aid) }
+            if acp_json_opt_str(part, "name") is .Some(aname) { pw.field_str("name", aname) }
+            if acp_json_opt_str(part, "contentType") is .Some(act) { pw.field_str("contentType", act) }
+            if acp_json_opt_i64(part, "size") is .Some(asz) { pw.field_i64("size", asz) }
+            pw.end_object()
+            parts_out.push_str(pw.finish())
         } else {
             let text = acp_json_opt_str(part, "text") ?? ""
             let pw = std.json.Writer.with_capacity(64 + text.len())
@@ -517,9 +535,51 @@ priv fn domain_sess_sanitize_message_images(raw_msg_json: str) -> str {
         out.push_str(std.json.encode<str>(tname))
         out.push_str(",\"isError\":")
         out.push_str(if is_err { "true" } else { "false" })
+        if acp_json_opt_i64(doc, "exitCode") is .Some(ec) {
+            out.push_str(",\"exitCode\":")
+            out.push_i64(ec)
+        }
     }
     out.push_str(",\"content\":")
     out.push_bytes(parts_out.view_of())
+    if acp_json_opt_field(doc, "attachments") is .Some(att_cur) && acp_json_kind_or_null(att_cur) == .Array {
+        out.push_str(",\"attachments\":[")
+        let acount: u64 = 0
+        let aiter = att_cur
+        while acp_json_next_elem(mut aiter) is .Some(att) {
+            if acount > 0 { out.push_byte(',') }
+            let aw = std.json.Writer.with_capacity(160)
+            aw.begin_object()
+            if acp_json_opt_str(att, "id") is .Some(v) { aw.field_str("id", v) }
+            if acp_json_opt_str(att, "name") is .Some(v) { aw.field_str("name", v) }
+            if acp_json_opt_str(att, "contentType") is .Some(v) { aw.field_str("contentType", v) }
+            if acp_json_opt_i64(att, "size") is .Some(v) { aw.field_i64("size", v) }
+            aw.end_object()
+            out.push_str(aw.finish())
+            acount += 1
+        }
+        out.push_byte(']')
+    }
+    if acp_json_opt_field(doc, "childSteps") is .Some(cs_cur) && acp_json_kind_or_null(cs_cur) == .Array {
+        out.push_str(",\"childSteps\":[")
+        let ccount: u64 = 0
+        let citer = cs_cur
+        while acp_json_next_elem(mut citer) is .Some(step) {
+            if ccount > 0 { out.push_byte(',') }
+            let sw = std.json.Writer.with_capacity(192)
+            sw.begin_object()
+            if acp_json_opt_str(step, "kind") is .Some(v) { sw.field_str("kind", v) }
+            if acp_json_opt_str(step, "id") is .Some(v) { sw.field_str("id", v) }
+            if acp_json_opt_str(step, "name") is .Some(v) { sw.field_str("name", v) }
+            if acp_json_opt_str(step, "status") is .Some(v) { sw.field_str("status", v) }
+            if acp_json_opt_str(step, "text") is .Some(v) { sw.field_str("text", v) }
+            if acp_json_opt_str(step, "output") is .Some(v) { sw.field_str("output", v) }
+            sw.end_object()
+            out.push_str(sw.finish())
+            ccount += 1
+        }
+        out.push_byte(']')
+    }
     out.push_str(",\"timestamp\":")
     out.push_i64(ts)
     out.push_byte('}')
@@ -789,13 +849,20 @@ priv fn domain_sess_project_context_json(
             }
         },
         .None => {
-            // Stable persisted timestamp (never `now_ms`) so `context` section SHA-256 revision
-            // never churns across repeated snapshots when no reading has been observed yet.
-            w.field_i64("observedAt", rec.created_at)
-            w.field_null("compactedAt")
+            // Preserve compaction metadata even if no token-window reading was observed yet.
+            let obs_fallback = rec.context_compacted_at ?? rec.created_at
+            w.field_i64("observedAt", obs_fallback)
+            match rec.context_compacted_at {
+                .Some(c) => w.field_i64("compactedAt", c),
+                .None => w.field_null("compactedAt"),
+            }
             w.field_null("used")
             w.field_null("window")
-            w.field_str("reason", "missing")
+            let fallback_reason = match rec.context_reason {
+                .Some(r) if !r.is_empty() => r,
+                _ => if rec.context_compacted_at.is_some() { "compacted" } else { "missing" },
+            }
+            w.field_str("reason", fallback_reason)
         },
     }
     w.end_object()
@@ -1133,15 +1200,167 @@ priv fn domain_sess_project_native_child(
 // Canonical P0 Op Handlers (7/15)
 // ============================================================================
 
+/// Reconstructs persisted unconsumed `waiting_for_input` asks for `rec` as canonical pending
+/// approval JSON so `SessionEngine.restore_pending_approvals_json` restores them across restart.
+priv fn domain_sess_persisted_asks_json(
+    db: SqliteDb,
+    rec: DomainSessionRecord,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let .Some(cid) = rec.conversation_id else { return "[]" }
+    let stmt = db.prepare(
+        "SELECT id, data, created_at FROM message
+         WHERE conversation_id = ?1 AND agent_id = ?2 AND author = 'agent' AND status = 'waiting_for_input'
+         ORDER BY seq ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, cid)?
+    stmt.bind_text(2, rec.agent_id)?
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    while stmt.step()? is .Row {
+        let mid = stmt.column_text(0)?
+        let data_raw = stmt.column_text(1)?
+        let created_at = stmt.column_i64(2)
+        let dbuf = domain_sess_str_bytes(data_raw)
+        let dcur = std.json.Cursor.new(dbuf.view_of())
+        if (try dcur.next_doc()) is .Ok(.Some(ddoc)) {
+            if acp_json_opt_field(ddoc, "ask") is .Some(ask_obj) {
+                let req_id = acp_json_opt_str(ask_obj, "requestId") ?? ""
+                if !req_id.is_empty() {
+                    let kind = acp_json_opt_str(ask_obj, "requestKind") ?? acp_json_opt_str(ask_obj, "kind") ?? "input_form"
+                    let turn_id = acp_json_opt_str(ask_obj, "turnId") ?? mid
+                    w.begin_object()
+                    w.field_str("sessionId", rec.id)
+                    w.field_str("turnId", turn_id)
+                    w.field_str("requestId", req_id)
+                    w.field_str("kind", kind)
+                    w.field_str("summary", "pending_ask")
+                    w.field_i64("createdAtMs", created_at)
+                    w.end_object()
+                }
+            }
+        }
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Evaluates W13-00 4-state `DispatchQueryResult` recovery for a session on `sessions.resync`,
+/// preserving unconsumed pending approvals across restart and NEVER re-issuing external actions on `Unknown`.
+priv fn domain_sess_apply_resync_recovery(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    rec: DomainSessionRecord,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let query_opt: Option<DispatchQueryResult> = match acp_json_opt_field(doc, "dispatchQuery") {
+        .Some(qcur) => .Some(dispatch_query_result_from_json(qcur)),
+        .None => .None,
+    }
+    let delivered = host_db_list_dispatches_by_phase(db, .Delivered)?
+    let matched_turn_id: Option<str> = .None
+    for i in 0..delivered.len() {
+        if delivered[i].run_ref.session_id == rec.id {
+            matched_turn_id = .Some(delivered[i].run_ref.turn_id.clone())
+            break
+        }
+    }
+    let effective_query_opt: Option<DispatchQueryResult> = match query_opt {
+        .Some(q) => .Some(q),
+        .None => match matched_turn_id {
+            .Some(_) => .Some(.Unknown { reason: "dispatch outcome not yet verified with execution endpoint" }),
+            .None => .None,
+        },
+    }
+    let asks_json = domain_sess_persisted_asks_json(db, rec)?
+
+    // Check if the session is live in `rt.sessions`; if so, restore any persisted asks and
+    // run 4-state dispatch recovery directly on its `SessionEngine`.
+    let applied_live = for i in 0..rt.sessions.len() {
+        if rt.sessions[i].session_id == rec.id {
+            let _ = rt.sessions[i].engine.restore_pending_approvals_json(asks_json)
+            let _ = rt.sessions[i].engine.snapshot_pending_approvals_json()
+            if effective_query_opt is .Some(q) {
+                let next_gen = acp_json_opt_u64(doc, "connGen") ?? (rt.sessions[i].conn_gen + 1u64)
+                let tid_opt: Option<str> = match matched_turn_id {
+                    .Some(t) => .Some(t.clone()),
+                    .None => match rt.sessions[i].active_turn_id {
+                        .Some(a) => .Some(a.clone()),
+                        .None => .None,
+                    },
+                }
+                let outcome = rt.sessions[i].engine.apply_dispatch_recovery(q, next_gen, tid_opt, now_ms)
+                if outcome is .Reattached { new_conn_gen, .. } {
+                    rt.sessions[i].conn_gen = new_conn_gen
+                }
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    if !applied_live {
+        if effective_query_opt is .Some(q) {
+            let native_id = match rec.native_id { .Some(n) => n.clone(), .None => "" }
+            let model_str = match rec.model { .Some(m) => m.clone(), .None => "" }
+            let eng = SessionEngine.new(SessionEngineConfig {
+                identity: SessionIdentity {
+                    session_id: rec.id.clone(),
+                    native_id,
+                    runtime: rec.runtime.clone(),
+                    conn_gen: 1u64,
+                    instance_id: 1u64,
+                },
+                purpose: .Chat,
+                restricted: false,
+                capabilities: SessionCapabilities {
+                    steer: true,
+                    queue: true,
+                    withdraw: true,
+                    stop_task: true,
+                    resume: true,
+                    images: .Some(true),
+                    subagent_no_terminal: false,
+                },
+                model: model_str,
+                scope: .Solo,
+                persisted_committed_seq: .Some(rec.last_seq),
+                persisted_baseline: .None,
+                charged_unknown: false,
+                now_ms,
+            })
+            let _ = eng.restore_pending_approvals_json(asks_json)
+            let _ = eng.snapshot_pending_approvals_json()
+            let tid_opt: Option<str> = match matched_turn_id {
+                .Some(t) => .Some(t.clone()),
+                .None => .None,
+            }
+            let next_gen = acp_json_opt_u64(doc, "connGen") ?? 2u64
+            let _ = eng.apply_dispatch_recovery(q, next_gen, tid_opt, now_ms)
+        }
+    }
+}
+
 priv fn domain_sess_handle_resync(
     db: SqliteDb,
-    rt: HostRuntimeState,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
     let sid = acp_json_opt_str(doc, "session") ?? ""
     if sid.is_empty() {
         return .Err { message: "sessions.resync requires session", problem_code: .Some("invalid_args") }
+    }
+    let rec_opt = match try domain_sess_load_record(db, sid) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(rec) = rec_opt else {
+        return .Err { message: "Session not found", problem_code: .Some("not_found") }
+    }
+    if (try domain_sess_apply_resync_recovery(db, mut rt, rec, doc, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
     let snap_opt = match try domain_sess_project_session(db, rt, sid, now_ms) {
         .Ok(s) => s,

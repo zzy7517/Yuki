@@ -744,6 +744,236 @@ pub fn SessionEngine.register_approval(
     true
 }
 
+/// Canonicalizes interactive request kinds into strict mutually exclusive families (PM 180):
+/// - `"input_form"` family: `"input"`, `"input_form"`, `"question"`, `"ask"`, `"form"`
+/// - `"tool_approval"` family: `"approval"`, `"tool_approval"`, `"permission"`, `"command"`
+/// Unknown or empty kinds fail closed (`""`).
+priv fn session_normalize_approval_kind(raw: str) -> str {
+    let k = raw.trim()
+    if k == "input" || k == "input_form" || k == "question" || k == "ask" || k == "form" {
+        return "input_form"
+    }
+    if k == "approval" || k == "tool_approval" || k == "permission" || k == "command" {
+        return "tool_approval"
+    }
+    ""
+}
+
+/// Returns `true` iff `expected_kind` and `incoming_kind` belong to the same canonical
+/// interactive request family (PM 180: tool approval replies can NEVER match input forms and vice versa).
+pub fn session_approval_kind_matches(expected_kind: str, incoming_kind: str) -> bool {
+    let a = session_normalize_approval_kind(expected_kind)
+    let b = session_normalize_approval_kind(incoming_kind)
+    !a.is_empty() && a == b
+}
+
+/// Resolves an approval strictly fenced on ALL 5 dimensions
+/// `(conn_gen, session_id, turn_id, request_id, request_kind)` (Contract C R4 / PM 180).
+/// Wrong-kind, stale-conn_gen, wrong-session, wrong-turn, or duplicate replies NEVER remove
+/// or close the active unconsumed pending request.
+pub fn SessionEngine.resolve_approval_fenced(
+    mut eng: SessionEngine,
+    reply: SessionApprovalReplyFence,
+) -> SessionApprovalVerdict {
+    if reply.conn_gen == 0u64 || reply.conn_gen != eng.identity.conn_gen {
+        return .StaleApproval {
+            reason: "conn_gen mismatch (${reply.conn_gen} != ${eng.identity.conn_gen})",
+        }
+    }
+    if reply.session_id != eng.identity.session_id {
+        return .StaleApproval { reason: "session_id mismatch (${reply.session_id} != ${eng.identity.session_id})" }
+    }
+    if eng.phase != .Running {
+        return .StaleApproval { reason: "turn '${reply.turn_id}' is no longer running" }
+    }
+    let .Some(active_tid) = eng.active_turn_id.clone() else {
+        return .StaleApproval { reason: "no active turn for approval '${reply.request_id}'" }
+    }
+    if active_tid != reply.turn_id {
+        return .StaleApproval {
+            reason: "late approval for ended turn '${reply.turn_id}' cannot apply to active turn '$active_tid'",
+        }
+    }
+    if eng.stopping_turn_id is .Some(st) && st == reply.turn_id {
+        return .StaleApproval { reason: "turn '${reply.turn_id}' is already cancelled/stopping" }
+    }
+    let .Some(pending) = eng.pending_approvals.get_view(reply.request_id) else {
+        return .UnknownRequest { request_id: reply.request_id.clone() }
+    }
+    if pending.turn_id != reply.turn_id || pending.session_id != reply.session_id {
+        return .StaleApproval { reason: "approval scope mismatch for request '${reply.request_id}'" }
+    }
+    if !session_approval_kind_matches(pending.kind, reply.request_kind) {
+        return .StaleApproval {
+            reason: "request_kind mismatch for '${reply.request_id}' (expected '${pending.kind}', got '${reply.request_kind}')",
+        }
+    }
+    let _ = eng.pending_approvals.remove(reply.request_id)
+    .Accepted { request_id: reply.request_id.clone() }
+}
+
+/// Serializes unconsumed pending approvals/input requests as canonical JSON so restart/reattach
+/// preserves waiting interactive requests without losing them.
+pub fn SessionEngine.snapshot_pending_approvals_json(eng: SessionEngine) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    eng.pending_approvals.for_each { _, item =>
+        w.begin_object()
+        w.field_str("sessionId", item.session_id)
+        w.field_str("turnId", item.turn_id)
+        w.field_str("requestId", item.request_id)
+        w.field_str("kind", item.kind)
+        w.field_str("summary", item.summary)
+        w.field_i64("createdAtMs", item.created_at_ms)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Restores unconsumed pending approvals/input requests belonging to `eng.identity.session_id`
+/// from persisted JSON across restart. Returns count restored.
+pub fn SessionEngine.restore_pending_approvals_json(mut eng: SessionEngine, raw_json: str) -> u64 {
+    if raw_json.is_empty() {
+        return 0u64
+    }
+    let b = std.bytes.Bytes.with_capacity(raw_json.len())
+    b.push_str(raw_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return 0u64 }
+    let .Some(arr) = doc_opt else { return 0u64 }
+    if acp_json_kind_or_null(arr) != .Array {
+        return 0u64
+    }
+    let restored: u64 = 0
+    let it = arr
+    while acp_json_next_elem(mut it) is .Some(obj) {
+        let sid = acp_json_opt_str(obj, "sessionId") ?? ""
+        let tid = acp_json_opt_str(obj, "turnId") ?? ""
+        let rid = acp_json_opt_str(obj, "requestId") ?? ""
+        let kind = acp_json_opt_str(obj, "kind") ?? "input_form"
+        let summary = acp_json_opt_str(obj, "summary") ?? ""
+        let created_at_ms = acp_json_opt_i64(obj, "createdAtMs") ?? 0i64
+        if sid == eng.identity.session_id && !tid.is_empty() && !rid.is_empty() {
+            eng.pending_approvals.insert(rid.clone(), SessionPendingApproval {
+                session_id: sid,
+                turn_id: tid,
+                request_id: rid,
+                kind,
+                summary,
+                created_at_ms,
+            })
+            restored += 1u64
+        }
+    }
+    restored
+}
+
+/// Reattaches `SessionEngine` to an already-running turn after disconnect/restart,
+/// preserving unconsumed `pending_approvals` scoped to `turn_id` while dropping foreign turns.
+pub fn SessionEngine.reattach_turn(mut eng: SessionEngine, turn_id: str, at_ms: i64) {
+    let kept: Vec<SessionPendingApproval> = []
+    eng.pending_approvals.for_each { _, item =>
+        if item.session_id == eng.identity.session_id && item.turn_id == turn_id {
+            kept.push(item.clone())
+        }
+    }
+    let _ = eng.begin_turn(.Some(turn_id.clone()), .None, at_ms)
+    for item in kept {
+        eng.pending_approvals.insert(item.request_id.clone(), item.clone())
+    }
+}
+
+/// Applies W13-00 4-state `DispatchQueryResult` recovery BEFORE reattaching from `committed_seq`.
+/// - `NotAccepted`: allows reclaim only with sealed token; clears unacked in-flight batch without moving cursor.
+/// - `Running`: verifies `(session_id, native_id)` identity, advances monotonic `conn_gen`, sets
+///   `skip_before_seq = committed_seq`, and reattaches preserving pending approvals (ZERO resend).
+/// - `Finished`: freezes replay start at `committed_seq` and instructs caller to drain remaining events then settle.
+/// - `Unknown`: freezes cursor (`uncommitted_turn = true`) to block all automatic hold dispatch / external actions!
+pub fn SessionEngine.apply_dispatch_recovery(
+    mut eng: SessionEngine,
+    query: DispatchQueryResult,
+    new_conn_gen: u64,
+    turn_id: Option<str>,
+    at_ms: i64,
+) -> SessionDispatchRecoveryOutcome {
+    match execution_plan_dispatch_recovery(query, eng.cursors.committed_seq) {
+        .ReclaimAllowed { sealed_token } => {
+            eng.on_host_disconnect()
+            .ReclaimAllowed { sealed_token }
+        },
+        .AttachAndReplay { session_id, native_id, from_seq, last_seq } => {
+            if session_id != eng.identity.session_id || native_id != eng.identity.native_id {
+                return .StaleOwner {
+                    detail: "queryDispatch identity mismatch ($session_id/$native_id != ${eng.identity.session_id}/${eng.identity.native_id})",
+                }
+            }
+            if new_conn_gen != eng.identity.conn_gen {
+                let rebind = eng.rebind_connection(new_conn_gen)
+                if rebind != .Ok {
+                    return .StaleOwner { detail: "cannot rebind conn_gen=$new_conn_gen on recovery" }
+                }
+            }
+            eng.skip_before_seq = eng.cursors.committed_seq
+            if eng.last_root_seq is .Some(prev) {
+                if eng.cursors.committed_seq is .Some(cs) && prev > cs {
+                    eng.last_root_seq = .Some(cs)
+                }
+            }
+            if turn_id is .Some(tid) && !tid.is_empty() && eng.active_turn_id != .Some(tid.clone()) {
+                eng.reattach_turn(tid, at_ms)
+            }
+            .Reattached { from_seq, last_seq, new_conn_gen: eng.identity.conn_gen }
+        },
+        .DrainAndSettle { status, error, from_seq, last_seq } => {
+            eng.skip_before_seq = eng.cursors.committed_seq
+            .DrainRequired { status, error, from_seq, last_seq }
+        },
+        .HoldUnknown { reason } => {
+            // NEVER blindly re-issue external actions or auto-start holds while outcome is Unknown!
+            eng.uncommitted_turn = true
+            eng.on_host_disconnect()
+            .HeldUnknown { reason, external_actions_blocked: true }
+        },
+    }
+}
+
+/// Switches an IDLE session's runtime & model while preserving session history, committed cursor,
+/// compaction timestamp, and subagent records. Strictly refuses while a turn is active, uncommitted,
+/// deferred, closing, or waiting on approvals.
+pub fn SessionEngine.switch_runtime(
+    mut eng: SessionEngine,
+    new_runtime: str,
+    new_model: str,
+    new_native_id: str,
+    at_ms: i64,
+) -> SessionFaultVerdict {
+    if eng.closing || eng.phase == .Closed {
+        return .StaleOwner { detail: "cannot switch runtime on closed session" }
+    }
+    if eng.phase != .Idle
+        || eng.active_turn_id.is_some()
+        || eng.uncommitted_turn
+        || eng.deferred_ops > 0u64
+        || !eng.pending_approvals.is_empty()
+    {
+        return .StaleOwner { detail: "cannot switch runtime while turn or pending work is active" }
+    }
+    if new_runtime.is_empty() {
+        return .ScopeMismatch { detail: "new_runtime must be non-empty" }
+    }
+    eng.identity.runtime = new_runtime.clone()
+    eng.identity.native_id = new_native_id.clone()
+    eng.identity.instance_id += 1u64
+    eng.prompt_filter = SessionPromptFilter.new(new_runtime, new_native_id)
+    eng.context.runtime = new_runtime.clone()
+    eng.context.commands = .None
+    if !new_model.is_empty() {
+        let _ = eng.context.remodel(new_model, at_ms)
+    }
+    .Ok
+}
+
 /// Resolves an approval strictly scoped to `(session_id, turn_id, request_id)` (Contract C R4 / Scenario 6).
 /// Late approvals after turn end, cancel, or belonging to an older turn are rejected as `StaleApproval`
 /// and NEVER applied to the next turn.
@@ -862,10 +1092,21 @@ pub fn SessionEngine.ingest_event(
                 eng.context.sample(context, filtered.received_at_ms)
             },
             .CompactionStarted => {
-                let _ = eng.context.compacted(filtered.received_at_ms, false)
+                if eng.context.active_run_id.is_some() {
+                    let _ = eng.context.compacted(filtered.received_at_ms, false)
+                } else {
+                    let _ = eng.context.compact_now(filtered.received_at_ms)
+                }
             },
             .CompactionEnded { completed } => {
-                let _ = eng.context.compacted(filtered.received_at_ms, completed)
+                if eng.context.active_run_id.is_some() {
+                    let _ = eng.context.compacted(filtered.received_at_ms, completed)
+                    if completed {
+                        eng.context.dirty_for_save = true
+                    }
+                } else if completed {
+                    let _ = eng.context.compact_now(filtered.received_at_ms)
+                }
             },
             .Exited { code, reason } => {
                 let cur_fold = std.mem.take(mut eng.fold)
