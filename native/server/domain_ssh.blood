@@ -769,6 +769,11 @@ priv fn dssh_declined_failure() -> DsshFailure {
     }
 }
 
+// A one-shot probe has no queued retry. Its failure must leave the row actionable.
+priv fn dssh_failed_status(failure: DsshFailure) -> str {
+    if failure.kind == "auth" { "auth-failed" } else { "error" }
+}
+
 priv fn dssh_status_from_str(s: str) -> SshConnectionStatus {
     if s == "connecting" { return .Connecting }
     if s == "deploying" { return .Deploying }
@@ -938,6 +943,7 @@ priv fn dssh_get_connection(
         },
         .Row => {
             let status = stmt.column_text(0)?
+            let kept = stmt.column_i64(12) != 0i64
             let stage = stmt.column_text_opt(1)?
             let failure: Option<DsshFailure> = match stmt.column_text_opt(2)? {
                 .Some(kind) => .Some(DsshFailure {
@@ -946,6 +952,12 @@ priv fn dssh_get_connection(
                     next: stmt.column_text_opt(4)? ?? "",
                 }),
                 .None => .None,
+            }
+            if status == "reconnecting" && stage.is_none() {
+                if failure is .Some(f) {
+                    status = dssh_failed_status(f)
+                    kept = false
+                }
             }
             let remote: Option<DsshRemoteInfo> = match stmt.column_text_opt(7)? {
                 .Some(ver) => .Some(DsshRemoteInfo {
@@ -964,7 +976,7 @@ priv fn dssh_get_connection(
                 remote,
                 attempts: stmt.column_i64(5),
                 at: stmt.column_i64(6),
-                kept: stmt.column_i64(12) != 0i64,
+                kept,
             }
         },
     }
@@ -2898,7 +2910,6 @@ priv fn dssh_handle_connect(
     }
     std.sys.arg(mut probe_cmd, "sh -c ${ssh_shell_quote(probe_script)}")
 
-    let ladder = ssh_default_ladder_ms()
     let probe_res = dssh_run_captured(probe_cmd, DSSH_TEST_TIMEOUT_MS)
     let handshake_opt: Option<DsshHandshakeProbe> = match probe_res {
         .Ok((code, stdout, stderr, timed_out)) => {
@@ -2912,14 +2923,6 @@ priv fn dssh_handle_connect(
                     attached: false,
                     failure_kind: .Some(kind),
                 })
-                let retryable = ssh_is_retryable_kind(kind)
-                let prev_att = if cur.attempts < 0i64 { 0u32 } else { cur.attempts.to_u32() }
-                let attempt_out = ssh_attempt_failure(prev_att, prev_att, retryable, kind, ladder.slice(0, ladder.len()))
-                let (next_st, next_att, next_kept) = match attempt_out {
-                    .Stop { next_status, attempts } => (dssh_status_str(next_status), attempts.to_i64(), false),
-                    .Exhausted { next_status, attempts } => (dssh_status_str(next_status), attempts.to_i64(), false),
-                    .Retry { next_status, attempts, .. } => (dssh_status_str(next_status), attempts.to_i64(), true),
-                }
                 let route_note = match route {
                     .RefuseNoFallback { close_code, .. } =>
                         "direct SSH refused (${fail_info.kind}, close=$close_code); public relay fallback forbidden",
@@ -2932,12 +2935,12 @@ priv fn dssh_handle_connect(
                     host_id,
                     my_gen,
                     DsshConnectionEvent {
-                        status: next_st,
+                        status: dssh_failed_status(fail_info),
                         stage: .None,
                         failure: .Some(fail_info),
                         remote: .None,
-                        attempts: next_att,
-                        kept: next_kept,
+                        attempts: cur.attempts + 1i64,
+                        kept: false,
                         machine_status: .Some("offline"),
                         machine_home: .None,
                         machine_os: .None,
@@ -2971,12 +2974,12 @@ priv fn dssh_handle_connect(
             host_id,
             my_gen,
             DsshConnectionEvent {
-                status: "reconnecting",
+                status: dssh_failed_status(fail_info),
                 stage: .None,
                 failure: .Some(fail_info),
                 remote: .None,
                 attempts: cur.attempts + 1i64,
-                kept: true,
+                kept: false,
                 machine_status: .Some("offline"),
                 machine_home: .None,
                 machine_os: .None,
@@ -3441,29 +3444,7 @@ pub fn domain_ssh_terminal_launch(
     args.push(if require_known { "StrictHostKeyChecking=yes" } else { "StrictHostKeyChecking=accept-new" })
     args.push("-o")
     args.push("ControlMaster=no")
-    let by_alias = rec.source == "ssh-config" && rec.config_host.is_some()
-    if !by_alias {
-        args.push("-p")
-        args.push("${rec.port.to_u64()}")
-        if !rec.username.is_empty() {
-            args.push("-l")
-            args.push(rec.username.clone())
-        }
-        if !rec.identity_file.is_empty() {
-            args.push("-i")
-            args.push(rec.identity_file.clone())
-        }
-        if !rec.proxy_command.is_empty() {
-            args.push("-o")
-            args.push("ProxyCommand=${rec.proxy_command}")
-        }
-        if !rec.jump_host.is_empty() {
-            args.push("-J")
-            args.push(rec.jump_host.clone())
-        }
-    }
-    args.push("--")
-    args.push(if by_alias { rec.config_host.clone() ?? rec.host.clone() } else { rec.host.clone() })
+    dssh_append_destination(mut args, rec)
     let remote_shell_cmd = "cd ${ssh_shell_quote(remote_cwd)} && exec \"$${SHELL:-/bin/sh}\" -l"
     args.push(remote_shell_cmd)
     .Ok((ssh_bin, args, rec.id, cur_gen))
@@ -3706,6 +3687,35 @@ priv fn dssh_parse_test_probe_stdout(stdout: str) -> Option<(str, Option<str>)> 
     .None
 }
 
+priv fn dssh_append_destination(mut args: Vec<str>, rec: DsshHostRow) {
+    let by_alias = rec.source == "ssh-config" && rec.config_host.is_some()
+    if !by_alias {
+        // As in ssh/run.ts, the form's default 22 must not override Port in ssh_config.
+        if rec.port != DSSH_DEFAULT_PORT {
+            args.push("-p")
+            args.push("${rec.port.to_u64()}")
+        }
+        if !rec.username.is_empty() {
+            args.push("-l")
+            args.push(rec.username.clone())
+        }
+        if !rec.identity_file.is_empty() {
+            args.push("-i")
+            args.push(rec.identity_file.clone())
+        }
+        if !rec.proxy_command.is_empty() {
+            args.push("-o")
+            args.push("ProxyCommand=${rec.proxy_command}")
+        }
+        if !rec.jump_host.is_empty() {
+            args.push("-J")
+            args.push(rec.jump_host.clone())
+        }
+    }
+    args.push("--")
+    args.push(if by_alias { rec.config_host.clone() ?? rec.host.clone() } else { rec.host.clone() })
+}
+
 priv fn dssh_batch_args(rec: DsshHostRow, cfg_file_opt: Option<str>, require_known_host: bool) -> Vec<str> {
     let args: Vec<str> = Vec.with_capacity(32)
     if cfg_file_opt is .Some(cfg_file) {
@@ -3733,29 +3743,7 @@ priv fn dssh_batch_args(rec: DsshHostRow, cfg_file_opt: Option<str>, require_kno
     args.push(if require_known_host { "StrictHostKeyChecking=yes" } else { "StrictHostKeyChecking=accept-new" })
     args.push("-o")
     args.push("ControlMaster=no")
-    let by_alias = rec.source == "ssh-config" && rec.config_host.is_some()
-    if !by_alias {
-        args.push("-p")
-        args.push("${rec.port.to_u64()}")
-        if !rec.username.is_empty() {
-            args.push("-l")
-            args.push(rec.username.clone())
-        }
-        if !rec.identity_file.is_empty() {
-            args.push("-i")
-            args.push(rec.identity_file.clone())
-        }
-        if !rec.proxy_command.is_empty() {
-            args.push("-o")
-            args.push("ProxyCommand=${rec.proxy_command}")
-        }
-        if !rec.jump_host.is_empty() {
-            args.push("-J")
-            args.push(rec.jump_host.clone())
-        }
-    }
-    args.push("--")
-    args.push(if by_alias { rec.config_host.clone() ?? rec.host.clone() } else { rec.host.clone() })
+    dssh_append_destination(mut args, rec)
     args
 }
 
@@ -4442,13 +4430,21 @@ test "D05 domain_ssh: all 11 P1 ops, sshHosts state target, delete-refusal guard
         assert upd_json.contains("\"name\":\"GPU Box 2\"")
         assert upd_json.contains("\"port\":2202")
 
-        // 4. sshHosts.connect & sshHosts.details (real handshake attempt against non-existent host -> reconnecting + log).
-        let conn_res = dssh_dispatch_with_config_dir(db, rt, "sshHosts", "connect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, cfg_dir, now + 30i64)
+        // 4. sshHosts.connect & sshHosts.details (failed one-shot probe settles with an error + log).
+        let conn_res = provide { std.sys.Env.Empty } {
+            dssh_dispatch_with_config_dir(db, rt, "sshHosts", "connect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, cfg_dir, now + 30i64)
+        }
         let .Some(.Ok { result_json: conn_json, .. }) = conn_res else { assert false; return }
-        assert conn_json.contains("\"status\":\"reconnecting\"") || conn_json.contains("\"status\":\"connecting\"") || conn_json.contains("\"status\":\"error\"")
+        assert conn_json.contains("\"status\":\"error\"")
 
+        // Earlier hosts persisted "reconnecting" after the probe had already failed.
+        db.with_transaction() {
+            dssh_upsert_connection_tx(db, host_id, "reconnecting", .None, .Some(dssh_failure_for_kind(.Refused)), 1, now + 32, true)?
+        }?
         let det_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "details", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 35i64)
         let .Some(.Ok { result_json: det_json, .. }) = det_res else { assert false; return }
+        assert det_json.contains("\"status\":\"error\"")
+        assert det_json.contains("\"kind\":\"refused\"")
         assert det_json.contains("connecting to gpu.internal:2202")
 
         // 5. sshHosts.submit (unknown prompt rejected; seeded prompt declined -> auth-failed & cleared).

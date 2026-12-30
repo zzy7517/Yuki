@@ -10,6 +10,12 @@ const delayed =
   remote && process.argv.at(-1)?.includes("exec acp-extension-claude;");
 if (remote) {
   assert.deepEqual(process.argv.slice(-3, -1), ["--", "quota.invalid"]);
+  if (process.argv.at(-1)?.includes("YUKI_HANDSHAKE") === true) {
+    process.stdout.write(
+      "YUKI_HANDSHAKE\t/home/quota\tLinux\tx86_64\tquota-box\tglibc 2.34\n",
+    );
+    process.exit(0);
+  }
   assert.match(
     process.argv.at(-1) ?? "",
     /then exec acp-extension-(?:claude|codex);/u,

@@ -451,6 +451,52 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
   });
 
   it.skipIf(!hasBloodBin)(
+    "preserves a manual SSH alias's configured port and settles failed connections",
+    async () => {
+      const root = makeTempDir("ys-ssh-alias-");
+      const config = join(root, "config");
+      const args = join(root, "args");
+      writeFileSync(config, "Host dev\n  HostName host.invalid\n  Port 2244\n");
+      writeFileSync(
+        join(root, "ssh"),
+        `#!/bin/sh
+printf '%s\\n' "$@" > "${args}"
+echo 'ssh: connect to host host.invalid port 2244: Connection refused' >&2
+exit 255
+`,
+        { mode: 0o700 },
+      );
+      const host = await launchStandaloneBloodHost({
+        dataDir: join(root, "data"),
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+        env: { HOME: root, PATH: root, YUKI_SSH_CONFIG_DIR: root },
+      });
+      hosts.push(host);
+      const client = connectRealWire(host.wsUrl);
+      clients.push(client);
+      await client.greeted;
+      const added = await client.wire.call("sshHosts", "add", { host: "dev" });
+      if (!isRecord(added) || !isRecord(added.host)) {
+        throw new Error("missing host");
+      }
+      const hostId = String(added.host.id);
+      const response = await client.wire.call("sshHosts", "connect", {
+        hostId,
+      });
+      const argv = readFileSync(args, "utf8").split("\n");
+      expect(argv).toEqual(expect.arrayContaining(["-F", config, "--", "dev"]));
+      expect.soft(argv).not.toContain("-p");
+      expect.soft(response).toMatchObject({
+        host: { connection: { status: "error", failure: { kind: "refused" } } },
+      });
+      await client.wire.call("sshHosts", "update", { hostId, port: 2201 });
+      await client.wire.call("sshHosts", "test", { hostId });
+      expect(readFileSync(args, "utf8")).toContain("-p\n2201\n");
+    },
+  );
+
+  it.skipIf(!hasBloodBin)(
     "connects via real handshake, pins identity, deploys/starts remote-daemon, survives disconnect, reattaches, and rolls back failed deploys",
     async () => {
       const rootDir = makeTempDir("ys-w13-07-e2e-");

@@ -918,7 +918,11 @@ it.skipIf(!hasBloodBin)(
     }
     const machineId = added.host.machineId;
     const hostId = added.host.id;
-    await client.wire.call("sshHosts", "connect", { hostId });
+    expect(
+      await client.wire.call("sshHosts", "connect", { hostId }),
+    ).toMatchObject({
+      host: { connection: { status: "connected" } },
+    });
     const online = await refresh(machineId);
     expect(online).toMatchObject({
       status: "ok",

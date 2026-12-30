@@ -796,6 +796,10 @@ describe("W13-11: Memory, Accounting & Subscription Parity", () => {
 import { createInterface } from "node:readline";
 const mode = process.argv[2];
 const remote = mode === "ssh";
+if (remote && process.argv.at(-1)?.includes("YUKI_HANDSHAKE")) {
+  process.stdout.write("YUKI_HANDSHAKE\\t/home/quota\\tLinux\\tx86_64\\tquota-box\\tglibc 2.34\\n");
+  process.exit(0);
+}
 const codexHome = process.env.CODEX_HOME;
 const isolated = codexHome !== undefined;
 for await (const line of createInterface({ input: process.stdin })) {
@@ -1002,7 +1006,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       } finally {
         dbInit.close();
       }
-      await client.wire.call("sshHosts", "connect", { hostId: remoteHostId });
+      expect(
+        await client.wire.call("sshHosts", "connect", { hostId: remoteHostId }),
+      ).toMatchObject({ host: { connection: { status: "connected" } } });
 
       // Online remote claude returns unreadable -> explicit `unreadable`, NEVER local default!
       expect(await refreshOne(remoteMachineId, "claude")).toMatchObject({

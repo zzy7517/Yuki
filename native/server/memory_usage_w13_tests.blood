@@ -664,14 +664,12 @@ test "W13-11 subscription: quota & reset time parity and strict account-scoped f
         assert rem_off_prof.get("pools")?.len() == 0
         assert !rem_off_json.contains("0.11")
 
-        // Connect remote host and re-refresh remote isolated profile past floor -> explicit `usage_unsupported`!
+        // Seed a connected machine. A failed probe of isolated.invalid is offline.
         let hosts = dssh_list_hosts(db)?
         assert hosts.len() == 1
-        let _ = domain_ssh_dispatch(
-            db, mut rt, "sshHosts", "connect",
-            "{\"hostId\":${std.json.encode<str>(hosts[0].id)}}",
-            caller, now + 1400,
-        )
+        db.with_transaction() {
+            dssh_upsert_connection_tx(db, hosts[0].id, "connected", .None, .None, 0, now + 1400, true)?
+        }?
         let .Some(.Ok { result_json: rem_on_json, .. }) = domain_subscription_dispatch(
             db, mut rt, "subscription", "refresh",
             "{\"machineId\":\"$remote_mid\",\"source\":\"codex\",\"profileId\":\"prof-remote\",\"force\":true}",
