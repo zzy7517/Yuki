@@ -217,6 +217,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         return host_devbox_run_cli(args)
     } else if cmd == "db-check" {
         return host_db_check_cli(args)
+    } else if cmd == "kernel-probe" {
+        return host_kernel_probe_cli()
     }
     if cmd != "probe" {
         std.sys.Stdio.eprintln("yuki-server: unknown subcommand '$cmd'")

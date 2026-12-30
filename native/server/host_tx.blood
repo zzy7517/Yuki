@@ -1,0 +1,850 @@
+namespace yuki_server
+
+/// Setting key storing the monotonic Host writer epoch (`S1`).
+pub const HOST_SETTING_WRITER_EPOCH: str = "host.writer_epoch"
+
+/// Setting key recording the last epoch that completed a clean graceful handoff (`S1`).
+pub const HOST_SETTING_CLEAN_HANDOFF_EPOCH: str = "host.clean_handoff_epoch"
+
+/// Default 24-hour retention for cross-channel `mutation_dedup` rows (`F1`).
+pub const HOST_MUTATION_DEDUP_TTL_MS: i64 = 86_400_000
+
+/// Maximum allowed byte/char length for `clientMutationId` (`F1`, aligned with `devices.ts:238`).
+pub const HOST_MUTATION_ID_MAX_LEN: u64 = 128
+
+// ============================================================================
+// F1: Explicit CallerContext, Transport Identity, and Scope Enforcement
+// ============================================================================
+
+/// Transport origin that authenticated a Wire/HTTP caller (`F1`, Carbon §2.3.1).
+@derive(Copy, std.Eq)
+pub enum CallerTransport {
+    LocalLoopback
+    MasterBearer
+    MasterCookie
+    ScopedBearer
+    RelayE2ee
+    DevboxUnixE2ee
+    SshTunnel
+}
+
+/// Strongly-typed authenticated identity attached to every Host connection and RPC dispatch.
+pub struct CallerContext {
+    pub conn_id: u64
+    pub device_id: Option<str>
+    pub transport: CallerTransport
+    pub scopes: Option<Vec<str>>
+    pub peer_uid: Option<u32>
+    pub authenticated_at_ms: i64
+}
+
+/// Constructs an unrestricted local loopback owner context.
+pub fn CallerContext.local(conn_id: u64, authenticated_at_ms: i64) -> CallerContext {
+    CallerContext {
+        conn_id,
+        device_id: .None,
+        transport: .LocalLoopback,
+        scopes: .None,
+        peer_uid: .None,
+        authenticated_at_ms,
+    }
+}
+
+priv fn tx_clone_opt_scopes(scopes: Option<Vec<str>>) -> Option<Vec<str>> {
+    match scopes {
+        .None => .None,
+        .Some(sc) => {
+            let out: Vec<str> = Vec.with_capacity(sc.len())
+            for i in 0..sc.len() {
+                out.push(sc[i].clone())
+            }
+            .Some(out)
+        },
+    }
+}
+
+/// Constructs an authenticated paired/remote caller context.
+pub fn CallerContext.paired(
+    conn_id: u64,
+    device_id: str,
+    transport: CallerTransport,
+    scopes: Option<Vec<str>>,
+    peer_uid: Option<u32>,
+    authenticated_at_ms: i64,
+) -> CallerContext {
+    CallerContext {
+        conn_id,
+        device_id: .Some(device_id.clone()),
+        transport,
+        scopes: tx_clone_opt_scopes(scopes),
+        peer_uid,
+        authenticated_at_ms,
+    }
+}
+
+/// Returns a deep clone of `caller` so handlers and registries can retain ownership safely.
+pub fn CallerContext.clone_ctx(caller: CallerContext) -> CallerContext {
+    CallerContext {
+        conn_id: caller.conn_id,
+        device_id: match caller.device_id {
+            .Some(id) => .Some(id.clone()),
+            .None => .None,
+        },
+        transport: caller.transport,
+        scopes: tx_clone_opt_scopes(caller.scopes),
+        peer_uid: caller.peer_uid,
+        authenticated_at_ms: caller.authenticated_at_ms,
+    }
+}
+
+/// Returns `true` iff the caller has unrestricted owner authority (`scopes == .None`, `"*"`, or `"admin"`).
+pub fn caller_is_owner(caller: CallerContext) -> bool {
+    let .Some(scopes) = caller.scopes else { return true }
+    for i in 0..scopes.len() {
+        let sc = scopes[i]
+        if sc == "*" || sc == "admin" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tx_is_admin_only_op(target: str, action: str) -> bool {
+    if target == "plugins" {
+        return true
+    }
+    if target == "pairing" && (action == "createInvite" || action == "revoke") {
+        return true
+    }
+    if target == "devices" && (action == "register" || action == "revoke") {
+        return true
+    }
+    if target == "relay"
+        && (action == "configure"
+            || action == "startLocal"
+            || action == "createPairingCode"
+            || action == "revokeDevice"
+            || action == "devboxPair")
+    {
+        return true
+    }
+    false
+}
+
+priv fn tx_is_read_action(action: str) -> bool {
+    action == "status"
+        || action == "list"
+        || action == "get"
+        || action == "read"
+        || action == "history"
+        || action == "search"
+        || action == "devices"
+        || action == "resources"
+        || action == "files"
+        || action == "versions"
+        || action == "readText"
+        || action == "readChunk"
+        || action == "resolve"
+}
+
+/// Checks whether `caller` is permitted to invoke `(target, action)` (`F1` / `F4` Layer 3).
+pub fn caller_permits_op(caller: CallerContext, target: str, action: str) -> bool {
+    if target.is_empty() || action.is_empty() {
+        return false
+    }
+    let .Some(scopes) = caller.scopes else { return true }
+    let full = "$target.$action"
+    let colon = "$target:$action"
+    let star = "$target.*"
+    let is_read = tx_is_read_action(action)
+    let is_admin = tx_is_admin_only_op(target, action)
+    for i in 0..scopes.len() {
+        let sc = scopes[i]
+        if sc == "*" || sc == "admin" {
+            return true
+        }
+        if sc == full || sc == target || sc == star || sc == colon {
+            return true
+        }
+        if sc == "read" && is_read && !is_admin {
+            return true
+        }
+        if sc == "client" && !is_admin {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tx_target_root(target: str) -> str {
+    let len = target.len()
+    let end: u64 = 0
+    while end < len && target.byte(end) != '.' {
+        end += 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        b.push_byte(target.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+/// Checks whether `caller` is permitted to read or subscribe to state target `target`.
+/// Invariant (`F1`): Non-owners are NEVER permitted `target == "*"`!
+pub fn caller_permits_target_read(caller: CallerContext, target: str) -> bool {
+    if target.is_empty() {
+        return false
+    }
+    if target == "*" {
+        return caller_is_owner(caller)
+    }
+    if caller_is_owner(caller) {
+        return true
+    }
+    let root = tx_target_root(target)
+    if root.is_empty() {
+        return false
+    }
+    let op_target = if root == "terminals" { "terminal" } else { root }
+    if caller_permits_op(caller, op_target, "read")
+        || caller_permits_op(caller, op_target, "list")
+        || caller_permits_op(caller, op_target, "status")
+        || caller_permits_op(caller, op_target, "get")
+    {
+        return true
+    }
+    // Also permit exact full-target scope grants (e.g. `conversations.c1` or `taskWorkspace.terminals.t1`).
+    let .Some(scopes) = caller.scopes else { return true }
+    for i in 0..scopes.len() {
+        let sc = scopes[i]
+        if sc == target || sc == "$target.*" || sc == "$target:read" {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// F2: Two-Phase HostTxStager, DirtySet, OverlayEffect, PostCommitIoAction
+// ============================================================================
+
+priv fn host_tx_vec_remove(mut items: Vec<str>, needle: str) {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            try {
+                let _ = items.remove(i)?
+            } catch {
+                std.NotFound { .. } => break,
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn host_tx_vec_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Deduplicated set of Wire state targets dirtied during a transaction (`F2`).
+pub struct DirtySet {
+    pub immediate: Vec<str>
+    pub paced: Vec<str>
+    pub unregistered: Vec<str>
+}
+
+pub fn DirtySet.new() -> DirtySet {
+    DirtySet {
+        immediate: [],
+        paced: [],
+        unregistered: [],
+    }
+}
+
+/// Marks `target` for immediate post-commit push (superseding any earlier paced/unregistered mark).
+pub fn DirtySet.mark_immediate(mut ds: DirtySet, target: str) {
+    if target.is_empty() {
+        return
+    }
+    host_tx_vec_remove(mut ds.paced, target)
+    host_tx_vec_remove(mut ds.unregistered, target)
+    if !host_tx_vec_contains(ds.immediate, target) {
+        ds.immediate.push(target.clone())
+    }
+}
+
+/// Marks `target` for paced post-commit push (does not downgrade an already-immediate mark).
+pub fn DirtySet.mark_paced(mut ds: DirtySet, target: str) {
+    if target.is_empty() {
+        return
+    }
+    if host_tx_vec_contains(ds.immediate, target) {
+        return
+    }
+    host_tx_vec_remove(mut ds.unregistered, target)
+    if !host_tx_vec_contains(ds.paced, target) {
+        ds.paced.push(target.clone())
+    }
+}
+
+/// Marks `target` as unregistered/removed (superseding earlier dirty marks in the same tx).
+pub fn DirtySet.mark_unregistered(mut ds: DirtySet, target: str) {
+    if target.is_empty() {
+        return
+    }
+    host_tx_vec_remove(mut ds.immediate, target)
+    host_tx_vec_remove(mut ds.paced, target)
+    if !host_tx_vec_contains(ds.unregistered, target) {
+        ds.unregistered.push(target.clone())
+    }
+}
+
+pub fn DirtySet.is_empty(ds: DirtySet) -> bool {
+    ds.immediate.is_empty() && ds.paced.is_empty() && ds.unregistered.is_empty()
+}
+
+pub fn DirtySet.clear(mut ds: DirtySet) {
+    ds.immediate.clear()
+    ds.paced.clear()
+    ds.unregistered.clear()
+}
+
+/// Pure-value in-memory overlay mutations staged inside a SQLite transaction and applied
+/// atomically ONLY after outermost `COMMIT` succeeds (`F2`, Carbon §2.2.1).
+pub enum OverlayEffect {
+    PutDraft { conv_id: str, payload_json: str }
+    RemoveDraft { conv_id: str }
+    UpsertLiveSession { session_id: str, status: str, turn_gen: u64, run_token: str }
+    UpdateSessionTurnFence { session_id: str, turn_gen: u64, run_token: str, status: str }
+    RemoveLiveSession { session_id: str }
+    SetQueuedEditLease { conv_id: str, lease_json: Option<str> }
+    AcquireTaskCleanupLock { task_id: str, lock_gen: u64 }
+    ReleaseTaskCleanupLock { task_id: str, lock_gen: u64 }
+    RegisterBrowserNode { node_id: str, conn_id: u64 }
+    UnregisterBrowserNode { node_id: str }
+    SetPluginCatalog { plugin_id: str, generation: i64, active: bool }
+}
+
+/// Irreversible OS/IPC side effects deferred until Step 3 after `COMMIT` + overlay apply (`F2`).
+pub enum PostCommitIoAction {
+    SpawnOrSteerAcpTurn { session_id: str, turn_gen: u64, run_token: str, launch_json: str }
+    CancelAndReapAcpSessions { session_ids: Vec<str>, min_turn_gen: u64 }
+    RetireIdleSessions { session_ids: Vec<str> }
+    EvictRevokedDeviceConns { device_id: str }
+    NotifyRelayControl { command: str, payload_json: str }
+    BroadcastDynamicOpsCatalog
+}
+
+/// Deterministic post-commit bundle returned ONLY on successful outermost `COMMIT`.
+pub struct CommittedTxBundle {
+    pub overlay_effects: Vec<OverlayEffect>
+    pub dirty: DirtySet
+    pub events: Vec<HostWireOutboundEvent>
+    pub io_actions: Vec<PostCommitIoAction>
+}
+
+/// Live session slot maintained in the post-commit memory overlay.
+pub struct LiveSessionOverlaySlot {
+    pub session_id: str
+    pub status: str
+    pub turn_gen: u64
+    pub run_token: str
+}
+
+/// Pure in-memory Host overlay state mutated strictly via `host_tx_apply_overlay_effects` (Step 1).
+pub struct HostTxOverlayState {
+    pub drafts: Map<str, str>
+    pub live_sessions: Map<str, LiveSessionOverlaySlot>
+    pub queued_leases: Map<str, str>
+    pub task_cleanup_locks: Map<str, u64>
+    pub browser_nodes: Map<str, u64>
+    pub plugin_generations: Map<str, i64>
+    pub active_plugins: Map<str, bool>
+}
+
+pub fn HostTxOverlayState.new() -> HostTxOverlayState {
+    HostTxOverlayState {
+        drafts: Map.new(),
+        live_sessions: Map.new(),
+        queued_leases: Map.new(),
+        task_cleanup_locks: Map.new(),
+        browser_nodes: Map.new(),
+        plugin_generations: Map.new(),
+        active_plugins: Map.new(),
+    }
+}
+
+/// Step 1 of post-commit execution: infallibly applies committed `OverlayEffect`s in order.
+pub fn host_tx_apply_overlay_effects(mut state: HostTxOverlayState, move effects: Vec<OverlayEffect>) {
+    for eff in move effects {
+        match eff {
+            .PutDraft { conv_id, payload_json } => {
+                state.drafts.insert(conv_id, payload_json)
+            },
+            .RemoveDraft { conv_id } => {
+                let _ = state.drafts.remove(conv_id)
+            },
+            .UpsertLiveSession { session_id, status, turn_gen, run_token } => {
+                state.live_sessions.insert(
+                    session_id.clone(),
+                    LiveSessionOverlaySlot { session_id, status, turn_gen, run_token },
+                )
+            },
+            .UpdateSessionTurnFence { session_id, turn_gen, run_token, status } => {
+                state.live_sessions.insert(
+                    session_id.clone(),
+                    LiveSessionOverlaySlot { session_id, status, turn_gen, run_token },
+                )
+            },
+            .RemoveLiveSession { session_id } => {
+                let _ = state.live_sessions.remove(session_id)
+            },
+            .SetQueuedEditLease { conv_id, lease_json } => match lease_json {
+                .Some(val) => state.queued_leases.insert(conv_id, val),
+                .None => {
+                    let _ = state.queued_leases.remove(conv_id)
+                },
+            },
+            .AcquireTaskCleanupLock { task_id, lock_gen } => {
+                state.task_cleanup_locks.insert(task_id, lock_gen)
+            },
+            .ReleaseTaskCleanupLock { task_id, lock_gen } => {
+                if state.task_cleanup_locks.lookup(task_id) is .Some(cur) && cur == lock_gen {
+                    let _ = state.task_cleanup_locks.remove(task_id)
+                }
+            },
+            .RegisterBrowserNode { node_id, conn_id } => {
+                state.browser_nodes.insert(node_id, conn_id)
+            },
+            .UnregisterBrowserNode { node_id } => {
+                let _ = state.browser_nodes.remove(node_id)
+            },
+            .SetPluginCatalog { plugin_id, generation, active } => {
+                let prev = state.plugin_generations.lookup(plugin_id) ?? 0i64
+                if generation >= prev {
+                    state.plugin_generations.insert(plugin_id.clone(), generation)
+                    if active {
+                        state.active_plugins.insert(plugin_id, true)
+                    } else {
+                        let _ = state.active_plugins.remove(plugin_id)
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Two-phase transaction stager enforcing:
+/// - Nested transaction depth tracking (`depth > 0`)
+/// - `poisoned` flag so ANY inner failure forces outermost `ROLLBACK` even if caught by caller
+/// - Zero overlay mutation, zero wire frames, and zero OS side effects on `ROLLBACK`
+/// - Deterministic `CommittedTxBundle` emission ONLY after outermost `COMMIT` succeeds
+pub struct HostTxStager {
+    priv depth: u32
+    priv poisoned: bool
+    priv poison_reason: Option<str>
+    priv overlay_effects: Vec<OverlayEffect>
+    priv dirty: DirtySet
+    priv events: Vec<HostWireOutboundEvent>
+    priv io_actions: Vec<PostCommitIoAction>
+}
+
+pub fn HostTxStager.new() -> HostTxStager {
+    HostTxStager {
+        depth: 0u32,
+        poisoned: false,
+        poison_reason: .None,
+        overlay_effects: [],
+        dirty: DirtySet.new(),
+        events: [],
+        io_actions: [],
+    }
+}
+
+priv fn HostTxStager.discard_staged(mut stager: HostTxStager) {
+    stager.overlay_effects.clear()
+    stager.dirty.clear()
+    stager.events.clear()
+    stager.io_actions.clear()
+}
+
+pub fn HostTxStager.depth(stager: HostTxStager) -> u32 {
+    stager.depth
+}
+
+pub fn HostTxStager.is_poisoned(stager: HostTxStager) -> bool {
+    stager.poisoned
+}
+
+pub fn HostTxStager.staged_counts(stager: HostTxStager) -> (u64, u64, u64, u64) {
+    let dirty_total = stager.dirty.immediate.len() + stager.dirty.paced.len() + stager.dirty.unregistered.len()
+    (stager.overlay_effects.len(), dirty_total, stager.events.len(), stager.io_actions.len())
+}
+
+/// Opens an outermost `BEGIN IMMEDIATE` transaction (when `depth == 0`) or joins the active nested scope.
+pub fn HostTxStager.begin(mut stager: HostTxStager, db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    if stager.depth == 0u32 {
+        stager.discard_staged()
+        stager.poisoned = false
+        stager.poison_reason = .None
+        db.exec("BEGIN IMMEDIATE")?
+    }
+    stager.depth += 1u32
+}
+
+/// Marks the active transaction as poisoned so outermost commit MUST roll back.
+pub fn HostTxStager.poison(mut stager: HostTxStager, reason: str) {
+    stager.poisoned = true
+    if stager.poison_reason.is_none() {
+        stager.poison_reason = .Some(reason.clone())
+    }
+}
+
+pub fn HostTxStager.stage_overlay(mut stager: HostTxStager, move effect: OverlayEffect) {
+    stager.overlay_effects.push(move effect)
+}
+
+pub fn HostTxStager.stage_dirty_now(mut stager: HostTxStager, target: str) {
+    stager.dirty.mark_immediate(target)
+}
+
+pub fn HostTxStager.stage_dirty_paced(mut stager: HostTxStager, target: str) {
+    stager.dirty.mark_paced(target)
+}
+
+pub fn HostTxStager.stage_dirty_unregistered(mut stager: HostTxStager, target: str) {
+    stager.dirty.mark_unregistered(target)
+}
+
+pub fn HostTxStager.stage_event(mut stager: HostTxStager, move ev: HostWireOutboundEvent) {
+    stager.events.push(move ev)
+}
+
+pub fn HostTxStager.stage_io(mut stager: HostTxStager, move action: PostCommitIoAction) {
+    stager.io_actions.push(move action)
+}
+
+/// Aborts the current transaction scope, poisoning any enclosing outer transaction.
+/// On outermost exit (`depth == 0`), executes `ROLLBACK` and discards ALL staged queues.
+pub fn HostTxStager.abort_scope(mut stager: HostTxStager, db: SqliteDb, reason: str) needs { SqliteFfi } {
+    stager.poison(reason)
+    if stager.depth > 0u32 {
+        stager.depth -= 1u32
+    }
+    if stager.depth == 0u32 {
+        db.exec("ROLLBACK") ?? ()
+        stager.discard_staged()
+        stager.poisoned = false
+        stager.poison_reason = .None
+    }
+}
+
+/// Completes the current transaction scope:
+/// - Inner scope (`depth > 0` after decrement): returns `.None` (defers commit to outermost).
+/// - Outermost scope when `poisoned`: executes `ROLLBACK`, drops ALL staged queues, and fails!
+/// - Outermost scope when clean: executes `COMMIT` (rolling back & dropping queues on failure)
+///   and returns `.Some(CommittedTxBundle)`.
+pub fn HostTxStager.commit_scope(
+    mut stager: HostTxStager,
+    db: SqliteDb,
+) -> Option<CommittedTxBundle> needs { SqliteFfi } fails { ServerError } {
+    if stager.depth == 0u32 {
+        fail ServerError.Assertion { detail: "HostTxStager.commit_scope called with depth == 0" }
+    }
+    stager.depth -= 1u32
+    if stager.depth > 0u32 {
+        return .None
+    }
+    if stager.poisoned {
+        let detail = (stager.poison_reason ?? "inner transaction failed").clone()
+        db.exec("ROLLBACK") ?? ()
+        stager.discard_staged()
+        stager.poisoned = false
+        stager.poison_reason = .None
+        fail ServerError.Assertion { detail: "staged transaction rolled back (poisoned): $detail" }
+    }
+    let commit_err: Option<ServerError> = try {
+        db.exec("COMMIT")?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if commit_err is .Some(err) {
+        db.exec("ROLLBACK") ?? ()
+        stager.discard_staged()
+        stager.poisoned = false
+        stager.poison_reason = .None
+        fail err
+    }
+    let bundle = CommittedTxBundle {
+        overlay_effects: std.mem.take(mut stager.overlay_effects),
+        dirty: DirtySet {
+            immediate: std.mem.take(mut stager.dirty.immediate),
+            paced: std.mem.take(mut stager.dirty.paced),
+            unregistered: std.mem.take(mut stager.dirty.unregistered),
+        },
+        events: std.mem.take(mut stager.events),
+        io_actions: std.mem.take(mut stager.io_actions),
+    }
+    .Some(bundle)
+}
+
+// ============================================================================
+// S1 & F2: Monotonic host.writer_epoch, Clean Handoff, and 4-Tuple TurnFence
+// ============================================================================
+
+priv fn tx_parse_nonneg_i64(text: str, field: str) -> i64 fails { ServerError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail ServerError.InvalidArg { detail: "empty integer in $field" }
+    }
+    let acc: i64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' {
+            fail ServerError.InvalidArg { detail: "corrupt integer '$trimmed' in $field" }
+        }
+        let digit = (b - '0').to_i64()
+        if acc > (9_223_372_036_854_775_807i64 - digit) / 10i64 {
+            fail ServerError.InvalidArg { detail: "integer overflow '$trimmed' in $field" }
+        }
+        acc = acc * 10i64 + digit
+    }
+    acc
+}
+
+/// Reads the current persisted `setting('host.writer_epoch')` (`0` on a brand-new DB).
+pub fn host_tx_read_writer_epoch(db: SqliteDb) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, HOST_SETTING_WRITER_EPOCH)? else { return 0i64 }
+    tx_parse_nonneg_i64(row.value, HOST_SETTING_WRITER_EPOCH)?
+}
+
+/// Atomically increments `setting('host.writer_epoch')` inside `BEGIN IMMEDIATE ... COMMIT` (`S1`).
+pub fn host_tx_advance_writer_epoch(
+    db: SqliteDb,
+    now_ms: i64,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer {
+        db.exec("ROLLBACK") ?? ()
+    }
+    let prev = host_tx_read_writer_epoch(db)?
+    let next = prev + 1i64
+    let _ = host_db_set_setting(db, HOST_SETTING_WRITER_EPOCH, "$next", now_ms)?
+    db.exec("COMMIT")?
+    next
+}
+
+/// Records `setting('host.clean_handoff_epoch', epoch)` during Phase 3 graceful shutdown (`S1`).
+pub fn host_tx_mark_clean_handoff(
+    db: SqliteDb,
+    epoch: i64,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if epoch <= 0i64 {
+        fail ServerError.InvalidArg { detail: "clean handoff epoch must be > 0" }
+    }
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer {
+        db.exec("ROLLBACK") ?? ()
+    }
+    let _ = host_db_set_setting(db, HOST_SETTING_CLEAN_HANDOFF_EPOCH, "$epoch", now_ms)?
+    db.exec("COMMIT")?
+}
+
+/// Returns `true` iff `prev_epoch` completed a clean handoff (`prev_epoch <= 0` for fresh DB,
+/// or `setting('host.clean_handoff_epoch') == prev_epoch`). Returns `false` on crash/SIGKILL (`S1`).
+pub fn host_tx_was_clean_handoff(
+    db: SqliteDb,
+    prev_epoch: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if prev_epoch <= 0i64 {
+        return true
+    }
+    let .Some(row) = host_db_get_setting(db, HOST_SETTING_CLEAN_HANDOFF_EPOCH)? else {
+        return false
+    }
+    let clean_epoch = tx_parse_nonneg_i64(row.value, HOST_SETTING_CLEAN_HANDOFF_EPOCH)?
+    clean_epoch == prev_epoch
+}
+
+/// 4-tuple execution fence guarding async callbacks and turn settlements (`S1` + `F2`).
+pub struct TurnFence {
+    pub host_epoch: i64
+    pub session_id: str
+    pub turn_gen: u64
+    pub run_token: str
+}
+
+/// Returns `true` iff `incoming` strictly matches all 4 fields of `expected` and is non-empty/valid.
+pub fn TurnFence.matches(expected: TurnFence, incoming: TurnFence) -> bool {
+    if expected.host_epoch <= 0i64 || expected.turn_gen == 0u64 {
+        return false
+    }
+    if expected.session_id.is_empty() || expected.run_token.is_empty() {
+        return false
+    }
+    expected.host_epoch == incoming.host_epoch
+        && expected.session_id == incoming.session_id
+        && expected.turn_gen == incoming.turn_gen
+        && expected.run_token == incoming.run_token
+}
+
+/// Returns `true` iff `fence.host_epoch` matches the running host's `current_host_epoch`.
+pub fn TurnFence.is_epoch_current(fence: TurnFence, current_host_epoch: i64) -> bool {
+    current_host_epoch > 0i64 && fence.host_epoch == current_host_epoch
+}
+
+// ============================================================================
+// F1: Cross-Channel clientMutationId Idempotency (`yuki.sqlite:mutation_dedup`)
+// ============================================================================
+
+/// Validates `1 <= len(client_mutation_id) <= 128` (`bad_mutation_id`).
+pub fn host_mutation_validate_id(client_mutation_id: str) fails { ServerError } {
+    if client_mutation_id.is_empty() || client_mutation_id.len() > HOST_MUTATION_ID_MAX_LEN {
+        fail ServerError.InvalidArg {
+            detail: "bad_mutation_id: clientMutationId must be 1 to 128 characters",
+        }
+    }
+}
+
+/// Derives the cross-channel `mutation_dedup.id` key (`F1`, Carbon §2.3.2):
+/// - Paired device (`device_id == .Some(dev_id)`): `sha256_hex(json_encode([dev_id, id]))`
+///   so identical `(device_id, clientMutationId)` across RelayE2ee, DevboxUnixE2ee, and SshTunnel
+///   yields the EXACT same key!
+/// - Local unauthenticated connection (`device_id == .None`): `"local:" + sha256_hex(id)`
+///   so it can never collide with a 64-hex paired device key.
+pub fn host_mutation_dedup_key(
+    caller: CallerContext,
+    client_mutation_id: str,
+) -> str fails { ServerError } {
+    host_mutation_validate_id(client_mutation_id)?
+    match caller.device_id {
+        .Some(dev_id) if !dev_id.is_empty() => {
+            let out = std.bytes.Bytes.with_capacity(dev_id.len() + client_mutation_id.len() + 8)
+            out.push_byte('[')
+            out.push_str(std.json.encode<str>(dev_id))
+            out.push_byte(',')
+            out.push_str(std.json.encode<str>(client_mutation_id))
+            out.push_byte(']')
+            host_sha256_hex(out.view_of())
+        },
+        _ => {
+            let digest = host_sha256_str(client_mutation_id)
+            "local:$digest"
+        },
+    }
+}
+
+/// Computes the deterministic SHA-256 hex digest of canonical serialized args JSON.
+pub fn host_mutation_payload_hash(canonical_args_json: str) -> str {
+    host_sha256_str(canonical_args_json)
+}
+
+/// Result of checking `yuki.sqlite:mutation_dedup` inside the write transaction (PM 144).
+pub enum MutationDedupLookup {
+    Miss { dedup_key: str, payload_hash: str }
+    Replay { response_json: str }
+    Conflict { detail: str }
+}
+
+/// Looks up `(caller, client_mutation_id, op, canonical_args_json)` in `yuki.sqlite:mutation_dedup`.
+/// Must be called FIRST inside the write transaction before consulting volatile in-memory drafts.
+pub fn host_mutation_dedup_check(
+    db: SqliteDb,
+    caller: CallerContext,
+    client_mutation_id: str,
+    op: str,
+    canonical_args_json: str,
+    now_ms: i64,
+) -> MutationDedupLookup needs { SqliteFfi } fails { ServerError } {
+    let dedup_key = host_mutation_dedup_key(caller, client_mutation_id)?
+    let payload_hash = host_mutation_payload_hash(canonical_args_json)
+    let stmt = db.prepare(
+        "SELECT op, payload_hash, response_json, expires_at FROM mutation_dedup WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, dedup_key)?
+    match stmt.step()? {
+        .Done => .Miss { dedup_key, payload_hash },
+        .Row => {
+            let stored_op = stmt.column_text(0)?
+            let stored_hash = stmt.column_text(1)?
+            let stored_resp = stmt.column_text(2)?
+            let expires_at = stmt.column_i64(3)
+            if expires_at <= now_ms {
+                let del = db.prepare("DELETE FROM mutation_dedup WHERE id = ?1;")?
+                defer del.finalize_quiet()
+                del.bind_text(1, dedup_key)?
+                let _ = del.step()?
+                return .Miss { dedup_key, payload_hash }
+            }
+            if stored_op != op || stored_hash != payload_hash {
+                return .Conflict {
+                    detail: "mutation_id_conflict: clientMutationId '$client_mutation_id' was already used for a different request",
+                }
+            }
+            .Replay { response_json: stored_resp }
+        },
+    }
+}
+
+/// Named record inserted into `yuki.sqlite:mutation_dedup` inside the mutating transaction.
+pub struct HostMutationDedupEntry {
+    pub dedup_key: str
+    pub op: str
+    pub payload_hash: str
+    pub response_json: str
+    pub now_ms: i64
+    pub ttl_ms: i64
+}
+
+/// Persists a committed mutation response in `yuki.sqlite:mutation_dedup` within the same transaction.
+pub fn host_mutation_dedup_record(
+    db: SqliteDb,
+    entry: HostMutationDedupEntry,
+) needs { SqliteFfi } fails { ServerError } {
+    let effective_ttl = if entry.ttl_ms > 0i64 { entry.ttl_ms } else { HOST_MUTATION_DEDUP_TTL_MS }
+    let stmt = db.prepare(
+        "INSERT OR IGNORE INTO mutation_dedup (id, op, payload_hash, response_json, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, entry.dedup_key)?
+    stmt.bind_text(2, entry.op)?
+    stmt.bind_text(3, entry.payload_hash)?
+    stmt.bind_text(4, entry.response_json)?
+    stmt.bind_i64(5, entry.now_ms)?
+    stmt.bind_i64(6, entry.now_ms + effective_ttl)?
+    let _ = stmt.step()?
+}
+
+/// Purges expired `mutation_dedup` entries (`expires_at <= now_ms`) and returns the deleted count.
+pub fn host_mutation_dedup_purge_expired(
+    db: SqliteDb,
+    now_ms: i64,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let count_stmt = db.prepare("SELECT COUNT(*) FROM mutation_dedup WHERE expires_at <= ?1;")?
+    defer count_stmt.finalize_quiet()
+    count_stmt.bind_i64(1, now_ms)?
+    let expired = match count_stmt.step()? {
+        .Row => count_stmt.column_i64(0),
+        .Done => 0i64,
+    }
+    if expired > 0i64 {
+        let del = db.prepare("DELETE FROM mutation_dedup WHERE expires_at <= ?1;")?
+        defer del.finalize_quiet()
+        del.bind_i64(1, now_ms)?
+        let _ = del.step()?
+    }
+    expired
+}

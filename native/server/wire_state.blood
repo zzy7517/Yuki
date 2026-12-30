@@ -1,0 +1,1689 @@
+namespace yuki_server
+
+/// Dual-watermark soft high cap (`2 MiB`, Carbon §2.4.4): pause state serialization above this.
+pub const WIRE_OUTBOX_SOFT_HIGH_BYTES: u64 = 2_097_152
+
+/// Dual-watermark low recovery threshold (`512 KiB`, Carbon §2.4.4): resume draining pending targets below this.
+pub const WIRE_OUTBOX_LOW_WATERMARK_BYTES: u64 = 524_288
+
+/// Empty-outbox single-frame pass-through ceiling (`16 MiB`, Carbon §2.4.4).
+pub const WIRE_OUTBOX_EMPTY_SINGLE_FRAME_MAX: u64 = 16_777_216
+
+/// Hard outbox ceiling (`16 MiB`, Carbon §2.4.4).
+pub const WIRE_OUTBOX_HARD_CAP_BYTES: u64 = 16_777_216
+
+/// FramePacer minimum quiet floor (`600ms`, aligned with `BACKGROUND_INTERVAL_MS` in `pacer.ts`).
+pub const WIRE_PACER_MIN_INTERVAL_MS: u64 = 600
+
+/// FramePacer wire throughput budget (`4 MB/s`, aligned with `DEFAULT_BYTES_PER_SECOND` in `pacer.ts`).
+pub const WIRE_PACER_BYTES_PER_SEC: u64 = 4_000_000
+
+/// Default per-target EventRing capacity (`512`, aligned with `DEFAULT_RING_CAPACITY` in `ring.ts`).
+pub const WIRE_EVENT_RING_CAPACITY: u64 = 512
+
+// ============================================================================
+// 16-Hex SHA-256 Section Revisions & Pure Read-Only `stateDiff` (`F3`)
+// ============================================================================
+
+/// Computes the 16-lowercase-hex SHA-256 fingerprint of a serialized JSON section
+/// (exact match to `@yuki/host-core/src/wire.ts:90-95`).
+pub fn wire_section_rev(section_json: str) -> str {
+    let full = host_sha256_str(section_json)
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0u64..16u64 {
+        out.push_byte(full.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+/// One named JSON section and its 16-hex SHA-256 content revision.
+pub struct WireSection {
+    pub name: str
+    pub json: str
+    pub revision: str
+}
+
+/// Snapshot of a state target's sections and content revisions.
+pub struct WireTargetSnapshot {
+    pub sections: Vec<WireSection>
+}
+
+pub fn WireTargetSnapshot.from_pairs(pairs: Vec<(str, str)>) -> WireTargetSnapshot {
+    let sections: Vec<WireSection> = Vec.with_capacity(pairs.len())
+    for i in 0..pairs.len() {
+        let (name, json) = pairs[i]
+        let revision = wire_section_rev(json)
+        sections.push(WireSection {
+            name: name.clone(),
+            json: json.clone(),
+            revision,
+        })
+    }
+    WireTargetSnapshot { sections }
+}
+
+pub fn WireTargetSnapshot.clone_snap(snap: WireTargetSnapshot) -> WireTargetSnapshot {
+    let out: Vec<WireSection> = Vec.with_capacity(snap.sections.len())
+    for i in 0..snap.sections.len() {
+        let s = snap.sections[i]
+        out.push(WireSection {
+            name: s.name.clone(),
+            json: s.json.clone(),
+            revision: s.revision.clone(),
+        })
+    }
+    WireTargetSnapshot { sections: out }
+}
+
+pub fn WireTargetSnapshot.encode_sections_json(snap: WireTargetSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    for i in 0..snap.sections.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let s = snap.sections[i]
+        out.push_str(std.json.encode<str>(s.name))
+        out.push_byte(':')
+        out.push_str(s.json)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn WireTargetSnapshot.encode_revisions_json(snap: WireTargetSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    for i in 0..snap.sections.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let s = snap.sections[i]
+        out.push_str(std.json.encode<str>(s.name))
+        out.push_byte(':')
+        out.push_str(std.json.encode<str>(s.revision))
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn WireTargetSnapshot.encode_snapshot_object(snap: WireTargetSnapshot) -> str {
+    let sec = snap.encode_sections_json()
+    let rev = snap.encode_revisions_json()
+    let out = std.bytes.Bytes.with_capacity(sec.len() + rev.len() + 32)
+    out.push_str("{\"sections\":")
+    out.push_str(sec)
+    out.push_str(",\"revisions\":")
+    out.push_str(rev)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Per-connection, per-target subscription baseline (`F3`).
+pub struct WireSubBaseline {
+    pub has_baseline: bool
+    pub version: i64
+    pub revisions: Map<str, str>
+    pub filter: Option<str>
+    pub compact: bool
+    pub next_allowed_ns: u64
+    pub pending_flush: bool
+    pub timer_slot: u64
+    pub baseline_gen: u64
+}
+
+pub fn WireSubBaseline.clone_sub(sub: WireSubBaseline) -> WireSubBaseline {
+    let rev_copy: Map<str, str> = Map.new()
+    let keys = sub.revisions.keys()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if sub.revisions.lookup(k) is .Some(v) {
+            rev_copy.insert(k.clone(), v.clone())
+        }
+    }
+    WireSubBaseline {
+        has_baseline: sub.has_baseline,
+        version: sub.version,
+        revisions: rev_copy,
+        filter: match sub.filter {
+            .Some(f) => .Some(f.clone()),
+            .None => .None,
+        },
+        compact: sub.compact,
+        next_allowed_ns: sub.next_allowed_ns,
+        pending_flush: sub.pending_flush,
+        timer_slot: sub.timer_slot,
+        baseline_gen: sub.baseline_gen,
+    }
+}
+
+/// Whether a pending state frame carries a full `snapshot` or an incremental `patch`.
+@derive(Copy, std.Eq)
+pub enum WireStateDiffKind {
+    Full
+    Patch
+}
+
+/// Read-only computed state frame; baseline is NEVER mutated until enqueue succeeds (`F3`).
+pub struct PendingStateFrame {
+    pub conn_id: u64
+    pub target: str
+    pub kind: WireStateDiffKind
+    pub next_version: i64
+    pub frame_json: str
+    pub frame_bytes: u64
+    pub next_revisions: Map<str, str>
+    pub baseline_gen: u64
+}
+
+/// Pure read-only ADR-0012 `stateDiff` computation (Carbon §2.4.2, `client-wire-proto:247-273`).
+/// Returns `.None` when all section revisions match and no section disappeared.
+pub fn wire_compute_pending_diff(
+    conn_id: u64,
+    target: str,
+    snap: WireTargetSnapshot,
+    baseline: WireSubBaseline,
+) -> Option<PendingStateFrame> {
+    let next_revs: Map<str, str> = Map.new()
+    for i in 0..snap.sections.len() {
+        let s = snap.sections[i]
+        next_revs.insert(s.name.clone(), s.revision.clone())
+    }
+    let revisions_json = snap.encode_revisions_json()
+
+    if !baseline.has_baseline {
+        let sections_json = snap.encode_sections_json()
+        let next_version = if baseline.version <= 0i64 { 1i64 } else { baseline.version + 1i64 }
+        let frame_json = host_wire_encode_state_snapshot(target, next_version, sections_json, revisions_json)
+        let frame_bytes = frame_json.len()
+        return .Some(PendingStateFrame {
+            conn_id,
+            target: target.clone(),
+            kind: .Full,
+            next_version,
+            frame_json,
+            frame_bytes,
+            next_revisions: next_revs,
+            baseline_gen: baseline.baseline_gen,
+        })
+    }
+
+    let changed = std.bytes.Bytes.with_capacity(256)
+    changed.push_byte('{')
+    let changed_count: u64 = 0
+    let moved = false
+    for i in 0..snap.sections.len() {
+        let s = snap.sections[i]
+        let unchanged = match baseline.revisions.lookup(s.name) {
+            .Some(prev) => prev == s.revision,
+            .None => false,
+        }
+        if !unchanged {
+            if changed_count > 0 {
+                changed.push_byte(',')
+            }
+            changed.push_str(std.json.encode<str>(s.name))
+            changed.push_byte(':')
+            changed.push_str(s.json)
+            changed_count += 1
+            moved = true
+        }
+    }
+    changed.push_byte('}')
+
+    // A section that disappeared from `snap.sections` is itself a change.
+    let prev_keys = baseline.revisions.keys()
+    for i in 0..prev_keys.len() {
+        let k = prev_keys[i]
+        if next_revs.lookup(k).is_none() {
+            moved = true
+        }
+    }
+
+    if !moved {
+        return .None
+    }
+
+    let next_version = baseline.version + 1i64
+    let frame_json = host_wire_encode_state_patch(
+        target,
+        next_version,
+        changed.into_str_lossy(),
+        revisions_json,
+    )
+    let frame_bytes = frame_json.len()
+    .Some(PendingStateFrame {
+        conn_id,
+        target: target.clone(),
+        kind: .Patch,
+        next_version,
+        frame_json,
+        frame_bytes,
+        next_revisions: next_revs,
+        baseline_gen: baseline.baseline_gen,
+    })
+}
+
+// ============================================================================
+// Query `?defer=` Parsing & Caller-Filtered `hello.state` (`F1` + `F3`)
+// ============================================================================
+
+priv fn ws_hex_digit(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+priv fn ws_percent_decode(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < n {
+            let hi = ws_hex_digit(raw.byte(i + 1))
+            let lo = ws_hex_digit(raw.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        if b == '+' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn ws_slice_str(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let cap = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(cap - start)
+    for i in start..cap {
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+/// Parses comma-separated targets from `/ws?defer=conversations,tasks` (`F3`).
+pub fn wire_parse_defer_targets(request_target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let len = request_target.len()
+    let q: u64 = 0
+    while q < len && request_target.byte(q) != '?' {
+        q += 1
+    }
+    if q + 1 >= len {
+        return out
+    }
+    let pos = q + 1
+    while pos < len {
+        let end = pos
+        while end < len && request_target.byte(end) != '&' {
+            end += 1
+        }
+        let eq = pos
+        while eq < end && request_target.byte(eq) != '=' {
+            eq += 1
+        }
+        if eq > pos && eq < end {
+            let key = ws_slice_str(request_target, pos, eq)
+            if key == "defer" {
+                let raw_val = ws_percent_decode(ws_slice_str(request_target, eq + 1, end))
+                let vpos: u64 = 0
+                let vlen = raw_val.len()
+                while vpos < vlen {
+                    let vend = vpos
+                    while vend < vlen && raw_val.byte(vend) != ',' {
+                        vend += 1
+                    }
+                    let item = ws_slice_str(raw_val, vpos, vend).trim()
+                    if !item.is_empty() && !host_tx_vec_contains(out, item) {
+                        out.push(item)
+                    }
+                    vpos = vend + 1
+                }
+            }
+        }
+        pos = end + 1
+    }
+    out
+}
+
+pub fn wire_is_target_deferred(deferred: Vec<str>, target: str) -> bool {
+    host_tx_vec_contains(deferred, target)
+}
+
+/// Builds `hello.state` JSON skipping both `?defer=` targets AND targets unauthorized for `caller`.
+pub fn wire_build_hello_state_json(
+    caller: CallerContext,
+    deferred: Vec<str>,
+    eager_snapshots: Vec<(str, WireTargetSnapshot)>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    let count: u64 = 0
+    for i in 0..eager_snapshots.len() {
+        let (target, snap) = eager_snapshots[i]
+        if wire_is_target_deferred(deferred, target) {
+            continue
+        }
+        if !caller_permits_target_read(caller, target) {
+            continue
+        }
+        if count > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(std.json.encode<str>(target))
+        out.push_byte(':')
+        out.push_str(snap.encode_snapshot_object())
+        count += 1
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Dual-Watermark Backpressure & FramePacer Budget (`F3`)
+// ============================================================================
+
+/// Outcome of attempting to enqueue a WebSocket state frame into a connection's outbox.
+@derive(Copy)
+pub enum WireEnqueueOutcome {
+    Enqueued { bytes: u64 }
+    DeferredBackpressure
+    HardCapOverflow
+}
+
+priv fn ws_framed_byte_len(payload_bytes: u64) -> u64 {
+    if payload_bytes <= 125u64 {
+        payload_bytes + 2u64
+    } else if payload_bytes <= 65_535u64 {
+        payload_bytes + 4u64
+    } else {
+        payload_bytes + 10u64
+    }
+}
+
+/// Attempts to enqueue `frame_json` respecting the Carbon §2.4.4 dual-watermark scheduler:
+/// - Empty outbox (`len == 0`): allows a single frame up to `16 MiB` (`WIRE_OUTBOX_EMPTY_SINGLE_FRAME_MAX`).
+/// - Non-empty outbox with `len >= 2 MiB` (`WIRE_OUTBOX_SOFT_HIGH_BYTES`): returns `.DeferredBackpressure`
+///   without touching `outbox` (and caller leaves baseline UNTOUCHED!).
+/// - Non-empty outbox where `len + framed > 16 MiB`: returns `.DeferredBackpressure` so pending drain
+///   can deliver the large frame cleanly once the outbox empties.
+pub fn wire_try_enqueue_state_frame(
+    mut outbox: std.bytes.Bytes,
+    frame_json: str,
+) -> WireEnqueueOutcome {
+    let payload_len = frame_json.len()
+    let framed_len = ws_framed_byte_len(payload_len)
+    if outbox.len() == 0u64 {
+        if framed_len > WIRE_OUTBOX_EMPTY_SINGLE_FRAME_MAX {
+            return .HardCapOverflow
+        }
+        host_ws_encode_text(mut outbox, frame_json)
+        return .Enqueued { bytes: payload_len }
+    }
+    if outbox.len() >= WIRE_OUTBOX_SOFT_HIGH_BYTES {
+        return .DeferredBackpressure
+    }
+    if outbox.len() + framed_len > WIRE_OUTBOX_HARD_CAP_BYTES {
+        return .DeferredBackpressure
+    }
+    host_ws_encode_text(mut outbox, frame_json)
+    .Enqueued { bytes: payload_len }
+}
+
+/// Computes `FramePacer` quiet period: `max(min_interval_ms, frame_bytes * 1000 / bytes_per_sec)`.
+pub fn wire_pacer_quiet_ms(frame_bytes: u64, min_interval_ms: u64, bytes_per_sec: u64) -> u64 {
+    let budget_ms = if bytes_per_sec == 0u64 {
+        min_interval_ms
+    } else {
+        (frame_bytes * 1000u64) / bytes_per_sec
+    }
+    if budget_ms > min_interval_ms {
+        budget_ms
+    } else {
+        min_interval_ms
+    }
+}
+
+// ============================================================================
+// EventRing (`packages/host-core/src/pipe/ring.ts` parity)
+// ============================================================================
+
+priv fn ws_to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn ws_contains_substr(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let limit = hlen - nlen + 1u64
+    for start in 0..limit {
+        let matched = for j in 0..nlen {
+            if haystack.byte(start + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Case-insensitive trimmed substring match (`matchesFilter` in `ring.ts:59-68`).
+pub fn wire_event_matches_filter(name: str, filter: Option<str>) -> bool {
+    let .Some(raw) = filter else { return true }
+    let needle = ws_to_ascii_lower(raw.trim())
+    if needle.is_empty() {
+        return true
+    }
+    ws_contains_substr(ws_to_ascii_lower(name), needle)
+}
+
+/// Per-target bounded event replay ring with strictly increasing per-target `at` timestamps.
+pub struct WireEventRing {
+    priv capacity: u64
+    priv rings: Map<str, Vec<HostWireOutboundEvent>>
+    priv last_at: Map<str, i64>
+}
+
+pub fn WireEventRing.new(capacity: u64) -> WireEventRing {
+    WireEventRing {
+        capacity: if capacity == 0u64 { WIRE_EVENT_RING_CAPACITY } else { capacity },
+        rings: Map.new(),
+        last_at: Map.new(),
+    }
+}
+
+/// Records an event with strictly increasing `at_ms` per target. Retained in ring iff `retain == true`.
+pub fn WireEventRing.push(
+    mut ring: WireEventRing,
+    target: str,
+    name: str,
+    data_json: str,
+    now_ms: i64,
+    retain: bool,
+) -> HostWireOutboundEvent {
+    let prev_at = ring.last_at.lookup(target) ?? 0i64
+    let at_ms = if now_ms > prev_at { now_ms } else { prev_at + 1i64 }
+    ring.last_at.insert(target.clone(), at_ms)
+    let ev = HostWireOutboundEvent {
+        target: target.clone(),
+        name: name.clone(),
+        data_json: data_json.clone(),
+        at_ms,
+    }
+    if retain {
+        let buf = match ring.rings.remove(target) {
+            .Some(existing) => existing,
+            .None => [],
+        }
+        buf.push(HostWireOutboundEvent {
+            target: target.clone(),
+            name: name.clone(),
+            data_json: data_json.clone(),
+            at_ms,
+        })
+        if buf.len() > ring.capacity {
+            let start = buf.len() - ring.capacity
+            let trimmed: Vec<HostWireOutboundEvent> = Vec.with_capacity(ring.capacity)
+            for i in start..buf.len() {
+                let item = buf[i]
+                trimmed.push(HostWireOutboundEvent {
+                    target: item.target.clone(),
+                    name: item.name.clone(),
+                    data_json: item.data_json.clone(),
+                    at_ms: item.at_ms,
+                })
+            }
+            ring.rings.insert(target.clone(), move trimmed)
+        } else {
+            ring.rings.insert(target.clone(), move buf)
+        }
+    }
+    ev
+}
+
+/// Returns retained events for `target` (oldest first) matching `filter`.
+pub fn WireEventRing.tail(
+    ring: WireEventRing,
+    target: str,
+    filter: Option<str>,
+) -> Vec<HostWireOutboundEvent> {
+    let out: Vec<HostWireOutboundEvent> = []
+    let .Some(buf) = ring.rings.lookup(target) else { return out }
+    for i in 0..buf.len() {
+        let ev = buf[i]
+        if wire_event_matches_filter(ev.name, filter) {
+            out.push(HostWireOutboundEvent {
+                target: ev.target.clone(),
+                name: ev.name.clone(),
+                data_json: ev.data_json.clone(),
+                at_ms: ev.at_ms,
+            })
+        }
+    }
+    out
+}
+
+/// Clears retained events and monotonic timestamp state when `target` is unregistered.
+pub fn WireEventRing.clear_target(mut ring: WireEventRing, target: str) {
+    let _ = ring.rings.remove(target)
+    let _ = ring.last_at.remove(target)
+}
+
+// ============================================================================
+// F4: Three-Layer Op Catalog (`CORE_OPS`, `PLUGIN_DYNAMIC_OPS`, `effective_ops`)
+// ============================================================================
+
+/// Dynamic plugin op registration entry carrying `(plugin_id, generation)` ownership.
+pub struct WirePluginOpEntry {
+    pub plugin_id: str
+    pub generation: i64
+    pub op: HostWireOpDesc
+}
+
+/// Three-layer operation catalog (`F4`, Carbon §2.5):
+/// 1. `core_ops`: static canonical Host ops (`CORE_OPS`).
+/// 2. `plugin_ops`: namespace-isolated dynamic plugin ops (`PLUGIN_DYNAMIC_OPS`) with
+///    core-target collision rejection, manifest allowlist binding, and monotonic generation fence.
+/// 3. `effective_ops(caller)`: per-connection caller-scoped projection for `hello.ops` & `ops` frames.
+pub struct WireOpCatalog {
+    priv core_ops: Vec<HostWireOpDesc>
+    priv core_targets: Map<str, bool>
+    priv plugin_ops: Vec<WirePluginOpEntry>
+    priv plugin_max_gen: Map<str, i64>
+}
+
+pub fn WireOpCatalog.new() -> WireOpCatalog {
+    WireOpCatalog {
+        core_ops: [],
+        core_targets: Map.new(),
+        plugin_ops: [],
+        plugin_max_gen: Map.new(),
+    }
+}
+
+priv fn ws_clone_op_desc(d: HostWireOpDesc) -> HostWireOpDesc {
+    HostWireOpDesc {
+        name: d.name.clone(),
+        target: d.target.clone(),
+        action: d.action.clone(),
+        description: d.description.clone(),
+    }
+}
+
+/// Registers a Layer 1 core operation descriptor (deduplicated by `name`).
+pub fn WireOpCatalog.register_core_op(mut cat: WireOpCatalog, desc: HostWireOpDesc) {
+    cat.core_targets.insert(desc.target.clone(), true)
+    for i in 0..cat.core_ops.len() {
+        if cat.core_ops[i].name == desc.name {
+            return
+        }
+    }
+    cat.core_ops.push(ws_clone_op_desc(desc))
+}
+
+pub fn WireOpCatalog.has_core_target(cat: WireOpCatalog, target: str) -> bool {
+    cat.core_targets.lookup(target) ?? false
+}
+
+priv fn ws_target_matches_prefix(target: str, allowed: str) -> bool {
+    if allowed.is_empty() {
+        return false
+    }
+    if target == allowed {
+        return true
+    }
+    if target.len() <= allowed.len() {
+        return false
+    }
+    for i in 0..allowed.len() {
+        if target.byte(i) != allowed.byte(i) {
+            return false
+        }
+    }
+    target.byte(allowed.len()) == '.'
+}
+
+priv fn ws_target_allowed_by_manifest(target: str, allowed_targets: Vec<str>) -> bool {
+    for i in 0..allowed_targets.len() {
+        if ws_target_matches_prefix(target, allowed_targets[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Atomically registers Layer 2 dynamic ops for `(plugin_id, generation)`:
+/// - Rejects stale generation (`generation <= plugin_max_gen[plugin_id]`, PM 144).
+/// - Rejects ANY collision with `CORE_OPS` targets (including core root prefix!).
+/// - Rejects ANY op target outside `allowed_targets` manifest whitelist.
+/// - Rejects op name collisions with another active plugin.
+pub fn WireOpCatalog.register_plugin_ops(
+    mut cat: WireOpCatalog,
+    plugin_id: str,
+    generation: i64,
+    allowed_targets: Vec<str>,
+    ops: Vec<HostWireOpDesc>,
+) fails { ServerError } {
+    if plugin_id.is_empty() {
+        fail ServerError.InvalidArg { detail: "plugin_id must be non-empty" }
+    }
+    if generation <= 0i64 {
+        fail ServerError.InvalidArg { detail: "plugin generation must be > 0" }
+    }
+    let prev_gen = cat.plugin_max_gen.lookup(plugin_id) ?? 0i64
+    if generation <= prev_gen {
+        fail ServerError.InvalidArg {
+            detail: "stale_plugin_generation: plugin '$plugin_id' gen $generation <= high-water $prev_gen",
+        }
+    }
+    // Validate ALL ops before mutating catalog (all-or-nothing).
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let root = tx_target_root(op.target)
+        if cat.has_core_target(op.target) || cat.has_core_target(root) {
+            fail ServerError.InvalidArg {
+                detail: "plugin_op_core_collision: plugin '$plugin_id' cannot register core target '${op.target}'",
+            }
+        }
+        if !ws_target_allowed_by_manifest(op.target, allowed_targets) {
+            fail ServerError.InvalidArg {
+                detail: "plugin_op_unauthorized_target: plugin '$plugin_id' target '${op.target}' not in manifest allowlist",
+            }
+        }
+        for j in 0..cat.plugin_ops.len() {
+            let existing = cat.plugin_ops[j]
+            if existing.plugin_id != plugin_id && existing.op.name == op.name {
+                fail ServerError.InvalidArg {
+                    detail: "plugin_op_name_collision: '${op.name}' already owned by '${existing.plugin_id}'",
+                }
+            }
+        }
+    }
+
+    // Replace previous entries for `plugin_id` and record monotonic generation ledger.
+    let kept: Vec<WirePluginOpEntry> = Vec.with_capacity(cat.plugin_ops.len() + ops.len())
+    for entry in move std.mem.take(mut cat.plugin_ops) {
+        if entry.plugin_id != plugin_id {
+            kept.push(move entry)
+        }
+    }
+    for i in 0..ops.len() {
+        kept.push(WirePluginOpEntry {
+            plugin_id: plugin_id.clone(),
+            generation,
+            op: ws_clone_op_desc(ops[i]),
+        })
+    }
+    cat.plugin_ops = kept
+    cat.plugin_max_gen.insert(plugin_id.clone(), generation)
+}
+
+/// Removes all active dynamic ops owned by `plugin_id` while preserving its monotonic `plugin_max_gen`.
+pub fn WireOpCatalog.unregister_plugin_ops(mut cat: WireOpCatalog, plugin_id: str) -> bool {
+    let removed = false
+    let kept: Vec<WirePluginOpEntry> = Vec.with_capacity(cat.plugin_ops.len())
+    for entry in move std.mem.take(mut cat.plugin_ops) {
+        if entry.plugin_id == plugin_id {
+            removed = true
+        } else {
+            kept.push(move entry)
+        }
+    }
+    cat.plugin_ops = kept
+    removed
+}
+
+/// Layer 3: returns `(CORE_OPS U active(PLUGIN_DYNAMIC_OPS))` filtered by `caller_permits_op`.
+pub fn WireOpCatalog.effective_ops(cat: WireOpCatalog, caller: CallerContext) -> Vec<HostWireOpDesc> {
+    let out: Vec<HostWireOpDesc> = Vec.with_capacity(cat.core_ops.len() + cat.plugin_ops.len())
+    for i in 0..cat.core_ops.len() {
+        let op = cat.core_ops[i]
+        if caller_permits_op(caller, op.target, op.action) {
+            out.push(ws_clone_op_desc(op))
+        }
+    }
+    for i in 0..cat.plugin_ops.len() {
+        let op = cat.plugin_ops[i].op
+        if caller_permits_op(caller, op.target, op.action) {
+            out.push(ws_clone_op_desc(op))
+        }
+    }
+    out
+}
+
+/// Encodes an incremental `{"type":"ops","ops":[...]}` frame tailored to `caller`.
+pub fn WireOpCatalog.encode_ops_frame_for_caller(cat: WireOpCatalog, caller: CallerContext) -> str {
+    host_wire_encode_ops(cat.effective_ops(caller))
+}
+
+// ============================================================================
+// HostStateEngine: Complete ADR-0012 Reactive State, Pacer, Backpressure & Ring
+// ============================================================================
+
+priv struct WireConnState {
+    caller: CallerContext
+    defer_targets: Vec<str>
+    subs: Map<str, WireSubBaseline>
+    pending_state_targets: Vec<str>
+    outbox: std.bytes.Bytes
+}
+
+/// Complete ADR-0012 reactive state engine (`F3` + `F4`).
+pub struct HostStateEngine {
+    priv conns: Map<u64, WireConnState>
+    priv timers: std.sys.TimerHeap
+    priv next_timer_slot: u64
+    priv next_baseline_gen: u64
+    pub pacer_min_interval_ms: u64
+    pub pacer_bytes_per_sec: u64
+    pub event_ring: WireEventRing
+    pub catalog: WireOpCatalog
+}
+
+pub fn HostStateEngine.new() -> HostStateEngine {
+    HostStateEngine {
+        conns: Map.new(),
+        timers: std.sys.TimerHeap.new(),
+        next_timer_slot: 1u64,
+        next_baseline_gen: 1u64,
+        pacer_min_interval_ms: WIRE_PACER_MIN_INTERVAL_MS,
+        pacer_bytes_per_sec: WIRE_PACER_BYTES_PER_SEC,
+        event_ring: WireEventRing.new(WIRE_EVENT_RING_CAPACITY),
+        catalog: WireOpCatalog.new(),
+    }
+}
+
+priv fn ws_sort_u64(mut vals: Vec<u64>) {
+    let n = vals.len()
+    let i: u64 = 1
+    while i < n {
+        let key = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+        i += 1
+    }
+}
+
+priv fn ws_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => b.is_none(),
+        .Some(sa) => match b {
+            .None => false,
+            .Some(sb) => sa == sb,
+        },
+    }
+}
+
+priv fn ws_queue_pending_target(mut pending: Vec<str>, target: str) {
+    if !host_tx_vec_contains(pending, target) {
+        pending.push(target.clone())
+    }
+}
+
+/// Registers a negotiated connection with its `CallerContext` and parsed `?defer=` list.
+pub fn HostStateEngine.register_conn(
+    mut eng: HostStateEngine,
+    conn_id: u64,
+    caller: CallerContext,
+    defer_targets: Vec<str>,
+) {
+    eng.drop_conn(conn_id)
+    let def_copy: Vec<str> = Vec.with_capacity(defer_targets.len())
+    for i in 0..defer_targets.len() {
+        def_copy.push(defer_targets[i].clone())
+    }
+    eng.conns.insert(
+        conn_id,
+        WireConnState {
+            caller: caller.clone_ctx(),
+            defer_targets: def_copy,
+            subs: Map.new(),
+            pending_state_targets: [],
+            outbox: std.bytes.Bytes.new(),
+        },
+    )
+}
+
+/// Drops a connection, disarming all of its `FramePacer` timer slots.
+pub fn HostStateEngine.drop_conn(mut eng: HostStateEngine, conn_id: u64) {
+    if eng.conns.remove(conn_id) is .Some(conn) {
+        let targets = conn.subs.keys()
+        for i in 0..targets.len() {
+            if conn.subs.lookup(targets[i]) is .Some(sub) {
+                eng.timers.set(sub.timer_slot, .None)
+            }
+        }
+    }
+}
+
+/// Immediately evicts all active connections belonging to revoked `device_id` (`F1`),
+/// returning the list of evicted `conn_id`s in deterministic ascending order.
+pub fn HostStateEngine.evict_device(mut eng: HostStateEngine, device_id: str) -> Vec<u64> {
+    let evicted: Vec<u64> = []
+    let ids = eng.conns.keys()
+    ws_sort_u64(mut ids)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let matches = match eng.conns.lookup(cid) {
+            .Some(conn) => match conn.caller.device_id {
+                .Some(did) => did == device_id,
+                .None => false,
+            },
+            .None => false,
+        }
+        if matches {
+            eng.drop_conn(cid)
+            evicted.push(cid)
+        }
+    }
+    evicted
+}
+
+/// Builds a caller-filtered, `?defer=`-aware `hello` frame for `conn_id`.
+pub fn HostStateEngine.build_hello_frame(
+    eng: HostStateEngine,
+    conn_id: u64,
+    eager_snapshots: Vec<(str, WireTargetSnapshot)>,
+) -> Option<str> {
+    let .Some(conn) = eng.conns.lookup(conn_id) else { return .None }
+    let ops = eng.catalog.effective_ops(conn.caller)
+    let state_json = wire_build_hello_state_json(conn.caller, conn.defer_targets, eager_snapshots)
+    .Some(host_wire_encode_hello(ops, state_json))
+}
+
+/// Enqueues a non-state Wire text frame (e.g. `hello`, `reply`, `pong`) up to `WIRE_OUTBOX_HARD_CAP_BYTES`.
+pub fn HostStateEngine.enqueue_text(mut eng: HostStateEngine, conn_id: u64, text: str) -> bool {
+    let .Some(conn) = eng.conns.remove(conn_id) else { return false }
+    let ok = host_ws_queue_text(mut conn.outbox, text, WIRE_OUTBOX_HARD_CAP_BYTES)
+    eng.conns.insert(conn_id, move conn)
+    ok
+}
+
+pub fn HostStateEngine.conn_outbox_len(eng: HostStateEngine, conn_id: u64) -> u64 {
+    match eng.conns.lookup(conn_id) {
+        .Some(conn) => conn.outbox.len(),
+        .None => 0u64,
+    }
+}
+
+/// Extracts and clears the queued RFC 6455 bytes from `conn_id`'s outbox.
+pub fn HostStateEngine.conn_take_outbox(mut eng: HostStateEngine, conn_id: u64) -> std.bytes.Bytes {
+    let .Some(conn) = eng.conns.remove(conn_id) else { return std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.with_capacity(conn.outbox.len())
+    out.push_bytes(conn.outbox.view_of())
+    conn.outbox.clear()
+    eng.conns.insert(conn_id, move conn)
+    out
+}
+
+pub fn HostStateEngine.conn_is_subscribed(eng: HostStateEngine, conn_id: u64, target: str) -> bool {
+    match eng.conns.lookup(conn_id) {
+        .Some(conn) => conn.subs.lookup(target).is_some(),
+        .None => false,
+    }
+}
+
+pub fn HostStateEngine.conn_baseline(
+    eng: HostStateEngine,
+    conn_id: u64,
+    target: str,
+) -> Option<WireSubBaseline> {
+    let .Some(conn) = eng.conns.lookup(conn_id) else { return .None }
+    match conn.subs.lookup(target) {
+        .Some(sub) => .Some(sub.clone_sub()),
+        .None => .None,
+    }
+}
+
+pub fn HostStateEngine.conn_pending_targets(eng: HostStateEngine, conn_id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(conn) = eng.conns.lookup(conn_id) else { return out }
+    for i in 0..conn.pending_state_targets.len() {
+        out.push(conn.pending_state_targets[i].clone())
+    }
+    out
+}
+
+priv fn ws_commit_baseline_in_place(
+    mut sub: WireSubBaseline,
+    move pending: PendingStateFrame,
+    now_ns: u64,
+    min_interval_ms: u64,
+    bytes_per_sec: u64,
+) -> bool {
+    if sub.baseline_gen != pending.baseline_gen {
+        return false
+    }
+    sub.has_baseline = true
+    sub.version = pending.next_version
+    sub.revisions = move pending.next_revisions
+    let quiet_ms = wire_pacer_quiet_ms(pending.frame_bytes, min_interval_ms, bytes_per_sec)
+    sub.next_allowed_ns = now_ns + quiet_ms * 1_000_000u64
+    true
+}
+
+/// Explicitly commits a `PendingStateFrame` to `conn_id`'s baseline iff `baseline_gen` still matches.
+pub fn HostStateEngine.commit_pending(
+    mut eng: HostStateEngine,
+    move pending: PendingStateFrame,
+    now_ns: u64,
+) -> bool {
+    let cid = pending.conn_id
+    let tgt = pending.target.clone()
+    let .Some(conn) = eng.conns.remove(cid) else { return false }
+    let committed = if conn.subs.remove(tgt) is .Some(sub) {
+        let ok = ws_commit_baseline_in_place(
+            mut sub,
+            move pending,
+            now_ns,
+            eng.pacer_min_interval_ms,
+            eng.pacer_bytes_per_sec,
+        )
+        conn.subs.insert(tgt, move sub)
+        ok
+    } else {
+        false
+    }
+    eng.conns.insert(cid, move conn)
+    committed
+}
+
+/// Subscribes `conn_id` to `target` (`F1` + `F3`):
+/// - Rejects unauthorized targets with an error frame and does NOT record the subscription.
+/// - ALWAYS retains `conn.subs[target]` even when `current_snap_opt == .None` (emits `target:missing` without `at`).
+/// - Idempotent re-subscribe with identical `compact` and `version >= 1` does NOT resend snapshot (PM 058).
+/// - Under backpressure (`outbox >= 2 MiB`), leaves baseline UNTOUCHED and queues `target` in `pending_state_targets`.
+pub fn HostStateEngine.subscribe(
+    mut eng: HostStateEngine,
+    conn_id: u64,
+    target: str,
+    filter: Option<str>,
+    compact: bool,
+    current_snap_opt: Option<WireTargetSnapshot>,
+    now_ns: u64,
+) -> WireEnqueueOutcome {
+    let .Some(conn) = eng.conns.remove(conn_id) else {
+        return .HardCapOverflow
+    }
+    if !caller_permits_target_read(conn.caller, target) {
+        let err_frame = host_wire_encode_error("insufficient_scope: cannot subscribe to $target")
+        let _ = host_ws_queue_text(mut conn.outbox, err_frame, WIRE_OUTBOX_HARD_CAP_BYTES)
+        eng.conns.insert(conn_id, move conn)
+        return .Enqueued { bytes: 0u64 }
+    }
+
+    // Check idempotent re-subscribe (same `compact` and already holds baseline `version >= 1`).
+    if conn.subs.remove(target) is .Some(existing) {
+        if existing.compact == compact && existing.has_baseline && existing.version >= 1i64 {
+            let filter_changed = !ws_opt_str_eq(existing.filter, filter)
+            existing.filter = match filter {
+                .Some(f) => .Some(f.clone()),
+                .None => .None,
+            }
+            conn.subs.insert(target.clone(), move existing)
+            if filter_changed {
+                let replay = eng.event_ring.tail(target, filter)
+                for i in 0..replay.len() {
+                    let ev = replay[i]
+                    let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
+                    let _ = host_ws_queue_text(mut conn.outbox, frame, WIRE_OUTBOX_HARD_CAP_BYTES)
+                }
+            }
+            eng.conns.insert(conn_id, move conn)
+            return .Enqueued { bytes: 0u64 }
+        }
+        // Replacing view (e.g. compact changed or previously had no baseline): disarm old timer slot.
+        eng.timers.set(existing.timer_slot, .None)
+    }
+
+    let timer_slot = eng.next_timer_slot
+    eng.next_timer_slot += 1u64
+    let baseline_gen = eng.next_baseline_gen
+    eng.next_baseline_gen += 1u64
+
+    let sub = WireSubBaseline {
+        has_baseline: false,
+        version: 0i64,
+        revisions: Map.new(),
+        filter: match filter {
+            .Some(f) => .Some(f.clone()),
+            .None => .None,
+        },
+        compact,
+        next_allowed_ns: 0u64,
+        pending_flush: false,
+        timer_slot,
+        baseline_gen,
+    }
+
+    let outcome = match current_snap_opt {
+        .None => {
+            // Retain `conn.subs[target]` across `target:missing` so creation auto-pushes `v1` snapshot!
+            let miss_frame = host_wire_encode_target_missing(target)
+            let bytes = miss_frame.len()
+            let _ = host_ws_queue_text(mut conn.outbox, miss_frame, WIRE_OUTBOX_HARD_CAP_BYTES)
+            .Enqueued { bytes }
+        },
+        .Some(snap) => {
+            match wire_compute_pending_diff(conn_id, target, snap, sub) {
+                .None => .Enqueued { bytes: 0u64 },
+                .Some(pending) => {
+                    let res = wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json)
+                    match res {
+                        .Enqueued { bytes } => {
+                            let _ = ws_commit_baseline_in_place(
+                                mut sub,
+                                move pending,
+                                now_ns,
+                                eng.pacer_min_interval_ms,
+                                eng.pacer_bytes_per_sec,
+                            )
+                            // Replay retained target events matching filter after initial snapshot.
+                            let replay = eng.event_ring.tail(target, filter)
+                            for i in 0..replay.len() {
+                                let ev = replay[i]
+                                let ef = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
+                                let _ = host_ws_queue_text(mut conn.outbox, ef, WIRE_OUTBOX_HARD_CAP_BYTES)
+                            }
+                            .Enqueued { bytes }
+                        },
+                        .DeferredBackpressure => {
+                            ws_queue_pending_target(mut conn.pending_state_targets, target)
+                            .DeferredBackpressure
+                        },
+                        .HardCapOverflow => .HardCapOverflow,
+                    }
+                },
+            }
+        },
+    }
+
+    conn.subs.insert(target.clone(), move sub)
+    eng.conns.insert(conn_id, move conn)
+    outcome
+}
+
+/// Removes `target` from `conn_id`'s subscriptions and disarms its pacer timer.
+pub fn HostStateEngine.unsubscribe(mut eng: HostStateEngine, conn_id: u64, target: str) {
+    let .Some(conn) = eng.conns.remove(conn_id) else { return }
+    if conn.subs.remove(target) is .Some(sub) {
+        eng.timers.set(sub.timer_slot, .None)
+    }
+    host_tx_vec_remove(mut conn.pending_state_targets, target)
+    eng.conns.insert(conn_id, move conn)
+}
+
+/// Notifies all subscribers of `target` that its state moved (or disappeared when `snap_opt == .None`):
+/// - When `snap_opt == .None`: resets baseline (`has_baseline = false, version = 0, revisions = {}`)
+///   while KEEPING `conn.subs[target]`, clears `EventRing`, and sends `target:missing` (NO `at`).
+/// - When `has_baseline == false` and `snap_opt == .Some(snap)`: auto-pushes `v1` full `snapshot`!
+/// - When `!immediate` and inside `FramePacer` quiet period: marks `pending_flush` and arms `TimerHeap`.
+/// - When outbox >= `2 MiB` soft high: leaves baseline UNTOUCHED and queues `target` in `pending_state_targets`.
+pub fn HostStateEngine.on_target_dirty(
+    mut eng: HostStateEngine,
+    target: str,
+    snap_opt: Option<WireTargetSnapshot>,
+    immediate: bool,
+    now_ns: u64,
+) -> u64 {
+    if snap_opt.is_none() {
+        eng.event_ring.clear_target(target)
+    }
+    let enqueued_frames: u64 = 0
+    let ids = eng.conns.keys()
+    ws_sort_u64(mut ids)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let .Some(conn) = eng.conns.remove(cid) else { continue }
+        if conn.subs.remove(target) is .Some(sub) {
+            match snap_opt {
+                .None => {
+                    eng.timers.set(sub.timer_slot, .None)
+                    sub.has_baseline = false
+                    sub.version = 0i64
+                    sub.revisions = Map.new()
+                    sub.pending_flush = false
+                    sub.next_allowed_ns = 0u64
+                    eng.next_baseline_gen += 1u64
+                    sub.baseline_gen = eng.next_baseline_gen
+                    host_tx_vec_remove(mut conn.pending_state_targets, target)
+                    let miss_frame = host_wire_encode_target_missing(target)
+                    if host_ws_queue_text(mut conn.outbox, miss_frame, WIRE_OUTBOX_HARD_CAP_BYTES) {
+                        enqueued_frames += 1u64
+                    }
+                },
+                .Some(snap) => {
+                    let must_pace = !immediate && sub.has_baseline && now_ns < sub.next_allowed_ns
+                    if must_pace {
+                        sub.pending_flush = true
+                        eng.timers.set(sub.timer_slot, .Some(sub.next_allowed_ns))
+                    } else {
+                        sub.pending_flush = false
+                        eng.timers.set(sub.timer_slot, .None)
+                        let snap_copy = snap.clone_snap()
+                        if wire_compute_pending_diff(cid, target, snap_copy, sub) is .Some(pending) {
+                            match wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json) {
+                                .Enqueued { bytes: _ } => {
+                                    let _ = ws_commit_baseline_in_place(
+                                        mut sub,
+                                        move pending,
+                                        now_ns,
+                                        eng.pacer_min_interval_ms,
+                                        eng.pacer_bytes_per_sec,
+                                    )
+                                    host_tx_vec_remove(mut conn.pending_state_targets, target)
+                                    enqueued_frames += 1u64
+                                },
+                                .DeferredBackpressure => {
+                                    // Baseline intentionally UNTOUCHED!
+                                    ws_queue_pending_target(mut conn.pending_state_targets, target)
+                                },
+                                .HardCapOverflow => (),
+                            }
+                        }
+                    }
+                },
+            }
+            conn.subs.insert(target.clone(), move sub)
+        }
+        eng.conns.insert(cid, move conn)
+    }
+    enqueued_frames
+}
+
+/// Returns all `(conn_id, target)` pairs whose `FramePacer` timer deadline is due at `now_ns`.
+pub fn HostStateEngine.due_paced_targets(eng: HostStateEngine, now_ns: u64) -> Vec<(u64, str)> {
+    let due: Vec<(u64, str)> = []
+    let ids = eng.conns.keys()
+    ws_sort_u64(mut ids)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let .Some(conn) = eng.conns.lookup(cid) else { continue }
+        let targets = conn.subs.keys()
+        for j in 0..targets.len() {
+            let tgt = targets[j]
+            if conn.subs.lookup(tgt) is .Some(sub) {
+                if sub.pending_flush && now_ns >= sub.next_allowed_ns {
+                    due.push((cid, tgt.clone()))
+                }
+            }
+        }
+    }
+    due
+}
+
+/// Flushes a single due paced subscription using a fresh snapshot at `now_ns`.
+pub fn HostStateEngine.flush_paced_target(
+    mut eng: HostStateEngine,
+    conn_id: u64,
+    target: str,
+    snap_opt: Option<WireTargetSnapshot>,
+    now_ns: u64,
+) -> WireEnqueueOutcome {
+    let .Some(conn) = eng.conns.remove(conn_id) else { return .HardCapOverflow }
+    let outcome = if conn.subs.remove(target) is .Some(sub) {
+        sub.pending_flush = false
+        eng.timers.set(sub.timer_slot, .None)
+        let _ = eng.timers.take_fired(sub.timer_slot)
+        let res = match snap_opt {
+            .None => {
+                sub.has_baseline = false
+                sub.version = 0i64
+                sub.revisions = Map.new()
+                eng.next_baseline_gen += 1u64
+                sub.baseline_gen = eng.next_baseline_gen
+                let miss = host_wire_encode_target_missing(target)
+                let bytes = miss.len()
+                let _ = host_ws_queue_text(mut conn.outbox, miss, WIRE_OUTBOX_HARD_CAP_BYTES)
+                .Enqueued { bytes }
+            },
+            .Some(snap) => match wire_compute_pending_diff(conn_id, target, snap, sub) {
+                .None => .Enqueued { bytes: 0u64 },
+                .Some(pending) => {
+                    let enq = wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json)
+                    match enq {
+                        .Enqueued { bytes } => {
+                            let _ = ws_commit_baseline_in_place(
+                                mut sub,
+                                move pending,
+                                now_ns,
+                                eng.pacer_min_interval_ms,
+                                eng.pacer_bytes_per_sec,
+                            )
+                            host_tx_vec_remove(mut conn.pending_state_targets, target)
+                            .Enqueued { bytes }
+                        },
+                        .DeferredBackpressure => {
+                            ws_queue_pending_target(mut conn.pending_state_targets, target)
+                            .DeferredBackpressure
+                        },
+                        .HardCapOverflow => .HardCapOverflow,
+                    }
+                },
+            },
+        }
+        conn.subs.insert(target.clone(), move sub)
+        res
+    } else {
+        .Enqueued { bytes: 0u64 }
+    }
+    eng.conns.insert(conn_id, move conn)
+    outcome
+}
+
+/// Called after socket flush drains `drained_bytes` from `conn_id`'s outbox (`F3` dual-watermark pull).
+/// Only starts pulling from `conn.pending_state_targets` once `new_outbox_len < 512 KiB` (`LOW`),
+/// and stops immediately if outbox reaches `2 MiB` (`SOFT_HIGH`) again.
+pub fn HostStateEngine.on_outbox_drained(
+    mut eng: HostStateEngine,
+    conn_id: u64,
+    drained_bytes: u64,
+    fresh_snaps: Map<str, WireTargetSnapshot>,
+    now_ns: u64,
+) -> u64 {
+    let .Some(conn) = eng.conns.remove(conn_id) else { return 0u64 }
+    let to_consume = if drained_bytes > conn.outbox.len() { conn.outbox.len() } else { drained_bytes }
+    if to_consume > 0u64 {
+        conn.outbox.consume(to_consume)
+    }
+    let flushed: u64 = 0
+    if conn.outbox.len() >= WIRE_OUTBOX_LOW_WATERMARK_BYTES {
+        eng.conns.insert(conn_id, move conn)
+        return 0u64
+    }
+    let pending_queue = std.mem.take(mut conn.pending_state_targets)
+    let remaining: Vec<str> = []
+    let idx: u64 = 0
+    while idx < pending_queue.len() && conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES {
+        let target = pending_queue[idx].clone()
+        if conn.subs.remove(target) is .Some(sub) {
+            let requeue = false
+            match fresh_snaps.lookup(target) {
+                .None => {
+                    sub.has_baseline = false
+                    sub.version = 0i64
+                    sub.revisions = Map.new()
+                    eng.next_baseline_gen += 1u64
+                    sub.baseline_gen = eng.next_baseline_gen
+                    let miss = host_wire_encode_target_missing(target)
+                    let _ = host_ws_queue_text(mut conn.outbox, miss, WIRE_OUTBOX_HARD_CAP_BYTES)
+                    flushed += 1u64
+                },
+                .Some(snap) => {
+                    let snap_copy = snap.clone_snap()
+                    if wire_compute_pending_diff(conn_id, target, snap_copy, sub) is .Some(pending) {
+                        match wire_try_enqueue_state_frame(mut conn.outbox, pending.frame_json) {
+                            .Enqueued { bytes: _ } => {
+                                let _ = ws_commit_baseline_in_place(
+                                    mut sub,
+                                    move pending,
+                                    now_ns,
+                                    eng.pacer_min_interval_ms,
+                                    eng.pacer_bytes_per_sec,
+                                )
+                                flushed += 1u64
+                            },
+                            .DeferredBackpressure => {
+                                requeue = true
+                            },
+                            .HardCapOverflow => (),
+                        }
+                    }
+                },
+            }
+            conn.subs.insert(target.clone(), move sub)
+            if requeue {
+                remaining.push(target)
+                idx += 1
+                break
+            }
+        }
+        idx += 1
+    }
+    while idx < pending_queue.len() {
+        remaining.push(pending_queue[idx].clone())
+        idx += 1
+    }
+    conn.pending_state_targets = remaining
+    eng.conns.insert(conn_id, move conn)
+    flushed
+}
+
+/// Emits an ephemeral target event: records in `EventRing` (when `retain == true`) and delivers
+/// to all subscribers of `target` (or owner wildcard `"*"`) whose `filter` matches `name`.
+pub fn HostStateEngine.emit_event(
+    mut eng: HostStateEngine,
+    target: str,
+    name: str,
+    data_json: str,
+    now_ms: i64,
+    retain: bool,
+) -> u64 {
+    let ev = eng.event_ring.push(target, name, data_json, now_ms, retain)
+    let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
+    let delivered: u64 = 0
+    let ids = eng.conns.keys()
+    ws_sort_u64(mut ids)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let .Some(conn) = eng.conns.remove(cid) else { continue }
+        let matched = if conn.subs.lookup(target) is .Some(sub) {
+            wire_event_matches_filter(ev.name, sub.filter)
+        } else if conn.subs.lookup("*") is .Some(wild) {
+            caller_is_owner(conn.caller) && wire_event_matches_filter(ev.name, wild.filter)
+        } else {
+            false
+        }
+        if matched && host_ws_queue_text(mut conn.outbox, frame, WIRE_OUTBOX_HARD_CAP_BYTES) {
+            delivered += 1u64
+        }
+        eng.conns.insert(cid, move conn)
+    }
+    delivered
+}
+
+/// Broadcasts an incremental `{"type":"ops","ops":[...]}` frame to every connected client,
+/// tailored per connection via Layer 3 `effective_ops(conn.caller)` (`F4`).
+pub fn HostStateEngine.broadcast_ops(mut eng: HostStateEngine) -> u64 {
+    let sent: u64 = 0
+    let ids = eng.conns.keys()
+    ws_sort_u64(mut ids)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let .Some(conn) = eng.conns.remove(cid) else { continue }
+        let frame = eng.catalog.encode_ops_frame_for_caller(conn.caller)
+        if host_ws_queue_text(mut conn.outbox, frame, WIRE_OUTBOX_HARD_CAP_BYTES) {
+            sent += 1u64
+        }
+        eng.conns.insert(cid, move conn)
+    }
+    sent
+}
+
+// ============================================================================
+// L0 Kernel Self-Verification Probe (`yuki-server kernel-probe`)
+// ============================================================================
+
+priv fn kernel_probe_init_db(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS setting (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS mutation_dedup (
+            id TEXT PRIMARY KEY,
+            op TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            response_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS tx_probe_item (
+            id TEXT PRIMARY KEY,
+            label TEXT NOT NULL
+         );",
+    )?
+}
+
+/// Self-contained L0 kernel verification probe exercised by `yuki-server kernel-probe`
+/// and by Blood unit tests (always runs in an isolated temporary directory, never touching ~/.yuki).
+pub fn host_kernel_run_probe(work_dir: str) -> str needs { SqliteFfi } fails { ServerError } {
+    let db_path = std.path.join(work_dir, "kernel.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    defer db.close_quiet()
+    kernel_probe_init_db(db)?
+
+    // 1. S1 writer_epoch + clean handoff + 4-tuple TurnFence.
+    let e0 = host_tx_read_writer_epoch(db)?
+    if e0 != 0i64 || !host_tx_was_clean_handoff(db, 0i64)? {
+        fail ServerError.Assertion { detail: "initial epoch/handoff mismatch" }
+    }
+    let e1 = host_tx_advance_writer_epoch(db, 1000i64)?
+    if e1 != 1i64 || host_tx_was_clean_handoff(db, e1)? {
+        fail ServerError.Assertion { detail: "unclean epoch 1 should not report clean handoff" }
+    }
+    host_tx_mark_clean_handoff(db, e1, 1050i64)?
+    if !host_tx_was_clean_handoff(db, e1)? {
+        fail ServerError.Assertion { detail: "clean handoff epoch 1 not detected" }
+    }
+    let e2 = host_tx_advance_writer_epoch(db, 1100i64)?
+    if e2 != 2i64 || host_tx_was_clean_handoff(db, e2)? {
+        fail ServerError.Assertion { detail: "epoch 2 advance/handoff mismatch" }
+    }
+    let f_expected = TurnFence { host_epoch: e2, session_id: "s-1", turn_gen: 3u64, run_token: "tok-a" }
+    let f_same = TurnFence { host_epoch: e2, session_id: "s-1", turn_gen: 3u64, run_token: "tok-a" }
+    let f_stale = TurnFence { host_epoch: e1, session_id: "s-1", turn_gen: 3u64, run_token: "tok-a" }
+    if !f_expected.matches(f_same) || f_expected.matches(f_stale) || !f_expected.is_epoch_current(e2) || f_stale.is_epoch_current(e2) {
+        fail ServerError.Assertion { detail: "TurnFence invariant failed" }
+    }
+
+    // 2. F2 HostTxStager nested poisoned rollback vs clean commit + overlay apply.
+    let stager = HostTxStager.new()
+    let overlay = HostTxOverlayState.new()
+    stager.begin(db)?
+    db.exec("INSERT INTO tx_probe_item (id, label) VALUES ('outer-rb', 'should-vanish');")?
+    stager.stage_overlay(.PutDraft { conv_id: "c-rb", payload_json: "{\"text\":\"nope\"}" })
+    stager.stage_dirty_now("conversations")
+    stager.stage_event(HostWireOutboundEvent { target: "conversations", name: "draft", data_json: "{}", at_ms: 1 })
+    stager.stage_io(.BroadcastDynamicOpsCatalog)
+    stager.begin(db)?
+    if stager.depth() != 2u32 {
+        fail ServerError.Assertion { detail: "nested depth expected 2" }
+    }
+    stager.abort_scope(db, "inner constraint failed")
+    if !stager.is_poisoned() {
+        fail ServerError.Assertion { detail: "stager should be poisoned after inner abort" }
+    }
+    let rb_failed = (try stager.commit_scope(db)) is .Err(_)
+    if !rb_failed || stager.depth() != 0u32 {
+        fail ServerError.Assertion { detail: "poisoned outermost commit must fail and reset depth" }
+    }
+    let (ov_c, dt_c, ev_c, io_c) = stager.staged_counts()
+    if ov_c != 0u64 || dt_c != 0u64 || ev_c != 0u64 || io_c != 0u64 {
+        fail ServerError.Assertion { detail: "staged queues must be empty after rollback" }
+    }
+    if db.query_i64("SELECT COUNT(*) FROM tx_probe_item;")? != 0i64 {
+        fail ServerError.Assertion { detail: "SQLite row leaked past poisoned rollback" }
+    }
+
+    stager.begin(db)?
+    db.exec("INSERT INTO tx_probe_item (id, label) VALUES ('ok-1', 'committed');")?
+    stager.stage_overlay(.PutDraft { conv_id: "c1", payload_json: "{\"text\":\"hi\"}" })
+    stager.stage_overlay(.RemoveDraft { conv_id: "c0" })
+    stager.stage_overlay(.UpsertLiveSession { session_id: "s1", status: "running", turn_gen: 1u64, run_token: "r1" })
+    stager.stage_overlay(.UpdateSessionTurnFence { session_id: "s1", turn_gen: 2u64, run_token: "r2", status: "idle" })
+    stager.stage_overlay(.RemoveLiveSession { session_id: "s-old" })
+    stager.stage_overlay(.SetQueuedEditLease { conv_id: "c1", lease_json: .Some("{\"by\":1}") })
+    stager.stage_overlay(.AcquireTaskCleanupLock { task_id: "t1", lock_gen: 7u64 })
+    stager.stage_overlay(.ReleaseTaskCleanupLock { task_id: "t1", lock_gen: 7u64 })
+    stager.stage_overlay(.RegisterBrowserNode { node_id: "bn1", conn_id: 42u64 })
+    stager.stage_overlay(.UnregisterBrowserNode { node_id: "bn-old" })
+    stager.stage_overlay(.SetPluginCatalog { plugin_id: "market", generation: 1i64, active: true })
+    stager.stage_dirty_paced("tasks")
+    stager.stage_dirty_now("tasks")
+    stager.stage_dirty_unregistered("tasks.old")
+    stager.stage_io(.SpawnOrSteerAcpTurn { session_id: "s1", turn_gen: 2u64, run_token: "r2", launch_json: "{}" })
+    stager.stage_io(.CancelAndReapAcpSessions { session_ids: ["s0"], min_turn_gen: 1u64 })
+    stager.stage_io(.RetireIdleSessions { session_ids: ["s-idle"] })
+    stager.stage_io(.EvictRevokedDeviceConns { device_id: "dev-x" })
+    stager.stage_io(.NotifyRelayControl { command: "revoke", payload_json: "{}" })
+    let .Some(bundle) = stager.commit_scope(db)? else {
+        fail ServerError.Assertion { detail: "clean commit_scope must return bundle" }
+    }
+    if bundle.dirty.is_empty() || bundle.dirty.immediate.len() != 1u64 || bundle.dirty.paced.len() != 0u64 {
+        fail ServerError.Assertion { detail: "dirty dedup/precedence mismatch" }
+    }
+    host_tx_apply_overlay_effects(mut overlay, move bundle.overlay_effects)
+    if overlay.drafts.lookup("c1").is_none() || overlay.live_sessions.lookup("s1").is_none() {
+        fail ServerError.Assertion { detail: "overlay apply failed" }
+    }
+
+    // 3. F1 CallerContext + cross-channel mutation_dedup.
+    let local_caller = CallerContext.local(1u64, 1000i64)
+    let relay_caller = CallerContext.paired(2u64, "dev-phone-1", .RelayE2ee, .None, .None, 1000i64)
+    let devbox_caller = CallerContext.paired(3u64, "dev-phone-1", .DevboxUnixE2ee, .Some(["tasks.create", "tasks.list"]), .Some(1000u32), 1000i64)
+    let scoped_clone = devbox_caller.clone_ctx()
+    if !caller_is_owner(local_caller) || caller_is_owner(scoped_clone) || caller_permits_target_read(scoped_clone, "*") {
+        fail ServerError.Assertion { detail: "CallerContext owner/wildcard invariant failed" }
+    }
+    let k_relay = host_mutation_dedup_key(relay_caller, "mut-1")?
+    let k_devbox = host_mutation_dedup_key(devbox_caller, "mut-1")?
+    let k_local = host_mutation_dedup_key(local_caller, "mut-1")?
+    if k_relay != k_devbox || k_relay == k_local {
+        fail ServerError.Assertion { detail: "cross-channel mutation_dedup key invariant failed" }
+    }
+    match host_mutation_dedup_check(db, relay_caller, "mut-1", "tasks.create", "{\"title\":\"A\"}", 2000i64)? {
+        .Miss { dedup_key, payload_hash } => {
+            host_mutation_dedup_record(
+                db,
+                HostMutationDedupEntry {
+                    dedup_key,
+                    op: "tasks.create",
+                    payload_hash,
+                    response_json: "{\"id\":\"t1\"}",
+                    now_ms: 2000i64,
+                    ttl_ms: HOST_MUTATION_DEDUP_TTL_MS,
+                },
+            )?
+        },
+        _ => fail ServerError.Assertion { detail: "expected initial dedup miss" },
+    }
+    match host_mutation_dedup_check(db, devbox_caller, "mut-1", "tasks.create", "{\"title\":\"A\"}", 2001i64)? {
+        .Replay { response_json } => {
+            if response_json != "{\"id\":\"t1\"}" {
+                fail ServerError.Assertion { detail: "unexpected replay payload" }
+            }
+        },
+        _ => fail ServerError.Assertion { detail: "expected cross-channel replay" },
+    }
+    match host_mutation_dedup_check(db, devbox_caller, "mut-1", "tasks.create", "{\"title\":\"B\"}", 2002i64)? {
+        .Conflict { .. } => (),
+        _ => fail ServerError.Assertion { detail: "expected mutation_id_conflict" },
+    }
+    let _ = host_mutation_dedup_purge_expired(db, 2000i64 + HOST_MUTATION_DEDUP_TTL_MS + 1i64)?
+
+    // 4. F3 + F4 HostStateEngine + WireOpCatalog + host_wire subscribe.compact.
+    let parsed_sub = host_wire_decode_client_frame("{\"op\":\"subscribe\",\"target\":\"tasks.1\",\"filter\":\"tool\",\"compact\":true}")?
+    match parsed_sub {
+        .Subscribe { target, filter: .Some(f), compact: true } if target == "tasks.1" && f == "tool" => (),
+        _ => fail ServerError.Assertion { detail: "subscribe.compact decode failed" },
+    }
+
+    let eng = HostStateEngine.new()
+    eng.catalog.register_core_op(HostWireOpDesc {
+        name: "tasks.list",
+        target: "tasks",
+        action: "list",
+        description: "List tasks",
+    })
+    eng.catalog.register_core_op(HostWireOpDesc {
+        name: "relay.revokeDevice",
+        target: "relay",
+        action: "revokeDevice",
+        description: "Revoke paired device",
+    })
+    eng.catalog.register_plugin_ops(
+        "yuki.market-watch",
+        1i64,
+        ["marketWatch"],
+        [HostWireOpDesc {
+            name: "marketWatch.quotes",
+            target: "marketWatch",
+            action: "quotes",
+            description: "Quotes",
+        }],
+    )?
+
+    let deferred = wire_parse_defer_targets("/ws?defer=conversations,tasks")
+    eng.register_conn(1u64, local_caller, deferred)
+    eng.register_conn(2u64, devbox_caller, [])
+    let snap_tasks = WireTargetSnapshot.from_pairs([("list", "[{\"id\":\"t1\"}]")])
+    let _ = eng.build_hello_frame(1u64, [("tasks", snap_tasks.clone_snap())])
+    let _ = eng.subscribe(1u64, "tasks.t9", .Some("run"), false, .None, 1_000_000_000u64)
+    if !eng.conn_is_subscribed(1u64, "tasks.t9") {
+        fail ServerError.Assertion { detail: "target:missing must retain subscription" }
+    }
+    let _ = eng.on_target_dirty("tasks.t9", .Some(snap_tasks.clone_snap()), true, 2_000_000_000u64)
+    let _ = eng.emit_event("tasks.t9", "run:start", "{\"id\":\"r1\"}", 2000i64, true)
+    let _ = eng.broadcast_ops()
+    let _ = eng.enqueue_text(1u64, host_wire_encode_pong())
+    let _ = eng.conn_outbox_len(1u64)
+    let _ = eng.conn_baseline(1u64, "tasks.t9")
+    let _ = eng.conn_pending_targets(1u64)
+    let _ = eng.due_paced_targets(3_000_000_000u64)
+    let _ = eng.flush_paced_target(1u64, "tasks.t9", .Some(snap_tasks.clone_snap()), 3_000_000_000u64)
+    let fresh_map: Map<str, WireTargetSnapshot> = Map.new()
+    fresh_map.insert("tasks.t9", snap_tasks.clone_snap())
+    let _ = eng.on_outbox_drained(1u64, 0u64, fresh_map, 3_000_000_000u64)
+    if eng.conn_baseline(1u64, "tasks.t9") is .Some(bsub) {
+        if wire_compute_pending_diff(1u64, "tasks.t9", WireTargetSnapshot.from_pairs([("list", "[{\"id\":\"t2\"}]")]), bsub) is .Some(pf) {
+            let _ = eng.commit_pending(move pf, 4_000_000_000u64)
+        }
+    }
+    let _ = eng.conn_take_outbox(1u64)
+    eng.unsubscribe(1u64, "tasks.t9")
+    let evicted = eng.evict_device("dev-phone-1")
+    if evicted.len() != 1u64 || evicted[0] != 2u64 {
+        fail ServerError.Assertion { detail: "evict_device mismatch" }
+    }
+    let _ = eng.catalog.unregister_plugin_ops("yuki.market-watch")
+    eng.drop_conn(1u64)
+
+    "ok kernel-probe epoch=$e2 dedup=cross_channel state=reactive_ok catalog=3layer_ok"
+}
+
+/// CLI entrypoint for `yuki-server kernel-probe` (runs in fresh TempDir, never ~/.yuki).
+pub fn host_kernel_probe_cli() -> u8 needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let tmp = try {
+        std.r#test.TempDir.with_prefix("ys-kern")?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server: failed to create temp dir: ${err.kind.message()}")
+            return 1
+        },
+    }
+    let outcome: u8 = try {
+        let summary = host_kernel_run_probe(tmp.path())?
+        write_line(summary)
+        0
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server: kernel-probe failed: ${err.format()}")
+            1
+        },
+    }
+    tmp.close_quiet()
+    outcome
+}

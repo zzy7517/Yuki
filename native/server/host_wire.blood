@@ -853,9 +853,53 @@ pub struct HostWireOpDesc {
 pub enum HostWireInFrame {
     Hello { protocol_version: i64 }
     Ping
-    Subscribe { target: str, filter: Option<str> }
+    Subscribe { target: str, filter: Option<str>, compact: bool }
     Unsubscribe { target: str }
     Call { target: str, action: str, args_raw: str, request_id: Option<str> }
+}
+
+priv fn host_wire_strict_opt_str(doc: std.json.Cursor, key: str) -> Option<str> fails { ServerError } {
+    let field_opt = try {
+        doc.get_field(key)?
+    } catch {
+        err => fail ServerError.Framing { detail: "bad frame: invalid $key: ${err.format()}" },
+    }
+    let .Some(field) = field_opt else { return .None }
+    let k = try {
+        field.kind()?
+    } catch {
+        err => fail ServerError.Framing { detail: "bad frame: invalid $key: ${err.format()}" },
+    }
+    if k != .Str {
+        fail ServerError.Framing { detail: "bad frame: $key must be a string" }
+    }
+    try {
+        doc.opt_str(key)?
+    } catch {
+        err => fail ServerError.Framing { detail: "bad frame: invalid $key: ${err.format()}" },
+    }
+}
+
+priv fn host_wire_strict_opt_bool(doc: std.json.Cursor, key: str) -> Option<bool> fails { ServerError } {
+    let field_opt = try {
+        doc.get_field(key)?
+    } catch {
+        err => fail ServerError.Framing { detail: "bad frame: invalid $key: ${err.format()}" },
+    }
+    let .Some(field) = field_opt else { return .None }
+    let k = try {
+        field.kind()?
+    } catch {
+        err => fail ServerError.Framing { detail: "bad frame: invalid $key: ${err.format()}" },
+    }
+    if k != .Bool {
+        fail ServerError.Framing { detail: "bad frame: $key must be a boolean" }
+    }
+    try {
+        doc.opt_bool(key)?
+    } catch {
+        err => fail ServerError.Framing { detail: "bad frame: invalid $key: ${err.format()}" },
+    }
 }
 
 /// Parses a client Wire JSON frame according to `@yuki/client-wire-proto`.
@@ -887,7 +931,7 @@ pub fn host_wire_decode_client_frame(raw: str) -> HostWireInFrame fails { Server
     if trailing.is_some() {
         fail ServerError.Framing { detail: "bad frame: unexpected trailing JSON document" }
     }
-    let op = match acp_json_opt_str(doc, "op") {
+    let op = match host_wire_strict_opt_str(doc, "op")? {
         .Some(v) => v,
         .None => fail ServerError.Framing { detail: "bad frame: missing op" },
     }
@@ -902,30 +946,32 @@ pub fn host_wire_decode_client_frame(raw: str) -> HostWireInFrame fails { Server
         return .Ping
     }
     if op == "subscribe" {
-        let target = match acp_json_opt_str(doc, "target") {
+        let target = match host_wire_strict_opt_str(doc, "target")? {
             .Some(t) if !t.is_empty() => t,
             _ => fail ServerError.Framing { detail: "bad frame: missing target" },
         }
-        let filter = acp_json_opt_str(doc, "filter")
-        return .Subscribe { target, filter }
+        // Enforce PM 058 strict runtime validation: non-string `filter` or non-bool `compact` is rejected.
+        let filter = host_wire_strict_opt_str(doc, "filter")?
+        let compact = host_wire_strict_opt_bool(doc, "compact")? ?? false
+        return .Subscribe { target, filter, compact }
     }
     if op == "unsubscribe" {
-        let target = match acp_json_opt_str(doc, "target") {
+        let target = match host_wire_strict_opt_str(doc, "target")? {
             .Some(t) if !t.is_empty() => t,
             _ => fail ServerError.Framing { detail: "bad frame: missing target" },
         }
         return .Unsubscribe { target }
     }
     if op == "call" {
-        let target = match acp_json_opt_str(doc, "target") {
+        let target = match host_wire_strict_opt_str(doc, "target")? {
             .Some(t) if !t.is_empty() => t,
             _ => fail ServerError.Framing { detail: "bad frame: missing call target" },
         }
-        let action = match acp_json_opt_str(doc, "action") {
+        let action = match host_wire_strict_opt_str(doc, "action")? {
             .Some(a) if !a.is_empty() => a,
             _ => fail ServerError.Framing { detail: "bad frame: missing call action" },
         }
-        let request_id = acp_json_opt_str(doc, "requestId")
+        let request_id = host_wire_strict_opt_str(doc, "requestId")?
         let args_raw = match acp_json_opt_field(doc, "args") {
             .Some(af) => {
                 let raw_slice = try {
@@ -944,12 +990,8 @@ pub fn host_wire_decode_client_frame(raw: str) -> HostWireInFrame fails { Server
     fail ServerError.Framing { detail: "bad frame: unknown op '$op'" }
 }
 
-/// Encodes ADR-0012 server `hello` frame with honest `ops` catalog and eager initial `state`.
-pub fn host_wire_encode_hello(ops: Vec<HostWireOpDesc>, state_json: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(1024)
-    out.push_str("{\"type\":\"hello\",\"protocolVersion\":")
-    out.push_i64(HOST_WIRE_PROTOCOL_VERSION)
-    out.push_str(",\"ops\":[")
+priv fn host_wire_write_ops_array(mut out: std.bytes.Bytes, ops: Vec<HostWireOpDesc>) {
+    out.push_byte('[')
     for i in 0..ops.len() {
         if i > 0 {
             out.push_byte(',')
@@ -965,9 +1007,77 @@ pub fn host_wire_encode_hello(ops: Vec<HostWireOpDesc>, state_json: str) -> str 
         out.push_str(std.json.encode<str>(d.description))
         out.push_byte('}')
     }
-    out.push_str("],\"mounted\":[],\"state\":")
+    out.push_byte(']')
+}
+
+/// Encodes ADR-0012 server `hello` frame with honest `ops` catalog and eager initial `state`.
+pub fn host_wire_encode_hello(ops: Vec<HostWireOpDesc>, state_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"type\":\"hello\",\"protocolVersion\":")
+    out.push_i64(HOST_WIRE_PROTOCOL_VERSION)
+    out.push_str(",\"ops\":")
+    host_wire_write_ops_array(mut out, ops)
+    out.push_str(",\"mounted\":[],\"state\":")
     out.push_str(state_json)
     out.push_str(",\"heartbeat\":true}")
+    out.into_str_lossy()
+}
+
+/// Encodes ADR-0012 incremental `ops` replacement frame (`{"type":"ops","ops":[...]}`).
+pub fn host_wire_encode_ops(ops: Vec<HostWireOpDesc>) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"type\":\"ops\",\"ops\":")
+    host_wire_write_ops_array(mut out, ops)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Encodes ADR-0012 full `state` `snapshot` frame.
+pub fn host_wire_encode_state_snapshot(
+    target: str,
+    version: i64,
+    sections_json: str,
+    revisions_json: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + target.len() + sections_json.len() + revisions_json.len())
+    out.push_str("{\"type\":\"state\",\"target\":")
+    out.push_str(std.json.encode<str>(target))
+    out.push_str(",\"version\":")
+    out.push_i64(version)
+    out.push_str(",\"snapshot\":{\"sections\":")
+    out.push_str(sections_json)
+    out.push_str(",\"revisions\":")
+    out.push_str(revisions_json)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Encodes ADR-0012 incremental `state` `patch` frame.
+pub fn host_wire_encode_state_patch(
+    target: str,
+    version: i64,
+    sections_json: str,
+    revisions_json: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + target.len() + sections_json.len() + revisions_json.len())
+    out.push_str("{\"type\":\"state\",\"target\":")
+    out.push_str(std.json.encode<str>(target))
+    out.push_str(",\"version\":")
+    out.push_i64(version)
+    out.push_str(",\"patch\":{\"sections\":")
+    out.push_str(sections_json)
+    out.push_str(",\"revisions\":")
+    out.push_str(revisions_json)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Encodes ADR-0012 `target:missing` event frame (strictly NO `at` field per `@yuki/client-wire-proto`).
+pub fn host_wire_encode_target_missing(target: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + target.len())
+    out.push_str("{\"type\":\"event\",\"target\":")
+    out.push_str(std.json.encode<str>(target))
+    out.push_str(",\"name\":\"target:missing\",\"data\":null}")
     out.into_str_lossy()
 }
 
