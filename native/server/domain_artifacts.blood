@@ -3647,8 +3647,10 @@ priv fn art_dom_handle_asset_request(
         let sha = host_sha256_hex(bytes.view_of())
         let size_i64 = bytes.len().to_i64()
         let safe_name = art_dom_sanitize_stem(fname)
-        let arts_dir = std.path.join(std.path.join(data_dir, "artifacts"), artifact_id)
+        let arts_root = std.path.join(data_dir, "artifacts")
+        let arts_dir = std.path.join(arts_root, artifact_id)
         let assets_dir = std.path.join(arts_dir, "assets")
+        if art_dom_ensure_real_dir(arts_root) is .Err((m, c)) { return .Err { message: m, problem_code: .Some(c) } }
         if art_dom_ensure_real_dir(arts_dir) is .Err((m, c)) { return .Err { message: m, problem_code: .Some(c) } }
         if art_dom_ensure_real_dir(assets_dir) is .Err((m, c)) { return .Err { message: m, problem_code: .Some(c) } }
         let file_path = std.path.join(assets_dir, asset_id)
@@ -4974,9 +4976,12 @@ pub fn domain_artifacts_preview_handle_http(
         }
     }
 
-    // 2. Parse HTTP/1.1 request line and headers (reject malformed or oversized headers).
-    if req_bytes.len == 0u64 || req_bytes.len > 16_384u64 {
+    // 2. Parse HTTP/1.1 request line and headers (reject malformed, truncated, or oversized headers).
+    if req_bytes.len == 0u64 {
         return art_dom_http_reject(400u16, "Bad Request")
+    }
+    if req_bytes.len > 16_384u64 {
+        return art_dom_http_reject(431u16, "Request Header Fields Too Large")
     }
     let tmp_b = std.bytes.Bytes.with_capacity(req_bytes.len)
     tmp_b.push_bytes(req_bytes)
@@ -4984,13 +4989,24 @@ pub fn domain_artifacts_preview_handle_http(
     let header_end: Option<u64> = for i in 0..raw.len() {
         if i + 4 <= raw.len() && raw[i..(i + 4)] == "\r\n\r\n" { break .Some(i) }
     } else { .None }
-    let head_end = match header_end { .Some(e) => e, .None => raw.len() }
+    let .Some(head_end) = header_end else {
+        if req_bytes.len >= 16_384u64 {
+            return art_dom_http_reject(431u16, "Request Header Fields Too Large")
+        }
+        return art_dom_http_reject(400u16, "Bad Request")
+    }
     let head_str = raw[0..head_end].clone()
 
     let line_end = for i in 0..head_str.len() {
         if i + 2 <= head_str.len() && head_str[i..(i + 2)] == "\r\n" { break i }
     } else { head_str.len() }
     let req_line = head_str[0..line_end].clone()
+    for i in 0..req_line.len() {
+        let rc = req_line.byte(i)
+        if rc == 13u8 || rc == 10u8 || rc == 0u8 {
+            return art_dom_http_reject(400u16, "Bad Request")
+        }
+    }
     let sp1: Option<u64> = for i in 0..req_line.len() {
         if req_line.byte(i) == ' ' { break .Some(i) }
     } else { .None }
@@ -5005,7 +5021,7 @@ pub fn domain_artifacts_preview_handle_http(
         return art_dom_http_reject(405u16, "Method Not Allowed")
     }
 
-    // 3. Scan headers: reject ANY proxy header (`X-Forwarded-*`, `CF-*`, etc.),
+    // 3. Scan headers: reject bare CR/LF smuggling, reject ANY proxy header (`X-Forwarded-*`, `CF-*`, etc.),
     //    verify single exact Host, and verify Origin (absent, same-origin, or "null" sandbox)!
     let expected_host = "${srv.host}:${srv.port}"
     let expected_origin = "http://$expected_host"
@@ -5021,6 +5037,13 @@ pub fn domain_artifacts_preview_handle_http(
         let hline = head_str[pos..next_rn].clone()
         pos = if next_rn + 2 <= head_str.len() { next_rn + 2 } else { head_str.len() }
         if hline.is_empty() { continue }
+        // Reject bare `\r`, bare `\n`, or NUL inside any header line (blocks bare-LF header smuggling!).
+        for i in 0..hline.len() {
+            let hc = hline.byte(i)
+            if hc == 13u8 || hc == 10u8 || hc == 0u8 {
+                return art_dom_http_reject(400u16, "Bad Request")
+            }
+        }
         let colon: Option<u64> = for i in 0..hline.len() {
             if hline.byte(i) == ':' { break .Some(i) }
         } else { .None }
@@ -5248,7 +5271,15 @@ pub fn domain_artifacts_preview_serve_one(
         }
         if got == 0u64 { break }
     }
-    let resp = domain_artifacts_preview_handle_http(db, srv, rx.view_of(), peer_bits)
+    let resp = if !art_dom_bytes_has_crlf2(rx.view_of()) {
+        if rx.len() >= 16_384u64 {
+            art_dom_http_reject(431u16, "Request Header Fields Too Large")
+        } else {
+            art_dom_http_reject(400u16, "Bad Request")
+        }
+    } else {
+        domain_artifacts_preview_handle_http(db, srv, rx.view_of(), peer_bits)
+    }
     match try std.sys.Net.send(client, resp.view_of()) { .Ok(_) | .Err(_) => () }
     true
 }
@@ -5997,6 +6028,31 @@ test "domain_artifacts_p1: S3 openBrowser isolated loopback preview listener, pr
         evil_orig.push_str("GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n")
         let bad_orig = domain_artifacts_preview_handle_http(db, srv, evil_orig.view_of(), 0x7f00_0001u32)
         assert bad_orig.into_str_lossy().starts_with("HTTP/1.1 403 Forbidden")
+
+        // 2f. Truncated / >16 KiB padded headers (missing `\r\n\r\n`) and bare-LF header smuggling MUST be rejected!
+        let pad_req = std.bytes.Bytes.with_capacity(16_600)
+        pad_req.push_str("GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Pad: ")
+        for _ in 0u64..16_360u64 { pad_req.push_byte('a') }
+        pad_req.push_str("\r\nX-Forwarded-For: 203.0.113.5\r\nOrigin: https://evil.example\r\n\r\n")
+        let pad_str = pad_req.into_str_lossy()
+        let resp_pad = ""
+        scope {
+            let cli = fork { art_p1_send_http(port, pad_str) }
+            let served = domain_artifacts_preview_serve_one(db, srv, 2000u64)
+            assert served
+            resp_pad = cli.join_ok()
+        }
+        assert resp_pad.starts_with("HTTP/1.1 431 ")
+
+        let no_term = std.bytes.Bytes.with_capacity(128)
+        no_term.push_str("GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Incomplete: 1")
+        let resp_noterm = domain_artifacts_preview_handle_http(db, srv, no_term.view_of(), 0x7f00_0001u32)
+        assert resp_noterm.into_str_lossy().starts_with("HTTP/1.1 400 Bad Request")
+
+        let bare_lf = std.bytes.Bytes.with_capacity(160)
+        bare_lf.push_str("GET /p/$token/ HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Foo: 1\nX-Forwarded-For: 203.0.113.5\r\n\r\n")
+        let resp_barelf = domain_artifacts_preview_handle_http(db, srv, bare_lf.view_of(), 0x7f00_0001u32)
+        assert resp_barelf.into_str_lossy().starts_with("HTTP/1.1 400 Bad Request")
 
         // 3. Private IPv4 validator + LAN start / status / stop teardown
         assert domain_artifacts_is_private_ipv4_bits(0x0A00_0001u32)     // 10.0.0.1

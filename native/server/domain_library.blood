@@ -899,6 +899,11 @@ priv fn lib_dom_mcp_handle_remove(
             defer s2.finalize_quiet()
             s2.bind_text(1, id)?
             let _ = s2.step()?
+
+            let s3 = db.prepare("DELETE FROM setting WHERE key = ?1;")?
+            defer s3.finalize_quiet()
+            s3.bind_text(1, "mcp.oauth.pending.$id")?
+            let _ = s3.step()?
         }?
         .Ok(())
     } catch {
@@ -3006,16 +3011,24 @@ priv fn lib_dom_skill_parse_git_address(
     if lib_dom_has_control_chars(address) {
         return .Err("the address has a control character in it")
     }
-    // Reject ANY `<alpha>+::` git remote helper (e.g. `ext::`, `fd::`, `remote::`).
-    let alpha_end: u64 = 0
-    while alpha_end < address.len() && lib_dom_is_ascii_alpha(address.byte(alpha_end)) {
-        alpha_end += 1
+    // Reject ANY `[A-Za-z0-9._+-]+::` git remote helper (e.g. `ext::`, `fd::`, `remote-ext::`).
+    let helper_end: u64 = 0
+    while helper_end < address.len() {
+        let hc = address.byte(helper_end)
+        let ok = lib_dom_is_ascii_alpha(hc)
+            || (hc >= '0' && hc <= '9')
+            || hc == '.'
+            || hc == '_'
+            || hc == '+'
+            || hc == '-'
+        if !ok { break }
+        helper_end += 1
     }
-    if alpha_end > 0 && alpha_end + 1 < address.len()
-        && address.byte(alpha_end) == ':'
-        && address.byte(alpha_end + 1) == ':'
+    if helper_end > 0 && helper_end + 1 < address.len()
+        && address.byte(helper_end) == ':'
+        && address.byte(helper_end + 1) == ':'
     {
-        let helper = address[0..alpha_end].clone()
+        let helper = address[0..helper_end].clone()
         return .Err("$helper:: is one of git's own transports, which run a command; a repository's address is wanted")
     }
 
@@ -3093,7 +3106,8 @@ priv fn lib_dom_skill_parse_git_address(
         }
     }
 
-    // Check scheme:// URL for embedded credentials (reject passwords, strip http(s) usernames).
+    // Check scheme:// URL for embedded credentials (reject passwords, multi-`@` smuggling,
+    // leading-`-` SSH hosts, and strip http(s) usernames).
     let scheme_sep: Option<u64> = for i in 0..url.len() {
         if i + 3 <= url.len() && url[i..(i + 3)] == "://" {
             break .Some(i)
@@ -3107,11 +3121,20 @@ priv fn lib_dom_skill_parse_git_address(
             if c == '/' || c == '?' || c == '#' { break i }
         } else { url.len() }
         let authority = url[auth_start..auth_end].clone()
-        let at_idx: Option<u64> = for i in 0..authority.len() {
-            if authority.byte(i) == '@' { break .Some(i) }
-        } else { .None }
-        if at_idx is .Some(ai) {
-            let userinfo = authority[0..ai].clone()
+        let at_count: u64 = 0
+        let last_at: u64 = 0
+        for i in 0..authority.len() {
+            if authority.byte(i) == '@' {
+                at_count += 1
+                last_at = i
+            }
+        }
+        if at_count > 1u64 {
+            return .Err("the address has more than one `@` in its authority")
+        }
+        if at_count == 1u64 {
+            let userinfo = authority[0..last_at].clone()
+            let host_part = authority[(last_at + 1)..authority.len()].clone()
             let has_colon = for i in 0..userinfo.len() {
                 if userinfo.byte(i) == ':' { break true }
             } else { false }
@@ -3122,32 +3145,53 @@ priv fn lib_dom_skill_parse_git_address(
                 return .Err("git:// addresses do not accept a user or token")
             }
             if scheme == "http" || scheme == "https" {
-                let host_rest = url[(auth_start + ai + 1)..url.len()].clone()
+                let host_rest = url[(auth_start + last_at + 1)..url.len()].clone()
                 url = "$scheme://$host_rest"
             } else if scheme == "ssh" {
                 if !lib_dom_is_safe_git_user(userinfo) {
                     return .Err("the ssh user in this address is not valid")
                 }
+                if host_part.is_empty() || host_part.starts_with("-") {
+                    return .Err("the ssh host in this address is not valid")
+                }
+            }
+        } else if scheme == "ssh" {
+            if authority.is_empty() || authority.starts_with("-") {
+                return .Err("the ssh host in this address is not valid")
             }
         }
     } else {
-        // Check SCP-like `user@host:repo` (reject passwords, leading `-`, or shell metachars).
-        let at_idx: Option<u64> = for i in 0..url.len() {
-            if url.byte(i) == '@' { break .Some(i) }
-        } else { .None }
-        if at_idx is .Some(ai) {
-            let prefix = url[0..ai].clone()
+        // Check SCP-like `user@host:repo` (reject multi-`@`, passwords, leading `-` user/host, or shell metachars).
+        let head_end = for i in 0..url.len() {
+            let c = url.byte(i)
+            if c == '/' || c == '\\' { break i }
+        } else { url.len() }
+        let head = url[0..head_end].clone()
+        let at_count: u64 = 0
+        let last_at: u64 = 0
+        for i in 0..head.len() {
+            if head.byte(i) == '@' {
+                at_count += 1
+                last_at = i
+            }
+        }
+        if at_count > 1u64 {
+            return .Err("the address has more than one `@` before the repository path")
+        }
+        if at_count == 1u64 {
+            let prefix = head[0..last_at].clone()
+            let host_part = head[(last_at + 1)..head.len()].clone()
             let has_colon = for i in 0..prefix.len() {
                 if prefix.byte(i) == ':' { break true }
             } else { false }
-            let has_slash = for i in 0..prefix.len() {
-                if prefix.byte(i) == '/' || prefix.byte(i) == '\\' { break true }
-            } else { false }
-            if has_colon && !has_slash {
+            if has_colon {
                 return .Err("an address with a password in it is not kept: give one without, and let git's own credentials answer")
             }
-            if !has_slash && !lib_dom_is_safe_git_user(prefix) {
+            if !lib_dom_is_safe_git_user(prefix) {
                 return .Err("the ssh user in this address is not valid")
+            }
+            if host_part.is_empty() || host_part.starts_with("-") {
+                return .Err("the ssh host in this address is not valid")
             }
         }
     }
@@ -4432,6 +4476,22 @@ test "domain_library_p1: 28 total ops, mcp OAuth login/completeLogin/logout & ma
         let snap2 = domain_library_project_state(db, rt, "mcp", false, 1008i64)
         let .Some(s2) = snap2 else { assert false; return }
         assert lib_dom_contains_str(s2.sections[0].json, "\"auth\":\"none\"")
+
+        // 6. mcp.login followed by mcp.remove MUST clean up stale `mcp.oauth.pending.<id>` setting
+        let login2 = domain_library_dispatch(
+            db, mut rt, "mcp", "login",
+            "{\"id\":${std.json.encode<str>(sid)}}",
+            caller, 1009i64,
+        )
+        assert login2 is .Some(.Ok { .. })
+        assert (try host_db_get_setting(db, "mcp.oauth.pending.$sid")) is .Ok(.Some(_))
+        let rm_res = domain_library_dispatch(
+            db, mut rt, "mcp", "remove",
+            "{\"id\":${std.json.encode<str>(sid)}}",
+            caller, 1010i64,
+        )
+        assert rm_res is .Some(.Ok { .. })
+        assert (try host_db_get_setting(db, "mcp.oauth.pending.$sid")) is .Ok(.None)
     }
 }
 
@@ -4462,6 +4522,23 @@ test "domain_library_p1: skills URL/injection guards, probe, install, checkUpdat
         assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"git://secret_tok@github.com/acme/demo.git\"}", caller, 1000i64)
             is .Some(.Err { problem_code: .Some("gitAddress"), .. })
         assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"user;id@github.com:acme/demo.git\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        // Multi-`@` authority/SCP smuggling, leading-`-` SSH hosts, and hyphenated remote helpers MUST be rejected!
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"remote-ext::sh -c id\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"https://a@user:secret@github.com/org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"https://x@ghp_secret_tok@github.com/org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"ssh://ok@-oProxyCommand=id@github.com/org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"ok@user:secret@github.com:org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"ok@user;id@github.com:org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"ssh://-oProxyCommand=id/org/repo\"}", caller, 1000i64)
+            is .Some(.Err { problem_code: .Some("gitAddress"), .. })
+        assert domain_library_dispatch(db, mut rt, "skills", "probe", "{\"where\":\"git@-oProxyCommand=id:org/repo\"}", caller, 1000i64)
             is .Some(.Err { problem_code: .Some("gitAddress"), .. })
 
         // Verify http(s) username/token stripping in `lib_dom_skill_parse_git_address`
