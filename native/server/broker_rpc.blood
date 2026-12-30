@@ -2180,6 +2180,8 @@ pub fn broker_complete_pending_acp_open(
     acp_cli.machine.capabilities.images = .Unsupported
     // Queue withdrawal belongs to the broker, independent of driver steering.
     acp_cli.machine.capabilities.withdraw = true
+    // Bind the owning connection generation onto both approval and form gates.
+    acp_cli.machine.bind_conn_gen(client.conn_gen)
     let acp_goal = acp_cli.machine.capabilities.goal
     let acp_caps_json = acp_cli.machine.capabilities.to_json()
     let eng_caps = SessionCapabilities {
@@ -2472,6 +2474,7 @@ priv fn broker_handle_session_attach(
         forms = cli.machine.forms.clone()
         if session.engine is .Some(owner) && client.conn_gen > owner.identity.conn_gen {
             cli.invalidate_controls(true)
+            cli.machine.bind_conn_gen(client.conn_gen)
         }
         drivers.insert_acp(session_id,move cli)
     }
@@ -2916,13 +2919,16 @@ priv fn broker_handle_session_control(
             .Some(eng) => eng.identity.conn_gen,
             .None => 0u64,
         }
-        if owner_gen > 0 && client.conn_gen != owner_gen {
+        let explicit_conn_gen = acp_json_opt_u64(std.json.Cursor.new(args_raw), "connGen")
+        let conn_gen_mismatch = owner_gen > 0
+            && (client.conn_gen != owner_gen || (explicit_conn_gen is .Some(eg) && eg != owner_gen))
+        if conn_gen_mismatch {
             state.sessions.insert(session_id.clone(), move session)
             let rw = std.json.Writer.with_capacity(160)
             rw.begin_object()
             rw.field_str("kind", "rejected")
             rw.field_str("code", "stale_owner")
-            rw.field_str("reason", "stale connection generation ${client.conn_gen} != owner $owner_gen")
+            rw.field_str("reason", "stale connection generation ${explicit_conn_gen ?? client.conn_gen} != owner $owner_gen")
             rw.end_object()
             broker_send_result(mut state, mut client, req_id, rw.finish())
             return
@@ -2952,7 +2958,7 @@ priv fn broker_handle_session_control(
             let result: Result<(str,Vec<DriverEvent>),ServerError> = match drivers.take_acp(session_id) {
                 .Some(acp) => {
                     let command = if form_reply { "answerInput" } else { op }
-                    let r = try { .Ok(acp.control(command,std.json.Cursor.new(args_raw))?) } catch { err => .Err(err) }
+                    let r = try { .Ok(acp.control_fenced(client.conn_gen, command, std.json.Cursor.new(args_raw))?) } catch { err => .Err(err) }
                     drivers.insert_acp(session_id,move acp)
                     r
                 },
@@ -3556,99 +3562,114 @@ priv fn broker_handle_session_control(
             let qid = reply.request_id
             let turn_id = reply.turn_id
             let decision = reply.decision
-            // Enforce Blood SessionEngine turn-scoped approval gate FIRST (Contract C R4).
-            let verdict: SessionApprovalVerdict = match std.mem.take(mut session.engine) {
+            // Pre-check Blood SessionEngine turn-scoped approval gate WITHOUT prematurely
+            // consuming the pending entry before the ACP driver validates and writes (PM 180).
+            let precheck_err: Option<str> = match session.engine {
                 .Some(eng) => {
-                    // The ACP form driver validates the fields before consuming the request.
-                    let v = match eng.pending_approvals.get_view(qid) {
-                        .Some(p) if dkind == .Acp && p.kind == "input" => .StaleApproval { reason: "input requires a form reply" },
-                        _ => eng.resolve_approval(host_id, turn_id, qid),
-                    }
-                    session.engine = .Some(move eng)
-                    v
-                },
-                .None => .StaleApproval { reason: "no engine" },
-            }
-            match verdict {
-                .StaleApproval { reason } => {
-                    let ew = std.json.Writer.with_capacity(128)
-                    ew.begin_object()
-                    ew.field_str("kind", "rejected")
-                    ew.field_str("code", "stale_approval")
-                    ew.field_str("reason", reason)
-                    ew.end_object()
-                    result_json = ew.finish()
-                },
-                .UnknownRequest { request_id: ur } => {
-                    let ew = std.json.Writer.with_capacity(128)
-                    ew.begin_object()
-                    ew.field_str("kind", "rejected")
-                    ew.field_str("code", "stale_approval")
-                    ew.field_str("reason", "approval '$ur' is not pending")
-                    ew.end_object()
-                    result_json = ew.finish()
-                },
-                .Accepted { .. } => {
-                    let _ = session.pending_requests.remove(qid)
-                    if dkind == .Acp {
-                        let ans_res: Result<(DriverApprovalOutcome, Vec<DriverEvent>), ServerError> = match drivers.take_acp(session_id) {
-                            .Some(acp) => {
-                                let r = try { .Ok(acp.answer_approval(reply)?) } catch { err => .Err(err) }
-                                drivers.insert_acp(session_id, move acp)
-                                r
-                            },
-                            .None => .Err(ServerError.Process { detail: "ACP client closed" }),
-                        }
-                        match move ans_res {
-                            .Ok((outcome, evs)) => {
-                                produced_driver_events = move evs
-                                match outcome {
-                                    .Accepted { .. } => {
-                                        let rw = std.json.Writer.with_capacity(128)
-                                        rw.begin_object()
-                                        rw.field_str("kind", "answered")
-                                        rw.field_str("requestId", qid)
-                                        rw.field_str("decision", decision)
-                                        rw.end_object()
-                                        result_json = rw.finish()
-                                    },
-                                    .Rejected { code, reason } => {
-                                        let rw = std.json.Writer.with_capacity(128)
-                                        rw.begin_object()
-                                        rw.field_str("kind", "rejected")
-                                        rw.field_str("code", code)
-                                        rw.field_str("reason", reason)
-                                        rw.end_object()
-                                        result_json = rw.finish()
-                                    },
-                                }
-                            },
-                            .Err(err) => {
-                                state.sessions.insert(session_id.clone(), move session)
-                                broker_send_error(
-                                    mut state,
-                                    mut client,
-                                    req_id,
-                                    BrokerRpcError { code: BROKER_ERR_RUNTIME_ERROR, message: err.format(), data_json: .None },
-                                )
-                                return
-                            },
-                        }
+                    if eng.phase != .Running {
+                        .Some("turn '$turn_id' is no longer running")
+                    } else if eng.active_turn_id != .Some(turn_id.clone()) {
+                        .Some("late approval for ended turn '$turn_id' cannot apply to active turn")
+                    } else if eng.stopping_turn_id == .Some(turn_id.clone()) {
+                        .Some("turn '$turn_id' is already cancelled/stopping")
                     } else {
+                        match eng.pending_approvals.get_view(qid) {
+                            .None => .Some("approval '$qid' is not pending"),
+                            .Some(p) if dkind == .Acp && p.kind == "input" => .Some("input requires a form reply"),
+                            .Some(p) if p.turn_id != turn_id || p.session_id != host_id => .Some("approval scope mismatch for request '$qid'"),
+                            .Some(_) => .None,
+                        }
+                    }
+                },
+                .None => .Some("no engine"),
+            }
+            if precheck_err is .Some(reason) {
+                let ew = std.json.Writer.with_capacity(128)
+                ew.begin_object()
+                ew.field_str("kind", "rejected")
+                ew.field_str("code", "stale_approval")
+                ew.field_str("reason", reason)
+                ew.end_object()
+                result_json = ew.finish()
+            } else if dkind == .Acp {
+                let ans_res: Result<(DriverApprovalOutcome, Vec<DriverEvent>), ServerError> = match drivers.take_acp(session_id) {
+                    .Some(acp) => {
+                        let r = try { .Ok(acp.answer_approval_fenced(client.conn_gen, reply)?) } catch { err => .Err(err) }
+                        drivers.insert_acp(session_id, move acp)
+                        r
+                    },
+                    .None => .Err(ServerError.Process { detail: "ACP client closed" }),
+                }
+                match move ans_res {
+                    .Ok((outcome, evs)) => {
+                        produced_driver_events = move evs
+                        match outcome {
+                            .Accepted { .. } => {
+                                if std.mem.take(mut session.engine) is .Some(eng) {
+                                    let _ = eng.resolve_approval(host_id, turn_id, qid)
+                                    session.engine = .Some(move eng)
+                                }
+                                let _ = session.pending_requests.remove(qid)
+                                let rw = std.json.Writer.with_capacity(128)
+                                rw.begin_object()
+                                rw.field_str("kind", "answered")
+                                rw.field_str("requestId", qid)
+                                rw.field_str("decision", decision)
+                                rw.end_object()
+                                result_json = rw.finish()
+                            },
+                            .Unknown { request_id: urid, reason } => {
+                                // Write outcome is uncertain: consume pending state so it can NEVER
+                                // be re-sent/re-executed, and preserve explicit `"unknown"` outcome.
+                                if std.mem.take(mut session.engine) is .Some(eng) {
+                                    let _ = eng.resolve_approval(host_id, turn_id, qid)
+                                    session.engine = .Some(move eng)
+                                }
+                                let _ = session.pending_requests.remove(qid)
+                                let rw = std.json.Writer.with_capacity(160)
+                                rw.begin_object()
+                                rw.field_str("kind", "unknown")
+                                rw.field_str("requestId", urid)
+                                rw.field_str("outcome", "unknown")
+                                rw.field_str("reason", reason)
+                                rw.end_object()
+                                result_json = rw.finish()
+                            },
+                            .Rejected { code, reason } => {
+                                let rw = std.json.Writer.with_capacity(128)
+                                rw.begin_object()
+                                rw.field_str("kind", "rejected")
+                                rw.field_str("code", code)
+                                rw.field_str("reason", reason)
+                                rw.end_object()
+                                result_json = rw.finish()
+                            },
+                        }
+                    },
+                    .Err(err) => {
                         state.sessions.insert(session_id.clone(), move session)
                         broker_send_error(
                             mut state,
                             mut client,
                             req_id,
-                            BrokerRpcError {
-                                code: BROKER_ERR_BAD_REQUEST,
-                                message: "legacy OAR driver removed; use Blood ACP or external Lody adapter",
-                                data_json: .None,
-                            },
+                            BrokerRpcError { code: BROKER_ERR_RUNTIME_ERROR, message: err.format(), data_json: .None },
                         )
                         return
-                    }
-                },
+                    },
+                }
+            } else {
+                state.sessions.insert(session_id.clone(), move session)
+                broker_send_error(
+                    mut state,
+                    mut client,
+                    req_id,
+                    BrokerRpcError {
+                        code: BROKER_ERR_BAD_REQUEST,
+                        message: "legacy OAR driver removed; use Blood ACP or external Lody adapter",
+                        data_json: .None,
+                    },
+                )
+                return
             }
         } else if op == "abort" {
             let kill_pg = match args_opt {

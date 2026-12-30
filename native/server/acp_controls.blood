@@ -59,6 +59,11 @@ pub fn AcpSessionMachine.plan_control(
 ) -> (str,AcpPending) fails { ServerError } {
     let caps = m.capabilities
     let turn = ext_str(args,"turnId")
+    if turn.is_empty() {
+        if acp_json_opt_field(args,"options") is .Some(opts) {
+            turn = ext_str(opts,"turnId")
+        }
+    }
     let token = "$id"
     let method = ""
     let sid = m.native_id
@@ -87,20 +92,23 @@ pub fn AcpSessionMachine.plan_control(
         }
     }
     if op == "steer" {
-        ext_require(caps,"steering")?
+        let .Some(steer_tx) = caps.selected_transport("steer") else {
+            ext_require(caps,"steering")?
+            fail ServerError.InvalidArg { detail: "unsupported capability: steering" }
+        }
         let text = ext_required(args,"input")?
         if acp_json_opt_field(args,"options") is .Some(opts) && acp_json_opt_field(opts,"images") is .Some(images)
             && ext_raw(images) != "[]" { fail ServerError.InvalidArg { detail: "text steering only" } }
         token = "$turn/$id"
         let encoded = std.json.encode<str>(token)
-        if caps.features.lookup("transport") == .Some("\"prompt\"") {
+        if steer_tx.method == "session/prompt" {
             let params = acp_prompt_params(sid,text,"{\"steer\":{\"id\":$encoded}}")
             return (acp_rpc(id,"session/prompt",params),AcpPending { op: op.clone(),turn,token,deadline_ms: 0 })
         }
         w.field_str("steerId",token)
         let body = std.json.encode<str>(text)
         w.field_raw("prompt","[{\"type\":\"text\",\"text\":$body}]") ?? ()
-        method = "_lody/session/steer"
+        method = steer_tx.method.clone()
     } else if op == "goal" {
         let goal = ext_goal(caps,args,false)?
         let fields = goal[1..goal.len() - 1]
@@ -153,11 +161,13 @@ pub fn AcpSessionMachine.plan_control(
 pub fn AcpSessionMachine.config_options(mut m: AcpSessionMachine, c: std.json.Cursor) {
     let .Some(arr) = acp_json_opt_field(c,"configOptions") else { return }
     let _ = m.capabilities.features.remove("planMode")
+    let _ = m.capabilities.selected_transports.remove("planMode")
     loop {
         let .Some(option) = acp_json_next_elem(mut arr) else { break }
         if ext_str(option,"id") == "plan_mode" && ext_str(option,"type") == "boolean"
             && acp_json_opt_bool(option,"currentValue").is_some() {
             m.capabilities.features.insert("planMode","true")
+            let _ = m.capabilities.select_transport("planMode", .StandardStable, "session/set_config_option")
         }
     }
 }
@@ -171,11 +181,35 @@ pub fn AcpSessionMachine.control_response(
     let c = std.json.Cursor.new(raw)
     if op == "steer" {
         if !m.steers.contains(id) || m.approval_gate.active_turn_id != .Some(pending.turn.clone()) { return [] }
-        let prompt = m.capabilities.features.lookup("transport") == .Some("\"prompt\"")
-        let outcome = if prompt && acp_json_kind_or_null(c) == .Object { "accepted" } else { ext_str(c,"outcome") }
-        if outcome != "injected" && !(prompt && outcome == "accepted") {
+        let steer_method = match m.capabilities.selected_transport("steer") {
+            .Some(tx) => tx.method,
+            .None => if m.capabilities.features.lookup("transport") == .Some("\"prompt\"") { "session/prompt" } else { "_lody/session/steer" },
+        }
+        let prompt = steer_method == "session/prompt"
+        let standard = steer_method == "session/steer"
+        let raw_outcome = ext_str(c,"outcome")
+        let outcome = if prompt && acp_json_kind_or_null(c) == .Object {
+            if raw_outcome.is_empty() { "accepted" } else { raw_outcome }
+        } else if standard && acp_json_kind_or_null(c) == .Object && raw_outcome.is_empty() {
+            if acp_json_bool_or(c,"applied",false) { "applied" } else { "injected" }
+        } else {
+            raw_outcome
+        }
+        if outcome == "applied" {
+            if m.steers.remove(id) is .Some((turn,text)) {
+                return [m.emit(.SteerApplied { turn_id: turn, steer_id: id.clone(), text }, now)]
+            }
+            return []
+        }
+        if outcome != "injected" && !((prompt || standard) && outcome == "accepted") {
             let _ = m.steers.remove(id)
-            let status = if result.is_none() || outcome == "failed" { "failed" } else { "unknown" }
+            let status = if result.is_none() || outcome == "failed" {
+                "failed"
+            } else if outcome == "rejected" {
+                "rejected"
+            } else {
+                "unknown"
+            }
             return [m.steer_event(pending.turn,id,status,now)]
         }
         return [m.steer_event(pending.turn,id,outcome,now)]
@@ -204,7 +238,7 @@ pub fn AcpSessionMachine.control_response(
 pub fn acp_open_options(c: std.json.Cursor, task_shim: Vec<str>) -> str {
     let w = std.json.Writer.with_capacity(128)
     w.begin_object()
-    for key in ["originProjectPath","forkNativeId","forkTurnId","configOptionValues"] {
+    for key in ["originProjectPath","forkNativeId","forkTurnId","configOptionValues","enableStandardExperimental"] {
         if acp_json_opt_field(c,key) is .Some(value) { w.field_raw(key,ext_raw(value)) ?? () }
     }
     if !task_shim.is_empty() {

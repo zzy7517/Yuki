@@ -506,8 +506,24 @@ priv fn driver_event_to_ring_record_json(session_id: str, seq: i64, now_ms: i64,
         .AppRequest { request_id, kind, title, .. } => {
             broker_raw_request_json(session_id, seq, at_ms, request_id, "toApp", kind, .Some(title.clone()))
         },
-        .AppAnswered { request_id, .. } => {
-            broker_raw_response_json(session_id, seq, at_ms, request_id, "answered")
+        .AppAnswered { request_id, outcome } => {
+            let w = std.json.Writer.with_capacity(192)
+            w.begin_object()
+            w.field_str("sessionId", session_id)
+            w.key("agentPath")
+            w.begin_array()
+            w.end_array()
+            w.field_i64("seq", seq)
+            w.field_i64("receivedAt", at_ms)
+            w.field_str("kind", "response")
+            w.field_str("requestId", request_id)
+            w.key("body")
+            w.begin_object()
+            w.field_str("kind", "answered")
+            w.field_str("outcome", outcome)
+            w.end_object()
+            w.end_object()
+            w.finish()
         },
         _ => {
             let ev_json = ev.to_json()
@@ -945,7 +961,7 @@ pub fn broker_ingest_driver_events(
                 let src = std.json.Cursor.new(data)
                 if name == "steer_receipt" {
                     let outcome = ext_str(src,"outcome")
-                    if outcome == "failed" || outcome == "unknown" {
+                    if outcome == "failed" || outcome == "rejected" || outcome == "unknown" {
                         extra_notifies.push(broker_control_receipt(conn_gen,host_id,session_id,BrokerControlReceipt {
                             turn: ext_str(src,"turnId"),op: "steer",id: ext_str(src,"steerId"),outcome,
                         }))

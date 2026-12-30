@@ -827,8 +827,11 @@ pub fn acp_encode_method_not_found(rpc_id_raw: str, method: str) -> str {
     out.into_str_lossy()
 }
 
-/// Extracts `DriverCapabilities` from an ACP `initialize` result JSON object.
-pub fn acp_parse_initialize_result(result_raw: str) -> DriverCapabilities fails { ServerError } {
+/// Extracts `DriverCapabilities` from an ACP `initialize` result JSON object using explicit negotiation options.
+pub fn acp_parse_initialize_result_with_options(
+    result_raw: str,
+    opts: AcpNegotiationOptions,
+) -> DriverCapabilities fails { ServerError } {
     let bytes = std.bytes.Bytes.with_capacity(result_raw.len())
     bytes.push_str(result_raw)
     let cur = std.json.Cursor.new(bytes.view_of())
@@ -892,9 +895,27 @@ pub fn acp_parse_initialize_result(result_raw: str) -> DriverCapabilities fails 
 
     let caps = DriverCapabilities.default_acp(version, load_session, images, move mcp_transports, .Explicit)
     if acp_json_opt_field(doc, "agentCapabilities") is .Some(ac) {
-        acp_negotiate(mut caps, ac, ACP_CLIENT_META)
+        if opts.enable_standard_experimental {
+            acp_negotiate(mut caps, ac, opts.client_meta)
+        } else {
+            acp_negotiate_with_options(mut caps, ac, opts)
+        }
+    } else {
+        let _ = caps.select_transport("elicitation", .StandardStable, "elicitation/create")
+        let _ = caps.select_transport("usage", .StandardStable, "session/update:usage_update")
     }
     caps
+}
+
+/// Extracts `DriverCapabilities` from an ACP `initialize` result JSON object.
+pub fn acp_parse_initialize_result(result_raw: str) -> DriverCapabilities fails { ServerError } {
+    acp_parse_initialize_result_with_options(
+        result_raw,
+        AcpNegotiationOptions {
+            client_meta: ACP_CLIENT_META,
+            enable_standard_experimental: true,
+        },
+    )?
 }
 
 priv fn acp_clean_command_name(raw: str) -> Option<str> {
@@ -1196,13 +1217,14 @@ priv fn acp_extract_content_text(c: std.json.Cursor) -> Option<str> {
 // ACP session state machine & event projection
 // ============================================================================
 
-/// Stateful ACP protocol projection & turn/approval machine.
+/// Stateful ACP protocol projection & turn/approval/form machine.
 pub struct AcpSessionMachine {
     pub session_id: str
     pub native_id: str
     pub capabilities: DriverCapabilities
     pub next_seq: u64
     pub approval_gate: DriverApprovalGate
+    pub form_gate: DriverFormGate
     priv tool_inputs: Map<str, str>
     priv tool_progress: Map<str, str>
     priv tool_ended: Set<str>
@@ -1222,6 +1244,7 @@ pub fn AcpSessionMachine.new(session_id: str, move capabilities: DriverCapabilit
         capabilities,
         next_seq: 1,
         approval_gate: DriverApprovalGate.new(session_id),
+        form_gate: DriverFormGate.new(session_id),
         tool_inputs: Map.new(),
         tool_progress: Map.new(),
         tool_ended: Set.new(),
@@ -1229,6 +1252,12 @@ pub fn AcpSessionMachine.new(session_id: str, move capabilities: DriverCapabilit
         meters: Map.new(), meter_totals: acp_empty_counts(),
         runs: Set.new(), apps: Set.new(), steers: Map.new(), forms: Map.new(),
     }
+}
+
+/// Binds the active owner connection generation onto BOTH `approval_gate` and `form_gate`.
+pub fn AcpSessionMachine.bind_conn_gen(mut m: AcpSessionMachine, conn_gen: u64) {
+    m.approval_gate.set_conn_gen(conn_gen)
+    m.form_gate.set_conn_gen(conn_gen)
 }
 
 /// Open a fresh session, resume/load an existing one, or bind a new fork.
@@ -1249,11 +1278,16 @@ pub fn AcpSessionMachine.plan_open_request(
         if !m.capabilities.fork || source.is_empty() || req.resume_native_id.is_some() {
             fail ServerError.InvalidArg { detail: "invalid or unsupported fork" }
         }
-        method = "session/fork"
+        method = match m.capabilities.selected_transport("fork") {
+            .Some(tx) => tx.method,
+            .None => "session/fork",
+        }
         w.field_str("sessionId",source)
     } else if req.resume_native_id is .Some(resume_id) {
         if resume_id.is_empty() { fail ServerError.InvalidArg { detail: "resumeNativeId must not be empty" } }
-        if m.capabilities.features.contains("load") {
+        if m.capabilities.selected_transport("resume") is .Some(tx) {
+            method = tx.method
+        } else if m.capabilities.features.contains("load") {
             method = "session/load"
         } else if m.capabilities.features.contains("resume") {
             method = "session/resume"
@@ -1329,6 +1363,10 @@ pub fn AcpSessionMachine.begin_turn(
     for i in 0..cancelled.len() {
         events.push(m.emit(.AppRequestCancelled { request_id: cancelled[i].clone() }, now_ms))
     }
+    let cancelled_forms = m.form_gate.begin_turn(turn_id)
+    for i in 0..cancelled_forms.len() {
+        events.push(m.emit(.AppRequestCancelled { request_id: cancelled_forms[i].clone() }, now_ms))
+    }
     events.push(m.emit(.TurnStarted { turn_id: turn_id.clone() }, now_ms))
     events
 }
@@ -1347,12 +1385,57 @@ pub fn AcpSessionMachine.finish_turn(
     for i in 0..cancelled.len() {
         events.push(m.emit(.AppRequestCancelled { request_id: cancelled[i].clone() }, now_ms))
     }
+    let cancelled_forms = m.form_gate.end_turn()
+    for i in 0..cancelled_forms.len() {
+        events.push(m.emit(.AppRequestCancelled { request_id: cancelled_forms[i].clone() }, now_ms))
+    }
     let err_owned: Option<str> = match error {
         .Some(e) => .Some(e.clone()),
         .None => .None,
     }
     events.push(m.emit(.TurnEnded { turn_id: turn_id.clone(), status: status.clone(), error: err_owned }, now_ms))
     events
+}
+
+/// Withdraws an agent-initiated pending approval or input form (e.g., on `$/cancelRequest`).
+pub fn AcpSessionMachine.withdraw_agent_request(
+    mut m: AcpSessionMachine,
+    rpc_id_raw: str,
+    now_ms: u64,
+) -> Vec<DriverEvent> {
+    let events: Vec<DriverEvent> = Vec.new()
+    if m.approval_gate.withdraw_by_rpc_id(rpc_id_raw) is .Some(req_id) {
+        events.push(m.emit(.AppRequestCancelled { request_id: req_id }, now_ms))
+    }
+    if m.form_gate.withdraw_by_rpc_id(rpc_id_raw) is .Some(req_id) {
+        let _ = m.forms.remove(req_id)
+        events.push(m.emit(.AppRequestCancelled { request_id: req_id }, now_ms))
+    }
+    events
+}
+
+/// Expires timed-out pending approvals and input forms, returning wire cancel frames for the
+/// agent and normalized `AppAnswered { outcome: "timeout" }` driver events.
+pub fn AcpSessionMachine.expire_pending_requests(
+    mut m: AcpSessionMachine,
+    now_ms: u64,
+) -> (Vec<str>, Vec<DriverEvent>) {
+    let replies: Vec<str> = Vec.new()
+    let events: Vec<DriverEvent> = Vec.new()
+    let exp_approvals = m.approval_gate.expire(now_ms)
+    for i in 0..exp_approvals.len() {
+        let (req_id, rpc_id_raw) = exp_approvals[i]
+        replies.push(acp_encode_permission_reply(rpc_id_raw, true, .None))
+        events.push(m.emit(.AppAnswered { request_id: req_id.clone(), outcome: "timeout" }, now_ms))
+    }
+    let exp_forms = m.form_gate.expire(now_ms)
+    for i in 0..exp_forms.len() {
+        let (req_id, rpc_id_raw) = exp_forms[i]
+        let _ = m.forms.remove(req_id)
+        replies.push("{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_raw,\"result\":{\"action\":\"cancel\"}}")
+        events.push(m.emit(.AppAnswered { request_id: req_id.clone(), outcome: "timeout" }, now_ms))
+    }
+    (replies, events)
 }
 
 /// Projects an ACP `session/update` notification into normalized Contract B `DriverEvent`s.
@@ -1709,17 +1792,46 @@ pub fn AcpSessionMachine.handle_permission_request(
         }
     }
 
-    let req_id = if rpc_id_raw.len() >= 2 && rpc_id_raw.byte(0) == '"' && rpc_id_raw.byte(rpc_id_raw.len() - 1) == '"' {
+    let base_req_id = if rpc_id_raw.len() >= 2 && rpc_id_raw.byte(0) == '"' && rpc_id_raw.byte(rpc_id_raw.len() - 1) == '"' {
         rpc_id_raw[1..rpc_id_raw.len() - 1].clone()
     } else {
         rpc_id_raw.clone()
     }
+    // Disambiguate reused JSON-RPC request IDs so a duplicate reply for an older
+    // request can NEVER close a newer request (W13-03 / PM 180).
+    let req_id = if m.approval_gate.has_seen(base_req_id) || m.form_gate.contains_pending(base_req_id) {
+        "$base_req_id#${m.next_seq}"
+    } else {
+        base_req_id
+    }
+
+    let timeout_ms = acp_json_u64_or(doc, "timeoutMs", 0u64)
+    let deadline_ms = if timeout_ms > 0u64 { now_ms + timeout_ms } else { 0u64 }
 
     let turn_id = match m.approval_gate.active_turn_id {
         .Some(t) => t.clone(),
         .None => return .None,
     }
-    let registered = m.approval_gate.register(req_id, rpc_id_raw, call_id, move allow_opt, move reject_opt, move all_opts)
+    let registered = if deadline_ms == 0u64 {
+        m.approval_gate.register(
+            req_id,
+            rpc_id_raw,
+            call_id,
+            move allow_opt,
+            move reject_opt,
+            move all_opts,
+        )
+    } else {
+        m.approval_gate.register_with_deadline(
+            req_id,
+            rpc_id_raw,
+            call_id,
+            move allow_opt,
+            move reject_opt,
+            move all_opts,
+            deadline_ms,
+        )
+    }
     if !registered {
         return .None
     }

@@ -39,9 +39,23 @@ priv fn acp_form_value(c: std.json.Cursor, properties: bool) -> str {
     w.finish()
 }
 
+priv fn acp_form_deadline_ms(c: std.json.Cursor, now: u64) -> u64 {
+    if ext_meta(c) is .Some(meta) && acp_json_opt_field(meta,"elicitation") is .Some(form) && ext_v1(form) {
+        if acp_json_opt_field(form,"autoResolveAfterSeconds") is .Some(secs_cur) {
+            let secs = secs_cur.as_f64() ?? 0.0
+            if secs > 0.0 && secs.is_finite() {
+                let ms_f = secs * 1000.0
+                let ms: u64 = if ms_f < 1.0 { 1u64 } else { ms_f.to_u64() }
+                return now + ms
+            }
+        }
+    }
+    0u64
+}
+
 pub fn AcpSessionMachine.input_request(mut m: AcpSessionMachine, rpc: str, raw: str, now: u64) -> Option<DriverEvent> {
     let c = std.json.Cursor.new(raw)
-    let .Some(turn) = m.approval_gate.active_turn_id else { return .None }
+    let .Some(turn) = m.form_gate.active_turn_id else { return .None }
     if ext_str(c,"sessionId") != m.native_id || (acp_json_opt_str(c,"mode") ?? "form") != "form" { return .None }
     let .Some(schema) = acp_json_opt_field(c,"requestedSchema") else { return .None }
     let .Some(props) = acp_json_opt_field(schema,"properties") else { return .None }
@@ -49,8 +63,16 @@ pub fn AcpSessionMachine.input_request(mut m: AcpSessionMachine, rpc: str, raw: 
     let call = ext_str(c,"toolCallId")
     // JSON-RPC ids may be reused as soon as the previous response was sent.
     let request = "input/$turn/${m.next_seq}"
-    if !m.approval_gate.register(request,rpc,call,.None,.None,[]) { return .None }
     let data = acp_form_value(c,false)
+    let deadline_ms = acp_form_deadline_ms(c, now)
+    // Register strictly in `form_gate` (NEVER in `approval_gate` — PM 180).
+    if !m.form_gate.register(DriverFormRegistration {
+        request_id: request.clone(),
+        rpc_id_raw: rpc.clone(),
+        call_id: call.clone(),
+        schema_json: data.clone(),
+        deadline_ms,
+    }) { return .None }
     m.forms.insert(request.clone(),data.clone())
     .Some(m.emit(.AppRequest {
         turn_id: turn.clone(),request_id: request,kind: "input",call_id: call,
@@ -87,9 +109,24 @@ priv fn input_value(prop: std.json.Cursor, value: std.json.Cursor, required: boo
     }
 }
 
-pub fn AcpSessionMachine.input_reply(mut m: AcpSessionMachine, args: std.json.Cursor, now: u64) -> (str,DriverEvent) fails { ServerError } {
+pub fn AcpSessionMachine.input_reply_fenced(
+    mut m: AcpSessionMachine,
+    conn_gen: u64,
+    args: std.json.Cursor,
+    now: u64,
+) -> (str, str, DriverEvent) fails { ServerError } {
     let request = ext_str(args,"requestId")
-    let .Some(form) = m.forms.lookup(request) else { fail ServerError.InvalidArg { detail: "unknown input request" } }
+    if !m.form_gate.contains_pending(request) && m.approval_gate.has_seen(request) {
+        fail ServerError.InvalidArg { detail: "approval requires DriverApprovalReply, not answerInput" }
+    }
+    let eff_conn_gen = acp_json_opt_u64(args, "connGen") ?? conn_gen
+    let explicit_sid = ext_str(args, "sessionId")
+    let eff_sid = if explicit_sid.is_empty() { m.session_id.clone() } else { explicit_sid }
+    let turn_id = ext_str(args, "turnId")
+    let form = match m.form_gate.validate_scope(eff_conn_gen, eff_sid, turn_id, request) {
+        .Ok(schema) => schema,
+        .Err(reason) => fail ServerError.InvalidArg { detail: reason },
+    }
     let action = ext_str(args,"action")
     if !ext_member(args,"action",["accept","decline","cancel"]) { fail ServerError.InvalidArg { detail: "invalid input action" } }
     let w = std.json.Writer.with_capacity(196)
@@ -136,12 +173,11 @@ pub fn AcpSessionMachine.input_reply(mut m: AcpSessionMachine, args: std.json.Cu
         w.end_object()
     }
     w.end_object()
-    let outcome = m.approval_gate.resolve(DriverApprovalReply {
-        session_id: m.session_id.clone(),turn_id: ext_str(args,"turnId"),request_id: request.clone(),decision: "cancel",
-    })
-    let .Accepted { rpc_id_raw, .. } = outcome else { fail ServerError.InvalidArg { detail: "stale input reply" } }
+    let .Some(rpc_id_raw) = m.form_gate.consume(request, action) else {
+        fail ServerError.InvalidArg { detail: "stale input reply" }
+    }
     let _ = m.forms.remove(request)
     let result = w.finish()
     let line = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_raw,\"result\":$result}"
-    (line,m.emit(.AppAnswered { request_id: request,outcome: action },now))
+    (request.clone(), line, m.emit(.AppAnswered { request_id: request,outcome: action },now))
 }

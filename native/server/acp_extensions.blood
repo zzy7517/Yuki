@@ -40,19 +40,84 @@ pub fn ext_in_list(c: std.json.Cursor, key: str, value: str) -> bool {
     }
 }
 
-pub fn acp_negotiate(mut caps: DriverCapabilities, ac: std.json.Cursor, client_meta: str) {
-    if caps.resume { caps.features.insert("load","true") }
-    if acp_json_opt_field(ac, "sessionCapabilities") is .Some(sc) {
-        for key in ["fork", "resume", "close"] {
-            if acp_json_opt_field(sc, key) is .Some(obj) && acp_json_kind_or_null(obj) == .Object {
-                caps.features.insert(key.clone(), "true")
+/// Negotiates per-capability transports with strict priority:
+///   negotiated standard stable method
+///   > explicitly enabled standard experimental method
+///   > declared Lody extension
+/// Selects AT MOST ONE transport per capability; unknown extensions never break basic chat.
+pub fn acp_negotiate_with_options(
+    mut caps: DriverCapabilities,
+    ac: std.json.Cursor,
+    opts: AcpNegotiationOptions,
+) {
+    // Tier 1 (Standard Stable): elicitation/create form, session/load, forkSession, closeSession, steer.
+    let _ = caps.select_transport("elicitation", .StandardStable, "elicitation/create")
+    if caps.resume {
+        if caps.select_transport("resume", .StandardStable, "session/load") {
+            caps.features.insert("load", "true")
+        }
+    }
+    if acp_json_bool_or(ac, "forkSession", false) {
+        if caps.select_transport("fork", .StandardStable, "session/fork") {
+            caps.features.insert("fork", "true")
+            caps.fork = true
+        }
+    }
+    if acp_json_bool_or(ac, "closeSession", false) {
+        if caps.select_transport("close", .StandardStable, "session/close") {
+            caps.features.insert("close", "true")
+        }
+    }
+    let prompt_steer_stable = match acp_json_opt_field(ac, "promptCapabilities") {
+        .Some(pc) => acp_json_bool_or(pc, "steer", false),
+        .None => false,
+    }
+    if acp_json_bool_or(ac, "steer", false) || prompt_steer_stable {
+        if caps.select_transport("steer", .StandardStable, "session/steer") {
+            caps.steer = true
+            let _ = caps.refused_session_options.remove("steer")
+            caps.features.insert("steering", "true")
+            caps.features.insert("transport", "\"standard\"")
+        }
+    }
+
+    // Tier 2 (Standard Experimental): ONLY when explicitly enabled in negotiation options.
+    if opts.enable_standard_experimental {
+        if acp_json_opt_field(ac, "sessionCapabilities") is .Some(sc) {
+            if acp_json_opt_field(sc, "resume") is .Some(obj) && acp_json_kind_or_null(obj) == .Object {
+                if caps.select_transport("resume", .StandardExperimental, "session/resume") {
+                    caps.features.insert("resume", "true")
+                    caps.resume = true
+                }
+            }
+            if acp_json_opt_field(sc, "fork") is .Some(obj) && acp_json_kind_or_null(obj) == .Object {
+                if caps.select_transport("fork", .StandardExperimental, "session/fork") {
+                    caps.features.insert("fork", "true")
+                    caps.fork = true
+                }
+            }
+            if acp_json_opt_field(sc, "close") is .Some(obj) && acp_json_kind_or_null(obj) == .Object {
+                if caps.select_transport("close", .StandardExperimental, "session/close") {
+                    caps.features.insert("close", "true")
+                }
+            }
+            if acp_json_opt_field(sc, "steer") is .Some(obj) && acp_json_kind_or_null(obj) == .Object {
+                if caps.select_transport("steer", .StandardExperimental, "session/steer") {
+                    caps.steer = true
+                    let _ = caps.refused_session_options.remove("steer")
+                    caps.features.insert("steering", "true")
+                    caps.features.insert("transport", "\"standard\"")
+                }
             }
         }
-        caps.fork = caps.features.contains("fork")
-        caps.resume = caps.resume || caps.features.contains("resume")
     }
-    let .Some(agent) = ext_meta(ac) else { return }
-    let client = std.json.Cursor.new(client_meta)
+
+    // Tier 3 (Declared Lody Extensions): never overrides a higher-tier transport for the same capability.
+    let .Some(agent) = ext_meta(ac) else {
+        let _ = caps.select_transport("usage", .StandardStable, "session/update:usage_update")
+        return
+    }
+    let client = std.json.Cursor.new(opts.client_meta)
     for key in ["promptSuggestions", "subagentEvents", "sessionTitle", "usage", "rateLimits",
         "forkAtTurn", "steering", "tasks", "subagents", "goal", "compaction", "sessionHistory",
         "sessionArchive", "worktreeProject", "sessionActivity", "mcpApps", "sessionConfig"] {
@@ -67,6 +132,10 @@ pub fn acp_negotiate(mut caps: DriverCapabilities, ac: std.json.Cursor, client_m
             if !ext_member(item, "transport", ["request","prompt"])
                 || !ext_member(item, "upstreamTurn", ["same","handoff"])
                 || !ext_member(item, "configPolicy", ["apply","active"]) { continue }
+            let t = ext_str(item, "transport")
+            let lody_method = if t == "prompt" { "session/prompt" } else { "_lody/session/steer" }
+            // Never overwrite a negotiated StandardStable or enabled StandardExperimental steer transport.
+            if !caps.select_transport("steer", .LodyExtension, lody_method) { continue }
             caps.steer = true
             let _ = caps.refused_session_options.remove("steer")
             for field in ["transport", "upstreamTurn", "configPolicy"] {
@@ -93,26 +162,58 @@ pub fn acp_negotiate(mut caps: DriverCapabilities, ac: std.json.Cursor, client_m
                 caps.features.insert("goalSnapshots","true")
                 continue
             }
+            let _ = caps.select_transport("goal", .LodyExtension, "_lody/session/goal")
         } else if key == "subagents" {
             if !acp_json_bool_or(item, "lifecycle", false) { continue }
             for field in ["list", "cancel", "output"] {
                 if acp_json_bool_or(item, field, false) { caps.features.insert("subagents.$field", "true") }
             }
             caps.stop_task = caps.features.contains("subagents.cancel")
+            let _ = caps.select_transport("subagents", .LodyExtension, "_lody/subagents")
         } else if key == "tasks" {
             for field in ["background","scheduled"] {
                 if acp_json_bool_or(item, field, false) { caps.features.insert("tasks.$field", "true") }
             }
-        } else if key == "rateLimits" && acp_json_bool_or(item, "query", false) {
-            caps.features.insert("queryLimits", "true")
+        } else if key == "rateLimits" {
+            if acp_json_bool_or(item, "query", false) {
+                caps.features.insert("queryLimits", "true")
+            }
+            let _ = caps.select_transport("rateLimits", .LodyExtension, "_lody/rate_limits")
         } else if key == "sessionArchive" {
             if !ext_member(item, "mode", ["native", "title-marker"]) { continue }
             caps.features.insert("archiveMode", std.json.encode<str>(ext_str(item, "mode")))
+            let _ = caps.select_transport("sessionArchive", .LodyExtension, "_lody/session/archive")
         } else if key == "forkAtTurn" && !caps.fork {
             continue
+        } else if key == "usage" {
+            let _ = caps.select_transport("usage", .LodyExtension, "_lody/session/usage_update")
+        } else if key == "sessionHistory" {
+            let _ = caps.select_transport("sessionHistory", .LodyExtension, "_lody/session/history/read")
+        } else if key == "mcpApps" {
+            let _ = caps.select_transport("mcpApps", .LodyExtension, "_lody/mcp_apps")
+        } else if key == "subagentEvents" {
+            let _ = caps.select_transport("subagentEvents", .LodyExtension, "_lody/subagents/event")
+        } else if key == "promptSuggestions" {
+            let _ = caps.select_transport("promptSuggestions", .LodyExtension, "_lody/session/prompt_suggestion")
+        } else if key == "sessionActivity" {
+            let _ = caps.select_transport("sessionActivity", .LodyExtension, "_lody/session/activity_update")
         }
         caps.features.insert(key.clone(), "true")
     }
+    if caps.selected_transport("usage").is_none() {
+        let _ = caps.select_transport("usage", .StandardStable, "session/update:usage_update")
+    }
+}
+
+pub fn acp_negotiate(mut caps: DriverCapabilities, ac: std.json.Cursor, client_meta: str) {
+    acp_negotiate_with_options(
+        mut caps,
+        ac,
+        AcpNegotiationOptions {
+            client_meta: client_meta.clone(),
+            enable_standard_experimental: true,
+        },
+    )
 }
 
 pub fn AcpSessionMachine.signal(mut m: AcpSessionMachine, name: str, data: str, now: u64) -> DriverEvent {
@@ -160,7 +261,7 @@ pub fn AcpSessionMachine.on_notification(
     mut m: AcpSessionMachine, method: str, raw: str, now: u64,
 ) -> Vec<DriverEvent> fails { ServerError } {
     if m.native_id.is_empty() {
-        if method == "session/update" || method.starts_with("_lody/") {
+        if method == "session/update" || method == "session/steer_applied" || method.starts_with("_lody/") {
             m.early_notifications.push((method.clone(),raw.clone()))
         }
         return []
@@ -225,7 +326,7 @@ pub fn AcpSessionMachine.on_notification(
         w.end_object()
         return [m.signal("subagent_truncated",w.finish(),now)]
     }
-    if method == "_lody/session/steer_applied" && caps.contains("steering") {
+    if (method == "_lody/session/steer_applied" || method == "session/steer_applied") && caps.contains("steering") {
         let id = ext_str(c,"steerId")
         if m.steers.remove(id) is .Some((turn,text)) && m.approval_gate.active_turn_id == .Some(turn.clone()) {
             return [m.emit(.SteerApplied { turn_id: turn, steer_id: id, text },now)]

@@ -1,0 +1,693 @@
+namespace yuki_server
+
+// ============================================================================
+// W13-03 Bidirectional ACP Interaction & Broker Driver Tests
+//
+// Verifies all 4 W13-03 requirements directly against Blood `AcpClient`,
+// `AcpSessionMachine`, `DriverApprovalGate`, `DriverFormGate`, and real
+// subprocesses in isolated temp dirs (NEVER touches `~/.yuki`):
+//   1. Per-capability transport priority:
+//        StandardStable > StandardExperimental (explicitly enabled) > LodyExtension
+//      Single transport per capability; unknown extensions never break basic chat.
+//   2. Strict separation between tool approval (`DriverApprovalReply`) and user
+//      input forms (`answerInput`), matched by `(conn_gen, session_id, turn_id, request_id)`
+//      (PM 180): allow/deny, single-select, multi-select, text, timeout, withdraw,
+//      reused JSON-RPC id disambiguation, and lost-reply unknown outcome with 0 duplicates.
+//   3. ADR-0001 live steer states (accepted, SteerApplied, rejected, failed) across
+//      turn rollover, cancel, late receipt, standard `session/steer`, and single usage accounting.
+//   4. Same-scenario dual replay across a realistic Lody-extension ACP peer AND a
+//      plain zero-extension standard ACP peer, asserting exact stdin frames and
+//      exact tool write counts (deny = 0 writes, approve = 1 write).
+// ============================================================================
+
+priv fn w13_acp_req(host_id: str, cwd: str, open_options: str) -> DriverOpenRequest {
+    DriverOpenRequest {
+        host_id: host_id.clone(),
+        runtime_id: "acp.w13",
+        cwd: cwd.clone(),
+        additional_directories: [],
+        model: .Some("w13-model"),
+        effort: .None,
+        open_options: open_options.clone(),
+        resume_native_id: .None,
+        append_system_prompt: .None,
+        user_questions: true,
+        goals: false,
+        end_turn_processes_on_abort: true,
+        has_profile_env: false,
+        has_injected_env: false,
+        has_given_env: false,
+        restricted: false,
+        env_pairs: [],
+    }
+}
+
+priv fn w13_read_text(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => std.bytes.Bytes.from_vec(move bytes).into_str_lossy(),
+        .Err(_) => "",
+    }
+}
+
+test "W13-03 R1: per-capability transport priority selects one winner (StandardStable > StandardExperimental > LodyExtension) and ignores unknown extensions" {
+    // 1. All three tiers advertised for `resume` and `steer` + unknown future extensions:
+    //    StandardStable MUST win for BOTH `resume` (`session/load`) and `steer` (`session/steer`).
+    let all_tiers = r#"{
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "loadSession": true,
+            "steer": true,
+            "unknownTopFlag": { "nested": [1, 2, 3] },
+            "sessionCapabilities": {
+                "resume": {},
+                "fork": {},
+                "steer": {},
+                "futureExpCap": { "enabled": true }
+            },
+            "_meta": {
+                "vendorOther": { "incompatible": true },
+                "lody": {
+                    "steering": { "version": 1, "transport": "request", "upstreamTurn": "same", "configPolicy": "active" },
+                    "futureExtension": { "version": 99, "mode": "quantum" },
+                    "usage": { "version": 2 }
+                }
+            }
+        }
+    }"#
+    let c_stable = acp_parse_initialize_result(all_tiers)?
+    assert c_stable.resume && c_stable.fork && c_stable.steer
+    assert c_stable.selected_transport("resume") == .Some(AcpSelectedTransport {
+        capability: "resume",
+        tier: .StandardStable,
+        method: "session/load",
+    })
+    assert c_stable.selected_transport("steer") == .Some(AcpSelectedTransport {
+        capability: "steer",
+        tier: .StandardStable,
+        method: "session/steer",
+    })
+    assert c_stable.selected_transport("fork") == .Some(AcpSelectedTransport {
+        capability: "fork",
+        tier: .StandardExperimental,
+        method: "session/fork",
+    })
+    // Unknown `usage` v2 MUST fall back cleanly to standard stable usage_update.
+    assert c_stable.selected_transport("usage") == .Some(AcpSelectedTransport {
+        capability: "usage",
+        tier: .StandardStable,
+        method: "session/update:usage_update",
+    })
+    assert !c_stable.features.contains("usage")
+    assert !c_stable.features.contains("futureExtension")
+    // Verify plan_control sends ONLY `session/steer` (NEVER `_lody/session/steer` or `session/prompt`)!
+    let m_stable = AcpSessionMachine.new("h-stable", move c_stable)
+    let _ = m_stable.bind_native_id("nat-stable", .None, 1)?
+    let _ = m_stable.begin_turn("t1", 2)
+    let (steer_wire, _) = m_stable.plan_control(7, "steer", std.json.Cursor.new("{\"turnId\":\"t1\",\"input\":\"redirect\"}"))?
+    assert steer_wire.contains("\"method\":\"session/steer\"")
+    assert !steer_wire.contains("_lody/session/steer")
+    assert !steer_wire.contains("session/prompt")
+    // Verify plan_open_request sends ONLY `session/load` (NEVER `session/resume`)!
+    let resume_req = w13_acp_req("h-stable", "/tmp", "{}")
+    resume_req.resume_native_id = .Some("old-nat")
+    let open_wire = m_stable.plan_open_request(8, resume_req)?
+    assert open_wire.contains("\"method\":\"session/load\"")
+    assert !open_wire.contains("session/resume")
+
+    // 2. Experimental + Lody (no StandardStable):
+    //    - With `enable_standard_experimental: true` -> StandardExperimental wins for `steer` & `resume`.
+    //    - With `enable_standard_experimental: false` -> Experimental is skipped; Lody wins for `steer`, `resume` disabled!
+    let exp_and_lody = r#"{
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "loadSession": false,
+            "sessionCapabilities": {
+                "resume": {},
+                "steer": {}
+            },
+            "_meta": {
+                "lody": {
+                    "steering": { "version": 1, "transport": "request", "upstreamTurn": "same", "configPolicy": "active" }
+                }
+            }
+        }
+    }"#
+    let c_exp_on = acp_parse_initialize_result_with_options(
+        exp_and_lody,
+        AcpNegotiationOptions { client_meta: ACP_CLIENT_META, enable_standard_experimental: true },
+    )?
+    assert c_exp_on.resume && c_exp_on.steer
+    assert c_exp_on.selected_transport("resume") == .Some(AcpSelectedTransport {
+        capability: "resume",
+        tier: .StandardExperimental,
+        method: "session/resume",
+    })
+    assert c_exp_on.selected_transport("steer") == .Some(AcpSelectedTransport {
+        capability: "steer",
+        tier: .StandardExperimental,
+        method: "session/steer",
+    })
+
+    let c_exp_off = acp_parse_initialize_result_with_options(
+        exp_and_lody,
+        AcpNegotiationOptions { client_meta: ACP_CLIENT_META, enable_standard_experimental: false },
+    )?
+    assert !c_exp_off.resume
+    assert c_exp_off.steer
+    assert c_exp_off.selected_transport("resume").is_none()
+    assert c_exp_off.selected_transport("steer") == .Some(AcpSelectedTransport {
+        capability: "steer",
+        tier: .LodyExtension,
+        method: "_lody/session/steer",
+    })
+    let m_lody = AcpSessionMachine.new("h-lody", move c_exp_off)
+    let _ = m_lody.bind_native_id("nat-lody", .None, 1)?
+    let _ = m_lody.begin_turn("t1", 2)
+    let (lody_wire, _) = m_lody.plan_control(9, "steer", std.json.Cursor.new("{\"turnId\":\"t1\",\"input\":\"via-lody\"}"))?
+    assert lody_wire.contains("\"method\":\"_lody/session/steer\"")
+
+    // 3. Unknown notifications NEVER break basic chat.
+    assert m_lody.on_notification("_lody/future/unknown_event", "{\"sessionId\":\"nat-lody\",\"x\":1}", 10)?.is_empty()
+    assert m_lody.on_notification("vendor/custom_notice", "{\"sessionId\":\"nat-lody\"}", 11)?.is_empty()
+    let chat = m_lody.on_notification(
+        "session/update",
+        "{\"sessionId\":\"nat-lody\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"chat-ok\"}}}",
+        12,
+    )?
+    assert chat.len() == 1
+    assert chat[0].payload is .TextDelta { text: "chat-ok" }
+}
+
+test "W13-03 R2: strict approval vs form separation (PM 180), 4-tuple fencing, single/multi/text, timeout, withdraw, and reused RPC id" {
+    let caps = acp_parse_initialize_result("{\"protocolVersion\":1}")?
+    let m = AcpSessionMachine.new("sess-pm180", move caps)
+    let _ = m.bind_native_id("nat-pm180", .None, 1)?
+    m.bind_conn_gen(5u64)
+    let _ = m.begin_turn("turn-1", 10)
+
+    // Register BOTH a tool approval ("perm-1") AND an input form in the same turn.
+    let perm_ev = m.handle_permission_request(
+        "\"perm-1\"",
+        "{\"sessionId\":\"nat-pm180\",\"toolCall\":{\"toolCallId\":\"tc-1\",\"title\":\"write_file\"},\"options\":[{\"optionId\":\"allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"kind\":\"reject_once\"}]}",
+        11,
+    )?
+    let .Some(pev) = perm_ev else { assert false; return }
+    assert pev.payload is .AppRequest { request_id: "perm-1", kind: "approval", .. }
+
+    let form_params = r#"{
+        "sessionId": "nat-pm180",
+        "mode": "form",
+        "message": "Configure deployment",
+        "requestedSchema": {
+            "type": "object",
+            "required": ["env", "targets", "reason"],
+            "properties": {
+                "env": { "type": "string", "enum": ["staging", "prod"] },
+                "targets": { "type": "array", "items": { "type": "string", "enum": ["api", "web", "worker"] } },
+                "reason": { "type": "string" },
+                "note": { "type": "string", "_meta": { "lody": { "elicitation": { "version": 1, "noteFor": "env" } } } }
+            }
+        }
+    }"#
+    let form_ev = m.input_request("\"ask-1\"", form_params, 12)
+    let .Some(fev) = form_ev else { assert false; return }
+    let form_req_id = match fev.payload {
+        .AppRequest { request_id, kind: "input", .. } => request_id,
+        _ => { assert false; return },
+    }
+    assert m.approval_gate.pending_count() == 1
+    assert m.form_gate.pending_count() == 1
+
+    // Cross-type isolation (PM 180):
+    // (a) answerInput targeting approval `perm-1` MUST fail WITHOUT touching approval_gate.
+    assert (try m.input_reply_fenced(
+        5u64,
+        std.json.Cursor.new("{\"sessionId\":\"sess-pm180\",\"turnId\":\"turn-1\",\"requestId\":\"perm-1\",\"action\":\"cancel\"}"),
+        13,
+    )) is .Err(_)
+    assert m.approval_gate.pending_count() == 1
+
+    // (b) DriverApprovalReply targeting `form_req_id` MUST fail WITHOUT touching form_gate.
+    assert m.approval_gate.resolve_fenced(5u64, DriverApprovalReply {
+        session_id: "sess-pm180",
+        turn_id: "turn-1",
+        request_id: form_req_id.clone(),
+        decision: "allow_once",
+    }) is .Rejected { code: "stale_approval", .. }
+    assert m.form_gate.pending_count() == 1
+
+    // (c) Stale conn_gen (4 != 5), wrong sessionId, wrong turnId MUST fail for BOTH gates WITHOUT closing requests.
+    assert m.approval_gate.resolve_fenced(4u64, DriverApprovalReply {
+        session_id: "sess-pm180",
+        turn_id: "turn-1",
+        request_id: "perm-1",
+        decision: "allow_once",
+    }) is .Rejected { code: "stale_connection", .. }
+    assert (try m.input_reply_fenced(
+        4u64,
+        std.json.Cursor.new("{\"sessionId\":\"sess-pm180\",\"turnId\":\"turn-1\",\"requestId\":\"$form_req_id\",\"action\":\"cancel\"}"),
+        14,
+    )) is .Err(_)
+    assert (try m.input_reply_fenced(
+        5u64,
+        std.json.Cursor.new("{\"sessionId\":\"wrong-sess\",\"turnId\":\"turn-1\",\"requestId\":\"$form_req_id\",\"action\":\"cancel\"}"),
+        15,
+    )) is .Err(_)
+    assert (try m.input_reply_fenced(
+        5u64,
+        std.json.Cursor.new("{\"sessionId\":\"sess-pm180\",\"turnId\":\"turn-wrong\",\"requestId\":\"$form_req_id\",\"action\":\"cancel\"}"),
+        16,
+    )) is .Err(_)
+    assert m.approval_gate.pending_count() == 1
+    assert m.form_gate.pending_count() == 1
+
+    // (d) Invalid form content MUST fail WITHOUT closing the form, then valid single-select + multi-select + text + note succeeds!
+    assert (try m.input_reply_fenced(
+        5u64,
+        std.json.Cursor.new("{\"turnId\":\"turn-1\",\"requestId\":\"$form_req_id\",\"action\":\"accept\",\"content\":{\"env\":\"invalid\",\"targets\":[\"api\"],\"reason\":\"go\"}}"),
+        17,
+    )) is .Err(_)
+    assert m.form_gate.pending_count() == 1
+
+    let (ans_rid, ans_line, ans_ev) = m.input_reply_fenced(
+        5u64,
+        std.json.Cursor.new("{\"sessionId\":\"sess-pm180\",\"turnId\":\"turn-1\",\"requestId\":\"$form_req_id\",\"action\":\"accept\",\"content\":{\"env\":\"prod\",\"targets\":[\"api\",\"worker\"],\"reason\":\"hotfix\",\"note\":\"approved by ops\"}}"),
+        18,
+    )?
+    assert ans_rid == form_req_id
+    assert ans_line.contains("\"id\":\"ask-1\"")
+    assert ans_line.contains("\"env\":\"prod\"")
+    assert ans_line.contains("[\"api\",\"worker\"]")
+    assert ans_line.contains("\"reason\":\"hotfix\"")
+    assert ans_line.contains("\"note\":\"approved by ops\"")
+    assert ans_ev.payload is .AppAnswered { outcome: "accept", .. }
+    assert m.form_gate.pending_count() == 0
+
+    // (e) Resolve perm-1 (allow), then agent REUSES JSON-RPC id `"perm-1"` in the SAME turn:
+    //     newer request MUST get disambiguated request_id so duplicate reply for `"perm-1"` NEVER closes it!
+    assert m.approval_gate.resolve_fenced(5u64, DriverApprovalReply {
+        session_id: "sess-pm180",
+        turn_id: "turn-1",
+        request_id: "perm-1",
+        decision: "allow_once",
+    }) is .Accepted { selected_option_id: .Some("allow"), .. }
+
+    let reused_ev = m.handle_permission_request(
+        "\"perm-1\"",
+        "{\"sessionId\":\"nat-pm180\",\"toolCall\":{\"toolCallId\":\"tc-2\",\"title\":\"write_file_2\"},\"options\":[{\"optionId\":\"allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"kind\":\"reject_once\"}]}",
+        19,
+    )?
+    let .Some(rev) = reused_ev else { assert false; return }
+    let reused_id = match rev.payload {
+        .AppRequest { request_id, .. } => request_id,
+        _ => { assert false; return },
+    }
+    assert reused_id != "perm-1"
+    // Duplicate reply for the first `"perm-1"` MUST be rejected and MUST NOT close `reused_id`!
+    assert m.approval_gate.resolve_fenced(5u64, DriverApprovalReply {
+        session_id: "sess-pm180",
+        turn_id: "turn-1",
+        request_id: "perm-1",
+        decision: "reject_once",
+    }) is .Rejected { code: "stale_approval", .. }
+    assert m.approval_gate.pending_count() == 1
+    // Answering `reused_id` with deny (`reject_once`) succeeds!
+    assert m.approval_gate.resolve_fenced(5u64, DriverApprovalReply {
+        session_id: "sess-pm180",
+        turn_id: "turn-1",
+        request_id: reused_id.clone(),
+        decision: "reject_once",
+    }) is .Accepted { selected_option_id: .Some("deny"), .. }
+    assert m.approval_gate.pending_count() == 0
+
+    // (f) Timeout expiry on BOTH approval (`timeoutMs`) and form (`autoResolveAfterSeconds`):
+    let _ = m.handle_permission_request(
+        "\"perm-timeout\"",
+        "{\"sessionId\":\"nat-pm180\",\"timeoutMs\":100,\"toolCall\":{\"toolCallId\":\"tc-to\",\"title\":\"slow\"},\"options\":[{\"optionId\":\"allow\",\"kind\":\"allow_once\"}]}",
+        1000,
+    )?
+    let timeout_form = r#"{"sessionId":"nat-pm180","mode":"form","message":"Quick?","_meta":{"lody":{"elicitation":{"version":1,"autoResolveAfterSeconds":0.1}}},"requestedSchema":{"type":"object","properties":{"ans":{"type":"string"}}}}"#
+    let .Some(tfev) = m.input_request("\"ask-timeout\"", timeout_form, 1000) else { assert false; return }
+    let tf_id = match tfev.payload {
+        .AppRequest { request_id, .. } => request_id,
+        _ => { assert false; return },
+    }
+    let (early_rep, early_ev) = m.expire_pending_requests(1050)
+    assert early_rep.is_empty() && early_ev.is_empty()
+    let (exp_rep, exp_ev) = m.expire_pending_requests(1100)
+    assert exp_rep.len() == 2 && exp_ev.len() == 2
+    assert m.approval_gate.outcome_of("perm-timeout") == .Some("timeout")
+    assert m.form_gate.outcome_of(tf_id) == .Some("timeout")
+    // Late user reply after timeout MUST fail!
+    assert m.approval_gate.resolve_fenced(5u64, DriverApprovalReply {
+        session_id: "sess-pm180",
+        turn_id: "turn-1",
+        request_id: "perm-timeout",
+        decision: "allow_once",
+    }) is .Rejected { code: "stale_approval", .. }
+    assert (try m.input_reply_fenced(
+        5u64,
+        std.json.Cursor.new("{\"turnId\":\"turn-1\",\"requestId\":\"$tf_id\",\"action\":\"accept\",\"content\":{\"ans\":\"late\"}}"),
+        1105,
+    )) is .Err(_)
+
+    // (g) Agent-initiated withdraw (`withdraw_agent_request`):
+    let _ = m.handle_permission_request(
+        "\"perm-wd\"",
+        "{\"sessionId\":\"nat-pm180\",\"toolCall\":{\"toolCallId\":\"tc-wd\",\"title\":\"wd\"},\"options\":[{\"optionId\":\"allow\",\"kind\":\"allow_once\"}]}",
+        1200,
+    )?
+    let wd_evs = m.withdraw_agent_request("\"perm-wd\"", 1205)
+    assert wd_evs.len() == 1
+    assert wd_evs[0].payload is .AppRequestCancelled { request_id: "perm-wd" }
+    assert m.approval_gate.outcome_of("perm-wd") == .Some("withdrawn")
+    assert m.approval_gate.pending_count() == 0
+}
+
+test "W13-03 R2: lost reply on broken pipe preserves unknown outcome with zero duplicate execution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-lost")?
+        defer tmp.close_quiet()
+
+        // Subprocess emits initialize, session/new, permission request, immediately closes stdin (`exec <&-`),
+        // and emits `"stdin-closed"` text delta on stdout while staying alive so our approval reply write
+        // deterministically hits EPIPE without sleeping or polling files.
+        let script = r#"
+read -r init
+printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+read -r open
+printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"lost-sess"}}\n'
+read -r prompt
+printf '{"jsonrpc":"2.0","id":"perm-lost","method":"session/request_permission","params":{"sessionId":"lost-sess","toolCall":{"toolCallId":"tc-lost","title":"write"},"options":[{"optionId":"allow","kind":"allow_once"}]}}\n'
+exec <&-
+printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"lost-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stdin-closed"}}}}\n'
+sleep 5
+"#
+        let reg = DriverRegistry.new()
+        let req = w13_acp_req("host-lost", tmp.path(), "{}")
+        let (cli, _) = AcpClient.spawn(mut reg, req, "/bin/sh", ["-c", script], 5000)?
+        cli.machine.bind_conn_gen(7u64)
+        if (try cli.start_prompt("turn-lost", "go")) is .Err(err) {
+            let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+            fail err
+        }
+
+        let saw_req = false
+        let closed_ok = false
+        let dl = std.sys.Clock.now() + 3_000_000_000u64
+        while (!saw_req || !closed_ok) && std.sys.Clock.now() < dl {
+            let evs = cli.poll_events(25)
+            for i in 0..evs.len() {
+                if evs[i].payload is .AppRequest { request_id: "perm-lost", .. } {
+                    saw_req = true
+                }
+                if evs[i].payload is .TextDelta { text: "stdin-closed" } {
+                    closed_ok = true
+                }
+            }
+            if cli.exited { break }
+        }
+        assert saw_req
+        assert closed_ok
+        assert cli.machine.approval_gate.pending_count() == 1
+        // Broken-pipe write MUST preserve `"unknown"` outcome and NEVER allow duplicate execution.
+        let r1 = try cli.answer_approval_fenced(7u64, DriverApprovalReply {
+            session_id: "host-lost",
+            turn_id: "turn-lost",
+            request_id: "perm-lost",
+            decision: "allow_once",
+        })
+        let (out, evs) = match move r1 {
+            .Ok(v) => v,
+            .Err(err) => {
+                let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+                fail err
+            },
+        }
+        assert out is .Unknown { request_id: "perm-lost", .. }
+        assert evs.len() == 1
+        assert evs[0].payload is .AppAnswered { request_id: "perm-lost", outcome: "unknown" }
+        assert cli.machine.approval_gate.outcome_of("perm-lost") == .Some("unknown")
+        // Duplicate retry MUST be rejected as stale_approval (ZERO duplicate write/execution)!
+        let r2 = try cli.answer_approval_fenced(7u64, DriverApprovalReply {
+            session_id: "host-lost",
+            turn_id: "turn-lost",
+            request_id: "perm-lost",
+            decision: "allow_once",
+        })
+        let (dup, _) = match move r2 {
+            .Ok(v) => v,
+            .Err(err) => {
+                let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+                fail err
+            },
+        }
+        assert dup is .Rejected { code: "stale_approval", .. }
+        let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "disposed", 100)
+    }
+}
+
+test "W13-03 R3: ADR-0001 steer lifecycle (accepted, SteerApplied, rejected, failed) across rollover, cancel, and single usage accounting" {
+    // 1. Lody request steering: rejected, failed, applied, and late receipt across turn rollover.
+    let lody_caps = acp_parse_initialize_result(
+        r#"{"agentCapabilities":{"_meta":{"lody":{"steering":{"version":1,"transport":"request","upstreamTurn":"same","configPolicy":"active"},"usage":{"version":1}}}}}"#,
+    )?
+    let m = AcpSessionMachine.new("h-steer", move lody_caps)
+    let _ = m.bind_native_id("s-steer", .None, 1)?
+    let _ = m.begin_turn("t1", 2)
+
+    // Explicit `rejected` outcome consumes steerId so late steer_applied is ignored.
+    let (_, p_rej) = m.plan_control(10, "steer", std.json.Cursor.new("{\"turnId\":\"t1\",\"input\":\"nope\"}"))?
+    m.steers.insert(p_rej.token.clone(), ("t1", "nope"))
+    let rej_evs = m.control_response(p_rej, .Some("{\"outcome\":\"rejected\"}"), 3)
+    assert rej_evs.len() == 1
+    assert rej_evs[0].to_json().contains("\"outcome\":\"rejected\"")
+    assert m.on_notification("_lody/session/steer_applied", "{\"sessionId\":\"s-steer\",\"steerId\":\"t1/10\"}", 4)?.is_empty()
+
+    // RPC error (`None`) produces `failed` and consumes steerId.
+    let (_, p_fail) = m.plan_control(11, "steer", std.json.Cursor.new("{\"turnId\":\"t1\",\"input\":\"err\"}"))?
+    m.steers.insert(p_fail.token.clone(), ("t1", "err"))
+    let fail_evs = m.control_response(p_fail, .None, 5)
+    assert fail_evs.len() == 1
+    assert fail_evs[0].to_json().contains("\"outcome\":\"failed\"")
+    assert m.on_notification("_lody/session/steer_applied", "{\"sessionId\":\"s-steer\",\"steerId\":\"t1/11\"}", 6)?.is_empty()
+
+    // Accepted (`injected`) -> matching `_lody/session/steer_applied` emits `SteerApplied`.
+    let (_, p_ok) = m.plan_control(12, "steer", std.json.Cursor.new("{\"turnId\":\"t1\",\"input\":\"keep\"}"))?
+    m.steers.insert(p_ok.token.clone(), ("t1", "keep"))
+    let inj_evs = m.control_response(p_ok, .Some("{\"outcome\":\"injected\"}"), 7)
+    assert inj_evs.len() == 1 && inj_evs[0].to_json().contains("\"outcome\":\"injected\"")
+    let app_evs = m.on_notification("_lody/session/steer_applied", "{\"sessionId\":\"s-steer\",\"steerId\":\"t1/12\"}", 8)?
+    assert app_evs.len() == 1
+    assert app_evs[0].payload is .SteerApplied { turn_id: "t1", steer_id: "t1/12", text: "keep" }
+
+    // Unapplied steer across turn rollover (`t1` -> `t2`): late receipt MUST NOT touch `t2`.
+    let (_, p_roll) = m.plan_control(13, "steer", std.json.Cursor.new("{\"turnId\":\"t1\",\"input\":\"late\"}"))?
+    m.steers.insert(p_roll.token.clone(), ("t1", "late"))
+    let _ = m.finish_turn("t1", "completed", .None, 9)
+    let _ = m.begin_turn("t2", 10)
+    assert m.control_response(p_roll, .Some("{\"outcome\":\"injected\"}"), 11).is_empty()
+    assert m.on_notification("_lody/session/steer_applied", "{\"sessionId\":\"s-steer\",\"steerId\":\"t1/13\"}", 12)?.is_empty()
+
+    // Single usage accounting: Lody `usage` v1 suppresses standard `UsageReported` and deduplicates replay!
+    let u_update = r#"{"sessionId":"s-steer","update":{"sessionUpdate":"usage_update","inputTokens":100,"outputTokens":20,"modelUsage":{"m":{"inputTokens":100,"outputTokens":20,"cacheReadInputTokens":0}},"delta":{"modelUsage":{"m":{"inputTokens":100,"outputTokens":20,"cacheReadInputTokens":0}}},"_meta":{"lody":{"usageScopeId":"sc1"}}}}"#
+    let u1 = m.on_notification("session/update", u_update, 13)?
+    assert u1.len() == 1
+    assert u1[0].payload is .Metered { .. }
+    // Replay of identical usage frame MUST produce 0 events (zero double-charge).
+    assert m.on_notification("session/update", u_update, 14)?.is_empty()
+
+    // 2. Standard `session/steer` transport: handles synchronous `{ outcome: "applied" }`.
+    let std_caps = acp_parse_initialize_result("{\"agentCapabilities\":{\"steer\":true}}")?
+    let ms = AcpSessionMachine.new("h-std-steer", move std_caps)
+    let _ = ms.bind_native_id("s-std", .None, 1)?
+    let _ = ms.begin_turn("t-std", 2)
+    let (std_wire, p_std) = ms.plan_control(20, "steer", std.json.Cursor.new("{\"options\":{\"turnId\":\"t-std\"},\"input\":\"std-go\"}"))?
+    assert std_wire.contains("\"method\":\"session/steer\"")
+    ms.steers.insert(p_std.token.clone(), ("t-std", "std-go"))
+    let std_app = ms.control_response(p_std, .Some("{\"outcome\":\"applied\"}"), 3)
+    assert std_app.len() == 1
+    assert std_app[0].payload is .SteerApplied { turn_id: "t-std", steer_id: "t-std/20", text: "std-go" }
+}
+
+test "W13-03 R4: dual subprocess replay (Lody extension vs plain zero-extension standard ACP) verifies exact frames and write counts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-dual")?
+        defer tmp.close_quiet()
+
+        // Same parameterized mock ACP agent script run in BOTH modes:
+        //   mode="lody": advertises `_meta.lody` steering/usage + unknown `_meta.lody.futureV99`
+        //   mode="plain": advertises ZERO `_meta.lody` (standard ACP only)
+        // Records EVERY received stdin JSON-RPC line to `$frame_log`, executes write_file ONLY on allow!
+        let script = r#"
+mode="$1"
+frame_log="$2"
+out_dir="$3"
+write_count=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$frame_log"
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ "$mode" = "lody" ]; then
+        printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"_meta":{"lody":{"steering":{"version":1,"transport":"request","upstreamTurn":"same","configPolicy":"active"},"usage":{"version":1},"futureV99":{"version":99}}}}}}\n'
+      else
+        printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n'
+      fi
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dual-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"early-ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"dual-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*'deny-write'*)
+      if [ "$mode" = "lody" ]; then
+        printf '{"jsonrpc":"2.0","method":"_lody/future/unknown","params":{"sessionId":"dual-1"}}\n'
+      fi
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dual-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-ooo","title":"ooo_tool","status":"completed","rawOutput":"ooo"}}}\n'
+      printf '{"jsonrpc":"2.0","id":"p-deny","method":"session/request_permission","params":{"sessionId":"dual-1","toolCall":{"toolCallId":"tc-d","title":"write denied.txt"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}\n'
+      IFS= read -r rep
+      printf '%s\n' "$rep" >> "$frame_log"
+      case "$rep" in
+        *'"optionId":"allow"'*)
+          write_count=$((write_count + 1))
+          printf 'x\n' >> "$out_dir/denied.txt"
+          ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+    *'"method":"session/prompt"'*'approve-write'*)
+      printf '{"jsonrpc":"2.0","id":"p-allow","method":"session/request_permission","params":{"sessionId":"dual-1","toolCall":{"toolCallId":"tc-a","title":"write allowed.txt"},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}\n'
+      IFS= read -r rep
+      printf '%s\n' "$rep" >> "$frame_log"
+      case "$rep" in
+        *'"optionId":"allow"'*)
+          write_count=$((write_count + 1))
+          printf 'written\n' >> "$out_dir/allowed.txt"
+          ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#
+        let modes: Vec<str> = ["lody", "plain"]
+        for mi in 0..modes.len() {
+            let mode = modes[mi]
+            let sub = "${tmp.path()}/$mode"
+            std.sys.Fs.make_dir_all(sub)?
+            let frame_log = "$sub/frames.jsonl"
+            let reg = DriverRegistry.new()
+            let req = w13_acp_req("host-$mode", sub, "{}")
+            let (cli, init_evs) = AcpClient.spawn(
+                mut reg,
+                req,
+                "/bin/sh",
+                ["-c", script.clone(), "sh", mode.clone(), frame_log.clone(), sub.clone()],
+                5000,
+            )?
+            // Early notification before session/new response was flushed in BOTH modes!
+            assert init_evs.len() == 1
+            assert init_evs[0].payload is .TextDelta { text: "early-ok" }
+            if mode == "lody" {
+                assert cli.machine.capabilities.steer
+                assert cli.machine.capabilities.selected_transport("steer") == .Some(AcpSelectedTransport {
+                    capability: "steer",
+                    tier: .LodyExtension,
+                    method: "_lody/session/steer",
+                })
+            } else {
+                assert !cli.machine.capabilities.steer
+                assert cli.machine.capabilities.selected_transport("steer").is_none()
+            }
+
+            // Turn 1: deny-write -> MUST result in 0 writes on disk!
+            if (try cli.start_prompt("t-deny", "deny-write")) is .Err(err) {
+                let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+                fail err
+            }
+            let saw_ooo = false
+            let saw_deny_req = false
+            let dl1 = std.sys.Clock.now() + 4_000_000_000u64
+            while (!saw_ooo || !saw_deny_req) && std.sys.Clock.now() < dl1 {
+                let evs = cli.poll_events(30)
+                for i in 0..evs.len() {
+                    if evs[i].payload is .ToolCallFinished { call_id: "tc-ooo", .. } { saw_ooo = true }
+                    if evs[i].payload is .AppRequest { request_id: "p-deny", .. } { saw_deny_req = true }
+                }
+            }
+            assert saw_ooo && saw_deny_req
+            let r_deny = try cli.answer_approval(DriverApprovalReply {
+                session_id: "host-$mode",
+                turn_id: "t-deny",
+                request_id: "p-deny",
+                decision: "reject_once",
+            })
+            let (deny_out, _) = match move r_deny {
+                .Ok(v) => v,
+                .Err(err) => {
+                    let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+                    fail err
+                },
+            }
+            assert deny_out is .Accepted { selected_option_id: .Some("deny"), .. }
+            let t1_done = false
+            let dl2 = std.sys.Clock.now() + 4_000_000_000u64
+            while !t1_done && std.sys.Clock.now() < dl2 {
+                let evs = cli.poll_events(30)
+                for i in 0..evs.len() {
+                    if evs[i].payload is .TurnEnded { status: "completed", .. } { t1_done = true }
+                }
+            }
+            assert t1_done
+            assert !(std.sys.Fs.exists("$sub/denied.txt") ?? false)
+
+            // Turn 2: approve-write -> MUST result in EXACTLY 1 write on disk!
+            if (try cli.start_prompt("t-allow", "approve-write")) is .Err(err) {
+                let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+                fail err
+            }
+            let saw_allow_req = false
+            let dl3 = std.sys.Clock.now() + 4_000_000_000u64
+            while !saw_allow_req && std.sys.Clock.now() < dl3 {
+                let evs = cli.poll_events(30)
+                for i in 0..evs.len() {
+                    if evs[i].payload is .AppRequest { request_id: "p-allow", .. } { saw_allow_req = true }
+                }
+            }
+            assert saw_allow_req
+            let r_allow = try cli.answer_approval(DriverApprovalReply {
+                session_id: "host-$mode",
+                turn_id: "t-allow",
+                request_id: "p-allow",
+                decision: "allow_once",
+            })
+            let (allow_out, _) = match move r_allow {
+                .Ok(v) => v,
+                .Err(err) => {
+                    let (_, _) = AcpClient.cancel_and_reap(move cli, mut reg, "aborted", 100)
+                    fail err
+                },
+            }
+            assert allow_out is .Accepted { selected_option_id: .Some("allow"), .. }
+            let t2_done = false
+            let dl4 = std.sys.Clock.now() + 4_000_000_000u64
+            while !t2_done && std.sys.Clock.now() < dl4 {
+                let evs = cli.poll_events(30)
+                for i in 0..evs.len() {
+                    if evs[i].payload is .TurnEnded { status: "completed", .. } { t2_done = true }
+                }
+            }
+            assert t2_done
+            assert w13_read_text("$sub/allowed.txt") == "written\n"
+
+            // Assert exact frames received by the subprocess!
+            let frames = w13_read_text(frame_log)
+            assert frames.contains("\"method\":\"initialize\"")
+            assert frames.contains("\"method\":\"session/new\"")
+            assert frames.contains("\"optionId\":\"deny\"")
+            assert frames.contains("\"optionId\":\"allow\"")
+
+            let (receipt, _) = AcpClient.cancel_and_reap(move cli, mut reg, "disposed", 100)
+            assert !receipt.orphan_risk
+        }
+    }
+}

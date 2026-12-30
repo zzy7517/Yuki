@@ -355,7 +355,18 @@ pub fn AcpOpening.poll(
                                         .Some(r) => r,
                                         .None => fail ServerError.Framing { detail: "ACP initialize missing result" },
                                     }
-                                    let parsed_caps = acp_parse_initialize_result(raw)?
+                                    let exp_enabled = acp_json_bool_or(
+                                        std.json.Cursor.new(opening.req.open_options),
+                                        "enableStandardExperimental",
+                                        true,
+                                    )
+                                    let parsed_caps = acp_parse_initialize_result_with_options(
+                                        raw,
+                                        AcpNegotiationOptions {
+                                            client_meta: ACP_CLIENT_META,
+                                            enable_standard_experimental: exp_enabled,
+                                        },
+                                    )?
                                     let parsed_cmds = acp_parse_available_commands_json(raw)
                                     let machine = AcpSessionMachine.new(opening.req.host_id.clone(), move parsed_caps)
                                     machine.early_notifications = std.mem.take(mut opening.early_raw)
@@ -674,16 +685,25 @@ priv fn AcpClient.expire_controls(mut client: AcpClient, now: u64) {
     }
 }
 
-pub fn AcpClient.control(
-    mut client: AcpClient, op: str, args: std.json.Cursor,
+pub fn AcpClient.control_fenced(
+    mut client: AcpClient, conn_gen: u64, op: str, args: std.json.Cursor,
 ) -> (str,Vec<DriverEvent>) needs { std.sys.Clock } fails { ServerError } {
     if client.exited {
         fail ServerError.Process { detail: "ACP client closed" }
     }
     let id = client.next_rpc_id
     if op == "answerInput" {
-        let (reply,event) = client.machine.input_reply(args,acp_now_ms())?
-        acp_write_line(mut client.child,reply)?
+        let now = acp_now_ms()
+        let (req_id, reply, event) = client.machine.input_reply_fenced(conn_gen, args, now)?
+        if (try acp_write_line(mut client.child, reply)) is .Err(err) {
+            client.machine.form_gate.mark_unknown_outcome(req_id)
+            let rid_j = std.json.encode<str>(req_id)
+            let rsn_j = std.json.encode<str>(err.format())
+            return (
+                "{\"kind\":\"unknown\",\"requestId\":$rid_j,\"outcome\":\"unknown\",\"reason\":$rsn_j}",
+                [client.machine.emit(.AppAnswered { request_id: req_id, outcome: "unknown" }, now)],
+            )
+        }
         return ("{\"kind\":\"answered\"}",[event])
     }
     let now = acp_now_ms()
@@ -705,19 +725,36 @@ pub fn AcpClient.control(
     ("{\"kind\":\"accepted\",\"requestId\":$token}",[])
 }
 
-/// Answers a pending permission request scoped strictly to `(sessionId, turnId, requestId)`.
-pub fn AcpClient.answer_approval(
+pub fn AcpClient.control(
+    mut client: AcpClient, op: str, args: std.json.Cursor,
+) -> (str,Vec<DriverEvent>) needs { std.sys.Clock } fails { ServerError } {
+    client.control_fenced(client.machine.form_gate.conn_gen, op, args)?
+}
+
+/// Answers a pending permission request scoped strictly to `(conn_gen, sessionId, turnId, requestId)`.
+/// Preserves `"unknown"` outcome on write failure so a lost reply NEVER causes duplicate execution.
+pub fn AcpClient.answer_approval_fenced(
     mut client: AcpClient,
+    conn_gen: u64,
     reply: DriverApprovalReply,
 ) -> (DriverApprovalOutcome, Vec<DriverEvent>) needs { std.sys.Clock } fails { ServerError } {
     let events: Vec<DriverEvent> = Vec.new()
-    if client.machine.forms.contains(reply.request_id) {
+    if client.machine.form_gate.contains_pending(reply.request_id) || client.machine.forms.contains(reply.request_id) {
         fail ServerError.InvalidArg { detail: "input requires a form reply" }
     }
-    let outcome = client.machine.approval_gate.resolve(reply)
+    let outcome = if conn_gen == client.machine.approval_gate.conn_gen {
+        client.machine.approval_gate.resolve(reply)
+    } else {
+        client.machine.approval_gate.resolve_fenced(conn_gen, reply)
+    }
     if outcome is .Accepted { request_id: rid, rpc_id_raw, cancelled, selected_option_id } {
         let reply_line = acp_encode_permission_reply(rpc_id_raw, cancelled, selected_option_id)
-        acp_write_line(mut client.child, reply_line)?
+        let now = acp_now_ms()
+        if (try acp_write_line(mut client.child, reply_line)) is .Err(err) {
+            client.machine.approval_gate.mark_unknown_outcome(rid)
+            events.push(client.machine.emit(.AppAnswered { request_id: rid.clone(), outcome: "unknown" }, now))
+            return (.Unknown { request_id: rid.clone(), reason: err.format() }, events)
+        }
         let label = if cancelled {
             "cancelled"
         } else {
@@ -726,13 +763,21 @@ pub fn AcpClient.answer_approval(
                 .None => "cancelled",
             }
         }
-        events.push(client.machine.emit(.AppAnswered { request_id: rid.clone(), outcome: label.clone() }, acp_now_ms()))
+        events.push(client.machine.emit(.AppAnswered { request_id: rid.clone(), outcome: label.clone() }, now))
     }
     (outcome, events)
 }
 
+/// Answers a pending permission request scoped strictly to `(sessionId, turnId, requestId)`.
+pub fn AcpClient.answer_approval(
+    mut client: AcpClient,
+    reply: DriverApprovalReply,
+) -> (DriverApprovalOutcome, Vec<DriverEvent>) needs { std.sys.Clock } fails { ServerError } {
+    client.answer_approval_fenced(client.machine.approval_gate.conn_gen, reply)?
+}
+
 /// Sends a graceful ACP `session/cancel` notification without killing the process group,
-/// immediately invalidating any pending approvals for the turn.
+/// immediately invalidating any pending approvals and forms for the turn.
 pub fn AcpClient.send_graceful_cancel(
     mut client: AcpClient,
 ) -> (u64, Vec<DriverEvent>) needs { std.sys.Clock } {
@@ -740,10 +785,14 @@ pub fn AcpClient.send_graceful_cancel(
     client.invalidate_controls(false)
     client.machine.forms = Map.new()
     let cancelled_reqs = client.machine.approval_gate.end_turn()
-    let cleared = cancelled_reqs.len()
+    let cancelled_forms = client.machine.form_gate.end_turn()
+    let cleared = cancelled_reqs.len() + cancelled_forms.len()
     let now = acp_now_ms()
     for i in 0..cancelled_reqs.len() {
         events.push(client.machine.emit(.AppRequestCancelled { request_id: cancelled_reqs[i].clone() }, now))
+    }
+    for i in 0..cancelled_forms.len() {
+        events.push(client.machine.emit(.AppRequestCancelled { request_id: cancelled_forms[i].clone() }, now))
     }
     if !client.exited && !client.machine.native_id.is_empty() {
         let _ = acp_try_send_cancel(mut client.child, client.machine.native_id)
@@ -775,7 +824,15 @@ pub fn AcpClient.poll_events(
 
     acp_drain_stderr(mut client.child, mut client.stderr_buf)
 
-    client.expire_controls(acp_now_ms())
+    let poll_now = acp_now_ms()
+    client.expire_controls(poll_now)
+    let (exp_replies, exp_events) = client.machine.expire_pending_requests(poll_now)
+    for ei in 0..exp_replies.len() {
+        let _ = acp_try_write_line(mut client.child, exp_replies[ei])
+    }
+    for ev in move exp_events {
+        events.push(move ev)
+    }
     loop {
         let decoded = try {
             decode_line_frame(client.stdout_buf, ACP_MAX_LINE_BYTES)?
@@ -800,7 +857,22 @@ pub fn AcpClient.poll_events(
         }
         match parsed {
             .Notification { method, params_raw } => {
-                if method == "session/update" || method.starts_with("_lody/") {
+                if method == "$/cancelRequest" || method == "notifications/cancelled" || method == "_lody/elicitation/cancel" {
+                    let c = std.json.Cursor.new(params_raw)
+                    let cancel_id = match acp_json_opt_field(c, "id") {
+                        .Some(ic) => ext_raw(ic),
+                        .None => match acp_json_opt_field(c, "requestId") {
+                            .Some(rc) => ext_raw(rc),
+                            .None => "",
+                        },
+                    }
+                    if !cancel_id.is_empty() {
+                        let withdrawn = client.machine.withdraw_agent_request(cancel_id, now)
+                        for ev in move withdrawn {
+                            events.push(move ev)
+                        }
+                    }
+                } else if method == "session/update" || method == "session/steer_applied" || method.starts_with("_lody/") {
                     let projected = try {
                         client.machine.on_notification(method,params_raw,now)?
                     } catch {
@@ -962,9 +1034,14 @@ pub fn AcpClient.cancel_and_reap(
     let events: Vec<DriverEvent> = Vec.new()
     let now = acp_now_ms()
     let cancelled_reqs = machine.approval_gate.end_turn()
-    let cleared = cancelled_reqs.len()
+    let cancelled_forms = machine.form_gate.end_turn()
+    machine.forms = Map.new()
+    let cleared = cancelled_reqs.len() + cancelled_forms.len()
     for i in 0..cancelled_reqs.len() {
         events.push(machine.emit(.AppRequestCancelled { request_id: cancelled_reqs[i].clone() }, now))
+    }
+    for i in 0..cancelled_forms.len() {
+        events.push(machine.emit(.AppRequestCancelled { request_id: cancelled_forms[i].clone() }, now))
     }
 
     machine.disconnect_runs(now,mut events)
@@ -1492,6 +1569,11 @@ pub fn acp_run_cli(
                                                 }
                                                 acp_cli_reply_ok(id_raw, "{\"kind\":\"answered\",\"requestId\":$rid_j,\"outcome\":$opt_j}")
                                             },
+                                            .Unknown { request_id: rid, reason } => {
+                                                let rid_j = std.json.encode<str>(rid)
+                                                let rsn_j = std.json.encode<str>(reason)
+                                                acp_cli_reply_ok(id_raw, "{\"kind\":\"unknown\",\"requestId\":$rid_j,\"outcome\":\"unknown\",\"reason\":$rsn_j}")
+                                            },
                                             .Rejected { code, reason } => {
                                                 let rid_j = std.json.encode<str>(request_id)
                                                 let code_j = std.json.encode<str>(code)
@@ -1581,7 +1663,7 @@ pub fn acp_run_cli(
             } else if method == "driver.status" {
                 let (active_count, pending): (u64, u64) = match move active_client {
                     .Some(cli) => {
-                        let p = cli.machine.approval_gate.pending_count()
+                        let p = cli.machine.approval_gate.pending_count() + cli.machine.form_gate.pending_count()
                         active_client = .Some(move cli)
                         (1u64, p)
                     },
