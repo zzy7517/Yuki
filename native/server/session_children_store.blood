@@ -1,0 +1,1341 @@
+namespace yuki_server
+
+// ============================================================================
+// SQLite Persistence, 250ms Coalesced Flushing & Boot Settlement for Native Children
+// Mirrors `apps/host/src/sessions/native-child-store.ts` & `session-native-children.ts`.
+// ============================================================================
+
+/// Coalesce window in milliseconds for live native child SQLite persistence (`250ms`).
+pub const NATIVE_CHILD_FLUSH_COALESCE_MS: i64 = 250i64
+
+/// Tracks dirty sessions whose `session_native_child` snapshots need coalesced SQLite writes.
+pub struct NativeChildFlushTracker {
+    priv dirty_since_ms: Map<str, i64>
+}
+
+pub fn NativeChildFlushTracker.new() -> NativeChildFlushTracker {
+    NativeChildFlushTracker { dirty_since_ms: Map.new() }
+}
+
+pub fn NativeChildFlushTracker.mark_dirty(mut t: NativeChildFlushTracker, session_id: str, now_ms: i64) {
+    if t.dirty_since_ms.lookup(session_id).is_none() {
+        t.dirty_since_ms.insert(session_id.clone(), now_ms)
+    }
+}
+
+pub fn NativeChildFlushTracker.clear(mut t: NativeChildFlushTracker, session_id: str) {
+    let _ = t.dirty_since_ms.remove(session_id)
+}
+
+pub fn NativeChildFlushTracker.take_due(mut t: NativeChildFlushTracker, now_ms: i64) -> Vec<str> {
+    let due: Vec<str> = []
+    let keys = t.dirty_since_ms.keys_view()
+    for i in 0..keys.len() {
+        let sid = keys[i]
+        if t.dirty_since_ms.lookup(sid) is .Some(since) && now_ms - since >= NATIVE_CHILD_FLUSH_COALESCE_MS {
+            due.push(sid.clone())
+        }
+    }
+    for i in 0..due.len() {
+        let _ = t.dirty_since_ms.remove(due[i])
+    }
+    due
+}
+
+/// Persists all tracked native children for `session_id` into `session_native_child`,
+/// bounding retained rows to `max_children` (default `SESSION_MAX_NATIVE_CHILDREN = 24`).
+pub fn session_native_child_save_all(
+    db: SqliteDb,
+    session_id: str,
+    children: SessionChildren,
+    max_children: u64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let rows = children.export_persist_rows()
+    if rows.is_empty() {
+        return 0u64
+    }
+    let cap = if max_children == 0u64 { SESSION_MAX_NATIVE_CHILDREN } else { max_children }
+    db.with_transaction() {
+        for r in rows {
+            let safe_steps = session_max_fitting_length(r.steps_json, SESSION_MAX_CHILD_BYTES)
+            let final_steps = if safe_steps == r.steps_json { r.steps_json } else { "[]" }
+            let ins = db.prepare(
+                "INSERT INTO session_native_child (
+                   session_id, child_key, parent_key, depth, name, status, background,
+                   model, runtime, capability, no_terminal_event, summary, output,
+                   rounds, step_count, seq, source_seq, truncated, truncation_reasons,
+                   steps_json, address, call_address, started_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, '', NULL, ?21, ?22)
+                 ON CONFLICT(session_id, child_key) DO UPDATE SET
+                   parent_key = excluded.parent_key,
+                   depth = excluded.depth,
+                   name = excluded.name,
+                   status = excluded.status,
+                   background = excluded.background,
+                   model = excluded.model,
+                   runtime = excluded.runtime,
+                   capability = excluded.capability,
+                   no_terminal_event = excluded.no_terminal_event,
+                   summary = excluded.summary,
+                   output = excluded.output,
+                   rounds = excluded.rounds,
+                   step_count = excluded.step_count,
+                   seq = excluded.seq,
+                   source_seq = excluded.source_seq,
+                   truncated = excluded.truncated,
+                   truncation_reasons = excluded.truncation_reasons,
+                   steps_json = excluded.steps_json,
+                   started_at = excluded.started_at,
+                   updated_at = excluded.updated_at;",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, session_id)?
+            ins.bind_text(2, r.child_key)?
+            ins.bind_opt_text(3, r.parent_key)?
+            ins.bind_i64(4, r.depth.to_i64())?
+            ins.bind_text(5, r.name)?
+            ins.bind_text(6, r.status)?
+            ins.bind_bool(7, r.background)?
+            ins.bind_opt_text(8, r.model)?
+            ins.bind_text(9, r.runtime)?
+            ins.bind_text(10, r.capability)?
+            ins.bind_bool(11, r.no_terminal_event)?
+            ins.bind_opt_text(12, r.summary)?
+            ins.bind_opt_text(13, r.output)?
+            ins.bind_i64(14, r.rounds.to_i64())?
+            ins.bind_i64(15, r.step_count.to_i64())?
+            ins.bind_i64(16, r.seq.to_i64())?
+            ins.bind_i64(17, r.source_seq)?
+            ins.bind_bool(18, r.truncated)?
+            ins.bind_text(19, r.truncation_reasons_json)?
+            ins.bind_text(20, final_steps)?
+            ins.bind_i64(21, r.started_at_ms)?
+            ins.bind_i64(22, r.updated_at_ms)?
+            let _ = ins.step()?
+        }
+        let excess: Vec<str> = []
+        {
+            let sel = db.prepare(
+                "SELECT child_key FROM session_native_child
+                 WHERE session_id = ?1
+                 ORDER BY updated_at DESC, rowid DESC
+                 LIMIT -1 OFFSET ?2;",
+            )?
+            defer sel.finalize_quiet()
+            sel.bind_text(1, session_id)?
+            sel.bind_i64(2, cap.to_i64())?
+            while sel.step()? is .Row {
+                excess.push(sel.column_text(0)?)
+            }
+        }
+        for ck in excess {
+            let del = db.prepare("DELETE FROM session_native_child WHERE session_id = ?1 AND child_key = ?2;")?
+            defer del.finalize_quiet()
+            del.bind_text(1, session_id)?
+            del.bind_text(2, ck)?
+            let _ = del.step()?
+        }
+        rows.len()
+    }?
+}
+
+priv fn parse_child_reasons_json(raw: str) -> Vec<SessionChildTruncationReason> {
+    let out: Vec<SessionChildTruncationReason> = []
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt: Option<std.json.Cursor> = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return out }
+    if acp_json_kind_or_null(doc) != .Array { return out }
+    let iter = doc
+    loop {
+        let .Some(el) = acp_json_next_elem(mut iter) else { break }
+        let s_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+        let s = s_opt ?? ""
+        if s == "step_limit" {
+            out.push(.StepLimit)
+        } else if s == "size_limit" {
+            out.push(.SizeLimit)
+        } else if s == "prefix_evicted" {
+            out.push(.PrefixEvicted)
+        } else if s == "session_gap" {
+            out.push(.SessionGap)
+        }
+    }
+    out
+}
+
+priv fn parse_child_steps_json(raw: str) -> Vec<SessionChildStep> {
+    let out: Vec<SessionChildStep> = []
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt: Option<std.json.Cursor> = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return out }
+    if acp_json_kind_or_null(doc) != .Array { return out }
+    let iter = doc
+    loop {
+        let .Some(el) = acp_json_next_elem(mut iter) else { break }
+        let seq = acp_json_opt_u64(el, "seq") ?? 0u64
+        let round_i = acp_json_opt_i64(el, "round") ?? 1i64
+        let round = if round_i > 0 { round_i.to_u32() } else { 1u32 }
+        let at_ms = acp_json_opt_i64(el, "at") ?? 0i64
+        let kind_s = acp_json_opt_str(el, "kind") ?? ""
+        if kind_s == "status" {
+            let st_s = acp_json_opt_str(el, "status") ?? "running"
+            let st: SessionChildStatus = if st_s == "completed" {
+                .Completed
+            } else if st_s == "failed" {
+                .Failed
+            } else if st_s == "stopped" {
+                .Stopped
+            } else {
+                .Running
+            }
+            out.push(SessionChildStep {
+                seq, round, at_ms,
+                kind: .Status {
+                    status: st,
+                    summary: acp_json_opt_str(el, "summary"),
+                    model: acp_json_opt_str(el, "model"),
+                },
+            })
+        } else if kind_s == "text" {
+            out.push(SessionChildStep {
+                seq, round, at_ms,
+                kind: .Text {
+                    text: acp_json_opt_str(el, "text") ?? "",
+                    truncated: acp_json_bool_or(el, "truncated", false),
+                },
+            })
+        } else if kind_s == "tool" {
+            let st_s = acp_json_opt_str(el, "status") ?? "completed"
+            let st: SessionChildStatus = if st_s == "running" {
+                .Running
+            } else if st_s == "failed" {
+                .Failed
+            } else {
+                .Completed
+            }
+            out.push(SessionChildStep {
+                seq, round, at_ms,
+                kind: .Tool {
+                    call_id: acp_json_opt_str(el, "callId") ?? "",
+                    name: acp_json_opt_str(el, "name") ?? "",
+                    input: acp_json_opt_str(el, "input"),
+                    status: st,
+                    output: acp_json_opt_str(el, "output"),
+                    output_truncated: acp_json_bool_or(el, "outputTruncated", false),
+                    exit_code: acp_json_opt_i64(el, "exitCode"),
+                },
+            })
+        }
+    }
+    out
+}
+
+/// Loads persisted `session_native_child` rows for `session_id` and hydrates `children`.
+pub fn session_native_child_hydrate(
+    db: SqliteDb,
+    session_id: str,
+    mut children: SessionChildren,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT child_key, parent_key, depth, name, status, background, model, runtime,
+                capability, no_terminal_event, summary, output, rounds, step_count,
+                seq, source_seq, truncated, truncation_reasons, steps_json, started_at, updated_at
+         FROM session_native_child
+         WHERE session_id = ?1
+         ORDER BY started_at ASC, rowid ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    let count: u64 = 0u64
+    while stmt.step()? is .Row {
+        let reasons_json = stmt.column_text(17)?
+        let steps_json = stmt.column_text(18)?
+        let depth_i = stmt.column_i64(2)
+        let rounds_i = stmt.column_i64(12)
+        let row = SessionNativeChildPersistRow {
+            child_key: stmt.column_text(0)?,
+            parent_key: stmt.column_text_opt(1)?,
+            depth: if depth_i > 0 { depth_i.to_u32() } else { 0u32 },
+            name: stmt.column_text(3)?,
+            status: stmt.column_text(4)?,
+            background: stmt.column_bool(5),
+            model: stmt.column_text_opt(6)?,
+            runtime: stmt.column_text_opt(7)? ?? "",
+            capability: stmt.column_text(8)?,
+            no_terminal_event: stmt.column_bool(9),
+            summary: stmt.column_text_opt(10)?,
+            output: stmt.column_text_opt(11)?,
+            rounds: if rounds_i > 0 { rounds_i.to_u32() } else { 1u32 },
+            step_count: host_db_i64_to_u64(stmt.column_i64(13)),
+            seq: host_db_i64_to_u64(stmt.column_i64(14)),
+            source_seq: stmt.column_i64(15),
+            truncated: stmt.column_bool(16),
+            truncation_reasons_json: reasons_json.clone(),
+            steps_json: steps_json.clone(),
+            started_at_ms: stmt.column_i64(19),
+            updated_at_ms: stmt.column_i64(20),
+        }
+        let steps = parse_child_steps_json(steps_json)
+        let reasons = parse_child_reasons_json(reasons_json)
+        children.hydrate_row(row, move steps, move reasons)
+        count += 1u64
+    }
+    count
+}
+
+/// Settles persisted non-terminal native children for `session_id` in SQLite (`settlePersistedNativeChildren`).
+pub fn session_native_child_settle_persisted(
+    db: SqliteDb,
+    session_id: str,
+    status: SessionChildStatus,
+    only_no_terminal: bool,
+    at_ms: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let tracker = SessionChildren.new("", false)
+    let loaded = session_native_child_hydrate(db, session_id, mut tracker)?
+    if loaded == 0u64 {
+        return 0u64
+    }
+    let settled = tracker.settle_active(status, only_no_terminal, at_ms)
+    if settled > 0u64 {
+        let cap = if loaded > SESSION_MAX_NATIVE_CHILDREN { loaded } else { SESSION_MAX_NATIVE_CHILDREN }
+        let _ = session_native_child_save_all(db, session_id, tracker, cap)?
+    }
+    settled
+}
+
+/// Boot recovery (`session-native-children.ts` `recoverNativeChildren`): settles orphaned running
+/// native children for sessions that are NOT currently attached live.
+pub fn session_native_child_recover_on_boot(
+    db: SqliteDb,
+    live_session_ids: Set<str>,
+    at_ms: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let sids: Vec<str> = []
+    {
+        let sel = db.prepare(
+            "SELECT DISTINCT session_id FROM session_native_child
+             WHERE status NOT IN ('completed', 'failed', 'stopped');",
+        )?
+        defer sel.finalize_quiet()
+        while sel.step()? is .Row {
+            sids.push(sel.column_text(0)?)
+        }
+    }
+    let total: u64 = 0u64
+    for sid in sids {
+        if live_session_ids.contains(sid) {
+            continue
+        }
+        total += session_native_child_settle_persisted(db, sid, .Stopped, false, at_ms)?
+    }
+    total
+}
+
+// ============================================================================
+// Recursive JSON Redaction, Binary-Search Budget Clip & ACP Child Mirroring
+// ============================================================================
+
+priv fn redact_json_cursor_rec(cur: std.json.Cursor, mut w: std.json.Writer, depth: u64) {
+    if depth > 32u64 {
+        w.str("[REDACTED_DEPTH]")
+        return
+    }
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => .Null }
+    match kind {
+        .Null => w.null(),
+        .Bool => w.bool(try { cur.as_bool()? } catch { std.json.Bad { .. } => false }),
+        .Number => {
+            let raw_opt: Option<str> = try {
+                let r = cur.raw()?
+                let b = std.bytes.Bytes.with_capacity(r.len)
+                b.push_bytes(r)
+                .Some(b.into_str_lossy())
+            } catch { std.json.Bad { .. } => .None }
+            let raw = raw_opt ?? "0"
+            w.raw(raw) ?? w.null()
+        },
+        .Str => {
+            let s_opt: Option<str> = try { .Some(cur.as_str()?) } catch { std.json.Bad { .. } => .None }
+            w.str(session_redact_secret_text(s_opt ?? ""))
+        },
+        .Array => {
+            w.begin_array()
+            let iter = cur
+            loop {
+                let .Some(el) = (try { iter.next_elem()? } catch { std.json.Bad { .. } => .None }) else { break }
+                redact_json_cursor_rec(el, mut w, depth + 1u64)
+            }
+            w.end_array()
+        },
+        .Object => {
+            w.begin_object()
+            let iter = cur
+            loop {
+                let .Some(field) = (try { iter.next_field()? } catch { std.json.Bad { .. } => .None }) else { break }
+                let k = field.key_str() ?? ""
+                w.key(k)
+                if session_is_secret_key_name(k) {
+                    w.str("[REDACTED]")
+                } else {
+                    redact_json_cursor_rec(field.value, mut w, depth + 1u64)
+                }
+            }
+            w.end_object()
+        },
+    }
+}
+
+/// Recursively redacts secret keys and string values inside a JSON payload (`redact.ts` `redactJsonValue`).
+pub fn session_redact_json_value(raw_json: str) -> str {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() { return "" }
+    let bytes = host_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return session_redact_secret_text(raw_json) }
+    let w = std.json.Writer.with_capacity(trimmed.len() + 32)
+    redact_json_cursor_rec(doc, mut w, 0u64)
+    w.finish()
+}
+
+/// Binary-search UTF-8 prefix truncation (`native-child-steps.ts` `maxFittingLength`).
+pub fn session_max_fitting_length(text: str, max_json_bytes: u64) -> str {
+    if std.json.encode<str>(text).len() <= max_json_bytes { return text.clone() }
+    if max_json_bytes <= 2u64 { return "" }
+    let lo: u64 = 0u64
+    let hi: u64 = text.len()
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        let cut = text.floor_char_boundary(mid)
+        if cut <= lo { break }
+        if std.json.encode<str>(text[0..cut]).len() <= max_json_bytes { lo = cut } else { hi = mid - 1u64 }
+    }
+    text[0..text.floor_char_boundary(lo)].clone()
+}
+
+priv fn opt_str_first(cur: std.json.Cursor, keys: [str]) -> Option<str> {
+    for k in keys {
+        if acp_json_opt_str(cur, k) is .Some(v) && !v.is_empty() {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Structured ACP tool observation event for `SessionChildren.observe_acp_tool`.
+pub struct AcpToolObserveEvent {
+    pub root_session_id: str
+    pub tool_name: str
+    pub call_id: str
+    pub raw_input: str
+    pub raw_output: str
+    pub is_finished: bool
+    pub is_error: bool
+    pub seq: i64
+    pub at_ms: i64
+}
+
+/// Mirrors Antigravity (`invoke_subagent`/`manage_subagents`) and Vibe (`agents.spawn`/`subagent.spawn`)
+/// ACP tool call frames into native children (`acp-children.ts`).
+pub fn SessionChildren.observe_acp_tool(
+    mut c: SessionChildren,
+    ev: AcpToolObserveEvent,
+) -> bool {
+    let rt = c.runtime
+    if rt == "antigravity" {
+        if ev.tool_name == "manage_subagents" && ev.is_finished && !ev.is_error {
+            let cur = std.json.Cursor.new(ev.raw_input)
+            let action = host_ascii_lower(opt_str_first(cur, ["Action", "action"]) ?? "")
+            if action == "kill_all" { return c.settle_active(.Stopped, false, ev.at_ms) > 0u64 }
+            if action == "kill" {
+                let ids_opt: Option<std.json.Cursor> = match acp_json_opt_field(cur, "ConversationIds") {
+                    .Some(v) => .Some(v),
+                    .None => acp_json_opt_field(cur, "conversationIds"),
+                }
+                let changed = false
+                if ids_opt is .Some(arr) {
+                    let iter = arr
+                    loop {
+                        let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                        let cid_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+                        if cid_opt is .Some(cid) && !cid.is_empty() && c.stop_task(ev.root_session_id, cid, ev.at_ms) { changed = true }
+                    }
+                }
+                return changed
+            }
+            return false
+        }
+        if ev.tool_name == "invoke_subagent" && ev.is_finished && !ev.is_error {
+            let in_cur = std.json.Cursor.new(ev.raw_input)
+            let out_cur = std.json.Cursor.new(ev.raw_output)
+            let child_sid = opt_str_first(out_cur, ["conversationId", "conversation_id", "childSessionId", "child_session_id"])
+            let desc = opt_str_first(in_cur, ["Role", "role", "TypeName", "typeName", "Prompt", "prompt"])
+            let model_raw = opt_str_first(in_cur, ["Model", "model"])
+            let model_opt: Option<str> = match model_raw {
+                .Some(m) if host_ascii_lower(m) != "inherit" && !m.is_empty() => .Some(m),
+                _ => .None,
+            }
+            let tid = child_sid.clone() ?? ev.call_id.clone()
+            return c.observe_event(SessionEvent {
+                session_id: ev.root_session_id.clone(),
+                agent_path: [],
+                span_id: .None,
+                seq: ev.seq,
+                received_at_ms: ev.at_ms,
+                kind: .TaskStarted {
+                    task_id: tid, task_type: "agent", description: desc,
+                    child_session_id: child_sid, model: model_opt, background: true, ambient: false,
+                },
+            }, ev.root_session_id)
+        }
+        return false
+    }
+    if rt == "vibe" && (ev.tool_name == "agents.spawn" || ev.tool_name == "subagent.spawn") {
+        let in_cur = std.json.Cursor.new(ev.raw_input)
+        let desc = opt_str_first(in_cur, ["task", "agent"])
+        let child_sid = acp_json_opt_str(in_cur, "child_session_id")
+        if ev.is_finished && ev.is_error {
+            return c.observe_event(SessionEvent {
+                session_id: ev.root_session_id.clone(), agent_path: [], span_id: .None, seq: ev.seq, received_at_ms: ev.at_ms,
+                kind: .TaskEnded { task_id: ev.call_id.clone(), status: "failed", output: .Some(ev.raw_output.clone()), summary: .None },
+            }, ev.root_session_id)
+        }
+        return c.observe_event(SessionEvent {
+            session_id: ev.root_session_id.clone(), agent_path: [], span_id: .None, seq: ev.seq, received_at_ms: ev.at_ms,
+            kind: .TaskStarted {
+                task_id: ev.call_id.clone(), task_type: "agent", description: desc,
+                child_session_id: child_sid, model: .None, background: true, ambient: false,
+            },
+        }, ev.root_session_id)
+    }
+    false
+}
+
+// ============================================================================
+// Project-Shared Contexts (`agent_context`, `session_seen`), Handoff & Replace
+// Mirrors `apps/host/src/sessions/{contexts,store}.ts`.
+// ============================================================================
+
+/// Read mark of one participant conversation for project-shared context carry-over.
+pub struct HostProjectContextMark {
+    pub conversation_id: str
+    pub session_id: Option<str>
+    pub last_seq: i64
+    pub from_seq: i64
+}
+
+priv fn ctx_read_session_row(stmt: SqliteStmt) -> HostSessionRow needs { SqliteFfi } fails { ServerError } {
+    HostSessionRow {
+        id: stmt.column_text(0)?,
+        agent_id: stmt.column_text(1)?,
+        conversation_id: stmt.column_text_opt(2)?,
+        project_id: stmt.column_text_opt(3)?,
+        task_id: stmt.column_text_opt(4)?,
+        runtime: stmt.column_text(5)?,
+        native_id: stmt.column_text_opt(6)?,
+        cwd: stmt.column_text(7)?,
+        model: stmt.column_text_opt(8)?,
+        purpose: stmt.column_text(9)?,
+        last_seq: stmt.column_i64(10),
+        remote_seq: stmt.column_i64_opt(11)?,
+        usage_seq: stmt.column_i64_opt(12)?,
+        charged_usage: stmt.column_text_opt(13)?,
+        created_at: stmt.column_i64(14),
+        updated_at: stmt.column_i64(15),
+        retired: stmt.column_bool(16),
+    }
+}
+
+/// Lists active (non-retired) project-shared chat sessions for `(project_id, agent_id)`.
+pub fn host_db_project_chat_sessions(
+    db: SqliteDb,
+    project_id: str,
+    agent_id: str,
+) -> Vec<HostSessionRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, agent_id, conversation_id, project_id, task_id, runtime, native_id, cwd, model, purpose,
+                last_seq, remote_seq, usage_seq, charged_usage, created_at, updated_at, retired
+         FROM session
+         WHERE project_id = ?1 AND agent_id = ?2 AND purpose = 'chat' AND retired = 0
+         ORDER BY updated_at DESC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    stmt.bind_text(2, agent_id)?
+    let out: Vec<HostSessionRow> = []
+    while stmt.step()? is .Row {
+        out.push(ctx_read_session_row(stmt)?)
+    }
+    out
+}
+
+/// Reads the current `agent_context.session_id` for `(project_id, agent_id)`.
+pub fn host_db_agent_context_current(
+    db: SqliteDb,
+    project_id: str,
+    agent_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT session_id FROM agent_context WHERE project_id = ?1 AND agent_id = ?2 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    stmt.bind_text(2, agent_id)?
+    if stmt.step()? is .Row { .Some(stmt.column_text(0)?) } else { .None }
+}
+
+/// Reads how far `session_id` was shown `conversation_id` from `session_seen` (0 if never).
+pub fn host_db_session_seen_get(
+    db: SqliteDb,
+    session_id: str,
+    conversation_id: str,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT last_seq FROM session_seen WHERE session_id = ?1 AND conversation_id = ?2 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    stmt.bind_text(2, conversation_id)?
+    if stmt.step()? is .Row { stmt.column_i64(0) } else { 0i64 }
+}
+
+priv fn ctx_save_seen_tx(
+    db: SqliteDb,
+    session_id: str,
+    conversation_id: str,
+    seq: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO session_seen (session_id, conversation_id, last_seq) VALUES (?1, ?2, ?3)
+         ON CONFLICT(session_id, conversation_id) DO UPDATE SET last_seq = MAX(session_seen.last_seq, excluded.last_seq);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, session_id)?
+    stmt.bind_text(2, conversation_id)?
+    stmt.bind_i64(3, seq)?
+    let _ = stmt.step()?
+}
+
+/// Advances `session_seen` and the bound `participant.last_seq` monotonically (`contexts.ts` `markTold`).
+pub fn host_db_session_mark_told(
+    db: SqliteDb,
+    session_id: str,
+    conversation_id: str,
+    seq: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        ctx_save_seen_tx(db, session_id, conversation_id, seq)?
+        let upd = db.prepare(
+            "UPDATE participant SET last_seq = MAX(last_seq, ?1)
+             WHERE conversation_id = ?2 AND session_id = ?3;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, seq)?
+        upd.bind_text(2, conversation_id)?
+        upd.bind_text(3, session_id)?
+        let _ = upd.step()?
+    }?
+}
+
+/// Atomically switches the active project context instance for `(project_id, agent_id)`,
+/// saving the outgoing instance's marks to `session_seen`, rebinding participants, and returning
+/// carried `(from_seq, up_to_seq)` ranges per conversation (`store.ts` `activateInstance`).
+pub fn host_db_activate_context_instance(
+    db: SqliteDb,
+    record: HostEnsureSessionInput,
+    is_new: bool,
+    current_session_id: Option<str>,
+    marks: Vec<HostProjectContextMark>,
+) -> (HostSessionRow, Map<str, (i64, i64)>) needs { SqliteFfi } fails { ServerError } {
+    let carried: Map<str, (i64, i64)> = Map.new()
+    let row = db.with_transaction() {
+        let srow = if is_new {
+            host_db_ensure_session(db, record)?
+        } else {
+            match host_db_get_session(db, record.session_id)? {
+                .Some(s) => s,
+                .None => host_db_ensure_session(db, record)?,
+            }
+        }
+        if current_session_id is .Some(cur_id) && !cur_id.is_empty() {
+            for m in marks {
+                if m.session_id == .Some(cur_id.clone()) {
+                    ctx_save_seen_tx(db, cur_id, m.conversation_id, m.last_seq)?
+                }
+            }
+        }
+        for m in marks {
+            let seen_seq = host_db_session_seen_get(db, srow.id, m.conversation_id)?
+            let shown = if seen_seq > m.from_seq { seen_seq } else { m.from_seq }
+            {
+                let bind = db.prepare(
+                    "UPDATE participant SET session_id = ?1, last_seq = ?2
+                     WHERE conversation_id = ?3 AND agent_id = ?4;",
+                )?
+                defer bind.finalize_quiet()
+                bind.bind_text(1, srow.id)?
+                bind.bind_i64(2, shown)?
+                bind.bind_text(3, m.conversation_id)?
+                bind.bind_text(4, srow.agent_id)?
+                let _ = bind.step()?
+            }
+            if m.last_seq > shown {
+                carried.insert(m.conversation_id.clone(), (shown, m.last_seq))
+            }
+        }
+        if srow.project_id is .Some(pid) {
+            let up = db.prepare(
+                "INSERT INTO agent_context (project_id, agent_id, session_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(project_id, agent_id) DO UPDATE SET session_id = excluded.session_id;",
+            )?
+            defer up.finalize_quiet()
+            up.bind_text(1, pid)?
+            up.bind_text(2, srow.agent_id)?
+            up.bind_text(3, srow.id)?
+            let _ = up.step()?
+        }
+        srow
+    }?
+    (row, carried)
+}
+
+/// Inserts a provisional retired chat session for `prepareHandoff` (unresumable until committed).
+pub fn host_db_insert_provisional_session(
+    db: SqliteDb,
+    input: HostEnsureSessionInput,
+) -> HostSessionRow needs { SqliteFfi } fails { ServerError } {
+    let row = host_db_ensure_session(db, input)?
+    let stmt = db.prepare("UPDATE session SET retired = 1, updated_at = ?1 WHERE id = ?2;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, input.at)?
+    stmt.bind_text(2, row.id)?
+    let _ = stmt.step()?
+    row.retired = true
+    row
+}
+
+/// Atomically commits a provisional handoff session: retires old private chat sessions for
+/// `conversation_id`, un-retires `new_session_id`, and binds participant (`store.ts` `commitHandoff`).
+pub fn host_db_commit_handoff(
+    db: SqliteDb,
+    new_session_id: str,
+    conversation_id: str,
+    agent_id: str,
+    at: i64,
+) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let old_ids: Vec<str> = []
+        {
+            let sel = db.prepare(
+                "SELECT id FROM session
+                 WHERE conversation_id = ?1 AND agent_id = ?2 AND purpose = 'chat' AND retired = 0 AND id <> ?3;",
+            )?
+            defer sel.finalize_quiet()
+            sel.bind_text(1, conversation_id)?
+            sel.bind_text(2, agent_id)?
+            sel.bind_text(3, new_session_id)?
+            while sel.step()? is .Row {
+                old_ids.push(sel.column_text(0)?)
+            }
+        }
+        {
+            let ret = db.prepare(
+                "UPDATE session SET retired = 1, updated_at = ?1
+                 WHERE conversation_id = ?2 AND agent_id = ?3 AND purpose = 'chat' AND retired = 0 AND id <> ?4;",
+            )?
+            defer ret.finalize_quiet()
+            ret.bind_i64(1, at)?
+            ret.bind_text(2, conversation_id)?
+            ret.bind_text(3, agent_id)?
+            ret.bind_text(4, new_session_id)?
+            let _ = ret.step()?
+        }
+        {
+            let act = db.prepare("UPDATE session SET retired = 0, updated_at = ?1 WHERE id = ?2;")?
+            defer act.finalize_quiet()
+            act.bind_i64(1, at)?
+            act.bind_text(2, new_session_id)?
+            let _ = act.step()?
+        }
+        {
+            let bind = db.prepare(
+                "UPDATE participant SET session_id = ?1, last_seq = 0
+                 WHERE conversation_id = ?2 AND agent_id = ?3;",
+            )?
+            defer bind.finalize_quiet()
+            bind.bind_text(1, new_session_id)?
+            bind.bind_text(2, conversation_id)?
+            bind.bind_text(3, agent_id)?
+            let _ = bind.step()?
+        }
+        old_ids
+    }?
+}
+
+/// Replaces an unlisted/unresumable session row atomically (`store.ts` `replace`):
+/// retires `old_row`, inserts `new_id` with cleared `native_id`/`remote_seq`/`charged_usage`,
+/// and rebinds `agent_context` and `participant` pointers.
+pub fn host_db_replace_session(
+    db: SqliteDb,
+    old_row: HostSessionRow,
+    new_id: str,
+    at: i64,
+) -> HostSessionRow needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        {
+            let ret = db.prepare("UPDATE session SET retired = 1, updated_at = ?1 WHERE id = ?2;")?
+            defer ret.finalize_quiet()
+            ret.bind_i64(1, at)?
+            ret.bind_text(2, old_row.id)?
+            let _ = ret.step()?
+        }
+        let next = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: new_id.clone(),
+            agent_id: .Some(old_row.agent_id.clone()),
+            conversation_id: old_row.conversation_id.clone(),
+            project_id: old_row.project_id.clone(),
+            task_id: old_row.task_id.clone(),
+            runtime: old_row.runtime.clone(),
+            cwd: old_row.cwd.clone(),
+            model: old_row.model.clone() ?? "",
+            purpose: old_row.purpose.clone(),
+            at,
+        })?
+        if old_row.conversation_id is .Some(cid) {
+            let bp = db.prepare(
+                "UPDATE participant SET session_id = ?1, last_seq = 0
+                 WHERE conversation_id = ?2 AND agent_id = ?3;",
+            )?
+            defer bp.finalize_quiet()
+            bp.bind_text(1, next.id)?
+            bp.bind_text(2, cid)?
+            bp.bind_text(3, old_row.agent_id)?
+            let _ = bp.step()?
+        }
+        if old_row.project_id.is_some() {
+            {
+                let ac = db.prepare("UPDATE agent_context SET session_id = ?1 WHERE session_id = ?2;")?
+                defer ac.finalize_quiet()
+                ac.bind_text(1, next.id)?
+                ac.bind_text(2, old_row.id)?
+                let _ = ac.step()?
+            }
+            {
+                let ps = db.prepare(
+                    "UPDATE participant SET session_id = ?1, last_seq = 0
+                     WHERE agent_id = ?2 AND session_id = ?3;",
+                )?
+                defer ps.finalize_quiet()
+                ps.bind_text(1, next.id)?
+                ps.bind_text(2, old_row.agent_id)?
+                ps.bind_text(3, old_row.id)?
+                let _ = ps.step()?
+            }
+        }
+        next
+    }?
+}
+
+/// Selects or switches the active project-shared context instance for `(agent, project, cwd)`
+/// (`contexts.ts` `SessionContexts.forTurn`). Returns `(session_row, carried_map, reason)`.
+pub fn host_context_select_for_turn(
+    db: SqliteDb,
+    agent_id: str,
+    runtime: str,
+    model: Option<str>,
+    project_id: str,
+    conversation_id: Option<str>,
+    cwd: str,
+    new_session_id: str,
+    marks: Vec<HostProjectContextMark>,
+    at: i64,
+) -> (HostSessionRow, Map<str, (i64, i64)>, str, Vec<str>) needs { SqliteFfi } fails { ServerError } {
+    let all = host_db_project_chat_sessions(db, project_id, agent_id)?
+    let stale_ids: Vec<str> = []
+    let live: Vec<HostSessionRow> = []
+    for s in move all {
+        if s.runtime != runtime {
+            host_db_retire_session(db, s.id, at)?
+            stale_ids.push(s.id.clone())
+        } else {
+            live.push(move s)
+        }
+    }
+    let current_id = host_db_agent_context_current(db, project_id, agent_id)?
+    let best_idx: Option<u64> = .None
+    let best_shown: i64 = -1i64
+    let best_is_cur = false
+    let best_updated: i64 = -1i64
+    for i in 0..live.len() {
+        let s = live[i]
+        if s.cwd != cwd { continue }
+        let shown: i64 = match conversation_id {
+            .Some(cid) => {
+                let sv = host_db_session_seen_get(db, s.id, cid)?
+                let mv: i64 = if current_id == .Some(s.id.clone()) {
+                    let found_m: i64 = 0i64
+                    for m in marks {
+                        if m.conversation_id == cid {
+                            found_m = m.last_seq
+                            break
+                        }
+                    }
+                    found_m
+                } else { 0i64 }
+                if sv > mv { sv } else { mv }
+            },
+            .None => 0i64,
+        }
+        let is_cur = current_id == .Some(s.id.clone())
+        let better = best_idx.is_none()
+            || shown > best_shown
+            || (shown == best_shown && is_cur && !best_is_cur)
+            || (shown == best_shown && is_cur == best_is_cur && s.updated_at > best_updated)
+        if better {
+            best_idx = .Some(i)
+            best_shown = shown
+            best_is_cur = is_cur
+            best_updated = s.updated_at
+        }
+    }
+    if best_idx is .Some(bi) {
+        let chosen = live[bi].clone()
+        if current_id == .Some(chosen.id.clone()) {
+            return (chosen, Map.new(), "current", stale_ids)
+        }
+        let inp = HostEnsureSessionInput {
+            session_id: chosen.id.clone(), agent_id: .Some(agent_id.clone()), conversation_id: .None,
+            project_id: .Some(project_id.clone()), task_id: .None, runtime: runtime.clone(),
+            cwd: cwd.clone(), model: model.clone() ?? "", purpose: "chat", at,
+        }
+        let (row, carried) = host_db_activate_context_instance(db, inp, false, current_id, marks)?
+        return (row, carried, "another instance", stale_ids)
+    }
+    let inp = HostEnsureSessionInput {
+        session_id: new_session_id.clone(), agent_id: .Some(agent_id.clone()), conversation_id: .None,
+        project_id: .Some(project_id.clone()), task_id: .None, runtime: runtime.clone(),
+        cwd: cwd.clone(), model: model.clone() ?? "", purpose: "chat", at,
+    }
+    let (row, carried) = host_db_activate_context_instance(db, inp, true, current_id, marks)?
+    let reason = if !stale_ids.is_empty() { "new runtime" } else { "new" }
+    (row, carried, reason, stale_ids)
+}
+
+// ============================================================================
+// Interrupted-Turn Continuation Planning (`interrupted-turn-continuation.ts`)
+// ============================================================================
+
+/// Scans recently interrupted chat replies & task runs (`host_restarted`) and plans safe
+/// single-shot continuations via `session_plan_chat_continuation` & `session_plan_task_continuation`.
+/// Returns `(planned_chat_continuations, planned_task_continuations)`.
+pub fn host_plan_interrupted_continuations(
+    db: SqliteDb,
+    now_ms: i64,
+) -> (Vec<(str, str)>, Vec<(str, str)>) needs { SqliteFfi } fails { ServerError } {
+    let chat_plans: Vec<(str, str)> = []
+    let task_plans: Vec<(str, str)> = []
+    let recent_cutoff = now_ms - 600_000i64
+
+    // 1. Chat interrupted replies whose session still has a native_id.
+    {
+        let q = db.prepare(
+            "SELECT m.id, m.reply_to_id, m.conversation_id, m.agent_id,
+                    COALESCE(u.author, ''), COALESCE(u.text, ''),
+                    c.scope, c.archived, COALESCE(p.archived, 0),
+                    a.deleted_at,
+                    (SELECT s.native_id FROM participant pt JOIN session s ON s.id = pt.session_id
+                     WHERE pt.conversation_id = m.conversation_id AND pt.agent_id = m.agent_id AND s.retired = 0 LIMIT 1),
+                    EXISTS(SELECT 1 FROM message x WHERE x.conversation_id = m.conversation_id AND x.author = 'user' AND x.seq > m.seq),
+                    (SELECT COUNT(*) FROM message qm WHERE qm.conversation_id = m.conversation_id AND qm.status = 'queued')
+             FROM message m
+             LEFT JOIN message u ON u.id = m.reply_to_id
+             JOIN conversation c ON c.id = m.conversation_id
+             LEFT JOIN project p ON p.id = c.project_id
+             LEFT JOIN agent a ON a.id = m.agent_id
+             WHERE m.author = 'agent' AND m.status = 'failed' AND m.updated_at >= ?1
+               AND c.deleted_at IS NULL
+             ORDER BY m.updated_at ASC LIMIT 32;",
+        )?
+        defer q.finalize_quiet()
+        q.bind_i64(1, recent_cutoff)?
+        while q.step()? is .Row {
+            let reply_id = q.column_text(0)?
+            let trig_id = q.column_text_opt(1)?
+            let cid = q.column_text(2)?
+            let aid = q.column_text_opt(3)?
+            let trig_author = q.column_text(4)?
+            let trig_text = q.column_text(5)?
+            let scope = q.column_text(6)?
+            let conv_arch = q.column_bool(7)
+            let proj_arch = q.column_bool(8)
+            let agent_del = q.column_i64_opt(9)?.is_some()
+            let has_native = match q.column_text_opt(10)? { .Some(n) if !n.is_empty() => true, _ => false }
+            let has_newer = q.column_bool(11)
+            let queued = host_db_i64_to_u64(q.column_i64(12))
+            let cont_id = session_continuation_id(reply_id)
+            let cont_exists = host_sql_exists_1(db, "SELECT 1 FROM message WHERE id = ?1 LIMIT 1;", cont_id)?
+            let plan = session_plan_chat_continuation(SessionChatContinuationInput {
+                interrupted_reply_id: reply_id.clone(),
+                interrupted_trigger_id: trig_id,
+                interrupted_by_process_end: true,
+                is_continuation_trigger: session_is_continuation_id(reply_id),
+                has_native_session: has_native,
+                conversation_available: true,
+                conversation_is_task_or_captain: scope == "task" || scope == "captain",
+                conversation_archived: conv_arch,
+                project_archived: proj_arch,
+                agent_available: !agent_del,
+                agent_id: aid,
+                continuation_exists: cont_exists,
+                has_newer_user_message: has_newer,
+                queued_count: queued,
+                trigger_is_user_message: trig_author == "user",
+                trigger_is_slash_command: trig_text.trim().starts_with("/"),
+            })
+            if plan is .Continue { continuation_id, .. } {
+                chat_plans.push((cid, continuation_id))
+            }
+        }
+    }
+
+    // 2. Task interrupted runs (`status = 'interrupted'`, `error = 'host_restarted'`).
+    {
+        let tq = db.prepare(
+            "SELECT r.id, r.task_id, r.continues_run_id, r.reported, r.role,
+                    t.status, t.archived_at, COALESCE(p.archived, 0),
+                    a.deleted_at,
+                    (SELECT s.native_id FROM session s WHERE s.id = r.session_id AND s.retired = 0 LIMIT 1),
+                    EXISTS(SELECT 1 FROM task_run o WHERE o.task_id = r.task_id AND o.status IN ('queued','starting','running'))
+             FROM task_run r
+             JOIN task t ON t.id = r.task_id
+             LEFT JOIN project p ON p.id = t.project_id
+             LEFT JOIN agent a ON a.id = COALESCE(t.assignee_agent, t.created_by_agent)
+             WHERE r.status = 'interrupted' AND r.error = 'host_restarted' AND r.finished_at >= ?1
+             ORDER BY r.finished_at ASC LIMIT 32;",
+        )?
+        defer tq.finalize_quiet()
+        tq.bind_i64(1, recent_cutoff)?
+        while tq.step()? is .Row {
+            let run_id = tq.column_text(0)?
+            let tid = tq.column_text(1)?
+            let cont_of = tq.column_text_opt(2)?
+            let reported = tq.column_bool(3)
+            let role = tq.column_text(4)?
+            let tstatus = tq.column_text(5)?
+            let t_arch = tq.column_i64_opt(6)?.is_some()
+            let p_arch = tq.column_bool(7)
+            let a_del = tq.column_i64_opt(8)?.is_some()
+            let has_native = match tq.column_text_opt(9)? { .Some(n) if !n.is_empty() => true, _ => false }
+            let has_open = tq.column_bool(10)
+            let cont_id = session_continuation_id(run_id)
+            let cont_exists = {
+                let cs = db.prepare("SELECT 1 FROM task_run WHERE id = ?1 OR continues_run_id = ?2 LIMIT 1;")?
+                defer cs.finalize_quiet()
+                cs.bind_text(1, cont_id)?
+                cs.bind_text(2, run_id)?
+                cs.step()? is .Row
+            }
+            let workable = tstatus == "todo" || tstatus == "in_progress"
+            let plan = session_plan_task_continuation(SessionTaskContinuationInput {
+                interrupted_run_id: run_id.clone(),
+                interrupted_by_process_end: true,
+                is_continuation_run: cont_of.is_some() || session_is_continuation_id(run_id),
+                reported,
+                asked: false,
+                waiting_for_question: false,
+                is_reviewer: role != "executor",
+                has_native_session: has_native,
+                task_available: true,
+                task_is_plan: false,
+                task_archived: t_arch,
+                project_archived: p_arch,
+                task_workable: workable,
+                agent_available: !a_del,
+                continuation_exists: cont_exists,
+                has_open_run: has_open,
+                queued_input_count: 0u64,
+                has_newer_user_message: false,
+            })
+            if plan is .Continue { continuation_id, .. } {
+                task_plans.push((tid, continuation_id))
+            }
+        }
+    }
+    (chat_plans, task_plans)
+}
+
+/// Executes a single verbatim, tool-less `oneshot` turn (`contexts.ts` `oneshot`), retiring
+/// the naming session immediately afterward.
+pub fn host_api_oneshot(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    agent_id: str,
+    conversation_id: Option<str>,
+    cwd: str,
+    prompt: str,
+    timeout_ms: u64,
+    now_ms: i64,
+) -> (str, str, bool) needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let .Some(agent) = host_db_get_agent(db, agent_id)? else {
+        fail ServerError.InvalidArg { detail: "unknown agent '$agent_id' for oneshot" }
+    }
+    let sid = api_next_id(mut rt, "sess-oneshot", now_ms)
+    let row = host_db_ensure_session(db, HostEnsureSessionInput {
+        session_id: sid.clone(), agent_id: .Some(agent.id.clone()), conversation_id: conversation_id.clone(),
+        project_id: .None, task_id: .None, runtime: agent.runtime.clone(), cwd: cwd.clone(),
+        model: agent.model.clone() ?? "", purpose: "naming", at: now_ms,
+    })?
+    defer {
+        if (try host_db_retire_session(db, sid, host_now_ms())) is .Err(_) { () }
+    }
+    let sess = api_open_live_session(db, mut rt, row, .Naming, .None, .None, .None, now_ms)?
+    let turn_id = "oneshot-$sid"
+    let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(prompt.clone()), now_ms)
+    sess.active_turn_id = .Some(turn_id.clone())
+    let b = std.mem.replace(mut sess.backend, .Closed)
+    let init_evs: Vec<DriverEvent> = match move b {
+        .Local { client } => {
+            let r = try client.start_prompt_with_images(turn_id, prompt, [], std.json.Cursor.new("{}"))
+            api_restore_backend(mut sess, .Local { client: move client })
+            match r { .Ok(evs) => move evs, .Err(err) => {
+                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
+                fail err
+            }}
+        },
+        .Broker { conn, gen_fp, native_id, capabilities } => {
+            let pw = std.json.Writer.with_capacity(128 + prompt.len())
+            pw.begin_object()
+            pw.field_str("turnId", turn_id)
+            pw.field_str("input", prompt)
+            pw.end_object()
+            let side: Vec<DriverEvent> = []
+            let cr = host_broker_session_control(mut conn, HostBrokerControlReq {
+                native_id: native_id.clone(), host_id: sid.clone(), op: "prompt", args_json: pw.finish(),
+            }, timeout_ms, mut side)
+            api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
+            if cr is .Err(msg) {
+                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
+                fail ServerError.Process { detail: msg }
+            }
+            move side
+        },
+        other => { api_restore_backend(mut sess, move other); [] },
+    }
+    let acc = std.bytes.Bytes.with_capacity(256)
+    let done = false
+    let status = "completed"
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let cur_evs: Vec<DriverEvent> = move init_evs
+    loop {
+        for ev in move cur_evs {
+            match ev.payload {
+                .TextDelta { text } => acc.push_str(text),
+                .TurnEnded { status: st, .. } => { status = st; done = true },
+                .Exited { .. } => { status = "failed"; done = true },
+                _ => (),
+            }
+        }
+        if done || std.sys.Clock.now() >= deadline { break }
+        let bp = std.mem.replace(mut sess.backend, .Closed)
+        cur_evs = match move bp {
+            .Local { client } => {
+                let got = client.poll_events(10u64)
+                api_restore_backend(mut sess, .Local { client: move client })
+                move got
+            },
+            .Broker { conn, gen_fp, native_id, capabilities } => {
+                let got = host_broker_poll_events(mut conn, sid)
+                api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
+                move got
+            },
+            other => { api_restore_backend(mut sess, move other); done = true; [] },
+        }
+    }
+    let timed_out = !done
+    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_done", 150u64)
+    if timed_out { ("", "aborted", true) } else { (acc.into_str_lossy().trim(), status, false) }
+}
+
+/// Opens a provisional chat session before committing a conversation handoff (`contexts.ts` `prepareHandoff`).
+pub fn host_api_prepare_handoff(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    agent_id: str,
+    conversation_id: str,
+    cwd: str,
+    now_ms: i64,
+) -> (str, Vec<str>) needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let .Some(agent) = host_db_get_agent(db, agent_id)? else {
+        fail ServerError.InvalidArg { detail: "unknown agent '$agent_id' for handoff" }
+    }
+    let sid = api_next_id(mut rt, "sess-handoff", now_ms)
+    let prov = host_db_insert_provisional_session(db, HostEnsureSessionInput {
+        session_id: sid.clone(), agent_id: .Some(agent.id.clone()), conversation_id: .Some(conversation_id.clone()),
+        project_id: .None, task_id: .None, runtime: agent.runtime.clone(), cwd: cwd.clone(),
+        model: agent.model.clone() ?? "", purpose: "chat", at: now_ms,
+    })?
+    let live = api_open_live_session(db, mut rt, prov, .Chat, .None, .None, .None, now_ms)?
+    let old_ids = match try host_db_commit_handoff(db, sid, conversation_id, agent.id, now_ms) {
+        .Ok(ids) => ids,
+        .Err(err) => {
+            let _ = api_reap_session(move live, mut rt.driver_registry, rt.subs.data_dir, "handoff_failed", 150u64)
+            fail err
+        },
+    }
+    rt_put_session(mut rt, move live)
+    for old_id in old_ids {
+        if rt_take_session(mut rt, old_id) is .Some(old_sess) {
+            let _ = api_reap_session(move old_sess, mut rt.driver_registry, rt.subs.data_dir, "handoff_retired", 150u64)
+        }
+    }
+    (sid, old_ids)
+}
+
+/// Restores persisted `SessionContextState` fields (`context_used`, `context_window`,
+/// `context_reason`, `context_observed_at`, `context_compacted_at`, `context_model`)
+/// from SQLite into `engine.context` on session reopen.
+pub fn host_session_hydrate_context_from_db(
+    db: SqliteDb,
+    session_id: str,
+    mut ctx: SessionContextState,
+) needs { SqliteFfi } {
+    let q = match try db.prepare(
+        "SELECT context_used, context_window, context_reason, context_observed_at, context_compacted_at, context_model
+         FROM session WHERE id = ?1 LIMIT 1;",
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    defer q.finalize_quiet()
+    if (try q.bind_text(1, session_id)) is .Err(_) { return }
+    if (try q.step()) is .Ok(.Row) {
+        let used: Option<i64> = match try q.column_i64_opt(0) { .Ok(v) => v, .Err(_) => .None }
+        let win: Option<i64> = match try q.column_i64_opt(1) { .Ok(v) => v, .Err(_) => .None }
+        let rsn: Option<str> = match try q.column_text_opt(2) { .Ok(v) => v, .Err(_) => .None }
+        let at_ms: Option<i64> = match try q.column_i64_opt(3) { .Ok(v) => v, .Err(_) => .None }
+        let comp: Option<i64> = match try q.column_i64_opt(4) { .Ok(v) => v, .Err(_) => .None }
+        let cmod: Option<str> = match try q.column_text_opt(5) { .Ok(v) => v, .Err(_) => .None }
+        let reason = session_context_reason_from_db(rsn)
+        if used.is_some() || win.is_some() || reason != .Missing {
+            ctx.reading = SessionContextSaved {
+                model: cmod ?? ctx.reading.model.clone(),
+                used,
+                window: win,
+                observed_at_ms: at_ms ?? ctx.reading.observed_at_ms,
+                compacted_at_ms: comp,
+                reason,
+            }
+            if at_ms is .Some(obs) && obs > ctx.latest_report_at_ms {
+                ctx.latest_report_at_ms = obs
+            }
+        }
+    }
+}
+
+/// Advances `session_seen` and `participant.last_seq` to the conversation's current `last_seq`
+/// after a chat turn commits cleanly.
+pub fn host_session_mark_conv_told(
+    db: SqliteDb,
+    session_id: str,
+    conversation_id: str,
+) needs { SqliteFfi } {
+    let conv_seq = match try host_sql_query_opt_i64_1(
+        db, "SELECT last_seq FROM conversation WHERE id = ?1 LIMIT 1;", conversation_id,
+    ) {
+        .Ok(.Some(s)) if s > 0i64 => s,
+        _ => return,
+    }
+    if (try host_db_session_mark_told(db, session_id, conversation_id, conv_seq)) is .Err(_) { () }
+}
+
+/// Reconciles cumulative Codex native usage totals against already-persisted `usage` rows for
+/// `(session_id, native_id)`, inserting ONLY the positive delta with a deterministic watermark key
+/// so repeated calls never double-count or over-bill.
+pub fn host_session_reconcile_codex_totals(
+    db: SqliteDb,
+    session_id: str,
+    native_id: str,
+    totals: SessionTokenTotals,
+    now_ms: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let .Some(srow) = host_db_get_session(db, session_id)? else { return 0u64 }
+    let prev_in: i64 = 0i64
+    let prev_out: i64 = 0i64
+    let prev_cr: i64 = 0i64
+    let prev_cw: i64 = 0i64
+    let prev_r: i64 = 0i64
+    {
+        let q = db.prepare(
+            "SELECT COALESCE(SUM(input),0), COALESCE(SUM(output),0),
+                    COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0),
+                    COALESCE(SUM(COALESCE(reasoning,0)),0)
+             FROM usage WHERE session_id = ?1 AND native_root = ?2;",
+        )?
+        defer q.finalize_quiet()
+        q.bind_text(1, session_id)?
+        q.bind_text(2, native_id)?
+        if q.step()? is .Row {
+            prev_in = q.column_i64(0)
+            prev_out = q.column_i64(1)
+            prev_cr = q.column_i64(2)
+            prev_cw = q.column_i64(3)
+            prev_r = q.column_i64(4)
+        }
+    }
+    let cr_tot = totals.cache_read ?? 0i64
+    let cw_tot = totals.cache_write ?? 0i64
+    let r_tot = totals.reasoning ?? 0i64
+    let d_in = if totals.input > prev_in { totals.input - prev_in } else { 0i64 }
+    let d_out = if totals.output > prev_out { totals.output - prev_out } else { 0i64 }
+    let d_cr = if cr_tot > prev_cr { cr_tot - prev_cr } else { 0i64 }
+    let d_cw = if cw_tot > prev_cw { cw_tot - prev_cw } else { 0i64 }
+    let d_r = if r_tot > prev_r { r_tot - prev_r } else { 0i64 }
+    if d_in == 0i64 && d_out == 0i64 && d_cr == 0i64 && d_cw == 0i64 && d_r == 0i64 {
+        return 0u64
+    }
+    let wm_key = "codex-native:$native_id:${totals.input}:${totals.output}:$cr_tot:$cw_tot:$r_tot"
+    let deltas: Vec<SessionUsageDelta> = [SessionUsageDelta {
+        idempotency_key: wm_key.clone(),
+        turn_id: wm_key,
+        seq: 0i64,
+        index: 0u64,
+        model: srow.model.clone() ?? "codex",
+        provider_cost: .None,
+        usage: SessionUsageCounts {
+            input: d_in,
+            output: d_out,
+            cache_read: d_cr,
+            cache_write: d_cw,
+            reasoning: if totals.reasoning.is_some() { .Some(d_r) } else { .None },
+            total_tokens: d_in + d_out,
+        },
+        cache_reported: totals.cache_read.is_some() || totals.cache_write.is_some(),
+        cache_write_1h: .None,
+        aggregate: false,
+        thread: "root",
+        parent: .None,
+        span_id: .None,
+        at_ms: now_ms,
+    }]
+    host_db_reconcile_codex_usage(db, srow, .None, deltas, now_ms)?
+}
+
+/// Reconciles Codex `session.nativeUsage` from a detached broker into `session.native_session_file`
+/// and `usage` (`accounting.ts`).
+pub fn host_session_reconcile_codex_broker(
+    db: SqliteDb,
+    mut conn: HostBrokerConnection,
+    session_id: str,
+    native_id: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Clock } {
+    if conn.closed || native_id.is_empty() { return }
+    let .Ok((file_opt, totals_opt)) = host_broker_session_native_usage(mut conn, native_id, session_id) else {
+        return
+    }
+    if file_opt is .Some(fpath) && !fpath.is_empty() {
+        if (try host_db_save_native_file(db, session_id, native_id, fpath, now_ms)) is .Err(_) { () }
+    }
+    if totals_opt is .Some(totals) {
+        if (try host_session_reconcile_codex_totals(db, session_id, native_id, totals, now_ms)) is .Err(_) { () }
+    }
+}

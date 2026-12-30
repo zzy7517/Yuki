@@ -59,6 +59,8 @@ pub struct HostLiveTurnCommit {
     pub charged_input: i64
     pub charged_output: i64
     pub at: i64
+    pub batch: Option<SessionCommitBatch> = .None
+    pub context_saved: Option<SessionContextSaved> = .None
 }
 
 /// Outcome of attempting an atomic `Pending -> Claimed` CAS transition on `execution_dispatch`.
@@ -389,115 +391,8 @@ priv fn host_db_commit_live_turn_tx(
     }
 
     let seq_cursor = last_seq
-
-    // 1. User session_entry (idempotent on entry_id).
-    if !c.user_entry_id.is_empty() && !host_db_has_entry(db, c.session_id, c.user_entry_id)? {
-        seq_cursor += 1
-        let u_json = host_build_user_message_json(c.user_text, c.at)
-        let ins_u = db.prepare(
-            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
-        )?
-        defer ins_u.finalize_quiet()
-        ins_u.bind_text(1, c.session_id)?
-        ins_u.bind_i64(2, seq_cursor)?
-        ins_u.bind_text(3, c.user_entry_id)?
-        ins_u.bind_text(4, u_json)?
-        ins_u.bind_i64(5, c.at)?
-        let _ = ins_u.step()?
-    }
-
-    // 2. Assistant session_entry (idempotent on entry_id).
-    let has_a = host_db_has_entry(db, c.session_id, c.assistant_entry_id)?
-    if !has_a {
-        seq_cursor += 1
-        let a_json = host_build_live_assistant_json(c)
-        let ins_a = db.prepare(
-            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
-        )?
-        defer ins_a.finalize_quiet()
-        ins_a.bind_text(1, c.session_id)?
-        ins_a.bind_i64(2, seq_cursor)?
-        ins_a.bind_text(3, c.assistant_entry_id)?
-        ins_a.bind_text(4, a_json)?
-        ins_a.bind_i64(5, c.at)?
-        let _ = ins_a.step()?
-    }
-
-    // conversations.send already reserved both timeline entries. The reply id is
-    // the turn id, so a retry cannot append a second pair or finish a newer reply.
-    if c.conversation_id is .Some(cid) && !has_a {
-        let status = if c.status == "aborted" { "stopped" } else if c.status == "failed" { "failed" } else { "done" }
-        if status == "failed" && c.assistant_text.is_empty() {
-            host_db_finish_reply(db, c.turn_id, status, acp_reply_failure_text(c.error), c.at)?
-        } else {
-            host_db_finish_reply(db, c.turn_id, status, c.assistant_text, c.at)?
-        }
-        let upd = db.prepare(
-            "UPDATE participant SET last_seq = (SELECT seq FROM message WHERE id=?1)
-             WHERE conversation_id=?2 AND session_id=?3;",
-        )?
-        defer upd.finalize_quiet()
-        upd.bind_text(1, c.turn_id)?
-        upd.bind_text(2, cid)?
-        upd.bind_text(3, c.session_id)?
-        let _ = upd.step()?
-    }
-
-    // 4. `usage_turn` row (exact attribution for turns / task runs).
-    let thread = if c.native_id.is_empty() { "root" } else { c.native_id.clone() }
-    let run_attr = match c.task_run_id {
-        .Some(rid) if !rid.is_empty() => rid.clone(),
-        _ => "chat-${c.turn_id}",
-    }
-    if !c.turn_id.is_empty() {
-        let ut = db.prepare(
-            "INSERT INTO usage_turn (session_id, thread_id, turn_id, task_run_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, thread_id, turn_id) DO NOTHING;",
-        )?
-        defer ut.finalize_quiet()
-        ut.bind_text(1, c.session_id)?
-        ut.bind_text(2, thread)?
-        ut.bind_text(3, c.turn_id)?
-        ut.bind_text(4, run_attr)?
-        let _ = ut.step()?
-    }
-
-    // 5. Idempotent `usage` row.
     let before_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
-    let total = c.input + c.output
-    let usage_status = if c.status == "aborted" {
-        "aborted"
-    } else if c.status == "failed" {
-        "error"
-    } else {
-        "ok"
-    }
-    {
-        let u_stmt = db.prepare(
-            "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, ?12, ?13, ?14, ?15, NULL, ?16, ?17, 'live') ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
-        )?
-        defer u_stmt.finalize_quiet()
-        u_stmt.bind_i64(1, c.at)?
-        u_stmt.bind_text(2, c.session_id)?
-        u_stmt.bind_text(3, c.agent_id)?
-        u_stmt.bind_opt_text(4, host_db_nonempty_opt(c.conversation_id))?
-        u_stmt.bind_opt_text(5, host_db_nonempty_opt(c.task_id))?
-        u_stmt.bind_opt_text(6, host_db_nonempty_opt(c.task_run_id))?
-        u_stmt.bind_text(7, c.provider)?
-        u_stmt.bind_text(8, c.model)?
-        u_stmt.bind_i64(9, c.input)?
-        u_stmt.bind_i64(10, c.output)?
-        u_stmt.bind_i64(11, total)?
-        u_stmt.bind_text(12, usage_status)?
-        u_stmt.bind_opt_text(13, host_db_nonempty_opt(c.error))?
-        u_stmt.bind_text(14, thread)?
-        u_stmt.bind_text(15, thread)?
-        u_stmt.bind_text(16, c.turn_id)?
-        u_stmt.bind_text(17, c.request_key)?
-        let _ = u_stmt.step()?
-    }
-    let after_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
-
-    // 6. Monotonic session cursors + charged_usage baseline.
+    let has_a = host_db_has_entry(db, c.session_id, c.assistant_entry_id)?
     let final_remote_seq = match cur_remote_seq {
         .Some(cr) => if cr > c.remote_seq { cr } else { c.remote_seq },
         .None => c.remote_seq,
@@ -506,31 +401,158 @@ priv fn host_db_commit_live_turn_tx(
         .Some(cu) => if cu > c.usage_seq { cu } else { c.usage_seq },
         .None => c.usage_seq,
     }
-    let is_stale = has_a
-        || (cur_remote_seq is .Some(cr) && c.remote_seq < cr)
-        || (cur_usage_seq is .Some(cu) && c.usage_seq < cu)
-    let final_charged = if is_stale {
-        match cur_charged {
-            .Some(ex) => ex.clone(),
-            .None => host_build_charged_usage_json(c.charged_input, c.charged_output),
+
+    if c.batch is .Some(batch) {
+        let ack = host_db_apply_commit_batch_tx(db, batch, c.task_run_id, c.at)?
+        if !ack.ok {
+            fail ServerError.Sqlite { code: 1, detail: ack.error ?? "applyCommitBatch failed" }
+        }
+        seq_cursor = ack.committed_entry_seq
+        if ack.committed_remote_seq is .Some(rs) && rs > final_remote_seq {
+            final_remote_seq = rs
+        }
+        if host_sql_query_opt_i64_1(db, "SELECT usage_seq FROM session WHERE id = ?1;", c.session_id)? is .Some(u_seq) {
+            if u_seq > final_usage_seq { final_usage_seq = u_seq }
+        }
+        if c.context_saved is .Some(ctx_s) {
+            host_db_save_session_context_tx(db, c.session_id, ctx_s)?
         }
     } else {
-        host_build_charged_usage_json(c.charged_input, c.charged_output)
+        // 1. User session_entry (idempotent on entry_id).
+        if !c.user_entry_id.is_empty() && !host_db_has_entry(db, c.session_id, c.user_entry_id)? {
+            seq_cursor += 1
+            let u_json = host_build_user_message_json(c.user_text, c.at)
+            let ins_u = db.prepare(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?
+            defer ins_u.finalize_quiet()
+            ins_u.bind_text(1, c.session_id)?
+            ins_u.bind_i64(2, seq_cursor)?
+            ins_u.bind_text(3, c.user_entry_id)?
+            ins_u.bind_text(4, u_json)?
+            ins_u.bind_i64(5, c.at)?
+            let _ = ins_u.step()?
+        }
+
+        // 2. Assistant session_entry (idempotent on entry_id).
+        if !has_a {
+            seq_cursor += 1
+            let a_json = host_build_live_assistant_json(c)
+            let ins_a = db.prepare(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?
+            defer ins_a.finalize_quiet()
+            ins_a.bind_text(1, c.session_id)?
+            ins_a.bind_i64(2, seq_cursor)?
+            ins_a.bind_text(3, c.assistant_entry_id)?
+            ins_a.bind_text(4, a_json)?
+            ins_a.bind_i64(5, c.at)?
+            let _ = ins_a.step()?
+        }
+
+        // 4. `usage_turn` row (exact attribution for turns / task runs).
+        let thread = if c.native_id.is_empty() { "root" } else { c.native_id.clone() }
+        let run_attr = match c.task_run_id {
+            .Some(rid) if !rid.is_empty() => rid.clone(),
+            _ => "chat-${c.turn_id}",
+        }
+        if !c.turn_id.is_empty() {
+            let ut = db.prepare(
+                "INSERT INTO usage_turn (session_id, thread_id, turn_id, task_run_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, thread_id, turn_id) DO NOTHING;",
+            )?
+            defer ut.finalize_quiet()
+            ut.bind_text(1, c.session_id)?
+            ut.bind_text(2, thread)?
+            ut.bind_text(3, c.turn_id)?
+            ut.bind_text(4, run_attr)?
+            let _ = ut.step()?
+        }
+
+        // 5. Idempotent `usage` row.
+        let total = c.input + c.output
+        let usage_status = if c.status == "aborted" {
+            "aborted"
+        } else if c.status == "failed" {
+            "error"
+        } else {
+            "ok"
+        }
+        {
+            let u_stmt = db.prepare(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id, request_key, usage_source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, NULL, NULL, ?11, 0, 0, 0, NULL, ?12, ?13, ?14, ?15, NULL, ?16, ?17, 'live') ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+            )?
+            defer u_stmt.finalize_quiet()
+            u_stmt.bind_i64(1, c.at)?
+            u_stmt.bind_text(2, c.session_id)?
+            u_stmt.bind_text(3, c.agent_id)?
+            u_stmt.bind_opt_text(4, host_db_nonempty_opt(c.conversation_id))?
+            u_stmt.bind_opt_text(5, host_db_nonempty_opt(c.task_id))?
+            u_stmt.bind_opt_text(6, host_db_nonempty_opt(c.task_run_id))?
+            u_stmt.bind_text(7, c.provider)?
+            u_stmt.bind_text(8, c.model)?
+            u_stmt.bind_i64(9, c.input)?
+            u_stmt.bind_i64(10, c.output)?
+            u_stmt.bind_i64(11, total)?
+            u_stmt.bind_text(12, usage_status)?
+            u_stmt.bind_opt_text(13, host_db_nonempty_opt(c.error))?
+            u_stmt.bind_text(14, thread)?
+            u_stmt.bind_text(15, thread)?
+            u_stmt.bind_text(16, c.turn_id)?
+            u_stmt.bind_text(17, c.request_key)?
+            let _ = u_stmt.step()?
+        }
+
+        // 6. Monotonic session cursors + charged_usage baseline.
+        let is_stale = has_a
+            || (cur_remote_seq is .Some(cr) && c.remote_seq < cr)
+            || (cur_usage_seq is .Some(cu) && c.usage_seq < cu)
+        let final_charged = if is_stale {
+            match cur_charged {
+                .Some(ex) => ex.clone(),
+                .None => host_build_charged_usage_json(c.charged_input, c.charged_output),
+            }
+        } else {
+            host_build_charged_usage_json(c.charged_input, c.charged_output)
+        }
+        {
+            let upd = db.prepare(
+                "UPDATE session SET last_seq = ?1, native_id = COALESCE(?2, native_id), updated_at = CASE WHEN ?3 > updated_at THEN ?3 ELSE updated_at END, remote_seq = ?4, usage_seq = ?5, charged_usage = ?6 WHERE id = ?7;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, seq_cursor)?
+            upd.bind_opt_text(2, if c.native_id.is_empty() { .None } else { .Some(c.native_id.clone()) })?
+            upd.bind_i64(3, c.at)?
+            upd.bind_i64(4, final_remote_seq)?
+            upd.bind_i64(5, final_usage_seq)?
+            upd.bind_text(6, final_charged)?
+            upd.bind_text(7, c.session_id)?
+            let _ = upd.step()?
+        }
+        if c.context_saved is .Some(ctx_s) {
+            host_db_save_session_context_tx(db, c.session_id, ctx_s)?
+        }
     }
-    {
+
+    // conversations.send already reserved both timeline entries. The reply id is
+    // the turn id, so a retry cannot append a second pair or finish a newer reply.
+    if c.conversation_id is .Some(cid) && (!has_a || c.batch.is_some()) {
+        let status = if c.status == "aborted" { "stopped" } else if c.status == "failed" { "failed" } else { "done" }
+        if status == "failed" && c.assistant_text.is_empty() {
+            host_db_finish_reply(db, c.turn_id, status, acp_reply_failure_text(c.error), c.at)?
+        } else {
+            host_db_finish_reply(db, c.turn_id, status, c.assistant_text, c.at)?
+        }
         let upd = db.prepare(
-            "UPDATE session SET last_seq = ?1, native_id = COALESCE(?2, native_id), updated_at = CASE WHEN ?3 > updated_at THEN ?3 ELSE updated_at END, remote_seq = ?4, usage_seq = ?5, charged_usage = ?6 WHERE id = ?7;",
+            "UPDATE participant SET last_seq = MAX(last_seq, COALESCE((SELECT seq FROM message WHERE id=?1), last_seq))
+             WHERE conversation_id=?2 AND session_id=?3;",
         )?
         defer upd.finalize_quiet()
-        upd.bind_i64(1, seq_cursor)?
-        upd.bind_opt_text(2, if c.native_id.is_empty() { .None } else { .Some(c.native_id.clone()) })?
-        upd.bind_i64(3, c.at)?
-        upd.bind_i64(4, final_remote_seq)?
-        upd.bind_i64(5, final_usage_seq)?
-        upd.bind_text(6, final_charged)?
-        upd.bind_text(7, c.session_id)?
+        upd.bind_text(1, c.turn_id)?
+        upd.bind_text(2, cid)?
+        upd.bind_text(3, c.session_id)?
         let _ = upd.step()?
     }
+    let after_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
 
     // 7. Atomically settle `task_run` + `task` status if this turn belongs to a task run.
     if c.task_run_id is .Some(rid) && !rid.is_empty() {
@@ -1220,7 +1242,7 @@ pub fn host_db_finish_reply(
 ) needs { SqliteFfi } fails { ServerError } {
     let done = db.prepare(
         "UPDATE message SET status=?2, text=?3, revision=revision+1, text_revision=text_revision+1, updated_at=?4
-         WHERE id=?1 AND author='agent' AND status IN ('working','queued','waiting_for_input');",
+         WHERE id=?1 AND author='agent' AND status IN ('working','queued','waiting_for_input','stopping');",
     )?
     defer done.finalize_quiet()
     done.bind_text(1, id)?
@@ -1303,4 +1325,453 @@ pub fn host_db_claim_schedule_run(
             host_db_advance_schedule(db, inp.schedule_id, next)?
         }
     }?
+}
+
+// ============================================================================
+// Full Multi-Row/Multi-Delta `applyCommitBatch`, Atomic `saveLaunch`,
+// `checkRemoteCursor`, `saveContext`, `saveNativeFile`, `finishUsage` & Title
+// Mirrors `apps/host/src/sessions/store.ts`.
+// ============================================================================
+
+/// Persists `SessionContextSaved` onto `session` inside an open transaction (`store.ts` `saveContext`).
+pub fn host_db_save_session_context_tx(
+    db: SqliteDb,
+    session_id: str,
+    saved: SessionContextSaved,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE session
+         SET context_used = ?1, context_window = ?2, context_observed_at = ?3,
+             context_model = ?4, context_compacted_at = ?5, context_reason = ?6
+         WHERE id = ?7;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_opt_i64(1, saved.used)?
+    stmt.bind_opt_i64(2, saved.window)?
+    stmt.bind_i64(3, saved.observed_at_ms)?
+    stmt.bind_opt_text(4, if saved.model.is_empty() { .None } else { .Some(saved.model.clone()) })?
+    stmt.bind_opt_i64(5, saved.compacted_at_ms)?
+    stmt.bind_opt_text(6, saved.reason.host_str())?
+    stmt.bind_text(7, session_id)?
+    let _ = stmt.step()?
+}
+
+/// Marks the latest usage row for `(session_id, turn_id)` as `'error'` or `'aborted'` (`store.ts` `finishUsage`).
+pub fn host_db_finish_usage_tx(
+    db: SqliteDb,
+    session_id: str,
+    turn_id: str,
+    end: SessionRunEnd,
+) needs { SqliteFfi } fails { ServerError } {
+    if end.status == .Completed { return }
+    let st_str = if end.status == .Failed { "error" } else { "aborted" }
+    let err_opt: Option<str> = if end.status == .Failed { end.error.clone() } else { .None }
+    let stmt = db.prepare(
+        "UPDATE usage SET status = ?1, error = ?2
+         WHERE id = (SELECT MAX(id) FROM usage WHERE session_id = ?3 AND request_key LIKE ?4);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, st_str)?
+    stmt.bind_opt_text(2, host_db_nonempty_opt(err_opt))?
+    stmt.bind_text(3, session_id)?
+    stmt.bind_text(4, "$turn_id:%")?
+    let _ = stmt.step()?
+}
+
+/// Inner transactional body of `host_db_apply_commit_batch` (caller holds `BEGIN IMMEDIATE`).
+/// Applies ALL `batch.rows`, ALL `batch.usage_deltas`, ALL `batch.extra_usage`, `usage_turn` links,
+/// `finishUsage`, monotonic `last_seq`/`remote_seq`/`usage_seq`, and full `charged_usage` baseline.
+pub fn host_db_apply_commit_batch_tx(
+    db: SqliteDb,
+    batch: SessionCommitBatch,
+    task_run_id: Option<str>,
+    at: i64,
+) -> SessionCommitAck needs { SqliteFfi } fails { ServerError } {
+    let .Some(cur) = host_db_get_session(db, batch.session_id)? else {
+        return SessionCommitAck {
+            conn_gen: batch.conn_gen, session_id: batch.session_id.clone(), native_id: batch.native_id.clone(),
+            turn_id: batch.turn_id.clone(), batch_seq: batch.batch_seq, ok: false,
+            committed_remote_seq: .None, committed_entry_seq: 0i64,
+            error: .Some("session '${batch.session_id}' not found"),
+        }
+    }
+    if cur.native_id is .Some(persisted_nid) && !persisted_nid.is_empty() && !batch.native_id.is_empty() && persisted_nid != batch.native_id {
+        return SessionCommitAck {
+            conn_gen: batch.conn_gen, session_id: batch.session_id.clone(), native_id: batch.native_id.clone(),
+            turn_id: batch.turn_id.clone(), batch_seq: batch.batch_seq, ok: false,
+            committed_remote_seq: .None, committed_entry_seq: 0i64,
+            error: .Some("session nativeId mismatch: persisted=$persisted_nid batch=${batch.native_id}"),
+        }
+    }
+
+    let seq = cur.last_seq
+    let model = cur.model.clone()
+    for row_idx in 0..batch.rows.len() {
+        let row = batch.rows[row_idx]
+        let entry_id = session_blood_entry_id(batch.turn_id, batch.from_remote_seq, row_idx, row)
+        if host_db_has_entry(db, cur.id, entry_id)? { continue }
+        seq += 1i64
+        let msg_json = row.to_agent_message_json()
+        let ins = db.prepare(
+            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, cur.id)?
+        ins.bind_i64(2, seq)?
+        ins.bind_text(3, entry_id)?
+        ins.bind_text(4, msg_json)?
+        ins.bind_i64(5, if row.timestamp_ms > 0 { row.timestamp_ms } else { at })?
+        let _ = ins.step()?
+        if row.role == .Assistant {
+            if session_model_asked_for(.Some(row.model.clone())) is .Some(rep) && model != .Some(rep.clone()) {
+                host_db_save_session_model(db, cur.id, .Some(rep.clone()))?
+                model = .Some(rep)
+            }
+        }
+    }
+
+    let native_root = if !batch.native_id.is_empty() { batch.native_id.clone() } else { cur.native_id.clone() ?? "root" }
+    let last_delta_seq: Option<i64> = .None
+    for d in batch.usage_deltas {
+        let span = d.span_id.clone() ?? batch.turn_id.clone()
+        if task_run_id is .Some(rid) && !rid.is_empty() && !span.is_empty() {
+            let ut = db.prepare(
+                "INSERT INTO usage_turn (session_id, thread_id, turn_id, task_run_id) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id, thread_id, turn_id) DO NOTHING;",
+            )?
+            defer ut.finalize_quiet()
+            ut.bind_text(1, cur.id)?
+            ut.bind_text(2, d.thread)?
+            ut.bind_text(3, span)?
+            ut.bind_text(4, rid)?
+            let _ = ut.step()?
+        }
+        let u_src = if d.aggregate { "delta" } else { "live" }
+        let u_stmt = db.prepare(
+            "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
+               input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
+               price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
+               request_key, usage_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, CAST(?17 AS REAL), 'ok', NULL,
+               ?18, ?19, ?20, ?21, ?22, ?23)
+             ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+        )?
+        defer u_stmt.finalize_quiet()
+        u_stmt.bind_i64(1, if d.at_ms > 0 { d.at_ms } else { at })?
+        u_stmt.bind_text(2, cur.id)?
+        u_stmt.bind_text(3, cur.agent_id)?
+        u_stmt.bind_opt_text(4, host_db_nonempty_opt(cur.conversation_id))?
+        u_stmt.bind_opt_text(5, host_db_nonempty_opt(cur.task_id))?
+        u_stmt.bind_opt_text(6, host_db_nonempty_opt(task_run_id))?
+        u_stmt.bind_text(7, cur.runtime)?
+        u_stmt.bind_text(8, d.model)?
+        u_stmt.bind_i64(9, d.usage.input)?
+        u_stmt.bind_i64(10, d.usage.output)?
+        u_stmt.bind_i64(11, d.usage.cache_read)?
+        u_stmt.bind_i64(12, d.usage.cache_write)?
+        u_stmt.bind_opt_i64(13, d.cache_write_1h)?
+        u_stmt.bind_opt_i64(14, d.usage.reasoning)?
+        u_stmt.bind_i64(15, d.usage.total_tokens)?
+        u_stmt.bind_bool(16, d.cache_reported)?
+        match d.provider_cost {
+            .Some(pc) => u_stmt.bind_text(17, "$pc")?,
+            .None => u_stmt.bind_null(17)?,
+        }
+        u_stmt.bind_text(18, native_root)?
+        u_stmt.bind_text(19, d.thread)?
+        u_stmt.bind_opt_text(20, host_db_nonempty_opt(d.parent))?
+        u_stmt.bind_opt_text(21, if span.is_empty() { .None } else { .Some(span) })?
+        u_stmt.bind_text(22, d.idempotency_key)?
+        u_stmt.bind_text(23, u_src)?
+        let _ = u_stmt.step()?
+        last_delta_seq = .Some(d.seq)
+    }
+
+    for idx in 0..batch.extra_usage.len() {
+        let ex = batch.extra_usage[idx]
+        let req_key = "extra:${batch.turn_id}:${batch.from_remote_seq}:$idx"
+        let u_stmt = db.prepare(
+            "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
+               input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
+               price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
+               request_key, usage_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, NULL, ?17, ?18,
+               ?19, ?19, NULL, ?20, ?21, 'live')
+             ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+        )?
+        defer u_stmt.finalize_quiet()
+        u_stmt.bind_i64(1, if ex.at_ms > 0 { ex.at_ms } else { at })?
+        u_stmt.bind_text(2, cur.id)?
+        u_stmt.bind_text(3, cur.agent_id)?
+        u_stmt.bind_opt_text(4, host_db_nonempty_opt(cur.conversation_id))?
+        u_stmt.bind_opt_text(5, host_db_nonempty_opt(cur.task_id))?
+        u_stmt.bind_opt_text(6, host_db_nonempty_opt(task_run_id))?
+        u_stmt.bind_text(7, cur.runtime)?
+        u_stmt.bind_text(8, ex.model)?
+        u_stmt.bind_i64(9, ex.usage.input)?
+        u_stmt.bind_i64(10, ex.usage.output)?
+        u_stmt.bind_i64(11, ex.usage.cache_read)?
+        u_stmt.bind_i64(12, ex.usage.cache_write)?
+        u_stmt.bind_opt_i64(13, ex.cache_write_1h)?
+        u_stmt.bind_opt_i64(14, ex.usage.reasoning)?
+        u_stmt.bind_i64(15, ex.usage.total_tokens)?
+        u_stmt.bind_bool(16, ex.cache_reported)?
+        u_stmt.bind_text(17, ex.status)?
+        u_stmt.bind_opt_text(18, host_db_nonempty_opt(ex.error))?
+        u_stmt.bind_text(19, native_root)?
+        u_stmt.bind_text(20, batch.turn_id)?
+        u_stmt.bind_text(21, req_key)?
+        let _ = u_stmt.step()?
+    }
+
+    if last_delta_seq is .Some(ds) {
+        let uu = db.prepare(
+            "UPDATE session SET usage_seq = CASE WHEN usage_seq IS NULL OR ?1 > usage_seq THEN ?1 ELSE usage_seq END WHERE id = ?2;",
+        )?
+        defer uu.finalize_quiet()
+        uu.bind_i64(1, ds)?
+        uu.bind_text(2, cur.id)?
+        let _ = uu.step()?
+    }
+    if batch.is_final && batch.end is .Some(end_info) {
+        host_db_finish_usage_tx(db, cur.id, batch.turn_id, end_info)?
+    }
+
+    let next_remote_seq: Option<i64> = match (cur.remote_seq, batch.commit_cursor_seq) {
+        (.Some(cr), .Some(cc)) => .Some(if cc > cr { cc } else { cr }),
+        (.None, .Some(cc)) => .Some(cc),
+        (prev, .None) => prev,
+    }
+    let baseline_json: Option<str> = match batch.charged_baseline {
+        .Some(b) => .Some(b.to_json()),
+        .None => .None,
+    }
+    {
+        let upd = db.prepare(
+            "UPDATE session
+             SET last_seq = ?1,
+                 updated_at = CASE WHEN ?2 > updated_at THEN ?2 ELSE updated_at END,
+                 remote_seq = COALESCE(?3, remote_seq),
+                 charged_usage = COALESCE(?4, charged_usage)
+             WHERE id = ?5;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, seq)?
+        upd.bind_i64(2, at)?
+        upd.bind_opt_i64(3, next_remote_seq)?
+        upd.bind_opt_text(4, baseline_json)?
+        upd.bind_text(5, cur.id)?
+        let _ = upd.step()?
+    }
+
+    SessionCommitAck {
+        conn_gen: batch.conn_gen,
+        session_id: cur.id,
+        native_id: native_root,
+        turn_id: batch.turn_id.clone(),
+        batch_seq: batch.batch_seq,
+        ok: true,
+        committed_remote_seq: next_remote_seq,
+        committed_entry_seq: seq,
+        error: .None,
+    }
+}
+
+/// Standalone atomic wrapper for `host_db_apply_commit_batch_tx` (one SQLite IMMEDIATE transaction).
+pub fn host_db_apply_commit_batch(
+    db: SqliteDb,
+    batch: SessionCommitBatch,
+    task_run_id: Option<str>,
+    at: i64,
+) -> SessionCommitAck needs { SqliteFfi } {
+    let tx_res: Result<SessionCommitAck, ServerError> = try {
+        let ack = db.with_transaction() {
+            host_db_apply_commit_batch_tx(db, batch.clone(), task_run_id.clone(), at)?
+        }?
+        .Ok(ack)
+    } catch {
+        err => .Err(err),
+    }
+    match tx_res {
+        .Ok(ack) => ack,
+        .Err(err) => SessionCommitAck {
+            conn_gen: batch.conn_gen, session_id: batch.session_id.clone(), native_id: batch.native_id.clone(),
+            turn_id: batch.turn_id.clone(), batch_seq: batch.batch_seq, ok: false,
+            committed_remote_seq: .None, committed_entry_seq: 0i64, error: .Some(err.format()),
+        },
+    }
+}
+
+/// Atomic `saveLaunch` (`store.ts` `saveLaunch`): updates `native_id`, clears native file & breakdown
+/// when `native_id` changes, aligns `remote_seq`, resets `usage_seq = NULL`, resets `charged_usage = NULL`
+/// for Codex, optionally updates `model`/`model_override`, and persists `context_sources_json`.
+pub fn host_db_save_launch(
+    db: SqliteDb,
+    session_id: str,
+    native_id: str,
+    open_remote_seq: Option<i64>,
+    launch_sources_json: Option<str>,
+    model_opt: Option<str>,
+    model_override_opt: Option<str>,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let .Some(cur) = host_db_get_session(db, session_id)? else {
+            fail ServerError.InvalidArg { detail: "Session removed during launch" }
+        }
+        let native_changed = match cur.native_id {
+            .Some(prev) if !prev.is_empty() && prev != native_id => true,
+            _ => false,
+        }
+        {
+            let upd = db.prepare(
+                "UPDATE session
+                 SET native_id = ?1,
+                     native_session_file = CASE WHEN ?2 THEN NULL ELSE native_session_file END,
+                     native_file_verified_at = CASE WHEN ?2 THEN NULL ELSE native_file_verified_at END,
+                     context_breakdown_json = CASE WHEN ?2 THEN NULL ELSE context_breakdown_json END,
+                     context_breakdown_at = CASE WHEN ?2 THEN NULL ELSE context_breakdown_at END,
+                     updated_at = ?3,
+                     remote_seq = ?4,
+                     usage_seq = NULL,
+                     charged_usage = CASE WHEN runtime = 'codex' THEN NULL ELSE charged_usage END,
+                     context_sources_json = COALESCE(?5, context_sources_json)
+                 WHERE id = ?6;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_text(1, native_id)?
+            upd.bind_bool(2, native_changed)?
+            upd.bind_i64(3, at)?
+            upd.bind_opt_i64(4, open_remote_seq)?
+            upd.bind_opt_text(5, host_db_nonempty_opt(launch_sources_json))?
+            upd.bind_text(6, session_id)?
+            let _ = upd.step()?
+        }
+        if db.query_i64("SELECT changes();")? == 0 {
+            fail ServerError.InvalidArg { detail: "Session removed during launch" }
+        }
+        if model_opt.is_some() || model_override_opt.is_some() {
+            let mu = db.prepare("UPDATE session SET model = COALESCE(?1, model), model_override = ?2 WHERE id = ?3;")?
+            defer mu.finalize_quiet()
+            mu.bind_opt_text(1, host_db_nonempty_opt(model_opt))?
+            mu.bind_opt_text(2, host_db_nonempty_opt(model_override_opt))?
+            mu.bind_text(3, session_id)?
+            let _ = mu.step()?
+        }
+    }?
+}
+
+/// Self-heals stale persisted `session.remote_seq` in SQLite when it exceeds `ring_last_seq`
+/// (`store.ts` `checkRemoteCursor`). Returns `true` iff a stale cursor was cleared.
+pub fn host_db_check_remote_cursor(
+    db: SqliteDb,
+    session_id: str,
+    ring_last_seq: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let cur = host_sql_query_opt_i64_1(db, "SELECT remote_seq FROM session WHERE id = ?1 LIMIT 1;", session_id)?
+    if session_check_remote_cursor(cur, ring_last_seq).is_none() && cur.is_some() {
+        host_sql_exec_1_text(db, "UPDATE session SET remote_seq = NULL WHERE id = ?1;", session_id)?
+        return true
+    }
+    false
+}
+
+/// Persists `session.native_session_file` + `native_file_verified_at` strictly fenced by `native_id`.
+pub fn host_db_save_native_file(
+    db: SqliteDb,
+    session_id: str,
+    expected_native_id: str,
+    file_path: str,
+    at: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if expected_native_id.is_empty() || file_path.is_empty() { return false }
+    let stmt = db.prepare(
+        "UPDATE session SET native_session_file = ?1, native_file_verified_at = ?2
+         WHERE id = ?3 AND native_id = ?4;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, file_path)?
+    stmt.bind_i64(2, at)?
+    stmt.bind_text(3, session_id)?
+    stmt.bind_text(4, expected_native_id)?
+    let _ = stmt.step()?
+    db.query_i64("SELECT changes();")? > 0
+}
+
+/// Sets `session.session_title` (`store.ts` `setTaskSessionTitle` / `claimTaskTitle` semantics).
+pub fn host_db_set_session_title(
+    db: SqliteDb,
+    session_id: str,
+    title: str,
+    from_session: bool,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if title.is_empty() { return false }
+    let stmt = db.prepare(
+        "UPDATE session SET session_title = ?1
+         WHERE id = ?2 AND retired = 0 AND session_title IS NOT ?1
+           AND (session_title IS NULL OR ?3 = 1);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, title)?
+    stmt.bind_text(2, session_id)?
+    stmt.bind_bool(3, from_session)?
+    let _ = stmt.step()?
+    db.query_i64("SELECT changes();")? > 0
+}
+
+/// Reconciles Codex native JSONL usage entries into `usage` (`accounting.ts` `reconcile`).
+pub fn host_db_reconcile_codex_usage(
+    db: SqliteDb,
+    row: HostSessionRow,
+    task_run_id: Option<str>,
+    requests: Vec<SessionUsageDelta>,
+    at: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let .Some(native_root) = row.native_id else { return 0u64 }
+    if row.runtime != "codex" || native_root.is_empty() || requests.is_empty() { return 0u64 }
+    let inserted: u64 = 0u64
+    db.with_transaction() {
+        for d in requests {
+            let before = db.query_i64("SELECT COUNT(*) FROM usage;")?
+            let u_stmt = db.prepare(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
+                   input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
+                   price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
+                   request_key, usage_source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'codex', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, 0, CAST(?16 AS REAL), 'ok', NULL,
+                   ?17, ?18, ?19, ?20, ?21, 'native')
+                 ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+            )?
+            defer u_stmt.finalize_quiet()
+            u_stmt.bind_i64(1, if d.at_ms > 0 { d.at_ms } else { at })?
+            u_stmt.bind_text(2, row.id)?
+            u_stmt.bind_text(3, row.agent_id)?
+            u_stmt.bind_opt_text(4, host_db_nonempty_opt(row.conversation_id))?
+            u_stmt.bind_opt_text(5, host_db_nonempty_opt(row.task_id))?
+            u_stmt.bind_opt_text(6, host_db_nonempty_opt(task_run_id))?
+            u_stmt.bind_text(7, if d.model.is_empty() { row.model.clone() ?? "codex" } else { d.model })?
+            u_stmt.bind_i64(8, d.usage.input)?
+            u_stmt.bind_i64(9, d.usage.output)?
+            u_stmt.bind_i64(10, d.usage.cache_read)?
+            u_stmt.bind_i64(11, d.usage.cache_write)?
+            u_stmt.bind_opt_i64(12, d.cache_write_1h)?
+            u_stmt.bind_opt_i64(13, d.usage.reasoning)?
+            u_stmt.bind_i64(14, d.usage.total_tokens)?
+            u_stmt.bind_bool(15, d.cache_reported)?
+            match d.provider_cost {
+                .Some(pc) => u_stmt.bind_text(16, "$pc")?,
+                .None => u_stmt.bind_null(16)?,
+            }
+            u_stmt.bind_text(17, native_root)?
+            u_stmt.bind_text(18, if d.thread.is_empty() { native_root.clone() } else { d.thread })?
+            u_stmt.bind_opt_text(19, host_db_nonempty_opt(d.parent))?
+            u_stmt.bind_opt_text(20, host_db_nonempty_opt(d.span_id))?
+            u_stmt.bind_text(21, d.idempotency_key)?
+            let _ = u_stmt.step()?
+            if db.query_i64("SELECT COUNT(*) FROM usage;")? > before {
+                inserted += 1u64
+            }
+        }
+    }?
+    inserted
 }

@@ -274,6 +274,8 @@ pub struct SessionContextState {
     pub title: Option<str>
     pub commands: Option<SessionCommands>
     pub dirty_for_save: bool
+    pub claude_turn_model: Option<str>
+    pub claude_turn_crossed_boundary: bool
 }
 
 pub fn SessionContextState.new(
@@ -298,6 +300,8 @@ pub fn SessionContextState.new(
         title: .None,
         commands: .None,
         dirty_for_save: false,
+        claude_turn_model: .None,
+        claude_turn_crossed_boundary: false,
     }
 }
 
@@ -305,6 +309,65 @@ pub fn SessionContextState.start_run(mut ctx: SessionContextState, run_id: str) 
     ctx.active_run_id = .Some(run_id.clone())
     ctx.run_model = .None
     ctx.live_observation = false
+    ctx.claude_turn_model = .None
+    ctx.claude_turn_crossed_boundary = false
+}
+
+/// Marks that the active Claude turn crossed a tool call, compaction, or model boundary
+/// (`context.ts` `TurnResult.#crossedBoundary`), disabling the single-turn `result` fallback.
+pub fn SessionContextState.see_claude_boundary(mut ctx: SessionContextState) {
+    if ctx.runtime == "claude" {
+        ctx.claude_turn_crossed_boundary = true
+    }
+}
+
+/// Records the model named by a Claude root assistant message during the active turn.
+pub fn SessionContextState.see_claude_assistant_model(mut ctx: SessionContextState, model: str) {
+    if ctx.runtime != "claude" || model.is_empty() || model == "<synthetic>" {
+        return
+    }
+    if ctx.claude_turn_model is .Some(prev) && prev != model {
+        ctx.claude_turn_crossed_boundary = true
+    }
+    ctx.claude_turn_model = .Some(model.clone())
+}
+
+/// Claude `TurnResult` single-turn usage fallback (`context.ts` `resultReading`):
+/// when Claude omitted streaming context usage (or reported 0 tokens), uses the single-turn
+/// `result` frame's `input + cache_read + cache_write` against `modelUsage[model].contextWindow`
+/// iff `subtype == "success"`, `num_turns == 1`, and no tool/compaction/model boundary was crossed.
+pub fn SessionContextState.apply_claude_result_fallback(
+    mut ctx: SessionContextState,
+    subtype: str,
+    num_turns: i64,
+    input_tokens: i64,
+    cache_read: i64,
+    cache_write: i64,
+    context_window: i64,
+    at_ms: i64,
+) -> bool {
+    if ctx.runtime != "claude" || ctx.active_run_id.is_none() || ctx.live_observation {
+        return false
+    }
+    if ctx.claude_turn_crossed_boundary || subtype != "success" || num_turns != 1 {
+        return false
+    }
+    if input_tokens < 0 || cache_read < 0 || cache_write < 0 || context_window <= 0 {
+        return false
+    }
+    let used = input_tokens + cache_read + cache_write
+    if used <= 0 || used > context_window {
+        return false
+    }
+    ctx.sample(
+        .Some(SessionContextSample {
+            tokens: .Some(used),
+            context_window: .Some(context_window),
+            percent: .None,
+        }),
+        at_ms,
+    )
+    ctx.live_observation
 }
 
 pub fn SessionContextState.end_run(mut ctx: SessionContextState) -> Option<SessionContextSaved> {
@@ -594,4 +657,345 @@ pub fn SessionCommandCache.get(
 ) -> Option<SessionCommands> {
     let key = command_cache_key(machine_id, runtime, cwd)
     cache.entries.lookup(key)
+}
+
+/// Restores `SessionContextReason` from the persisted `session.context_reason` column.
+pub fn session_context_reason_from_db(raw: Option<str>) -> SessionContextReason {
+    match raw {
+        .None => .Valid,
+        .Some(r) => if r == "missing" {
+            .Missing
+        } else if r == "compacted" {
+            .Compacted
+        } else if r == "model" {
+            .ModelChanged
+        } else if r == "inconsistent" {
+            .Inconsistent
+        } else {
+            .NativeSession
+        },
+    }
+}
+
+// ============================================================================
+// Failure Classification (`apps/host/src/sessions/failure.ts`)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum SessionFailureClass {
+    Auth
+    Quota
+    RateLimited
+    Billing
+    ModelUnavailable
+    InputTooLarge
+    ModelRefused
+    InvalidRequest
+    Overloaded
+    Provider
+    RuntimeExited
+    LimitReached
+    OutputSchema
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub enum SessionCredentialProblem {
+    Missing
+    Rejected
+}
+
+/// Validates whether a machine label reads naturally in a sentence (`failure.ts` `machineInSentence`):
+/// starts with a letter, contains only letters/digits/spaces/`.`/`'`/`_`/`-`, and has no run of 3+ digits.
+pub fn session_machine_in_sentence(label: str) -> str {
+    let trimmed = label.trim()
+    if trimmed.is_empty() {
+        return "that machine"
+    }
+    let first = trimmed.byte(0)
+    let first_alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first >= 128u8
+    if !first_alpha {
+        return "that machine"
+    }
+    let digit_run: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= '0' && b <= '9' {
+            digit_run += 1
+            if digit_run >= 3 {
+                return "that machine"
+            }
+        } else {
+            digit_run = 0
+            let ok = (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || b == ' '
+                || b == '.'
+                || b == '\''
+                || b == '_'
+                || b == '-'
+                || b >= 128u8
+            if !ok {
+                return "that machine"
+            }
+        }
+    }
+    trimmed
+}
+
+/// Classifies raw runtime failure text into `(SessionFailureClass, Option<SessionCredentialProblem>)`.
+pub fn session_classify_error_text(raw: str) -> (SessionFailureClass, Option<SessionCredentialProblem>) {
+    let lower = host_ascii_lower(raw)
+    if lower.contains("not signed in") || lower.contains("no api key") || lower.contains("missing api key") || lower.contains("credentials not found") {
+        return (.Auth, .Some(.Missing))
+    }
+    if lower.contains("unauthorized") || lower.contains("invalid api key") || lower.contains("authentication failed") || lower.contains("401") || lower.contains("auth_failed") {
+        return (.Auth, .Some(.Rejected))
+    }
+    if lower.contains("insufficient_quota") || lower.contains("out of credit") || lower.contains("billing") || lower.contains("402") {
+        return (.Billing, .None)
+    }
+    if lower.contains("quota") || lower.contains("usage limit") {
+        return (.Quota, .None)
+    }
+    if lower.contains("rate_limit") || lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("429") {
+        return (.RateLimited, .None)
+    }
+    if lower.contains("model_not_found") || lower.contains("model not found") || lower.contains("unknown model") || lower.contains("no such model") {
+        return (.ModelUnavailable, .None)
+    }
+    if lower.contains("context length") || lower.contains("context window") || lower.contains("too many tokens") || lower.contains("input_too_large") || lower.contains("prompt is too long") {
+        return (.InputTooLarge, .None)
+    }
+    if lower.contains("model_refused") || lower.contains("refusal") || lower.contains("content_policy") {
+        return (.ModelRefused, .None)
+    }
+    if lower.contains("overloaded") || lower.contains("529") || lower.contains("503") {
+        return (.Overloaded, .None)
+    }
+    if lower.contains("invalid_request") || lower.contains("bad request") || lower.contains("400") {
+        return (.InvalidRequest, .None)
+    }
+    if lower.contains("output_schema") || lower.contains("schema mismatch") {
+        return (.OutputSchema, .None)
+    }
+    if lower.contains("limit_reached") || lower.contains("max_turns") || lower.contains("token budget") {
+        return (.LimitReached, .None)
+    }
+    if lower.contains("exited") || lower.contains("closed stdout") || lower.contains("broken pipe") || lower.contains("eof") {
+        return (.RuntimeExited, .None)
+    }
+    if lower.contains("500") || lower.contains("502") || lower.contains("504") || lower.contains("internal server error") {
+        return (.Provider, .None)
+    }
+    (.Unknown, .None)
+}
+
+/// Human-readable one-line explanation for a failed run (`failure.ts` `explain`).
+pub fn session_explain_failure(
+    failure: SessionFailureClass,
+    credential: Option<SessionCredentialProblem>,
+    runtime: str,
+    elsewhere: Option<str>,
+) -> str {
+    let rt_name = if runtime.is_empty() { "The runtime" } else { runtime }
+    match failure {
+        .Auth => match credential {
+            .Some(.Missing) => match elsewhere {
+                .Some(label) => {
+                    let place = session_machine_in_sentence(label)
+                    "$rt_name has no sign-in on $place. Sign in to it in a terminal on that machine (or set its key there), then retry."
+                },
+                .None => "$rt_name has no sign-in on this machine. Sign in to it (or set its key) in a terminal, then retry.",
+            },
+            .Some(.Rejected) => "The model service refused ${rt_name}'s sign-in or key. Check it, then retry.",
+            .None => "$rt_name could not sign in to its model service. Check its sign-in or key, then retry.",
+        },
+        .Quota => "$rt_name used up a limit on its model service. Retry when the limit has reset.",
+        .RateLimited => "$rt_name was rate limited by its model service. Wait a little, then retry.",
+        .Billing => "The model service says the account behind $rt_name is out of credit. Top it up, then retry.",
+        .ModelUnavailable => "The model service has no such model for $rt_name. Choose another model for this agent.",
+        .InputTooLarge => "This conversation no longer fits the model's context window. Reset the context, then retry.",
+        .ModelRefused => "The model declined to answer this message.",
+        .InvalidRequest => "The model service rejected what $rt_name sent. Retry, and if it repeats, the request itself is what it refuses.",
+        .Overloaded => "The model service was too busy. Wait a little, then retry.",
+        .Provider => "The model service failed on its own side. Wait a little, then retry.",
+        .RuntimeExited => "$rt_name closed before this reply finished. Retry.",
+        .LimitReached => "$rt_name stopped at a limit set for this reply.",
+        .OutputSchema => "$rt_name could not produce the output this reply asked for.",
+        .Unknown => "$rt_name stopped before this reply finished. Its own words are in the host's log.",
+    }
+}
+
+// ============================================================================
+// `/goal` Command Parser (`apps/host/src/sessions/commands.ts`)
+// ============================================================================
+
+@derive(Eq)
+pub enum SessionGoalAction {
+    Clear
+    Show
+    SetStatus { status: str }
+    SetObjective { objective: str, token_budget: Option<i64> }
+    Invalid { message: str }
+}
+
+/// Parses a `/goal ...` prompt prefix (`commands.ts` `executeGoalCommand` + `parseGoalObjective`).
+/// Returns `.None` if `raw_prompt` is not a `/goal` slash command.
+pub fn session_parse_goal_command(raw_prompt: str) -> Option<SessionGoalAction> {
+    let trimmed = raw_prompt.trim()
+    if !trimmed.starts_with("/goal") {
+        return .None
+    }
+    if trimmed.len() > 5 {
+        let next_b = trimmed.byte(5)
+        if next_b != ' ' && next_b != '\t' && next_b != '\n' && next_b != '\r' {
+            return .None
+        }
+    }
+    let arg = if trimmed.len() <= 5 { "" } else { trimmed[5..trimmed.len()].trim() }
+    let lower = host_ascii_lower(arg)
+    if lower.is_empty() {
+        return .Some(.Show)
+    }
+    if lower == "clear" {
+        return .Some(.Clear)
+    }
+    if lower == "pause" {
+        return .Some(.SetStatus { status: "paused" })
+    }
+    if lower == "resume" {
+        return .Some(.SetStatus { status: "active" })
+    }
+    if lower == "--tokens" || lower.starts_with("--tokens ") || lower.starts_with("--tokens\t") {
+        let rest = if arg.len() <= 8 { "" } else { arg[8..arg.len()].trim() }
+        let sp: u64 = 0
+        while sp < rest.len() && rest.byte(sp) != ' ' && rest.byte(sp) != '\t' {
+            sp += 1
+        }
+        if sp == 0 || sp >= rest.len() {
+            return .Some(.Invalid { message: "Use /goal --tokens <positive integer> <objective>" })
+        }
+        let num_str = rest[0..sp]
+        let obj = rest[sp..rest.len()].trim()
+        let parsed_opt: Option<i64> = try std.num.parse_i64(num_str)
+        let parsed = parsed_opt ?? -1i64
+        if parsed < 1i64 || obj.is_empty() {
+            return .Some(.Invalid { message: "Use /goal --tokens <positive integer> <objective>" })
+        }
+        return .Some(.SetObjective { objective: obj, token_budget: .Some(parsed) })
+    }
+    .Some(.SetObjective { objective: arg, token_budget: .None })
+}
+
+// ============================================================================
+// Launch Option & Title Helpers (`launch.ts`, `opening.ts`, `session-state.ts`)
+// ============================================================================
+
+/// Maps requested thinking level to supported runtime effort (`launch.ts` `effortsFor`).
+pub fn session_efforts_for(runtime: str, requested: Option<str>) -> Option<str> {
+    let .Some(raw) = requested else { return .None }
+    let level = host_ascii_lower(raw.trim())
+    if level.is_empty() || level == "off" || level == "none" || level == "default" {
+        return .None
+    }
+    if runtime == "claude" {
+        if level == "low" || level == "medium" || level == "high" || level == "max" {
+            return .Some(level)
+        }
+        if level == "xhigh" || level == "minimal" {
+            return .Some(if level == "xhigh" { "max" } else { "low" })
+        }
+        return .None
+    }
+    if runtime == "codex" {
+        if level == "minimal" || level == "low" || level == "medium" || level == "high" || level == "xhigh" {
+            return .Some(level)
+        }
+        if level == "max" {
+            return .Some("xhigh")
+        }
+        return .None
+    }
+    .Some(level)
+}
+
+/// Policy flags for `session_disallowed_tools_for`.
+@derive(Copy, Eq)
+pub struct SessionToolPolicy {
+    pub is_leader: bool
+    pub is_bug_review: bool
+}
+
+/// Returns disallowed CLI tools for Leader or bug-review sessions (`launch.ts` `disallowedToolsFor`).
+pub fn session_disallowed_tools_for(policy: SessionToolPolicy, runtime: str) -> Vec<str> {
+    if policy.is_leader {
+        if runtime == "claude" {
+            return ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch"]
+        }
+        return ["shell", "write_file", "edit_file"]
+    }
+    if policy.is_bug_review {
+        if runtime == "claude" {
+            return ["Edit", "Write", "NotebookEdit"]
+        }
+        return ["write_file", "edit_file"]
+    }
+    []
+}
+
+/// True iff the runtime keeps prior system prompt/options across native resume (`launch.ts` `keptOnResume`).
+pub fn session_kept_on_resume(runtime: str) -> bool {
+    runtime == "codex" || runtime == "claude"
+}
+
+/// Detects expired/unlisted native session resume errors warranting session replacement (`opening.ts` `isUnlistedResume`).
+pub fn session_is_unlisted_resume_error(err_msg: str) -> bool {
+    let lower = host_ascii_lower(err_msg)
+    lower.contains("no conversation found")
+        || lower.contains("session not found")
+        || lower.contains("unknown session")
+        || lower.contains("unlisted")
+        || lower.contains("could not find session")
+        || lower.contains("cannot resume session")
+}
+
+/// Detects transient gone/exited process errors warranting a single automatic reopen retry (`turns.ts`).
+pub fn session_is_gone_error(err_msg: str) -> bool {
+    let lower = host_ascii_lower(err_msg)
+    lower.contains("gone")
+        || lower.contains("closed stdout")
+        || lower.contains("broken pipe")
+        || lower.contains("backend closed")
+        || lower.contains("already exited")
+}
+
+/// Inline instructions fallback when a driver refuses `appendSystemPrompt` (`turns.ts` `withInstructions`).
+pub fn session_with_instructions_inline(instructions: Option<str>, prompt: str) -> str {
+    let .Some(inst) = instructions else { return prompt.clone() }
+    let trimmed = inst.trim()
+    if trimmed.is_empty() {
+        return prompt.clone()
+    }
+    "<instructions>\n$trimmed\n</instructions>\n\n$prompt"
+}
+
+/// Filters echoed `#` / markdown heading artifacts from native runtime title updates (`session-state.ts`).
+pub fn session_filter_echo_title(raw_title: str) -> Option<str> {
+    let trimmed = raw_title.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+/// Canonical Global Leader system prompt (`conversations/turn-context.ts` `GLOBAL_LEADER_ROLE`).
+pub const SESSION_GLOBAL_LEADER_ROLE: str = "You are the Global Leader for Yuki. Coordinate work across projects, agents, tasks, and schedules using only the provided Yuki tools. Never edit files or run shell commands directly; delegate implementation work to agents or tasks."
+
+/// Builds the full Leader `appendSystemPrompt` combining `SESSION_GLOBAL_LEADER_ROLE` and optional `leader.instructions`.
+pub fn session_global_leader_role_prompt(extra_instructions: Option<str>) -> str {
+    match extra_instructions {
+        .Some(extra) if !extra.trim().is_empty() => "${SESSION_GLOBAL_LEADER_ROLE}\n\n${extra.trim()}",
+        _ => SESSION_GLOBAL_LEADER_ROLE,
+    }
 }
