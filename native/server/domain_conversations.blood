@@ -3302,15 +3302,29 @@ priv fn domain_conv_handle_delete_archived(
 //   - ADR-0001: Default `mode = "steer"` while running; explicit `mode = "queue"` queues.
 // ============================================================================
 
+// The client tracks optimistic deliveries by message.id. Match the sender's
+// 1..128 UTF-16 unit limit, excluding embedded NULs in SQLite keys.
+priv fn domain_conv_valid_client_id(id: str) -> bool {
+    let units = 0u64
+    let i = 0u64
+    while i < id.len() {
+        let ch = std.text.decode_char(id, i)
+        if ch.c == 0u32 || ch.len == 0u64 { return false }
+        units += if ch.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if units > 128u64 { return false }
+        i += ch.len
+    }
+    units > 0u64
+}
+
+// Legacy Blood rows and channel-generated keys only store clientId in data.
 priv fn domain_conv_find_by_client_id(
     db: SqliteDb,
     cid: str,
     client_id: str,
 ) -> Option<DomainMessageRow> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
-        "SELECT id, conversation_id, seq, kind, author, agent_id, text, thinking, status,
-                revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at
-         FROM message
+        "SELECT id FROM message
          WHERE conversation_id = ?1 AND author = 'user'
            AND json_extract(data, '$.clientId') = ?2
          LIMIT 1;",
@@ -3320,24 +3334,7 @@ priv fn domain_conv_find_by_client_id(
     stmt.bind_text(2, client_id)?
     match stmt.step()? {
         .Done => .None,
-        .Row => .Some(DomainMessageRow {
-            id: stmt.column_text(0)?,
-            conversation_id: stmt.column_text(1)?,
-            seq: stmt.column_i64(2),
-            kind: stmt.column_text(3)?,
-            author: stmt.column_text(4)?,
-            agent_id: stmt.column_text_opt(5)?,
-            text: stmt.column_text(6)?,
-            thinking: stmt.column_text(7)?,
-            status: stmt.column_text(8)?,
-            revision: stmt.column_i64(9),
-            mentions_json: stmt.column_text(10)?,
-            root_message_id: stmt.column_text_opt(11)?,
-            reply_to_id: stmt.column_text_opt(12)?,
-            data_json: stmt.column_text(13)?,
-            created_at: stmt.column_i64(14),
-            updated_at: stmt.column_i64(15),
-        }),
+        .Row => domain_conv_load_message(db, stmt.column_text(0)?)?,
     }
 }
 
@@ -3544,6 +3541,9 @@ priv fn domain_conv_handle_send(
     let mentions = domain_conv_dedup_strs(domain_conv_json_str_array(doc, "mentions"))
     let into_opt = acp_json_opt_str(doc, "into")
     let client_id_opt = acp_json_opt_str(doc, "clientId")
+    if client_id_opt is .Some(id) && !domain_conv_valid_client_id(id) {
+        return .Err { message: "clientId must be 1 to 128 characters", problem_code: .Some("bad_client_id") }
+    }
     let client_mut_id_opt = acp_json_opt_str(doc, "clientMutationId")
     let channel_cur_opt = acp_json_opt_field(doc, "channel")
     let collab_cur_opt = acp_json_opt_field(doc, "collabRequest")
@@ -3590,7 +3590,7 @@ priv fn domain_conv_handle_send(
                 },
             }
         }
-        let eff_client_id_opt: Option<str> = client_id_opt
+        let eff_client_id_opt: Option<str> = client_id_opt.clone()
         let channel_mark_json_opt: Option<str> = .None
         if channel_cur_opt is .Some(ch_cur) && acp_json_kind_or_null(ch_cur) == .Object {
             let ch_id = (acp_json_opt_str(ch_cur, "channelId") ?? "").trim()
@@ -3644,7 +3644,13 @@ priv fn domain_conv_handle_send(
             }
         }
         if eff_client_id_opt is .Some(client_id) && !client_id.is_empty() {
-            if domain_conv_find_by_client_id(db, cid, client_id)? is .Some(existing_msg) {
+            let prior: Option<DomainMessageRow> = if client_id_opt.is_some() { domain_conv_load_message(db, client_id)? } else { .None }
+            if prior.is_none() { prior = domain_conv_find_by_client_id(db, cid, client_id)? }
+            if prior is .Some(existing_msg) {
+                if existing_msg.conversation_id != cid || existing_msg.author != "user" {
+                    db.exec("ROLLBACK")?
+                    return .Err { message: "clientId is taken", problem_code: .Some("client_id_taken") }
+                }
                 let replayed = domain_conv_reconstruct_send_result(db, existing_msg)?
                 if mut_dedup_pending is .Some((dkey, phash)) {
                     host_mutation_dedup_record(db, HostMutationDedupEntry {
@@ -3802,7 +3808,7 @@ priv fn domain_conv_handle_send(
 
         // Allocate user message seq & id.
         let user_seq = conv.last_seq + 1i64
-        let user_msg_id = domain_conv_next_id(db, "msg", now_ms)?
+        let user_msg_id = client_id_opt ?? domain_conv_next_id(db, "msg", now_ms)?
         let nobody = woke.is_empty() && joined.is_empty()
 
         // Build user message `data` JSON.

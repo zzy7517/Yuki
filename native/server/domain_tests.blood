@@ -1530,7 +1530,7 @@ test "D19 PM 144 draft promote dedup, ADR-0001 default steer vs queue, busy-turn
         let .Some(.Ok { result_json: s1_j, .. }) = s1 else { fail ServerError.Assertion { detail: "send1 failed" } }
         let msg1_id = domain_conv_extract_nested_str(s1_j, "message", "id")
         let reply1_id = domain_conv_extract_first_reply_id(s1_j)
-        assert !msg1_id.is_empty() && !reply1_id.is_empty()
+        assert msg1_id == "cid-1" && !reply1_id.is_empty()
 
         // Retry with SAME `clientMutationId` (even via different transport same deviceId!) -> exact replay!
         let caller_ssh = CallerContext.paired(11u64, "dev-phone-1", .SshTunnel, .None, .None, 2012i64)
@@ -1546,6 +1546,14 @@ test "D19 PM 144 draft promote dedup, ADR-0001 default steer vs queue, busy-turn
         )
         let .Some(.Ok { result_json: s1_cr_j, .. }) = s1_cid_replay else { fail ServerError.Assertion { detail: "PM 144 clientId replay failed" } }
         assert domain_conv_extract_nested_str(s1_cr_j, "message", "id") == msg1_id
+        assert domain_conv_extract_first_reply_id(s1_cr_j) == reply1_id
+
+        let taken = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid\",\"text\":\"new\",\"clientId\":\"$reply1_id\"}",
+            caller, 2013i64,
+        )
+        assert taken is .Some(.Err { problem_code: .Some("client_id_taken"), .. })
 
         // 3. Busy-turn archive guard: `reply1_id` is `working`, so archiving MUST be refused (`conversation_busy`)!
         let arch_busy = domain_conversations_dispatch(
@@ -1564,6 +1572,17 @@ test "D19 PM 144 draft promote dedup, ADR-0001 default steer vs queue, busy-turn
         let .Some(.Ok { result_json: steer_j, .. }) = steer_res else { fail ServerError.Assertion { detail: "ADR-0001 default steer failed" } }
         assert domain_conv_test_contains(steer_j, "\"status\":\"queued\"")
         assert !domain_conv_test_contains(steer_j, "\"joined\":[\"ag-a\"]")
+
+        // Earlier Blood versions stored the clientId only in data, with a generated primary key.
+        let legacy_id = domain_conv_extract_nested_str(steer_j, "message", "id")
+        db.exec("UPDATE message SET data = json_set(data, '$.clientId', 'legacy') WHERE id = '$legacy_id';")?
+        let legacy = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid\",\"text\":\"steer mid-turn\",\"clientId\":\"legacy\"}",
+            caller, 2015i64,
+        )
+        let .Some(.Ok { result_json: replay, .. }) = legacy else { fail ServerError.Assertion { detail: "legacy replay failed" } }
+        assert domain_conv_extract_nested_str(replay, "message", "id") == legacy_id
 
         // 5. ADR-0001: Explicit `mode: "queue"` queues a held message -> `editQueuedLock`, `editQueuedSave`, `editQueuedUnlock`, `deliverNow`, `recall`!
         let q1 = domain_conversations_dispatch(
@@ -1917,6 +1936,12 @@ test "D19 verifier #688 P1/P2 regressions: UTF-8 preview/unread, held queue guar
         )
         let .Some(.Ok { result_json: c2_j, .. }) = c2_res else { fail ServerError.Assertion { detail: "open c2 failed" } }
         let cid2 = domain_conv_extract_nested_str(c2_j, "conversation", "id")
+        let other_chat = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid2\",\"text\":\"new\",\"clientId\":\"cjk-1\"}",
+            caller, 3010i64,
+        )
+        assert other_chat is .Some(.Err { problem_code: .Some("client_id_taken"), .. })
         let u0 = domain_conversations_dispatch(
             db, mut rt, "conversations", "send",
             "{\"conversationId\":\"$cid2\",\"text\":\"initial task\",\"clientId\":\"q-base\"}",

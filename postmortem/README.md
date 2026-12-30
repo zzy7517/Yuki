@@ -279,3 +279,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 228  | 2026-12-30 | [底栏无法读取随包 Codex 和 Claude 的订阅额度](228-subscription-bundled-adapter.md)                                                     | #460              |
 | 229  | 2026-12-30 | [Codex 断网重试时 Leader 一直显示工作中](229-leader-codex-network-retry.md)                                                            | #460              |
 | 230  | 2026-12-30 | [Codex Leader 进程退出后原聊天无法继续](230-leader-resume-thread.md)                                                                   | #460              |
+| 231  | 2026-12-30 | [聊天发送后短暂显示重复气泡](231-chat-outbox-duplicate.md)                                                                             | #460              |
