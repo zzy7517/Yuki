@@ -457,6 +457,13 @@ class ToolServer {
         },
       };
     }
+    const input =
+      params.arguments === undefined ? {} : asRecord(params.arguments);
+    if (input === null) {
+      return {
+        error: { code: -32_602, message: "arguments must be an object" },
+      };
+    }
     const controller = new AbortController();
     const abort = (): void => {
       controller.abort();
@@ -464,7 +471,6 @@ class ToolServer {
     dropped.addEventListener("abort", abort, { once: true });
     this.#calls.set(key, controller);
     try {
-      const input = asRecord(params.arguments) ?? {};
       const raw = await tool.handler(input, { signal: controller.signal });
       return { result: formatToolResult(raw) };
     } catch (error: unknown) {

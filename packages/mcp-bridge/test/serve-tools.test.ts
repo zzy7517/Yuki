@@ -140,6 +140,42 @@ describe("serveMcpTools", () => {
     });
   });
 
+  it("rejects malformed tool arguments before invoking the handler", async () => {
+    const calls: unknown[] = [];
+    const served = await serveMcpTools({
+      name: "yuki",
+      tools: [
+        {
+          name: "open",
+          inputSchema: { type: "object" },
+          handler: (input) => {
+            calls.push(input);
+            return "ok";
+          },
+        },
+      ],
+    });
+    active.push(served);
+    const request = { jsonrpc: "2.0", id: 1, method: "tools/call" };
+    for (const args of [[2, 3], null, 1, false, "bad"]) {
+      const response = await post(served, {
+        ...request,
+        params: { name: "open", arguments: args },
+      });
+      expect(await response.json()).toMatchObject({
+        id: 1,
+        error: { code: -32_602 },
+      });
+    }
+    expect(calls).toEqual([]);
+    const omitted = await post(served, {
+      ...request,
+      params: { name: "open" },
+    });
+    expect(await omitted.json()).toHaveProperty("result");
+    expect(calls).toEqual([{}]);
+  });
+
   it("handles initialize, notifications/initialized, tools/list, tools/call (text, image, thrown error), setTools SSE, and cancellation", async () => {
     const started = Promise.withResolvers<void>();
     const aborted = Promise.withResolvers<void>();
