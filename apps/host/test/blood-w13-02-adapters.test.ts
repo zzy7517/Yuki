@@ -30,7 +30,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, assert, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
   launchStandaloneBloodHost,
@@ -79,6 +79,47 @@ fi
 exec ${JSON.stringify(process.execPath)} "$@"
 `;
   return writeExecFile(destPath, script);
+}
+
+function writeCodexLeaderCli(binDir: string): string {
+  return writeExecFile(
+    join(binDir, "codex"),
+    `#!/bin/sh
+exec ${JSON.stringify(process.execPath)} -e '
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const args = process.argv.slice(1);
+const features = {};
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--disable" && args[i + 1]) features[args[i + 1]] = false;
+}
+const send = (x) => process.stdout.write(JSON.stringify(x) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "codex/0.179.0" } });
+  } else if (msg.method === "config/read") {
+    send({ id: msg.id, result: { config: { features, mcp_servers: { forbidden_user_mcp: {} } } } });
+  } else if (msg.method === "thread/start") {
+    const readOnly = args.includes("sandbox_mode=\\"read-only\\"") && process.env.FORCE_UNSAFE_SANDBOX !== "1";
+    const userDisabled = msg.params?.config?.mcp_servers?.forbidden_user_mcp?.enabled === false;
+    send({
+      id: msg.id,
+      result: {
+        thread: { id: "leader-thread-1" },
+        approvalPolicy: msg.params.approvalPolicy,
+        sandbox: { type: readOnly && userDisabled ? "readOnly" : "workspaceWrite", networkAccess: false },
+      },
+    });
+  } else if (msg.method === "turn/start") {
+    send({ id: msg.id, result: { turn: { id: "lt-1", status: "inProgress" } } });
+    send({ method: "item/agentMessage/delta", params: { threadId: "leader-thread-1", turnId: "lt-1", delta: "leader-codex-ok" } });
+    send({ method: "turn/completed", params: { threadId: "leader-thread-1", turn: { id: "lt-1", status: "completed" } } });
+  }
+});
+' -- "$@"
+`,
+  );
 }
 
 function buildIsolatedEnv(
@@ -770,6 +811,57 @@ done
       expect(nativeDelta.payload.text).toBe("native-direct-ok");
     }, 30_000);
 
+    it("starts a restricted Leader from the running Host without a second server in the data directory", async () => {
+      const root = makeTempDir("ys-leader-");
+      const dataDir = makePrivateDataDir(root, "data");
+      const binDir = makePrivateDataDir(root, "bin");
+      const cli = writeCodexLeaderCli(binDir);
+      const host = await launchStandaloneBloodHost({
+        dataDir,
+        port: 0,
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+        env: buildIsolatedEnv(root, [binDir]),
+      });
+      hosts.push(host);
+      const client = connectRealWire(host.wsUrl);
+      clients.push(client);
+      await client.greeted;
+      await client.wire.call("runtimeProfiles", "configureRuntime", {
+        runtime: "codex",
+        explicitCliPath: cli,
+      });
+      const resolved = await client.wire.call("agents", "resolveRuntime", {
+        runtime: "codex",
+      });
+      assert(
+        isRecord(resolved) && isRecord(resolved.agent),
+        "Missing runtime binding",
+      );
+      const leader = await client.wire.call(
+        "conversations",
+        "ensureGlobalLeader",
+        { agentId: resolved.agent.id },
+      );
+      assert(
+        isRecord(leader) && isRecord(leader.globalLeader),
+        "Missing Leader",
+      );
+      const conversationId = leader.globalLeader.conversationId;
+      assert(typeof conversationId === "string", "Missing Leader chat");
+      const target = `conversations.${conversationId}`;
+      client.wire.subscribe(target);
+      await client.wire.call("conversations", "send", {
+        conversationId,
+        text: "hello",
+      });
+      await waitUntil(() => {
+        const state = JSON.stringify(client.state().targets[target] ?? {});
+        expect(state).not.toContain("missing yuki-server binary");
+        return state.includes("leader-codex-ok");
+      }, "restricted Leader reply");
+    }, 15_000);
+
     it("preserves PM 196 restricted Leader permission checks for Codex and Claude via yuki-server leader-acp (isolated PATH, no YUKI_ACP_COMMAND)", async () => {
       const root = makeTempDir("ys-w13-02-leader-");
       const binDir = join(root, "isolated-bin");
@@ -777,45 +869,7 @@ done
       mkdirSync(binDir, { recursive: true });
       mkdirSync(workDir, { recursive: true });
 
-      const codexLeaderCli = writeExecFile(
-        join(binDir, "codex"),
-        `#!/bin/sh
-exec ${JSON.stringify(process.execPath)} -e '
-const rl = require("node:readline").createInterface({ input: process.stdin });
-const args = process.argv.slice(1);
-const features = {};
-for (let i = 0; i < args.length; i++) {
-  if (args[i] === "--disable" && args[i + 1]) features[args[i + 1]] = false;
-}
-const send = (x) => process.stdout.write(JSON.stringify(x) + "\\n");
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  const msg = JSON.parse(line);
-  if (msg.method === "initialize") {
-    send({ id: msg.id, result: { userAgent: "codex/0.179.0" } });
-  } else if (msg.method === "config/read") {
-    send({ id: msg.id, result: { config: { features, mcp_servers: { forbidden_user_mcp: {} } } } });
-  } else if (msg.method === "thread/start") {
-    const readOnly = args.includes("sandbox_mode=\\"read-only\\"") && process.env.FORCE_UNSAFE_SANDBOX !== "1";
-    const userDisabled = msg.params?.config?.mcp_servers?.forbidden_user_mcp?.enabled === false;
-    send({
-      id: msg.id,
-      result: {
-        thread: { id: "leader-thread-1" },
-        approvalPolicy: msg.params.approvalPolicy,
-        sandbox: { type: readOnly && userDisabled ? "readOnly" : "workspaceWrite", networkAccess: false },
-      },
-    });
-  } else if (msg.method === "turn/start") {
-    send({ id: msg.id, result: { turn: { id: "lt-1", status: "inProgress" } } });
-    send({ method: "item/agentMessage/delta", params: { threadId: "leader-thread-1", turnId: "lt-1", delta: "leader-codex-ok" } });
-    send({ method: "turn/completed", params: { threadId: "leader-thread-1", turn: { id: "lt-1", status: "completed" } } });
-  }
-});
-' -- "$@"
-`,
-      );
-
+      const codexLeaderCli = writeCodexLeaderCli(binDir);
       const claudeLeaderCli = writeExecFile(
         join(binDir, "claude"),
         `#!/bin/sh

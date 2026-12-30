@@ -95,6 +95,8 @@ Blood Broker 收到运行时的取消确认后才清除当前轮和待审批项�
 
 [本机驱动选择](../../apps/host/src/local-daemon/index.ts)对聊天、任务和[定时计划](../../apps/host/src/schedules/blood-runner.ts)使用同一入口。计划仅检查本机归属，由会话按账号与权限选择实际驱动。默认自动模式下，未验证 Leader 权限的 ACP Adapter 不参与受限驱动选择，仍由原驱动强制检查沙箱。其余自动探测只在可执行文件缺失时回退。强制 ACP 或显式指定 Adapter 时，无法保证权限则拒绝启动。[版本探测](../../apps/host/src/runtime-adapters.ts)与正式启动使用相同的隔离账号环境。
 
+独立 Blood Host 通过[运行中的程序路径](../../native/server/adapter_bundle.blood)启动 `leader-acp` 子命令。显式驱动覆盖优先，路径无效时拒绝启动。安装目录和数据目录可以分开，无需向数据目录复制程序。Codex 和 Claude 仍经过[受限驱动](../../native/server/leader_acp.blood)检查。见[无覆盖首轮对话测试](../../apps/host/test/blood-w13-02-adapters.test.ts)。
+
 任务、蜂群和全局 Leader 聊天的原生 ACP 驱动要求 Broker 声明 `session.acpTaskMcpV1`。Host 保管 HTTP 凭据，Broker 通过 ACP 的 `mcpServers` 只注入本次会话的 `yuki` 工具。接回时先核对身份和游标，再切换私有套接字链接。[工具中继](../../apps/host/src/sessions/blood/task-shim.mjs)在断开时拒绝未决请求，不重发已提交的操作。驱动退出时释放链接。见[正式入口回归](../../apps/host/test/blood-cp1-formal-host.test.ts)。
 
 Host 在 [BloodSessionClient](../../apps/host/src/sessions/blood-engine.ts) 统一校验连接代次，组织启动、接回与释放。各模块按状态的存续时间划分。

@@ -274,3 +274,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 223  | 2026-12-30 | [客户端刷新可以改写会话执行结果](223-session-resync-trust.md)                                                                          | #460              |
 | 224  | 2026-12-30 | [聊天中显示的输入没有送达 Agent](224-chat-acp-delivery.md)                                                                             | #460              |
 | 225  | 2026-12-30 | [本机已安装 Claude Code，运行配置仍只能手填模型](225-runtime-model-discovery.md)                                                       | #460              |
+| 226  | 2026-12-30 | [独立 Host 启动 Leader 时到数据目录查找自身程序](226-leader-host-self-path.md)                                                         | #460              |

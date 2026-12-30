@@ -2024,37 +2024,20 @@ priv fn ab_resolve_vendor_cli(
     .None
 }
 
+// leader-acp is a subcommand of this Host. A writable data directory
+// is neither an installation root nor a trusted source of executables.
 priv fn ab_resolve_blood_bin(
     req_bin: Option<str>,
     deployment: AdapterDeploymentTarget,
-) -> Option<str> needs { std.sys.Fs } {
-    if req_bin is .Some(b) && !b.trim().is_empty() {
-        let t = b.trim()
-        return if places_is_exec_file(t) { .Some(t) } else { .None }
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let path = if req_bin is .Some(b) && !b.trim().is_empty() {
+        b.trim()
+    } else if deployment is .ExplicitBundleDir { blood_server_bin: .Some(bin), .. } {
+        bin.trim()
+    } else {
+        std.sys.Process.self_path() ?? { return .None }
     }
-    match deployment {
-        .DesktopBundle { resources_dir, .. } => {
-            let p = std.path.join(ab_strip_trailing_slashes(resources_dir), "host/bin/yuki-server")
-            if places_is_exec_file(p) { .Some(p) } else { .None }
-        },
-        .StandaloneLinuxService { service_root, .. } => {
-            let p = std.path.join(ab_strip_trailing_slashes(service_root), "bin/yuki-server")
-            if places_is_exec_file(p) { .Some(p) } else { .None }
-        },
-        .ExplicitBundleDir { blood_server_bin, .. } => {
-            match blood_server_bin {
-                .Some(b) => {
-                    let t = b.trim()
-                    if !t.is_empty() && places_is_exec_file(t) { .Some(t) } else { .None }
-                },
-                .None => .None,
-            }
-        },
-        .SshRemoteCache { cache_root, .. } => {
-            let p = std.path.join(ab_strip_trailing_slashes(cache_root), "bin/yuki-server")
-            if places_is_exec_file(p) { .Some(p) } else { .None }
-        },
-    }
+    if places_is_exec_file(path) { .Some(path) } else { .None }
 }
 
 priv fn ab_strip_model_prefix(runtime: str, model: str) -> str {
