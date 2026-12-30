@@ -430,7 +430,18 @@ function buildHostArgs(
       args.push("--acp-arg", arg);
     }
   }
-  if (options.pluginCmd !== undefined) {
+  if (options.pluginCmd === undefined) {
+    args.push(
+      "--plugin-cmd",
+      process.execPath,
+      "--plugin-arg",
+      "--experimental-strip-types",
+      "--plugin-arg",
+      join(import.meta.dirname, "plugins", "blood-plugin-host.ts"),
+      "--plugin-arg",
+      "--worker",
+    );
+  } else {
     args.push("--plugin-cmd", options.pluginCmd);
     for (const arg of options.pluginArgs ?? []) {
       args.push("--plugin-arg", arg);
@@ -459,6 +470,7 @@ export function execBloodHost(
     throw new Error("Blood Host requires Node with execve support");
   }
   const env = { ...process.env };
+  env.YUKI_PLUGINS_ROOT ??= join(import.meta.dirname, "plugins");
   if (backend.sqliteLib !== undefined) {
     env.YUKI_SQLITE_LIB = backend.sqliteLib;
   }
@@ -602,6 +614,7 @@ export async function launchStandaloneBloodHost(
     ...(options.env ?? process.env),
     YUKI_HOST_BACKEND: "blood",
   };
+  childEnv.YUKI_PLUGINS_ROOT ??= join(import.meta.dirname, "plugins");
   const resolved = resolveHostBackend(childEnv, {
     bloodServerBin: options.bloodServerBin,
     sqliteLib: options.sqliteLib,

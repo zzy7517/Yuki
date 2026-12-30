@@ -24,14 +24,6 @@ pub const EXT_SERVE_MAX_LINE_BYTES: u64 = 1_048_576
 pub const EXT_SERVE_STDERR_CAP_BYTES: u64 = 4_096
 pub const EXT_SERVE_MAX_TIMEOUT_MS: u64 = 30_000
 
-/// In-flight non-blocking `plugin.invoke` request tracked by an event loop.
-pub struct ExtPendingInvoke {
-    pub req_id: u64
-    pub token: ExtActivationToken
-    pub deadline_ns: u64
-    pub started_ms: i64
-}
-
 /// Registered worker plugin specification synced to the isolated JS host on spawn/respawn.
 pub struct ExtServePluginSpec {
     pub plugin_id: str
@@ -81,8 +73,6 @@ pub struct ExtServeHost {
     pub child: Vec<std.sys.IoChild>
     pub stdout_buf: std.bytes.Bytes
     pub stderr_buf: BoundedStderr
-    pub buffered_lines: Vec<str>
-    pub active_invoke_ids: Vec<u64>
 }
 
 /// Summary reported by `ext_serve_probe`.
@@ -116,8 +106,6 @@ pub fn ext_serve_new(command: str, base_args: Vec<str>, cwd: str) -> ExtServeHos
         child: [],
         stdout_buf: std.bytes.Bytes.with_capacity(4096),
         stderr_buf: BoundedStderr.new(EXT_SERVE_STDERR_CAP_BYTES),
-        buffered_lines: [],
-        active_invoke_ids: [],
     }
 }
 
@@ -196,11 +184,9 @@ priv fn ext_serve_reap_child_clean(mut host: ExtServeHost) needs { std.sys.Proce
         }
     }
     host.stdout_buf.clear()
-    host.buffered_lines = []
-    host.active_invoke_ids = []
 }
 
-priv fn ext_serve_teardown_dead_child(mut host: ExtServeHost, reason: str) needs { std.sys.Process } {
+pub fn ext_serve_teardown_dead_child(mut host: ExtServeHost, reason: str) needs { std.sys.Process } {
     ext_serve_reap_child_clean(mut host)
     host.crash_count += 1
     host.last_crash = .Some(reason.clone())
@@ -220,15 +206,6 @@ priv fn ext_serve_field_raw_json(cur: std.json.Cursor, key: str, fallback: str) 
         },
         .None => fallback.clone(),
     }
-}
-
-priv fn ext_serve_is_active_invoke(host: ExtServeHost, req_id: u64) -> bool {
-    for i in 0..host.active_invoke_ids.len() {
-        if host.active_invoke_ids[i] == req_id {
-            return true
-        }
-    }
-    false
 }
 
 /// Overflow-safe monotonic deadline calculation for plugin RPC timeouts.
@@ -256,6 +233,78 @@ priv fn ext_serve_write_line(mut host: ExtServeHost, json_line: str) fails { Ser
     }
 }
 
+priv fn ext_serve_process_line(
+    mut host: ExtServeHost,
+    line: str,
+    expected_id: u64,
+    on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+) -> bool fails { ServerError } {
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let valid_obj: bool = try {
+        let _ = cur.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid_obj {
+        return false
+    }
+    // Detect reverse JSON-RPC request from isolated worker (carries `"method"`).
+    if acp_json_opt_str(cur, "method") is .Some(rev_method) {
+        let rev_id_raw = ext_serve_field_raw_json(cur, "id", "null")
+        let rev_params_raw = ext_serve_field_raw_json(cur, "params", "{}")
+        let reply_json = match on_host_call(rev_method, rev_params_raw) {
+            .Ok(res_json) => "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"result\":$res_json}",
+            .Err(e) => "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"error\":{\"code\":${e.rpc_code},\"message\":${std.json.encode<str>(e.message)},\"data\":{\"code\":${std.json.encode<str>(e.error_code)}}}}",
+        }
+        ext_serve_write_line(mut host, reply_json)?
+        return false
+    }
+    expected_id != 0 && acp_json_opt_u64(cur, "id") is .Some(got_id) && got_id == expected_id
+}
+
+/// Read at most one chunk per loop tick. A quiet worker must not block the host.
+pub fn ext_serve_poll_output(mut host: ExtServeHost) -> bool needs { std.sys.Process } {
+    if host.child.is_empty() { return false }
+    ext_serve_drain_stderr(mut host)
+    if !((try decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)) is .Ok(.Incomplete)) {
+        return true
+    }
+    match try host.child[0].read_stdout_within(mut host.stdout_buf, 0u64) {
+        .Err(std.sys.IoError { kind: .TimedOut, .. }) => false,
+        .Ok(n) if n > 0 => true,
+        _ => {
+            ext_serve_teardown_dead_child(mut host, "plugin worker exited")
+            false
+        },
+    }
+}
+
+/// Dispatch unsolicited reverse calls (including events after the originating reply).
+pub fn ext_serve_dispatch_output(
+    mut host: ExtServeHost,
+    on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+) fails { ServerError } {
+    for _ in 0..64 {
+        match decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)? {
+            .Incomplete => break,
+            .Ready { line, consumed } => {
+                host.stdout_buf.consume(consumed)
+                let _ = ext_serve_process_line(mut host, line, 0, on_host_call)?
+            },
+        }
+    }
+}
+
+pub fn ext_serve_drop_conn(mut host: ExtServeHost, conn_id: u64) fails { ServerError } {
+    if host.child.is_empty() { return }
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    ext_serve_write_line(mut host, "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.dropConn\",\"params\":{\"connId\":$conn_id}}")?
+}
+
 /// Performs one JSON-RPC roundtrip while servicing any interleaved worker->host reverse
 /// JSON-RPC requests (`host.workspace.read`, `host.reviewSession.runReadOnly`, `host.peer.sendEvent`).
 pub fn ext_serve_rpc_roundtrip_cb(
@@ -274,39 +323,7 @@ pub fn ext_serve_rpc_roundtrip_cb(
         match decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)? {
             .Ready { line, consumed } => {
                 host.stdout_buf.consume(consumed)
-                let bytes = std.bytes.Bytes.with_capacity(line.len())
-                bytes.push_str(line)
-                let cur = std.json.Cursor.new(bytes.view_of())
-                let valid_obj: bool = try {
-                    let _ = cur.raw()?
-                    true
-                } catch {
-                    std.json.Bad { .. } => false,
-                }
-                if !valid_obj {
-                    continue
-                }
-                // Detect reverse JSON-RPC request from isolated worker (carries `"method"`).
-                if acp_json_opt_str(cur, "method") is .Some(rev_method) {
-                    let rev_id_raw = ext_serve_field_raw_json(cur, "id", "null")
-                    let rev_params_raw = ext_serve_field_raw_json(cur, "params", "{}")
-                    let reply_json = match on_host_call(rev_method, rev_params_raw) {
-                        .Ok(res_json) => "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"result\":$res_json}",
-                        .Err(e) => "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"error\":{\"code\":${e.rpc_code},\"message\":${std.json.encode<str>(e.message)},\"data\":{\"code\":${std.json.encode<str>(e.error_code)}}}}",
-                    }
-                    ext_serve_write_line(mut host, reply_json)?
-                    continue
-                }
-                if acp_json_opt_u64(cur, "id") is .Some(got_id) {
-                    if got_id == expected_id {
-                        return line
-                    }
-                    // Preserve replies for concurrently in-flight async `plugin.invoke` calls
-                    // instead of silently dropping them during synchronous activate/disable RPCs.
-                    if ext_serve_is_active_invoke(host, got_id) {
-                        host.buffered_lines.push(line)
-                    }
-                }
+                if ext_serve_process_line(mut host, line, expected_id, on_host_call)? { return line }
                 continue
             },
             .Incomplete => {
@@ -1160,6 +1177,13 @@ pub fn ext_serve_stop_if_idle(
     if active_count > 0i64 {
         return false
     }
+    ext_serve_shutdown(mut host)
+    true
+}
+
+/// Give activated plugins their bounded disposal window on host shutdown too.
+pub fn ext_serve_shutdown(mut host: ExtServeHost) needs { std.sys.Process, std.sys.Clock } {
+    if host.child.is_empty() { return }
     let rid = host.next_req_id
     host.next_req_id += 1
     let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"host.shutdown\",\"params\":{}}"
@@ -1168,7 +1192,6 @@ pub fn ext_serve_stop_if_idle(
         .Err(_) => (),
     }
     ext_serve_reap_child_clean(mut host)
-    true
 }
 
 /// Disables a plugin in SQLite (0 residual subscriptions, generation high-water preserved),
@@ -1229,8 +1252,6 @@ pub fn ext_serve_stop(move host: ExtServeHost) needs { std.sys.Process } {
         child,
         stdout_buf: _,
         stderr_buf: _,
-        buffered_lines: _,
-        active_invoke_ids: _,
     } = move host
     let _ = next_req_id
     for c in move child {

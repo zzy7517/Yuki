@@ -33,13 +33,6 @@ priv const HOST_PAIRING_DEFAULT_TTL_MS: u64 = 300_000
 priv const HOST_PAIRING_RATE_WINDOW_MS: i64 = 60_000
 priv const HOST_PAIRING_MAX_FAILS_PER_WINDOW: u64 = 8
 
-priv struct HostPendingPluginWsInvoke {
-    conn_fd: i32
-    conn_id: u64
-    request_id: Option<str>
-    pending: ExtPendingInvoke
-}
-
 /// Live in-process PTY terminal tracked by `HostSubsystemsState`.
 priv struct HostLivePty {
     terminal_id: str
@@ -66,8 +59,7 @@ pub struct HostSubsystemsState {
     priv ext_db: Vec<SqliteDb>
     priv pairing_fail_times: Vec<i64>
     priv revoked_device_ids: Vec<str>
-    priv ext_host: Vec<ExtServeHost>
-    priv pending_plugin_invokes: Vec<HostPendingPluginWsInvoke>
+    pub plugins: Option<DomainPluginsManager>
     priv ptys: Vec<HostLivePty>
     pub plugin_cmd: Option<str>
     pub plugin_args: Vec<str>
@@ -94,8 +86,7 @@ pub fn HostSubsystemsState.new(
         ext_db: [],
         pairing_fail_times: [],
         revoked_device_ids: [],
-        ext_host: [],
-        pending_plugin_invokes: [],
+        plugins: .None,
         ptys: [],
         plugin_cmd: match plugin_cmd {
             .Some(c) => .Some(c.clone()),
@@ -1319,7 +1310,7 @@ pub fn host_subsystems_shutdown_all(
         mem_db,
         lib_db,
         ext_db,
-        ext_host,
+        plugins,
         ptys,
         ..
     } = move subs
@@ -1328,8 +1319,9 @@ pub fn host_subsystems_shutdown_all(
         let HostLivePty { pty, .. } = move entry
         let _ = pty.cancel_and_close()
     }
-    for h in move ext_host {
-        ext_serve_stop(move h)
+    match move plugins {
+        .Some(mgr) => dplug_stop(move mgr),
+        .None => (),
     }
     for db in move mem_db {
         let _ = match try host_checkpoint_wal(db) {

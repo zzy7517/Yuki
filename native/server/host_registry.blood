@@ -89,32 +89,11 @@ pub fn host_registry_ops() -> Vec<HostWireOpDesc> {
 
 /// Returns the caller-scoped union of static core ops and currently active dynamic plugin ops.
 pub fn host_registry_effective_ops(
-    db: SqliteDb,
+    _db: SqliteDb,
     rt: HostRuntimeState,
     caller: CallerContext,
-) -> Vec<HostWireOpDesc> needs { SqliteFfi } {
-    let out = rt.wire.catalog.effective_ops(caller)
-    let dyn_ops = domain_plugins_active_dynamic_ops(db, rt)
-    if dyn_ops.is_empty() {
-        return out
-    }
-    let seen: Map<str, bool> = Map.new()
-    for i in 0..out.len() {
-        seen.insert(out[i].name.clone(), true)
-    }
-    for i in 0..dyn_ops.len() {
-        let d = dyn_ops[i]
-        if seen.lookup(d.name).is_none() && caller_permits_op(caller, d.target, d.action) {
-            seen.insert(d.name.clone(), true)
-            out.push(HostWireOpDesc {
-                name: d.name.clone(),
-                target: d.target.clone(),
-                action: d.action.clone(),
-                description: d.description.clone(),
-            })
-        }
-    }
-    out
+) -> Vec<HostWireOpDesc> {
+    rt.wire.catalog.effective_ops(caller)
 }
 
 /// Returns `true` when `(target, action)` may execute on the unordered fast lane

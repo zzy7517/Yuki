@@ -176,7 +176,8 @@ priv fn host_close_conn(
     conn_id: u64,
     now_ms: i64,
     mut out_events: Vec<HostWireOutboundEvent>,
-) needs { SqliteFfi, std.sys.Poll, std.sys.Net } {
+) needs { SqliteFfi, std.sys.Poll, std.sys.Net, std.sys.Process } {
+    domain_plugins_drop_conn(mut rt, conn_id)
     let browser_evs = domain_browser_on_socket_drop(db, mut rt, conn_id, now_ms)
     for ev in move browser_evs {
         out_events.push(move ev)
@@ -2239,6 +2240,7 @@ priv fn host_fanout_events(
     mut conns: Map<i32, HostHttpConn>,
     events: Vec<HostWireOutboundEvent>,
     dirty_targets: Vec<str>,
+    ops_changed: bool,
     max_outbox: u64,
     now_ns: u64,
     wall_ms: i64,
@@ -2269,8 +2271,15 @@ priv fn host_fanout_events(
                     keep = host_flush_conn(db, mut rt, now_ns, wall_ms, max_outbox, mut poll, fd, mut conn)
                 } else {
                     let queued_any = false
+                    if ops_changed {
+                        let caller = host_conn_caller_context(conn, wall_ms)
+                        let frame = rt.wire.catalog.encode_ops_frame_for_caller(caller)
+                        keep = host_ws_queue_text(mut conn.outbox, frame, max_outbox)
+                        queued_any = keep
+                    }
                     for j in 0..events.len() {
                         let ev = events[j]
+                        if ev.conn_id is .Some(recipient) && recipient != conn.conn_id { continue }
                         if rt.wire.matches_event(conn.conn_id, ev.target, ev.name) {
                             let frame = host_wire_encode_event(ev.target, ev.name, ev.data_json, ev.at_ms)
                             if !host_ws_queue_text(mut conn.outbox, frame, max_outbox) {
@@ -2827,6 +2836,7 @@ pub fn host_boot_server(
     let stopping = false
     let http_timeout_ns = config.http_timeout_ms * 1_000_000u64
     let ws_timeout_ns = config.ws_idle_timeout_ms * 1_000_000u64
+    domain_plugins_restore(db, mut runtime, boot_now_ms)
     let rf_boot_err: Option<ServerError> = .None
 
     scope {
@@ -3105,10 +3115,13 @@ pub fn host_boot_server(
                 }
             }
 
+            let ops_changed = !stopping && domain_plugins_poll(db, mut runtime, tick_wall_ms, mut pending_events)
+            if ops_changed { pending_dirty.push("plugins") }
+
             // Fan out all outbound Wire events and reactive state updates to subscribed WebSocket connections.
             if !stopping && (pending_events.len() > 0 || pending_dirty.len() > 0) {
                 let fanout_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
-                host_fanout_events(db, mut poll, mut runtime, mut conns, pending_events, pending_dirty, meta.ws_max_outbox_bytes, now_ns, fanout_wall_ms)
+                host_fanout_events(db, mut poll, mut runtime, mut conns, pending_events, pending_dirty, ops_changed, meta.ws_max_outbox_bytes, now_ns, fanout_wall_ms)
             }
 
             // Evict idle / slowloris connections that exceed their mode timeout.
@@ -3123,7 +3136,7 @@ pub fn host_boot_server(
                             let drop_evs: Vec<HostWireOutboundEvent> = []
                             host_close_conn(db, mut poll, mut runtime, fd, c.conn_id, tick_wall_ms, mut drop_evs)
                             if !drop_evs.is_empty() {
-                                host_fanout_events(db, mut poll, mut runtime, mut conns, drop_evs, [], meta.ws_max_outbox_bytes, sweep_now, tick_wall_ms)
+                                host_fanout_events(db, mut poll, mut runtime, mut conns, drop_evs, [], false, meta.ws_max_outbox_bytes, sweep_now, tick_wall_ms)
                             }
                         } else {
                             conns.insert(fd, move c)

@@ -12,41 +12,6 @@ pub fn DomainPluginsManager.crash_count(mgr: DomainPluginsManager) -> u64 {
     mgr.host.crash_count
 }
 
-pub fn DomainPluginsManager.take_ops_broadcast_needed(mut mgr: DomainPluginsManager) -> bool {
-    let was = mgr.ops_broadcast_needed
-    mgr.ops_broadcast_needed = false
-    was
-}
-
-
-priv fn dmgr_list_json(mgr: DomainPluginsManager) -> str {
-    let out = std.bytes.Bytes.with_capacity(256 + mgr.entries.len() * 192)
-    out.push_byte('[')
-    for i in 0..mgr.entries.len() {
-        if i > 0 { out.push_byte(',') }
-        let e = mgr.entries[i]
-        out.push_str(dplug_encode_plugin_view(e, dmgr_is_active(mgr, e.id)))
-    }
-    out.push_byte(']')
-    out.into_str_lossy()
-}
-
-priv fn dmgr_actions_json(mgr: DomainPluginsManager) -> str {
-    let out = std.bytes.Bytes.with_capacity(128)
-    out.push_byte('[')
-    let first = true
-    for i in 0..mgr.active.len() {
-        let act = mgr.active[i]
-        for j in 0..act.actions.len() {
-            if !first { out.push_byte(',') }
-            first = false
-            out.push_str(act.actions[j].raw_json)
-        }
-    }
-    out.push_byte(']')
-    out.into_str_lossy()
-}
-
 /// Returns all currently active dynamic wireOps across all enabled plugins.
 pub fn DomainPluginsManager.active_dynamic_ops(mgr: DomainPluginsManager) -> Vec<HostWireOpDesc> {
     let out: Vec<HostWireOpDesc> = []
@@ -64,124 +29,6 @@ pub fn DomainPluginsManager.active_dynamic_ops(mgr: DomainPluginsManager) -> Vec
     }
     out
 }
-
-/// Projects state target `plugins` -> `{ list, actions }` (`STATE_TARGET_SECTIONS["plugins"]`).
-pub fn DomainPluginsManager.project_state(mgr: DomainPluginsManager) -> WireTargetSnapshot {
-    let list_json = dmgr_list_json(mgr)
-    let actions_json = dmgr_actions_json(mgr)
-    let pairs: Vec<(str, str)> = [("list", list_json), ("actions", actions_json)]
-    WireTargetSnapshot.from_pairs(pairs)
-}
-
-
-/// Dispatches all 4 canonical `plugins.*` static ops via a persistent `DomainPluginsManager`.
-pub fn DomainPluginsManager.dispatch(
-    mut mgr: DomainPluginsManager,
-    db: SqliteDb,
-    mut rt: HostRuntimeState,
-    target: str,
-    action: str,
-    args_raw: str,
-    caller: CallerContext,
-    now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if target != "plugins" {
-        return .None
-    }
-    let known = action == "list"
-        || action == "setEnabled"
-        || action == "invokeAction"
-        || action == "runSlash"
-    if !known {
-        return .None
-    }
-    if !caller_permits_op(caller, target, action) {
-        return .Some(.Err {
-            message: "device token scope does not permit plugins.$action",
-            problem_code: .Some("insufficient_scope"),
-        })
-    }
-    let args_bytes = dplug_str_bytes(args_raw)
-    let args_cur = std.json.Cursor.new(args_bytes.view_of())
-    let doc = match dplug_parse_doc_cur(mut args_cur) {
-        .Ok(d) => d,
-        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("bad_args") }),
-    }
-    if action == "list" {
-        let plugins_json = dmgr_list_json(mgr)
-        let actions_json = dmgr_actions_json(mgr)
-        return .Some(.Ok {
-            result_json: "{\"plugins\":$plugins_json,\"actions\":$actions_json}",
-            events: [],
-        })
-    }
-    if action == "setEnabled" {
-        let plugin_id = (acp_json_opt_str(doc, "pluginId") ?? "").trim()
-        if plugin_id.is_empty() {
-            return .Some(.Err { message: "plugins.setEnabled needs pluginId", problem_code: .Some("bad_args") })
-        }
-        let .Some(enabled) = acp_json_opt_bool(doc, "enabled") else {
-            return .Some(.Err { message: "plugins.setEnabled needs enabled", problem_code: .Some("bad_args") })
-        }
-        return .Some(mgr.set_enabled(db, mut rt, plugin_id, enabled, now_ms))
-    }
-    if action == "invokeAction" {
-        let action_id = (acp_json_opt_str(doc, "actionId") ?? "").trim()
-        if action_id.is_empty() {
-            return .Some(.Err { message: "plugins.invokeAction needs actionId", problem_code: .Some("bad_args") })
-        }
-        let ctx_json = dplug_raw_field(doc, "context", "{}")
-        return .Some(mgr.invoke_action(db, mut rt, action_id, ctx_json, now_ms))
-    }
-    if action == "runSlash" {
-        let command = acp_json_opt_str(doc, "command") ?? ""
-        if command.trim().is_empty() {
-            return .Some(.Err { message: "plugins.runSlash needs command", problem_code: .Some("invalid_slash") })
-        }
-        let ctx_json = dplug_raw_field(doc, "context", "{}")
-        return .Some(mgr.run_slash(db, mut rt, command, ctx_json, now_ms))
-    }
-    .None
-}
-
-/// Cleanly disables all active plugins, unregisters their dynamic wireOps, clears TEMP state,
-/// and stops/reaps the isolated worker process (0 zombie processes), consuming `mgr`.
-pub fn DomainPluginsManager.shutdown(
-    move mgr: DomainPluginsManager,
-    db: SqliteDb,
-    mut rt: HostRuntimeState,
-    now_ms: i64,
-) needs { SqliteFfi, std.sys.Fs, std.sys.Process } {
-    let DomainPluginsManager {
-        data_dir,
-        builtin_root: _,
-        ext_db_path: _,
-        host,
-        entries: _,
-        rejected: _,
-        active,
-        ops_broadcast_needed: _,
-        pending_peer_events: _,
-    } = move mgr
-    let ext_db_opt: Option<SqliteDb> = match try domain_plugins_open_ext_db(data_dir) {
-        .Ok(edb) => .Some(edb),
-        .Err(_) => .None,
-    }
-    for i in 0..active.len() {
-        let pid = active[i].token.plugin_id
-        let _ = rt.wire.catalog.unregister_plugin_ops(pid)
-        if ext_db_opt is .Some(edb) {
-            match try ext_disable_plugin(edb, pid, now_ms) { .Ok(_) => (), .Err(_) => () }
-        }
-    }
-    if move ext_db_opt is .Some(edb) {
-        edb.close_quiet()
-    }
-    dplug_temp_clear_all(db)
-    ext_serve_stop(move host)
-}
-
-// ============================================================================
 
 test "domain_plugins_ops exposes exact 4 canonical static ops and plugins state target sections" {
     let ops = domain_plugins_ops()
@@ -394,19 +241,27 @@ test "domain_plugins capability denial and generation fence on reverse host call
         assert peer_events.is_empty()
 
         // 5. market-watch peer event on own allowed target (`marketWatch`) -> allowed & buffered!
+        let missing = domain_plugins_handle_host_callback(
+            db, ext_db, cat, entries, "host.peer.sendEvent",
+            "{\"pluginId\":\"yuki.market-watch\",\"generation\":${tok_mw.generation},\"target\":\"marketWatch\",\"name\":\"quote\"}",
+            204i64, mut peer_events,
+        )
+        assert missing is .Err(ExtServeHostCallError { error_code: "bad_args", .. })
+        assert peer_events.is_empty()
         let r5 = domain_plugins_handle_host_callback(
             db,
             ext_db,
             cat,
             entries,
             "host.peer.sendEvent",
-            "{\"pluginId\":\"yuki.market-watch\",\"generation\":${tok_mw.generation},\"target\":\"marketWatch\",\"name\":\"quote\",\"data\":{\"symbol\":\"BTCUSDT\"}}",
+            "{\"pluginId\":\"yuki.market-watch\",\"generation\":${tok_mw.generation},\"target\":\"marketWatch\",\"name\":\"quote\",\"connId\":17,\"data\":{\"symbol\":\"BTCUSDT\"}}",
             204i64,
             mut peer_events,
         )
         assert r5 is .Ok(_)
         assert peer_events.len() == 1u64
         assert peer_events[0].target == "marketWatch"
+        assert peer_events[0].conn_id is .Some(17u64)
 
         // 6. Disable & reactivate -> old generation token MUST be rejected with -32001 stale_generation!
         let _ = ext_disable_plugin(ext_db, DPLUG_ID_MARKET_WATCH, 205i64)?
@@ -491,7 +346,7 @@ while IFS= read -r line; do
 done
 "#
         let mgr = DomainPluginsManager.new(tmp.path(), "", "/bin/sh", ["-c", worker_script])
-        defer mgr.shutdown(db, mut rt, 1009i64)
+        defer mgr.shutdown(mut rt, 1009i64)
         let caller = CallerContext.local(1u64, 1000i64)
 
         // 1. Lazy before activation: 0 worker processes!
@@ -633,7 +488,7 @@ while IFS= read -r line; do
 done
 "#
         let mgr = DomainPluginsManager.new(tmp.path(), "", "/bin/sh", ["-c", worker_script])
-        defer mgr.shutdown(db, mut rt, 2099i64)
+        defer domain_plugins_shutdown(db, mut rt)
         let owner = CallerContext.local(1u64, 2000i64)
         let scoped = CallerContext.paired(2u64, "dev-1", .ScopedBearer, .Some(["client"]), .None, 2000i64)
 
@@ -654,15 +509,16 @@ done
         assert alpha_ok is .Some(.Ok { .. })
         let beta_collide = mgr.dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.beta\",\"enabled\":true}", owner, 2004i64)
         assert beta_collide is .Some(.Err { problem_code: .Some("plugin_wire_op_rejected"), .. })
-        assert domain_plugins_active_dynamic_ops(db, rt).len() == 1u64
+        assert mgr.active_dynamic_ops().len() == 1u64
+        dplug_return_manager(mut rt, move mgr)
 
         // 5. Standard `domain_plugins_shutdown` clears all TEMP & catalog dynamic ops cleanly.
         domain_plugins_shutdown(db, mut rt)
-        assert domain_plugins_active_dynamic_ops(db, rt).is_empty()
+        assert rt.subs.plugins.is_none()
     }
 }
 
-test "domain_plugins verifier regressions: param injection, multiline CR/LF, dynamic scope, ui:actions gate, single cold-start activate, sibling survival on -32004, and stateless invokeAction/runSlash/enabled" {
+test "domain_plugins verifier regressions: param injection, multiline CR/LF, dynamic scope, ui:actions gate, single cold-start activate, sibling survival on -32004, and stateful invokeAction/runSlash/enabled" {
     provide { SqliteFfi, PtyFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-dplug-v2")?
         defer tmp.close_quiet()
@@ -722,11 +578,11 @@ while IFS= read -r line; do
       ;;
     *'"method":"plugin.invokeAction"'*)
       gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"ok":true,"kind":"notice","summary":"stateless-action-ok"}}}\n' "$id" "$gen"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"ok":true,"kind":"notice","summary":"stateful-action-ok"}}}\n' "$id" "$gen"
       ;;
     *'"method":"plugin.runSlash"'*)
       gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"ok":true,"kind":"notice","summary":"stateless-slash-ok"}}}\n' "$id" "$gen"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"ok":true,"kind":"notice","summary":"stateful-slash-ok"}}}\n' "$id" "$gen"
       ;;
     *)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
@@ -737,7 +593,7 @@ done
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .Some("/bin/sh"), ["-c", worker_script.clone()])
         defer { let _ = host_api_shutdown_all(db, move rt) }
         let mgr = DomainPluginsManager.new(tmp.path(), "", "/bin/sh", ["-c", worker_script])
-        defer mgr.shutdown(db, mut rt, 3099i64)
+        defer domain_plugins_shutdown(db, mut rt)
 
         let owner = CallerContext.local(1u64, 3000i64)
         let read_only = CallerContext.paired(2u64, "dev-ro", .ScopedBearer, .Some(["read"]), .None, 3000i64)
@@ -793,7 +649,8 @@ done
         assert mgr.crash_count() == 0u64
         assert mgr.worker_pid() is .Some(p) && p == pid_healthy
 
-        // 4A: Stateless `domain_plugins_dispatch("plugins", "invokeAction" / "runSlash")` dispatches to worker!
+        dplug_return_manager(mut rt, move mgr)
+        // 4A: Stateful `domain_plugins_dispatch("plugins", "invokeAction" / "runSlash")` dispatches to worker!
         let stat_act = domain_plugins_dispatch(
             db,
             mut rt,
@@ -803,7 +660,7 @@ done
             owner,
             3008i64,
         )
-        assert stat_act is .Some(.Ok { result_json, .. }) && result_json.contains("stateless-action-ok")
+        assert stat_act is .Some(.Ok { result_json, .. }) && result_json.contains("stateful-action-ok")
         let stat_slash = domain_plugins_dispatch(
             db,
             mut rt,
@@ -813,7 +670,8 @@ done
             owner,
             3009i64,
         )
-        assert stat_slash is .Some(.Ok { result_json, .. }) && result_json.contains("stateless-slash-ok")
+        assert stat_slash is .Some(.Ok { result_json, .. }) && result_json.contains("stateful-slash-ok")
+        assert rt.subs.plugins is .Some(live) && live.worker_pid() is .Some(pid) && pid == pid_healthy
     }
 }
 

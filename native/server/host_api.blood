@@ -2,6 +2,7 @@ namespace yuki_server
 
 /// Outbound Wire event emitted by `host_api` for delivery to subscribed WebSocket clients.
 pub struct HostWireOutboundEvent {
+    pub conn_id: Option<u64> = .None
     pub target: str
     pub name: str
     pub data_json: str

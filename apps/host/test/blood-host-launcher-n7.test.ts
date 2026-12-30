@@ -281,6 +281,14 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         "--port",
         "0",
         ...(detectedWebDir === undefined ? [] : ["--web-dir", detectedWebDir]),
+        "--plugin-cmd",
+        process.execPath,
+        "--plugin-arg",
+        "--experimental-strip-types",
+        "--plugin-arg",
+        pluginHostScriptPath,
+        "--plugin-arg",
+        "--worker",
       ]);
       const withDevbox = run("--devbox");
       expect(withDevbox.status, withDevbox.stderr.toString()).toBe(42);
