@@ -34,6 +34,8 @@
 
 [会话启动](../../apps/remote/src/daemon/session-start.ts)在首次异步等待前预留主机会话标识。[启动配置](../../apps/remote/src/daemon/session-options.ts)解析账号、工具桥接和环境变量，账号隔离失败时不允许改用默认账号。打开的进程由启动方持有，初始记录与订阅就绪后才交给[会话生命周期](../../apps/remote/src/daemon/session-lifecycle.ts)。每个会话的磁盘日志目录独立分配。见[复盘 095](../../postmortem/095-daemon-session-publication.md)。
 
+仅部署两个 CJS 文件时，[CLI 会话](../../apps/remote/src/daemon/cli-session.ts)在远端托管 Claude 和受限 Codex。启动沿用已经隔离的账号环境和筛选后的 MCP 配置。连接断开不销毁 CLI。恢复 Claude 的排队输入时，按命令标识区分后台通知与真正的输入开始。见[复盘 197](../../postmortem/197-ssh-cli-session.md)。
+
 [远端打包脚本](../../scripts/remote.mjs)用 esbuild 分别解析 Node 的 `import.meta.dirname` 和 Bun 的 `import.meta.dir`，两者都指向部署后程序所在的目录。[构建回归](../../scripts/mac-desktop-host.test.mjs)实际执行临时构建入口，[守护进程测试](../../apps/remote/test/daemon.test.ts)再从独立目录启动正式产物。更换打包脚本会使源码检出的构建缓存失效，不改变运行中的旧守护进程的能力协商。
 
 ## 主要运行路径

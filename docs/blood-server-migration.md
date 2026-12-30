@@ -29,7 +29,7 @@
 
 **进度快照 · 2026-12-30 · Wave 9（`@botiverse/oar` 全仓清零）**（Linux x64 临时目录 + 离线夹具 + 本机回环实测）。
 
-**Wave 9 复审**（[复盘 196](../postmortem/196-leader-driver-retired.md)）。Linux x64 和 Apple Silicon 在存在可执行的 `yuki-server` 时自动选择 Blood Broker。本机 Codex、Claude 的受限启动使用内置 `leader-acp`，复用 [Leader 权限策略](../packages/runtimes/src/leader.ts)。已撤销 `YUKI_RUNTIME_ADAPTERS=oar`。验收时分开记录注册、启动、首轮、重连，不能从注册表的 17/16 项推断可用性。
+**Wave 9 复审**（[复盘 196](../postmortem/196-leader-driver-retired.md)）。Linux x64 和 Apple Silicon 在存在可执行的 `yuki-server` 时自动选择 Blood Broker。本机 Codex、Claude 的受限启动使用内置 `leader-acp`，复用 [Leader 权限策略](../packages/runtimes/src/leader.ts)。两文件 SSH 部署由 Node 守护进程直接托管 Claude 和受限 Codex，见[复盘 197](../postmortem/197-ssh-cli-session.md)。已撤销 `YUKI_RUNTIME_ADAPTERS=oar`。验收时分开记录注册、启动、首轮、重连，不能从注册表的 17/16 项推断可用性。
 
 - **已验证并接入生产路径（Linux x64）**：
   - **N0–N1**：Linux x64 `LocalDaemon` 默认选用 Blood `yuki-server broker`（`ece59c47`），已补齐并发 ACP `session.start` 与 `N=1/20/100` 配对基准（`f99ad500`、[运行基线](blood-n0-baseline.md)）、版本代次隔离及握手超时回收测试（[blood-broker-n1.test.ts](../apps/host/test/blood-broker-n1.test.ts)、[blood-cutover-default-n3.test.ts](../apps/host/test/blood-cutover-default-n3.test.ts)）。

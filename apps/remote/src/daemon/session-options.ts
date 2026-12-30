@@ -1,12 +1,14 @@
 import { isRecord } from "@yuki/json";
 import { bridgeLocalMcpServers, relayLocalTools } from "@yuki/mcp-bridge";
 import {
+  ExternalRuntimeSessionError,
   isLeaderLaunch,
   leaderOptions,
   UnsupportedOptionError,
   type SessionOptions,
 } from "@yuki/runtimes";
 import { isBundledBuild, selfPath } from "../self";
+import { openDaemonCli } from "./cli-session";
 import type { DaemonSession } from "./daemon-state";
 import { badRequest } from "./errors";
 import { hostMcpServers } from "./mcp-bridges";
@@ -137,6 +139,21 @@ async function launch(
       rust: env.rust,
     };
   } catch (error) {
+    if (
+      error instanceof ExternalRuntimeSessionError &&
+      installation.via === "executable" &&
+      (runtime.id === "claude" ||
+        (runtime.id === "codex" && isLeaderLaunch(env.options)))
+    ) {
+      return {
+        session: await openDaemonCli(
+          runtime.id,
+          installation.command,
+          env.options,
+        ),
+        rust: env.rust,
+      };
+    }
     if (
       !env.canRetry ||
       !(error instanceof UnsupportedOptionError) ||

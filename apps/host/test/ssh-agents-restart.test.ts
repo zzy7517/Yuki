@@ -594,6 +594,8 @@ describe("SSH agents across restarts", { timeout: 180_000 }, () => {
           (line) => line.includes(" start ") && line.includes("--restricted"),
         );
       expect(startsBefore).toHaveLength(1);
+      expect(startsBefore[0]).toContain("--strict-mcp-config");
+      expect(startsBefore[0]).not.toContain("--dangerously-skip-permissions");
 
       // Restart host while the idle restricted Leader process remains alive on the remote daemon.
       await world.halt();
