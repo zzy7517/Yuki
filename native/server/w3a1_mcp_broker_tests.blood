@@ -1,0 +1,821 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3A Track 1 Revert-Fails Tests (`native/server/w3a1_mcp_broker_tests.blood`)
+//
+// Proves M-001 (Host MCP Tool Server, 10m mcp_tool_idempotency dedup,
+// bidirectional stdio shim, broker mcp.{open,write,claim,close,hostLost},
+// --mcp-hold-ms hold/expiry, lostPending preload detection, shim PID tracking,
+// selectMcpServers/machineOptions Leader isolation) and M-037 (session.control
+// ACP image parts, goalSet/goalClear/stopTask/compact mapping, argless abort,
+// UserQuestionAnswer elicitation form translation, session.nativeUsage Codex
+// JSONL extraction, session.members telemetry, ACP session.contextBreakdown).
+//
+// Hermeticity: ONLY uses `std.r#test.TempDir`; NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3a1_dispatch(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    mut client: BrokerClient,
+    json: str,
+) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    let b = host_str_bytes(json)
+    broker_dispatch_json_frame(mut state, mut drivers, mut client, b.view_of())
+}
+
+priv fn w3a1_drain_frames(mut client: BrokerClient) -> Vec<str> fails { ServerError } {
+    let out: Vec<str> = []
+    loop {
+        match decode_wire_frame(client.outbox, WIRE_MAX_PAYLOAD_BYTES)? {
+            .Incomplete => break,
+            .Ready { frame, consumed } => {
+                client.outbox.consume(consumed)
+                out.push(frame.payload.into_str_lossy())
+            },
+        }
+    }
+    out
+}
+
+priv fn w3a1_find_method_payload(frames: Vec<str>, method: str) -> Option<str> {
+    for i in 0..frames.len() {
+        let c = std.json.Cursor.new(frames[i])
+        if (acp_json_opt_str(c, "method") ?? "") == method {
+            return .Some(frames[i].clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// M-001 Test 1: HostMcpServer Role Scopes, Registration, HTTP Security & SSE
+// ============================================================================
+
+test "W3A-1 M-001: HostMcpServer role-scoped tools, dynamic register/unregister, HTTP Origin/Bearer/SSE gates" {
+    provide { std.sys.Host, SqliteFfi } {
+        let srv = HostMcpServer.with_role_defaults(.Yuki, .Some("Yuki host tools"), "secret-tok-123")?
+        let init_names = srv.visible_tool_names()
+        assert host_vec_contains_str(init_names, "ask_user")
+        assert host_vec_contains_str(init_names, "finish_task")
+        assert host_vec_contains_str(init_names, "swarm_post")
+
+        // Register a browser tool on a `yuki`-only server: hidden until `allow_role(.YukiBrowser)`!
+        srv.register_tool(HostMcpTool {
+            name: "browser_eval",
+            role: .YukiBrowser,
+            description: .Some("Evaluate script"),
+            input_schema_json: "{\"type\":\"object\"}",
+            annotations_json: .None,
+            mutating: true,
+            static_response: .Some("eval-ok"),
+        })?
+        assert !host_vec_contains_str(srv.visible_tool_names(), "browser_eval")
+        srv.allow_role(.YukiBrowser)
+        assert host_vec_contains_str(srv.visible_tool_names(), "browser_eval")
+        assert srv.unregister_tool("browser_eval")
+        assert !host_vec_contains_str(srv.visible_tool_names(), "browser_eval")
+
+        // Verify all 5 role scopes construct cleanly with defaults.
+        let b_srv = HostMcpServer.with_role_defaults(.YukiBrowser, .None, "t")?
+        assert host_vec_contains_str(b_srv.visible_tool_names(), "browser_snapshot")
+        let m_srv = HostMcpServer.with_role_defaults(.YukiMcp, .None, "t")?
+        assert host_vec_contains_str(m_srv.visible_tool_names(), "mcp_catalog_list")
+        let p_srv = HostMcpServer.with_role_defaults(.Plugins, .None, "t")?
+        assert host_vec_contains_str(p_srv.visible_tool_names(), "plugin_list")
+        let mem_srv = HostMcpServer.with_role_defaults(.Memory, .None, "t")?
+        assert host_vec_contains_str(mem_srv.visible_tool_names(), "memory_search")
+
+        // Baseline server names policy (`tool-servers.ts`): Leader / bugReview restricted to `yuki`, naming gets none.
+        let full_chat = host_mcp_baseline_server_names(
+            HostMcpBaselinePolicy {
+                purpose: "chat",
+                restricted: false,
+                is_bug_review: false,
+                has_conversation_tools: true,
+                has_browser_tools: true,
+            },
+            ["yuki-mcp", "custom-cat"],
+        )
+        assert full_chat.len() == 4
+        assert full_chat[0] == "yuki" && full_chat[1] == "yuki-browser" && full_chat[2] == "yuki-mcp"
+
+        let leader_only = host_mcp_baseline_server_names(
+            HostMcpBaselinePolicy {
+                purpose: "chat",
+                restricted: true,
+                is_bug_review: false,
+                has_conversation_tools: true,
+                has_browser_tools: true,
+            },
+            ["yuki-mcp"],
+        )
+        assert leader_only.len() == 1 && leader_only[0] == "yuki"
+
+        let naming_none = host_mcp_baseline_server_names(
+            HostMcpBaselinePolicy {
+                purpose: "naming",
+                restricted: false,
+                is_bug_review: false,
+                has_conversation_tools: true,
+                has_browser_tools: true,
+            },
+            ["yuki-mcp"],
+        )
+        assert naming_none.is_empty()
+
+        // HTTP security gates: foreign Origin -> 403, bad Bearer -> 401, DELETE -> 405, >4MiB -> 413.
+        let no_db: Option<SqliteDb> = .None
+        let r_origin = host_mcp_handle_http_request(
+            mut srv, no_db,
+            "POST /mcp HTTP/1.1\r\nOrigin: https://evil.example\r\nAuthorization: Bearer secret-tok-123",
+            "{}", false, 1000i64,
+        ).into_str_lossy()
+        assert host_starts_with(r_origin, "HTTP/1.1 403 ")
+
+        let r_auth = host_mcp_handle_http_request(
+            mut srv, no_db,
+            "POST /mcp HTTP/1.1\r\nOrigin: http://127.0.0.1:8080\r\nAuthorization: Bearer wrong",
+            "{}", false, 1000i64,
+        ).into_str_lossy()
+        assert host_starts_with(r_auth, "HTTP/1.1 401 ")
+
+        let r_method = host_mcp_handle_http_request(
+            mut srv, no_db,
+            "DELETE /mcp HTTP/1.1\r\nAuthorization: Bearer secret-tok-123",
+            "", false, 1000i64,
+        ).into_str_lossy()
+        assert host_starts_with(r_method, "HTTP/1.1 405 ")
+
+        let r_big = host_mcp_handle_http_request(
+            mut srv, no_db,
+            "POST /mcp HTTP/1.1\r\nAuthorization: Bearer secret-tok-123",
+            "", true, 1000i64,
+        ).into_str_lossy()
+        assert host_starts_with(r_big, "HTTP/1.1 413 ")
+
+        // SSE GET returns 200 text/event-stream.
+        let r_sse = host_mcp_handle_http_request(
+            mut srv, no_db,
+            "GET /mcp HTTP/1.1\r\nAuthorization: Bearer secret-tok-123\r\nAccept: text/event-stream\r\nmcp-session-id: sess-1",
+            "", false, 1000i64,
+        ).into_str_lossy()
+        assert host_starts_with(r_sse, "HTTP/1.1 200 ")
+        assert r_sse.contains("text/event-stream")
+        assert r_sse.contains("mcp-session-id: sess-1")
+
+        // Valid `initialize` negotiates version and issues `mcp-session-id`.
+        let r_init = host_mcp_handle_http_request(
+            mut srv, no_db,
+            "POST /mcp HTTP/1.1\r\nAuthorization: Bearer secret-tok-123",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}",
+            false, 1000i64,
+        ).into_str_lossy()
+        assert host_starts_with(r_init, "HTTP/1.1 200 ")
+        assert r_init.contains("\"protocolVersion\":\"2025-03-26\"")
+        assert r_init.contains("mcp-session-id: yuki-host-tools-")
+
+        // Notification-only request returns 202 Accepted.
+        let r_notif = host_mcp_handle_http_request(
+            mut srv, no_db,
+            "POST /mcp HTTP/1.1\r\nAuthorization: Bearer secret-tok-123",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            false, 1000i64,
+        ).into_str_lossy()
+        assert host_starts_with(r_notif, "HTTP/1.1 202 ")
+
+        match move no_db { .Some(d) => d.close_quiet(), .None => () }
+    }
+}
+
+// ============================================================================
+// M-001 Test 2: SQLite `mcp_tool_idempotency` 10-Minute Dedup + Shim Epoch Isolation
+// ============================================================================
+
+test "W3A-1 M-001: SQLite mcp_tool_idempotency 10m dedup, canonical key order, error non-caching, and shim_gone epoch bump" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a1-idem")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "mcp.sqlite"), 5000)?
+        if (try host_mcp_ensure_idempotency_table(db)) is .Err(err) {
+            db.close_quiet()
+            fail err
+        }
+        let db_opt: Option<SqliteDb> = .Some(move db)
+        defer { match move db_opt { .Some(d) => d.close_quiet(), .None => () } }
+
+        let srv = HostMcpServer.with_role_defaults(.Yuki, .None, "tok")?
+        let t0: i64 = 1_700_000_000_000i64
+
+        // Call 1: executes mutating tool `finish_task` and caches in SQLite.
+        let call_a = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"finish_task\",\"arguments\":{\"summary\":\"done\",\"meta\":{\"b\":2,\"a\":1}}}}"
+        let out1 = srv.route_jsonrpc(db_opt, "bridge-abc", 0i64, call_a, t0)
+        assert out1.status_code == 200u16
+        assert srv.tool_invocations == 1u64
+        assert srv.dedup_hits == 0u64
+
+        // Call 2 (within 10m window, with REORDERED JSON keys): MUST dedup from SQLite with ZERO re-execution!
+        let call_b = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"finish_task\",\"arguments\":{\"meta\":{\"a\":1,\"b\":2},\"summary\":\"done\"}}}"
+        let out2 = srv.route_jsonrpc(db_opt, "bridge-abc", 0i64, call_b, t0 + 599_000i64)
+        assert out2.status_code == 200u16
+        assert out2.body == out1.body
+        assert srv.tool_invocations == 1u64
+        assert srv.dedup_hits == 1u64
+
+        // Failed tool execution (`is_error = true`) MUST NOT be cached in `mcp_tool_idempotency`!
+        let fail_call = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"finish_task\",\"arguments\":{\"summary\":\"flaky\"}}}"
+        let fail_out = srv.route_jsonrpc_with(db_opt, "bridge-abc", 0i64, fail_call, t0 + 1000i64, { _, _ =>
+            .Some(HostMcpToolCallResult.err_text("transient error"))
+        })
+        assert fail_out.body.contains("\"isError\":true")
+        assert srv.tool_invocations == 2u64
+        // Retrying the failed call executes again instead of replaying the error!
+        let retry_ok = srv.route_jsonrpc(db_opt, "bridge-abc", 0i64, fail_call, t0 + 2000i64)
+        assert !retry_ok.body.contains("\"isError\":true")
+        assert srv.tool_invocations == 3u64
+
+        // After 10 minutes (600_000 ms), dedup entry expires and sweep deletes it!
+        let swept = srv.idempotency.sweep(db_opt, t0 + HOST_MCP_IDEMPOTENCY_TTL_MS + 10_000i64)
+        assert swept >= 1i64
+        let out3 = srv.route_jsonrpc(db_opt, "bridge-abc", 0i64, call_a, t0 + HOST_MCP_IDEMPOTENCY_TTL_MS + 10_001i64)
+        assert out3.status_code == 200u16
+        assert srv.tool_invocations == 4u64
+
+        // HostMcpBridge: shim_gone bumps shim_epoch so a new shim reusing id=7 does NOT hit old epoch's cache!
+        let bridge = HostMcpBridge.new()
+        bridge.register("bridge-abc", "yuki", .Yuki)
+        let r1 = bridge.from_remote(mut srv, db_opt, "bridge-abc", call_a, t0 + 700_000i64)
+        assert r1.len() == 1
+        let inv_after_r1 = srv.tool_invocations
+        // Same epoch retry hits cache:
+        let r2 = bridge.from_remote(mut srv, db_opt, "bridge-abc", call_a, t0 + 700_500i64)
+        assert r2.len() == 1 && srv.tool_invocations == inv_after_r1
+        // After shim_gone, epoch becomes 1 -> executes fresh!
+        bridge.shim_gone("bridge-abc")
+        let r3 = bridge.from_remote(mut srv, db_opt, "bridge-abc", call_a, t0 + 701_000i64)
+        assert r3.len() == 1 && srv.tool_invocations == inv_after_r1 + 1u64
+
+        // Unknown bridge batch request returns JSON-RPC `-32003` (`unknown_bridge`) for EVERY ID in batch!
+        let unknown_batch = bridge.from_remote(
+            mut srv, db_opt, "no-such-bridge",
+            "[{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":\"s2\",\"method\":\"ping\"}]",
+            t0 + 702_000i64,
+        )
+        assert unknown_batch.len() == 2
+        assert unknown_batch[0].contains("-32003") && unknown_batch[0].contains("\"id\":11")
+        assert unknown_batch[1].contains("-32003") && unknown_batch[1].contains("\"id\":\"s2\"")
+    }
+}
+
+// ============================================================================
+// M-001 Test 3: Broker MCP Bridges, --mcp-hold-ms Hold & Expiry, lostPending,
+//               Shim PID Tracking & selectMcpServers / Leader Isolation
+// ============================================================================
+
+test "W3A-1 M-001: broker mcp.{open,write,claim,close,hostLost}, --mcp-hold-ms hold/flush/expiry, lostPending & selectMcpServers" {
+    provide { std.sys.Host, PtyFfi, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a1-mcp-broker")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+
+        let cfg = BrokerConfig.default_for(root, "fp-w3a1")
+        cfg.mcp_hold_ms = 5_000u64
+        let t0: i64 = 1_700_000_000_000i64
+        let state = BrokerState.new(move cfg, move paths, 999u32, t0, 1_000_000u64)
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+
+        // Connect Host 1 (fd=10, id=1) and Shim 1 (fd=20, id=2).
+        let host1 = BrokerClient.new(1u64, 10i32, t0)
+        let shim1 = BrokerClient.new(2u64, 20i32, t0)
+        state.clients.insert(20i32, move shim1)
+
+        // 1. Host 1 starts session with `mcpBridges: [{ bridgeId: "br-1", name: "yuki" }]`.
+        w3a1_dispatch(mut state, mut drivers, mut host1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
+        let _ = w3a1_drain_frames(mut host1)?
+        w3a1_dispatch(
+            mut state, mut drivers, mut host1,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-mcp-1\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-mcp-1\",\"effort\":\"high\"},\"mcpBridges\":[{\"bridgeId\":\"br-1\",\"name\":\"yuki\"}]}}",
+        )
+        let start_frames = w3a1_drain_frames(mut host1)?
+        assert start_frames.len() >= 1
+        state.clients.insert(10i32, move host1)
+
+        // 2. Shim 1 connects and sends `mcp.open { bridgeId: "br-1", pid: 4242, ppid: 4200 }`.
+        let .Some(shim_a) = state.clients.remove(20i32) else { assert false; return }
+        w3a1_dispatch(
+            mut state, mut drivers, mut shim_a,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"mcp.open\",\"params\":{\"bridgeId\":\"br-1\",\"pid\":4242,\"ppid\":4200}}",
+        )
+        assert shim_a.kind == "shim"
+        assert shim_a.pid == .Some(4242i64)
+        assert shim_a.ppid == .Some(4200i64)
+
+        // 3. Shim 1 sends an MCP `tools/call` via `mcp.write` -> forwarded to Host 1!
+        let call_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"swarm_post\",\"arguments\":{\"text\":\"hi\"}}}"
+        let w_req = std.json.Writer.with_capacity(256)
+        w_req.begin_object()
+        w_req.field_str("jsonrpc", "2.0")
+        w_req.field_str("method", "mcp.write")
+        w_req.key("params")
+        w_req.begin_object()
+        w_req.field_str("bridgeId", "br-1")
+        w_req.field_str("data", call_line)
+        w_req.end_object()
+        w_req.end_object()
+        w3a1_dispatch(mut state, mut drivers, mut shim_a, w_req.finish())
+        state.clients.insert(20i32, move shim_a)
+
+        let .Some(h1) = state.clients.remove(10i32) else { assert false; return }
+        // Verify daemon.status reports live bridge + shimPid 4242 + shimPpid 4200!
+        w3a1_dispatch(mut state, mut drivers, mut h1, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"daemon.status\",\"params\":{}}")
+        let h1_frames = w3a1_drain_frames(mut h1)?
+        let got_write = w3a1_find_method_payload(h1_frames, "mcp.write")
+        assert got_write.is_some()
+        assert (got_write ?? "").contains("swarm_post")
+        let status_payload = h1_frames[h1_frames.len() - 1u64]
+        assert status_payload.contains("\"bridgeId\":\"br-1\"")
+        assert status_payload.contains("\"shimPid\":4242")
+        assert status_payload.contains("\"shimPpid\":4200")
+
+        // 4. Host 1 disconnects BEFORE answering id=1 -> Broker sends `mcp.hostLost` to Shim 1 and HOLDS id=1!
+        state.last_now_ms = t0 + 100i64
+        broker_on_client_disconnected(mut state, h1.id, h1.conn_gen)
+        let .Some(shim_b) = state.clients.remove(20i32) else { assert false; return }
+        let shim_lost_frames = w3a1_drain_frames(mut shim_b)?
+        assert w3a1_find_method_payload(shim_lost_frames, "mcp.hostLost").is_some()
+        assert state.mcp_bridges.next_hold_deadline_ms() == .Some(t0 + 100i64 + 5_000i64)
+
+        // While host is offline, Shim 1 sends a notification -> buffered for flush on claim!
+        w3a1_dispatch(
+            mut state, mut drivers, mut shim_b,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"mcp.write\",\"params\":{\"bridgeId\":\"br-1\",\"data\":\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"method\\\":\\\"notifications/initialized\\\"}\"}}",
+        )
+        state.clients.insert(20i32, move shim_b)
+
+        // 5. Host 2 reconnects within hold window with `claimBridges: true`, then calls `mcp.claim`!
+        let host2 = BrokerClient.new(3u64, 11i32, t0 + 1_000i64)
+        w3a1_dispatch(mut state, mut drivers, mut host2, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"hello\",\"params\":{}}")
+        let _ = w3a1_drain_frames(mut host2)?
+        w3a1_dispatch(
+            mut state, mut drivers, mut host2,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session.attach\",\"params\":{\"sessionId\":\"s-mcp-1\",\"afterSeq\":0,\"claimBridges\":true}}",
+        )
+        let attach_frames = w3a1_drain_frames(mut host2)?
+        // Must report bridge in `attach.bridges`, and NOT flush held traffic before `mcp.claim`!
+        assert w3a1_find_method_payload(attach_frames, "mcp.write").is_none()
+        let saw_bridge_in_attach = for fi in 0..attach_frames.len() {
+            if attach_frames[fi].contains("\"bridgeId\":\"br-1\"") { break true }
+        } else { false }
+        assert saw_bridge_in_attach
+
+        // Now Host 2 claims `br-1` -> receives BOTH buffered notification AND held `tools/call`!
+        w3a1_dispatch(
+            mut state, mut drivers, mut host2,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"mcp.claim\",\"params\":{\"bridgeIds\":[\"br-1\"]}}",
+        )
+        let claim_frames = w3a1_drain_frames(mut host2)?
+        let mcp_write_count: u64 = 0u64
+        for ci in 0..claim_frames.len() {
+            if claim_frames[ci].contains("\"method\":\"mcp.write\"") {
+                mcp_write_count += 1u64
+            }
+        }
+        assert mcp_write_count == 2u64
+
+        // Host 2 replies to id=1 -> forwarded straight back to Shim 1!
+        w3a1_dispatch(
+            mut state, mut drivers, mut host2,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"mcp.write\",\"params\":{\"bridgeId\":\"br-1\",\"data\":\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1,\\\"result\\\":{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"posted\\\"}]}}\"}}",
+        )
+        let .Some(shim_c) = state.clients.remove(20i32) else { assert false; return }
+        let shim_reply_frames = w3a1_drain_frames(mut shim_c)?
+        assert w3a1_find_method_payload(shim_reply_frames, "mcp.write").is_some()
+        assert (w3a1_find_method_payload(shim_reply_frames, "mcp.write") ?? "").contains("posted")
+
+        // 6. Test `--mcp-hold-ms` EXPIRY: disconnect Host 2 while id=2 is pending, advance clock past 5000ms!
+        state.clients.insert(11i32, move host2)
+        w3a1_dispatch(
+            mut state, mut drivers, mut shim_c,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"mcp.write\",\"params\":{\"bridgeId\":\"br-1\",\"data\":\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"method\\\":\\\"ping\\\"}\"}}",
+        )
+        state.clients.insert(20i32, move shim_c)
+        let .Some(h2) = state.clients.remove(11i32) else { assert false; return }
+        state.last_now_ms = t0 + 2_000i64
+        broker_on_client_disconnected(mut state, h2.id, h2.conn_gen)
+        // Expire held request at t0 + 7_001ms (> 2000 + 5000).
+        broker_expire_mcp_held(mut state, t0 + 7_001i64)
+        let .Some(shim_d) = state.clients.remove(20i32) else { assert false; return }
+        let exp_frames = w3a1_drain_frames(mut shim_d)?
+        let saw_disc_err = for ei in 0..exp_frames.len() {
+            let fc = std.json.Cursor.new(exp_frames[ei])
+            if (acp_json_opt_str(fc, "method") ?? "") == "mcp.write" {
+                if acp_json_opt_field(fc, "params") is .Some(pc) {
+                    let data = acp_json_opt_str(pc, "data") ?? ""
+                    if data.contains("-32009") && data.contains("\"id\":2") {
+                        break true
+                    }
+                }
+            }
+        } else { false }
+        assert saw_disc_err
+        state.clients.insert(20i32, move shim_d)
+
+        // 7. Test `lostPending` preload detection + Leader isolation (`selectMcpServers` & `machineOptions`)!
+        let bridges_check = BrokerMcpBridges.new(5_000u64)
+        let reg_ids = bridges_check.register("h-leader", 30i32, 30u64, [BrokerMcpServerRef { bridge_id: "b-lead", name: "yuki" }])
+        let _ = bridges_check.open_shim(31i32, 31u64, "b-lead", .Some(5000i64), .None)
+        let _ = bridges_check.write(31i32, 31u64, "shim", "b-lead", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", t0)
+        // Shim crashes while tools/list is pending -> lostPending MUST be true!
+        let _ = bridges_check.disconnect_client(31u64, t0 + 10i64)
+        assert bridges_check.lost_pending(reg_ids, "yuki")
+
+        // `selectMcpServers` + `machineOptions`: Leader rejects extra servers or non-"yuki" bridges!
+        let cred_env: Map<str, str> = Map.new()
+        cred_env.insert("API_KEY", "secret")
+        let login_ov: Map<str, str> = Map.new()
+        login_ov.insert("PATH", "/usr/local/bin")
+        let given_spec = BrokerMcpServerSpec {
+            name: "ext-tool", is_http: false, command: "npx", args: ["tool"], url: "", env: cred_env, headers: Map.new(),
+        }
+        let cat_spec = BrokerMcpServerSpec {
+            name: "yuki-mcp", is_http: false, command: "hub", args: [], url: "", env: Map.new(), headers: Map.new(),
+        }
+        let sel_worker = broker_select_mcp_servers(
+            [given_spec], [cat_spec],
+            BrokerMcpSelectOptions { is_leader: false, host_build: true, can_bridge_local_stdio: true },
+            login_ov,
+        )
+        assert sel_worker.given.is_empty()
+        assert sel_worker.local.len() == 2
+        assert sel_worker.local[0].env.lookup("PATH") == .Some("/usr/local/bin")
+        assert sel_worker.local[0].env.lookup("API_KEY") == .Some("secret")
+
+        let bad_bridge = BrokerMcpServerSpec {
+            name: "yuki-browser", is_http: false, command: "yuki-server", args: ["mcp"], url: "", env: Map.new(), headers: Map.new(),
+        }
+        assert broker_machine_mcp_options(true, [], [bad_bridge]) is .Err(_)
+        let ok_yuki = BrokerMcpServerSpec {
+            name: "yuki", is_http: false, command: "yuki-server", args: ["mcp"], url: "", env: Map.new(), headers: Map.new(),
+        }
+        assert broker_machine_mcp_options(true, [], [ok_yuki]) is .Ok(_)
+
+        // Leader session.start with non-yuki mcpBridges MUST be rejected with BAD_REQUEST!
+        let host3 = BrokerClient.new(4u64, 12i32, t0)
+        w3a1_dispatch(
+            mut state, mut drivers, mut host3,
+            "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-lead-bad\",\"runtimeId\":\"blood-echo\",\"options\":{\"leader\":true},\"mcpBridges\":[{\"bridgeId\":\"b-x\",\"name\":\"yuki-browser\"}]}}",
+        )
+        let bad_frames = w3a1_drain_frames(mut host3)?
+        assert bad_frames.len() == 1 && bad_frames[0].contains("-32008")
+    }
+}
+
+// ============================================================================
+// M-037 Test 4: `session.control` ACP Image Parts, goalSet/goalClear/stopTask/
+//               compact, Argless abort, UserQuestionAnswer & Full Telemetry
+// ============================================================================
+
+test "W3A-1 M-037: ACP prompt images, goalSet/goalClear/stopTask/compact, argless abort, UserQuestionAnswer, members & contextBreakdown" {
+    provide { std.sys.Host, PtyFfi, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a1-m037")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+
+        // 1. Unit tests for M-037 helpers (prompt images, goal mapping, UserQuestionAnswer).
+        let img_json = "{\"input\":\"see pic\",\"options\":{\"images\":[{\"mediaType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}]}}"
+        let parsed_imgs = match broker_parse_prompt_images(.Some(std.json.Cursor.new(img_json))) {
+            .Ok(v) => v,
+            .Err(e) => { assert false; return },
+        }
+        assert parsed_imgs.len() == 1
+        assert parsed_imgs[0].mime_type == "image/png"
+        assert parsed_imgs[0].data == "iVBORw0KGgo="
+
+        let bad_img = "{\"options\":{\"images\":[{\"mimeType\":\"text/plain\",\"data\":\"abc\"}]}}"
+        assert broker_parse_prompt_images(.Some(std.json.Cursor.new(bad_img))) is .Err(_)
+
+        let form_schema = "{\"requestedSchema\":{\"properties\":{\"confirm\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}"
+        let uqa_raw = "{\"requestId\":\"input/t1/2\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"confirm\":{\"text\":\"yes\"},\"tags\":{\"selected\":[\"a\",\"b\"]}}}}"
+        let translated = match broker_translate_user_question_to_input(uqa_raw, form_schema, .Some("t1")) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert translated.contains("\"action\":\"accept\"")
+        assert translated.contains("\"turnId\":\"t1\"")
+        assert translated.contains("\"confirm\":\"yes\"")
+        assert translated.contains("\"tags\":[\"a\",\"b\"]")
+
+        let declined_raw = "{\"requestId\":\"input/t1/2\",\"answer\":{\"kind\":\"declined\",\"reason\":\"nope\"}}"
+        let dec_tr = match broker_translate_user_question_to_input(declined_raw, form_schema, .Some("t1")) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert dec_tr.contains("\"action\":\"decline\"")
+
+        // Invalid UserQuestionAnswer shape MUST be rejected!
+        assert broker_translate_user_question_to_input("{\"requestId\":\"input/t1/2\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"x\":\"not-an-obj\"}}}", form_schema, .Some("t1")) is .Err(_)
+
+        // 2. End-to-end live mock ACP agent supporting images + goal + stopTask + compaction + elicitation form!
+        let script_path = std.path.join(root, "mock-acp-m037.sh")
+        let log_path = std.path.join(root, "mock-acp-m037.log")
+        let sb = std.bytes.Bytes.with_capacity(1024)
+        sb.push_str("#!/bin/sh\n")
+        sb.push_str("while IFS= read -r line; do\n")
+        sb.push_str("  printf '%s\\n' \"$$line\" >> \"$$1\"\n")
+        sb.push_str("  id=$$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n")
+        sb.push_str("  case \"$$line\" in\n")
+        sb.push_str("    *'\"method\":\"initialize\"'*)\n")
+        sb.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"promptCapabilities\":{\"image\":true},\"_meta\":{\"lody\":{\"goal\":{\"version\":1,\"actions\":[\"set\",\"clear\"],\"controlActions\":[\"set\",\"clear\"]},\"subagents\":{\"version\":1,\"lifecycle\":true,\"cancel\":true},\"compaction\":{\"version\":1}}}}}}\\n' \"$$id\"\n")
+        sb.push_str("      ;;\n")
+        sb.push_str("    *'\"method\":\"session/new\"'*)\n")
+        sb.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"acp-m037-1\"}}\\n' \"$$id\"\n")
+        sb.push_str("      ;;\n")
+        sb.push_str("    *'\"method\":\"session/prompt\"'*)\n")
+        sb.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"acp-m037-1\",\"mode\":\"form\",\"message\":\"Pick one\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"choice\":{\"type\":\"string\",\"enum\":[\"yes\",\"no\"]}},\"required\":[\"choice\"]}}}\\n'\n")
+        sb.push_str("      ;;\n")
+        sb.push_str("    *'\"method\":\"_lody/session/goal\"'*)\n")
+        sb.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"goal\":{\"objective\":\"ship\",\"status\":\"active\"}}}\\n' \"$$id\"\n")
+        sb.push_str("      ;;\n")
+        sb.push_str("    *'\"method\":\"_lody/subagents/cancel\"'*)\n")
+        sb.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"cancelled\":true}}\\n' \"$$id\"\n")
+        sb.push_str("      ;;\n")
+        sb.push_str("    *'\"method\":\"session/cancel\"'*)\n")
+        sb.push_str("      ;;\n")
+        sb.push_str("  esac\n")
+        sb.push_str("done\n")
+        std.sys.write_text(script_path, sb.into_str_lossy())?
+
+        let cfg = BrokerConfig.default_for(root, "fp-m037")
+        let t0: i64 = 1_700_000_000_000i64
+        let state = BrokerState.new(move cfg, move paths, 555u32, t0, 1_000_000u64)
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let cli = BrokerClient.new(1u64, 50i32, t0)
+
+        w3a1_dispatch(mut state, mut drivers, mut cli, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
+        let _ = w3a1_drain_frames(mut cli)?
+
+        let start_w = std.json.Writer.with_capacity(512)
+        start_w.begin_object()
+        start_w.field_str("jsonrpc", "2.0")
+        start_w.field_i64("id", 2i64)
+        start_w.field_str("method", "session.start")
+        start_w.key("params")
+        start_w.begin_object()
+        start_w.field_str("hostId", "h-m037")
+        start_w.field_str("runtimeId", "acp")
+        start_w.key("options")
+        start_w.begin_object()
+        start_w.field_str("cwd", root)
+        start_w.field_str("model", "claude-sonnet-4")
+        start_w.field_str("effort", "high")
+        start_w.field_str("driverProtocol", "acp")
+        start_w.field_str("acpCommand", "/bin/sh")
+        host_json_write_str_array(mut start_w, "acpArgs", [script_path.clone(), log_path.clone()])
+        start_w.end_object()
+        start_w.end_object()
+        start_w.end_object()
+        w3a1_dispatch(mut state, mut drivers, mut cli, start_w.finish())
+        state.clients.insert(50i32, move cli)
+
+        // Poll until pending ACP open completes (deadline-bounded, zero sleep_in_test).
+        let opened = false
+        let open_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while std.sys.Clock.now() < open_deadline {
+            broker_poll_live_drivers(mut state, mut drivers)
+            if state.sessions.contains("acp-m037-1") {
+                opened = true
+                break
+            }
+        }
+        assert opened
+        let .Some(cli2) = state.clients.remove(50i32) else { assert false; return }
+        let open_frames = w3a1_drain_frames(mut cli2)?
+        let saw_img_cap = for i in 0..open_frames.len() {
+            if open_frames[i].contains("\"images\":true") { break true }
+        } else { false }
+        assert saw_img_cap
+
+        // Seed context usage + token baseline to verify real telemetry in `session.members` & `session.contextBreakdown`.
+        if state.sessions.remove("acp-m037-1") is .Some(s) {
+            if std.mem.take(mut s.engine) is .Some(eng) {
+                eng.charged_baseline = .Some(SessionChargedBaseline {
+                    root: .None,
+                    total: .Some(SessionTokenTotals { input: 1500, output: 300, cache_read: .Some(400), cache_write: .Some(100), reasoning: .Some(50) }),
+                    children: Map.new(),
+                })
+                eng.context.reading = SessionContextSaved {
+                    model: "claude-sonnet-4",
+                    used: .Some(40_000),
+                    window: .Some(200_000),
+                    observed_at_ms: t0 + 100i64,
+                    compacted_at_ms: .None,
+                    reason: .Valid,
+                }
+                s.engine = .Some(move eng)
+            }
+            state.sessions.insert("acp-m037-1", move s)
+        }
+
+        // 2a. Prompt WITH ACP image part succeeds!
+        w3a1_dispatch(
+            mut state, mut drivers, mut cli2,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.control\",\"params\":{\"sessionId\":\"acp-m037-1\",\"op\":\"prompt\",\"args\":{\"input\":\"describe\",\"options\":{\"images\":[{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}]}}}}",
+        )
+        let prompt_frames = w3a1_drain_frames(mut cli2)?
+        let saw_accepted_prompt = for i in 0..prompt_frames.len() {
+            if prompt_frames[i].contains("\"kind\":\"accepted\"") && prompt_frames[i].contains("\"turnId\":") { break true }
+        } else { false }
+        assert saw_accepted_prompt
+
+        // Poll so the mock ACP elicitation form (`input/...`) arrives and registers on `eng.pending_approvals`.
+        state.clients.insert(50i32, move cli2)
+        let form_req_id = ""
+        let form_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while std.sys.Clock.now() < form_deadline {
+            broker_poll_live_drivers(mut state, mut drivers)
+            if state.sessions.get_view("acp-m037-1") is .Some(s) {
+                if s.engine is .Some(eng) {
+                    let pkeys = eng.pending_approvals.keys()
+                    if !pkeys.is_empty() {
+                        form_req_id = pkeys[0].clone()
+                        break
+                    }
+                }
+            }
+        }
+        assert !form_req_id.is_empty()
+        let .Some(cli3) = state.clients.remove(50i32) else { assert false; return }
+        let _ = w3a1_drain_frames(mut cli3)?
+
+        // 2b. Answer elicitation form via TS `UserQuestionAnswer` (`{ kind: "answered", answers }`)!
+        let ans_w = std.json.Writer.with_capacity(256)
+        ans_w.begin_object()
+        ans_w.field_str("jsonrpc", "2.0")
+        ans_w.field_i64("id", 4i64)
+        ans_w.field_str("method", "session.control")
+        ans_w.key("params")
+        ans_w.begin_object()
+        ans_w.field_str("sessionId", "acp-m037-1")
+        ans_w.field_str("op", "answerQuestion")
+        ans_w.key("args")
+        ans_w.begin_object()
+        ans_w.field_str("requestId", form_req_id)
+        ans_w.field_raw("answer", "{\"kind\":\"answered\",\"answers\":{\"choice\":{\"selected\":[\"yes\"]}}}") ?? ()
+        ans_w.end_object()
+        ans_w.end_object()
+        ans_w.end_object()
+        w3a1_dispatch(mut state, mut drivers, mut cli3, ans_w.finish())
+        let ans_frames = w3a1_drain_frames(mut cli3)?
+        assert ans_frames.len() >= 1 && ans_frames[ans_frames.len() - 1u64].contains("\"kind\":\"answered\"")
+
+        // 2c. `goalSet`, `goalClear`, `stopTask`, and `compact` mapped on capable ACP session!
+        w3a1_dispatch(
+            mut state, mut drivers, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session.control\",\"params\":{\"sessionId\":\"acp-m037-1\",\"op\":\"goalSet\",\"args\":{\"options\":{\"objective\":\"ship\"}}}}",
+        )
+        let gs_frames = w3a1_drain_frames(mut cli3)?
+        assert gs_frames.len() >= 1 && gs_frames[gs_frames.len() - 1u64].contains("\"kind\":\"accepted\"")
+
+        w3a1_dispatch(
+            mut state, mut drivers, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session.control\",\"params\":{\"sessionId\":\"acp-m037-1\",\"op\":\"goalClear\",\"args\":{}}}",
+        )
+        let gc_frames = w3a1_drain_frames(mut cli3)?
+        assert gc_frames.len() >= 1 && gc_frames[gc_frames.len() - 1u64].contains("\"kind\":\"accepted\"")
+
+        w3a1_dispatch(
+            mut state, mut drivers, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session.control\",\"params\":{\"sessionId\":\"acp-m037-1\",\"op\":\"stopTask\",\"args\":{\"value\":\"sub-42\"}}}",
+        )
+        let st_frames = w3a1_drain_frames(mut cli3)?
+        assert st_frames.len() >= 1 && st_frames[st_frames.len() - 1u64].contains("\"kind\":\"accepted\"")
+
+        // 2d. `session.members` & `session.contextBreakdown` return real non-stub telemetry!
+        w3a1_dispatch(
+            mut state, mut drivers, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session.members\",\"params\":{\"sessionId\":\"acp-m037-1\"}}",
+        )
+        let mem_frames = w3a1_drain_frames(mut cli3)?
+        let mem_json = mem_frames[mem_frames.len() - 1u64]
+        assert mem_json.contains("\"model\":\"claude-sonnet-4\"")
+        assert mem_json.contains("\"effort\":\"high\"")
+        assert mem_json.contains("\"totalTokens\":1800")
+        assert mem_json.contains("\"used\":40000")
+        assert mem_json.contains("\"activeTurnId\":")
+
+        w3a1_dispatch(
+            mut state, mut drivers, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session.contextBreakdown\",\"params\":{\"sessionId\":\"acp-m037-1\"}}",
+        )
+        let cb_frames = w3a1_drain_frames(mut cli3)?
+        let cb_json = cb_frames[cb_frames.len() - 1u64]
+        assert cb_json.contains("\"breakdown\":{")
+        assert cb_json.contains("\"percent\":20")
+        assert cb_json.contains("\"input\":1500")
+
+        // 2e. `compact` compacts context and returns `{ kind: "compacted" }`!
+        w3a1_dispatch(
+            mut state, mut drivers, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session.control\",\"params\":{\"sessionId\":\"acp-m037-1\",\"op\":\"compact\",\"args\":{}}}",
+        )
+        let cmp_frames = w3a1_drain_frames(mut cli3)?
+        assert cmp_frames.len() >= 1 && cmp_frames[cmp_frames.len() - 1u64].contains("\"kind\":\"compacted\"")
+
+        // 2f. Argless `abort` defaults `turnId` to `active_turn_id` and cancels cleanly!
+        w3a1_dispatch(
+            mut state, mut drivers, mut cli3,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session.control\",\"params\":{\"sessionId\":\"acp-m037-1\",\"op\":\"abort\",\"args\":{}}}",
+        )
+        let ab_frames = w3a1_drain_frames(mut cli3)?
+        assert ab_frames.len() >= 1 && ab_frames[ab_frames.len() - 1u64].contains("\"kind\":\"accepted\"")
+
+        // Wait for mock ACP agent to flush the final `session/cancel` log line (deadline-bounded).
+        let log_text = ""
+        let log_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while std.sys.Clock.now() < log_deadline {
+            broker_poll_live_drivers(mut state, mut drivers)
+            let cur_log: Option<str> = try {
+                .Some(std.sys.Fs.read_text(log_path)?)
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => .None,
+            }
+            if cur_log is .Some(lt) {
+                log_text = lt
+                if log_text.contains("\"session/cancel\"") {
+                    break
+                }
+            }
+        }
+        assert log_text.contains("\"type\":\"image\"")
+        assert log_text.contains("\"action\":\"accept\"")
+        assert log_text.contains("\"_lody/session/goal\"")
+        assert log_text.contains("\"_lody/subagents/cancel\"")
+        assert log_text.contains("\"session/cancel\"")
+    }
+}
+
+// ============================================================================
+// M-037 Test 5: Real `session.nativeUsage` Codex Rollout JSONL Extraction
+// ============================================================================
+
+test "W3A-1 M-037: session.nativeUsage extracts Codex JSONL usage with exact pairing, compaction, and epoch reset" {
+    provide { std.sys.Host, PtyFfi, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a1-usage")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let paths = BrokerPaths.for_root(root)
+        broker_ensure_dirs(paths)?
+
+        let codex_dir = std.path.join(root, "codex-home")
+        let sess_dir = std.path.join(codex_dir, "sessions/2026/12/30")
+        std.sys.Fs.make_dir_all(sess_dir)?
+        let rollout = std.path.join(sess_dir, "rollout-thread-u1.jsonl")
+        let jb = std.bytes.Bytes.with_capacity(1024)
+        jb.push_str("{\"type\":\"session_meta\",\"timestamp\":\"2026-12-30T10:00:00.000Z\",\"payload\":{\"id\":\"thread-u1\",\"session_id\":\"thread-u1\"}}\n")
+        jb.push_str("{\"type\":\"turn_context\",\"timestamp\":\"2026-12-30T10:00:01.000Z\",\"payload\":{\"turn_id\":\"turn-1\",\"model\":\"gpt-5.4\"}}\n")
+        jb.push_str("{\"type\":\"token_usage_record\",\"timestamp\":\"2026-12-30T10:00:02.000Z\",\"payload\":{\"response_id\":\"resp-1\",\"turn_id\":\"turn-1\",\"thread_id\":\"thread-u1\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":200,\"cached_input_tokens\":300}}}\n")
+        jb.push_str("{\"type\":\"event_msg\",\"timestamp\":\"2026-12-30T10:00:02.500Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1000,\"output_tokens\":200,\"cached_input_tokens\":300},\"last_token_usage\":{\"input_tokens\":1000,\"output_tokens\":200,\"cached_input_tokens\":300}}}}\n")
+        jb.push_str("{\"type\":\"event_msg\",\"timestamp\":\"2026-12-30T10:00:05.000Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1600,\"output_tokens\":350,\"cached_input_tokens\":500}}}}\n")
+        jb.push_str("{\"type\":\"compacted\",\"timestamp\":\"2026-12-30T10:00:06.000Z\",\"payload\":{\"compaction_response_id\":\"resp-cmp\",\"latest_token_usage_record\":{\"response_id\":\"resp-cmp\",\"turn_id\":\"turn-1\",\"thread_id\":\"thread-u1\",\"usage\":{\"input_tokens\":400,\"output_tokens\":50}}}}\n")
+        std.sys.write_text(rollout, jb.into_str_lossy())?
+
+        let cfg = BrokerConfig.default_for(root, "fp-usage")
+        let t0: i64 = 1_700_000_000_000i64
+        let state = BrokerState.new(move cfg, move paths, 777u32, t0, 1_000_000u64)
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let cli = BrokerClient.new(1u64, 60i32, t0)
+
+        let req_w = std.json.Writer.with_capacity(256)
+        req_w.begin_object()
+        req_w.field_str("jsonrpc", "2.0")
+        req_w.field_i64("id", 1i64)
+        req_w.field_str("method", "session.nativeUsage")
+        req_w.key("params")
+        req_w.begin_object()
+        req_w.field_str("sessionId", "thread-u1")
+        req_w.field_str("runtimeId", "codex")
+        req_w.field_str("codexHome", codex_dir)
+        req_w.end_object()
+        req_w.end_object()
+        w3a1_dispatch(mut state, mut drivers, mut cli, req_w.finish())
+
+        let frames = w3a1_drain_frames(mut cli)?
+        assert frames.len() == 1
+        let body = frames[0]
+        // Exact pairing pairs resp-1 with the 1000/200 checkpoint, keeps the 600/150 delta, and keeps resp-cmp!
+        assert body.contains("\"key\":\"response:resp-1\"")
+        assert body.contains("\"checkpoint\":")
+        assert body.contains("\"source\":\"delta\"")
+        assert body.contains("\"input\":600")
+        assert body.contains("\"output\":150")
+        assert body.contains("\"key\":\"response:resp-cmp\"")
+        assert body.contains("\"model\":\"gpt-5.4\"")
+    }
+}

@@ -174,6 +174,111 @@ priv fn broker_approval_reply(host_id: str, op: str, args: std.json.Cursor) -> O
     .Some(DriverApprovalReply { session_id: host_id.clone(), turn_id, request_id, decision })
 }
 
+priv fn broker_parse_mcp_bridges(params: std.json.Cursor) -> Result<Vec<BrokerMcpServerRef>, str> {
+    let out: Vec<BrokerMcpServerRef> = []
+    let field_opt: Option<std.json.Cursor> = try {
+        params.opt_field("mcpBridges")?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid mcpBridges field"),
+    }
+    let .Some(arr) = field_opt else { return .Ok(out) }
+    let arr_cur = arr
+    let kind = try { arr_cur.kind()? } catch { std.json.Bad { .. } => return .Err("invalid mcpBridges field") }
+    if kind == .Null {
+        return .Ok(out)
+    }
+    if kind != .Array {
+        return .Err("mcpBridges must be an array")
+    }
+    loop {
+        let next_el: Option<std.json.Cursor> = try { arr_cur.next_elem()? } catch { std.json.Bad { .. } => return .Err("invalid mcpBridges entry") }
+        let .Some(el) = next_el else { break }
+        let bid = acp_json_opt_str(el, "bridgeId") ?? ""
+        let name = acp_json_opt_str(el, "name") ?? ""
+        if bid.is_empty() || name.is_empty() {
+            return .Err("mcpBridges entries require non-empty bridgeId and name")
+        }
+        out.push(BrokerMcpServerRef { bridge_id: bid, name })
+    }
+    .Ok(out)
+}
+
+priv fn broker_parse_mcp_server_specs(opts: std.json.Cursor) -> Vec<BrokerMcpServerSpec> {
+    let out: Vec<BrokerMcpServerSpec> = []
+    let .Some(arr) = acp_json_opt_field(opts, "mcpServers") else { return out }
+    if acp_json_kind_or_null(arr) != .Array {
+        return out
+    }
+    let cur = arr
+    loop {
+        let .Some(el) = acp_json_next_elem(mut cur) else { break }
+        if acp_json_kind_or_null(el) != .Object {
+            continue
+        }
+        let name = acp_json_opt_str(el, "name") ?? ""
+        if name.is_empty() {
+            continue
+        }
+        let is_http = (acp_json_opt_str(el, "type") ?? "") == "http" || acp_json_opt_str(el, "url").is_some()
+        let command = acp_json_opt_str(el, "command") ?? ""
+        let args = broker_parse_str_array_opt(el, "args")
+        let url = acp_json_opt_str(el, "url") ?? ""
+        let env: Map<str, str> = Map.new()
+        if acp_json_opt_field(el, "env") is .Some(ev) && acp_json_kind_or_null(ev) == .Object {
+            let ecur = ev
+            loop {
+                let .Some(f) = (ecur.next_field() ?? .None) else { break }
+                let k = f.key_str() ?? ""
+                if !k.is_empty() {
+                    if acp_json_as_str_opt(f.value) is .Some(v) {
+                        env.insert(k, v)
+                    }
+                }
+            }
+        }
+        let headers: Map<str, str> = Map.new()
+        if acp_json_opt_field(el, "headers") is .Some(hv) && acp_json_kind_or_null(hv) == .Object {
+            let hcur = hv
+            loop {
+                let .Some(f) = (hcur.next_field() ?? .None) else { break }
+                let k = f.key_str() ?? ""
+                if !k.is_empty() {
+                    if acp_json_as_str_opt(f.value) is .Some(v) {
+                        headers.insert(k, v)
+                    }
+                }
+            }
+        }
+        out.push(BrokerMcpServerSpec { name, is_http, command, args, url, env, headers })
+    }
+    out
+}
+
+priv fn broker_merge_open_options_mcp(base_open_options: str, servers_json: str) -> str {
+    if servers_json == "[]" || servers_json.is_empty() {
+        return base_open_options.clone()
+    }
+    let bytes = host_str_bytes(base_open_options)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    let w = std.json.Writer.with_capacity(base_open_options.len() + servers_json.len() + 32)
+    w.begin_object()
+    if doc_opt is .Some(doc) && acp_json_kind_or_null(doc) == .Object {
+        let obj = doc
+        loop {
+            let .Some(f) = (obj.next_field() ?? .None) else { break }
+            let k = f.key_str() ?? ""
+            if k.is_empty() || k == "mcpServers" {
+                continue
+            }
+            w.field_raw(k, ext_raw(f.value)) ?? ()
+        }
+    }
+    w.field_raw("mcpServers", servers_json) ?? ()
+    w.end_object()
+    w.finish()
+}
+
 priv fn broker_session_purpose_from_str(raw: Option<str>) -> SessionPurpose {
     match raw {
         .Some(s) if s == "task" => .Task,
@@ -301,6 +406,16 @@ priv fn broker_handle_session_start(
     let env_pairs: Vec<str> = []
     let env_pairs_err: Option<str> = .None
     let leader_enforcement: Option<str> = .None
+    let given_mcp_specs: Vec<BrokerMcpServerSpec> = []
+    let mcp_bridge_refs: Vec<BrokerMcpServerRef> = match broker_parse_mcp_bridges(params) {
+        .Ok(list) => list,
+        .Err(emsg) => {
+            broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                code: BROKER_ERR_BAD_REQUEST, message: emsg, data_json: .None,
+            })
+            return
+        },
+    }
 
     try {
         profile_id = params.opt_str("profileId")?
@@ -345,6 +460,7 @@ priv fn broker_handle_session_start(
                 purpose_str = opts.opt_str("purpose")?
                 persisted_remote_seq = opts.opt_i64("persistedRemoteSeq")?
                 driver_timeout_ms = opts.u64_or("timeoutMs", 15_000)?
+                given_mcp_specs = broker_parse_mcp_server_specs(opts)
             }
         }
         if params.opt_field("blood")? is .Some(bopts) {
@@ -432,11 +548,47 @@ priv fn broker_handle_session_start(
         return
     }
 
+    // Validate MCP server selection & Leader isolation (`permissions.ts`), and register
+    // host MCP bridges BEFORE spawning the runtime so CLI startup probes succeed.
+    let bridged_specs = broker_host_mcp_server_specs(state.config.exec_path, state.config.root, mcp_bridge_refs)
+    let selected_mcp = broker_select_mcp_servers(
+        given_mcp_specs,
+        [],
+        BrokerMcpSelectOptions {
+            is_leader: restricted,
+            host_build: true,
+            can_bridge_local_stdio: false,
+        },
+        Map.new(),
+    )
+    let final_mcp_specs: Vec<BrokerMcpServerSpec> = match broker_machine_mcp_options(
+        restricted,
+        selected_mcp.given,
+        bridged_specs,
+    ) {
+        .Ok(specs) => specs,
+        .Err(emsg) => {
+            broker_send_error(mut state, mut client, req_id, BrokerRpcError {
+                code: BROKER_ERR_BAD_REQUEST, message: emsg, data_json: .None,
+            })
+            return
+        },
+    }
+    let registered_bridge_ids: Vec<str> = if !mcp_bridge_refs.is_empty() {
+        state.mcp_bridges.register(host_id, client.fd, client.id, mcp_bridge_refs)
+    } else {
+        []
+    }
+
     // =========================================================================
     // Native ACP session. The configured adapter is the only child entry point.
     // =========================================================================
     if is_acp {
         if env_pairs_err is .Some(emsg) {
+            if !registered_bridge_ids.is_empty() {
+                let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+                broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+            }
             broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                 code: BROKER_ERR_BAD_REQUEST,
                 message: emsg,
@@ -445,6 +597,10 @@ priv fn broker_handle_session_start(
             return
         }
         if has_profile_env && env_pairs.is_empty() {
+            if !registered_bridge_ids.is_empty() {
+                let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+                broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+            }
             broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                 code: BROKER_ERR_BAD_REQUEST,
                 message: "ACP hasProfileEnv requires non-empty envPairs",
@@ -455,6 +611,10 @@ priv fn broker_handle_session_start(
         if (profile_id.is_some() && !(has_profile_env && !env_pairs.is_empty()))
             || (restricted && leader_enforcement != .Some("verified"))
         {
+            if !registered_bridge_ids.is_empty() {
+                let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+                broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+            }
             broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                 code: BROKER_ERR_BAD_REQUEST,
                 message: "Native ACP cannot enforce Leader restrictions or isolated profiles",
@@ -464,6 +624,10 @@ priv fn broker_handle_session_start(
         }
         for ei in 0..env_pairs.len() {
             if broker_validate_acp_env_pair(env_pairs[ei]) is .Err(emsg) {
+                if !registered_bridge_ids.is_empty() {
+                    let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+                    broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+                }
                 broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                     code: BROKER_ERR_BAD_REQUEST,
                     message: emsg,
@@ -475,6 +639,10 @@ priv fn broker_handle_session_start(
         let cmd_str = match acp_command {
             .Some(c) if !c.is_empty() => c,
             _ => {
+                if !registered_bridge_ids.is_empty() {
+                    let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+                    broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+                }
                 broker_send_error(
                     mut state,
                     mut client,
@@ -494,6 +662,10 @@ priv fn broker_handle_session_start(
         if task_mcp is .Some(endpoint) {
             let .Some(bopts) = acp_json_opt_field(params,"blood") else { return }
             let .Ok(.Some(args)) = broker_parse_strict_str_array(bopts,"taskMcpShim") else {
+                if !registered_bridge_ids.is_empty() {
+                    let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+                    broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+                }
                 broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                     code: BROKER_ERR_BAD_REQUEST, message: "Missing task MCP shim", data_json: .None,
                 })
@@ -502,6 +674,10 @@ priv fn broker_handle_session_start(
             let path = std.path.join(state.paths.run_dir, "m${state.pid}-${state.next_instance_id}")
             state.next_instance_id += 1
             if args.is_empty() || endpoint.is_empty() || (try std.sys.Fs.symlink(endpoint, path)) is .Err(_) {
+                if !registered_bridge_ids.is_empty() {
+                    let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+                    broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+                }
                 broker_send_error(mut state, mut client, req_id, BrokerRpcError {
                     code: BROKER_ERR_RUNTIME_ERROR, message: "Could not bind task tools", data_json: .None,
                 })
@@ -511,6 +687,14 @@ priv fn broker_handle_session_start(
             shim.push(path.clone())
             link = .Some(path)
         }
+        let base_open_opts = match acp_json_opt_field(params,"options") {
+            .Some(opts) => acp_open_options(opts, shim), .None => acp_open_options(std.json.Cursor.new("{}"),shim),
+        }
+        let eff_open_opts = if task_mcp.is_none() && !final_mcp_specs.is_empty() {
+            broker_merge_open_options_mcp(base_open_opts, broker_encode_acp_mcp_servers_json(final_mcp_specs))
+        } else {
+            base_open_opts
+        }
         let open_req = DriverOpenRequest {
             host_id: host_id.clone(),
             runtime_id: runtime_id.clone(),
@@ -518,9 +702,7 @@ priv fn broker_handle_session_start(
             additional_directories: add_dirs.clone(),
             model: model_opt.clone(),
             effort: effort_opt.clone(),
-            open_options: match acp_json_opt_field(params,"options") {
-                .Some(opts) => acp_open_options(opts, shim), .None => acp_open_options(std.json.Cursor.new("{}"),shim),
-            },
+            open_options: eff_open_opts,
             resume_native_id: resume_native_id.clone(),
             append_system_prompt: .None,
             user_questions: true,
@@ -537,10 +719,17 @@ priv fn broker_handle_session_start(
         } catch {
             err => .Err(err),
         }
-        let opening = match move opening_res {
+        if effort_opt is .Some(ef) && !ef.is_empty() {
+        state.session_efforts.insert(host_id.clone(), ef)
+    }
+    let opening = match move opening_res {
             .Ok(o) => move o,
             .Err(err) => {
                 if link is .Some(path) { std.sys.Fs.remove(path) ?? () }
+                if !registered_bridge_ids.is_empty() {
+                    let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+                    broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+                }
                 broker_send_error(
                     mut state,
                     mut client,
@@ -622,9 +811,13 @@ priv fn broker_handle_session_start(
         state.config.segment_bytes,
     )
 
-    // Pre-publication failure paths MUST release ring/journal before returning (postmortem 095).
-    if leader_preload_fail {
+    // Pre-publication failure paths MUST release ring/journal and MCP bridges (postmortem 095).
+    if leader_preload_fail || (restricted && state.mcp_bridges.lost_pending(registered_bridge_ids, YUKI_MCP_BRIDGE_NAME)) {
         ring.forget()
+        if !registered_bridge_ids.is_empty() {
+            let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+            broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+        }
         broker_send_error(
             mut state,
             mut client,
@@ -649,8 +842,12 @@ priv fn broker_handle_session_start(
         let _ = ring.push(next_seq, rec_json)
         next_seq += 1
         if fail_before_publish {
-            // Failure reading initial records BEFORE publication: clean up ring & UUID journal dir!
+            // Failure reading initial records BEFORE publication: clean up ring, journal & bridges!
             ring.forget()
+            if !registered_bridge_ids.is_empty() {
+                let end_n = state.mcp_bridges.end_session(registered_bridge_ids, .None)
+                broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+            }
             broker_send_error(
                 mut state,
                 mut client,
@@ -702,6 +899,9 @@ priv fn broker_handle_session_start(
         in_flight_final: false,
     }
     state.sessions.insert(session_id.clone(), move session)
+    if effort_opt is .Some(ef) && !ef.is_empty() {
+        state.session_efforts.insert(session_id.clone(), ef)
+    }
     client.attached.insert(session_id.clone(), -1)
     state.idle_since_ms = .None
 
@@ -740,6 +940,11 @@ priv fn broker_release_pending_start_slot(mut state: BrokerState, host_id: str) 
 /// Releases start-slot bookkeeping after an in-flight ACP open was aborted due to client disconnect.
 pub fn broker_cancel_pending_acp_open(mut state: BrokerState, meta: BrokerPendingAcpMeta) {
     broker_release_pending_start_slot(mut state, meta.host_id)
+    let bids = state.mcp_bridges.bridge_ids_for_host(meta.host_id)
+    if !bids.is_empty() {
+        let end_n = state.mcp_bridges.end_session(bids, .None)
+        broker_deliver_mcp_notifies(mut state, end_n)
+    }
 }
 
 /// Releases start-slot bookkeeping and delivers the error reply for a failed/timed-out ACP open.
@@ -749,6 +954,11 @@ pub fn broker_fail_pending_acp_open(
     err_msg: str,
 ) needs { std.sys.Fs } {
     broker_release_pending_start_slot(mut state, meta.host_id)
+    let bids = state.mcp_bridges.bridge_ids_for_host(meta.host_id)
+    if !bids.is_empty() {
+        let end_n = state.mcp_bridges.end_session(bids, .None)
+        broker_deliver_mcp_notifies(mut state, end_n)
+    }
     if state.clients.remove(meta.client_fd) is .Some(cli) {
         if !cli.closed && cli.id == meta.client_id {
             broker_send_error(
@@ -812,13 +1022,37 @@ pub fn broker_complete_pending_acp_open(
         return
     }
 
-    // session.control accepts text only, regardless of the CLI handshake.
-    acp_cli.machine.capabilities.images = .Unsupported
+    let acp_bridge_ids = state.mcp_bridges.bridge_ids_for_host(meta.host_id)
+    if meta.restricted && state.mcp_bridges.lost_pending(acp_bridge_ids, YUKI_MCP_BRIDGE_NAME) {
+        let _ = acp_cli.cancel_and_reap(mut state.driver_registry, "disposed", 100u64)
+        let end_n = state.mcp_bridges.end_session(acp_bridge_ids, .None)
+        broker_deliver_mcp_notifies_with_active(mut state, mut client, end_n)
+        broker_send_error(
+            mut state,
+            mut client,
+            meta.req_id,
+            BrokerRpcError {
+                code: BROKER_ERR_LEADER_MCP_PRELOAD,
+                message: "Leader lost the Yuki MCP connection during startup. The message was not sent.",
+                data_json: .None,
+            },
+        )
+        broker_pump_client(mut state, mut client)
+        state.clients.insert(meta.client_fd, move client)
+        return
+    }
+
     // Queue withdrawal belongs to the broker, independent of driver steering.
     acp_cli.machine.capabilities.withdraw = true
     // Bind the owning connection generation onto both approval and form gates.
     acp_cli.machine.bind_conn_gen(client.conn_gen)
     let acp_goal = acp_cli.machine.capabilities.goal
+    let acp_compact = acp_cli.machine.capabilities.compact || acp_cli.machine.capabilities.features.contains("compaction")
+    let acp_images: Option<bool> = match acp_cli.machine.capabilities.images {
+        .Supported => .Some(true),
+        .Unsupported => .Some(false),
+        .Unknown => .None,
+    }
     let acp_caps_json = acp_cli.machine.capabilities.to_json()
     let eng_caps = SessionCapabilities {
         steer: acp_cli.machine.capabilities.steer,
@@ -826,7 +1060,7 @@ pub fn broker_complete_pending_acp_open(
         withdraw: true,
         stop_task: acp_cli.machine.capabilities.stop_task,
         resume: acp_cli.machine.capabilities.resume,
-        images: .Some(false),
+        images: acp_images,
         subagent_no_terminal: acp_cli.machine.capabilities.subagent_terminal_semantics == .NoTerminalEvent,
     }
     let inst_id = state.next_instance_id
@@ -852,6 +1086,7 @@ pub fn broker_complete_pending_acp_open(
     })
 
     eng.supports_goal = acp_goal
+    eng.supports_compact = acp_compact
     let jroot: Option<str> = if state.config.journal_bytes > 0 {
         .Some(state.paths.journal_dir.clone())
     } else {
@@ -918,7 +1153,7 @@ pub fn broker_complete_pending_acp_open(
     w.field_raw("capabilities", acp_caps_json) ?? w.field_null("capabilities")
     w.field_str("placement", "isolated")
     w.key("members")
-    broker_engine_members_flags_json(mut w, eng_caps, false, acp_goal)
+    broker_engine_members_flags_json(mut w, eng_caps, acp_compact, acp_goal)
     w.field_i64("lastSeq", target_seq)
     w.end_object()
     broker_respond_after(mut state, mut client, meta.req_id, w.finish(), native_id, target_seq)
@@ -1208,8 +1443,21 @@ priv fn broker_handle_session_attach(
         .Some((ec, sc, sg)) => broker_engine_members_flags_json(mut w, ec, sc, sg),
         .None => broker_session_members_flags_json(mut w),
     }
+    let claim_bridges = acp_json_bool_or(params, "claimBridges", false)
+    let (attached_bridges, bridge_flush_notifies) = state.mcp_bridges.attach(
+        client.fd,
+        client.id,
+        session.host_id,
+        claim_bridges,
+    )
     w.key("bridges")
     w.begin_array()
+    for bi in 0..attached_bridges.len() {
+        w.begin_object()
+        w.field_str("bridgeId", attached_bridges[bi].bridge_id)
+        w.field_str("name", attached_bridges[bi].name)
+        w.end_object()
+    }
     w.end_array()
     if session.pending_requests.len() > 0 {
         w.key("pendingRequests")
@@ -1232,6 +1480,9 @@ priv fn broker_handle_session_attach(
 
     state.sessions.insert(session_id.clone(), move session)
     broker_respond_after(mut state, mut client, req_id, reply_json, session_id, to_seq)
+    if !bridge_flush_notifies.is_empty() {
+        broker_deliver_mcp_notifies_with_active(mut state, mut client, bridge_flush_notifies)
+    }
     if has_engine {
         broker_emit_commit_batch_to_client(mut state, mut client, session_id, true)
     }

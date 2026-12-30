@@ -4,6 +4,22 @@ priv const BROKER_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_810
 priv const BROKER_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_811
 priv const BROKER_TIMER_MAINT: u64 = 1
 priv const BROKER_TIMER_STREAM: u64 = 2
+priv const BROKER_TIMER_MCP_HOLD: u64 = 3
+
+priv fn broker_arm_mcp_hold_timer(
+    mut timers: std.sys.TimerHeap,
+    state: BrokerState,
+    now_ns: u64,
+    now_ms: i64,
+) {
+    match state.mcp_bridges.next_hold_deadline_ms() {
+        .None => timers.set(BROKER_TIMER_MCP_HOLD, .None),
+        .Some(exp_ms) => {
+            let delta_ms: u64 = if exp_ms > now_ms { (exp_ms - now_ms).to_u64() } else { 1u64 }
+            timers.set(BROKER_TIMER_MCP_HOLD, .Some(now_ns + delta_ms * 1_000_000u64))
+        },
+    }
+}
 
 priv fn broker_watch(
     mut poll: std.sys.Poller,
@@ -414,14 +430,23 @@ pub fn broker_run_server(
                     let now_ns = std.sys.Clock.now()
                     let now_ms = host_now_ms()
                     if slot == BROKER_TIMER_MAINT {
+                        state.last_now_ms = now_ms
                         broker_maintenance_tick(mut state, now_ms)
+                        broker_flush_all_clients(mut poll, mut state)
+                        broker_arm_mcp_hold_timer(mut timers, state, now_ns, now_ms)
                         if !state.stopping {
                             timers.set(BROKER_TIMER_MAINT, .Some(now_ns + 1_000_000_000u64))
                         }
                     } else if slot == BROKER_TIMER_STREAM {
+                        state.last_now_ms = now_ms
                         let next_due = broker_tick_scheduled(mut state, now_ns, now_ms)
                         timers.set(BROKER_TIMER_STREAM, next_due)
                         broker_flush_all_clients(mut poll, mut state)
+                    } else if slot == BROKER_TIMER_MCP_HOLD {
+                        state.last_now_ms = now_ms
+                        broker_expire_mcp_held(mut state, now_ms)
+                        broker_flush_all_clients(mut poll, mut state)
+                        broker_arm_mcp_hold_timer(mut timers, state, now_ns, now_ms)
                     }
                 }
             } else if ev.token.raw == BROKER_TOKEN_LISTENER {
@@ -471,6 +496,7 @@ pub fn broker_run_server(
                 }
             } else {
                 let cfd = (ev.token.raw - 1).to_i32()
+                state.last_now_ms = host_now_ms()
                 if ev.error && !ev.readable {
                     if state.clients.remove(cfd) is .Some(dead_cli) {
                         broker_on_client_disconnected(mut state, dead_cli.id, dead_cli.conn_gen)
@@ -478,6 +504,8 @@ pub fn broker_run_server(
                     std.sys.Poll.deregister(mut poll, cfd) ?? ()
                     host_fd_close(cfd)
                     broker_reset_idle_timers(mut state)
+                    broker_flush_all_clients(mut poll, mut state)
+                    broker_arm_mcp_hold_timer(mut timers, state, std.sys.Clock.now(), state.last_now_ms)
                 } else if state.clients.remove(cfd) is .Some(cli) {
                     let keep_open = true
                     if ev.readable || (ev.hangup && !cli.peer_eof) {
@@ -527,6 +555,7 @@ pub fn broker_run_server(
                     // Pump & flush sibling clients if this request produced records or scheduled chunks.
                     broker_pump_all(mut state)
                     broker_flush_all_clients(mut poll, mut state)
+                    broker_arm_mcp_hold_timer(mut timers, state, std.sys.Clock.now(), state.last_now_ms)
                     if state.scheduled.len() > 0 {
                         let earliest = state.scheduled[0].emit_at_ns
                         for k in 1..state.scheduled.len() {
@@ -625,6 +654,7 @@ pub fn broker_run_cli(
     let journal_bytes = BROKER_DEFAULT_JOURNAL_BYTES
     let segment_bytes = BROKER_DEFAULT_SEGMENT_BYTES
     let ack_window = BROKER_DEFAULT_ACK_WINDOW
+    let mcp_hold_ms = BROKER_DEFAULT_MCP_HOLD_MS
 
     let parse_err: Option<ServerError> = try {
         let idx: u64 = 1
@@ -678,7 +708,13 @@ pub fn broker_run_cli(
                 }
                 ack_window = broker_parse_u64_flag("--ack-window", args[idx + 1])?
                 idx += 2
-            } else if a == "--mcp-hold-ms" || a == "--with-runtimes" {
+            } else if a == "--mcp-hold-ms" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--mcp-hold-ms requires a number" }
+                }
+                mcp_hold_ms = broker_parse_u64_flag("--mcp-hold-ms", args[idx + 1])?
+                idx += 2
+            } else if a == "--with-runtimes" {
                 if idx + 1 >= args.len() {
                     fail ServerError.InvalidArg { detail: "$a requires a value" }
                 }
@@ -718,6 +754,7 @@ pub fn broker_run_cli(
     cfg.journal_bytes = journal_bytes
     cfg.segment_bytes = segment_bytes
     cfg.ack_window = ack_window
+    cfg.mcp_hold_ms = mcp_hold_ms
     cfg.exec_path = exec_path
     cfg.home = home
     try {

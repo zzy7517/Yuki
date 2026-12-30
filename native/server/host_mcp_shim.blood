@@ -1,0 +1,1769 @@
+namespace yuki_server
+
+// ============================================================================
+// Bidirectional MCP Stdio Shim & Broker Bridge State Machine (`host_mcp_shim.blood`)
+//
+// Native Blood implementation of:
+//   - `apps/host/src/local-daemon/local-mcp-shim.mjs`
+//   - `apps/remote/src/mcp-shim.ts`
+//   - `packages/mcp-bridge/src/socket-shim.mjs`
+//   - `packages/mcp-bridge/src/jsonrpc-bridge.ts` (ID extraction & batch errors)
+//   - `apps/remote/src/daemon/mcp-bridges.ts` (`McpBridges` + `--mcp-hold-ms` buffer
+//     + `lostPending` preload detection + shim PID tracking)
+//   - `apps/remote/src/daemon/permissions.ts` (`selectMcpServers` + `machineOptions`)
+// ============================================================================
+
+/// Default reconnect hold window for in-flight/queued MCP calls during host disconnects (15s).
+pub const BROKER_DEFAULT_MCP_HOLD_MS: u64 = 15_000
+/// Maximum queued JSON-RPC notifications buffered per bridge during host disconnect.
+pub const BROKER_MCP_MAX_NOTIFICATIONS: u64 = 32
+/// Default stdio line limit for `--local-socket` shim (64 MiB, matching `line-reader.mjs`).
+pub const HOST_MCP_SHIM_DEFAULT_MAX_LINE_BYTES: u64 = 67_108_864
+/// Canonical Yuki host bridge server name for Leader isolation (`permissions.ts`).
+pub const YUKI_MCP_BRIDGE_NAME: str = "yuki"
+
+priv const MCP_SHIM_GONE: str = "the CLI's MCP server process is gone"
+priv const MCP_OPEN_FAILED: str = "the session this server was started for could not be opened"
+priv const MCP_DISCONNECTED: str = "the Yuki host disconnected before answering; its tools cannot be reached"
+priv const MCP_OFFLINE: str = "the Yuki host is not connected to this machine right now; its tools cannot be reached until it reconnects"
+
+priv const MCP_SHIM_TOKEN_STDIN: u64 = 101
+priv const MCP_SHIM_TOKEN_SOCK: u64 = 102
+priv const MCP_SHIM_TOKEN_SIG: u64 = 103
+
+// ============================================================================
+// JSON-RPC 2.0 Request ID Extraction & Batch Error Builders
+// ============================================================================
+
+priv fn mcp_extract_obj_id_raw(doc: std.json.Cursor) -> Option<str> {
+    let .Some(id_c) = acp_json_opt_field(doc, "id") else {
+        return .None
+    }
+    let kind = acp_json_kind_or_null(id_c)
+    if kind == .Number || kind == .Str {
+        let raw = acp_cursor_raw_str(id_c) ?? ""
+        if !raw.is_empty() {
+            return .Some(raw)
+        }
+    }
+    .None
+}
+
+/// Extracts every numeric or string JSON-RPC `id` (raw JSON encoded) from a single
+/// message or batch array, preserving order and skipping notifications (`jsonRpcIdsOf`).
+pub fn mcp_jsonrpc_ids_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = host_str_bytes(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(doc) = doc_opt else { return out }
+    let kind = acp_json_kind_or_null(doc)
+    if kind == .Object {
+        if mcp_extract_obj_id_raw(doc) is .Some(id_raw) {
+            out.push(id_raw)
+        }
+        return out
+    }
+    if kind == .Array {
+        let arr = doc
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            if acp_json_kind_or_null(el) == .Object {
+                if mcp_extract_obj_id_raw(el) is .Some(id_raw) {
+                    out.push(id_raw)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds a single newline-free JSON-RPC 2.0 error line for `id_raw` (`"1"`, `"\"abc\""`, or `"null"`).
+pub fn mcp_jsonrpc_error_line(id_raw: str, code: i64, message: str) -> str {
+    let w = std.json.Writer.with_capacity(message.len() + id_raw.len() + 64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_raw("id", id_raw) ?? w.field_null("id")
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds one JSON-RPC 2.0 error line for every request ID in `ids`.
+pub fn mcp_jsonrpc_error_lines(ids: Vec<str>, code: i64, message: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        out.push(mcp_jsonrpc_error_line(ids[i], code, message))
+    }
+    out
+}
+
+// ============================================================================
+// Broker-Side `BrokerMcpBridges` (`apps/remote/src/daemon/mcp-bridges.ts`)
+// ============================================================================
+
+/// Reference to one host-bridged MCP server registered for a session.
+pub struct BrokerMcpServerRef {
+    pub bridge_id: str
+    pub name: str
+}
+
+/// One held MCP request buffered during a host disconnect up to `expire_at_ms`.
+pub struct BrokerMcpHeldReq {
+    pub first_id_raw: str
+    pub all_ids_raw: Vec<str>
+    pub data: str
+    pub expire_at_ms: i64
+    pub reason: str
+}
+
+/// One outbound notification produced by `BrokerMcpBridges` for delivery to a connected client FD.
+pub struct BrokerMcpNotify {
+    pub target_fd: i32
+    pub target_client_id: u64
+    pub method: str
+    pub params_json: str
+}
+
+priv struct BrokerMcpBridge {
+    pub bridge_id: str
+    pub name: str
+    pub host_id: str
+    pub owner_fd: Option<i32>
+    pub owner_id: Option<u64>
+    pub claimed: bool
+    pub shim_fd: Option<i32>
+    pub shim_id: Option<u64>
+    pub shim_pid: Option<i64>
+    pub shim_ppid: Option<i64>
+    pub lost_pending: bool
+    pub disconnected_at_ms: Option<i64>
+    pub pending: Map<str, str>
+    pub held: Vec<BrokerMcpHeldReq>
+    pub notifications: Vec<str>
+}
+
+/// Manages all MCP stdio-shim <-> host bridges for a `yuki-server broker` / `remote-daemon`.
+pub struct BrokerMcpBridges {
+    pub hold_ms: u64
+    priv by_id: Map<str, BrokerMcpBridge>
+}
+
+pub fn BrokerMcpBridges.new(hold_ms: u64) -> BrokerMcpBridges {
+    BrokerMcpBridges {
+        hold_ms,
+        by_id: Map.new(),
+    }
+}
+
+priv fn mcp_write_params_json(bridge_id: str, data: str) -> str {
+    let w = std.json.Writer.with_capacity(data.len() + bridge_id.len() + 48)
+    w.begin_object()
+    w.field_str("bridgeId", bridge_id)
+    w.field_str("data", data)
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_close_params_json(bridge_id: str, reason: str) -> str {
+    let w = std.json.Writer.with_capacity(reason.len() + bridge_id.len() + 48)
+    w.begin_object()
+    w.field_str("bridgeId", bridge_id)
+    w.field_str("reason", reason)
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_host_lost_params_json(bridge_id: str) -> str {
+    let w = std.json.Writer.with_capacity(bridge_id.len() + 32)
+    w.begin_object()
+    w.field_str("bridgeId", bridge_id)
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_push_reject(
+    mut out: Vec<BrokerMcpNotify>,
+    shim_fd: i32,
+    shim_id: u64,
+    bridge_id: str,
+    id_raw: str,
+    message: str,
+) {
+    let err_line = mcp_jsonrpc_error_line(id_raw, BROKER_ERR_BRIDGE_DISCONNECTED, message)
+    out.push(BrokerMcpNotify {
+        target_fd: shim_fd,
+        target_client_id: shim_id,
+        method: "mcp.write",
+        params_json: mcp_write_params_json(bridge_id, err_line),
+    })
+}
+
+priv fn mcp_hold_request(
+    hold_ms: u64,
+    mut bridge: BrokerMcpBridge,
+    first_id_raw: str,
+    all_ids_raw: Vec<str>,
+    data: str,
+    reason: str,
+    now_ms: i64,
+    mut out: Vec<BrokerMcpNotify>,
+) {
+    // Replace any previous held request with the same first ID.
+    let kept: Vec<BrokerMcpHeldReq> = []
+    for i in 0..bridge.held.len() {
+        if bridge.held[i].first_id_raw != first_id_raw {
+            kept.push(BrokerMcpHeldReq {
+                first_id_raw: bridge.held[i].first_id_raw.clone(),
+                all_ids_raw: bridge.held[i].all_ids_raw.clone(),
+                data: bridge.held[i].data.clone(),
+                expire_at_ms: bridge.held[i].expire_at_ms,
+                reason: bridge.held[i].reason.clone(),
+            })
+        }
+    }
+    bridge.held = kept
+
+    // All calls during one outage share the same deadline (`disconnectedAt + holdMs`).
+    let disc_at = match bridge.disconnected_at_ms {
+        .Some(t) => t,
+        .None => {
+            bridge.disconnected_at_ms = .Some(now_ms)
+            now_ms
+        },
+    }
+    let expire_at = disc_at + hold_ms.to_i64()
+    if expire_at <= now_ms {
+        if bridge.shim_fd is .Some(sfd) && bridge.shim_id is .Some(sid) {
+            for i in 0..all_ids_raw.len() {
+                mcp_push_reject(mut out, sfd, sid, bridge.bridge_id, all_ids_raw[i], reason)
+            }
+        }
+        return
+    }
+    bridge.held.push(BrokerMcpHeldReq {
+        first_id_raw: first_id_raw.clone(),
+        all_ids_raw: all_ids_raw.clone(),
+        data: data.clone(),
+        expire_at_ms: expire_at,
+        reason: reason.clone(),
+    })
+}
+
+priv fn mcp_flush_bridge(
+    mut bridge: BrokerMcpBridge,
+    mut out: Vec<BrokerMcpNotify>,
+) {
+    let .Some(ofd) = bridge.owner_fd else { return }
+    let .Some(oid) = bridge.owner_id else { return }
+    if !bridge.claimed {
+        return
+    }
+    bridge.disconnected_at_ms = .None
+    for i in 0..bridge.notifications.len() {
+        out.push(BrokerMcpNotify {
+            target_fd: ofd,
+            target_client_id: oid,
+            method: "mcp.write",
+            params_json: mcp_write_params_json(bridge.bridge_id, bridge.notifications[i]),
+        })
+    }
+    bridge.notifications = []
+    for i in 0..bridge.held.len() {
+        let h = bridge.held[i]
+        bridge.pending.insert(h.first_id_raw.clone(), h.data.clone())
+        out.push(BrokerMcpNotify {
+            target_fd: ofd,
+            target_client_id: oid,
+            method: "mcp.write",
+            params_json: mcp_write_params_json(bridge.bridge_id, h.data),
+        })
+    }
+    bridge.held = []
+}
+
+/// Registers host-bridged MCP servers BEFORE `session.start` spawns the runtime.
+pub fn BrokerMcpBridges.register(
+    mut m: BrokerMcpBridges,
+    host_id: str,
+    owner_fd: i32,
+    owner_id: u64,
+    servers: Vec<BrokerMcpServerRef>,
+) -> Vec<str> {
+    let ids: Vec<str> = Vec.with_capacity(servers.len())
+    for i in 0..servers.len() {
+        let bid = servers[i].bridge_id.clone()
+        let name = servers[i].name.clone()
+        m.by_id.insert(bid.clone(), BrokerMcpBridge {
+            bridge_id: bid.clone(),
+            name,
+            host_id: host_id.clone(),
+            owner_fd: .Some(owner_fd),
+            owner_id: .Some(owner_id),
+            claimed: true,
+            shim_fd: .None,
+            shim_id: .None,
+            shim_pid: .None,
+            shim_ppid: .None,
+            lost_pending: false,
+            disconnected_at_ms: .None,
+            pending: Map.new(),
+            held: [],
+            notifications: [],
+        })
+        ids.push(bid)
+    }
+    ids
+}
+
+/// Returns all registered bridge IDs currently owned by `host_id`.
+pub fn BrokerMcpBridges.bridge_ids_for_host(m: BrokerMcpBridges, host_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = m.by_id.keys()
+    for i in 0..keys.len() {
+        if m.by_id.get_view(keys[i]) is .Some(b) && b.host_id == host_id {
+            out.push(b.bridge_id.clone())
+        }
+    }
+    out
+}
+
+/// True iff any bridge in `ids` named `name` lost pending/held requests during preload.
+pub fn BrokerMcpBridges.lost_pending(m: BrokerMcpBridges, ids: Vec<str>, name: str) -> bool {
+    for i in 0..ids.len() {
+        if m.by_id.get_view(ids[i]) is .Some(b) {
+            if b.name == name && b.lost_pending {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Ends all bridges belonging to a session (sending `mcp.close` to shim, and to owner if `reason` is `.Some`).
+pub fn BrokerMcpBridges.end_session(
+    mut m: BrokerMcpBridges,
+    ids: Vec<str>,
+    reason: Option<str>,
+) -> Vec<BrokerMcpNotify> {
+    let out: Vec<BrokerMcpNotify> = []
+    for i in 0..ids.len() {
+        let bid = ids[i]
+        if m.by_id.remove(bid) is .Some(b) {
+            if reason is .Some(r) {
+                if b.owner_fd is .Some(ofd) && b.owner_id is .Some(oid) {
+                    out.push(BrokerMcpNotify {
+                        target_fd: ofd,
+                        target_client_id: oid,
+                        method: "mcp.close",
+                        params_json: mcp_close_params_json(bid, r),
+                    })
+                }
+            }
+            if b.shim_fd is .Some(sfd) && b.shim_id is .Some(sid) {
+                let sreason = match reason {
+                    .Some(r) => r.clone(),
+                    .None => MCP_OPEN_FAILED,
+                }
+                out.push(BrokerMcpNotify {
+                    target_fd: sfd,
+                    target_client_id: sid,
+                    method: "mcp.close",
+                    params_json: mcp_close_params_json(bid, sreason),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Rebinds all bridges for `host_id` on `session.attach`.
+/// If `wait_for_claim` is false, flushes held requests immediately; otherwise waits for `mcp.claim`.
+pub fn BrokerMcpBridges.attach(
+    mut m: BrokerMcpBridges,
+    client_fd: i32,
+    client_id: u64,
+    host_id: str,
+    wait_for_claim: bool,
+) -> (Vec<BrokerMcpServerRef>, Vec<BrokerMcpNotify>) {
+    let refs: Vec<BrokerMcpServerRef> = []
+    let out: Vec<BrokerMcpNotify> = []
+    let keys = m.by_id.keys()
+    for i in 0..keys.len() {
+        let bid = keys[i]
+        if m.by_id.remove(bid) is .Some(b) {
+            if b.host_id == host_id {
+                b.owner_fd = .Some(client_fd)
+                b.owner_id = .Some(client_id)
+                b.claimed = !wait_for_claim
+                refs.push(BrokerMcpServerRef { bridge_id: b.bridge_id.clone(), name: b.name.clone() })
+                if !wait_for_claim {
+                    mcp_flush_bridge(mut b, mut out)
+                }
+            }
+            m.by_id.insert(bid.clone(), move b)
+        }
+    }
+    (refs, out)
+}
+
+/// Claims bridge ownership (`mcp.claim`) and flushes any held requests/notifications.
+pub fn BrokerMcpBridges.claim(
+    mut m: BrokerMcpBridges,
+    client_fd: i32,
+    client_id: u64,
+    ids: Vec<str>,
+) -> Vec<BrokerMcpNotify> {
+    let out: Vec<BrokerMcpNotify> = []
+    for i in 0..ids.len() {
+        let bid = ids[i]
+        if m.by_id.remove(bid) is .Some(b) {
+            b.owner_fd = .Some(client_fd)
+            b.owner_id = .Some(client_id)
+            b.claimed = true
+            mcp_flush_bridge(mut b, mut out)
+            m.by_id.insert(bid.clone(), move b)
+        }
+    }
+    out
+}
+
+/// Handles `mcp.open` from a stdio shim process, recording its PID/PPID and resetting stale state.
+pub fn BrokerMcpBridges.open_shim(
+    mut m: BrokerMcpBridges,
+    client_fd: i32,
+    client_id: u64,
+    bridge_id: str,
+    pid: Option<i64>,
+    ppid: Option<i64>,
+) -> (bool, Vec<BrokerMcpNotify>) {
+    let out: Vec<BrokerMcpNotify> = []
+    let .Some(b) = m.by_id.remove(bridge_id) else {
+        mcp_push_reject(
+            mut out,
+            client_fd,
+            client_id,
+            bridge_id,
+            "null",
+            "no bridge $bridge_id: the session it was made for is gone",
+        )
+        return (false, out)
+    }
+    b.shim_fd = .Some(client_fd)
+    b.shim_id = .Some(client_id)
+    b.shim_pid = pid
+    b.shim_ppid = ppid
+    b.lost_pending = false
+    b.pending = Map.new()
+    b.held = []
+    b.notifications = []
+    m.by_id.insert(bridge_id.clone(), move b)
+    (true, out)
+}
+
+/// Handles `mcp.write` from either a shim (`client_kind == "shim"`) or host (`client_kind == "host"`).
+pub fn BrokerMcpBridges.write(
+    mut m: BrokerMcpBridges,
+    client_fd: i32,
+    client_id: u64,
+    client_kind: str,
+    bridge_id: str,
+    data: str,
+    now_ms: i64,
+) -> Vec<BrokerMcpNotify> {
+    let out: Vec<BrokerMcpNotify> = []
+    let ids = mcp_jsonrpc_ids_of(data)
+    let .Some(b) = m.by_id.remove(bridge_id) else {
+        if client_kind == "shim" {
+            for i in 0..ids.len() {
+                mcp_push_reject(mut out, client_fd, client_id, bridge_id, ids[i], "no bridge $bridge_id")
+            }
+        }
+        return out
+    }
+    if client_kind == "shim" {
+        if b.owner_fd is .None || b.owner_id is .None || !b.claimed {
+            if !ids.is_empty() {
+                let first = ids[0].clone()
+                mcp_hold_request(m.hold_ms, mut b, first, ids, data, MCP_OFFLINE, now_ms, mut out)
+            } else if m.hold_ms > 0u64 && b.notifications.len() < BROKER_MCP_MAX_NOTIFICATIONS {
+                b.notifications.push(data.clone())
+            }
+        } else if b.owner_fd is .Some(ofd) && b.owner_id is .Some(oid) {
+            if !ids.is_empty() {
+                b.pending.insert(ids[0].clone(), data.clone())
+            }
+            out.push(BrokerMcpNotify {
+                target_fd: ofd,
+                target_client_id: oid,
+                method: "mcp.write",
+                params_json: mcp_write_params_json(bridge_id, data),
+            })
+        }
+        m.by_id.insert(bridge_id.clone(), move b)
+        return out
+    }
+
+    // Host reply: implicitly transfers ownership & claims bridge.
+    b.owner_fd = .Some(client_fd)
+    b.owner_id = .Some(client_id)
+    b.claimed = true
+    for i in 0..ids.len() {
+        let _ = b.pending.remove(ids[i])
+    }
+    if b.shim_fd is .Some(sfd) && b.shim_id is .Some(sid) {
+        out.push(BrokerMcpNotify {
+            target_fd: sfd,
+            target_client_id: sid,
+            method: "mcp.write",
+            params_json: mcp_write_params_json(bridge_id, data),
+        })
+    } else {
+        out.push(BrokerMcpNotify {
+            target_fd: client_fd,
+            target_client_id: client_id,
+            method: "mcp.close",
+            params_json: mcp_close_params_json(bridge_id, MCP_SHIM_GONE),
+        })
+    }
+    m.by_id.insert(bridge_id.clone(), move b)
+    out
+}
+
+/// Handles explicit `mcp.close` from either shim or host.
+pub fn BrokerMcpBridges.close(
+    mut m: BrokerMcpBridges,
+    client_id: u64,
+    client_kind: str,
+    bridge_id: str,
+    reason_opt: Option<str>,
+) -> Vec<BrokerMcpNotify> {
+    let out: Vec<BrokerMcpNotify> = []
+    let .Some(b) = m.by_id.remove(bridge_id) else { return out }
+    if client_kind == "shim" {
+        if b.shim_id == .Some(client_id) {
+            b.lost_pending = b.pending.len() > 0u64 || !b.held.is_empty()
+            b.shim_fd = .None
+            b.shim_id = .None
+            b.shim_pid = .None
+            b.shim_ppid = .None
+            b.pending = Map.new()
+            b.held = []
+            b.notifications = []
+            if b.owner_fd is .Some(ofd) && b.owner_id is .Some(oid) {
+                let rsn = reason_opt ?? "the CLI closed its MCP server"
+                out.push(BrokerMcpNotify {
+                    target_fd: ofd,
+                    target_client_id: oid,
+                    method: "mcp.close",
+                    params_json: mcp_close_params_json(bridge_id, rsn),
+                })
+            }
+        }
+        m.by_id.insert(bridge_id.clone(), move b)
+        return out
+    }
+    if b.owner_id is .Some(oid) && oid != client_id {
+        m.by_id.insert(bridge_id.clone(), move b)
+        return out
+    }
+    b.owner_fd = .None
+    b.owner_id = .None
+    b.claimed = false
+    b.held = []
+    b.notifications = []
+    if b.shim_fd is .Some(sfd) && b.shim_id is .Some(sid) {
+        let rsn = reason_opt ?? "closed by the host"
+        out.push(BrokerMcpNotify {
+            target_fd: sfd,
+            target_client_id: sid,
+            method: "mcp.close",
+            params_json: mcp_close_params_json(bridge_id, rsn),
+        })
+    }
+    m.by_id.insert(bridge_id.clone(), move b)
+    out
+}
+
+/// Handles transport disconnect for `client_id` (whether host or shim):
+/// - If shim: records `lost_pending` when pending/held non-empty, notifies owner `mcp.close`.
+/// - If host: moves pending requests into `held` (`now_ms + hold_ms`) and notifies shim `mcp.hostLost`.
+pub fn BrokerMcpBridges.disconnect_client(
+    mut m: BrokerMcpBridges,
+    client_id: u64,
+    now_ms: i64,
+) -> Vec<BrokerMcpNotify> {
+    let out: Vec<BrokerMcpNotify> = []
+    let keys = m.by_id.keys()
+    for i in 0..keys.len() {
+        let bid = keys[i]
+        if m.by_id.remove(bid) is .Some(b) {
+            if b.shim_id == .Some(client_id) {
+                b.lost_pending = b.pending.len() > 0u64 || !b.held.is_empty()
+                b.shim_fd = .None
+                b.shim_id = .None
+                b.shim_pid = .None
+                b.shim_ppid = .None
+                b.pending = Map.new()
+                b.held = []
+                b.notifications = []
+                if b.owner_fd is .Some(ofd) && b.owner_id is .Some(oid) {
+                    out.push(BrokerMcpNotify {
+                        target_fd: ofd,
+                        target_client_id: oid,
+                        method: "mcp.close",
+                        params_json: mcp_close_params_json(bid, MCP_SHIM_GONE),
+                    })
+                }
+            } else if b.owner_id == .Some(client_id) {
+                b.owner_fd = .None
+                b.owner_id = .None
+                b.claimed = false
+                b.disconnected_at_ms = .Some(now_ms)
+                let pkeys = b.pending.keys()
+                for pi in 0..pkeys.len() {
+                    let pk = pkeys[pi]
+                    if b.pending.remove(pk) is .Some(pdata) {
+                        if b.shim_fd.is_some() && b.shim_id.is_some() {
+                            let all_ids = mcp_jsonrpc_ids_of(pdata)
+                            let ids_use: Vec<str> = if all_ids.is_empty() {
+                                let one: Vec<str> = [pk.clone()]
+                                one
+                            } else {
+                                all_ids
+                            }
+                            mcp_hold_request(m.hold_ms, mut b, pk, ids_use, pdata, MCP_DISCONNECTED, now_ms, mut out)
+                        }
+                    }
+                }
+                if b.shim_fd is .Some(sfd) && b.shim_id is .Some(sid) {
+                    out.push(BrokerMcpNotify {
+                        target_fd: sfd,
+                        target_client_id: sid,
+                        method: "mcp.hostLost",
+                        params_json: mcp_host_lost_params_json(bid),
+                    })
+                }
+            }
+            m.by_id.insert(bid.clone(), move b)
+        }
+    }
+    out
+}
+
+/// Expires any held requests whose deadline (`expire_at_ms`) has passed, returning JSON-RPC
+/// `BRIDGE_DISCONNECTED` error notifications for their shims.
+pub fn BrokerMcpBridges.expire_held(
+    mut m: BrokerMcpBridges,
+    now_ms: i64,
+) -> Vec<BrokerMcpNotify> {
+    let out: Vec<BrokerMcpNotify> = []
+    let keys = m.by_id.keys()
+    for i in 0..keys.len() {
+        let bid = keys[i]
+        if m.by_id.remove(bid) is .Some(b) {
+            if !b.held.is_empty() {
+                let remaining: Vec<BrokerMcpHeldReq> = []
+                for hi in 0..b.held.len() {
+                    let h = b.held[hi]
+                    if h.expire_at_ms <= now_ms {
+                        if b.shim_fd is .Some(sfd) && b.shim_id is .Some(sid) {
+                            for id_i in 0..h.all_ids_raw.len() {
+                                mcp_push_reject(mut out, sfd, sid, b.bridge_id, h.all_ids_raw[id_i], h.reason)
+                            }
+                        }
+                    } else {
+                        remaining.push(BrokerMcpHeldReq {
+                            first_id_raw: h.first_id_raw.clone(),
+                            all_ids_raw: h.all_ids_raw.clone(),
+                            data: h.data.clone(),
+                            expire_at_ms: h.expire_at_ms,
+                            reason: h.reason.clone(),
+                        })
+                    }
+                }
+                b.held = remaining
+            }
+            m.by_id.insert(bid.clone(), move b)
+        }
+    }
+    out
+}
+
+/// Earliest `expire_at_ms` across all currently held requests (for exact broker timer scheduling).
+pub fn BrokerMcpBridges.next_hold_deadline_ms(m: BrokerMcpBridges) -> Option<i64> {
+    let earliest: Option<i64> = .None
+    m.by_id.for_each { _, b =>
+        for hi in 0..b.held.len() {
+            let exp = b.held[hi].expire_at_ms
+            earliest = match earliest {
+                .None => .Some(exp),
+                .Some(cur) => if exp < cur { .Some(exp) } else { .Some(cur) },
+            }
+        }
+    }
+    earliest
+}
+
+/// Returns `(shim_pid, shim_ppid)` for the first connected shim among `ids`.
+pub fn BrokerMcpBridges.shim_process(m: BrokerMcpBridges, ids: Vec<str>) -> (Option<i64>, Option<i64>) {
+    for i in 0..ids.len() {
+        if m.by_id.get_view(ids[i]) is .Some(b) {
+            if b.shim_fd.is_some() && (b.shim_pid.is_some() || b.shim_ppid.is_some()) {
+                return (b.shim_pid, b.shim_ppid)
+            }
+        }
+    }
+    (.None, .None)
+}
+
+/// Writes the live `bridges` array inside `daemon.status`.
+pub fn BrokerMcpBridges.write_status_json(m: BrokerMcpBridges, mut w: std.json.Writer) {
+    w.begin_array()
+    m.by_id.for_each { _, b =>
+        w.begin_object()
+        w.field_str("bridgeId", b.bridge_id)
+        w.field_str("name", b.name)
+        w.field_str("hostId", b.host_id)
+        w.field_bool("connected", b.owner_fd.is_some())
+        w.field_bool("claimed", b.claimed)
+        w.field_bool("shim", b.shim_fd.is_some())
+        if b.shim_pid is .Some(spid) {
+            w.field_i64("shimPid", spid)
+        }
+        if b.shim_ppid is .Some(sppid) {
+            w.field_i64("shimPpid", sppid)
+        }
+        w.field_u64("pending", b.pending.len())
+        w.field_u64("held", b.held.len())
+        w.field_bool("lostPending", b.lost_pending)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+// ============================================================================
+// `selectMcpServers` & `machineOptions` (`apps/remote/src/daemon/permissions.ts`)
+// ============================================================================
+
+/// Structured MCP server specification parsed from `session.start` `options.mcpServers`.
+pub struct BrokerMcpServerSpec {
+    pub name: str
+    pub is_http: bool
+    pub command: str
+    pub args: Vec<str>
+    pub url: str
+    pub env: Map<str, str>
+    pub headers: Map<str, str>
+}
+
+pub struct BrokerSelectedMcpServers {
+    pub given: Vec<BrokerMcpServerSpec>
+    pub local: Vec<BrokerMcpServerSpec>
+    pub direct: Vec<BrokerMcpServerSpec>
+}
+
+priv fn mcp_clone_spec(s: BrokerMcpServerSpec) -> BrokerMcpServerSpec {
+    BrokerMcpServerSpec {
+        name: s.name.clone(),
+        is_http: s.is_http,
+        command: s.command.clone(),
+        args: s.args.clone(),
+        url: s.url.clone(),
+        env: s.env.clone(),
+        headers: s.headers.clone(),
+    }
+}
+
+priv fn mcp_with_login_env(s: BrokerMcpServerSpec, login_overlay: Map<str, str>) -> BrokerMcpServerSpec {
+    let out = mcp_clone_spec(s)
+    if out.is_http || login_overlay.len() == 0u64 {
+        return out
+    }
+    let merged: Map<str, str> = login_overlay.clone()
+    out.env.for_each { k, v =>
+        merged.insert(k.clone(), v.clone())
+    }
+    out.env = merged
+    out
+}
+
+/// Selection policy options for `broker_select_mcp_servers` (`permissions.ts`).
+@derive(Copy, Eq)
+pub struct BrokerMcpSelectOptions {
+    pub is_leader: bool
+    pub host_build: bool
+    pub can_bridge_local_stdio: bool
+}
+
+/// Exact port of `selectMcpServers()` (`apps/remote/src/daemon/permissions.ts`):
+/// - Leader launches receive empty `local` and `direct` (only the host's `yuki` bridge may be added).
+/// - For `host_build && can_bridge_local_stdio`, caller-supplied stdio servers carrying non-empty `env`
+///   are moved to `local` (credential-free socket bridge) with `login_overlay` merged underneath.
+/// - Catalog servers are routed to `local` when `can_bridge_local_stdio`, else `direct`.
+pub fn broker_select_mcp_servers(
+    given: Vec<BrokerMcpServerSpec>,
+    catalog: Vec<BrokerMcpServerSpec>,
+    opts: BrokerMcpSelectOptions,
+    login_overlay: Map<str, str>,
+) -> BrokerSelectedMcpServers {
+    if opts.is_leader {
+        let kept_leader: Vec<BrokerMcpServerSpec> = []
+        for i in 0..given.len() {
+            kept_leader.push(mcp_clone_spec(given[i]))
+        }
+        return BrokerSelectedMcpServers { given: kept_leader, local: [], direct: [] }
+    }
+    let kept: Vec<BrokerMcpServerSpec> = []
+    let local: Vec<BrokerMcpServerSpec> = []
+    if opts.host_build && opts.can_bridge_local_stdio {
+        for i in 0..given.len() {
+            let s = given[i]
+            if !s.is_http && s.env.len() > 0u64 {
+                local.push(mcp_with_login_env(s, login_overlay))
+            } else {
+                kept.push(mcp_clone_spec(s))
+            }
+        }
+    } else {
+        for i in 0..given.len() {
+            kept.push(mcp_clone_spec(given[i]))
+        }
+    }
+    let direct: Vec<BrokerMcpServerSpec> = []
+    for i in 0..catalog.len() {
+        let overlaid = mcp_with_login_env(catalog[i], login_overlay)
+        if opts.can_bridge_local_stdio {
+            local.push(move overlaid)
+        } else {
+            direct.push(move overlaid)
+        }
+    }
+    BrokerSelectedMcpServers { given: kept, local, direct }
+}
+
+/// Exact port of `machineOptions()` (`apps/remote/src/daemon/permissions.ts`):
+/// Leader sessions ONLY accept the Yuki host bridge (`"yuki"`, at most 1, zero caller `given` servers).
+pub fn broker_machine_mcp_options(
+    is_leader: bool,
+    given: Vec<BrokerMcpServerSpec>,
+    bridged: Vec<BrokerMcpServerSpec>,
+) -> Result<Vec<BrokerMcpServerSpec>, str> {
+    if is_leader {
+        if !given.is_empty() || bridged.len() > 1u64 {
+            return .Err("Leader sessions only accept the Yuki host bridge")
+        }
+        for i in 0..bridged.len() {
+            if bridged[i].name != YUKI_MCP_BRIDGE_NAME {
+                return .Err("Leader sessions only accept the Yuki host bridge")
+            }
+        }
+    }
+    let out: Vec<BrokerMcpServerSpec> = Vec.with_capacity(given.len() + bridged.len())
+    for i in 0..given.len() {
+        out.push(mcp_clone_spec(given[i]))
+    }
+    for i in 0..bridged.len() {
+        out.push(mcp_clone_spec(bridged[i]))
+    }
+    .Ok(out)
+}
+
+/// Builds stdio shim launch specs (`yuki-server mcp --bridge <id> --root <root>`) matching `hostMcpServers()`.
+pub fn broker_host_mcp_server_specs(
+    exec_path: str,
+    root: str,
+    servers: Vec<BrokerMcpServerRef>,
+) -> Vec<BrokerMcpServerSpec> {
+    let out: Vec<BrokerMcpServerSpec> = Vec.with_capacity(servers.len())
+    for i in 0..servers.len() {
+        out.push(BrokerMcpServerSpec {
+            name: servers[i].name.clone(),
+            is_http: false,
+            command: exec_path.clone(),
+            args: ["mcp", "--bridge", servers[i].bridge_id.clone(), "--root", root.clone()],
+            url: "",
+            env: Map.new(),
+            headers: Map.new(),
+        })
+    }
+    out
+}
+
+/// Encodes `BrokerMcpServerSpec` list into ACP `mcpServers` JSON array format.
+pub fn broker_encode_acp_mcp_servers_json(specs: Vec<BrokerMcpServerSpec>) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    for i in 0..specs.len() {
+        let s = specs[i]
+        w.begin_object()
+        w.field_str("name", s.name)
+        if s.is_http {
+            w.field_str("type", "http")
+            w.field_str("url", s.url)
+        } else {
+            w.field_str("command", s.command)
+            host_json_write_str_array(mut w, "args", s.args)
+            w.key("env")
+            w.begin_array()
+            s.env.for_each { k, v =>
+                w.begin_object()
+                w.field_str("name", k)
+                w.field_str("value", v)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+// ============================================================================
+// Native CLI: `yuki-server mcp --bridge <id> | --local-socket <ep> | --serve`
+// ============================================================================
+
+priv fn mcp_shim_watch(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    raw_token: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, tok, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn mcp_shim_write_stdout(data: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn mcp_shim_write_stdout_line(line: str) -> bool needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    b.push_str(line)
+    if !host_ends_with(line, "\n") {
+        b.push_byte('\n')
+    }
+    mcp_shim_write_stdout(b.view_of())
+}
+
+priv fn mcp_shim_shutdown_write(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.shutdown_write(f) ?? ()
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn mcp_shim_queue_frame(
+    mut outbox: std.bytes.Bytes,
+    mut frame_id: u32,
+    method: str,
+    params_json: str,
+) -> bool {
+    frame_id = frame_id + 1u32
+    if frame_id == 0u32 {
+        frame_id = 1u32
+    }
+    let env = broker_notify_envelope(method, params_json)
+    let body = host_str_bytes(env)
+    try {
+        encode_wire_frame(mut outbox, FRAME_TYPE_REGULAR, frame_id, 0u32, body.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
+        true
+    } catch {
+        ServerError.Framing { .. }
+        | ServerError.Sqlite { .. }
+        | ServerError.Io { .. }
+        | ServerError.Timeout { .. }
+        | ServerError.Cancelled { .. }
+        | ServerError.Process { .. }
+        | ServerError.InvalidArg { .. }
+        | ServerError.Assertion { .. } => false,
+    }
+}
+
+/// Runs `yuki-server mcp --bridge <id> [--socket <path> | --root <dir>]`:
+/// Speaks 13-byte wire frames over AF_UNIX to the broker/remote-daemon while speaking
+/// newline-delimited JSON-RPC 2.0 on stdin/stdout. Stays alive across `mcp.hostLost`!
+pub fn host_mcp_run_bridge_shim(
+    bridge_id: str,
+    socket_path: str,
+    max_line_bytes: u64,
+) -> u8 needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    std.sys.Process.ignore_sigpipe()
+    let uds_fd = match try std.sys.Unix.connect(socket_path) {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("yuki-server mcp: cannot reach broker on $socket_path: ${err.kind.message()}")
+            return 1u8
+        },
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(uds_fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let uds_raw = std.os.into_raw(move uds_fd)
+    if !nb_ok {
+        host_fd_close(uds_raw)
+        return 1u8
+    }
+    defer host_fd_close(uds_raw)
+
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return 1u8,
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+
+    let stdin_pollable = mcp_shim_watch(mut poll, 0i32, MCP_SHIM_TOKEN_STDIN, std.sys.Interest.of(.Readable))
+    let stdin_watched = stdin_pollable
+    if !mcp_shim_watch(mut poll, uds_raw, MCP_SHIM_TOKEN_SOCK, std.sys.Interest.of(.Readable).with(.Writable)) {
+        return 1u8
+    }
+
+    let sig_opt: Option<std.sys.SignalWatcher> = try {
+        let sw = std.sys.Signals.open([.Term, .Int])?
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            let _ = mcp_shim_watch(mut poll, sfd.raw_fd(), MCP_SHIM_TOKEN_SIG, std.sys.Interest.of(.Readable))
+        }
+        .Some(move sw)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    defer {
+        match move sig_opt {
+            .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+            .None => (),
+        }
+    }
+
+    let frame_id: u32 = 0u32
+    let to_uds = std.bytes.Bytes.with_capacity(4096)
+    let from_uds = std.bytes.Bytes.with_capacity(4096)
+    let stdin_buf = std.bytes.Bytes.with_capacity(4096)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+    // Immediately queue `mcp.open { bridgeId, pid }` BEFORE reading stdin so even
+    // immediate stdin write+EOF is ordered after `mcp.open`.
+    let open_w = std.json.Writer.with_capacity(96)
+    open_w.begin_object()
+    open_w.field_str("bridgeId", bridge_id)
+    open_w.field_u64("pid", std.os.current_pid().to_u64())
+    open_w.end_object()
+    if !mcp_shim_queue_frame(mut to_uds, mut frame_id, "mcp.open", open_w.finish()) {
+        return 1u8
+    }
+
+    let stdin_eof = false
+    let close_sent = false
+    let uds_shutdown = false
+    let uds_want_write = true
+    let exit_code: u8 = 0u8
+    let done = false
+
+    while !done {
+        if !stdin_pollable && !stdin_eof && stdin_buf.len() < max_line_bytes {
+            let got = try {
+                std.sys.Stdio.read_in_max(mut stdin_buf, 16_384u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got == 0u64 {
+                stdin_eof = true
+            }
+        }
+
+        // Parse complete NDJSON lines from stdin and queue `mcp.write` wire frames.
+        loop {
+            let dec: Result<LineDecode, ServerError> = try {
+                .Ok(decode_line_frame(stdin_buf, max_line_bytes)?)
+            } catch {
+                err => .Err(err),
+            }
+            match dec {
+                .Ok(.Incomplete) => break,
+                .Ok(.Ready { line, consumed }) => {
+                    stdin_buf.consume(consumed)
+                    let trimmed = line.trim()
+                    if trimmed.is_empty() {
+                        continue
+                    }
+                    if !mcp_shim_queue_frame(mut to_uds, mut frame_id, "mcp.write", mcp_write_params_json(bridge_id, trimmed)) {
+                        let msg = "MCP request exceeded remote frame limit"
+                        std.sys.Stdio.eprintln("yuki-server mcp: $msg")
+                        let err_lines = mcp_jsonrpc_error_lines(mcp_jsonrpc_ids_of(trimmed), BROKER_ERR_BAD_REQUEST, msg)
+                        for ei in 0..err_lines.len() {
+                            if !mcp_shim_write_stdout_line(err_lines[ei]) {
+                                done = true
+                                exit_code = 1u8
+                                break
+                            }
+                        }
+                    }
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("yuki-server mcp: ${err.format()}")
+                    exit_code = 1u8
+                    done = true
+                    break
+                },
+            }
+        }
+        if done {
+            break
+        }
+
+        // Flush trailing non-newline-terminated line on stdin EOF, then send `mcp.close`.
+        if stdin_eof && !close_sent {
+            if stdin_buf.len() > 0u64 {
+                let tail = stdin_buf.into_str_lossy().trim()
+                stdin_buf = std.bytes.Bytes.new()
+                if !tail.is_empty() {
+                    let _ = mcp_shim_queue_frame(mut to_uds, mut frame_id, "mcp.write", mcp_write_params_json(bridge_id, tail))
+                }
+            }
+            let _ = mcp_shim_queue_frame(
+                mut to_uds,
+                mut frame_id,
+                "mcp.close",
+                mcp_close_params_json(bridge_id, "stdin ended: the CLI closed the MCP server"),
+            )
+            close_sent = true
+        }
+
+        // Flush queued wire frames to broker UDS.
+        if to_uds.len() > 0u64 {
+            let sent: HostFdIoStep = loop (at: u64 = 0u64) {
+                if at == to_uds.len() {
+                    break .Done { n: at }
+                }
+                match host_fd_write(uds_raw, to_uds, at) {
+                    .Done { n } => continue(at + n),
+                    .WouldBlock => break .Done { n: at },
+                    _ => break .Err { msg: "write failed" },
+                }
+            }
+            match sent {
+                .Done { n } => {
+                    if n > 0u64 {
+                        to_uds.consume(n)
+                    }
+                },
+                _ => {
+                    exit_code = 1u8
+                    break
+                },
+            }
+        }
+
+        if close_sent && to_uds.len() == 0u64 && !uds_shutdown {
+            mcp_shim_shutdown_write(uds_raw)
+            uds_shutdown = true
+            break
+        }
+
+        let need_write = to_uds.len() > 0u64
+        if need_write != uds_want_write {
+            let interest = if need_write {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            if !mcp_shim_watch(mut poll, uds_raw, MCP_SHIM_TOKEN_SOCK, interest) {
+                exit_code = 1u8
+                break
+            }
+            uds_want_write = need_write
+        }
+
+        let wait_ns = if !stdin_pollable && !stdin_eof { 2_000_000u64 } else { 50_000_000u64 }
+        ready.clear()
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited {
+            exit_code = 1u8
+            break
+        }
+
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == MCP_SHIM_TOKEN_SIG {
+                done = true
+                break
+            } else if ev.token.raw == MCP_SHIM_TOKEN_STDIN {
+                if ev.readable || ev.hangup {
+                    let got = try {
+                        std.sys.Stdio.read_in_max(mut stdin_buf, 16_384u64)?
+                    } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    if got == 0u64 {
+                        stdin_eof = true
+                        if stdin_watched {
+                            std.sys.Poll.deregister(mut poll, 0i32) ?? ()
+                            stdin_watched = false
+                        }
+                    }
+                } else if ev.error {
+                    stdin_eof = true
+                    if stdin_watched {
+                        std.sys.Poll.deregister(mut poll, 0i32) ?? ()
+                        stdin_watched = false
+                    }
+                }
+            } else if ev.token.raw == MCP_SHIM_TOKEN_SOCK {
+                if ev.readable || ev.hangup {
+                    loop {
+                        match host_fd_read(uds_raw, mut from_uds) {
+                            .Done { n } if n > 0u64 => continue,
+                            .Done { .. } | .WouldBlock => break,
+                            .Eof => {
+                                std.sys.Stdio.eprintln("yuki-server mcp: broker closed connection")
+                                exit_code = 1u8
+                                done = true
+                                break
+                            },
+                            .Err { msg } => {
+                                std.sys.Stdio.eprintln("yuki-server mcp: broker socket error: $msg")
+                                exit_code = 1u8
+                                done = true
+                                break
+                            },
+                        }
+                    }
+                    // Decode incoming 13-byte wire frames from broker.
+                    loop {
+                        let dec: Result<WireDecode, ()> = try {
+                            .Ok(decode_wire_frame(from_uds, WIRE_MAX_PAYLOAD_BYTES)?)
+                        } catch {
+                            _ => .Err(()),
+                        }
+                        match dec {
+                            .Err(_) => {
+                                exit_code = 1u8
+                                done = true
+                                break
+                            },
+                            .Ok(.Incomplete) => break,
+                            .Ok(.Ready { frame, consumed }) => {
+                                from_uds.consume(consumed)
+                                if frame.kind != FRAME_TYPE_REGULAR && frame.kind != FRAME_TYPE_HANDSHAKE {
+                                    continue
+                                }
+                                let c = std.json.Cursor.new(frame.payload.view_of())
+                                let method = acp_json_opt_str(c, "method") ?? ""
+                                if method == "mcp.write" {
+                                    if acp_json_opt_field(c, "params") is .Some(p) {
+                                        if acp_json_opt_str(p, "data") is .Some(data) {
+                                            if !mcp_shim_write_stdout_line(data) {
+                                                exit_code = 1u8
+                                                done = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                } else if method == "mcp.close" {
+                                    let reason = match acp_json_opt_field(c, "params") {
+                                        .Some(p) => acp_json_opt_str(p, "reason") ?? "closed by host",
+                                        .None => "closed by host",
+                                    }
+                                    std.sys.Stdio.eprintln("yuki-server mcp: $reason")
+                                    exit_code = 1u8
+                                    done = true
+                                    break
+                                }
+                                // `mcp.hostLost`: intentionally stay alive across host restarts!
+                            },
+                        }
+                    }
+                }
+                if ev.error {
+                    exit_code = 1u8
+                    done = true
+                    break
+                }
+            }
+        }
+    }
+    exit_code
+}
+
+/// Runs `yuki-server mcp --local-socket <endpoint>` (`packages/mcp-bridge/src/socket-shim.mjs`):
+/// Connects directly to a private `0600` Unix domain socket, forwarding bounded NDJSON lines
+/// from stdin -> socket and raw response bytes from socket -> stdout.
+pub fn host_mcp_run_local_socket_shim(
+    endpoint: str,
+    max_line_bytes: u64,
+) -> u8 needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    std.sys.Process.ignore_sigpipe()
+    if endpoint.is_empty() {
+        std.sys.Stdio.eprintln("yuki-server mcp: --local-socket requires an endpoint path")
+        return 2u8
+    }
+    let uds_fd = match try std.sys.Unix.connect(endpoint) {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("yuki-server mcp local-socket: ${err.kind.message()}")
+            return 1u8
+        },
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(uds_fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let uds_raw = std.os.into_raw(move uds_fd)
+    if !nb_ok {
+        host_fd_close(uds_raw)
+        return 1u8
+    }
+    defer host_fd_close(uds_raw)
+
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return 1u8,
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+
+    let stdin_pollable = mcp_shim_watch(mut poll, 0i32, MCP_SHIM_TOKEN_STDIN, std.sys.Interest.of(.Readable))
+    let stdin_watched = stdin_pollable
+    if !mcp_shim_watch(mut poll, uds_raw, MCP_SHIM_TOKEN_SOCK, std.sys.Interest.of(.Readable)) {
+        return 1u8
+    }
+
+    let stdin_buf = std.bytes.Bytes.with_capacity(4096)
+    let to_uds = std.bytes.Bytes.with_capacity(4096)
+    let from_uds = std.bytes.Bytes.with_capacity(4096)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let stdin_eof = false
+    let uds_shutdown = false
+    let uds_want_write = false
+    let exit_code: u8 = 0u8
+    let done = false
+
+    while !done {
+        if !stdin_pollable && !stdin_eof && stdin_buf.len() < max_line_bytes {
+            let got = try {
+                std.sys.Stdio.read_in_max(mut stdin_buf, 16_384u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got == 0u64 {
+                stdin_eof = true
+            }
+        }
+        loop {
+            let dec: Result<LineDecode, ServerError> = try {
+                .Ok(decode_line_frame(stdin_buf, max_line_bytes)?)
+            } catch {
+                err => .Err(err),
+            }
+            match dec {
+                .Ok(.Incomplete) => break,
+                .Ok(.Ready { line, consumed }) => {
+                    stdin_buf.consume(consumed)
+                    to_uds.push_str(line)
+                    to_uds.push_byte('\n')
+                },
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("yuki-server mcp local-socket: ${err.format()}")
+                    exit_code = 1u8
+                    done = true
+                    break
+                },
+            }
+        }
+        if done {
+            break
+        }
+        if stdin_eof && stdin_buf.len() > 0u64 {
+            let tail = stdin_buf.into_str_lossy()
+            stdin_buf = std.bytes.Bytes.new()
+            to_uds.push_str(tail)
+            to_uds.push_byte('\n')
+        }
+        if to_uds.len() > 0u64 {
+            let sent: HostFdIoStep = loop (at: u64 = 0u64) {
+                if at == to_uds.len() {
+                    break .Done { n: at }
+                }
+                match host_fd_write(uds_raw, to_uds, at) {
+                    .Done { n } => continue(at + n),
+                    .WouldBlock => break .Done { n: at },
+                    _ => break .Err { msg: "write failed" },
+                }
+            }
+            match sent {
+                .Done { n } => {
+                    if n > 0u64 {
+                        to_uds.consume(n)
+                    }
+                },
+                _ => {
+                    exit_code = 1u8
+                    break
+                },
+            }
+        }
+        if stdin_eof && to_uds.len() == 0u64 && !uds_shutdown {
+            mcp_shim_shutdown_write(uds_raw)
+            uds_shutdown = true
+        }
+        let need_write = to_uds.len() > 0u64
+        if need_write != uds_want_write {
+            let interest = if need_write {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            if !mcp_shim_watch(mut poll, uds_raw, MCP_SHIM_TOKEN_SOCK, interest) {
+                exit_code = 1u8
+                break
+            }
+            uds_want_write = need_write
+        }
+        let wait_ns = if !stdin_pollable && !stdin_eof { 2_000_000u64 } else { 50_000_000u64 }
+        ready.clear()
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited {
+            exit_code = 1u8
+            break
+        }
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == MCP_SHIM_TOKEN_STDIN {
+                if ev.readable || ev.hangup {
+                    let got = try {
+                        std.sys.Stdio.read_in_max(mut stdin_buf, 16_384u64)?
+                    } catch {
+                        std.sys.IoError { .. } => 0u64,
+                    }
+                    if got == 0u64 {
+                        stdin_eof = true
+                        if stdin_watched {
+                            std.sys.Poll.deregister(mut poll, 0i32) ?? ()
+                            stdin_watched = false
+                        }
+                    }
+                } else if ev.error {
+                    stdin_eof = true
+                    if stdin_watched {
+                        std.sys.Poll.deregister(mut poll, 0i32) ?? ()
+                        stdin_watched = false
+                    }
+                }
+            } else if ev.token.raw == MCP_SHIM_TOKEN_SOCK {
+                if ev.readable || ev.hangup {
+                    loop {
+                        from_uds.clear()
+                        match host_fd_read(uds_raw, mut from_uds) {
+                            .Done { n } if n > 0u64 => {
+                                if !mcp_shim_write_stdout(from_uds.view_of()) {
+                                    exit_code = 1u8
+                                    done = true
+                                    break
+                                }
+                                continue
+                            },
+                            .Done { .. } | .WouldBlock => break,
+                            .Eof => {
+                                done = true
+                                break
+                            },
+                            .Err { .. } => {
+                                exit_code = 1u8
+                                done = true
+                                break
+                            },
+                        }
+                    }
+                }
+                if ev.error {
+                    exit_code = 1u8
+                    done = true
+                    break
+                }
+            }
+        }
+    }
+    exit_code
+}
+
+/// CLI entrypoint for `yuki-server mcp`:
+///   - `yuki-server mcp --bridge <id> [--socket <path> | --root <dir>] [--max-line-bytes <N>]`
+///   - `yuki-server mcp --local-socket <endpoint> [--max-line-bytes <N>]`
+///   - `yuki-server mcp --serve --role <yuki|yuki-browser|yuki-mcp|plugins|memory>
+///       [--name <name>] [--port <port> | --socket <uds_path>] [--db <sqlite_path>]
+///       [--token <tok>] [--instructions <text>] [--max-requests <N>] [--ready-stdout]`
+pub fn host_mcp_shim_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let bridge_id = ""
+    let local_socket = ""
+    let socket_path = ""
+    let root_dir = ""
+    let serve_mode = false
+    let role_str = "yuki"
+    let extra_roles: Vec<str> = []
+    let server_name = ""
+    let serve_port: u16 = 0u16
+    let db_path = ""
+    let token = ""
+    let instructions: Option<str> = .None
+    let max_requests: u64 = 0u64
+    let ready_stdout = false
+    let max_line_bytes = match std.sys.Env.var("YUKI_MCP_SHIM_MAX_LINE_BYTES") {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? HOST_MCP_SHIM_DEFAULT_MAX_LINE_BYTES,
+        .None => HOST_MCP_SHIM_DEFAULT_MAX_LINE_BYTES,
+    }
+    let idx: u64 = 1u64
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--bridge" && idx + 1u64 < args.len() {
+            bridge_id = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if a == "--local-socket" && idx + 1u64 < args.len() {
+            local_socket = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if a == "--socket" && idx + 1u64 < args.len() {
+            socket_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if a == "--root" && idx + 1u64 < args.len() {
+            root_dir = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if a == "--max-line-bytes" && idx + 1u64 < args.len() {
+            max_line_bytes = std.num.parse_u64(args[idx + 1u64]) ?? max_line_bytes
+            idx += 2u64
+        } else if a == "--serve" {
+            serve_mode = true
+            idx += 1u64
+        } else if a == "--role" && idx + 1u64 < args.len() {
+            role_str = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if a == "--allow-role" && idx + 1u64 < args.len() {
+            extra_roles.push(args[idx + 1u64].clone())
+            idx += 2u64
+        } else if a == "--name" && idx + 1u64 < args.len() {
+            server_name = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if a == "--port" && idx + 1u64 < args.len() {
+            serve_port = (std.num.parse_u64(args[idx + 1u64]) ?? 0u64).to_u16()
+            idx += 2u64
+        } else if a == "--db" && idx + 1u64 < args.len() {
+            db_path = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if a == "--token" && idx + 1u64 < args.len() {
+            token = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if a == "--instructions" && idx + 1u64 < args.len() {
+            instructions = .Some(args[idx + 1u64].clone())
+            idx += 2u64
+        } else if a == "--max-requests" && idx + 1u64 < args.len() {
+            max_requests = std.num.parse_u64(args[idx + 1u64]) ?? 0u64
+            idx += 2u64
+        } else if a == "--ready-stdout" {
+            ready_stdout = true
+            idx += 1u64
+        } else if a == "--probe-bridge" {
+            // Self-check exercising HostMcpServer + HostMcpBridge + idempotency + baseline policy.
+            let res: u8 = try {
+                let role = HostMcpRole.from_str(role_str) ?? .Yuki
+                let tok = if token.is_empty() { host_random_id("tok-", 16u64)? } else { token.clone() }
+                let srv = HostMcpServer.with_role_defaults(role, instructions, tok)?
+                for ri in 0..extra_roles.len() {
+                    if HostMcpRole.from_str(extra_roles[ri]) is .Some(er) {
+                        srv.allow_role(er)
+                    }
+                }
+                let base_names = host_mcp_baseline_server_names(
+                    HostMcpBaselinePolicy {
+                        purpose: "chat",
+                        restricted: false,
+                        is_bug_review: false,
+                        has_conversation_tools: true,
+                        has_browser_tools: true,
+                    },
+                    ["yuki-mcp"],
+                )
+                let probe_tool = HostMcpTool {
+                    name: "probe_echo",
+                    role,
+                    description: .Some("Probe echo tool"),
+                    input_schema_json: "{\"type\":\"object\"}",
+                    annotations_json: .None,
+                    mutating: false,
+                    static_response: .Some("probe-ok"),
+                }
+                srv.set_tools([move probe_tool])?
+                let _ = srv.visible_tool_names()
+                let _ = srv.unregister_tool("nonexistent")
+                let no_db: Option<SqliteDb> = .None
+                let bridge = HostMcpBridge.new()
+                bridge.register("b-probe", srv.name, role)
+                let _ = bridge.from_remote(mut srv, no_db, "b-probe", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"probe_echo\",\"arguments\":{}}}", host_now_ms())
+                bridge.shim_gone("b-probe")
+                let _ = bridge.forget("b-probe")
+                let _ = srv.idempotency.sweep(no_db, host_now_ms() + HOST_MCP_IDEMPOTENCY_TTL_MS + 1i64)
+                match move no_db {
+                    .Some(d) => d.close_quiet(),
+                    .None => (),
+                }
+                let _ = HostMcpToolCallResult.err_text("err")
+                host_stdio_write_line("ok mcp-probe roles=${base_names.len()}")
+                0u8
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("yuki-server mcp: ${err.format()}")
+                    1u8
+                },
+            }
+            return res
+        } else {
+            std.sys.Stdio.eprintln("yuki-server mcp: unknown argument '$a'")
+            return 2u8
+        }
+    }
+
+    if serve_mode {
+        let outcome: u8 = try {
+            let role = match HostMcpRole.from_str(role_str) {
+                .Some(r) => r,
+                .None => fail ServerError.InvalidArg { detail: "unknown MCP role '$role_str'" },
+            }
+            let eff_tok = if token.is_empty() { host_random_id("mcp-", 24u64)? } else { token }
+            let srv = HostMcpServer.with_role_defaults(role, instructions, eff_tok)?
+            if !server_name.is_empty() {
+                if !host_mcp_valid_server_name(server_name) {
+                    fail ServerError.InvalidArg { detail: "invalid --name '$server_name'" }
+                }
+                srv.name = server_name
+            }
+            for ri in 0..extra_roles.len() {
+                if HostMcpRole.from_str(extra_roles[ri]) is .Some(er) {
+                    srv.allow_role(er)
+                }
+            }
+            let db_opt: Option<SqliteDb> = if !db_path.is_empty() {
+                let db = SqliteDb.open(db_path, 5000)?
+                if (try host_mcp_ensure_idempotency_table(db)) is .Err(err) {
+                    db.close_quiet()
+                    fail err
+                }
+                .Some(move db)
+            } else {
+                .None
+            }
+            if db_opt.is_some() {
+                let _ = srv.idempotency.sweep(db_opt, host_now_ms())
+            }
+            let serve_res: Result<(), ServerError> = try {
+                if !socket_path.is_empty() {
+                    host_mcp_serve_uds(mut srv, db_opt, socket_path, max_requests, ready_stdout)?
+                } else {
+                    let _ = host_mcp_serve_http(mut srv, db_opt, serve_port, max_requests, ready_stdout)?
+                }
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            match move db_opt {
+                .Some(db) => db.close_quiet(),
+                .None => (),
+            }
+            match move serve_res {
+                .Ok(()) => 0u8,
+                .Err(err) => fail err,
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("yuki-server mcp --serve: ${err.format()}")
+                1u8
+            },
+        }
+        return outcome
+    }
+
+    if !local_socket.is_empty() {
+        return host_mcp_run_local_socket_shim(local_socket, max_line_bytes)
+    }
+
+    if !bridge_id.is_empty() {
+        let ep = if !socket_path.is_empty() {
+            socket_path
+        } else if !root_dir.is_empty() {
+            BrokerPaths.for_root(root_dir).socket_path
+        } else {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if home.is_empty() {
+                std.sys.Stdio.eprintln("yuki-server mcp: requires --socket <path> or --root <dir>")
+                return 2u8
+            }
+            BrokerPaths.for_root(std.path.join(home, ".yuki-remote")).socket_path
+        }
+        let bridge_max = if max_line_bytes > WIRE_MAX_PAYLOAD_BYTES { WIRE_MAX_PAYLOAD_BYTES } else { max_line_bytes }
+        return host_mcp_run_bridge_shim(bridge_id, ep, bridge_max)
+    }
+
+    std.sys.Stdio.eprintln("yuki-server mcp: requires --bridge <id>, --local-socket <endpoint>, or --serve")
+    2u8
+}

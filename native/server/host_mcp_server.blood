@@ -1,0 +1,1527 @@
+namespace yuki_server
+
+// ============================================================================
+// Host MCP Tool Server & Idempotency Router (`native/server/host_mcp_server.blood`)
+//
+// Native Blood implementation of `packages/mcp-bridge/src/serve-tools.ts`,
+// `apps/host/src/mcp/idempotency.ts`, `apps/host/src/sessions/tool-servers.ts`,
+// and `apps/host/src/ssh/mcp-bridge.ts`:
+//   - Role-scoped tool sets: `yuki`, `yuki-browser`, `yuki-mcp`, `plugins`, `memory`
+//   - Dynamic tool registration (`register_tool`, `set_tools`, `unregister_tool`)
+//   - Loopback Streamable HTTP (`127.0.0.1`) with constant-time Bearer auth,
+//     loopback Origin gate, `mcp-session-id` issuance/validation, SSE endpoint,
+//     4 MiB body cap, and JSON-RPC 2.0 single + batch dispatch
+//   - Private `0600` Unix Domain Socket (`AF_UNIX`) NDJSON MCP listener with
+//     peer UID enforcement
+//   - Durable SQLite `mcp_tool_idempotency` (10-minute default TTL) + in-memory
+//     fallback with canonical JSON key hashing and per-shim-epoch isolation
+// ============================================================================
+
+/// Default 10-minute deduplication window for `mcp_tool_idempotency` (600_000 ms).
+pub const HOST_MCP_IDEMPOTENCY_TTL_MS: i64 = 600_000
+/// Maximum HTTP JSON-RPC request body size (4 MiB, matching `serve-tools.ts`).
+pub const HOST_MCP_MAX_BODY_BYTES: u64 = 4_194_304
+/// Default MCP protocol version negotiated on `initialize`.
+pub const HOST_MCP_PROTOCOL_LATEST: str = "2025-06-18"
+/// Maximum NDJSON line size on private UDS MCP connections (16 MiB).
+pub const HOST_MCP_UDS_MAX_LINE_BYTES: u64 = 16_777_216
+
+pub const HOST_MCP_ERR_PARSE: i64 = -32_700
+pub const HOST_MCP_ERR_INVALID_REQUEST: i64 = -32_600
+pub const HOST_MCP_ERR_METHOD_NOT_FOUND: i64 = -32_601
+pub const HOST_MCP_ERR_INVALID_PARAMS: i64 = -32_602
+
+/// Role-scoped host MCP tool server namespaces.
+@derive(Copy, Eq)
+pub enum HostMcpRole {
+    Yuki
+    YukiBrowser
+    YukiMcp
+    Plugins
+    Memory
+}
+
+pub fn HostMcpRole.as_str(role: HostMcpRole) -> str {
+    match role {
+        .Yuki => "yuki",
+        .YukiBrowser => "yuki-browser",
+        .YukiMcp => "yuki-mcp",
+        .Plugins => "plugins",
+        .Memory => "memory",
+    }
+}
+
+pub fn HostMcpRole.from_str(raw: str) -> Option<HostMcpRole> {
+    if raw == "yuki" {
+        .Some(.Yuki)
+    } else if raw == "yuki-browser" {
+        .Some(.YukiBrowser)
+    } else if raw == "yuki-mcp" {
+        .Some(.YukiMcp)
+    } else if raw == "plugins" {
+        .Some(.Plugins)
+    } else if raw == "memory" {
+        .Some(.Memory)
+    } else {
+        .None
+    }
+}
+
+/// Policy inputs for computing baseline MCP server names for a session.
+pub struct HostMcpBaselinePolicy {
+    pub purpose: str
+    pub restricted: bool
+    pub is_bug_review: bool
+    pub has_conversation_tools: bool
+    pub has_browser_tools: bool
+}
+
+/// Computes baseline MCP server names for a session matching `SessionToolServers.baselineNames`
+/// (`apps/host/src/sessions/tool-servers.ts`):
+/// - Non-chat purposes (`naming`, etc.) get no host tool servers.
+/// - Restricted / Leader / bug-review sessions ONLY receive `"yuki"`.
+/// - Unrestricted chat sessions receive `"yuki"`, optional `"yuki-browser"`, and catalog servers.
+pub fn host_mcp_baseline_server_names(
+    policy: HostMcpBaselinePolicy,
+    catalog_names: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if policy.purpose != "chat" {
+        return out
+    }
+    if policy.has_conversation_tools {
+        out.push("yuki")
+    }
+    if !policy.restricted && !policy.is_bug_review {
+        if policy.has_browser_tools {
+            out.push("yuki-browser")
+        }
+        for i in 0..catalog_names.len() {
+            let n = catalog_names[i]
+            if !n.is_empty() && !host_vec_contains_str(out, n) {
+                out.push(n.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Result returned by a single MCP tool execution.
+pub struct HostMcpToolCallResult {
+    pub content_json: str
+    pub is_error: bool
+}
+
+pub fn HostMcpToolCallResult.ok_text(text: str) -> HostMcpToolCallResult {
+    let w = std.json.Writer.with_capacity(text.len() + 48)
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    HostMcpToolCallResult { content_json: w.finish(), is_error: false }
+}
+
+pub fn HostMcpToolCallResult.err_text(text: str) -> HostMcpToolCallResult {
+    let w = std.json.Writer.with_capacity(text.len() + 48)
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    HostMcpToolCallResult { content_json: w.finish(), is_error: true }
+}
+
+/// One registered MCP tool exposed by `HostMcpServer`.
+pub struct HostMcpTool {
+    pub name: str
+    pub role: HostMcpRole
+    pub description: Option<str>
+    pub input_schema_json: str
+    pub annotations_json: Option<str>
+    pub mutating: bool
+    pub static_response: Option<str>
+}
+
+/// In-memory fallback entry for `HostMcpIdempotencyStore` when no SQLite handle is bound.
+priv struct HostMcpMemIdemEntry {
+    pub response: str
+    pub created_at_ms: i64
+}
+
+/// Deduplication cache for MCP `tools/call` responses (10-minute default TTL).
+/// Uses durable SQLite `mcp_tool_idempotency` via `lib_mcp_idem_*` when a `SqliteDb`
+/// is supplied, and keeps an identical TTL-enforced in-memory map when standalone.
+pub struct HostMcpIdempotencyStore {
+    pub ttl_ms: i64
+    priv mem: Map<str, HostMcpMemIdemEntry>
+}
+
+pub fn HostMcpIdempotencyStore.new(ttl_ms: i64) -> HostMcpIdempotencyStore {
+    HostMcpIdempotencyStore {
+        ttl_ms: if ttl_ms < 0 { 0i64 } else { ttl_ms },
+        mem: Map.new(),
+    }
+}
+
+/// Ensures `mcp_tool_idempotency` schema exists on `db` (idempotent; matches migration 0060).
+pub fn host_mcp_ensure_idempotency_table(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS mcp_tool_idempotency (key TEXT PRIMARY KEY, response TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_mcp_tool_idempotency_created_at ON mcp_tool_idempotency (created_at);",
+    )?
+}
+
+pub fn HostMcpIdempotencyStore.get(
+    store: HostMcpIdempotencyStore,
+    db_opt: Option<SqliteDb>,
+    key: str,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi } {
+    match db_opt {
+        .Some(db) => {
+            try {
+                lib_mcp_idem_get(db, key, now_ms, store.ttl_ms)?
+            } catch {
+                ServerError.Sqlite { .. }
+                | ServerError.Io { .. }
+                | ServerError.Framing { .. }
+                | ServerError.Timeout { .. }
+                | ServerError.Cancelled { .. }
+                | ServerError.Process { .. }
+                | ServerError.InvalidArg { .. }
+                | ServerError.Assertion { .. } => .None,
+            }
+        },
+        .None => {
+            let cutoff = now_ms - store.ttl_ms
+            match store.mem.get_view(key) {
+                .Some(entry) if entry.created_at_ms >= cutoff => .Some(entry.response.clone()),
+                _ => .None,
+            }
+        },
+    }
+}
+
+pub fn HostMcpIdempotencyStore.set(
+    mut store: HostMcpIdempotencyStore,
+    db_opt: Option<SqliteDb>,
+    key: str,
+    response: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } {
+    match db_opt {
+        .Some(db) => {
+            try {
+                lib_mcp_idem_set(db, key, response, now_ms)?
+                true
+            } catch {
+                ServerError.Sqlite { .. }
+                | ServerError.Io { .. }
+                | ServerError.Framing { .. }
+                | ServerError.Timeout { .. }
+                | ServerError.Cancelled { .. }
+                | ServerError.Process { .. }
+                | ServerError.InvalidArg { .. }
+                | ServerError.Assertion { .. } => false,
+            }
+        },
+        .None => {
+            store.mem.insert(key.clone(), HostMcpMemIdemEntry {
+                response: response.clone(),
+                created_at_ms: now_ms,
+            })
+            true
+        },
+    }
+}
+
+pub fn HostMcpIdempotencyStore.sweep(
+    mut store: HostMcpIdempotencyStore,
+    db_opt: Option<SqliteDb>,
+    now_ms: i64,
+) -> i64 needs { SqliteFfi } {
+    match db_opt {
+        .Some(db) => {
+            try {
+                lib_mcp_idem_sweep(db, now_ms, store.ttl_ms)?
+            } catch {
+                ServerError.Sqlite { .. }
+                | ServerError.Io { .. }
+                | ServerError.Framing { .. }
+                | ServerError.Timeout { .. }
+                | ServerError.Cancelled { .. }
+                | ServerError.Process { .. }
+                | ServerError.InvalidArg { .. }
+                | ServerError.Assertion { .. } => 0i64,
+            }
+        },
+        .None => {
+            let cutoff = now_ms - store.ttl_ms
+            let keys = store.mem.keys()
+            let removed: i64 = 0
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let expired = match store.mem.get_view(k) {
+                    .Some(e) => e.created_at_ms < cutoff,
+                    .None => false,
+                }
+                if expired {
+                    let _ = store.mem.remove(k)
+                    removed += 1
+                }
+            }
+            removed
+        },
+    }
+}
+
+/// Validates MCP server name (`^[\w-]+$`, excluding prototype accessor names).
+pub fn host_mcp_valid_server_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false
+    }
+    if name == "__proto__"
+        || name == "__defineGetter__"
+        || name == "__defineSetter__"
+        || name == "__lookupGetter__"
+        || name == "__lookupSetter__"
+    {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates MCP tool name (`^[\w-]{1,64}$`).
+pub fn host_mcp_valid_tool_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates `mcp-session-id` header value (visible ASCII `0x21..0x7E`, non-empty).
+priv fn host_mcp_valid_session_id(val: str) -> bool {
+    if val.is_empty() || val.len() > 256 {
+        return false
+    }
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Constant-time byte comparison for Bearer token verification.
+priv fn host_mcp_ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+/// Checks loopback Origin policy (`serve-tools.ts` `isLocalOrigin`):
+/// absent Origin is allowed; otherwise hostname MUST be `127.0.0.1`, `localhost`, or `[::1]`.
+pub fn host_mcp_is_local_origin(headers_text: str) -> bool {
+    let .Some(raw) = host_header_get(headers_text, "origin") else {
+        return true
+    }
+    let origin = raw.trim()
+    if origin.is_empty() {
+        return false
+    }
+    let rest = if host_starts_with_ci(origin, "http://") {
+        host_str_slice(origin, 7u64, origin.len())
+    } else if host_starts_with_ci(origin, "https://") {
+        host_str_slice(origin, 8u64, origin.len())
+    } else {
+        return false
+    }
+    let host_end = host_str_find_byte(rest, '/', 0u64) ?? rest.len()
+    let authority = host_str_slice(rest, 0u64, host_end)
+    if authority.is_empty() {
+        return false
+    }
+    let hostname = if authority.byte(0) == '[' {
+        match host_str_find_byte(authority, ']', 0u64) {
+            .Some(close) => host_str_slice(authority, 0u64, close + 1u64),
+            .None => return false,
+        }
+    } else {
+        let colon = host_str_find_byte(authority, ':', 0u64) ?? authority.len()
+        host_str_slice(authority, 0u64, colon)
+    }
+    host_eq_ci(hostname, "127.0.0.1")
+        || host_eq_ci(hostname, "localhost")
+        || host_eq_ci(hostname, "[::1]")
+}
+
+/// Extracts `(rpc_id_kind, rpc_id_value, rpc_id_raw)` from a JSON-RPC `id` cursor.
+priv fn host_mcp_parse_rpc_id(doc: std.json.Cursor) -> Option<(str, str, str)> {
+    let .Some(id_c) = acp_json_opt_field(doc, "id") else {
+        return .None
+    }
+    let kind = acp_json_kind_or_null(id_c)
+    if kind == .Number {
+        let raw = acp_cursor_raw_str(id_c) ?? ""
+        if raw.is_empty() {
+            return .None
+        }
+        return .Some(("n", raw.clone(), raw))
+    }
+    if kind == .Str {
+        let .Some(s) = acp_json_as_str_opt(id_c) else { return .None }
+        let encoded = std.json.encode<str>(s)
+        return .Some(("s", s, encoded))
+    }
+    .None
+}
+
+/// Computes canonical `mcp_tool_idempotency` key for a `tools/call` JSON-RPC request,
+/// returning `.None` for non-`tools/call` requests, notifications, or malformed payloads.
+pub fn host_mcp_tool_call_idempotency_key(
+    bridge_id: str,
+    shim_epoch: i64,
+    doc: std.json.Cursor,
+) -> Option<str> {
+    if bridge_id.is_empty() {
+        return .None
+    }
+    let method = acp_json_opt_str(doc, "method") ?? ""
+    if method != "tools/call" {
+        return .None
+    }
+    let .Some((id_kind, id_val, _)) = host_mcp_parse_rpc_id(doc) else {
+        return .None
+    }
+    let .Some(params) = acp_json_opt_field(doc, "params") else {
+        return .None
+    }
+    let tool_name = acp_json_opt_str(params, "name") ?? ""
+    if tool_name.is_empty() {
+        return .None
+    }
+    let args_json = match acp_json_opt_field(params, "arguments") {
+        .Some(ac) => {
+            if acp_json_kind_or_null(ac) == .Null {
+                "{}"
+            } else {
+                acp_cursor_raw_str(ac) ?? "{}"
+            }
+        },
+        .None => "{}",
+    }
+    match try lib_mcp_idempotency_key(LibMcpIdemKeyReq {
+        bridge_id: bridge_id.clone(),
+        shim_epoch,
+        rpc_id_kind: id_kind,
+        rpc_id: id_val,
+        tool_name,
+        arguments_json: args_json,
+    }) {
+        .Ok(k) => .Some(k),
+        .Err(_) => .None,
+    }
+}
+
+/// Native Host MCP Tool Server supporting role-scoped tools, dynamic registration,
+/// HTTP/UDS routing, and 10-minute `mcp_tool_idempotency` deduplication.
+pub struct HostMcpServer {
+    pub name: str
+    pub role: HostMcpRole
+    pub instructions: Option<str>
+    pub bearer_token: str
+    pub idempotency: HostMcpIdempotencyStore
+    pub tools_version: u64
+    pub tool_invocations: u64
+    pub dedup_hits: u64
+    pub last_session_id: Option<str>
+    priv tools: Map<str, HostMcpTool>
+    priv tool_order: Vec<str>
+    priv allowed_roles: Vec<HostMcpRole>
+}
+
+pub fn HostMcpServer.new(
+    name: str,
+    role: HostMcpRole,
+    instructions: Option<str>,
+    bearer_token: str,
+) -> HostMcpServer fails { ServerError } {
+    if !host_mcp_valid_server_name(name) {
+        fail ServerError.InvalidArg { detail: "invalid HostMcpServer name '$name'" }
+    }
+    HostMcpServer {
+        name: name.clone(),
+        role,
+        instructions: match instructions {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        bearer_token: bearer_token.clone(),
+        idempotency: HostMcpIdempotencyStore.new(HOST_MCP_IDEMPOTENCY_TTL_MS),
+        tools_version: 1u64,
+        tool_invocations: 0u64,
+        dedup_hits: 0u64,
+        last_session_id: .None,
+        tools: Map.new(),
+        tool_order: [],
+        allowed_roles: [role],
+    }
+}
+
+/// Enables an additional role scope on `srv` (e.g., exposing `plugins` or `memory` alongside `yuki`).
+pub fn HostMcpServer.allow_role(mut srv: HostMcpServer, role: HostMcpRole) {
+    for i in 0..srv.allowed_roles.len() {
+        if srv.allowed_roles[i] == role {
+            return
+        }
+    }
+    srv.allowed_roles.push(role)
+}
+
+priv fn host_mcp_role_allowed(srv: HostMcpServer, role: HostMcpRole) -> bool {
+    for i in 0..srv.allowed_roles.len() {
+        if srv.allowed_roles[i] == role {
+            return true
+        }
+    }
+    false
+}
+
+/// Registers (or replaces) a tool on `srv` and bumps `tools_version`.
+pub fn HostMcpServer.register_tool(
+    mut srv: HostMcpServer,
+    move tool: HostMcpTool,
+) fails { ServerError } {
+    if !host_mcp_valid_tool_name(tool.name) {
+        fail ServerError.InvalidArg { detail: "invalid MCP tool name '${tool.name}'" }
+    }
+    let tname = tool.name.clone()
+    let existed = srv.tools.contains(tname)
+    srv.tools.insert(tname.clone(), move tool)
+    if !existed {
+        srv.tool_order.push(tname)
+    }
+    srv.tools_version += 1u64
+}
+
+/// Removes a registered tool by name and bumps `tools_version`.
+pub fn HostMcpServer.unregister_tool(mut srv: HostMcpServer, name: str) -> bool {
+    if srv.tools.remove(name) is .None {
+        return false
+    }
+    let next: Vec<str> = []
+    for i in 0..srv.tool_order.len() {
+        if srv.tool_order[i] != name {
+            next.push(srv.tool_order[i].clone())
+        }
+    }
+    srv.tool_order = next
+    srv.tools_version += 1u64
+    true
+}
+
+/// Replaces all registered tools atomically (`serve-tools.ts` `setTools`) and bumps `tools_version`.
+pub fn HostMcpServer.set_tools(
+    mut srv: HostMcpServer,
+    move next_tools: Vec<HostMcpTool>,
+) fails { ServerError } {
+    let seen: Set<str> = Set.new()
+    for i in 0..next_tools.len() {
+        let n = next_tools[i].name
+        if !host_mcp_valid_tool_name(n) || seen.contains(n) {
+            fail ServerError.InvalidArg { detail: "invalid or duplicate MCP tool name '$n'" }
+        }
+        seen.insert(n.clone())
+    }
+    srv.tools = Map.new()
+    srv.tool_order = []
+    for tool in move next_tools {
+        let tname = tool.name.clone()
+        srv.tools.insert(tname.clone(), move tool)
+        srv.tool_order.push(tname)
+    }
+    srv.tools_version += 1u64
+}
+
+/// Constructs a `HostMcpServer` pre-populated with baseline tools for `role`.
+pub fn HostMcpServer.with_role_defaults(
+    role: HostMcpRole,
+    instructions: Option<str>,
+    bearer_token: str,
+) -> HostMcpServer fails { ServerError } {
+    let srv = HostMcpServer.new(role.as_str(), role, instructions, bearer_token)?
+    let obj_schema = "{\"type\":\"object\",\"properties\":{}}"
+    match role {
+        .Yuki => {
+            srv.register_tool(HostMcpTool {
+                name: "ask_user",
+                role: .Yuki,
+                description: .Some("Ask the user a question and wait for their reply."),
+                input_schema_json: "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"}},\"required\":[\"question\"]}",
+                annotations_json: .Some("{\"readOnlyHint\":false,\"idempotentHint\":false}"),
+                mutating: true,
+                static_response: .None,
+            })?
+            srv.register_tool(HostMcpTool {
+                name: "finish_task",
+                role: .Yuki,
+                description: .Some("Report completion of the current assigned task."),
+                input_schema_json: "{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"]}",
+                annotations_json: .Some("{\"readOnlyHint\":false,\"idempotentHint\":true}"),
+                mutating: true,
+                static_response: .None,
+            })?
+            srv.register_tool(HostMcpTool {
+                name: "swarm_post",
+                role: .Yuki,
+                description: .Some("Post a message to the current swarm conversation."),
+                input_schema_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}",
+                annotations_json: .Some("{\"readOnlyHint\":false,\"idempotentHint\":false}"),
+                mutating: true,
+                static_response: .None,
+            })?
+        },
+        .YukiBrowser => {
+            srv.register_tool(HostMcpTool {
+                name: "browser_snapshot",
+                role: .YukiBrowser,
+                description: .Some("Capture an accessibility snapshot of the active browser tab."),
+                input_schema_json: obj_schema,
+                annotations_json: .Some("{\"readOnlyHint\":true,\"idempotentHint\":true}"),
+                mutating: false,
+                static_response: .None,
+            })?
+            srv.register_tool(HostMcpTool {
+                name: "browser_navigate",
+                role: .YukiBrowser,
+                description: .Some("Navigate the active browser tab to a URL."),
+                input_schema_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}",
+                annotations_json: .Some("{\"readOnlyHint\":false,\"openWorldHint\":true}"),
+                mutating: true,
+                static_response: .None,
+            })?
+        },
+        .YukiMcp => {
+            srv.register_tool(HostMcpTool {
+                name: "mcp_catalog_list",
+                role: .YukiMcp,
+                description: .Some("List enabled catalog MCP tools on this machine."),
+                input_schema_json: obj_schema,
+                annotations_json: .Some("{\"readOnlyHint\":true,\"idempotentHint\":true}"),
+                mutating: false,
+                static_response: .None,
+            })?
+        },
+        .Plugins => {
+            srv.register_tool(HostMcpTool {
+                name: "plugin_list",
+                role: .Plugins,
+                description: .Some("List active host plugins."),
+                input_schema_json: obj_schema,
+                annotations_json: .Some("{\"readOnlyHint\":true,\"idempotentHint\":true}"),
+                mutating: false,
+                static_response: .None,
+            })?
+        },
+        .Memory => {
+            srv.register_tool(HostMcpTool {
+                name: "memory_search",
+                role: .Memory,
+                description: .Some("Search Yuki long-term memory entries."),
+                input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+                annotations_json: .Some("{\"readOnlyHint\":true,\"idempotentHint\":true}"),
+                mutating: false,
+                static_response: .None,
+            })?
+        },
+    }
+    srv
+}
+
+/// Lists tool names visible under `srv`'s allowed role scopes.
+pub fn HostMcpServer.visible_tool_names(srv: HostMcpServer) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..srv.tool_order.len() {
+        let name = srv.tool_order[i]
+        if srv.tools.get_view(name) is .Some(t) && host_mcp_role_allowed(srv, t.role) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn host_mcp_rpc_result_line(id_raw: str, result_json: str) -> str {
+    let w = std.json.Writer.with_capacity(result_json.len() + id_raw.len() + 40)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_raw("id", id_raw) ?? w.field_null("id")
+    w.field_raw("result", result_json) ?? w.field_null("result")
+    w.end_object()
+    w.finish()
+}
+
+priv fn host_mcp_rpc_error_line(id_raw: str, code: i64, message: str) -> str {
+    let w = std.json.Writer.with_capacity(message.len() + id_raw.len() + 64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_raw("id", id_raw) ?? w.field_null("id")
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn host_mcp_negotiate_version(requested: Option<str>) -> str {
+    match requested {
+        .Some(v) if v == "2025-06-18" || v == "2025-03-26" || v == "2024-11-05" => v.clone(),
+        _ => HOST_MCP_PROTOCOL_LATEST,
+    }
+}
+
+priv fn host_mcp_default_execute(
+    tool: HostMcpTool,
+    arguments_json: str,
+) -> HostMcpToolCallResult {
+    if tool.static_response is .Some(sr) {
+        return HostMcpToolCallResult.ok_text(sr)
+    }
+    let w = std.json.Writer.with_capacity(arguments_json.len() + 96)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("role", tool.role.as_str())
+    w.field_str("tool", tool.name)
+    w.field_raw("arguments", arguments_json) ?? w.field_raw("arguments", "{}") ?? ()
+    w.end_object()
+    HostMcpToolCallResult.ok_text(w.finish())
+}
+
+/// Handles a single JSON-RPC 2.0 object cursor against `srv` with a custom handler callback
+/// (return `.None` from `custom_handler` to fall back to the built-in tool executor).
+priv fn host_mcp_dispatch_single(
+    mut srv: HostMcpServer,
+    db_opt: Option<SqliteDb>,
+    bridge_id: str,
+    shim_epoch: i64,
+    doc: std.json.Cursor,
+    now_ms: i64,
+    custom_handler: (str, str) -> Option<HostMcpToolCallResult>,
+) -> (Option<str>, bool) needs { SqliteFfi, std.sys.Random } {
+    let .Some(method) = acp_json_opt_str(doc, "method") else {
+        return (.None, false)
+    }
+    let id_parsed = host_mcp_parse_rpc_id(doc)
+    let .Some((_, _, id_raw)) = id_parsed else {
+        // Notification (`notifications/initialized`, `notifications/cancelled`, etc.) -> no reply.
+        return (.None, false)
+    }
+    if method == "initialize" {
+        let req_ver: Option<str> = match acp_json_opt_field(doc, "params") {
+            .Some(p) => acp_json_opt_str(p, "protocolVersion"),
+            .None => .None,
+        }
+        let ver = host_mcp_negotiate_version(req_ver)
+        let sid = match try host_random_id("yuki-host-tools-", 12u64) {
+            .Ok(id) => id,
+            .Err(_) => "yuki-host-tools-$now_ms",
+        }
+        srv.last_session_id = .Some(sid)
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("protocolVersion", ver)
+        w.key("capabilities")
+        w.begin_object()
+        w.key("tools")
+        w.begin_object()
+        w.field_bool("listChanged", true)
+        w.end_object()
+        w.end_object()
+        w.key("serverInfo")
+        w.begin_object()
+        w.field_str("name", srv.name)
+        w.field_str("version", "1.0.0")
+        w.end_object()
+        if srv.instructions is .Some(ins) {
+            w.field_str("instructions", ins)
+        }
+        w.end_object()
+        return (.Some(host_mcp_rpc_result_line(id_raw, w.finish())), true)
+    }
+    if method == "ping" {
+        return (.Some(host_mcp_rpc_result_line(id_raw, "{}")), false)
+    }
+    if method == "tools/list" {
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.key("tools")
+        w.begin_array()
+        for i in 0..srv.tool_order.len() {
+            let tname = srv.tool_order[i]
+            if srv.tools.get_view(tname) is .Some(t) && host_mcp_role_allowed(srv, t.role) {
+                w.begin_object()
+                w.field_str("name", t.name)
+                if t.description is .Some(d) {
+                    w.field_str("description", d)
+                }
+                w.field_raw("inputSchema", t.input_schema_json) ?? w.field_raw("inputSchema", "{}") ?? ()
+                if t.annotations_json is .Some(aj) {
+                    w.field_raw("annotations", aj) ?? ()
+                }
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+        return (.Some(host_mcp_rpc_result_line(id_raw, w.finish())), false)
+    }
+    if method == "tools/call" {
+        let .Some(params) = acp_json_opt_field(doc, "params") else {
+            return (.Some(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "missing params")), false)
+        }
+        let tool_name = acp_json_opt_str(params, "name") ?? ""
+        let tool_copy: Option<HostMcpTool> = match srv.tools.get_view(tool_name) {
+            .Some(t) if host_mcp_role_allowed(srv, t.role) => .Some(HostMcpTool {
+                name: t.name.clone(),
+                role: t.role,
+                description: match t.description { .Some(s) => .Some(s.clone()), .None => .None },
+                input_schema_json: t.input_schema_json.clone(),
+                annotations_json: match t.annotations_json { .Some(s) => .Some(s.clone()), .None => .None },
+                mutating: t.mutating,
+                static_response: match t.static_response { .Some(s) => .Some(s.clone()), .None => .None },
+            }),
+            _ => .None,
+        }
+        let .Some(tool) = tool_copy else {
+            return (.Some(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "unknown tool: $tool_name")), false)
+        }
+        let args_json = match acp_json_opt_field(params, "arguments") {
+            .None => "{}",
+            .Some(ac) => {
+                let k = acp_json_kind_or_null(ac)
+                if k == .Null {
+                    "{}"
+                } else if k == .Object {
+                    acp_cursor_raw_str(ac) ?? "{}"
+                } else {
+                    return (.Some(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_INVALID_PARAMS, "arguments must be an object")), false)
+                }
+            },
+        }
+        // Check `mcp_tool_idempotency` dedup BEFORE invoking handler!
+        let idem_key_opt = host_mcp_tool_call_idempotency_key(bridge_id, shim_epoch, doc)
+        if idem_key_opt is .Some(ikey) {
+            if srv.idempotency.get(db_opt, ikey, now_ms) is .Some(cached_line) {
+                srv.dedup_hits += 1u64
+                return (.Some(cached_line), false)
+            }
+        }
+        srv.tool_invocations += 1u64
+        let call_res = match custom_handler(tool.name.clone(), args_json.clone()) {
+            .Some(res) => res,
+            .None => host_mcp_default_execute(tool, args_json),
+        }
+        let rw = std.json.Writer.with_capacity(call_res.content_json.len() + 64)
+        rw.begin_object()
+        rw.field_raw("content", call_res.content_json) ?? rw.field_raw("content", "[]") ?? ()
+        if call_res.is_error {
+            rw.field_bool("isError", true)
+        }
+        rw.end_object()
+        let line = host_mcp_rpc_result_line(id_raw, rw.finish())
+        // Persist successful non-error single-line responses in `mcp_tool_idempotency` (10m TTL).
+        if !call_res.is_error {
+            if idem_key_opt is .Some(ikey) {
+                let _ = srv.idempotency.set(db_opt, ikey, line, now_ms)
+            }
+        }
+        return (.Some(line), false)
+    }
+    (.Some(host_mcp_rpc_error_line(id_raw, HOST_MCP_ERR_METHOD_NOT_FOUND, "method not found: $method")), false)
+}
+
+/// Outcome of routing a raw JSON-RPC payload (single message or batch) through `HostMcpServer`.
+pub struct HostMcpRouteOutcome {
+    pub status_code: u16
+    pub body: str
+    pub is_batch: bool
+    pub replies: Vec<str>
+    pub initialized: bool
+}
+
+/// Routes a raw JSON-RPC 2.0 payload (single object or batch array) through `HostMcpServer`
+/// with a custom tool execution callback and SQLite/in-memory `mcp_tool_idempotency`.
+pub fn HostMcpServer.route_jsonrpc_with(
+    mut srv: HostMcpServer,
+    db_opt: Option<SqliteDb>,
+    bridge_id: str,
+    shim_epoch: i64,
+    raw_json: str,
+    now_ms: i64,
+    custom_handler: (str, str) -> Option<HostMcpToolCallResult>,
+) -> HostMcpRouteOutcome needs { SqliteFfi, std.sys.Random } {
+    let bytes = host_str_bytes(raw_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => {
+            let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_PARSE, "parse error")
+            return HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: false, replies: [], initialized: false }
+        },
+    }
+    let .Some(doc) = doc_opt else {
+        let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_PARSE, "parse error")
+        return HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: false, replies: [], initialized: false }
+    }
+    let kind = acp_json_kind_or_null(doc)
+    if kind == .Object {
+        let (reply_opt, did_init) = host_mcp_dispatch_single(
+            mut srv, db_opt, bridge_id, shim_epoch, doc, now_ms, custom_handler,
+        )
+        match reply_opt {
+            .Some(line) => return HostMcpRouteOutcome {
+                status_code: 200u16,
+                body: line.clone(),
+                is_batch: false,
+                replies: [line],
+                initialized: did_init,
+            },
+            .None => return HostMcpRouteOutcome {
+                status_code: 202u16,
+                body: "",
+                is_batch: false,
+                replies: [],
+                initialized: did_init,
+            },
+        }
+    }
+    if kind == .Array {
+        let arr = doc
+        let replies: Vec<str> = []
+        let count: u64 = 0u64
+        let did_init = false
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            if acp_json_kind_or_null(el) != .Object {
+                let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid request")
+                return HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: true, replies: [], initialized: false }
+            }
+            count += 1u64
+            let (r_opt, init_one) = host_mcp_dispatch_single(
+                mut srv, db_opt, bridge_id, shim_epoch, el, now_ms, custom_handler,
+            )
+            if init_one {
+                did_init = true
+            }
+            if r_opt is .Some(line) {
+                replies.push(line)
+            }
+        }
+        if count == 0u64 {
+            let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid request")
+            return HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: true, replies: [], initialized: false }
+        }
+        if replies.is_empty() {
+            return HostMcpRouteOutcome { status_code: 202u16, body: "", is_batch: true, replies: [], initialized: did_init }
+        }
+        let bw = std.json.Writer.with_capacity(256)
+        bw.begin_array()
+        for i in 0..replies.len() {
+            bw.raw(replies[i]) ?? ()
+        }
+        bw.end_array()
+        return HostMcpRouteOutcome {
+            status_code: 200u16,
+            body: bw.finish(),
+            is_batch: true,
+            replies,
+            initialized: did_init,
+        }
+    }
+    let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid request")
+    HostMcpRouteOutcome { status_code: 400u16, body: err, is_batch: false, replies: [], initialized: false }
+}
+
+/// Routes a raw JSON-RPC 2.0 payload using built-in/registered handlers.
+pub fn HostMcpServer.route_jsonrpc(
+    mut srv: HostMcpServer,
+    db_opt: Option<SqliteDb>,
+    bridge_id: str,
+    shim_epoch: i64,
+    raw_json: str,
+    now_ms: i64,
+) -> HostMcpRouteOutcome needs { SqliteFfi, std.sys.Random } {
+    srv.route_jsonrpc_with(db_opt, bridge_id, shim_epoch, raw_json, now_ms, { _, _ => .None })
+}
+
+// ============================================================================
+// HTTP/1.1 Loopback Router & Private AF_UNIX NDJSON Listener
+// ============================================================================
+
+priv fn host_mcp_http_response(
+    status: u16,
+    reason: str,
+    extra_headers: str,
+    body: str,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + extra_headers.len() + 128)
+    out.push_str("HTTP/1.1 $status $reason\r\n")
+    out.push_str(extra_headers)
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(body)
+    out
+}
+
+priv fn host_mcp_find_hdr_end(buf: std.bytes.Bytes) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 {
+        return .None
+    }
+    for i in 0..(n - 3u64) {
+        if buf.byte(i) == '\r'
+            && buf.byte(i + 1) == '\n'
+            && buf.byte(i + 2) == '\r'
+            && buf.byte(i + 3) == '\n'
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn host_mcp_parse_method(headers_text: str) -> str {
+    let sp = host_str_find_byte(headers_text, ' ', 0u64) ?? 0u64
+    host_str_slice(headers_text, 0u64, sp)
+}
+
+/// Processes one complete HTTP/1.1 request buffer against `srv` (matching `serve-tools.ts`).
+pub fn host_mcp_handle_http_request(
+    mut srv: HostMcpServer,
+    db_opt: Option<SqliteDb>,
+    headers_text: str,
+    body_text: str,
+    body_too_large: bool,
+    now_ms: i64,
+) -> std.bytes.Bytes needs { SqliteFfi, std.sys.Random } {
+    if !host_mcp_is_local_origin(headers_text) {
+        return host_mcp_http_response(403u16, "Forbidden", "", "")
+    }
+    let expected_auth = "Bearer ${srv.bearer_token}"
+    let given_auth = host_header_get(headers_text, "authorization") ?? ""
+    if !host_mcp_ct_eq(given_auth, expected_auth) {
+        return host_mcp_http_response(401u16, "Unauthorized", "", "")
+    }
+    let method = host_mcp_parse_method(headers_text)
+    if method == "GET" {
+        let accept = host_ascii_lower(host_header_get(headers_text, "accept") ?? "")
+        if accept.contains("text/event-stream") {
+            let sid_hdr = host_header_get(headers_text, "mcp-session-id")
+            if sid_hdr is .Some(sid) && !sid.is_empty() && !host_mcp_valid_session_id(sid) {
+                return host_mcp_http_response(400u16, "Bad Request", "", "")
+            }
+            let extra = "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+            let extra2 = match sid_hdr {
+                .Some(sid) if !sid.is_empty() => "${extra}mcp-session-id: $sid\r\n",
+                _ => extra,
+            }
+            let sse = ": keep-alive\n\n"
+            return host_mcp_http_response(200u16, "OK", extra2, sse)
+        }
+        return host_mcp_http_response(405u16, "Method Not Allowed", "Allow: GET, POST\r\n", "")
+    }
+    if method != "POST" {
+        return host_mcp_http_response(405u16, "Method Not Allowed", "Allow: GET, POST\r\n", "")
+    }
+    if body_too_large {
+        return host_mcp_http_response(413u16, "Payload Too Large", "", "")
+    }
+    let req_sid = host_header_get(headers_text, "mcp-session-id")
+    if req_sid is .Some(sid) && !sid.is_empty() && !host_mcp_valid_session_id(sid) {
+        let err = host_mcp_rpc_error_line("null", HOST_MCP_ERR_INVALID_REQUEST, "invalid mcp-session-id header")
+        return host_mcp_http_response(400u16, "Bad Request", "Content-Type: application/json\r\n", err)
+    }
+    let bridge_key = match req_sid {
+        .Some(sid) if !sid.is_empty() => sid,
+        _ => srv.name.clone(),
+    }
+    let outcome = srv.route_jsonrpc(db_opt, bridge_key, 0i64, body_text, now_ms)
+    if outcome.status_code == 202u16 {
+        return host_mcp_http_response(202u16, "Accepted", "", "")
+    }
+    if outcome.status_code == 400u16 {
+        return host_mcp_http_response(400u16, "Bad Request", "Content-Type: application/json\r\n", outcome.body)
+    }
+    let resp_sid: Option<str> = if outcome.initialized {
+        srv.last_session_id.clone()
+    } else {
+        match req_sid {
+            .Some(s) if !s.is_empty() => .Some(s),
+            _ => .None,
+        }
+    }
+    let hdrs = match resp_sid {
+        .Some(s) => "Content-Type: application/json\r\nmcp-session-id: $s\r\n",
+        .None => "Content-Type: application/json\r\n",
+    }
+    host_mcp_http_response(200u16, "OK", hdrs, outcome.body)
+}
+
+priv fn host_mcp_send_all(fd: i32, data: std.bytes.Bytes) needs { std.sys.Net } {
+    let at: u64 = 0u64
+    let spins: u64 = 0u64
+    while at < data.len() && spins < 2000u64 {
+        match host_fd_write(fd, data, at) {
+            .Done { n } if n > 0u64 => {
+                at += n
+                spins = 0u64
+            },
+            .WouldBlock => {
+                spins += 1u64
+            },
+            _ => break,
+        }
+    }
+}
+
+/// Reads and serves one HTTP/1.1 connection synchronously on `cfd`.
+priv fn host_mcp_serve_http_conn(
+    mut srv: HostMcpServer,
+    db_opt: Option<SqliteDb>,
+    cfd: i32,
+) needs { SqliteFfi, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end_opt: Option<u64> = .None
+    let content_len: u64 = 0u64
+    let too_large = false
+    let deadline_ns = std.sys.Clock.now() + 5_000_000_000u64
+    loop {
+        if std.sys.Clock.now() > deadline_ns {
+            break
+        }
+        if hdr_end_opt is .None {
+            if host_mcp_find_hdr_end(buf) is .Some(he) {
+                hdr_end_opt = .Some(he)
+                let hbytes = std.bytes.Bytes.with_capacity(he)
+                for i in 0..he {
+                    hbytes.push_byte(buf.byte(i))
+                }
+                let htext = hbytes.into_str_lossy()
+                if host_header_get(htext, "content-length") is .Some(cl_s) {
+                    content_len = std.num.parse_u64(cl_s.trim()) ?? 0u64
+                }
+                if content_len > HOST_MCP_MAX_BODY_BYTES {
+                    too_large = true
+                    break
+                }
+            }
+        }
+        if hdr_end_opt is .Some(he) {
+            if buf.len() >= he + 4u64 + content_len {
+                break
+            }
+        }
+        match host_fd_read(cfd, mut buf) {
+            .Done { .. } => continue,
+            .WouldBlock => {
+                if buf.len() > HOST_MCP_MAX_BODY_BYTES + 65_536u64 {
+                    too_large = true
+                    break
+                }
+                continue
+            },
+            .Eof | .Err { .. } => break,
+        }
+    }
+    let .Some(he) = hdr_end_opt else { return }
+    let hbytes = std.bytes.Bytes.with_capacity(he)
+    for i in 0..he {
+        hbytes.push_byte(buf.byte(i))
+    }
+    let headers_text = hbytes.into_str_lossy()
+    let body_start = he + 4u64
+    let body_end = if body_start + content_len <= buf.len() { body_start + content_len } else { buf.len() }
+    let bbytes = std.bytes.Bytes.with_capacity(if body_end > body_start { body_end - body_start } else { 0u64 })
+    if !too_large && body_end > body_start {
+        for i in body_start..body_end {
+            bbytes.push_byte(buf.byte(i))
+        }
+    }
+    let resp = host_mcp_handle_http_request(
+        mut srv,
+        db_opt,
+        headers_text,
+        bbytes.into_str_lossy(),
+        too_large,
+        host_now_ms(),
+    )
+    host_mcp_send_all(cfd, resp)
+}
+
+/// Runs `HostMcpServer` over loopback HTTP (`127.0.0.1:<port>`).
+/// If `max_requests > 0`, exits cleanly after serving `max_requests` connections.
+/// If `ready_stdout` is true, prints `{"url":"http://127.0.0.1:<port>/mcp","name":"..."}` once bound.
+pub fn host_mcp_serve_http(
+    mut srv: HostMcpServer,
+    db_opt: Option<SqliteDb>,
+    port: u16,
+    max_requests: u64,
+    ready_stdout: bool,
+) -> u16 needs {
+    SqliteFfi,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Signals,
+} fails { ServerError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+        .Ok(fd) => fd,
+        .Err(err) => fail io_err("host_mcp.listen", err),
+    }
+    let bound_port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail io_err("host_mcp.local_port", err)
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move listener)
+        fail io_err("host_mcp.set_nonblocking", err)
+    }
+    let listener_raw = std.os.into_raw(move listener)
+    defer host_fd_close(listener_raw)
+
+    if ready_stdout {
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_str("url", "http://127.0.0.1:$bound_port/mcp")
+        w.field_str("name", srv.name)
+        w.end_object()
+        host_stdio_write_line(w.finish())
+    }
+
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(err) => fail io_err("host_mcp.poll", err),
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    if (try std.sys.Poll.register(mut poll, listener_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(err) {
+        fail io_err("host_mcp.poll_register", err)
+    }
+
+    let sig_opt: Option<std.sys.SignalWatcher> = try {
+        let sw = std.sys.Signals.open([.Term, .Int])?
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            std.sys.Poll.register(mut poll, sfd.raw_fd(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable)) ?? ()
+        }
+        .Some(move sw)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    defer {
+        match move sig_opt {
+            .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+            .None => (),
+        }
+    }
+
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let served: u64 = 0u64
+    let stop = false
+    while !stop && (max_requests == 0u64 || served < max_requests) {
+        ready.clear()
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000u64))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited {
+            break
+        }
+        for i in 0..ready.len() {
+            if ready[i].token.raw == 2u64 {
+                stop = true
+                break
+            }
+            if ready[i].token.raw == 1u64 {
+                loop {
+                    let l = std.os.from_raw(listener_raw)
+                    let acc: Option<std.os.Fd> = try {
+                        .Some(std.sys.Net.accept_nonblocking(l)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let _ = std.os.into_raw(move l)
+                    let .Some(cfd_owned) = acc else { break }
+                    if (try std.sys.Net.set_nonblocking(cfd_owned, true)) is .Err(_) {
+                        std.sys.Net.close_quiet(move cfd_owned)
+                        continue
+                    }
+                    let cfd = std.os.into_raw(move cfd_owned)
+                    host_mcp_serve_http_conn(mut srv, db_opt, cfd)
+                    host_fd_close(cfd)
+                    served += 1u64
+                    if max_requests > 0u64 && served >= max_requests {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    bound_port
+}
+
+/// Runs `HostMcpServer` over a private `0600` Unix Domain Socket (`AF_UNIX`) speaking
+/// raw NDJSON JSON-RPC 2.0 lines (for `yuki-server mcp --local-socket <endpoint>`).
+pub fn host_mcp_serve_uds(
+    mut srv: HostMcpServer,
+    db_opt: Option<SqliteDb>,
+    socket_path: str,
+    max_connections: u64,
+    ready_stdout: bool,
+) needs {
+    SqliteFfi,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { ServerError } {
+    let expected_uid = std.os.current_euid() ?? 0u32
+    let listener = match try std.sys.Unix.listen_with_mode(socket_path, 32, 384u32) {
+        .Ok(fd) => fd,
+        .Err(err) => fail io_err("host_mcp.uds_listen", err),
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(err) {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Fs.remove(socket_path) ?? ()
+        fail io_err("host_mcp.uds_set_nonblocking", err)
+    }
+    let listener_raw = std.os.into_raw(move listener)
+    defer {
+        host_fd_close(listener_raw)
+        std.sys.Fs.remove(socket_path) ?? ()
+    }
+
+    if ready_stdout {
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_str("socket", socket_path)
+        w.field_str("name", srv.name)
+        w.end_object()
+        host_stdio_write_line(w.finish())
+    }
+
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(err) => fail io_err("host_mcp.uds_poll", err),
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    if (try std.sys.Poll.register(mut poll, listener_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(err) {
+        fail io_err("host_mcp.uds_poll_register", err)
+    }
+
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let served: u64 = 0u64
+    let shim_epoch: i64 = 0i64
+    while max_connections == 0u64 || served < max_connections {
+        ready.clear()
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(50_000_000u64))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited {
+            break
+        }
+        for i in 0..ready.len() {
+            if ready[i].token.raw != 1u64 {
+                continue
+            }
+            loop {
+                let l = std.os.from_raw(listener_raw)
+                let acc: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept_nonblocking(l)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                let _ = std.os.into_raw(move l)
+                let .Some(cfd_owned) = acc else { break }
+                let peer_ok = try {
+                    let peer = std.sys.Unix.peer(cfd_owned)?
+                    peer.uid() == expected_uid
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !peer_ok {
+                    std.sys.Net.close_quiet(move cfd_owned)
+                    continue
+                }
+                if (try std.sys.Net.set_nonblocking(cfd_owned, true)) is .Err(_) {
+                    std.sys.Net.close_quiet(move cfd_owned)
+                    continue
+                }
+                let cfd = std.os.into_raw(move cfd_owned)
+                let inbox = std.bytes.Bytes.with_capacity(4096)
+                let conn_deadline = std.sys.Clock.now() + 10_000_000_000u64
+                loop {
+                    if std.sys.Clock.now() > conn_deadline {
+                        break
+                    }
+                    let got_eof = false
+                    match host_fd_read(cfd, mut inbox) {
+                        .Done { .. } => (),
+                        .WouldBlock => (),
+                        .Eof => got_eof = true,
+                        .Err { .. } => break,
+                    }
+                    loop {
+                        let dec = try {
+                            decode_line_frame(inbox, HOST_MCP_UDS_MAX_LINE_BYTES)?
+                        } catch {
+                            ServerError.Framing { .. }
+                            | ServerError.Sqlite { .. }
+                            | ServerError.Io { .. }
+                            | ServerError.Timeout { .. }
+                            | ServerError.Cancelled { .. }
+                            | ServerError.Process { .. }
+                            | ServerError.InvalidArg { .. }
+                            | ServerError.Assertion { .. } => {
+                                got_eof = true
+                                LineDecode.Incomplete
+                            },
+                        }
+                        match dec {
+                            .Incomplete => break,
+                            .Ready { line, consumed } => {
+                                inbox.consume(consumed)
+                                let trimmed = line.trim()
+                                if trimmed.is_empty() {
+                                    continue
+                                }
+                                let out = srv.route_jsonrpc(db_opt, srv.name, shim_epoch, trimmed, host_now_ms())
+                                for ri in 0..out.replies.len() {
+                                    let b = std.bytes.Bytes.with_capacity(out.replies[ri].len() + 1u64)
+                                    b.push_str(out.replies[ri])
+                                    b.push_byte('\n')
+                                    host_mcp_send_all(cfd, b)
+                                }
+                            },
+                        }
+                    }
+                    if got_eof {
+                        break
+                    }
+                }
+                host_fd_close(cfd)
+                shim_epoch += 1i64
+                served += 1u64
+                if max_connections > 0u64 && served >= max_connections {
+                    break
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Host-Side Bridge Router (`apps/host/src/ssh/mcp-bridge.ts` Parity)
+// ============================================================================
+
+priv struct HostMcpBridgeTarget {
+    pub bridge_id: str
+    pub name: str
+    pub role: HostMcpRole
+    pub shim_epoch: i64
+}
+
+/// Host-side end of the MCP tool bridge: maps `bridgeId` -> role-scoped `HostMcpServer`
+/// with per-shim-epoch `mcp_tool_idempotency` dedup and fail-closed unknown-bridge errors.
+pub struct HostMcpBridge {
+    priv targets: Map<str, HostMcpBridgeTarget>
+}
+
+pub fn HostMcpBridge.new() -> HostMcpBridge {
+    HostMcpBridge { targets: Map.new() }
+}
+
+pub fn HostMcpBridge.register(mut b: HostMcpBridge, bridge_id: str, name: str, role: HostMcpRole) {
+    b.targets.insert(bridge_id.clone(), HostMcpBridgeTarget {
+        bridge_id: bridge_id.clone(),
+        name: name.clone(),
+        role,
+        shim_epoch: 0i64,
+    })
+}
+
+/// Called when the daemon notifies `mcp.close` from a dead shim: keeps the bridge alive
+/// for the session's next shim process, incrementing `shim_epoch` so reused JSON-RPC IDs
+/// from a new shim process are never confused with the old shim's cached calls.
+pub fn HostMcpBridge.shim_gone(mut b: HostMcpBridge, bridge_id: str) {
+    if b.targets.remove(bridge_id) is .Some(t) {
+        t.shim_epoch += 1i64
+        b.targets.insert(bridge_id.clone(), move t)
+    }
+}
+
+pub fn HostMcpBridge.forget(mut b: HostMcpBridge, bridge_id: str) -> bool {
+    b.targets.remove(bridge_id).is_some()
+}
+
+/// Processes one `mcp.write` line arriving from a broker/remote daemon and returns all
+/// JSON-RPC response lines to send back via `mcp.write`.
+pub fn HostMcpBridge.from_remote(
+    b: HostMcpBridge,
+    mut srv: HostMcpServer,
+    db_opt: Option<SqliteDb>,
+    bridge_id: str,
+    line: str,
+    now_ms: i64,
+) -> Vec<str> needs { SqliteFfi, std.sys.Random } {
+    let .Some(target) = b.targets.get_view(bridge_id) else {
+        let ids = mcp_jsonrpc_ids_of(line)
+        return mcp_jsonrpc_error_lines(ids, BROKER_ERR_UNKNOWN_BRIDGE, "no bridge $bridge_id on the host")
+    }
+    let out = srv.route_jsonrpc(db_opt, target.bridge_id, target.shim_epoch, line, now_ms)
+    out.replies
+}
