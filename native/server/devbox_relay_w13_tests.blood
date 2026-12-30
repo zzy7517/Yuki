@@ -70,7 +70,7 @@ test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SS
             .Some(.Ok { events, .. }) => {
                 assert events.len() == 2
                 assert events[0].name == "relay:configured"
-                assert events[1].name == "devbox:auto_configured"
+                assert events[1].name == "devbox:setup_pending"
                 assert events[1].data_json.contains("\"hostId\":\"sh-online\"")
                 assert events[1].data_json.contains("\"--relay\"")
                 assert events[1].data_json.contains("\"--devbox\"")
@@ -103,32 +103,12 @@ test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SS
         assert mac_run_status_stmt.step()? is .Row
         assert mac_run_status_stmt.column_text(0)? == "running"
 
-        // 4. `relay.devbox` & `relay.devboxPair` expose valid offers & `yuki://pair?v=2&code=...` URI with zero joinSecret.
-        match domain_relay_devbox_dispatch(
-            db, mut rt, "relay", "devbox",
-            "{\"hostId\":\"sh-online\",\"fallback\":true}",
-            owner, now + 200,
-        ) {
-            .Some(.Ok { result_json, .. }) => {
-                assert result_json.contains("\"ticket\":\"")
-                assert result_json.contains("\"offer\":{")
-                assert result_json.contains("\"url\":\"wss://relay.yuki.test:8443\"")
-                assert !result_json.contains(join_secret)
-                assert !result_json.contains(mac_id.relay_host_id)
-            },
-            _ => assert false,
-        }
-        match domain_relay_devbox_dispatch(
-            db, mut rt, "relay", "devboxPair",
-            "{\"hostId\":\"sh-online\",\"updatedAt\":5000}",
-            owner, now + 210,
-        ) {
-            .Some(.Ok { result_json, .. }) => {
-                assert result_json.contains("\"uri\":\"yuki://pair?v=2&code=")
-                assert result_json.contains("\"expiresAt\":${now + 100 + HOST_RELAY_INVITE_TTL_MS}")
-                assert !result_json.contains(join_secret)
-            },
-            _ => assert false,
+        // A launch plan alone cannot issue a nonce or invite.
+        assert host_db_get_setting(db, "devbox.offer.sh-online")?.is_none()
+        assert host_db_get_setting(db, "devbox.pair_offer.sh-online")?.is_none()
+        for op in ["devbox", "devboxPair"] {
+            assert domain_relay_devbox_dispatch(db, mut rt, "relay", op,
+                "{\"hostId\":\"sh-online\",\"updatedAt\":5000}", owner, now + 200) is .Some(.Err { .. })
         }
 
         // 5. Idempotent: repeating `relay.configure` with same URL preserves existing Devbox identity & config.
@@ -163,7 +143,7 @@ test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SS
             "{\"hostId\":\"sh-online\",\"updatedAt\":9999}",
             owner, now + 410,
         ) {
-            .Some(.Err { problem_code: .Some("ssh_host_changed"), .. }) => (),
+            .Some(.Err { problem_code: .Some("devbox_pair_failed"), .. }) => (),
             _ => assert false,
         }
     }
@@ -528,9 +508,9 @@ test "W13-08 Verifier P1 regression: auto-setup preserves pre-staged remote Devb
         let .Some(after_pair) = host_db_get_setting(db, "devbox.pair_offer.sh-staged")? else { assert false; return }
         assert after_pair.value == staged_pair
 
-        // Auto-setup MUST adopt the staged `RealDevboxHost01` AND expand `machine.home` to an absolute path!
+        // Auto-setup must ignore the staged `RealDevboxHost01` AND expand `machine.home` to an absolute path!
         let .Some(setup_staged) = host_db_get_setting(db, "devbox.autosetup.sh-staged")? else { assert false; return }
-        assert setup_staged.value.contains("\"devboxRelayHostId\":\"RealDevboxHost01\"")
+        assert !setup_staged.value.contains("RealDevboxHost01")
         assert setup_staged.value.contains("\"/srv/devbox-home/.yuki/devbox-hosts/sh-staged\"")
         assert !setup_staged.value.contains("\"~/.yuki")
 

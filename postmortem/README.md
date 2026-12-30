@@ -268,3 +268,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 217  | 2026-12-30 | [资源同步可能覆盖手改配置或移走链接外文件](217-library-ownership-check.md)                                                             | Wave 13 复核      |
 | 218  | 2026-12-30 | [暂停索引后记忆仍归原项目](218-paused-memory-visibility.md)                                                                            | Wave 13 复核      |
 | 219  | 2026-12-30 | [工作区清理误删新文件或误报卸载](219-workspace-cleanup-evidence.md)                                                                    | #460              |
+| 220  | 2026-12-30 | [设置页展示的 Devbox 二维码无法兑换](220-devbox-unregistered-pairing.md)                                                               | #460              |

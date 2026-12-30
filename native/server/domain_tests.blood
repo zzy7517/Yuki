@@ -3715,73 +3715,17 @@ test "D04 domain_relay_devbox: all 8 P0 ops, state target, unified yuki.sqlite s
             "{\"hostId\":\"sh-dbx\",\"updatedAt\":5000}",
             owner, now + 730,
         ) {
-            .Some(.Ok { result_json, .. }) => {
-                assert result_json.contains("\"uri\":\"yuki://pair?v=2&code=TESTCODE\"")
-                assert result_json.contains("\"expiresAt\":$pair_exp")
-            },
+            .Some(.Err { problem_code: .Some("devbox_pair_failed"), .. }) => (),
             _ => assert false,
         }
 
         // 7b. Regression (#677 #1): `relay.devbox` validates `url` and re-serializes ONLY canonical 8 `DevboxOffer` fields!
-        let _ = host_db_set_setting(
-            db,
-            "devbox.offer.sh-dbx",
-            "{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1}",
-            now + 740,
-        )?
-        match domain_relay_devbox_dispatch(
-            db, mut rt, "relay", "devbox",
-            "{\"hostId\":\"sh-dbx\",\"fallback\":false}",
-            owner, now + 741,
-        ) {
-            .Some(.Err { problem_code: .Some("invalid_pairing"), .. }) => (),
-            _ => assert false,
-        }
-        let _ = host_db_set_setting(
-            db,
-            "devbox.offer.sh-dbx",
-            "{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"javascript:alert(1)\"}",
-            now + 742,
-        )?
-        match domain_relay_devbox_dispatch(
-            db, mut rt, "relay", "devbox",
-            "{\"hostId\":\"sh-dbx\",\"fallback\":false}",
-            owner, now + 743,
-        ) {
-            .Some(.Err { problem_code: .Some("invalid_pairing"), .. }) => (),
-            _ => assert false,
-        }
-        let _ = host_db_set_setting(
-            db,
-            "devbox.offer.sh-dbx",
-            "{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"wss://relay.example.com\"}GARBAGE",
-            now + 743,
-        )?
-        match domain_relay_devbox_dispatch(
-            db, mut rt, "relay", "devbox",
-            "{\"hostId\":\"sh-dbx\",\"fallback\":false}",
-            owner, now + 743,
-        ) {
-            .Some(.Err { problem_code: .Some("invalid_pairing"), .. }) => (),
-            _ => assert false,
-        }
-        let _ = host_db_set_setting(
-            db,
-            "devbox.offer.sh-dbx",
-            "{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"wss://relay.example.com\",\"untrustedExtra\":true}",
-            now + 744,
-        )?
-        match domain_relay_devbox_dispatch(
-            db, mut rt, "relay", "devbox",
-            "{\"hostId\":\"sh-dbx\",\"fallback\":false}",
-            owner, now + 745,
-        ) {
-            .Some(.Ok { result_json, .. }) => {
-                assert result_json.contains("\"url\":\"wss://relay.example.com\"")
-                assert !result_json.contains("untrustedExtra")
-            },
-            _ => assert false,
-        }
+        assert drelay_parse_offer("{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1}", now).is_none()
+        assert drelay_parse_offer("{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"javascript:alert(1)\"}", now).is_none()
+        assert drelay_parse_offer("{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"wss://relay.example.com\"}GARBAGE", now).is_none()
+        let .Some((_, canonical)) = drelay_parse_offer("{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"wss://relay.example.com\",\"untrustedExtra\":true}", now) else { assert false; return }
+        assert canonical.contains("wss://relay.example.com")
+        assert !canonical.contains("untrustedExtra")
 
         // 7c. Regression (#677 #5): legacy `setting('relay.url')` is normalized to `wss://` before `createPairingCode`.
         let _ = host_db_delete_setting(db, "relay.config")?

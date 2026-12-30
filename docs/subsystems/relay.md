@@ -42,3 +42,9 @@ wrangler dev --local --ip 127.0.0.1 --port 8787 --var JOIN_SECRET:lan-secret
 ### 原生中继的在线判定
 
 [Blood 配对引擎](../../native/server/relay_pairing.blood)将主机身份和代次持久化，在线记录只在当前 SQLite 连接内有效。新连接接管必须提高代次。只有在线且处于当前代次的连接可以签发或兑换邀请、授权、验证或撤销设备。迟到的断开通知不会清掉新连接。重开数据库后须重新注册。见[双连接测试](../../native/server/surface_tests.blood)。本约定只覆盖原生引擎，现行 Node 和 Cloudflare 中继的部署方式不变。
+
+### 独立 Blood Host 的 Devbox 配对
+
+[设置页请求](../../native/server/domain_relay_devbox.blood)通过已连接的 SSH 目标，以严格主机密钥检查执行远端 `curl`，访问独立 Host 的 [Unix 套接字](../../native/server/host_devbox.blood)。桌面连接用 `/pair`，手机扫码用 `/phone`。手机邀请由已连接中继的 Devbox 签发。更换 SSH 目标后须重新打开配对页。
+
+启用中继时写入的 `devbox.autosetup.*` 是启动计划。远端仍需启动独立 Host，并具备支持 Unix 套接字的 `curl`。计划本身不会发放配对凭据。[离线测试](../../apps/host/test/blood-w13-08-devbox-relay.test.ts)用本地脚本替代 SSH 传输，验证设置页返回的码能在本地 Relay 兑换。

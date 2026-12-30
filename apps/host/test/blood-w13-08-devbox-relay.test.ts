@@ -2,8 +2,7 @@
  * Wave 13-08: Devbox Auto-Setup & Phone-via-Relay Offline-Mac Live Task Execution E2E Suite.
  *
  * Verifies real OS processes with ZERO Node Host and ZERO `~/.yuki` access:
- * 1. Auto-setup of standalone persistent Devbox Host (`--relay ... --devbox`) when remote access
- *    is enabled on Mac Host, without hijacking Mac-owned SSH runs or sharing DBs concurrently.
+ * 1. Devbox launch plan and settings-page pairing via a local SSH stand-in and real Host socket.
  * 2. Live pairing offers (`yuki://pair?v=2&code=...`) via both `relay.createPairingCode` and
  *    Devbox Unix socket `POST /phone`, TTL expiry refusal, immediate live-connection eviction &
  *    resume-credential invalidation on `relay.revokeDevice`, and clean re-pairing.
@@ -42,6 +41,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { DatabaseSync } from "node:sqlite";
@@ -364,13 +364,16 @@ describe.skipIf(process.platform === "win32")(
       return dir;
     }
 
-    function spawnServer(args: readonly string[]): SpawnedProc {
-      const proc = spawnBloodProcess(
-        bloodServerBin,
-        args,
-        repoRoot,
-        bloodEnv(),
-      );
+    function spawnServer(
+      args: readonly string[],
+      sshDir?: string,
+    ): SpawnedProc {
+      const proc = spawnBloodProcess(bloodServerBin, args, repoRoot, {
+        ...bloodEnv(),
+        ...(sshDir !== undefined
+          ? { PATH: `${sshDir}:${process.env.PATH ?? ""}` }
+          : {}),
+      });
       children.push(proc.child);
       return proc;
     }
@@ -381,6 +384,7 @@ describe.skipIf(process.platform === "win32")(
       relayUrl?: string;
       relayJoinSecret?: string;
       devbox?: boolean;
+      sshDir?: string;
       acpCmd?: string;
       acpArgs?: readonly string[];
     }): Promise<{ proc: SpawnedProc; port: number }> {
@@ -415,7 +419,7 @@ describe.skipIf(process.platform === "win32")(
           args.push("--acp-arg", a);
         }
       }
-      const proc = spawnServer(args);
+      const proc = spawnServer(args, opts.sshDir);
       await vi.waitFor(
         () => {
           if (proc.child.exitCode !== null) {
@@ -752,7 +756,7 @@ describe.skipIf(process.platform === "win32")(
 
     const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
 
-    test("1. Auto-setup on Mac Host (preserving Mac SSH runs & isolated DB) + Devbox POST /phone, pairing TTL expiry, immediate revocation eviction & clean re-pairing", async () => {
+    test("1. Settings-page pairing on Mac Host (preserving Mac SSH runs & isolated DB) + Devbox POST /phone, pairing TTL expiry, immediate revocation eviction & clean re-pairing", async () => {
       const relayDir = makeTempDir("yuki-w13-08-relay1-");
       const macDir = makeTempDir("yuki-w13-08-mac1-");
       const devboxDir = makeTempDir("yuki-w13-08-dbx1-");
@@ -769,9 +773,25 @@ describe.skipIf(process.platform === "win32")(
       relays.push(relay);
 
       // Boot Mac Host and seed an online verified SSH Devbox + an active Mac-owned SSH task_run.
+      // Execute the remote command locally, mapping the remote socket to this test's Devbox.
+      const sshDir = makeTempDir("ssh-");
+      writeFileSync(
+        `${sshDir}/ssh`,
+        `#!/bin/sh
+for arg do cmd=$arg; done
+case "$cmd" in
+  *"/home/devbox-e2e/.yuki/devbox-hosts/sh-dbx-1/host.sock"*) ;;
+  *) exit 1 ;;
+esac
+cmd=$(printf '%s' "$cmd" | sed 's|/home/devbox-e2e/.yuki/devbox-hosts/sh-dbx-1|${devboxDir}|')
+exec sh -c "$cmd"
+`,
+        { mode: 0o700 },
+      );
       const macHost = await bootBloodHost({
         dataDir: macDir,
         authToken: macAuthToken,
+        sshDir,
       });
       {
         const mdb = new DatabaseSync(`${macDir}/yuki.sqlite`);
@@ -781,6 +801,7 @@ describe.skipIf(process.platform === "win32")(
             VALUES ('mach-dbx-1', 'ssh', 'devbox-1', 'online', 'SHA256:devbox-fp-1', '/home/devbox-e2e', 1000);
             INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at, last_test_ok)
             VALUES ('sh-dbx-1', 'mach-dbx-1', 'Devbox 1', 'devbox-1.internal', 22, 'manual', 1000, 7777, 1);
+            INSERT INTO ssh_connection (host_id, status, at) VALUES ('sh-dbx-1', 'connected', 7777);
             INSERT INTO task (id, title, description, status, machine_id, workspace_mode, created_at, updated_at)
             VALUES ('task-mac-ssh-1', 'Mac Owned SSH Task', 'keep alive', 'in_progress', 'mach-dbx-1', 'local', 1000, 1000);
             INSERT INTO task_run (id, task_id, status, machine_id, created_at)
@@ -809,30 +830,13 @@ describe.skipIf(process.platform === "win32")(
         "relayHostId",
       );
 
-      const devboxOfferReply = await macWs.call("relay", "devbox", {
-        hostId: "sh-dbx-1",
-        fallback: true,
-      });
-      expect(devboxOfferReply.ok).toBe(true);
-      const offerObj = recordField(
-        recordField(devboxOfferReply, "result"),
-        "offer",
-      );
-      expect(stringField(offerObj, "relayHostId")).not.toBe(macRelayHostId);
-
-      const devboxPairReply = await macWs.call("relay", "devboxPair", {
-        hostId: "sh-dbx-1",
-        updatedAt: 7777,
-      });
-      expect(devboxPairReply.ok).toBe(true);
-      const macAutoPairUri = stringField(
-        recordField(devboxPairReply, "result"),
-        "uri",
-      );
-      const parsedAutoOffer = parsePairingOffer(macAutoPairUri);
-      expect(parsedAutoOffer).toBeDefined();
-      expect(parsedAutoOffer?.relayHostId).not.toBe(macRelayHostId);
-      expect(macAutoPairUri).not.toContain(joinSecret);
+      // No Devbox yet. Mac must not invent pairing credentials.
+      expect(
+        await macWs.call("relay", "devboxPair", {
+          hostId: "sh-dbx-1",
+          updatedAt: 7777,
+        }),
+      ).toMatchObject({ ok: false });
 
       // Verify Mac-owned SSH run is untouched and auto-setup config points to isolated Devbox dir.
       {
@@ -941,14 +945,34 @@ describe.skipIf(process.platform === "win32")(
         }),
       ).rejects.toThrow(/4401/u);
 
-      // 2b. Pair Phone 1 via live `relay.createPairingCode`, verify `connected: true`, then REVOKE while LIVE!
-      const code1Reply = await dbxWs.call("relay", "createPairingCode", {
-        mode: "relay-only",
+      const devboxOfferReply = await macWs.call("relay", "devbox", {
+        hostId: "sh-dbx-1",
+        fallback: true,
       });
-      expect(code1Reply.ok).toBe(true);
-      const offer1 = parsePairingOffer(
-        stringField(recordField(code1Reply, "result"), "uri"),
+      expect(devboxOfferReply.ok).toBe(true);
+      const offerObj = recordField(
+        recordField(devboxOfferReply, "result"),
+        "offer",
       );
+      expect(stringField(offerObj, "relayHostId")).not.toBe(macRelayHostId);
+
+      const devboxPairReply = await macWs.call("relay", "devboxPair", {
+        hostId: "sh-dbx-1",
+        updatedAt: 7777,
+      });
+      expect(devboxPairReply.ok).toBe(true);
+      const macAutoPairUri = stringField(
+        recordField(devboxPairReply, "result"),
+        "uri",
+      );
+      const parsedAutoOffer = parsePairingOffer(macAutoPairUri);
+      expect(parsedAutoOffer).toBeDefined();
+      expect(parsedAutoOffer?.relayHostId).not.toBe(macRelayHostId);
+      expect(macAutoPairUri).not.toContain(joinSecret);
+
+      expect(parsedAutoOffer?.relayHostId).toBe(sockOffer?.relayHostId);
+      expect(stringField(offerObj, "relayHostId")).toBe(sockOffer?.relayHostId);
+      const offer1 = parsedAutoOffer;
       if (offer1 === undefined) {
         throw new Error("expected valid PairingOfferV2");
       }
