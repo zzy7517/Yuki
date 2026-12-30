@@ -14,6 +14,7 @@ import {
   chmodSync,
   existsSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -21,7 +22,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
@@ -300,6 +301,19 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         );
       const launched = run("--host", "127.0.0.1");
       expect(launched.status, launched.stderr.toString()).toBe(42);
+      const clientDistRoot = resolve(repoRoot, "apps/client/dist");
+      let detectedWebDir: string | undefined;
+      if (existsSync(clientDistRoot)) {
+        const found: { name: string; dir: string }[] = [];
+        for (const name of [".", ...readdirSync(clientDistRoot)]) {
+          const candidate = resolve(clientDistRoot, name);
+          if (existsSync(resolve(candidate, "index.html"))) {
+            found.push({ name, dir: candidate });
+          }
+        }
+        detectedWebDir = (found.find((one) => one.name === "Yuki") ?? found[0])
+          ?.dir;
+      }
       expect(launched.stdout.toString().trim().split("\n")).toEqual([
         "host",
         "--data-dir",
@@ -308,6 +322,7 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         migrationsDir,
         "--port",
         "0",
+        ...(detectedWebDir === undefined ? [] : ["--web-dir", detectedWebDir]),
       ]);
       const unsupported = run("--devbox");
       expect(unsupported.status).not.toBe(42);

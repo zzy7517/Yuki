@@ -78,6 +78,7 @@ priv fn HostHttpConn.new(conn_id: u64, now_ns: u64) -> HostHttpConn {
 priv struct HostHttpMeta {
     pid: u32
     port: u16
+    is_loopback: bool
     bind_host: str
     display_host: str
     web_dir: Option<str>
@@ -257,6 +258,8 @@ priv fn host_validate_headers(headers_text: str) -> HostHeaderParse {
         pos += 1
     }
     let authorization: Option<str> = .None
+    let seen_host = false
+    let seen_x_yuki_token = false
     let seen_cl = false
     let content_len: u64 = 0
     while pos < len {
@@ -281,11 +284,23 @@ priv fn host_validate_headers(headers_text: str) -> HostHeaderParse {
             return .BadRequest { detail: "empty HTTP header name" }
         }
         let raw_val = host_sub(headers_text, colon + 1, line_end).trim()
+        if host_eq_ignore_case(name, "host") {
+            if seen_host {
+                return .BadRequest { detail: "duplicate Host header" }
+            }
+            seen_host = true
+        }
         if host_eq_ignore_case(name, "authorization") {
             if authorization is .Some(_) {
                 return .BadRequest { detail: "duplicate Authorization header" }
             }
             authorization = .Some(raw_val.clone())
+        }
+        if host_eq_ignore_case(name, "x-yuki-token") {
+            if seen_x_yuki_token {
+                return .BadRequest { detail: "duplicate X-Yuki-Token header" }
+            }
+            seen_x_yuki_token = true
         }
         if host_eq_ignore_case(name, "transfer-encoding") {
             return .NotImplemented { detail: "Transfer-Encoding is not supported" }
@@ -554,6 +569,11 @@ priv fn host_load_or_create_token_file(
                     detail: "token file must be a regular file with one link (not symlink or directory): $path",
                 }
             }
+            if (st.mode & 63u16) != 0 {
+                fail ServerError.InvalidArg {
+                    detail: "token file must be private (mode 0600, no group/other permissions): $path",
+                }
+            }
             let raw = try {
                 std.sys.Fs.read_regular_bounded_nofollow(path, HOST_TOKEN_FILE_MAX_BYTES)?
             } catch {
@@ -588,44 +608,6 @@ priv fn host_load_or_create_token_file(
         },
         .Err(err) => fail io_err("host.token_file.lstat", err),
     }
-}
-
-priv fn host_is_valid_port_str(s: str) -> bool {
-    if s.is_empty() || s.len() > 5 || !host_is_ascii_digits(s) {
-        return false
-    }
-    let n = try {
-        std.num.parse_u64(s)?
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => return false,
-    }
-    n >= 1u64 && n <= 65_535u64
-}
-
-priv fn host_is_loopback_origin(origin: str) -> bool {
-    if !host_starts_with(origin, "http://") {
-        return false
-    }
-    let rest = host_sub(origin, 7, origin.len())
-    if rest == "127.0.0.1" {
-        return true
-    }
-    if host_starts_with(rest, "127.0.0.1:") {
-        return host_is_valid_port_str(host_sub(rest, 10, rest.len()))
-    }
-    if host_eq_ignore_case(rest, "localhost") {
-        return true
-    }
-    if rest.len() > 10 && host_eq_ignore_case(host_sub(rest, 0, 10), "localhost:") {
-        return host_is_valid_port_str(host_sub(rest, 10, rest.len()))
-    }
-    if rest == "[::1]" {
-        return true
-    }
-    if host_starts_with(rest, "[::1]:") {
-        return host_is_valid_port_str(host_sub(rest, 6, rest.len()))
-    }
-    false
 }
 
 priv enum HostOriginCheck {
@@ -665,6 +647,16 @@ priv fn host_count_header(headers_text: str, target_name: str) -> u64 {
     count
 }
 
+priv fn host_has_slash(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '/' || c == '\\' {
+            return true
+        }
+    }
+    false
+}
+
 priv fn host_check_origin(headers_text: str, meta: HostHttpMeta) -> HostOriginCheck {
     let origin_count = host_count_header(headers_text, "origin")
     if origin_count == 0 {
@@ -679,24 +671,33 @@ priv fn host_check_origin(headers_text: str, meta: HostHttpMeta) -> HostOriginCh
     if origin.is_empty() || host_has_header_crlf_or_nul(origin) {
         return .Forbidden
     }
-    if host_loopback_origin_allowed(headers_text, meta.port) {
-        return .Allowed { origin }
-    }
     for i in 0..meta.allow_origins.len() {
         if meta.allow_origins[i] == origin {
             return .Allowed { origin }
         }
     }
-    if host_is_loopback_origin(origin) {
+    if host_loopback_origin_allowed(headers_text, meta.port) {
         return .Allowed { origin }
     }
+    let .Some(host_hdr) = host_header_get(headers_text, "host") else {
+        return .Forbidden
+    }
+    if host_hdr.is_empty() || host_has_ctrl_or_ws(host_hdr) || host_has_slash(host_hdr) {
+        return .Forbidden
+    }
+    let suffix = if meta.port == 80 { "" } else { ":${meta.port}" }
+    // Exact loopback listener same-origin (matching `meta.port` and `Host`, including IPv6 `[::1]` and 127.x.y.z).
+    let same_loopback_host = host_hdr == "[::1]$suffix"
+        || host_eq_ignore_case(host_hdr, "localhost$suffix")
+        || (meta.is_loopback && host_hdr == "${meta.display_host}$suffix")
+    if same_loopback_host && origin == "http://$host_hdr" {
+        return .Allowed { origin }
+    }
+    // When gated with an auth token, same-origin requests matching the requested `Host` are allowed
+    // (matches `apps/host/src/access.ts:154-162` so LAN/reverse-proxy browsers can open `/ws`).
     if meta.auth_token.is_some() {
-        if host_header_get(headers_text, "host") is .Some(host_hdr) {
-            if !host_hdr.is_empty() && !host_has_ctrl_or_ws(host_hdr) {
-                if origin == "http://$host_hdr" || origin == "https://$host_hdr" {
-                    return .Allowed { origin }
-                }
-            }
+        if origin == "http://$host_hdr" || origin == "https://$host_hdr" {
+            return .Allowed { origin }
         }
     }
     .Forbidden
@@ -779,8 +780,33 @@ priv fn host_url_decode_param(raw: str) -> Option<str> {
     .Some(out.into_str_lossy())
 }
 
+priv fn host_base64url_encode(src: [u8]) -> str {
+    let std_b64 = host_base64_encode(src)
+    let out = std.bytes.Bytes.with_capacity(std_b64.len())
+    for i in 0..std_b64.len() {
+        let c = std_b64.byte(i)
+        if c == '+' {
+            out.push_byte('-')
+        } else if c == '/' {
+            out.push_byte('_')
+        } else if c != '=' {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// 43-char base64url SHA-256 of `"yuki-cookie:<token>"` (exact interop with `apps/host/src/access.ts:148-150`).
 priv fn host_cookie_secret(master_token: str) -> str {
-    host_sha256_str("yuki-cookie:$master_token")
+    let input = std.bytes.Bytes.with_capacity(12 + master_token.len())
+    input.push_str("yuki-cookie:")
+    input.push_str(master_token)
+    let digest = std.crypto.sha256(input.view_of())
+    let db = std.bytes.Bytes.with_capacity(32)
+    for i in 0u64..32u64 {
+        db.push_byte(digest[i])
+    }
+    host_base64url_encode(db.view_of())
 }
 
 priv fn host_extract_cookie(headers_text: str, target_name: str) -> Option<str> {
@@ -823,11 +849,11 @@ priv fn host_cookie_auth_matches(headers_text: str, master_token: str) -> bool {
     false
 }
 
-priv fn host_query_token_and_rest(query: str) -> (Option<str>, str) {
+priv fn host_query_token_and_rest(query: str) -> (Vec<str>, str) {
+    let tokens: Vec<str> = []
     if query.is_empty() {
-        return (.None, "")
+        return (tokens, "")
     }
-    let found: Option<str> = .None
     let rest = std.bytes.Bytes.with_capacity(query.len())
     let pos: u64 = 0
     let len = query.len()
@@ -842,9 +868,10 @@ priv fn host_query_token_and_rest(query: str) -> (Option<str>, str) {
             eq += 1
         }
         let key = host_sub(part, 0, eq)
-        if key == "token" && found.is_none() {
+        if key == "token" {
+            // Collect and strip EVERY `token` query parameter so secrets can never leak in Location.
             let raw_val = if eq < part.len() { host_sub(part, eq + 1, part.len()) } else { "" }
-            found = .Some(raw_val)
+            tokens.push(raw_val)
         } else if !part.is_empty() {
             if rest.len() > 0 {
                 rest.push_byte('&')
@@ -853,7 +880,29 @@ priv fn host_query_token_and_rest(query: str) -> (Option<str>, str) {
         }
         pos = end + 1
     }
-    (found, rest.into_str_lossy())
+    (tokens, rest.into_str_lossy())
+}
+
+priv fn host_path_has_backslash_or_encoded(path: str) -> bool {
+    let i: u64 = 0
+    while i < path.len() {
+        let c = path.byte(i)
+        if c == '\\' || c == 0u8 {
+            return true
+        }
+        if c == '%' && i + 2 < path.len() {
+            let hi = host_boot_hex_val(path.byte(i + 1))
+            let lo = host_boot_hex_val(path.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                let b = ((hi << 4) | lo).to_u8()
+                if b == '\\' || b == 0u8 {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
 }
 
 priv fn host_is_https_forwarded(headers_text: str) -> bool {
@@ -873,9 +922,9 @@ priv fn host_write_cookie_trade_redirect(
     secure: bool,
     cors_origin: Option<str>,
 ) {
-    // Strip all leading slashes to prevent protocol-relative `//evil.com` open redirect.
+    // Strip all leading slashes and backslashes to prevent protocol-relative `//evil.com` or `/\evil.com` open redirects.
     let start: u64 = 0
-    while start < path.len() && path.byte(start) == '/' {
+    while start < path.len() && (path.byte(start) == '/' || path.byte(start) == '\\') {
         start += 1
     }
     let clean_tail = host_sub(path, start, path.len())
@@ -1724,6 +1773,35 @@ priv fn host_try_handle_http(
             return true
         },
     }
+    // Validate HTTP headers BEFORE origin, cookie trade, auth, or WebSocket upgrade
+    // so duplicate Host / Authorization / X-Yuki-Token / Content-Length or Transfer-Encoding are rejected uniformly.
+    let (content_len, authorization) = match host_validate_headers(headers_text) {
+        .Ok { content_len, authorization } => (content_len, authorization),
+        .BadRequest { detail } => {
+            host_write_http_response(
+                mut conn.outbox,
+                400u16,
+                "Bad Request",
+                "application/json; charset=utf-8",
+                host_json_error(detail),
+                .None,
+            )
+            conn.handled = true
+            return true
+        },
+        .NotImplemented { detail } => {
+            host_write_http_response(
+                mut conn.outbox,
+                501u16,
+                "Not Implemented",
+                "application/json; charset=utf-8",
+                host_json_error(detail),
+                .None,
+            )
+            conn.handled = true
+            return true
+        },
+    }
     let origin_check = host_check_origin(headers_text, meta)
     let origin_forbidden = origin_check is .Forbidden
     let cors_origin: Option<str> = match origin_check {
@@ -1768,11 +1846,29 @@ priv fn host_try_handle_http(
         && path != "/up"
         && path != "/manifest.webmanifest"
     {
-        let (offered_opt, rest_query) = host_query_token_and_rest(query)
-        if offered_opt is .Some(offered_raw) {
-            let offered_ok = match host_url_decode_param(offered_raw) {
-                .Some(offered) => host_token_matches(offered, master_tok),
-                .None => false,
+        let (offered_tokens, rest_query) = host_query_token_and_rest(query)
+        if !offered_tokens.is_empty() {
+            if host_path_has_backslash_or_encoded(path) {
+                host_write_http_response(
+                    mut conn.outbox,
+                    400u16,
+                    "Bad Request",
+                    "application/json; charset=utf-8",
+                    host_json_error("invalid redirect path"),
+                    cors_origin,
+                )
+                conn.handled = true
+                return true
+            }
+            let offered_ok = true
+            for i in 0..offered_tokens.len() {
+                let single_ok = match host_url_decode_param(offered_tokens[i]) {
+                    .Some(offered) => host_token_matches(offered, master_tok),
+                    .None => false,
+                }
+                if !single_ok {
+                    offered_ok = false
+                }
             }
             if !offered_ok {
                 host_write_http_response(
@@ -1868,33 +1964,6 @@ priv fn host_try_handle_http(
         .NotUpgrade => (),
     }
 
-    let (content_len, authorization) = match host_validate_headers(headers_text) {
-        .Ok { content_len, authorization } => (content_len, authorization),
-        .BadRequest { detail } => {
-            host_write_http_response(
-                mut conn.outbox,
-                400u16,
-                "Bad Request",
-                "application/json; charset=utf-8",
-                host_json_error(detail),
-                cors_origin,
-            )
-            conn.handled = true
-            return true
-        },
-        .NotImplemented { detail } => {
-            host_write_http_response(
-                mut conn.outbox,
-                501u16,
-                "Not Implemented",
-                "application/json; charset=utf-8",
-                host_json_error(detail),
-                cors_origin,
-            )
-            conn.handled = true
-            return true
-        },
-    }
     // These handover probes bypass normal product routing. Disable them unless explicitly
     // enabled by the isolated test harness and authenticated on this request.
     if host_starts_with(path, "/api/n7/")
@@ -2377,6 +2446,7 @@ pub fn host_boot_server(
     let meta = HostHttpMeta {
         pid,
         port: bound_port,
+        is_loopback,
         bind_host,
         display_host,
         web_dir: resolved_web_dir,

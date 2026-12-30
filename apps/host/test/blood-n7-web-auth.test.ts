@@ -15,6 +15,7 @@
  * Uses isolated temporary directories and loopback TCP only. NEVER touches `~/.yuki`.
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import {
   chmodSync,
@@ -554,7 +555,7 @@ liveDescribe(
       });
       expect(wsOk.status).toBe(101);
 
-      // Browser /?token=... trades token for HttpOnly SameSite=Strict cookie (never raw token).
+      // Browser /?token=... trades token for HttpOnly SameSite=Strict cookie (43-char base64url matching access.ts, never raw token).
       const wrongTrade = await fetch(`${host1.baseUrl}/?token=wrong-token`, {
         redirect: "manual",
       });
@@ -563,22 +564,51 @@ liveDescribe(
         await openWsHandshake(`${host1.wsUrl}?token=${generatedToken}`),
       ).toEqual({ status: 401 });
 
+      // Duplicate ?token=<T>&token=<T> MUST strip EVERY token param from Location (zero secret leak).
       const trade = await fetch(
-        `${host1.baseUrl}/chats?tab=1&token=${generatedToken}`,
+        `${host1.baseUrl}/chats?tab=1&token=${generatedToken}&token=${generatedToken}&view=2`,
         { redirect: "manual" },
       );
       expect(trade.status).toBe(303);
-      expect(trade.headers.get("location")).toBe("/chats?tab=1");
+      expect(trade.headers.get("location")).toBe("/chats?tab=1&view=2");
+      expect(trade.headers.get("location")).not.toContain(generatedToken);
       const setCookie = trade.headers.get("set-cookie") ?? "";
       expect(setCookie).toContain("HttpOnly");
       expect(setCookie).toContain("SameSite=Strict");
       expect(setCookie).not.toContain(generatedToken);
+      const expectedCookieVal = createHash("sha256")
+        .update(`yuki-cookie:${generatedToken}`)
+        .digest("base64url");
+      expect(expectedCookieVal.length).toBe(43);
       const cookiePair = setCookie.split(";")[0] ?? "";
+      expect(cookiePair).toBe(`yuki_session=${expectedCookieVal}`);
       const withCookie = await fetch(`${host1.baseUrl}/`, {
         headers: { cookie: cookiePair },
       });
       expect(withCookie.status).toBe(200);
       expect(await withCookie.text()).toContain("protected-app");
+
+      // Open redirect attempts via /\evil.com and //evil.com MUST be blocked or normalized safely.
+      const backslashRedirect = await rawHttpRequest(
+        host1.port,
+        `GET ${String.raw`/\evil.com`}?token=${generatedToken} HTTP/1.1\r\nHost: 127.0.0.1:${String(host1.port)}\r\nConnection: close\r\n\r\n`,
+      );
+      expect(backslashRedirect.status).toBe(400);
+      expect(backslashRedirect.headers).not.toContain("Location:");
+
+      const doubleSlashRedirect = await rawHttpRequest(
+        host1.port,
+        `GET //evil.com?token=${generatedToken} HTTP/1.1\r\nHost: 127.0.0.1:${String(host1.port)}\r\nConnection: close\r\n\r\n`,
+      );
+      expect(doubleSlashRedirect.status).toBe(303);
+      expect(doubleSlashRedirect.headers).toContain("Location: /evil.com\r\n");
+
+      // Duplicate ?token=<valid>&token=<wrong> MUST fail closed 401.
+      const mixedDupToken = await fetch(
+        `${host1.baseUrl}/?token=${generatedToken}&token=wrong-token`,
+        { redirect: "manual" },
+      );
+      expect(mixedDupToken.status).toBe(401);
 
       await host1.stop();
 
@@ -659,6 +689,21 @@ liveDescribe(
         }),
       ).rejects.toThrow(/at least 16/u);
 
+      // Group/world-readable existing --token-file (0644) MUST be rejected fail-closed!
+      const looseTok = join(root, "tok-loose");
+      writeFileSync(looseTok, `${generatedToken}\n`, { mode: 0o644 });
+      chmodSync(looseTok, 0o644);
+      await expect(
+        launchStandaloneBloodHost({
+          dataDir: join(root, "data-loose-tok"),
+          migrationsDir,
+          tokenFile: looseTok,
+          bloodServerBin,
+          sqliteLib: resolveTestSqliteLib(),
+          readyTimeoutMs: 5000,
+        }),
+      ).rejects.toThrow(/mode 0600/u);
+
       // Unreadable token file fails closed when running as non-root.
       if (process.getuid !== undefined && process.getuid() !== 0) {
         const unreadableTok = join(root, "tok-unreadable");
@@ -680,15 +725,67 @@ liveDescribe(
       }
     });
 
-    it("enforces loopback + repeatable --allow-origin on HTTP, CORS preflight, and WebSocket upgrade, rejecting foreign origins with 403", async () => {
+    it("enforces exact same-origin loopback + repeatable --allow-origin, blocks cross-port loopback and header smuggling on HTTP + WS", async () => {
       const root = makeTempDir("yuki-n7-cors-");
       const token = "cors-origin-test-secret-token-0123456789";
 
+      // 1. Unauthenticated loopback host MUST reject cross-port loopback origins (PM 192 / access.ts parity).
+      const loopbackHost = await launchStandaloneBloodHost({
+        dataDir: join(root, "data-lo"),
+        migrationsDir,
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+      });
+      handles.push(loopbackHost);
+
+      const exactSameOrigin = `http://127.0.0.1:${String(loopbackHost.port)}`;
+      const sameVer = await fetch(`${loopbackHost.baseUrl}/version`, {
+        headers: { origin: exactSameOrigin },
+      });
+      expect(sameVer.status).toBe(200);
+      expect(sameVer.headers.get("access-control-allow-origin")).toBe(
+        exactSameOrigin,
+      );
+      const sameWs = await openWsHandshake(loopbackHost.wsUrl, {
+        origin: exactSameOrigin,
+      });
+      expect(sameWs.status).toBe(101);
+
+      for (const crossPortOrigin of [
+        "http://127.0.0.1:3001",
+        "http://localhost:5173",
+        "http://[::1]:9999",
+      ]) {
+        const res = await fetch(`${loopbackHost.baseUrl}/version`, {
+          headers: { origin: crossPortOrigin },
+        });
+        expect(res.status, `GET /version ${crossPortOrigin}`).toBe(403);
+        expect(
+          res.headers.get("access-control-allow-origin"),
+          crossPortOrigin,
+        ).toBeNull();
+        expect(
+          await openWsHandshake(loopbackHost.wsUrl, {
+            origin: crossPortOrigin,
+          }),
+          `WS /ws ${crossPortOrigin}`,
+        ).toEqual({ status: 403 });
+        expect(
+          await openWsHandshake(loopbackHost.wireUrl, {
+            origin: crossPortOrigin,
+          }),
+          `WS /wire ${crossPortOrigin}`,
+        ).toEqual({ status: 403 });
+      }
+      await loopbackHost.stop();
+
+      // 2. Gated host with explicit repeatable --allow-origin (including an allowed loopback dev port).
       const host = await launchStandaloneBloodHost({
         dataDir: join(root, "data"),
         migrationsDir,
         authToken: token,
         allowOrigins: [
+          "http://127.0.0.1:3000",
           "https://client-a.example",
           "https://client-b.example:8443",
         ],
@@ -702,11 +799,10 @@ liveDescribe(
         origin,
       });
 
-      // Allowed origins: loopback variants + exact repeatable --allow-origin entries.
+      // Allowed origins: exact listener same-origin + exact repeatable --allow-origin entries.
       for (const okOrigin of [
+        `http://127.0.0.1:${String(host.port)}`,
         "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://[::1]:5173",
         "https://client-a.example",
         "https://client-b.example:8443",
       ]) {
@@ -733,9 +829,12 @@ liveDescribe(
         expect(wsRes.status, `WS ${okOrigin}`).toBe(101);
       }
 
-      // Foreign origins MUST be rejected with 403 on BOTH WebSocket upgrade AND sensitive HTTP routes,
-      // even when carrying a valid Bearer token!
+      // Foreign AND unlisted cross-port loopback origins MUST be rejected with 403 on BOTH WebSocket upgrade
+      // AND sensitive HTTP routes, even when carrying a valid Bearer token!
       for (const badOrigin of [
+        "http://127.0.0.1:3001",
+        "http://localhost:5173",
+        "http://[::1]:5173",
         "https://evil.example",
         "https://client-a.example:8443",
         "https://client-b.example",
@@ -773,6 +872,28 @@ liveDescribe(
         `GET /version HTTP/1.1\r\nHost: 127.0.0.1:${String(host.port)}\r\nAuthorization: Bearer ${token}\r\nOrigin: http://127.0.0.1:3000\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n`,
       );
       expect(smuggledOrigin.status).toBe(403);
+
+      // Duplicate Host header smuggling MUST be rejected with 400 (never reflecting evil Origin).
+      const dupHost = await rawHttpRequest(
+        host.port,
+        `GET /version HTTP/1.1\r\nHost: evil.example\r\nHost: 127.0.0.1:${String(host.port)}\r\nAuthorization: Bearer ${token}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n`,
+      );
+      expect(dupHost.status).toBe(400);
+      expect(dupHost.headers).not.toContain("Access-Control-Allow-Origin");
+
+      // Duplicate Authorization header on WebSocket upgrade MUST be rejected with 400 (not 101).
+      const dupAuthWs = await rawHttpRequest(
+        host.port,
+        `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${String(host.port)}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer ${token}\r\nAuthorization: Bearer wrong\r\n\r\n`,
+      );
+      expect(dupAuthWs.status).toBe(400);
+
+      // Duplicate X-Yuki-Token header MUST be rejected with 400.
+      const dupYukiTok = await rawHttpRequest(
+        host.port,
+        `GET /version HTTP/1.1\r\nHost: 127.0.0.1:${String(host.port)}\r\nX-Yuki-Token: ${token}\r\nX-Yuki-Token: wrong\r\nConnection: close\r\n\r\n`,
+      );
+      expect(dupYukiTok.status).toBe(400);
     });
   },
 );
