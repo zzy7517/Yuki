@@ -15,10 +15,13 @@ namespace yuki_server
 //   with full Postmortem 141 + 146 fresh `/proc` identity verification and process-group reaping.
 
 priv const PTY_SERVE_MAX_LINE_BYTES: u64 = 2_097_152
+priv const PTY_SERVE_MAX_WRITE_BUF_BYTES: u64 = 1_048_576
 priv const PTY_SERVE_TOKEN_STDIN: u64 = 1
 priv const PTY_SERVE_TOKEN_MASTER: u64 = 2
 priv const PTY_SERVE_MAX_DRAIN_CHUNKS: u64 = 64
+priv const PTY_SERVE_COALESCE_BYTES: u64 = 16_384
 priv const PTY_SERVE_WRITE_SLICE_BYTES: u64 = 1024
+priv const PTY_SERVE_RESIZE_PREFLUSH_STEPS: u64 = 128
 priv const PTY_SERVE_EOF_EXIT_WAIT_NS: u64 = 2_000_000_000
 priv const PTY_SERVE_POST_EXIT_DRAIN_NS: u64 = 150_000_000
 
@@ -26,7 +29,7 @@ priv const PTY_SERVE_B64_ALPHABET: str =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 pub enum PtyServeCommand {
-    Spawn { file: str, args: Vec<str>, cwd: str, cols: u16, rows: u16 }
+    Spawn { file: str, args: Vec<str>, cwd: str, env_pairs: Option<Vec<str>>, cols: u16, rows: u16 }
     Write { bytes: std.bytes.Bytes }
     Resize { cols: u16, rows: u16 }
     Close
@@ -206,13 +209,76 @@ priv fn pty_serve_parse_dim(c: std.json.Cursor, key: str) -> u16 fails { ServerE
     let .Some(raw) = pty_serve_opt_u64(c, key) else {
         fail ServerError.InvalidArg { detail: "missing integer field '$key'" }
     }
-    if raw > 65535u64 {
+    if raw > 500u64 {
         fail ServerError.InvalidArg { detail: "dimension '$key' out of range ($raw)" }
     }
-    match pty_validate_cell(raw.to_u32(), 1u32, 65535u32) {
+    match pty_validate_cell(raw.to_u32(), 1u32, 500u32) {
         .Some(v) => v,
         .None => fail ServerError.InvalidArg { detail: "dimension '$key' out of range ($raw)" },
     }
+}
+
+priv fn pty_serve_parse_spawn_env(c: std.json.Cursor) -> Option<Vec<str>> fails { ServerError } {
+    let has_explicit = false
+    let pairs: Vec<str> = []
+    if pty_serve_opt_field(c, "envPairs") is .Some(arr) {
+        has_explicit = true
+        let kind = try { arr.kind()? } catch { std.json.Bad { .. } => fail ServerError.InvalidArg { detail: "spawn 'envPairs' must be an array" } }
+        if kind != .Array {
+            fail ServerError.InvalidArg { detail: "spawn 'envPairs' must be a string array" }
+        }
+        let iter = arr
+        loop {
+            let elem_opt: Option<std.json.Cursor> = try {
+                iter.next_elem()?
+            } catch {
+                std.json.Bad { .. } => fail ServerError.InvalidArg { detail: "spawn 'envPairs' must be a string array" },
+            }
+            let .Some(elem) = elem_opt else { break }
+            let s = try {
+                elem.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail ServerError.InvalidArg { detail: "spawn 'envPairs' element must be a string" },
+            }
+            pairs.push(s)
+            continue
+        }
+    }
+    if pty_serve_opt_field(c, "env") is .Some(obj) {
+        has_explicit = true
+        let kind = try { obj.kind()? } catch { std.json.Bad { .. } => fail ServerError.InvalidArg { detail: "spawn 'env' must be an object" } }
+        if kind != .Object {
+            fail ServerError.InvalidArg { detail: "spawn 'env' must be an object" }
+        }
+        let iter = obj
+        loop {
+            let f_opt = try { iter.next_field()? } catch { std.json.Bad { .. } => fail ServerError.InvalidArg { detail: "invalid spawn 'env' object" } }
+            let .Some(f) = f_opt else { break }
+            let ek = f.key_str() ?? ""
+            if ek.is_empty() || host_str_contains_byte(ek, '=') || host_str_has_nul(ek) {
+                fail ServerError.InvalidArg { detail: "invalid env key '$ek'" }
+            }
+            let ev = try {
+                f.value.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail ServerError.InvalidArg { detail: "spawn 'env.$ek' must be a string" },
+            }
+            if host_str_has_nul(ev) {
+                fail ServerError.InvalidArg { detail: "spawn 'env.$ek' contains NUL" }
+            }
+            pairs.push("$ek=$ev")
+            continue
+        }
+    }
+    if !has_explicit {
+        return .None
+    }
+    // Never pass an empty vector to `yuki_pty_spawn` when caller requested explicit env,
+    // because empty `envp_nul` falls back to inheriting the host's ambient `environ`!
+    if pairs.is_empty() {
+        pairs.push("TERM=xterm-256color")
+    }
+    .Some(pairs)
 }
 
 pub fn pty_serve_parse_cmd(line: str) -> PtyServeCommand fails { ServerError } {
@@ -251,7 +317,8 @@ pub fn pty_serve_parse_cmd(line: str) -> PtyServeCommand fails { ServerError } {
                 continue
             }
         }
-        return .Spawn { file, args, cwd, cols, rows }
+        let env_pairs = pty_serve_parse_spawn_env(cur)?
+        return .Spawn { file, args, cwd, env_pairs, cols, rows }
     }
     if op == "write" {
         if pty_serve_opt_str(cur, "b64") is .Some(b64) {
@@ -383,6 +450,8 @@ priv fn pty_serve_drain_master(
     mut scratch: std.bytes.Bytes,
 ) -> PtyServeDrainResult needs { PtyFfi, std.sys.Stdio } {
     let total: u64 = 0
+    let batch = std.bytes.Bytes.with_capacity(PTY_SERVE_COALESCE_BYTES)
+    let hit_eof = false
     for _ in 0..PTY_SERVE_MAX_DRAIN_CHUNKS {
         scratch.clear()
         let step: PtyReadOutcome = try {
@@ -400,15 +469,31 @@ priv fn pty_serve_drain_master(
         match step {
             .Data { n } => {
                 total += n
-                if !pty_serve_emit_data(scratch.view_of()) {
-                    return .StdoutBroken
+                batch.push_bytes(scratch.view_of())
+                if batch.len() >= PTY_SERVE_COALESCE_BYTES {
+                    if !pty_serve_emit_data(batch.view_of()) {
+                        return .StdoutBroken
+                    }
+                    batch.clear()
                 }
             },
-            .Timeout => return .Continue { bytes_read: total },
-            .Eof => return .Eof { bytes_read: total },
+            .Timeout => break,
+            .Eof => {
+                hit_eof = true
+                break
+            },
         }
     }
-    .Continue { bytes_read: total }
+    if batch.len() > 0 {
+        if !pty_serve_emit_data(batch.view_of()) {
+            return .StdoutBroken
+        }
+    }
+    if hit_eof {
+        .Eof { bytes_read: total }
+    } else {
+        .Continue { bytes_read: total }
+    }
 }
 
 priv fn pty_serve_flush_writes(
@@ -558,13 +643,31 @@ priv fn pty_serve_run_session(
                 },
                 .Write { bytes } => {
                     if exit_code is .None && !pty_eof && bytes.len() > 0 {
-                        write_buf.push_bytes(bytes.view_of())
+                        if bytes.len() > PTY_SERVE_MAX_WRITE_BUF_BYTES
+                            || write_buf.len() > PTY_SERVE_MAX_WRITE_BUF_BYTES - bytes.len()
+                        {
+                            let _ = pty_serve_emit_error("pty-serve write buffer cap exceeded")
+                        } else {
+                            write_buf.push_bytes(bytes.view_of())
+                        }
                     }
                 },
                 .Resize { cols, rows } => {
                     if exit_code is .None && !pty_eof {
-                        // Best-effort flush of queued keystrokes before resizing so resize never overtakes input.
-                        let _ = pty_serve_flush_writes(pty, mut write_buf)
+                        // Pre-flush queued keystrokes and pending master output BEFORE TIOCSWINSZ
+                        // so resize never overtakes typed bytes or pre-resize output.
+                        for _ in 0..PTY_SERVE_RESIZE_PREFLUSH_STEPS {
+                            if pty_serve_drain_master(pty, mut scratch) is .StdoutBroken {
+                                return pty_serve_finalize(move pty, exit_code, move poll_opt, master_watched)
+                            }
+                            if write_buf.len() == 0 {
+                                break
+                            }
+                            match pty_serve_flush_writes(pty, mut write_buf) {
+                                .Progress { .. } => continue,
+                                .WouldBlock { .. } | .Closed => break,
+                            }
+                        }
                         try {
                             let _ = pty.resize(cols, rows)?
                         } catch {
@@ -774,9 +877,9 @@ pub fn pty_serve_cli(
                     },
                 }
                 match move cmd {
-                    .Spawn { file, args, cwd, cols, rows } => {
+                    .Spawn { file, args, cwd, env_pairs, cols, rows } => {
                         let pty = try {
-                            PtySession.spawn(file, args, cwd, cols, rows)?
+                            PtySession.spawn_with_env(file, args, cwd, env_pairs, cols, rows)?
                         } catch {
                             err => {
                                 if move poll_opt is .Some(p) {
@@ -970,12 +1073,13 @@ test "pty_serve command parser accepts spawn, write, resize, close and rejects i
         },
     }
     match move sp {
-        .Spawn { file, args, cwd, cols, rows } => {
+        .Spawn { file, args, cwd, env_pairs, cols, rows } => {
             assert file == "/bin/sh"
             assert args.len() == 2
             assert args[0] == "-c"
             assert args[1] == "echo hi"
             assert cwd == "/tmp"
+            assert env_pairs.is_none()
             assert cols == 119u16 && rows == 37u16
         },
         _ => assert false,
