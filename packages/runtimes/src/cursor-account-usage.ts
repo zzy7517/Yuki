@@ -4,16 +4,14 @@
  * That route reads the two model pools or the overall plan, leaves IDE-only
  * credentials alone and never attempts to renew an expired token.
  */
-import type {
-  AccountUsageReadOptions,
-  AvailableInstallation,
-} from "./contracts";
 import {
-  oarUtcInstantFromDate as utcInstantFromDate,
-  type OarAccountUsageReader as AccountUsageReader,
-  type OarAccountUsageSnapshot as AccountUsageSnapshot,
-  type OarAccountUsageWindow as AccountUsageWindow,
-} from "./oar-boundary";
+  utcInstantFromDate,
+  type AccountUsageReadOptions,
+  type AccountUsageReader,
+  type AccountUsageSnapshot,
+  type AccountUsageWindow,
+  type AvailableInstallation,
+} from "./contracts";
 import {
   usedRatioFromCounts,
   usedRatioFromPercent,
@@ -60,7 +58,7 @@ function count(value: unknown): number | undefined {
 const text = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
 
-/** The inherited environment with a read's overlay applied, as oar's sessions do. */
+/** The inherited environment with a read's overlay applied, as Yuki sessions do. */
 export function cursorEnvironment(
   overlay?: AccountUsageReadOptions["env"],
   inherited: NodeJS.ProcessEnv = process.env,

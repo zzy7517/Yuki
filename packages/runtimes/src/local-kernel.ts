@@ -1013,13 +1013,37 @@ export function sealSession(adapterSession: AdapterSession): LocalSession {
 
   const nativeSessionFile =
     adapterSession.nativeSessionFile?.bind(adapterSession);
+  const resources = adapterSession.resources?.bind(adapterSession);
+  const lastModelRequest =
+    adapterSession.lastModelRequest?.bind(adapterSession);
   const contextBreakdown =
     adapterSession.contextBreakdown?.bind(adapterSession);
+  const compact = adapterSession.compact?.bind(adapterSession);
+  const answerQuestion = adapterSession.answerQuestion?.bind(adapterSession);
+  const answerApproval = adapterSession.answerApproval?.bind(adapterSession);
+  const adapterGoal = adapterSession.goal;
+  const goal =
+    adapterGoal === undefined
+      ? undefined
+      : {
+          set: async (
+            options: Parameters<typeof adapterGoal.set>[0],
+          ): Promise<ControlOutcome> =>
+            controlOutcomeOf(await adapterGoal.set(options)),
+          read: async (): Promise<ControlOutcome> =>
+            controlOutcomeOf(await adapterGoal.read()),
+          clear: async (): Promise<ControlOutcome> =>
+            controlOutcomeOf(await adapterGoal.clear()),
+        };
 
   const sealed: LocalSession = {
     id: adapterSession.id,
     capabilities: adapterSession.capabilities,
     placement: sessionPlacementOf(adapterSession),
+    ...(goal === undefined ? {} : { goal }),
+    ...(compact === undefined ? {} : { compact }),
+    ...(answerQuestion === undefined ? {} : { answerQuestion }),
+    ...(answerApproval === undefined ? {} : { answerApproval }),
     prompt,
     ...(steer === undefined ? {} : { steer }),
     queue,
@@ -1037,6 +1061,8 @@ export function sealSession(adapterSession: AdapterSession): LocalSession {
       return adapterSession.graph();
     },
     ...(nativeSessionFile === undefined ? {} : { nativeSessionFile }),
+    ...(resources === undefined ? {} : { resources }),
+    ...(lastModelRequest === undefined ? {} : { lastModelRequest }),
     ...(contextBreakdown === undefined ? {} : { contextBreakdown }),
     async dispose(): Promise<void> {
       await adapterSession.dispose();

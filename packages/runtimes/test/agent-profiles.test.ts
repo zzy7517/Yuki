@@ -209,7 +209,7 @@ describe("AgentProfileStore & environment isolation", () => {
   });
 
   it("preserves target config-dir env var on Windows when inherited env has mixed-case variants", () => {
-    // Mirrors @botiverse/oar's win32 case-insensitive sequential overlay merger.
+    // Mirrors win32 case-insensitive sequential environment overlay merging.
     const mergeWin32 = (
       overlay: Record<string, string | null>,
       inherited: Record<string, string>,

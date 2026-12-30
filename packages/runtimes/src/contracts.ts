@@ -104,23 +104,14 @@ export type AnswerQuestionRejectionCode =
   | "disposed"
   | "error";
 
-export interface AnswerQuestionResponseRecord {
-  readonly kind: "response";
-  readonly sessionId: string;
-  readonly agentPath: readonly string[];
-  readonly spanId?: string;
-  readonly seq: number;
-  readonly receivedAt: number;
-  readonly requestId: string;
-  readonly body: unknown;
-}
+export type AnswerQuestionResponseRecord = ResponseRecord;
 
 export type AnswerQuestionOutcome =
   | {
       readonly kind: "answered";
       readonly requestId: string;
       readonly seq: number;
-      readonly response: AnswerQuestionResponseRecord;
+      readonly response: ResponseRecord;
     }
   | {
       readonly kind: "rejected";
@@ -537,57 +528,59 @@ export interface ProfileLogoutRuntime {
   ) => Promise<{ readonly kind: string }>;
 }
 
+export interface RuntimeDictation {
+  readonly sources: (
+    installation: AvailableInstallation,
+    options: { readonly cwd: string },
+  ) => Promise<
+    | { readonly kind: "unsupported"; readonly reason: string }
+    | {
+        readonly kind: "ok";
+        readonly sources: readonly {
+          readonly id: string;
+          readonly displayName: string;
+          readonly location: "host-local" | "cloud" | "unknown";
+          readonly state:
+            | "ready"
+            | "sign_in_required"
+            | "needs_preparation"
+            | "unavailable"
+            | "unknown";
+        }[];
+        readonly maxAudioBytes: number;
+        readonly maxDurationSeconds: number;
+      }
+  >;
+  readonly transcribe: (
+    installation: AvailableInstallation,
+    options: {
+      readonly cwd: string;
+      readonly source: {
+        readonly id: string;
+        readonly location: "host-local" | "cloud" | "unknown";
+      };
+      readonly wav: Uint8Array;
+    },
+  ) => Promise<
+    | { readonly kind: "unsupported"; readonly reason: string }
+    | {
+        readonly kind: "unavailable";
+        readonly code:
+          | "source_changed"
+          | "not_ready"
+          | "invalid_audio"
+          | "transcription_failed";
+      }
+    | { readonly kind: "ok"; readonly text: string }
+  >;
+}
+
 /** Narrow structural subset of a runtime needed for dictation. */
 export interface DictationRuntime {
   readonly installation?: (
     options?: InstallationProbeOptions,
   ) => Promise<InstallationSnapshot>;
-  readonly dictation?: {
-    readonly sources: (
-      installation: AvailableInstallation,
-      options: { readonly cwd: string },
-    ) => Promise<
-      | { readonly kind: "unsupported"; readonly reason: string }
-      | {
-          readonly kind: "ok";
-          readonly sources: readonly {
-            readonly id: string;
-            readonly displayName: string;
-            readonly location: "host-local" | "cloud" | "unknown";
-            readonly state:
-              | "ready"
-              | "sign_in_required"
-              | "needs_preparation"
-              | "unavailable"
-              | "unknown";
-          }[];
-          readonly maxAudioBytes: number;
-          readonly maxDurationSeconds: number;
-        }
-    >;
-    readonly transcribe: (
-      installation: AvailableInstallation,
-      options: {
-        readonly cwd: string;
-        readonly source: {
-          readonly id: string;
-          readonly location: "host-local" | "cloud" | "unknown";
-        };
-        readonly wav: Uint8Array;
-      },
-    ) => Promise<
-      | { readonly kind: "unsupported"; readonly reason: string }
-      | {
-          readonly kind: "unavailable";
-          readonly code:
-            | "source_changed"
-            | "not_ready"
-            | "invalid_audio"
-            | "transcription_failed";
-        }
-      | { readonly kind: "ok"; readonly text: string }
-    >;
-  };
+  readonly dictation?: RuntimeDictation;
 }
 
 /** Narrow structural subset of an open session needed for Codex native usage scanning. */
@@ -722,7 +715,7 @@ export type FailedTurn =
       readonly failure: "quota";
       readonly reason: string;
       readonly status?: number;
-      readonly resetsAt?: string;
+      readonly resetsAt?: never;
       readonly rateLimitType?: string;
     }
   | {
@@ -1373,7 +1366,150 @@ export interface SessionOptions {
   readonly approvals?: "host" | "decline";
 }
 
-export interface AdapterSession {
+export interface CompactionOptions {
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+interface CompactionEvidence {
+  readonly request: RequestRecord;
+  readonly response?: ResponseRecord;
+}
+
+export type CompactionOutcome = CompactionEvidence &
+  (
+    | {
+        readonly kind: "completed";
+        readonly frame: Frame;
+      }
+    | {
+        readonly kind: "aborted";
+        readonly frame: Frame;
+      }
+    | {
+        readonly kind: "rejected";
+        readonly response: ResponseRecord;
+        readonly code: RejectionCode;
+        readonly reason: string;
+      }
+    | {
+        readonly kind: "failed";
+        readonly code: "native_failed" | "not_compacted" | "command_changed";
+        readonly reason: string;
+        readonly frame?: Frame;
+      }
+    | {
+        readonly kind: "unconfirmed";
+        readonly code:
+          | "timeout"
+          | "signal"
+          | "disposed"
+          | "runtime_exited"
+          | "session_released"
+          | "observation_failed";
+        readonly reason: string;
+      }
+  );
+
+export interface AdapterGoalControl {
+  set(options: GoalSetOptions): Promise<ControlResult>;
+  read(): Promise<ControlResult>;
+  clear(): Promise<ControlResult>;
+}
+
+export interface GoalControl extends AdapterGoalControl {
+  set(options: GoalSetOptions): Promise<ControlOutcome>;
+  read(): Promise<ControlOutcome>;
+  clear(): Promise<ControlOutcome>;
+}
+
+export interface ApprovalAction {
+  readonly title?: string;
+  readonly kind?: string;
+  readonly toolCallId?: string;
+  readonly toolName?: string;
+  readonly input?: unknown;
+}
+
+export interface ApprovalOption {
+  readonly optionId: string;
+  readonly label?: string;
+  readonly kind: string;
+}
+
+export interface ApprovalPrompt {
+  readonly action: ApprovalAction;
+  readonly options: readonly ApprovalOption[];
+}
+
+export type ApprovalDecision =
+  | { readonly kind: "allow_once" }
+  | { readonly kind: "reject"; readonly reason?: string }
+  | { readonly kind: "cancel" }
+  | { readonly kind: "option"; readonly optionId: string };
+
+export type AnswerApprovalRejectionCode =
+  | "unknown_request"
+  | "already_resolved"
+  | "unsupported"
+  | "runtime_exited"
+  | "disposed"
+  | "error";
+
+export type AnswerApprovalOutcome =
+  | {
+      readonly kind: "answered";
+      readonly requestId: string;
+      readonly seq: number;
+      readonly response: ResponseRecord;
+    }
+  | {
+      readonly kind: "rejected";
+      readonly requestId: string;
+      readonly code: AnswerApprovalRejectionCode;
+      readonly reason: string;
+    };
+
+export interface ApprovalControl {
+  answerApproval?(
+    requestId: string,
+    decision: ApprovalDecision,
+  ): Promise<AnswerApprovalOutcome>;
+}
+
+export interface UserQuestionItem {
+  readonly id: string;
+  readonly question: string;
+  readonly header?: string;
+  readonly options?: readonly {
+    readonly label: string;
+    readonly description?: string;
+  }[];
+  readonly multiSelect: boolean;
+  readonly allowOther: boolean;
+  readonly secret: boolean;
+}
+
+export interface UserQuestionPrompt {
+  readonly questions: readonly UserQuestionItem[];
+}
+
+export interface UserQuestionControl {
+  answerQuestion?(
+    requestId: string,
+    answer: UserQuestionAnswer,
+  ): Promise<AnswerQuestionOutcome>;
+}
+
+export interface SessionResources {
+  readonly scope?: "shared_process";
+  readonly rss: number;
+  readonly processes: number;
+}
+
+export interface AdapterSession extends UserQuestionControl, ApprovalControl {
+  readonly goal?: AdapterGoalControl;
+  compact?(options?: CompactionOptions): Promise<CompactionOutcome>;
   readonly id: string;
   readonly capabilities: SessionCapabilities;
   prompt(input: string, options?: PromptOptions): Promise<ControlResult>;
@@ -1387,12 +1523,15 @@ export interface AdapterSession {
   records(): readonly RawEvent[];
   graph(): SessionGraph;
   nativeSessionFile?(): Promise<string | null>;
+  resources?(): Promise<SessionResources | null>;
+  lastModelRequest?(): Promise<null>;
   contextBreakdown?(): Promise<ContextBreakdown | null>;
   dispose(): Promise<void>;
 }
 
 export interface LocalSession extends AdapterSession {
   readonly placement: SessionPlacement | null;
+  readonly goal?: GoalControl;
   prompt(input: string, options?: PromptOptions): Promise<ControlOutcome>;
   steer?(input: string, options?: InputOptions): Promise<ControlOutcome>;
   queue(input: string, options?: InputOptions): Promise<ControlOutcome>;
@@ -1541,6 +1680,395 @@ export interface SessionCapabilityDeclaration {
   readonly nativeSessionFile?: boolean;
 }
 
+export type RuntimePlatform = "linux" | "darwin" | "win32";
+
+export interface ResumeOptionSemantics {
+  readonly provided: "immediate" | "next_compaction";
+  readonly omitted: "saved" | "default" | "saved_until_compaction";
+}
+
+export type ResumedSessionOptions = Readonly<
+  Partial<Record<keyof SessionOptions, ResumeOptionSemantics>>
+>;
+
+export type McpToolsListChanged = "full" | "additions" | "none";
+
+export interface ListModelsOptions {
+  readonly env?: SessionEnvOverlay;
+  readonly cwd?: string;
+  readonly timeoutMs?: number;
+}
+
+export type ModelLister = (
+  installation: AvailableInstallation,
+  options?: ListModelsOptions,
+) => Promise<ListModelsResult>;
+
+export type CredentialField =
+  | "apiKey"
+  | "authToken"
+  | "baseUrl"
+  | "headers"
+  | "region"
+  | "project"
+  | "profile"
+  | "model"
+  | "provider"
+  | "credentialSource"
+  | "accountScope";
+
+export interface CredentialInterpolation {
+  readonly syntax: string;
+  readonly target: "env" | "shell";
+}
+
+export interface CredentialVariable {
+  readonly name: string;
+  readonly purpose:
+    | "api_key"
+    | "token"
+    | "base_url"
+    | "provider_selector"
+    | "region"
+    | "account_scope"
+    | "model_route"
+    | "credential_source"
+    | "headers";
+  readonly secret: boolean;
+  readonly provider?: string;
+  readonly field?: CredentialField;
+}
+
+export interface CredentialStore {
+  readonly kind: "file" | "dir" | "keychain";
+  readonly directoryEnv?: string;
+  readonly fallbackDirectoryEnvs?: readonly string[];
+  readonly defaultDirectory?: string;
+  readonly path?: string;
+  readonly service?: string;
+  readonly relativeTo?: "cwd";
+  readonly overridesEnv?: boolean;
+}
+
+export interface RuntimeCredentials {
+  readonly scope?: "single_account" | "per_provider";
+  readonly management?: "native" | "external";
+  readonly signInPaste?: "none" | "code" | "code_or_url";
+  readonly usageDirectoryEnv?: string;
+  readonly interpolation?: readonly CredentialInterpolation[];
+  readonly env?: readonly CredentialVariable[];
+  readonly stores?: readonly CredentialStore[];
+}
+
+export interface LoginAccount {
+  readonly credential?: "account" | "api_key";
+  readonly metering?: "plan" | "usage";
+  readonly email?: string;
+  readonly accountId?: string;
+  readonly plan?: string;
+  readonly method?: string;
+  readonly expiresAt?: string;
+  readonly trainingOptIn?: boolean;
+}
+
+export type LoginFailureReason =
+  | "timed_out"
+  | "rejected"
+  | "not_logged_in"
+  | "interaction_failed"
+  | "process_failed";
+
+export type LoginUnsupportedReason =
+  | "browser_suppression_unavailable"
+  | "unsupported_installation"
+  | "version_unsupported";
+
+export type LoginResult =
+  | { readonly kind: "logged_in"; readonly account?: LoginAccount }
+  | {
+      readonly kind: "failed";
+      readonly reason: LoginFailureReason;
+      readonly detail?: string;
+    }
+  | { readonly kind: "cancelled" }
+  | {
+      readonly kind: "unsupported";
+      readonly reason: LoginUnsupportedReason;
+      readonly detail?: string;
+    };
+
+export interface LoginOptions {
+  readonly env?: SessionEnvOverlay;
+  readonly openBrowser?: boolean;
+  readonly timeoutMs?: number;
+}
+
+export type RuntimeLogin = (
+  installation: AvailableInstallation,
+  interaction: ProviderLoginInteraction,
+  options?: LoginOptions,
+) => Promise<LoginResult>;
+
+export type LogoutFailureReason =
+  | "timed_out"
+  | "rejected"
+  | "process_failed"
+  | "still_logged_in";
+
+export type LogoutResult =
+  | { readonly kind: "logged_out" }
+  | {
+      readonly kind: "failed";
+      readonly reason: LogoutFailureReason;
+      readonly detail?: string;
+    }
+  | {
+      readonly kind: "unsupported";
+      readonly reason: LoginUnsupportedReason;
+      readonly detail?: string;
+    };
+
+export interface LogoutOptions {
+  readonly env?: SessionEnvOverlay;
+  readonly timeoutMs?: number;
+}
+
+export type RuntimeLogout = (
+  installation: AvailableInstallation,
+  options?: LogoutOptions,
+) => Promise<LogoutResult>;
+
+export type AuthStatus =
+  | {
+      readonly kind: "logged_in";
+      readonly account?: LoginAccount;
+      readonly source: string;
+    }
+  | {
+      readonly kind: "logged_out";
+      readonly source: string;
+      readonly detail?: string;
+      readonly lastAccount?: LastAccount;
+    }
+  | {
+      readonly kind: "unknown";
+      readonly code?: "version_unsupported";
+      readonly installedVersion?: string;
+      readonly requiredVersion?: string;
+      readonly detail?: string;
+      readonly source?: string;
+      readonly configured?: readonly string[];
+    };
+
+export interface AuthStatusOptions {
+  readonly env?: SessionEnvOverlay;
+  readonly timeoutMs?: number;
+}
+
+export type AuthStatusReader = ((
+  installation: AvailableInstallation,
+  options?: AuthStatusOptions,
+) => Promise<AuthStatus>) & {
+  readonly localOnly?: true;
+};
+
+export type InstallUnsupportedReason =
+  | "platform"
+  | "requires_privileges"
+  | "requires_gui"
+  | "missing_tool"
+  | "location_unknown"
+  | "configuration"
+  | "bundled"
+  | "line_required"
+  | "unknown_line";
+
+export interface InstallStep {
+  readonly stage?: string;
+  readonly label?: string;
+  readonly reason?: string;
+  readonly command: readonly string[];
+  readonly display: string;
+}
+
+export interface InstallUnsupported {
+  readonly kind: "unsupported";
+  readonly reason: InstallUnsupportedReason;
+  readonly detail?: string;
+  readonly steps?: readonly InstallStep[];
+  readonly source?: string;
+}
+
+export interface InstallLine {
+  readonly line: string;
+  readonly description: string;
+}
+
+export type KnownInstallFailureReason =
+  | "download_failed"
+  | "non_script_response"
+  | "checksum_mismatch"
+  | "timed_out"
+  | "installer_failed"
+  | "not_found_after_install"
+  | "unusable_after_install";
+
+export type InstallFailureReason =
+  | KnownInstallFailureReason
+  | (string & Record<never, never>);
+
+export type InstallProgressUnit = "bytes" | "packages" | "percent";
+export type InstallProgressPhase =
+  | "started"
+  | "progress"
+  | "completed"
+  | "failed";
+
+export interface InstallProgress {
+  readonly stageIndex: number;
+  readonly totalStages: number;
+  readonly step: InstallStep;
+  readonly phase: InstallProgressPhase;
+  readonly completed?: number;
+  readonly total?: number;
+  readonly unit?: InstallProgressUnit;
+  readonly message?: string;
+}
+
+export type InstallPlan =
+  | {
+      readonly kind: "plan";
+      readonly steps: readonly InstallStep[];
+      readonly source: string;
+      readonly network: true;
+      readonly privileges: false;
+    }
+  | InstallUnsupported;
+
+export type InstallResult =
+  | {
+      readonly kind: "installed";
+      readonly installation: AvailableInstallation;
+      readonly line?: string;
+      readonly output: string;
+    }
+  | {
+      readonly kind: "already_installed";
+      readonly installation: AvailableInstallation;
+      readonly line?: string;
+    }
+  | {
+      readonly kind: "failed";
+      readonly reason?: InstallFailureReason;
+      readonly exitCode: number | null;
+      readonly output: string;
+      readonly probeCode?: UnsupportedInstallation["code"];
+    }
+  | InstallUnsupported;
+
+export interface InstallOptions {
+  readonly timeoutMs?: number;
+  readonly line?: string;
+  readonly onProgress?: (progress: InstallProgress) => unknown;
+}
+
+export type InstallPlanner = (options?: InstallOptions) => Promise<InstallPlan>;
+export type Installer = (options?: InstallOptions) => Promise<InstallResult>;
+
+export type UpdateCheckUnavailableReason =
+  | "unsupported_installation"
+  | "package_manager"
+  | "unmanaged_installation"
+  | "updates_disabled"
+  | "lookup_failed"
+  | "version_unreadable";
+
+export type UpdateCheck =
+  | {
+      readonly kind: "ok";
+      readonly installed: string;
+      readonly latest: string;
+      readonly updateAvailable: boolean;
+      readonly channel?: string;
+      readonly source: string;
+    }
+  | {
+      readonly kind: "unavailable";
+      readonly reason: UpdateCheckUnavailableReason;
+      readonly detail?: string;
+      readonly source?: string;
+      readonly installed?: string;
+      readonly latest?: string;
+    };
+
+export interface UpdateCheckOptions {
+  readonly timeoutMs?: number;
+}
+
+export type UpdateChecker = (
+  installation: AvailableInstallation | VersionUnsupportedInstallation,
+  options?: UpdateCheckOptions,
+) => Promise<UpdateCheck>;
+
+export type UpgradeResult =
+  | {
+      readonly kind: "upgraded";
+      readonly from: string;
+      readonly to: string;
+      readonly output: string;
+    }
+  | {
+      readonly kind: "current";
+      readonly version: string;
+      readonly check: UpdateCheck;
+    }
+  | {
+      readonly kind: "unchanged";
+      readonly version: string;
+      readonly output: string;
+    }
+  | {
+      readonly kind: "failed";
+      readonly exitCode: number | null;
+      readonly output: string;
+      readonly reason?: "timed_out" | "permission_denied" | "unknown";
+    }
+  | {
+      readonly kind: "unsupported";
+      readonly reason: "unsupported_installation" | "requires_terminal";
+      readonly detail?: string;
+    };
+
+export interface UpgradeOptions {
+  readonly timeoutMs?: number;
+}
+
+export type Upgrader = (
+  installation: AvailableInstallation | VersionUnsupportedInstallation,
+  options?: UpgradeOptions,
+) => Promise<UpgradeResult>;
+
+export type ProviderLoginMethod = "oauth" | "api_key";
+
+export interface ProviderAuthStatus {
+  readonly providerId: string;
+  readonly configured: boolean;
+  readonly method?: ProviderLoginMethod;
+  readonly label?: string;
+  readonly subscription?: boolean;
+}
+
+export interface ProviderAuthReadOptions {
+  readonly env?: SessionEnvOverlay;
+  readonly resolve: boolean;
+  readonly timeoutMs?: number;
+}
+
+export type ProviderAuthReader = (
+  installation: AvailableInstallation,
+  options: ProviderAuthReadOptions,
+) => Promise<readonly ProviderAuthStatus[]>;
+
 export interface RuntimeBrand {
   readonly name: string;
   readonly icon: string | null;
@@ -1557,20 +2085,33 @@ export interface LocalRuntime extends RuntimeInventories {
   readonly placement: PlacementRequest;
   withPlacement(placement: PlacementRequest): LocalRuntime;
   readonly id: string;
+  readonly minVersion?: string;
   readonly brand: RuntimeBrand;
+  readonly verifiedPlatforms?: readonly RuntimePlatform[];
+  readonly credentials?: RuntimeCredentials;
   readonly session: StartLocalSession;
   readonly refusedSessionOptions?: RefusedSessionOptions;
+  readonly resumedSessionOptions?: ResumedSessionOptions;
   readonly manualCompaction?: ManualCompaction;
+  readonly mcpToolsListChanged?: McpToolsListChanged;
   readonly sessionCapabilities?: (
     installation: AvailableInstallation,
   ) => SessionCapabilityDeclaration;
   readonly installation?: (
     options?: InstallationProbeOptions,
   ) => Promise<InstallationSnapshot>;
+  readonly installPlan?: InstallPlanner;
+  readonly install?: Installer;
+  readonly installLines?: readonly InstallLine[];
   readonly accountUsage?: AccountUsageReader;
-  readonly listModels?: (
-    installation: AvailableInstallation,
-  ) => Promise<ListModelsResult>;
+  readonly listModels?: ModelLister;
+  readonly dictation?: RuntimeDictation;
+  readonly checkUpdate?: UpdateChecker;
+  readonly upgrade?: Upgrader;
+  readonly login?: RuntimeLogin;
+  readonly logout?: RuntimeLogout;
+  readonly authStatus?: AuthStatusReader;
+  readonly providers?: ProviderAuthReader;
 }
 
 /** Narrow structural subset of a session needed by `runScheduledPrompt`. */
