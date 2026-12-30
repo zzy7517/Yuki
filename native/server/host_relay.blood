@@ -45,6 +45,7 @@ pub const HOST_RELAY_MAX_BACKOFF_MS: u64 = 300_000
 pub const HOST_RELAY_MAX_HTTP_HDR_BYTES: u64 = 16_384
 
 priv const HOST_RELAY_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_830
+priv const HOST_RELAY_TOKEN_WAKE: u64 = 9_223_372_036_854_775_831
 priv const HOST_RELAY_READ_CHUNK: u64 = 16_384
 priv const HOST_RELAY_MAX_EARLY_WIRE_FRAMES: u64 = 64
 priv const HOST_RELAY_B64URL_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -539,91 +540,115 @@ pub fn host_relay_verify_ed25519(pub_key_b64: str, sig_b64: str, msg: str) -> bo
 }
 
 // ============================================================================
-// Paired Devices SQLite Store (matching `apps/host/src/relay/devices.ts`)
+// Live Relay Bridge Snapshot (for in-process `host_boot.blood` integration)
 // ============================================================================
 
-/// Paired device record persisted in SQLite `paired_device`.
-pub struct HostRelayDeviceRecord {
-    pub id: str
-    pub name: str
-    pub pub_key_b64: str
-    pub created_at: i64
-    pub last_seen_at: Option<i64>
-    pub revoked_at: Option<i64>
+/// Live connection & paired-device snapshot of the native outbound Relay bridge.
+/// Shared with `host_boot.blood` via `Shared<Mutex<RelayLiveSnapshot>>`.
+pub struct RelayLiveSnapshot {
+    pub connected: bool
+    pub relay_url: str
+    pub relay_host_id: str
+    pub host_x25519_pub_b64: str
+    pub host_ed25519_pub_b64: str
+    pub relay_epoch: i64
+    pub generation: i64
+    pub reconnect_count: u64
+    pub active_legs: u64
+    pub active_devices: u64
+    pub connected_since_ms: i64
+    pub last_close_code: u16
+    pub updated_at_ms: i64
 }
 
-pub fn host_relay_devices_init(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
-    db.exec(
-        "CREATE TABLE IF NOT EXISTS paired_device (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            pub_key TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            last_seen_at INTEGER,
-            revoked_at INTEGER
-         );",
-    )?
+pub fn RelayLiveSnapshot.initial(relay_url: str) -> RelayLiveSnapshot {
+    RelayLiveSnapshot {
+        connected: false,
+        relay_url: relay_url.clone(),
+        relay_host_id: "",
+        host_x25519_pub_b64: "",
+        host_ed25519_pub_b64: "",
+        relay_epoch: 0,
+        generation: 0,
+        reconnect_count: 0u64,
+        active_legs: 0u64,
+        active_devices: 0u64,
+        connected_since_ms: 0,
+        last_close_code: 0u16,
+        updated_at_ms: 0,
+    }
 }
 
-pub fn host_relay_device_get(
-    db: SqliteDb,
-    device_id: str,
-) -> Option<HostRelayDeviceRecord> needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "SELECT id, name, pub_key, created_at, last_seen_at, revoked_at FROM paired_device WHERE id = ?1;",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, device_id)?
-    if stmt.step()? is .Row {
-        return .Some(HostRelayDeviceRecord {
-            id: stmt.column_text(0)?,
-            name: stmt.column_text(1)?,
-            pub_key_b64: stmt.column_text(2)?,
-            created_at: stmt.column_i64(3),
-            last_seen_at: stmt.column_i64_opt(4)?,
-            revoked_at: stmt.column_i64_opt(5)?,
+priv fn relay_count_active_devices(db: SqliteDb, now_ms: i64) -> u64 needs { SqliteFfi } {
+    let devs = match try device_store_list_all(db) {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    let count: u64 = 0u64
+    for i in 0..devs.len() {
+        let d = devs[i]
+        if d.revoked_at.is_none() {
+            let not_expired = match d.expires_at {
+                .Some(exp) => now_ms < exp,
+                .None => true,
+            }
+            if not_expired {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn relay_publish_snapshot(
+    snapshot_slot: view Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>>,
+    connected: bool,
+    relay_url: str,
+    identity: HostRelayIdentity,
+    relay_epoch: i64,
+    generation: i64,
+    reconnect_count: u64,
+    active_legs: u64,
+    active_devices: u64,
+    connected_since_ms: i64,
+    last_close_code: u16,
+    now_ms: i64,
+) {
+    if snapshot_slot is .Some(slot) {
+        slot.with_mutex({ mut s =>
+            s.connected = connected
+            s.relay_url = relay_url.clone()
+            s.relay_host_id = identity.relay_host_id.clone()
+            s.host_x25519_pub_b64 = identity.x25519_pub_b64.clone()
+            s.host_ed25519_pub_b64 = identity.ed25519_pub_b64.clone()
+            s.relay_epoch = relay_epoch
+            s.generation = generation
+            s.reconnect_count = reconnect_count
+            s.active_legs = active_legs
+            s.active_devices = active_devices
+            s.connected_since_ms = connected_since_ms
+            s.last_close_code = last_close_code
+            s.updated_at_ms = now_ms
         })
     }
-    .None
 }
 
-pub fn host_relay_device_register(
-    db: SqliteDb,
-    device_id: str,
-    device_name: str,
-    pub_key_b64: str,
-    now_ms: i64,
-) needs { SqliteFfi } fails { ServerError } {
-    if host_relay_device_get(db, device_id)? is .Some(existing) {
-        if existing.revoked_at.is_some() {
-            fail ServerError.InvalidArg { detail: "device_revoked" }
+priv fn relay_drain_wake_fd(fd: i32) needs { std.sys.Fs } {
+    let f = std.os.from_raw(fd)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    loop {
+        buf.clear()
+        let got = try {
+            let n = std.sys.Fs.read_some(f, mut buf)?
+            n > 0
+        } catch {
+            std.sys.IoError { .. } => false,
         }
-        fail ServerError.InvalidArg { detail: "device_already_paired" }
+        if !got {
+            break
+        }
     }
-    let stmt = db.prepare(
-        "INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
-         VALUES (?1, ?2, ?3, ?4, ?4, NULL);",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, device_id)?
-    stmt.bind_text(2, device_name)?
-    stmt.bind_text(3, pub_key_b64)?
-    stmt.bind_i64(4, now_ms)?
-    let _ = stmt.step()?
-}
-
-pub fn host_relay_device_touch(
-    db: SqliteDb,
-    device_id: str,
-    now_ms: i64,
-) needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "UPDATE paired_device SET last_seen_at = ?1 WHERE id = ?2 AND revoked_at IS NULL;",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_i64(1, now_ms)?
-    stmt.bind_text(2, device_id)?
-    let _ = stmt.step()?
+    let _ = std.os.into_raw(move f)
 }
 
 // ============================================================================
@@ -2339,10 +2364,17 @@ priv fn relay_fail_leg(
 }
 
 /// Runs the native Blood outbound Relay bridge event loop until `SIGTERM`/`SIGINT` or `stop_flag`.
-/// Ready for both standalone CLI (`yuki-server relay-bridge`) and in-process `host_boot.blood` use.
+/// Ready for both standalone CLI (`yuki-server relay-bridge`) and in-process `host_boot.blood` use:
+/// - Only calls `std.sys.Signals.open` when `stop_flag.is_none()` (standalone CLI mode), so an
+///   in-process worker thread never steals `SIGTERM`/`SIGINT` from `host_boot.blood`.
+/// - When `wake_fd` is provided, registers it in the loop's `Poller` so `host_boot.blood` can
+///   wake and join the thread in `< 1ms`.
+/// - Updates `snapshot_slot` (when provided) with live connection & paired-device metrics.
 pub fn host_relay_run_bridge(
     config: HostRelayBridgeConfig,
     move stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    wake_fd: Option<i32> = .None,
+    move snapshot_slot: Option<std.sync.Shared<std.sync.Mutex<RelayLiveSnapshot>>> = .None,
 ) -> u8 needs {
     SqliteFfi,
     std.sys.Fs,
@@ -2352,10 +2384,15 @@ pub fn host_relay_run_bridge(
     std.sys.Clock,
     std.sys.Signals,
     std.sys.Random,
+    std.sys.Stdio,
 } fails { ServerError } {
     defer {
         match move stop_flag {
             .Some(sf) => std.sync.Shared.release_atomic(move sf),
+            .None => (),
+        }
+        match move snapshot_slot {
+            .Some(slot) => std.sync.Shared.release_mutex(move slot),
             .None => (),
         }
     }
@@ -2366,10 +2403,12 @@ pub fn host_relay_run_bridge(
     let host_addr = host_relay_resolve_addr(host_parsed.host, host_parsed.port)?
 
     let identity = host_relay_load_or_create_identity(config.data_dir)?
-    let dev_db_path = std.path.join(config.data_dir, "relay-devices.sqlite")
-    let db = SqliteDb.open(dev_db_path, 5000)?
+    let start_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let yuki_db_path = std.path.join(config.data_dir, "yuki.sqlite")
+    let db = SqliteDb.open(yuki_db_path, 5000)?
     defer db.close_quiet()
-    host_relay_devices_init(db)?
+    device_store_ensure_tables(db)?
+    let _ = consolidate_legacy_device_dbs(db, config.data_dir, start_ms)?
 
     let poll = try {
         std.sys.Poll.open()?
@@ -2377,18 +2416,38 @@ pub fn host_relay_run_bridge(
         err => fail io_err("relay.poll_open", err),
     }
     defer {
+        if wake_fd is .Some(wfd) {
+            if wfd >= 0 {
+                std.sys.Poll.deregister(mut poll, wfd) ?? ()
+            }
+        }
         std.sys.Poll.close(mut poll) ?? ()
     }
 
-    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
-        let sigs: Vec<std.sys.Signal> = [.Term, .Int, .Hup]
-        let sw = std.sys.Signals.open(sigs)?
-        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
-            let _ = relay_watch_token(mut poll, sfd.raw_fd(), HOST_RELAY_TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+    // CRITICAL: Only install a process-wide SignalWatcher in standalone CLI mode (`stop_flag.is_none()`).
+    // In-process worker threads rely on `stop_flag` + `wake_fd` so `host_boot` owns SIGTERM/SIGINT!
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = if stop_flag.is_none() {
+        try {
+            let sigs: Vec<std.sys.Signal> = [.Term, .Int, .Hup]
+            let sw = std.sys.Signals.open(sigs)?
+            if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                let _ = relay_watch_token(mut poll, sfd.raw_fd(), HOST_RELAY_TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+            }
+            .Some(move sw)
+        } catch {
+            std.sys.IoError { .. } => .None,
         }
-        .Some(move sw)
-    } catch {
-        std.sys.IoError { .. } => .None,
+    } else {
+        .None
+    }
+
+    if wake_fd is .Some(wfd) {
+        if wfd >= 0 {
+            let wf = std.os.from_raw(wfd)
+            std.sys.Net.set_nonblocking(wf, true) ?? ()
+            let _ = std.os.into_raw(move wf)
+            let _ = relay_watch_token(mut poll, wfd, HOST_RELAY_TOKEN_WAKE, std.sys.Interest.of(.Readable))
+        }
     }
 
     let ctrl: Vec<RelayControlSock> = []
@@ -2413,6 +2472,21 @@ pub fn host_relay_run_bridge(
     let pending_installs: Map<str, PendingPairInstall> = Map.new()
     let pending_invite: Option<PendingInviteFile> = .None
     let pair_offer_written = false
+
+    relay_publish_snapshot(
+        snapshot_slot,
+        false,
+        relay_parsed.origin,
+        identity,
+        relay_epoch,
+        generation,
+        reconnect_count,
+        0u64,
+        relay_count_active_devices(db, start_ms),
+        0,
+        0u16,
+        start_ms,
+    )
 
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let stopping = false
@@ -2489,6 +2563,20 @@ pub fn host_relay_run_bridge(
 
         for i in 0..ready.len() {
             let ev = ready[i]
+            if ev.token.raw == HOST_RELAY_TOKEN_WAKE {
+                if wake_fd is .Some(wfd) {
+                    if wfd >= 0 {
+                        relay_drain_wake_fd(wfd)
+                    }
+                }
+                if stop_flag is .Some(sf) {
+                    if sf.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+                        stopping = true
+                        break
+                    }
+                }
+                continue
+            }
             if ev.token.raw == HOST_RELAY_TOKEN_SIGNAL {
                 if sig_watcher_opt is .Some(sw) {
                     loop {
@@ -2672,6 +2760,20 @@ pub fn host_relay_run_bridge(
                                                                 }
                                                                 ever_connected = true
                                                                 reconnect_attempts = 0u32
+                                                                relay_publish_snapshot(
+                                                                    snapshot_slot,
+                                                                    true,
+                                                                    relay_parsed.origin,
+                                                                    identity,
+                                                                    relay_epoch,
+                                                                    generation,
+                                                                    reconnect_count,
+                                                                    legs.len(),
+                                                                    relay_count_active_devices(db, tick_ms),
+                                                                    cs.connected_since_ms,
+                                                                    last_close_code,
+                                                                    tick_ms,
+                                                                )
                                                                 if config.ready_file is .Some(rf) {
                                                                     match try relay_write_ready_file(
                                                                         rf,
@@ -2823,18 +2925,35 @@ pub fn host_relay_run_bridge(
                                                                             relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "credential_install_failed")
                                                                         } else {
                                                                             leg.auth_in_flight = false
-                                                                            let reg_ok = (try host_relay_device_register(
+                                                                            let reg_ok = (try device_store_register_e2ee(
                                                                                 db,
-                                                                                pi.device_id,
-                                                                                pi.device_name,
-                                                                                pi.device_pub_key_b64,
+                                                                                DeviceRegisterE2eeInput {
+                                                                                    device_id: pi.device_id.clone(),
+                                                                                    device_name: pi.device_name.clone(),
+                                                                                    pub_key: pi.device_pub_key_b64.clone(),
+                                                                                    transport: "relay",
+                                                                                },
                                                                                 tick_ms,
-                                                                            )) is .Ok(())
+                                                                            )) is .Ok(_)
                                                                             if !reg_ok {
                                                                                 relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_id_exists")
                                                                             } else {
                                                                                 leg.authenticated = true
                                                                                 leg.device_id = .Some(pi.device_id.clone())
+                                                                                relay_publish_snapshot(
+                                                                                    snapshot_slot,
+                                                                                    cs.authed,
+                                                                                    relay_parsed.origin,
+                                                                                    identity,
+                                                                                    relay_epoch,
+                                                                                    generation,
+                                                                                    reconnect_count,
+                                                                                    legs.len() + 1u64,
+                                                                                    relay_count_active_devices(db, tick_ms),
+                                                                                    cs.connected_since_ms,
+                                                                                    last_close_code,
+                                                                                    tick_ms,
+                                                                                )
                                                                                 let auth_reply = host_relay_encode_authenticated_json(
                                                                                     identity,
                                                                                     leg.e2ee.transcript_hash_b64,
@@ -2872,6 +2991,46 @@ pub fn host_relay_run_bridge(
                                                                         } else {
                                                                             relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
                                                                         }
+                                                                    }
+                                                                }
+                                                            } else if mtype == "device-revoke" {
+                                                                if acp_json_opt_str(doc, "deviceId") is .Some(rev_dev_id) {
+                                                                    if !rev_dev_id.is_empty() {
+                                                                        match try device_store_revoke(db, rev_dev_id, tick_ms) {
+                                                                            .Ok(_) => (),
+                                                                            .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: revoke failed for $rev_dev_id: ${err.format()}"),
+                                                                        }
+                                                                        let lf_rev = legs.keys()
+                                                                        for ri in 0..lf_rev.len() {
+                                                                            let rfd = lf_rev[ri]
+                                                                            if legs.remove(rfd) is .Some(rleg) {
+                                                                                let is_rev_leg = match rleg.device_id {
+                                                                                    .Some(did) => did == rev_dev_id,
+                                                                                    .None => false,
+                                                                                }
+                                                                                if is_rev_leg {
+                                                                                    relay_fail_leg(mut rleg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                                                                    let _ = relay_flush_outbox(rleg.data_fd, mut rleg.data_outbox)
+                                                                                    relay_close_leg_fds(mut poll, move rleg, mut upstream_to_leg, mut pending_installs)
+                                                                                } else {
+                                                                                    legs.insert(rfd, move rleg)
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        relay_publish_snapshot(
+                                                                            snapshot_slot,
+                                                                            cs.authed,
+                                                                            relay_parsed.origin,
+                                                                            identity,
+                                                                            relay_epoch,
+                                                                            generation,
+                                                                            reconnect_count,
+                                                                            legs.len(),
+                                                                            relay_count_active_devices(db, tick_ms),
+                                                                            cs.connected_since_ms,
+                                                                            last_close_code,
+                                                                            tick_ms,
+                                                                        )
                                                                     }
                                                                 }
                                                             } else if mtype == "conn-open" {
@@ -2981,6 +3140,20 @@ pub fn host_relay_run_bridge(
                             tick_ms,
                             config.reconnect_base_ms,
                         )
+                        relay_publish_snapshot(
+                            snapshot_slot,
+                            false,
+                            relay_parsed.origin,
+                            identity,
+                            relay_epoch,
+                            generation,
+                            reconnect_count,
+                            0u64,
+                            relay_count_active_devices(db, tick_ms),
+                            0,
+                            last_close_code,
+                            tick_ms,
+                        )
                     }
                 }
                 continue
@@ -3081,10 +3254,7 @@ pub fn host_relay_run_bridge(
                                                                         continue
                                                                     }
                                                                     let .Some(dev_id) = leg.device_id else { continue }
-                                                                    let dev_active = match try host_relay_device_get(db, dev_id) {
-                                                                        .Ok(.Some(d)) => d.revoked_at.is_none(),
-                                                                        _ => false,
-                                                                    }
+                                                                    let dev_active = device_store_is_active(db, dev_id, tick_ms)
                                                                     if !dev_active {
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                                                         break
@@ -3149,7 +3319,7 @@ pub fn host_relay_run_bridge(
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_pair_nonce")
                                                                         break
                                                                     }
-                                                                    let already = match try host_relay_device_get(db, device_id) {
+                                                                    let already = match try device_store_get(db, device_id) {
                                                                         .Ok(.Some(_)) => true,
                                                                         _ => false,
                                                                     }
@@ -3225,7 +3395,7 @@ pub fn host_relay_run_bridge(
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "invalid_device_id")
                                                                         break
                                                                     }
-                                                                    let dev_opt: Option<HostRelayDeviceRecord> = match try host_relay_device_get(db, device_id) {
+                                                                    let dev_opt: Option<UnifiedPairedDevice> = match try device_store_get(db, device_id) {
                                                                         .Ok(d) => d,
                                                                         .Err(_) => .None,
                                                                     }
@@ -3233,7 +3403,11 @@ pub fn host_relay_run_bridge(
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                                                         break
                                                                     }
-                                                                    if dev.revoked_at.is_some() {
+                                                                    let dev_expired = match dev.expires_at {
+                                                                        .Some(exp) => tick_ms >= exp,
+                                                                        .None => false,
+                                                                    }
+                                                                    if dev.revoked_at.is_some() || dev_expired || device_store_is_bearer_only_pubkey(dev.pub_key) {
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                                                         break
                                                                     }
@@ -3243,11 +3417,11 @@ pub fn host_relay_run_bridge(
                                                                         mode: "device",
                                                                         pair_nonce: "",
                                                                     })
-                                                                    if !host_relay_verify_ed25519(dev.pub_key_b64, signature_b64, auth_msg) {
+                                                                    if !host_relay_verify_ed25519(dev.pub_key, signature_b64, auth_msg) {
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_device_signature")
                                                                         break
                                                                     }
-                                                                    match try host_relay_device_touch(db, dev.id, tick_ms) {
+                                                                    match try device_store_touch_last_seen(db, dev.id, tick_ms) {
                                                                         .Ok(()) => (),
                                                                         .Err(_) => (),
                                                                     }
@@ -3281,11 +3455,7 @@ pub fn host_relay_run_bridge(
                                                         } else if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT && leg.authenticated {
                                                             // Live revocation check on every Wire frame.
                                                             if leg.device_id is .Some(dev_id) {
-                                                                let active = match try host_relay_device_get(db, dev_id) {
-                                                                    .Ok(.Some(d)) => d.revoked_at.is_none(),
-                                                                    _ => false,
-                                                                }
-                                                                if !active {
+                                                                if !device_store_is_active(db, dev_id, tick_ms) {
                                                                     relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                                                     break
                                                                 }
@@ -3581,6 +3751,21 @@ pub fn host_relay_run_bridge(
             relay_close_leg_fds(mut poll, move leg, mut upstream_to_leg, mut pending_installs)
         }
     }
+    let stop_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    relay_publish_snapshot(
+        snapshot_slot,
+        false,
+        relay_parsed.origin,
+        identity,
+        relay_epoch,
+        generation,
+        reconnect_count,
+        0u64,
+        relay_count_active_devices(db, stop_ms),
+        0,
+        last_close_code,
+        stop_ms,
+    )
     match move sig_watcher_opt {
         .Some(sw) => std.sys.Signals.close(move sw) ?? (),
         .None => (),
@@ -3751,8 +3936,10 @@ pub fn host_relay_run_cli(
         handshake_timeout_ms,
         silent_timeout_ms_override,
     }
+    let snap_slot = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(cfg.relay_url.clone()))
+    defer std.sync.Shared.release_mutex(move snap_slot)
     try {
-        host_relay_run_bridge(cfg, move .None)?
+        host_relay_run_bridge(cfg, move .None, .None, move .Some(snap_slot.share()))?
     } catch {
         err => {
             std.sys.Stdio.eprintln("yuki-server relay-bridge: ${err.format()}")

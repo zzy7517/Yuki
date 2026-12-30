@@ -47,6 +47,7 @@ import {
 } from "@yuki/relay-contract";
 import { startRelayServer, type RelayServer } from "@yuki/relay/server";
 import { type ChildProcess, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -57,6 +58,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, request as httpRequest, type Server } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import { readOffer } from "../src/devbox/offer";
@@ -1540,6 +1542,621 @@ describe.skipIf(process.platform === "win32")(
       expect(await bridge.exited).toEqual({ code: 0, signal: null });
       host.proc.child.kill("SIGTERM");
       expect(await host.proc.exited).toEqual({ code: 0, signal: null });
+    });
+
+    test("6. Wave 11A F5: 4-DB legacy consolidation (revocation-wins, least-privilege scopes, pubkey quarantine, 0600 .migrated-v1.bak), live relay-bridge + devbox-serve, corrupt fail-closed, and db-check downgradeSafe: true", async () => {
+      const dataDir = makeTempDir("yuki-w11a-f5-data-");
+      const relayDir = makeTempDir("yuki-w11a-f5-relay-");
+      const hostAuthToken = "wave11a-f5-host-token";
+      const devboxAuthToken = "wave11a-f5-devbox-token";
+      const joinSecret = "wave11a-f5-join-secret";
+      const yukiDbPath = `${dataDir}/yuki.sqlite`;
+      const snapPath = `${dataDir}/pre-consolidation-snap.json`;
+
+      // 6a. Boot real Blood Host once to create a full 0084-migrated `yuki.sqlite`, then stop cleanly.
+      const initHost = await bootBloodHost({
+        dataDir,
+        authToken: hostAuthToken,
+      });
+      initHost.proc.child.kill("SIGTERM");
+      expect(await initHost.proc.exited).toEqual({ code: 0, signal: null });
+      rmSync(`${dataDir}/host-ready.json`, { force: true });
+      expect(existsSync(yukiDbPath)).toBe(true);
+
+      // Capture baseline 0084 schema snapshot via `yuki-server db-check`.
+      const snapProc = spawnServer([
+        "db-check",
+        "--db",
+        yukiDbPath,
+        "--migrations-dir",
+        migrationsDir,
+        "--write-snapshot",
+        snapPath,
+      ]);
+      expect(await snapProc.exited).toEqual({ code: 0, signal: null });
+      const baselineCheck = parseJsonRecord(snapProc.output().trim());
+      expect(baselineCheck.ok).toBe(true);
+      expect(baselineCheck.migrationsValid).toBe(true);
+      expect(existsSync(snapPath)).toBe(true);
+
+      // 6b. Generate real Ed25519 device keypairs & seed ALL 4 legacy DBs in `dataDir`!
+      const nodeActiveKey = await generateEd25519KeyPair();
+      const nodeActiveSer = await exportKeyPair(nodeActiveKey);
+      const dualActiveKey = await generateEd25519KeyPair();
+      const dualActiveSer = await exportKeyPair(dualActiveKey);
+      const revokedInYukiKey = await generateEd25519KeyPair();
+      const revokedInYukiSer = await exportKeyPair(revokedInYukiKey);
+      const revokedInRelayKey = await generateEd25519KeyPair();
+      const revokedInRelaySer = await exportKeyPair(revokedInRelayKey);
+      const conflictKeyA = await generateEd25519KeyPair();
+      const conflictKeyASer = await exportKeyPair(conflictKeyA);
+      const conflictKeyB = await generateEd25519KeyPair();
+      const conflictKeyBSer = await exportKeyPair(conflictKeyB);
+
+      const bearerTokenPlain = "yuki-legacy-scoped-bearer-token-w11a";
+      const bearerTokenHash = createHash("sha256")
+        .update(bearerTokenPlain)
+        .digest("hex");
+      const nowMs = Date.now();
+
+      // Seed DB 1: `yuki.sqlite` (Node-paired row with NO meta + revoked device + placeholder for scoped bearer).
+      {
+        const ydb = new DatabaseSync(yukiDbPath);
+        try {
+          ydb
+            .prepare(
+              `INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              "dev_node_active",
+              "Node Paired Phone",
+              nodeActiveSer.publicKeyB64,
+              1000,
+              1500,
+              null,
+            );
+          ydb
+            .prepare(
+              `INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              "dev_revoked_in_yuki",
+              "Revoked In Yuki",
+              revokedInYukiSer.publicKeyB64,
+              1000,
+              1200,
+              2000,
+            );
+          ydb
+            .prepare(
+              `INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+            )
+            .run("dev_scoped_bearer", "Scoped CLI", "", 1000, 1100, null);
+        } finally {
+          ydb.close();
+        }
+      }
+
+      // Seed DB 2: legacy `relay-devices.sqlite` (unrevoked copy of `dev_revoked_in_yuki` with
+      // newer `last_seen_at`, revoked `dev_revoked_in_relay`, active `dev_dual_active`, `dev_conflict` keyA).
+      const relayLegacyPath = `${dataDir}/relay-devices.sqlite`;
+      {
+        const rdb = new DatabaseSync(relayLegacyPath);
+        try {
+          rdb.exec(`
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE paired_device (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              pub_key TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              last_seen_at INTEGER,
+              revoked_at INTEGER
+            );
+          `);
+          const ins = rdb.prepare(
+            "INSERT INTO paired_device VALUES (?, ?, ?, ?, ?, ?)",
+          );
+          ins.run(
+            "dev_revoked_in_yuki",
+            "Revoked In Yuki",
+            revokedInYukiSer.publicKeyB64,
+            1000,
+            nowMs + 5000,
+            null,
+          );
+          ins.run(
+            "dev_revoked_in_relay",
+            "Revoked In Relay",
+            revokedInRelaySer.publicKeyB64,
+            1100,
+            1300,
+            2500,
+          );
+          ins.run(
+            "dev_dual_active",
+            "Dual Active",
+            dualActiveSer.publicKeyB64,
+            1500,
+            3000,
+            null,
+          );
+          ins.run(
+            "dev_conflict",
+            "Conflict Device",
+            conflictKeyASer.publicKeyB64,
+            1600,
+            2000,
+            null,
+          );
+        } finally {
+          rdb.close();
+        }
+      }
+
+      // Seed DB 3: legacy `devbox-devices.sqlite` (unrevoked copy of `dev_revoked_in_relay` with
+      // newer `last_seen_at`, matching `dev_dual_active`, conflicting `dev_conflict` keyB).
+      const devboxLegacyPath = `${dataDir}/devbox-devices.sqlite`;
+      {
+        const ddb = new DatabaseSync(devboxLegacyPath);
+        try {
+          ddb.exec(`
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE paired_device (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              pub_key TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              last_seen_at INTEGER,
+              revoked_at INTEGER
+            );
+          `);
+          const ins = ddb.prepare(
+            "INSERT INTO paired_device VALUES (?, ?, ?, ?, ?, ?)",
+          );
+          ins.run(
+            "dev_revoked_in_relay",
+            "Revoked In Relay",
+            revokedInRelaySer.publicKeyB64,
+            1200,
+            nowMs + 9000,
+            null,
+          );
+          ins.run(
+            "dev_dual_active",
+            "Dual Active",
+            dualActiveSer.publicKeyB64,
+            1200,
+            4000,
+            null,
+          );
+          ins.run(
+            "dev_conflict",
+            "Conflict Device",
+            conflictKeyBSer.publicKeyB64,
+            1650,
+            2100,
+            null,
+          );
+        } finally {
+          ddb.close();
+        }
+      }
+
+      // Seed DB 4: legacy `pairing.sqlite` (scoped bearer token + 1 active & 1 expired invite).
+      const pairingLegacyPath = `${dataDir}/pairing.sqlite`;
+      {
+        const pdb = new DatabaseSync(pairingLegacyPath);
+        try {
+          pdb.exec(`
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE pairing_invites (
+              invite_id TEXT PRIMARY KEY,
+              invite_hash TEXT NOT NULL UNIQUE,
+              label TEXT NOT NULL,
+              scopes TEXT NOT NULL,
+              max_uses INTEGER NOT NULL DEFAULT 1,
+              uses_left INTEGER NOT NULL DEFAULT 1,
+              expires_at INTEGER NOT NULL,
+              revoked_at INTEGER,
+              redeemed_at INTEGER,
+              redeemed_device_id TEXT,
+              created_at INTEGER NOT NULL
+            );
+            CREATE TABLE pairing_device_tokens (
+              device_id TEXT PRIMARY KEY,
+              token_hash TEXT NOT NULL UNIQUE,
+              scopes TEXT NOT NULL,
+              invite_id TEXT,
+              expires_at INTEGER,
+              revoked_at INTEGER,
+              last_used_at INTEGER,
+              created_at INTEGER NOT NULL
+            );
+          `);
+          pdb
+            .prepare(
+              "INSERT INTO pairing_device_tokens VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .run(
+              "dev_scoped_bearer",
+              bearerTokenHash,
+              JSON.stringify(["projects.list", "auth.status"]),
+              "inv_legacy_1",
+              nowMs + 3_600_000,
+              null,
+              5000,
+              950,
+            );
+          pdb
+            .prepare(
+              "INSERT INTO pairing_invites VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)",
+            )
+            .run(
+              "inv_legacy_active",
+              createHash("sha256").update("active-inv-secret").digest("hex"),
+              "Active Legacy",
+              JSON.stringify(["read"]),
+              1,
+              1,
+              nowMs + 600_000,
+              1000,
+            );
+          pdb
+            .prepare(
+              "INSERT INTO pairing_invites VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)",
+            )
+            .run(
+              "inv_legacy_expired",
+              createHash("sha256").update("expired-inv-secret").digest("hex"),
+              "Expired Legacy",
+              JSON.stringify(["read"]),
+              1,
+              1,
+              nowMs - 10_000,
+              1000,
+            );
+        } finally {
+          pdb.close();
+        }
+      }
+
+      // 6c. Also verify fail-closed on a corrupt legacy DB in a separate temp dir.
+      const corruptDir = makeTempDir("yuki-w11a-f5-corrupt-");
+      writeFileSync(
+        `${corruptDir}/pairing.sqlite`,
+        "CORRUPTED NON-SQLITE BYTES",
+      );
+      const corruptProc = spawnServer([
+        "devbox-serve",
+        "--data-dir",
+        corruptDir,
+        "--host-ws",
+        "ws://127.0.0.1:9999/ws",
+      ]);
+      const corruptExit = await corruptProc.exited;
+      expect(corruptExit.code).toBe(1);
+      expect(corruptProc.output()).toContain("failed integrity check");
+      expect(existsSync(`${corruptDir}/pairing.sqlite`)).toBe(true);
+      expect(existsSync(`${corruptDir}/pairing.sqlite.migrated-v1.bak`)).toBe(
+        false,
+      );
+
+      // 6d. Boot Blood Host + Devbox + Relay Bridge ALL sharing the SAME `dataDir` (`yuki.sqlite`)!
+      const host = await bootBloodHost({ dataDir, authToken: hostAuthToken });
+      const relay = await startRelayServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        dbPath: `${relayDir}/relay.sqlite`,
+        joinSecret,
+      });
+      relays.push(relay);
+
+      const socketPath = `${dataDir}/host.sock`;
+      const devboxReadyFile = `${dataDir}/devbox-ready.json`;
+      const devbox = spawnServer([
+        "devbox-serve",
+        "--data-dir",
+        dataDir,
+        "--socket-path",
+        socketPath,
+        "--host-ws",
+        `ws://127.0.0.1:${String(host.port)}/ws`,
+        "--host-auth-token",
+        hostAuthToken,
+        "--auth-token",
+        devboxAuthToken,
+        "--host-name",
+        "w11a-unified",
+        "--ready-file",
+        devboxReadyFile,
+      ]);
+
+      await vi.waitFor(
+        () => {
+          if (devbox.child.exitCode !== null) {
+            throw new Error(
+              `devbox-serve exited early (${String(devbox.child.exitCode)}): ${devbox.output()}`,
+            );
+          }
+          expect(existsSync(devboxReadyFile)).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+
+      // Verify all 3 legacy DB files were consolidated & archived to 0600 `.migrated-v1.bak`!
+      for (const legacyPath of [
+        pairingLegacyPath,
+        relayLegacyPath,
+        devboxLegacyPath,
+      ]) {
+        expect(existsSync(legacyPath)).toBe(false);
+        expect(existsSync(`${legacyPath}-wal`)).toBe(false);
+        expect(existsSync(`${legacyPath}-shm`)).toBe(false);
+        const bak = `${legacyPath}.migrated-v1.bak`;
+        expect(existsSync(bak)).toBe(true);
+        expect(statSync(bak).mode & 0o777).toBe(0o600);
+      }
+
+      // Loud pubkey conflict quarantine warning must have been emitted!
+      expect(devbox.output()).toContain("device_pubkey_conflict_quarantined");
+
+      // Also start `relay-bridge` sharing the exact same `dataDir` (idempotent rerun).
+      const relayReadyFile = `${dataDir}/relay-ready.json`;
+      const relayOfferFile = `${dataDir}/relay-offer.json`;
+      const bridge = spawnServer([
+        "relay-bridge",
+        "--relay",
+        relay.wsUrl,
+        "--relay-join-secret",
+        joinSecret,
+        "--data-dir",
+        dataDir,
+        "--host-ws",
+        `ws://127.0.0.1:${String(host.port)}/ws`,
+        "--host-auth-token",
+        hostAuthToken,
+        "--ready-file",
+        relayReadyFile,
+        "--pair-offer-file",
+        relayOfferFile,
+        "--reconnect-base-ms",
+        "50",
+      ]);
+
+      await vi.waitFor(
+        () => {
+          if (bridge.child.exitCode !== null) {
+            throw new Error(
+              `relay-bridge exited early (${String(bridge.child.exitCode)}): ${bridge.output()}`,
+            );
+          }
+          expect(relay.hosts()).toBe(1);
+          expect(existsSync(relayReadyFile)).toBe(true);
+          expect(existsSync(relayOfferFile)).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+
+      const devboxReady = parseJsonRecord(
+        readFileSync(devboxReadyFile, "utf8"),
+      );
+      const relayHostId = stringField(devboxReady, "relayHostId");
+      const hostX25519PubB64 = stringField(devboxReady, "hostX25519PubB64");
+      const hostEd25519PubB64 = stringField(devboxReady, "hostEd25519PubB64");
+
+      // 6e. Live E2EE verification against unified `yuki.sqlite`:
+      // - Node-paired active device (no meta row) works!
+      const cNode = await dialE2eeClient({
+        wsUrl: `ws+unix://${socketPath}:/connect/${relayHostId}`,
+        direct: true,
+        relayHostId,
+        hostX25519PubB64,
+        hostEd25519PubB64,
+        deviceId: "dev_node_active",
+        deviceKeyPair: nodeActiveKey,
+        mode: "device",
+      });
+      await cNode.sendWire({ op: "hello", protocolVersion: PROTOCOL_VERSION });
+      expect(await cNode.recvWire()).toMatchObject({ type: "hello" });
+      await cNode.close();
+
+      // - Merged `relay+devbox` active device works!
+      const cDual = await dialE2eeClient({
+        wsUrl: `ws+unix://${socketPath}:/connect/${relayHostId}`,
+        direct: true,
+        relayHostId,
+        hostX25519PubB64,
+        hostEd25519PubB64,
+        deviceId: "dev_dual_active",
+        deviceKeyPair: dualActiveKey,
+        mode: "device",
+      });
+      await cDual.sendWire({ op: "hello", protocolVersion: PROTOCOL_VERSION });
+      expect(await cDual.recvWire()).toMatchObject({ type: "hello" });
+      await cDual.close();
+
+      // - Revocation strictly wins: BOTH `dev_revoked_in_yuki` and `dev_revoked_in_relay` REJECTED!
+      await expect(
+        dialE2eeClient({
+          wsUrl: `ws+unix://${socketPath}:/connect/${relayHostId}`,
+          direct: true,
+          relayHostId,
+          hostX25519PubB64,
+          hostEd25519PubB64,
+          deviceId: "dev_revoked_in_yuki",
+          deviceKeyPair: revokedInYukiKey,
+          mode: "device",
+        }),
+      ).rejects.toThrow(/4401.*device_revoked/u);
+
+      await expect(
+        dialE2eeClient({
+          wsUrl: `ws+unix://${socketPath}:/connect/${relayHostId}`,
+          direct: true,
+          relayHostId,
+          hostX25519PubB64,
+          hostEd25519PubB64,
+          deviceId: "dev_revoked_in_relay",
+          deviceKeyPair: revokedInRelayKey,
+          mode: "device",
+        }),
+      ).rejects.toThrow(/4401.*device_revoked/u);
+
+      // - Conflicting Ed25519 pubkey across relay & devbox -> quarantined & REJECTED!
+      await expect(
+        dialE2eeClient({
+          wsUrl: `ws+unix://${socketPath}:/connect/${relayHostId}`,
+          direct: true,
+          relayHostId,
+          hostX25519PubB64,
+          hostEd25519PubB64,
+          deviceId: "dev_conflict",
+          deviceKeyPair: conflictKeyA,
+          mode: "device",
+        }),
+      ).rejects.toThrow(/4401.*device_revoked/u);
+
+      // - Migrated scoped bearer token authenticates on `/ws`!
+      const bearerWs = await PlainWireWsClient.connect(
+        `ws+unix://${socketPath}:/ws`,
+        bearerTokenPlain,
+      );
+      expect(await bearerWs.hello()).toMatchObject({ type: "hello" });
+      await bearerWs.close();
+
+      // - Pair a brand-new device via `relay-bridge`, then verify it immediately works on
+      //   `devbox-serve` (single DB!), then revoke it via devbox `POST /devices/revoke` and
+      //   verify BOTH `devbox-serve` AND `relay-bridge` reject it (`4401 device_revoked`)!
+      const relayOffer = parseJsonRecord(readFileSync(relayOfferFile, "utf8"));
+      const freshDevId = "dev_w11a_unified_pair";
+      const freshDevKey = await generateEd25519KeyPair();
+      const freshResume = randomTokenB64Url(32);
+
+      const cFreshRelay = await dialE2eeClient({
+        wsUrl: `${relay.wsUrl}/v1/connect/${relayHostId}`,
+        direct: false,
+        relayHostId,
+        hostX25519PubB64,
+        hostEd25519PubB64,
+        deviceId: freshDevId,
+        deviceKeyPair: freshDevKey,
+        mode: "pair",
+        credential: stringField(relayOffer, "inviteToken"),
+        pairNonce: stringField(relayOffer, "pairNonce"),
+        resumeToken: freshResume,
+      });
+      await cFreshRelay.sendWire({
+        op: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      expect(await cFreshRelay.recvWire()).toMatchObject({ type: "hello" });
+      await cFreshRelay.close();
+
+      // Same device paired on relay-bridge is immediately recognized by devbox-serve (zero split-brain)!
+      const cFreshDevbox = await dialE2eeClient({
+        wsUrl: `ws+unix://${socketPath}:/connect/${relayHostId}`,
+        direct: true,
+        relayHostId,
+        hostX25519PubB64,
+        hostEd25519PubB64,
+        deviceId: freshDevId,
+        deviceKeyPair: freshDevKey,
+        mode: "device",
+      });
+      await cFreshDevbox.sendWire({
+        op: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      expect(await cFreshDevbox.recvWire()).toMatchObject({ type: "hello" });
+      await cFreshDevbox.close();
+
+      // Revoke via devbox-serve -> BOTH devbox-serve AND relay-bridge reject immediately!
+      const revokeRes = await unixHttpPost(socketPath, "/devices/revoke", {
+        authorization: `Bearer ${devboxAuthToken}`,
+        "x-yuki-device-id": freshDevId,
+      });
+      expect(revokeRes.status).toBe(200);
+      expect(parseJsonRecord(revokeRes.body).revoked).toBe(true);
+
+      await expect(
+        dialE2eeClient({
+          wsUrl: `ws+unix://${socketPath}:/connect/${relayHostId}`,
+          direct: true,
+          relayHostId,
+          hostX25519PubB64,
+          hostEd25519PubB64,
+          deviceId: freshDevId,
+          deviceKeyPair: freshDevKey,
+          mode: "device",
+        }),
+      ).rejects.toThrow(/4401.*device_revoked/u);
+
+      await expect(
+        dialE2eeClient({
+          wsUrl: `${relay.wsUrl}/v1/connect/${relayHostId}`,
+          direct: false,
+          relayHostId,
+          hostX25519PubB64,
+          hostEd25519PubB64,
+          deviceId: freshDevId,
+          deviceKeyPair: freshDevKey,
+          mode: "device",
+          credential: freshResume,
+        }),
+      ).rejects.toThrow(/4401/u);
+
+      // 6f. Clean SIGTERM shutdown of all 3 processes.
+      bridge.child.kill("SIGTERM");
+      expect(await bridge.exited).toEqual({ code: 0, signal: null });
+      devbox.child.kill("SIGTERM");
+      expect(await devbox.exited).toEqual({ code: 0, signal: null });
+      host.proc.child.kill("SIGTERM");
+      expect(await host.proc.exited).toEqual({ code: 0, signal: null });
+
+      // 6g. Verify `yuki.sqlite` preserved least-privilege scopes & ZERO 0084 schema drift!
+      {
+        const ydb = new DatabaseSync(yukiDbPath, { readOnly: true });
+        try {
+          const metaRow = ydb
+            .prepare("SELECT value FROM setting WHERE key = ?")
+            .get("paired_device.meta.dev_scoped_bearer");
+          expect(isRecord(metaRow)).toBe(true);
+          if (isRecord(metaRow)) {
+            const meta = parseJsonRecord(stringField(metaRow, "value"));
+            expect(meta.scopes).toEqual(["projects.list", "auth.status"]);
+            expect(meta.transport).toBe("bearer");
+          }
+          const dualMetaRow = ydb
+            .prepare("SELECT value FROM setting WHERE key = ?")
+            .get("paired_device.meta.dev_dual_active");
+          expect(isRecord(dualMetaRow)).toBe(true);
+          if (isRecord(dualMetaRow)) {
+            const meta = parseJsonRecord(stringField(dualMetaRow, "value"));
+            expect(meta.transport).toBe("relay+devbox");
+          }
+        } finally {
+          ydb.close();
+        }
+      }
+
+      const finalCheckProc = spawnServer([
+        "db-check",
+        "--db",
+        yukiDbPath,
+        "--migrations-dir",
+        migrationsDir,
+        "--snapshot",
+        snapPath,
+      ]);
+      expect(await finalCheckProc.exited).toEqual({ code: 0, signal: null });
+      const finalCheck = parseJsonRecord(finalCheckProc.output().trim());
+      expect(finalCheck.ok).toBe(true);
+      expect(finalCheck.downgradeSafe).toBe(true);
+      expect(finalCheck.snapshotMatched).toBe(true);
     });
   },
 );

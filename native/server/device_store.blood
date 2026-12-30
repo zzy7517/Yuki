@@ -1,0 +1,1793 @@
+namespace yuki_server
+
+// ============================================================================
+// Unified Single-DB Paired Device Store (`yuki.sqlite`) & Legacy Consolidation
+// ============================================================================
+//
+// Eliminates the 4-database split-brain (`yuki.sqlite:paired_device`,
+// `pairing.sqlite`, `relay-devices.sqlite`, `devbox-devices.sqlite`) by storing
+// ALL paired devices (Relay E2EE, Devbox E2EE, Scoped Bearer Token) and active
+// pairing invites in the SINGLE `yuki.sqlite` database with ZERO `0084` schema
+// drift (`downgradeSafe: true` for bidirectional Node Host rollback):
+// - Core rows live in existing `0053` table `paired_device`.
+//   - E2EE devices store their Base64/Base64URL Ed25519 public key in `pub_key`.
+//   - Bearer-only devices store `"bearer-sha256:<hex>"` in `pub_key` (satisfies
+//     `NOT NULL` while making Ed25519 E2EE impersonation impossible).
+// - Extended auth metadata lives in existing `0001` table `setting` under
+//   key `'paired_device.meta.<device_id>'`. When absent (e.g. a device paired
+//   by an older Node Host), defaults cleanly to `scopes = ["*"]`,
+//   `transport = "relay"`, `tokenHash = null`, `expiresAt = null`.
+// - Active short-lived pairing invites live in `setting` under
+//   `'pairing.invite.<invite_id>'`.
+
+pub const DEVICE_STORE_META_PREFIX: str = "paired_device.meta."
+pub const DEVICE_STORE_INVITE_PREFIX: str = "pairing.invite."
+pub const DEVICE_STORE_BEARER_PUBKEY_PREFIX: str = "bearer-sha256:"
+
+/// Extended device metadata persisted as JSON in `setting('paired_device.meta.<id>')`.
+pub struct PairedDeviceMeta {
+    pub scopes: Vec<str>
+    pub transport: str
+    pub token_hash: Option<str>
+    pub expires_at: Option<i64>
+    pub invite_id: Option<str>
+}
+
+/// Unified paired device record combining `paired_device` and `setting('paired_device.meta.<id>')`.
+pub struct UnifiedPairedDevice {
+    pub id: str
+    pub name: str
+    pub pub_key: str
+    pub created_at: i64
+    pub last_seen_at: Option<i64>
+    pub revoked_at: Option<i64>
+    pub scopes: Vec<str>
+    pub transport: str
+    pub token_hash: Option<str>
+    pub expires_at: Option<i64>
+    pub invite_id: Option<str>
+}
+
+/// Short-lived pairing invite persisted as JSON in `setting('pairing.invite.<id>')`.
+pub struct UnifiedPairingInvite {
+    pub invite_id: str
+    pub invite_hash: str
+    pub label: str
+    pub scopes: Vec<str>
+    pub max_uses: i64
+    pub uses_left: i64
+    pub expires_at: i64
+    pub revoked_at: Option<i64>
+    pub redeemed_at: Option<i64>
+    pub redeemed_device_id: Option<str>
+    pub created_at: i64
+}
+
+/// Summary returned by `consolidate_legacy_device_dbs`.
+pub struct LegacyConsolidationReport {
+    pub migrated_files: Vec<str>
+    pub merged_devices: u64
+    pub migrated_invites: u64
+    pub quarantined_conflicts: u64
+}
+
+// ============================================================================
+// Internal String, Scope, and JSON Helpers
+// ============================================================================
+
+priv fn ds_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ds_sub(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let cap = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(cap - start)
+    for i in start..cap {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn ds_meta_key(device_id: str) -> str {
+    "${DEVICE_STORE_META_PREFIX}$device_id"
+}
+
+priv fn ds_invite_key(invite_id: str) -> str {
+    "${DEVICE_STORE_INVITE_PREFIX}$invite_id"
+}
+
+/// Returns `true` when `pub_key` carries the synthetic bearer-only prefix (`"bearer-sha256:"`).
+pub fn device_store_is_bearer_only_pubkey(pub_key: str) -> bool {
+    ds_starts_with(pub_key, DEVICE_STORE_BEARER_PUBKEY_PREFIX)
+}
+
+/// Returns `true` when `pub_key` is a non-empty real Ed25519 key (not empty and not bearer-only).
+pub fn device_store_is_ed25519_pubkey(pub_key: str) -> bool {
+    !pub_key.is_empty() && !device_store_is_bearer_only_pubkey(pub_key)
+}
+
+priv fn ds_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '_'
+            || c == ':'
+            || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ds_valid_scope_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '*'
+            || c == ':'
+            || c == '.'
+            || c == '-'
+            || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ds_valid_transport(t: str) -> bool {
+    t == "relay" || t == "devbox" || t == "bearer" || t == "relay+devbox"
+}
+
+priv fn ds_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn ds_str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ds_is_wildcard_scopes(scopes: Vec<str>) -> bool {
+    scopes.len() == 1 && scopes[0] == "*"
+}
+
+priv fn ds_dedup_scopes(scopes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..scopes.len() {
+        let sc = scopes[i]
+        if !ds_str_vec_contains(out, sc) {
+            out.push(sc.clone())
+        }
+    }
+    out
+}
+
+/// Least-privilege scope intersection (Rule 2):
+/// - Wildcard `["*"]` intersected with a scoped list yields the scoped list (never escalates!).
+/// - Two non-wildcard lists yield their strict intersection (may be empty if disjoint).
+/// - Two wildcard lists yield `["*"]`.
+priv fn ds_intersect_scopes(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let a_wild = ds_is_wildcard_scopes(a)
+    let b_wild = ds_is_wildcard_scopes(b)
+    if a_wild && b_wild {
+        return ["*"]
+    }
+    if a_wild {
+        return ds_dedup_scopes(b)
+    }
+    if b_wild {
+        return ds_dedup_scopes(a)
+    }
+    let out: Vec<str> = []
+    for i in 0..a.len() {
+        let sc = a[i]
+        if ds_str_vec_contains(b, sc) && !ds_str_vec_contains(out, sc) {
+            out.push(sc.clone())
+        }
+    }
+    out
+}
+
+priv fn ds_min_i64_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x <= y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn ds_max_i64_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x >= y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn ds_parse_scopes_cursor(arr_cur: std.json.Cursor) -> Vec<str> fails { ServerError } {
+    if !(acp_json_kind_or_null(arr_cur) is .Array) {
+        fail ServerError.InvalidArg { detail: "scopes must be a JSON array of strings" }
+    }
+    let out: Vec<str> = []
+    let it = arr_cur
+    loop {
+        match acp_json_next_elem(mut it) {
+            .None => break,
+            .Some(elem) => {
+                let .Some(sc) = acp_json_as_str_opt(elem) else {
+                    fail ServerError.InvalidArg { detail: "scopes array contains non-string element" }
+                }
+                if !ds_valid_scope_token(sc) {
+                    fail ServerError.InvalidArg { detail: "invalid scope token '$sc'" }
+                }
+                if !ds_str_vec_contains(out, sc) {
+                    out.push(sc)
+                }
+                continue
+            },
+        }
+    }
+    out
+}
+
+priv fn ds_parse_scopes_json_str(raw: str) -> Vec<str> fails { ServerError } {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_str(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "malformed scopes JSON at byte ${err.at}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.InvalidArg { detail: "empty scopes JSON" }
+    }
+    ds_parse_scopes_cursor(doc)?
+}
+
+priv fn ds_encode_meta_json(meta: PairedDeviceMeta) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("scopes")
+    w.begin_array()
+    for i in 0..meta.scopes.len() {
+        w.str(meta.scopes[i])
+    }
+    w.end_array()
+    w.field_str("transport", meta.transport)
+    match meta.token_hash {
+        .Some(th) => w.field_str("tokenHash", th),
+        .None => w.field_null("tokenHash"),
+    }
+    match meta.expires_at {
+        .Some(exp) => w.field_i64("expiresAt", exp),
+        .None => w.field_null("expiresAt"),
+    }
+    match meta.invite_id {
+        .Some(iid) => w.field_str("inviteId", iid),
+        .None => w.field_null("inviteId"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn ds_decode_meta_json(raw: str) -> PairedDeviceMeta fails { ServerError } {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_str(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "corrupt paired_device meta JSON at byte ${err.at}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.InvalidArg { detail: "empty paired_device meta JSON" }
+    }
+    if !(acp_json_kind_or_null(doc) is .Object) {
+        fail ServerError.InvalidArg { detail: "paired_device meta JSON must be an object" }
+    }
+    let .Some(scopes_cur) = acp_json_opt_field(doc, "scopes") else {
+        fail ServerError.InvalidArg { detail: "paired_device meta missing scopes" }
+    }
+    let scopes = ds_parse_scopes_cursor(scopes_cur)?
+    let .Some(transport) = acp_json_opt_str(doc, "transport") else {
+        fail ServerError.InvalidArg { detail: "paired_device meta missing transport" }
+    }
+    if !ds_valid_transport(transport) {
+        fail ServerError.InvalidArg { detail: "paired_device meta invalid transport '$transport'" }
+    }
+    let token_hash: Option<str> = match acp_json_opt_field(doc, "tokenHash") {
+        .None => .None,
+        .Some(c) => match acp_json_kind_or_null(c) {
+            .Null => .None,
+            .Str => match acp_json_as_str_opt(c) {
+                .Some(s) if !s.is_empty() => .Some(s),
+                _ => fail ServerError.InvalidArg { detail: "paired_device meta invalid tokenHash" },
+            },
+            _ => fail ServerError.InvalidArg { detail: "paired_device meta tokenHash must be string or null" },
+        },
+    }
+    let expires_at: Option<i64> = match acp_json_opt_field(doc, "expiresAt") {
+        .None => .None,
+        .Some(c) => match acp_json_kind_or_null(c) {
+            .Null => .None,
+            .Number => match acp_json_opt_i64(doc, "expiresAt") {
+                .Some(v) => .Some(v),
+                .None => fail ServerError.InvalidArg { detail: "paired_device meta invalid expiresAt" },
+            },
+            _ => fail ServerError.InvalidArg { detail: "paired_device meta expiresAt must be integer or null" },
+        },
+    }
+    let invite_id: Option<str> = match acp_json_opt_field(doc, "inviteId") {
+        .None => .None,
+        .Some(c) => match acp_json_kind_or_null(c) {
+            .Null => .None,
+            .Str => match acp_json_as_str_opt(c) {
+                .Some(s) if !s.is_empty() => .Some(s),
+                _ => fail ServerError.InvalidArg { detail: "paired_device meta invalid inviteId" },
+            },
+            _ => fail ServerError.InvalidArg { detail: "paired_device meta inviteId must be string or null" },
+        },
+    }
+    PairedDeviceMeta {
+        scopes,
+        transport,
+        token_hash,
+        expires_at,
+        invite_id,
+    }
+}
+
+priv fn ds_default_meta(pub_key: str) -> PairedDeviceMeta {
+    if device_store_is_bearer_only_pubkey(pub_key) {
+        let rest = ds_sub(pub_key, DEVICE_STORE_BEARER_PUBKEY_PREFIX.len(), pub_key.len())
+        return PairedDeviceMeta {
+            scopes: ["*"],
+            transport: "bearer",
+            token_hash: if rest.is_empty() { .None } else { .Some(rest) },
+            expires_at: .None,
+            invite_id: .None,
+        }
+    }
+    PairedDeviceMeta {
+        scopes: ["*"],
+        transport: "relay",
+        token_hash: .None,
+        expires_at: .None,
+        invite_id: .None,
+    }
+}
+
+priv fn ds_encode_invite_json(inv: UnifiedPairingInvite) -> str {
+    let w = std.json.Writer.with_capacity(320)
+    w.begin_object()
+    w.field_str("inviteId", inv.invite_id)
+    w.field_str("inviteHash", inv.invite_hash)
+    w.field_str("label", inv.label)
+    w.key("scopes")
+    w.begin_array()
+    for i in 0..inv.scopes.len() {
+        w.str(inv.scopes[i])
+    }
+    w.end_array()
+    w.field_i64("maxUses", inv.max_uses)
+    w.field_i64("usesLeft", inv.uses_left)
+    w.field_i64("expiresAt", inv.expires_at)
+    match inv.revoked_at {
+        .Some(v) => w.field_i64("revokedAt", v),
+        .None => w.field_null("revokedAt"),
+    }
+    match inv.redeemed_at {
+        .Some(v) => w.field_i64("redeemedAt", v),
+        .None => w.field_null("redeemedAt"),
+    }
+    match inv.redeemed_device_id {
+        .Some(v) => w.field_str("redeemedDeviceId", v),
+        .None => w.field_null("redeemedDeviceId"),
+    }
+    w.field_i64("createdAt", inv.created_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn ds_decode_invite_json(raw: str) -> UnifiedPairingInvite fails { ServerError } {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_str(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        err => fail ServerError.InvalidArg { detail: "corrupt pairing invite JSON at byte ${err.at}" },
+    }
+    let .Some(doc) = doc_opt else {
+        fail ServerError.InvalidArg { detail: "empty pairing invite JSON" }
+    }
+    if !(acp_json_kind_or_null(doc) is .Object) {
+        fail ServerError.InvalidArg { detail: "pairing invite JSON must be an object" }
+    }
+    let .Some(invite_id) = acp_json_opt_str(doc, "inviteId") else {
+        fail ServerError.InvalidArg { detail: "pairing invite missing inviteId" }
+    }
+    let .Some(invite_hash) = acp_json_opt_str(doc, "inviteHash") else {
+        fail ServerError.InvalidArg { detail: "pairing invite missing inviteHash" }
+    }
+    let label = acp_json_opt_str(doc, "label") ?? ""
+    let .Some(scopes_cur) = acp_json_opt_field(doc, "scopes") else {
+        fail ServerError.InvalidArg { detail: "pairing invite missing scopes" }
+    }
+    let scopes = ds_parse_scopes_cursor(scopes_cur)?
+    let .Some(max_uses) = acp_json_opt_i64(doc, "maxUses") else {
+        fail ServerError.InvalidArg { detail: "pairing invite missing maxUses" }
+    }
+    let .Some(uses_left) = acp_json_opt_i64(doc, "usesLeft") else {
+        fail ServerError.InvalidArg { detail: "pairing invite missing usesLeft" }
+    }
+    let .Some(expires_at) = acp_json_opt_i64(doc, "expiresAt") else {
+        fail ServerError.InvalidArg { detail: "pairing invite missing expiresAt" }
+    }
+    let .Some(created_at) = acp_json_opt_i64(doc, "createdAt") else {
+        fail ServerError.InvalidArg { detail: "pairing invite missing createdAt" }
+    }
+    let revoked_at = acp_json_opt_i64(doc, "revokedAt")
+    let redeemed_at = acp_json_opt_i64(doc, "redeemedAt")
+    let redeemed_device_id = acp_json_opt_str(doc, "redeemedDeviceId")
+    UnifiedPairingInvite {
+        invite_id,
+        invite_hash,
+        label,
+        scopes,
+        max_uses,
+        uses_left,
+        expires_at,
+        revoked_at,
+        redeemed_at,
+        redeemed_device_id,
+        created_at,
+    }
+}
+
+priv fn ds_table_exists(db: SqliteDb, table_name: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, table_name)?
+    stmt.step()? is .Row
+}
+
+priv fn ds_upsert_setting_raw(
+    db: SqliteDb,
+    key: str,
+    value: str,
+    updated_at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO setting (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, key)?
+    stmt.bind_text(2, value)?
+    stmt.bind_i64(3, updated_at)?
+    let _ = stmt.step()?
+}
+
+priv fn ds_row_to_unified(
+    id: str,
+    name: str,
+    pub_key: str,
+    created_at: i64,
+    last_seen_at: Option<i64>,
+    revoked_at: Option<i64>,
+    meta_raw: Option<str>,
+) -> UnifiedPairedDevice fails { ServerError } {
+    let meta = match meta_raw {
+        .Some(raw) => ds_decode_meta_json(raw)?,
+        .None => ds_default_meta(pub_key),
+    }
+    UnifiedPairedDevice {
+        id: id.clone(),
+        name: name.clone(),
+        pub_key: pub_key.clone(),
+        created_at,
+        last_seen_at,
+        revoked_at,
+        scopes: meta.scopes,
+        transport: meta.transport,
+        token_hash: meta.token_hash,
+        expires_at: meta.expires_at,
+        invite_id: meta.invite_id,
+    }
+}
+
+// ============================================================================
+// Public Unified Device Store API (Zero `0084` DDL Drift)
+// ============================================================================
+
+/// Ensures `paired_device` and `setting` tables exist when running standalone on an
+/// uninitialized database. Performs ZERO DDL when both tables already exist on a
+/// `0084`-migrated `yuki.sqlite` (preserving exact `sqlite_schema` digest).
+pub fn device_store_ensure_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    if !ds_table_exists(db, "paired_device")? {
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS paired_device (
+               id TEXT PRIMARY KEY,
+               name TEXT NOT NULL,
+               pub_key TEXT NOT NULL,
+               created_at INTEGER NOT NULL,
+               last_seen_at INTEGER,
+               revoked_at INTEGER
+             );",
+        )?
+    }
+    if !ds_table_exists(db, "setting")? {
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS setting (
+               key TEXT PRIMARY KEY,
+               value TEXT NOT NULL,
+               updated_at INTEGER NOT NULL
+             );",
+        )?
+    }
+}
+
+/// Loads a single paired device and its metadata from `yuki.sqlite`.
+/// When `setting('paired_device.meta.<id>')` is missing (Node-paired row), returns
+/// clean defaults (`scopes = ["*"]`, `transport = "relay"`).
+pub fn device_store_get(
+    db: SqliteDb,
+    device_id: str,
+) -> Option<UnifiedPairedDevice> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT d.id, d.name, d.pub_key, d.created_at, d.last_seen_at, d.revoked_at, s.value
+         FROM paired_device d
+         LEFT JOIN setting s ON s.key = 'paired_device.meta.' || d.id
+         WHERE d.id = ?1
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, device_id)?
+    if stmt.step()? is .Row {
+        let dev = ds_row_to_unified(
+            stmt.column_text(0)?,
+            stmt.column_text(1)?,
+            stmt.column_text(2)?,
+            stmt.column_i64(3),
+            stmt.column_i64_opt(4)?,
+            stmt.column_i64_opt(5)?,
+            stmt.column_text_opt(6)?,
+        )?
+        return .Some(dev)
+    }
+    .None
+}
+
+/// Lists all paired devices in `yuki.sqlite` ordered by `created_at DESC, id ASC`.
+pub fn device_store_list_all(
+    db: SqliteDb,
+) -> Vec<UnifiedPairedDevice> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<UnifiedPairedDevice> = []
+    let stmt = db.prepare(
+        "SELECT d.id, d.name, d.pub_key, d.created_at, d.last_seen_at, d.revoked_at, s.value
+         FROM paired_device d
+         LEFT JOIN setting s ON s.key = 'paired_device.meta.' || d.id
+         ORDER BY d.created_at DESC, d.id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    loop {
+        match stmt.step()? {
+            .Done => break,
+            .Row => {
+                let dev = ds_row_to_unified(
+                    stmt.column_text(0)?,
+                    stmt.column_text(1)?,
+                    stmt.column_text(2)?,
+                    stmt.column_i64(3),
+                    stmt.column_i64_opt(4)?,
+                    stmt.column_i64_opt(5)?,
+                    stmt.column_text_opt(6)?,
+                )?
+                out.push(dev)
+                continue
+            },
+        }
+    }
+    out
+}
+
+/// Input struct for registering an E2EE paired device (`transport = "relay" | "devbox" | "relay+devbox"`).
+pub struct DeviceRegisterE2eeInput {
+    pub device_id: str
+    pub device_name: str
+    pub pub_key: str
+    pub transport: str
+}
+
+/// Input struct for redeeming a short-lived pairing invite into a scoped bearer device.
+pub struct DeviceRedeemInviteInput {
+    pub candidate_invite_hash: str
+    pub device_id: str
+    pub device_name: str
+    pub token_hash: str
+    pub token_expires_at: Option<i64>
+}
+
+/// Registers a new E2EE paired device (`transport = "relay" | "devbox" | "relay+devbox"`)
+/// atomically in `yuki.sqlite`. Rejects duplicate or previously revoked `device_id`.
+pub fn device_store_register_e2ee(
+    db: SqliteDb,
+    input: DeviceRegisterE2eeInput,
+    now_ms: i64,
+) -> UnifiedPairedDevice needs { SqliteFfi } fails { ServerError } {
+    let device_id = input.device_id
+    let device_name = input.device_name
+    let pub_key = input.pub_key
+    let transport = input.transport
+    if !ds_valid_id(device_id) {
+        fail ServerError.InvalidArg { detail: "invalid_device_id" }
+    }
+    if !device_store_is_ed25519_pubkey(pub_key) {
+        fail ServerError.InvalidArg { detail: "invalid_ed25519_pub_key" }
+    }
+    if transport != "relay" && transport != "devbox" && transport != "relay+devbox" {
+        fail ServerError.InvalidArg { detail: "invalid_e2ee_transport" }
+    }
+    let clean_name = device_name.trim()
+    let final_name = if clean_name.is_empty() { "Paired device" } else { clean_name }
+    db.with_transaction({ =>
+        if device_store_get(db, device_id)? is .Some(existing) {
+            if existing.revoked_at.is_some() {
+                fail ServerError.InvalidArg { detail: "device_revoked" }
+            }
+            fail ServerError.InvalidArg { detail: "device_already_paired" }
+        }
+        let ins = db.prepare(
+            "INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?4, NULL);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, device_id)?
+        ins.bind_text(2, final_name)?
+        ins.bind_text(3, pub_key)?
+        ins.bind_i64(4, now_ms)?
+        let _ = ins.step()?
+
+        let meta = PairedDeviceMeta {
+            scopes: ["*"],
+            transport: transport.clone(),
+            token_hash: .None,
+            expires_at: .None,
+            invite_id: .None,
+        }
+        let meta_json = ds_encode_meta_json(meta)
+        ds_upsert_setting_raw(db, ds_meta_key(device_id), meta_json, now_ms)?
+
+        UnifiedPairedDevice {
+            id: device_id.clone(),
+            name: final_name.clone(),
+            pub_key: pub_key.clone(),
+            created_at: now_ms,
+            last_seen_at: .Some(now_ms),
+            revoked_at: .None,
+            scopes: ["*"],
+            transport: transport.clone(),
+            token_hash: .None,
+            expires_at: .None,
+            invite_id: .None,
+        }
+    })?
+}
+
+/// Atomically revokes `device_id` in `yuki.sqlite` using `COALESCE(revoked_at, ?1)` so
+/// the earliest revocation timestamp is preserved. Returns `true` if the device existed.
+pub fn device_store_revoke(
+    db: SqliteDb,
+    device_id: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if device_id.is_empty() {
+        return false
+    }
+    db.with_transaction({ =>
+        let chk = db.prepare("SELECT 1 FROM paired_device WHERE id = ?1 LIMIT 1;")?
+        defer chk.finalize_quiet()
+        chk.bind_text(1, device_id)?
+        if !(chk.step()? is .Row) {
+            return false
+        }
+        let upd = db.prepare(
+            "UPDATE paired_device SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, now_ms)?
+        upd.bind_text(2, device_id)?
+        let _ = upd.step()?
+        true
+    })?
+}
+
+/// Returns `true` iff `device_id` exists in `yuki.sqlite`, is not revoked, is not expired,
+/// and has valid metadata (fails closed on missing row or corrupt metadata).
+pub fn device_store_is_active(
+    db: SqliteDb,
+    device_id: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } {
+    let dev_opt: Option<UnifiedPairedDevice> = match try device_store_get(db, device_id) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    let .Some(dev) = dev_opt else { return false }
+    if dev.revoked_at.is_some() {
+        return false
+    }
+    if dev.expires_at is .Some(exp) {
+        if now_ms >= exp {
+            return false
+        }
+    }
+    true
+}
+
+/// Monotonically advances `last_seen_at` for an active (unrevoked) paired device.
+pub fn device_store_touch_last_seen(
+    db: SqliteDb,
+    device_id: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE paired_device
+         SET last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < ?1 THEN ?1 ELSE last_seen_at END
+         WHERE id = ?2 AND revoked_at IS NULL;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, now_ms)?
+    stmt.bind_text(2, device_id)?
+    let _ = stmt.step()?
+}
+
+/// Constant-time lookup of an active device by its SHA-256 hex bearer token hash across
+/// ALL rows in `yuki.sqlite` (never short-circuiting).
+pub fn device_store_lookup_by_bearer_hash(
+    db: SqliteDb,
+    candidate_token_hash: str,
+    now_ms: i64,
+) -> Option<UnifiedPairedDevice> needs { SqliteFfi } {
+    if candidate_token_hash.is_empty() {
+        return .None
+    }
+    let stmt = match try db.prepare(
+        "SELECT d.id, d.name, d.pub_key, d.created_at, d.last_seen_at, d.revoked_at, s.value
+         FROM paired_device d
+         LEFT JOIN setting s ON s.key = 'paired_device.meta.' || d.id;",
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    defer stmt.finalize_quiet()
+
+    let matched: Option<UnifiedPairedDevice> = .None
+    loop {
+        match try stmt.step() {
+            .Ok(.Row) => {
+                let id = match try stmt.column_text(0) { .Ok(v) => v, .Err(_) => continue }
+                let name = match try stmt.column_text(1) { .Ok(v) => v, .Err(_) => continue }
+                let pub_key = match try stmt.column_text(2) { .Ok(v) => v, .Err(_) => continue }
+                let created_at = stmt.column_i64(3)
+                let last_seen_at = match try stmt.column_i64_opt(4) { .Ok(v) => v, .Err(_) => continue }
+                let revoked_at = match try stmt.column_i64_opt(5) { .Ok(v) => v, .Err(_) => continue }
+                let meta_raw = match try stmt.column_text_opt(6) { .Ok(v) => v, .Err(_) => continue }
+                let dev = match try ds_row_to_unified(id, name, pub_key, created_at, last_seen_at, revoked_at, meta_raw) {
+                    .Ok(d) => d,
+                    .Err(_) => continue,
+                }
+                if dev.token_hash is .Some(th) {
+                    if host_token_matches(candidate_token_hash, th) {
+                        let not_revoked = dev.revoked_at.is_none()
+                        let not_expired = match dev.expires_at {
+                            .Some(exp) => now_ms < exp,
+                            .None => true,
+                        }
+                        if not_revoked && not_expired {
+                            matched = .Some(dev)
+                        }
+                    }
+                }
+                continue
+            },
+            _ => break,
+        }
+    }
+    matched
+}
+
+/// Persists a new short-lived pairing invite in `yuki.sqlite:setting('pairing.invite.<id>')`.
+pub fn device_store_create_invite(
+    db: SqliteDb,
+    invite: UnifiedPairingInvite,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    if !ds_valid_id(invite.invite_id) {
+        fail ServerError.InvalidArg { detail: "invalid_invite_id" }
+    }
+    if invite.invite_hash.is_empty() {
+        fail ServerError.InvalidArg { detail: "invite_hash must be non-empty" }
+    }
+    if invite.scopes.is_empty() {
+        fail ServerError.InvalidArg { detail: "invite scopes must be non-empty" }
+    }
+    for i in 0..invite.scopes.len() {
+        if !ds_valid_scope_token(invite.scopes[i]) {
+            fail ServerError.InvalidArg { detail: "invalid scope token '${invite.scopes[i]}'" }
+        }
+    }
+    if invite.max_uses < 1 || invite.uses_left < 1 || invite.expires_at <= now_ms {
+        fail ServerError.InvalidArg { detail: "invite must have positive uses and future expiry" }
+    }
+    let json = ds_encode_invite_json(invite)
+    db.with_transaction({ =>
+        ds_upsert_setting_raw(db, ds_invite_key(invite.invite_id), json, now_ms)?
+    })?
+}
+
+/// Atomically redeems an active pairing invite by constant-time SHA-256 hash comparison
+/// and registers the resulting scoped bearer-only device (`pub_key = "bearer-sha256:<hash>"`)
+/// in `yuki.sqlite` within ONE `BEGIN IMMEDIATE ... COMMIT` transaction.
+pub fn device_store_redeem_invite(
+    db: SqliteDb,
+    input: DeviceRedeemInviteInput,
+    now_ms: i64,
+) -> UnifiedPairedDevice needs { SqliteFfi } fails { ServerError } {
+    let candidate_invite_hash = input.candidate_invite_hash
+    let device_id = input.device_id
+    let device_name = input.device_name
+    let token_hash = input.token_hash
+    let token_expires_at = input.token_expires_at
+    if candidate_invite_hash.is_empty() || token_hash.is_empty() {
+        fail ServerError.InvalidArg { detail: "invite_hash and token_hash must be non-empty" }
+    }
+    if !ds_valid_id(device_id) {
+        fail ServerError.InvalidArg { detail: "invalid_device_id" }
+    }
+    db.with_transaction({ =>
+        if device_store_get(db, device_id)? is .Some(existing) {
+            if existing.revoked_at.is_some() {
+                fail ServerError.InvalidArg { detail: "device_revoked" }
+            }
+            fail ServerError.InvalidArg { detail: "device_already_paired" }
+        }
+
+        let stmt = db.prepare(
+            "SELECT key, value FROM setting WHERE key LIKE 'pairing.invite.%';",
+        )?
+        let matched_inv: Option<UnifiedPairingInvite> = .None
+        let scan_err: Option<ServerError> = try {
+            loop {
+                match stmt.step()? {
+                    .Done => break,
+                    .Row => {
+                        let raw = stmt.column_text(1)?
+                        let inv = match try ds_decode_invite_json(raw) {
+                            .Ok(v) => v,
+                            .Err(_) => continue,
+                        }
+                        // Constant-time scan without early break.
+                        if host_token_matches(candidate_invite_hash, inv.invite_hash) {
+                            if inv.revoked_at.is_none() && inv.uses_left > 0 && now_ms < inv.expires_at {
+                                matched_inv = .Some(inv)
+                            }
+                        }
+                        continue
+                    },
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        stmt.finalize_quiet()
+        if scan_err is .Some(err) {
+            fail err
+        }
+
+        let .Some(inv) = matched_inv else {
+            fail ServerError.InvalidArg { detail: "invalid_or_expired_invite" }
+        }
+
+        let updated_inv = UnifiedPairingInvite {
+            invite_id: inv.invite_id.clone(),
+            invite_hash: inv.invite_hash.clone(),
+            label: inv.label.clone(),
+            scopes: ds_clone_str_vec(inv.scopes),
+            max_uses: inv.max_uses,
+            uses_left: inv.uses_left - 1,
+            expires_at: inv.expires_at,
+            revoked_at: inv.revoked_at,
+            redeemed_at: .Some(now_ms),
+            redeemed_device_id: .Some(device_id.clone()),
+            created_at: inv.created_at,
+        }
+        ds_upsert_setting_raw(
+            db,
+            ds_invite_key(updated_inv.invite_id),
+            ds_encode_invite_json(updated_inv),
+            now_ms,
+        )?
+
+        let clean_name = device_name.trim()
+        let final_name = if !clean_name.is_empty() {
+            clean_name
+        } else if !inv.label.trim().is_empty() {
+            inv.label.trim()
+        } else {
+            "Paired device"
+        }
+        let pub_key = "${DEVICE_STORE_BEARER_PUBKEY_PREFIX}$token_hash"
+        let ins = db.prepare(
+            "INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?4, NULL);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, device_id)?
+        ins.bind_text(2, final_name)?
+        ins.bind_text(3, pub_key)?
+        ins.bind_i64(4, now_ms)?
+        let _ = ins.step()?
+
+        let scopes = ds_dedup_scopes(inv.scopes)
+        let meta = PairedDeviceMeta {
+            scopes: ds_clone_str_vec(scopes),
+            transport: "bearer",
+            token_hash: .Some(token_hash.clone()),
+            expires_at: token_expires_at,
+            invite_id: .Some(inv.invite_id.clone()),
+        }
+        ds_upsert_setting_raw(db, ds_meta_key(device_id), ds_encode_meta_json(meta), now_ms)?
+
+        UnifiedPairedDevice {
+            id: device_id.clone(),
+            name: final_name,
+            pub_key,
+            created_at: now_ms,
+            last_seen_at: .Some(now_ms),
+            revoked_at: .None,
+            scopes,
+            transport: "bearer",
+            token_hash: .Some(token_hash.clone()),
+            expires_at: token_expires_at,
+            invite_id: .Some(inv.invite_id),
+        }
+    })?
+}
+
+// ============================================================================
+// Idempotent 4-DB Legacy Consolidation (Revocation Strictly Wins)
+// ============================================================================
+
+priv struct LegacyPairedRow {
+    id: str
+    name: str
+    pub_key: str
+    created_at: i64
+    last_seen_at: Option<i64>
+    revoked_at: Option<i64>
+}
+
+priv struct LegacyBearerRow {
+    device_id: str
+    token_hash: str
+    scopes: Vec<str>
+    invite_id: Option<str>
+    expires_at: Option<i64>
+    revoked_at: Option<i64>
+    last_used_at: Option<i64>
+    created_at: i64
+}
+
+priv struct MergeDeviceAcc {
+    id: str
+    name: str
+    ed25519_pub_key: Option<str>
+    pubkey_conflict: bool
+    created_at: i64
+    last_seen_at: Option<i64>
+    revoked_at: Option<i64>
+    scopes: Vec<str>
+    has_relay: bool
+    has_devbox: bool
+    has_bearer: bool
+    token_hash: Option<str>
+    expires_at: Option<i64>
+    invite_id: Option<str>
+}
+
+priv fn ds_fail_legacy_corrupt(
+    path: str,
+    detail: str,
+) -> ServerError needs { std.sys.Stdio } {
+    let msg = "legacy device store '$path' failed integrity check; inspect or move aside before starting ($detail)"
+    std.sys.Stdio.eprintln("yuki-server: $msg")
+    ServerError.Sqlite { code: 11, detail: msg }
+}
+
+priv fn ds_verify_legacy_quick_check(
+    db: SqliteDb,
+    path: str,
+) needs { SqliteFfi, std.sys.Stdio } fails { ServerError } {
+    let stmt = try {
+        db.prepare("PRAGMA quick_check;")?
+    } catch {
+        err => fail ds_fail_legacy_corrupt(path, err.format()),
+    }
+    defer stmt.finalize_quiet()
+    let check_res = try {
+        match stmt.step()? {
+            .Row => stmt.column_text(0)?,
+            .Done => "",
+        }
+    } catch {
+        err => fail ds_fail_legacy_corrupt(path, err.format()),
+    }
+    if check_res != "ok" {
+        fail ds_fail_legacy_corrupt(path, "PRAGMA quick_check returned '$check_res'")
+    }
+}
+
+priv fn ds_read_legacy_paired_db(
+    path: str,
+) -> Vec<LegacyPairedRow> needs { SqliteFfi, std.sys.Stdio } fails { ServerError } {
+    let db = try {
+        SqliteDb.open_readonly(path, 5000)?
+    } catch {
+        err => fail ds_fail_legacy_corrupt(path, err.format()),
+    }
+    defer db.close_quiet()
+
+    ds_verify_legacy_quick_check(db, path)?
+    let has_table = try {
+        ds_table_exists(db, "paired_device")?
+    } catch {
+        err => fail ds_fail_legacy_corrupt(path, err.format()),
+    }
+    let out: Vec<LegacyPairedRow> = []
+    if !has_table {
+        return out
+    }
+    let stmt = try {
+        db.prepare(
+            "SELECT id, name, pub_key, created_at, last_seen_at, revoked_at FROM paired_device;",
+        )?
+    } catch {
+        err => fail ds_fail_legacy_corrupt(path, err.format()),
+    }
+    defer stmt.finalize_quiet()
+    loop {
+        let step_res = try {
+            stmt.step()?
+        } catch {
+            err => fail ds_fail_legacy_corrupt(path, err.format()),
+        }
+        match step_res {
+            .Done => break,
+            .Row => {
+                let row = try {
+                    LegacyPairedRow {
+                        id: stmt.column_text(0)?,
+                        name: stmt.column_text(1)?,
+                        pub_key: stmt.column_text(2)?,
+                        created_at: stmt.column_i64(3),
+                        last_seen_at: stmt.column_i64_opt(4)?,
+                        revoked_at: stmt.column_i64_opt(5)?,
+                    }
+                } catch {
+                    err => fail ds_fail_legacy_corrupt(path, err.format()),
+                }
+                out.push(row)
+                continue
+            },
+        }
+    }
+    out
+}
+
+priv fn ds_read_legacy_pairing_db(
+    path: str,
+    now_ms: i64,
+) -> (Vec<LegacyBearerRow>, Vec<UnifiedPairingInvite>, Map<str, str>) needs { SqliteFfi, std.sys.Stdio } fails { ServerError } {
+    let db = try {
+        SqliteDb.open_readonly(path, 5000)?
+    } catch {
+        err => fail ds_fail_legacy_corrupt(path, err.format()),
+    }
+    defer db.close_quiet()
+
+    ds_verify_legacy_quick_check(db, path)?
+    let tokens: Vec<LegacyBearerRow> = []
+    let invites: Vec<UnifiedPairingInvite> = []
+    let invite_labels: Map<str, str> = Map.new()
+
+    let has_tokens = try {
+        ds_table_exists(db, "pairing_device_tokens")?
+    } catch {
+        err => fail ds_fail_legacy_corrupt(path, err.format()),
+    }
+    if has_tokens {
+        let stmt = try {
+            db.prepare(
+                "SELECT device_id, token_hash, scopes, invite_id, expires_at, revoked_at, last_used_at, created_at
+                 FROM pairing_device_tokens;",
+            )?
+        } catch {
+            err => fail ds_fail_legacy_corrupt(path, err.format()),
+        }
+        defer stmt.finalize_quiet()
+        loop {
+            let step_res = try {
+                stmt.step()?
+            } catch {
+                err => fail ds_fail_legacy_corrupt(path, err.format()),
+            }
+            match step_res {
+                .Done => break,
+                .Row => {
+                    let row = try {
+                        let scopes_raw = stmt.column_text(2)?
+                        let scopes = ds_parse_scopes_json_str(scopes_raw)?
+                        LegacyBearerRow {
+                            device_id: stmt.column_text(0)?,
+                            token_hash: stmt.column_text(1)?,
+                            scopes,
+                            invite_id: stmt.column_text_opt(3)?,
+                            expires_at: stmt.column_i64_opt(4)?,
+                            revoked_at: stmt.column_i64_opt(5)?,
+                            last_used_at: stmt.column_i64_opt(6)?,
+                            created_at: stmt.column_i64(7),
+                        }
+                    } catch {
+                        err => fail ds_fail_legacy_corrupt(path, err.format()),
+                    }
+                    tokens.push(row)
+                    continue
+                },
+            }
+        }
+    }
+
+    let has_invites = try {
+        ds_table_exists(db, "pairing_invites")?
+    } catch {
+        err => fail ds_fail_legacy_corrupt(path, err.format()),
+    }
+    if has_invites {
+        let stmt = try {
+            db.prepare(
+                "SELECT invite_id, invite_hash, label, scopes, max_uses, uses_left, expires_at, revoked_at, redeemed_at, redeemed_device_id, created_at
+                 FROM pairing_invites;",
+            )?
+        } catch {
+            err => fail ds_fail_legacy_corrupt(path, err.format()),
+        }
+        defer stmt.finalize_quiet()
+        loop {
+            let step_res = try {
+                stmt.step()?
+            } catch {
+                err => fail ds_fail_legacy_corrupt(path, err.format()),
+            }
+            match step_res {
+                .Done => break,
+                .Row => {
+                    let inv_res: Option<UnifiedPairingInvite> = try {
+                        let invite_id = stmt.column_text(0)?
+                        let invite_hash = stmt.column_text(1)?
+                        let label = stmt.column_text(2)?
+                        let scopes_raw = stmt.column_text(3)?
+                        let max_uses = stmt.column_i64(4)
+                        let uses_left = stmt.column_i64(5)
+                        let expires_at = stmt.column_i64(6)
+                        let revoked_at = stmt.column_i64_opt(7)?
+                        let redeemed_at = stmt.column_i64_opt(8)?
+                        let redeemed_device_id = stmt.column_text_opt(9)?
+                        let created_at = stmt.column_i64(10)
+                        if !label.trim().is_empty() {
+                            invite_labels.insert(invite_id.clone(), label.clone())
+                        }
+                        // Rule 5: Migrate ONLY unexpired, unrevoked invites with uses_left > 0.
+                        if revoked_at.is_none() && expires_at > now_ms && uses_left > 0 {
+                            let scopes = ds_parse_scopes_json_str(scopes_raw)?
+                            .Some(UnifiedPairingInvite {
+                                invite_id,
+                                invite_hash,
+                                label,
+                                scopes,
+                                max_uses,
+                                uses_left,
+                                expires_at,
+                                revoked_at: .None,
+                                redeemed_at,
+                                redeemed_device_id,
+                                created_at,
+                            })
+                        } else {
+                            .None
+                        }
+                    } catch {
+                        err => fail ds_fail_legacy_corrupt(path, err.format()),
+                    }
+                    if inv_res is .Some(inv) {
+                        invites.push(inv)
+                    }
+                    continue
+                },
+            }
+        }
+    }
+
+    (tokens, invites, invite_labels)
+}
+
+priv fn ds_merge_into_acc(
+    mut map: Map<str, MergeDeviceAcc>,
+    id: str,
+    name: str,
+    pub_key: str,
+    created_at: i64,
+    last_seen_at: Option<i64>,
+    revoked_at: Option<i64>,
+    scopes: Vec<str>,
+    has_relay: bool,
+    has_devbox: bool,
+    has_bearer: bool,
+    token_hash: Option<str>,
+    expires_at: Option<i64>,
+    invite_id: Option<str>,
+    now_ms: i64,
+) {
+    let incoming_ed: Option<str> = if device_store_is_ed25519_pubkey(pub_key) {
+        .Some(pub_key.clone())
+    } else {
+        .None
+    }
+    let clean_name = name.trim()
+
+    if map.remove(id) is .Some(acc) {
+        // Rule 1: Revocation strictly wins (MIN of all non-null revoked_at).
+        let merged_revoked = ds_min_i64_opt(acc.revoked_at, revoked_at)
+
+        // Rule 2: Least-privilege scopes intersection (never escalate a scoped device to ["*"]).
+        let merged_scopes = ds_intersect_scopes(acc.scopes, scopes)
+
+        // Rule 3: Pubkey conflict quarantine (different non-empty Ed25519 pub_keys -> force revoke!).
+        let merged_ed = acc.ed25519_pub_key
+        let conflict = acc.pubkey_conflict
+        match (merged_ed, incoming_ed) {
+            (.None, .Some(pk)) => merged_ed = .Some(pk),
+            (.Some(existing_pk), .Some(inc_pk)) => {
+                if existing_pk != inc_pk {
+                    conflict = true
+                    merged_revoked = .Some(match merged_revoked {
+                        .Some(r) => if r <= now_ms { r } else { now_ms },
+                        .None => now_ms,
+                    })
+                }
+            },
+            _ => (),
+        }
+
+        // Defense-in-depth: conflicting bearer token hashes for the same device_id also quarantine.
+        let merged_th: Option<str> = acc.token_hash
+        match (merged_th, token_hash) {
+            (.None, .Some(th)) => merged_th = .Some(th.clone()),
+            (.Some(existing_th), .Some(inc_th)) => {
+                if existing_th != inc_th {
+                    merged_revoked = .Some(match merged_revoked {
+                        .Some(r) => if r <= now_ms { r } else { now_ms },
+                        .None => now_ms,
+                    })
+                }
+            },
+            _ => (),
+        }
+
+        // Rule 4: Timestamps (MIN created_at, MAX last_seen_at, MIN expires_at) & transport union.
+        let merged_created = if acc.created_at <= 0 {
+            created_at
+        } else if created_at <= 0 {
+            acc.created_at
+        } else if created_at < acc.created_at {
+            created_at
+        } else {
+            acc.created_at
+        }
+        let merged_last_seen = ds_max_i64_opt(acc.last_seen_at, last_seen_at)
+        let merged_expires = ds_min_i64_opt(acc.expires_at, expires_at)
+        let merged_name = if !acc.name.is_empty() {
+            acc.name
+        } else {
+            clean_name
+        }
+        let merged_invite: Option<str> = match acc.invite_id {
+            .Some(v) => .Some(v),
+            .None => match invite_id {
+                .Some(iv) => .Some(iv.clone()),
+                .None => .None,
+            },
+        }
+
+        map.insert(id.clone(), MergeDeviceAcc {
+            id: id.clone(),
+            name: merged_name,
+            ed25519_pub_key: merged_ed,
+            pubkey_conflict: conflict,
+            created_at: merged_created,
+            last_seen_at: merged_last_seen,
+            revoked_at: merged_revoked,
+            scopes: merged_scopes,
+            has_relay: acc.has_relay || has_relay,
+            has_devbox: acc.has_devbox || has_devbox,
+            has_bearer: acc.has_bearer || has_bearer,
+            token_hash: merged_th,
+            expires_at: merged_expires,
+            invite_id: merged_invite,
+        })
+    } else {
+        let owned_th: Option<str> = match token_hash {
+            .Some(th) => .Some(th.clone()),
+            .None => .None,
+        }
+        let owned_inv: Option<str> = match invite_id {
+            .Some(iv) => .Some(iv.clone()),
+            .None => .None,
+        }
+        map.insert(id.clone(), MergeDeviceAcc {
+            id: id.clone(),
+            name: clean_name,
+            ed25519_pub_key: incoming_ed,
+            pubkey_conflict: false,
+            created_at: if created_at > 0 { created_at } else { now_ms },
+            last_seen_at,
+            revoked_at,
+            scopes: ds_dedup_scopes(scopes),
+            has_relay,
+            has_devbox,
+            has_bearer,
+            token_hash: owned_th,
+            expires_at,
+            invite_id: owned_inv,
+        })
+    }
+}
+
+priv fn ds_transport_from_flags(has_relay: bool, has_devbox: bool, has_bearer: bool) -> str {
+    if has_relay && has_devbox {
+        return "relay+devbox"
+    }
+    if has_relay {
+        return "relay"
+    }
+    if has_devbox {
+        return "devbox"
+    }
+    let _ = has_bearer
+    "bearer"
+}
+
+priv fn ds_checkpoint_passive(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("PRAGMA wal_checkpoint(PASSIVE);")?
+    defer stmt.finalize_quiet()
+    let _ = stmt.step()?
+}
+
+/// Archives `legacy_path` to `<legacy_path>.migrated-v1.bak` with exact `0600` mode,
+/// then removes the original legacy file and any `-wal` / `-shm` sidecars.
+priv fn ds_archive_legacy_file_0600(legacy_path: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    let bak_path = "$legacy_path.migrated-v1.bak"
+    let (pid, nonce) = std.sys.Fs.temp_seed(bak_path)
+    let tmp_os = std.path.OsPath.from_str("$bak_path.tmp-$pid-$nonce")
+    let bak_os = std.path.OsPath.from_str(bak_path)
+
+    try {
+        let src_fd = std.sys.Fs.open(legacy_path, .Read)?
+        defer std.sys.Fs.close_quiet(move src_fd)
+        let dst_fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 384u32)?
+        let copy_err: Option<std.sys.IoError> = try {
+            let buf = std.bytes.Bytes.with_capacity(65_536)
+            loop {
+                buf.clear()
+                let n = std.sys.Fs.read_some(src_fd, mut buf)?
+                if n == 0 {
+                    break
+                }
+                std.sys.Fs.write_all(dst_fd, buf.view_of())?
+                continue
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        std.sys.Fs.close_quiet(move dst_fd)
+        if copy_err is .Some(err) {
+            std.sys.Fs.remove_os(tmp_os) ?? ()
+            fail err
+        }
+        std.sys.Fs.rename_os(tmp_os, bak_os)?
+        std.sys.Fs.remove(legacy_path)?
+    } catch {
+        err => {
+            std.sys.Fs.remove_os(tmp_os) ?? ()
+            fail io_err("device_store.archive_legacy", err)
+        },
+    }
+
+    // Unlink SQLite WAL/SHM sidecars if present.
+    std.sys.Fs.remove("$legacy_path-wal") ?? ()
+    std.sys.Fs.remove("$legacy_path-shm") ?? ()
+    bak_path
+}
+
+/// Detects and idempotently consolidates any legacy `pairing.sqlite`, `relay-devices.sqlite`,
+/// and `devbox-devices.sqlite` under `data_dir` into the single `yuki.sqlite` database.
+///
+/// Enforces all 5 iron merge rules inside ONE `BEGIN IMMEDIATE ... COMMIT` transaction:
+/// 1. Revocation strictly wins (`MIN(non_null(revoked_at))`).
+/// 2. Least-privilege scopes intersection (never escalates scoped device to `["*"]`).
+/// 3. Pubkey conflict quarantine (different non-empty Ed25519 keys -> forced revoke + loud stderr warning).
+/// 4. Timestamps (`MIN(created_at)`, `MAX(last_seen_at, last_used_at)`) & transport union (`relay+devbox`).
+/// 5. Active invites only (`revoked_at IS NULL AND expires_at > now_ms AND uses_left > 0`).
+///
+/// Fails closed on any corrupt/unreadable legacy DB with full `ROLLBACK` and zero legacy file renames.
+/// Only archives legacy files to `<name>.migrated-v1.bak` (`0600`) after `COMMIT` + `PRAGMA wal_checkpoint(PASSIVE)`.
+pub fn consolidate_legacy_device_dbs(
+    yuki_db: SqliteDb,
+    data_dir: str,
+    now_ms: i64,
+) -> LegacyConsolidationReport needs { SqliteFfi, std.sys.Fs, std.sys.Stdio } fails { ServerError } {
+    let pairing_path = std.path.join(data_dir, "pairing.sqlite")
+    let relay_path = std.path.join(data_dir, "relay-devices.sqlite")
+    let devbox_path = std.path.join(data_dir, "devbox-devices.sqlite")
+
+    let has_pairing = try {
+        std.sys.Fs.exists(pairing_path)?
+    } catch {
+        err => fail io_err("device_store.exists_pairing", err),
+    }
+    let has_relay = try {
+        std.sys.Fs.exists(relay_path)?
+    } catch {
+        err => fail io_err("device_store.exists_relay", err),
+    }
+    let has_devbox = try {
+        std.sys.Fs.exists(devbox_path)?
+    } catch {
+        err => fail io_err("device_store.exists_devbox", err),
+    }
+
+    if !has_pairing && !has_relay && !has_devbox {
+        return LegacyConsolidationReport {
+            migrated_files: [],
+            merged_devices: 0u64,
+            migrated_invites: 0u64,
+            quarantined_conflicts: 0u64,
+        }
+    }
+
+    // Read & validate ALL present legacy DBs first (fail closed if ANY is corrupt!).
+    let legacy_relay_rows: Vec<LegacyPairedRow> = if has_relay {
+        ds_read_legacy_paired_db(relay_path)?
+    } else {
+        []
+    }
+    let legacy_devbox_rows: Vec<LegacyPairedRow> = if has_devbox {
+        ds_read_legacy_paired_db(devbox_path)?
+    } else {
+        []
+    }
+    let (legacy_bearer_rows, legacy_invites, invite_labels): (Vec<LegacyBearerRow>, Vec<UnifiedPairingInvite>, Map<str, str>) = if has_pairing {
+        ds_read_legacy_pairing_db(pairing_path, now_ms)?
+    } else {
+        ([], [], Map.new())
+    }
+
+    let quarantined_ids: Vec<str> = []
+    let merged_devices_count: u64 = 0u64
+    let migrated_invites_count: u64 = 0u64
+
+    // Single atomic BEGIN IMMEDIATE ... COMMIT transaction on yuki.sqlite.
+    yuki_db.with_transaction({ =>
+        let existing_devices = device_store_list_all(yuki_db)?
+        let merged: Map<str, MergeDeviceAcc> = Map.new()
+
+        // Seed accumulator with existing yuki.sqlite rows.
+        for i in 0..existing_devices.len() {
+            let d = existing_devices[i]
+            let d_has_relay = d.transport == "relay" || d.transport == "relay+devbox"
+            let d_has_devbox = d.transport == "devbox" || d.transport == "relay+devbox"
+            let d_has_bearer = d.transport == "bearer" || d.token_hash.is_some()
+            // Legacy host_subsystems.blood wrote placeholder rows with pub_key="" and no meta;
+            // avoid tagging those placeholders as relay unless they actually carry an Ed25519 key.
+            let adj_relay = if d.pub_key.is_empty() && d.transport == "relay" && d.token_hash.is_none() {
+                false
+            } else {
+                d_has_relay
+            }
+            ds_merge_into_acc(
+                mut merged,
+                d.id,
+                d.name,
+                d.pub_key,
+                d.created_at,
+                d.last_seen_at,
+                d.revoked_at,
+                d.scopes,
+                adj_relay,
+                d_has_devbox,
+                d_has_bearer,
+                d.token_hash,
+                d.expires_at,
+                d.invite_id,
+                now_ms,
+            )
+        }
+
+        // Merge relay-devices.sqlite rows.
+        for i in 0..legacy_relay_rows.len() {
+            let r = legacy_relay_rows[i]
+            ds_merge_into_acc(
+                mut merged,
+                r.id,
+                r.name,
+                r.pub_key,
+                r.created_at,
+                r.last_seen_at,
+                r.revoked_at,
+                ["*"],
+                true,
+                false,
+                false,
+                .None,
+                .None,
+                .None,
+                now_ms,
+            )
+        }
+
+        // Merge devbox-devices.sqlite rows.
+        for i in 0..legacy_devbox_rows.len() {
+            let r = legacy_devbox_rows[i]
+            ds_merge_into_acc(
+                mut merged,
+                r.id,
+                r.name,
+                r.pub_key,
+                r.created_at,
+                r.last_seen_at,
+                r.revoked_at,
+                ["*"],
+                false,
+                true,
+                false,
+                .None,
+                .None,
+                .None,
+                now_ms,
+            )
+        }
+
+        // Merge pairing.sqlite bearer device tokens.
+        for i in 0..legacy_bearer_rows.len() {
+            let b = legacy_bearer_rows[i]
+            let fallback_name = match b.invite_id {
+                .Some(iid) => match invite_labels.lookup(iid) {
+                    .Some(lbl) => lbl.clone(),
+                    .None => "",
+                },
+                .None => "",
+            }
+            ds_merge_into_acc(
+                mut merged,
+                b.device_id,
+                fallback_name,
+                "${DEVICE_STORE_BEARER_PUBKEY_PREFIX}${b.token_hash}",
+                b.created_at,
+                b.last_used_at,
+                b.revoked_at,
+                b.scopes,
+                false,
+                false,
+                true,
+                .Some(b.token_hash.clone()),
+                b.expires_at,
+                b.invite_id,
+                now_ms,
+            )
+        }
+
+        // Persist all merged devices into paired_device + setting('paired_device.meta.<id>').
+        let dev_ids = merged.keys()
+        for i in 0..dev_ids.len() {
+            let did = dev_ids[i]
+            if merged.lookup(did) is .Some(acc) {
+                if acc.pubkey_conflict {
+                    quarantined_ids.push(acc.id.clone())
+                }
+                let final_name = if acc.name.is_empty() { "Paired device" } else { acc.name }
+                let final_pub_key = match acc.ed25519_pub_key {
+                    .Some(pk) => pk,
+                    .None => match acc.token_hash {
+                        .Some(th) => "${DEVICE_STORE_BEARER_PUBKEY_PREFIX}$th",
+                        .None => "",
+                    },
+                }
+                let final_transport = ds_transport_from_flags(acc.has_relay, acc.has_devbox, acc.has_bearer)
+
+                let upsert = yuki_db.prepare(
+                    "INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(id) DO UPDATE SET
+                       name = excluded.name,
+                       pub_key = excluded.pub_key,
+                       created_at = excluded.created_at,
+                       last_seen_at = excluded.last_seen_at,
+                       revoked_at = excluded.revoked_at;",
+                )?
+                defer upsert.finalize_quiet()
+                upsert.bind_text(1, acc.id)?
+                upsert.bind_text(2, final_name)?
+                upsert.bind_text(3, final_pub_key)?
+                upsert.bind_i64(4, acc.created_at)?
+                match acc.last_seen_at {
+                    .Some(ts) => upsert.bind_i64(5, ts)?,
+                    .None => upsert.bind_null(5)?,
+                }
+                match acc.revoked_at {
+                    .Some(rv) => upsert.bind_i64(6, rv)?,
+                    .None => upsert.bind_null(6)?,
+                }
+                let _ = upsert.step()?
+
+                let meta = PairedDeviceMeta {
+                    scopes: ds_clone_str_vec(acc.scopes),
+                    transport: final_transport,
+                    token_hash: acc.token_hash,
+                    expires_at: acc.expires_at,
+                    invite_id: acc.invite_id,
+                }
+                ds_upsert_setting_raw(yuki_db, ds_meta_key(acc.id), ds_encode_meta_json(meta), now_ms)?
+                merged_devices_count += 1u64
+            }
+        }
+
+        // Persist active invites (Rule 5), merging conservatively with any existing invite row.
+        for i in 0..legacy_invites.len() {
+            let inv = legacy_invites[i]
+            let key = ds_invite_key(inv.invite_id)
+            let existing_stmt = yuki_db.prepare("SELECT value FROM setting WHERE key = ?1 LIMIT 1;")?
+            let existing_raw: Option<str> = try {
+                existing_stmt.bind_text(1, key)?
+                match existing_stmt.step()? {
+                    .Row => existing_stmt.column_text_opt(0)?,
+                    .Done => .None,
+                }
+            } catch {
+                err => {
+                    existing_stmt.finalize_quiet()
+                    fail err
+                },
+            }
+            existing_stmt.finalize_quiet()
+
+            let to_write: Option<UnifiedPairingInvite> = match existing_raw {
+                .None => .Some(UnifiedPairingInvite {
+                    invite_id: inv.invite_id.clone(),
+                    invite_hash: inv.invite_hash.clone(),
+                    label: inv.label.clone(),
+                    scopes: ds_clone_str_vec(inv.scopes),
+                    max_uses: inv.max_uses,
+                    uses_left: inv.uses_left,
+                    expires_at: inv.expires_at,
+                    revoked_at: inv.revoked_at,
+                    redeemed_at: inv.redeemed_at,
+                    redeemed_device_id: match inv.redeemed_device_id {
+                        .Some(v) => .Some(v.clone()),
+                        .None => .None,
+                    },
+                    created_at: inv.created_at,
+                }),
+                .Some(raw) => {
+                    let prev = ds_decode_invite_json(raw)?
+                    if prev.revoked_at.is_some() {
+                        .None
+                    } else {
+                        let min_uses = if prev.uses_left <= inv.uses_left { prev.uses_left } else { inv.uses_left }
+                        let min_exp = if prev.expires_at <= inv.expires_at { prev.expires_at } else { inv.expires_at }
+                        if min_uses > 0 && min_exp > now_ms {
+                            .Some(UnifiedPairingInvite {
+                                invite_id: inv.invite_id.clone(),
+                                invite_hash: prev.invite_hash,
+                                label: if !prev.label.is_empty() { prev.label } else { inv.label },
+                                scopes: ds_intersect_scopes(prev.scopes, inv.scopes),
+                                max_uses: prev.max_uses,
+                                uses_left: min_uses,
+                                expires_at: min_exp,
+                                revoked_at: .None,
+                                redeemed_at: prev.redeemed_at,
+                                redeemed_device_id: prev.redeemed_device_id,
+                                created_at: if prev.created_at <= inv.created_at { prev.created_at } else { inv.created_at },
+                            })
+                        } else {
+                            .None
+                        }
+                    }
+                },
+            }
+            if to_write is .Some(w_inv) {
+                ds_upsert_setting_raw(yuki_db, key, ds_encode_invite_json(w_inv), now_ms)?
+                migrated_invites_count += 1u64
+            }
+        }
+    })?
+
+    // Emit loud stderr warnings for any committed pubkey-conflict quarantines.
+    for i in 0..quarantined_ids.len() {
+        let qid = quarantined_ids[i]
+        std.sys.Stdio.eprintln(
+            "device_pubkey_conflict_quarantined: device_id=$qid has conflicting Ed25519 public keys across device stores; device quarantined (revoked)",
+        )
+    }
+
+    // Checkpoint WAL before archiving legacy files.
+    ds_checkpoint_passive(yuki_db)?
+
+    // ONLY after COMMIT + wal_checkpoint(PASSIVE) succeeded: archive legacy files to 0600 .migrated-v1.bak.
+    let migrated_files: Vec<str> = []
+    if has_pairing {
+        migrated_files.push(ds_archive_legacy_file_0600(pairing_path)?)
+    }
+    if has_relay {
+        migrated_files.push(ds_archive_legacy_file_0600(relay_path)?)
+    }
+    if has_devbox {
+        migrated_files.push(ds_archive_legacy_file_0600(devbox_path)?)
+    }
+
+    LegacyConsolidationReport {
+        migrated_files,
+        merged_devices: merged_devices_count,
+        migrated_invites: migrated_invites_count,
+        quarantined_conflicts: quarantined_ids.len(),
+    }
+}

@@ -32,6 +32,7 @@ pub const HOST_DEVBOX_HTTP_TIMEOUT_MS: u64 = 5_000
 
 priv const HOST_DEVBOX_TOKEN_LISTENER: u64 = 9_223_372_036_854_775_840
 priv const HOST_DEVBOX_TOKEN_SIGNAL: u64 = 9_223_372_036_854_775_841
+priv const HOST_DEVBOX_TOKEN_WAKE: u64 = 9_223_372_036_854_775_842
 priv const HOST_DEVBOX_READ_CHUNK: u64 = 16_384
 priv const HOST_DEVBOX_MAX_EARLY_FRAMES: u64 = 64
 
@@ -804,6 +805,13 @@ priv fn devbox_process_client_ws(
                     },
                     .Text { text } => {
                         if conn.mode == .WireBridge {
+                            if conn.device_id is .Some(dev_id) {
+                                if !device_store_is_active(db, dev_id, now_ms) {
+                                    host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                    conn.closing = true
+                                    return true
+                                }
+                            }
                             if !devbox_queue_wire_to_upstream(mut poll, mut conn, text, config.max_outbox_bytes) {
                                 host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "upstream_backpressure")
                                 conn.closing = true
@@ -878,7 +886,7 @@ priv fn devbox_process_client_ws(
                                         conn.closing = true
                                         return true
                                     }
-                                    let exists = match try host_relay_device_get(db, device_id) {
+                                    let exists = match try device_store_get(db, device_id) {
                                         .Ok(.Some(_)) => true,
                                         _ => false,
                                     }
@@ -904,13 +912,16 @@ priv fn devbox_process_client_ws(
                                         return true
                                     }
                                     let cname = device_name.trim()
-                                    let reg_ok = (try host_relay_device_register(
+                                    let reg_ok = (try device_store_register_e2ee(
                                         db,
-                                        device_id,
-                                        if cname.is_empty() { "Desktop" } else { cname },
-                                        device_pub_key_b64,
+                                        DeviceRegisterE2eeInput {
+                                            device_id: device_id.clone(),
+                                            device_name: if cname.is_empty() { "Desktop" } else { cname },
+                                            pub_key: device_pub_key_b64.clone(),
+                                            transport: "devbox",
+                                        },
                                         now_ms,
-                                    )) is .Ok(())
+                                    )) is .Ok(_)
                                     if !reg_ok {
                                         host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_id_exists")
                                         conn.closing = true
@@ -960,7 +971,7 @@ priv fn devbox_process_client_ws(
                                         conn.closing = true
                                         return true
                                     }
-                                    let dev_opt: Option<HostRelayDeviceRecord> = match try host_relay_device_get(db, device_id) {
+                                    let dev_opt: Option<UnifiedPairedDevice> = match try device_store_get(db, device_id) {
                                         .Ok(d) => d,
                                         .Err(_) => .None,
                                     }
@@ -969,7 +980,11 @@ priv fn devbox_process_client_ws(
                                         conn.closing = true
                                         return true
                                     }
-                                    if dev.revoked_at.is_some() {
+                                    let dev_expired = match dev.expires_at {
+                                        .Some(exp) => now_ms >= exp,
+                                        .None => false,
+                                    }
+                                    if dev.revoked_at.is_some() || dev_expired || device_store_is_bearer_only_pubkey(dev.pub_key) {
                                         host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                         conn.closing = true
                                         return true
@@ -980,12 +995,12 @@ priv fn devbox_process_client_ws(
                                         mode: "device",
                                         pair_nonce: "",
                                     })
-                                    if !host_relay_verify_ed25519(dev.pub_key_b64, signature_b64, msg) {
+                                    if !host_relay_verify_ed25519(dev.pub_key, signature_b64, msg) {
                                         host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "bad_device_signature")
                                         conn.closing = true
                                         return true
                                     }
-                                    match try host_relay_device_touch(db, dev.id, now_ms) {
+                                    match try device_store_touch_last_seen(db, dev.id, now_ms) {
                                         .Ok(()) => (),
                                         .Err(_) => (),
                                     }
@@ -1028,11 +1043,7 @@ priv fn devbox_process_client_ws(
                             }
                         } else if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT && conn.e2ee_authed {
                             if conn.device_id is .Some(dev_id) {
-                                let active = match try host_relay_device_get(db, dev_id) {
-                                    .Ok(.Some(d)) => d.revoked_at.is_none(),
-                                    _ => false,
-                                }
-                                if !active {
+                                if !device_store_is_active(db, dev_id, now_ms) {
                                     host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                     conn.closing = true
                                     return true
@@ -1174,9 +1185,27 @@ priv fn devbox_try_handle_http(
         )
     }
 
-    // 2. Direct Wire WebSocket upgrade on `/ws` or `/wire` with fail-closed token auth gate.
+    // 2. Direct Wire WebSocket upgrade on `/ws` or `/wire` with fail-closed token auth gate
+    //    (master `--auth-token` OR an active scoped bearer token stored in `yuki.sqlite`).
     if path == "/ws" || path == "/wire" {
-        if !host_auth_check(headers_text, config.auth_token, path) {
+        let authed = host_auth_check(headers_text, config.auth_token, path)
+        if !authed {
+            if host_header_get(headers_text, "authorization") is .Some(auth_hdr) {
+                if devbox_starts_with(auth_hdr, "Bearer ") && auth_hdr.len() > 7 {
+                    let cand_tok = devbox_sub(auth_hdr, 7, auth_hdr.len())
+                    let cand_hash = host_sha256_str(cand_tok)
+                    if device_store_lookup_by_bearer_hash(db, cand_hash, now_ms) is .Some(bdev) {
+                        match try device_store_touch_last_seen(db, bdev.id, now_ms) {
+                            .Ok(()) => (),
+                            .Err(_) => (),
+                        }
+                        conn.device_id = .Some(bdev.id)
+                        authed = true
+                    }
+                }
+            }
+        }
+        if !authed {
             devbox_write_http(mut conn.outbox, 401u16, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}")
             conn.handled = true
             return true
@@ -1222,11 +1251,196 @@ priv fn devbox_try_handle_http(
         }
     }
 
-    // 3. Devbox local control HTTP routes (`POST /pair`, `POST /phone`, `POST /relay`).
+    // 3. Devbox local control HTTP routes (`GET /devices`, `POST /pair`, `POST /devices/revoke`,
+    //    `POST /invites`, `POST /invites/redeem`, `POST /phone`, `POST /relay`).
+    if method == "GET" && path == "/devices" {
+        if !host_auth_check(headers_text, config.auth_token, path) {
+            devbox_write_http(mut conn.outbox, 401u16, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}")
+            conn.handled = true
+            return true
+        }
+        let devs = match try device_store_list_all(db) {
+            .Ok(v) => v,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "application/json", "{\"ok\":false}")
+                conn.handled = true
+                return true
+            },
+        }
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.key("devices")
+        w.begin_array()
+        for i in 0..devs.len() {
+            let d = devs[i]
+            w.begin_object()
+            w.field_str("id", d.id)
+            w.field_str("name", d.name)
+            w.field_str("transport", d.transport)
+            w.field_i64("createdAt", d.created_at)
+            match d.last_seen_at {
+                .Some(ts) => w.field_i64("lastSeenAt", ts),
+                .None => w.field_null("lastSeenAt"),
+            }
+            match d.revoked_at {
+                .Some(rv) => w.field_i64("revokedAt", rv),
+                .None => w.field_null("revokedAt"),
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", w.finish())
+        conn.handled = true
+        return true
+    }
     if method != "POST" {
         devbox_write_http(mut conn.outbox, 405u16, "Method Not Allowed", "text/plain", "")
         conn.handled = true
         return true
+    }
+    if path == "/devices/revoke" {
+        if !host_auth_check(headers_text, config.auth_token, path) {
+            devbox_write_http(mut conn.outbox, 401u16, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}")
+            conn.handled = true
+            return true
+        }
+        let dev_id = match host_header_get(headers_text, "x-yuki-device-id") {
+            .Some(v) if !v.is_empty() => v,
+            _ => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing_device_id\"}")
+                conn.handled = true
+                return true
+            },
+        }
+        let revoked = match try device_store_revoke(db, dev_id, now_ms) {
+            .Ok(v) => v,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "application/json", "{\"ok\":false}")
+                conn.handled = true
+                return true
+            },
+        }
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("revoked", revoked)
+        w.end_object()
+        devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", w.finish())
+        conn.handled = true
+        return true
+    }
+    if path == "/invites" {
+        if !host_auth_check(headers_text, config.auth_token, path) {
+            devbox_write_http(mut conn.outbox, 401u16, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}")
+            conn.handled = true
+            return true
+        }
+        let inv_tok = match try host_relay_random_token(32u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let inv_id = match try host_relay_random_token(12u64) {
+            .Ok(t) => "inv_$t",
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let inv_hash = host_sha256_str(inv_tok)
+        let label = host_header_get(headers_text, "x-yuki-invite-label") ?? "Devbox invite"
+        let expires_at = now_ms + HOST_RELAY_INVITE_TTL_MS
+        let inv = UnifiedPairingInvite {
+            invite_id: inv_id.clone(),
+            invite_hash: inv_hash,
+            label,
+            scopes: ["client"],
+            max_uses: 1,
+            uses_left: 1,
+            expires_at,
+            revoked_at: .None,
+            redeemed_at: .None,
+            redeemed_device_id: .None,
+            created_at: now_ms,
+        }
+        if (try device_store_create_invite(db, inv, now_ms)) is .Err(_) {
+            devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "application/json", "{\"ok\":false}")
+            conn.handled = true
+            return true
+        }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("inviteId", inv_id)
+        w.field_str("inviteToken", inv_tok)
+        w.field_i64("expiresAt", expires_at)
+        w.end_object()
+        devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", w.finish())
+        conn.handled = true
+        return true
+    }
+    if path == "/invites/redeem" {
+        let inv_tok = match host_header_get(headers_text, "x-yuki-invite-token") {
+            .Some(v) if !v.is_empty() => v,
+            _ => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing_invite_token\"}")
+                conn.handled = true
+                return true
+            },
+        }
+        let dev_id = match host_header_get(headers_text, "x-yuki-device-id") {
+            .Some(v) if !v.is_empty() => v,
+            _ => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "application/json", "{\"ok\":false,\"error\":\"missing_device_id\"}")
+                conn.handled = true
+                return true
+            },
+        }
+        let dev_name = host_header_get(headers_text, "x-yuki-device-name") ?? "Paired device"
+        let dev_tok = match try host_relay_random_token(32u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let inv_hash = host_sha256_str(inv_tok)
+        let tok_hash = host_sha256_str(dev_tok)
+        match try device_store_redeem_invite(
+            db,
+            DeviceRedeemInviteInput {
+                candidate_invite_hash: inv_hash,
+                device_id: dev_id,
+                device_name: dev_name,
+                token_hash: tok_hash,
+                token_expires_at: .None,
+            },
+            now_ms,
+        ) {
+            .Ok(dev) => {
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("deviceId", dev.id)
+                w.field_str("deviceToken", dev_tok)
+                w.end_object()
+                devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", w.finish())
+                conn.handled = true
+                return true
+            },
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 403u16, "Forbidden", "application/json", "{\"ok\":false,\"error\":\"invalid_or_expired_invite\"}")
+                conn.handled = true
+                return true
+            },
+        }
     }
     if path == "/pair" {
         let pnonce = match try host_relay_random_token(24u64) {
@@ -1315,11 +1529,34 @@ priv fn devbox_write_ready_file(
     host_publish_new(path, bytes.view_of())?
 }
 
+priv fn devbox_drain_wake_fd(fd: i32) needs { std.sys.Fs } {
+    let f = std.os.from_raw(fd)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    loop {
+        buf.clear()
+        let got = try {
+            let n = std.sys.Fs.read_some(f, mut buf)?
+            n > 0
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !got {
+            break
+        }
+    }
+    let _ = std.os.into_raw(move f)
+}
+
 /// Runs the native Blood Devbox private Unix socket server until `SIGTERM`/`SIGINT` or `stop_flag`.
-/// Ready for both standalone CLI (`yuki-server devbox-serve`) and in-process `host_boot.blood` use.
+/// Ready for both standalone CLI (`yuki-server devbox-serve`) and in-process `host_boot.blood` use:
+/// - Only calls `std.sys.Signals.open` when `stop_flag.is_none()` (standalone CLI mode), so an
+///   in-process worker thread never steals `SIGTERM`/`SIGINT` from `host_boot.blood`.
+/// - When `wake_fd` is provided, registers it in the loop's `Poller` so `host_boot.blood` can
+///   wake and join the thread in `< 1ms`.
 pub fn host_devbox_serve(
     config: HostDevboxConfig,
     move stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    wake_fd: Option<i32> = .None,
 ) -> u8 needs {
     SqliteFfi,
     std.sys.Fs,
@@ -1330,6 +1567,7 @@ pub fn host_devbox_serve(
     std.sys.Clock,
     std.sys.Signals,
     std.sys.Random,
+    std.sys.Stdio,
 } fails { ServerError } {
     defer {
         match move stop_flag {
@@ -1357,10 +1595,12 @@ pub fn host_devbox_serve(
     let host_addr = host_relay_resolve_addr(host_parsed.host, host_parsed.port)?
 
     let identity = host_relay_load_or_create_identity(config.data_dir)?
-    let dev_db_path = std.path.join(config.data_dir, "devbox-devices.sqlite")
-    let db = SqliteDb.open(dev_db_path, 5000)?
+    let start_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let yuki_db_path = std.path.join(config.data_dir, "yuki.sqlite")
+    let db = SqliteDb.open(yuki_db_path, 5000)?
     defer db.close_quiet()
-    host_relay_devices_init(db)?
+    device_store_ensure_tables(db)?
+    let _ = consolidate_legacy_device_dbs(db, config.data_dir, start_ms)?
 
     host_devbox_prepare_stale_socket(socket_path)?
     let (listener_raw, socket_id, socket_mode) = host_devbox_bind_socket(socket_path)?
@@ -1380,19 +1620,39 @@ pub fn host_devbox_serve(
         fail ServerError.Io { context: "devbox.poll_register", detail: "failed to watch Unix listener" }
     }
 
-    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
-        let sigs: Vec<std.sys.Signal> = [.Term, .Int, .Hup]
-        let sw = std.sys.Signals.open(sigs)?
-        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
-            let _ = devbox_watch_token(mut poll, sfd.raw_fd(), HOST_DEVBOX_TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+    // CRITICAL: Only install a process-wide SignalWatcher in standalone CLI mode (`stop_flag.is_none()`).
+    // In-process worker threads rely on `stop_flag` + `wake_fd` so `host_boot` owns SIGTERM/SIGINT!
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = if stop_flag.is_none() {
+        try {
+            let sigs: Vec<std.sys.Signal> = [.Term, .Int, .Hup]
+            let sw = std.sys.Signals.open(sigs)?
+            if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                let _ = devbox_watch_token(mut poll, sfd.raw_fd(), HOST_DEVBOX_TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+            }
+            .Some(move sw)
+        } catch {
+            std.sys.IoError { .. } => .None,
         }
-        .Some(move sw)
-    } catch {
-        std.sys.IoError { .. } => .None,
+    } else {
+        .None
+    }
+
+    if wake_fd is .Some(wfd) {
+        if wfd >= 0 {
+            let wf = std.os.from_raw(wfd)
+            std.sys.Net.set_nonblocking(wf, true) ?? ()
+            let _ = std.os.into_raw(move wf)
+            let _ = devbox_watch_token(mut poll, wfd, HOST_DEVBOX_TOKEN_WAKE, std.sys.Interest.of(.Readable))
+        }
     }
 
     if config.ready_file is .Some(rf) {
         if (try devbox_write_ready_file(rf, socket_path, socket_mode, identity, config.auth_token.is_some())) is .Err(err) {
+            if wake_fd is .Some(wfd) {
+                if wfd >= 0 {
+                    std.sys.Poll.deregister(mut poll, wfd) ?? ()
+                }
+            }
             match move sig_watcher_opt {
                 .Some(sw) => std.sys.Signals.close(move sw) ?? (),
                 .None => (),
@@ -1433,6 +1693,20 @@ pub fn host_devbox_serve(
 
         for i in 0..ready.len() {
             let ev = ready[i]
+            if ev.token.raw == HOST_DEVBOX_TOKEN_WAKE {
+                if wake_fd is .Some(wfd) {
+                    if wfd >= 0 {
+                        devbox_drain_wake_fd(wfd)
+                    }
+                }
+                if stop_flag is .Some(sf) {
+                    if sf.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+                        stopping = true
+                        break
+                    }
+                }
+                continue
+            }
             if ev.token.raw == HOST_DEVBOX_TOKEN_SIGNAL {
                 if sig_watcher_opt is .Some(sw) {
                     loop {
@@ -1738,6 +2012,11 @@ pub fn host_devbox_serve(
                 let _ = devbox_flush_outbox(conn.fd, mut conn.outbox)
             }
             devbox_close_client(mut poll, move conn, mut upstream_to_client)
+        }
+    }
+    if wake_fd is .Some(wfd) {
+        if wfd >= 0 {
+            std.sys.Poll.deregister(mut poll, wfd) ?? ()
         }
     }
     match move sig_watcher_opt {

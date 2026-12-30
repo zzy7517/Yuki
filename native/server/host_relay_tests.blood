@@ -451,3 +451,515 @@ test "E2EE v1 session locks out before u64::MAX counter wrap-around" {
         assert sess.locked_out
     }
 }
+
+// ============================================================================
+// Wave 11A F5: Unified Device Store & 4-DB Consolidation Unit Tests
+// ============================================================================
+
+test "device_store CRUD, Node-created default metadata, bearer prefix guard, and invite lifecycle" {
+    provide { SqliteFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ds-crud")?
+        defer tmp.close_quiet()
+
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        device_store_ensure_tables(db)?
+
+        // 1. Node-created paired_device row (NO setting('paired_device.meta.<id>')) defaults cleanly!
+        db.exec(
+            "INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+             VALUES ('dev_node_legacy', 'Old Node Phone', 'EdPubKeyNode123', 1000, 1500, NULL);",
+        )?
+        let node_dev_opt = device_store_get(db, "dev_node_legacy")?
+        let .Some(node_dev) = node_dev_opt else { assert false; return }
+        assert node_dev.name == "Old Node Phone"
+        assert node_dev.pub_key == "EdPubKeyNode123"
+        assert node_dev.transport == "relay"
+        assert node_dev.scopes.len() == 1 && node_dev.scopes[0] == "*"
+        assert node_dev.token_hash.is_none()
+        assert node_dev.expires_at.is_none()
+        assert device_store_is_active(db, "dev_node_legacy", 2000)
+
+        // 2. Register E2EE device, reject duplicates & synthetic bearer pub_key in E2EE path.
+        let reg = device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_e2ee_1",
+                device_name: "Pixel",
+                pub_key: "EdPubKeyPixel",
+                transport: "relay",
+            },
+            2000,
+        )?
+        assert reg.transport == "relay"
+        assert reg.scopes.len() == 1 && reg.scopes[0] == "*"
+        assert (try device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_e2ee_1",
+                device_name: "Dup",
+                pub_key: "EdPubKeyOther",
+                transport: "relay",
+            },
+            2001,
+        )) is .Err(_)
+        assert (try device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_bad_pk",
+                device_name: "Bad",
+                pub_key: "bearer-sha256:deadbeef",
+                transport: "relay",
+            },
+            2001,
+        )) is .Err(_)
+
+        // 3. Monotonic touch_last_seen & COALESCE revocation preservation.
+        device_store_touch_last_seen(db, "dev_e2ee_1", 5000)?
+        device_store_touch_last_seen(db, "dev_e2ee_1", 3000)?
+        let .Some(touched) = device_store_get(db, "dev_e2ee_1")? else { assert false; return }
+        assert touched.last_seen_at == .Some(5000)
+
+        assert device_store_revoke(db, "dev_e2ee_1", 6000)?
+        assert device_store_revoke(db, "dev_e2ee_1", 9000)?
+        assert !device_store_revoke(db, "dev_nonexistent", 9000)?
+        let .Some(revoked_dev) = device_store_get(db, "dev_e2ee_1")? else { assert false; return }
+        assert revoked_dev.revoked_at == .Some(6000)
+        assert !device_store_is_active(db, "dev_e2ee_1", 6500)
+        // Touching a revoked device must not advance last_seen_at.
+        device_store_touch_last_seen(db, "dev_e2ee_1", 9999)?
+        let .Some(revoked_after_touch) = device_store_get(db, "dev_e2ee_1")? else { assert false; return }
+        assert revoked_after_touch.last_seen_at == .Some(5000)
+
+        // 4. Create & redeem scoped bearer invite -> pub_key prefixed with bearer-sha256:, single-use enforced.
+        let inv_hash = host_sha256_str("secret-invite-1")
+        let tok_hash = host_sha256_str("secret-bearer-tok-1")
+        device_store_create_invite(
+            db,
+            UnifiedPairingInvite {
+                invite_id: "inv_01",
+                invite_hash: inv_hash.clone(),
+                label: "CI Runner",
+                scopes: ["projects.list", "tasks.list"],
+                max_uses: 1,
+                uses_left: 1,
+                expires_at: 100_000,
+                revoked_at: .None,
+                redeemed_at: .None,
+                redeemed_device_id: .None,
+                created_at: 2000,
+            },
+            2000,
+        )?
+        let bdev = device_store_redeem_invite(
+            db,
+            DeviceRedeemInviteInput {
+                candidate_invite_hash: inv_hash.clone(),
+                device_id: "dev_bearer_01",
+                device_name: "",
+                token_hash: tok_hash.clone(),
+                token_expires_at: .Some(50_000),
+            },
+            3000,
+        )?
+        assert bdev.name == "CI Runner"
+        assert bdev.pub_key == "bearer-sha256:$tok_hash"
+        assert device_store_is_bearer_only_pubkey(bdev.pub_key)
+        assert bdev.transport == "bearer"
+        assert bdev.scopes.len() == 2 && bdev.scopes[0] == "projects.list" && bdev.scopes[1] == "tasks.list"
+        assert bdev.invite_id == .Some("inv_01")
+
+        // Second redemption of exhausted invite fails closed.
+        assert (try device_store_redeem_invite(
+            db,
+            DeviceRedeemInviteInput {
+                candidate_invite_hash: inv_hash,
+                device_id: "dev_bearer_02",
+                device_name: "Second",
+                token_hash: host_sha256_str("other-tok"),
+                token_expires_at: .None,
+            },
+            3001,
+        )) is .Err(_)
+
+        // Constant-time bearer lookup respects expiry & revocation.
+        let found = device_store_lookup_by_bearer_hash(db, tok_hash, 40_000)
+        assert found is .Some(_)
+        assert device_store_lookup_by_bearer_hash(db, tok_hash, 50_000).is_none()
+        assert device_store_revoke(db, "dev_bearer_01", 40_001)?
+        assert device_store_lookup_by_bearer_hash(db, tok_hash, 40_002).is_none()
+
+        let all = device_store_list_all(db)?
+        assert all.len() == 3
+    }
+}
+
+test "consolidate_legacy_device_dbs enforces all 5 merge rules, 0600 backup archival, and idempotency" {
+    provide { SqliteFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ds-merge")?
+        defer tmp.close_quiet()
+
+        let now_ms: i64 = 10_000
+        let yuki_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let yuki_db = SqliteDb.open(yuki_path, 5000)?
+        defer yuki_db.close_quiet()
+        device_store_ensure_tables(yuki_db)?
+
+        // Seed yuki.sqlite:
+        // - dev_scoped_placeholder: legacy host_subsystems placeholder (pub_key="", no meta -> wildcard default)
+        // - dev_intersect: existing meta with 3 scopes
+        // - dev_rev_in_yuki: revoked in yuki at 400
+        yuki_db.exec(
+            "INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at) VALUES
+               ('dev_scoped_placeholder', 'Scoped CLI', '', 1000, 1100, NULL),
+               ('dev_intersect', 'Intersect Dev', 'bearer-sha256:aaa111', 1000, 1200, NULL),
+               ('dev_rev_in_yuki', 'Revoked Phone', 'EdKeyRevYuki', 300, 350, 400);",
+        )?
+        yuki_db.exec(
+            "INSERT INTO setting (key, value, updated_at) VALUES
+               ('paired_device.meta.dev_intersect', '{\"scopes\":[\"projects.read\",\"tasks.list\",\"tasks.create\"],\"transport\":\"bearer\",\"tokenHash\":\"aaa111\",\"expiresAt\":null,\"inviteId\":null}', 1000);",
+        )?
+
+        // Seed legacy relay-devices.sqlite:
+        let relay_path = std.path.join(tmp.path(), "relay-devices.sqlite")
+        {
+            let rdb = SqliteDb.open(relay_path, 5000)?
+            defer rdb.close_quiet()
+            rdb.exec(
+                "CREATE TABLE paired_device (
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL, pub_key TEXT NOT NULL,
+                   created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked_at INTEGER
+                 );
+                 INSERT INTO paired_device VALUES
+                   ('dev_rev_in_yuki', 'Revoked Phone', 'EdKeyRevYuki', 500, 9500, NULL),
+                   ('dev_rev_in_relay', 'Relay Revoked', 'EdKeyRevRelay', 200, 300, 500),
+                   ('dev_conflict', 'Conflict Dev', 'EdKeyConflictA', 600, 700, NULL),
+                   ('dev_dual', 'Dual Phone', 'EdKeyDualSame', 400, 600, NULL);",
+            )?
+        }
+
+        // Seed legacy devbox-devices.sqlite:
+        let devbox_path = std.path.join(tmp.path(), "devbox-devices.sqlite")
+        {
+            let ddb = SqliteDb.open(devbox_path, 5000)?
+            defer ddb.close_quiet()
+            ddb.exec(
+                "CREATE TABLE paired_device (
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL, pub_key TEXT NOT NULL,
+                   created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked_at INTEGER
+                 );
+                 INSERT INTO paired_device VALUES
+                   ('dev_rev_in_relay', 'Relay Revoked', 'EdKeyRevRelay', 250, 9900, NULL),
+                   ('dev_conflict', 'Conflict Dev', 'EdKeyConflictB', 650, 750, NULL),
+                   ('dev_dual', 'Dual Phone', 'EdKeyDualSame', 150, 8800, NULL);",
+            )?
+        }
+
+        // Seed legacy pairing.sqlite (scoped tokens + active/expired/revoked/exhausted invites):
+        let pairing_path = std.path.join(tmp.path(), "pairing.sqlite")
+        let bearer_hash = host_sha256_str("legacy-scoped-token")
+        let active_inv_hash = host_sha256_str("legacy-active-invite")
+        {
+            let pdb = SqliteDb.open(pairing_path, 5000)?
+            defer pdb.close_quiet()
+            pdb.exec(
+                "CREATE TABLE pairing_invites (
+                   invite_id TEXT PRIMARY KEY, invite_hash TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
+                   scopes TEXT NOT NULL, max_uses INTEGER NOT NULL, uses_left INTEGER NOT NULL,
+                   expires_at INTEGER NOT NULL, revoked_at INTEGER, redeemed_at INTEGER,
+                   redeemed_device_id TEXT, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE pairing_device_tokens (
+                   device_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
+                   invite_id TEXT, expires_at INTEGER, revoked_at INTEGER,
+                   last_used_at INTEGER, created_at INTEGER NOT NULL
+                 );",
+            )?
+            let ins_tok = pdb.prepare(
+                "INSERT INTO pairing_device_tokens VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+            )?
+            defer ins_tok.finalize_quiet()
+            // dev_scoped_placeholder with restricted scopes
+            ins_tok.bind_text(1, "dev_scoped_placeholder")?
+            ins_tok.bind_text(2, bearer_hash)?
+            ins_tok.bind_text(3, "[\"projects.read\",\"tasks.list\"]")?
+            ins_tok.bind_text(4, "inv_old")?
+            ins_tok.bind_i64(5, 90_000)?
+            ins_tok.bind_null(6)?
+            ins_tok.bind_i64(7, 4500)?
+            ins_tok.bind_i64(8, 900)?
+            let _ = ins_tok.step()?
+            ins_tok.reset()?
+
+            // dev_intersect narrows to ["projects.read","tasks.list"]
+            ins_tok.bind_text(1, "dev_intersect")?
+            ins_tok.bind_text(2, "aaa111")?
+            ins_tok.bind_text(3, "[\"tasks.list\",\"projects.read\"]")?
+            ins_tok.bind_null(4)?
+            ins_tok.bind_null(5)?
+            ins_tok.bind_null(6)?
+            ins_tok.bind_i64(7, 5100)?
+            ins_tok.bind_i64(8, 950)?
+            let _ = ins_tok.step()?
+
+            let ins_inv = pdb.prepare(
+                "INSERT INTO pairing_invites VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, 1000);",
+            )?
+            defer ins_inv.finalize_quiet()
+            // Active invite (migrated)
+            ins_inv.bind_text(1, "inv_active")?
+            ins_inv.bind_text(2, active_inv_hash)?
+            ins_inv.bind_text(3, "Active Inv")?
+            ins_inv.bind_text(4, "[\"read\"]")?
+            ins_inv.bind_i64(5, 2)?
+            ins_inv.bind_i64(6, 2)?
+            ins_inv.bind_i64(7, 50_000)?
+            ins_inv.bind_null(8)?
+            let _ = ins_inv.step()?
+            ins_inv.reset()?
+
+            // Expired invite (skipped)
+            ins_inv.bind_text(1, "inv_expired")?
+            ins_inv.bind_text(2, "h_exp")?
+            ins_inv.bind_text(3, "Expired")?
+            ins_inv.bind_text(4, "[\"read\"]")?
+            ins_inv.bind_i64(5, 1)?
+            ins_inv.bind_i64(6, 1)?
+            ins_inv.bind_i64(7, 9_999)?
+            ins_inv.bind_null(8)?
+            let _ = ins_inv.step()?
+            ins_inv.reset()?
+
+            // Revoked invite (skipped)
+            ins_inv.bind_text(1, "inv_revoked")?
+            ins_inv.bind_text(2, "h_rev")?
+            ins_inv.bind_text(3, "Revoked")?
+            ins_inv.bind_text(4, "[\"read\"]")?
+            ins_inv.bind_i64(5, 1)?
+            ins_inv.bind_i64(6, 1)?
+            ins_inv.bind_i64(7, 50_000)?
+            ins_inv.bind_i64(8, 5_000)?
+            let _ = ins_inv.step()?
+            ins_inv.reset()?
+
+            // Exhausted invite (skipped)
+            ins_inv.bind_text(1, "inv_exhausted")?
+            ins_inv.bind_text(2, "h_exh")?
+            ins_inv.bind_text(3, "Exhausted")?
+            ins_inv.bind_text(4, "[\"read\"]")?
+            ins_inv.bind_i64(5, 1)?
+            ins_inv.bind_i64(6, 0)?
+            ins_inv.bind_i64(7, 50_000)?
+            ins_inv.bind_null(8)?
+            let _ = ins_inv.step()?
+        }
+
+        // Run consolidation!
+        let report = consolidate_legacy_device_dbs(yuki_db, tmp.path(), now_ms)?
+        assert report.migrated_files.len() == 3
+        assert report.migrated_invites == 1
+        assert report.quarantined_conflicts == 1
+
+        // Rule 1: Revocation strictly wins even when another DB has newer last_seen_at!
+        let .Some(d_ry) = device_store_get(yuki_db, "dev_rev_in_yuki")? else { assert false; return }
+        assert d_ry.revoked_at == .Some(400)
+        assert d_ry.last_seen_at == .Some(9500)
+        assert !device_store_is_active(yuki_db, "dev_rev_in_yuki", now_ms)
+
+        let .Some(d_rr) = device_store_get(yuki_db, "dev_rev_in_relay")? else { assert false; return }
+        assert d_rr.revoked_at == .Some(500)
+        assert d_rr.last_seen_at == .Some(9900)
+        assert d_rr.transport == "relay+devbox"
+        assert !device_store_is_active(yuki_db, "dev_rev_in_relay", now_ms)
+
+        // Rule 2: Least-privilege scopes preserved (NEVER escalated to ["*"]).
+        let .Some(d_sc) = device_store_get(yuki_db, "dev_scoped_placeholder")? else { assert false; return }
+        assert d_sc.pub_key == "bearer-sha256:$bearer_hash"
+        assert d_sc.transport == "bearer"
+        assert d_sc.scopes.len() == 2 && d_sc.scopes[0] == "projects.read" && d_sc.scopes[1] == "tasks.list"
+        assert d_sc.created_at == 900
+        assert d_sc.last_seen_at == .Some(4500)
+        assert device_store_lookup_by_bearer_hash(yuki_db, bearer_hash, now_ms) is .Some(_)
+
+        let .Some(d_ix) = device_store_get(yuki_db, "dev_intersect")? else { assert false; return }
+        assert d_ix.scopes.len() == 2 && d_ix.scopes[0] == "projects.read" && d_ix.scopes[1] == "tasks.list"
+
+        // Rule 3: Pubkey conflict quarantined (forced revoke).
+        let .Some(d_cf) = device_store_get(yuki_db, "dev_conflict")? else { assert false; return }
+        assert d_cf.revoked_at == .Some(now_ms)
+        assert !device_store_is_active(yuki_db, "dev_conflict", now_ms)
+
+        // Rule 4: Timestamps (MIN created_at, MAX last_seen_at) & transport union ("relay+devbox").
+        let .Some(d_du) = device_store_get(yuki_db, "dev_dual")? else { assert false; return }
+        assert d_du.created_at == 150
+        assert d_du.last_seen_at == .Some(8800)
+        assert d_du.transport == "relay+devbox"
+        assert d_du.revoked_at.is_none()
+        assert device_store_is_active(yuki_db, "dev_dual", now_ms)
+
+        // Rule 5: Only active invite migrated and redeemable.
+        let redeemed = device_store_redeem_invite(
+            yuki_db,
+            DeviceRedeemInviteInput {
+                candidate_invite_hash: active_inv_hash,
+                device_id: "dev_from_migrated_inv",
+                device_name: "Migrated Invite Client",
+                token_hash: host_sha256_str("new-tok-from-inv"),
+                token_expires_at: .None,
+            },
+            now_ms + 1,
+        )?
+        assert redeemed.scopes.len() == 1 && redeemed.scopes[0] == "read"
+
+        // All 3 legacy files archived to .migrated-v1.bak with exact 0600 mode, originals & sidecars removed!
+        let legacy_paths: Vec<str> = [pairing_path, relay_path, devbox_path]
+        for i in 0..legacy_paths.len() {
+            let lp = legacy_paths[i]
+            assert !std.sys.Fs.exists(lp)?
+            assert !std.sys.Fs.exists("$lp-wal")?
+            assert !std.sys.Fs.exists("$lp-shm")?
+            let bak = "$lp.migrated-v1.bak"
+            assert std.sys.Fs.exists(bak)?
+            let st = std.sys.Fs.stat(bak)?
+            assert (st.mode & 511u16) == 384u16
+        }
+
+        // Idempotency on rerun: 0 files migrated, state unchanged.
+        let rerun = consolidate_legacy_device_dbs(yuki_db, tmp.path(), now_ms + 100)?
+        assert rerun.migrated_files.len() == 0
+        assert !device_store_is_active(yuki_db, "dev_rev_in_relay", now_ms + 100)
+    }
+}
+
+test "consolidate_legacy_device_dbs fails closed on corrupt legacy DB with full rollback and zero renames" {
+    provide { SqliteFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ds-corrupt")?
+        defer tmp.close_quiet()
+
+        let yuki_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let yuki_db = SqliteDb.open(yuki_path, 5000)?
+        defer yuki_db.close_quiet()
+        device_store_ensure_tables(yuki_db)?
+        let _ = device_store_register_e2ee(
+            yuki_db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_preexisting",
+                device_name: "Preexisting",
+                pub_key: "EdKeyPre",
+                transport: "relay",
+            },
+            1000,
+        )?
+
+        // Valid relay-devices.sqlite with a new device:
+        let relay_path = std.path.join(tmp.path(), "relay-devices.sqlite")
+        {
+            let rdb = SqliteDb.open(relay_path, 5000)?
+            defer rdb.close_quiet()
+            rdb.exec(
+                "CREATE TABLE paired_device (
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL, pub_key TEXT NOT NULL,
+                   created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked_at INTEGER
+                 );
+                 INSERT INTO paired_device VALUES ('dev_from_relay', 'R', 'EdKeyR', 500, 600, NULL);",
+            )?
+        }
+
+        // Corrupt pairing.sqlite (invalid garbage bytes):
+        let pairing_path = std.path.join(tmp.path(), "pairing.sqlite")
+        let garbage = std.bytes.Bytes.new()
+        garbage.push_str("NOT A VALID SQLITE DATABASE FILE - CORRUPTED BYTES")
+        std.sys.Fs.write_atomic(pairing_path, garbage.view_of())?
+
+        // Consolidation MUST fail closed!
+        assert (try consolidate_legacy_device_dbs(yuki_db, tmp.path(), 5000)) is .Err(_)
+
+        // Zero partial writes in yuki.sqlite!
+        let devs = device_store_list_all(yuki_db)?
+        assert devs.len() == 1 && devs[0].id == "dev_preexisting"
+
+        // Zero legacy files renamed!
+        assert std.sys.Fs.exists(relay_path)?
+        assert std.sys.Fs.exists(pairing_path)?
+        assert !std.sys.Fs.exists("$relay_path.migrated-v1.bak")?
+        assert !std.sys.Fs.exists("$pairing_path.migrated-v1.bak")?
+    }
+}
+
+test "in-process host_devbox_serve respects stop_flag without opening Signals" {
+    provide { SqliteFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dbx-inproc")?
+        defer tmp.close_quiet()
+
+        let priv_dir = std.path.join(tmp.path(), "priv")
+        std.sys.Fs.create_dir_mode(priv_dir, 448u32)?
+
+        // Pre-signaled stop_flag proves the loop takes the in-process path (`stop_flag.is_some()`,
+        // no `Signals.open`), binds & cleans up `host.sock`, and returns 0 immediately.
+        let stop = std.sync.Shared.new_atomic(true)
+        let cfg = HostDevboxConfig {
+            data_dir: priv_dir.clone(),
+            host_ws_url: "ws://127.0.0.1:19999/ws",
+        }
+        let rc = host_devbox_serve(cfg, move .Some(stop), .None)?
+        assert rc == 0u8
+        assert !std.sys.Fs.exists(std.path.join(priv_dir, "host.sock"))?
+        assert std.sys.Fs.exists(std.path.join(priv_dir, "yuki.sqlite"))?
+    }
+}
+
+test "in-process host_relay_run_bridge respects stop_flag without opening Signals and publishes RelayLiveSnapshot" {
+    provide { SqliteFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-rel-inproc")?
+        defer tmp.close_quiet()
+
+        // Seed 1 active and 1 revoked device in yuki.sqlite.
+        let yuki_path = std.path.join(tmp.path(), "yuki.sqlite")
+        {
+            let db = SqliteDb.open(yuki_path, 5000)?
+            defer db.close_quiet()
+            device_store_ensure_tables(db)?
+            let _ = device_store_register_e2ee(
+                db,
+                DeviceRegisterE2eeInput {
+                    device_id: "dev_snap_active_1",
+                    device_name: "Active",
+                    pub_key: "EdKeySnap1",
+                    transport: "relay",
+                },
+                1000,
+            )?
+            let _ = device_store_register_e2ee(
+                db,
+                DeviceRegisterE2eeInput {
+                    device_id: "dev_snap_revoked_2",
+                    device_name: "Revoked",
+                    pub_key: "EdKeySnap2",
+                    transport: "relay",
+                },
+                1000,
+            )?
+            assert device_store_revoke(db, "dev_snap_revoked_2", 1500)?
+        }
+
+        let stop = std.sync.Shared.new_atomic(true)
+        let snap = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial("ws://127.0.0.1:19998"))
+        defer std.sync.Shared.release_mutex(move snap)
+
+        let cfg = HostRelayBridgeConfig {
+            relay_url: "ws://127.0.0.1:19998",
+            data_dir: tmp.path(),
+            host_ws_url: "ws://127.0.0.1:19999/ws",
+        }
+        let rc = host_relay_run_bridge(cfg, move .Some(stop), .None, move .Some(snap.share()))?
+        assert rc == 0u8
+
+        let (connected, host_id_len, active_devs) = snap.with_mutex({ s =>
+            (s.connected, s.relay_host_id.len(), s.active_devices)
+        })
+        assert !connected
+        assert host_id_len == 16u64
+        assert active_devs == 1u64
+    }
+}
