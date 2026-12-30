@@ -91,6 +91,91 @@ priv fn mem_dom_open_db(data_dir: str) -> SqliteDb needs { SqliteFfi } fails { S
     mdb
 }
 
+priv fn mem_dom_global_leader_conv_id(host_db: SqliteDb) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let .Some(srow) = host_db_get_setting(host_db, "leader.globalChat")? else {
+        return .None
+    }
+    let raw = srow.value.trim()
+    if raw.is_empty() || raw == "null" {
+        return .None
+    }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_str(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    if (try cur.next_doc()) is .Ok(.Some(doc)) {
+        if (try doc.as_str()) is .Ok(s) {
+            let t = s.trim()
+            return if t.is_empty() { .None } else { .Some(t.clone()) }
+        }
+    }
+    .Some(raw.clone())
+}
+
+/// Refreshes archived/deleted/removed visibility in `memory_sessions` from `host_db`
+/// WITHOUT indexing new `session_entry` rows or advancing `memory_cursor` (used when
+/// `memory.logIndexEnabled == "false"` so PM 166 hiding still takes effect immediately).
+priv fn mem_dom_refresh_visibility_only(
+    host_db: SqliteDb,
+    mdb: SqliteDb,
+    leader_id: Option<str>,
+) needs { SqliteFfi } fails { ServerError } {
+    let conv_rows = load_host_conversations(host_db)?
+    let host_conv_ids: Vec<str> = Vec.with_capacity(conv_rows.len())
+    mdb.with_transaction() {
+        for i in 0..conv_rows.len() {
+            let c = conv_rows[i]
+            host_conv_ids.push(c.id.clone())
+            let sid = "conv:${c.id}"
+            let scope_opt = mem_resolve_scope(MemScopeInput {
+                conv_id: c.id.clone(),
+                conv_scope: c.scope.clone(),
+                project_id: c.project_id.clone(),
+                project_kind: c.project_kind.clone(),
+                task_id: c.task_id.clone(),
+                swarm_id: c.swarm_id.clone(),
+                workspace_task_id: c.workspace_task_id.clone(),
+                is_main: c.is_main,
+                archived: c.archived,
+                deleted: c.deleted,
+                project_archived: c.project_archived,
+                project_deleted: c.project_deleted,
+                task_archived: c.task_archived,
+                global_leader_conv_id: leader_id.clone(),
+            })
+            if scope_opt.is_none() {
+                let is_arch = c.archived || c.project_archived || c.task_archived
+                hide_memory_session(mdb, sid, is_arch, c.deleted || c.project_deleted || !is_arch)?
+            }
+        }
+        mark_removed_conversations_deleted(mdb, host_conv_ids.slice(0, host_conv_ids.len()))?
+    }?
+}
+
+/// Incrementally syncs committed host `session_entry` rows & conversation/task visibility
+/// into `<data_dir>/memory.sqlite` when log indexing is enabled; when disabled (`"false"`),
+/// skips indexing new entries while still refreshing archived/deleted visibility (PM 166).
+/// Strictly READ-ONLY on `host_db` (NEVER writes to `session`, `session_entry`, or cursors
+/// in `host_db`; owns only `memory.sqlite`'s independent `memory_cursor`).
+priv fn mem_dom_sync_if_enabled(host_db: SqliteDb, mdb: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    let has_host_rows = host_db.query_i64(
+        "SELECT EXISTS(SELECT 1 FROM conversation) OR EXISTS(SELECT 1 FROM session_entry);",
+    )? != 0i64
+    let cur = mem_read_cursor(mdb, "session_entry")?
+    if !has_host_rows && cur.last_rowid == 0i64 && cur.repair_through == 0i64 {
+        return
+    }
+    let leader_id = mem_dom_global_leader_conv_id(host_db)?
+    let log_disabled = match host_db_get_setting(host_db, "memory.logIndexEnabled")? {
+        .Some(row) => row.value.trim() == "false",
+        .None => false,
+    }
+    if log_disabled {
+        mem_dom_refresh_visibility_only(host_db, mdb, leader_id)?
+        return
+    }
+    let _ = mem_sync_from_host(host_db, mdb, leader_id)?
+}
+
 priv fn mem_dom_active_projects(host_db: SqliteDb) -> Vec<MemDomProjectInfo> needs { SqliteFfi } fails { ServerError } {
     let stmt = host_db.prepare(
         "SELECT id, name FROM project
@@ -466,6 +551,9 @@ priv fn mem_dom_handle_overview(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
     }
     defer mdb.close_quiet()
+    if (try mem_dom_sync_if_enabled(host_db, mdb)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
+    }
 
     let active_projects = match try mem_dom_active_projects(host_db) {
         .Ok(p) => p,
@@ -599,6 +687,9 @@ priv fn mem_dom_handle_read_scope(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
     }
     defer mdb.close_quiet()
+    if (try mem_dom_sync_if_enabled(host_db, mdb)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
+    }
 
     let entries = match try mem_dom_list_cache_rows(mdb, resolved.scope, include_inactive) {
         .Ok(rows) => rows,
@@ -1049,6 +1140,9 @@ priv fn mem_dom_handle_read_events(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
     }
     defer mdb.close_quiet()
+    if (try mem_dom_sync_if_enabled(host_db, mdb)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
+    }
 
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"events\":[")
@@ -1146,6 +1240,9 @@ priv fn mem_dom_handle_search_sessions(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
     }
     defer mdb.close_quiet()
+    if (try mem_dom_sync_if_enabled(host_db, mdb)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
+    }
 
     let terms = mem_extract_terms(query, false)
     let search_terms: Vec<str> = []
@@ -1168,7 +1265,7 @@ priv fn mem_dom_handle_search_sessions(
             let fts_q = mem_dom_fts_literal(term)
             let fts_stmt = mdb.prepare(
                 "SELECT e.id, e.session_id, s.scope, s.project_name, e.seq, e.ts, e.role, e.kind,
-                        e.tool_name, s.title, e.content
+                        e.tool_name, s.title, e.content, e.original_len, e.has_full_text
                  FROM memory_events_fts_u61 f
                  JOIN memory_events e ON e.id = f.rowid
                  JOIN memory_sessions s ON s.id = e.session_id
@@ -1188,10 +1285,13 @@ priv fn mem_dom_handle_search_sessions(
                 if dup { continue }
                 seen_ids.push(eid)
                 let content = fts_stmt.column_text(10)?
+                let raw_orig = fts_stmt.column_i64(11)
+                let orig_len = if raw_orig > 0 { raw_orig.to_u64() } else { mem_utf8_to_utf16(content).len() }
+                let has_full = fts_stmt.column_i64(12) != 0
                 let snippet = mem_build_snippet(
                     content,
-                    content.len(),
-                    false,
+                    orig_len,
+                    has_full,
                     search_terms.slice(0, search_terms.len()),
                     180u32,
                     .None,
@@ -1231,7 +1331,7 @@ priv fn mem_dom_handle_search_sessions(
             let pat = mem_dom_escape_like(query)
             let like_stmt = mdb.prepare(
                 "SELECT e.id, e.session_id, s.scope, s.project_name, e.seq, e.ts, e.role, e.kind,
-                        e.tool_name, s.title, e.content
+                        e.tool_name, s.title, e.content, e.original_len, e.has_full_text
                  FROM memory_events e
                  JOIN memory_sessions s ON s.id = e.session_id
                  WHERE s.scope = ?1 AND s.archived = 0 AND s.deleted = 0
@@ -1250,10 +1350,13 @@ priv fn mem_dom_handle_search_sessions(
                 if dup { continue }
                 seen_ids.push(eid)
                 let content = like_stmt.column_text(10)?
+                let raw_orig = like_stmt.column_i64(11)
+                let orig_len = if raw_orig > 0 { raw_orig.to_u64() } else { mem_utf8_to_utf16(content).len() }
+                let has_full = like_stmt.column_i64(12) != 0
                 let snippet = mem_build_snippet(
                     content,
-                    content.len(),
-                    false,
+                    orig_len,
+                    has_full,
                     search_terms.slice(0, search_terms.len()),
                     180u32,
                     .None,
@@ -1342,6 +1445,9 @@ priv fn mem_dom_handle_read_session(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
     }
     defer mdb.close_quiet()
+    if (try mem_dom_sync_if_enabled(host_db, mdb)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
+    }
 
     let sess_meta_res: Result<Option<(str, str, i64)>, ServerError> = try {
         let s = mdb.prepare(
@@ -1487,11 +1593,17 @@ pub fn domain_memory_dispatch(
     target: str,
     action: str,
     args_raw: str,
-    _caller: CallerContext,
+    caller: CallerContext,
     now_ms: i64,
 ) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
     if target != "memory" {
         return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "insufficient_scope: $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
     }
     let src = if args_raw.is_empty() { "{}" } else { args_raw }
     let bytes = std.bytes.Bytes.with_capacity(src.len())
