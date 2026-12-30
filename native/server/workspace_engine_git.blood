@@ -922,6 +922,155 @@ pub fn ws_git_run(
     }
 }
 
+/// Run an arbitrary non-interactive command (`gh`, `glab`, `layerfs`, `cargo`, `tar`, `curl`, etc.)
+/// with bounded stdout/stderr, scrubbed interactive prompts, custom env overrides, and `own_group: true`.
+pub fn ws_cmd_run(
+    program: str,
+    cwd: Option<str>,
+    args: Vec<str>,
+    env_overrides: Vec<(str, str)>,
+    timeout_ms: u64,
+    max_stdout: u64,
+) -> WsGitResult needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if cwd is .Some(dir) && !dir.is_empty() {
+        std.sys.in_dir(mut cmd, dir)
+    }
+    let env: Vec<str> = []
+    let inherited_keys: Vec<str> = [
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TEMP", "TMP",
+        "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+        "GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_CONFIG_DIR",
+        "GITLAB_TOKEN", "GITLAB_HOST", "GLAB_CONFIG_DIR",
+        "CARGO_HOME", "RUSTUP_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "SSH_AUTH_SOCK", "YUKI_LAYERFS_PACKAGES", "YUKI_RUST_CARGO_REPO_URL",
+    ]
+    let overridden: Map<str, bool> = Map.new()
+    for oi in 0..env_overrides.len() {
+        let (k, _) = env_overrides[oi]
+        overridden.insert(k.clone(), true)
+    }
+    for ki in 0..inherited_keys.len() {
+        let k = inherited_keys[ki]
+        if overridden.lookup(k).is_some() { continue }
+        if std.sys.Env.var(k) is .Some(v) {
+            env.push("$k=$v")
+        }
+    }
+    if overridden.lookup("LC_ALL").is_none() { env.push("LC_ALL=C") }
+    if overridden.lookup("GIT_TERMINAL_PROMPT").is_none() { env.push("GIT_TERMINAL_PROMPT=0") }
+    if overridden.lookup("GH_PROMPT_DISABLED").is_none() { env.push("GH_PROMPT_DISABLED=1") }
+    if overridden.lookup("GLAB_NO_PROMPT").is_none() { env.push("GLAB_NO_PROMPT=1") }
+    for oi in 0..env_overrides.len() {
+        let (k, v) = env_overrides[oi]
+        env.push("$k=$v")
+    }
+    cmd.env = .Some(env)
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        err => fail io_err("ws_cmd_run.spawn", err),
+    }
+
+    let stdout = std.bytes.Bytes.with_capacity(4096)
+    let stderr_buf = BoundedStderr.new(8192)
+    let overflowed = false
+    let timed_out = try {
+        let scratch_out = std.bytes.Bytes.with_capacity(4096)
+        let scratch_err = std.bytes.Bytes.with_capacity(1024)
+        let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+        let out_eof = false
+        let err_eof = false
+        let finished = true
+        while !out_eof || !err_eof {
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                finished = false
+                break
+            }
+            let rem = deadline - now
+            let step = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+            if !out_eof {
+                scratch_out.clear()
+                match (try child.read_stdout_within(mut scratch_out, step)) {
+                    .Ok(0) => out_eof = true,
+                    .Ok(_) => {
+                        if max_stdout > 0 && stdout.len() + scratch_out.len() > max_stdout {
+                            overflowed = true
+                            finished = false
+                            break
+                        }
+                        stdout.push_bytes(scratch_out.view_of())
+                    },
+                    .Err(err) => match ws_pipe_read_action(err) {
+                        .Retry => (),
+                        .Fail => fail io_err("ws_cmd_run.read_stdout", err),
+                    },
+                }
+            }
+            let wait = if out_eof { step } else { 0u64 }
+            while !err_eof && std.sys.Clock.now() < deadline {
+                scratch_err.clear()
+                match (try child.read_stderr_within(mut scratch_err, wait)) {
+                    .Ok(0) => err_eof = true,
+                    .Ok(_) => {
+                        stderr_buf.push(scratch_err.view_of())
+                        wait = 0
+                    },
+                    .Err(err) => match ws_pipe_read_action(err) {
+                        .Retry => break,
+                        .Fail => fail io_err("ws_cmd_run.read_stderr", err),
+                    },
+                }
+            }
+        }
+        !finished
+    } catch {
+        err => {
+            child.abort()
+            fail err
+        },
+    }
+
+    let exit_code: i32 = if timed_out || overflowed {
+        child.abort()
+        -1
+    } else {
+        let ex = try {
+            child.wait()?
+        } catch {
+            err => fail io_err("ws_cmd_run.wait", err),
+        }
+        match ex {
+            .Code { code } => code.to_i32(),
+            .Signal { number } => -(number.to_i32()),
+            .Unknown => -1,
+        }
+    }
+
+    WsGitResult {
+        ok: !timed_out && !overflowed && exit_code == 0,
+        exit_code,
+        timed_out: timed_out && !overflowed,
+        stdout,
+        stderr_retained: stderr_buf.retained.into_str_lossy(),
+        stderr_truncated: stderr_buf.truncated || overflowed,
+    }
+}
+
 /// Normalize a non-root directory path by stripping trailing `/`.
 /// Returns `.None` for empty strings or root-only paths (`"/"`, `"///"`).
 priv fn ws_normalize_dir_path(path: str) -> Option<str> {

@@ -1,14 +1,92 @@
 namespace yuki_server
 
 // ============================================================================
-// `taskWorkspace.*` P0 Handlers (11 Ops)
+// Remote SSH Workspace RPC Helper (`M-082`)
+// ============================================================================
+
+priv fn dws_remote_comparison_fields(db: SqliteDb, mut w: std.json.Writer, where: DomainWorkspaceWhere) needs { SqliteFfi } {
+    w.field_str("root", where.path)
+    w.field_str("scope", where.scope)
+    host_json_write_opt_str(mut w, "base", where.base)
+    if where.remote_name is .Some(rn) && !rn.is_empty() { w.field_str("remoteName", rn) }
+    host_json_write_opt_str(mut w, "defaultBranch", where.default_branch)
+    if where.explicit_base { w.field_bool("explicitBase", true) }
+    if !where.task_branch_prefix.is_empty() && where.task_branch_prefix != "yuki" {
+        w.field_str("taskBranchPrefix", where.task_branch_prefix)
+    }
+    if dws_saved_comparison(db, where.compare_key) is .Some(sc) { w.field_str("savedComparison", sc) }
+}
+
+priv fn dws_extract_remote_field_or_err(raw: str, field: str) -> Result<str, (str, str)> {
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(("git_failed", "Malformed remote workspace reply")),
+    }
+    if acp_json_opt_str(doc, "error") is .Some(code) && !code.is_empty() {
+        let msg = acp_json_opt_str(doc, "detail") ?? "Workspace operation failed: $code"
+        return .Err((code, msg))
+    }
+    if field.is_empty() { return .Ok(raw.clone()) }
+    match acp_json_opt_field(doc, field) {
+        .Some(f) => match try acp_cursor_raw_str(f) {
+            .Ok(s) => .Ok(s),
+            .Err(_) => .Err(("git_failed", "Malformed remote workspace payload")),
+        },
+        .None => .Err(("file_io", "Missing '$field' in remote workspace reply")),
+    }
+}
+
+priv fn dws_remote_git_run(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    where: DomainWorkspaceWhere,
+    args: Vec<str>,
+) -> Result<(bool, str, str), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("cwd", where.path)
+    host_json_write_str_array(mut w, "args", args)
+    w.field_u64("timeoutMs", DWS_GIT_TIMEOUT_MS)
+    w.end_object()
+    let (raw, _) = ssh_remote_machine_rpc(db, rt, where.machine_id, "git.run", w.finish(), DWS_GIT_TIMEOUT_MS, .None)?
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(("git_failed", "Malformed remote git.run reply")),
+    }
+    let code = acp_json_opt_i64(doc, "code") ?? -1i64
+    let stdout = acp_json_opt_str(doc, "stdout") ?? ""
+    let stderr = acp_json_opt_str(doc, "stderr") ?? ""
+    .Ok((code == 0i64, stdout, stderr))
+}
+
+// ============================================================================
+// `taskWorkspace.*` P0 Handlers
 // ============================================================================
 
 priv fn dws_handle_status_for_where(
     db: SqliteDb,
+    rt: HostRuntimeState,
     where: DomainWorkspaceWhere,
     refresh_remote: bool,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !where.local {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        dws_remote_comparison_fields(db, mut w, where)
+        if refresh_remote { w.field_bool("refreshRemote", true) }
+        w.end_object()
+        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "workspace.status", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("workspace.status")) {
+            .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "status") {
+                .Ok(sjson) => .Ok { result_json: sjson, events: [] },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
     if !where.is_git {
         let w = std.json.Writer.with_capacity(192)
         w.begin_object()
@@ -65,7 +143,8 @@ priv fn dws_handle_status_for_where(
             DWS_GIT_TIMEOUT_MS,
         ) {
             .Ok(r) if r.ok => dws_parse_numstat_z(r.stdout.view_of()),
-            _ => Map.new(),
+            // M-087: Return `git_failed` when `git diff --numstat` fails on a repo with HEAD!
+            _ => return .Err { message: "Could not count what changed.", problem_code: .Some("git_failed") },
         }
     } else {
         Map.new()
@@ -382,7 +461,7 @@ priv fn dws_handle_status(
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
     let refresh_remote = acp_json_opt_bool(doc, "refreshRemote") ?? false
-    dws_handle_status_for_where(db, where, refresh_remote)
+    dws_handle_status_for_where(db, rt, where, refresh_remote)
 }
 
 priv fn dws_handle_set_comparison(
@@ -401,24 +480,26 @@ priv fn dws_handle_set_comparison(
     let branch_opt = acp_json_opt_str(doc, "branch")
     match branch_opt {
         .Some(br) => {
-            let refs_res = match try ws_git_run(
-                where.path,
-                [
-                    "--literal-pathspecs",
-                    "--no-replace-objects",
-                    "for-each-ref",
-                    "--format=%(refname)%09%(objectname)%09%(symref)",
-                    "refs/remotes/",
-                ],
-                DWS_GIT_TIMEOUT_MS,
-            ) {
-                .Ok(r) => r,
-                .Err(_) => return .Err { message: "Could not read remote refs", problem_code: .Some("git_failed") },
+            let ref_args: Vec<str> = [
+                "--literal-pathspecs",
+                "--no-replace-objects",
+                "for-each-ref",
+                "--format=%(refname)%09%(objectname)%09%(symref)",
+                "refs/remotes/",
+            ]
+            let refs_out = if where.local {
+                match try ws_git_run(where.path, ref_args, DWS_GIT_TIMEOUT_MS) {
+                    .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+                    _ => return .Err { message: "Could not read remote refs", problem_code: .Some("git_failed") },
+                }
+            } else {
+                match dws_remote_git_run(db, rt, where, ref_args) {
+                    .Ok((true, out, _)) => out,
+                    .Ok((false, _, _)) => return .Err { message: "Could not read remote refs", problem_code: .Some("git_failed") },
+                    .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+                }
             }
-            if !refs_res.ok {
-                return .Err { message: "Could not read remote refs", problem_code: .Some("git_failed") }
-            }
-            let parsed = ws_parse_remote_refs(refs_res.stdout.into_str_lossy())
+            let parsed = ws_parse_remote_refs(refs_out)
             if parsed.ref_oids.lookup(br).is_none() {
                 return .Err { message: "Unknown remote branch", problem_code: .Some("bad_args") }
             }
@@ -432,7 +513,7 @@ priv fn dws_handle_set_comparison(
             }
         },
     }
-    dws_handle_status_for_where(db, where, false)
+    dws_handle_status_for_where(db, rt, where, false)
 }
 
 priv fn dws_compute_single_diff(
@@ -467,6 +548,39 @@ priv fn dws_compute_single_diff(
         if range.base == range.head {
             return .Err(("no_such_change", "No committed change for this path"))
         }
+        // M-087: Discover exact committed change & rename source via `--find-renames --raw -z` first!
+        let raw_args: Vec<str> = [
+            "--no-replace-objects",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--find-renames",
+            "--raw",
+            "-z",
+            range.base.clone(),
+            range.head.clone(),
+            "--",
+        ]
+        if from_opt is .Some(fp) && !fp.is_empty() {
+            raw_args.push(fp.clone())
+            raw_args.push(rel_path.clone())
+        }
+        let raw_res = match try ws_git_run(where.path, raw_args, DWS_GIT_TIMEOUT_MS) {
+            .Ok(r) if r.ok => r,
+            _ => return .Err(("git_failed", "Could not read committed diff")),
+        }
+        let raw_entries = dws_parse_raw_z(raw_res.stdout.view_of())
+        let matched_entry: Option<DwsChangeItem> = .None
+        for ri in 0..raw_entries.len() {
+            if raw_entries[ri].path == rel_path {
+                matched_entry = .Some(raw_entries[ri].clone())
+                break
+            }
+        }
+        let .Some(entry) = matched_entry else {
+            return .Err(("no_such_change", "No committed change for this path"))
+        }
         let args: Vec<str> = [
             "--literal-pathspecs",
             "--no-replace-objects",
@@ -486,8 +600,8 @@ priv fn dws_compute_single_diff(
             range.head.clone(),
             "--",
         ]
-        if from_opt is .Some(fp) && !fp.is_empty() && fp != rel_path {
-            args.push(fp.clone())
+        if entry.from is .Some(ef) && !ef.is_empty() && ef != rel_path {
+            args.push(ef.clone())
         }
         args.push(rel_path.clone())
         let dres = match try ws_git_run(where.path, args, DWS_GIT_TIMEOUT_MS) {
@@ -500,7 +614,16 @@ priv fn dws_compute_single_diff(
         let .Some(parsed) = dws_parse_unified_diff(rel_path, dres.stdout.into_str_lossy()) else {
             return .Err(("no_such_change", "No committed change for this path"))
         }
-        return .Ok(parsed)
+        return .Ok(DwsDiffView {
+            path: parsed.path,
+            from: entry.from,
+            change: entry.change,
+            binary: parsed.binary,
+            truncated: parsed.truncated,
+            hunks: parsed.hunks,
+            plus: parsed.plus,
+            minus: parsed.minus,
+        })
     }
 
     // Working diff against HEAD
@@ -588,7 +711,7 @@ priv fn dws_compute_single_diff(
             minus: 0,
         })
     }
-    let snap = dws_snapshot_file(where, rel_path, false)?
+    let snap = dws_snapshot_file(where, rel_path, false, false)?
     if snap.kind == "missing" {
         return .Err(("no_such_change", "that file is not in the task's workspace"))
     }
@@ -650,6 +773,22 @@ priv fn dws_handle_diff(
         .Ok(w) => w,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
+    if !where.local {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        dws_remote_comparison_fields(db, mut w, where)
+        w.field_str("path", rel_path)
+        if from_opt is .Some(fp) { w.field_str("from", fp) }
+        if committed_opt is .Some(cm) { w.field_str("committed", cm) }
+        w.end_object()
+        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "workspace.diff", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("workspace.diff")) {
+            .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "diff") {
+                .Ok(djson) => .Ok { result_json: djson, events: [] },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
     match dws_compute_single_diff(db, where, rel_path, from_opt, committed_opt) {
         .Ok(dv) => .Ok { result_json: dws_encode_diff_view(dv), events: [] },
         .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
@@ -699,6 +838,30 @@ priv fn dws_handle_diff_batch(
     }
     if raw_items.is_empty() {
         return .Ok { result_json: "{\"results\":{}}", events: [] }
+    }
+    if !where.local {
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        dws_remote_comparison_fields(db, mut w, where)
+        w.key("items")
+        w.begin_array()
+        for ri in 0..raw_items.len() {
+            let (p, f) = raw_items[ri]
+            w.begin_object()
+            w.field_str("path", p)
+            if f is .Some(fp) { w.field_str("from", fp) }
+            w.end_object()
+        }
+        w.end_array()
+        if committed_opt is .Some(cm) { w.field_str("committed", cm) }
+        w.end_object()
+        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "workspace.diffBatch", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("workspace.diffBatch")) {
+            .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "") {
+                .Ok(bjson) => .Ok { result_json: bjson, events: [] },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
     }
     if !where.is_git {
         return .Err { message: "No repository here", problem_code: .Some("not_a_repository") }
@@ -766,16 +929,34 @@ priv fn dws_handle_file(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let rel_path = acp_json_opt_str(doc, "path") ?? ""
     if !domain_workspace_valid_rel_path(rel_path) {
         return .Err { message: "Invalid workspace path", problem_code: .Some("bad_path") }
     }
+    let want_image = acp_json_opt_bool(doc, "image") ?? false
     let where = match domain_workspace_where(db, rt, doc) {
         .Ok(w) => w,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    match dws_snapshot_file(where, rel_path, true) {
+    if !where.local {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("op", "workspace")
+        w.field_str("root", where.path)
+        w.field_str("scope", where.scope)
+        w.field_str("path", rel_path)
+        if want_image { w.field_bool("image", true) }
+        w.end_object()
+        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "project.workspace", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("project.workspace")) {
+            .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "file") {
+                .Ok(fjson) => .Ok { result_json: fjson, events: [] },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+    match dws_snapshot_file(where, rel_path, true, want_image) {
         .Ok(snap) => .Ok { result_json: dws_encode_file_view(snap), events: [] },
         .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
     }
@@ -785,10 +966,23 @@ priv fn dws_handle_tree(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let where = match domain_workspace_where(db, rt, doc) {
         .Ok(w) => w,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if !where.local {
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        w.field_str("op", "files")
+        w.field_str("path", where.path)
+        w.field_u64("limit", DWS_TREE_FILES_MAX)
+        w.field_bool("confined", true)
+        w.end_object()
+        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "places.serve", w.finish(), DWS_GIT_TIMEOUT_MS, .None) {
+            .Ok((raw, _)) => .Ok { result_json: raw, events: [] },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
     }
     let (files, truncated) = dws_walk_tree(where.path, DWS_TREE_FILES_MAX)
     let w = std.json.Writer.with_capacity(256 + files.len() * 24)
@@ -808,7 +1002,7 @@ priv fn dws_handle_search(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let query = acp_json_opt_str(doc, "query") ?? ""
     let mode = acp_json_opt_str(doc, "mode") ?? ""
     if mode != "text" && mode != "definition" && mode != "references" {
@@ -827,6 +1021,26 @@ priv fn dws_handle_search(
         .Ok(w) => w,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
+    if !where.local {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("op", "workspace")
+        w.field_str("root", where.path)
+        w.field_str("scope", where.scope)
+        w.key("search")
+        w.begin_object()
+        w.field_str("query", query)
+        w.field_str("mode", mode)
+        w.end_object()
+        w.end_object()
+        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "project.workspace", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("project.workspace")) {
+            .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "search") {
+                .Ok(sjson) => .Ok { result_json: sjson, events: [] },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
     let (files, tree_trunc) = dws_walk_tree(where.path, DWS_TREE_FILES_MAX)
     let truncated = tree_trunc
     let out = std.bytes.Bytes.with_capacity(512)
@@ -835,7 +1049,7 @@ priv fn dws_handle_search(
 
     for fi in 0..files.len() {
         let rel = files[fi]
-        let snap = match dws_snapshot_file(where, rel, false) {
+        let snap = match dws_snapshot_file(where, rel, false, false) {
             .Ok(s) => s,
             .Err(_) => { truncated = true; continue },
         }
@@ -890,7 +1104,7 @@ priv fn dws_handle_save(
     db: SqliteDb,
     rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let rel_path = acp_json_opt_str(doc, "path") ?? ""
     if !domain_workspace_valid_rel_path(rel_path) {
         return .Err { message: "Invalid workspace path", problem_code: .Some("bad_path") }
@@ -904,9 +1118,30 @@ priv fn dws_handle_save(
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
     if where.read_only {
-        return .Err { message: "Workspace is read-only", problem_code: .Some("read_only") }
+        return .Err { message: "Bug Review workspace is read-only", problem_code: .Some("read_only") }
     }
-    let base = match dws_snapshot_file(where, rel_path, true) {
+    if !where.local {
+        let w = std.json.Writer.with_capacity(256 + text.len())
+        w.begin_object()
+        w.field_str("op", "workspace")
+        w.field_str("root", where.path)
+        w.field_str("scope", where.scope)
+        w.field_str("path", rel_path)
+        w.key("save")
+        w.begin_object()
+        w.field_str("version", version)
+        w.field_str("text", text)
+        w.end_object()
+        w.end_object()
+        return match ssh_remote_machine_rpc(db, rt, where.machine_id, "project.workspace", w.finish(), DWS_GIT_TIMEOUT_MS, .Some("project.workspace")) {
+            .Ok((raw, _)) => match dws_extract_remote_field_or_err(raw, "file") {
+                .Ok(fjson) => .Ok { result_json: fjson, events: [] },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+    let base = match dws_snapshot_file(where, rel_path, true, false) {
         .Ok(s) => s,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
@@ -981,7 +1216,7 @@ priv fn dws_handle_save(
     }
 
     // Re-check version immediately before atomic rename (CAS against external editors).
-    let recheck = match dws_snapshot_file(where, rel_path, true) {
+    let recheck = match dws_snapshot_file(where, rel_path, true, false) {
         .Ok(s) => s,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
     }
@@ -992,9 +1227,27 @@ priv fn dws_handle_save(
         return .Err { message: "Could not replace workspace file", problem_code: .Some("file_io") }
     }
 
-    match dws_snapshot_file(where, rel_path, true) {
+    match dws_snapshot_file(where, rel_path, true, false) {
         .Ok(after) => .Ok { result_json: dws_encode_file_view(after), events: [] },
         .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+    }
+}
+
+/// Acquires the per-workspace `#exclusive` git lock (`M-086`) in `_domain_workspace_git_locks`.
+pub fn domain_workspace_try_acquire_git_lock(db: SqliteDb, machine_id: str, path: str) -> bool needs { SqliteFfi } {
+    if (try dws_ensure_temp_tables(db)) is .Err(_) { return false }
+    let key = "${machine_id}\x00${path}"
+    match try host_sql_exec_1_text(db, "INSERT INTO _domain_workspace_git_locks (lock_key) VALUES (?1);", key) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Releases the per-workspace `#exclusive` git lock (`M-086`).
+pub fn domain_workspace_release_git_lock(db: SqliteDb, machine_id: str, path: str) needs { SqliteFfi } {
+    let key = "${machine_id}\x00${path}"
+    match try host_sql_exec_1_text(db, "DELETE FROM _domain_workspace_git_locks WHERE lock_key = ?1;", key) {
+        .Ok(_) | .Err(_) => (),
     }
 }
 
@@ -1025,50 +1278,99 @@ priv fn dws_handle_commit(
     if !where.is_git {
         return .Err { message: "No repository here", problem_code: .Some("not_a_repository") }
     }
+    // M-086: Per-workspace `#exclusive` git commit lock (`git_in_progress`)!
+    if !domain_workspace_try_acquire_git_lock(db, where.machine_id, where.path) {
+        return .Err { message: "Workspace Git operation in progress", problem_code: .Some("git_in_progress") }
+    }
+    defer domain_workspace_release_git_lock(db, where.machine_id, where.path)
 
-    let add_res = match try ws_git_run(where.path, ["add", "-A"], DWS_GIT_TIMEOUT_MS) {
-        .Ok(r) => r,
-        .Err(_) => return .Err { message: "Git could not stage changes.", problem_code: .Some("git_failed") },
-    }
-    if !add_res.ok {
-        return .Err { message: "Git could not stage changes.", problem_code: .Some("git_failed") }
-    }
-    let st_res = match try ws_git_run(where.path, ["status", "--porcelain=v1", "-z"], DWS_GIT_TIMEOUT_MS) {
-        .Ok(r) => r,
-        .Err(_) => return .Err { message: "Could not inspect git status.", problem_code: .Some("git_failed") },
-    }
-    if !st_res.ok {
-        return .Err { message: "Could not inspect git status.", problem_code: .Some("git_failed") }
-    }
-    if dws_parse_porcelain_z(st_res.stdout.view_of()).entries.is_empty() {
-        return .Err {
-            message: "there is nothing to commit in the task's workspace",
-            problem_code: .Some("nothing_to_commit"),
+    let hash: str = if where.local {
+        let add_res = match try ws_git_run(where.path, ["add", "-A"], DWS_GIT_TIMEOUT_MS) {
+            .Ok(r) if r.ok => r,
+            _ => return .Err { message: "Git could not stage changes.", problem_code: .Some("git_failed") },
         }
-    }
-
-    let commit_res = match try ws_git_run(where.path, ["commit", "-m", words], DWS_GIT_TIMEOUT_MS) {
-        .Ok(r) => r,
-        .Err(_) => return .Err { message: "The commit could not be made.", problem_code: .Some("git_failed") },
-    }
-    if !commit_res.ok {
-        let lower_err = host_ascii_lower(commit_res.stderr_retained)
-        if dws_contains_substr(lower_err, "author identity unknown")
-            || dws_contains_substr(lower_err, "please tell me who you are")
-            || dws_contains_substr(lower_err, "unable to auto-detect email")
-        {
+        let _ = add_res
+        let st_res = match try ws_git_run(where.path, ["status", "--porcelain=v1", "-z"], DWS_GIT_TIMEOUT_MS) {
+            .Ok(r) if r.ok => r,
+            _ => return .Err { message: "Could not inspect git status.", problem_code: .Some("git_failed") },
+        }
+        if dws_parse_porcelain_z(st_res.stdout.view_of()).entries.is_empty() {
             return .Err {
-                message: "Git has no author configured on that machine.",
-                problem_code: .Some("git_identity_missing"),
+                message: "there is nothing to commit in the task's workspace",
+                problem_code: .Some("nothing_to_commit"),
             }
         }
-        return .Err { message: "The commit could not be made.", problem_code: .Some("git_failed") }
+        let commit_res = match try ws_git_run(where.path, ["commit", "-m", words], DWS_GIT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => return .Err { message: "The commit could not be made.", problem_code: .Some("git_failed") },
+        }
+        if !commit_res.ok {
+            let lower_err = host_ascii_lower(commit_res.stderr_retained)
+            if dws_contains_substr(lower_err, "author identity unknown")
+                || dws_contains_substr(lower_err, "please tell me who you are")
+                || dws_contains_substr(lower_err, "unable to auto-detect email")
+            {
+                return .Err {
+                    message: "Git has no author configured on that machine.",
+                    problem_code: .Some("git_identity_missing"),
+                }
+            }
+            return .Err { message: "The commit could not be made.", problem_code: .Some("git_failed") }
+        }
+        match try ws_git_run(where.path, ["rev-parse", "--short", "HEAD"], DWS_GIT_TIMEOUT_MS) {
+            .Ok(r) if r.ok => r.stdout.into_str_lossy().trim(),
+            _ => "",
+        }
+    } else {
+        // M-082: Remote SSH commit via `git.run`
+        match dws_remote_git_run(db, rt, where, ["rev-parse", "--is-inside-work-tree"]) {
+            .Ok((true, out, _)) if out.trim() == "true" => (),
+            .Ok(_) => return .Err { message: "No repository here", problem_code: .Some("not_a_repository") },
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        match dws_remote_git_run(db, rt, where, ["add", "-A"]) {
+            .Ok((true, _, _)) => (),
+            .Ok(_) => return .Err { message: "Git could not stage changes.", problem_code: .Some("git_failed") },
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        let st_out = match dws_remote_git_run(db, rt, where, ["status", "--porcelain=v1", "-z"]) {
+            .Ok((true, out, _)) => out,
+            .Ok(_) => return .Err { message: "Could not inspect git status.", problem_code: .Some("git_failed") },
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        let st_b = host_str_bytes(st_out)
+        if dws_parse_porcelain_z(st_b.view_of()).entries.is_empty() {
+            return .Err {
+                message: "there is nothing to commit in the task's workspace",
+                problem_code: .Some("nothing_to_commit"),
+            }
+        }
+        match dws_remote_git_run(db, rt, where, ["commit", "-m", words]) {
+            .Ok((true, _, _)) => (),
+            .Ok((false, _, err_txt)) => {
+                let low = host_ascii_lower(err_txt)
+                if dws_contains_substr(low, "author identity unknown") || dws_contains_substr(low, "please tell me who you are") {
+                    return .Err { message: "Git has no author configured on that machine.", problem_code: .Some("git_identity_missing") }
+                }
+                return .Err { message: "The commit could not be made.", problem_code: .Some("git_failed") }
+            },
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        match dws_remote_git_run(db, rt, where, ["rev-parse", "--short", "HEAD"]) {
+            .Ok((true, out, _)) => out.trim(),
+            _ => "",
+        }
     }
 
-    let hash = match try ws_git_run(where.path, ["rev-parse", "--short", "HEAD"], DWS_GIT_TIMEOUT_MS) {
-        .Ok(r) if r.ok => r.stdout.into_str_lossy().trim(),
-        _ => "",
+    // M-083: Best-effort LayerFS checkpoint after commit on worktree tasks
+    let is_wt_mode = match try host_sql_query_opt_text_1(db, "SELECT workspace_mode FROM task WHERE id = ?1 LIMIT 1;", task_id) {
+        .Ok(.Some(m)) => m == "worktree",
+        _ => false,
     }
+    if is_wt_mode {
+        let _ = domain_layerfs_checkpoint_workspace(db, rt, where.machine_id, where.path)
+    }
+
     let w = std.json.Writer.with_capacity(64)
     w.begin_object()
     w.field_str("commit", hash)
@@ -1121,270 +1423,5 @@ priv fn dws_generate_workspace_uuid(now_ms: i64) -> str needs { std.sys.Random }
         out.push_byte(hex_digits.byte((v & 0x0Fu8).to_u64()))
     }
     out.into_str_lossy()
-}
-
-priv struct DwsSessionInfoView {
-    conv_id: str
-    task_id: str
-    dir_id: str
-    machine_id: str
-    agent_id: Option<str>
-    name: str
-    name_source: str
-    created_at: i64
-    updated_at: i64
-    is_draft: bool
-}
-
-priv fn dws_encode_session_info(info: DwsSessionInfoView) -> str {
-    let w = std.json.Writer.with_capacity(256)
-    w.begin_object()
-    if info.is_draft {
-        w.field_bool("draft", true)
-    }
-    w.field_str("nameSource", info.name_source)
-    w.field_str("conversationId", info.conv_id)
-    w.field_str("taskId", info.task_id)
-    w.field_str("directoryId", info.dir_id)
-    w.field_str("machineId", info.machine_id)
-    match info.agent_id {
-        .Some(aid) => w.field_str("agentId", aid),
-        .None => w.field_null("agentId"),
-    }
-    w.field_str("name", info.name)
-    w.field_i64("createdAt", info.created_at)
-    w.field_i64("updatedAt", info.updated_at)
-    w.end_object()
-    w.finish()
-}
-
-priv fn dws_handle_session_create(
-    db: SqliteDb,
-    rt: HostRuntimeState,
-    doc: std.json.Cursor,
-    now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
-    let task_id = acp_json_opt_str(doc, "taskId") ?? ""
-    if task_id.is_empty() {
-        return .Err { message: "taskWorkspace.sessionCreate requires taskId", problem_code: .Some("bad_args") }
-    }
-    let where = match domain_workspace_where(db, rt, doc) {
-        .Ok(w) => w,
-        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
-    }
-    let req_name = acp_json_opt_str(doc, "name")
-    let clean_name: Option<str> = match req_name {
-        .Some(rn) => {
-            let trimmed = rn.trim()
-            if trimmed.len() > 160 {
-                return .Err { message: "Use a name of up to 160 characters", problem_code: .Some("invalid_name") }
-            }
-            for i in 0..trimmed.len() {
-                if trimmed.byte(i) == 0u8 {
-                    return .Err { message: "Use a name of up to 160 characters", problem_code: .Some("invalid_name") }
-                }
-            }
-            if trimmed.is_empty() { .None } else { .Some(trimmed) }
-        },
-        .None => .None,
-    }
-
-    let req_agent = acp_json_opt_str(doc, "agentId")
-    let chosen_agent: Option<str> = match req_agent {
-        .Some(aid) if !aid.is_empty() => {
-            match try host_db_get_agent(db, aid) {
-                .Ok(.Some(ag)) => {
-                    if ag.system_role.is_some() {
-                        return .Err { message: "Choose a regular agent.", problem_code: .Some("unknown_agent") }
-                    }
-                    .Some(ag.id)
-                },
-                .Ok(.None) => return .Err { message: "Unknown agent '$aid'", problem_code: .Some("unknown_agent") },
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-            }
-        },
-        _ => {
-            // Try task assignee first, else first non-system agent.
-            let assignee: Option<str> = match try host_db_get_task(db, task_id) {
-                .Ok(.Some(t)) => t.assignee_agent,
-                _ => .None,
-            }
-            let picked: Option<str> = match assignee {
-                .Some(aid) if !aid.is_empty() => match try host_db_get_agent(db, aid) {
-                    .Ok(.Some(ag)) if ag.system_role.is_none() => .Some(ag.id),
-                    _ => .None,
-                },
-                _ => .None,
-            }
-            if picked.is_none() {
-                if (try host_db_list_agents(db)) is .Ok(agents) {
-                    for i in 0..agents.len() {
-                        if agents[i].system_role.is_none() {
-                            picked = .Some(agents[i].id.clone())
-                            break
-                        }
-                    }
-                }
-            }
-            if picked.is_none() {
-                return .Err { message: "No available agent on this workspace's machine.", problem_code: .Some("no_agent") }
-            }
-            picked
-        },
-    }
-
-    if (try dws_ensure_temp_tables(db)) is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
-
-    let resume_id_opt = acp_json_opt_str(doc, "resumeId")
-    if resume_id_opt is .Some(rid) {
-        if !dws_valid_resume_id(rid) {
-            return .Err { message: "Invalid workspace draft id", problem_code: .Some("bad_args") }
-        }
-        // Check existing draft in temp table
-        let draft_hit: Result<Option<(str, str, str, str, Option<str>, str, str, i64, i64)>, ServerError> = try {
-            let s = db.prepare(
-                "SELECT conversation_id, task_id, directory_id, machine_id, agent_id, name, name_source, created_at, updated_at
-                 FROM _domain_workspace_drafts WHERE conversation_id = ?1 LIMIT 1;",
-            )?
-            defer s.finalize_quiet()
-            s.bind_text(1, rid)?
-            match s.step()? {
-                .Done => Option.None,
-                .Row => Option.Some((
-                    s.column_text(0)?,
-                    s.column_text(1)?,
-                    s.column_text(2)?,
-                    s.column_text(3)?,
-                    s.column_text_opt(4)?,
-                    s.column_text(5)?,
-                    s.column_text(6)?,
-                    s.column_i64(7),
-                    s.column_i64(8),
-                )),
-            }
-        }
-        if draft_hit is .Ok(.Some((dcid, dtid, ddid, dmid, daid, dname, dns, dca, dua))) {
-            if dtid != task_id || ddid != where.directory_id {
-                return .Err { message: "This workspace is unavailable", problem_code: .Some("no_workspace") }
-            }
-            let sess_json = dws_encode_session_info(DwsSessionInfoView {
-                conv_id: dcid, task_id: dtid, dir_id: ddid, machine_id: dmid, agent_id: daid,
-                name: dname, name_source: dns, created_at: dca, updated_at: dua, is_draft: true,
-            })
-            return .Ok { result_json: "{\"session\":$sess_json}", events: [] }
-        }
-        // Check existing saved conversation in `conversation` table
-        let saved_hit: Result<Option<(str, Option<str>, Option<str>, Option<str>, str, str, i64, i64)>, ServerError> = try {
-            let s = db.prepare(
-                "SELECT id, workspace_task_id, workspace_directory_id, steward_id, name, name_source, created_at, updated_at
-                 FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
-            )?
-            defer s.finalize_quiet()
-            s.bind_text(1, rid)?
-            match s.step()? {
-                .Done => Option.None,
-                .Row => Option.Some((
-                    s.column_text(0)?,
-                    s.column_text_opt(1)?,
-                    s.column_text_opt(2)?,
-                    s.column_text_opt(3)?,
-                    s.column_text(4)?,
-                    s.column_text(5)?,
-                    s.column_i64(6),
-                    s.column_i64(7),
-                )),
-            }
-        }
-        if saved_hit is .Ok(.Some((scid, stid_opt, sdid_opt, said, sname, sns, sca, sua))) {
-            if stid_opt != .Some(task_id.clone()) || sdid_opt != .Some(where.directory_id.clone()) {
-                return .Err { message: "This workspace is unavailable", problem_code: .Some("no_workspace") }
-            }
-            let sess_json = dws_encode_session_info(DwsSessionInfoView {
-                conv_id: scid, task_id, dir_id: where.directory_id, machine_id: where.machine_id, agent_id: said,
-                name: sname, name_source: sns, created_at: sca, updated_at: sua, is_draft: false,
-            })
-            return .Ok { result_json: "{\"session\":$sess_json}", events: [] }
-        }
-    }
-
-    let conv_id = match resume_id_opt {
-        .Some(rid) => rid,
-        .None => dws_generate_workspace_uuid(now_ms),
-    }
-    let name_source = if clean_name.is_some() { "user" } else { "agent" }
-    let name = match clean_name {
-        .Some(n) => n,
-        .None => dws_basename(where.path),
-    }
-    let ins_err: Option<ServerError> = try {
-        let ins = db.prepare(
-            "INSERT INTO _domain_workspace_drafts
-                (conversation_id, task_id, directory_id, machine_id, agent_id, name, name_source, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
-        )?
-        defer ins.finalize_quiet()
-        ins.bind_text(1, conv_id)?
-        ins.bind_text(2, task_id)?
-        ins.bind_text(3, where.directory_id)?
-        ins.bind_text(4, where.machine_id)?
-        match chosen_agent {
-            .Some(aid) => ins.bind_text(5, aid)?,
-            .None => ins.bind_null(5)?,
-        }
-        ins.bind_text(6, name)?
-        ins.bind_text(7, name_source)?
-        ins.bind_i64(8, now_ms)?
-        ins.bind_i64(9, now_ms)?
-        let _ = ins.step()?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    if ins_err is .Some(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
-    let sess_json = dws_encode_session_info(DwsSessionInfoView {
-        conv_id,
-        task_id,
-        dir_id: where.directory_id,
-        machine_id: where.machine_id,
-        agent_id: chosen_agent,
-        name,
-        name_source,
-        created_at: now_ms,
-        updated_at: now_ms,
-        is_draft: true,
-    })
-    .Ok { result_json: "{\"session\":$sess_json}", events: [] }
-}
-
-priv fn dws_handle_session_discard(
-    db: SqliteDb,
-    doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
-    let task_id = acp_json_opt_str(doc, "taskId") ?? ""
-    let conv_id = acp_json_opt_str(doc, "conversationId") ?? ""
-    if task_id.is_empty() || conv_id.is_empty() {
-        return .Err { message: "taskWorkspace.sessionDiscard requires taskId and conversationId", problem_code: .Some("bad_args") }
-    }
-    if !dws_has_temp_table(db, "_domain_workspace_drafts") {
-        return .Ok { result_json: "{\"discarded\":false}", events: [] }
-    }
-    let discarded = match try {
-        let del = db.prepare(
-            "DELETE FROM _domain_workspace_drafts WHERE conversation_id = ?1 AND task_id = ?2;",
-        )?
-        defer del.finalize_quiet()
-        del.bind_text(1, conv_id)?
-        del.bind_text(2, task_id)?
-        let _ = del.step()?
-        db.query_i64("SELECT changes();")? > 0
-    } {
-        .Ok(v) => v,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    .Ok { result_json: if discarded { "{\"discarded\":true}" } else { "{\"discarded\":false}" }, events: [] }
 }
 

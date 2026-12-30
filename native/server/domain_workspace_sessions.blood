@@ -1,0 +1,580 @@
+//! Workspace Swarm directory matching (`M-086`) and task-workspace session
+//! management (`taskWorkspace.{sessionCreate,sessionDiscard,sessionList,sessionHistory}`, `M-084`).
+
+namespace yuki_server
+
+priv fn dws_match_swarm_candidate(
+    cand_raw: str,
+    chat_dirs: Vec<DwsDirRecord>,
+    task_wss: Vec<DwsTaskWorkspaceRow>,
+    allowed: Map<str, bool>,
+    is_local: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    let cand = dws_comparable_path(cand_raw, is_local)
+    let best_id: Option<str> = .None
+    let best_len: u64 = 0u64
+    for i in 0..chat_dirs.len() {
+        let root = dws_comparable_path(chat_dirs[i].path, is_local)
+        if ws_is_under_dir(cand, root) && root.len() >= best_len {
+            best_id = .Some(chat_dirs[i].id.clone())
+            best_len = root.len()
+        }
+    }
+    for i in 0..task_wss.len() {
+        if allowed.lookup(task_wss[i].directory_id).is_none() { continue }
+        if task_wss[i].path is .Some(tp) && !tp.trim().is_empty() {
+            let root = dws_comparable_path(tp, is_local)
+            if ws_is_under_dir(cand, root) && root.len() >= best_len {
+                best_id = .Some(task_wss[i].directory_id.clone())
+                best_len = root.len()
+            }
+        }
+    }
+    best_id
+}
+
+priv fn dws_read_worktree_parent_root(swarm_cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let dot_git = std.path.join(swarm_cwd, ".git")
+    let st = match try std.sys.Fs.lstat(dot_git) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if st.kind != .File { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(dot_git)
+    let .Some(raw_txt) = raw_opt else { return .None }
+    let raw = raw_txt.trim()
+    if !host_starts_with(raw, "gitdir:") { return .None }
+    let gdir_raw = host_str_slice(raw, 7, raw.len()).trim()
+    if gdir_raw.is_empty() { return .None }
+    let gdir = if gdir_raw.byte(0) == '/' { gdir_raw } else { std.path.join(swarm_cwd, gdir_raw) }
+    let commondir_path = std.path.join(gdir, "commondir")
+    let cd_opt: Option<str> = try std.sys.Fs.read_text(commondir_path)
+    let common_git = match cd_opt {
+        .Some(cd) if !cd.trim().is_empty() => {
+            let cdt = cd.trim()
+            if cdt.byte(0) == '/' { cdt } else { std.path.join(gdir, cdt) }
+        },
+        _ => {
+            let p1 = dws_dirname(gdir)
+            if dws_basename(p1) == "worktrees" { dws_dirname(p1) } else { return .None }
+        },
+    }
+    let resolved_common = match try std.sys.Fs.resolve(common_git) {
+        .Ok(r) => r,
+        .Err(_) => common_git,
+    }
+    .Some(dws_dirname(resolved_common))
+}
+
+priv fn dws_read_git_origin_url(swarm_cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let cfg_path = std.path.join(std.path.join(swarm_cwd, ".git"), "config")
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+    let .Some(raw) = raw_opt else { return .None }
+    let in_origin = false
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || host_starts_with(line, "#") || host_starts_with(line, ";") { continue }
+        if line.byte(0) == '[' {
+            in_origin = line == "[remote \"origin\"]"
+            continue
+        }
+        if in_origin && host_starts_with(line, "url") {
+            if host_str_find_byte(line, '=', 0) is .Some(eq) {
+                let key = host_str_slice(line, 0, eq).trim()
+                if key == "url" {
+                    let val = host_str_slice(line, eq + 1, line.len()).trim()
+                    if !val.is_empty() { return .Some(val) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Matches a Swarm worker's working copy (`inherit`, `share` worktree, or `branch` clone)
+/// back to one of `chat_dirs` (failing closed on mismatch — `swarm-workspace-match.ts` parity).
+priv fn dws_match_swarm_directory(
+    swarm_cwd: str,
+    chat_dirs: Vec<DwsDirRecord>,
+    task_wss: Vec<DwsTaskWorkspaceRow>,
+    is_local: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    if chat_dirs.is_empty() || swarm_cwd.trim().is_empty() {
+        return .None
+    }
+    if chat_dirs.len() == 1u64 {
+        return .Some(chat_dirs[0].id.clone())
+    }
+    let allowed: Map<str, bool> = Map.new()
+    for i in 0..chat_dirs.len() { allowed.insert(chat_dirs[i].id.clone(), true) }
+
+    if dws_match_swarm_candidate(swarm_cwd, chat_dirs, task_wss, allowed, is_local) is .Some(direct) {
+        return .Some(direct)
+    }
+    if !is_local {
+        return .None
+    }
+    if dws_read_worktree_parent_root(swarm_cwd) is .Some(parent_root) {
+        if dws_match_swarm_candidate(parent_root, chat_dirs, task_wss, allowed, true) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    if dws_read_git_origin_url(swarm_cwd) is .Some(origin_url) {
+        if dws_match_swarm_candidate(origin_url, chat_dirs, task_wss, allowed, true) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Task Workspace Free-Chat Sessions (`M-084`)
+// ============================================================================
+
+priv struct DwsSessionInfoView {
+    conv_id: str
+    task_id: str
+    dir_id: str
+    machine_id: str
+    agent_id: Option<str>
+    name: str
+    name_source: str
+    created_at: i64
+    updated_at: i64
+    is_draft: bool
+}
+
+priv fn dws_encode_session_info(info: DwsSessionInfoView) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if info.is_draft {
+        w.field_bool("draft", true)
+    }
+    w.field_str("nameSource", info.name_source)
+    w.field_str("conversationId", info.conv_id)
+    w.field_str("taskId", info.task_id)
+    w.field_str("directoryId", info.dir_id)
+    w.field_str("machineId", info.machine_id)
+    match info.agent_id {
+        .Some(aid) => w.field_str("agentId", aid),
+        .None => w.field_null("agentId"),
+    }
+    w.field_str("name", info.name)
+    w.field_i64("createdAt", info.created_at)
+    w.field_i64("updatedAt", info.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn dws_agent_fits_workspace(
+    db: SqliteDb,
+    ag: HostAgentRow,
+    primary_id: str,
+    target_machine_id: str,
+    proj_meta: DwsProjectMeta,
+) -> bool needs { SqliteFfi } {
+    if ag.system_role.is_some() { return false }
+    let ag_mid = dws_agent_machine_id(db, ag.id, primary_id)
+    if ag_mid != target_machine_id { return false }
+    if proj_meta.kind == "agent_home" && proj_meta.owner_agent_id != .Some(ag.id.clone()) { return false }
+    true
+}
+
+priv fn dws_handle_session_create(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let task_id = acp_json_opt_str(doc, "taskId") ?? ""
+    if task_id.is_empty() {
+        return .Err { message: "taskWorkspace.sessionCreate requires taskId", problem_code: .Some("bad_args") }
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    // M-084: Remote machine MUST be online for `sessionCreate`!
+    if !where.local {
+        let online = match try host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1 LIMIT 1;", where.machine_id) {
+            .Ok(.Some(s)) => s == "online",
+            _ => false,
+        }
+        if !online {
+            return .Err { message: "The machine for this workspace is offline.", problem_code: .Some("machine_offline") }
+        }
+    }
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) => id, .Err(_) => "primary" }
+    let proj_meta = match try dws_load_project_meta(db, where.project_id) {
+        .Ok(.Some(m)) => m,
+        _ => return .Err { message: "This workspace is unavailable", problem_code: .Some("no_workspace") },
+    }
+
+    let req_name = acp_json_opt_str(doc, "name")
+    let clean_name: Option<str> = match req_name {
+        .Some(rn) => {
+            let trimmed = rn.trim()
+            if trimmed.len() > 160 {
+                return .Err { message: "Use a name of up to 160 characters", problem_code: .Some("invalid_name") }
+            }
+            for i in 0..trimmed.len() {
+                if trimmed.byte(i) == 0u8 {
+                    return .Err { message: "Use a name of up to 160 characters", problem_code: .Some("invalid_name") }
+                }
+            }
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+
+    let req_agent = acp_json_opt_str(doc, "agentId")
+    let chosen_agent: Option<str> = match req_agent {
+        .Some(aid) if !aid.is_empty() => {
+            match try host_db_get_agent(db, aid) {
+                .Ok(.Some(ag)) => {
+                    if ag.system_role.is_some() {
+                        return .Err { message: "Choose a regular agent.", problem_code: .Some("unknown_agent") }
+                    }
+                    let ag_mid = dws_agent_machine_id(db, ag.id, primary_id)
+                    if ag_mid != where.machine_id {
+                        return .Err { message: "Agent is on another machine.", problem_code: .Some("agent_other_machine") }
+                    }
+                    if proj_meta.kind == "agent_home" && proj_meta.owner_agent_id != .Some(ag.id.clone()) {
+                        return .Err {
+                            message: "only the agent whose directory this is can be in a conversation here",
+                            problem_code: .Some("not_your_home"),
+                        }
+                    }
+                    .Some(ag.id)
+                },
+                .Ok(.None) => return .Err { message: "Unknown agent '$aid'", problem_code: .Some("unknown_agent") },
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+        _ => {
+            let assignee: Option<str> = match try host_db_get_task(db, task_id) {
+                .Ok(.Some(t)) => t.assignee_agent,
+                _ => .None,
+            }
+            let picked: Option<str> = match assignee {
+                .Some(aid) if !aid.is_empty() => match try host_db_get_agent(db, aid) {
+                    .Ok(.Some(ag)) => if dws_agent_fits_workspace(db, ag, primary_id, where.machine_id, proj_meta) { .Some(ag.id) } else { .None },
+                    _ => .None,
+                },
+                _ => .None,
+            }
+            if picked.is_none() {
+                if (try host_db_list_agents(db)) is .Ok(agents) {
+                    for i in 0..agents.len() {
+                        if dws_agent_fits_workspace(db, agents[i], primary_id, where.machine_id, proj_meta) {
+                            picked = .Some(agents[i].id.clone())
+                            break
+                        }
+                    }
+                }
+            }
+            if picked.is_none() {
+                return .Err { message: "No available agent on this workspace's machine.", problem_code: .Some("no_agent") }
+            }
+            picked
+        },
+    }
+
+    if (try dws_ensure_temp_tables(db)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let resume_id_opt = acp_json_opt_str(doc, "resumeId")
+    if resume_id_opt is .Some(rid) {
+        if !dws_valid_resume_id(rid) {
+            return .Err { message: "Invalid workspace draft id", problem_code: .Some("bad_args") }
+        }
+        let draft_hit: Result<Option<(str, str, str, str, Option<str>, str, str, i64, i64)>, ServerError> = try {
+            let s = db.prepare(
+                "SELECT conversation_id, task_id, directory_id, machine_id, agent_id, name, name_source, created_at, updated_at
+                 FROM _domain_workspace_drafts WHERE conversation_id = ?1 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, rid)?
+            match s.step()? {
+                .Done => Option.None,
+                .Row => Option.Some((
+                    s.column_text(0)?,
+                    s.column_text(1)?,
+                    s.column_text(2)?,
+                    s.column_text(3)?,
+                    s.column_text_opt(4)?,
+                    s.column_text(5)?,
+                    s.column_text(6)?,
+                    s.column_i64(7),
+                    s.column_i64(8),
+                )),
+            }
+        }
+        if draft_hit is .Ok(.Some((dcid, dtid, ddid, dmid, daid, dname, dns, dca, dua))) {
+            if dtid != task_id || ddid != where.directory_id {
+                return .Err { message: "This workspace is unavailable", problem_code: .Some("no_workspace") }
+            }
+            let sess_json = dws_encode_session_info(DwsSessionInfoView {
+                conv_id: dcid, task_id: dtid, dir_id: ddid, machine_id: dmid, agent_id: daid,
+                name: dname, name_source: dns, created_at: dca, updated_at: dua, is_draft: true,
+            })
+            return .Ok { result_json: "{\"session\":$sess_json}", events: [] }
+        }
+        let saved_hit: Result<Option<(str, Option<str>, Option<str>, Option<str>, str, str, i64, i64)>, ServerError> = try {
+            let s = db.prepare(
+                "SELECT id, workspace_task_id, workspace_directory_id, steward_id, name, name_source, created_at, updated_at
+                 FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, rid)?
+            match s.step()? {
+                .Done => Option.None,
+                .Row => Option.Some((
+                    s.column_text(0)?,
+                    s.column_text_opt(1)?,
+                    s.column_text_opt(2)?,
+                    s.column_text_opt(3)?,
+                    s.column_text(4)?,
+                    s.column_text(5)?,
+                    s.column_i64(6),
+                    s.column_i64(7),
+                )),
+            }
+        }
+        if saved_hit is .Ok(.Some((scid, stid_opt, sdid_opt, said, sname, sns, sca, sua))) {
+            if stid_opt != .Some(task_id.clone()) || sdid_opt != .Some(where.directory_id.clone()) {
+                return .Err { message: "This workspace is unavailable", problem_code: .Some("no_workspace") }
+            }
+            let sess_json = dws_encode_session_info(DwsSessionInfoView {
+                conv_id: scid, task_id, dir_id: where.directory_id, machine_id: where.machine_id, agent_id: said,
+                name: sname, name_source: sns, created_at: sca, updated_at: sua, is_draft: false,
+            })
+            return .Ok { result_json: "{\"session\":$sess_json}", events: [] }
+        }
+    }
+
+    let conv_id = match resume_id_opt {
+        .Some(rid) => rid,
+        .None => dws_generate_workspace_uuid(now_ms),
+    }
+    let name_source = if clean_name.is_some() { "user" } else { "agent" }
+    let name = match clean_name {
+        .Some(n) => n,
+        .None => dws_basename(where.path),
+    }
+    let ins_err: Option<ServerError> = try {
+        let ins = db.prepare(
+            "INSERT INTO _domain_workspace_drafts
+                (conversation_id, task_id, directory_id, machine_id, agent_id, name, name_source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, conv_id)?
+        ins.bind_text(2, task_id)?
+        ins.bind_text(3, where.directory_id)?
+        ins.bind_text(4, where.machine_id)?
+        match chosen_agent {
+            .Some(aid) => ins.bind_text(5, aid)?,
+            .None => ins.bind_null(5)?,
+        }
+        ins.bind_text(6, name)?
+        ins.bind_text(7, name_source)?
+        ins.bind_i64(8, now_ms)?
+        ins.bind_i64(9, now_ms)?
+        let _ = ins.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if ins_err is .Some(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let sess_json = dws_encode_session_info(DwsSessionInfoView {
+        conv_id,
+        task_id,
+        dir_id: where.directory_id,
+        machine_id: where.machine_id,
+        agent_id: chosen_agent,
+        name,
+        name_source,
+        created_at: now_ms,
+        updated_at: now_ms,
+        is_draft: true,
+    })
+    .Ok { result_json: "{\"session\":$sess_json}", events: [] }
+}
+
+priv fn dws_handle_session_discard(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let task_id = acp_json_opt_str(doc, "taskId") ?? ""
+    let conv_id = acp_json_opt_str(doc, "conversationId") ?? ""
+    if task_id.is_empty() || conv_id.is_empty() {
+        return .Err { message: "taskWorkspace.sessionDiscard requires taskId and conversationId", problem_code: .Some("bad_args") }
+    }
+    if !dws_has_temp_table(db, "_domain_workspace_drafts") {
+        return .Ok { result_json: "{\"discarded\":false}", events: [] }
+    }
+    let discarded = match try {
+        let del = db.prepare(
+            "DELETE FROM _domain_workspace_drafts WHERE conversation_id = ?1 AND task_id = ?2;",
+        )?
+        defer del.finalize_quiet()
+        del.bind_text(1, conv_id)?
+        del.bind_text(2, task_id)?
+        let _ = del.step()?
+        db.query_i64("SELECT changes();")? > 0
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok { result_json: if discarded { "{\"discarded\":true}" } else { "{\"discarded\":false}" }, events: [] }
+}
+
+/// M-084: `taskWorkspace.sessionList` — lists persisted non-archived workspace sessions for a task.
+priv fn dws_handle_session_list(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let task_id = (acp_json_opt_str(doc, "taskId") ?? "").trim()
+    if task_id.is_empty() {
+        return .Err { message: "taskWorkspace.sessionList requires taskId", problem_code: .Some("bad_args") }
+    }
+    let task_exists = match try host_sql_exists_1(db, "SELECT 1 FROM task WHERE id = ?1 LIMIT 1;", task_id) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !task_exists {
+        return .Err { message: "No such task", problem_code: .Some("no_task") }
+    }
+    let dir_id_opt = acp_json_opt_str(doc, "directoryId")
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) => id, .Err(_) => "primary" }
+    let rows_res: Result<Vec<DwsSessionInfoView>, ServerError> = try {
+        let out: Vec<DwsSessionInfoView> = []
+        let sql = if dir_id_opt is .Some(did) && !did.is_empty() {
+            "SELECT c.id, c.workspace_task_id, COALESCE(c.workspace_directory_id, ''),
+                    COALESCE(d.machine_id, p.machine_id, ?3), c.steward_id,
+                    c.name, c.name_source, c.created_at, c.updated_at
+             FROM conversation c
+             LEFT JOIN directory d ON d.id = c.workspace_directory_id
+             LEFT JOIN project p ON p.id = c.project_id
+             WHERE c.workspace_task_id = ?1 AND c.workspace_directory_id = ?2
+               AND c.archived = 0 AND c.deleted_at IS NULL
+             ORDER BY c.updated_at DESC, c.rowid DESC;"
+        } else {
+            "SELECT c.id, c.workspace_task_id, COALESCE(c.workspace_directory_id, ''),
+                    COALESCE(d.machine_id, p.machine_id, ?2), c.steward_id,
+                    c.name, c.name_source, c.created_at, c.updated_at
+             FROM conversation c
+             LEFT JOIN directory d ON d.id = c.workspace_directory_id
+             LEFT JOIN project p ON p.id = c.project_id
+             WHERE c.workspace_task_id = ?1
+               AND c.archived = 0 AND c.deleted_at IS NULL
+             ORDER BY c.updated_at DESC, c.rowid DESC;"
+        }
+        let s = db.prepare(sql)?
+        defer s.finalize_quiet()
+        s.bind_text(1, task_id)?
+        if dir_id_opt is .Some(did) && !did.is_empty() {
+            s.bind_text(2, did)?
+            s.bind_text(3, primary_id)?
+        } else {
+            s.bind_text(2, primary_id)?
+        }
+        while s.step()? is .Row {
+            out.push(DwsSessionInfoView {
+                conv_id: s.column_text(0)?,
+                task_id: s.column_text(1)?,
+                dir_id: s.column_text(2)?,
+                machine_id: s.column_text(3)?,
+                agent_id: s.column_text_opt(4)?,
+                name: s.column_text(5)?,
+                name_source: s.column_text(6)?,
+                created_at: s.column_i64(7),
+                updated_at: s.column_i64(8),
+                is_draft: false,
+            })
+        }
+        .Ok(out)
+    } catch { err => .Err(err) }
+    let list = match rows_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + list.len() * 192)
+    out.push_str("{\"sessions\":[")
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(dws_encode_session_info(list[i]))
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+/// M-084: `taskWorkspace.sessionHistory` — lists persisted task-workspace free chats that have user messages.
+priv fn dws_handle_session_history(db: SqliteDb) -> HostApiCallResult needs { SqliteFfi } {
+    let rows_res: Result<Vec<DwsSessionInfoView>, ServerError> = try {
+        let out: Vec<DwsSessionInfoView> = []
+        let s = db.prepare(
+            "SELECT c.id, c.workspace_task_id, d.id, d.machine_id, c.steward_id,
+                    c.name, c.name_source, c.created_at, c.updated_at
+             FROM conversation c
+             JOIN directory d ON d.id = c.workspace_directory_id
+             WHERE c.workspace_task_id IS NOT NULL AND c.archived = 0 AND c.deleted_at IS NULL
+               AND EXISTS (SELECT 1 FROM message m WHERE m.conversation_id = c.id AND m.author = 'user')
+             ORDER BY c.updated_at DESC, c.rowid DESC;",
+        )?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            out.push(DwsSessionInfoView {
+                conv_id: s.column_text(0)?,
+                task_id: s.column_text(1)?,
+                dir_id: s.column_text(2)?,
+                machine_id: s.column_text(3)?,
+                agent_id: s.column_text_opt(4)?,
+                name: s.column_text(5)?,
+                name_source: s.column_text(6)?,
+                created_at: s.column_i64(7),
+                updated_at: s.column_i64(8),
+                is_draft: false,
+            })
+        }
+        .Ok(out)
+    } catch { err => .Err(err) }
+    let list = match rows_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + list.len() * 192)
+    out.push_str("{\"sessions\":[")
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(dws_encode_session_info(list[i]))
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+/// Retires idle non-running sessions whose task worktree was just removed (`M-086` / `cleanup.ts` `letGo`).
+pub fn dws_retire_idle_task_sessions(db: SqliteDb, task_id: str, now_ms: i64) needs { SqliteFfi } {
+    match try {
+        let s = db.prepare(
+            "UPDATE session SET retired = 1, updated_at = ?1
+             WHERE task_id = ?2 AND retired = 0
+               AND id NOT IN (
+                 SELECT session_id FROM execution_dispatch
+                 WHERE phase IN ('pending', 'claimed', 'delivered')
+               );",
+        )?
+        defer s.finalize_quiet()
+        s.bind_i64(1, now_ms)?
+        s.bind_text(2, task_id)?
+        let _ = s.step()?
+        ()
+    } {
+        .Ok(_) | .Err(_) => (),
+    }
+}

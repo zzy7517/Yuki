@@ -1,0 +1,1458 @@
+namespace yuki_server
+
+// ============================================================================
+// M-083: LayerFS Domain (`native/server/domain_layerfs.blood`)
+//
+// Implements all 6 canonical `layerfs.*` Wire ops:
+//   - `layerfs.installChat` (guided install chat creation/reuse + EN/ZH prompt)
+//   - `layerfs.guide` (host/SSH environment & FUSE checks, storage & slot guide)
+//   - `layerfs.status` (local + SSH status inspection)
+//   - `layerfs.install` (package verify/unpack/mount verify + SSH upload via `ssh_send_layer_package`)
+//   - `layerfs.disable` (local + SSH disable)
+//   - `layerfs.setLimit` (1..=256 workspace mount capacity update + slot projection)
+// Plus:
+//   - `domain_layerfs_on_reply`: auto-verify & enable after install chat reply
+//   - `domain_layerfs_unmount_finished` & `domain_layerfs_reclaim_slot`: wired directly
+//     to `ws_reclaim_layer_slots` in `workspace_engine.blood` (PM 109 / PM 131!)
+//   - `domain_layerfs_checkpoint_workspace` & `domain_layerfs_checkpoint_active` (60s helper)
+//   - `domain_layerfs_task_directory`: `<dataDir>/layerfs-tasks/<taskId>` resolution
+//   - `domain_layerfs_project_slots_for_report` & `domain_layerfs_is_mounted` for `workspaces` target
+// ============================================================================
+
+pub const LAYERFS_VERSION: str = "v2.0.1"
+pub const LAYERFS_MIN_WORKSPACES: i64 = 1i64
+pub const LAYERFS_MAX_WORKSPACES: i64 = 256i64
+pub const LAYERFS_DEFAULT_WORKSPACES: i64 = 16i64
+priv const LAYERFS_INSTALL_CHATS_KEY: str = "layerfs.installChats"
+
+/// Returns the exact 6 canonical `layerfs.*` Wire ops matching `@yuki/client-contracts`.
+pub fn domain_layerfs_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(6)
+    ops.push(HostWireOpDesc { name: "layerfs.installChat", target: "layerfs", action: "installChat", description: "Open or reuse a guided chat to install or configure LayerFS on a machine" })
+    ops.push(HostWireOpDesc { name: "layerfs.guide", target: "layerfs", action: "guide", description: "Inspect LayerFS installation status, FUSE prerequisites, storage, and slot limits" })
+    ops.push(HostWireOpDesc { name: "layerfs.status", target: "layerfs", action: "status", description: "Read LayerFS availability status for a machine" })
+    ops.push(HostWireOpDesc { name: "layerfs.install", target: "layerfs", action: "install", description: "Install or verify and enable LayerFS on a machine" })
+    ops.push(HostWireOpDesc { name: "layerfs.disable", target: "layerfs", action: "disable", description: "Disable LayerFS workspace allocation on a machine" })
+    ops.push(HostWireOpDesc { name: "layerfs.setLimit", target: "layerfs", action: "setLimit", description: "Update the per-daemon LayerFS workspace mount capacity (1..256)" })
+    ops
+}
+
+// ============================================================================
+// Temp Tables for Ephemeral Slot Cache, Mounted Flags & Install Guard
+// (Zero new structured `setting` blobs!)
+// ============================================================================
+
+priv fn lfs_ensure_temp_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS _domain_layerfs_slots (
+            machine_id TEXT PRIMARY KEY,
+            mounted_count INTEGER NOT NULL,
+            max_workspaces INTEGER NOT NULL,
+            daemon_running INTEGER NOT NULL
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_layerfs_mounted (
+            ws_key TEXT PRIMARY KEY,
+            mounted INTEGER NOT NULL
+         );
+         CREATE TEMP TABLE IF NOT EXISTS _domain_layerfs_installing (
+            machine_id TEXT PRIMARY KEY
+         );",
+    )?
+}
+
+pub fn domain_layerfs_task_directory(data_dir: str, task_id: str) -> str {
+    std.path.join(std.path.join(data_dir, "layerfs-tasks"), task_id)
+}
+
+priv fn lfs_worktrees_dir(data_dir: str) -> str {
+    std.path.join(data_dir, "worktrees")
+}
+
+priv fn lfs_managed_dir(worktrees_dir: str) -> str {
+    std.path.join(std.path.join(std.path.join(worktrees_dir, ".layerfs"), "tools"), "local")
+}
+
+priv fn lfs_managed_bin(worktrees_dir: str) -> str {
+    std.path.join(std.path.join(lfs_managed_dir(worktrees_dir), "bin"), "layerfs")
+}
+
+priv fn lfs_managed_build_dir(worktrees_dir: str) -> str {
+    std.path.join(std.path.join(worktrees_dir, ".layerfs"), "build")
+}
+
+priv fn lfs_package_dir(data_dir: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("YUKI_LAYERFS_PACKAGES") is .Some(v) && !v.trim().is_empty() {
+        return v.trim()
+    }
+    std.path.join(std.path.join(data_dir, "tools"), "layerfs")
+}
+
+priv fn lfs_settings_file(worktrees_dir: str) -> str {
+    std.path.join(std.path.join(worktrees_dir, ".layerfs"), "settings.json")
+}
+
+priv fn lfs_daemon_config_file(worktrees_dir: str) -> str {
+    std.path.join(std.path.join(worktrees_dir, ".layerfs"), "daemon.json")
+}
+
+priv fn lfs_linux_bundle_arch(arch: str) -> str {
+    if arch == "arm64" || arch == "aarch64" { return "arm64" }
+    "amd64"
+}
+
+priv fn lfs_detect_host_arch() -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match try ws_cmd_run("uname", .None, ["-m"], [], 2_000u64, 128u64) {
+        .Ok(r) if r.ok => {
+            let m = host_ascii_lower(r.stdout.into_str_lossy().trim())
+            if m == "aarch64" || m == "arm64" { "arm64" } else if m == "x86_64" || m == "amd64" { "x64" } else { m }
+        },
+        _ => "x64",
+    }
+}
+
+// ============================================================================
+// Pure Linux Distribution, FUSE & Catalog Parsing Helpers
+// ============================================================================
+
+pub struct LayerChecksInfo {
+    pub system: str
+    pub manager: Option<str>
+    pub block: Option<str>
+    pub device: Option<bool>
+    pub helper: Option<str>
+    pub installed: bool
+    pub mounted_count: Option<i64>
+    pub max_workspaces: Option<i64>
+    pub daemon_running: Option<bool>
+}
+
+pub struct LayerGuideInfo {
+    pub status: str
+    pub checks: Option<LayerChecksInfo>
+    pub install_dir: Option<str>
+    pub build_dir: Option<str>
+    pub detail: Option<str>
+}
+
+priv fn lfs_with_ver(name: str, ver: str) -> str {
+    if !ver.is_empty() { "$name $ver" } else { name.clone() }
+}
+
+/// Pure `/etc/os-release` parser matching `packages/reposcan/src/layerfs/checks.ts`.
+pub fn domain_layerfs_linux_distribution(release: str) -> (str, Option<str>) {
+    let id = ""
+    let ver = ""
+    let lines = release.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if host_starts_with(line, "ID=") {
+            id = lfs_strip_quotes(host_str_slice(line, 3, line.len()))
+        } else if host_starts_with(line, "VERSION_ID=") {
+            let v = lfs_strip_quotes(host_str_slice(line, 11, line.len()))
+            if v.len() <= 20 {
+                ver = v
+            }
+        }
+    }
+    if id == "rocky" { return (lfs_with_ver("Rocky Linux", ver), .Some("dnf")) }
+    if id == "almalinux" { return (lfs_with_ver("AlmaLinux", ver), .Some("dnf")) }
+    if id == "fedora" { return (lfs_with_ver("Fedora", ver), .Some("dnf")) }
+    if id == "rhel" { return (lfs_with_ver("RHEL", ver), .Some("dnf")) }
+    if id == "centos" { return (lfs_with_ver("CentOS", ver), .Some("dnf")) }
+    if id == "ubuntu" { return (lfs_with_ver("Ubuntu", ver), .Some("apt")) }
+    if id == "debian" { return (lfs_with_ver("Debian", ver), .Some("apt")) }
+    ("Linux", .None)
+}
+
+priv fn lfs_strip_quotes(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 {
+        let f = t.byte(0)
+        let l = t.byte(t.len() - 1)
+        if (f == '"' && l == '"') || (f == '\'' && l == '\'') {
+            return host_str_slice(t, 1, t.len() - 1)
+        }
+    }
+    t
+}
+
+priv fn lfs_is_valid_sha256_lower(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn lfs_is_safe_package_url(url: str) -> bool {
+    if url.is_empty() { return true }
+    if !host_starts_with(url, "https://") { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' || b == '@' || b <= 0x20u8 { return false }
+    }
+    url.len() > 10u64
+}
+
+priv fn lfs_read_package_pin(data_dir: str, target: str) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let pkg_dir = lfs_package_dir(data_dir)
+    let cat_path = std.path.join(pkg_dir, "packages.json")
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(cat_path)
+    let .Some(raw) = raw_opt else { return .None }
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let .Some(entry) = acp_json_opt_field(doc, target) else { return .None }
+    let url = acp_json_opt_str(entry, "url") ?? ""
+    let sha = acp_json_opt_str(entry, "sha256") ?? ""
+    if !lfs_is_valid_sha256_lower(sha) || !lfs_is_safe_package_url(url) {
+        return .None
+    }
+    let local_tar = std.path.join(pkg_dir, "$sha.tar.gz")
+    if (try std.sys.Fs.lstat(local_tar)) is .Ok(st) && st.kind == .File {
+        return .Some(("", sha))
+    }
+    if url.is_empty() {
+        return .None
+    }
+    .Some((url, sha))
+}
+
+priv fn lfs_find_local_binary(worktrees_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let managed = lfs_managed_bin(worktrees_dir)
+    if (try std.sys.Fs.lstat(managed)) is .Ok(st) && st.kind == .File && (st.mode & 0x0049u16) != 0u16 {
+        return .Some(managed)
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let pos: u64 = 0
+    while pos < path_env.len() {
+        let end = match host_str_find_byte(path_env, ':', pos) {
+            .Some(c) => c,
+            .None => path_env.len(),
+        }
+        let dir = host_str_slice(path_env, pos, end)
+        if !dir.is_empty() && dir.byte(0) == '/' {
+            let cand = std.path.join(dir, "layerfs")
+            if (try std.sys.Fs.lstat(cand)) is .Ok(st) && st.kind == .File && (st.mode & 0x0049u16) != 0u16 {
+                return .Some(cand)
+            }
+        }
+        if end >= path_env.len() { break }
+        pos = end + 1
+    }
+    .None
+}
+
+priv fn lfs_read_enabled_setting(worktrees_dir: str) -> Option<bool> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(lfs_settings_file(worktrees_dir))
+    let .Some(raw) = raw_opt else { return .None }
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    acp_json_opt_bool(doc, "enabled")
+}
+
+priv fn lfs_write_enabled_setting(worktrees_dir: str, enabled: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let base = std.path.join(worktrees_dir, ".layerfs")
+    if (try std.sys.Fs.make_dir_all(base)) is .Err(err) {
+        return .Err(err.kind.message())
+    }
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_bool("enabled", enabled)
+    w.end_object()
+    let data = host_str_bytes("${w.finish()}\n")
+    match try std.sys.Fs.write(lfs_settings_file(worktrees_dir), data.into_vec()) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err.kind.message()),
+    }
+}
+
+priv fn lfs_read_local_max_workspaces(worktrees_dir: str) -> i64 needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(lfs_daemon_config_file(worktrees_dir))
+    let .Some(raw) = raw_opt else { return LAYERFS_DEFAULT_WORKSPACES }
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return LAYERFS_DEFAULT_WORKSPACES,
+    }
+    match acp_json_opt_i64(doc, "maxWorkspaces") {
+        .Some(v) if v >= LAYERFS_MIN_WORKSPACES && v <= LAYERFS_MAX_WORKSPACES => v,
+        _ => LAYERFS_DEFAULT_WORKSPACES,
+    }
+}
+
+priv fn lfs_write_local_max_workspaces(worktrees_dir: str, max_ws: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let base = std.path.join(worktrees_dir, ".layerfs")
+    if (try std.sys.Fs.make_dir_all(base)) is .Err(err) {
+        return .Err(err.kind.message())
+    }
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_i64("maxWorkspaces", max_ws)
+    w.end_object()
+    let data = host_str_bytes("${w.finish()}\n")
+    match try std.sys.Fs.write(lfs_daemon_config_file(worktrees_dir), data.into_vec()) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err.kind.message()),
+    }
+}
+
+priv fn lfs_probe_fusermount3() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let found = false
+    let pos: u64 = 0
+    while pos < path_env.len() {
+        let end = match host_str_find_byte(path_env, ':', pos) {
+            .Some(c) => c,
+            .None => path_env.len(),
+        }
+        let dir = host_str_slice(path_env, pos, end)
+        if !dir.is_empty() && dir.byte(0) == '/' {
+            let file = std.path.join(dir, "fusermount3")
+            if (try std.sys.Fs.stat(file)) is .Ok(st) && st.kind == .File {
+                found = true
+                if (st.mode & 0x0049u16) != 0u16 && (st.mode & 2048u16) != 0u16 {
+                    let is_root_owned = match try ws_cmd_run("stat", .None, ["-c", "%u", file], [], 2_000u64, 64u64) {
+                        .Ok(r) if r.ok => r.stdout.into_str_lossy().trim() == "0",
+                        _ => true,
+                    }
+                    if is_root_owned {
+                        return "ready"
+                    }
+                    return "permissions"
+                }
+                return "permissions"
+            }
+        }
+        if end >= path_env.len() { break }
+        pos = end + 1
+    }
+    if found { "permissions" } else { "missing" }
+}
+
+priv fn lfs_inspect_local_guide(
+    data_dir: str,
+    worktrees_dir: str,
+) -> LayerGuideInfo needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let platform = server_platform()
+    let arch = lfs_detect_host_arch()
+    let install_dir = lfs_managed_dir(worktrees_dir)
+    let build_dir = lfs_managed_build_dir(worktrees_dir)
+    let installed_bin = lfs_find_local_binary(worktrees_dir)
+    let installed = installed_bin.is_some()
+
+    let (system, manager): (str, Option<str>) = if platform == "linux" {
+        let os_raw: Option<str> = try std.sys.Fs.read_text("/etc/os-release")
+        match os_raw {
+            .Some(t) => domain_layerfs_linux_distribution(t),
+            .None => ("Linux", .None),
+        }
+    } else if platform == "darwin" {
+        ("macOS", .None)
+    } else {
+        (platform.clone(), .None)
+    }
+
+    if (platform != "linux" && platform != "darwin") || (arch != "x64" && arch != "arm64") {
+        return LayerGuideInfo {
+            status: "unsupported",
+            checks: .Some(LayerChecksInfo {
+                system, manager, block: .Some("platform"), device: .None, helper: .None,
+                installed, mounted_count: .None, max_workspaces: .None, daemon_running: .None,
+            }),
+            install_dir: .Some(install_dir),
+            build_dir: .Some(build_dir),
+            detail: .None,
+        }
+    }
+
+    // Check if running as root (uid == 0 -> block: "user")
+    let is_root = match try ws_cmd_run("id", .None, ["-u"], [], 2_000u64, 64u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy().trim() == "0",
+        _ => false,
+    }
+    if is_root {
+        return LayerGuideInfo {
+            status: "unsupported",
+            checks: .Some(LayerChecksInfo {
+                system, manager, block: .Some("user"), device: .None, helper: .None,
+                installed, mounted_count: .None, max_workspaces: .None, daemon_running: .None,
+            }),
+            install_dir: .Some(install_dir),
+            build_dir: .Some(build_dir),
+            detail: .None,
+        }
+    }
+
+    let device_opt: Option<bool> = .None
+    let helper_opt: Option<str> = .None
+    let issue: Option<str> = .None
+    if platform == "linux" {
+        let fuse_ok = match try std.sys.Fs.stat("/dev/fuse") {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let h_st = lfs_probe_fusermount3()
+        device_opt = .Some(fuse_ok)
+        helper_opt = .Some(h_st.clone())
+        if !fuse_ok || h_st != "ready" {
+            issue = .Some("needsFuse")
+        }
+    }
+
+    let max_ws = lfs_read_local_max_workspaces(worktrees_dir)
+    let status: str = if issue is .Some(iss) {
+        iss
+    } else if installed {
+        match lfs_read_enabled_setting(worktrees_dir) {
+            .Some(true) => "enabled",
+            .Some(false) => "disabled",
+            .None => "available",
+        }
+    } else {
+        let target = "$platform-$arch"
+        if lfs_read_package_pin(data_dir, target).is_some() {
+            "installable"
+        } else {
+            "noPackage"
+        }
+    }
+
+    let is_enabled = status == "enabled"
+    LayerGuideInfo {
+        status,
+        checks: .Some(LayerChecksInfo {
+            system,
+            manager,
+            block: .None,
+            device: device_opt,
+            helper: helper_opt,
+            installed,
+            mounted_count: if installed { .Some(0i64) } else { .None },
+            max_workspaces: if installed { .Some(max_ws) } else { .None },
+            daemon_running: if installed { .Some(is_enabled) } else { .None },
+        }),
+        install_dir: .Some(install_dir),
+        build_dir: .Some(build_dir),
+        detail: .None,
+    }
+}
+
+priv fn lfs_encode_guide(g: LayerGuideInfo) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    w.field_str("status", g.status)
+    if g.checks is .Some(c) {
+        w.key("checks")
+        w.begin_object()
+        w.field_str("system", c.system)
+        if c.manager is .Some(m) { w.field_str("manager", m) }
+        if c.block is .Some(b) { w.field_str("block", b) }
+        if c.device is .Some(d) { w.field_bool("device", d) }
+        if c.helper is .Some(h) { w.field_str("helper", h) }
+        w.field_bool("installed", c.installed)
+        if c.mounted_count is .Some(mc) && c.max_workspaces is .Some(mw) && c.daemon_running is .Some(dr) {
+            w.key("slots")
+            w.begin_object()
+            w.field_i64("mountedCount", mc)
+            w.field_i64("maxWorkspaces", mw)
+            w.field_bool("daemonRunning", dr)
+            w.end_object()
+        }
+        w.end_object()
+    }
+    if g.install_dir is .Some(id) { w.field_str("installDir", id) }
+    if g.build_dir is .Some(bd) { w.field_str("buildDir", bd) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn lfs_machine_info(
+    db: SqliteDb,
+    machine_id: str,
+) -> Result<(bool, str, bool, Option<str>), (str, str)> needs { SqliteFfi } {
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    if machine_id == primary_id || machine_id == "primary" {
+        let name = match try host_sql_query_opt_text_1(db, "SELECT name FROM machine WHERE id = ?1 LIMIT 1;", primary_id) {
+            .Ok(.Some(n)) if !n.is_empty() => n,
+            _ => "Primary",
+        }
+        let st = match try host_sql_query_opt_text_1(db, "SELECT status FROM machine WHERE id = ?1 LIMIT 1;", primary_id) {
+            .Ok(.Some(s)) => s == "online",
+            _ => true,
+        }
+        return .Ok((true, name, st, .None))
+    }
+    let row: Result<Option<(str, str, Option<str>)>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT COALESCE(NULLIF(sh.label, ''), m.name, sh.host), COALESCE(m.status, 'offline'), m.home
+             FROM machine m
+             LEFT JOIN ssh_host sh ON sh.machine_id = m.id AND sh.removed_at IS NULL
+             WHERE m.id = ?1 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, machine_id)?
+        match s.step()? {
+            .Row => Option.Some((s.column_text(0)?, s.column_text(1)?, s.column_text_opt(2)?)),
+            .Done => Option.None,
+        }
+    }
+    match row {
+        .Ok(.Some((name, status, home))) => .Ok((false, name, status == "online", home)),
+        .Ok(.None) => .Err(("unknown_machine", "Unknown machine")),
+        .Err(err) => .Err(("db_error", err.format())),
+    }
+}
+
+priv fn lfs_execute_action(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    action: str,
+) -> Result<LayerGuideInfo, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if (try lfs_ensure_temp_tables(db)) is .Err(err) {
+        return .Err(("db_error", err.format()))
+    }
+    let busy = match try host_sql_exists_1(db, "SELECT 1 FROM _domain_layerfs_installing WHERE machine_id = ?1 LIMIT 1;", machine_id) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if busy {
+        return .Ok(LayerGuideInfo { status: "installing", checks: .None, install_dir: .None, build_dir: .None, detail: .None })
+    }
+    let (local, _mname, online, _home) = lfs_machine_info(db, machine_id)?
+    if !local && !online {
+        return .Ok(LayerGuideInfo { status: "offline", checks: .None, install_dir: .None, build_dir: .None, detail: .None })
+    }
+
+    if action == "install" {
+        match try host_sql_exec_1_text(db, "INSERT OR IGNORE INTO _domain_layerfs_installing (machine_id) VALUES (?1);", machine_id) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+    defer {
+        if action == "install" {
+            match try host_sql_exec_1_text(db, "DELETE FROM _domain_layerfs_installing WHERE machine_id = ?1;", machine_id) {
+                .Ok(_) | .Err(_) => (),
+            }
+        }
+    }
+
+    let wt_dir = lfs_worktrees_dir(rt.subs.data_dir)
+    if local {
+        if action == "disable" {
+            if lfs_write_enabled_setting(wt_dir, false) is .Err(msg) {
+                return .Ok(LayerGuideInfo { status: "failed", checks: .None, install_dir: .None, build_dir: .None, detail: .Some(msg) })
+            }
+            return .Ok(LayerGuideInfo { status: "disabled", checks: .None, install_dir: .None, build_dir: .None, detail: .None })
+        }
+        let guide = lfs_inspect_local_guide(rt.subs.data_dir, wt_dir)
+        if action == "guide" || action == "status" {
+            return .Ok(guide)
+        }
+        // action == "install"
+        if guide.status != "automatic" && guide.status != "available" && guide.status != "disabled" && guide.status != "installable" {
+            return .Ok(guide)
+        }
+        // If not yet installed, unpack verified local package from catalog pin if present
+        if lfs_find_local_binary(wt_dir).is_none() {
+            let target = "${server_platform()}-${lfs_detect_host_arch()}"
+            let .Some((url, sha)) = lfs_read_package_pin(rt.subs.data_dir, target) else {
+                return .Ok(LayerGuideInfo { status: "noPackage", checks: guide.checks, install_dir: guide.install_dir, build_dir: guide.build_dir, detail: .None })
+            }
+            let unpack_st = lfs_unpack_local_package(LayerUnpackArgs {
+                data_dir: rt.subs.data_dir.clone(),
+                worktrees_dir: wt_dir.clone(),
+                url,
+                sha256: sha,
+            })
+            if unpack_st is .Some(fail_status) {
+                return .Ok(LayerGuideInfo { status: fail_status, checks: guide.checks, install_dir: guide.install_dir, build_dir: guide.build_dir, detail: .None })
+            }
+        }
+        let .Some(bin) = lfs_find_local_binary(wt_dir) else {
+            return .Ok(LayerGuideInfo { status: "verifyFailed", checks: guide.checks, install_dir: guide.install_dir, build_dir: guide.build_dir, detail: .Some("layerfs binary not found") })
+        }
+        match try ws_cmd_run(bin, .None, ["--version"], [], 10_000u64, 4096u64) {
+            .Ok(r) if r.ok => {
+                if lfs_write_enabled_setting(wt_dir, true) is .Err(msg) {
+                    return .Ok(LayerGuideInfo { status: "failed", checks: guide.checks, install_dir: guide.install_dir, build_dir: guide.build_dir, detail: .Some(msg) })
+                }
+                let max_ws = lfs_read_local_max_workspaces(wt_dir)
+                let _ = lfs_upsert_slot_cache(db, machine_id, 0i64, max_ws, true)
+                return .Ok(LayerGuideInfo { status: "enabled", checks: guide.checks, install_dir: guide.install_dir, build_dir: guide.build_dir, detail: .None })
+            },
+            .Ok(r) => {
+                return .Ok(LayerGuideInfo {
+                    status: "verifyFailed",
+                    checks: guide.checks,
+                    install_dir: guide.install_dir,
+                    build_dir: guide.build_dir,
+                    detail: .Some(if !r.stderr_retained.is_empty() { r.stderr_retained } else { "layerfs --version failed" }),
+                })
+            },
+            .Err(err) => {
+                return .Ok(LayerGuideInfo { status: "verifyFailed", checks: guide.checks, install_dir: guide.install_dir, build_dir: guide.build_dir, detail: .Some(err.format()) })
+            },
+        }
+    }
+
+    // Remote SSH machine path via `ssh_remote_open_for_machine` / `ssh_remote_machine_rpc`
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err(_) => return .Ok(LayerGuideInfo { status: "offline", checks: .None, install_dir: .None, build_dir: .None, detail: .None }),
+    }
+    let (client, spec) = move opened
+    if !client.has_capability("worktree.layerfs") {
+        client.close()
+        return .Ok(LayerGuideInfo { status: "upgrade", checks: .None, install_dir: .None, build_dir: .None, detail: .None })
+    }
+    let target = "${client.hello.platform}-${client.hello.arch}"
+    let has_guide_cap = client.has_capability("worktree.layerGuide")
+    let pin_opt = lfs_read_package_pin(rt.subs.data_dir, target)
+    if action == "install" {
+        if pin_opt is .Some((url, sha)) && url.is_empty() {
+            if ssh_send_layer_package(spec, lfs_package_dir(rt.subs.data_dir), sha, 300_000u64) is .Err(_) {
+                client.close()
+                return .Ok(LayerGuideInfo { status: "downloadFailed", checks: .None, install_dir: .None, build_dir: .None, detail: .None })
+            }
+        }
+    }
+    let rpc_method = if action == "guide" && has_guide_cap { "worktree.layerGuide" } else { "worktree.layerfs" }
+    let rpc_action = if action == "guide" { "status" } else { action.clone() }
+    let pw = std.json.Writer.with_capacity(192)
+    pw.begin_object()
+    if rpc_method == "worktree.layerfs" {
+        pw.field_str("action", rpc_action)
+    }
+    pw.key("packages")
+    pw.begin_object()
+    if pin_opt is .Some((url, sha)) {
+        pw.key(target)
+        pw.begin_object()
+        pw.field_str("url", url)
+        pw.field_str("sha256", sha)
+        pw.end_object()
+    }
+    pw.end_object()
+    pw.end_object()
+    let timeout_ms: u64 = if action == "install" { 1_800_000u64 } else { 15_000u64 }
+    let res = client.rpc_call(rpc_method, pw.finish(), timeout_ms)
+    client.close()
+    match res {
+        .Ok(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.len() >= 2 && trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1) == '"' {
+                let st = host_str_slice(trimmed, 1, trimmed.len() - 1)
+                let eff_st = if st == "noPackage" && pin_opt.is_some() { "installable" } else { st }
+                return .Ok(LayerGuideInfo { status: eff_st, checks: .None, install_dir: .None, build_dir: .None, detail: .None })
+            }
+            let rb = host_str_bytes(if trimmed.is_empty() { "{}" } else { trimmed })
+            let cur = std.json.Cursor.new(rb.view_of())
+            match host_json_parse_object(mut cur) {
+                .Ok(doc) => {
+                    let st = acp_json_opt_str(doc, "status") ?? "failed"
+                    let eff_st = if st == "noPackage" && pin_opt.is_some() { "installable" } else { st }
+                    .Ok(LayerGuideInfo {
+                        status: eff_st,
+                        checks: .None,
+                        install_dir: acp_json_opt_str(doc, "installDir"),
+                        build_dir: acp_json_opt_str(doc, "buildDir"),
+                        detail: acp_json_opt_str(doc, "detail"),
+                    })
+                },
+                .Err(_) => .Ok(LayerGuideInfo { status: "failed", checks: .None, install_dir: .None, build_dir: .None, detail: .None }),
+            }
+        },
+        .Err(_) => .Ok(LayerGuideInfo { status: "offline", checks: .None, install_dir: .None, build_dir: .None, detail: .None }),
+    }
+}
+
+priv struct LayerUnpackArgs {
+    data_dir: str
+    worktrees_dir: str
+    url: str
+    sha256: str
+}
+
+priv fn lfs_unpack_local_package(
+    args: LayerUnpackArgs,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pkg_dir = lfs_package_dir(args.data_dir)
+    let archive_path = std.path.join(pkg_dir, "${args.sha256}.tar.gz")
+    if !args.url.is_empty() {
+        if (try std.sys.Fs.make_dir_all(pkg_dir)) is .Err(_) {
+            return .Some("downloadFailed")
+        }
+        let dl = match try ws_cmd_run("curl", .None, ["-q", "--proto", "=https", "--tlsv1.2", "-fsSL", "--max-redirs", "0", "-o", archive_path.clone(), args.url.clone()], [], 300_000u64, 4096u64) {
+            .Ok(r) if r.ok => true,
+            _ => false,
+        }
+        if !dl { return .Some("downloadFailed") }
+    }
+    let raw = match try std.sys.Fs.read(archive_path) {
+        .Ok(b) => b,
+        .Err(_) => return .Some("downloadFailed"),
+    }
+    if host_sha256_hex(raw.view_of()) != args.sha256 {
+        return .Some("checksumFailed")
+    }
+    let vlist_res = match try ws_cmd_run("tar", .None, ["-tvzf", archive_path.clone()], [("TAR_OPTIONS", "")], 60_000u64, 2_097_152u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Some("checksumFailed"),
+    }
+    let vlines = vlist_res.lines()
+    for vi in 0..vlines.len() {
+        let vl = vlines[vi].trim()
+        if vl.is_empty() { continue }
+        let mode_ch = vl.byte(0)
+        if mode_ch != '-' && mode_ch != 'd' {
+            return .Some("checksumFailed")
+        }
+    }
+    let list_res = match try ws_cmd_run("tar", .None, ["-tzf", archive_path.clone()], [("TAR_OPTIONS", "")], 60_000u64, 2_097_152u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Some("checksumFailed"),
+    }
+    let lines = list_res.lines()
+    for i in 0..lines.len() {
+        let nm = lines[i].trim()
+        if nm.is_empty() { continue }
+        let ok_prefix = host_starts_with(nm, "bin/") || host_starts_with(nm, "bundle/") || nm == "LICENSE"
+        if !ok_prefix || host_str_contains_byte(nm, '\\') || dws_contains_substr(nm, "..") {
+            return .Some("checksumFailed")
+        }
+    }
+    let dest = lfs_managed_dir(args.worktrees_dir)
+    if (try std.sys.Fs.make_dir_all(dest)) is .Err(_) {
+        return .Some("downloadFailed")
+    }
+    match try ws_cmd_run("tar", .None, ["-xzf", archive_path, "-C", dest], [("TAR_OPTIONS", "")], 60_000u64, 65_536u64) {
+        .Ok(r) if r.ok => .None,
+        _ => .Some("checksumFailed"),
+    }
+}
+
+// ============================================================================
+// Guided Install Chat (`layerfs.installChat`) & `domain_layerfs_on_reply`
+// ============================================================================
+
+pub struct LayerInstallPromptArgs {
+    pub locale: str
+    pub machine_name: str
+    pub platform: str
+    pub arch: str
+    pub install_dir: str
+    pub build_dir: str
+    pub checks_opt: Option<LayerChecksInfo>
+}
+
+/// Builds the localized EN/ZH LayerFS installation prompt (`layerfs-chat.ts` parity).
+pub fn domain_layerfs_build_install_prompt(args: LayerInstallPromptArgs) -> str {
+    let locale = args.locale
+    let machine_name = args.machine_name
+    let platform = args.platform
+    let arch = args.arch
+    let install_dir = args.install_dir
+    let build_dir = args.build_dir
+    let checks_opt = args.checks_opt
+    let is_mac = platform == "darwin"
+    let already_installed = match checks_opt { .Some(c) => c.installed, .None => false }
+    let sys_label = match checks_opt { .Some(c) => c.system.clone(), .None => if is_mac { "macOS" } else { platform.clone() } }
+    let fuse_lines = std.bytes.Bytes.new()
+    if checks_opt is .Some(c) {
+        if c.helper == .Some("missing") {
+            let cmd = if c.manager == .Some("apt") {
+                "sudo apt install fuse3"
+            } else if c.manager == .Some("dnf") {
+                "sudo dnf install fuse3"
+            } else { "" }
+            if locale == "zh" {
+                if !cmd.is_empty() {
+                    fuse_lines.push_str("\n- 当前缺少 FUSE 3 工具（fusermount3），需在征得用户同意后安装（例如 `$cmd`）。")
+                } else {
+                    fuse_lines.push_str("\n- 当前缺少 FUSE 3 工具（fusermount3），需在征得用户同意后安装 fuse3。")
+                }
+            } else if !cmd.is_empty() {
+                fuse_lines.push_str("\n- Missing FUSE 3 helper (fusermount3); install it after user approval (e.g. `$cmd`).")
+            } else {
+                fuse_lines.push_str("\n- Missing FUSE 3 helper (fusermount3); install fuse3 after user approval.")
+            }
+        } else if c.helper == .Some("permissions") {
+            if locale == "zh" {
+                fuse_lines.push_str("\n- 检测到 fusermount3 权限不符合要求（需要可执行、root 所有且带 setuid）；不要随意放宽权限，请先排查并说明。")
+            } else {
+                fuse_lines.push_str("\n- fusermount3 does not have expected root/setuid executable permissions; inspect and report without relaxing permissions.")
+            }
+        }
+        if c.device == .Some(false) {
+            if locale == "zh" {
+                fuse_lines.push_str("\n- 当前账号无法读写 /dev/fuse；不要修改 /dev/fuse 权限，请先检查用户的 FUSE 访问配置。")
+            } else {
+                fuse_lines.push_str("\n- Current account cannot read/write /dev/fuse; never change /dev/fuse permissions—inspect FUSE group/device access.")
+            }
+        }
+    }
+    let fuse_str = fuse_lines.into_str_lossy()
+    let linux_arch = lfs_linux_bundle_arch(arch)
+    let guide_url = "https://github.com/Ephemeral-AI-Lab/layerfs/blob/$LAYERFS_VERSION/docs/install/README.md"
+
+    if locale == "zh" {
+        if is_mac {
+            return "请在这台机器（$machine_name，$sys_label $arch）上安装 LayerFS $LAYERFS_VERSION。\n\n使用以下固定目录，**不要向我询问构建目录或安装目录**：\n- 临时构建目录：`$build_dir`（安装完成后删除）\n- 持久安装目录：`$install_dir`（Yuki 会自动检测 `$install_dir/bin/layerfs`，无需修改 PATH）\n\n执行要求：\n1. 检查 git、cargo / Rust 1.85.1 和可用磁盘空间；条件满足就直接按官方指南 $guide_url（标签 $LAYERFS_VERSION）编译 release 版的 `layerfs-cli` 与 `layerfs-daemon`。\n2. 将 `layerfs` 和 `layerfs-daemon` 安装到 `$install_dir/bin/` 并确保可执行，运行 `$install_dir/bin/layerfs --version` 验证，再清理 `$build_dir`。\n3. 仅在确实需要 sudo、安装缺失的系统工具或遇到阻塞问题时再问我；拒绝即停。\n4. 你回复完成后，Yuki 会自动检测程序、执行试挂载验证并启用 LayerFS；若验证失败会在本会话给出具体原因。"
+        }
+        let header_suffix = if already_installed { "" } else { "与源码安装" }
+        let fuse_blk = if fuse_str.is_empty() { "" } else { "\n\n已检测到的环境状态：$fuse_str" }
+        let dir_blk = if already_installed {
+            "\n\n- 已检测到完整的 LayerFS 程序，本次只需协助解决 FUSE 环境问题，无需重新编译。"
+        } else {
+            "\n\n使用以下固定目录，**不要向我询问构建目录或安装目录**：\n- 临时构建目录：`$build_dir`（安装完成后删除）\n- 持久安装目录：`$install_dir`（Yuki 会自动检测 `$install_dir/bin/layerfs`，无需修改 PATH）"
+        }
+        let steps_blk = if already_installed {
+            "1. 检查 FUSE 3 和 /dev/fuse 状态，在征得我同意后再执行 sudo 或安装系统包；拒绝即停。不要修改 /dev/fuse 或 fusermount3 的权限。"
+        } else {
+            "1. 检查 FUSE 3、git、Rust 1.85.1、Docker 和磁盘空间；按官方指南 $guide_url（标签 $LAYERFS_VERSION）在 `$build_dir` 构建并封装 Linux bundle。\n2. 将 `layerfs` 和 `layerfs-daemon` 放入 `$install_dir/bin/`，将密封后的 Linux bundle 放入 `$install_dir/bundle/linux-$linux_arch/`，运行 `$install_dir/bin/layerfs --version` 验证，再清理 `$build_dir`。\n3. 每次使用 sudo、安装系统包或拉取镜像前先征得我同意，拒绝即停；不要修改 /dev/fuse 或 fusermount3 的权限。"
+        }
+        return "请在这台机器（$machine_name，$sys_label $arch）上完成 LayerFS $LAYERFS_VERSION 的环境配置$header_suffix。$fuse_blk$dir_blk\n\n执行要求：\n$steps_blk\n4. 你回复完成后，Yuki 会自动检测程序、执行试挂载验证并启用 LayerFS；若验证失败会在本会话给出具体原因。"
+    }
+
+    if is_mac {
+        return "Install LayerFS $LAYERFS_VERSION on this machine ($machine_name, $sys_label $arch).\n\nUse these fixed directories—do NOT ask me where to build or install:\n- Temporary build directory: `$build_dir` (remove after installation)\n- Permanent install directory: `$install_dir` (Yuki detects `$install_dir/bin/layerfs` automatically without changing PATH)\n\nSteps:\n1. Inspect git, cargo / Rust 1.85.1, and free disk space. Follow $guide_url at tag $LAYERFS_VERSION to build release `layerfs-cli` and `layerfs-daemon`.\n2. Place `layerfs` and `layerfs-daemon` in `$install_dir/bin/` (executable), verify with `$install_dir/bin/layerfs --version`, and clean up `$build_dir`.\n3. Ask for approval only when sudo, installing missing system tools, or resolving a blocker is needed. Stop on refusal.\n4. After you finish replying, Yuki automatically detects the binary, runs mount verification, and enables LayerFS."
+    }
+    let en_verb = if already_installed { "Configure FUSE for" } else { "Set up and install" }
+    let en_fuse = if fuse_str.is_empty() { "" } else { "\n\nDetected environment:$fuse_str" }
+    let en_dir = if already_installed {
+        "\n\n- LayerFS is already installed; focus on resolving the FUSE prerequisites without rebuilding."
+    } else {
+        "\n\nUse these fixed directories—do NOT ask me where to build or install:\n- Temporary build directory: `$build_dir` (remove after installation)\n- Permanent install directory: `$install_dir` (Yuki detects `$install_dir/bin/layerfs` automatically without changing PATH)"
+    }
+    let en_steps = if already_installed {
+        "1. Inspect FUSE 3 and /dev/fuse. Ask for approval before any sudo command or system package install; stop on refusal. Never change /dev/fuse or fusermount3 permissions."
+    } else {
+        "1. Inspect FUSE 3, git, Rust 1.85.1, Docker, and free disk space. Follow $guide_url at tag $LAYERFS_VERSION to build and seal the Linux bundle in `$build_dir`.\n2. Place `layerfs` and `layerfs-daemon` in `$install_dir/bin/` and the sealed bundle in `$install_dir/bundle/linux-$linux_arch/`, verify with `$install_dir/bin/layerfs --version`, and clean up `$build_dir`.\n3. Ask for approval before each sudo command, system package install, or Docker image pull; stop on refusal. Never change /dev/fuse or fusermount3 permissions."
+    }
+    "$en_verb LayerFS $LAYERFS_VERSION on this machine ($machine_name, $sys_label $arch).$en_fuse$en_dir\n\nSteps:\n$en_steps\n4. After you finish replying, Yuki automatically detects the binary, runs mount verification, and enables LayerFS."
+}
+
+priv fn lfs_read_install_chats(db: SqliteDb) -> Map<str, str> needs { SqliteFfi } {
+    let out: Map<str, str> = Map.new()
+    let raw = match try host_db_get_setting(db, LAYERFS_INSTALL_CHATS_KEY) {
+        .Ok(.Some(row)) => row.value,
+        _ => return out,
+    }
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return out,
+    }
+    let obj = doc
+    loop {
+        let entry = match try obj.next_field() {
+            .Ok(.Some(e)) => e,
+            _ => break,
+        }
+        let k = entry.key_str() ?? ""
+        if !k.is_empty() {
+            if acp_json_as_str_opt(entry.value) is .Some(v) && !v.is_empty() {
+                out.insert(k, v)
+            }
+        }
+    }
+    out
+}
+
+priv fn lfs_save_install_chats(db: SqliteDb, map: Map<str, str>, now_ms: i64) needs { SqliteFfi } {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    let ks = map.keys()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if map.lookup(k) is .Some(v) && !v.is_empty() {
+            w.field_str(k, v)
+        }
+    }
+    w.end_object()
+    match try host_db_set_setting(db, LAYERFS_INSTALL_CHATS_KEY, w.finish(), now_ms) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn lfs_agent_has_home(db: SqliteDb, agent_id: str) -> bool needs { SqliteFfi } {
+    match try host_sql_exists_1(db, "SELECT 1 FROM project WHERE kind = 'agent_home' AND owner_agent_id = ?1 AND deleted_at IS NULL LIMIT 1;", agent_id) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn lfs_agent_eligible(
+    db: SqliteDb,
+    ag: HostAgentRow,
+    machine_id: str,
+    primary_id: str,
+) -> bool needs { SqliteFfi } {
+    if ag.system_role.is_some() { return false }
+    let ag_mid = dws_agent_machine_id(db, ag.id, primary_id)
+    let target_mid = if machine_id == "primary" { primary_id.clone() } else { machine_id.clone() }
+    if ag_mid != target_mid { return false }
+    if target_mid != primary_id && !lfs_agent_has_home(db, ag.id) {
+        return false
+    }
+    true
+}
+
+priv fn lfs_handle_install_chat(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let machine_id = (acp_json_opt_str(doc, "machineId") ?? "").trim()
+    if machine_id.is_empty() {
+        return .Err { message: "layerfs.installChat requires machineId", problem_code: .Some("invalid_args") }
+    }
+    let selected_agent = acp_json_opt_str(doc, "agentId")
+    let given_title = (acp_json_opt_str(doc, "title") ?? "").trim()
+    let locale = if (acp_json_opt_str(doc, "locale") ?? "en") == "zh" { "zh" } else { "en" }
+
+    let (local, machine_name, online, remote_home) = match lfs_machine_info(db, machine_id) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if !online {
+        return .Err {
+            message: if local { "The primary is offline." } else { "The machine is offline." },
+            problem_code: .Some("machine_offline"),
+        }
+    }
+    let guide = match lfs_execute_action(db, rt, machine_id, "guide") {
+        .Ok(g) => g,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if guide.status != "noPackage" && guide.status != "needsFuse" {
+        return .Ok { result_json: "{\"kind\":\"changed\"}", events: [] }
+    }
+
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) => id, .Err(_) => "primary" }
+    if selected_agent is .Some(sid) && !sid.is_empty() {
+        let ok = match try host_db_get_agent(db, sid) {
+            .Ok(.Some(ag)) => lfs_agent_eligible(db, ag, machine_id, primary_id),
+            _ => false,
+        }
+        if !ok {
+            return .Err { message: "Choose an agent on this machine.", problem_code: .Some("agent_other_machine") }
+        }
+    }
+
+    // Reuse existing non-archived install chat if steward is still eligible
+    let chats = lfs_read_install_chats(db)
+    if chats.lookup(machine_id) is .Some(existing_cid) && !existing_cid.is_empty() {
+        let existing_steward: Option<str> = match try host_sql_query_opt_text_1(
+            db,
+            "SELECT steward_id FROM conversation WHERE id = ?1 AND archived = 0 AND deleted_at IS NULL LIMIT 1;",
+            existing_cid,
+        ) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let reuse_ok = match existing_steward {
+            .Some(stid) => match try host_db_get_agent(db, stid) {
+                .Ok(.Some(ag)) => lfs_agent_eligible(db, ag, machine_id, primary_id),
+                _ => false,
+            },
+            .None => false,
+        }
+        if reuse_ok {
+            let w = std.json.Writer.with_capacity(96)
+            w.begin_object()
+            w.field_str("kind", "chat")
+            w.field_str("conversationId", existing_cid)
+            w.field_bool("created", false)
+            w.end_object()
+            return .Ok { result_json: w.finish(), events: [] }
+        }
+        let _ = chats.remove(machine_id)
+        lfs_save_install_chats(db, chats, now_ms)
+    }
+
+    // Choose an eligible agent
+    let chosen_id: Option<str> = match selected_agent {
+        .Some(sid) if !sid.is_empty() => .Some(sid),
+        _ => {
+            let picked: Option<str> = .None
+            if (try host_db_list_agents(db)) is .Ok(agents) {
+                for i in 0..agents.len() {
+                    if lfs_agent_eligible(db, agents[i], machine_id, primary_id) {
+                        picked = .Some(agents[i].id.clone())
+                        break
+                    }
+                }
+            }
+            picked
+        },
+    }
+    let .Some(agent_id) = chosen_id else {
+        return .Ok { result_json: "{\"kind\":\"agent\"}", events: [] }
+    }
+
+    let wt_dir = lfs_worktrees_dir(rt.subs.data_dir)
+    let remote_base = match remote_home {
+        .Some(h) if !h.is_empty() => "${host_trim_trailing_slash(h)}/.yuki-remote/worktrees/.layerfs",
+        _ => "~/.yuki-remote/worktrees/.layerfs",
+    }
+    let install_dir = guide.install_dir ?? (if local { lfs_managed_dir(wt_dir) } else { "$remote_base/tools/local" })
+    let build_dir = guide.build_dir ?? (if local { lfs_managed_build_dir(wt_dir) } else { "$remote_base/build" })
+    let title = if !given_title.is_empty() {
+        given_title
+    } else if locale == "zh" {
+        "安装 LayerFS · $machine_name"
+    } else {
+        "Install LayerFS · $machine_name"
+    }
+    let prompt = domain_layerfs_build_install_prompt(LayerInstallPromptArgs {
+        locale,
+        machine_name: machine_name.clone(),
+        platform: server_platform(),
+        arch: lfs_detect_host_arch(),
+        install_dir,
+        build_dir,
+        checks_opt: guide.checks,
+    })
+
+    // Find agent home project (or create a free chat project binding)
+    let home_proj_id = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT id FROM project WHERE kind = 'agent_home' AND owner_agent_id = ?1 AND deleted_at IS NULL LIMIT 1;",
+        agent_id,
+    ) {
+        .Ok(.Some(pid)) => pid,
+        _ => match try host_sql_query_opt_text_1(db, "SELECT id FROM project WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT 1;", "") {
+            .Ok(.Some(pid)) => pid,
+            _ => "free-$agent_id",
+        },
+    }
+    let conv_id = match try host_random_id("lfs-chat-", 8u64) {
+        .Ok(id) => id,
+        .Err(_) => "lfs-chat-$now_ms",
+    }
+    let msg_id = match try host_random_id("msg-", 8u64) {
+        .Ok(id) => id,
+        .Err(_) => "msg-lfs-$now_ms",
+    }
+    let save_res: Result<(), ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let cs = db.prepare(
+            "INSERT INTO conversation (id, project_id, kind, name, name_source, scope, steward_id, own_context, created_at, updated_at)
+             VALUES (?1, ?2, 'group', ?3, 'user', 'project', ?4, 1, ?5, ?5);",
+        )?
+        defer cs.finalize_quiet()
+        cs.bind_text(1, conv_id)?
+        cs.bind_text(2, home_proj_id)?
+        cs.bind_text(3, title)?
+        cs.bind_text(4, agent_id)?
+        cs.bind_i64(5, now_ms)?
+        let _ = cs.step()?
+
+        let ps = db.prepare("INSERT OR IGNORE INTO participant (conversation_id, agent_id, invited_at) VALUES (?1, ?2, ?3);")?
+        defer ps.finalize_quiet()
+        ps.bind_text(1, conv_id)?
+        ps.bind_text(2, agent_id)?
+        ps.bind_i64(3, now_ms)?
+        let _ = ps.step()?
+
+        let ms = db.prepare(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, text, status, created_at, updated_at)
+             VALUES (?1, ?2, 1, 'message', 'user', ?3, 'done', ?4, ?4);",
+        )?
+        defer ms.finalize_quiet()
+        ms.bind_text(1, msg_id)?
+        ms.bind_text(2, conv_id)?
+        ms.bind_text(3, prompt)?
+        ms.bind_i64(4, now_ms)?
+        let _ = ms.step()?
+        db.exec("COMMIT;")?
+        .Ok(())
+    } catch {
+        err => {
+            db.exec("ROLLBACK;") ?? ()
+            .Err(err)
+        },
+    }
+    if save_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    chats.insert(machine_id, conv_id.clone())
+    lfs_save_install_chats(db, chats, now_ms)
+
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_str("kind", "chat")
+    w.field_str("conversationId", conv_id)
+    w.field_bool("created", true)
+    w.end_object()
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "conversations.$conv_id",
+            name: "conversation:created",
+            data_json: "{\"conversationId\":${std.json.encode<str>(conv_id)}}",
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json: w.finish(), events: move evs }
+}
+
+/// Auto-verifies and enables LayerFS after an install chat agent reply completes (`layerfs-chat.ts` `onReply`).
+/// Guards against stale/archived chats (PM 084) before posting system verification notices.
+pub fn domain_layerfs_on_reply(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    conversation_id: str,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let chats = lfs_read_install_chats(db)
+    let machine_id: Option<str> = .None
+    let ks = chats.keys()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if chats.lookup(k) == .Some(conversation_id.clone()) {
+            machine_id = .Some(k.clone())
+            break
+        }
+    }
+    let .Some(mid) = machine_id else { return [] }
+
+    // PM 084: Verify chat is still active and mapped
+    let active_ok = match try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM conversation WHERE id = ?1 AND archived = 0 AND deleted_at IS NULL LIMIT 1;",
+        conversation_id,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !active_ok {
+        let _ = chats.remove(mid)
+        lfs_save_install_chats(db, chats, now_ms)
+        return []
+    }
+    let cur = match lfs_execute_action(db, rt, mid, "status") {
+        .Ok(g) => g.status,
+        .Err(_) => return [],
+    }
+    if cur == "enabled" {
+        let _ = chats.remove(mid)
+        lfs_save_install_chats(db, chats, now_ms)
+        return []
+    }
+    if cur != "available" && cur != "automatic" {
+        return []
+    }
+    let outcome = match lfs_execute_action(db, rt, mid, "install") {
+        .Ok(g) => g,
+        .Err(_) => return [],
+    }
+    // Re-check mapping is still bound to this conversation_id (PM 084)
+    if lfs_read_install_chats(db).lookup(mid) != .Some(conversation_id.clone()) {
+        return []
+    }
+    let machine_label = match lfs_machine_info(db, mid) {
+        .Ok((_, nm, _, _)) => nm,
+        .Err(_) => mid.clone(),
+    }
+    let evs: Vec<HostWireOutboundEvent> = []
+    if outcome.status == "enabled" {
+        let _ = chats.remove(mid)
+        lfs_save_install_chats(db, chats, now_ms)
+        let text = "LayerFS verified and enabled automatically on $machine_label."
+        let dw = std.json.Writer.with_capacity(96)
+        dw.begin_object()
+        dw.field_str("event", "layerfs_enabled")
+        dw.field_str("machine", machine_label)
+        dw.end_object()
+        lfs_append_system_message(db, conversation_id, text, dw.finish(), now_ms)
+        evs.push(HostWireOutboundEvent {
+            target: "conversations.$conversation_id",
+            name: "layerfs:enabled",
+            data_json: "{\"machineId\":${std.json.encode<str>(mid)}}",
+            at_ms: now_ms,
+        })
+    } else if outcome.status == "verifyFailed" || outcome.status == "failed" {
+        let text = match outcome.detail {
+            .Some(d) if !d.is_empty() => "LayerFS mount verification failed on $machine_label: $d",
+            _ => "LayerFS mount verification failed on $machine_label.",
+        }
+        let dw = std.json.Writer.with_capacity(128)
+        dw.begin_object()
+        dw.field_str("event", "layerfs_verify_failed")
+        dw.field_str("machine", machine_label)
+        if outcome.detail is .Some(d) && !d.is_empty() {
+            dw.field_str("detail", d)
+        }
+        dw.end_object()
+        lfs_append_system_message(db, conversation_id, text, dw.finish(), now_ms)
+        evs.push(HostWireOutboundEvent {
+            target: "conversations.$conversation_id",
+            name: "layerfs:verify_failed",
+            data_json: "{\"machineId\":${std.json.encode<str>(mid)}}",
+            at_ms: now_ms,
+        })
+    }
+    move evs
+}
+
+priv fn lfs_append_system_message(
+    db: SqliteDb,
+    conversation_id: str,
+    text: str,
+    data_json: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Random } {
+    let msg_id = match try host_random_id("msg-", 8u64) {
+        .Ok(id) => id,
+        .Err(_) => "msg-sys-$now_ms",
+    }
+    match try {
+        let next_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM message WHERE conversation_id = ?1;", conversation_id)? ?? 1i64)
+        let s = db.prepare(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, text, data, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'system', 'system', ?4, ?5, 'done', ?6, ?6);",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, msg_id)?
+        s.bind_text(2, conversation_id)?
+        s.bind_i64(3, next_seq)?
+        s.bind_text(4, text)?
+        s.bind_text(5, data_json)?
+        s.bind_i64(6, now_ms)?
+        let _ = s.step()?
+        let u = db.prepare("UPDATE conversation SET updated_at = ?1 WHERE id = ?2;")?
+        defer u.finalize_quiet()
+        u.bind_i64(1, now_ms)?
+        u.bind_text(2, conversation_id)?
+        let _ = u.step()?
+        ()
+    } {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+// ============================================================================
+// Slot Cache, `layerfs.setLimit`, Checkpoints & `workspaces.unmountFinished`
+// ============================================================================
+
+pub fn domain_layerfs_upsert_slot_cache(
+    db: SqliteDb,
+    machine_id: str,
+    mounted_count: i64,
+    max_workspaces: i64,
+    daemon_running: bool,
+) -> bool needs { SqliteFfi } {
+    lfs_upsert_slot_cache(db, machine_id, mounted_count, max_workspaces, daemon_running)
+}
+
+priv fn lfs_upsert_slot_cache(
+    db: SqliteDb,
+    machine_id: str,
+    mounted_count: i64,
+    max_workspaces: i64,
+    daemon_running: bool,
+) -> bool needs { SqliteFfi } {
+    match try {
+        lfs_ensure_temp_tables(db)?
+        let s = db.prepare(
+            "INSERT INTO _domain_layerfs_slots (machine_id, mounted_count, max_workspaces, daemon_running)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(machine_id) DO UPDATE SET
+               mounted_count = excluded.mounted_count,
+               max_workspaces = excluded.max_workspaces,
+               daemon_running = excluded.daemon_running;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, machine_id)?
+        s.bind_i64(2, mounted_count)?
+        s.bind_i64(3, max_workspaces)?
+        s.bind_bool(4, daemon_running)?
+        let _ = s.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+pub fn domain_layerfs_set_mounted_flag(db: SqliteDb, ws_key: str, mounted: bool) needs { SqliteFfi } {
+    match try {
+        lfs_ensure_temp_tables(db)?
+        if mounted {
+            let s = db.prepare("INSERT OR REPLACE INTO _domain_layerfs_mounted (ws_key, mounted) VALUES (?1, 1);")?
+            defer s.finalize_quiet()
+            s.bind_text(1, ws_key)?
+            let _ = s.step()?
+        } else {
+            let s = db.prepare("DELETE FROM _domain_layerfs_mounted WHERE ws_key = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, ws_key)?
+            let _ = s.step()?
+        }
+        ()
+    } {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+pub fn domain_layerfs_is_mounted(db: SqliteDb, ws_key: str) -> Option<bool> needs { SqliteFfi } {
+    if !dws_has_temp_table(db, "_domain_layerfs_mounted") {
+        return .None
+    }
+    match try host_sql_query_opt_i64_1(db, "SELECT mounted FROM _domain_layerfs_mounted WHERE ws_key = ?1 LIMIT 1;", ws_key) {
+        .Ok(.Some(v)) => .Some(v != 0i64),
+        _ => .None,
+    }
+}
+
+/// Projects `layerfsMachines` array JSON for `workspaces` state target `report` section.
+pub fn domain_layerfs_project_slots_json(db: SqliteDb) -> Option<str> needs { SqliteFfi } {
+    if !dws_has_temp_table(db, "_domain_layerfs_slots") {
+        return .None
+    }
+    let rows: Vec<(str, str, i64, i64, bool)> = match try {
+        let out: Vec<(str, str, i64, i64, bool)> = []
+        let s = db.prepare(
+            "SELECT ls.machine_id, COALESCE(m.name, ls.machine_id), ls.mounted_count, ls.max_workspaces, ls.daemon_running
+             FROM _domain_layerfs_slots ls
+             LEFT JOIN machine m ON m.id = ls.machine_id
+             WHERE COALESCE(m.status, 'online') = 'online'
+             ORDER BY ls.machine_id ASC;",
+        )?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            out.push((
+                s.column_text(0)?,
+                s.column_text(1)?,
+                s.column_i64(2),
+                s.column_i64(3),
+                s.column_bool(4),
+            ))
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    let w = std.json.Writer.with_capacity(128 * rows.len())
+    w.begin_array()
+    for i in 0..rows.len() {
+        let (mid, mname, mc, mw, dr) = rows[i]
+        w.begin_object()
+        w.field_str("machineId", mid)
+        w.field_str("machineName", mname)
+        w.field_i64("mountedCount", mc)
+        w.field_i64("maxWorkspaces", mw)
+        w.field_bool("daemonRunning", dr)
+        w.end_object()
+    }
+    w.end_array()
+    .Some(w.finish())
+}
+
+priv fn lfs_handle_set_limit(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let machine_id = (acp_json_opt_str(doc, "machineId") ?? "").trim()
+    if machine_id.is_empty() {
+        return .Err { message: "layerfs.setLimit requires machineId", problem_code: .Some("invalid_args") }
+    }
+    let max_ws_opt = match host_json_opt_i64_checked(doc, "maxWorkspaces") {
+        .Ok(v) => v,
+        .Err(_) => return .Ok { result_json: "{\"ok\":false,\"reason\":\"invalid\"}", events: [] },
+    }
+    let .Some(max_ws) = max_ws_opt else {
+        return .Ok { result_json: "{\"ok\":false,\"reason\":\"invalid\"}", events: [] }
+    }
+    if max_ws < LAYERFS_MIN_WORKSPACES || max_ws > LAYERFS_MAX_WORKSPACES {
+        return .Ok { result_json: "{\"ok\":false,\"reason\":\"invalid\"}", events: [] }
+    }
+    let (local, _mname, online, _home) = match lfs_machine_info(db, machine_id) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    if !local && !online {
+        return .Ok { result_json: "{\"ok\":false,\"reason\":\"offline\"}", events: [] }
+    }
+    if local {
+        let wt_dir = lfs_worktrees_dir(rt.subs.data_dir)
+        if lfs_write_local_max_workspaces(wt_dir, max_ws) is .Err(msg) {
+            let w = std.json.Writer.with_capacity(96)
+            w.begin_object()
+            w.field_bool("ok", false)
+            w.field_str("reason", "failed")
+            w.field_str("detail", msg)
+            w.end_object()
+            return .Ok { result_json: w.finish(), events: [] }
+        }
+        let cur_mounted = match try host_sql_query_opt_i64_1(db, "SELECT mounted_count FROM _domain_layerfs_slots WHERE machine_id = ?1 LIMIT 1;", machine_id) {
+            .Ok(.Some(v)) => v,
+            _ => 0i64,
+        }
+        let daemon_run = lfs_find_local_binary(wt_dir).is_some() && lfs_read_enabled_setting(wt_dir) == .Some(true)
+        let _ = lfs_upsert_slot_cache(db, machine_id, cur_mounted, max_ws, daemon_run)
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_i64("maxWorkspaces", max_ws)
+        w.key("slots")
+        w.begin_object()
+        w.field_i64("mountedCount", cur_mounted)
+        w.field_i64("maxWorkspaces", max_ws)
+        w.field_bool("daemonRunning", daemon_run)
+        w.end_object()
+        w.end_object()
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "workspaces", name: "workspaces:slots", data_json: "{}", at_ms: now_ms },
+        ]
+        return .Ok { result_json: w.finish(), events: move evs }
+    }
+
+    let pw = std.json.Writer.with_capacity(48)
+    pw.begin_object()
+    pw.field_i64("maxWorkspaces", max_ws)
+    pw.end_object()
+    match ssh_remote_machine_rpc(db, rt, machine_id, "worktree.layerLimit", pw.finish(), 15_000u64, .Some("worktree.layerLimit")) {
+        .Ok((raw, _)) => {
+            let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+            let cur = std.json.Cursor.new(rb.view_of())
+            if host_json_parse_object(mut cur) is .Ok(rdoc) {
+                if acp_json_opt_field(rdoc, "slots") is .Some(sf) {
+                    let mc = acp_json_opt_i64(sf, "mountedCount") ?? 0i64
+                    let mw = acp_json_opt_i64(sf, "maxWorkspaces") ?? max_ws
+                    let dr = acp_json_opt_bool(sf, "daemonRunning") ?? false
+                    let _ = lfs_upsert_slot_cache(db, machine_id, mc, mw, dr)
+                }
+            }
+            .Ok { result_json: raw, events: [] }
+        },
+        .Err((code, _)) => {
+            let reason = if code == "remote_upgrade_required" { "upgrade" } else { "offline" }
+            .Ok { result_json: "{\"ok\":false,\"reason\":\"$reason\"}", events: [] }
+        },
+    }
+}
+

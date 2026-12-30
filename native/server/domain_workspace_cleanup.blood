@@ -124,7 +124,11 @@ priv fn dws_list_claimed_worktrees(db: SqliteDb) -> Vec<DwsClaimedRow> needs { S
                 COALESCE(m.status, 'offline'), tw.path, tw.branch, tw.branch_changed,
                 tw.allocated_branch, COALESCE(tw.base_ref, tw.base_commit, t.base_branch),
                 t.updated_at,
-                EXISTS (SELECT 1 FROM task c WHERE c.parent_id = t.id)
+                EXISTS (
+                  SELECT 1 FROM task c
+                  WHERE c.parent_id = t.id
+                    AND NOT EXISTS (SELECT 1 FROM task_bug_review br WHERE br.review_task_id = c.id)
+                )
          FROM task_workspace tw
          JOIN task t ON t.id = tw.task_id
          JOIN directory d ON d.id = tw.directory_id
@@ -790,9 +794,67 @@ priv fn dws_encode_run_row(
     w.finish()
 }
 
-/// Two-phase PM 131 / PM 143 / PM 147 worktree removal for a claimed task worktree.
-/// Only closes bound PTY terminals AFTER pre-delete live rechecks & removal succeed,
-/// and returns emitted terminal `exit` events for caller propagation.
+/// M-087: Verifies the task still owns `one.branch` (`ownsBranch` parity in `cleanup.ts`)
+/// before permitting `git branch -d` deletion alongside worktree removal!
+pub fn domain_workspace_owns_branch(
+    branch_changed: bool,
+    recorded_branch: Option<str>,
+    allocated_branch: Option<str>,
+    facts_branch: Option<str>,
+    task_number: i64,
+    branch_prefix: str,
+) -> bool {
+    if branch_changed { return false }
+    let .Some(rb) = recorded_branch else { return false }
+    if rb.is_empty() || facts_branch != .Some(rb.clone()) { return false }
+    match allocated_branch {
+        .Some(ab) if !ab.is_empty() => ab == rb,
+        _ => {
+            let base_pfx = "$branch_prefix/task-$task_number"
+            let short_pfx = "$branch_prefix/$task_number"
+            rb == base_pfx || host_starts_with(rb, "$base_pfx-")
+                || rb == short_pfx || host_starts_with(rb, "$short_pfx-")
+                || ws_is_task_branch(rb, branch_prefix)
+        },
+    }
+}
+
+/// Inspects a worktree on either the local primary machine or an online SSH remote daemon (`M-082`).
+priv fn dws_inspect_worktree_any(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    primary_id: str,
+    wt_path: str,
+    project_path: Option<str>,
+    base_opt: Option<str>,
+) -> DwsFacts needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if machine_id == primary_id || machine_id == "primary" {
+        return dws_inspect_local_worktree(wt_path, project_path, base_opt)
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("path", wt_path)
+    if project_path is .Some(pp) && !pp.is_empty() { w.field_str("projectPath", pp) }
+    if base_opt is .Some(b) && !b.is_empty() { w.field_str("base", b) }
+    w.end_object()
+    match ssh_remote_machine_rpc(db, rt, machine_id, "worktree.inspect", w.finish(), 20_000u64, .Some("worktree.inspect")) {
+        .Ok((raw, _)) => match dws_parse_cached_facts(raw) {
+            .Some(f) => f,
+            .None => DwsFacts {
+                state: "unreadable", branch: .None, staged: 0, unstaged: 0, untracked: 0,
+                has_changes: false, ahead: .None, at_risk_count: 0, at_risk_samples: [],
+                at_risk_complete: false, has_at_risk: false, size_bytes: .None,
+            },
+        },
+        .Err(_) => DwsFacts {
+            state: "unreadable", branch: .None, staged: 0, unstaged: 0, untracked: 0,
+            has_changes: false, ahead: .None, at_risk_count: 0, at_risk_samples: [],
+            at_risk_complete: false, has_at_risk: false, size_bytes: .None,
+        },
+    }
+}
+
 priv fn dws_take_one_claimed(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -813,13 +875,58 @@ priv fn dws_take_one_claimed(
         let _ = rt.subs.cleanup_lock.release(one.task_id, lock_tok)
     }
 
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) => id, .Err(_) => "primary" }
     let scope = dws_make_scope(DwsScopeParts { owner_kind: "task", owner_id: one.task_id.clone(), directory_id: one.directory_id.clone(), machine_id: one.machine_id.clone() })
-    let guard = WsCleanupGuard.new()
     let live_settings = dws_read_settings(db)
     let eff_keep_ignored = task_effective_keep_ignored(TaskKeepIgnoredPolicy {
         setting_keep_ignored: live_settings.keep_ignored_files,
         discard_ignored_files,
     })
+
+    // M-082: Remote SSH worktree removal via `worktree.remove` RPC!
+    if one.machine_id != primary_id && one.machine_id != "primary" {
+        if dws_has_live_occupancy(db, one.task_id, one.path, scope, include_own_pty) {
+            return ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("run-going"), .None, .None), [])
+        }
+        let rw = std.json.Writer.with_capacity(256)
+        rw.begin_object()
+        rw.field_str("path", one.path)
+        rw.field_str("projectPath", one.directory_path)
+        if one.branch is .Some(br) { rw.field_str("branch", br) }
+        if one.base is .Some(bs) { rw.field_str("base", bs) }
+        rw.field_bool("discardChanges", discard_changes)
+        rw.field_bool("deleteBranch", delete_branch)
+        rw.field_bool("keepIgnoredFiles", eff_keep_ignored)
+        rw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, one.machine_id, "worktree.remove", rw.finish(), 60_000u64, .Some("worktree.remove")) {
+            .Ok((raw, _)) => {
+                let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let cur = std.json.Cursor.new(rb.view_of())
+                match host_json_parse_object(mut cur) {
+                    .Ok(rdoc) => {
+                        let res = acp_json_opt_str(rdoc, "result") ?? "failed"
+                        if res == "removed" || res == "absent" {
+                            let br_s = acp_json_opt_str(rdoc, "branch") ?? "none"
+                            let term_evs = domain_terminal_close_for_scope(db, mut rt, scope, now_ms)
+                            match try dws_clear_worktree_path(db, one.task_id, one.directory_id, one.path, br_s == "deleted") {
+                                .Ok(_) | .Err(_) => (),
+                            }
+                            let _ = dws_forget_cached_key(db, key)
+                            dws_retire_idle_task_sessions(db, one.task_id, now_ms)
+                            ("removed", dws_encode_run_row(key, "removed", rule_opt, .None, .Some(br_s), .None), move term_evs)
+                        } else {
+                            let why = acp_json_opt_str(rdoc, "why") ?? "unreadable"
+                            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some(why), .None, .None), [])
+                        }
+                    },
+                    .Err(_) => ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some("malformed remote worktree.remove reply")), []),
+                }
+            },
+            .Err((_, msg)) => ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(msg)), []),
+        }
+    }
+
+    let guard = WsCleanupGuard.new()
     let req = WsTakeRequest {
         task_id: one.task_id.clone(),
         directory_id: one.directory_id.clone(),
@@ -865,6 +972,7 @@ priv fn dws_take_one_claimed(
                 return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())), move term_evs)
             }
             let _ = dws_forget_cached_key(db, key)
+            dws_retire_idle_task_sessions(db, one.task_id, now_ms)
             let br_state = if branch_deleted { "deleted" } else if one.branch.is_some() { "kept" } else { "none" }
             ("removed", dws_encode_run_row(key, "removed", rule_opt, .None, .Some(br_state), .None), move term_evs)
         },
@@ -874,6 +982,7 @@ priv fn dws_take_one_claimed(
                 return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())), move term_evs)
             }
             let _ = dws_forget_cached_key(db, key)
+            dws_retire_idle_task_sessions(db, one.task_id, now_ms)
             ("removed", dws_encode_run_row(key, "removed", rule_opt, .None, .Some("none"), .None), move term_evs)
         },
         .SkippedBusy | .AbortedRunning => {
@@ -914,20 +1023,34 @@ priv fn dws_handle_workspaces_scan(
     let scanned: u64 = 0
     let done: u64 = 0
     let total: u64 = 0
+    let scan_events: Vec<HostWireOutboundEvent> = []
     for i in 0..claimed.len() {
         claimed_paths.insert(claimed[i].path.clone(), true)
-        if claimed[i].machine_id == primary_id && claimed[i].machine_online {
+        if claimed[i].machine_online {
             total += 1
         }
+    }
+    match try {
+        let m0 = db.prepare(
+            "INSERT INTO _domain_workspace_scan_meta (id, going, done, total, at) VALUES (1, 1, 0, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET going = 1, done = 0, total = excluded.total, at = excluded.at;",
+        )?
+        defer m0.finalize_quiet()
+        m0.bind_i64(1, total.to_i64())?
+        m0.bind_i64(2, now_ms)?
+        let _ = m0.step()?
+        ()
+    } {
+        .Ok(_) | .Err(_) => (),
     }
 
     for i in 0..claimed.len() {
         let one = claimed[i]
-        if one.machine_id != primary_id || !one.machine_online {
+        if !one.machine_online {
             continue
         }
         let key = dws_task_key(one.task_id, one.directory_id)
-        let facts = dws_inspect_local_worktree(one.path, .Some(one.directory_path.clone()), one.base.clone())
+        let facts = dws_inspect_worktree_any(db, rt, one.machine_id, primary_id, one.path, .Some(one.directory_path.clone()), one.base.clone())
         let _ = dws_cache_facts(db, key, facts, now_ms)
         if facts.state == "missing" {
             let is_run = match try host_task_running(db, one.task_id) { .Ok(v) => v, .Err(_) => true }
@@ -939,6 +1062,13 @@ priv fn dws_handle_workspaces_scan(
         }
         scanned += 1
         done += 1
+        // M-086: Progressive scan event per scanned workspace!
+        scan_events.push(HostWireOutboundEvent {
+            target: "workspaces",
+            name: "workspaces:scan_progress",
+            data_json: "{\"done\":$done,\"total\":$total}",
+            at_ms: now_ms,
+        })
     }
 
     // Discover unclaimed leftovers under `<data_dir>/worktrees/<dirId>/<wt>`
@@ -993,6 +1123,69 @@ priv fn dws_handle_workspaces_scan(
         }
     }
 
+    // M-082 + M-083: Discover remote leftovers & LayerFS slot inventory on online non-primary machines!
+    let remote_mids: Vec<str> = match try {
+        let out: Vec<str> = []
+        let s = db.prepare("SELECT id FROM machine WHERE status = 'online' AND id <> ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, primary_id)?
+        while s.step()? is .Row { out.push(s.column_text(0)?) }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    for rmi in 0..remote_mids.len() {
+        let rmid = remote_mids[rmi]
+        let cw = std.json.Writer.with_capacity(128)
+        cw.begin_object()
+        cw.key("claimed")
+        cw.begin_array()
+        for ci in 0..claimed.len() {
+            if claimed[ci].machine_id == rmid { cw.str(claimed[ci].path) }
+        }
+        cw.end_array()
+        cw.end_object()
+        if ssh_remote_machine_rpc(db, rt, rmid, "worktree.leftovers", cw.finish(), 20_000u64, .Some("worktree.leftovers")) is .Ok((inv_raw, _)) {
+            let rb = host_str_bytes(if inv_raw.is_empty() { "{}" } else { inv_raw })
+            let cur = std.json.Cursor.new(rb.view_of())
+            if host_json_parse_object(mut cur) is .Ok(rdoc) {
+                if acp_json_opt_field(rdoc, "layerSlots") is .Some(sf) && acp_json_kind_or_null(sf) == .Object {
+                    let _ = domain_layerfs_upsert_slot_cache(
+                        db, rmid, acp_json_opt_i64(sf, "mountedCount") ?? 0i64,
+                        acp_json_opt_i64(sf, "maxWorkspaces") ?? LAYERFS_DEFAULT_WORKSPACES,
+                        acp_json_opt_bool(sf, "daemonRunning") ?? false,
+                    )
+                }
+                if acp_json_opt_field(rdoc, "leftovers") is .Some(larr) && acp_json_kind_or_null(larr) == .Array {
+                    let liter = larr
+                    loop {
+                        let .Some(el) = acp_json_next_elem(mut liter) else { break }
+                        let lpath = acp_json_opt_str(el, "path") ?? ""
+                        let ldir = acp_json_opt_str(el, "directoryId") ?? ""
+                        if lpath.is_empty() || claimed_paths.lookup(lpath).is_some() { continue }
+                        let lkey = dws_leftover_key(rmid, lpath)
+                        let lfacts = dws_inspect_worktree_any(db, rt, rmid, primary_id, lpath, .None, .None)
+                        let _ = dws_cache_facts(db, lkey, lfacts, now_ms)
+                        match try {
+                            let ins = db.prepare("INSERT OR REPLACE INTO _domain_workspace_leftovers (ws_key, machine_id, project_dir_id, path) VALUES (?1, ?2, ?3, ?4);")?
+                            defer ins.finalize_quiet()
+                            ins.bind_text(1, lkey)?
+                            ins.bind_text(2, rmid)?
+                            ins.bind_text(3, ldir)?
+                            ins.bind_text(4, lpath)?
+                            let _ = ins.step()?
+                            ()
+                        } {
+                            .Ok(_) | .Err(_) => (),
+                        }
+                        scanned += 1
+                    }
+                }
+            }
+        }
+    }
+
     let meta_err: Option<ServerError> = try {
         let up = db.prepare(
             "INSERT INTO _domain_workspace_scan_meta (id, going, done, total, at) VALUES (1, 0, ?1, ?2, ?3)
@@ -1015,7 +1208,7 @@ priv fn dws_handle_workspaces_scan(
     w.begin_object()
     w.field_u64("scanned", scanned)
     w.end_object()
-    .Ok { result_json: w.finish(), events: [] }
+    .Ok { result_json: w.finish(), events: move scan_events }
 }
 
 priv fn dws_handle_workspaces_set_settings(
@@ -1127,7 +1320,7 @@ priv fn dws_handle_workspaces_run_now(
             continue
         }
         let live = cur_claimed[li]
-        if !live.machine_online || live.machine_id != primary_id {
+        if !live.machine_online {
             rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("machine-offline"), .None, .None))
             kept_n += 1
             continue
@@ -1155,10 +1348,12 @@ priv fn dws_handle_workspaces_run_now(
         let should_remove = false
         let matched_rule: Option<str> = .None
         let kept_row_str: Option<str> = .None
+        let last_facts_branch: Option<str> = .None
         let live_proj_path: Option<str> = .Some(live.directory_path.clone())
         let live_base: Option<str> = match live.base { .Some(b) => .Some(b.clone()), .None => .None }
         for pass in 0..2 {
-            let facts = dws_inspect_local_worktree(live.path, live_proj_path, live_base)
+            let facts = dws_inspect_worktree_any(db, rt, live.machine_id, primary_id, live.path, live_proj_path, live_base)
+            last_facts_branch = match facts.branch { .Some(b) => .Some(b.clone()), .None => .None }
             let _ = dws_cache_facts(db, key, facts, now_ms)
             let is_run_now = dws_has_live_occupancy(db, live.task_id, live.path, live_scope, true)
             let cur_settings = dws_read_settings(db)
@@ -1196,12 +1391,15 @@ priv fn dws_handle_workspaces_run_now(
             continue
         }
         let live_settings = dws_read_settings(db)
+        let bpfx = dws_branch_prefix(db)
+        let del_branch = live_settings.delete_merged_branch
+            && domain_workspace_owns_branch(live.branch_changed, live.branch, live.allocated_branch, last_facts_branch, live.task_number, bpfx)
         let (outcome, row_str, term_evs) = dws_take_one_claimed(
             db,
             mut rt,
             live,
             matched_rule,
-            live_settings.delete_merged_branch,
+            del_branch,
             false,
             false,
             true,
@@ -1340,7 +1538,7 @@ priv fn dws_handle_workspaces_remove(
                 continue
             }
             let one = claimed[fi]
-            if !one.machine_online || one.machine_id != primary_id {
+            if !one.machine_online {
                 rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("machine-offline"), .None, .None))
                 continue
             }
@@ -1356,7 +1554,7 @@ priv fn dws_handle_workspaces_remove(
                 continue
             }
             // Live inspect + manual verdict check before taking lock & removing.
-            let facts = dws_inspect_local_worktree(one.path, .Some(one.directory_path.clone()), one.base.clone())
+            let facts = dws_inspect_worktree_any(db, rt, one.machine_id, primary_id, one.path, .Some(one.directory_path.clone()), one.base.clone())
             let _ = dws_cache_facts(db, key, facts, now_ms)
             let live_settings = dws_read_settings(db)
             let is_run_now = dws_has_live_occupancy(db, one.task_id, one.path, one_scope, false)
@@ -1377,12 +1575,15 @@ priv fn dws_handle_workspaces_remove(
                 rows_json.push(dws_encode_run_row(key, "kept", .None, .Some(dws_manual_cause_str(decision)), .None, .None))
                 continue
             }
+            let bpfx = dws_branch_prefix(db)
+            let eff_del_br = delete_branches
+                && domain_workspace_owns_branch(one.branch_changed, one.branch, one.allocated_branch, facts.branch, one.task_number, bpfx)
             let (_outcome, row_str, term_evs) = dws_take_one_claimed(
                 db,
                 mut rt,
                 one,
                 .None,
-                delete_branches,
+                eff_del_br,
                 discard_changes,
                 discard_ignored,
                 false,
@@ -1393,12 +1594,12 @@ priv fn dws_handle_workspaces_remove(
             }
             rows_json.push(row_str)
         } else if host_starts_with(key, "leftover:") {
-            let leftover_info_opt: Option<(str, str)> = if dws_has_temp_table(db, "_domain_workspace_leftovers") {
-                let lres: Result<Option<(str, str)>, ServerError> = try {
-                    let s = db.prepare("SELECT path, project_dir_id FROM _domain_workspace_leftovers WHERE ws_key = ?1 LIMIT 1;")?
+            let leftover_info_opt: Option<(str, str, str)> = if dws_has_temp_table(db, "_domain_workspace_leftovers") {
+                let lres: Result<Option<(str, str, str)>, ServerError> = try {
+                    let s = db.prepare("SELECT machine_id, path, project_dir_id FROM _domain_workspace_leftovers WHERE ws_key = ?1 LIMIT 1;")?
                     defer s.finalize_quiet()
                     s.bind_text(1, key)?
-                    if s.step()? is .Row { Option.Some((s.column_text(0)?, s.column_text(1)?)) } else { Option.None }
+                    if s.step()? is .Row { Option.Some((s.column_text(0)?, s.column_text(1)?, s.column_text(2)?)) } else { Option.None }
                 }
                 match lres {
                     .Ok(v) => v,
@@ -1407,13 +1608,42 @@ priv fn dws_handle_workspaces_remove(
             } else {
                 .None
             }
-            let .Some((lpath, lproj_dir_id)) = leftover_info_opt else {
+            let .Some((lmachine_id, lpath, lproj_dir_id)) = leftover_info_opt else {
                 rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None))
                 continue
             }
             let lproj_path: Option<str> = match try dws_get_directory(db, lproj_dir_id) {
                 .Ok(.Some(dir_rec)) => .Some(dir_rec.path),
                 _ => .None,
+            }
+            if lmachine_id != primary_id && lmachine_id != "primary" {
+                let rw = std.json.Writer.with_capacity(192)
+                rw.begin_object()
+                rw.field_str("path", lpath)
+                if lproj_path is .Some(pp) { rw.field_str("projectPath", pp) }
+                rw.field_bool("discardChanges", discard_changes)
+                rw.field_bool("keepIgnoredFiles", task_effective_keep_ignored(TaskKeepIgnoredPolicy {
+                    setting_keep_ignored: dws_read_settings(db).keep_ignored_files,
+                    discard_ignored_files: discard_ignored,
+                }))
+                rw.end_object()
+                let rpc_op = if discard_changes { "worktree.removeDead" } else { "worktree.remove" }
+                match ssh_remote_machine_rpc(db, rt, lmachine_id, rpc_op, rw.finish(), 60_000u64, .Some(rpc_op.clone())) {
+                    .Ok((raw, _)) => {
+                        let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                        let cur = std.json.Cursor.new(rb.view_of())
+                        let res = match host_json_parse_object(mut cur) { .Ok(d) => acp_json_opt_str(d, "result") ?? "removed", .Err(_) => "failed" }
+                        if res == "removed" || res == "absent" {
+                            let _ = dws_forget_cached_key(db, key)
+                            let _ = dws_delete_leftover_row(db, key)
+                            rows_json.push(dws_encode_run_row(key, "removed", .None, .None, .Some("none"), .None))
+                        } else {
+                            rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("unreadable"), .None, .None))
+                        }
+                    },
+                    .Err((_, msg)) => rows_json.push(dws_encode_run_row(key, "failed", .None, .None, .None, .Some(msg))),
+                }
+                continue
             }
             // Check if reclaimed by any task since scan!
             let live_claims = match try dws_read_live_ws_claims_for_mode(db, true) {

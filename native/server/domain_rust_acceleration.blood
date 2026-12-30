@@ -1,0 +1,1473 @@
+namespace yuki_server
+
+// ============================================================================
+// M-085: Rust Build Acceleration Domain (`native/server/domain_rust_acceleration.blood`)
+//
+// Implements all 6 canonical `rustAcceleration.*` Wire ops + `rustAcceleration`
+// state target (`hosts` section) + `domain_rust_resolve_for_project` session env
+// and prompt note provider, matching `apps/host/src/rust-acceleration.ts`,
+// `apps/host/src/rust-acceleration-ops.ts`, and `apps/remote/src/rust-acceleration.ts`.
+//
+// Invariants:
+// - Private per-host binary root (`<dataDir>/tools/cargo-fork`); NEVER touches
+//   `~/.cargo/bin/cargo` or `rustup`.
+// - Host-level enabled flag persisted in `setting` key `rustAcceleration.host.<machineId>`
+//   (scalar `"true"`/`"false"`, default OFF).
+// - Ephemeral probed views & monotonic generations live in connection-scoped TEMP table
+//   `_domain_rust_accel_cache` (zero new structured `setting` blobs!).
+// - Downloads verified against `SHA256SUMS`, tar archive path-checked (`unsafe_archive`),
+//   and smoke-tested (`cargo -V` includes `huacnlee/cargo`) before atomic promotion.
+// ============================================================================
+
+pub const HUACNLEE_CARGO_REPO: str = "https://github.com/huacnlee/cargo"
+
+/// Returns the exact 6 canonical `rustAcceleration.*` Wire ops matching `@yuki/client-contracts`.
+pub fn domain_rust_acceleration_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(6)
+    ops.push(HostWireOpDesc { name: "rustAcceleration.status", target: "rustAcceleration", action: "status", description: "Probe official Rust toolchain, managed huacnlee/cargo installation, and cache usage on a machine" })
+    ops.push(HostWireOpDesc { name: "rustAcceleration.setEnabled", target: "rustAcceleration", action: "setEnabled", description: "Enable or disable Rust build acceleration on a machine" })
+    ops.push(HostWireOpDesc { name: "rustAcceleration.install", target: "rustAcceleration", action: "install", description: "Download, verify, and install huacnlee/cargo into the private tool root on a machine" })
+    ops.push(HostWireOpDesc { name: "rustAcceleration.update", target: "rustAcceleration", action: "update", description: "Update huacnlee/cargo to the latest or requested version on a machine" })
+    ops.push(HostWireOpDesc { name: "rustAcceleration.rollback", target: "rustAcceleration", action: "rollback", description: "Roll back huacnlee/cargo to the previous or specified installed version" })
+    ops.push(HostWireOpDesc { name: "rustAcceleration.uninstall", target: "rustAcceleration", action: "uninstall", description: "Uninstall huacnlee/cargo from the private tool root and disable acceleration on a machine" })
+    ops
+}
+
+priv fn ra_ensure_temp_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "CREATE TEMP TABLE IF NOT EXISTS _domain_rust_accel_cache (
+            machine_id TEXT PRIMARY KEY,
+            view_json TEXT NOT NULL,
+            active_version TEXT,
+            generation INTEGER NOT NULL DEFAULT 0
+         );",
+    )?
+}
+
+priv fn ra_setting_key(machine_id: str) -> str {
+    "rustAcceleration.host.$machine_id"
+}
+
+priv fn ra_is_enabled(db: SqliteDb, machine_id: str) -> bool needs { SqliteFfi } {
+    match try host_db_get_setting(db, ra_setting_key(machine_id)) {
+        .Ok(.Some(row)) => row.value.trim() == "true",
+        _ => false,
+    }
+}
+
+priv fn ra_set_enabled_setting(db: SqliteDb, machine_id: str, enabled: bool, now_ms: i64) -> Result<(), str> needs { SqliteFfi } {
+    match try host_db_set_setting(db, ra_setting_key(machine_id), if enabled { "true" } else { "false" }, now_ms) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err.format()),
+    }
+}
+
+priv fn ra_local_tool_root(data_dir: str) -> str {
+    std.path.join(std.path.join(data_dir, "tools"), "cargo-fork")
+}
+
+// ============================================================================
+// Pure Version, Target Triple, SHA256SUMS, PATH & Prompt Note Helpers
+// ============================================================================
+
+/// Maps `(platform, arch, libc)` to `(triple, ext)` or `.Err(unsupported_reason)`.
+pub fn domain_rust_target_triple(platform: str, arch: str, libc: Option<str>) -> Result<(str, str), str> {
+    if platform == "darwin" {
+        if arch == "arm64" { return .Ok(("aarch64-apple-darwin", "tar.gz")) }
+        if arch == "x64" { return .Ok(("x86_64-apple-darwin", "tar.gz")) }
+        return .Err("macOS $arch is not supported by huacnlee/cargo releases.")
+    }
+    if platform == "linux" {
+        if libc == .Some("musl") {
+            return .Err("Linux musl is not supported by huacnlee/cargo prebuilt releases (glibc required).")
+        }
+        if arch == "x64" { return .Ok(("x86_64-unknown-linux-gnu", "tar.gz")) }
+        if arch == "arm64" { return .Ok(("aarch64-unknown-linux-gnu", "tar.gz")) }
+        return .Err("Linux $arch is not supported by huacnlee/cargo releases.")
+    }
+    if platform == "win32" {
+        if arch == "x64" { return .Ok(("x86_64-pc-windows-msvc", "zip")) }
+        return .Err("Windows $arch is not supported by huacnlee/cargo releases.")
+    }
+    .Err("$platform $arch is not supported by huacnlee/cargo releases.")
+}
+
+pub fn domain_rust_valid_version(raw: str) -> bool {
+    let v = raw.trim()
+    if v.is_empty() || v.len() > 64u64 { return false }
+    let dots: u64 = 0
+    let seen_dash = false
+    let prev_dot = true
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if !seen_dash {
+            if b >= '0' && b <= '9' {
+                prev_dot = false
+            } else if b == '.' && !prev_dot && dots < 2 {
+                dots += 1
+                prev_dot = true
+            } else if (b == '-' || b == '.') && dots == 2 && !prev_dot {
+                seen_dash = true
+            } else {
+                return false
+            }
+        } else {
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '-'
+            if !ok { return false }
+        }
+    }
+    dots == 2 && !prev_dot
+}
+
+/// Parses `0.103.0-3` into `(major, minor, patch, rev)`.
+pub fn domain_rust_parse_version(raw: str) -> Option<(i64, i64, i64, i64)> {
+    let t = raw.trim()
+    let clean = if host_starts_with(t, "v") { host_str_slice(t, 1, t.len()) } else { t }
+    let (semver, rev_s) = match host_str_find_byte(clean, '-', 0) {
+        .Some(dash) => (host_str_slice(clean, 0, dash), host_str_slice(clean, dash + 1, clean.len())),
+        .None => (clean, "0"),
+    }
+    let .Some(d1) = host_str_find_byte(semver, '.', 0) else { return .None }
+    let .Some(d2) = host_str_find_byte(semver, '.', d1 + 1) else { return .None }
+    if host_str_find_byte(semver, '.', d2 + 1).is_some() { return .None }
+    let maj = dws_parse_i64(host_str_slice(semver, 0, d1)) ?? return .None
+    let min = dws_parse_i64(host_str_slice(semver, d1 + 1, d2)) ?? return .None
+    let pat = dws_parse_i64(host_str_slice(semver, d2 + 1, semver.len())) ?? return .None
+    let rev = dws_parse_i64(rev_s) ?? return .None
+    if maj < 0 || min < 0 || pat < 0 || rev < 0 { return .None }
+    .Some((maj, min, pat, rev))
+}
+
+pub fn domain_rust_is_newer_version(latest: str, current: str) -> bool {
+    let .Some((a0, a1, a2, a3)) = domain_rust_parse_version(latest) else { return false }
+    let .Some((b0, b1, b2, b3)) = domain_rust_parse_version(current) else { return false }
+    if a0 != b0 { return a0 > b0 }
+    if a1 != b1 { return a1 > b1 }
+    if a2 != b2 { return a2 > b2 }
+    a3 > b3
+}
+
+/// Parses a `SHA256SUMS` file looking for `asset` and returning the lowercase 64-hex digest.
+pub fn domain_rust_parse_sha256sums(sums: str, asset: str) -> Option<str> {
+    let lines = sums.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() < 66 { continue }
+        let hex = host_ascii_lower(host_str_slice(line, 0, 64))
+        let hex_ok = for k in 0..64u64 {
+            let b = hex.byte(k)
+            if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { break false }
+        } else { true }
+        if !hex_ok { continue }
+        let rest = host_str_slice(line, 64, line.len()).trim()
+        let name = if host_starts_with(rest, "*") { host_str_slice(rest, 1, rest.len()) } else { rest }
+        if name == asset {
+            return .Some(hex)
+        }
+    }
+    .None
+}
+
+pub fn domain_rust_prepend_path(bin_dir: str, existing_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(bin_dir.len() + existing_path.len() + 2)
+    out.push_str(bin_dir)
+    let pos: u64 = 0
+    while pos < existing_path.len() {
+        let end = match host_str_find_byte(existing_path, ':', pos) {
+            .Some(c) => c,
+            .None => existing_path.len(),
+        }
+        let seg = host_str_slice(existing_path, pos, end)
+        if !seg.is_empty() && seg != bin_dir {
+            out.push_byte(':')
+            out.push_str(seg)
+        }
+        if end >= existing_path.len() { break }
+        pos = end + 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn domain_rust_prompt_note(binary_path: str, path_shadowed: bool) -> str {
+    let bin_dir = dws_dirname(binary_path)
+    if path_shadowed {
+        "Rust build acceleration (huacnlee/cargo) is enabled for this project at $binary_path ($$CARGO). Your login shell reorders PATH so bare `cargo` may resolve to stock Cargo; invoke `\"$$CARGO\"` or run with `PATH=\"$bin_dir:$$PATH\"` when running Cargo commands so shared worktree caching is used."
+    } else {
+        "Rust build acceleration (huacnlee/cargo) is enabled for this project at $binary_path ($$CARGO, auto-update and nightly Cranelift disabled). If a subshell reorders PATH so `command -v cargo` differs from `$$CARGO`, invoke `\"$$CARGO\"` directly."
+    }
+}
+
+priv fn ra_effective_status(online: bool, enabled: bool, supported: bool, installed: bool, has_probe: bool) -> str {
+    if !online { return "offline" }
+    if !has_probe || !supported { return "unsupported" }
+    if !installed { return "not_installed" }
+    if enabled { "active" } else { "disabled" }
+}
+
+// ============================================================================
+// Local `huacnlee/cargo` State, Probe, Install, Update, Rollback & Uninstall
+// ============================================================================
+
+priv struct RaInstalledVersion {
+    version: str
+    sha256: str
+    installed_at: i64
+    cargo_version: Option<str>
+}
+
+priv struct RaStoredState {
+    active_version: Option<str>
+    previous_version: Option<str>
+    installed_versions: Vec<RaInstalledVersion>
+}
+
+priv struct RaLocalProbe {
+    supported: bool
+    unsupported_reason: Option<str>
+    platform: str
+    arch: str
+    libc: Option<str>
+    target_triple: Option<str>
+    tool_root: str
+    installed: bool
+    active_version: Option<str>
+    active_binary_path: Option<str>
+    active_bin_dir: Option<str>
+    active_cargo_version: Option<str>
+    previous_version: Option<str>
+    installed_versions: Vec<RaInstalledVersion>
+    latest_version: Option<str>
+    update_available: bool
+    checked_at: Option<i64>
+    official_cargo_path: Option<str>
+    official_cargo_version: Option<str>
+    official_rustc_path: Option<str>
+    official_rustc_version: Option<str>
+    official_rustup_path: Option<str>
+    official_rustup_version: Option<str>
+    cache_path: str
+    cache_exists: bool
+    cache_total_bytes: i64
+    cache_shared_deps_bytes: i64
+    cache_projects_bytes: i64
+    cache_project_count: i64
+    path_shadowed: bool
+    login_shell_cargo_path: Option<str>
+}
+
+priv fn ra_version_binary(tool_root: str, version: str) -> str {
+    let bin = if server_platform() == "win32" { "cargo.exe" } else { "cargo" }
+    std.path.join(std.path.join(std.path.join(tool_root, "versions"), version), bin)
+}
+
+priv fn ra_read_state(tool_root: str) -> RaStoredState needs { std.sys.Fs } {
+    let empty = RaStoredState { active_version: .None, previous_version: .None, installed_versions: [] }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(tool_root, "state.json"))
+    let .Some(raw) = raw_opt else { return empty }
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(_) => return empty,
+    }
+    let active: Option<str> = match acp_json_opt_str(doc, "activeVersion") {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    let prev: Option<str> = match acp_json_opt_str(doc, "previousVersion") {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
+    }
+    let installed: Vec<RaInstalledVersion> = []
+    if acp_json_opt_field(doc, "installedVersions") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+        let iter = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            if acp_json_kind_or_null(el) != .Object { continue }
+            let ver = acp_json_opt_str(el, "version") ?? ""
+            let sha = acp_json_opt_str(el, "sha256") ?? ""
+            let iat = acp_json_opt_i64(el, "installedAt") ?? 0i64
+            let cv = acp_json_opt_str(el, "cargoVersion")
+            if !ver.is_empty() {
+                installed.push(RaInstalledVersion { version: ver, sha256: sha, installed_at: iat, cargo_version: cv })
+            }
+        }
+    }
+    RaStoredState { active_version: active, previous_version: prev, installed_versions: installed }
+}
+
+priv fn ra_write_state_atomic(tool_root: str, st: RaStoredState) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    if (try std.sys.Fs.make_dir_all(tool_root)) is .Err(err) {
+        return .Err(err.kind.message())
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    host_json_write_opt_str(mut w, "activeVersion", st.active_version)
+    host_json_write_opt_str(mut w, "previousVersion", st.previous_version)
+    w.key("installedVersions")
+    w.begin_array()
+    for i in 0..st.installed_versions.len() {
+        let it = st.installed_versions[i]
+        w.begin_object()
+        w.field_str("version", it.version)
+        w.field_str("sha256", it.sha256)
+        w.field_i64("installedAt", it.installed_at)
+        host_json_write_opt_str(mut w, "cargoVersion", it.cargo_version)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let body = host_str_bytes("${w.finish()}\n")
+    let nonce = match try host_random_id("", 4u64) { .Ok(s) => s, .Err(_) => "tmp" }
+    let tmp_path = std.path.join(tool_root, ".state.json.$nonce.tmp")
+    if (try std.sys.Fs.write(tmp_path, body.into_vec())) is .Err(err) {
+        return .Err(err.kind.message())
+    }
+    match try std.sys.Fs.rename(tmp_path, std.path.join(tool_root, "state.json")) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err.kind.message()),
+    }
+}
+
+priv fn ra_is_executable(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == .File && (st.mode & 0x0049u16) != 0u16,
+        .Err(_) => false,
+    }
+}
+
+priv fn ra_cargo_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CARGO_HOME") is .Some(v) && !v.trim().is_empty() {
+        return v.trim()
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".cargo")
+}
+
+priv fn ra_locate_official(name: str, exclude_root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let cargo_bin = std.path.join(ra_cargo_home(), "bin")
+    let full_path = if path_env.is_empty() { cargo_bin } else { "$path_env:$cargo_bin" }
+    let pos: u64 = 0
+    while pos < full_path.len() {
+        let end = match host_str_find_byte(full_path, ':', pos) {
+            .Some(c) => c,
+            .None => full_path.len(),
+        }
+        let dir = host_str_slice(full_path, pos, end)
+        if !dir.is_empty() && !ws_is_under_dir(dir, exclude_root) {
+            let cand = std.path.join(dir, name)
+            if ra_is_executable(cand) {
+                return .Some(cand)
+            }
+        }
+        if end >= full_path.len() { break }
+        pos = end + 1
+    }
+    .None
+}
+
+priv fn ra_read_version_line(bin_opt: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(bin) = bin_opt else { return .None }
+    match try ws_cmd_run(bin, .None, ["-V"], [("CARGO_FORK_AUTO_UPDATE", "0"), ("CARGO_DEV_CRANELIFT", "0")], 5_000u64, 4096u64) {
+        .Ok(r) if r.ok => {
+            let lines = r.stdout.into_str_lossy().trim().lines()
+            if !lines.is_empty() {
+                let first = lines[0].trim()
+                if !first.is_empty() { return .Some(first) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn ra_detect_libc() -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if server_platform() != "linux" { return .None }
+    match try ws_cmd_run("ldd", .None, ["--version"], [], 2_000u64, 1024u64) {
+        .Ok(r) => {
+            let combined = host_ascii_lower("${r.stdout.into_str_lossy()} ${r.stderr_retained}")
+            if dws_contains_substr(combined, "musl") { .Some("musl") } else { .Some("glibc") }
+        },
+        .Err(_) => .Some("glibc"),
+    }
+}
+
+priv fn ra_measure_cache() -> (str, bool, i64, i64, i64, i64) needs { std.sys.Env, std.sys.Fs } {
+    let targets = std.path.join(ra_cargo_home(), "targets")
+    let entries = match try std.sys.Fs.list(targets) {
+        .Ok(es) => es,
+        .Err(_) => return (targets, false, 0i64, 0i64, 0i64, 0i64),
+    }
+    let shared: i64 = 0
+    let projs: i64 = 0
+    let other: i64 = 0
+    let pcount: i64 = 0
+    for i in 0..entries.len() {
+        let nm = entries[i].name
+        let child = std.path.join(targets, nm)
+        let st = match try std.sys.Fs.lstat(child) { .Ok(s) => s, .Err(_) => continue }
+        if st.kind == .Symlink { continue }
+        if st.kind == .Dir {
+            let sz = dws_dir_size_bounded(child) ?? 0i64
+            if nm == "shared-deps" {
+                shared += sz
+            } else {
+                projs += sz
+                pcount += 1
+            }
+        } else if st.kind == .File {
+            other += st.len.to_i64()
+        }
+    }
+    (targets, true, shared + projs + other, shared, projs, pcount)
+}
+
+priv fn ra_repo_url() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("YUKI_RUST_CARGO_REPO_URL") is .Some(v) && !v.trim().is_empty() {
+        return host_trim_trailing_slash(v.trim())
+    }
+    HUACNLEE_CARGO_REPO
+}
+
+priv fn ra_is_loopback_http(url: str) -> bool {
+    let low = host_ascii_lower(url.trim())
+    host_starts_with(low, "http://127.0.0.1:")
+        || host_starts_with(low, "http://127.0.0.1/")
+        || host_starts_with(low, "http://localhost:")
+        || host_starts_with(low, "http://localhost/")
+        || host_starts_with(low, "http://[::1]:")
+        || host_starts_with(low, "http://[::1]/")
+}
+
+/// Builds hardened `curl` arguments: always `-q` (disables `~/.curlrc` hijacking),
+/// and `--proto =https --tlsv1.2` for all non-loopback URLs.
+pub fn domain_rust_curl_args(url: str, extra: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["-q"]
+    if !ra_is_loopback_http(url) {
+        args.push("--proto")
+        args.push("=https")
+        args.push("--tlsv1.2")
+    }
+    args.push("-fsSL")
+    args.push("-A")
+    args.push("yuki-rust-acceleration")
+    for i in 0..extra.len() {
+        args.push(extra[i].clone())
+    }
+    args.push(url.clone())
+    args
+}
+
+/// Verifies a `.tar.gz` archive before extraction: rejects symlinks, hardlinks, device nodes,
+/// absolute paths, backslash paths, and `..` traversal (`unsafe_archive` protection).
+pub fn domain_rust_verify_tar_archive(archive_path: str) -> Result<(), (str, str)> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let vlist_res = match try ws_cmd_run("tar", .None, ["-tvzf", archive_path.clone()], [("TAR_OPTIONS", "")], 30_000u64, 1_048_576u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Err(("unsafe_archive", "Failed to inspect release archive")),
+    }
+    let ventries = vlist_res.lines()
+    for vi in 0..ventries.len() {
+        let vl = ventries[vi].trim()
+        if vl.is_empty() { continue }
+        let mode_ch = vl.byte(0)
+        if mode_ch != '-' && mode_ch != 'd' {
+            return .Err(("unsafe_archive", "Release archive contains a non-regular entry (symlink/hardlink/device)."))
+        }
+    }
+    let list_res = match try ws_cmd_run("tar", .None, ["-tzf", archive_path.clone()], [("TAR_OPTIONS", "")], 30_000u64, 1_048_576u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Err(("unsafe_archive", "Failed to inspect release archive")),
+    }
+    let entries = list_res.lines()
+    for i in 0..entries.len() {
+        let e = entries[i].trim()
+        if e.is_empty() { continue }
+        if e.byte(0) == '/' || e.byte(0) == '\\' || host_str_contains_byte(e, '\\') || dws_contains_substr(e, "..") {
+            return .Err(("unsafe_archive", "Release archive contains an unsafe path."))
+        }
+    }
+    .Ok(())
+}
+
+priv fn ra_fetch_latest_version() -> Result<str, (str, str)> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let url = "${ra_repo_url()}/releases/latest"
+    let curl_args = domain_rust_curl_args(url, ["-w", "\n__FINAL_URL__:%{url_effective}"])
+    let r = match try ws_cmd_run("curl", .None, curl_args, [], 15_000u64, 262_144u64) {
+        .Ok(res) if res.ok => res.stdout.into_str_lossy(),
+        _ => return .Err(("download_failed", "Failed to query latest huacnlee/cargo release.")),
+    }
+    // Check redirect URL `/tag/v<ver>` first
+    let ver = ""
+    if dws_find_substr(r, "__FINAL_URL__:", 0) is .Some(pos) {
+        let final_url = host_str_slice(r, pos + 14, r.len()).trim()
+        if dws_find_substr(final_url, "/tag/", 0) is .Some(tp) {
+            let raw_tag = host_str_slice(final_url, tp + 5, final_url.len()).trim()
+            ver = if host_starts_with(raw_tag, "v") { host_str_slice(raw_tag, 1, raw_tag.len()) } else { raw_tag }
+        }
+    }
+    if ver.is_empty() {
+        let body = match dws_find_substr(r, "\n__FINAL_URL__:", 0) {
+            .Some(pos) => host_str_slice(r, 0, pos).trim(),
+            .None => r.trim(),
+        }
+        if host_starts_with(body, "{") {
+            let bb = host_str_bytes(body)
+            let cur = std.json.Cursor.new(bb.view_of())
+            if host_json_parse_object(mut cur) is .Ok(doc) {
+                let tag = acp_json_opt_str(doc, "tag_name") ?? (acp_json_opt_str(doc, "version") ?? "")
+                ver = if host_starts_with(tag, "v") { host_str_slice(tag, 1, tag.len()) } else { tag }
+            }
+        } else {
+            let clean = if host_starts_with(body, "v") { host_str_slice(body, 1, body.len()) } else { body }
+            ver = clean
+        }
+    }
+    if !domain_rust_valid_version(ver) {
+        return .Err(("invalid_version", "Unexpected huacnlee/cargo release version: $ver"))
+    }
+    .Ok(ver)
+}
+
+priv fn ra_detect_local(
+    tool_root: str,
+    check_latest: bool,
+    now_ms: i64,
+) -> RaLocalProbe needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let platform = server_platform()
+    let arch = lfs_detect_host_arch()
+    let libc = ra_detect_libc()
+    let (supported, unsupported_reason, triple_opt): (bool, Option<str>, Option<str>) = match domain_rust_target_triple(platform, arch, libc) {
+        .Ok((tr, _)) => (true, Option<str>.None, Option<str>.Some(tr)),
+        .Err(rsn) => (false, Option<str>.Some(rsn), Option<str>.None),
+    }
+
+    let state = ra_read_state(tool_root)
+    let existing: Vec<RaInstalledVersion> = []
+    for i in 0..state.installed_versions.len() {
+        let it = state.installed_versions[i]
+        if ra_is_executable(ra_version_binary(tool_root, it.version)) {
+            existing.push(it.clone())
+        }
+    }
+    let active_ver: Option<str> = match state.active_version {
+        .Some(v) => if ra_is_executable(ra_version_binary(tool_root, v)) { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let active_bin: Option<str> = match active_ver {
+        .Some(v) => .Some(ra_version_binary(tool_root, v)),
+        .None => .None,
+    }
+    let active_dir: Option<str> = match active_bin {
+        .Some(bp) => .Some(dws_dirname(bp)),
+        .None => .None,
+    }
+    let active_cv = ra_read_version_line(active_bin)
+    let installed = active_ver.is_some()
+
+    let off_cargo = ra_locate_official("cargo", tool_root)
+    let off_rustc = ra_locate_official("rustc", tool_root)
+    let off_rustup = ra_locate_official("rustup", tool_root)
+    let (cpath, cexists, ctot, cshared, cproj, ccnt) = ra_measure_cache()
+
+    let latest_ver: Option<str> = if check_latest && supported {
+        match ra_fetch_latest_version() {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let update_avail = match (latest_ver, active_ver) {
+        (.Some(lv), .Some(av)) => domain_rust_is_newer_version(lv, av),
+        _ => false,
+    }
+
+    RaLocalProbe {
+        supported,
+        unsupported_reason,
+        platform,
+        arch,
+        libc,
+        target_triple: triple_opt,
+        tool_root: tool_root.clone(),
+        installed,
+        active_version: active_ver,
+        active_binary_path: active_bin,
+        active_bin_dir: active_dir,
+        active_cargo_version: active_cv,
+        previous_version: state.previous_version,
+        installed_versions: existing,
+        latest_version: latest_ver,
+        update_available: update_avail,
+        checked_at: if check_latest { .Some(now_ms) } else { .None },
+        official_cargo_path: off_cargo.clone(),
+        official_cargo_version: ra_read_version_line(off_cargo),
+        official_rustc_path: off_rustc.clone(),
+        official_rustc_version: ra_read_version_line(off_rustc),
+        official_rustup_path: off_rustup.clone(),
+        official_rustup_version: ra_read_version_line(off_rustup),
+        cache_path: cpath,
+        cache_exists: cexists,
+        cache_total_bytes: ctot,
+        cache_shared_deps_bytes: cshared,
+        cache_projects_bytes: cproj,
+        cache_project_count: ccnt,
+        path_shadowed: false,
+        login_shell_cargo_path: .None,
+    }
+}
+
+priv fn ra_encode_probe(p: RaLocalProbe) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_bool("supported", p.supported)
+    host_json_write_opt_str(mut w, "unsupportedReason", p.unsupported_reason)
+    w.field_str("platform", p.platform)
+    w.field_str("arch", p.arch)
+    host_json_write_opt_str(mut w, "libc", p.libc)
+    host_json_write_opt_str(mut w, "targetTriple", p.target_triple)
+    w.field_str("toolRoot", p.tool_root)
+    w.field_bool("installed", p.installed)
+    host_json_write_opt_str(mut w, "activeVersion", p.active_version)
+    host_json_write_opt_str(mut w, "activeBinaryPath", p.active_binary_path)
+    host_json_write_opt_str(mut w, "activeBinDir", p.active_bin_dir)
+    host_json_write_opt_str(mut w, "activeCargoVersion", p.active_cargo_version)
+    host_json_write_opt_str(mut w, "previousVersion", p.previous_version)
+    w.key("installedVersions")
+    w.begin_array()
+    for i in 0..p.installed_versions.len() {
+        let iv = p.installed_versions[i]
+        w.begin_object()
+        w.field_str("version", iv.version)
+        w.field_str("sha256", iv.sha256)
+        w.field_i64("installedAt", iv.installed_at)
+        host_json_write_opt_str(mut w, "cargoVersion", iv.cargo_version)
+        w.end_object()
+    }
+    w.end_array()
+    host_json_write_opt_str(mut w, "latestVersion", p.latest_version)
+    w.field_bool("updateAvailable", p.update_available)
+    host_json_write_opt_i64(mut w, "checkedAt", p.checked_at)
+    w.key("official")
+    w.begin_object()
+    host_json_write_opt_str(mut w, "cargoPath", p.official_cargo_path)
+    host_json_write_opt_str(mut w, "cargoVersion", p.official_cargo_version)
+    host_json_write_opt_str(mut w, "rustcPath", p.official_rustc_path)
+    host_json_write_opt_str(mut w, "rustcVersion", p.official_rustc_version)
+    host_json_write_opt_str(mut w, "rustupPath", p.official_rustup_path)
+    host_json_write_opt_str(mut w, "rustupVersion", p.official_rustup_version)
+    w.end_object()
+    w.key("cache")
+    w.begin_object()
+    w.field_str("path", p.cache_path)
+    w.field_bool("exists", p.cache_exists)
+    w.field_i64("totalBytes", p.cache_total_bytes)
+    w.field_i64("sharedDepsBytes", p.cache_shared_deps_bytes)
+    w.field_i64("projectsBytes", p.cache_projects_bytes)
+    w.field_i64("projectCount", p.cache_project_count)
+    w.end_object()
+    w.field_bool("pathShadowed", p.path_shadowed)
+    host_json_write_opt_str(mut w, "loginShellCargoPath", p.login_shell_cargo_path)
+    w.end_object()
+    w.finish()
+}
+
+priv fn ra_encode_host_view(
+    machine_id: str,
+    machine_name: str,
+    online: bool,
+    enabled: bool,
+    probe_json_opt: Option<str>,
+    supported: bool,
+    installed: bool,
+    error_opt: Option<str>,
+) -> str {
+    let eff = ra_effective_status(online, enabled, supported, installed, probe_json_opt.is_some())
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"machineId\":")
+    out.push_str(std.json.encode<str>(machine_id))
+    out.push_str(",\"machineName\":")
+    out.push_str(std.json.encode<str>(machine_name))
+    out.push_str(",\"online\":")
+    out.push_str(if online { "true" } else { "false" })
+    out.push_str(",\"enabled\":")
+    out.push_str(if enabled { "true" } else { "false" })
+    out.push_str(",\"effectiveStatus\":")
+    out.push_str(std.json.encode<str>(eff))
+    out.push_str(",\"probe\":")
+    match probe_json_opt {
+        .Some(pj) => out.push_str(pj),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"error\":")
+    match error_opt {
+        .Some(e) => out.push_str(std.json.encode<str>(e)),
+        .None => out.push_str("null"),
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn ra_cache_host_view(
+    db: SqliteDb,
+    machine_id: str,
+    view_json: str,
+    active_version: Option<str>,
+    bump: bool,
+) needs { SqliteFfi } {
+    match try {
+        ra_ensure_temp_tables(db)?
+        let prev_gen = host_sql_query_opt_i64_1(db, "SELECT generation FROM _domain_rust_accel_cache WHERE machine_id = ?1 LIMIT 1;", machine_id)? ?? 0i64
+        let next_gen = if bump { prev_gen + 1i64 } else { prev_gen }
+        let s = db.prepare(
+            "INSERT INTO _domain_rust_accel_cache (machine_id, view_json, active_version, generation)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(machine_id) DO UPDATE SET
+               view_json = excluded.view_json,
+               active_version = excluded.active_version,
+               generation = excluded.generation;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, machine_id)?
+        s.bind_text(2, view_json)?
+        s.bind_opt_text(3, active_version)?
+        s.bind_i64(4, next_gen)?
+        let _ = s.step()?
+        ()
+    } {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn ra_install_local(
+    tool_root: str,
+    version_opt: Option<str>,
+    now_ms: i64,
+) -> Result<RaLocalProbe, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let platform = server_platform()
+    let arch = lfs_detect_host_arch()
+    let libc = ra_detect_libc()
+    let (triple, ext) = match domain_rust_target_triple(platform, arch, libc) {
+        .Ok(p) => p,
+        .Err(rsn) => return .Err(("unsupported_platform", rsn)),
+    }
+    let version = match version_opt {
+        .Some(v) => {
+            let clean = if host_starts_with(v.trim(), "v") { host_str_slice(v.trim(), 1, v.trim().len()) } else { v.trim() }
+            if !domain_rust_valid_version(clean) {
+                return .Err(("invalid_version", "Invalid huacnlee/cargo version: $v"))
+            }
+            clean
+        },
+        .None => ra_fetch_latest_version()?,
+    }
+    let repo = ra_repo_url()
+    let asset = "cargo-$version-$triple.$ext"
+    let base_url = "$repo/releases/download/v$version"
+
+    let nonce = match try host_random_id("stage-", 6u64) { .Ok(s) => s, .Err(_) => "stage-$now_ms" }
+    let stage_dir = std.path.join(tool_root, nonce)
+    if (try std.sys.Fs.make_dir_all(stage_dir)) is .Err(err) {
+        return .Err(("download_failed", err.kind.message()))
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let sums_path = std.path.join(stage_dir, "SHA256SUMS")
+    let sums_args = domain_rust_curl_args("$base_url/SHA256SUMS", ["-o", sums_path.clone()])
+    let dl_sums = match try ws_cmd_run("curl", .None, sums_args, [], 30_000u64, 65_536u64) {
+        .Ok(r) if r.ok => true,
+        _ => false,
+    }
+    if !dl_sums {
+        return .Err(("download_failed", "Failed to download SHA256SUMS for v$version"))
+    }
+    let sums_opt: Option<str> = try std.sys.Fs.read_text(sums_path)
+    let .Some(sums_text) = sums_opt else {
+        return .Err(("download_failed", "Could not read SHA256SUMS"))
+    }
+    let .Some(expected_sha) = domain_rust_parse_sha256sums(sums_text, asset) else {
+        return .Err(("checksum_mismatch", "No SHA256SUMS entry for $asset"))
+    }
+
+    let archive_path = std.path.join(stage_dir, asset)
+    let arc_args = domain_rust_curl_args("$base_url/$asset", ["-o", archive_path.clone()])
+    let dl_arc = match try ws_cmd_run("curl", .None, arc_args, [], 120_000u64, 4096u64) {
+        .Ok(r) if r.ok => true,
+        _ => false,
+    }
+    if !dl_arc {
+        return .Err(("download_failed", "Failed to download $asset"))
+    }
+    let arc_bytes = match try std.sys.Fs.read(archive_path) {
+        .Ok(b) => b,
+        .Err(_) => return .Err(("download_failed", "Could not read downloaded archive")),
+    }
+    let got_sha = host_sha256_hex(arc_bytes.view_of())
+    if got_sha != expected_sha {
+        return .Err(("checksum_mismatch", "SHA-256 mismatch for $asset"))
+    }
+
+    // Verify archive entries (regular files/dirs only; no symlinks/hardlinks/traversal) before extracting
+    domain_rust_verify_tar_archive(archive_path)?
+    let unpack_dir = std.path.join(stage_dir, "unpacked")
+    if (try std.sys.Fs.make_dir_all(unpack_dir)) is .Err(err) {
+        return .Err(("unsafe_archive", "Failed creating unpack directory: ${err.kind.message()}"))
+    }
+    match try ws_cmd_run("tar", .None, ["-xzf", archive_path, "-C", unpack_dir.clone()], [("TAR_OPTIONS", "")], 30_000u64, 65_536u64) {
+        .Ok(r) if r.ok => (),
+        _ => return .Err(("unsafe_archive", "Failed to extract release archive")),
+    }
+
+    let staged_bin = std.path.join(unpack_dir, "cargo")
+    match try std.sys.Fs.lstat(staged_bin) {
+        .Ok(st) if st.kind == .File && st.nlink == 1u64 && (st.mode & 0x0049u16) != 0u16 => (),
+        _ => return .Err(("invalid_binary", "Cargo binary missing, non-regular, or hardlinked in archive")),
+    }
+    let cv_opt = ra_read_version_line(.Some(staged_bin.clone()))
+    let .Some(cv) = cv_opt else {
+        return .Err(("invalid_binary", "Downloaded binary failed `cargo -V`"))
+    }
+    if !dws_contains_substr(cv, "huacnlee/cargo") {
+        return .Err(("invalid_binary", "Downloaded binary did not report huacnlee/cargo on `cargo -V` (got: $cv)"))
+    }
+
+    let final_dir = std.path.join(std.path.join(tool_root, "versions"), version)
+    if (try std.sys.Fs.make_dir_all(final_dir)) is .Err(err) {
+        return .Err(("invalid_binary", "Failed creating version directory: ${err.kind.message()}"))
+    }
+    let final_bin = ra_version_binary(tool_root, version)
+    if (try std.sys.Fs.rename(staged_bin, final_bin)) is .Err(err) {
+        return .Err(("invalid_binary", "Failed promoting verified cargo binary: ${err.kind.message()}"))
+    }
+
+    let prev_state = ra_read_state(tool_root)
+    let next_prev: Option<str> = match prev_state.active_version {
+        .Some(av) if av != version => .Some(av),
+        _ => prev_state.previous_version,
+    }
+    let next_list: Vec<RaInstalledVersion> = []
+    for i in 0..prev_state.installed_versions.len() {
+        if prev_state.installed_versions[i].version != version {
+            next_list.push(prev_state.installed_versions[i].clone())
+        }
+    }
+    next_list.push(RaInstalledVersion {
+        version: version.clone(),
+        sha256: expected_sha,
+        installed_at: now_ms,
+        cargo_version: .Some(cv),
+    })
+    if ra_write_state_atomic(tool_root, RaStoredState {
+        active_version: .Some(version),
+        previous_version: next_prev,
+        installed_versions: next_list,
+    }) is .Err(msg) {
+        return .Err(("rust_install_failed", msg))
+    }
+    .Ok(ra_detect_local(tool_root, false, now_ms))
+}
+
+priv fn ra_rollback_local(
+    tool_root: str,
+    version_opt: Option<str>,
+    now_ms: i64,
+) -> Result<RaLocalProbe, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let st = ra_read_state(tool_root)
+    let target = match version_opt {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone(),
+        _ => match st.previous_version {
+            .Some(pv) => pv.clone(),
+            .None => return .Err(("rollback_unavailable", "No previous huacnlee/cargo version is available for rollback.")),
+        },
+    }
+    let bin = ra_version_binary(tool_root, target)
+    if !ra_is_executable(bin) {
+        return .Err(("rollback_unavailable", "Version $target is not installed."))
+    }
+    let cv_opt = ra_read_version_line(.Some(bin))
+    match cv_opt {
+        .Some(cv) if dws_contains_substr(cv, "huacnlee/cargo") => (),
+        _ => return .Err(("invalid_binary", "Rollback target $target failed `cargo -V` verification.")),
+    }
+    let next_prev: Option<str> = match st.active_version {
+        .Some(av) if av != target => .Some(av),
+        _ => st.previous_version,
+    }
+    if ra_write_state_atomic(tool_root, RaStoredState {
+        active_version: .Some(target),
+        previous_version: next_prev,
+        installed_versions: st.installed_versions,
+    }) is .Err(msg) {
+        return .Err(("rust_rollback_failed", msg))
+    }
+    .Ok(ra_detect_local(tool_root, false, now_ms))
+}
+
+priv fn ra_uninstall_local(
+    tool_root: str,
+    remove_cache: bool,
+    now_ms: i64,
+) -> Result<RaLocalProbe, (str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match try std.sys.Fs.remove_tree(std.path.join(tool_root, "versions")) { .Ok(_) | .Err(_) => () }
+    match try std.sys.Fs.remove_os(std.path.OsPath.from_str(std.path.join(tool_root, "state.json"))) { .Ok(_) | .Err(_) => () }
+    if remove_cache {
+        match try std.sys.Fs.remove_tree(std.path.join(ra_cargo_home(), "targets")) { .Ok(_) | .Err(_) => () }
+    }
+    .Ok(ra_detect_local(tool_root, false, now_ms))
+}
+
+// ============================================================================
+// Machine Resolution & Remote RPC Parsing
+// ============================================================================
+
+priv fn ra_resolve_machine(
+    db: SqliteDb,
+    machine_id_opt: Option<str>,
+) -> Result<(str, str, bool, bool), (str, str)> needs { SqliteFfi } {
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    let mid = match machine_id_opt {
+        .Some(m) if !m.trim().is_empty() => m.trim(),
+        _ => primary_id.clone(),
+    }
+    if mid == primary_id || mid == "primary" {
+        let pname = match try host_sql_query_opt_text_1(db, "SELECT name FROM machine WHERE id = ?1 LIMIT 1;", primary_id) {
+            .Ok(.Some(n)) if !n.is_empty() => n,
+            _ => "Primary",
+        }
+        return .Ok((primary_id, pname, true, true))
+    }
+    let row: Result<Option<(str, str)>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT COALESCE(NULLIF(sh.label, ''), m.name, sh.host), COALESCE(m.status, 'offline')
+             FROM machine m
+             LEFT JOIN ssh_host sh ON sh.machine_id = m.id AND sh.removed_at IS NULL
+             WHERE m.id = ?1 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, mid)?
+        match s.step()? {
+            .Row => Option.Some((s.column_text(0)?, s.column_text(1)?)),
+            .Done => Option.None,
+        }
+    }
+    match row {
+        .Ok(.Some((name, st))) => .Ok((mid, name, false, st == "online")),
+        .Ok(.None) => .Err(("unknown_machine", "no machine is $mid")),
+        .Err(err) => .Err(("db_error", err.format())),
+    }
+}
+
+priv fn ra_probe_summary_from_json(raw: str) -> (bool, bool, Option<str>, Option<str>) {
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    match host_json_parse_object(mut cur) {
+        .Ok(doc) => (
+            acp_json_opt_bool(doc, "supported") ?? false,
+            acp_json_opt_bool(doc, "installed") ?? false,
+            acp_json_opt_str(doc, "activeVersion"),
+            acp_json_opt_str(doc, "unsupportedReason"),
+        ),
+        .Err(_) => (false, false, .None, .None),
+    }
+}
+
+priv fn ra_status_for_machine(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id_opt: Option<str>,
+    check_latest: bool,
+    now_ms: i64,
+) -> Result<(str, str, bool, bool, bool, Option<str>), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (mid, mname, local, online) = ra_resolve_machine(db, machine_id_opt)?
+    let enabled = ra_is_enabled(db, mid)
+    if local {
+        let probe = ra_detect_local(ra_local_tool_root(rt.subs.data_dir), check_latest, now_ms)
+        let pjson = ra_encode_probe(probe)
+        let vjson = ra_encode_host_view(mid, mname, true, enabled, .Some(pjson), probe.supported, probe.installed, .None)
+        ra_cache_host_view(db, mid, vjson, probe.active_version, false)
+        return .Ok((mid, vjson, true, probe.supported, probe.installed, probe.unsupported_reason))
+    }
+    if !online {
+        let vjson = ra_encode_host_view(mid, mname, false, enabled, .None, false, false, .None)
+        ra_cache_host_view(db, mid, vjson, .None, false)
+        return .Ok((mid, vjson, false, false, false, .None))
+    }
+    let pw = std.json.Writer.with_capacity(48)
+    pw.begin_object()
+    pw.field_bool("checkLatest", check_latest)
+    pw.end_object()
+    match ssh_remote_machine_rpc(db, rt, mid, "rust.status", pw.finish(), 30_000u64, .Some("rust.status")) {
+        .Ok((raw, _)) => {
+            let (sup, inst, aver, unsup_r) = ra_probe_summary_from_json(raw)
+            let vjson = ra_encode_host_view(mid, mname, true, enabled, .Some(raw), sup, inst, .None)
+            ra_cache_host_view(db, mid, vjson, aver, false)
+            .Ok((mid, vjson, true, sup, inst, unsup_r))
+        },
+        .Err((code, msg)) => {
+            let err_str = if code == "remote_upgrade_required" {
+                "Remote daemon does not support Rust build acceleration yet; reconnect to deploy the updated remote program."
+            } else {
+                msg
+            }
+            let vjson = ra_encode_host_view(mid, mname, true, enabled, .None, false, false, .Some(err_str.clone()))
+            ra_cache_host_view(db, mid, vjson, .None, false)
+            .Ok((mid, vjson, true, false, false, .Some(err_str)))
+        },
+    }
+}
+
+// ============================================================================
+// Session Env & Prompt Note Provider (`resolveForProject`)
+// ============================================================================
+
+pub struct RustProjectResolution {
+    pub desired: bool
+    pub signature: str
+    pub binary_path: Option<str>
+    pub env_pairs: Vec<(str, str)>
+    pub prompt_note: Option<str>
+}
+
+/// Decides whether a project's session activates Rust build acceleration and constructs
+/// pure per-session env overlay (`PATH`, `CARGO`, `CARGO_FORK_AUTO_UPDATE=0`, `CARGO_DEV_CRANELIFT=0`,
+/// `YUKI_RUST_CARGO`) plus prompt note without mutating host process env.
+pub fn domain_rust_resolve_for_project(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    project_id: str,
+    target_machine_id_opt: Option<str>,
+) -> RustProjectResolution needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    let off = RustProjectResolution { desired: false, signature: "off", binary_path: .None, env_pairs: [], prompt_note: .None }
+    if project_id.is_empty() { return off }
+    let proj_row: Result<Option<(str, str, Option<str>, str)>, ServerError> = try {
+        let s = db.prepare("SELECT kind, project_mode, machine_id, rust_acceleration FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, project_id)?
+        match s.step()? {
+            .Row => Option.Some((s.column_text(0)?, s.column_text(1)?, s.column_text_opt(2)?, s.column_text(3)?)),
+            .Done => Option.None,
+        }
+    }
+    let .Ok(.Some((pkind, pmode, pmachine, prust))) = proj_row else { return off }
+    if pkind != "project" { return off }
+    let machine_id = match target_machine_id_opt {
+        .Some(m) if !m.is_empty() => m,
+        _ => match pmachine {
+            .Some(m) if !m.is_empty() => m,
+            _ => return off,
+        },
+    }
+    let machine_mode: Option<str> = if pmode == "git" {
+        match try {
+            let ms = db.prepare("SELECT rust_acceleration FROM project_machine_config WHERE project_id = ?1 AND machine_id = ?2 LIMIT 1;")?
+            defer ms.finalize_quiet()
+            ms.bind_text(1, project_id)?
+            ms.bind_text(2, machine_id)?
+            match ms.step()? {
+                .Row => ms.column_text_opt(0)?,
+                .Done => Option<str>.None,
+            }
+        } {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let eff_mode = match machine_mode {
+        .Some(mm) if mm != "inherit" => mm,
+        _ => prust,
+    }
+    let desired = if eff_mode == "enabled" {
+        true
+    } else if eff_mode == "disabled" {
+        false
+    } else {
+        ra_is_enabled(db, machine_id)
+    }
+    if !desired { return off }
+
+    let gen = match try host_sql_query_opt_i64_1(db, "SELECT generation FROM _domain_rust_accel_cache WHERE machine_id = ?1 LIMIT 1;", machine_id) {
+        .Ok(.Some(g)) => g,
+        _ => 0i64,
+    }
+    let primary_id = match try host_sql_primary_machine_id(db) { .Ok(id) => id, .Err(_) => "primary" }
+    if machine_id == primary_id || machine_id == "primary" {
+        let tool_root = ra_local_tool_root(rt.subs.data_dir)
+        let st = ra_read_state(tool_root)
+        if st.active_version is .Some(ver) {
+            let bin = ra_version_binary(tool_root, ver)
+            if ra_is_executable(bin) {
+                let bin_dir = dws_dirname(bin)
+                let cur_path = std.sys.Env.var("PATH") ?? ""
+                let env_pairs: Vec<(str, str)> = [
+                    ("PATH", domain_rust_prepend_path(bin_dir, cur_path)),
+                    ("CARGO", bin.clone()),
+                    ("CARGO_FORK_AUTO_UPDATE", "0"),
+                    ("CARGO_DEV_CRANELIFT", "0"),
+                    ("YUKI_RUST_CARGO", bin.clone()),
+                ]
+                return RustProjectResolution {
+                    desired: true,
+                    signature: "local:$gen:$ver:$bin",
+                    binary_path: .Some(bin.clone()),
+                    env_pairs,
+                    prompt_note: .Some(domain_rust_prompt_note(bin, false)),
+                }
+            }
+        }
+        return RustProjectResolution {
+            desired: true,
+            signature: "local:$gen:missing",
+            binary_path: .None,
+            env_pairs: [],
+            prompt_note: .None,
+        }
+    }
+
+    let cached_ver = match try host_sql_query_opt_text_1(db, "SELECT active_version FROM _domain_rust_accel_cache WHERE machine_id = ?1 LIMIT 1;", machine_id) {
+        .Ok(.Some(v)) if !v.is_empty() => v,
+        _ => "unknown",
+    }
+    RustProjectResolution {
+        desired: true,
+        signature: "remote:$gen:$cached_ver",
+        binary_path: .None,
+        env_pairs: [],
+        prompt_note: .None,
+    }
+}
+
+// ============================================================================
+// Standard Domain Dispatch & `rustAcceleration` State Projection
+// ============================================================================
+
+/// Dispatches all 6 canonical `rustAcceleration.*` Wire ops (`status`, `setEnabled`,
+/// `install`, `update`, `rollback`, `uninstall`) plus internal `_resolveForProject`.
+pub fn domain_rust_acceleration_dispatch(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if target != "rustAcceleration" {
+        return .None
+    }
+    let known = domain_rust_acceleration_ops()
+    let is_canonical = for i in 0..known.len() {
+        if known[i].action == action { break true }
+    } else { false }
+    let is_internal = action == "_resolveForProject"
+    if !is_canonical && !is_internal {
+        return .None
+    }
+    if is_internal {
+        if !dws_is_internal_caller(caller) {
+            return .None
+        }
+    } else if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "Scope does not allow $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let ab = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
+    let ac = std.json.Cursor.new(ab.view_of())
+    let doc = match host_json_parse_object(mut ac) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
+    }
+    if action == "_resolveForProject" {
+        let pid = acp_json_opt_str(doc, "projectId") ?? ""
+        let mid_opt = acp_json_opt_str(doc, "machineId")
+        let res = domain_rust_resolve_for_project(db, rt, pid, mid_opt)
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_bool("desired", res.desired)
+        w.field_str("signature", res.signature)
+        host_json_write_opt_str(mut w, "binaryPath", res.binary_path)
+        host_json_write_opt_str(mut w, "promptNote", res.prompt_note)
+        w.end_object()
+        return .Some(.Ok { result_json: w.finish(), events: [] })
+    }
+
+    let machine_id_opt: Option<str> = match host_json_opt_nullable_str(doc, "machineId") {
+        .Ok(.Some(inner)) => inner,
+        .Ok(.None) => .None,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
+    }
+
+    if action == "status" {
+        let check_latest = acp_json_opt_bool(doc, "checkLatest") ?? false
+        return .Some(match ra_status_for_machine(db, rt, machine_id_opt, check_latest, now_ms) {
+            .Ok((_, vjson, _, _, _, _)) => .Ok { result_json: "{\"host\":$vjson}", events: [] },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        })
+    }
+
+    if action == "setEnabled" {
+        let enabled_opt = match host_json_opt_bool_checked(doc, "enabled") {
+            .Ok(v) => v,
+            .Err(_) => return .Some(.Err { message: "rustAcceleration.setEnabled needs enabled (true or false)", problem_code: .Some("invalid_args") }),
+        }
+        let .Some(enabled) = enabled_opt else {
+            return .Some(.Err { message: "rustAcceleration.setEnabled needs enabled (true or false)", problem_code: .Some("invalid_args") })
+        }
+        if enabled {
+            let (mid, _vjson, online, supported, installed, unsup_r) = match ra_status_for_machine(db, rt, machine_id_opt, false, now_ms) {
+                .Ok(t) => t,
+                .Err((code, msg)) => return .Some(.Err { message: msg, problem_code: .Some(code) }),
+            }
+            if !online {
+                return .Some(.Err { message: "The machine is offline.", problem_code: .Some("machine_offline") })
+            }
+            if !supported {
+                return .Some(.Err {
+                    message: unsup_r ?? "This host does not support huacnlee/cargo.",
+                    problem_code: .Some("unsupported_platform"),
+                })
+            }
+            if !installed {
+                return .Some(.Err {
+                    message: "Install huacnlee/cargo on this host before enabling Rust build acceleration.",
+                    problem_code: .Some("not_installed"),
+                })
+            }
+            if ra_set_enabled_setting(db, mid, true, now_ms) is .Err(msg) {
+                return .Some(.Err { message: msg, problem_code: .Some("db_error") })
+            }
+            return .Some(match ra_status_for_machine(db, rt, .Some(mid.clone()), false, now_ms) {
+                .Ok((_, vjson2, _, _, _, _)) => {
+                    let evs: Vec<HostWireOutboundEvent> = [
+                        HostWireOutboundEvent { target: "rustAcceleration", name: "rustAcceleration:updated", data_json: "{}", at_ms: now_ms },
+                    ]
+                    .Ok { result_json: "{\"host\":$vjson2}", events: move evs }
+                },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            })
+        }
+        let (mid, _, _, _) = match ra_resolve_machine(db, machine_id_opt) {
+            .Ok(t) => t,
+            .Err((code, msg)) => return .Some(.Err { message: msg, problem_code: .Some(code) }),
+        }
+        if ra_set_enabled_setting(db, mid, false, now_ms) is .Err(msg) {
+            return .Some(.Err { message: msg, problem_code: .Some("db_error") })
+        }
+        return .Some(match ra_status_for_machine(db, rt, .Some(mid), false, now_ms) {
+            .Ok((_, vjson2, _, _, _, _)) => {
+                let evs: Vec<HostWireOutboundEvent> = [
+                    HostWireOutboundEvent { target: "rustAcceleration", name: "rustAcceleration:updated", data_json: "{}", at_ms: now_ms },
+                ]
+                .Ok { result_json: "{\"host\":$vjson2}", events: move evs }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        })
+    }
+
+    let (mid, mname, local, online) = match ra_resolve_machine(db, machine_id_opt) {
+        .Ok(t) => t,
+        .Err((code, msg)) => return .Some(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    if !local && !online {
+        return .Some(.Err { message: "The machine is offline.", problem_code: .Some("machine_offline") })
+    }
+
+    if action == "install" {
+        let ver_opt = acp_json_opt_str(doc, "version")
+        if local {
+            return .Some(match ra_install_local(ra_local_tool_root(rt.subs.data_dir), ver_opt, now_ms) {
+                .Ok(probe) => {
+                    let vjson = ra_encode_host_view(mid, mname, true, ra_is_enabled(db, mid), .Some(ra_encode_probe(probe)), probe.supported, probe.installed, .None)
+                    ra_cache_host_view(db, mid, vjson, probe.active_version, true)
+                    .Ok { result_json: "{\"host\":$vjson}", events: [] }
+                },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            })
+        }
+        let pw = std.json.Writer.with_capacity(64)
+        pw.begin_object()
+        if ver_opt is .Some(v) { pw.field_str("version", v) }
+        pw.end_object()
+        return .Some(match ssh_remote_machine_rpc(db, rt, mid, "rust.install", pw.finish(), 180_000u64, .Some("rust.install")) {
+            .Ok((raw, _)) => {
+                let (sup, inst, aver, _) = ra_probe_summary_from_json(raw)
+                let vjson = ra_encode_host_view(mid, mname, true, ra_is_enabled(db, mid), .Some(raw), sup, inst, .None)
+                ra_cache_host_view(db, mid, vjson, aver, true)
+                .Ok { result_json: "{\"host\":$vjson}", events: [] }
+            },
+            .Err((code, msg)) => .Err {
+                message: msg,
+                problem_code: .Some(if code == "remote_upgrade_required" { "unsupported_remote" } else { "rust_install_failed" }),
+            },
+        })
+    }
+
+    if action == "update" {
+        let ver_opt = acp_json_opt_str(doc, "version")
+        if local {
+            let tool_root = ra_local_tool_root(rt.subs.data_dir)
+            let before_ver = ra_read_state(tool_root).active_version
+            return .Some(match ra_install_local(tool_root, ver_opt, now_ms) {
+                .Ok(probe) => {
+                    let changed = before_ver != probe.active_version
+                    let vjson = ra_encode_host_view(mid, mname, true, ra_is_enabled(db, mid), .Some(ra_encode_probe(probe)), probe.supported, probe.installed, .None)
+                    ra_cache_host_view(db, mid, vjson, probe.active_version, changed)
+                    let ch_s = if changed { "true" } else { "false" }
+                    .Ok { result_json: "{\"host\":$vjson,\"changed\":$ch_s}", events: [] }
+                },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            })
+        }
+        let pw = std.json.Writer.with_capacity(64)
+        pw.begin_object()
+        if ver_opt is .Some(v) { pw.field_str("version", v) }
+        pw.end_object()
+        return .Some(match ssh_remote_machine_rpc(db, rt, mid, "rust.update", pw.finish(), 180_000u64, .Some("rust.update")) {
+            .Ok((raw, _)) => {
+                let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+                let cur = std.json.Cursor.new(rb.view_of())
+                let changed = match host_json_parse_object(mut cur) {
+                    .Ok(d) => acp_json_opt_bool(d, "changed") ?? false,
+                    .Err(_) => false,
+                }
+                let probe_raw = match host_json_with_object(raw, { d =>
+                    match acp_json_opt_field(d, "probe") {
+                        .Some(pf) => match try acp_cursor_raw_str(pf) { .Ok(s) => s, .Err(_) => "{}" },
+                        .None => "{}",
+                    }
+                }) {
+                    .Ok(s) => s,
+                    .Err(_) => "{}",
+                }
+                let (sup, inst, aver, _) = ra_probe_summary_from_json(probe_raw)
+                let vjson = ra_encode_host_view(mid, mname, true, ra_is_enabled(db, mid), .Some(probe_raw), sup, inst, .None)
+                ra_cache_host_view(db, mid, vjson, aver, changed)
+                let ch_s = if changed { "true" } else { "false" }
+                .Ok { result_json: "{\"host\":$vjson,\"changed\":$ch_s}", events: [] }
+            },
+            .Err((code, msg)) => .Err {
+                message: msg,
+                problem_code: .Some(if code == "remote_upgrade_required" { "unsupported_remote" } else { "rust_update_failed" }),
+            },
+        })
+    }
+
+    if action == "rollback" {
+        let ver_opt = acp_json_opt_str(doc, "version")
+        if local {
+            return .Some(match ra_rollback_local(ra_local_tool_root(rt.subs.data_dir), ver_opt, now_ms) {
+                .Ok(probe) => {
+                    let vjson = ra_encode_host_view(mid, mname, true, ra_is_enabled(db, mid), .Some(ra_encode_probe(probe)), probe.supported, probe.installed, .None)
+                    ra_cache_host_view(db, mid, vjson, probe.active_version, true)
+                    .Ok { result_json: "{\"host\":$vjson}", events: [] }
+                },
+                .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+            })
+        }
+        let pw = std.json.Writer.with_capacity(64)
+        pw.begin_object()
+        if ver_opt is .Some(v) { pw.field_str("version", v) }
+        pw.end_object()
+        return .Some(match ssh_remote_machine_rpc(db, rt, mid, "rust.rollback", pw.finish(), 30_000u64, .Some("rust.rollback")) {
+            .Ok((raw, _)) => {
+                let (sup, inst, aver, _) = ra_probe_summary_from_json(raw)
+                let vjson = ra_encode_host_view(mid, mname, true, ra_is_enabled(db, mid), .Some(raw), sup, inst, .None)
+                ra_cache_host_view(db, mid, vjson, aver, true)
+                .Ok { result_json: "{\"host\":$vjson}", events: [] }
+            },
+            .Err((code, msg)) => .Err {
+                message: msg,
+                problem_code: .Some(if code == "remote_upgrade_required" { "unsupported_remote" } else { "rust_rollback_failed" }),
+            },
+        })
+    }
+
+    // action == "uninstall"
+    let remove_cache = acp_json_opt_bool(doc, "removeCache") ?? false
+    if local {
+        return .Some(match ra_uninstall_local(ra_local_tool_root(rt.subs.data_dir), remove_cache, now_ms) {
+            .Ok(probe) => {
+                let _ = ra_set_enabled_setting(db, mid, false, now_ms)
+                let vjson = ra_encode_host_view(mid, mname, true, false, .Some(ra_encode_probe(probe)), probe.supported, probe.installed, .None)
+                ra_cache_host_view(db, mid, vjson, .None, true)
+                .Ok { result_json: "{\"host\":$vjson}", events: [] }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        })
+    }
+    let pw = std.json.Writer.with_capacity(48)
+    pw.begin_object()
+    pw.field_bool("removeCache", remove_cache)
+    pw.end_object()
+    .Some(match ssh_remote_machine_rpc(db, rt, mid, "rust.uninstall", pw.finish(), 60_000u64, .Some("rust.uninstall")) {
+        .Ok((raw, _)) => {
+            let _ = ra_set_enabled_setting(db, mid, false, now_ms)
+            let (sup, inst, _, _) = ra_probe_summary_from_json(raw)
+            let vjson = ra_encode_host_view(mid, mname, true, false, .Some(raw), sup, inst, .None)
+            ra_cache_host_view(db, mid, vjson, .None, true)
+            .Ok { result_json: "{\"host\":$vjson}", events: [] }
+        },
+        .Err((code, msg)) => .Err {
+            message: msg,
+            problem_code: .Some(if code == "remote_upgrade_required" { "unsupported_remote" } else { "rust_uninstall_failed" }),
+        },
+    })
+}
+
+/// Projects the `rustAcceleration` state target (`hosts` section) matching `RustAccelerationSections`.
+pub fn domain_rust_acceleration_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    let _ = rt
+    let _ = compact
+    let _ = now_ms
+    if target != "rustAcceleration" {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let count: u64 = 0
+    if dws_has_temp_table(db, "_domain_rust_accel_cache") {
+        let rows: Vec<(str, str)> = match try {
+            let v: Vec<(str, str)> = []
+            let s = db.prepare("SELECT machine_id, view_json FROM _domain_rust_accel_cache ORDER BY machine_id ASC;")?
+            defer s.finalize_quiet()
+            while s.step()? is .Row {
+                v.push((s.column_text(0)?, s.column_text(1)?))
+            }
+            v
+        } {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        for i in 0..rows.len() {
+            let (mid, vj) = rows[i]
+            if count > 0 { out.push_byte(',') }
+            out.push_str(std.json.encode<str>(mid))
+            out.push_byte(':')
+            out.push_str(vj)
+            count += 1
+        }
+    }
+    out.push_byte('}')
+    let pairs: Vec<(str, str)> = [("hosts", out.into_str_lossy())]
+    .Some(WireTargetSnapshot.from_pairs(pairs))
+}
