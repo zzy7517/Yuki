@@ -286,7 +286,7 @@ pub fn domain_artifacts_preview_handle_http(
             if hline.byte(i) == ':' { break .Some(i) }
         } else { .None }
         let .Some(ci) = colon else { return art_dom_http_reject(400u16, "Bad Request") }
-        let hname = art_dom_ascii_lower(hline[0..ci].trim().clone())
+        let hname = host_ascii_lower(hline[0..ci].trim().clone())
         let hval = hline[(ci + 1)..hline.len()].trim().clone()
         if art_dom_is_proxy_header(hname) {
             return art_dom_http_reject(403u16, "Forbidden")
@@ -387,7 +387,7 @@ pub fn domain_artifacts_preview_start(
         .Ok(.None) => return .Err(.Err { message: "Preview unavailable", problem_code: .Some("not_found") }),
         .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
     }
-    let token = match try art_dom_random_hex_48() {
+    let token = match try host_random_id("", 24u64) {
         .Ok(t) => t,
         .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("io_error") }),
     }
@@ -713,4 +713,232 @@ test "domain_artifacts_p1: S3 openBrowser isolated loopback preview listener, pr
     }
 }
 
+// ============================================================================
+// Unit Tests (`D18 Artifacts: Wave 12 P1 Ops`) — isolated TempDir, never touches ~/.yuki
+// Tests ALL 14 new P1 ops: kvGet/kvSet/kvDelete/kvClear/kvList (incl. PM 008 version
+// conflict & bounds), createFromTemplate, resource, runtime, page, data, storage,
+// comments, openBrowser (real isolated loopback TCP listener + X-Forwarded-For/CF-*
+// & non-loopback peer rejection), and lan!
+// ============================================================================
 
+test "domain_artifacts_p1: 28 total ops, KV CRUD/bounds/PM008, createFromTemplate, resource, runtime, page, data, storage, comments" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        assert domain_artifacts_ops().len() == 28u64
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-art-p1")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // 1. createFromTemplate (docs -> capabilities=["db"], safe title escaping; 3d -> capabilities=[])
+        let tpl_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "createFromTemplate",
+            "{\"type\":\"docs\",\"title\":\"Brief </script><img src=x>\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: tpl_json, .. }) = tpl_res else { assert false; return }
+        let tpl_val = std.json.Value.parse(tpl_json)?
+        let aid = tpl_val.get("artifact")?.get("id")?.as_str() ?? ""
+        assert !aid.is_empty()
+        assert tpl_val.get("version")?.get("capabilities")?.len() == 1
+        assert (tpl_val.get("version")?.get("capabilities")?.at(0)?.as_str() ?? "") == "db"
+
+        // Verify HTML escaping prevented script tag injection
+        let rt_read = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "readText",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: rtext_json, .. }) = rt_read else { assert false; return }
+        assert !art_dom_str_contains_ci(rtext_json, "<img src=x>")
+
+        let tpl_3d = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "createFromTemplate",
+            "{\"type\":\"3d\"}",
+            caller, 1002i64,
+        )
+        let .Some(.Ok { result_json: tpl3d_json, .. }) = tpl_3d else { assert false; return }
+        assert std.json.Value.parse(tpl3d_json)?.get("version")?.get("capabilities")?.len() == 0
+
+        // Reject unknown template
+        assert domain_artifacts_dispatch(db, mut rt, "artifacts", "createFromTemplate", "{\"type\":\"bogus\"}", caller, 1003i64)
+            is .Some(.Err { problem_code: .Some("bad_args"), .. })
+
+        // 2. KV CRUD + bounds + isolated data.sqlite + PM 008 version conflict!
+        let kv0 = domain_artifacts_dispatch(db, mut rt, "artifacts", "kvGet", "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\"}", caller, 1010i64)
+        let .Some(.Ok { result_json: kv0_json, .. }) = kv0 else { assert false; return }
+        assert kv0_json == "{\"found\":false}"
+
+        let kvs = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvSet",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\",\"value\":{\"mode\":\"dark\"},\"expectedVersion\":1}",
+            caller, 1011i64,
+        )
+        let .Some(.Ok { result_json: kvs_json, .. }) = kvs else { assert false; return }
+        assert (std.json.Value.parse(kvs_json)?.get("kvBytes")?.as_i64() ?? 0i64) > 10i64
+
+        // Verify isolated `<dataDir>/artifacts/<id>/data.sqlite` was created!
+        let isolated_path = art_dom_data_sqlite_path(tmp.path(), aid)
+        assert (try std.sys.Fs.lstat(isolated_path)) is .Ok(_)
+
+        // Reject key > 128 chars
+        let long_key = std.bytes.Bytes.with_capacity(140)
+        for _ in 0u64..130u64 { long_key.push_byte('k') }
+        let lk_str = long_key.into_str_lossy()
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvSet",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":${std.json.encode<str>(lk_str)},\"value\":1}",
+            caller, 1012i64,
+        ) is .Some(.Err { problem_code: .Some("bad_kv_key"), .. })
+
+        // Reject value > 64 KiB
+        let big_val = std.bytes.Bytes.with_capacity(70_000)
+        for _ in 0u64..66_000u64 { big_val.push_byte('x') }
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvSet",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"big\",\"value\":${std.json.encode<str>(big_val.into_str_lossy())}}",
+            caller, 1013i64,
+        ) is .Some(.Err { problem_code: .Some("kv_value_too_large"), .. })
+
+        let kvg = domain_artifacts_dispatch(db, mut rt, "artifacts", "kvGet", "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\"}", caller, 1014i64)
+        let .Some(.Ok { result_json: kvg_json, .. }) = kvg else { assert false; return }
+        assert (std.json.Value.parse(kvg_json)?.get("found")?.as_bool() ?? false)
+        assert (std.json.Value.parse(kvg_json)?.get("value")?.get("mode")?.as_str() ?? "") == "dark"
+
+        let kvl = domain_artifacts_dispatch(db, mut rt, "artifacts", "kvList", "{\"artifactId\":${std.json.encode<str>(aid)}}", caller, 1015i64)
+        let .Some(.Ok { result_json: kvl_json, .. }) = kvl else { assert false; return }
+        assert (std.json.Value.parse(kvl_json)?.get("entries")?.get("theme")?.get("mode")?.as_str() ?? "") == "dark"
+
+        // Publish v2 -> stale v1 kvSet/kvDelete/kvClear MUST fail with version_conflict (PM 008)!
+        let pub_v2 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":1,\"content\":\"<!doctype html><h1>v2</h1>\"}",
+            caller, 1016i64,
+        )
+        assert pub_v2 is .Some(.Ok { .. })
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvSet",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\",\"value\":\"stale\",\"expectedVersion\":1}",
+            caller, 1017i64,
+        ) is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvDelete",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\",\"expectedVersion\":1}",
+            caller, 1018i64,
+        ) is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvClear",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":1}",
+            caller, 1019i64,
+        ) is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+
+        // Current v2 kvDelete + kvClear succeed
+        let kvd = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvDelete",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"key\":\"theme\",\"expectedVersion\":2}",
+            caller, 1020i64,
+        )
+        let .Some(.Ok { result_json: kvd_json, .. }) = kvd else { assert false; return }
+        assert kvd_json == "{\"kvBytes\":0}"
+
+        let kvc = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "kvClear",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":2}",
+            caller, 1021i64,
+        )
+        let .Some(.Ok { result_json: kvc_json, .. }) = kvc else { assert false; return }
+        assert kvc_json == "{\"kvBytes\":0}"
+
+        // 3. artifacts.runtime + artifacts.resource
+        let run_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "runtime",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2}",
+            caller, 1022i64,
+        )
+        let .Some(.Ok { result_json: run_json, .. }) = run_res else { assert false; return }
+        let run_val = std.json.Value.parse(run_json)?
+        assert !(run_val.get("script")?.as_str() ?? "").is_empty()
+        assert (run_val.get("capabilities")?.at(0)?.as_str() ?? "") == "db"
+
+        let res_chunk = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "resource",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"path\":\"index.html\",\"offset\":0}",
+            caller, 1023i64,
+        )
+        let .Some(.Ok { result_json: resc_json, .. }) = res_chunk else { assert false; return }
+        let resc_val = std.json.Value.parse(resc_json)?
+        assert (resc_val.get("done")?.as_bool() ?? false)
+        assert (resc_val.get("name")?.as_str() ?? "") == "index.html"
+
+        // 4. artifacts.data + artifacts.page (with PM 008 stale version & not_granted guards) + artifacts.storage
+        let d_set = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"request\":{\"action\":\"set\",\"path\":\"notes/first\",\"data\":{\"title\":\"Hello\",\"tags\":[\"a\",\"b\"],\"score\":10}}}",
+            caller, 1024i64,
+        )
+        let .Some(.Ok { result_json: dset_json, .. }) = d_set else { assert false; return }
+        assert (std.json.Value.parse(dset_json)?.get("revision")?.as_i64() ?? 0i64) == 1i64
+
+        // Merge update via artifacts.page on current v2 (granted "db")
+        let p_upd = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "page",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"call\":{\"capability\":\"db\",\"request\":{\"action\":\"update\",\"path\":\"notes/first\",\"data\":{\"score\":42}}}}",
+            caller, 1025i64,
+        )
+        let .Some(.Ok { result_json: pupd_json, .. }) = p_upd else { assert false; return }
+        assert (std.json.Value.parse(pupd_json)?.get("revision")?.as_i64() ?? 0i64) == 2i64
+
+        // Page calling ungranted "assets" -> not_granted; page on stale v1 -> version_conflict!
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "page",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"call\":{\"capability\":\"assets\",\"request\":{\"action\":\"list\"}}}",
+            caller, 1026i64,
+        ) is .Some(.Err { problem_code: .Some("not_granted"), .. })
+        assert domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "page",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"call\":{\"capability\":\"db\",\"request\":{\"action\":\"stats\"}}}",
+            caller, 1027i64,
+        ) is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+
+        // Query + storage
+        let d_qry = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "data",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"request\":{\"action\":\"query\",\"path\":\"notes\",\"where\":[{\"field\":\"score\",\"op\":\">=\",\"value\":40}]}}",
+            caller, 1028i64,
+        )
+        let .Some(.Ok { result_json: dqry_json, .. }) = d_qry else { assert false; return }
+        assert std.json.Value.parse(dqry_json)?.get("documents")?.len() == 1
+
+        let st_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "storage",
+            "{\"artifactId\":${std.json.encode<str>(aid)}}",
+            caller, 1029i64,
+        )
+        let .Some(.Ok { result_json: st_json, .. }) = st_res else { assert false; return }
+        let st_val = std.json.Value.parse(st_json)?
+        assert (st_val.get("documents")?.as_i64() ?? 0i64) == 1i64
+        assert (st_val.get("dbBytes")?.as_i64() ?? 0i64) > 0i64
+        assert (st_val.get("versionBytes")?.as_i64() ?? 0i64) > 0i64
+
+        // 5. artifacts.comments (valid anchor + rejected invalid anchor)
+        let c_bad = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "comments",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"add\":{\"anchor\":{\"selector\":\"<script>\",\"tag\":\"div\",\"excerpt\":\"x\",\"x\":0.5,\"y\":0.5},\"body\":\"bad\"}}",
+            caller, 1030i64,
+        )
+        assert c_bad is .Some(.Err { problem_code: .Some("bad_args"), .. })
+
+        let c_ok = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "comments",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"add\":{\"anchor\":{\"selector\":\"main h1\",\"tag\":\"h1\",\"excerpt\":\"v2\",\"x\":0.25,\"y\":0.5,\"width\":0.5,\"height\":0.1},\"body\":\"Looks clean!\"}}",
+            caller, 1031i64,
+        )
+        let .Some(.Ok { result_json: cok_json, .. }) = c_ok else { assert false; return }
+        let cok_list = std.json.Value.parse(cok_json)?.get("comments")?
+        assert cok_list.len() == 1
+        assert (cok_list.at(0)?.get("body")?.as_str() ?? "") == "Looks clean!"
+    }
+}

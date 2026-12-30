@@ -1,0 +1,1392 @@
+namespace yuki_server
+
+// ============================================================================
+// Part 3: Skills Machine Library Engine (Strictly Separate from MCP!)
+// ============================================================================
+
+pub struct LibSkillFrontmatter {
+    pub status: u8 // 0 = no block, 1 = ok, 2 = unreadable
+    pub name: Option<str>
+    pub description: Option<str>
+}
+
+pub enum LibSkillStanding {
+    Absent
+    Linked
+    Copied
+    ConflictLink
+    ConflictFile
+    ConflictFolder
+    Error { detail: str }
+}
+
+pub struct LibSkillNativeEntry {
+    pub where_key: str
+    pub runtime: Option<str>
+    pub is_agents_shared: bool
+    pub target_path: str
+    pub real_path: str
+}
+
+pub struct LibSkillNativeGroup {
+    pub real_path: str
+    pub first_path: str
+    pub in_shared: bool
+    pub native_runtimes: Vec<str>
+    pub places: Vec<str>
+}
+
+pub struct LibSkillAgentTarget {
+    pub target: str
+    pub runtime: str
+    pub on_this_machine: bool
+    pub exists: bool
+}
+
+pub struct LibSkillRuntimeRoot {
+    pub runtime: str
+    pub dir: str
+    pub reads_shared: bool
+}
+
+pub struct LibSkillProjectTarget {
+    pub project_id: str
+    pub on_this_machine: bool
+    pub work_dirs: Vec<str>
+}
+
+pub struct LibSkillPlacementPlan {
+    pub user_roots: Vec<LibSkillRuntimeRoot>
+    pub project_dirs: Vec<str>
+    pub skipped_shared_runtimes: Vec<str>
+    pub skipped_cross_machine_targets: Vec<str>
+}
+
+pub struct LibSkillPlaceResult {
+    pub standing: LibSkillStanding
+    pub backed_up_to: Option<str>
+}
+
+pub enum LibSkillPreviewResult {
+    Ok { content: str }
+    Rejected { reason: str }
+}
+
+// --- SKILL.md Frontmatter Parser & Unicode Identity ---
+
+priv fn lib_skill_is_fence_close(line: str) -> bool {
+    if line.len() < 3 {
+        return false
+    }
+    if line.byte(0) != 45 || line.byte(1) != 45 || line.byte(2) != 45 {
+        return false
+    }
+    for i in 3..line.len() {
+        let b = line.byte(i)
+        if b != 32 && b != 9 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lib_skill_parse_plain_val(raw: str) -> Option<str> {
+    let limit = raw.len()
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let b = raw.byte(i)
+        if (b == 32 || b == 9) && raw.byte(i + 1) == 35 {
+            limit = i
+            break
+        }
+        i += 1
+    }
+    let trimmed = lib_trim_str(raw[0..limit])
+    if trimmed.len() > 0 && trimmed.byte(trimmed.len() - 1) == 58 {
+        return .None
+    }
+    i = 0
+    while i + 1 < trimmed.len() {
+        if trimmed.byte(i) == 58 && trimmed.byte(i + 1) == 32 {
+            return .None
+        }
+        i += 1
+    }
+    .Some(trimmed)
+}
+
+priv fn lib_skill_parse_single_quoted(raw: str) -> Option<str> {
+    if raw.len() < 2 || raw.byte(0) != 39 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 1
+    let closed = false
+    while i < raw.len() {
+        if raw.byte(i) == 39 {
+            if i + 1 < raw.len() && raw.byte(i + 1) == 39 {
+                out.push_byte(39)
+                i += 2
+            } else {
+                closed = true
+                i += 1
+                break
+            }
+        } else {
+            out.push_byte(raw.byte(i))
+            i += 1
+        }
+    }
+    if !closed {
+        return .None
+    }
+    let rest = lib_trim_str(raw[i..raw.len()])
+    if rest.is_empty() || rest.byte(0) == 35 {
+        .Some(out.into_str_lossy())
+    } else {
+        .None
+    }
+}
+
+priv fn lib_skill_parse_double_quoted(raw: str) -> Option<str> {
+    if raw.len() < 2 || raw.byte(0) != 34 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 1
+    let closed = false
+    while i < raw.len() {
+        let ch = raw.byte(i)
+        if ch == 34 {
+            closed = true
+            i += 1
+            break
+        }
+        if ch != 92 {
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        if i + 1 >= raw.len() {
+            return .None
+        }
+        let nx = raw.byte(i + 1)
+        if nx == 110 { out.push_byte(10); i += 2 }
+        else if nx == 116 { out.push_byte(9); i += 2 }
+        else if nx == 114 { out.push_byte(13); i += 2 }
+        else if nx == 92 { out.push_byte(92); i += 2 }
+        else if nx == 34 { out.push_byte(34); i += 2 }
+        else if nx == 47 { out.push_byte(47); i += 2 }
+        else if nx == 32 { out.push_byte(32); i += 2 }
+        else { return .None }
+    }
+    if !closed {
+        return .None
+    }
+    let rest = lib_trim_str(raw[i..raw.len()])
+    if rest.is_empty() || rest.byte(0) == 35 {
+        .Some(out.into_str_lossy())
+    } else {
+        .None
+    }
+}
+
+priv fn lib_skill_valid_block_hdr(s: str) -> bool {
+    let i: u64 = 1
+    if i < s.len() {
+        let c = s.byte(i)
+        if c == 43 || c == 45 {
+            i += 1
+            if i < s.len() && s.byte(i) >= 49 && s.byte(i) <= 57 { i += 1 }
+        } else if c >= 49 && c <= 57 {
+            i += 1
+            if i < s.len() && (s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
+        }
+    }
+    while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+    i == s.len() || s.byte(i) == 35
+}
+
+/// Parses `SKILL.md` YAML-subset frontmatter (multiline, `|`/`>` blocks, quotes, nested skip).
+pub fn lib_skill_parse_frontmatter(src: str) -> LibSkillFrontmatter {
+    let body = if src.len() >= 3 && src.byte(0) == 0xEF && src.byte(1) == 0xBB && src.byte(2) == 0xBF {
+        src[3..src.len()].clone()
+    } else {
+        src.clone()
+    }
+    let lines = lib_split_lines(body)
+    if lines.len() == 0 || lib_trim_str(lines[0]) != "---" {
+        return LibSkillFrontmatter { status: 0, name: .None, description: .None }
+    }
+    let name_opt: Option<str> = .None
+    let desc_opt: Option<str> = .None
+    let at: u64 = 1
+    while at < lines.len() {
+        let line = lines[at]
+        if lib_skill_is_fence_close(line) {
+            return LibSkillFrontmatter {
+                status: 1,
+                name: match name_opt {
+                    .Some(n) => .Some(lib_trim_str(n)),
+                    .None => .None,
+                },
+                description: match desc_opt {
+                    .Some(d) => .Some(lib_trim_str(d)),
+                    .None => .None,
+                },
+            }
+        }
+        let trimmed = lib_trim_str(line)
+        if trimmed.is_empty() || trimmed.byte(0) == 35 {
+            at += 1
+            continue
+        }
+        if lib_is_ws_byte(line.byte(0)) || line.byte(0) == 35 {
+            return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+        }
+        let colon: u64 = 0
+        while colon < line.len() && line.byte(colon) != 58 {
+            colon += 1
+        }
+        if colon >= line.len() || colon == 0 {
+            return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+        }
+        let key = lib_trim_str(line[0..colon])
+        if key.is_empty() {
+            return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+        }
+        let rest_start = colon + 1
+        if rest_start < line.len() {
+            if line.byte(rest_start) != 32 {
+                return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+            }
+        }
+        let val_raw = lib_trim_str(line[rest_start..line.len()])
+        at += 1
+
+        let val_str = ""
+        if val_raw.is_empty() || val_raw.byte(0) == 35 {
+            // Skip nested block lines
+            while at < lines.len() {
+                let nl = lines[at]
+                if !lib_trim_str(nl).is_empty() && nl.byte(0) != 32 && nl.byte(0) != 9 {
+                    break
+                }
+                at += 1
+            }
+        } else {
+            let first = val_raw.byte(0)
+            if first == 124 || first == 62 {
+                if !lib_skill_valid_block_hdr(val_raw) {
+                    return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+                }
+                let blk: Vec<str> = []
+                while at < lines.len() {
+                    let nl = lines[at]
+                    if lib_trim_str(nl).is_empty() {
+                        blk.push("")
+                        at += 1
+                        continue
+                    }
+                    if nl.byte(0) != 32 && nl.byte(0) != 9 {
+                        break
+                    }
+                    if nl.byte(0) == 9 {
+                        return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+                    }
+                    blk.push(nl.clone())
+                    at += 1
+                }
+                let indent: u64 = 0
+                for bl in blk {
+                    if !bl.is_empty() {
+                        while indent < bl.len() && bl.byte(indent) == 32 {
+                            indent += 1
+                        }
+                        break
+                    }
+                }
+                let stripped_blk: Vec<str> = []
+                for bl in blk {
+                    if bl.is_empty() {
+                        stripped_blk.push("")
+                    } else {
+                        let lead: u64 = 0
+                        while lead < bl.len() && bl.byte(lead) == 32 {
+                            lead += 1
+                        }
+                        let cut = if indent < lead { indent } else { lead }
+                        stripped_blk.push(bl[cut..bl.len()].clone())
+                    }
+                }
+                let assembled = std.bytes.Bytes.with_capacity(64)
+                for bi in 0..stripped_blk.len() {
+                    let cur = stripped_blk[bi]
+                    if first == 124 {
+                        if bi > 0 { assembled.push_byte(10) }
+                        assembled.push_str(cur)
+                    } else {
+                        if bi == 0 {
+                            assembled.push_str(cur)
+                        } else if cur.is_empty() {
+                            assembled.push_byte(10)
+                        } else {
+                            let prev = stripped_blk[bi - 1]
+                            if !prev.is_empty() {
+                                let sep_nl = cur.byte(0) == 32 || prev.byte(0) == 32
+                                assembled.push_byte(if sep_nl { 10 } else { 32 })
+                            }
+                            assembled.push_str(cur)
+                        }
+                    }
+                }
+                val_str = assembled.into_str_lossy()
+            } else if first == 39 {
+                match lib_skill_parse_single_quoted(val_raw) {
+                    .Some(v) => val_str = v,
+                    .None => return LibSkillFrontmatter { status: 2, name: .None, description: .None },
+                }
+            } else if first == 34 {
+                match lib_skill_parse_double_quoted(val_raw) {
+                    .Some(v) => val_str = v,
+                    .None => return LibSkillFrontmatter { status: 2, name: .None, description: .None },
+                }
+            } else if first == 123 || first == 91 || first == 42 || first == 38 || first == 33
+                || first == 37 || first == 64 || first == 96
+            {
+                return LibSkillFrontmatter { status: 2, name: .None, description: .None }
+            } else {
+                match lib_skill_parse_plain_val(val_raw) {
+                    .Some(v) => {
+                        let acc = std.bytes.Bytes.with_capacity(v.len() + 32)
+                        acc.push_str(v)
+                        while at < lines.len() {
+                            let nl = lines[at]
+                            if lib_trim_str(nl).is_empty() || (nl.byte(0) != 32 && nl.byte(0) != 9) {
+                                break
+                            }
+                            match lib_skill_parse_plain_val(lib_trim_str(nl)) {
+                                .Some(cont) => {
+                                    acc.push_byte(32)
+                                    acc.push_str(cont)
+                                },
+                                .None => return LibSkillFrontmatter { status: 2, name: .None, description: .None },
+                            }
+                            at += 1
+                        }
+                        val_str = acc.into_str_lossy()
+                    },
+                    .None => return LibSkillFrontmatter { status: 2, name: .None, description: .None },
+                }
+            }
+        }
+        if key == "name" {
+            name_opt = .Some(val_str)
+        } else if key == "description" {
+            desc_opt = .Some(val_str)
+        }
+    }
+    LibSkillFrontmatter { status: 2, name: .None, description: .None }
+}
+
+priv fn lib_skill_is_non_ascii_ln(cp: u32) -> bool {
+    if cp < 128 { return false }
+    if cp == 0xAA || cp == 0xB2 || cp == 0xB3 || cp == 0xB5 || cp == 0xB9 || cp == 0xBA
+        || (cp >= 0xBC && cp <= 0xBE)
+        || (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFF)
+    {
+        return true
+    }
+    if (cp >= 0x0100 && cp <= 0x02AF) || (cp >= 0x0370 && cp <= 0x052F)
+        || (cp >= 0x0531 && cp <= 0x0587) || (cp >= 0x05D0 && cp <= 0x06FF)
+        || (cp >= 0x0900 && cp <= 0x109F) || (cp >= 0x10A0 && cp <= 0x13FF)
+        || (cp >= 0x1E00 && cp <= 0x1FFF)
+    {
+        return true
+    }
+    if (cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30A1 && cp <= 0x30FA)
+        || (cp >= 0x3130 && cp <= 0x318F) || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF)
+        || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF10 && cp <= 0xFF19)
+        || (cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A)
+        || (cp >= 0x20000 && cp <= 0x2FA1F)
+    {
+        return true
+    }
+    false
+}
+
+/// Replaces every Unicode code point outside `[A-Za-z0-9_-]` with one `-`.
+pub fn lib_skill_folder_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    while at < raw.len() {
+        let dec = std.text.decode_char(raw, at)
+        let cp = dec.c
+        let is_ident = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+            || (cp >= 48 && cp <= 57) || cp == 95 || cp == 45
+        if is_ident {
+            out.push_byte(cp.to_u8())
+        } else {
+            out.push_byte(45)
+        }
+        at += dec.len
+    }
+    out.into_str_lossy()
+}
+
+/// Resolves canonical skill folder identity with Unicode fallback & invalid name rejection.
+pub fn lib_skill_resolve_identity(
+    fm: LibSkillFrontmatter,
+    fallback_folder: str,
+) -> str fails { ServerError } {
+    let use_asked = false
+    let asked_trimmed = ""
+    if fm.status != 2 {
+        if fm.name is .Some(n) {
+            asked_trimmed = lib_trim_str(n)
+            if !asked_trimmed.is_empty() {
+                let loses_ln = false
+                let keeps_something = false
+                let at: u64 = 0
+                while at < asked_trimmed.len() {
+                    let dec = std.text.decode_char(asked_trimmed, at)
+                    let cp = dec.c
+                    if lib_skill_is_non_ascii_ln(cp) {
+                        loses_ln = true
+                    }
+                    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+                        || (cp >= 48 && cp <= 57) || cp == 95
+                    {
+                        keeps_something = true
+                    }
+                    at += dec.len
+                }
+                if !loses_ln && keeps_something {
+                    use_asked = true
+                }
+            }
+        }
+    }
+    let resolved = if use_asked {
+        lib_skill_folder_name(asked_trimmed)
+    } else {
+        lib_skill_folder_name(fallback_folder)
+    }
+    if resolved.is_empty() || resolved == "." || resolved == ".." {
+        fail ServerError.InvalidArg { detail: "invalid_skill_name" }
+    }
+    resolved
+}
+
+// --- Realpath Dedup & Multi-Agent / Shared-Dir / Cross-Machine Planning ---
+
+/// Deduplicates native skill entries by canonical `real_path` (keeping same-named skills
+/// with distinct realpaths separate) and recognizes `~/.agents/skills` shared coverage.
+pub fn lib_skill_dedup_native(entries: Vec<LibSkillNativeEntry>) -> Vec<LibSkillNativeGroup> {
+    let groups: Vec<LibSkillNativeGroup> = []
+    for e in entries {
+        let g_idx: i64 = -1
+        for i in 0..groups.len() {
+            if groups[i].real_path == e.real_path {
+                g_idx = i.to_i64()
+                break
+            }
+        }
+        if g_idx < 0 {
+            let rts: Vec<str> = []
+            if !e.is_agents_shared {
+                if e.runtime is .Some(rt) {
+                    rts.push(rt.clone())
+                }
+            }
+            groups.push(LibSkillNativeGroup {
+                real_path: e.real_path.clone(),
+                first_path: e.target_path.clone(),
+                in_shared: e.is_agents_shared,
+                native_runtimes: rts,
+                places: [e.where_key.clone()],
+            })
+        } else {
+            let gi = g_idx.to_u64()
+            if e.is_agents_shared {
+                groups[gi].in_shared = true
+            }
+            if !host_vec_contains_str(groups[gi].places, e.where_key) {
+                groups[gi].places.push(e.where_key.clone())
+            }
+            if !e.is_agents_shared {
+                if e.runtime is .Some(rt) && !host_vec_contains_str(groups[gi].native_runtimes, rt) {
+                    groups[gi].native_runtimes.push(rt.clone())
+                }
+            }
+        }
+    }
+    groups
+}
+
+priv fn lib_path_within(path: str, root: str) -> bool {
+    if path == root {
+        return true
+    }
+    if !path.starts_with(root) || root.is_empty() {
+        return false
+    }
+    root.byte(root.len() - 1) == 47 || path.byte(root.len()) == 47
+}
+
+priv fn lib_skill_id_safe(skill_id: str) -> bool {
+    if skill_id.is_empty() || skill_id == "." || skill_id == ".." {
+        return false
+    }
+    for i in 0..skill_id.len() {
+        let b = skill_id.byte(i)
+        if b == 47 || b == 92 || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Scans disk skill directories across roots and shared dir using `std.sys.Fs.resolve`
+/// to deduplicate symlinks by canonical realpath.
+pub fn lib_skill_scan_native(
+    roots: Vec<LibSkillRuntimeRoot>,
+    shared_dir: Option<str>,
+) -> Vec<LibSkillNativeGroup> needs { std.sys.Fs } {
+    let entries: Vec<LibSkillNativeEntry> = []
+    if shared_dir is .Some(sdir) {
+        match try std.sys.Fs.list(sdir) {
+            .Ok(dir_entries) => {
+                for de in dir_entries {
+                    let target = std.path.join(sdir, de.name)
+                    match try std.sys.Fs.resolve(target) {
+                        .Ok(rp) => {
+                            entries.push(LibSkillNativeEntry {
+                                where_key: "shared:$target",
+                                runtime: .None,
+                                is_agents_shared: true,
+                                target_path: target,
+                                real_path: rp,
+                            })
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    for root in roots {
+        match try std.sys.Fs.list(root.dir) {
+            .Ok(dir_entries) => {
+                for de in dir_entries {
+                    let target = std.path.join(root.dir, de.name)
+                    match try std.sys.Fs.resolve(target) {
+                        .Ok(rp) => {
+                            let is_shared = match shared_dir {
+                                .Some(sd) => match try std.sys.Fs.resolve(sd) {
+                                    .Ok(rsd) => lib_path_within(rp, rsd),
+                                    .Err(_) => false,
+                                },
+                                .None => false,
+                            }
+                            entries.push(LibSkillNativeEntry {
+                                where_key: "user:${root.runtime}:$target",
+                                runtime: .Some(root.runtime.clone()),
+                                is_agents_shared: is_shared,
+                                target_path: target,
+                                real_path: rp,
+                            })
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    lib_skill_dedup_native(entries)
+}
+
+/// Plans user and project placements for a catalog skill on the current machine:
+/// - Multiple agents sharing one runtime collapse to a SINGLE placement.
+/// - Runtimes that read shared dir skip placement when `in_shared` is true.
+/// - Cross-machine agents/projects produce ZERO disk placements on this machine.
+pub fn lib_skill_plan_placements(
+    agents: Vec<LibSkillAgentTarget>,
+    roots: Vec<LibSkillRuntimeRoot>,
+    in_shared: bool,
+    projects: Vec<LibSkillProjectTarget>,
+) -> LibSkillPlacementPlan {
+    let user_roots: Vec<LibSkillRuntimeRoot> = []
+    let skipped_shared: Vec<str> = []
+    let skipped_cross: Vec<str> = []
+
+    for a in agents {
+        if a.exists && !a.on_this_machine && !host_vec_contains_str(skipped_cross, a.target) {
+            skipped_cross.push(a.target.clone())
+        }
+    }
+
+    for r in roots {
+        let wanted_here = for a in agents {
+            if a.exists && a.on_this_machine && a.runtime == r.runtime {
+                break true
+            }
+        } else {
+            false
+        }
+        if !wanted_here {
+            continue
+        }
+        if in_shared && r.reads_shared {
+            if !host_vec_contains_str(skipped_shared, r.runtime) {
+                skipped_shared.push(r.runtime.clone())
+            }
+            continue
+        }
+        let dup = for ur in user_roots {
+            if ur.runtime == r.runtime {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            user_roots.push(LibSkillRuntimeRoot {
+                runtime: r.runtime.clone(),
+                dir: r.dir.clone(),
+                reads_shared: r.reads_shared,
+            })
+        }
+    }
+
+    let project_dirs: Vec<str> = []
+    for p in projects {
+        if !p.on_this_machine {
+            skipped_cross.push("project:${p.project_id}")
+            continue
+        }
+        for d in p.work_dirs {
+            if !host_vec_contains_str(project_dirs, d) {
+                project_dirs.push(d.clone())
+            }
+        }
+    }
+
+    LibSkillPlacementPlan {
+        user_roots,
+        project_dirs,
+        skipped_shared_runtimes: skipped_shared,
+        skipped_cross_machine_targets: skipped_cross,
+    }
+}
+
+// --- Project `.git/info/exclude` (NEVER touches `.gitignore`) ---
+
+/// Escapes git exclude pattern metacharacters and trailing whitespace.
+pub fn lib_skill_escape_exclude_pattern(path: str) -> str {
+    let n = path.len()
+    let trail = n
+    while trail > 0 && lib_is_ws_byte(path.byte(trail - 1)) {
+        trail -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    let i: u64 = 0
+    while i < trail {
+        let c = path.byte(i)
+        let esc = (i == 0 && (c == 35 || c == 33))
+            || c == 92 || c == 42 || c == 63 || c == 91 || c == 93
+        if esc {
+            out.push_byte(92)
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    while i < n {
+        out.push_byte(92)
+        out.push_byte(path.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Updates only the `# yuki:skills:begin` .. `# yuki:skills:end` managed block,
+/// preserving all user lines and cleanly restoring when `entries` is empty.
+pub fn lib_skill_update_exclude_text(existing: str, entries: Vec<str>) -> str {
+    let crlf = lib_has_crlf(existing)
+    let eol = if crlf { "\r\n" } else { "\n" }
+    let lines: Vec<str> = if existing.is_empty() { [] } else { lib_split_lines(existing) }
+
+    let begin_idx: i64 = -1
+    let end_idx: i64 = -1
+    for i in 0..lines.len() {
+        if begin_idx < 0 {
+            if lines[i] == "# yuki:skills:begin" {
+                begin_idx = i.to_i64()
+            }
+        } else if lines[i] == "# yuki:skills:end" {
+            end_idx = i.to_i64()
+            break
+        }
+    }
+
+    let block: Vec<str> = []
+    if entries.len() > 0 {
+        block.push("# yuki:skills:begin")
+        for e in entries {
+            block.push(lib_skill_escape_exclude_pattern(e))
+        }
+        block.push("# yuki:skills:end")
+    }
+
+    let result: Vec<str> = []
+    if begin_idx >= 0 && end_idx >= 0 {
+        let bi = begin_idx.to_u64()
+        let ei = end_idx.to_u64()
+        let from = if entries.len() == 0 && bi > 0 && lines[bi - 1].is_empty() {
+            bi - 1
+        } else {
+            bi
+        }
+        for i in 0..from {
+            result.push(lines[i].clone())
+        }
+        for b in block {
+            result.push(b.clone())
+        }
+        let k = ei + 1
+        while k < lines.len() {
+            result.push(lines[k].clone())
+            k += 1
+        }
+    } else if entries.len() > 0 {
+        for l in lines {
+            result.push(l.clone())
+        }
+        if result.len() > 0 && !result[result.len() - 1].is_empty() {
+            result.push("")
+        }
+        for b in block {
+            result.push(b.clone())
+        }
+    } else {
+        for l in lines {
+            result.push(l.clone())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(existing.len() + 128)
+    for i in 0..result.len() {
+        if i > 0 {
+            out.push_str(eol)
+        }
+        out.push_str(result[i])
+    }
+    let ended = existing.is_empty() || existing.byte(existing.len() - 1) == 10
+    if entries.len() > 0 && ended && (out.len() == 0 || out.byte(out.len() - 1) != 10) {
+        out.push_str(eol)
+    }
+    out.into_str_lossy()
+}
+
+/// Syncs `.git/info/exclude` inside `repo_dir` without ever creating or modifying `.gitignore`.
+pub fn lib_skill_sync_project_exclude(
+    repo_dir: str,
+    entries: Vec<str>,
+) needs { std.sys.Fs } fails { ServerError } {
+    let info_dir = std.path.join(std.path.join(repo_dir, ".git"), "info")
+    let exclude_path = std.path.join(info_dir, "exclude")
+    let existing = match lib_read_optional_text(exclude_path, "lib_skill.read_exclude")? {
+        .Some(t) => t,
+        .None => "",
+    }
+    let updated = lib_skill_update_exclude_text(existing, entries)
+    try {
+        std.sys.Fs.make_dir_all(info_dir)?
+        std.sys.Fs.write(exclude_path, std.bytes.of_str(updated))?
+    } catch {
+        err => fail io_err("lib_skill.write_exclude", err),
+    }
+}
+
+// --- Intermediate Symlink Guard (Postmortem 086) ---
+
+/// Reads a preview file relative to `skill_root`, checking EVERY path component with `lstat`:
+/// every intermediate component MUST be a real `.Dir` (never `.Symlink`) and the leaf MUST be
+/// a real `.File` within `max_bytes` and containing no NUL bytes (Postmortem 086).
+pub fn lib_skill_preview_file(
+    skill_root: str,
+    rel_path: str,
+    max_bytes: u64,
+) -> LibSkillPreviewResult needs { std.sys.Fs } {
+    if rel_path.is_empty() || rel_path.byte(0) == 47 {
+        return .Rejected { reason: "bad_path" }
+    }
+    let segs: Vec<str> = []
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= rel_path.len() {
+        if i == rel_path.len() || rel_path.byte(i) == 47 {
+            let seg_len = i - seg_start
+            if seg_len == 0 {
+                return .Rejected { reason: "bad_path" }
+            }
+            let seg = rel_path[seg_start..i].clone()
+            if seg == "." || seg == ".." {
+                return .Rejected { reason: "bad_path" }
+            }
+            segs.push(seg)
+            seg_start = i + 1
+        } else {
+            let b = rel_path.byte(i)
+            if b == 92 || b == 0 {
+                return .Rejected { reason: "bad_path" }
+            }
+        }
+        i += 1
+    }
+
+    // Reject symlinked skill_root itself (PM 086 / symlink escape hardening).
+    match try std.sys.Fs.lstat(skill_root) {
+        .Ok(rst) => {
+            if rst.kind is .Symlink {
+                return .Rejected { reason: "symlink_blocked" }
+            }
+            if !(rst.kind is .Dir) {
+                return .Rejected { reason: "not_a_dir" }
+            }
+        },
+        .Err(_) => return .Rejected { reason: "not_a_dir" },
+    }
+
+    let cur = skill_root.clone()
+    for si in 0..segs.len() {
+        cur = std.path.join(cur, segs[si])
+        let is_leaf = si + 1 == segs.len()
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.lstat(cur)?)
+        } catch {
+            err => .Err(err),
+        }
+        match st_res {
+            .Err(_) => return .Rejected { reason: "not_a_file" },
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    return .Rejected { reason: "symlink_blocked" }
+                }
+                if !is_leaf {
+                    if !(st.kind is .Dir) {
+                        return .Rejected { reason: "not_a_dir" }
+                    }
+                } else {
+                    if !(st.kind is .File) {
+                        return .Rejected { reason: "not_a_file" }
+                    }
+                    if st.len > max_bytes {
+                        return .Rejected { reason: "too_large" }
+                    }
+                }
+            },
+        }
+    }
+
+    // Verify canonical resolved path stays strictly within resolved skill_root (TOCTOU containment).
+    let root_real = match try std.sys.Fs.resolve(skill_root) {
+        .Ok(r) => r,
+        .Err(_) => return .Rejected { reason: "not_a_dir" },
+    }
+    let leaf_real = match try std.sys.Fs.resolve(cur) {
+        .Ok(r) => r,
+        .Err(_) => return .Rejected { reason: "not_a_file" },
+    }
+    if !lib_path_within(leaf_real, root_real) {
+        return .Rejected { reason: "symlink_blocked" }
+    }
+
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(cur)?)
+    } catch {
+        err => .Err(err),
+    }
+    // Re-check lstat after read to catch concurrent symlink swap races!
+    match try std.sys.Fs.lstat(cur) {
+        .Ok(post_st) => {
+            if post_st.kind is .Symlink {
+                return .Rejected { reason: "symlink_blocked" }
+            }
+            if !(post_st.kind is .File) {
+                return .Rejected { reason: "not_a_file" }
+            }
+        },
+        .Err(_) => return .Rejected { reason: "not_a_file" },
+    }
+    match raw_res {
+        .Err(_) => .Rejected { reason: "read_failed" },
+        .Ok(bytes) => {
+            for k in 0..bytes.len() {
+                if bytes[k] == 0 {
+                    return .Rejected { reason: "not_text" }
+                }
+            }
+            let text_res: Result<str, ()> = try {
+                .Ok(std.bytes.to_str(bytes)?)
+            } catch {
+                std.Malformed { .. } => .Err(()),
+            }
+            match text_res {
+                .Ok(content) => .Ok { content },
+                .Err(_) => .Rejected { reason: "not_utf8" },
+            }
+        },
+    }
+}
+
+// --- Copy-Marker, Staged Fallback & Ownership-Verified Retract (Postmortem 103) ---
+
+/// Request to upsert a skill row in `lib_skills`.
+pub struct LibSkillUpsertReq {
+    pub machine_id: str
+    pub skill_id: str
+    pub folder_name: str
+    pub description: str
+    pub source_kind: str
+    pub source_path: str
+    pub now_ms: i64
+}
+
+/// Registers a skill row in `lib_skills` for `req.machine_id`.
+pub fn lib_skill_upsert(db: SqliteDb, req: LibSkillUpsertReq) needs { SqliteFfi } fails { ServerError } {
+    if !lib_skill_id_safe(req.skill_id) {
+        fail ServerError.InvalidArg { detail: "invalid_skill_id: ${req.skill_id}" }
+    }
+    if !lib_skill_id_safe(req.folder_name) {
+        fail ServerError.InvalidArg { detail: "invalid_folder_name: ${req.folder_name}" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO lib_skills (machine_id, skill_id, folder_name, description, source_kind, source_path, edited, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+         ON CONFLICT(machine_id, skill_id) DO UPDATE SET
+           folder_name = excluded.folder_name,
+           description = excluded.description,
+           source_kind = excluded.source_kind,
+           source_path = excluded.source_path,
+           updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, req.machine_id)?
+    stmt.bind_text(2, req.skill_id)?
+    stmt.bind_text(3, req.folder_name)?
+    stmt.bind_text(4, req.description)?
+    stmt.bind_text(5, req.source_kind)?
+    stmt.bind_text(6, req.source_path)?
+    stmt.bind_i64(7, req.now_ms)?
+    let _ = stmt.step()?
+}
+
+pub fn lib_skill_count_for_machine(
+    db: SqliteDb,
+    machine_id: str,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT COUNT(*) FROM lib_skills WHERE machine_id = ?1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    if stmt.step()? is .Row { stmt.column_i64(0) } else { 0 }
+}
+
+priv fn lib_skill_copy_dir_recursive(
+    src_dir: str,
+    dst_dir: str,
+) needs { std.sys.Fs } fails { ServerError } {
+    try {
+        std.sys.Fs.make_dir_all(dst_dir)?
+    } catch {
+        err => fail io_err("lib_skill.mkdir_dst", err),
+    }
+    let dir_entries = try {
+        std.sys.Fs.list(src_dir)?
+    } catch {
+        err => fail io_err("lib_skill.list_src", err),
+    }
+    for de in dir_entries {
+        let from = std.path.join(src_dir, de.name)
+        let to = std.path.join(dst_dir, de.name)
+        let st = try {
+            std.sys.Fs.lstat(from)?
+        } catch {
+            err => fail io_err("lib_skill.lstat_src", err),
+        }
+        if st.kind is .Dir {
+            lib_skill_copy_dir_recursive(from, to)?
+        } else if st.kind is .File {
+            let data = try {
+                std.sys.Fs.read(from)?
+            } catch {
+                err => fail io_err("lib_skill.read_src", err),
+            }
+            try {
+                std.sys.Fs.write(to, data)?
+            } catch {
+                err => fail io_err("lib_skill.write_dst", err),
+            }
+        }
+    }
+}
+
+/// Inspects what stands at `target_path`: absent, our symlink to `library_dir`,
+/// our copy bearing `.yuki-skill.json` with matching `skill_id`, or a user conflict.
+pub fn lib_skill_standing_at(
+    skill_id: str,
+    library_dir: str,
+    target_path: str,
+) -> LibSkillStanding needs { std.sys.Fs } {
+    // Check before recognizing an existing placement, including rewrite and retract.
+    let .Ok(parent) = try std.path.parent(target_path) else { return .Error { detail: "parent_not_a_dir" } }
+    if !parent.is_empty() {
+        match try std.sys.Fs.lstat(parent) {
+            .Ok(st) if st.kind is .Symlink => return .Error { detail: "symlink_blocked" },
+            .Ok(st) if !(st.kind is .Dir) => return .Error { detail: "parent_not_a_dir" },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Absent,
+            .Err(err) => return .Error { detail: err.kind.message() },
+            _ => (),
+        }
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(target_path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Absent,
+        err => .Err(err),
+    }
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(err) => return .Error { detail: err.kind.message() },
+    }
+    if st.kind is .Symlink {
+        let link_target = match try std.sys.Fs.read_link(target_path) {
+            .Ok(t) => t,
+            .Err(err) => return .Error { detail: err.kind.message() },
+        }
+        let parent = match try std.path.parent(target_path) {
+            .Ok(p) => p,
+            .Err(_) => "",
+        }
+        let joined = if !link_target.is_empty() && link_target.byte(0) == 47 {
+            link_target
+        } else {
+            std.path.join(parent, link_target)
+        }
+        let left = match try std.sys.Fs.resolve(joined) {
+            .Ok(r) => r,
+            .Err(_) => std.path.normalize(joined),
+        }
+        let right = match try std.sys.Fs.resolve(library_dir) {
+            .Ok(r) => r,
+            .Err(_) => std.path.normalize(library_dir),
+        }
+        return if left == right { .Linked } else { .ConflictLink }
+    }
+    if !(st.kind is .Dir) {
+        return .ConflictFile
+    }
+    let marker_path = std.path.join(target_path, LIB_SKILL_MARKER)
+    let marker_st: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(marker_path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .ConflictFolder,
+        err => .Err(err),
+    }
+    match marker_st {
+        .Err(err) => return .Error { detail: err.kind.message() },
+        .Ok(mst) => {
+            // Never follow a symlinked `.yuki-skill.json` marker inside a user directory!
+            if !(mst.kind is .File) {
+                return .ConflictFolder
+            }
+        },
+    }
+    let marker_text = try {
+        std.sys.Fs.read_text(marker_path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .ConflictFolder,
+        std.sys.IoError { kind, .. } => return .Error { detail: kind.message() },
+        std.Malformed { .. } => return .ConflictFolder,
+    }
+    let marker_id = try {
+        std.json.Value.parse(marker_text)?.get("id")?.as_str()
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.NotFound => .None,
+    }
+    match marker_id {
+        .Some(id) => if id == skill_id { .Copied } else { .ConflictFolder },
+        .None => .ConflictFolder,
+    }
+}
+
+/// Placement strategy for `lib_skill_place`.
+@derive(Copy, Eq)
+pub enum LibSkillPlaceStrategy {
+    SymlinkFirst
+    CopyFallback
+}
+
+/// Request to place a skill at `target_path` for `machine_id` (Postmortem 103).
+pub struct LibSkillPlaceReq {
+    pub machine_id: str
+    pub skill_id: str
+    pub placement_key: str
+    pub scope: str
+    pub runtime: Option<str>
+    pub library_dir: str
+    pub target_path: str
+    pub backup_dir: Option<str>
+    pub strategy: LibSkillPlaceStrategy
+    pub rewrite: bool
+    pub now_ms: i64
+}
+
+/// Request to retract a skill placement with ownership verification (Postmortem 103).
+pub struct LibSkillRetractReq {
+    pub machine_id: str
+    pub skill_id: str
+    pub placement_key: str
+    pub library_dir: str
+    pub target_path: str
+    pub backup_dir: str
+    pub now_ms: i64
+}
+
+priv fn lib_skill_record_placement(
+    db: SqliteDb,
+    req: LibSkillPlaceReq,
+    mode: str,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "INSERT INTO lib_skill_placements (machine_id, skill_id, placement_key, scope, runtime, target_dir, mode, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(machine_id, skill_id, placement_key) DO UPDATE SET
+           target_dir = excluded.target_dir,
+           mode = excluded.mode,
+           updated_at = excluded.updated_at;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, req.machine_id)?
+    stmt.bind_text(2, req.skill_id)?
+    stmt.bind_text(3, req.placement_key)?
+    stmt.bind_text(4, req.scope)?
+    stmt.bind_opt_text(5, req.runtime)?
+    stmt.bind_text(6, req.target_path)?
+    stmt.bind_text(7, mode)?
+    stmt.bind_i64(8, req.now_ms)?
+    let _ = stmt.step()?
+}
+
+priv fn lib_skill_forget_placement(
+    db: SqliteDb,
+    machine_id: str,
+    skill_id: str,
+    placement_key: str,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "DELETE FROM lib_skill_placements WHERE machine_id = ?1 AND skill_id = ?2 AND placement_key = ?3;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, machine_id)?
+    stmt.bind_text(2, skill_id)?
+    stmt.bind_text(3, placement_key)?
+    let _ = stmt.step()?
+}
+
+/// Places a skill at `req.target_path` for `req.machine_id`, enforcing Postmortem 103:
+/// - Verifies source `library_dir` exists first.
+/// - Never overwrites user files, directories, or foreign links.
+/// - Replacing an existing own copy requires `backup_dir` and backs it up first.
+/// - Copy fallback stages inside an isolated sibling temp dir with `.yuki-skill.json`,
+///   rechecks standing right before publish, and cleans ONLY the temp dir on conflict.
+pub fn lib_skill_place(
+    db: SqliteDb,
+    req: LibSkillPlaceReq,
+) -> LibSkillPlaceResult needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    if !lib_skill_id_safe(req.skill_id) {
+        fail ServerError.InvalidArg { detail: "invalid_skill_id: ${req.skill_id}" }
+    }
+    let lib_ok = match try std.sys.Fs.lstat(req.library_dir) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+    if !lib_ok {
+        return LibSkillPlaceResult {
+            standing: .Error { detail: "library_source_missing" },
+            backed_up_to: .None,
+        }
+    }
+
+    let initial = lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path)
+    let backed_up: Option<str> = .None
+
+    match initial {
+        .Copied => {
+            if !req.rewrite {
+                lib_skill_record_placement(db, req, "copied")?
+                return LibSkillPlaceResult { standing: .Copied, backed_up_to: .None }
+            }
+            let bdir = match req.backup_dir {
+                .Some(b) => if !b.is_empty() { b } else {
+                    return LibSkillPlaceResult {
+                        standing: .Error { detail: "backup_required" },
+                        backed_up_to: .None,
+                    }
+                },
+                .None => return LibSkillPlaceResult {
+                    standing: .Error { detail: "backup_required" },
+                    backed_up_to: .None,
+                },
+            }
+            let bdest = std.path.join(bdir, "${req.skill_id}-backup-${req.now_ms}")
+            let backup_res: Option<ServerError> = try {
+                std.sys.Fs.make_dir_all(bdir)?
+                std.sys.Fs.rename(req.target_path, bdest)?
+                .None
+            } catch {
+                err => .Some(io_err("lib_skill.backup", err)),
+            }
+            if backup_res is .Some(err) {
+                return LibSkillPlaceResult {
+                    standing: .Error { detail: err.format() },
+                    backed_up_to: .None,
+                }
+            }
+            backed_up = .Some(bdest)
+        },
+        .Absent => (),
+        .Linked => {
+            lib_skill_record_placement(db, req, "linked")?
+            return LibSkillPlaceResult { standing: .Linked, backed_up_to: .None }
+        },
+        other => return LibSkillPlaceResult { standing: other, backed_up_to: .None },
+    }
+
+    let parent = match try std.path.parent(req.target_path) {
+        .Ok(p) => p,
+        .Err(_) => fail ServerError.InvalidArg { detail: "target_path lacks parent: ${req.target_path}" },
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        err => fail io_err("lib_skill.mkdir_parent", err),
+    }
+
+    if req.strategy == .SymlinkFirst {
+        let link_res = try {
+            std.sys.Fs.symlink(req.library_dir, req.target_path)?
+            0u8
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => 1u8,
+            std.sys.IoError { .. } => 2u8,
+        }
+        if link_res == 0 {
+            lib_skill_record_placement(db, req, "linked")?
+            return LibSkillPlaceResult { standing: .Linked, backed_up_to: backed_up }
+        }
+        if link_res == 1 {
+            // Concurrent competitor created target_path: recheck standing, NEVER overwrite!
+            return LibSkillPlaceResult {
+                standing: lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path),
+                backed_up_to: backed_up,
+            }
+        }
+    }
+
+    // Staged copy fallback (Postmortem 103): copy + write marker in isolated temp dir,
+    // re-check standing right before publish, clean ONLY staging dir on conflict.
+    let stage = try {
+        std.r#test.TempDir.new_in(parent, ".yuki-stage")?
+    } catch {
+        err => fail io_err("lib_skill.create_stage", err),
+    }
+    defer stage.close_quiet()
+    let stage_dir = std.path.join(stage.path(), "copy")
+    let stage_err: Option<ServerError> = try {
+        lib_skill_copy_dir_recursive(req.library_dir, stage_dir)?
+        let marker_json = "{\"id\":${std.json.encode<str>(req.skill_id)}}\n"
+        try {
+            std.sys.Fs.write(std.path.join(stage_dir, LIB_SKILL_MARKER), std.bytes.of_str(marker_json))?
+        } catch {
+            ioe => fail io_err("lib_skill.write_marker", ioe),
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if stage_err is .Some(err) {
+        return LibSkillPlaceResult {
+            standing: .Error { detail: err.format() },
+            backed_up_to: backed_up,
+        }
+    }
+
+    let pre_publish = lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path)
+    if !(pre_publish is .Absent) {
+        return LibSkillPlaceResult { standing: pre_publish, backed_up_to: backed_up }
+    }
+
+    let pub_err: Option<ServerError> = try {
+        std.sys.Fs.rename(stage_dir, req.target_path)?
+        .None
+    } catch {
+        err => .Some(io_err("lib_skill.publish_stage", err)),
+    }
+    if pub_err is .Some(err) {
+        let current = lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path)
+        return LibSkillPlaceResult {
+            standing: if current is .Absent { .Error { detail: err.format() } } else { current },
+            backed_up_to: backed_up,
+        }
+    }
+    lib_skill_record_placement(db, req, "copied")?
+    LibSkillPlaceResult { standing: .Copied, backed_up_to: backed_up }
+}
+
+/// Ownership-verified skill retract (Postmortem 103):
+/// - Unlinks ONLY our own symlink pointing to `library_dir`.
+/// - Moves ONLY our own marked copy (`.yuki-skill.json` matching `skill_id`) to `backup_dir`.
+/// - NEVER touches user files, user directories, or swapped symlinks!
+pub fn lib_skill_retract(
+    db: SqliteDb,
+    req: LibSkillRetractReq,
+) -> LibSkillPlaceResult needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    if !lib_skill_id_safe(req.skill_id) {
+        fail ServerError.InvalidArg { detail: "invalid_skill_id: ${req.skill_id}" }
+    }
+    let standing = lib_skill_standing_at(req.skill_id, req.library_dir, req.target_path)
+    match standing {
+        .Linked => {
+            try {
+                std.sys.Fs.remove(req.target_path)?
+            } catch {
+                err => fail io_err("lib_skill.unlink", err),
+            }
+            lib_skill_forget_placement(db, req.machine_id, req.skill_id, req.placement_key)?
+            LibSkillPlaceResult { standing: .Absent, backed_up_to: .None }
+        },
+        .Copied => {
+            let bdest = std.path.join(req.backup_dir, "${req.skill_id}-retract-${req.now_ms}")
+            try {
+                std.sys.Fs.make_dir_all(req.backup_dir)?
+                std.sys.Fs.rename(req.target_path, bdest)?
+            } catch {
+                err => fail io_err("lib_skill.backup_retract", err),
+            }
+            lib_skill_forget_placement(db, req.machine_id, req.skill_id, req.placement_key)?
+            LibSkillPlaceResult { standing: .Absent, backed_up_to: .Some(bdest) }
+        },
+        .Error { detail } => LibSkillPlaceResult { standing: .Error { detail }, backed_up_to: .None },
+        other => {
+            // Absent, ConflictLink (swapped symlink!), ConflictFile, ConflictFolder -> NEVER touch disk!
+            lib_skill_forget_placement(db, req.machine_id, req.skill_id, req.placement_key)?
+            LibSkillPlaceResult { standing: other, backed_up_to: .None }
+        },
+    }
+}
+

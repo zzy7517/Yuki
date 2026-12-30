@@ -1,0 +1,1693 @@
+namespace yuki_server
+
+// ============================================================================
+// `artifacts.createFromTemplate` (All 8 `ARTIFACT_TEMPLATES`, Safe Single-Pass Escaping)
+// ============================================================================
+
+priv fn art_dom_escape_html_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn art_dom_escape_js_str(s: str) -> str {
+    let encoded = std.json.encode<str>(s)
+    let out = std.bytes.Bytes.with_capacity(encoded.len() + 8)
+    for i in 0..encoded.len() {
+        let c = encoded.byte(i)
+        if c == '<' { out.push_str("\\u003c") } else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn art_dom_template_meta(kind: str) -> Option<(str, str, str)> {
+    // Returns (default_title, default_desc, capabilities_json)
+    if kind == "docs" { return .Some(("Project brief", "A working draft of the plan, milestones and decisions.", "[\"db\"]")) }
+    if kind == "slides" { return .Some(("Quarterly review", "Product highlights and the next steps for the team.", "[\"db\"]")) }
+    if kind == "motion" { return .Some(("Motion studio", "Animate layers with keyframes.", "[\"db\"]")) }
+    if kind == "design" { return .Some(("Design canvas", "Select a layer to edit its content, size and color.", "[\"db\"]")) }
+    if kind == "sheets" { return .Some(("Project budget", "", "[\"db\"]")) }
+    if kind == "data" { return .Some(("Performance dashboard", "", "[\"db\"]")) }
+    if kind == "whiteboard" { return .Some(("Whiteboard", "", "[\"db\"]")) }
+    if kind == "3d" { return .Some(("3D scene", "", "[]")) }
+    .None
+}
+
+priv fn art_dom_handle_create_from_template(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let tpl_type = acp_json_opt_str(doc, "type") ?? ""
+    let .Some((def_title, def_desc, caps_json)) = art_dom_template_meta(tpl_type) else {
+        return .Err { message: "Unknown artifact template", problem_code: .Some("bad_args") }
+    }
+    let title = match acp_json_opt_str(doc, "title") {
+        .Some(t) if !t.trim().is_empty() => t.trim().clone(),
+        _ => def_title,
+    }
+    let html_title = art_dom_escape_html_text(title)
+    let html_desc = art_dom_escape_html_text(def_desc)
+    let js_title = art_dom_escape_js_str(title)
+    let js_desc = art_dom_escape_js_str(def_desc)
+    let html = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>$html_title</title><style>body{font-family:system-ui,sans-serif;margin:0;padding:24px;color:#111;background:#fafafa}main{max-width:860px;margin:0 auto}</style></head><body><main data-template=\"$tpl_type\"><h1>$html_title</h1><p>$html_desc</p></main><script>window.__YUKI_TEMPLATE__={type:${std.json.encode<str>(tpl_type)},title:$js_title,description:$js_desc};</script></body></html>\n"
+    let bytes = std.bytes.Bytes.with_capacity(html.len())
+    bytes.push_str(html)
+
+    let (row, versions, ver, unchanged) = match art_dom_write(
+        db,
+        data_dir,
+        ArtDomWriteSpec {
+            artifact_id: .None,
+            expected_version: .None,
+            title: .Some(title),
+            kind: .Some("html"),
+            filename: .Some("index.html"),
+            content_type: .Some("text/html; charset=utf-8"),
+            bytes: move bytes,
+            summary: "Created from $tpl_type template",
+            project_id: acp_json_opt_str(doc, "projectId"),
+            task_id: .None,
+            conversation_id: .None,
+            message_id: .None,
+            copy_companions_from: .None,
+            capabilities_json: .Some(caps_json),
+        },
+        now_ms,
+    ) {
+        .Ok(res) => res,
+        .Err(err_res) => return err_res,
+    }
+    let detail_json = art_dom_encode_detail(row, versions)
+    let ver_json = art_dom_encode_version(ver)
+    let result_json = if unchanged {
+        "{\"artifact\":$detail_json,\"version\":$ver_json,\"unchanged\":true}"
+    } else {
+        "{\"artifact\":$detail_json,\"version\":$ver_json}"
+    }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "artifacts", name: "artifact:created", data_json: result_json.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "artifacts.${row.id}", name: "artifact:created", data_json: result_json.clone(), at_ms: now_ms },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+// ============================================================================
+// Artifact Assets (`artifact_asset` + `<dataDir>/artifacts/<id>/assets/<id>`)
+// & `artifacts.resource`
+// ============================================================================
+
+priv struct ArtDomAssetRow {
+    id: str
+    artifact_id: str
+    filename: str
+    content_type: str
+    size: i64
+    sha256: str
+    created_at: i64
+}
+
+priv fn art_dom_asset_encode_row(row: ArtDomAssetRow) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("id", row.id)
+    w.field_str("artifactId", row.artifact_id)
+    w.field_str("filename", row.filename)
+    w.field_str("contentType", row.content_type)
+    w.field_i64("size", row.size)
+    w.field_str("sha256", row.sha256)
+    w.field_i64("createdAt", row.created_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn art_dom_read_asset_chunk(
+    db: SqliteDb,
+    data_dir: str,
+    artifact_id: str,
+    asset_id: str,
+    offset: i64,
+) -> Result<(str, str), HostApiCallResult> needs { SqliteFfi, std.sys.Fs } {
+    if !art_dom_is_hex_len(asset_id, 32u64) {
+        return .Err(.Err { message: "invalid asset id", problem_code: .Some("bad_asset") })
+    }
+    if offset < 0i64 {
+        return .Err(.Err { message: "invalid asset offset", problem_code: .Some("bad_args") })
+    }
+    let meta_res: Result<Option<(str, str, i64, str, i64)>, ServerError> = try {
+        let s = db.prepare(
+            "SELECT filename, content_type, size, sha256, created_at
+             FROM artifact_asset WHERE artifact_id = ?1 AND id = ?2 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, artifact_id)?
+        s.bind_text(2, asset_id)?
+        match s.step()? {
+            .Row => .Ok(.Some((s.column_text(0)?, s.column_text(1)?, s.column_i64(2), s.column_text(3)?, s.column_i64(4)))),
+            .Done => .Ok(.None),
+        }
+    } catch {
+        err => .Err(err),
+    }
+    let .Ok(.Some((fname, ctype, size, sha, created_at))) = meta_res else {
+        return .Err(.Err { message: "no such asset", problem_code: .Some("not_found") })
+    }
+    if offset > size {
+        return .Err(.Err { message: "invalid asset offset", problem_code: .Some("bad_args") })
+    }
+    let rel = "artifacts/$artifact_id/assets/$asset_id"
+    let bytes = match art_dom_read_safe_file(data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
+        .Ok(b) => move b,
+        .Err((msg, code)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let total = bytes.len()
+    let start = offset.to_u64()
+    let end = if start >= total { total } else if start + ART_DOM_CHUNK_BYTES < total { start + ART_DOM_CHUNK_BYTES } else { total }
+    let b64 = if start < end { host_base64_encode(bytes.view_range(start, end)) } else { "" }
+    let cw = std.json.Writer.with_capacity(192 + b64.len())
+    cw.begin_object()
+    cw.field_str("data", b64)
+    cw.field_u64("offset", start)
+    cw.field_u64("nextOffset", end)
+    cw.field_u64("size", total)
+    cw.field_str("contentType", ctype)
+    cw.field_str("name", fname)
+    cw.field_bool("done", end >= total)
+    cw.end_object()
+    let asset_json = art_dom_asset_encode_row(ArtDomAssetRow {
+        id: asset_id.clone(),
+        artifact_id: artifact_id.clone(),
+        filename: fname,
+        content_type: ctype,
+        size,
+        sha256: sha,
+        created_at,
+    })
+    .Ok((asset_json, cw.finish()))
+}
+
+priv fn art_dom_handle_asset_request(
+    db: SqliteDb,
+    data_dir: str,
+    artifact_id: str,
+    req: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let action = acp_json_opt_str(req, "action") ?? ""
+    if action == "list" {
+        let res: Result<str, ServerError> = try {
+            let s = db.prepare(
+                "SELECT id, filename, content_type, size, sha256, created_at
+                 FROM artifact_asset WHERE artifact_id = ?1 ORDER BY created_at ASC, id ASC;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, artifact_id)?
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"assets\":[")
+            let first = true
+            while s.step()? is .Row {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str(art_dom_asset_encode_row(ArtDomAssetRow {
+                    id: s.column_text(0)?,
+                    artifact_id: artifact_id.clone(),
+                    filename: s.column_text(1)?,
+                    content_type: s.column_text(2)?,
+                    size: s.column_i64(3),
+                    sha256: s.column_text(4)?,
+                    created_at: s.column_i64(5),
+                }))
+            }
+            out.push_str("]}")
+            .Ok(out.into_str_lossy())
+        } catch {
+            err => .Err(err),
+        }
+        return match res {
+            .Ok(j) => .Ok { result_json: j, events: [] },
+            .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+    if action == "read" {
+        let aid = acp_json_opt_str(req, "id") ?? ""
+        let offset = acp_json_opt_i64(req, "offset") ?? 0i64
+        return match art_dom_read_asset_chunk(db, data_dir, artifact_id, aid, offset) {
+            .Ok((aj, cj)) => .Ok { result_json: "{\"asset\":$aj,\"chunk\":$cj}", events: [] },
+            .Err(e) => e,
+        }
+    }
+    if action == "put" {
+        let fname = (acp_json_opt_str(req, "filename") ?? "").trim().clone()
+        let ctype = (acp_json_opt_str(req, "contentType") ?? "").trim().clone()
+        let b64 = acp_json_opt_str(req, "contentBase64") ?? ""
+        if fname.is_empty() || ctype.is_empty() || b64.is_empty() {
+            return .Err { message: "asset put requires filename, contentType, and contentBase64", problem_code: .Some("bad_asset") }
+        }
+        let bytes = match try host_base64_decode(b64) {
+            .Ok(b) => move b,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_asset") },
+        }
+        if bytes.len() > ART_DOM_MAX_BINARY_BYTES {
+            return .Err { message: "asset exceeds maximum size", problem_code: .Some("asset_quota_exceeded") }
+        }
+        let asset_id = match try host_random_id("", 16u64) {
+            .Ok(h) => h,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("io_error") },
+        }
+        let sha = host_sha256_hex(bytes.view_of())
+        let size_i64 = bytes.len().to_i64()
+        let safe_name = art_dom_sanitize_stem(fname)
+        let arts_root = std.path.join(data_dir, "artifacts")
+        let arts_dir = std.path.join(arts_root, artifact_id)
+        let assets_dir = std.path.join(arts_dir, "assets")
+        if art_dom_ensure_real_dir(arts_root) is .Err((m, c)) { return .Err { message: m, problem_code: .Some(c) } }
+        if art_dom_ensure_real_dir(arts_dir) is .Err((m, c)) { return .Err { message: m, problem_code: .Some(c) } }
+        if art_dom_ensure_real_dir(assets_dir) is .Err((m, c)) { return .Err { message: m, problem_code: .Some(c) } }
+        let file_path = std.path.join(assets_dir, asset_id)
+        if (try host_publish_new(file_path, bytes.view_of())) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("io_error") }
+        }
+        let db_res: Result<(), ServerError> = try {
+            db.with_transaction() {
+                let chk = db.prepare("SELECT 1 FROM artifact WHERE id = ?1 AND deleted_at IS NULL;")?
+                defer chk.finalize_quiet()
+                chk.bind_text(1, artifact_id)?
+                if !(chk.step()? is .Row) { fail ServerError.InvalidArg { detail: "not_found" } }
+
+                let q = db.prepare("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM artifact_asset WHERE artifact_id = ?1;")?
+                defer q.finalize_quiet()
+                q.bind_text(1, artifact_id)?
+                if q.step()? is .Row {
+                    if q.column_i64(0) >= ART_DOM_MAX_ASSETS || (q.column_i64(1) + size_i64) > ART_DOM_MAX_ASSET_BYTES {
+                        fail ServerError.InvalidArg { detail: "asset_quota_exceeded" }
+                    }
+                }
+                let ins = db.prepare(
+                    "INSERT INTO artifact_asset (id, artifact_id, filename, content_type, size, sha256, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+                )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, asset_id)?
+                ins.bind_text(2, artifact_id)?
+                ins.bind_text(3, safe_name)?
+                ins.bind_text(4, ctype)?
+                ins.bind_i64(5, size_i64)?
+                ins.bind_text(6, sha)?
+                ins.bind_i64(7, now_ms)?
+                let _ = ins.step()?
+            }?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if db_res is .Err(err) {
+            match try std.sys.Fs.remove(file_path) { .Ok(_) | .Err(_) => () }
+            let msg = err.format()
+            let code = if art_dom_str_contains_ci(msg, "asset_quota_exceeded") { "asset_quota_exceeded" }
+                else if art_dom_str_contains_ci(msg, "not_found") { "not_found" }
+                else { "db_error" }
+            return .Err { message: msg, problem_code: .Some(code) }
+        }
+        let aj = art_dom_asset_encode_row(ArtDomAssetRow {
+            id: asset_id,
+            artifact_id: artifact_id.clone(),
+            filename: safe_name,
+            content_type: ctype,
+            size: size_i64,
+            sha256: sha,
+            created_at: now_ms,
+        })
+        return .Ok { result_json: "{\"asset\":$aj}", events: [] }
+    }
+    if action == "delete" {
+        let aid = acp_json_opt_str(req, "id") ?? ""
+        if !art_dom_is_hex_len(aid, 32u64) {
+            return .Err { message: "invalid asset id", problem_code: .Some("bad_asset") }
+        }
+        let existed: Result<bool, ServerError> = try {
+            let s = db.prepare("SELECT 1 FROM artifact_asset WHERE artifact_id = ?1 AND id = ?2 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, artifact_id)?
+            s.bind_text(2, aid)?
+            .Ok(s.step()? is .Row)
+        } catch {
+            err => .Err(err),
+        }
+        match existed {
+            .Ok(false) => return .Ok { result_json: "{\"deleted\":false}", events: [] },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            .Ok(true) => (),
+        }
+        let del_res: Result<(), ServerError> = try {
+            let d = db.prepare("DELETE FROM artifact_asset WHERE artifact_id = ?1 AND id = ?2;")?
+            defer d.finalize_quiet()
+            d.bind_text(1, artifact_id)?
+            d.bind_text(2, aid)?
+            let _ = d.step()?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if del_res is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let fpath = std.path.join(std.path.join(std.path.join(std.path.join(data_dir, "artifacts"), artifact_id), "assets"), aid)
+        match try std.sys.Fs.remove(fpath) { .Ok(_) | .Err(_) => () }
+        return .Ok { result_json: "{\"deleted\":true}", events: [] }
+    }
+    .Err { message: "invalid asset action", problem_code: .Some("bad_args") }
+}
+
+priv fn art_dom_extract_blob_id(path: str) -> Option<str> {
+    let rest = if path.starts_with("_blob/") {
+        path[6..path.len()].clone()
+    } else if path.starts_with("artifacts/_blob/") {
+        path[16..path.len()].clone()
+    } else {
+        return .None
+    }
+    if rest.is_empty() { .None } else { .Some(rest) }
+}
+
+priv fn art_dom_handle_resource(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    let ver_opt = acp_json_opt_i64(doc, "version")
+    let path = acp_json_opt_str(doc, "path") ?? ""
+    let offset = acp_json_opt_i64(doc, "offset") ?? 0i64
+    if artifact_id.is_empty() || ver_opt.is_none() || path.is_empty() {
+        return .Err { message: "artifacts.resource requires artifactId, version, and path", problem_code: .Some("bad_args") }
+    }
+    if offset < 0i64 {
+        return .Err { message: "Invalid resource offset", problem_code: .Some("bad_args") }
+    }
+    let ver_num = ver_opt ?? 0i64
+    let (_, v, _) = match art_dom_effective_caps(db, artifact_id, ver_num) {
+        .Ok(r) => r,
+        .Err(e) => return e,
+    }
+    if art_dom_extract_blob_id(path) is .Some(blob_id) {
+        return match art_dom_read_asset_chunk(db, data_dir, artifact_id, blob_id, offset) {
+            .Ok((_, chunk_json)) => .Ok { result_json: chunk_json, events: [] },
+            .Err(e) => e,
+        }
+    }
+    if !art_dom_valid_part_path(path) {
+        return .Err { message: "expected a safe relative artifact path", problem_code: .Some("bad_path") }
+    }
+    let ct: Option<str> = if path == v.filename {
+        .Some(v.content_type.clone())
+    } else {
+        let comps = art_dom_parse_companions(v.files_json)
+        let found: Option<str> = .None
+        for i in 0..comps.len() {
+            if comps[i].path == path {
+                found = .Some(comps[i].content_type.clone())
+                break
+            }
+        }
+        found
+    }
+    let .Some(content_type) = ct else {
+        return .Err { message: "No such artifact resource: $path", problem_code: .Some("not_found") }
+    }
+    let rel = "artifacts/$artifact_id/v${v.version}/$path"
+    let bytes = match art_dom_read_safe_file(data_dir, rel, ART_DOM_MAX_BINARY_BYTES) {
+        .Ok(b) => move b,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let total = bytes.len()
+    let start = offset.to_u64()
+    let end = if start >= total { total } else if start + ART_DOM_CHUNK_BYTES < total { start + ART_DOM_CHUNK_BYTES } else { total }
+    let b64 = if start < end { host_base64_encode(bytes.view_range(start, end)) } else { "" }
+    let w = std.json.Writer.with_capacity(192 + b64.len())
+    w.begin_object()
+    w.field_str("data", b64)
+    w.field_u64("offset", start)
+    w.field_u64("nextOffset", end)
+    w.field_u64("size", total)
+    w.field_str("contentType", content_type)
+    w.field_str("name", path)
+    w.field_bool("done", end >= total)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+// ============================================================================
+// `artifacts.runtime`, `artifacts.data`, `artifacts.storage`, `artifacts.comments`, `artifacts.page`
+// ============================================================================
+
+priv fn art_dom_handle_runtime(db: SqliteDb, doc: std.json.Cursor) -> HostApiCallResult needs { SqliteFfi } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    let ver_opt = acp_json_opt_i64(doc, "version")
+    if artifact_id.is_empty() || ver_opt.is_none() {
+        return .Err { message: "artifacts.runtime requires artifactId and version", problem_code: .Some("bad_args") }
+    }
+    let (_, _, caps) = match art_dom_effective_caps(db, artifact_id, ver_opt ?? 0i64) {
+        .Ok(r) => r,
+        .Err(e) => return e,
+    }
+    let w = std.json.Writer.with_capacity(ART_DOM_RUNTIME_SCRIPT.len() + 128)
+    w.begin_object()
+    w.field_str("script", ART_DOM_RUNTIME_SCRIPT)
+    w.key("capabilities")
+    w.begin_array()
+    for i in 0..caps.len() { w.str(caps[i]) }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn art_dom_db_valid_seg_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '-'
+        || c == '_'
+        || c == '.'
+        || c == '~'
+        || c == ':'
+        || c == '@'
+        || c == '+'
+}
+
+priv fn art_dom_db_check_path(path: str, is_doc: bool) -> Result<str, str> {
+    if path.is_empty() || path.len() > 1000 {
+        return .Err("Invalid document path")
+    }
+    let segs: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..(path.len() + 1) {
+        if i == path.len() || path.byte(i) == '/' {
+            let slen = i - start
+            if slen == 0 || slen > 200 {
+                return .Err("Invalid document path")
+            }
+            let seg = path[start..i].clone()
+            if seg == "." || seg == ".." { return .Err("Invalid document path") }
+            for j in 0..seg.len() {
+                if !art_dom_db_valid_seg_char(seg.byte(j)) {
+                    return .Err("Invalid document path")
+                }
+            }
+            segs.push(seg)
+            start = i + 1
+        }
+    }
+    if segs.len() > 16 || ((segs.len() % 2 == 0) != is_doc) {
+        return .Err(if is_doc { "Expected a document path such as notes/first" } else { "Expected a collection path such as notes" })
+    }
+    // Return collection path (parent for doc, path itself for collection)
+    if !is_doc { return .Ok(path.clone()) }
+    let last_slash = path.len() - segs[segs.len() - 1].len() - 1
+    .Ok(path[0..last_slash].clone())
+}
+
+priv fn art_dom_db_valid_field_path(field: str) -> bool {
+    if field.is_empty() || field.len() > 256 { return false }
+    let seg_len: u64 = 0
+    for i in 0..field.len() {
+        let c = field.byte(i)
+        if c == '.' {
+            if seg_len == 0 { return false }
+            seg_len = 0
+        } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+            seg_len += 1
+        } else {
+            return false
+        }
+    }
+    seg_len > 0
+}
+
+priv fn art_dom_json_check_depth(cur: std.json.Cursor, depth: u64) -> Result<(), str> {
+    if depth > ART_DOM_DB_MAX_DEPTH {
+        return .Err("Document exceeds maximum depth")
+    }
+    let kind = acp_json_kind_or_null(cur)
+    if kind == .Object {
+        let obj = cur
+        loop {
+            let f_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Err("Invalid JSON object") }
+            let .Some(f) = f_opt else { break }
+            if art_dom_json_check_depth(f.value, depth + 1) is .Err(e) { return .Err(e) }
+            continue
+        }
+    } else if kind == .Array {
+        let arr = cur
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            if art_dom_json_check_depth(el, depth + 1) is .Err(e) { return .Err(e) }
+            continue
+        }
+    }
+    .Ok(())
+}
+
+priv fn art_dom_json_merge_objects(base_raw: str, patch_raw: str, depth: u64) -> Result<str, str> {
+    if depth > ART_DOM_DB_MAX_DEPTH { return .Err("Document exceeds maximum depth") }
+    let bb = std.bytes.Bytes.with_capacity(base_raw.len())
+    bb.push_str(base_raw)
+    let bc = std.json.Cursor.new(bb.view_of())
+    let pb = std.bytes.Bytes.with_capacity(patch_raw.len())
+    pb.push_str(patch_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+
+    let base_obj = match try bc.next_doc() {
+        .Ok(.Some(d)) if acp_json_kind_or_null(d) == .Object => d,
+        _ => return .Err("Invalid base document body"),
+    }
+    let patch_obj = match try pc.next_doc() {
+        .Ok(.Some(d)) if acp_json_kind_or_null(d) == .Object => d,
+        _ => return .Err("Expected a JSON object"),
+    }
+
+    let keys: Vec<str> = []
+    let vals: Vec<(bool, str)> = [] // (is_object, raw_json)
+    let bo = base_obj
+    loop {
+        let f_opt = try { bo.next_field()? } catch { std.json.Bad { .. } => return .Err("Invalid base JSON") }
+        let .Some(f) = f_opt else { break }
+        let k = match try f.key_str() { .Ok(s) => s, .Err(_) => return .Err("Invalid key") }
+        let is_obj = acp_json_kind_or_null(f.value) == .Object
+        let rb = match try f.value.raw() { .Ok(r) => r, .Err(_) => return .Err("Invalid value") }
+        let tmp = std.bytes.Bytes.with_capacity(rb.len)
+        tmp.push_bytes(rb)
+        keys.push(k)
+        vals.push((is_obj, tmp.into_str_lossy()))
+        continue
+    }
+
+    let po = patch_obj
+    loop {
+        let f_opt = try { po.next_field()? } catch { std.json.Bad { .. } => return .Err("Invalid patch JSON") }
+        let .Some(f) = f_opt else { break }
+        let k = match try f.key_str() { .Ok(s) => s, .Err(_) => return .Err("Invalid key") }
+        let p_is_obj = acp_json_kind_or_null(f.value) == .Object
+        let rb = match try f.value.raw() { .Ok(r) => r, .Err(_) => return .Err("Invalid value") }
+        let tmp = std.bytes.Bytes.with_capacity(rb.len)
+        tmp.push_bytes(rb)
+        let p_raw = tmp.into_str_lossy()
+
+        let existing_idx: Option<u64> = for i in 0..keys.len() {
+            if keys[i] == k { break .Some(i) }
+        } else { .None }
+        match existing_idx {
+            .Some(idx) => {
+                let (b_is_obj, b_raw) = vals[idx]
+                if b_is_obj && p_is_obj {
+                    let merged = match art_dom_json_merge_objects(b_raw, p_raw, depth + 1) {
+                        .Ok(m) => m,
+                        .Err(e) => return .Err(e),
+                    }
+                    vals[idx] = (true, merged)
+                } else {
+                    vals[idx] = (p_is_obj, p_raw)
+                }
+            },
+            .None => {
+                keys.push(k)
+                vals.push((p_is_obj, p_raw))
+            },
+        }
+        continue
+    }
+
+    let out = std.bytes.Bytes.with_capacity(base_raw.len() + patch_raw.len() + 16)
+    out.push_byte('{')
+    for i in 0..keys.len() {
+        if i > 0 { out.push_byte(',') }
+        let (_, vraw) = vals[i]
+        out.push_str(std.json.encode<str>(keys[i]))
+        out.push_byte(':')
+        out.push_str(vraw)
+    }
+    out.push_byte('}')
+    .Ok(out.into_str_lossy())
+}
+
+priv fn art_dom_db_apply_one_write(
+    adb: SqliteDb,
+    entry: std.json.Cursor,
+    next_rev: i64,
+) -> Result<(), (str, str)> needs { SqliteFfi } {
+    if acp_json_kind_or_null(entry) != .Object {
+        return .Err(("Unknown document operation", "bad_args"))
+    }
+    let action = acp_json_opt_str(entry, "action") ?? ""
+    if action != "set" && action != "update" && action != "delete" {
+        return .Err(("Unknown document operation", "bad_args"))
+    }
+    let path = acp_json_opt_str(entry, "path") ?? ""
+    let collection = match art_dom_db_check_path(path, true) {
+        .Ok(c) => c,
+        .Err(msg) => return .Err((msg, "bad_args")),
+    }
+    if action == "delete" {
+        let res: Result<(), ServerError> = try {
+            let s = adb.prepare("DELETE FROM documents WHERE path = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, path)?
+            let _ = s.step()?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        return match res {
+            .Ok(()) => .Ok(()),
+            .Err(err) => .Err((err.format(), "db_error")),
+        }
+    }
+
+    let .Some(data_cur) = acp_json_opt_field(entry, "data") else {
+        return .Err(("Expected a JSON object", "bad_args"))
+    }
+    if acp_json_kind_or_null(data_cur) != .Object {
+        return .Err(("Expected a JSON object", "bad_args"))
+    }
+    if art_dom_json_check_depth(data_cur, 0u64) is .Err(msg) {
+        return .Err((msg, "bad_args"))
+    }
+    let raw_bytes = match try data_cur.raw() {
+        .Ok(r) => r,
+        .Err(_) => return .Err(("Expected a JSON object", "bad_args")),
+    }
+    let rb = std.bytes.Bytes.with_capacity(raw_bytes.len)
+    rb.push_bytes(raw_bytes)
+    let body_json = rb.into_str_lossy()
+
+    let merge_flag = acp_json_opt_bool(entry, "merge") ?? false
+    if action == "update" || merge_flag {
+        let prev_res: Result<Option<str>, ServerError> = try {
+            let s = adb.prepare("SELECT body FROM documents WHERE path = ?1 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, path)?
+            match s.step()? {
+                .Row => .Ok(.Some(s.column_text(0)?)),
+                .Done => .Ok(.None),
+            }
+        } catch {
+            err => .Err(err),
+        }
+        let prev_opt = match prev_res {
+            .Ok(p) => p,
+            .Err(err) => return .Err((err.format(), "db_error")),
+        }
+        match prev_opt {
+            .None => {
+                if action == "update" {
+                    return .Err(("No such document", "not_found"))
+                }
+            },
+            .Some(prev_body) => {
+                body_json = match art_dom_json_merge_objects(prev_body, body_json, 0u64) {
+                    .Ok(m) => m,
+                    .Err(msg) => return .Err((msg, "bad_args")),
+                }
+            },
+        }
+    }
+
+    let size_i64 = body_json.len().to_i64()
+    if size_i64 > ART_DOM_DB_MAX_DOC_BYTES {
+        return .Err(("Document exceeds 256 KiB", "quota_exceeded"))
+    }
+    let ins_res: Result<(), ServerError> = try {
+        let s = adb.prepare("INSERT OR REPLACE INTO documents (path, collection, body, size, revision) VALUES (?1, ?2, ?3, ?4, ?5);")?
+        defer s.finalize_quiet()
+        s.bind_text(1, path)?
+        s.bind_text(2, collection)?
+        s.bind_text(3, body_json)?
+        s.bind_i64(4, size_i64)?
+        s.bind_i64(5, next_rev)?
+        let _ = s.step()?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match ins_res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err((err.format(), "db_error")),
+    }
+}
+
+priv fn art_dom_db_exec_request(
+    data_dir: str,
+    artifact_id: str,
+    req: std.json.Cursor,
+    from_page: bool,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    if acp_json_kind_or_null(req) != .Object {
+        return .Err { message: "Invalid database call", problem_code: .Some("bad_args") }
+    }
+    let action = acp_json_opt_str(req, "action") ?? ""
+    let is_write = action == "set" || action == "update" || action == "delete" || action == "batch" || action == "clear"
+    let is_read = action == "get" || action == "query" || action == "list" || action == "watch" || action == "stats"
+    if !is_write && !is_read {
+        return .Err { message: "Unknown document operation", problem_code: .Some("bad_args") }
+    }
+    if from_page && (action == "list" || action == "clear") {
+        return .Err { message: "Database operation unavailable", problem_code: .Some("not_granted") }
+    }
+
+    let adb_opt = match art_dom_open_isolated_data_db(data_dir, artifact_id, is_write) {
+        .Ok(o) => move o,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let .Some(adb) = move adb_opt else {
+        // Non-existent data.sqlite on read-only action behaves as empty revision 0 DB.
+        if action == "stats" { return .Ok { result_json: "{\"revision\":0,\"count\":0,\"bytes\":0}", events: [] } }
+        if action == "watch" {
+            let rv = acp_json_opt_i64(req, "revision") ?? -1i64
+            if rv < 0i64 { return .Err { message: "Invalid watch revision", problem_code: .Some("bad_args") } }
+            return .Ok { result_json: "{\"revision\":0}", events: [] }
+        }
+        if action == "get" {
+            let p = acp_json_opt_str(req, "path") ?? ""
+            if art_dom_db_check_path(p, true) is .Err(msg) { return .Err { message: msg, problem_code: .Some("bad_args") } }
+        } else if action == "query" {
+            let p = acp_json_opt_str(req, "path") ?? ""
+            if art_dom_db_check_path(p, false) is .Err(msg) { return .Err { message: msg, problem_code: .Some("bad_args") } }
+        }
+        return .Ok { result_json: "{\"revision\":0,\"documents\":[],\"count\":0}", events: [] }
+    }
+    defer adb.close_quiet()
+
+    let cur_rev: i64 = match try {
+        let s = adb.prepare("SELECT revision FROM metadata WHERE id = 1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        match s.step()? {
+            .Row => s.column_i64(0),
+            .Done => 0i64,
+        }
+    } {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("unreadable") },
+    }
+
+    if action == "watch" {
+        let rv = acp_json_opt_i64(req, "revision") ?? -1i64
+        if rv < 0i64 {
+            return .Err { message: "Invalid watch revision", problem_code: .Some("bad_args") }
+        }
+        return .Ok { result_json: "{\"revision\":$cur_rev}", events: [] }
+    }
+    if action == "stats" {
+        let st_res: Result<(i64, i64), ServerError> = try {
+            let s = adb.prepare("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM documents;")?
+            defer s.finalize_quiet()
+            match s.step()? {
+                .Row => .Ok((s.column_i64(0), s.column_i64(1))),
+                .Done => .Ok((0i64, 0i64)),
+            }
+        } catch {
+            err => .Err(err),
+        }
+        return match st_res {
+            .Ok((cnt, b)) => .Ok { result_json: "{\"revision\":$cur_rev,\"count\":$cnt,\"bytes\":$b}", events: [] },
+            .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+    if action == "get" || action == "list" || action == "query" {
+        let limit = if action == "get" { 1i64 } else { acp_json_opt_i64(req, "limit") ?? 100i64 }
+        let offset = if action == "get" { 0i64 } else { acp_json_opt_i64(req, "offset") ?? 0i64 }
+        if limit < 1i64 || limit > 1000i64 || offset < 0i64 || offset > ART_DOM_DB_MAX_DOCS {
+            return .Err { message: "Invalid pagination", problem_code: .Some("bad_args") }
+        }
+        let where_sql = std.bytes.Bytes.with_capacity(128)
+        let order_sql = std.bytes.Bytes.with_capacity(64)
+        let bind_params: Vec<str> = []
+
+        if action == "get" {
+            let p = acp_json_opt_str(req, "path") ?? ""
+            if art_dom_db_check_path(p, true) is .Err(msg) {
+                return .Err { message: msg, problem_code: .Some("bad_args") }
+            }
+            where_sql.push_str(" WHERE path = ?1")
+            bind_params.push(p)
+        } else if action == "query" {
+            let col = acp_json_opt_str(req, "path") ?? ""
+            if art_dom_db_check_path(col, false) is .Err(msg) {
+                return .Err { message: msg, problem_code: .Some("bad_args") }
+            }
+            where_sql.push_str(" WHERE collection = ?1")
+            bind_params.push(col)
+            if acp_json_opt_field(req, "where") is .Some(w_cur) && acp_json_kind_or_null(w_cur) == .Array {
+                let warr = w_cur
+                let wcount: u64 = 0
+                loop {
+                    let .Some(fl) = acp_json_next_elem(mut warr) else { break }
+                    wcount += 1
+                    if wcount > 10u64 {
+                        return .Err { message: "Invalid query constraints", problem_code: .Some("bad_args") }
+                    }
+                    let field = acp_json_opt_str(fl, "field") ?? ""
+                    let op = acp_json_opt_str(fl, "op") ?? ""
+                    let .Some(val_c) = acp_json_opt_field(fl, "value") else {
+                        return .Err { message: "Missing query value", problem_code: .Some("bad_args") }
+                    }
+                    if !art_dom_db_valid_field_path(field) {
+                        return .Err { message: "Invalid query field", problem_code: .Some("bad_args") }
+                    }
+                    let vr = match try val_c.raw() {
+                        .Ok(r) => r,
+                        .Err(_) => return .Err { message: "Invalid query value", problem_code: .Some("bad_args") },
+                    }
+                    if vr.len > 8192u64 {
+                        return .Err { message: "Query value too large", problem_code: .Some("bad_args") }
+                    }
+                    let vb = std.bytes.Bytes.with_capacity(vr.len)
+                    vb.push_bytes(vr)
+                    let val_str = vb.into_str_lossy()
+                    let jpath = "'$.$field'"
+                    let p_idx = bind_params.len() + 1
+                    bind_params.push(val_str)
+                    where_sql.push_str(" AND json_type(body, $jpath) IS NOT NULL")
+                    if op == "==" {
+                        where_sql.push_str(" AND (body -> $jpath) IS ?$p_idx")
+                    } else if op == "!=" {
+                        where_sql.push_str(" AND (body -> $jpath) IS NOT ?$p_idx")
+                    } else if op == ">" || op == "<" || op == ">=" || op == "<=" {
+                        where_sql.push_str(" AND json_extract(body, $jpath) $op json_extract(?$p_idx, '$')")
+                    } else if op == "in" || op == "not-in" {
+                        let kw = if op == "in" { "IN" } else { "NOT IN" }
+                        where_sql.push_str(" AND (body -> $jpath) $kw (SELECT j.json -> j.fullkey FROM json_each(?$p_idx) j)")
+                    } else if op == "array-contains" {
+                        let p_idx2 = bind_params.len() + 1
+                        bind_params.push(bind_params[p_idx - 1].clone())
+                        where_sql.push_str(" AND json_type(body, $jpath) = 'array' AND EXISTS (SELECT 1 FROM json_each(body, $jpath) j WHERE j.type = json_type(?$p_idx) AND j.value IS json_extract(?$p_idx2, '$'))")
+                    } else {
+                        return .Err { message: "Unknown query operator", problem_code: .Some("bad_args") }
+                    }
+                    continue
+                }
+            }
+            if acp_json_opt_field(req, "orderBy") is .Some(o_cur) && acp_json_kind_or_null(o_cur) == .Array {
+                let oarr = o_cur
+                let ocount: u64 = 0
+                loop {
+                    let .Some(ord) = acp_json_next_elem(mut oarr) else { break }
+                    ocount += 1
+                    if ocount > 4u64 { return .Err { message: "Invalid query constraints", problem_code: .Some("bad_args") } }
+                    let field = acp_json_opt_str(ord, "field") ?? ""
+                    let dir = acp_json_opt_str(ord, "direction") ?? "asc"
+                    if !art_dom_db_valid_field_path(field) || (dir != "asc" && dir != "desc") {
+                        return .Err { message: "Invalid order", problem_code: .Some("bad_args") }
+                    }
+                    let jpath = "'$.$field'"
+                    where_sql.push_str(" AND json_type(body, $jpath) IS NOT NULL")
+                    if order_sql.len() > 0 { order_sql.push_str(", ") }
+                    order_sql.push_str("json_extract(body, $jpath) ")
+                    order_sql.push_str(if dir == "desc" { "DESC" } else { "ASC" })
+                    continue
+                }
+            }
+        }
+        if order_sql.len() > 0 { order_sql.push_str(", ") }
+        order_sql.push_str("path ASC")
+        let w_clause = where_sql.into_str_lossy()
+        let o_clause = order_sql.into_str_lossy()
+
+        let q_res: Result<str, ServerError> = try {
+            let count_sql = "SELECT COUNT(*) FROM documents$w_clause;"
+            let cs = adb.prepare(count_sql)?
+            defer cs.finalize_quiet()
+            for i in 0..bind_params.len() {
+                cs.bind_text((i + 1).to_i32(), bind_params[i])?
+            }
+            let total_count: i64 = match cs.step()? {
+                .Row => cs.column_i64(0),
+                .Done => 0i64,
+            }
+
+            let lim_idx = (bind_params.len() + 1).to_i32()
+            let off_idx = (bind_params.len() + 2).to_i32()
+            let sel_sql = "SELECT path, body, revision, size FROM documents$w_clause ORDER BY $o_clause LIMIT ?$lim_idx OFFSET ?$off_idx;"
+            let ss = adb.prepare(sel_sql)?
+            defer ss.finalize_quiet()
+            for i in 0..bind_params.len() {
+                ss.bind_text((i + 1).to_i32(), bind_params[i])?
+            }
+            ss.bind_i64(lim_idx, limit)?
+            ss.bind_i64(off_idx, offset)?
+
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("{\"revision\":")
+            out.push_i64(cur_rev)
+            out.push_str(",\"documents\":[")
+            let first = true
+            let acc_bytes: i64 = 0
+            while ss.step()? is .Row {
+                let sz = ss.column_i64(3)
+                acc_bytes += sz
+                if acc_bytes > ART_DOM_DB_MAX_RESULT_BYTES { break }
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"path\":")
+                out.push_str(std.json.encode<str>(ss.column_text(0)?))
+                out.push_str(",\"data\":")
+                out.push_str(ss.column_text(1)?)
+                out.push_str(",\"revision\":")
+                out.push_i64(ss.column_i64(2))
+                out.push_byte('}')
+            }
+            out.push_str("],\"count\":")
+            out.push_i64(total_count)
+            out.push_byte('}')
+            .Ok(out.into_str_lossy())
+        } catch {
+            err => .Err(err),
+        }
+        return match q_res {
+            .Ok(j) => .Ok { result_json: j, events: [] },
+            .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+
+    // Write path: clear | batch | set | update | delete
+    if action == "batch" {
+        if acp_json_opt_i64(req, "expectedRevision") is .Some(er) && er != cur_rev {
+            return .Err { message: "Document revision conflict", problem_code: .Some("conflict") }
+        }
+    }
+    let next_rev = cur_rev + 1i64
+    let write_err: Option<(str, str)> = .None
+    let out_count: i64 = 0
+    let out_bytes: i64 = 0
+    let out_rev = cur_rev
+
+    let tx_res: Result<(), ServerError> = try {
+        adb.with_transaction() {
+            if action == "clear" {
+                adb.exec("DELETE FROM documents;")?
+            } else if action == "batch" {
+                let .Some(w_field) = acp_json_opt_field(req, "writes") else {
+                    write_err = .Some(("Invalid batch", "bad_args"))
+                    fail ServerError.InvalidArg { detail: "abort_write" }
+                }
+                if acp_json_kind_or_null(w_field) != .Array {
+                    write_err = .Some(("Invalid batch", "bad_args"))
+                    fail ServerError.InvalidArg { detail: "abort_write" }
+                }
+                let warr = w_field
+                let wcount: u64 = 0
+                loop {
+                    let .Some(item) = acp_json_next_elem(mut warr) else { break }
+                    wcount += 1
+                    if wcount > ART_DOM_DB_MAX_BATCH {
+                        write_err = .Some(("Invalid batch", "bad_args"))
+                        fail ServerError.InvalidArg { detail: "abort_write" }
+                    }
+                    if art_dom_db_apply_one_write(adb, item, next_rev) is .Err(e) {
+                        write_err = .Some(e)
+                        fail ServerError.InvalidArg { detail: "abort_write" }
+                    }
+                    continue
+                }
+                if wcount == 0u64 {
+                    out_rev = cur_rev
+                    return
+                }
+            } else {
+                if art_dom_db_apply_one_write(adb, req, next_rev) is .Err(e) {
+                    write_err = .Some(e)
+                    fail ServerError.InvalidArg { detail: "abort_write" }
+                }
+            }
+            let up = adb.prepare("UPDATE metadata SET revision = ?1 WHERE id = 1;")?
+            defer up.finalize_quiet()
+            up.bind_i64(1, next_rev)?
+            let _ = up.step()?
+
+            let st = adb.prepare("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM documents;")?
+            defer st.finalize_quiet()
+            if st.step()? is .Row {
+                out_count = st.column_i64(0)
+                out_bytes = st.column_i64(1)
+            }
+            if out_count > ART_DOM_DB_MAX_DOCS || out_bytes > ART_DOM_DB_MAX_TOTAL_BYTES {
+                write_err = .Some(("Document store quota exceeded", "quota_exceeded"))
+                fail ServerError.InvalidArg { detail: "abort_write" }
+            }
+            out_rev = next_rev
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if write_err is .Some((msg, code)) {
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+    if tx_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    if action == "batch" && out_rev == cur_rev {
+        return .Ok { result_json: "{\"revision\":$cur_rev}", events: [] }
+    }
+    .Ok { result_json: "{\"revision\":$out_rev,\"count\":$out_count,\"bytes\":$out_bytes}", events: [] }
+}
+
+priv fn art_dom_handle_data(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    if artifact_id.is_empty() {
+        return .Err { message: "artifacts.data requires artifactId", problem_code: .Some("bad_args") }
+    }
+    let a = match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "Expected an HTML artifact", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if a.kind != "html" {
+        return .Err { message: "Expected an HTML artifact", problem_code: .Some("not_found") }
+    }
+    let .Some(req) = acp_json_opt_field(doc, "request") else {
+        return .Err { message: "artifacts.data requires request object", problem_code: .Some("bad_args") }
+    }
+    art_dom_db_exec_request(data_dir, artifact_id, req, false)
+}
+
+priv fn art_dom_handle_storage(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    if artifact_id.is_empty() {
+        return .Err { message: "artifacts.storage requires artifactId", problem_code: .Some("bad_args") }
+    }
+    let a = match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "Expected an HTML artifact", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if a.kind != "html" {
+        return .Err { message: "Expected an HTML artifact", problem_code: .Some("not_found") }
+    }
+    let versions = match try art_dom_db_versions(db, artifact_id) {
+        .Ok(vs) => vs,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let version_bytes: i64 = 0
+    for i in 0..versions.len() {
+        version_bytes += versions[i].size
+        let comps = art_dom_parse_companions(versions[i].files_json)
+        for j in 0..comps.len() {
+            version_bytes += comps[j].size
+        }
+    }
+    let asset_bytes: i64 = match try {
+        let s = db.prepare("SELECT COALESCE(SUM(size), 0) FROM artifact_asset WHERE artifact_id = ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, artifact_id)?
+        match s.step()? { .Row => s.column_i64(0), .Done => 0i64 }
+    } {
+        .Ok(v) => v,
+        .Err(_) => 0i64,
+    }
+    let db_bytes: i64 = 0
+    let documents: i64 = 0
+    let adb_st = art_dom_open_isolated_data_db(data_dir, artifact_id, false)
+    match move adb_st {
+        .Ok(.Some(adb)) => {
+            defer adb.close_quiet()
+            if (try {
+                let s = adb.prepare("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM documents;")?
+                defer s.finalize_quiet()
+                match s.step()? { .Row => (s.column_i64(0), s.column_i64(1)), .Done => (0i64, 0i64) }
+            }) is .Ok((cnt, b)) {
+                documents = cnt
+                db_bytes = b
+            }
+        },
+        .Ok(.None) | .Err(_) => (),
+    }
+    let w = std.json.Writer.with_capacity(160)
+    w.begin_object()
+    w.field_i64("kvBytes", a.kv_bytes)
+    w.field_i64("dbBytes", db_bytes)
+    w.field_i64("assetBytes", asset_bytes)
+    w.field_i64("versionBytes", version_bytes)
+    w.field_i64("documents", documents)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+/// Validates a JSON number token is strictly in `[0, 1]` (or `(0, 1]` if `positive_only`)
+/// using pure integer/byte parsing — ZERO float/libm instructions!
+priv fn art_dom_valid_unit_number_raw(raw: [u8], positive_only: bool) -> Option<str> {
+    if raw.len == 0u64 || raw.len > 32u64 { return .None }
+    let first = raw[0]
+    if first == '-' { return .None }
+    let dot_pos: Option<u64> = .None
+    for i in 0..raw.len {
+        let c = raw[i]
+        if c == '.' {
+            if dot_pos.is_some() || i == 0u64 || i + 1u64 >= raw.len { return .None }
+            dot_pos = .Some(i)
+        } else if c < '0' || c > '9' {
+            return .None
+        }
+    }
+    let int_end = match dot_pos { .Some(dp) => dp, .None => raw.len }
+    if int_end == 0u64 { return .None }
+    let int_val: u64 = 0
+    for i in 0..int_end {
+        if int_val > 1u64 { return .None }
+        int_val = int_val * 10u64 + (raw[i] - '0').to_u64()
+    }
+    if int_val > 1u64 { return .None }
+    let frac_nonzero = false
+    if dot_pos is .Some(dp) {
+        for i in (dp + 1u64)..raw.len {
+            if raw[i] != '0' { frac_nonzero = true }
+        }
+    }
+    if int_val == 1u64 && frac_nonzero { return .None }
+    if positive_only && int_val == 0u64 && !frac_nonzero { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    out.push_bytes(raw)
+    .Some(out.into_str_lossy())
+}
+
+priv fn art_dom_has_disallowed_anchor_chars(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let cp = dec.c
+        if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+            || cp == 0x200Bu32
+            || (cp >= 0x2028u32 && cp <= 0x202Eu32)
+            || (cp >= 0x2066u32 && cp <= 0x2069u32)
+            || cp == 0xFEFFu32
+        {
+            return true
+        }
+        i += if dec.len > 0 { dec.len } else { 1u64 }
+    }
+    false
+}
+
+priv fn art_dom_valid_anchor_tag(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 64 { return false }
+    let first = tag.byte(0)
+    if first < 'a' || first > 'z' { return false }
+    for i in 1..tag.len() {
+        let c = tag.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn art_dom_validate_and_encode_anchor(cur: std.json.Cursor) -> Option<str> {
+    if acp_json_kind_or_null(cur) != .Object { return .None }
+    let selector = acp_json_opt_str(cur, "selector") ?? ""
+    let tag = acp_json_opt_str(cur, "tag") ?? ""
+    let .Some(excerpt) = acp_json_opt_str(cur, "excerpt") else { return .None }
+    if selector.trim().is_empty() || selector.len() > 1024 || excerpt.len() > 512 { return .None }
+    for i in 0..selector.len() {
+        let c = selector.byte(i)
+        if c == '<' || c == '`' { return .None }
+    }
+    if !art_dom_valid_anchor_tag(tag) { return .None }
+    if art_dom_has_disallowed_anchor_chars(selector) || art_dom_has_disallowed_anchor_chars(excerpt) {
+        return .None
+    }
+    let .Some(x_c) = acp_json_opt_field(cur, "x") else { return .None }
+    let .Some(y_c) = acp_json_opt_field(cur, "y") else { return .None }
+    let x_raw = match try x_c.raw() { .Ok(r) => r, .Err(_) => return .None }
+    let y_raw = match try y_c.raw() { .Ok(r) => r, .Err(_) => return .None }
+    let .Some(x_s) = art_dom_valid_unit_number_raw(x_raw, false) else { return .None }
+    let .Some(y_s) = art_dom_valid_unit_number_raw(y_raw, false) else { return .None }
+
+    let w_opt = acp_json_opt_field(cur, "width")
+    let h_opt = acp_json_opt_field(cur, "height")
+    let wh_pair: Option<(str, str)> = match (w_opt, h_opt) {
+        (.None, .None) => .None,
+        (.Some(wc), .Some(hc)) => {
+            let wr = match try wc.raw() { .Ok(r) => r, .Err(_) => return .None }
+            let hr = match try hc.raw() { .Ok(r) => r, .Err(_) => return .None }
+            let .Some(ws) = art_dom_valid_unit_number_raw(wr, true) else { return .None }
+            let .Some(hs) = art_dom_valid_unit_number_raw(hr, true) else { return .None }
+            .Some((ws, hs))
+        },
+        _ => return .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(128 + selector.len() + excerpt.len())
+    out.push_str("{\"selector\":")
+    out.push_str(std.json.encode<str>(selector))
+    out.push_str(",\"tag\":")
+    out.push_str(std.json.encode<str>(tag))
+    out.push_str(",\"excerpt\":")
+    out.push_str(std.json.encode<str>(excerpt))
+    out.push_str(",\"x\":")
+    out.push_str(x_s)
+    out.push_str(",\"y\":")
+    out.push_str(y_s)
+    if wh_pair is .Some((ws, hs)) {
+        out.push_str(",\"width\":")
+        out.push_str(ws)
+        out.push_str(",\"height\":")
+        out.push_str(hs)
+    }
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
+priv fn art_dom_query_comments_json(
+    db: SqliteDb,
+    artifact_id: str,
+    version: i64,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT id, anchor, body, created_at FROM artifact_comment
+         WHERE artifact_id = ?1 AND version = ?2
+         ORDER BY created_at ASC, rowid ASC LIMIT ?3;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, artifact_id)?
+    s.bind_i64(2, version)?
+    s.bind_i64(3, ART_DOM_MAX_COMMENTS_PER_VER)?
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"comments\":[")
+    let first = true
+    while s.step()? is .Row {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"id\":")
+        out.push_str(std.json.encode<str>(s.column_text(0)?))
+        out.push_str(",\"artifactId\":")
+        out.push_str(std.json.encode<str>(artifact_id))
+        out.push_str(",\"version\":")
+        out.push_i64(version)
+        out.push_str(",\"anchor\":")
+        out.push_str(s.column_text(1)?)
+        out.push_str(",\"body\":")
+        out.push_str(std.json.encode<str>(s.column_text(2)?))
+        out.push_str(",\"createdAt\":")
+        out.push_i64(s.column_i64(3))
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn art_dom_handle_comments(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    let ver_opt = acp_json_opt_i64(doc, "version")
+    let version = ver_opt ?? 0i64
+    if !art_dom_is_safe_id(artifact_id) || version < 1i64 {
+        return .Err { message: "Expected an artifact ID and version", problem_code: .Some("bad_args") }
+    }
+    if art_dom_effective_caps(db, artifact_id, version) is .Err(e) { return e }
+
+    if acp_json_opt_field(doc, "add") is .Some(add_cur) && acp_json_kind_or_null(add_cur) != .Null {
+        if acp_json_kind_or_null(add_cur) != .Object {
+            return .Err { message: "Expected a visual anchor and 1-4096 characters of feedback", problem_code: .Some("bad_args") }
+        }
+        let .Some(anc_cur) = acp_json_opt_field(add_cur, "anchor") else {
+            return .Err { message: "Expected a visual anchor and 1-4096 characters of feedback", problem_code: .Some("bad_args") }
+        }
+        let .Some(anc_json) = art_dom_validate_and_encode_anchor(anc_cur) else {
+            return .Err { message: "Expected a visual anchor and 1-4096 characters of feedback", problem_code: .Some("bad_args") }
+        }
+        let body = (acp_json_opt_str(add_cur, "body") ?? "").trim().clone()
+        let has_nul = for i in 0..body.len() { if body.byte(i) == 0u8 { break true } } else { false }
+        if body.is_empty() || body.len() > ART_DOM_COMMENT_MAX_BODY || has_nul {
+            return .Err { message: "Expected a visual anchor and 1-4096 characters of feedback", problem_code: .Some("bad_args") }
+        }
+        let cid = match try host_random_id("", 16u64) {
+            .Ok(h) => "cmt-$h",
+            .Err(_) => "cmt-$now_ms",
+        }
+        let ins_res: Result<(), ServerError> = try {
+            db.with_transaction() {
+                let cnt = db.prepare("SELECT COUNT(*) FROM artifact_comment WHERE artifact_id = ?1 AND version = ?2;")?
+                defer cnt.finalize_quiet()
+                cnt.bind_text(1, artifact_id)?
+                cnt.bind_i64(2, version)?
+                if cnt.step()? is .Row && cnt.column_i64(0) >= ART_DOM_MAX_COMMENTS_PER_VER {
+                    fail ServerError.InvalidArg { detail: "comment_limit" }
+                }
+                let ins = db.prepare(
+                    "INSERT INTO artifact_comment (id, artifact_id, version, anchor, body, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+                )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, cid)?
+                ins.bind_text(2, artifact_id)?
+                ins.bind_i64(3, version)?
+                ins.bind_text(4, anc_json)?
+                ins.bind_text(5, body)?
+                ins.bind_i64(6, now_ms)?
+                let _ = ins.step()?
+            }?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if ins_res is .Err(err) {
+            let msg = err.format()
+            let code = if art_dom_str_contains_ci(msg, "comment_limit") { "comment_limit" } else { "db_error" }
+            return .Err { message: msg, problem_code: .Some(code) }
+        }
+    }
+
+    match try art_dom_query_comments_json(db, artifact_id, version) {
+        .Ok(j) => .Ok { result_json: j, events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn art_dom_handle_page(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    let ver_opt = acp_json_opt_i64(doc, "version")
+    let version = ver_opt ?? 0i64
+    let .Some(call_cur) = acp_json_opt_field(doc, "call") else {
+        return .Err { message: "Expected a page request", problem_code: .Some("bad_args") }
+    }
+    if artifact_id.is_empty() || version < 1i64 || acp_json_kind_or_null(call_cur) != .Object {
+        return .Err { message: "Expected a page request", problem_code: .Some("bad_args") }
+    }
+    let (a, _ver, caps) = match art_dom_effective_caps(db, artifact_id, version) {
+        .Ok(r) => r,
+        .Err(e) => return e,
+    }
+    let cap = acp_json_opt_str(call_cur, "capability") ?? ""
+    let permitted = host_vec_contains_str(caps, cap) || (cap == "artifact" && host_vec_contains_str(caps, "self"))
+    if !permitted {
+        return .Err { message: "Capability unavailable", problem_code: .Some("not_granted") }
+    }
+    if cap == "comments" {
+        return match try art_dom_query_comments_json(db, artifact_id, version) {
+            .Ok(j) => .Ok { result_json: j, events: [] },
+            .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+    }
+    // PM 008: Historical versions cannot mutate db/assets/artifact!
+    if a.current_version != version {
+        return .Err { message: "version_conflict: reload the newest version", problem_code: .Some("version_conflict") }
+    }
+    let .Some(req_cur) = acp_json_opt_field(call_cur, "request") else {
+        return .Err { message: "Invalid page request", problem_code: .Some("bad_args") }
+    }
+    if cap == "db" {
+        return art_dom_db_exec_request(data_dir, artifact_id, req_cur, true)
+    }
+    if cap == "assets" {
+        return art_dom_handle_asset_request(db, data_dir, artifact_id, req_cur, now_ms)
+    }
+    if cap == "artifact" {
+        let content_opt = acp_json_opt_str(req_cur, "content")
+        let files_opt = acp_json_opt_field(req_cur, "files")
+        let summary = acp_json_opt_str(req_cur, "summary") ?? "Saved from page"
+        if summary.len() > 500 || (content_opt.is_some() && files_opt.is_some()) {
+            return .Err { message: "Publish one document or a set of file changes", problem_code: .Some("bad_args") }
+        }
+        let .Some(content) = content_opt else {
+            return .Err { message: "Publish one document or a set of file changes", problem_code: .Some("bad_args") }
+        }
+        if content.trim().is_empty() {
+            return .Err { message: "Publish one document or a set of file changes", problem_code: .Some("bad_args") }
+        }
+        let bytes = std.bytes.Bytes.with_capacity(content.len())
+        bytes.push_str(content)
+        let (_, _, new_ver, _) = match art_dom_write(
+            db,
+            data_dir,
+            ArtDomWriteSpec {
+                artifact_id: .Some(artifact_id.clone()),
+                expected_version: .Some(version),
+                title: .None,
+                kind: .None,
+                filename: .None,
+                content_type: .None,
+                bytes: move bytes,
+                summary,
+                project_id: a.project_id,
+                task_id: a.task_id,
+                conversation_id: a.conversation_id,
+                message_id: .None,
+                copy_companions_from: .None,
+            },
+            now_ms,
+        ) {
+            .Ok(r) => r,
+            .Err(e) => return e,
+        }
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "artifacts", name: "artifact:updated", data_json: "{\"version\":${new_ver.version}}", at_ms: now_ms },
+            HostWireOutboundEvent { target: "artifacts.$artifact_id", name: "artifact:updated", data_json: "{\"version\":${new_ver.version}}", at_ms: now_ms },
+        ]
+        return .Ok { result_json: "{\"version\":${new_ver.version}}", events: move evs }
+    }
+    .Err { message: "Invalid page request", problem_code: .Some("bad_args") }
+}
+
+// ============================================================================
+// S3 §4.1.1 Isolated Loopback Preview Listener (`artifacts.openBrowser`)
+// & Private IPv4 LAN Sharing (`artifacts.lan`)
+//
+// NEVER mounted on Yuki's main Origin!
+// - `openBrowser`: binds `127.0.0.1:<ephemeral>` at `/p/<48-hex-token>/`
+// - `lan`: binds `<private-ipv4>:<ephemeral>` at `/s/<48-hex-token>/`
+// - Strictly rejects `Forwarded`, `X-Forwarded-*`, `CF-*`, `X-Real-IP`, `Via`,
+//   `X-Original-*`, `Tailscale-*`, `X-Proxy-*`, `X-Tunnel-*`, `CDN-Loop`,
+//   `True-Client-IP`, `Fly-Client-IP`, duplicate/mismatched `Host`, and
+//   non-loopback peers (or non-private-IPv4 peers for LAN).
+// ============================================================================
+/// Returns true iff IPv4 host-order bits fall in RFC 1918 private space (`10/8`, `172.16/12`, `192.168/16`).
+pub fn domain_artifacts_is_private_ipv4_bits(bits: u32) -> bool {
+    let a = (bits >> 24u32) & 0xFFu32
+    let b = (bits >> 16u32) & 0xFFu32
+    a == 10u32
+        || (a == 192u32 && b == 168u32)
+        || (a == 172u32 && b >= 16u32 && b <= 31u32)
+}
+
+priv fn art_dom_lan_state_path(data_dir: str) -> str {
+    std.path.join(std.path.join(data_dir, "artifacts"), ".lan-grants.json")
+}
+
+priv fn art_dom_browser_state_path(data_dir: str) -> str {
+    std.path.join(std.path.join(data_dir, "artifacts"), ".browser-grants.json")
+}
+
+priv fn art_dom_read_grant_map(path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let raw_bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => return out,
+    }
+    let b = std.bytes.Bytes.with_capacity(raw_bytes.len())
+    b.push_bytes(raw_bytes.slice(0, raw_bytes.len()))
+    let c = std.json.Cursor.new(b.view_of())
+    let doc_opt = try { c.next_doc()? } catch { std.json.Bad { .. } => return out }
+    let .Some(obj_c) = doc_opt else { return out }
+    if acp_json_kind_or_null(obj_c) != .Object { return out }
+    let obj = obj_c
+    loop {
+        let f_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let k = match try f.key_str() { .Ok(s) => s, .Err(_) => continue }
+        if acp_json_as_str_opt(f.value) is .Some(v) {
+            out.push((k, v))
+        }
+        continue
+    }
+    out
+}
+
+priv fn art_dom_write_grant_map(data_dir: str, path: str, pairs: Vec<(str, str)>) needs { std.sys.Fs } {
+    let arts_root = std.path.join(data_dir, "artifacts")
+    if art_dom_ensure_real_dir(arts_root) is .Err(_) { return }
+    if pairs.is_empty() {
+        match try std.sys.Fs.remove(path) { .Ok(_) | .Err(_) => () }
+        return
+    }
+    let w = std.json.Writer.with_capacity(64 + pairs.len() * 96)
+    w.begin_object()
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        w.field_str(k, v)
+    }
+    w.end_object()
+    let s = w.finish()
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    match try std.sys.Fs.write_atomic(path, b.view_of()) { .Ok(_) | .Err(_) => () }
+}
+
+priv fn art_dom_revoke_grant(data_dir: str, path: str, artifact_id: str) needs { std.sys.Fs } {
+    let grants = art_dom_read_grant_map(path)
+    if grants.is_empty() { return }
+    let next: Vec<(str, str)> = []
+    let changed = false
+    let prefix = "$artifact_id:"
+    for i in 0..grants.len() {
+        let (k, v) = grants[i]
+        if k == artifact_id || k.starts_with(prefix) {
+            changed = true
+        } else {
+            next.push((k.clone(), v.clone()))
+        }
+    }
+    if changed {
+        art_dom_write_grant_map(data_dir, path, next)
+    }
+}
+
+priv fn art_dom_handle_open_browser_offline(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    if artifact_id.is_empty() {
+        return .Err { message: "artifacts.openBrowser requires artifactId", problem_code: .Some("bad_args") }
+    }
+    let a = match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "Preview unavailable", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if a.kind != "html" {
+        return .Err { message: "Preview unavailable", problem_code: .Some("not_found") }
+    }
+    let ver = acp_json_opt_i64(doc, "version") ?? a.current_version
+    match try art_dom_db_get_version(db, artifact_id, ver) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return .Err { message: "Preview unavailable", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let path = art_dom_browser_state_path(data_dir)
+    let grants = art_dom_read_grant_map(path)
+    let grant_key = "$artifact_id:$ver"
+    let existing: Option<str> = for i in 0..grants.len() {
+        let (k, v) = grants[i]
+        if k == grant_key { break .Some(v.clone()) }
+    } else { .None }
+    let url = match existing {
+        .Some(u) => u,
+        .None => {
+            let tok = match try host_random_id("", 24u64) {
+                .Ok(t) => t,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("io_error") },
+            }
+            // Ephemeral high port derived from CSPRNG bytes in [49152, 65534]
+            let port_num: u64 = 49152u64 + ((tok.byte(0).to_u64() * 256u64 + tok.byte(1).to_u64()) % 16380u64)
+            let fresh = "http://127.0.0.1:$port_num/p/$tok/"
+            grants.push((grant_key, fresh.clone()))
+            art_dom_write_grant_map(data_dir, path, grants)
+            fresh
+        },
+    }
+    .Ok { result_json: "{\"url\":${std.json.encode<str>(url)}}", events: [] }
+}
+
+pub fn art_dom_handle_lan_core(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    lan_ip_opt: Option<str>,
+    lan_port_opt: Option<u16>,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let artifact_id = acp_json_opt_str(doc, "artifactId") ?? ""
+    let action = acp_json_opt_str(doc, "action") ?? ""
+    if artifact_id.is_empty() || (action != "status" && action != "start" && action != "stop") {
+        return .Err { message: "Unknown LAN action", problem_code: .Some("bad_args") }
+    }
+    let path = art_dom_lan_state_path(data_dir)
+    let grants = art_dom_read_grant_map(path)
+    if action == "stop" {
+        let next: Vec<(str, str)> = []
+        for i in 0..grants.len() {
+            let (k, v) = grants[i]
+            if k != artifact_id { next.push((k.clone(), v.clone())) }
+        }
+        art_dom_write_grant_map(data_dir, path, next)
+        return .Ok { result_json: "{\"url\":null}", events: [] }
+    }
+    if action == "status" {
+        let existing: Option<str> = for i in 0..grants.len() {
+            let (k, v) = grants[i]
+            if k == artifact_id { break .Some(v.clone()) }
+        } else { .None }
+        return match existing {
+            .Some(u) => .Ok { result_json: "{\"url\":${std.json.encode<str>(u)}}", events: [] },
+            .None => .Ok { result_json: "{\"url\":null}", events: [] },
+        }
+    }
+    // action == "start"
+    let a = match try art_dom_db_get(db, artifact_id, false) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "Preview unavailable", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if a.kind != "html" {
+        return .Err { message: "Preview unavailable", problem_code: .Some("not_found") }
+    }
+    let existing: Option<str> = for i in 0..grants.len() {
+        let (k, v) = grants[i]
+        if k == artifact_id { break .Some(v.clone()) }
+    } else { .None }
+    if existing is .Some(u) {
+        return .Ok { result_json: "{\"url\":${std.json.encode<str>(u)}}", events: [] }
+    }
+    let .Some(ip) = lan_ip_opt else {
+        return .Err { message: "No private IPv4 interface is available", problem_code: .Some("lan_unavailable") }
+    }
+    let tok = match try host_random_id("", 24u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("io_error") },
+    }
+    let port_u64 = match lan_port_opt {
+        .Some(p) => p.to_u64(),
+        .None => 49152u64 + ((tok.byte(0).to_u64() * 256u64 + tok.byte(1).to_u64()) % 16380u64),
+    }
+    let url = "http://$ip:$port_u64/s/$tok/"
+    grants.push((artifact_id.clone(), url.clone()))
+    art_dom_write_grant_map(data_dir, path, grants)
+    .Ok { result_json: "{\"url\":${std.json.encode<str>(url)}}", events: [] }
+}
+
+/// Finds the first RFC 1918 private IPv4 address on this machine via `std.sys.Net.local_addrs()`.
+pub fn domain_artifacts_find_lan_ipv4() -> Option<std.sys.Ipv4Addr> needs { std.sys.Net } {
+    let addrs = match try std.sys.Net.local_addrs() {
+        .Ok(a) => a,
+        .Err(_) => return .None,
+    }
+    for i in 0..addrs.len() {
+        let bits = addrs[i].bits()
+        if domain_artifacts_is_private_ipv4_bits(bits) {
+            return .Some(addrs[i])
+        }
+    }
+    .None
+}
+

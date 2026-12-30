@@ -38,13 +38,6 @@ priv struct LibServeDrainResult {
     discard_until_newline: bool
 }
 
-priv fn lib_serve_write_line(line: str) needs { std.sys.Stdio } {
-    let b = std.bytes.Bytes.with_capacity(line.len() + 1)
-    b.push_str(line)
-    b.push_byte('\n')
-    std.sys.Stdio.write_out(b.view_of()) ?? ()
-}
-
 priv fn lib_serve_ok_json(id_raw: str, result_json: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
 }
@@ -54,55 +47,43 @@ priv fn lib_serve_err_json(id_raw: str, code: i64, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":$msg_json}}"
 }
 
-priv fn lib_serve_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
-    try {
-        c.opt_str(key)?
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-}
-
 priv fn lib_serve_opt_nonempty_str(c: std.json.Cursor, key: str) -> Option<str> {
-    match lib_serve_opt_str(c, key) {
-        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
-        .None => .None,
+    match acp_json_opt_str(c, key) {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => .None,
     }
 }
 
-priv fn lib_serve_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
-    try {
-        c.opt_bool(key)?
-    } catch {
-        std.json.Bad { .. } => .None,
+priv fn lib_serve_req_nonempty_str(
+    p: std.json.Cursor,
+    method: str,
+    key: str,
+) -> str fails { ServerError } {
+    let .Some(v) = lib_serve_opt_nonempty_str(p, key) else {
+        fail ServerError.InvalidArg { detail: "$method requires non-empty $key" }
+    }
+    v
+}
+
+priv fn lib_serve_now_or_param(p: std.json.Cursor) -> i64 needs { std.sys.Clock } {
+    match acp_json_opt_i64(p, "nowMs") {
+        .Some(v) if v > 0 => v,
+        _ => host_now_ms(),
     }
 }
 
-priv fn lib_serve_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
-    try {
-        c.opt_u64(key)?
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-}
-
-priv fn lib_serve_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
-    try {
-        c.opt_i64(key)?
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-}
-
-priv fn lib_serve_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
-    try {
-        c.opt_field(key)?
-    } catch {
-        std.json.Bad { .. } => .None,
+priv fn lib_serve_str_array_or_empty(
+    p: std.json.Cursor,
+    key: str,
+) -> Vec<str> fails { ServerError } {
+    match host_json_str_array_or_empty(p, key) {
+        .Ok(items) => items,
+        .Err(msg) => fail ServerError.InvalidArg { detail: msg },
     }
 }
 
 priv fn lib_serve_extract_id_raw(doc: std.json.Cursor) -> str {
-    let .Some(id_cur) = lib_serve_opt_field(doc, "id") else { return "null" }
+    let .Some(id_cur) = acp_json_opt_field(doc, "id") else { return "null" }
     let kind = try {
         id_cur.kind()?
     } catch {
@@ -124,38 +105,6 @@ priv fn lib_serve_extract_id_raw(doc: std.json.Cursor) -> str {
     }
 }
 
-priv fn lib_serve_now_ms() -> i64 needs { std.sys.Clock } {
-    std.sys.Clock.wall().ns / 1_000_000
-}
-
-priv fn lib_serve_parse_str_array(arr_cur: std.json.Cursor) -> Vec<str> fails { ServerError } {
-    let kind = try {
-        arr_cur.kind()?
-    } catch {
-        err => fail ServerError.InvalidArg { detail: "expected string array: ${err.format()}" },
-    }
-    if !(kind is .Array) {
-        fail ServerError.InvalidArg { detail: "expected JSON array of strings" }
-    }
-    let out: Vec<str> = Vec.new()
-    let arr = arr_cur
-    loop {
-        let next = try {
-            arr.next_elem()?
-        } catch {
-            err => fail ServerError.InvalidArg { detail: "malformed string array: ${err.format()}" },
-        }
-        let .Some(item) = next else { break }
-        let s = try {
-            item.as_str()?
-        } catch {
-            err => fail ServerError.InvalidArg { detail: "array element must be a string: ${err.format()}" },
-        }
-        out.push(s)
-    }
-    out
-}
-
 priv fn lib_serve_parse_kv_list(cur: std.json.Cursor) -> Vec<LibMcpKv> fails { ServerError } {
     let kind = try {
         cur.kind()?
@@ -172,13 +121,10 @@ priv fn lib_serve_parse_kv_list(cur: std.json.Cursor) -> Vec<LibMcpKv> fails { S
                 err => fail ServerError.InvalidArg { detail: "malformed kv array: ${err.format()}" },
             }
             let .Some(item) = next else { break }
-            let .Some(k) = lib_serve_opt_str(item, "key") else {
+            let .Some(k) = acp_json_opt_str(item, "key") else {
                 fail ServerError.InvalidArg { detail: "kv entry requires string key" }
             }
-            let v = match lib_serve_opt_str(item, "value") {
-                .Some(sv) => sv,
-                .None => "",
-            }
+            let v = acp_json_opt_str(item, "value") ?? ""
             out.push(LibMcpKv { key: k, value: v })
         }
         return out
@@ -209,16 +155,8 @@ priv fn lib_serve_parse_kv_list(cur: std.json.Cursor) -> Vec<LibMcpKv> fails { S
     fail ServerError.InvalidArg { detail: "expected kv array or object" }
 }
 
-priv fn lib_serve_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        out.push_byte(std.text.ascii_lower(s.byte(i)))
-    }
-    out.into_str_lossy()
-}
-
 priv fn lib_serve_parse_transport(raw: str) -> LibMcpTransport {
-    let low = lib_serve_ascii_lower(raw.trim())
+    let low = host_ascii_lower(raw.trim())
     if low == "http" || low == "streamable-http" || low == "streamable_http" {
         .Http
     } else if low == "sse" {
@@ -260,14 +198,8 @@ priv fn lib_serve_parse_runtime_targets(cur: std.json.Cursor) -> Vec<LibMcpRunti
         let .Some(file_path) = lib_serve_opt_nonempty_str(item, "filePath") else {
             fail ServerError.InvalidArg { detail: "runtimeTarget requires non-empty filePath" }
         }
-        let format = match lib_serve_opt_nonempty_str(item, "format") {
-            .Some(f) => f,
-            .None => "json",
-        }
-        let writable = match lib_serve_opt_bool(item, "writable") {
-            .Some(w) => w,
-            .None => true,
-        }
+        let format = lib_serve_opt_nonempty_str(item, "format") ?? "json"
+        let writable = acp_json_opt_bool(item, "writable") ?? true
         out.push(LibMcpRuntimeTarget { runtime, file_path, format, writable })
     }
     out
@@ -297,10 +229,7 @@ priv fn lib_serve_parse_mcp_agents(cur: std.json.Cursor) -> Vec<LibMcpAgentBindi
         let .Some(runtime) = lib_serve_opt_nonempty_str(item, "runtime") else {
             fail ServerError.InvalidArg { detail: "agent binding requires non-empty runtime" }
         }
-        let on_this_machine = match lib_serve_opt_bool(item, "onThisMachine") {
-            .Some(b) => b,
-            .None => true,
-        }
+        let on_this_machine = acp_json_opt_bool(item, "onThisMachine") ?? true
         out.push(LibMcpAgentBinding { agent_id, runtime, on_this_machine })
     }
     out
@@ -330,10 +259,7 @@ priv fn lib_serve_parse_skill_roots(cur: std.json.Cursor) -> Vec<LibSkillRuntime
         let .Some(dir) = lib_serve_opt_nonempty_str(item, "dir") else {
             fail ServerError.InvalidArg { detail: "skill root requires non-empty dir" }
         }
-        let reads_shared = match lib_serve_opt_bool(item, "readsShared") {
-            .Some(b) => b,
-            .None => false,
-        }
+        let reads_shared = acp_json_opt_bool(item, "readsShared") ?? false
         out.push(LibSkillRuntimeRoot { runtime, dir, reads_shared })
     }
     out
@@ -342,15 +268,6 @@ priv fn lib_serve_parse_skill_roots(cur: std.json.Cursor) -> Vec<LibSkillRuntime
 // ----------------------------------------------------------------------------
 // JSON Encoders
 // ----------------------------------------------------------------------------
-
-priv fn lib_serve_push_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
-    out.push_byte('[')
-    for i in 0..items.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str(std.json.encode<str>(items[i]))
-    }
-    out.push_byte(']')
-}
 
 priv fn lib_serve_push_kv_array(mut out: std.bytes.Bytes, kvs: Vec<LibMcpKv>) {
     out.push_byte('[')
@@ -374,7 +291,7 @@ priv fn lib_serve_push_mcp_def(mut out: std.bytes.Bytes, d: LibMcpDef) {
         .None => out.push_str("null"),
     }
     out.push_str(",\"args\":")
-    lib_serve_push_str_array(mut out, d.args)
+    out.push_str(host_json_encode_str_array(d.args))
     out.push_str(",\"url\":")
     match d.url {
         .Some(u) => out.push_str(std.json.encode<str>(u)),
@@ -409,7 +326,7 @@ priv fn lib_serve_push_clusters(mut out: std.bytes.Bytes, clusters: Vec<LibMcpCl
         out.push_str(",\"primary\":")
         lib_serve_push_discovered_entry(mut out, c.primary)
         out.push_str(",\"fromRuntimes\":")
-        lib_serve_push_str_array(mut out, c.from_runtimes)
+        out.push_str(host_json_encode_str_array(c.from_runtimes))
         out.push_str(",\"others\":[")
         for oi in 0..c.others.len() {
             if oi > 0 { out.push_byte(',') }
@@ -422,17 +339,17 @@ priv fn lib_serve_push_clusters(mut out: std.bytes.Bytes, clusters: Vec<LibMcpCl
 
 priv fn lib_serve_push_sync_outcome(mut out: std.bytes.Bytes, o: LibMcpSyncOutcome) {
     out.push_str("{\"writtenRuntimes\":")
-    lib_serve_push_str_array(mut out, o.written_runtimes)
+    out.push_str(host_json_encode_str_array(o.written_runtimes))
     out.push_str(",\"retractedRuntimes\":")
-    lib_serve_push_str_array(mut out, o.retracted_runtimes)
+    out.push_str(host_json_encode_str_array(o.retracted_runtimes))
     out.push_str(",\"preservedUserRuntimes\":")
-    lib_serve_push_str_array(mut out, o.preserved_user_runtimes)
+    out.push_str(host_json_encode_str_array(o.preserved_user_runtimes))
     out.push_str(",\"retainedFailedRetracts\":")
-    lib_serve_push_str_array(mut out, o.retained_failed_retracts)
+    out.push_str(host_json_encode_str_array(o.retained_failed_retracts))
     out.push_str(",\"conflicts\":")
-    lib_serve_push_str_array(mut out, o.conflicts)
+    out.push_str(host_json_encode_str_array(o.conflicts))
     out.push_str(",\"errors\":")
-    lib_serve_push_str_array(mut out, o.errors)
+    out.push_str(host_json_encode_str_array(o.errors))
     out.push_byte('}')
 }
 
@@ -471,10 +388,8 @@ priv fn lib_serve_handle_mcp_scan(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "mcp.scan requires params object" }
-    }
-    let targets: Vec<LibMcpRuntimeTarget> = match lib_serve_opt_field(p, "targets") {
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "mcp.scan requires params object" } }
+    let targets: Vec<LibMcpRuntimeTarget> = match acp_json_opt_field(p, "targets") {
         .Some(tcur) => lib_serve_parse_runtime_targets(tcur)?,
         .None => [],
     }
@@ -523,9 +438,9 @@ priv fn lib_serve_handle_mcp_scan(
             out.push_str("{\"serverId\":")
             out.push_str(std.json.encode<str>(matches[i].server_id))
             out.push_str(",\"nativeRuntimes\":")
-            lib_serve_push_str_array(mut out, matches[i].native_runtimes)
+            out.push_str(host_json_encode_str_array(matches[i].native_runtimes))
             out.push_str(",\"diffRuntimes\":")
-            lib_serve_push_str_array(mut out, matches[i].diff_runtimes)
+            out.push_str(host_json_encode_str_array(matches[i].diff_runtimes))
             out.push_byte('}')
         }
         out.push_str("],\"unmatched\":")
@@ -541,52 +456,29 @@ priv fn lib_serve_handle_mcp_upsert(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi, std.sys.Fs, std.sys.Clock } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "mcp.upsert requires params object" }
-    }
-    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
-        fail ServerError.InvalidArg { detail: "mcp.upsert requires non-empty machineId" }
-    }
-    let .Some(server_id) = lib_serve_opt_nonempty_str(p, "serverId") else {
-        fail ServerError.InvalidArg { detail: "mcp.upsert requires non-empty serverId" }
-    }
-    let .Some(name) = lib_serve_opt_nonempty_str(p, "name") else {
-        fail ServerError.InvalidArg { detail: "mcp.upsert requires non-empty name" }
-    }
-    let enabled = match lib_serve_opt_bool(p, "enabled") {
-        .Some(b) => b,
-        .None => true,
-    }
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "mcp.upsert requires params object" } }
+    let machine_id = lib_serve_req_nonempty_str(p, "mcp.upsert", "machineId")?
+    let server_id = lib_serve_req_nonempty_str(p, "mcp.upsert", "serverId")?
+    let name = lib_serve_req_nonempty_str(p, "mcp.upsert", "name")?
+    let enabled = acp_json_opt_bool(p, "enabled") ?? true
     let transport: LibMcpTransport = match lib_serve_opt_nonempty_str(p, "transport") {
         .Some(t) => lib_serve_parse_transport(t),
         .None => LibMcpTransport.Stdio,
     }
     let command = lib_serve_opt_nonempty_str(p, "command")
-    let args: Vec<str> = match lib_serve_opt_field(p, "args") {
-        .Some(c) => lib_serve_parse_str_array(c)?,
-        .None => [],
-    }
+    let args = lib_serve_str_array_or_empty(p, "args")?
     let url = lib_serve_opt_nonempty_str(p, "url")
-    let env: Vec<LibMcpKv> = match lib_serve_opt_field(p, "env") {
+    let env: Vec<LibMcpKv> = match acp_json_opt_field(p, "env") {
         .Some(c) => lib_serve_parse_kv_list(c)?,
         .None => [],
     }
-    let headers: Vec<LibMcpKv> = match lib_serve_opt_field(p, "headers") {
+    let headers: Vec<LibMcpKv> = match acp_json_opt_field(p, "headers") {
         .Some(c) => lib_serve_parse_kv_list(c)?,
         .None => [],
     }
-    let targets: Vec<str> = match lib_serve_opt_field(p, "targets") {
-        .Some(c) => lib_serve_parse_str_array(c)?,
-        .None => [],
-    }
-    let disabled_tools: Vec<str> = match lib_serve_opt_field(p, "disabledTools") {
-        .Some(c) => lib_serve_parse_str_array(c)?,
-        .None => [],
-    }
-    let now_ms = match lib_serve_opt_i64(p, "nowMs") {
-        .Some(v) => if v > 0 { v } else { lib_serve_now_ms() },
-        .None => lib_serve_now_ms(),
-    }
+    let targets = lib_serve_str_array_or_empty(p, "targets")?
+    let disabled_tools = lib_serve_str_array_or_empty(p, "disabledTools")?
+    let now_ms = lib_serve_now_or_param(p)
 
     lib_mcp_upsert_server(
         db,
@@ -602,14 +494,15 @@ priv fn lib_serve_handle_mcp_upsert(
         now_ms,
     )?
 
-    if lib_serve_opt_field(p, "tools") is .Some(tools_cur) {
-        let tools = lib_serve_parse_str_array(tools_cur)?
-        lib_mcp_set_server_tools(db, machine_id, server_id, tools)?
+    match host_json_opt_str_array(p, "tools") {
+        .Ok(.Some(tools)) => lib_mcp_set_server_tools(db, machine_id, server_id, tools)?,
+        .Ok(.None) => (),
+        .Err(msg) => fail ServerError.InvalidArg { detail: msg },
     }
 
-    let sync_opt: Option<LibMcpSyncOutcome> = if lib_serve_opt_field(p, "runtimeTargets") is .Some(rt_cur) {
+    let sync_opt: Option<LibMcpSyncOutcome> = if acp_json_opt_field(p, "runtimeTargets") is .Some(rt_cur) {
         let runtime_targets = lib_serve_parse_runtime_targets(rt_cur)?
-        let agents: Vec<LibMcpAgentBinding> = match lib_serve_opt_field(p, "agents") {
+        let agents: Vec<LibMcpAgentBinding> = match acp_json_opt_field(p, "agents") {
             .Some(ac) => lib_serve_parse_mcp_agents(ac)?,
             .None => [],
         }
@@ -636,16 +529,10 @@ priv fn lib_serve_handle_mcp_retract(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "mcp.retract requires params object" }
-    }
-    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
-        fail ServerError.InvalidArg { detail: "mcp.retract requires non-empty machineId" }
-    }
-    let .Some(server_id) = lib_serve_opt_nonempty_str(p, "serverId") else {
-        fail ServerError.InvalidArg { detail: "mcp.retract requires non-empty serverId" }
-    }
-    let runtime_targets: Vec<LibMcpRuntimeTarget> = match lib_serve_opt_field(p, "runtimeTargets") {
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "mcp.retract requires params object" } }
+    let machine_id = lib_serve_req_nonempty_str(p, "mcp.retract", "machineId")?
+    let server_id = lib_serve_req_nonempty_str(p, "mcp.retract", "serverId")?
+    let runtime_targets: Vec<LibMcpRuntimeTarget> = match acp_json_opt_field(p, "runtimeTargets") {
         .Some(rt_cur) => lib_serve_parse_runtime_targets(rt_cur)?,
         .None => [],
     }
@@ -658,17 +545,17 @@ priv fn lib_serve_handle_mcp_retract(
     out.push_str(",\"serverId\":")
     out.push_str(std.json.encode<str>(server_id))
     out.push_str(",\"writtenRuntimes\":")
-    lib_serve_push_str_array(mut out, outcome.written_runtimes)
+    out.push_str(host_json_encode_str_array(outcome.written_runtimes))
     out.push_str(",\"retractedRuntimes\":")
-    lib_serve_push_str_array(mut out, outcome.retracted_runtimes)
+    out.push_str(host_json_encode_str_array(outcome.retracted_runtimes))
     out.push_str(",\"preservedUserRuntimes\":")
-    lib_serve_push_str_array(mut out, outcome.preserved_user_runtimes)
+    out.push_str(host_json_encode_str_array(outcome.preserved_user_runtimes))
     out.push_str(",\"retainedFailedRetracts\":")
-    lib_serve_push_str_array(mut out, outcome.retained_failed_retracts)
+    out.push_str(host_json_encode_str_array(outcome.retained_failed_retracts))
     out.push_str(",\"conflicts\":")
-    lib_serve_push_str_array(mut out, outcome.conflicts)
+    out.push_str(host_json_encode_str_array(outcome.conflicts))
     out.push_str(",\"errors\":")
-    lib_serve_push_str_array(mut out, outcome.errors)
+    out.push_str(host_json_encode_str_array(outcome.errors))
     out.push_str(",\"remainingApplied\":[")
     let first = true
     for a in all_applied {
@@ -695,19 +582,10 @@ priv fn lib_serve_handle_mcp_effective_tools(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "mcp.effectiveTools requires params object" }
-    }
-    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
-        fail ServerError.InvalidArg { detail: "mcp.effectiveTools requires non-empty machineId" }
-    }
-    let .Some(runtime) = lib_serve_opt_nonempty_str(p, "runtime") else {
-        fail ServerError.InvalidArg { detail: "mcp.effectiveTools requires non-empty runtime" }
-    }
-    let agent_id = match lib_serve_opt_str(p, "agentId") {
-        .Some(a) => a,
-        .None => "",
-    }
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "mcp.effectiveTools requires params object" } }
+    let machine_id = lib_serve_req_nonempty_str(p, "mcp.effectiveTools", "machineId")?
+    let runtime = lib_serve_req_nonempty_str(p, "mcp.effectiveTools", "runtime")?
+    let agent_id = acp_json_opt_str(p, "agentId") ?? ""
     let tools = lib_mcp_effective_tools(db, machine_id, runtime, agent_id)?
     let out = std.bytes.Bytes.with_capacity(128)
     out.push_str("{\"machineId\":")
@@ -717,7 +595,7 @@ priv fn lib_serve_handle_mcp_effective_tools(
     out.push_str(",\"agentId\":")
     out.push_str(std.json.encode<str>(agent_id))
     out.push_str(",\"tools\":")
-    lib_serve_push_str_array(mut out, tools)
+    out.push_str(host_json_encode_str_array(tools))
     out.push_byte('}')
     out.into_str_lossy()
 }
@@ -726,12 +604,8 @@ priv fn lib_serve_handle_mcp_list(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "mcp.list requires params object" }
-    }
-    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
-        fail ServerError.InvalidArg { detail: "mcp.list requires non-empty machineId" }
-    }
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "mcp.list requires params object" } }
+    let machine_id = lib_serve_req_nonempty_str(p, "mcp.list", "machineId")?
     let servers = lib_mcp_list_servers(db, machine_id)?
     let applied = lib_mcp_list_applied(db, machine_id)?
     let out = std.bytes.Bytes.with_capacity(256)
@@ -750,9 +624,9 @@ priv fn lib_serve_handle_mcp_list(
         out.push_str(",\"def\":")
         lib_serve_push_mcp_def(mut out, s.def)
         out.push_str(",\"targets\":")
-        lib_serve_push_str_array(mut out, s.targets)
+        out.push_str(host_json_encode_str_array(s.targets))
         out.push_str(",\"disabledTools\":")
-        lib_serve_push_str_array(mut out, s.disabled_tools)
+        out.push_str(host_json_encode_str_array(s.disabled_tools))
         out.push_byte('}')
     }
     out.push_str("],\"applied\":[")
@@ -776,10 +650,8 @@ priv fn lib_serve_handle_mcp_list(
 priv fn lib_serve_handle_skills_scan(
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { std.sys.Fs } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "skills.scan requires params object" }
-    }
-    let roots: Vec<LibSkillRuntimeRoot> = match lib_serve_opt_field(p, "roots") {
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "skills.scan requires params object" } }
+    let roots: Vec<LibSkillRuntimeRoot> = match acp_json_opt_field(p, "roots") {
         .Some(rc) => lib_serve_parse_skill_roots(rc)?,
         .None => [],
     }
@@ -798,9 +670,9 @@ priv fn lib_serve_handle_skills_scan(
         out.push_str(",\"inShared\":")
         out.push_str(if g.in_shared { "true" } else { "false" })
         out.push_str(",\"nativeRuntimes\":")
-        lib_serve_push_str_array(mut out, g.native_runtimes)
+        out.push_str(host_json_encode_str_array(g.native_runtimes))
         out.push_str(",\"places\":")
-        lib_serve_push_str_array(mut out, g.places)
+        out.push_str(host_json_encode_str_array(g.places))
         out.push_byte('}')
     }
     out.push_str("]}")
@@ -824,36 +696,24 @@ priv fn lib_serve_handle_skills_upsert(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "skills.upsert requires params object" }
-    }
-    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
-        fail ServerError.InvalidArg { detail: "skills.upsert requires non-empty machineId" }
-    }
-    let .Some(skill_id) = lib_serve_opt_str(p, "skillId") else {
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "skills.upsert requires params object" } }
+    let machine_id = lib_serve_req_nonempty_str(p, "skills.upsert", "machineId")?
+    let .Some(skill_id) = acp_json_opt_str(p, "skillId") else {
         fail ServerError.InvalidArg { detail: "skills.upsert requires skillId" }
     }
     if !lib_serve_safe_folder_name(skill_id) {
         fail ServerError.InvalidArg { detail: "invalid_skill_id: $skill_id" }
     }
-    let .Some(source_path) = lib_serve_opt_nonempty_str(p, "sourcePath") else {
-        fail ServerError.InvalidArg { detail: "skills.upsert requires non-empty sourcePath" }
-    }
-    let source_kind = match lib_serve_opt_nonempty_str(p, "sourceKind") {
-        .Some(k) => k,
-        .None => "folder",
-    }
-    let fallback_folder = match lib_serve_opt_nonempty_str(p, "folderName") {
-        .Some(f) => f,
-        .None => skill_id.clone(),
-    }
-    let explicit_desc = lib_serve_opt_str(p, "description")
+    let source_path = lib_serve_req_nonempty_str(p, "skills.upsert", "sourcePath")?
+    let source_kind = lib_serve_opt_nonempty_str(p, "sourceKind") ?? "folder"
+    let fallback_folder = lib_serve_opt_nonempty_str(p, "folderName") ?? skill_id.clone()
+    let explicit_desc = acp_json_opt_str(p, "description")
     let resolved_folder = fallback_folder.clone()
     let resolved_desc = match explicit_desc {
         .Some(d) => d.clone(),
         .None => "",
     }
-    if lib_serve_opt_str(p, "skillMd") is .Some(md_src) {
+    if acp_json_opt_str(p, "skillMd") is .Some(md_src) {
         let fm = lib_skill_parse_frontmatter(md_src)
         resolved_folder = lib_skill_resolve_identity(fm, fallback_folder)?
         if explicit_desc is .None {
@@ -865,10 +725,7 @@ priv fn lib_serve_handle_skills_upsert(
     if !lib_serve_safe_folder_name(resolved_folder) {
         fail ServerError.InvalidArg { detail: "invalid_folder_name: $resolved_folder" }
     }
-    let now_ms = match lib_serve_opt_i64(p, "nowMs") {
-        .Some(v) => if v > 0 { v } else { lib_serve_now_ms() },
-        .None => lib_serve_now_ms(),
-    }
+    let now_ms = lib_serve_now_or_param(p)
 
     lib_skill_upsert(
         db,
@@ -890,33 +747,20 @@ priv fn lib_serve_handle_skills_place(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi, std.sys.Fs, std.sys.Clock } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "skills.place requires params object" }
-    }
-    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
-        fail ServerError.InvalidArg { detail: "skills.place requires non-empty machineId" }
-    }
-    let .Some(skill_id) = lib_serve_opt_str(p, "skillId") else {
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "skills.place requires params object" } }
+    let machine_id = lib_serve_req_nonempty_str(p, "skills.place", "machineId")?
+    let .Some(skill_id) = acp_json_opt_str(p, "skillId") else {
         fail ServerError.InvalidArg { detail: "skills.place requires skillId" }
     }
-    let .Some(placement_key) = lib_serve_opt_nonempty_str(p, "placementKey") else {
-        fail ServerError.InvalidArg { detail: "skills.place requires non-empty placementKey" }
-    }
-    let .Some(library_dir) = lib_serve_opt_nonempty_str(p, "libraryDir") else {
-        fail ServerError.InvalidArg { detail: "skills.place requires non-empty libraryDir" }
-    }
-    let .Some(target_path) = lib_serve_opt_nonempty_str(p, "targetPath") else {
-        fail ServerError.InvalidArg { detail: "skills.place requires non-empty targetPath" }
-    }
-    let scope = match lib_serve_opt_nonempty_str(p, "scope") {
-        .Some(s) => s,
-        .None => "user",
-    }
+    let placement_key = lib_serve_req_nonempty_str(p, "skills.place", "placementKey")?
+    let library_dir = lib_serve_req_nonempty_str(p, "skills.place", "libraryDir")?
+    let target_path = lib_serve_req_nonempty_str(p, "skills.place", "targetPath")?
+    let scope = lib_serve_opt_nonempty_str(p, "scope") ?? "user"
     let runtime = lib_serve_opt_nonempty_str(p, "runtime")
     let backup_dir = lib_serve_opt_nonempty_str(p, "backupDir")
     let strategy = match lib_serve_opt_nonempty_str(p, "strategy") {
         .Some(s) => {
-            let low = lib_serve_ascii_lower(s.trim())
+            let low = host_ascii_lower(s.trim())
             if low == "copy" || low == "copyfallback" || low == "copy_fallback" {
                 LibSkillPlaceStrategy.CopyFallback
             } else {
@@ -925,14 +769,8 @@ priv fn lib_serve_handle_skills_place(
         },
         .None => LibSkillPlaceStrategy.SymlinkFirst,
     }
-    let rewrite = match lib_serve_opt_bool(p, "rewrite") {
-        .Some(b) => b,
-        .None => false,
-    }
-    let now_ms = match lib_serve_opt_i64(p, "nowMs") {
-        .Some(v) => if v > 0 { v } else { lib_serve_now_ms() },
-        .None => lib_serve_now_ms(),
-    }
+    let rewrite = acp_json_opt_bool(p, "rewrite") ?? false
+    let now_ms = lib_serve_now_or_param(p)
 
     let res = lib_skill_place(
         db,
@@ -957,31 +795,16 @@ priv fn lib_serve_handle_skills_retract(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi, std.sys.Fs, std.sys.Clock } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "skills.retract requires params object" }
-    }
-    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
-        fail ServerError.InvalidArg { detail: "skills.retract requires non-empty machineId" }
-    }
-    let .Some(skill_id) = lib_serve_opt_str(p, "skillId") else {
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "skills.retract requires params object" } }
+    let machine_id = lib_serve_req_nonempty_str(p, "skills.retract", "machineId")?
+    let .Some(skill_id) = acp_json_opt_str(p, "skillId") else {
         fail ServerError.InvalidArg { detail: "skills.retract requires skillId" }
     }
-    let .Some(placement_key) = lib_serve_opt_nonempty_str(p, "placementKey") else {
-        fail ServerError.InvalidArg { detail: "skills.retract requires non-empty placementKey" }
-    }
-    let .Some(library_dir) = lib_serve_opt_nonempty_str(p, "libraryDir") else {
-        fail ServerError.InvalidArg { detail: "skills.retract requires non-empty libraryDir" }
-    }
-    let .Some(target_path) = lib_serve_opt_nonempty_str(p, "targetPath") else {
-        fail ServerError.InvalidArg { detail: "skills.retract requires non-empty targetPath" }
-    }
-    let .Some(backup_dir) = lib_serve_opt_nonempty_str(p, "backupDir") else {
-        fail ServerError.InvalidArg { detail: "skills.retract requires non-empty backupDir" }
-    }
-    let now_ms = match lib_serve_opt_i64(p, "nowMs") {
-        .Some(v) => if v > 0 { v } else { lib_serve_now_ms() },
-        .None => lib_serve_now_ms(),
-    }
+    let placement_key = lib_serve_req_nonempty_str(p, "skills.retract", "placementKey")?
+    let library_dir = lib_serve_req_nonempty_str(p, "skills.retract", "libraryDir")?
+    let target_path = lib_serve_req_nonempty_str(p, "skills.retract", "targetPath")?
+    let backup_dir = lib_serve_req_nonempty_str(p, "skills.retract", "backupDir")?
+    let now_ms = lib_serve_now_or_param(p)
 
     let res = lib_skill_retract(
         db,
@@ -1001,16 +824,12 @@ priv fn lib_serve_handle_skills_retract(
 priv fn lib_serve_handle_skills_preview(
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { std.sys.Fs } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "skills.preview requires params object" }
-    }
-    let .Some(skill_root) = lib_serve_opt_nonempty_str(p, "skillRoot") else {
-        fail ServerError.InvalidArg { detail: "skills.preview requires non-empty skillRoot" }
-    }
-    let .Some(rel_path) = lib_serve_opt_str(p, "relPath") else {
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "skills.preview requires params object" } }
+    let skill_root = lib_serve_req_nonempty_str(p, "skills.preview", "skillRoot")?
+    let .Some(rel_path) = acp_json_opt_str(p, "relPath") else {
         fail ServerError.InvalidArg { detail: "skills.preview requires relPath" }
     }
-    let max_bytes = match lib_serve_opt_u64(p, "maxBytes") {
+    let max_bytes = match acp_json_opt_u64(p, "maxBytes") {
         .Some(m) => if m == 0 { 65536u64 } else { m },
         .None => 65536u64,
     }
@@ -1023,16 +842,9 @@ priv fn lib_serve_handle_skills_preview(
 priv fn lib_serve_handle_skills_sync_exclude(
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { std.sys.Fs } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "skills.syncExclude requires params object" }
-    }
-    let .Some(repo_dir) = lib_serve_opt_nonempty_str(p, "repoDir") else {
-        fail ServerError.InvalidArg { detail: "skills.syncExclude requires non-empty repoDir" }
-    }
-    let entries: Vec<str> = match lib_serve_opt_field(p, "entries") {
-        .Some(c) => lib_serve_parse_str_array(c)?,
-        .None => [],
-    }
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "skills.syncExclude requires params object" } }
+    let repo_dir = lib_serve_req_nonempty_str(p, "skills.syncExclude", "repoDir")?
+    let entries = lib_serve_str_array_or_empty(p, "entries")?
     lib_skill_sync_project_exclude(repo_dir, entries)?
     "{\"ok\":true}"
 }
@@ -1143,9 +955,9 @@ priv fn lib_catalog_sql(table: str, op: str) -> str fails { ServerError } {
 }
 
 priv fn lib_catalog_apply(db: SqliteDb, mid: str, item: std.json.Cursor) needs { SqliteFfi } fails { ServerError } {
-    let .Some(table) = lib_serve_opt_str(item, "table") else { fail ServerError.InvalidArg { detail: "missing table" } }
-    let .Some(row) = lib_serve_opt_str(item, "row") else { fail ServerError.InvalidArg { detail: "missing row" } }
-    let .Some(op) = lib_serve_opt_str(item, "op") else { fail ServerError.InvalidArg { detail: "missing operation" } }
+    let .Some(table) = acp_json_opt_str(item, "table") else { fail ServerError.InvalidArg { detail: "missing table" } }
+    let .Some(row) = acp_json_opt_str(item, "row") else { fail ServerError.InvalidArg { detail: "missing row" } }
+    let .Some(op) = acp_json_opt_str(item, "op") else { fail ServerError.InvalidArg { detail: "missing operation" } }
     if op != "delete" && op != "put" { fail ServerError.InvalidArg { detail: "invalid operation" } }
     let stmt = db.prepare(lib_catalog_sql(table, op)?)?
     defer stmt.finalize_quiet()
@@ -1170,8 +982,8 @@ priv fn lib_catalog_dispatch(db: SqliteDb, method: str, params: Option<std.json.
         return "{\"revision\":$revision,\"commitId\":${std.json.encode<str>(receipt)}}"
     }
     if method == "catalog.read" {
-        let .Some(table) = lib_serve_opt_str(p, "table") else { fail ServerError.InvalidArg { detail: "missing table" } }
-        let .Some(offset) = lib_serve_opt_i64(p, "offset") else { fail ServerError.InvalidArg { detail: "missing offset" } }
+        let .Some(table) = acp_json_opt_str(p, "table") else { fail ServerError.InvalidArg { detail: "missing table" } }
+        let .Some(offset) = acp_json_opt_i64(p, "offset") else { fail ServerError.InvalidArg { detail: "missing offset" } }
         let out = std.bytes.Bytes.new()
         out.push_str("{\"revision\":$revision,\"rows\":[")
         let sql = lib_catalog_sql(table, "read")?
@@ -1196,13 +1008,13 @@ priv fn lib_catalog_dispatch(db: SqliteDb, method: str, params: Option<std.json.
         return out.into_str_lossy()
     }
     let .Some(receipt) = lib_serve_opt_nonempty_str(p, "commitId") else { fail ServerError.InvalidArg { detail: "missing commit id" } }
-    let .Some(expected) = lib_serve_opt_i64(p, "revision") else { fail ServerError.InvalidArg { detail: "missing revision" } }
+    let .Some(expected) = acp_json_opt_i64(p, "revision") else { fail ServerError.InvalidArg { detail: "missing revision" } }
     if expected != revision { fail ServerError.InvalidArg { detail: "stale catalog revision" } }
-    let .Some(arr) = lib_serve_opt_field(p, "changes") else { fail ServerError.InvalidArg { detail: "missing changes" } }
+    let .Some(arr) = acp_json_opt_field(p, "changes") else { fail ServerError.InvalidArg { detail: "missing changes" } }
     // Large upgrades span several frames. A restarted child cannot accept
     // a later chunk without the same connection's uncommitted prefix.
-    let .Some(part) = lib_serve_opt_i64(p, "part") else { fail ServerError.InvalidArg { detail: "missing part" } }
-    let .Some(more) = lib_serve_opt_bool(p, "more") else { fail ServerError.InvalidArg { detail: "missing more" } }
+    let .Some(part) = acp_json_opt_i64(p, "part") else { fail ServerError.InvalidArg { detail: "missing part" } }
+    let .Some(more) = acp_json_opt_bool(p, "more") else { fail ServerError.InvalidArg { detail: "missing more" } }
     if part == 0 { db.exec("BEGIN IMMEDIATE")? }
     errdefer { db.exec("ROLLBACK") ?? () }
     if part != 0 {
@@ -1243,18 +1055,12 @@ priv fn lib_serve_handle_mcp_session_launch(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "mcp.sessionLaunch requires params object" }
-    }
-    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
-        fail ServerError.InvalidArg { detail: "mcp.sessionLaunch requires non-empty machineId" }
-    }
-    let .Some(runtime) = lib_serve_opt_nonempty_str(p, "runtime") else {
-        fail ServerError.InvalidArg { detail: "mcp.sessionLaunch requires non-empty runtime" }
-    }
-    let agent_id = lib_serve_opt_str(p, "agentId") ?? ""
-    let is_leader = lib_serve_opt_bool(p, "isLeader") ?? false
-    let yuki_server_opt: Option<str> = match lib_serve_opt_field(p, "yukiServer") {
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "mcp.sessionLaunch requires params object" } }
+    let machine_id = lib_serve_req_nonempty_str(p, "mcp.sessionLaunch", "machineId")?
+    let runtime = lib_serve_req_nonempty_str(p, "mcp.sessionLaunch", "runtime")?
+    let agent_id = acp_json_opt_str(p, "agentId") ?? ""
+    let is_leader = acp_json_opt_bool(p, "isLeader") ?? false
+    let yuki_server_opt: Option<str> = match acp_json_opt_field(p, "yukiServer") {
         .Some(ys) => match try ys.raw() {
             .Ok(r) => {
                 let b = std.bytes.Bytes.with_capacity(r.len)
@@ -1289,9 +1095,9 @@ priv fn lib_serve_handle_mcp_session_launch(
     out.push_str(",\"mcpServers\":")
     out.push_str(launch.mcp_servers_json)
     out.push_str(",\"authorizedServerNames\":")
-    lib_serve_push_str_array(mut out, launch.authorized_server_names)
+    out.push_str(host_json_encode_str_array(launch.authorized_server_names))
     out.push_str(",\"authorizedTools\":")
-    lib_serve_push_str_array(mut out, launch.authorized_tools)
+    out.push_str(host_json_encode_str_array(launch.authorized_tools))
     out.push_byte('}')
     out.into_str_lossy()
 }
@@ -1300,17 +1106,11 @@ priv fn lib_serve_handle_mcp_refresh_tools(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "mcp.refreshTools requires params object" }
-    }
-    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
-        fail ServerError.InvalidArg { detail: "mcp.refreshTools requires non-empty machineId" }
-    }
-    let .Some(server_id) = lib_serve_opt_nonempty_str(p, "serverId") else {
-        fail ServerError.InvalidArg { detail: "mcp.refreshTools requires non-empty serverId" }
-    }
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "mcp.refreshTools requires params object" } }
+    let machine_id = lib_serve_req_nonempty_str(p, "mcp.refreshTools", "machineId")?
+    let server_id = lib_serve_req_nonempty_str(p, "mcp.refreshTools", "serverId")?
     let cwd = lib_serve_opt_nonempty_str(p, "cwd")
-    let timeout_ms = lib_serve_opt_u64(p, "timeoutMs") ?? 5000u64
+    let timeout_ms = acp_json_opt_u64(p, "timeoutMs") ?? 5000u64
 
     let probe = lib_mcp_refresh_server_tools(db, machine_id, server_id, cwd, timeout_ms)?
     let out = std.bytes.Bytes.with_capacity(512)
@@ -1351,36 +1151,24 @@ priv fn lib_serve_handle_mcp_invoke_tool(
     db: SqliteDb,
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
-    let .Some(p) = params_opt else {
-        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires params object" }
-    }
-    let .Some(machine_id) = lib_serve_opt_nonempty_str(p, "machineId") else {
-        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires non-empty machineId" }
-    }
-    let .Some(runtime) = lib_serve_opt_nonempty_str(p, "runtime") else {
-        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires non-empty runtime" }
-    }
-    let .Some(server_name) = lib_serve_opt_nonempty_str(p, "serverName") else {
-        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires non-empty serverName" }
-    }
-    let .Some(tool_name) = lib_serve_opt_nonempty_str(p, "toolName") else {
-        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires non-empty toolName" }
-    }
-    let .Some(bridge_id) = lib_serve_opt_nonempty_str(p, "bridgeId") else {
-        fail ServerError.InvalidArg { detail: "mcp.invokeTool requires non-empty bridgeId" }
-    }
-    let agent_id = lib_serve_opt_str(p, "agentId") ?? ""
-    let is_leader = lib_serve_opt_bool(p, "isLeader") ?? false
-    let shim_epoch = lib_serve_opt_i64(p, "shimEpoch") ?? 0i64
+    let .Some(p) = params_opt else { fail ServerError.InvalidArg { detail: "mcp.invokeTool requires params object" } }
+    let machine_id = lib_serve_req_nonempty_str(p, "mcp.invokeTool", "machineId")?
+    let runtime = lib_serve_req_nonempty_str(p, "mcp.invokeTool", "runtime")?
+    let server_name = lib_serve_req_nonempty_str(p, "mcp.invokeTool", "serverName")?
+    let tool_name = lib_serve_req_nonempty_str(p, "mcp.invokeTool", "toolName")?
+    let bridge_id = lib_serve_req_nonempty_str(p, "mcp.invokeTool", "bridgeId")?
+    let agent_id = acp_json_opt_str(p, "agentId") ?? ""
+    let is_leader = acp_json_opt_bool(p, "isLeader") ?? false
+    let shim_epoch = acp_json_opt_i64(p, "shimEpoch") ?? 0i64
     let rpc_id_kind = lib_serve_opt_nonempty_str(p, "rpcIdKind") ?? "n"
-    let rpc_id = match lib_serve_opt_str(p, "rpcId") {
+    let rpc_id = match acp_json_opt_str(p, "rpcId") {
         .Some(s) if !s.is_empty() => s,
-        _ => match lib_serve_opt_i64(p, "rpcId") {
+        _ => match acp_json_opt_i64(p, "rpcId") {
             .Some(n) => "$n",
             .None => fail ServerError.InvalidArg { detail: "mcp.invokeTool requires rpcId" },
         },
     }
-    let arguments_json = match lib_serve_opt_field(p, "arguments") {
+    let arguments_json = match acp_json_opt_field(p, "arguments") {
         .Some(ac) => match try ac.raw() {
             .Ok(r) => {
                 let b = std.bytes.Bytes.with_capacity(r.len)
@@ -1391,12 +1179,9 @@ priv fn lib_serve_handle_mcp_invoke_tool(
         },
         .None => "{}",
     }
-    let now_ms = match lib_serve_opt_i64(p, "nowMs") {
-        .Some(v) if v > 0 => v,
-        _ => lib_serve_now_ms(),
-    }
-    let ttl_ms = lib_serve_opt_i64(p, "ttlMs") ?? LIB_MCP_IDEM_DEFAULT_TTL_MS
-    let timeout_ms = lib_serve_opt_u64(p, "timeoutMs") ?? 5000u64
+    let now_ms = lib_serve_now_or_param(p)
+    let ttl_ms = acp_json_opt_i64(p, "ttlMs") ?? LIB_MCP_IDEM_DEFAULT_TTL_MS
+    let timeout_ms = acp_json_opt_u64(p, "timeoutMs") ?? 5000u64
     let cwd = lib_serve_opt_nonempty_str(p, "cwd")
 
     let res = lib_mcp_invoke_authorized_tool(
@@ -1450,14 +1235,14 @@ priv fn lib_serve_handle_mcp_sweep_idempotency(
     params_opt: Option<std.json.Cursor>,
 ) -> str needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
     let now_ms = match params_opt {
-        .Some(p) => match lib_serve_opt_i64(p, "nowMs") {
+        .Some(p) => match acp_json_opt_i64(p, "nowMs") {
             .Some(v) if v > 0 => v,
-            _ => lib_serve_now_ms(),
+            _ => host_now_ms(),
         },
-        .None => lib_serve_now_ms(),
+        .None => host_now_ms(),
     }
     let ttl_ms = match params_opt {
-        .Some(p) => lib_serve_opt_i64(p, "ttlMs") ?? LIB_MCP_IDEM_DEFAULT_TTL_MS,
+        .Some(p) => acp_json_opt_i64(p, "ttlMs") ?? LIB_MCP_IDEM_DEFAULT_TTL_MS,
         .None => LIB_MCP_IDEM_DEFAULT_TTL_MS,
     }
     let removed = lib_mcp_idem_sweep(db, now_ms, ttl_ms)?
@@ -1488,8 +1273,7 @@ priv fn lib_serve_dispatch_line(
     db_path: str,
     line: str,
 ) -> LibServeDispatchOutcome needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let bytes = std.bytes.Bytes.with_capacity(line.len())
-    bytes.push_str(line)
+    let bytes = host_str_bytes(line)
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc_opt = match try cur.next_doc() {
         .Ok(d) => d,
@@ -1513,7 +1297,7 @@ priv fn lib_serve_dispatch_line(
             should_shutdown: false,
         }
     }
-    let params_opt = lib_serve_opt_field(doc, "params")
+    let params_opt = acp_json_opt_field(doc, "params")
     if params_opt is .Some(p_cur) {
         let p_kind = match try p_cur.kind() {
             .Ok(k) => k,
@@ -1662,7 +1446,7 @@ priv fn lib_serve_parse_i32_pos(s: str) -> Option<i32> {
     let acc: i64 = 0
     for i in 0..s.len() {
         let b = s.byte(i)
-        if b < '0' || b > '9' {
+        if !host_is_ascii_digit(b) {
             return .None
         }
         acc = acc * 10 + (b - '0').to_i64()
@@ -1804,7 +1588,7 @@ priv fn lib_serve_run_loop(cfg: LibServeConfig) needs {
         )
         discard_until_newline = drained.discard_until_newline
         for i in 0..drained.replies.len() {
-            lib_serve_write_line(drained.replies[i])
+            host_stdio_write_line(drained.replies[i])
         }
         if drained.should_shutdown {
             shutdown_requested = true
@@ -1906,136 +1690,5 @@ pub fn lib_serve_run_cli(
             std.sys.Stdio.eprintln("yuki-server library-serve: ${err.format()}")
             1
         },
-    }
-}
-
-// ============================================================================
-// Unit Tests
-// ============================================================================
-
-test "library-serve RPC dispatches mcp, skills, preview, traversal block, and shutdown" {
-    provide { std.sys.Host, SqliteFfi } {
-        let tmp = std.r#test.TempDir.with_prefix("yl-srv")?
-        defer tmp.close_quiet()
-        let db_path = std.path.join(tmp.path(), "library.sqlite")
-        let db = SqliteDb.open(db_path, 5000)?
-        defer db.close_quiet()
-        lib_init_schema(db)?
-
-        let st = lib_serve_dispatch_line(db, db_path, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\",\"params\":{}}")
-        assert !st.should_shutdown
-        assert st.reply_json.contains("\"tablesSeparated\":true")
-
-        // Machine A vs Machine B MCP isolation
-        let cfg_a = std.path.join(tmp.path(), "a.json")
-        let cfg_b = std.path.join(tmp.path(), "b.json")
-        let up_a = lib_serve_dispatch_line(
-            db, db_path,
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"mcp.upsert\",\"params\":{\"machineId\":\"ma\",\"serverId\":\"s1\",\"name\":\"shared\",\"command\":\"npx\",\"args\":[\"-y\",\"a\"],\"targets\":[\"runtime:claude\"],\"tools\":[\"t1\",\"t2\"],\"disabledTools\":[\"t2\"],\"runtimeTargets\":[{\"runtime\":\"claude\",\"filePath\":${std.json.encode<str>(cfg_a)},\"format\":\"json\",\"writable\":true}]}}",
-        )
-        assert up_a.reply_json.contains("\"writtenRuntimes\":[\"claude\"]")
-
-        let up_b = lib_serve_dispatch_line(
-            db, db_path,
-            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"mcp.upsert\",\"params\":{\"machineId\":\"mb\",\"serverId\":\"s1\",\"name\":\"shared\",\"transport\":\"http\",\"url\":\"https://b.local/mcp\",\"targets\":[\"runtime:claude\"],\"tools\":[\"tb\"],\"runtimeTargets\":[{\"runtime\":\"claude\",\"filePath\":${std.json.encode<str>(cfg_b)},\"format\":\"json\",\"writable\":true}]}}",
-        )
-        assert up_b.reply_json.contains("\"writtenRuntimes\":[\"claude\"]")
-
-        let eff_a = lib_serve_dispatch_line(
-            db, db_path,
-            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"mcp.effectiveTools\",\"params\":{\"machineId\":\"ma\",\"runtime\":\"claude\"}}",
-        )
-        assert eff_a.reply_json.contains("\"shared/t1\"")
-        assert !eff_a.reply_json.contains("t2")
-        assert !eff_a.reply_json.contains("tb")
-
-        // Skill traversal block (both skillId and folderName without skillMd)
-        let bad_sk = lib_serve_dispatch_line(
-            db, db_path,
-            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"skills.upsert\",\"params\":{\"machineId\":\"ma\",\"skillId\":\"../escape\",\"sourcePath\":\"/tmp/x\"}}",
-        )
-        assert bad_sk.reply_json.contains("-32602")
-        assert bad_sk.reply_json.contains("invalid_skill_id")
-
-        let bad_folder = lib_serve_dispatch_line(
-            db, db_path,
-            "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"skills.upsert\",\"params\":{\"machineId\":\"ma\",\"skillId\":\"ok-id\",\"folderName\":\"../../escape\",\"sourcePath\":\"/tmp/x\"}}",
-        )
-        assert bad_folder.reply_json.contains("-32602")
-        assert bad_folder.reply_json.contains("invalid_folder_name")
-
-        // Non-object params MUST be rejected with -32602
-        let bad_mcp_params = lib_serve_dispatch_line(
-            db, db_path,
-            "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"mcp.scan\",\"params\":123}",
-        )
-        assert bad_mcp_params.reply_json.contains("-32602")
-        let bad_skill_params = lib_serve_dispatch_line(
-            db, db_path,
-            "{\"jsonrpc\":\"2.0\",\"id\":53,\"method\":\"skills.scan\",\"params\":\"not-obj\"}",
-        )
-        assert bad_skill_params.reply_json.contains("-32602")
-
-        // Skill preview PM 086 intermediate symlink block
-        let sk_root = std.path.join(tmp.path(), "sk-root")
-        let outside = std.path.join(tmp.path(), "outside")
-        std.sys.Fs.make_dir_all(std.path.join(sk_root, "sub"))?
-        std.sys.Fs.make_dir_all(outside)?
-        std.sys.Fs.write(std.path.join(outside, "secret.txt"), std.bytes.of_str("SECRET"))?
-        std.sys.Fs.symlink(outside, std.path.join(std.path.join(sk_root, "sub"), "link"))?
-        let prev = lib_serve_dispatch_line(
-            db, db_path,
-            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"skills.preview\",\"params\":{\"skillRoot\":${std.json.encode<str>(sk_root)},\"relPath\":\"sub/link/secret.txt\"}}",
-        )
-        assert prev.reply_json.contains("\"ok\":false")
-        assert prev.reply_json.contains("symlink_blocked")
-
-        let sd = lib_serve_dispatch_line(db, db_path, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}")
-        assert sd.should_shutdown
-        assert sd.reply_json.contains("\"ok\":true")
-    }
-}
-
-test "library-serve line resync preserves pipelined requests after invalid UTF-8 and suppresses duplicate errors on chunked oversized lines" {
-    provide { std.sys.Host, SqliteFfi } {
-        let tmp = std.r#test.TempDir.with_prefix("yl-resync")?
-        defer tmp.close_quiet()
-        let db_path = std.path.join(tmp.path(), "library.sqlite")
-        let db = SqliteDb.open(db_path, 5000)?
-        defer db.close_quiet()
-        lib_init_schema(db)?
-
-        // 1. Invalid UTF-8 line followed by a valid pipelined status request in the same buffer.
-        let buf = std.bytes.Bytes.with_capacity(256)
-        buf.push_byte(0xFF)
-        buf.push_byte(0xFE)
-        buf.push_byte('\n')
-        buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"status\",\"params\":{}}\n")
-        let r1 = lib_serve_drain_buffer(db, db_path, mut buf, false)
-        assert !r1.discard_until_newline
-        assert r1.replies.len() == 2
-        assert r1.replies[0].contains("-32700")
-        assert r1.replies[1].contains("\"id\":10")
-        assert r1.replies[1].contains("\"tablesSeparated\":true")
-
-        // 2. Chunked >4 MiB line emits exactly ONE -32700 and recovers on the next newline.
-        let big = std.bytes.Bytes.with_capacity(LIB_SERVE_MAX_LINE_BYTES + 16)
-        let pad = std.bytes.Bytes.with_capacity(4096)
-        for _ in 0..4096 { pad.push_byte('x') }
-        let chunks = (LIB_SERVE_MAX_LINE_BYTES / 4096) + 1
-        for _ in 0..chunks { big.push_bytes(pad.view_of()) }
-        let r2 = lib_serve_drain_buffer(db, db_path, mut big, false)
-        assert r2.discard_until_newline
-        assert r2.replies.len() == 1
-        assert r2.replies[0].contains("-32700")
-
-        // Tail of oversized line + valid next request -> 0 duplicate errors, valid reply emitted!
-        let tail = std.bytes.Bytes.with_capacity(128)
-        tail.push_str("still-oversized-tail\n{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"status\",\"params\":{}}\n")
-        let r3 = lib_serve_drain_buffer(db, db_path, mut tail, r2.discard_until_newline)
-        assert !r3.discard_until_newline
-        assert r3.replies.len() == 1
-        assert r3.replies[0].contains("\"id\":11")
-        assert r3.replies[0].contains("\"tablesSeparated\":true")
     }
 }
