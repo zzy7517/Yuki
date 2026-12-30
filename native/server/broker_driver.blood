@@ -1533,12 +1533,24 @@ pub fn broker_poll_live_drivers(
     }
 
     // 1. Poll every live Blood Native ACP client session (unbounded concurrent sessions).
-    // Exited clients are immediately reaped and released from `DriverRegistry` so `hostId`
-    // can reopen cleanly and idle brokers stop polling exited children.
+    // Exited or dead (e.g. unattended-reaped) clients are immediately reaped and released
+    // from `DriverRegistry` so `hostId` can reopen cleanly and no child process groups leak (M-005).
     let old_acp = std.mem.replace(mut drivers.acp, [])
     let collected_acp: Vec<(str, Vec<DriverEvent>)> = []
     for entry in move old_acp {
         let BrokerLiveAcp { session_id: sid, client: cli } = move entry
+        let session_dead = match state.sessions.get_view(sid) {
+            .Some(s) => s.dead,
+            .None => true,
+        }
+        if session_dead {
+            let reason = match state.sessions.get_view(sid) {
+                .Some(s) => s.reason.clone() ?? "unattended",
+                .None => "forgotten",
+            }
+            let _ = cli.cancel_and_reap(mut state.driver_registry, reason, 150u64)
+            continue
+        }
         let evs = cli.poll_events(0u64)
         if !evs.is_empty() {
             collected_acp.push((sid.clone(), move evs))
@@ -1553,4 +1565,81 @@ pub fn broker_poll_live_drivers(
         let (sid, evs) = collected_acp[ci]
         broker_ingest_driver_events(mut state, sid, evs)
     }
+}
+
+/// Reaps any live ACP child processes whose sessions were marked dead (e.g. by unattended
+/// timeout in `broker_maintenance_tick`) and advances `read_to` when nothing was unread
+/// before letting go so closing records never pin the daemon alive (M-005 / G37).
+pub fn broker_reap_dead_and_unattended_drivers(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let reaped: u64 = 0
+    let sids = state.sessions.keys()
+    for i in 0..sids.len() {
+        let sid = sids[i]
+        let is_dead = match state.sessions.get_view(sid) {
+            .Some(s) => s.dead,
+            .None => false,
+        }
+        if !is_dead {
+            continue
+        }
+        if drivers.take_acp(sid) is .Some(acp_cli) {
+            let reason = match state.sessions.get_view(sid) {
+                .Some(s) => s.reason.clone() ?? "unattended",
+                .None => "unattended",
+            }
+            let was_all_read = match state.sessions.get_view(sid) {
+                .Some(s) => s.read_to >= s.ring.last_seq,
+                .None => false,
+            }
+            let _ = acp_cli.cancel_and_reap(mut state.driver_registry, reason, 150u64)
+            reaped += 1
+            if was_all_read {
+                if state.sessions.remove(sid) is .Some(s) {
+                    if s.ring.last_seq > s.read_to {
+                        s.read_to = s.ring.last_seq
+                    }
+                    state.sessions.insert(sid.clone(), move s)
+                }
+            }
+        }
+    }
+    // Also reap any orphaned ACP driver whose session entry was already forgotten.
+    let old_acp = std.mem.replace(mut drivers.acp, [])
+    for entry in move old_acp {
+        let BrokerLiveAcp { session_id: sid, client: cli } = move entry
+        if state.sessions.get_view(sid).is_none() {
+            let _ = cli.cancel_and_reap(mut state.driver_registry, "forgotten", 150u64)
+            reaped += 1
+        } else {
+            drivers.acp.push(BrokerLiveAcp { session_id: move sid, client: move cli })
+        }
+    }
+    reaped
+}
+
+/// Runs 1-second broker maintenance ALWAYS (even when remote PTYs are open), immediately
+/// reaping any unattended ACP children and advancing `read_to`. Live PTYs ONLY gate
+/// daemon-level idle-exit, NEVER dead-WAL eviction or unattended session reaping (M-005 / G37).
+pub fn broker_maintenance_tick_with_drivers(
+    mut state: BrokerState,
+    mut drivers: BrokerDrivers,
+    now_ms: i64,
+    has_live_ptys: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let was_stopping = state.stopping
+    let prev_reason = state.stop_reason.clone()
+    broker_maintenance_tick(mut state, now_ms)
+    let reaped = broker_reap_dead_and_unattended_drivers(mut state, mut drivers)
+    if has_live_ptys {
+        // Live PTYs keep the daemon alive (preventing idle exit), while maintenance still ran.
+        state.idle_since_ms = .None
+        if !was_stopping && state.stopping && state.stop_reason == "idle" {
+            state.stopping = false
+            state.stop_reason = prev_reason
+        }
+    }
+    reaped
 }

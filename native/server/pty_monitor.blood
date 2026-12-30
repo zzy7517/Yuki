@@ -16,6 +16,7 @@ shareable extern service PtyFfi {
         file: [u8],
         argv_nul: [u8],
         cwd: [u8],
+        envp_nul: [u8],
         cols: u16,
         rows: u16,
         @ptr mut out_fd: [i32],
@@ -33,6 +34,11 @@ shareable extern service PtyFfi {
     fn sysmon_proc_stat(pid: u32, @ptr mut out_fields: [u64]) -> i32 = "yuki_pty_sysmon_proc_stat"
     fn sysmon_list_pids(mut out_pids: [u32]) -> i32 = "yuki_pty_sysmon_list_pids"
     fn sysmon_machine(@ptr mut out_fields: [u64]) -> i32 = "yuki_pty_sysmon_machine"
+    fn statvfs(path: [u8], @ptr mut out_total: [u64], @ptr mut out_free: [u64]) -> i32 = "yuki_pty_statvfs"
+    fn loadavg_1m(@ptr mut out_load: [f64]) -> i32 = "yuki_pty_loadavg_1m"
+    fn getppid() -> i32 = "yuki_pty_getppid"
+    fn set_nonblocking(fd: i32, nonblocking: i32) -> i32 = "yuki_pty_set_nonblocking"
+    fn unix_connect_nb(path: [u8], timeout_ms: i32, @ptr mut out_fd: [i32]) -> i32 = "yuki_pty_unix_connect_nb"
 }
 
 // ---------------------------------------------------------------- Linux `/proc` sysmon
@@ -44,7 +50,7 @@ pub struct SysmonProcId {
     pub starttime_ticks: u64
 }
 
-/// One live Linux process sampled from `/proc/<pid>/stat` (+ optional `/proc/<pid>/smaps_rollup`).
+/// One live process sampled from `/proc/<pid>/stat` (Linux) or `proc_pidinfo`/`proc_pid_rusage` (macOS).
 @derive(Copy)
 pub struct SysmonProcEntry {
     pub id: SysmonProcId
@@ -56,6 +62,7 @@ pub struct SysmonProcEntry {
     pub rss_bytes: u64
     pub pss_bytes: u64
     pub has_pss: bool
+    pub is_footprint: bool = false
 }
 
 /// Process-tree resource aggregate for one tracked session root `(pid, starttime_ticks)`.
@@ -266,11 +273,11 @@ pub fn sysmon_parse_smaps_rollup(raw: str) -> (Option<u64>, Option<u64>) {
 }
 
 /// Reads a single live process's `(pid, starttime_ticks)` and counters from `/proc/<pid>/stat`
-/// (Linux) or `proc_pidinfo(PROC_PIDTBSDINFO / PROC_PIDTASKINFO)` (macOS).
+/// (Linux) or `proc_pidinfo`/`proc_pid_rusage` (macOS).
 pub fn sysmon_read_proc_stat(pid: u32) -> Option<SysmonProcEntry> needs { PtyFfi, std.sys.Fs } {
     if std.os.target() is .MacOs {
-        let out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
-        if PtyFfi.sysmon_proc_stat(pid, mut out.slice_mut(0, 7)) != 0 {
+        let out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+        if PtyFfi.sysmon_proc_stat(pid, mut out.slice_mut(0, 8)) != 0 {
             return .None
         }
         return .Some(SysmonProcEntry {
@@ -283,6 +290,7 @@ pub fn sysmon_read_proc_stat(pid: u32) -> Option<SysmonProcEntry> needs { PtyFfi
             rss_bytes: out[6],
             pss_bytes: 0,
             has_pss: false,
+            is_footprint: out[7] != 0u64,
         })
     }
     let tck_out: Vec<u64> = [100]
@@ -575,6 +583,51 @@ priv fn sysmon_cgroup_memory(
     0.0
 }
 
+/// Parses a Linux cgroup v2 path from `/proc/<pid>/cgroup`, including bare `0::` -> `"/"`.
+pub fn sysmon_parse_cgroup_v2_path(raw: str) -> Option<str> {
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.starts_with("0::") {
+            let p = t[3..t.len()].trim()
+            return .Some(if p.is_empty() { "/" } else { p.clone() })
+        }
+    }
+    .None
+}
+
+/// Disk space snapshot from POSIX `statvfs`.
+@derive(Copy)
+pub struct SysmonDiskSnapshot {
+    pub free_bytes: u64
+    pub total_bytes: u64
+    pub used_percent: u64
+}
+
+/// Reads volume free/total bytes via `statvfs` (Linux & macOS).
+pub fn sysmon_read_disk(path: str) -> Option<SysmonDiskSnapshot> needs { PtyFfi } {
+    if path.is_empty() { return .None }
+    let pb = host_str_bytes(path)
+    let tot: Vec<u64> = [0]
+    let free: Vec<u64> = [0]
+    if PtyFfi.statvfs(pb.view_of(), mut tot.slice_mut(0, 1), mut free.slice_mut(0, 1)) != 0 || tot[0] == 0 {
+        return .None
+    }
+    let clamped = if free[0] > tot[0] { tot[0] } else { free[0] }
+    let used = tot[0] - clamped
+    let pct = (used * 100u64 + tot[0] / 2u64) / tot[0]
+    .Some(SysmonDiskSnapshot { free_bytes: clamped, total_bytes: tot[0], used_percent: if pct > 100u64 { 100u64 } else { pct } })
+}
+
+/// Reads 1-minute system load average rounded to 2 decimals (POSIX `getloadavg`).
+pub fn sysmon_read_loadavg_1m() -> Option<f64> needs { PtyFfi } {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return .None }
+    let out: Vec<f64> = [0.0]
+    if PtyFfi.loadavg_1m(mut out.slice_mut(0, 1)) != 0 { return .None }
+    let v = out[0]
+    if v < 0.0 || v != v { return .None }
+    .Some(((v * 100.0 + 0.5).to_u64()).to_f64() / 100.0)
+}
+
 /// Samples machine CPU ticks, logical core count, and reclaimable memory from `/proc/stat`
 /// and `/proc/meminfo` (Linux) or Mach `host_processor_info` / `host_statistics64` / `sysctl` (macOS).
 pub fn sysmon_sample_machine() -> SysmonMachineSnapshot needs { PtyFfi, std.sys.Fs } fails { ServerError } {
@@ -674,11 +727,10 @@ pub fn sysmon_sample_machine() -> SysmonMachineSnapshot needs { PtyFfi, std.sys.
         fail ServerError.Io { context: "sysmon.machine", detail: "invalid CPU or memory counters" }
     }
     let groups = read_proc_file("/proc/self/cgroup") ?? ""
-    let psi = for line in groups.lines() {
-        if line.starts_with("0::/") {
-            break sysmon_cgroup_memory("/sys/fs/cgroup", line[3..line.len()], mut mem_total, mut mem_avail)
-        }
-    } else { 0.0 }
+    let psi = match sysmon_parse_cgroup_v2_path(groups) {
+        .Some(cg_path) => sysmon_cgroup_memory("/sys/fs/cgroup", cg_path, mut mem_total, mut mem_avail),
+        .None => 0.0,
+    }
     let used_pct = (mem_total - mem_avail).to_f64() * 100.0 / mem_total.to_f64()
 
     SysmonMachineSnapshot {
@@ -742,21 +794,47 @@ priv fn pack_argv_nul(args: Vec<str>) -> std.bytes.Bytes fails { ServerError } {
     out
 }
 
-pub fn PtySession.spawn(
+priv fn pack_envp_nul(pairs: Vec<str>) -> std.bytes.Bytes fails { ServerError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        let has_eq = false
+        for j in 0..p.len() {
+            let b = p.byte(j)
+            if b == 0 {
+                fail ServerError.InvalidArg { detail: "pty env entry contains embedded NUL byte" }
+            }
+            if b == '=' && j > 0 {
+                has_eq = true
+            }
+        }
+        if !has_eq {
+            fail ServerError.InvalidArg { detail: "pty env entry must be KEY=VALUE" }
+        }
+        out.push_str(p)
+        out.push_byte(0)
+    }
+    out
+}
+
+pub fn PtySession.spawn_with_env(
     file: str,
     args: Vec<str>,
     cwd: str,
+    env_pairs: Option<Vec<str>>,
     cols: u16,
     rows: u16,
 ) -> PtySession needs { PtyFfi, std.sys.Fs } fails { ServerError } {
     if cols == 0 || rows == 0 {
         fail ServerError.InvalidArg { detail: "pty dimensions must be non-zero (${cols}x${rows})" }
     }
-    let fbytes = std.bytes.Bytes.with_capacity(file.len())
-    fbytes.push_str(file)
+    let fbytes = host_str_bytes(file)
     let abytes = pack_argv_nul(args)?
-    let cbytes = std.bytes.Bytes.with_capacity(cwd.len())
-    cbytes.push_str(cwd)
+    let cbytes = host_str_bytes(cwd)
+    let ebytes = match env_pairs {
+        .Some(pairs) => pack_envp_nul(pairs)?,
+        .None => std.bytes.Bytes.new(),
+    }
 
     let fd_out: Vec<i32> = [-1]
     let pid_out: Vec<i32> = [0]
@@ -764,6 +842,7 @@ pub fn PtySession.spawn(
         fbytes.view_of(),
         abytes.view_of(),
         cbytes.view_of(),
+        ebytes.view_of(),
         cols,
         rows,
         mut fd_out.slice_mut(0, 1),
@@ -787,6 +866,16 @@ pub fn PtySession.spawn(
         cols,
         rows,
     }
+}
+
+pub fn PtySession.spawn(
+    file: str,
+    args: Vec<str>,
+    cwd: str,
+    cols: u16,
+    rows: u16,
+) -> PtySession needs { PtyFfi, std.sys.Fs } fails { ServerError } {
+    PtySession.spawn_with_env(file, args, cwd, .None, cols, rows)?
 }
 
 pub fn PtySession.proc_id(s: PtySession) -> SysmonProcId {

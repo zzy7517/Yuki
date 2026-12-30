@@ -25,10 +25,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/statvfs.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -42,6 +45,7 @@
 #include <mach/mach_time.h>
 #include <mach/vm_map.h>
 #include <sys/proc_info.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 static char **get_environ(void) {
     char ***ep = _NSGetEnviron();
@@ -94,10 +98,11 @@ static void write_child_errno(int fd, int err) {
 }
 
 /*
- * Resolves `file` against `PATH` in the parent BEFORE `fork()` so the child can
- * call async-signal-safe `execve` without touching heap or `getenv`.
+ * Resolves `file` against `PATH` (preferring `path_override` when explicit envp
+ * was supplied) in the parent BEFORE `fork()` so the child can call
+ * async-signal-safe `execve` without touching heap or `getenv`.
  */
-static char *resolve_exec_path(const char *file, int *err_out) {
+static char *resolve_exec_path(const char *file, const char *path_override, int *err_out) {
     *err_out = 0;
     if (strchr(file, '/') != NULL) {
         char *copy = strdup(file);
@@ -107,7 +112,9 @@ static char *resolve_exec_path(const char *file, int *err_out) {
         return copy;
     }
 
-    const char *path_env = getenv("PATH");
+    const char *path_env = (path_override != NULL && path_override[0] != '\0')
+        ? path_override
+        : getenv("PATH");
     if (path_env == NULL || path_env[0] == '\0') {
         path_env = "/usr/bin:/bin";
     }
@@ -244,8 +251,93 @@ static void close_inherited_fds_async_safe(int keep_err_fd, int max_fd_fallback)
 }
 
 /*
- * Spawns `file` with NUL-delimited `args` inside a fresh controlling PTY.
+ * Prepares child `envp` BEFORE `fork()`, either from an explicit NUL-delimited
+ * `envp_nul` buffer (when `envp_nul != NULL && envp_len > 0`) or by inheriting
+ * the parent's `environ` (backward-compatible default when NULL/empty).
+ * Ensures `TERM=xterm-256color` is set if absent without calling `getenv`/`setenv`
+ * inside the forked child.
+ */
+static char **prepare_child_env_from(
+    const uint8_t *envp_nul,
+    size_t envp_len,
+    char **env_buf_out,
+    const char **path_out,
+    int *owns_out,
+    int *err_out
+) {
+    *env_buf_out = NULL;
+    *path_out = NULL;
+    *owns_out = 0;
+    *err_out = 0;
+
+    if (envp_nul == NULL || envp_len == 0) {
+        return prepare_child_env(owns_out, err_out);
+    }
+    if (envp_nul[envp_len - 1] != '\0') {
+        *err_out = EINVAL;
+        return NULL;
+    }
+
+    size_t count = 0;
+    for (size_t i = 0; i < envp_len; ++i) {
+        if (envp_nul[i] == '\0') {
+            count += 1;
+        }
+    }
+
+    char *buf = (char *)malloc(envp_len);
+    if (buf == NULL) {
+        *err_out = ENOMEM;
+        return NULL;
+    }
+    memcpy(buf, envp_nul, envp_len);
+
+    char **envp = (char **)malloc((count + 2) * sizeof(char *));
+    if (envp == NULL) {
+        free(buf);
+        *err_out = ENOMEM;
+        return NULL;
+    }
+
+    size_t slot = 0;
+    size_t start = 0;
+    int has_term = 0;
+    for (size_t i = 0; i < envp_len; ++i) {
+        if (buf[i] == '\0') {
+            char *entry = buf + start;
+            char *eq = strchr(entry, '=');
+            if (entry[0] == '\0' || eq == NULL || eq == entry) {
+                free(envp);
+                free(buf);
+                *err_out = EINVAL;
+                return NULL;
+            }
+            if (strncmp(entry, "TERM=", 5) == 0) {
+                has_term = 1;
+            }
+            if (strncmp(entry, "PATH=", 5) == 0) {
+                *path_out = entry + 5;
+            }
+            envp[slot++] = entry;
+            start = i + 1;
+        }
+    }
+    if (!has_term) {
+        static char default_term_explicit[] = "TERM=xterm-256color";
+        envp[slot++] = default_term_explicit;
+    }
+    envp[slot] = NULL;
+    *env_buf_out = buf;
+    *owns_out = 1;
+    return envp;
+}
+
+/*
+ * Spawns `file` with NUL-delimited `args` and optional NUL-delimited `envp_nul`
+ * inside a fresh controlling PTY.
  * `argv_nul` encodes each argument (excluding argv[0]) terminated by '\0'.
+ * `envp_nul` encodes each `KEY=VALUE` entry terminated by '\0'; when NULL or
+ * `envp_len == 0`, inherits parent `environ` (backward-compatible default).
  * Child runs in its own session (`setsid`) and process group (`pgid == pid`).
  * Returns 0 on success, or negative errno on failure.
  */
@@ -256,6 +348,8 @@ int32_t yuki_pty_spawn(
     size_t argv_len,
     const uint8_t *cwd,
     size_t cwd_len,
+    const uint8_t *envp_nul,
+    size_t envp_len,
     uint16_t cols,
     uint16_t rows,
     int32_t *out_master_fd,
@@ -272,9 +366,28 @@ int32_t yuki_pty_spawn(
         return -EINVAL;
     }
 
+    char *env_copy = NULL;
+    const char *path_override = NULL;
+    int owns_env = 0;
+    int env_err = 0;
+    char **child_envp = prepare_child_env_from(
+        envp_nul,
+        envp_len,
+        &env_copy,
+        &path_override,
+        &owns_env,
+        &env_err
+    );
+    if (child_envp == NULL && env_err != 0) {
+        free(cfile);
+        return -env_err;
+    }
+
     int resolve_err = 0;
-    char *exec_path = resolve_exec_path(cfile, &resolve_err);
+    char *exec_path = resolve_exec_path(cfile, path_override, &resolve_err);
     if (exec_path == NULL) {
+        if (owns_env) free(child_envp);
+        free(env_copy);
         free(cfile);
         return -(resolve_err != 0 ? resolve_err : ENOENT);
     }
@@ -283,6 +396,8 @@ int32_t yuki_pty_spawn(
     if (cwd_len > 0) {
         ccwd = dup_checked(cwd, cwd_len);
         if (ccwd == NULL) {
+            if (owns_env) free(child_envp);
+            free(env_copy);
             free(exec_path);
             free(cfile);
             return -EINVAL;
@@ -293,6 +408,8 @@ int32_t yuki_pty_spawn(
     size_t argc = 1;
     if (argv_len > 0) {
         if (argv_nul == NULL || argv_nul[argv_len - 1] != '\0') {
+            if (owns_env) free(child_envp);
+            free(env_copy);
             free(exec_path);
             free(cfile);
             free(ccwd);
@@ -309,6 +426,8 @@ int32_t yuki_pty_spawn(
     if (argv_len > 0) {
         arg_copy = (char *)malloc(argv_len);
         if (arg_copy == NULL) {
+            if (owns_env) free(child_envp);
+            free(env_copy);
             free(exec_path);
             free(cfile);
             free(ccwd);
@@ -319,6 +438,8 @@ int32_t yuki_pty_spawn(
 
     char **argv = (char **)malloc((argc + 1) * sizeof(char *));
     if (argv == NULL) {
+        if (owns_env) free(child_envp);
+        free(env_copy);
         free(arg_copy);
         free(exec_path);
         free(cfile);
@@ -338,18 +459,6 @@ int32_t yuki_pty_spawn(
     }
     argv[slot] = NULL;
 
-    int owns_env = 0;
-    int env_err = 0;
-    char **child_envp = prepare_child_env(&owns_env, &env_err);
-    if (child_envp == NULL && env_err != 0) {
-        free(argv);
-        free(arg_copy);
-        free(exec_path);
-        free(cfile);
-        free(ccwd);
-        return -env_err;
-    }
-
     /* Compute bounded fallback FD upper limit BEFORE `fork()`. */
     long open_max = sysconf(_SC_OPEN_MAX);
     int max_fd_fallback = 4096;
@@ -361,6 +470,7 @@ int32_t yuki_pty_spawn(
     if (master < 0) {
         int err = errno;
         if (owns_env) free(child_envp);
+        free(env_copy);
         free(argv);
         free(arg_copy);
         free(exec_path);
@@ -372,6 +482,7 @@ int32_t yuki_pty_spawn(
         int err = errno;
         close(master);
         if (owns_env) free(child_envp);
+        free(env_copy);
         free(argv);
         free(arg_copy);
         free(exec_path);
@@ -387,6 +498,7 @@ int32_t yuki_pty_spawn(
         int err = errno != 0 ? errno : EIO;
         close(master);
         if (owns_env) free(child_envp);
+        free(env_copy);
         free(argv);
         free(arg_copy);
         free(exec_path);
@@ -400,6 +512,7 @@ int32_t yuki_pty_spawn(
         int err = pt_rc > 0 ? pt_rc : (errno != 0 ? errno : EIO);
         close(master);
         if (owns_env) free(child_envp);
+        free(env_copy);
         free(argv);
         free(arg_copy);
         free(exec_path);
@@ -420,6 +533,7 @@ int32_t yuki_pty_spawn(
         int err = errno;
         close(master);
         if (owns_env) free(child_envp);
+        free(env_copy);
         free(argv);
         free(arg_copy);
         free(exec_path);
@@ -435,6 +549,7 @@ int32_t yuki_pty_spawn(
         close(err_pipe[1]);
         close(master);
         if (owns_env) free(child_envp);
+        free(env_copy);
         free(argv);
         free(arg_copy);
         free(exec_path);
@@ -506,6 +621,7 @@ int32_t yuki_pty_spawn(
 
     close(err_pipe[1]);
     if (owns_env) free(child_envp);
+    free(env_copy);
     free(argv);
     free(arg_copy);
     free(exec_path);
@@ -768,13 +884,14 @@ int32_t yuki_pty_sysmon_proc_stat(uint32_t pid, uint64_t *out_fields) {
 
     uint64_t cpu_micros = 0;
     uint64_t cpu_ticks = 0;
-    uint64_t rss_bytes = 0;
+    uint64_t mem_bytes = 0;
+    uint64_t mem_is_footprint = 0;
 
     struct proc_taskinfo ti;
     memset(&ti, 0, sizeof(ti));
     int ti_rc = proc_pidinfo((int)pid, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti));
     if (ti_rc >= (int)sizeof(ti)) {
-        rss_bytes = (uint64_t)ti.pti_resident_size;
+        mem_bytes = (uint64_t)ti.pti_resident_size;
         mach_timebase_info_data_t tb;
         memset(&tb, 0, sizeof(tb));
         if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom > 0) {
@@ -786,13 +903,21 @@ int32_t yuki_pty_sysmon_proc_stat(uint32_t pid, uint64_t *out_fields) {
         }
     }
 
+    struct rusage_info_v2 ri;
+    memset(&ri, 0, sizeof(ri));
+    if (proc_pid_rusage((int)pid, RUSAGE_INFO_V2, (rusage_info_t *)&ri) == 0 && ri.ri_phys_footprint > 0) {
+        mem_bytes = (uint64_t)ri.ri_phys_footprint;
+        mem_is_footprint = 1ULL;
+    }
+
     out_fields[0] = start_us;
     out_fields[1] = (uint64_t)bsd.pbi_ppid;
     out_fields[2] = (uint64_t)bsd.pbi_pgid;
     out_fields[3] = sid_u64;
     out_fields[4] = cpu_ticks;
     out_fields[5] = cpu_micros;
-    out_fields[6] = rss_bytes;
+    out_fields[6] = mem_bytes;
+    out_fields[7] = mem_is_footprint;
     return 0;
 #else
     (void)pid;
@@ -937,4 +1062,171 @@ int32_t yuki_pty_sysmon_machine(uint64_t *out_fields) {
     (void)out_fields;
     return -ENOSYS;
 #endif
+}
+
+/*
+ * POSIX `statvfs` disk space probe (pure libc on Linux & macOS).
+ * Populates total volume bytes and unprivileged-available (`f_bavail`) free bytes.
+ */
+int32_t yuki_pty_statvfs(
+    const uint8_t *path,
+    size_t path_len,
+    uint64_t *out_total_bytes,
+    uint64_t *out_free_bytes
+) {
+    if (path == NULL || path_len == 0 || out_total_bytes == NULL || out_free_bytes == NULL) {
+        return -EINVAL;
+    }
+    char *cpath = dup_checked(path, path_len);
+    if (cpath == NULL) {
+        return -EINVAL;
+    }
+    struct statvfs st;
+    memset(&st, 0, sizeof(st));
+    int rc = statvfs(cpath, &st);
+    int err = errno;
+    free(cpath);
+    if (rc != 0) {
+        return err != 0 ? -err : -EIO;
+    }
+    uint64_t unit = st.f_frsize > 0 ? (uint64_t)st.f_frsize : (uint64_t)st.f_bsize;
+    if (unit == 0 || st.f_blocks == 0) {
+        return -EIO;
+    }
+    uint64_t total = (uint64_t)st.f_blocks * unit;
+    uint64_t avail = (uint64_t)st.f_bavail * unit;
+    if (avail > total) {
+        avail = total;
+    }
+    *out_total_bytes = total;
+    *out_free_bytes = avail;
+    return 0;
+}
+
+/* 1-minute system load average via POSIX/BSD `getloadavg` (libc.so.6 / libSystem). */
+int32_t yuki_pty_loadavg_1m(double *out_load1m) {
+    if (out_load1m == NULL) {
+        return -EINVAL;
+    }
+    double avg[1] = { 0.0 };
+    if (getloadavg(avg, 1) < 1) {
+        return -EIO;
+    }
+    *out_load1m = avg[0];
+    return 0;
+}
+
+/* Returns parent PID (`getppid`) for orphan-bridge watchdog checks. */
+int32_t yuki_pty_getppid(void) {
+    return (int32_t)getppid();
+}
+
+/* Sets or clears `O_NONBLOCK` on an arbitrary FD (e.g. stdout pipe in `--stdio-bridge`). */
+int32_t yuki_pty_set_nonblocking(int32_t fd, int32_t nonblocking) {
+    if (fd < 0) {
+        return -EBADF;
+    }
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) {
+        return -errno;
+    }
+    int next = nonblocking ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    if (fcntl(fd, F_SETFL, next) < 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+/*
+ * Non-blocking AF_UNIX connect with bounded `timeout_ms`.
+ * Returns 0 and sets `*out_fd` (non-blocking + CLOEXEC) on success, or negative
+ * errno (`-ENOENT`, `-ECONNREFUSED`, `-ETIMEDOUT`, etc.) on failure.
+ */
+int32_t yuki_pty_unix_connect_nb(
+    const uint8_t *path,
+    size_t path_len,
+    int32_t timeout_ms,
+    int32_t *out_fd
+) {
+    if (path == NULL || path_len == 0 || out_fd == NULL) {
+        return -EINVAL;
+    }
+    *out_fd = -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (path_len >= sizeof(addr.sun_path)) {
+        return -ENAMETOOLONG;
+    }
+    if (memchr(path, '\0', path_len) != NULL) {
+        return -EINVAL;
+    }
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, path_len);
+    addr.sun_path[path_len] = '\0';
+
+#if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+#else
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    if (set_cloexec(fd) < 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+#endif
+
+    int rc = connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+    if (rc == 0) {
+        *out_fd = (int32_t)fd;
+        return 0;
+    }
+    int err = errno;
+    if (err != EINPROGRESS && err != EAGAIN) {
+        close(fd);
+        return -err;
+    }
+
+    int wait_ms = timeout_ms < 0 ? 0 : timeout_ms;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    int prc;
+    do {
+        prc = poll(&pfd, 1, wait_ms);
+    } while (prc < 0 && errno == EINTR);
+    if (prc == 0) {
+        close(fd);
+        return -ETIMEDOUT;
+    }
+    if (prc < 0) {
+        int perr = errno;
+        close(fd);
+        return -perr;
+    }
+    int so_err = 0;
+    socklen_t so_len = (socklen_t)sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) < 0) {
+        int gerr = errno;
+        close(fd);
+        return -gerr;
+    }
+    if (so_err != 0) {
+        close(fd);
+        return -so_err;
+    }
+    *out_fd = (int32_t)fd;
+    return 0;
 }
