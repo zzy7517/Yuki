@@ -213,9 +213,10 @@ test "D11 domain_projects P1: all 10 Git project ops end-to-end with local Git r
         )
         assert bad_bc_dotdot is .Some(.Err { problem_code: .Some("invalid"), .. })
 
+        // M-047: Symlink checkout path resolves via `realpath` instead of failing on symlink ancestors.
         let sym_work = std.path.join(tmp.path(), "sym-work")
         std.sys.Fs.symlink(work_dir, sym_work)?
-        let bad_bc_sym = domain_projects_dispatch(
+        let ok_bc_sym = domain_projects_dispatch(
             db,
             mut rt,
             "projects",
@@ -224,7 +225,7 @@ test "D11 domain_projects P1: all 10 Git project ops end-to-end with local Git r
             caller,
             now + 49i64,
         )
-        assert bad_bc_sym is .Some(.Err { problem_code: .Some("invalid"), .. })
+        assert ok_bc_sym is .Some(.Ok { .. })
 
         // bindCheckout succeeds when canonicalKey matches.
         let bc_res = domain_projects_dispatch(

@@ -156,13 +156,21 @@ pub fn project_lifecycle_get_full(
     }
 }
 
-/// Lists all non-deleted projects ordered by creation time.
+/// Lists all non-deleted projects whose machine is not a forgotten SSH host (`M-046`),
+/// ordered by creation time.
 pub fn project_lifecycle_list_full(db: SqliteDb) -> Vec<FullProjectRecord> needs { SqliteFfi } fails { ServerError } {
     let out: Vec<FullProjectRecord> = []
     let stmt = db.prepare(
         "SELECT id, project_mode, machine_id, name, kind, owner_agent_id, archived,
                 description, share_reports, rust_acceleration, created_at, updated_at
-         FROM project WHERE deleted_at IS NULL ORDER BY created_at ASC, id ASC;",
+         FROM project
+         WHERE deleted_at IS NULL
+           AND (machine_id IS NULL OR NOT EXISTS (
+             SELECT 1 FROM machine m LEFT JOIN ssh_host s ON s.machine_id = m.id
+             WHERE m.id = project.machine_id AND m.kind = 'ssh'
+               AND (s.id IS NULL OR s.removed_at IS NOT NULL)
+           ))
+         ORDER BY created_at ASC, id ASC;",
     )?
     defer stmt.finalize_quiet()
     while stmt.step()? is .Row {
@@ -258,18 +266,6 @@ priv fn pl_main_conversation_id(db: SqliteDb, project_id: str) -> Option<str> ne
     }
 }
 
-priv fn pl_primary_repo_canonical_key(db: SqliteDb, project_id: str) -> str needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "SELECT canonical_key FROM project_repo WHERE project_id = ?1 ORDER BY position ASC LIMIT 1;",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, project_id)?
-    match stmt.step()? {
-        .Done => "",
-        .Row => stmt.column_text(0)?,
-    }
-}
-
 /// Encodes one `ProjectDirectoryView` matching `packages/client-contracts/src/product.ts`.
 pub fn project_lifecycle_encode_directory_view(d: ProjectDirRecord, home: str) -> str {
     let w = std.json.Writer.with_capacity(224)
@@ -299,21 +295,19 @@ pub fn project_lifecycle_encode_view(
     p: FullProjectRecord,
     home: str,
 ) -> str needs { SqliteFfi } fails { ServerError } {
+    if p.mode == "git" {
+        return dp_encode_git_project_view(db, p, home)?
+    }
     let dirs = project_lifecycle_list_dirs(db, p.id)?
     let facts = pl_task_facts(db, p.id)?
-    let is_git = p.mode == "git"
     let primary_path = if dirs.is_empty() { "" } else { dirs[0].path.clone() }
     let primary_id: Option<str> = if dirs.is_empty() { .None } else { .Some(dirs[0].id.clone()) }
-    let display = if is_git {
-        pl_primary_repo_canonical_key(db, p.id)?
-    } else if dirs.is_empty() {
+    let display = if dirs.is_empty() {
         ""
     } else {
         places_display_path(dirs[0].path, dirs[0].remote_home ?? home)
     }
-    let git_flag = if is_git {
-        true
-    } else if dirs.is_empty() {
+    let git_flag = if dirs.is_empty() {
         false
     } else {
         dirs[0].git ?? false
@@ -380,9 +374,6 @@ pub fn project_lifecycle_encode_view(
     if main_conv is .Some(cid) {
         out.push_str(",\"mainConversationId\":")
         out.push_str(std.json.encode<str>(cid))
-    }
-    if is_git {
-        out.push_str(",\"repos\":[],\"checkouts\":[],\"machineConfigs\":[]")
     }
     out.push_str(",\"createdAt\":")
     out.push_i64(p.created_at)
@@ -563,6 +554,12 @@ priv fn pl_update_project_tx(
     ]
     if archiving {
         pl_pause_project_schedules_tx(db, project_id, now_ms, mut evs)?
+        evs.push(HostWireOutboundEvent {
+            target: "memory",
+            name: "memory:project_discarded",
+            data_json: "{\"projectId\":${std.json.encode<str>(project_id)}}",
+            at_ms: now_ms,
+        })
     }
     .Ok { result_json: "{\"project\":$view_json}", events: move evs }
 }
@@ -629,6 +626,51 @@ priv fn pl_project_has_extra_active_work(
     false
 }
 
+priv fn pl_snapshot_project_convs(
+    db: SqliteDb,
+    ids: Vec<str>,
+) -> Vec<(str, i64, Option<i64>, i64)> needs { SqliteFfi } fails { ServerError } {
+    let saved: Vec<(str, i64, Option<i64>, i64)> = []
+    for i in 0..ids.len() {
+        let s = db.prepare(
+            "SELECT id, archived, archived_at, updated_at
+             FROM conversation
+             WHERE project_id = ?1 AND deleted_at IS NULL;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, ids[i])?
+        while s.step()? is .Row {
+            saved.push((
+                s.column_text(0)?,
+                s.column_i64(1),
+                s.column_i64_opt(2)?,
+                s.column_i64(3),
+            ))
+        }
+    }
+    saved
+}
+
+priv fn pl_restore_project_convs(
+    db: SqliteDb,
+    saved: Vec<(str, i64, Option<i64>, i64)>,
+) needs { SqliteFfi } fails { ServerError } {
+    for i in 0..saved.len() {
+        let (cid, archived, archived_at, updated_at) = saved[i]
+        let u = db.prepare(
+            "UPDATE conversation
+             SET deleted_at = NULL, archived = ?1, archived_at = ?2, updated_at = ?3
+             WHERE id = ?4;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_i64(1, archived)?
+        u.bind_opt_i64(2, archived_at)?
+        u.bind_i64(3, updated_at)?
+        u.bind_text(4, cid)?
+        let _ = u.step()?
+    }
+}
+
 priv fn pl_delete_projects_tx(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -657,11 +699,20 @@ priv fn pl_delete_projects_tx(
             return (.Err { message: "${proj.name} still has active work in flight. Wait for it to finish or stop it before deleting.", problem_code: .Some("project_in_use") }, [])
         }
     }
+    // M-046 history preservation invariant: deleting a project MUST NOT soft-delete its
+    // conversations (only soft-delete the project row, pause schedules, clean project_skill
+    // placements, and retire/release live sessions). Snapshot & atomically restore conversations
+    // in the same transaction around `host_db_soft_delete_projects_tx`.
+    let preserved_convs = pl_snapshot_project_convs(db, ids)?
     let deleted = host_db_soft_delete_projects_tx(db, ids, now_ms)?
+    pl_restore_project_convs(db, preserved_convs)?
     let evs: Vec<HostWireOutboundEvent> = []
     for i in 0..deleted.len() {
         let pid = deleted[i]
         pl_pause_project_schedules_tx(db, pid, now_ms, mut evs)?
+        if host_sql_has_table(db, "project_skill") {
+            host_sql_exec_1_text(db, "DELETE FROM project_skill WHERE project_id = ?1;", pid)?
+        }
         let ev_json = "{\"projectId\":${std.json.encode<str>(pid)},\"deleted\":true}"
         evs.push(HostWireOutboundEvent {
             target: "projects",
@@ -673,6 +724,18 @@ priv fn pl_delete_projects_tx(
             target: "projects.$pid",
             name: "project:deleted",
             data_json: ev_json,
+            at_ms: now_ms,
+        })
+        evs.push(HostWireOutboundEvent {
+            target: "skills",
+            name: "skills:project_deleted",
+            data_json: "{\"projectId\":${std.json.encode<str>(pid)}}",
+            at_ms: now_ms,
+        })
+        evs.push(HostWireOutboundEvent {
+            target: "memory",
+            name: "memory:project_discarded",
+            data_json: "{\"projectId\":${std.json.encode<str>(pid)}}",
             at_ms: now_ms,
         })
     }
@@ -748,4 +811,491 @@ pub fn project_lifecycle_archive_or_delete(
         return .Some(project_lifecycle_delete(db, mut rt, doc, now_ms))
     }
     .None
+}
+
+// ============================================================================
+// Shared Project Operations (`add({ asGit: true })`, Remote `createFresh`,
+// Depth-3 `dp_scan_nested_local`, Remote Branch Failure Classifiers)
+// ============================================================================
+
+priv fn dp_branch_failure_priority(code: str) -> i64 {
+    if code == "remote_branch_auth" { return 5i64 }
+    if code == "remote_branch_not_found" { return 4i64 }
+    if code == "remote_branch_timeout" { return 3i64 }
+    if code == "remote_branch_unreachable" { return 2i64 }
+    if code == "remote_branch_failed" { return 1i64 }
+    0i64
+}
+
+priv fn dp_pick_branch_failure(
+    cur: Option<(str, str)>,
+    next_code: str,
+    next_msg: str,
+) -> Option<(str, str)> {
+    match cur {
+        .None => .Some((next_code.clone(), next_msg.clone())),
+        .Some((cc, cm)) => {
+            if dp_branch_failure_priority(next_code) > dp_branch_failure_priority(cc) {
+                .Some((next_code.clone(), next_msg.clone()))
+            } else {
+                .Some((cc.clone(), cm.clone()))
+            }
+        },
+    }
+}
+
+priv fn dp_classify_ls_remote_err(stderr: str) -> (str, str) {
+    let lower = host_ascii_lower(stderr)
+    if lower.contains("authentication failed")
+        || lower.contains("permission denied")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("publickey")
+        || lower.contains("host key verification failed")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("returned error: 401")
+        || lower.contains("returned error: 403")
+    {
+        return ("remote_branch_auth", "Authentication failed while fetching remote branches.")
+    }
+    if lower.contains("repository not found")
+        || lower.contains("could not find repository")
+        || lower.contains("does not appear to be a git repository")
+        || lower.contains("returned error: 404")
+    {
+        return ("remote_branch_not_found", "Remote repository was not found or access was denied.")
+    }
+    if lower.contains("could not resolve host")
+        || lower.contains("failed to connect")
+        || lower.contains("connection refused")
+        || lower.contains("connection timed out")
+        || lower.contains("network is unreachable")
+        || lower.contains("could not read from remote repository")
+    {
+        return ("remote_branch_unreachable", "Could not reach the Git remote repository.")
+    }
+    ("remote_branch_failed", "Could not fetch remote branches.")
+}
+
+/// Depth-3 local breadth-first Git repository scanner (shared by `projects.scanNested` & `projects.discoverCheckouts`).
+priv fn dp_scan_nested_local(root_path: str) -> (bool, Vec<(str, str)>, bool) needs { std.sys.Fs } {
+    if places_has_git_marker(root_path) {
+        return (true, [], false)
+    }
+    let repos: Vec<(str, str)> = []
+    let truncated = false
+    let queue: Vec<(str, u64)> = [(root_path.clone(), 0u64)]
+    let qhead: u64 = 0
+    while qhead < queue.len() {
+        let cur_abs = queue[qhead].0.clone()
+        let depth = queue[qhead].1
+        qhead += 1
+        let entries = match try std.sys.Fs.list(cur_abs) {
+            .Ok(list) => list,
+            .Err(_) => continue,
+        }
+        let names: Vec<str> = Vec.with_capacity(entries.len())
+        for i in 0..entries.len() {
+            let nm = entries[i].name
+            if !nm.is_empty() && nm != "." && nm != ".." {
+                names.push(nm.clone())
+            }
+        }
+        names.sort_by { a, b => a.cmp(b) }
+        for i in 0..names.len() {
+            let nm = names[i]
+            if dp_skip_walk_dir_name(nm) {
+                continue
+            }
+            let full = std.path.join(cur_abs, nm)
+            let st = match try std.sys.Fs.lstat(full) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+            if st.kind != .Dir {
+                continue
+            }
+            if places_has_git_marker(full) {
+                if repos.len() >= DP_SCAN_MAX_REPOS {
+                    truncated = true
+                    break
+                }
+                repos.push((full, nm.clone()))
+            } else if depth + 1 >= DP_SCAN_MAX_DEPTH {
+                truncated = true
+            } else {
+                queue.push((full, depth + 1))
+            }
+        }
+        if truncated && repos.len() >= DP_SCAN_MAX_REPOS {
+            break
+        }
+    }
+    (false, move repos, truncated)
+}
+
+/// Remote SSH `projects.createFresh` via remote daemon `places.serve` + `git.run` (`M-043`).
+priv fn dp_handle_create_fresh_remote(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    parent_raw: str,
+    name_raw: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let parent_json = match dpl_remote_places_serve(
+        db,
+        rt,
+        machine_id,
+        "{\"op\":\"resolve\",\"path\":${std.json.encode<str>(parent_raw)}}",
+        15_000u64,
+    ) {
+        .Ok(j) => j,
+        .Err(e) => return e,
+    }
+    let pb = host_str_bytes(parent_json)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let pdoc = match host_json_parse_object(mut pc) {
+        .Ok(d) => d,
+        .Err(_) => return .Err { message: "Invalid remote resolve response", problem_code: .Some("other") },
+    }
+    let parent_path = acp_json_opt_str(pdoc, "path") ?? parent_raw.clone()
+    if !acp_json_bool_or(pdoc, "exists", false) {
+        return .Err { message: "there is nothing at $parent_path", problem_code: .Some("not_found") }
+    }
+    if !acp_json_bool_or(pdoc, "directory", false) {
+        return .Err { message: "$parent_path is not a directory", problem_code: .Some("not_directory") }
+    }
+    let target_path = if parent_path == "/" { "/$name_raw" } else { "$parent_path/$name_raw" }
+    let home = dp_machine_home(db, rt, machine_id)
+    if (try dp_find_project_at_path(db, machine_id, target_path)) is .Ok(.Some(existing)) {
+        let (rec, _) = match try dp_ensure_project_at(db, machine_id, target_path, target_path, .None, .Some(name_raw.clone()), true, true, now_ms) {
+            .Ok(r) => r,
+            .Err(_) => (existing, true),
+        }
+        let view = match try project_lifecycle_encode_view(db, rec, home) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok { result_json: "{\"project\":$view,\"existed\":true}", events: [] }
+    }
+    let there_json = match dpl_remote_places_serve(
+        db,
+        rt,
+        machine_id,
+        "{\"op\":\"resolve\",\"path\":${std.json.encode<str>(target_path)}}",
+        15_000u64,
+    ) {
+        .Ok(j) => j,
+        .Err(e) => return e,
+    }
+    let tb = host_str_bytes(there_json)
+    let tc = std.json.Cursor.new(tb.view_of())
+    let tdoc = match host_json_parse_object(mut tc) {
+        .Ok(d) => d,
+        .Err(_) => return .Err { message: "Invalid remote resolve response", problem_code: .Some("other") },
+    }
+    if acp_json_bool_or(tdoc, "exists", false) {
+        if !acp_json_bool_or(tdoc, "directory", false) {
+            return .Err { message: "$target_path is not a directory", problem_code: .Some("not_directory") }
+        }
+        let list_json = match dpl_remote_places_serve(
+            db,
+            rt,
+            machine_id,
+            "{\"op\":\"list\",\"path\":${std.json.encode<str>(target_path)},\"files\":true}",
+            15_000u64,
+        ) {
+            .Ok(j) => j,
+            .Err(e) => return e,
+        }
+        let lb = host_str_bytes(list_json)
+        let lc = std.json.Cursor.new(lb.view_of())
+        if host_json_parse_object(mut lc) is .Ok(ldoc) {
+            if acp_json_opt_field(ldoc, "entries") is .Some(earr) {
+                let mut_arr = earr
+                if acp_json_next_elem(mut mut_arr).is_some() {
+                    return .Err {
+                        message: "$name_raw already exists at this location and is not empty",
+                        problem_code: .Some("target_not_empty"),
+                    }
+                }
+            }
+        }
+    } else if dpl_remote_places_serve(
+        db,
+        rt,
+        machine_id,
+        "{\"op\":\"mkdir\",\"parent\":${std.json.encode<str>(parent_path)},\"name\":${std.json.encode<str>(name_raw)}}",
+        15_000u64,
+    ) is .Err(e) {
+        return e
+    }
+    let (init_code, _, init_err, init_to, init_miss) = match dp_remote_git_run(
+        db,
+        rt,
+        machine_id,
+        ["init", "--quiet"],
+        target_path,
+        20_000u64,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return e,
+    }
+    if init_miss {
+        return .Err { message: "git is not installed on this machine", problem_code: .Some("no_git") }
+    }
+    if init_to || init_code != 0i32 {
+        return .Err { message: "git init failed: ${init_err.trim()}", problem_code: .Some("git_init_failed") }
+    }
+    let (cm_code, _, cm_err, cm_to, _) = match dp_remote_git_run(
+        db,
+        rt,
+        machine_id,
+        ["commit", "--quiet", "--allow-empty", "-m", "Initial commit"],
+        target_path,
+        20_000u64,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return e,
+    }
+    if cm_to || cm_code != 0i32 {
+        let low = host_ascii_lower(cm_err)
+        let code = if low.contains("author identity unknown") || low.contains("user.name") || low.contains("user.email") {
+            "git_identity_missing"
+        } else {
+            "initial_commit_failed"
+        }
+        return .Err { message: "the first commit could not be made: ${cm_err.trim()}", problem_code: .Some(code) }
+    }
+    let (rec, existed) = match try dp_ensure_project_at(db, machine_id, target_path, target_path, .None, .Some(name_raw.clone()), true, true, now_ms) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view = match try project_lifecycle_encode_view(db, rec, home) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let existed_s = if existed { "true" } else { "false" }
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent { target: "projects", name: "project:created", data_json: view.clone(), at_ms: now_ms },
+        HostWireOutboundEvent { target: "places", name: "place:updated", data_json: "{}", at_ms: now_ms },
+    ]
+    .Ok { result_json: "{\"project\":$view,\"existed\":$existed_s}", events: move evs }
+}
+
+/// Implements `projects.add({ asGit: true })` (`M-044`):
+/// inspects checkout remotes on local or connected SSH machine, reuses an existing
+/// Git project already binding that path (unarchiving if archived), or creates a new
+/// `mode: "git"` project + repo + bound checkout + machine config.
+priv fn dp_handle_add_git_project(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let (machine_id, is_primary) = match dp_resolve_machine_arg(db, doc) {
+        .Ok(m) => m,
+        .Err(e) => return e,
+    }
+    let raw_path = match host_json_opt_str_checked(doc, "path") {
+        .Ok(.Some(p)) if !p.trim().is_empty() => p,
+        .Ok(_) => return .Err { message: "projects.add requires path", problem_code: .Some("invalid_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let name_opt = match host_json_opt_str_checked(doc, "name") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    let inspected = match dp_inspect_checkout_on_machine(db, rt, machine_id, is_primary, raw_path, false) {
+        .Ok(v) => v,
+        .Err(e) => return e,
+    }
+    if !inspected.repository {
+        return .Err { message: "This directory is not a Git repository.", problem_code: .Some("not_git_repository") }
+    }
+    let home = dp_machine_home(db, rt, machine_id)
+
+    let existing_git: Option<FullProjectRecord> = match (try {
+        let os = dp_machine_os(db, machine_id)
+        let target_key = if is_primary { dp_compare_key(inspected.path) } else { dp_remote_key(inspected.path, os) }
+        let s = db.prepare(
+            "SELECT p.id, d.path FROM project p
+             JOIN project_repo_checkout c ON c.project_id = p.id
+             JOIN directory d ON d.id = c.directory_id
+             WHERE p.deleted_at IS NULL AND p.project_mode = 'git' AND c.machine_id = ?1
+             ORDER BY p.created_at ASC, p.id ASC;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, machine_id)?
+        let found_id: Option<str> = .None
+        while s.step()? is .Row {
+            let dp = s.column_text(1)?
+            let matched = if is_primary { dp_compare_key(dp) == target_key } else { dp_remote_key(dp, os) == target_key }
+            if matched {
+                found_id = .Some(s.column_text(0)?)
+                break
+            }
+        }
+        let res: Option<FullProjectRecord> = match found_id {
+            .Some(pid) => project_lifecycle_get_full(db, pid)?,
+            .None => .None,
+        }
+        res
+    }) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if existing_git is .Some(existing) {
+        let final_rec = if existing.archived {
+            match (try {
+                let u = db.prepare("UPDATE project SET archived = 0, updated_at = ?1 WHERE id = ?2;")?
+                defer u.finalize_quiet()
+                u.bind_i64(1, now_ms)?
+                u.bind_text(2, existing.id)?
+                let _ = u.step()?
+                project_lifecycle_get_full(db, existing.id)?
+            }) {
+                .Ok(.Some(r)) => r,
+                _ => existing,
+            }
+        } else {
+            existing
+        }
+        let view = match try project_lifecycle_encode_view(db, final_rec, home) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "projects", name: "project:added", data_json: view.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "places", name: "place:updated", data_json: "{}", at_ms: now_ms },
+        ]
+        return .Ok { result_json: "{\"project\":$view,\"existed\":true}", events: move evs }
+    }
+
+    let chosen_name: Option<str> = .None
+    let chosen_san: Option<DpSanitizedRemote> = .None
+    let has_cred = false
+    for i in 0..inspected.remotes.len() {
+        let rem = inspected.remotes[i]
+        if rem.sanitized is .Some(s) {
+            chosen_name = .Some(rem.name.clone())
+            chosen_san = .Some(DpSanitizedRemote {
+                remote_url: s.remote_url.clone(),
+                canonical_key: s.canonical_key.clone(),
+                repo_name: s.repo_name.clone(),
+                protocol: s.protocol.clone(),
+            })
+            break
+        } else if rem.problem_code == .Some("remote_has_credentials") {
+            has_cred = true
+        }
+    }
+    let (.Some(rname), .Some(rsan)) = (chosen_name, chosen_san) else {
+        if has_cred {
+            return .Err {
+                message: "Remove tokens or passwords from the Git remote URL before creating a Git project.",
+                problem_code: .Some("remote_has_credentials"),
+            }
+        }
+        return .Err {
+            message: "This Git repository has no valid remote URL configured.",
+            problem_code: .Some("no_git_remote"),
+        }
+    }
+    let proj_name = match name_opt {
+        .Some(n) if !n.trim().is_empty() => n.trim(),
+        _ => rsan.repo_name.clone(),
+    }
+    let proj_id = dp_new_id("proj", now_ms)
+    let repo_id = dp_new_id("repo", now_ms)
+    match (try db.with_transaction() {
+        if is_primary { domain_projects_ensure_primary_machine(db, now_ms)? }
+        let dir_id = if is_primary {
+            dp_directory_at_tx(db, machine_id, raw_path, inspected.path, .None, .Some(true), now_ms)?
+        } else {
+            dp_remote_directory_at_tx(db, machine_id, inspected.path, .Some(true), now_ms)?
+        }
+        if dp_directory_owned_by_agent_home(db, dir_id)? {
+            return HostApiCallResult.Err {
+                message: "An agent's home directory is private",
+                problem_code: .Some("not_your_home"),
+            }
+        }
+        {
+            let ins_p = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, share_reports, follows_home)
+                 VALUES (?1, 'git', NULL, ?2, 'project', NULL, 0, '', ?3, ?3, 0, 0);",
+            )?
+            defer ins_p.finalize_quiet()
+            ins_p.bind_text(1, proj_id)?
+            ins_p.bind_text(2, proj_name)?
+            ins_p.bind_i64(3, now_ms)?
+            let _ = ins_p.step()?
+        }
+        {
+            let ins_r = db.prepare(
+                "INSERT INTO project_repo (id, project_id, position, name, remote_url, canonical_key, default_branch, created_at, updated_at)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5, NULL, ?6, ?6);",
+            )?
+            defer ins_r.finalize_quiet()
+            ins_r.bind_text(1, repo_id)?
+            ins_r.bind_text(2, proj_id)?
+            ins_r.bind_text(3, rsan.repo_name)?
+            ins_r.bind_text(4, rsan.remote_url)?
+            ins_r.bind_text(5, rsan.canonical_key)?
+            ins_r.bind_i64(6, now_ms)?
+            let _ = ins_r.step()?
+        }
+        {
+            let upd_d = db.prepare(
+                "UPDATE directory SET git = 1, git_remote_url = ?1, git_canonical_key = ?2, git_default_branch = ?3, updated_at = ?4 WHERE id = ?5;",
+            )?
+            defer upd_d.finalize_quiet()
+            upd_d.bind_text(1, rsan.remote_url)?
+            upd_d.bind_text(2, rsan.canonical_key)?
+            upd_d.bind_opt_text(3, inspected.default_branch)?
+            upd_d.bind_i64(4, now_ms)?
+            upd_d.bind_text(5, dir_id)?
+            let _ = upd_d.step()?
+        }
+        {
+            let ins_c = db.prepare(
+                "INSERT INTO project_repo_checkout (project_id, repo_id, machine_id, directory_id, remote_name, preferred_remote_url, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?6);",
+            )?
+            defer ins_c.finalize_quiet()
+            ins_c.bind_text(1, proj_id)?
+            ins_c.bind_text(2, repo_id)?
+            ins_c.bind_text(3, machine_id)?
+            ins_c.bind_text(4, dir_id)?
+            ins_c.bind_text(5, rname)?
+            ins_c.bind_i64(6, now_ms)?
+            let _ = ins_c.step()?
+        }
+        {
+            let ins_mc = db.prepare(
+                "INSERT INTO project_machine_config (project_id, machine_id, last_used_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?3)
+                 ON CONFLICT(project_id, machine_id) DO UPDATE SET last_used_at = excluded.last_used_at, updated_at = excluded.updated_at;",
+            )?
+            defer ins_mc.finalize_quiet()
+            ins_mc.bind_text(1, proj_id)?
+            ins_mc.bind_text(2, machine_id)?
+            ins_mc.bind_i64(3, now_ms)?
+            let _ = ins_mc.step()?
+        }
+        let .Some(created) = project_lifecycle_get_full(db, proj_id)? else {
+            fail ServerError.Assertion { detail: "git project '$proj_id' missing after add(asGit)" }
+        }
+        let view = project_lifecycle_encode_view(db, created, home)?
+        let evs: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { target: "projects", name: "project:added", data_json: view.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "places", name: "place:updated", data_json: "{}", at_ms: now_ms },
+        ]
+        HostApiCallResult.Ok { result_json: "{\"project\":$view,\"existed\":false}", events: move evs }
+    }) {
+        .Ok(r) => r,
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
 }

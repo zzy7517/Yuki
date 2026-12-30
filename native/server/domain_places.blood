@@ -18,7 +18,6 @@ priv const PLACES_MAX_RECENT: u64 = 50
 priv const PLACES_MAX_LISTED: u64 = 1000
 priv const PLACES_CLONE_SHOWN_MS: i64 = 600_000
 priv const PLACES_RECENT_KEY: str = "places.recent"
-priv const PLACES_CLONE_TIMEOUT_MS: u64 = 120_000
 priv const PLACES_SEARCH_DEFAULT_LIMIT: i64 = 30
 priv const PLACES_SEARCH_MAX_LIMIT: i64 = 50
 priv const PLACES_SEARCH_MAX_DEPTH: u64 = 6
@@ -305,20 +304,150 @@ pub fn places_find_in_path(command: str) -> Option<str> needs { std.sys.Env, std
     .None
 }
 
-/// Returns `true` iff `dir_path` directly contains a `.git` file or directory.
-pub fn places_has_git_marker(dir_path: str) -> bool needs { std.sys.Fs } {
-    let marker = std.path.join(dir_path, ".git")
-    match try std.sys.Fs.lstat(marker) {
-        .Ok(st) => st.kind == .Dir || st.kind == .File,
+/// Checks if `git_dir` is a common Git directory (`HEAD` file + `objects/` + `refs/` dirs).
+pub fn places_is_common_git_dir(git_dir: str) -> bool needs { std.sys.Fs } {
+    let head_ok = match try std.sys.Fs.stat(std.path.join(git_dir, "HEAD")) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+    if !head_ok {
+        return false
+    }
+    let obj_ok = match try std.sys.Fs.stat(std.path.join(git_dir, "objects")) {
+        .Ok(st) => st.kind == .Dir,
+        .Err(_) => false,
+    }
+    if !obj_ok {
+        return false
+    }
+    match try std.sys.Fs.stat(std.path.join(git_dir, "refs")) {
+        .Ok(st) => st.kind == .Dir,
         .Err(_) => false,
     }
 }
 
-/// Walks upward from `dir_path` to find an enclosing Git worktree root (returns `.Some(root)` or `.None`).
+priv fn places_strip_git_config_comment(raw: str) -> str {
+    let quote: u8 = 0u8
+    let escaped = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if b == '\\' {
+            escaped = true
+            continue
+        }
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            continue
+        }
+        if b == '#' || b == ';' {
+            return host_str_slice(raw, 0u64, i)
+        }
+    }
+    raw.clone()
+}
+
+priv fn places_unquote_git_config_val(raw: str) -> str {
+    let s = places_strip_git_config_comment(raw).trim()
+    if s.len() >= 2u64 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return host_str_slice(s, 1u64, s.len() - 1u64)
+        }
+    }
+    s
+}
+
+/// Returns `true` iff `dir_path` is a bare Git repository (`HEAD` + `objects` + `refs` + `config`
+/// without `[core] bare = false/no/off/0/`), matching `@yuki/reposcan:isBareRepository` (`M-047`).
+pub fn places_is_bare_git_repo(dir_path: str) -> bool needs { std.sys.Fs } {
+    if !places_is_common_git_dir(dir_path) {
+        return false
+    }
+    let cfg_path = std.path.join(dir_path, "config")
+    let cfg_opt: Option<str> = try { std.sys.Fs.read_text(cfg_path)? }
+    let .Some(cfg) = cfg_opt else { return false }
+    let in_core = false
+    let pos: u64 = 0u64
+    let n = cfg.len()
+    while pos <= n {
+        let end = pos
+        while end < n && cfg.byte(end) != '\n' {
+            end += 1u64
+        }
+        let line = host_str_slice(cfg, pos, end).trim()
+        pos = end + 1u64
+        if line.is_empty() || line.byte(0) == '#' || line.byte(0) == ';' {
+            continue
+        }
+        if line.byte(0) == '[' {
+            let close_opt = host_str_find_byte(line, ']', 1u64)
+            if close_opt is .Some(cp) {
+                let sec = host_ascii_lower(host_str_slice(line, 1u64, cp).trim())
+                in_core = sec == "core"
+            }
+            continue
+        }
+        if in_core {
+            if host_str_find_byte(line, '=', 0u64) is .Some(eq) {
+                let k = host_ascii_lower(host_str_slice(line, 0u64, eq).trim())
+                if k == "bare" {
+                    let v = host_ascii_lower(places_unquote_git_config_val(host_str_slice(line, eq + 1u64, line.len())))
+                    return v != "" && v != "false" && v != "no" && v != "off" && v != "0"
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `dir_path` directly contains a `.git` file/directory OR is a bare repository.
+pub fn places_has_git_marker(dir_path: str) -> bool needs { std.sys.Fs } {
+    let marker = std.path.join(dir_path, ".git")
+    let has_dot_git = match try std.sys.Fs.lstat(marker) {
+        .Ok(st) => st.kind == .Dir || st.kind == .File,
+        .Err(_) => false,
+    }
+    if has_dot_git {
+        return true
+    }
+    places_is_bare_git_repo(dir_path)
+}
+
+priv fn places_path_is_inside_dot_git(root: str, path: str) -> bool {
+    if path == root {
+        return false
+    }
+    let prefix = if root == "/" { "/.git" } else { "$root/.git" }
+    path == prefix || host_starts_with(path, "$prefix/")
+}
+
+/// Walks upward from `dir_path` to find an enclosing Git worktree or bare repo root.
 pub fn places_find_git_root(dir_path: str) -> Option<str> needs { std.sys.Fs } {
-    let cur = places_normalize_posix_abs(dir_path)
+    let norm = places_normalize_posix_abs(dir_path)
+    let cur = norm.clone()
     loop {
-        if places_has_git_marker(cur) {
+        if !places_path_is_inside_dot_git(cur, norm) {
+            let marker = std.path.join(cur, ".git")
+            let has_dot_git = match try std.sys.Fs.lstat(marker) {
+                .Ok(st) => st.kind == .Dir || st.kind == .File,
+                .Err(_) => false,
+            }
+            if has_dot_git {
+                return .Some(cur)
+            }
+        }
+        if places_is_bare_git_repo(cur) {
             return .Some(cur)
         }
         let .Some(up) = places_parent_path(cur) else { return .None }
@@ -649,14 +778,6 @@ priv fn dpl_target(db: SqliteDb, doc: std.json.Cursor) -> Result<(str, Option<Ds
     }
 }
 
-priv fn dpl_check_machine(db: SqliteDb, doc: std.json.Cursor) -> Result<str, HostApiCallResult> needs { SqliteFfi } {
-    match dpl_target(db, doc) {
-        .Ok((id, .None)) => .Ok(id),
-        .Ok(_) => .Err(.Err { message: "Unsupported SSH place operation", problem_code: .Some("unsupported") }),
-        .Err(e) => .Err(e),
-    }
-}
-
 priv fn dpl_home(rt: HostRuntimeState, remote: Option<DsshHostRow>) -> str needs { std.sys.Env } {
     match remote {
         .Some(h) => (h.machine_home ?? "").clone(),
@@ -701,13 +822,35 @@ priv fn dpl_build_crumbs(path: str, home: str) -> Vec<(str, str)> {
 }
 
 priv fn dpl_project_id_at(db: SqliteDb, machine_id: str, path: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    // M-046: Union `project_directory` (local projects) and `project_repo_checkout` (Git projects),
+    // excluding soft-deleted projects and forgotten SSH hosts, choosing the oldest project.
     let stmt = db.prepare(
         "SELECT p.id FROM project p
-         JOIN project_directory pd ON pd.project_id = p.id
-         JOIN directory d ON d.id = pd.directory_id
-         WHERE p.deleted_at IS NULL AND p.project_mode = 'local'
-           AND d.machine_id = ?1 AND d.path = ?2
-         ORDER BY pd.position ASC, p.created_at ASC LIMIT 1;",
+         WHERE p.deleted_at IS NULL
+           AND (p.machine_id IS NULL OR NOT EXISTS (
+             SELECT 1 FROM machine m LEFT JOIN ssh_host s ON s.machine_id = m.id
+             WHERE m.id = p.machine_id AND m.kind = 'ssh'
+               AND (s.id IS NULL OR s.removed_at IS NOT NULL)
+           ))
+           AND (
+             EXISTS (
+               SELECT 1 FROM project_directory pd
+               JOIN directory d ON d.id = pd.directory_id
+               WHERE pd.project_id = p.id AND d.machine_id = ?1 AND d.path = ?2
+             )
+             OR EXISTS (
+               SELECT 1 FROM project_repo_checkout c
+               JOIN directory d ON d.id = c.directory_id
+               WHERE c.project_id = p.id AND d.machine_id = ?1 AND d.path = ?2
+                 AND NOT EXISTS (
+                   SELECT 1 FROM machine m2 LEFT JOIN ssh_host s2 ON s2.machine_id = m2.id
+                   WHERE m2.id = c.machine_id AND m2.kind = 'ssh'
+                     AND (s2.id IS NULL OR s2.removed_at IS NOT NULL)
+                 )
+             )
+           )
+         ORDER BY p.created_at ASC, p.id ASC
+         LIMIT 1;",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, machine_id)?
@@ -716,6 +859,64 @@ priv fn dpl_project_id_at(db: SqliteDb, machine_id: str, path: str) -> Option<st
         .Done => .None,
         .Row => .Some(stmt.column_text(0)?),
     }
+}
+
+/// Returns up to `max_n` distinct parent directory paths of the primary machine's most recent
+/// places (unioning `places.recent` and primary-machine local projects), for `discoverCheckouts` (`M-047`).
+priv fn dpl_recent_parent_paths(
+    db: SqliteDb,
+    primary_id: str,
+    max_n: u64,
+) -> Vec<str> needs { SqliteFfi } {
+    let recent_rows = match try dpl_load_recent(db) {
+        .Ok(r) => r,
+        .Err(_) => [],
+    }
+    let merged: Vec<(str, i64)> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..recent_rows.len() {
+        let p = recent_rows[i].path
+        if seen.lookup(p).is_none() {
+            seen.insert(p.clone(), true)
+            merged.push((p.clone(), recent_rows[i].used_at))
+        }
+    }
+    match try {
+        let stmt = db.prepare(
+            "SELECT d.path, p.created_at
+             FROM project p
+             JOIN project_directory pd ON pd.project_id = p.id AND pd.position = 0
+             JOIN directory d ON d.id = pd.directory_id
+             WHERE p.deleted_at IS NULL AND p.project_mode = 'local' AND p.machine_id IN (?1, 'primary')
+             ORDER BY p.created_at DESC;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, primary_id)?
+        while stmt.step()? is .Row {
+            let ppath = stmt.column_text(0)?
+            let created = stmt.column_i64(1)
+            if seen.lookup(ppath).is_none() {
+                seen.insert(ppath.clone(), true)
+                merged.push((ppath, created))
+            }
+        }
+    } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    merged.sort_by { a, b => b.1.cmp(a.1) }
+    let parents: Vec<str> = []
+    let seen_parents: Map<str, bool> = Map.new()
+    let cap = if merged.len() < max_n { merged.len() } else { max_n }
+    for i in 0..cap {
+        if places_parent_path(merged[i].0) is .Some(up) {
+            if seen_parents.lookup(up).is_none() {
+                seen_parents.insert(up.clone(), true)
+                parents.push(up)
+            }
+        }
+    }
+    parents
 }
 
 priv struct DplRemembered {
@@ -769,7 +970,10 @@ priv struct DplCloneRecord {
     ended_at: Option<i64>
 }
 
-priv fn dpl_encode_clone(c: DplCloneRecord) -> str {
+priv fn dpl_encode_clone_with_progress(
+    c: DplCloneRecord,
+    progress: Option<(str, Option<i64>)>,
+) -> str {
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_str("id", c.id)
@@ -781,7 +985,19 @@ priv fn dpl_encode_clone(c: DplCloneRecord) -> str {
     w.field_str("display", c.target_display)
     w.end_object()
     w.field_str("status", c.status)
-    w.field_null("progress")
+    match progress {
+        .Some((phase, pct_opt)) => {
+            w.key("progress")
+            w.begin_object()
+            w.field_str("phase", phase)
+            match pct_opt {
+                .Some(pct) => w.field_i64("percent", pct),
+                .None => w.field_null("percent"),
+            }
+            w.end_object()
+        },
+        .None => w.field_null("progress"),
+    }
     match c.failure_code {
         .Some(code) => {
             w.key("failure")
@@ -798,6 +1014,10 @@ priv fn dpl_encode_clone(c: DplCloneRecord) -> str {
     host_json_write_opt_i64(mut w, "endedAt", c.ended_at)
     w.end_object()
     w.finish()
+}
+
+priv fn dpl_encode_clone(c: DplCloneRecord) -> str {
+    dpl_encode_clone_with_progress(c, .None)
 }
 
 priv fn dpl_load_clones(db: SqliteDb, now_ms: i64) -> Vec<DplCloneRecord> needs { SqliteFfi } fails { ServerError } {
@@ -984,6 +1204,10 @@ pub fn domain_places_dispatch(
     if target != "places" {
         return .None
     }
+    // Advance any in-flight async clones on every `places` dispatch (`M-045`).
+    let poll_evs: Vec<HostWireOutboundEvent> = []
+    let poll_dirty: Vec<str> = []
+    domain_places_poll_clones(db, rt, now_ms, mut poll_evs, mut poll_dirty)
     let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc = match host_json_parse_object(mut cur) {
@@ -1003,7 +1227,7 @@ pub fn domain_places_dispatch(
         return .Some(dpl_handle_clone(db, rt, doc, now_ms))
     }
     if action == "cancelClone" {
-        return .Some(dpl_handle_cancel_clone(db, doc, now_ms))
+        return .Some(dpl_handle_cancel_clone(db, rt, doc, now_ms))
     }
     if action == "remember" {
         return .Some(dpl_handle_remember(db, rt, doc, now_ms))
@@ -1036,7 +1260,7 @@ pub fn domain_places_project_state(
     target: str,
     _compact: bool,
     now_ms: i64,
-) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Env } {
+) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     if target != "places" {
         return .None
     }
@@ -1120,7 +1344,12 @@ pub fn domain_places_project_state(
     cb.push_byte('[')
     for i in 0..clones.len() {
         if i > 0 { cb.push_byte(',') }
-        cb.push_str(dpl_encode_clone(clones[i]))
+        let prog: Option<(str, Option<i64>)> = if clones[i].status == "running" {
+            dpl_read_clone_live_progress(rt.subs.data_dir, clones[i].id)
+        } else {
+            Option.None
+        }
+        cb.push_str(dpl_encode_clone_with_progress(clones[i], prog))
     }
     cb.push_byte(']')
     let clones_json = cb.into_str_lossy()

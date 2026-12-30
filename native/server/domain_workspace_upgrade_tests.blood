@@ -400,6 +400,10 @@ test "domain_places_ops exports exact 10 canonical ops" {
 }
 
 
+priv fn dpl_upgrade_test_wait_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
 test "domain_places: capabilities, resolve, list, remember, clone, cancelClone and state target" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-d07-pl")?
@@ -526,7 +530,7 @@ test "domain_places: capabilities, resolve, list, remember, clone, cancelClone a
         assert clone_exists is .Err { problem_code: .Some("exists"), .. }
         assert std.sys.Fs.exists(sub_a)?
 
-        // Real bounded local `file://` git clone when git is installed on PATH.
+        // Real bounded async local `file://` git clone when git is installed on PATH (`M-045`).
         if places_find_in_path("git") is .Some(git_bin) {
             let src_repo = std.path.join(tmp.path(), "src-bare")
             std.sys.Fs.make_dir_all(src_repo)?
@@ -540,7 +544,23 @@ test "domain_places: capabilities, resolve, list, remember, clone, cancelClone a
                 "{\"url\":\"file://$src_repo\",\"parent\":${std.json.encode<str>(tmp.path())},\"name\":\"cloned-copy\"}", caller, 1010i64,
             )
             let .Some(.Ok { result_json: cjson, .. }) = clone_res else { assert false; return }
-            assert cjson.contains("\"status\":\"done\"")
+            assert cjson.contains("\"status\":\"running\"")
+            let settled = false
+            for step in 0..80 {
+                let pevs: Vec<HostWireOutboundEvent> = []
+                let pdirty: Vec<str> = []
+                domain_places_poll_clones(db, rt, 1011i64 + step.to_i64() * 50i64, mut pevs, mut pdirty)
+                let .Some(snap) = domain_places_project_state(db, rt, "places", false, 1011i64 + step.to_i64() * 50i64) else {
+                    dpl_upgrade_test_wait_ms(25i64)
+                    continue
+                }
+                if snap.sections[1].json.contains("\"status\":\"done\"") {
+                    settled = true
+                    break
+                }
+                dpl_upgrade_test_wait_ms(25i64)
+            }
+            assert settled
             assert std.sys.Fs.exists(std.path.join(std.path.join(tmp.path(), "cloned-copy"), ".git"))?
         }
 
