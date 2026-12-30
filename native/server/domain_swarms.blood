@@ -754,13 +754,24 @@ pub fn domain_swarms_restore_from_db(
     }
     for i in 0..loaded.len() {
         let cand = loaded[i]
-        // PM 132: NEVER let a persisted older/superseded swarm hijack `current_by_task`
-        // away from a newer active swarm already bound to `cand.task_id`!
+        // PM 132: NEVER let a persisted older/superseded swarm hijack `current_by_task`!
+        // 1. Respect any live in-memory binding already registered for `cand.task_id`.
+        // 2. Otherwise consult the authoritative `setting('swarm.task.<task_id>')` pointer so
+        //    an older superseded `swarm.state.*` row NEVER wins over the newer active swarm on cold restart.
         if !cand.task_id.is_empty() {
-            if rt.subs.swarms.current_swarm_for_task(cand.task_id) is .Some(cur_sid) {
-                if cur_sid != cand.id {
-                    continue
-                }
+            match rt.subs.swarms.current_swarm_for_task(cand.task_id) {
+                .Some(cur_sid) => {
+                    if cur_sid != cand.id {
+                        continue
+                    }
+                },
+                .None => {
+                    if (try swarm_load_current_task_swarm_id(db, cand.task_id)) is .Ok(.Some(auth_sid)) {
+                        if auth_sid != cand.id {
+                            continue
+                        }
+                    }
+                },
             }
         }
         let existing_idx: Option<u64> = .None
@@ -1199,8 +1210,8 @@ pub fn domain_swarms_spawn_worker(
         return .Err(("swarm_inactive", "swarm '${req.swarm_id}' is not active"))
     }
     let state = rt.subs.swarms.swarms[idx].clone()
-    if state.retired {
-        return .Err(("swarm_inactive", "swarm '${state.id}' is retired"))
+    if state.retired || state.paused || state.done_seq.is_some() {
+        return .Err(("swarm_inactive", "cannot spawn workers into a paused, ended, or retired swarm '${state.id}'"))
     }
     let base_name = match swarm_validate_member_name(req.name) {
         .Ok(n) => n,
@@ -1288,11 +1299,12 @@ pub fn domain_swarms_spawn_worker(
         _ => "coordinator",
     }
 
-    let spawned_names: Vec<str> = []
-    let spawned_sids: Vec<str> = []
-    let spawned_convs: Vec<str> = []
-    let spawned_refs: Vec<RunRef> = []
-
+    // Pre-validate ALL expanded member names BEFORE any SQLite writes so partial group
+    // validation failure NEVER leaks orphaned `conversation`/`session`/`participant` rows!
+    let planned_names: Vec<str> = []
+    let planned_convs: Vec<str> = []
+    let planned_sids: Vec<str> = []
+    let planned_briefs: Vec<str> = []
     for k in 0..total_n {
         let mname = if is_group { "$base_name-${k + 1}" } else { "$base_name" }
         if mname.len() > 24 {
@@ -1303,11 +1315,35 @@ pub fn domain_swarms_spawn_worker(
                 return .Err(("member_exists", "member '$mname' already exists in swarm '${state.id}'"))
             }
         }
-        let conv_id = "conv-${state.id}-$mname"
-        let sess_id = "sess-${state.id}-$mname"
+        if ds_vec_contains_str(planned_names, mname) {
+            return .Err(("member_exists", "duplicate expanded member name '$mname'"))
+        }
+        let brief_text = if k < req.tasks.len() && !req.tasks[k].trim().is_empty() {
+            match req.brief {
+                .Some(b) if !b.trim().is_empty() => "${b.trim()}\nTarget: ${req.tasks[k].trim()}",
+                _ => req.tasks[k].trim(),
+            }
+        } else {
+            match req.brief {
+                .Some(b) => b.trim(),
+                .None => "",
+            }
+        }
+        planned_names.push(mname.clone())
+        planned_convs.push("conv-${state.id}-$mname")
+        planned_sids.push("sess-${state.id}-$mname")
+        planned_briefs.push(brief_text)
+    }
 
-        let db_res = try {
-            db.with_transaction() {
+    // Atomically insert ALL worker conversations, directories, sessions, and participant bindings
+    // in ONE SQLite transaction (all-or-nothing rollback on any DB error).
+    let db_res = try {
+        db.with_transaction() {
+            for k in 0..total_n {
+                let mname = planned_names[k]
+                let conv_id = planned_convs[k]
+                let sess_id = planned_sids[k]
+
                 let ins_c = db.prepare(
                     "INSERT INTO conversation (id, project_id, kind, name, direct_agent_id, swarm_id, own_context, created_at, updated_at)
                      VALUES (?1, ?2, 'group', ?3, ?4, ?5, 1, ?6, ?6);",
@@ -1337,26 +1373,24 @@ pub fn domain_swarms_spawn_worker(
                         at: now_ms,
                     })?
                 }
-            }?
-        }
-        if db_res is .Err(err) {
-            return .Err(("db_error", err.format()))
-        }
-        if (try ds_bind_participant_session(db, conv_id, agent_id, sess_id, now_ms)) is .Err(err) {
-            return .Err(("db_error", err.format()))
-        }
+                ds_bind_participant_session(db, conv_id, agent_id, sess_id, now_ms)?
+            }
+        }?
+    }
+    if db_res is .Err(err) {
+        return .Err(("db_error", err.format()))
+    }
 
-        let brief_text = if k < req.tasks.len() && !req.tasks[k].trim().is_empty() {
-            match req.brief {
-                .Some(b) if !b.trim().is_empty() => "${b.trim()}\nTarget: ${req.tasks[k].trim()}",
-                _ => req.tasks[k].trim(),
-            }
-        } else {
-            match req.brief {
-                .Some(b) => b.trim(),
-                .None => "",
-            }
-        }
+    let spawned_names: Vec<str> = []
+    let spawned_sids: Vec<str> = []
+    let spawned_convs: Vec<str> = []
+    let spawned_refs: Vec<RunRef> = []
+
+    for k in 0..total_n {
+        let mname = planned_names[k]
+        let conv_id = planned_convs[k]
+        let sess_id = planned_sids[k]
+        let brief_text = planned_briefs[k]
 
         state.members.push(SwarmMember {
             name: mname.clone(),
@@ -1373,7 +1407,7 @@ pub fn domain_swarms_spawn_worker(
             has_intro: !brief_text.is_empty(),
             intro_through: 0,
             session_id: sess_id.clone(),
-            group: if is_group { .Some(base_name.clone()) } else { .None },
+            group: if is_group { .Some("$base_name") } else { .None },
             parent: .Some(parent_name.clone()),
             dir_identity: .Some(dir_id),
             lost_dir_reason: .None,
@@ -1388,8 +1422,8 @@ pub fn domain_swarms_spawn_worker(
         }
 
         spawned_names.push(mname.clone())
-        spawned_sids.push(sess_id)
-        spawned_convs.push(conv_id)
+        spawned_sids.push(sess_id.clone())
+        spawned_convs.push(conv_id.clone())
         if swarm_member_run_ref(state, mname, "spawn-$mname") is .Some(rr) {
             spawned_refs.push(rr)
         }
@@ -1566,7 +1600,15 @@ pub fn domain_swarms_project_state(
     if reg.swarms.is_empty() {
         if (try swarm_load_persisted_swarms(db)) is .Ok(loaded) {
             for i in 0..loaded.len() {
-                reg.register(loaded[i])
+                let cand = loaded[i]
+                if !cand.task_id.is_empty() {
+                    if reg.current_swarm_for_task(cand.task_id) is .Some(cur_sid) {
+                        if cur_sid != cand.id { continue }
+                    } else if (try swarm_load_current_task_swarm_id(db, cand.task_id)) is .Ok(.Some(auth_sid)) {
+                        if auth_sid != cand.id { continue }
+                    }
+                }
+                reg.register(cand)
             }
         }
     }

@@ -882,8 +882,28 @@ pub fn swarm_persist_state_tx(
     }?
 }
 
-/// Loads all persisted `SwarmState` entries from `setting('swarm.state.*')` and reconciles
-/// every entry against `swarm_delivery` + `swarm.fence.*` for restart recovery.
+/// Loads the authoritative current active swarm ID for `task_id` from `setting('swarm.task.<task_id>')`.
+pub fn swarm_load_current_task_swarm_id(
+    db: SqliteDb,
+    task_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    if task_id.is_empty() || !sw_has_setting_table(db) {
+        return .None
+    }
+    let stmt = db.prepare("SELECT value FROM setting WHERE key = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, sw_task_key(task_id))?
+    match stmt.step()? {
+        .Row => {
+            let v = stmt.column_text(0)?
+            if v.is_empty() { .None } else { .Some(v) }
+        },
+        .Done => .None,
+    }
+}
+
+/// Loads all persisted `SwarmState` entries from `setting('swarm.state.*')` (newest first)
+/// and reconciles every entry against `swarm_delivery` + `swarm.fence.*` for restart recovery.
 pub fn swarm_load_persisted_swarms(
     db: SqliteDb,
 ) -> Vec<SwarmState> needs { SqliteFfi } fails { ServerError } {
@@ -891,7 +911,7 @@ pub fn swarm_load_persisted_swarms(
     if !sw_has_setting_table(db) {
         return out
     }
-    let stmt = db.prepare("SELECT value FROM setting WHERE key LIKE 'swarm.state.%' ORDER BY updated_at ASC, key ASC;")?
+    let stmt = db.prepare("SELECT value FROM setting WHERE key LIKE 'swarm.state.%' ORDER BY updated_at DESC, key DESC;")?
     let raw_rows: Vec<str> = []
     let read_err: Option<ServerError> = try {
         while stmt.step()? is .Row {

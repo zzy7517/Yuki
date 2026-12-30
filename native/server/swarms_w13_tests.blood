@@ -512,3 +512,187 @@ test "W13-06 Req 4: owner-only coordinator actions reject paired devices & prese
         }
     }
 }
+
+test "W13-06 #830-1: cold restart honors setting('swarm.task.<tid>') so superseded sw_old never hijacks newer sw_new" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-06-superseded")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        sw13_seed_swarm_task_db(db, "task-sup-1", "Superseded Task", repo_dir, 1000)?
+
+        // Persist an OLDER non-retired swarm `sw_old` (updated_at=1000) and a NEWER active swarm `sw_new` (updated_at=2000)
+        // for the SAME task `task-sup-1`.
+        let sw_old = SwarmState {
+            id: "sw_0000000001",
+            task_id: "task-sup-1",
+            title: "Old Superseded Swarm",
+            project_cwd: repo_dir.clone(),
+            task_cwd: repo_dir.clone(),
+            paused: false,
+            retired: false,
+            done_seq: .None,
+            next_seq: 1,
+            stop_epoch: 0,
+            members: [
+                SwarmMember {
+                    name: "coordinator", role: .Coordinator, conversation_id: "conv-old-coord",
+                    agent_id: "agent-w13", cwd: repo_dir.clone(), workdir: .None,
+                    killed: false, done: false, last_read_seq: 0, woke_at: 0, nudged_at: 0,
+                    has_intro: false, intro_through: 0,
+                },
+            ],
+            posts: [],
+            task_run_id: "trun-old",
+            stop_board_tail: 0,
+        }
+        swarm_persist_state_tx(db, sw_old, 1000)?
+
+        let sw_new = SwarmState {
+            id: "sw_0000000002",
+            task_id: "task-sup-1",
+            title: "New Active Swarm",
+            project_cwd: repo_dir.clone(),
+            task_cwd: repo_dir.clone(),
+            paused: false,
+            retired: false,
+            done_seq: .None,
+            next_seq: 1,
+            stop_epoch: 0,
+            members: [
+                SwarmMember {
+                    name: "coordinator", role: .Coordinator, conversation_id: "conv-new-coord",
+                    agent_id: "agent-w13", cwd: repo_dir.clone(), workdir: .None,
+                    killed: false, done: false, last_read_seq: 0, woke_at: 0, nudged_at: 0,
+                    has_intro: false, intro_through: 0,
+                },
+            ],
+            posts: [],
+            task_run_id: "trun-new",
+            stop_board_tail: 0,
+        }
+        swarm_persist_state_tx(db, sw_new, 2000)?
+
+        // Cold restart: fresh HostRuntimeState with EMPTY `rt.subs.swarms`.
+        let rt_fresh = HostRuntimeState.new(false, .None, [], repo_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt_fresh) }
+
+        // 1. State projection BEFORE restore must list ONLY `sw_new` (never `sw_old`).
+        let .Some(proj) = domain_swarms_project_state(db, rt_fresh, "swarms", false, 3000) else { assert false; return }
+        assert sw13_contains(proj.sections[0].json, "\"id\":\"sw_0000000002\"")
+        assert !sw13_contains(proj.sections[0].json, "\"id\":\"sw_0000000001\"")
+
+        // 2. Restore must bind `task-sup-1` to `sw_new` (NOT `sw_old`).
+        domain_swarms_restore_from_db(db, mut rt_fresh)
+        assert rt_fresh.subs.swarms.current_swarm_for_task("task-sup-1") == .Some("sw_0000000002")
+
+        let caller = CallerContext.local(1u64, 3100)
+        let get_new = domain_swarms_dispatch(db, mut rt_fresh, "swarms", "get", "{\"swarmId\":\"sw_0000000002\"}", caller, 3100)
+        let new_json = match get_new { .Some(.Ok { result_json, .. }) => result_json, _ => { assert false; "" } }
+        assert sw13_contains(new_json, "\"title\":\"New Active Swarm\"")
+
+        let get_old = domain_swarms_dispatch(db, mut rt_fresh, "swarms", "get", "{\"swarmId\":\"sw_0000000001\"}", caller, 3110)
+        let old_json = match get_old { .Some(.Ok { result_json, .. }) => result_json, _ => { assert false; "" } }
+        assert old_json == "{\"swarm\":null}"
+    }
+}
+
+test "W13-06 #830-2 & #830-3: group spawn atomic pre-validation prevents orphaned DB rows, and paused/ended swarms reject spawn" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-06-atomicspawn")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let wd = std.path.join(tmp.path(), "wd")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(wd)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        sw13_seed_swarm_task_db(db, "task-atom-1", "Atomic Spawn Task", repo_dir, 1000)?
+
+        let rt = HostRuntimeState.new(false, .None, [], repo_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let bound = match domain_swarms_bind_task_coordinator(db, mut rt, "task-atom-1", .Some("trun-atom-1"), 1100) {
+            .Ok(st) => st,
+            .Err((_, msg)) => { fail ServerError.Assertion { detail: msg } },
+        }
+        let sw_id = bound.id.clone()
+
+        // Pre-seed `worker-2` alone first.
+        let s2 = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "worker-2", workdir: .Some(wd.clone()) },
+            1200,
+        ) {
+            .Ok(r) => r,
+            .Err((_, msg)) => { fail ServerError.Assertion { detail: msg } },
+        }
+        assert s2.members.len() == 1 && s2.members[0] == "worker-2"
+
+        // 1. Spawning `name="worker", count=2` collides on `worker-2` (k=1): MUST fail with `member_exists`
+        //    AND leak ZERO orphaned `conversation`/`session` rows for `worker-1`!
+        let dup_res = domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "worker", workdir: .Some(wd.clone()), count: 2 },
+            1300,
+        )
+        assert dup_res is .Err(("member_exists", _))
+        assert sw13_count_by_1(db, "SELECT COUNT(*) FROM conversation WHERE id = ?1;", "conv-$sw_id-worker-1")? == 0
+        assert sw13_count_by_1(db, "SELECT COUNT(*) FROM session WHERE id = ?1;", "sess-$sw_id-worker-1")? == 0
+
+        // 2. Spawning a 22-char base name with `count=10` (so `-10` is 25 chars > 24) MUST fail with `bad_name`
+        //    AND leak ZERO orphaned rows for `-1`..`-9`!
+        let long_base = "abcdefghijklmnopqrstuv"
+        let long_res = domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: long_base.clone(), workdir: .Some(wd.clone()), count: 10 },
+            1310,
+        )
+        assert long_res is .Err(("bad_name", _))
+        assert sw13_count_by_1(db, "SELECT COUNT(*) FROM conversation WHERE id = ?1;", "conv-$sw_id-$long_base-1")? == 0
+        assert sw13_count_by_1(db, "SELECT COUNT(*) FROM session WHERE id = ?1;", "sess-$sw_id-$long_base-1")? == 0
+
+        // Subsequent clean spawn of `worker-1` MUST succeed (proving no leaked UNIQUE keys)!
+        let ok_w1 = domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "worker-1", workdir: .Some(wd.clone()) },
+            1320,
+        )
+        assert ok_w1 is .Ok(_)
+
+        // 3. Paused swarm (`stopAll`) MUST reject `domain_swarms_spawn_worker` with `swarm_inactive` and 0 DB rows / posts!
+        let _ = match domain_swarms_full_stop_swarm(db, mut rt, sw_id, "swarm_full_stop", false, 1400) {
+            .Ok(p) => p,
+            .Err((_, msg)) => { fail ServerError.Assertion { detail: msg } },
+        }
+        let posts_before = rt.subs.swarms.swarms[0].posts.len()
+        let paused_spawn = domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "worker-3", workdir: .Some(wd.clone()), brief: .Some("should not spawn") },
+            1410,
+        )
+        assert paused_spawn is .Err(("swarm_inactive", _))
+        assert rt.subs.swarms.swarms[0].posts.len() == posts_before
+        assert sw13_count_by_1(db, "SELECT COUNT(*) FROM conversation WHERE id = ?1;", "conv-$sw_id-worker-3")? == 0
+
+        // 4. Ended swarm (`swarms.end`) MUST ALSO reject `domain_swarms_spawn_worker` with `swarm_inactive`!
+        let caller = CallerContext.local(1u64, 1500)
+        let end_res = domain_swarms_dispatch(
+            db, mut rt, "swarms", "end",
+            "{\"swarmId\":${std.json.encode<str>(sw_id)},\"summary\":\"Done\"}",
+            caller, 1500,
+        )
+        assert end_res is .Some(.Ok { .. })
+        let ended_spawn = domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "worker-4", workdir: .Some(wd) },
+            1510,
+        )
+        assert ended_spawn is .Err(("swarm_inactive", _))
+        assert sw13_count_by_1(db, "SELECT COUNT(*) FROM conversation WHERE id = ?1;", "conv-$sw_id-worker-4")? == 0
+    }
+}
