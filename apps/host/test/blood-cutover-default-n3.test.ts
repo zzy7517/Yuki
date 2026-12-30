@@ -1,8 +1,8 @@
 /*
  * Wave 5 Track 3 (`w5-n1-n3-cutover`) Acceptance Suite:
- * Verifies default Linux x64 Blood broker cutover (`auto` policy), explicit
+ * Verifies default Blood broker selection (`auto` policy), explicit
  * `YUKI_BROKER_BACKEND=node|blood|auto` override semantics, clean Node fallback
- * on non-Linux-x64 platforms and clean checkouts without `yuki-server`, fail-closed
+ * on unsupported platforms and clean checkouts without `yuki-server`, fail-closed
  * rejection for explicit `blood` with missing binary or Windows, and `releaseProject`
  * Blood session disposal.
  *
@@ -57,7 +57,7 @@ const testBin = process.env.YUKI_TEST_SERVER_BIN ?? defaultBloodBin;
 const requireBloodBin =
   process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
   process.env.YUKI_TEST_SERVER_BIN !== undefined;
-const linuxX64BloodTest = it.skipIf(
+const defaultBloodTest = it.skipIf(
   !bloodBrokerAutoSupported() ||
     (!requireBloodBin && !existsSync(defaultBloodBin)),
 );
@@ -159,10 +159,20 @@ describe("resolveBrokerBackend default cutover & platform policy", () => {
       ),
     ).toEqual({ kind: "node" });
 
-    // Non-linux-x64 platforms under auto -> Node fallback even when binary exists
+    for (const path of [bin, missing]) {
+      expect(
+        resolveBrokerBackend(
+          {},
+          {
+            platform: "darwin",
+            arch: "arm64",
+            env: { YUKI_BLOOD_SERVER_BIN: path },
+          },
+        ),
+      ).toEqual(path === bin ? { kind: "blood", bin } : { kind: "node" });
+    }
     for (const [platform, arch] of [
       ["win32", "x64"],
-      ["darwin", "arm64"],
       ["darwin", "x64"],
       ["linux", "arm64"],
     ] as const) {
@@ -294,7 +304,7 @@ describe("resolveBrokerBackend default cutover & platform policy", () => {
   });
 });
 
-describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
+describe("Default Blood broker selection (startHost)", () => {
   const cleanups: (() => Promise<void> | void)[] = [];
 
   afterEach(async () => {
@@ -305,8 +315,8 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
     }
   }, 60_000);
 
-  linuxX64BloodTest(
-    "boots Blood yuki-server broker by default on Linux x64 with YUKI_BROKER_BACKEND unset, runs ACP turn without legacy TS Fold/Live, and disposes sessions on releaseProject",
+  defaultBloodTest(
+    "boots Blood yuki-server broker by default on supported platforms with YUKI_BROKER_BACKEND unset, runs ACP turn without legacy TS Fold/Live, and disposes sessions on releaseProject",
     async () => {
       expect(existsSync(testBin)).toBe(true);
       vi.stubEnv("YUKI_BROKER_BACKEND", "");
@@ -332,7 +342,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
         forbidLegacy,
       );
 
-      // No `backend` or `bloodServerBin` passed — relies purely on default Linux x64 auto cutover!
+      // Exercise automatic selection without an explicit backend or binary.
       const host = await startHost({
         dataDir,
         port: 0,
@@ -436,7 +446,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
     30_000,
   );
 
-  linuxX64BloodTest(
+  defaultBloodTest(
     "supports YUKI_BROKER_BACKEND=node emergency rollback, clean-checkout fallback, and fail-closed YUKI_BROKER_BACKEND=blood",
     async () => {
       const dir = mkdtempSync(join(tempRoot, "yuki-n3-rollback-"));
@@ -507,7 +517,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
     30_000,
   );
 
-  linuxX64BloodTest(
+  defaultBloodTest(
     "disposes Blood sessions across clearConversation, remodel (reopening with new model), releaseAgent, clearContext, letGoTask, and cascade-deleted forgetTask",
     async () => {
       expect(existsSync(testBin)).toBe(true);
@@ -746,7 +756,7 @@ describe("Default Linux x64 Blood Broker Cutover E2E (startHost)", () => {
     45_000,
   );
 
-  linuxX64BloodTest(
+  defaultBloodTest(
     "recovers uncommitted partial output when ACP child crashes while Host is down and frees hostId for subsequent turns",
     async () => {
       expect(existsSync(testBin)).toBe(true);

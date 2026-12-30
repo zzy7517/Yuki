@@ -868,6 +868,12 @@ echo "acp-extension-codex 1.12.0"
         ).toEqual([...expectedMissing]);
       }
 
+      await expect(
+        resolveHostBloodAdapterLaunch("codex", {
+          config: { env: emptyEnv },
+        }),
+      ).rejects.toMatchObject({ code: "adapter_missing", runtime: "codex" });
+
       // 2. Formal `startHost()` with missing adapters NEVER calls `bloodLaunchFor`.
       if (existsSync(bloodServerBin)) {
         const host = await startHost({
@@ -928,6 +934,32 @@ echo "acp-extension-codex 1.12.0"
           YUKI_RUNTIME_ADAPTERS: "bogus",
         }),
       ).toThrow(AdapterDependencyError);
+
+      expect(() =>
+        resolveRuntimeAdapterMode(undefined, { YUKI_RUNTIME_ADAPTERS: "oar" }),
+      ).toThrow(AdapterDependencyError);
+
+      const cliOnly = await resolveHostBloodAdapterLaunch("claude", {
+        restricted: true,
+        bloodServerBin: "/trusted/yuki-server",
+        config: {
+          env: {
+            PATH: dir,
+            CLAUDE_CODE_EXECUTABLE: process.execPath,
+            OPENAI_API_KEY: "foreign",
+            NODE_PATH: "unsafe",
+          },
+        },
+      });
+      expect(cliOnly?.acpArgs.slice(0, 3)).toEqual([
+        "leader-acp",
+        "claude",
+        process.execPath,
+      ]);
+      expect(cliOnly?.acpArgs).toContain("--restricted");
+      expect(cliOnly?.acpArgs).not.toContain("--dangerously-skip-permissions");
+      expect(cliOnly?.envPairs).not.toContain("OPENAI_API_KEY=foreign");
+      expect(cliOnly?.envPairs).not.toContain("NODE_PATH=unsafe");
 
       // 5. Bare `"acp"` with explicit override resolves override AND still rejects restricted: true.
       const overrideBinDir = join(dir, "override-bin");

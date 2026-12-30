@@ -29,6 +29,8 @@
 
 **进度快照 · 2026-12-30 · Wave 9（`@botiverse/oar` 全仓清零）**（Linux x64 临时目录 + 离线夹具 + 本机回环实测）。
 
+**Wave 9 复审**（[复盘 196](../postmortem/196-leader-driver-retired.md)）。Linux x64 和 Apple Silicon 在存在可执行的 `yuki-server` 时自动选择 Blood Broker。本机 Codex、Claude 的受限启动使用内置 `leader-acp`，复用 [Leader 权限策略](../packages/runtimes/src/leader.ts)。已撤销 `YUKI_RUNTIME_ADAPTERS=oar`。验收时分开记录注册、启动、首轮、重连，不能从注册表的 17/16 项推断可用性。
+
 - **已验证并接入生产路径（Linux x64）**：
   - **N0–N1**：Linux x64 `LocalDaemon` 默认选用 Blood `yuki-server broker`（`ece59c47`），已补齐并发 ACP `session.start` 与 `N=1/20/100` 配对基准（`f99ad500`、[运行基线](blood-n0-baseline.md)）、版本代次隔离及握手超时回收测试（[blood-broker-n1.test.ts](../apps/host/test/blood-broker-n1.test.ts)、[blood-cutover-default-n3.test.ts](../apps/host/test/blood-cutover-default-n3.test.ts)）。
   - **N2（Wave 9 完成 OAR 全仓退场）**：正式 `startHost()` 已将 Lody 厂商 Adapter（`codex`、`claude`）、Tier-1 原生 ACP CLI（`opencode`、`antigravity`、`grok`、`vibe`、`codebuddy`、`devin`、`kimi`）及 `acp` / `acp.<slug>` 路由到 Blood ACP Client + Lody 扩展（`52edc06c`、`778b15cf`，见[blood-oar-exit-n2.test.ts](../apps/host/test/blood-oar-exit-n2.test.ts) 与[OAR 退场台账](blood-oar-exit-ledger.md)）。Wave 9 已彻底删除 `apps/remote/src/daemon/oar-adapter.ts`、`packages/runtimes/src/oar-boundary.ts`、Blood Broker 过渡 OAR 分支、`patches/@botiverse__oar@0.159.1.patch` 及 `pnpm-workspace.yaml` / `pnpm-lock.yaml` 中的全部 `@botiverse/oar` 记录（全仓代码、测试、脚本、配置与锁文件 **0** 处依赖/引用）；缺依赖或旧 `"oar"` 协议均失败关闭。

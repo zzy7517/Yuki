@@ -168,6 +168,10 @@ if (args.includes("--acp")) {
       if (greeting) {
         await reportTask(taskTools, true);
         send({
+          method: "item/agentMessage/delta",
+          params: { threadId, turnId: "previous", delta: "stale" },
+        });
+        send({
           method: "item/completed",
           params: {
             threadId,

@@ -139,7 +139,7 @@ export function leaderOptions(
       };
     case "codex":
       return {
-        // OAR also sends this sandbox explicitly in thread/resume and thread/fork.
+        // The driver also requires a read-only receipt before sending prompts.
         env: { OAR_CODEX_SANDBOX: "read-only" },
         disallowedTools: [leaderDeny],
         launchArgs: [
@@ -194,4 +194,32 @@ export function isLeaderLaunch(
     options.disallowedTools?.includes(leaderDeny) === true ||
     options.env?.[leaderEnv] === "1"
   );
+}
+
+/** The Blood broker and the portable SSH daemon start the same restricted CLIs. */
+export function leaderCliArgs(
+  runtime: "codex" | "claude",
+  asks: boolean,
+): string[] {
+  const policy = leaderOptions(runtime, {}, asks);
+  const argv =
+    runtime === "codex"
+      ? [
+          "app-server",
+          "-c",
+          'sandbox_mode="read-only"',
+          "-c",
+          'approval_policy="never"',
+        ]
+      : [
+          "-p",
+          "--verbose",
+          "--input-format",
+          "stream-json",
+          "--output-format",
+          "stream-json",
+          "--disallowedTools",
+          ...(policy.disallowedTools ?? []),
+        ];
+  return [...argv, ...(policy.launchArgs ?? [])];
 }

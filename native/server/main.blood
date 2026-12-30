@@ -152,6 +152,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs {
         }
         tmp.close_quiet()
         return outcome
+    } else if cmd == "leader-acp" {
+        return leader_acp_cli(args)
     } else if cmd == "acp-run" {
         return acp_run_cli(args)
     } else if cmd == "tasks-probe" {

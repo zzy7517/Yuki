@@ -83,6 +83,40 @@ function driver(t, agent = peer) {
   return { rpc, open, control, events, wait, cwd };
 }
 
+test("Claude Leader emits only assistant text across two isolated turns", {
+  timeout: 10_000,
+}, async (t) => {
+  const { open, rpc, wait, events, cwd } = driver(t);
+  writeFileSync(
+    join(cwd, ".yuki-script-cli.json"),
+    JSON.stringify({ COUNT: 1, TICK_MS: 1, INIT_MS: 1, REPLY: "hello" }),
+  );
+  await open({
+    command: bin,
+    args: [
+      "leader-acp",
+      "claude",
+      process.execPath,
+      "test-session",
+      join(
+        import.meta.dirname,
+        "../../../../remote/test/fixtures/fake-claude.mjs",
+      ),
+      "--restricted",
+    ],
+  });
+  for (const turnId of ["first", "second"]) {
+    await rpc("prompt", { text: "hello", turnId });
+    const last = await wait("turn_ended");
+    assert.equal(last.status, "completed");
+  }
+  assert.deepEqual(
+    events.filter((e) => e.kind === "text_delta").map((e) => e.text),
+    ["hello", "hello"],
+  );
+  await rpc("dispose");
+});
+
 test("large subagent summaries retain the terminal state", {
   timeout: 10_000,
 }, async (t) => {

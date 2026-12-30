@@ -278,6 +278,7 @@ export {
   filterLeaderMcpServers,
   isLeaderAllowedMcpServer,
   isLeaderLaunch,
+  leaderCliArgs,
   leaderOptions,
   leaderRefusal,
   YUKI_BROWSER_MCP_NAME,

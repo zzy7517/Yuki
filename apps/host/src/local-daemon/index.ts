@@ -75,7 +75,7 @@ export interface LocalDaemonOptions {
   /** Optional CJS runtime module forwarded to `--with-runtimes` (for integration tests). */
   readonly withRuntimes?: string | undefined;
   /**
-   * Broker backend selection: `"auto"` (default; Blood on Linux x64 when `yuki-server` is
+   * Broker backend selection: `"auto"` (default; Blood on Linux x64 and Apple Silicon when `yuki-server` is
    * present, clean Node fallback otherwise), `"blood"` (fail-closed), or `"node"` (emergency
    * rollback). Can also be set via `YUKI_BROKER_BACKEND=node|blood|auto`.
    */
@@ -155,12 +155,15 @@ function nonEmpty(value: string | undefined): string | undefined {
   return trimmed !== undefined && trimmed !== "" ? trimmed : undefined;
 }
 
-/** Blood local broker auto-cutover is verified on Linux x64; other platforms keep clean Node fallback under `auto`. */
+/** Only auto-select a native broker on supported targets with a matching executable. */
 export function bloodBrokerAutoSupported(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
 ): boolean {
-  return platform === "linux" && arch === "x64";
+  return (
+    (platform === "linux" && arch === "x64") ||
+    (platform === "darwin" && arch === "arm64")
+  );
 }
 
 /**
@@ -168,9 +171,9 @@ export function bloodBrokerAutoSupported(
  * - Explicit `options.backend` > `YUKI_BROKER_BACKEND` > explicit `options.bloodServerBin` > `"auto"`.
  * - `"node"`: forces Node SessionBroker (emergency rollback switch).
  * - `"blood"`: fail-closed; throws on Windows or when `yuki-server` is missing.
- * - `"auto"`: selects Blood `yuki-server broker` on `linux/x64` when `yuki-server` exists
+ * - `"auto"`: selects Blood `yuki-server broker` on `linux/x64` and `darwin/arm64` when `yuki-server` exists
  *   (and no Node-only `--with-runtimes` CJS fixture is injected); falls back cleanly to Node
- *   on non-Linux-x64 platforms or clean checkouts without `yuki-server`.
+ *   on other platforms or clean checkouts without `yuki-server`.
  */
 export function resolveBrokerBackend(
   options: LocalDaemonOptions = {},
@@ -494,6 +497,7 @@ export class LocalDaemon {
           };
     const adapterLaunch = await resolveHostBloodAdapterLaunch(record.runtime, {
       config: mergedConfig,
+      bloodServerBin: this.bloodServerBin,
       model,
       profileHome: context?.profileHome,
       restricted: context?.restricted,

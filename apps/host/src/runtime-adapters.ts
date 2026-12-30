@@ -11,6 +11,8 @@ import {
   type AgentRuntime,
   type IsolatedProfileRuntime,
 } from "@yuki/client-contracts";
+import { leaderCliArgs } from "@yuki/runtimes";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { access, constants, lstat, realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -337,7 +339,8 @@ const CROSS_ACCOUNT_SCRUB_PATTERNS: readonly RegExp[] = [
   /^(MODEL_PROVIDER|DEFAULT_AUTH_REQUEST|AWS_BEARER_TOKEN_BEDROCK|CLOUD_ML_REGION)$/iu,
 ];
 
-const PROCESS_INJECTION_PATTERN = /^(DYLD_|LD_|NODE_OPTIONS$|BASH_ENV$|ENV$)/iu;
+const PROCESS_INJECTION_PATTERN =
+  /^(?:DYLD_|LD_|(?:NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|PS4|IFS|ZDOTDIR|PYTHONPATH|PYTHONSTARTUP|PERL5OPT|RUBYOPT|GCONV_PATH|LOCPATH)$)/iu;
 
 const LEADER_ELIGIBLE_RUNTIMES: ReadonlySet<string> = new Set([
   "claude",
@@ -1105,18 +1108,16 @@ export async function resolveAdapterLaunchPlan(
   };
 }
 
-export type RuntimeAdapterMode = "auto" | "acp" | "oar";
+export type RuntimeAdapterMode = "auto" | "acp";
 
 export interface RuntimeAdapterRoutingConfig extends AdapterDiscoveryOptions {
   /**
    * - `"auto"` (default): routes Lody-adapter (`codex`, `claude`), Tier-1 native ACP
    *   (`opencode`, `antigravity`, `grok`, `vibe`, `codebuddy`, `devin`, `kimi`), and
    *   `acp.<slug>` runtimes directly through Blood ACP when their adapter/CLI is
-   *   installed or explicitly overridden; leaves unmigrated Tier-2/3 or uninstalled
-   *   adapters and Leaders without verified ACP restrictions on the existing path.
+   *   installed or explicitly overridden. Restricted Codex and Claude use the bundled driver.
    * - `"acp"`: fail-closed Blood ACP mode — missing/invalid adapters throw
    *   `AdapterDependencyError` (`fallbackToOar: false`) and NEVER fall back to OAR.
-   * - `"oar"`: explicitly disables adapter routing (emergency rollback).
    */
   readonly mode?: RuntimeAdapterMode | undefined;
   /** Explicit Leader enforcement attestation for Blood ACP launches. */
@@ -1154,20 +1155,17 @@ export function resolveRuntimeAdapterMode(
   config?: RuntimeAdapterRoutingConfig,
   env: NodeJS.ProcessEnv = process.env,
 ): RuntimeAdapterMode {
-  if (config?.mode !== undefined) {
-    return config.mode;
-  }
-  const raw = env.YUKI_RUNTIME_ADAPTERS?.trim().toLowerCase();
+  const raw = config?.mode ?? env.YUKI_RUNTIME_ADAPTERS?.trim().toLowerCase();
   if (raw === undefined || raw === "") {
     return "auto";
   }
-  if (raw === "acp" || raw === "auto" || raw === "oar") {
+  if (raw === "acp" || raw === "auto") {
     return raw;
   }
   throw new AdapterDependencyError(
     "adapter_invalid",
     "acp",
-    `Invalid YUKI_RUNTIME_ADAPTERS=${JSON.stringify(env.YUKI_RUNTIME_ADAPTERS)}; expected "auto", "acp", or "oar" (OAR fallback disabled)`,
+    `Invalid YUKI_RUNTIME_ADAPTERS=${JSON.stringify(raw)}; expected "auto" or "acp"`,
   );
 }
 
@@ -1196,6 +1194,80 @@ function toHostBloodAdapterLaunch(
   };
 }
 
+// This driver is the same binary as the broker. Never confer its restrictions
+// on a PATH-discovered adapter or an arbitrary command override.
+async function restrictedCli(
+  runtime: "codex" | "claude",
+  binary: string,
+  config: RuntimeAdapterRoutingConfig | undefined,
+  profileHome: string | undefined,
+  model: string | undefined,
+): Promise<ResolvedHostBloodAdapterLaunch> {
+  const env = config?.env ?? process.env;
+  const locator = (
+    runtime === "codex" ? env.CODEX_PATH : env.CLAUDE_CODE_EXECUTABLE
+  )?.trim();
+  const cli = await resolveExecutablePath(
+    locator === undefined || locator === "" ? runtime : locator,
+    env,
+    config?.searchDirs,
+  );
+  if (cli === null) {
+    throw new AdapterDependencyError(
+      "adapter_missing",
+      runtime,
+      `Leader requires the ${runtime} CLI`,
+    );
+  }
+  const extra = { [LEADER_ENV_MARKER]: "1" };
+  const vendor =
+    runtime === "codex" ? /^(?:OPENAI_|CODEX_)/u : /^(?:ANTHROPIC_|CLAUDE_)/u;
+  const inherited = Object.fromEntries(
+    Object.entries(env).filter(
+      ([key, value]) =>
+        value !== undefined &&
+        (/^(?:HOME|PATH|USER|LOGNAME|LANG|TMPDIR|SHELL|TERM|TZ|HTTPS?_PROXY|NO_PROXY|ALL_PROXY|SSL_CERT_FILE|SSL_CERT_DIR|NODE_EXTRA_CA_CERTS|LC_.*)$/iu.test(
+          key,
+        ) ||
+          vendor.test(key)),
+    ),
+  );
+  const isolated =
+    profileHome === undefined
+      ? undefined
+      : await buildIsolatedAdapterEnv(runtime, profileHome, {
+          inherited,
+          extraEnv: extra,
+        });
+  const envPairs =
+    isolated?.envPairs ??
+    Object.entries({ ...inherited, ...extra }).map(
+      ([key, value]) => `${key}=${value}`,
+    );
+  return {
+    driverProtocol: "acp",
+    acpCommand: binary,
+    acpArgs: [
+      "leader-acp",
+      runtime,
+      cli,
+      randomUUID(),
+      ...leaderCliArgs(runtime, false),
+    ],
+    envPairs,
+    hasProfileEnv: isolated !== undefined,
+    ...(config?.startTimeoutMs === undefined
+      ? {}
+      : { timeoutMs: config.startTimeoutMs }),
+    restricted: true,
+    leaderEnforcement: "verified",
+    transport: "native-acp",
+    lodyExtensions: false,
+    version: null,
+    ...(model === undefined ? {} : { model }),
+  };
+}
+
 /**
  * Resolves Host Blood ACP launch options from `runtime-adapters.ts` for production
  * session startup (`LocalDaemon.resolveBloodLaunch`).
@@ -1204,13 +1276,13 @@ function toHostBloodAdapterLaunch(
  *   or invalid adapters and unverified Leader launches ALWAYS throw `AdapterDependencyError`
  *   (`fallbackToOar: false`) and NEVER fall back to OAR.
  * - In `"auto"` mode, installed Lody adapters (`codex`, `claude`) and Tier-1 / `acp.<slug>`
- *   CLIs route directly to Blood ACP (zero OAR); missing optional adapters return `null` so
- *   unmigrated runtimes remain functional.
+ *   CLIs route through Blood ACP. Missing dependencies fail here before session creation.
  */
 export async function resolveHostBloodAdapterLaunch(
   runtime: string,
   options: {
     readonly config?: RuntimeAdapterRoutingConfig | undefined;
+    readonly bloodServerBin?: string | undefined;
     readonly model?: string | undefined;
     readonly profileHome?: string | undefined;
     readonly restricted?: boolean | undefined;
@@ -1221,9 +1293,6 @@ export async function resolveHostBloodAdapterLaunch(
   const config = options.config;
   const env = config?.env ?? process.env;
   const mode = resolveRuntimeAdapterMode(config, env);
-  if (mode === "oar") {
-    return null;
-  }
 
   const hasExplicitOverride =
     config?.overrides?.[runtime] !== undefined ||
@@ -1240,22 +1309,25 @@ export async function resolveHostBloodAdapterLaunch(
     options.leaderEnforcement ?? config?.leaderEnforcement;
 
   if (mode === "auto" && !hasExplicitOverride) {
-    // Installation alone cannot attest a Leader sandbox. Keep this launch on
-    // the existing restricted driver, which verifies the runtime's policy.
-    if (
-      options.restricted === true &&
-      leaderEnforcement !== "verified" &&
-      LEADER_ELIGIBLE_RUNTIMES.has(runtime)
-    ) {
-      return null;
+    if (options.restricted === true && leaderEnforcement !== "verified") {
+      if (
+        options.bloodServerBin !== undefined &&
+        (runtime === "codex" || runtime === "claude")
+      ) {
+        return restrictedCli(
+          runtime,
+          options.bloodServerBin,
+          config,
+          options.profileHome,
+          options.model,
+        );
+      }
+      assertAdapterLeaderAllowed(runtime, leaderEnforcement);
     }
-    // Check paths without executing unisolated code.
-    const found = await discoverRuntimeAdapter(runtime, {
-      ...config,
-      env,
-      probeVersion: false,
-    });
-    if (found.kind === "missing") {
+    if (
+      (runtime === "acp" || runtime.startsWith("acp.")) &&
+      parseEnvAcpOverride(env) === undefined
+    ) {
       return null;
     }
   }
