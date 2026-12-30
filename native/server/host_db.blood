@@ -2850,7 +2850,8 @@ pub fn host_db_sweep_orphaned_runs(
 
         let tu = db.prepare(
             "UPDATE task_run SET status = 'interrupted', finished_at = ?1, last_event_at = ?1, error = COALESCE(error, ?2)
-             WHERE status IN ('starting', 'running');",
+             WHERE status IN ('starting', 'running')
+               AND COALESCE(machine_id, (SELECT machine_id FROM task WHERE id = task_run.task_id), 'primary') = 'primary';",
         )?
         defer tu.finalize_quiet()
         tu.bind_i64(1, at)?

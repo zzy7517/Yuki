@@ -256,3 +256,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 205  | 2026-12-30 | [SQLite 只读检查释放其他连接的锁并改写主库](205-sqlite-reader-locks-and-wal.md)                                                        | Wave 11A 复审     |
 | 206  | 2026-12-30 | [只读设备从 HTTP 看到无权调用的操作](206-http-capability-scope.md)                                                                     | Wave 11A 复审     |
 | 207  | 2026-12-30 | [Mac 启动器误拒绝系统 SQLite](207-macos-system-sqlite.md)                                                                              | Wave 11A 复审     |
+| 208  | 2026-12-30 | [本机启停误中断远端任务](208-host-restart-remote-runs.md) | Wave 12 复核 |

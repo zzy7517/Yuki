@@ -6529,3 +6529,26 @@ test "domain_upgrade: status, check, start, cancel, lost detection, HTTP routes,
     }
 }
 
+
+test "host restart settles only local task runs including legacy nullable machine bindings" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-restart")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path().clone()), "linux", 1i64)?
+        let _ = host_db_create_task(db, "local", "Local", "", .None, .None, 1i64)?
+        let _ = host_db_create_task(db, "remote", "Remote", "", .None, .None, 1i64)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, created_at) VALUES ('box', 'ssh', 'Box', 1);
+             UPDATE task SET machine_id = 'box' WHERE id = 'remote';
+             INSERT INTO task_run (id, task_id, machine_id, status, created_at) VALUES
+               ('a', 'local', NULL, 'running', 1), ('b', 'local', 'box', 'starting', 1),
+               ('c', 'remote', NULL, 'running', 1), ('d', 'remote', 'primary', 'starting', 1);",
+        )?
+        host_db_sweep_orphaned_runs(db, "host_restarted", 2i64)?
+        assert db.query_i64("SELECT count(*) FROM task_run WHERE id IN ('a','d') AND status = 'interrupted';")? == 2
+        assert db.query_i64("SELECT count(*) FROM task_run WHERE id IN ('b','c') AND finished_at IS NULL AND error IS NULL;")? == 2
+    }
+}
