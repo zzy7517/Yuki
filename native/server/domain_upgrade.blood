@@ -23,12 +23,15 @@ priv const UPG_COMMITS_SHOWN: u64 = 30
 priv const UPG_DIRTY_SHOWN: u64 = 20
 priv const UPG_LOG_LINES: u64 = 200
 priv const UPG_GIT_TIMEOUT_NS: u64 = 15_000_000_000u64
+priv const UPG_GIT_FETCH_TIMEOUT_NS: u64 = 60_000_000_000u64
 
 priv const UPG_SETTING_CHECKOUT: str = "upgrade.checkout"
 priv const UPG_SETTING_RUNNING_COMMIT: str = "upgrade.runningCommit"
 priv const UPG_SETTING_WEB_DIR: str = "upgrade.webDir"
 priv const UPG_SETTING_DEV: str = "upgrade.dev"
 priv const UPG_SETTING_SUPERVISED: str = "upgrade.supervised"
+priv const UPG_SETTING_SUPERVISOR_URL: str = "upgrade.supervisorUrl"
+priv const UPG_SETTING_SUPERVISOR_TOKEN: str = "upgrade.supervisorToken"
 
 priv const UPG_NO_SUPERVISOR_MSG: str = "this host was not started by its supervisor (\"pnpm start\"), so nothing would restart it: start it that way to update from here"
 priv const UPG_STATUS_UNREADABLE_MSG: str = "whether an update is under way cannot be read from this host's status file (upgrade-status.json in its data directory), so another is not started: if no update is going on, take that file away and check again"
@@ -201,14 +204,16 @@ priv fn upg_parse_loopback_port(url: str) -> Option<u16> {
     .Some(val.to_u16())
 }
 
-priv fn upg_supervisor_http_exchange(
+priv fn upg_supervisor_http_exchange_timeout(
     sup: UpgradeSupervisorConfig,
     method: str,
     path: str,
     body_opt: Option<str>,
+    timeout_sec: i64,
 ) -> bool needs { std.sys.Net } {
     let .Some(port) = upg_parse_loopback_port(sup.url) else { return false }
-    let timeout = std.os.Timespec { sec: 3i64, nsec: 0i64 }
+    let eff_sec = if timeout_sec > 0i64 { timeout_sec } else { 3i64 }
+    let timeout = std.os.Timespec { sec: eff_sec, nsec: 0i64 }
     let fd = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout)) {
         .Ok(f) => f,
         .Err(_) => return false,
@@ -242,6 +247,30 @@ priv fn upg_supervisor_http_exchange(
     let _ = try { std.sys.Net.recv_upto(fd, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
     let head = rx.into_str_lossy()
     head.starts_with("HTTP/1.1 2") || head.starts_with("HTTP/1.0 2")
+}
+
+priv fn upg_supervisor_http_exchange(
+    sup: UpgradeSupervisorConfig,
+    method: str,
+    path: str,
+    body_opt: Option<str>,
+) -> bool needs { std.sys.Net } {
+    upg_supervisor_http_exchange_timeout(sup, method, path, body_opt, 3i64)
+}
+
+priv fn upg_resolve_supervisor(db: SqliteDb) -> Option<UpgradeSupervisorConfig> needs { SqliteFfi, std.sys.Env } {
+    if domain_upgrade_capture_supervisor_env() is .Some(sup) {
+        return .Some(sup)
+    }
+    let url = match try host_db_get_setting(db, UPG_SETTING_SUPERVISOR_URL) {
+        .Ok(.Some(row)) if !row.value.trim().is_empty() => row.value.trim().clone(),
+        _ => return .None,
+    }
+    let token = match try host_db_get_setting(db, UPG_SETTING_SUPERVISOR_TOKEN) {
+        .Ok(.Some(row)) if !row.value.trim().is_empty() => row.value.trim().clone(),
+        _ => return .None,
+    }
+    .Some(UpgradeSupervisorConfig { url, token })
 }
 
 /// Checks whether the supervisor that spawned this host responds to `GET /ping`.
@@ -304,7 +333,47 @@ pub fn domain_upgrade_configure_checkout(
     let _ = host_db_set_setting(db, UPG_SETTING_SUPERVISED, if cfg.supervised { "1" } else { "0" }, now_ms)?
 }
 
-pub fn upg_build_git_env() -> Vec<str> needs { std.sys.Env } {
+/// Returns `true` iff `command` invokes `ssh` directly (`ssh ...` or `.../ssh ...`),
+/// matching `isSsh` in `apps/host/src/upgrade/git.ts`.
+priv fn upg_is_ssh_command(command: str) -> bool {
+    let trimmed = command.trim()
+    if trimmed.is_empty() { return false }
+    let tok_end = trimmed.len()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            tok_end = i
+            break
+        }
+    }
+    let first = host_str_slice(trimmed, 0u64, tok_end)
+    first == "ssh" || first.ends_with("/ssh")
+}
+
+/// Computes `GIT_SSH_COMMAND` for `git fetch` matching `sshOfFetch` in `apps/host/src/upgrade/git.ts`:
+/// - If `GIT_SSH_COMMAND` or `GIT_SSH` is already in the environment: leave untouched (`.None`).
+/// - If `core.sshCommand` is empty: default to `"ssh -oBatchMode=yes"`.
+/// - If `core.sshCommand` invokes `ssh` directly: append `" -oBatchMode=yes"`.
+/// - Otherwise (custom wrapper): leave untouched (`.None`) so git invokes `core.sshCommand` as-is.
+priv fn upg_ssh_of_fetch(
+    has_env_ssh: bool,
+    kept_core_ssh: Option<str>,
+) -> Option<str> {
+    if has_env_ssh { return .None }
+    let cmd = match kept_core_ssh {
+        .Some(c) => c.trim().clone(),
+        .None => "",
+    }
+    if cmd.is_empty() {
+        return .Some("ssh -oBatchMode=yes")
+    }
+    if upg_is_ssh_command(cmd) {
+        return .Some("$cmd -oBatchMode=yes")
+    }
+    .None
+}
+
+priv fn upg_build_git_env_for_fetch(kept_core_ssh: Option<str>) -> Vec<str> needs { std.sys.Env } {
     let entries = std.sys.Env.vars_bytes()
     let env: Vec<str> = Vec.with_capacity(entries.len() + 6)
     let has_ssh_cmd = false
@@ -336,15 +405,21 @@ pub fn upg_build_git_env() -> Vec<str> needs { std.sys.Env } {
     env.push("LC_ALL=C")
     env.push("SSH_ASKPASS=")
     env.push("SSH_ASKPASS_REQUIRE=never")
-    if !has_ssh_cmd {
-        env.push("GIT_SSH_COMMAND=ssh -oBatchMode=yes")
+    if upg_ssh_of_fetch(has_ssh_cmd, kept_core_ssh) is .Some(ssh_val) {
+        env.push("GIT_SSH_COMMAND=$ssh_val")
     }
     env
 }
 
-priv fn upg_run_git(
+pub fn upg_build_git_env() -> Vec<str> needs { std.sys.Env } {
+    upg_build_git_env_for_fetch(.None)
+}
+
+priv fn upg_run_git_opts(
     checkout_dir: str,
     args: Vec<str>,
+    timeout_ns: u64,
+    move env: Vec<str>,
 ) -> Option<(u8, str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if checkout_dir.is_empty() { return .None }
     match try std.sys.Fs.lstat(checkout_dir) {
@@ -363,8 +438,8 @@ priv fn upg_run_git(
         std.sys.arg(mut cmd, args[i])
     }
     std.sys.in_dir(mut cmd, checkout_dir)
-    cmd.env = .Some(upg_build_git_env())
-    std.sys.timeout(mut cmd, UPG_GIT_TIMEOUT_NS)
+    cmd.env = .Some(move env)
+    std.sys.timeout(mut cmd, timeout_ns)
     let out = match try std.sys.Process.run_status(cmd) {
         .Ok(o) => o,
         .Err(_) => return .None,
@@ -374,6 +449,23 @@ priv fn upg_run_git(
         _ => 1u8,
     }
     .Some((code, out.stdout, out.stderr))
+}
+
+priv fn upg_run_git(
+    checkout_dir: str,
+    args: Vec<str>,
+) -> Option<(u8, str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env = upg_build_git_env()
+    upg_run_git_opts(checkout_dir, args, UPG_GIT_TIMEOUT_NS, move env)
+}
+
+priv fn upg_git_core_ssh_command(
+    checkout_dir: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match upg_run_git(checkout_dir, ["config", "--get", "core.sshCommand"]) {
+        .Some((0u8, out, _)) if !out.trim().is_empty() => .Some(out.trim().clone()),
+        _ => .None,
+    }
 }
 
 /// Returns the HEAD commit SHA for `--checkout <dir>` (or `.None` if not a git checkout).
@@ -483,7 +575,14 @@ priv fn upg_git_fetch_upstream(
     if remote.is_empty() || theirs.is_empty() || remote.starts_with("-") || theirs.starts_with("-") {
         return .Err("the branch has an invalid upstream")
     }
-    match upg_run_git(checkout_dir, ["fetch", "--no-tags", "--no-recurse-submodules", "--", remote, theirs]) {
+    let kept_ssh = upg_git_core_ssh_command(checkout_dir)
+    let fetch_env = upg_build_git_env_for_fetch(kept_ssh)
+    match upg_run_git_opts(
+        checkout_dir,
+        ["fetch", "--no-tags", "--no-recurse-submodules", "--", remote, theirs],
+        UPG_GIT_FETCH_TIMEOUT_NS,
+        move fetch_env,
+    ) {
         .Some((0u8, _, _)) => .Ok(()),
         .Some((code, _, err)) => {
             let lines = upg_split_lines(err)
@@ -702,23 +801,8 @@ priv fn upg_write_status_file(
     data_dir: str,
     st: UpgStoredStatus,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
-    if (try std.sys.Fs.make_dir_all(data_dir)) is .Err(err) {
-        return .Err(err.kind.message())
-    }
-    let path = upg_status_path(data_dir)
-    let pid = std.sys.Process.pid().to_u64()
-    let part = "$path.$pid.part"
     let json = upg_encode_status_json(st, true)
-    let buf = std.bytes.Bytes.with_capacity(json.len())
-    buf.push_str(json)
-    if (try std.sys.Fs.write_atomic(part, buf.view_of())) is .Err(err) {
-        return .Err(err.kind.message())
-    }
-    if (try std.sys.Fs.rename(part, path)) is .Err(err) {
-        match try std.sys.Fs.remove(part) { .Ok(_) | .Err(_) => () }
-        return .Err(err.kind.message())
-    }
-    .Ok(())
+    upg_write_private_file(data_dir, upg_status_path(data_dir), json)
 }
 
 priv fn upg_read_public_status(
@@ -772,19 +856,36 @@ priv fn upg_under_way(data_dir: str) -> UpgUnderWay needs { std.sys.Fs, std.sys.
 // Busy Work & Remote Standing Snapshot
 // ============================================================================
 
-priv fn upg_collect_busy(db: SqliteDb) -> Vec<UpgBusyItem> needs { SqliteFfi } {
-    let out: Vec<UpgBusyItem> = []
-    // Local running task runs
+priv fn upg_has_task_number(items: Vec<UpgBusyItem>, num: i64) -> bool {
+    for i in 0..items.len() {
+        if items[i].kind == "task" && items[i].number == .Some(num) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn upg_collect_busy(db: SqliteDb, rt: HostRuntimeState) -> Vec<UpgBusyItem> needs { SqliteFfi } {
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(_) => "primary",
+    }
+    let tasks_at_work: Vec<UpgBusyItem> = []
+    let replies: Vec<UpgBusyItem> = []
+
+    // 1. Local running task runs (UUID-primary aware).
     let tres: Result<(), ServerError> = try {
         let s = db.prepare(
             "SELECT t.title, t.number FROM task_run tr
              JOIN task t ON t.id = tr.task_id
-             WHERE tr.status = 'running' AND COALESCE(t.machine_id, 'primary') = 'primary'
+             WHERE tr.status = 'running'
+               AND (t.machine_id IS NULL OR t.machine_id = 'primary' OR t.machine_id = ?1)
              ORDER BY t.number ASC;",
         )?
         defer s.finalize_quiet()
+        s.bind_text(1, primary_id)?
         while s.step()? is .Row {
-            out.push(UpgBusyItem {
+            tasks_at_work.push(UpgBusyItem {
                 kind: "task",
                 name: s.column_text(0)?,
                 number: .Some(s.column_i64(1)),
@@ -796,17 +897,147 @@ priv fn upg_collect_busy(db: SqliteDb) -> Vec<UpgBusyItem> needs { SqliteFfi } {
     }
     match tres { .Ok(_) | .Err(_) => () }
 
-    // Local running schedule runs
+    // 2. Active local chat replies (`busy.ts` parity: exclude task chats, 'stopping',
+    //    remote agents, and daemon-hosted queued or opened sessions).
+    let daemon_hosted = rt.local_broker.enabled
+    let mres: Result<(), ServerError> = try {
+        let s = db.prepare(
+            "SELECT c.name, m.status, s.native_id
+             FROM message m
+             JOIN conversation c ON c.id = m.conversation_id
+             LEFT JOIN agent a ON a.id = m.agent_id
+             LEFT JOIN participant p ON p.conversation_id = m.conversation_id AND p.agent_id = m.agent_id
+             LEFT JOIN session s ON s.id = p.session_id
+             WHERE m.author = 'agent'
+               AND m.status IN ('queued', 'working', 'waiting_for_input')
+               AND c.task_id IS NULL
+               AND (a.machine_id IS NULL OR a.machine_id = 'primary' OR a.machine_id = ?1)
+             ORDER BY m.created_at ASC, m.seq ASC;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, primary_id)?
+        while s.step()? is .Row {
+            let cname = s.column_text(0)?
+            let mstatus = s.column_text(1)?
+            let native_id = s.column_text_opt(2)?
+            if daemon_hosted {
+                if mstatus == "queued" { continue }
+                if native_id is .Some(nid) && !nid.is_empty() { continue }
+            }
+            replies.push(UpgBusyItem {
+                kind: "reply",
+                name: cname,
+                number: .None,
+            })
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match mres { .Ok(_) | .Err(_) => () }
+
+    // 3. Local background sessions (in-memory live sessions with active background work
+    //    + SQLite `session_native_child` background=1 rows on active local sessions).
+    let seen_bg_sessions: Set<str> = Set.new()
+    for i in 0..rt.sessions.len() {
+        let sess = rt.sessions[i]
+        let is_remote = match sess.backend {
+            .Remote { .. } => true,
+            _ => false,
+        }
+        if is_remote || sess.active_turn_id.is_some() { continue }
+        let has_bg = !sess.engine.children.manual_active.is_empty() || (for ci in 0..sess.engine.children.order.len() {
+            let key = sess.engine.children.order[ci]
+            if sess.engine.children.entries.lookup(key) is .Some(ch) && ch.status == .Running {
+                break true
+            }
+        } else { false })
+        if !has_bg { continue }
+        let _ = seen_bg_sessions.insert(sess.session_id.clone())
+        let bres: Result<(), ServerError> = try {
+            let sq = db.prepare(
+                "SELECT s.task_id, t.title, t.number, c.name, a.name, s.runtime
+                 FROM session s
+                 LEFT JOIN task t ON t.id = s.task_id
+                 LEFT JOIN conversation c ON c.id = s.conversation_id
+                 LEFT JOIN agent a ON a.id = s.agent_id
+                 WHERE s.id = ?1 LIMIT 1;",
+            )?
+            defer sq.finalize_quiet()
+            sq.bind_text(1, sess.session_id)?
+            if sq.step()? is .Row {
+                let tid_opt = sq.column_text_opt(0)?
+                let t_title = sq.column_text_opt(1)?
+                let t_num = sq.column_i64_opt(2)?
+                if tid_opt.is_some() && t_title is .Some(tt) && t_num is .Some(tn) {
+                    if !upg_has_task_number(tasks_at_work, tn) {
+                        tasks_at_work.push(UpgBusyItem { kind: "task", name: tt, number: .Some(tn) })
+                    }
+                } else {
+                    let label = sq.column_text_opt(3)?
+                        ?? (sq.column_text_opt(4)? ?? sq.column_text(5)?)
+                    replies.push(UpgBusyItem { kind: "reply", name: label, number: .None })
+                }
+            }
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        match bres { .Ok(_) | .Err(_) => () }
+    }
+
+    let bg_sql_res: Result<(), ServerError> = try {
+        let s = db.prepare(
+            "SELECT DISTINCT s.id, s.task_id, t.title, t.number, c.name, a.name, s.runtime
+             FROM session_native_child nc
+             JOIN session s ON s.id = nc.session_id
+             LEFT JOIN agent a ON a.id = s.agent_id
+             LEFT JOIN task t ON t.id = s.task_id
+             LEFT JOIN conversation c ON c.id = s.conversation_id
+             WHERE s.retired = 0
+               AND nc.status IN ('running', 'working', 'queued', 'starting')
+               AND COALESCE(nc.background, 0) = 1
+               AND (a.machine_id IS NULL OR a.machine_id = 'primary' OR a.machine_id = ?1)
+             ORDER BY s.created_at ASC;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, primary_id)?
+        while s.step()? is .Row {
+            let sid = s.column_text(0)?
+            if seen_bg_sessions.contains(sid) { continue }
+            let _ = seen_bg_sessions.insert(sid)
+            let tid_opt = s.column_text_opt(1)?
+            let t_title = s.column_text_opt(2)?
+            let t_num = s.column_i64_opt(3)?
+            if tid_opt.is_some() && t_title is .Some(tt) && t_num is .Some(tn) {
+                if !upg_has_task_number(tasks_at_work, tn) {
+                    tasks_at_work.push(UpgBusyItem { kind: "task", name: tt, number: .Some(tn) })
+                }
+            } else {
+                let label = s.column_text_opt(4)?
+                    ?? (s.column_text_opt(5)? ?? s.column_text(6)?)
+                replies.push(UpgBusyItem { kind: "reply", name: label, number: .None })
+            }
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match bg_sql_res { .Ok(_) | .Err(_) => () }
+
+    // 4. Local running schedule runs (UUID-primary aware).
     let sres: Result<(), ServerError> = try {
         let s = db.prepare(
             "SELECT sc.name FROM schedule_run sr
              JOIN schedule sc ON sc.id = sr.schedule_id
-             WHERE sr.status = 'running' AND COALESCE(sc.machine_id, 'primary') = 'primary'
+             WHERE sr.status = 'running'
+               AND (sc.machine_id IS NULL OR sc.machine_id = 'primary' OR sc.machine_id = ?1)
              ORDER BY sr.started_at ASC;",
         )?
         defer s.finalize_quiet()
+        s.bind_text(1, primary_id)?
         while s.step()? is .Row {
-            out.push(UpgBusyItem {
+            replies.push(UpgBusyItem {
                 kind: "reply",
                 name: s.column_text(0)?,
                 number: .None,
@@ -818,21 +1049,91 @@ priv fn upg_collect_busy(db: SqliteDb) -> Vec<UpgBusyItem> needs { SqliteFfi } {
     }
     match sres { .Ok(_) | .Err(_) => () }
 
+    let out: Vec<UpgBusyItem> = Vec.with_capacity(tasks_at_work.len() + replies.len())
+    for item in move tasks_at_work { out.push(move item) }
+    for item in move replies { out.push(move item) }
     out
 }
 
-priv fn upg_collect_remotes(db: SqliteDb) -> Vec<UpgRemoteItem> needs { SqliteFfi } {
+priv fn upg_remote_build_sha(checkout_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if checkout_dir.is_empty() { return .None }
+    let (_, rem_dir) = upg_dirs_of(checkout_dir)
+    let meta_path = std.path.join(rem_dir, "yuki-remote.meta.json")
+    let raw_bytes = match try std.sys.Fs.read(meta_path) {
+        .Ok(b) if b.len() > 0u64 && b.len() <= 65_536u64 => b,
+        _ => return .None,
+    }
+    let buf = std.bytes.Bytes.with_capacity(raw_bytes.len())
+    buf.push_bytes(raw_bytes.slice(0, raw_bytes.len()))
+    let cur = std.json.Cursor.new(buf.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
+    match acp_json_opt_str(doc, "sha256") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone()),
+        _ => .None,
+    }
+}
+
+priv fn upg_remote_standing(
+    conn_status: Option<str>,
+    program_status: Option<str>,
+    remote_version: Option<str>,
+    build_sha: Option<str>,
+) -> str {
+    if conn_status != .Some("connected") {
+        return "offline"
+    }
+    let .Some(ps) = program_status else { return "offline" }
+    if ps == "failed" || ps.is_empty() { return "offline" }
+    if ps == "update-pending" { return "pending" }
+    if build_sha is .Some(b) && remote_version is .Some(v) && !b.is_empty() && v == b {
+        return "current"
+    }
+    "older"
+}
+
+priv fn upg_collect_remotes(
+    db: SqliteDb,
+    checkout_dir: str,
+) -> Vec<UpgRemoteItem> needs { SqliteFfi, std.sys.Fs } {
     let out: Vec<UpgRemoteItem> = []
+    let build_sha = upg_remote_build_sha(checkout_dir)
     let rres: Result<(), ServerError> = try {
         let s = db.prepare(
-            "SELECT id, name FROM ssh_host ORDER BY name ASC;",
+            "SELECT sh.machine_id,
+                    COALESCE(NULLIF(sh.label, ''), m.name, sh.host) AS display_name,
+                    sc.status,
+                    sc.remote_version,
+                    r.deploy_meta_json
+             FROM ssh_host sh
+             LEFT JOIN machine m ON m.id = sh.machine_id
+             LEFT JOIN ssh_connection sc ON sc.host_id = sh.id
+             LEFT JOIN ssh_host_runtime r ON r.host_id = sh.id
+             WHERE sh.removed_at IS NULL
+             ORDER BY display_name ASC, sh.id ASC;",
         )?
         defer s.finalize_quiet()
         while s.step()? is .Row {
+            let machine_id = s.column_text(0)?
+            let display_name = s.column_text(1)?
+            let conn_status = s.column_text_opt(2)?
+            let mut_ver = s.column_text_opt(3)?
+            let dep_raw = s.column_text_opt(4)?
+            let prog_status: Option<str> = .None
+            if dep_raw is .Some(raw) && !raw.is_empty() {
+                let b = host_str_bytes(raw)
+                let cur = std.json.Cursor.new(b.view_of())
+                if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                    prog_status = acp_json_opt_str(doc, "programStatus")
+                    if mut_ver.is_none() {
+                        mut_ver = acp_json_opt_str(doc, "sha256")
+                    }
+                }
+            }
+            let standing = upg_remote_standing(conn_status, prog_status, mut_ver, build_sha)
             out.push(UpgRemoteItem {
-                machine_id: s.column_text(0)?,
-                name: s.column_text(1)?,
-                state: "offline",
+                machine_id,
+                name: display_name,
+                state: standing,
             })
         }
         .Ok(())
@@ -860,7 +1161,7 @@ priv fn upg_evaluate_check(
     db: SqliteDb,
     rt: HostRuntimeState,
     now_ms: i64,
-) -> UpgCheckState needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> UpgCheckState needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let data_dir = rt.subs.data_dir.clone()
     let checkout_dir = upg_resolve_checkout_dir(db, rt)
     let running_commit: Option<str> = match try host_db_get_setting(db, UPG_SETTING_RUNNING_COMMIT) {
@@ -880,8 +1181,8 @@ priv fn upg_evaluate_check(
         _ => false,
     }
 
-    let busy = upg_collect_busy(db)
-    let remotes = upg_collect_remotes(db)
+    let busy = upg_collect_busy(db, rt)
+    let remotes = upg_collect_remotes(db, checkout_dir)
     let branch_opt = upg_git_branch_of(checkout_dir)
 
     let .Some(br) = branch_opt else {
@@ -986,7 +1287,16 @@ priv fn upg_evaluate_check(
         reason = .Some("the host runs under \"pnpm dev\", which starts it again on every change: an update can be checked here, not started")
     }
 
-    let supervised = if blocked.is_none() || blocked == .Some("dev") { supervised_cfg } else { false }
+    // Live-ping supervisor when configured (`M-112`); only checked when checkout is
+    // otherwise updatable or under `pnpm dev` (matching `apps/host/src/upgrade/index.ts`).
+    let supervised = if blocked.is_none() || blocked == .Some("dev") {
+        match upg_resolve_supervisor(db) {
+            .Some(sup) => domain_upgrade_supervisor_ping(sup),
+            .None => supervised_cfg,
+        }
+    } else {
+        false
+    }
     if blocked.is_none() {
         match upg_under_way(data_dir) {
             .Unknown => {
@@ -1223,9 +1533,18 @@ pub fn domain_upgrade_http_handle(
 // ============================================================================
 
 priv fn upg_handle_status(
-    data_dir: str,
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
     now_ms: i64,
-) -> HostApiCallResult needs { std.sys.Fs, std.sys.Process } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let data_dir = rt.subs.data_dir.clone()
+    if upg_runner_load(data_dir) is .Some(run) {
+        if now_ms - run.last_poll_ms >= 50i64 {
+            let evs: Vec<HostWireOutboundEvent> = []
+            let dirty: Vec<str> = []
+            let _ = domain_upgrade_poll(db, mut rt, now_ms, mut evs, mut dirty)
+        }
+    }
     match upg_read_public_status(data_dir, now_ms) {
         .Some(st) => {
             let view = upg_encode_status_json(st, false)
@@ -1239,7 +1558,7 @@ priv fn upg_handle_check(
     db: SqliteDb,
     rt: HostRuntimeState,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let check = upg_evaluate_check(db, rt, now_ms)
     .Ok { result_json: upg_encode_check_json(check), events: [] }
 }
@@ -1249,7 +1568,7 @@ priv fn upg_handle_start(
     rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
     let data_dir = rt.subs.data_dir.clone()
     match upg_under_way(data_dir) {
         .Yes => return .Err {
@@ -1267,31 +1586,49 @@ priv fn upg_handle_start(
     let release_opt = acp_json_opt_str(doc, "release")
     let view = upg_evaluate_check(db, rt, now_ms)
     if view.error is .Some(err_msg) {
-        return .Err { message: err_msg, problem_code: .Some("upgrade_check_failed") }
+        return .Err { message: err_msg.clone(), problem_code: .Some("upgrade_check_failed") }
     }
     if view.blocked is .Some(_) {
+        let packed_code = if !view.dirty.is_empty() {
+            let joined = std.bytes.Bytes.with_capacity(128)
+            for i in 0..view.dirty.len() {
+                if i > 0u64 { joined.push_byte('\n') }
+                joined.push_str(view.dirty[i])
+            }
+            "upgrade_blocked|{\"detail\":${std.json.encode<str>(joined.into_str_lossy())}}"
+        } else {
+            "upgrade_blocked"
+        }
+        let rmsg = match view.reason {
+            .Some(r) => r.clone(),
+            .None => "this checkout cannot be updated from here",
+        }
         return .Err {
-            message: view.reason ?? "this checkout cannot be updated from here",
-            problem_code: .Some("upgrade_blocked"),
+            message: rmsg,
+            problem_code: .Some(packed_code),
         }
     }
-    let .Some(from_sha) = view.commit else {
-        return .Err {
+    let from_sha = match view.commit {
+        .Some(c) => c.clone(),
+        .None => return .Err {
             message: "checkout has no HEAD commit",
             problem_code: .Some("upgrade_up_to_date"),
-        }
+        },
     }
-    let .Some(target_sha) = view.target else {
-        let short_from = if from_sha.len() > 7 { from_sha[0..7].clone() } else { from_sha }
-        let bname = view.branch ?? "the checkout"
-        return .Err {
-            message: "$bname is already at its upstream ($short_from)",
-            problem_code: .Some("upgrade_up_to_date"),
-        }
+    let target_sha = match view.target {
+        .Some(t) => t.clone(),
+        .None => {
+            let short_from = if from_sha.len() > 7 { from_sha[0..7].clone() } else { from_sha }
+            let bname = match view.branch { .Some(b) => b.clone(), .None => "the checkout" }
+            return .Err {
+                message: "$bname is already at its upstream ($short_from)",
+                problem_code: .Some("upgrade_up_to_date"),
+            }
+        },
     }
     if !view.available {
         let short_from = if from_sha.len() > 7 { from_sha[0..7].clone() } else { from_sha }
-        let bname = view.branch ?? "the checkout"
+        let bname = match view.branch { .Some(b) => b.clone(), .None => "the checkout" }
         return .Err {
             message: "$bname is already at its upstream ($short_from)",
             problem_code: .Some("upgrade_up_to_date"),
@@ -1309,36 +1646,12 @@ priv fn upg_handle_start(
         .Err(_) => "$now_ms",
     }
     let id = "upg-$now_ms-$tok"
-    let short_from = if from_sha.len() > 7 { from_sha[0..7].clone() } else { from_sha.clone() }
-    let short_to = if target_sha.len() > 7 { target_sha[0..7].clone() } else { target_sha.clone() }
-    let bname = view.branch ?? "HEAD"
-    let force_note = if force { ", not waiting for work under way" } else { "" }
-    let init_log: Vec<str> = [
-        "updating $bname from $short_from to $short_to$force_note",
-    ]
-    let busy_opt: Option<Vec<UpgBusyItem>> = if !force && !view.busy.is_empty() {
-        .Some(view.busy)
-    } else {
-        .None
-    }
-    let phase = if busy_opt.is_some() { "waiting" } else { "fetching" }
-    let st = UpgStoredStatus {
-        id: id.clone(),
-        state: "running",
-        phase,
-        failed_phase: .None,
-        from_sha,
-        to_sha: .Some(target_sha),
-        started_at: now_ms,
-        finished_at: .None,
-        busy: busy_opt,
-        error: .None,
-        log: init_log,
-        owner: "host",
-        pid: std.sys.Process.pid().to_i64(),
-    }
-    if upg_write_status_file(data_dir, st) is .Err(msg) {
-        return .Err { message: "failed to write upgrade-status.json: $msg", problem_code: .Some("io_error") }
+    let checkout_dir = upg_resolve_checkout_dir(db, rt)
+    let st = match upg_start_runner(
+        db, data_dir, checkout_dir, id, move view, from_sha, target_sha, force, release_opt, now_ms,
+    ) {
+        .Ok(s) => s,
+        .Err(msg) => return .Err { message: "failed to write upgrade-status.json: $msg", problem_code: .Some("io_error") },
     }
     let status_json = upg_encode_status_json(st, false)
     let evs: Vec<HostWireOutboundEvent> = [
@@ -1356,41 +1669,24 @@ priv fn upg_is_handoff_phase(phase: str) -> bool {
 }
 
 priv fn upg_handle_cancel(
-    data_dir: str,
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
     now_ms: i64,
-) -> HostApiCallResult needs { std.sys.Fs, std.sys.Process } {
-    let st = match upg_read_status_file(data_dir) {
-        .Present { status } => status,
-        .Absent | .Unknown => return .Ok { result_json: "{\"cancelled\":false}", events: [] },
-    }
-    // Cannot cancel once finished or already handed off to supervisor.mjs.
-    if st.state != "running" || st.owner == "supervisor" || upg_is_handoff_phase(st.phase) {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let data_dir = rt.subs.data_dir.clone()
+    let cancelled = domain_upgrade_halt(db, mut rt, now_ms)
+    if !cancelled {
         return .Ok { result_json: "{\"cancelled\":false}", events: [] }
     }
-    let next_log = st.log
-    next_log.push("the update was cancelled before hand-off")
-    let updated = UpgStoredStatus {
-        id: st.id,
-        state: "cancelled",
-        phase: st.phase,
-        failed_phase: st.failed_phase,
-        from_sha: st.from_sha,
-        to_sha: st.to_sha,
-        started_at: st.started_at,
-        finished_at: .Some(now_ms),
-        busy: .None,
-        error: .Some("the host was stopped during the update"),
-        log: next_log,
-        owner: "host",
-        pid: std.sys.Process.pid().to_i64(),
+    let evs: Vec<HostWireOutboundEvent> = []
+    if upg_read_public_status(data_dir, now_ms) is .Some(st) {
+        evs.push(HostWireOutboundEvent {
+            target: "upgrade",
+            name: "upgrade:status",
+            data_json: upg_encode_status_json(st, false),
+            at_ms: now_ms,
+        })
     }
-    if upg_write_status_file(data_dir, updated) is .Err(msg) {
-        return .Err { message: "failed to update upgrade-status.json: $msg", problem_code: .Some("io_error") }
-    }
-    let status_json = upg_encode_status_json(updated, false)
-    let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent { target: "upgrade", name: "upgrade:status", data_json: status_json, at_ms: now_ms },
-    ]
     .Ok { result_json: "{\"cancelled\":true}", events: move evs }
 }
 
@@ -1408,18 +1704,27 @@ pub fn domain_upgrade_ops() -> Vec<HostWireOpDesc> {
     ops
 }
 
-/// Dispatches all 4 canonical P1 `upgrade.*` operations.
+/// Dispatches all 4 canonical P1 `upgrade.*` operations with `caller_permits_op` enforcement.
 pub fn domain_upgrade_dispatch(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     target: str,
     action: str,
     args_raw: str,
-    _caller: CallerContext,
+    caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "upgrade" {
         return .None
+    }
+    if !(action == "status" || action == "check" || action == "start" || action == "cancel") {
+        return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "insufficient_scope: $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
     }
     let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let cur = std.json.Cursor.new(bytes.view_of())
@@ -1427,11 +1732,10 @@ pub fn domain_upgrade_dispatch(
         .Ok(d) => d,
         .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("bad_args") }),
     }
-    let data_dir = rt.subs.data_dir.clone()
-    if action == "status" { return .Some(upg_handle_status(data_dir, now_ms)) }
+    if action == "status" { return .Some(upg_handle_status(db, mut rt, now_ms)) }
     if action == "check" { return .Some(upg_handle_check(db, rt, now_ms)) }
     if action == "start" { return .Some(upg_handle_start(db, rt, doc, now_ms)) }
-    if action == "cancel" { return .Some(upg_handle_cancel(data_dir, now_ms)) }
+    if action == "cancel" { return .Some(upg_handle_cancel(db, mut rt, now_ms)) }
     .None
 }
 

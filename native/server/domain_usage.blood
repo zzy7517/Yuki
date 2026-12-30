@@ -26,6 +26,8 @@ priv const DUSAGE_WIN_24H_MS: i64 = 86_400_000
 priv const DUSAGE_WIN_7D_MS: i64 = 604_800_000
 priv const DUSAGE_WIN_30D_MS: i64 = 2_592_000_000
 priv const DUSAGE_HOURLY_WIN_MS: i64 = 5_616_000_000 // 65 days
+pub const DUSAGE_RETENTION_DAYS: i64 = 90
+pub const DUSAGE_RETENTION_MS: i64 = DUSAGE_RETENTION_DAYS * 86_400_000 // 90 days
 priv const DUSAGE_SETTING_PRICING_UPDATED_AT: str = "usage.pricing.updatedAt"
 
 priv struct DusageCustomPrice {
@@ -37,16 +39,6 @@ priv struct DusageCustomPrice {
     cache_write: f64
     cache_write_1h: f64
     updated_at: i64
-}
-
-priv struct DusageCatalogRate {
-    provider: str
-    model: str
-    input: f64
-    output: f64
-    cache_read: f64
-    cache_write: f64
-    cache_write_1h: f64
 }
 
 priv struct DusageRawRow {
@@ -64,6 +56,7 @@ priv struct DusageRawRow {
     cache_reported: bool
     provider_cost: Option<f64>
     failed: bool
+    request_boundary: bool
 }
 
 @derive(Copy)
@@ -165,7 +158,7 @@ pub fn domain_usage_dispatch(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if target != "usage" {
         return .None
     }
@@ -201,9 +194,8 @@ pub fn domain_usage_dispatch(
     if kind != .Object {
         return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
     }
-    let _ = rt.auth_required
     if action == "refreshPricing" {
-        return .Some(dusage_handle_refresh_pricing(db, now_ms))
+        return .Some(dusage_handle_refresh_pricing(db, rt, now_ms))
     }
     if action == "setCustomPrice" {
         return .Some(dusage_handle_set_custom_price(db, doc, now_ms))
@@ -222,169 +214,37 @@ pub fn domain_usage_project_state(
     target: str,
     compact: bool,
     now_ms: i64,
-) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     if target != "usage" {
         return .None
     }
-    let _ = rt.auth_required
     let _ = compact
-    match try dusage_build_state_snapshot(db, now_ms) {
+    match try dusage_build_state_snapshot(db, rt.subs.data_dir, rt.subs.default_cwd, now_ms) {
         .Ok(snap) => .Some(snap),
         .Err(_) => .None,
     }
 }
 
+/// Deletes `usage` rows older than 90 days (`at < now_ms - DUSAGE_RETENTION_MS`) and
+/// returns the number of deleted rows (`M-110`).
+pub fn domain_usage_prune_old(
+    db: SqliteDb,
+    now_ms: i64,
+) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let cutoff = now_ms - DUSAGE_RETENTION_MS
+    let stmt = db.prepare("DELETE FROM usage WHERE at < ?1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, cutoff)?
+    let _ = stmt.step()?
+    db.query_i64("SELECT changes();")?
+}
+
 // ============================================================================
-// Float, String, Date, and Built-In Pricing Helpers
+// Float, String, Date, and Evaluation Helpers
 // ============================================================================
 
 priv fn dusage_is_finite_nonneg(v: f64) -> bool {
     v == v && v >= 0.0 && v <= 1.7976931348623157e308
-}
-
-priv fn dusage_dashed(s: str) -> str {
-    let n = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    for i in 0..n {
-        let b = s.byte(i)
-        out.push_byte(if b == '.' { '-' } else { b })
-    }
-    out.into_str_lossy()
-}
-
-priv fn dusage_canonical_provider(raw: str) -> str {
-    let p = host_ascii_lower(raw.trim())
-    if p == "claude" { return "anthropic" }
-    if p == "codex" { return "openai" }
-    if p == "gemini" { return "google" }
-    if p == "vibe" { return "mistral" }
-    if p == "grok" { return "xai" }
-    if p == "qwen" { return "alibaba" }
-    if p == "deepseek-ai" { return "deepseek" }
-    if p == "zhipu" { return "zhipuai" }
-    if p == "z-ai" { return "zai" }
-    if p == "bedrock" { return "amazon-bedrock" }
-    if p == "vertex" { return "google-vertex" }
-    p
-}
-
-priv fn dusage_is_known_colon_prefix(prefix: str) -> bool {
-    prefix == "anthropic"
-        || prefix == "openai"
-        || prefix == "google"
-        || prefix == "deepseek"
-        || prefix == "xai"
-        || prefix == "mistral"
-        || prefix == "alibaba"
-        || prefix == "zhipuai"
-        || prefix == "zhipu"
-        || prefix == "zai"
-        || prefix == "openrouter"
-        || prefix == "bedrock"
-        || prefix == "amazon-bedrock"
-        || prefix == "vertex"
-        || prefix == "google-vertex"
-        || prefix == "hf"
-}
-
-priv fn dusage_strip_date_suffix(s: str) -> str {
-    let n = s.len()
-    if n <= 9u64 || s.byte(n - 9u64) != '-' {
-        return s.clone()
-    }
-    for i in (n - 8u64)..n {
-        let b = s.byte(i)
-        if b < '0' || b > '9' {
-            return s.clone()
-        }
-    }
-    s[0..(n - 9u64)].clone()
-}
-
-priv fn dusage_strip_trailing_bracket(s: str) -> str {
-    let cur = s.trim()
-    let n = cur.len()
-    if n < 4 || !(cur.ends_with("k]") || cur.ends_with("m]")) { return cur }
-    let i = n - 2
-    let decimal = false
-    while i > 0 {
-        let b = cur.byte(i - 1)
-        if b == '[' && i < n - 2 { return cur[0..(i - 1)].trim() }
-        if b == '.' && !decimal && i < n - 2 && i >= 2 && cur.byte(i - 2) >= '0' && cur.byte(i - 2) <= '9' {
-            decimal = true
-        } else if b < '0' || b > '9' {
-            break
-        }
-        i -= 1
-    }
-    cur.clone()
-}
-
-/// Normalizes a lowercased model id matching `apps/host/src/usage/pricing.ts`:
-/// strips leading `provider:` or `route/.../` prefixes, trailing `:variant` tags
-/// (`:high`, `:thinking`, `:free`), trailing `[1m]`/`[200k]` context marks (both
-/// before and after `:tag`), and `-YYYYMMDD` snapshot date suffixes.
-priv fn dusage_strip_model_prefix(model_lower: str) -> str {
-    let s = dusage_strip_trailing_bracket(model_lower)
-    // Handle leading `provider:rest` only for known provider prefixes with no `/` before `:`.
-    let first_colon: Option<u64> = for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '/' { break .None }
-        if b == ':' { break .Some(i) }
-    } else {
-        .None
-    }
-    if first_colon is .Some(ci) && ci > 0u64 && ci + 1u64 < s.len() {
-        let pre = s[0..ci]
-        if dusage_is_known_colon_prefix(pre) {
-            s = s[(ci + 1u64)..s.len()].trim()
-        }
-    }
-    // Strip routing `/` prefix(es) (e.g., `openrouter/anthropic/claude-sonnet-4.5`).
-    let last_slash: Option<u64> = .None
-    for i in 0..s.len() {
-        if s.byte(i) == '/' && i + 1u64 < s.len() {
-            last_slash = .Some(i)
-        }
-    }
-    if last_slash is .Some(si) {
-        s = s[(si + 1u64)..s.len()].trim()
-    }
-    // Strip trailing `:tag` variant qualifier (`:high`, `:thinking`, `:free`, etc.).
-    let tag_colon: Option<u64> = for i in 0..s.len() {
-        if s.byte(i) == ':' { break .Some(i) }
-    } else {
-        .None
-    }
-    if tag_colon is .Some(tc) && tc > 0u64 {
-        s = s[0..tc].trim()
-    }
-    // Re-strip trailing `[...]` context mark in case it preceded `:tag` (e.g. `claude-sonnet-4-6[1m]:high`).
-    s = dusage_strip_trailing_bracket(s)
-    // Strip trailing `-latest` or `-YYYYMMDD` date snapshot suffix.
-    if s.ends_with("-latest") && s.len() > 7u64 {
-        s = s[0..(s.len() - 7u64)].clone()
-    }
-    dusage_strip_date_suffix(s)
-}
-
-priv fn dusage_builtin_catalog() -> Vec<DusageCatalogRate> {
-    let cat: Vec<DusageCatalogRate> = Vec.with_capacity(14)
-    cat.push(DusageCatalogRate { provider: "anthropic", model: "claude-opus-4-6", input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25, cache_write_1h: 10.0 })
-    cat.push(DusageCatalogRate { provider: "anthropic", model: "claude-sonnet-4-6", input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75, cache_write_1h: 6.0 })
-    cat.push(DusageCatalogRate { provider: "anthropic", model: "claude-sonnet-4-5", input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75, cache_write_1h: 6.0 })
-    cat.push(DusageCatalogRate { provider: "anthropic", model: "claude-haiku-4-5", input: 1.0, output: 5.0, cache_read: 0.1, cache_write: 1.25, cache_write_1h: 2.0 })
-    cat.push(DusageCatalogRate { provider: "openai", model: "gpt-5", input: 1.25, output: 10.0, cache_read: 0.125, cache_write: 0.0, cache_write_1h: 0.0 })
-    cat.push(DusageCatalogRate { provider: "openai", model: "gpt-5-codex", input: 1.25, output: 10.0, cache_read: 0.125, cache_write: 0.0, cache_write_1h: 0.0 })
-    cat.push(DusageCatalogRate { provider: "openai", model: "gpt-4.1", input: 2.0, output: 8.0, cache_read: 0.5, cache_write: 0.0, cache_write_1h: 0.0 })
-    cat.push(DusageCatalogRate { provider: "openai", model: "o3", input: 2.0, output: 8.0, cache_read: 0.5, cache_write: 0.0, cache_write_1h: 0.0 })
-    cat.push(DusageCatalogRate { provider: "openai", model: "o4-mini", input: 1.1, output: 4.4, cache_read: 0.275, cache_write: 0.0, cache_write_1h: 0.0 })
-    cat.push(DusageCatalogRate { provider: "google", model: "gemini-2.5-pro", input: 1.25, output: 10.0, cache_read: 0.3125, cache_write: 0.0, cache_write_1h: 0.0 })
-    cat.push(DusageCatalogRate { provider: "google", model: "gemini-2.5-flash", input: 0.3, output: 2.5, cache_read: 0.075, cache_write: 0.0, cache_write_1h: 0.0 })
-    cat.push(DusageCatalogRate { provider: "deepseek", model: "deepseek-chat", input: 0.27, output: 1.1, cache_read: 0.07, cache_write: 0.0, cache_write_1h: 0.0 })
-    cat.push(DusageCatalogRate { provider: "deepseek", model: "deepseek-reasoner", input: 0.55, output: 2.19, cache_read: 0.14, cache_write: 0.0, cache_write_1h: 0.0 })
-    cat.push(DusageCatalogRate { provider: "xai", model: "grok-3", input: 3.0, output: 15.0, cache_read: 0.75, cache_write: 0.0, cache_write_1h: 0.0 })
-    cat
 }
 
 priv fn dusage_match_custom_index(
@@ -395,72 +255,74 @@ priv fn dusage_match_custom_index(
     if customs.is_empty() {
         return .None
     }
-    let prov_raw = host_ascii_lower(provider.trim())
-    let prov_canon = dusage_canonical_provider(provider)
-    let mod_raw = host_ascii_lower(model.trim())
-    let mod_bare = dusage_strip_model_prefix(mod_raw)
-    let mod_dash = dusage_dashed(mod_bare)
+    let empty_known: Set<str> = Set.new()
+    let norm = dusage_normalize_model_query(provider, model, empty_known)
+    if norm.bare.is_empty() || dusage_is_router_id(norm.bare) {
+        return .None
+    }
+    let candidates = dusage_normalized_candidates(norm.bare)
 
-    // 1. Exact provider + exact model.
+    // 1. Exact provider + exact raw model.
     for i in 0..customs.len() {
         let c = customs[i]
-        let cp = host_ascii_lower(c.provider)
-        let cm = host_ascii_lower(c.model)
-        if !cp.is_empty() && (cp == prov_raw || cp == prov_canon) && cm == mod_raw {
+        let cp = host_ascii_lower(c.provider.trim())
+        let cm = host_ascii_lower(c.model.trim())
+        if !cp.is_empty() && cm == norm.raw_model {
+            let cpc = dusage_canonical_provider(cp)
+            if host_vec_contains_str(norm.providers, cp) || host_vec_contains_str(norm.providers, cpc) {
+                return .Some(i)
+            }
+        }
+    }
+    // 2. Wildcard provider ("") + exact raw model.
+    for i in 0..customs.len() {
+        let c = customs[i]
+        if c.provider.trim().is_empty() && host_ascii_lower(c.model.trim()) == norm.raw_model {
             return .Some(i)
         }
     }
-    // 2. Wildcard provider ("") + exact model.
-    for i in 0..customs.len() {
-        let c = customs[i]
-        if c.provider.is_empty() && host_ascii_lower(c.model) == mod_raw {
-            return .Some(i)
+    // 3. Provider + normalized dashed candidate.
+    for ci in 0..candidates.len() {
+        let dashed = dusage_dashed(candidates[ci])
+        for i in 0..customs.len() {
+            let c = customs[i]
+            let cp = host_ascii_lower(c.provider.trim())
+            if cp.is_empty() { continue }
+            let cpc = dusage_canonical_provider(cp)
+            if !(host_vec_contains_str(norm.providers, cp) || host_vec_contains_str(norm.providers, cpc)) {
+                continue
+            }
+            let cm_bare = dusage_strip_model_prefix(host_ascii_lower(c.model))
+            if !cm_bare.is_empty() && dusage_dashed(cm_bare) == dashed {
+                return .Some(i)
+            }
         }
     }
-    // 3. Exact provider + normalized dashed model.
-    for i in 0..customs.len() {
-        let c = customs[i]
-        let cp = host_ascii_lower(c.provider)
-        let cm_dash = dusage_dashed(dusage_strip_model_prefix(host_ascii_lower(c.model)))
-        if !cp.is_empty() && (cp == prov_raw || cp == prov_canon) && cm_dash == mod_dash {
-            return .Some(i)
-        }
-    }
-    // 4. Wildcard provider ("") + normalized dashed model.
-    for i in 0..customs.len() {
-        let c = customs[i]
-        let cm_dash = dusage_dashed(dusage_strip_model_prefix(host_ascii_lower(c.model)))
-        if c.provider.is_empty() && cm_dash == mod_dash {
-            return .Some(i)
+    // 4. Wildcard provider ("") + normalized dashed candidate.
+    for ci in 0..candidates.len() {
+        let dashed = dusage_dashed(candidates[ci])
+        for i in 0..customs.len() {
+            let c = customs[i]
+            if !c.provider.trim().is_empty() { continue }
+            let cm_bare = dusage_strip_model_prefix(host_ascii_lower(c.model))
+            if !cm_bare.is_empty() && dusage_dashed(cm_bare) == dashed {
+                return .Some(i)
+            }
         }
     }
     .None
 }
 
-priv fn dusage_match_catalog_index(
-    catalog: Vec<DusageCatalogRate>,
-    provider: str,
-    model: str,
-) -> Option<u64> {
-    let prov_canon = dusage_canonical_provider(provider)
-    let mod_bare = dusage_strip_model_prefix(host_ascii_lower(model.trim()))
-    let mod_dash = dusage_dashed(mod_bare)
-    if mod_bare.is_empty() || mod_bare == "default" || mod_bare == "auto" || mod_bare == "free" {
-        return .None
+priv fn dusage_custom_as_price(c: DusageCustomPrice) -> DusageModelPrice {
+    let base = DusageModelPrice {
+        input: c.input,
+        output: c.output,
+        cache_read: c.cache_read,
+        cache_write: c.cache_write,
+        cache_write_1h: c.cache_write_1h,
+        tiers: [],
     }
-    for i in 0..catalog.len() {
-        let r = catalog[i]
-        if r.provider == prov_canon && (r.model == mod_bare || dusage_dashed(r.model) == mod_dash) {
-            return .Some(i)
-        }
-    }
-    for i in 0..catalog.len() {
-        let r = catalog[i]
-        if r.model == mod_bare || dusage_dashed(r.model) == mod_dash {
-            return .Some(i)
-        }
-    }
-    .None
+    dusage_with_one_hour_for(c.model, move base)
 }
 
 priv fn dusage_nonneg_f64(v: f64) -> f64 {
@@ -502,34 +364,32 @@ priv fn dusage_quote_rates(
     (cost, savings)
 }
 
-/// Evaluates one usage row honoring Postmortem 200, D-06 Node parity, and `yuki_price` cache-savings parity:
+/// Evaluates one usage row honoring Postmortem 200, D-06 Node parity, `yuki_price` cache-savings
+/// parity, `withOneHourFor`, and request-boundary context-length pricing tiers:
 /// 1. Authoritative non-negative finite `provider_cost` (including explicit `0.0`) ALWAYS wins
 ///    for `cost` & `provider_cost`, while still computing `cache_savings` from custom/catalog rates.
-/// 2. User custom price override (`usage_custom_price`).
-/// 3. Built-in pricing catalog match.
+/// 2. User custom price override (`usage_custom_price`, with `withOneHourFor`).
+/// 3. Bundled / refreshed `models.dev` catalog match (with context-length tiers on request boundaries).
 /// 4. Unpriced (`cost = 0.0, price_known = false`) — NEVER falls back to stale `stored_cost`.
 priv fn dusage_evaluate_row(
     row: DusageRawRow,
     customs: Vec<DusageCustomPrice>,
-    catalog: Vec<DusageCatalogRate>,
+    catalog: DusageCatalog,
 ) -> DusageEval {
     let custom_idx = dusage_match_custom_index(customs, row.provider, row.model)
-    let catalog_idx: Option<u64> = if custom_idx.is_none() {
-        dusage_match_catalog_index(catalog, row.provider, row.model)
-    } else {
-        .None
+    let matched_price: Option<DusageModelPrice> = match custom_idx {
+        .Some(idx) => .Some(dusage_custom_as_price(customs[idx])),
+        .None => dusage_catalog_lookup(catalog, row.provider, row.model),
     }
 
     // Priority 1 (PM 200): authoritative provider_cost (including 0.0 free requests).
     if row.provider_cost is .Some(pc) && dusage_is_finite_nonneg(pc) {
-        let savings = if custom_idx is .Some(idx) {
-            let c = customs[idx]
-            dusage_quote_rates(row, c.input, c.output, c.cache_read, c.cache_write, c.cache_write_1h).1
-        } else if catalog_idx is .Some(cidx) {
-            let rate = catalog[cidx]
-            dusage_quote_rates(row, rate.input, rate.output, rate.cache_read, rate.cache_write, rate.cache_write_1h).1
-        } else {
-            0.0
+        let savings = match matched_price {
+            .Some(mp) => {
+                let (ir, or_, cr, cw, cw1h) = dusage_effective_rates(mp, row)
+                dusage_quote_rates(row, ir, or_, cr, cw, cw1h).1
+            },
+            .None => 0.0,
         }
         return DusageEval {
             cost: pc,
@@ -538,21 +398,10 @@ priv fn dusage_evaluate_row(
             cache_savings: savings,
         }
     }
-    // Priority 2: host-persisted custom price override.
-    if custom_idx is .Some(idx) {
-        let c = customs[idx]
-        let (cost, savings) = dusage_quote_rates(row, c.input, c.output, c.cache_read, c.cache_write, c.cache_write_1h)
-        return DusageEval {
-            cost,
-            provider_cost: 0.0,
-            price_known: true,
-            cache_savings: savings,
-        }
-    }
-    // Priority 3: built-in catalog match.
-    if catalog_idx is .Some(cidx) {
-        let rate = catalog[cidx]
-        let (cost, savings) = dusage_quote_rates(row, rate.input, rate.output, rate.cache_read, rate.cache_write, rate.cache_write_1h)
+    // Priority 2 & 3: custom override or catalog match (with tiers & 1h cache derivation).
+    if matched_price is .Some(mp) {
+        let (ir, or_, cr, cw, cw1h) = dusage_effective_rates(mp, row)
+        let (cost, savings) = dusage_quote_rates(row, ir, or_, cr, cw, cw1h)
         return DusageEval {
             cost,
             provider_cost: 0.0,
@@ -666,7 +515,8 @@ priv fn dusage_load_rows_since(db: SqliteDb, since_ms: i64) -> Vec<DusageRawRow>
                 COALESCE(cache_read, 0), COALESCE(cache_write, 0),
                 COALESCE(cache_write_1h, 0), COALESCE(reasoning, 0),
                 COALESCE(total, 0), COALESCE(cache_reported, 0),
-                CAST(provider_cost AS TEXT), status
+                CAST(provider_cost AS TEXT), status,
+                COALESCE(usage_source, 'legacy')
          FROM usage
          WHERE at >= ?1
          ORDER BY at ASC, id ASC;",
@@ -686,6 +536,7 @@ priv fn dusage_load_rows_since(db: SqliteDb, since_ms: i64) -> Vec<DusageRawRow>
             _ => .None,
         }
         let st_str = stmt.column_text(13)?
+        let src_str = stmt.column_text(14)?
         out.push(DusageRawRow {
             at: stmt.column_i64(0),
             agent_id: stmt.column_text_opt(1)?,
@@ -701,6 +552,7 @@ priv fn dusage_load_rows_since(db: SqliteDb, since_ms: i64) -> Vec<DusageRawRow>
             cache_reported: stmt.column_i64(11) != 0,
             provider_cost: pcost,
             failed: st_str == "error",
+            request_boundary: src_str != "legacy" && src_str != "delta",
         })
     }
     out
@@ -855,10 +707,12 @@ priv struct DusageAgentEntry {
 
 priv fn dusage_build_state_snapshot(
     db: SqliteDb,
+    data_dir: str,
+    checkout_dir: str,
     now_ms: i64,
-) -> WireTargetSnapshot needs { SqliteFfi } fails { ServerError } {
+) -> WireTargetSnapshot needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
     let customs = dusage_load_custom_prices(db)?
-    let catalog = dusage_builtin_catalog()
+    let catalog = dusage_load_effective_catalog(data_dir, checkout_dir)
     let rows = dusage_load_rows_since(db, now_ms - DUSAGE_HOURLY_WIN_MS)?
     let evals: Vec<DusageEval> = Vec.with_capacity(rows.len())
     for i in 0..rows.len() {
@@ -1147,7 +1001,7 @@ priv fn dusage_build_state_snapshot(
     let updated_at = dusage_read_pricing_updated_at(db)?
     let pr_w = std.json.Writer.with_capacity(128)
     pr_w.begin_object()
-    pr_w.field_u64("models", catalog.len())
+    pr_w.field_u64("models", catalog.count)
     match updated_at {
         .Some(ts) => pr_w.field_i64("updatedAt", ts),
         .None => pr_w.field_null("updatedAt"),
@@ -1175,22 +1029,25 @@ priv fn dusage_build_state_snapshot(
 
 priv fn dusage_handle_refresh_pricing(
     db: SqliteDb,
+    rt: HostRuntimeState,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
-    let catalog = dusage_builtin_catalog()
-    let save_res = try {
-        db.with_transaction({ =>
-            let _ = host_db_set_setting(db, DUSAGE_SETTING_PRICING_UPDATED_AT, "$now_ms", now_ms)?
-        })?
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    // Enforce 90-day retention pruning alongside pricing refresh.
+    match try domain_usage_prune_old(db, now_ms) {
+        .Ok(_) | .Err(_) => (),
     }
-    if save_res is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
-    let w = std.json.Writer.with_capacity(128)
+    let res = dusage_refresh_live_catalog(db, rt.subs.data_dir, rt.subs.default_cwd, now_ms)
+    let w = std.json.Writer.with_capacity(160)
     w.begin_object()
-    w.field_bool("ok", true)
-    w.field_u64("models", catalog.len())
-    w.field_i64("updatedAt", now_ms)
+    w.field_bool("ok", res.ok)
+    w.field_u64("models", res.models)
+    match res.updated_at {
+        .Some(ts) => w.field_i64("updatedAt", ts),
+        .None => w.field_null("updatedAt"),
+    }
+    if res.error is .Some(e) {
+        w.field_str("error", e)
+    }
     w.end_object()
     let res_json = w.finish()
     .Ok {

@@ -396,6 +396,9 @@ priv fn dsub_encode_machine(
     for i in 0..sources.len() {
         let src = sources[i]
         let reading = dsub_find_cached(cache, src, .None) ?? dsub_idle_reading(src, .None, .None)
+        if !use_magpie && reading.via_magpie {
+            reading = dsub_idle_reading(src, .None, .None)
+        }
         if use_magpie && magpie_default(cache, src) is .Some(card) { reading = move card }
         dsub_write_reading(mut w, reading, false)
     }
@@ -565,11 +568,15 @@ priv fn dsub_ask(
         let prev = dsub_find_cached(cache, next.source, next.profile_id)
         if dsub_should_reuse(prev, force, now_ms) { continue }
         let busy = for job in rt.subs.quota_probes {
-            if job.machine_id == machine_id && job.reading.source == next.source &&
+            if job.kind != .UpgradeChild && job.machine_id == machine_id && job.reading.source == next.source &&
                 job.reading.profile_id == next.profile_id { break true }
         } else { false }
         if busy { continue }
-        if rt.subs.quota_probes.len() >= 32 {
+        let sub_probe_count: u64 = 0
+        for job in rt.subs.quota_probes {
+            if job.kind != .UpgradeChild { sub_probe_count += 1 }
+        }
+        if sub_probe_count >= 32 {
             return .Err { message: "Quota probes busy", problem_code: .Some("busy") }
         }
         next.asked_at = .Some(now_ms)
@@ -650,14 +657,77 @@ priv fn dsub_handle_set_magpie(
         }
     }
     if !enabled {
-        cache.magpie_accounts = []
-        cache.magpie_unread = false
+        // Purge stale Magpie cards across ALL cached slots (extra accounts AND native/profile slots).
+        dsub_purge_magpie_slots(mut cache)
         if (try dsub_save_cache(db, machine_id, cache, now_ms)) is .Err(err) {
             return .Err { message: err.format(), problem_code: .Some("db_error") }
         }
     }
     let request = "{\"machineId\":${std.json.encode<str>(machine_id)}}"
     dsub_handle_refresh(db, mut rt, std.json.Cursor.new(request), now_ms)
+}
+
+/// Purges all Magpie-sourced cards and unread flags across every cached slot on one machine
+/// (`magpie_accounts` plus any `via_magpie` / `source == "magpie"` entries in `readings`).
+priv fn dsub_purge_magpie_slots(mut cache: DsubMachineCache) {
+    cache.magpie_accounts = []
+    cache.magpie_unread = false
+    let kept: Vec<DsubReading> = Vec.with_capacity(cache.readings.len())
+    for i in 0..cache.readings.len() {
+        let r = cache.readings[i]
+        if !r.via_magpie && r.source != "magpie" {
+            kept.push(dsub_clone_reading(r))
+        }
+    }
+    cache.readings = kept
+}
+
+/// Invalidates all cached subscription readings and in-flight probes for `machine_id`,
+/// then marks the `"subscription"` state target dirty immediately (`M-109`).
+/// Called on profile CRUD (`runtimeProfiles.{create,update,delete}`), auth changes
+/// (`agents.runtimeAdmin` login/logout), or when a probed machine disappears.
+pub fn dsub_invalidate_machine(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    machine_id: str,
+) needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
+    for job in move std.mem.take(mut rt.subs.quota_probes) {
+        if job.kind != .UpgradeChild && job.machine_id == machine_id {
+            job.child.abort()
+        } else {
+            rt.subs.quota_probes.push(move job)
+        }
+    }
+    for job in move std.mem.take(mut rt.subs.magpie_probes) {
+        if job.mid == machine_id {
+            job.child.abort()
+        } else {
+            rt.subs.magpie_probes.push(move job)
+        }
+    }
+    let now_ms = host_now_ms()
+    let known = match try dsub_known_machines(db) {
+        .Ok(ms) => host_vec_contains_str(ms, machine_id),
+        .Err(_) => true,
+    }
+    if !known {
+        match try host_sql_exec_1_text(
+            db,
+            "DELETE FROM subscription_machine_cache WHERE machine_id = ?1;",
+            machine_id,
+        ) {
+            .Ok(()) | .Err(_) => (),
+        }
+    } else if (try dsub_load_cache(db, machine_id)) is .Ok(cache) {
+        cache.readings = []
+        cache.magpie_accounts = []
+        cache.magpie_unread = false
+        match try dsub_save_cache(db, machine_id, cache, now_ms) {
+            .Ok(()) | .Err(_) => (),
+        }
+    }
+    let snap = domain_subscription_project_state(db, rt, "subscription", false, now_ms)
+    let _ = rt.wire.on_target_dirty("subscription", snap, true, std.sys.Clock.now())
 }
 
 // ============================================================================

@@ -1,5 +1,14 @@
 namespace yuki_server
 
+@derive(Copy, Eq)
+priv enum DsubProbeKind {
+    Acp
+    DaemonRpc
+    CursorHttp
+    CursorUnified
+    UpgradeChild
+}
+
 // A quota query needs initialize, never session/new or a prompt. Poll the child
 // from the host loop so a slow vendor cannot block unrelated Wire connections.
 priv struct DsubProbe {
@@ -9,7 +18,7 @@ priv struct DsubProbe {
     reading: DsubReading
     deadline: u64
     initialized: bool
-    daemon_rpc: bool
+    kind: DsubProbeKind
     bridge_ready: bool
     child: std.sys.IoChild
     output: std.bytes.Bytes
@@ -33,7 +42,7 @@ priv enum DsubBridgeStep {
 priv fn dsub_pending(subs: HostSubsystemsState, mid: str) -> bool {
     for job in subs.magpie_probes { if job.mid == mid { return true } }
     for job in subs.quota_probes {
-        if job.machine_id == mid { return true }
+        if job.kind != .UpgradeChild && job.machine_id == mid { return true }
     }
     false
 }
@@ -182,9 +191,538 @@ priv fn dsub_snapshot(mut r: DsubReading, doc: std.json.Cursor) -> str {
     ""
 }
 
+// ============================================================================
+// Cursor Primary Native Quota Probe (`packages/runtimes/src/cursor-account-usage.ts`)
+// ============================================================================
+
+priv const DSUB_CURSOR_USAGE_URL: str = "https://cursor.com/api/usage-summary"
+priv const DSUB_CURSOR_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const DSUB_CURSOR_MAX_BODY_BYTES: u64 = 1_048_576u64
+priv const DSUB_CURSOR_SETTING_URL: str = "subscription.cursorUsageUrl"
+priv const DSUB_CURSOR_SETTING_AUTH: str = "subscription.cursorAuthFile"
+priv const DSUB_CURSOR_SETTING_CLI: str = "subscription.cursorCliBin"
+
+priv fn dsub_cursor_num(c: std.json.Cursor, key: str) -> Option<f64> {
+    let .Some(f) = acp_json_opt_field(c, key) else { return .None }
+    match try f.as_f64() {
+        .Ok(v) if v.is_finite() => return .Some(v),
+        _ => (),
+    }
+    match try f.as_str() {
+        .Ok(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { return .None }
+            match try std.num.parse_f64(trimmed) {
+                .Ok(v) if v.is_finite() => .Some(v),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn dsub_cursor_percent_ratio(pct: Option<f64>) -> Option<f64> {
+    let .Some(p) = pct else { return .None }
+    if !p.is_finite() || p < 0.0 { return .None }
+    let r = p / 100.0
+    if r > 1.0 { .Some(1.0) } else { .Some(r) }
+}
+
+priv fn dsub_cursor_counts_ratio(used_opt: Option<f64>, limit_opt: Option<f64>) -> Option<f64> {
+    let .Some(used) = used_opt else { return .None }
+    let .Some(limit) = limit_opt else { return .None }
+    if !used.is_finite() || !limit.is_finite() || used < 0.0 || limit <= 0.0 { return .None }
+    let r = used / limit
+    if r > 1.0 { .Some(1.0) } else { .Some(r) }
+}
+
+priv fn dsub_cursor_instant_ms(c: std.json.Cursor, key: str) -> Option<i64> {
+    if dsub_cursor_num(c, key) is .Some(v) && v > 0.0 {
+        let ms_f = if v > 1_000_000_000_000.0 { v } else { v * 1000.0 }
+        let ms = (ms_f + 0.5).to_i64()
+        if ms > 0i64 { return .Some(ms) }
+        return .None
+    }
+    if acp_json_opt_str(c, key) is .Some(s) {
+        return native_usage_parse_iso_ms(s.trim())
+    }
+    .None
+}
+
+priv fn dsub_cursor_plan_name(raw_opt: Option<str>) -> Option<str> {
+    let .Some(raw) = raw_opt else { return .None }
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let lower = host_ascii_lower(t)
+    for key in ["free", "pro", "plus", "business", "enterprise", "team", "max", "ultra", "go", "edu"] {
+        if lower == key { return .Some(lower) }
+    }
+    let safe = dsub_display(t, "")
+    if safe.is_empty() { .None } else { .Some(safe) }
+}
+
+priv fn dsub_cursor_jwt_payload(token: str) -> Option<str> {
+    let dot1 = host_str_find_byte(token, '.', 0u64)
+    let .Some(i1) = dot1 else { return .None }
+    let dot2 = host_str_find_byte(token, '.', i1 + 1u64)
+    let .Some(i2) = dot2 else { return .None }
+    if host_str_find_byte(token, '.', i2 + 1u64).is_some() { return .None }
+    if i2 <= i1 + 1u64 { return .None }
+    let mid = host_str_slice(token, i1 + 1u64, i2)
+    let decoded = match try host_relay_b64url_decode(mid) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let s = decoded.into_str_lossy()
+    if acp_is_valid_json_doc(s) { .Some(s) } else { .None }
+}
+
+priv fn dsub_cursor_token_expired(token: str, now_ms: i64) -> bool {
+    let .Some(payload) = dsub_cursor_jwt_payload(token) else { return false }
+    let bytes = host_str_bytes(payload)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return false }
+    let .Some(exp) = dsub_cursor_num(doc, "exp") else { return false }
+    exp * 1000.0 <= now_ms.to_f64()
+}
+
+priv fn dsub_cursor_subject(token: str) -> Option<str> {
+    let .Some(payload) = dsub_cursor_jwt_payload(token) else { return .None }
+    let bytes = host_str_bytes(payload)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
+    let .Some(sub) = acp_json_opt_str(doc, "sub") else { return .None }
+    let trimmed = sub.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+}
+
+priv fn dsub_cursor_sign_in_files(
+    home_opt: Option<str>,
+    xdg_opt: Option<str>,
+    appdata_opt: Option<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if appdata_opt is .Some(ad) && !ad.trim().is_empty() {
+        let p = std.path.join(std.path.join(ad.trim(), "Cursor"), "auth.json")
+        if !host_vec_contains_str(out, p) { out.push(p) }
+    }
+    let home = match home_opt {
+        .Some(h) if !h.trim().is_empty() => h.trim().clone(),
+        _ => "",
+    }
+    let xdg = match xdg_opt {
+        .Some(x) if !x.trim().is_empty() => x.trim().clone(),
+        _ => if !home.is_empty() { std.path.join(home, ".config") } else { "" },
+    }
+    if !xdg.is_empty() {
+        let p = std.path.join(std.path.join(xdg, "cursor"), "auth.json")
+        if !host_vec_contains_str(out, p) { out.push(p) }
+    }
+    if !home.is_empty() {
+        let p = std.path.join(std.path.join(home, ".cursor"), "auth.json")
+        if !host_vec_contains_str(out, p) { out.push(p) }
+    }
+    out
+}
+
+priv fn dsub_cursor_read_token_from_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = ab_read_file_bounded(path, 65_536u64) else { return .None }
+    let raw = bytes.into_str_lossy()
+    let cur = std.json.Cursor.new(raw)
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
+    if acp_json_kind_or_null(doc) != .Object { return .None }
+    let tok = match acp_json_opt_str(doc, "accessToken") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone()),
+        _ => match acp_json_opt_str(doc, "access_token") {
+            .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone()),
+            _ => .None,
+        },
+    }
+    tok
+}
+
+priv fn dsub_cursor_enabled_pool(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let .Some(pool) = acp_json_opt_field(c, key) else { return .None }
+    if acp_json_kind_or_null(pool) != .Object { return .None }
+    if acp_json_opt_bool(pool, "enabled") == .Some(false) { return .None }
+    .Some(pool)
+}
+
+/// Projects `https://cursor.com/api/usage-summary` JSON into `DsubReading`,
+/// matching `projectCursorUsage` in `packages/runtimes/src/cursor-account-usage.ts`.
+priv fn dsub_cursor_project_usage(mut r: DsubReading, raw: str) -> str {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return "unreadable" }
+    let .Some(root) = doc_opt else { return "unreadable" }
+    if acp_json_kind_or_null(root) != .Object { return "unreadable" }
+    let .Some(usage) = acp_json_opt_field(root, "individualUsage") else { return "usage_unsupported" }
+    if acp_json_kind_or_null(usage) != .Object { return "usage_unsupported" }
+    let plan_obj = match dsub_cursor_enabled_pool(usage, "plan") {
+        .Some(p) => p,
+        .None => match dsub_cursor_enabled_pool(usage, "overall") {
+            .Some(o) => o,
+            .None => return "usage_unsupported",
+        },
+    }
+
+    let start_ms = dsub_cursor_instant_ms(root, "billingCycleStart")
+    let end_ms = dsub_cursor_instant_ms(root, "billingCycleEnd")
+    let duration_ms: Option<i64> = match (start_ms, end_ms) {
+        (.Some(s), .Some(e)) if e > s => .Some(e - s),
+        _ => .None,
+    }
+
+    let pools = std.json.Writer.with_capacity(512)
+    pools.begin_array()
+    let count: u64 = 0
+    let all_full = true
+
+    let specs: Vec<(str, str, str)> = [
+        ("cursor-models", "Cursor Models", "autoPercentUsed"),
+        ("other-models", "Other Models", "apiPercentUsed"),
+    ]
+    for i in 0..specs.len() {
+        let (wid, wname, field) = specs[i]
+        let .Some(ratio) = dsub_cursor_percent_ratio(dsub_cursor_num(plan_obj, field)) else { continue }
+        if ratio < 1.0 { all_full = false }
+        pools.begin_object()
+        pools.field_str("scope", "models")
+        pools.field_str("name", wname)
+        pools.field_str("id", "models:$wname:$count")
+        pools.key("windows")
+        pools.begin_array()
+        pools.begin_object()
+        pools.field_str("id", wid)
+        pools.field_str("label", wname)
+        pools.field_f64("usedRatio", ratio)
+        if duration_ms is .Some(d) { pools.field_i64("durationMs", d) }
+        if end_ms is .Some(e) { pools.field_i64("resetsAt", e) }
+        pools.end_object()
+        pools.end_array()
+        pools.end_object()
+        count += 1
+    }
+
+    if count == 0 {
+        let fallback_ratio: Option<f64> = match dsub_cursor_percent_ratio(dsub_cursor_num(plan_obj, "totalPercentUsed")) {
+            .Some(v) => .Some(v),
+            .None => dsub_cursor_counts_ratio(dsub_cursor_num(plan_obj, "used"), dsub_cursor_num(plan_obj, "limit")),
+        }
+        let .Some(ratio) = fallback_ratio else { return "usage_unsupported" }
+        if ratio < 1.0 { all_full = false }
+        pools.begin_object()
+        pools.field_str("scope", "account")
+        pools.field_str("id", "account")
+        pools.key("windows")
+        pools.begin_array()
+        pools.begin_object()
+        pools.field_str("id", "plan")
+        pools.field_str("label", "Plan")
+        pools.field_f64("usedRatio", ratio)
+        if duration_ms is .Some(d) { pools.field_i64("durationMs", d) }
+        if end_ms is .Some(e) { pools.field_i64("resetsAt", e) }
+        pools.end_object()
+        pools.end_array()
+        pools.end_object()
+        count = 1
+    }
+
+    pools.end_array()
+    let unlimited = acp_json_opt_bool(root, "isUnlimited") == .Some(true)
+    r.status = "ok"
+    r.reason = .None
+    r.pools_json = pools.finish()
+    r.rate_limited = !unlimited && count > 0 && all_full
+    r.plan = dsub_cursor_plan_name(acp_json_opt_str(root, "membershipType"))
+    ""
+}
+
+/// Parses unified `cursor-agent usage --json` output into `DsubReading`.
+priv fn dsub_cursor_parse_unified(mut r: DsubReading, raw: str) -> str {
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return "unreadable" }
+    let .Some(doc) = doc_opt else { return "unreadable" }
+    if acp_json_kind_or_null(doc) != .Object { return "unreadable" }
+    if acp_json_opt_str(doc, "status") != .Some("ok") { return "unreadable" }
+    let .Some(ratio) = dsub_cursor_percent_ratio(dsub_cursor_num(doc, "usedPercent")) else { return "unreadable" }
+    let resets_at: Option<i64> = match acp_json_opt_str(doc, "resetsAt") {
+        .Some(ts) => native_usage_parse_iso_ms(ts.trim()),
+        .None => .None,
+    }
+    let duration_ms: Option<i64> = if acp_json_opt_str(doc, "period") == .Some("weekly") {
+        .Some(7i64 * 86_400_000i64)
+    } else {
+        .None
+    }
+    let pools = std.json.Writer.with_capacity(256)
+    pools.begin_array()
+    pools.begin_object()
+    pools.field_str("scope", "account")
+    pools.field_str("id", "account")
+    pools.key("windows")
+    pools.begin_array()
+    pools.begin_object()
+    pools.field_str("id", "plan")
+    pools.field_str("label", "Plan")
+    pools.field_f64("usedRatio", ratio)
+    if duration_ms is .Some(d) { pools.field_i64("durationMs", d) }
+    if resets_at is .Some(e) { pools.field_i64("resetsAt", e) }
+    pools.end_object()
+    pools.end_array()
+    pools.end_object()
+    pools.end_array()
+    r.status = "ok"
+    r.reason = .None
+    r.pools_json = pools.finish()
+    r.rate_limited = ratio >= 1.0
+    r.plan = dsub_cursor_plan_name(acp_json_opt_str(doc, "plan"))
+    ""
+}
+
+priv fn dsub_cursor_is_unified_version(ver: str) -> bool {
+    let lower = host_ascii_lower(ver.trim())
+    lower.starts_with("grok ") && lower.contains("[unified]")
+}
+
+priv fn dsub_cursor_safe_header_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 8192u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 || b == '"' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dsub_cursor_is_loopback_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+}
+
+priv fn dsub_probe_cursor_primary(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mid: str,
+    r: DsubReading,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if r.profile_id.is_some() {
+        return "usage_unsupported"
+    }
+    let url_override: Option<str> = match host_db_get_setting(db, DSUB_CURSOR_SETTING_URL)? {
+        .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => match std.sys.Env.var("YUKI_CURSOR_USAGE_URL") {
+            .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone()),
+            _ => .None,
+        },
+    }
+    let auth_override: Option<str> = match host_db_get_setting(db, DSUB_CURSOR_SETTING_AUTH)? {
+        .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => .None,
+    }
+    let cli_bin: Option<str> = match host_db_get_setting(db, DSUB_CURSOR_SETTING_CLI)? {
+        .Some(row) if !row.value.trim().is_empty() => .Some(row.value.trim().clone()),
+        _ => places_find_in_path("cursor-agent"),
+    }
+    if cli_bin.is_none() && url_override.is_none() && auth_override.is_none() {
+        return "not_installed"
+    }
+
+    // Unified cursor-agent (`grok ... [unified]`): query `usage --json` asynchronously.
+    if url_override.is_none() && auth_override.is_none() {
+        if cli_bin is .Some(bin) {
+            let vcmd = std.sys.command(bin)
+            std.sys.arg(mut vcmd, "--version")
+            vcmd.env = .Some(domain_upgrade_sanitized_child_env())
+            std.sys.timeout(mut vcmd, 2_000_000_000u64)
+            let is_unified = match try std.sys.Process.run_status(vcmd) {
+                .Ok(out) => dsub_cursor_is_unified_version(out.stdout),
+                .Err(_) => false,
+            }
+            if is_unified {
+                let ucmd = std.sys.command(bin)
+                std.sys.arg(mut ucmd, "usage")
+                std.sys.arg(mut ucmd, "--json")
+                ucmd.env = .Some(domain_upgrade_sanitized_child_env())
+                let child = try {
+                    std.sys.spawn_io(ucmd, std.sys.SpawnOptions {
+                        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+                    })?
+                } catch {
+                    std.sys.IoError { .. } => return "provider_error",
+                }
+                rt.subs.quota_probes.push(DsubProbe {
+                    machine_id: mid.clone(),
+                    is_primary: true,
+                    connection_at: .None,
+                    reading: dsub_clone_reading(r),
+                    deadline: std.sys.Clock.now() + DSUB_CURSOR_TIMEOUT_NS,
+                    initialized: false,
+                    kind: .CursorUnified,
+                    bridge_ready: false,
+                    child: move child,
+                    output: std.bytes.Bytes.with_capacity(4096),
+                })
+                return ""
+            }
+        }
+    }
+
+    // Legacy Cursor sign-in file lookup + dashboard usage-summary API.
+    let files: Vec<str> = match auth_override {
+        .Some(p) => [p],
+        .None => dsub_cursor_sign_in_files(
+            std.sys.Env.var("HOME"),
+            std.sys.Env.var("XDG_CONFIG_HOME"),
+            std.sys.Env.var("APPDATA"),
+        ),
+    }
+    let token_opt: Option<str> = .None
+    for i in 0..files.len() {
+        if dsub_cursor_read_token_from_file(files[i]) is .Some(t) {
+            token_opt = .Some(t)
+            break
+        }
+    }
+    let .Some(token) = token_opt else {
+        return "credentials_missing"
+    }
+    let now_ms = host_now_ms()
+    if dsub_cursor_token_expired(token, now_ms) {
+        return "credentials_expired"
+    }
+    if !dsub_cursor_safe_header_token(token) {
+        return "credentials_rejected"
+    }
+    let target_url = url_override ?? DSUB_CURSOR_USAGE_URL
+    let is_loopback = dsub_cursor_is_loopback_url(target_url)
+    if !is_loopback && !target_url.starts_with("https://") {
+        return "provider_error"
+    }
+    if !dsub_cursor_safe_header_token(target_url) {
+        return "provider_error"
+    }
+    let cookie = match dsub_cursor_subject(token) {
+        .Some(sub) => "WorkosCursorSessionToken=${lib_dom_url_encode_component(sub)}%3A%3A$token",
+        .None => "WorkosCursorSessionToken=${lib_dom_url_encode_component(token)}",
+    }
+    let .Some(curl_bin) = places_find_in_path("curl") else {
+        return "provider_error"
+    }
+    let cmd = std.sys.command(curl_bin)
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--silent")
+    if is_loopback {
+        std.sys.arg(mut cmd, "--noproxy")
+        std.sys.arg(mut cmd, "*")
+    } else {
+        std.sys.arg(mut cmd, "--proto")
+        std.sys.arg(mut cmd, "=https")
+        std.sys.arg(mut cmd, "--tlsv1.2")
+    }
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "1048576")
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    cmd.env = .Some(domain_upgrade_sanitized_child_env())
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return "provider_error",
+    }
+    // Pass URL and session cookie exclusively over stdin (`-K -`) so tokens never appear in `ps`.
+    let cfg = "url = \"$target_url\"\nheader = \"Accept: application/json\"\nheader = \"Origin: https://cursor.com\"\nheader = \"Referer: https://cursor.com/dashboard\"\nheader = \"Cookie: $cookie\"\n"
+    let cfg_bytes = host_str_bytes(cfg)
+    if (try child.write_all(cfg_bytes.view_of())) is .Err(_) {
+        child.abort()
+        return "provider_error"
+    }
+    child.close_stdin()
+    rt.subs.quota_probes.push(DsubProbe {
+        machine_id: mid.clone(),
+        is_primary: true,
+        connection_at: .None,
+        reading: dsub_clone_reading(r),
+        deadline: std.sys.Clock.now() + DSUB_CURSOR_TIMEOUT_NS,
+        initialized: false,
+        kind: .CursorHttp,
+        bridge_ready: false,
+        child: move child,
+        output: std.bytes.Bytes.with_capacity(4096),
+    })
+    ""
+}
+
+priv fn dsub_step_cursor(mut job: DsubProbe) -> Option<str> {
+    if job.kind == .CursorUnified && job.initialized {
+        return match try job.child.try_wait() {
+            .Ok(.Some(.Code { code: 0u8 })) => {
+                let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
+                .Some(dsub_cursor_parse_unified(mut job.reading, full_b.into_str_lossy()))
+            },
+            .Ok(.Some(_)) => .Some("provider_error"),
+            .Ok(.None) => .None,
+            .Err(_) => .Some("provider_error"),
+        }
+    }
+    for _ in 0..32 {
+        let got = try {
+            job.child.read_stdout_within(mut job.output, 0)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None,
+            std.sys.IoError { .. } => return .Some("provider_error"),
+        }
+        if job.output.len() > DSUB_CURSOR_MAX_BODY_BYTES + 64u64 {
+            return .Some("unreadable")
+        }
+        if got == 0 {
+            if job.kind == .CursorUnified {
+                job.initialized = true
+                return match try job.child.try_wait() {
+                    .Ok(.Some(.Code { code: 0u8 })) => {
+                        let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
+                        .Some(dsub_cursor_parse_unified(mut job.reading, full_b.into_str_lossy()))
+                    },
+                    .Ok(.Some(_)) => .Some("provider_error"),
+                    .Ok(.None) => .None,
+                    .Err(_) => .Some("provider_error"),
+                }
+            }
+            let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
+            let full = full_b.into_str_lossy()
+            // Split trailing `\n<http_code>` appended by `--write-out "\n%{http_code}"`.
+            let last_nl: Option<u64> = .None
+            for i in 0..full.len() {
+                if full.byte(i) == '\n' { last_nl = .Some(i) }
+            }
+            let .Some(nl) = last_nl else { return .Some("provider_error") }
+            let body = host_str_slice(full, 0u64, nl)
+            let code_str = host_str_slice(full, nl + 1u64, full.len()).trim()
+            let code = std.num.parse_i64(code_str) ?? 0i64
+            if code == 401i64 || code == 403i64 { return .Some("credentials_rejected") }
+            if code == 429i64 { return .Some("rate_limited") }
+            if code < 200i64 || code >= 300i64 { return .Some("provider_error") }
+            return .Some(dsub_cursor_project_usage(mut job.reading, body))
+        }
+    }
+    .None
+}
+
 priv fn dsub_step(mut job: DsubProbe) -> Option<str> needs { std.sys.Clock } {
     if std.sys.Clock.now() >= job.deadline { return .Some("timeout") }
-    if job.daemon_rpc {
+    if job.kind == .CursorHttp || job.kind == .CursorUnified {
+        return dsub_step_cursor(mut job)
+    }
+    if job.kind == .DaemonRpc {
         return match dsub_bridge_step(mut job.child, mut job.output, mut job.bridge_ready) {
             .Pending => .None,
             .Offline => .Some("machine_offline"),
@@ -600,6 +1138,9 @@ priv fn dsub_probe_source(
     let generation: Option<i64> = .None
     let is_primary = host_sql_is_primary_machine(db, mid)?
     if is_primary {
+        if src == "cursor" {
+            return dsub_probe_cursor_primary(db, mut rt, mid, r)?
+        }
         if r.profile_id is .Some(id) {
             match dsub_verify_isolated_profile(rt.subs.data_dir, src, id) {
                 .Ok(profile_env) => { env = move profile_env },
@@ -675,7 +1216,7 @@ priv fn dsub_probe_source(
                 reading: dsub_clone_reading(r),
                 deadline: std.sys.Clock.now() + 35_000_000_000u64,
                 initialized: false,
-                daemon_rpc: true,
+                kind: .DaemonRpc,
                 bridge_ready: false,
                 child: move child,
                 output: std.bytes.Bytes.with_capacity(4096),
@@ -717,7 +1258,7 @@ priv fn dsub_spawn(
     subs.quota_probes.push(DsubProbe {
         machine_id: mid.clone(), is_primary: generation.is_none(), connection_at: generation, reading: dsub_clone_reading(r),
         deadline: std.sys.Clock.now() + 30_000_000_000u64, initialized: false,
-        daemon_rpc: false, bridge_ready: false,
+        kind: .Acp, bridge_ready: false,
         child: move child, output: std.bytes.Bytes.with_capacity(4096),
     })
     ""
@@ -739,14 +1280,29 @@ priv fn dsub_poll(
     mut events: Vec<HostWireOutboundEvent>, mut dirty: Vec<str>,
 ) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let completed: Vec<str> = []
+    let has_upgrade_child = false
     magpie_poll(db, mut rt, now, mut completed)
     for job in move std.mem.take(mut rt.subs.quota_probes) {
+        if job.kind == .UpgradeChild {
+            has_upgrade_child = true
+            rt.subs.quota_probes.push(move job)
+            continue
+        }
         let .Some(result) = dsub_step(mut job) else {
             rt.subs.quota_probes.push(move job)
             continue
         }
         let DsubProbe { machine_id, child, connection_at, reading, .. } = move job
         child.abort()
+        let known = match try dsub_known_machines(db) {
+            .Ok(ms) => host_vec_contains_str(ms, machine_id),
+            .Err(_) => true,
+        }
+        if !known {
+            dsub_invalidate_machine(db, mut rt, machine_id)
+            dirty.push("subscription")
+            continue
+        }
         let reason = result
         let saved = try {
             let cache = dsub_load_cache(db, machine_id)?
@@ -771,6 +1327,9 @@ priv fn dsub_poll(
         }
         if saved is .Err(_) { dirty.push("subscription") }
         reg_push_unique(mut completed, machine_id)
+    }
+    if has_upgrade_child || upg_runner_exists(rt.subs.data_dir) {
+        let _ = domain_upgrade_poll(db, mut rt, now, mut events, mut dirty)
     }
     for mid in completed {
         if dsub_pending(rt.subs, mid) { continue }
