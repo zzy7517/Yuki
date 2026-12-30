@@ -8,6 +8,7 @@
  *   unless `YUKI_REQUIRE_BLOOD_BIN=1` or `YUKI_TEST_SERVER_BIN` is set.
  * - Uses isolated temporary directories and loopback TCP only. NEVER touches `~/.yuki`.
  */
+import { pluginWorkerArgs } from "./fixtures/blood-plugin-args";
 import { spawnSync } from "node:child_process";
 import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import {
@@ -281,14 +282,7 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         "--port",
         "0",
         ...(detectedWebDir === undefined ? [] : ["--web-dir", detectedWebDir]),
-        "--plugin-cmd",
-        process.execPath,
-        "--plugin-arg",
-        "--experimental-strip-types",
-        "--plugin-arg",
-        pluginHostScriptPath,
-        "--plugin-arg",
-        "--worker",
+        ...pluginWorkerArgs,
       ]);
       const withDevbox = run("--devbox");
       expect(withDevbox.status, withDevbox.stderr.toString()).toBe(42);

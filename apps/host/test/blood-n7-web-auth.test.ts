@@ -14,6 +14,7 @@
  *
  * Uses isolated temporary directories and loopback TCP only. NEVER touches `~/.yuki`.
  */
+import { pluginWorkerArgs } from "./fixtures/blood-plugin-args";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
@@ -257,6 +258,7 @@ describe.skipIf(process.platform === "win32")(
         "https://beta.example:8443",
         "--worktrees-dir",
         worktreesDir,
+        ...pluginWorkerArgs,
       ]);
 
       // Forwards `--devbox`, `--relay`, and `--relay-join-secret` directly to Blood Host.

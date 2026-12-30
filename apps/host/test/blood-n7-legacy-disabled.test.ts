@@ -597,6 +597,14 @@ registerHooks({
           ...(detectedWebDir === undefined
             ? []
             : ["--web-dir", detectedWebDir]),
+          "--plugin-cmd",
+          process.execPath,
+          "--plugin-arg",
+          "--experimental-strip-types",
+          "--plugin-arg",
+          join(repoRoot, "apps/host/src/plugins/blood-plugin-host.ts"),
+          "--plugin-arg",
+          "--worker",
         ]);
       },
     );
