@@ -270,10 +270,6 @@ pub fn BrokerState.new(
     }
 }
 
-pub fn broker_now_ms() -> i64 needs { std.sys.Clock } {
-    host_now_ms()
-}
-
 pub fn broker_next_frame_id(mut state: BrokerState) -> u32 {
     state.next_frame_id = state.next_frame_id + 1u32
     if state.next_frame_id == 0 {

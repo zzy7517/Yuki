@@ -325,9 +325,9 @@ pub fn browser_companion_encode_shutdown() -> str {
 
 /// Parses outbound NDJSON frames (`ready`, `result`, `event`, `fatal`) emitted by `browser-agent.mjs`.
 pub fn browser_companion_parse_frame(line: str) -> Result<BrowserCompanionOutboundFrame, str> {
-    let b = dbrow_str_bytes(line)
+    let b = host_str_bytes(if line.is_empty() { "{}" } else { line })
     let cur = std.json.Cursor.new(b.view_of())
-    let doc = dbrow_parse_json_obj(mut cur)?
+    let doc = host_json_parse_object(mut cur)?
     let ftype = acp_json_opt_str(doc, "type") ?? ""
     if ftype == "ready" {
         let .Some(reg) = acp_json_opt_field(doc, "registration") else {
@@ -757,9 +757,9 @@ priv fn dbrow_test_seed_two_workspaces(
 }
 
 priv fn dbrow_test_extract_browser_id(open_json: str) -> str {
-    let b = dbrow_str_bytes(open_json)
+    let b = host_str_bytes(if open_json.is_empty() { "{}" } else { open_json })
     let cur = std.json.Cursor.new(b.view_of())
-    let .Ok(doc) = dbrow_parse_json_obj(mut cur) else { return "" }
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return "" }
     let .Some(br) = acp_json_opt_field(doc, "browser") else { return "" }
     acp_json_opt_str(br, "browserId") ?? ""
 }
@@ -958,9 +958,9 @@ test "domain_browser Scenario B reverse node register/command/reply/owner-mismat
         let open_cmd_id = ""
         for i in 0..open_evs.len() {
             if open_evs[i].target == "browserHost.commands.mac-desk-1" && open_evs[i].name == "command" {
-                let eb = dbrow_str_bytes(open_evs[i].data_json)
+                let eb = host_str_bytes(if open_evs[i].data_json.is_empty() { "{}" } else { open_evs[i].data_json })
                 let ecur = std.json.Cursor.new(eb.view_of())
-                if dbrow_parse_json_obj(mut ecur) is .Ok(edoc) {
+                if host_json_parse_object(mut ecur) is .Ok(edoc) {
                     open_cmd_id = acp_json_opt_str(edoc, "commandId") ?? ""
                 }
             }
@@ -1380,9 +1380,9 @@ test "domain_browser all remaining op paths: unregister happy path, reply events
         let cmd_id = ""
         for i in 0..open_evs.len() {
             if open_evs[i].name == "command" {
-                let eb = dbrow_str_bytes(open_evs[i].data_json)
+                let eb = host_str_bytes(if open_evs[i].data_json.is_empty() { "{}" } else { open_evs[i].data_json })
                 let ecur = std.json.Cursor.new(eb.view_of())
-                if dbrow_parse_json_obj(mut ecur) is .Ok(edoc) {
+                if host_json_parse_object(mut ecur) is .Ok(edoc) {
                     cmd_id = acp_json_opt_str(edoc, "commandId") ?? ""
                 }
             }
@@ -1501,9 +1501,9 @@ test "domain_browser adversarial #737 regressions: strict IPv6 IMDS parser, forg
         let stale_cmd_id = ""
         for i in 0..o1_evs.len() {
             if o1_evs[i].name == "command" {
-                let eb = dbrow_str_bytes(o1_evs[i].data_json)
+                let eb = host_str_bytes(if o1_evs[i].data_json.is_empty() { "{}" } else { o1_evs[i].data_json })
                 let ecur = std.json.Cursor.new(eb.view_of())
-                if dbrow_parse_json_obj(mut ecur) is .Ok(edoc) {
+                if host_json_parse_object(mut ecur) is .Ok(edoc) {
                     stale_cmd_id = acp_json_opt_str(edoc, "commandId") ?? ""
                 }
             }

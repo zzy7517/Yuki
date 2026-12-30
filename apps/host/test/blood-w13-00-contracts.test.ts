@@ -446,11 +446,7 @@ describe.skipIf(!hasBloodBin)(
           client.state().targets[`conversations.${convId}`]?.version ?? 0,
         ).toBe(versionBeforeRollback);
         expect(
-          db
-            .prepare(
-              "SELECT COUNT(*) AS n FROM setting WHERE key LIKE 'execution.dispatch.%'",
-            )
-            .get()?.n,
+          db.prepare("SELECT COUNT(*) AS n FROM execution_dispatch").get()?.n,
         ).toBe(0);
 
         // ------------------------------------------------------------------
@@ -508,29 +504,24 @@ describe.skipIf(!hasBloodBin)(
             .get(convId)?.n,
         ).toBe(1);
 
-        // Inspect persisted setting('execution.dispatch.*'):
-        // MUST contain RunRef + RuntimeConfigRef + phase=committed + deliveryAttempts=1 + ackJson,
-        // and ZERO expanded argv/env!
+        // Inspect persisted `execution_dispatch` row:
+        // MUST contain RunRef + RuntimeConfigRef + phase=committed + delivery_attempts=1 + ack_json,
+        // and ZERO expanded argv/env (and ZERO legacy setting rows)!
         const dispatchRows = db
-          .prepare(
-            "SELECT key, value FROM setting WHERE key LIKE 'execution.dispatch.%'",
-          )
+          .prepare("SELECT * FROM execution_dispatch")
           .all();
         expect(dispatchRows.length).toBe(1);
-        const rawLedger =
-          isRecord(dispatchRows[0]) && typeof dispatchRows[0].value === "string"
-            ? dispatchRows[0].value
-            : "";
+        const ledgerRow = isRecord(dispatchRows[0]) ? dispatchRows[0] : {};
+        const rawLedger = JSON.stringify(ledgerRow);
         expect(rawLedger).not.toContain("mock-acp-agent");
         expect(rawLedger).not.toContain("argv");
         expect(rawLedger).not.toContain("envPairs");
         expect(rawLedger).not.toContain("launchJson");
-        const ledgerObj = parseJsonRecord(rawLedger);
-        expect(ledgerObj.phase).toBe("committed");
-        expect(ledgerObj.deliveryAttempts).toBe(1);
-        expect(typeof ledgerObj.ackJson).toBe("string");
+        expect(ledgerRow.phase).toBe("committed");
+        expect(ledgerRow.delivery_attempts).toBe(1);
+        expect(typeof ledgerRow.ack_json).toBe("string");
         const ackObj = parseJsonRecord(
-          typeof ledgerObj.ackJson === "string" ? ledgerObj.ackJson : "{}",
+          typeof ledgerRow.ack_json === "string" ? ledgerRow.ack_json : "{}",
         );
         expect(ackObj.ok).toBe(true);
 
@@ -678,27 +669,15 @@ describe.skipIf(!hasBloodBin)(
         expect(
           Number(db.prepare("SELECT COUNT(*) AS n FROM usage").get()?.n ?? 0),
         ).toBe(usageBeforeRetry + 1);
-        const retryLedgerRows = db
-          .prepare(
-            "SELECT value FROM setting WHERE key LIKE 'execution.dispatch.%'",
-          )
-          .all();
-        const matchingRetryLedger = retryLedgerRows
-          .map((row) =>
-            isRecord(row) && typeof row.value === "string"
-              ? parseJsonRecord(row.value)
-              : undefined,
-          )
-          .find(
-            (obj) =>
-              obj !== undefined &&
-              isRecord(obj.runRef) &&
-              obj.runRef.turnId === retryReplyId,
-          );
-        expect(matchingRetryLedger).toBeDefined();
-        expect(matchingRetryLedger?.phase).toBe("committed");
-        expect(matchingRetryLedger?.deliveryAttempts).toBe(1);
-        expect(typeof matchingRetryLedger?.ackJson).toBe("string");
+        const matchingRetryLedger = db
+          .prepare("SELECT * FROM execution_dispatch WHERE turn_id = ?")
+          .get(retryReplyId);
+        expect(isRecord(matchingRetryLedger)).toBe(true);
+        if (isRecord(matchingRetryLedger)) {
+          expect(matchingRetryLedger.phase).toBe("committed");
+          expect(matchingRetryLedger.delivery_attempts).toBe(1);
+          expect(typeof matchingRetryLedger.ack_json).toBe("string");
+        }
 
         unsubConv();
 

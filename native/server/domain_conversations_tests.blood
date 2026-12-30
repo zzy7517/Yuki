@@ -1,10 +1,5 @@
 namespace yuki_server
 
-// Retained temporarily for `domain_tests.blood` (owned by Wave 3); delegates to `host_str_bytes`.
-priv fn domain_conv_str_bytes(raw: str) -> std.bytes.Bytes {
-    host_str_bytes(if raw.is_empty() { "{}" } else { raw })
-}
-
 // ============================================================================
 // Wave 12 P1 Unit Tests (`D19 Conversations` P1, ALL 20 ops + PM 142/150/157)
 // ============================================================================

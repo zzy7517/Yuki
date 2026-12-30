@@ -37,7 +37,7 @@ priv fn dws_read_settings(db: SqliteDb) -> DwsCleanupSettings needs { SqliteFfi 
         .Ok(.Some(row)) => row.value,
         _ => return def,
     }
-    let raw_b = dws_str_bytes(raw)
+    let raw_b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
     let raw_cur = std.json.Cursor.new(raw_b.view_of())
     let doc = match host_json_parse_object(mut raw_cur) {
         .Ok(d) => d,
@@ -159,14 +159,13 @@ priv fn dws_list_claimed_worktrees(db: SqliteDb) -> Vec<DwsClaimedRow> needs { S
 }
 
 /// Checks active execution dispatch ledger rows (`pending` / `claimed` / `delivered`)
-/// against normalized `execution_dispatch` first, with a temporary fallback to
-/// `setting('execution.dispatch.%')` until Wave 2 Track 1 merges.
+/// against the normalized `execution_dispatch` table.
 priv fn dws_has_active_dispatch_occupancy(
     db: SqliteDb,
     task_id_opt: Option<str>,
     wt_path: str,
 ) -> bool needs { SqliteFfi } {
-    let table_busy = match try {
+    match try {
         let s = db.prepare(
             "SELECT s.task_id, s.cwd
              FROM execution_dispatch ed
@@ -191,43 +190,6 @@ priv fn dws_has_active_dispatch_occupancy(
     } {
         .Ok(v) => v,
         .Err(_) => true, // Fail-closed on DB read error!
-    }
-    if table_busy {
-        return true
-    }
-    // TODO(w2-integrator): remove setting fallback
-    let disp_pat = "$EXECUTION_DISPATCH_SETTING_PREFIX%"
-    match try {
-        let s = db.prepare("SELECT value FROM setting WHERE key LIKE ?1;")?
-        defer s.finalize_quiet()
-        s.bind_text(1, disp_pat)?
-        let found = false
-        while s.step()? is .Row {
-            let raw = s.column_text(0)?
-            if dispatch_ledger_from_json(raw) is .Some(rec) {
-                if rec.phase is .Pending | .Claimed | .Delivered {
-                    let ss = db.prepare("SELECT task_id, cwd FROM session WHERE id = ?1 AND retired = 0 LIMIT 1;")?
-                    defer ss.finalize_quiet()
-                    ss.bind_text(1, rec.run_ref.session_id)?
-                    if ss.step()? is .Row {
-                        let stid = ss.column_text_opt(0)?
-                        let scwd = ss.column_text(1)?
-                        let match_task = match task_id_opt {
-                            .Some(tid) => stid == .Some(tid.clone()),
-                            .None => false,
-                        }
-                        if match_task || (!wt_path.is_empty() && ws_is_under_dir(scwd, wt_path)) {
-                            found = true
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        found
-    } {
-        .Ok(v) => v,
-        .Err(_) => true,
     }
 }
 
@@ -538,7 +500,7 @@ priv fn dws_encode_facts(f: DwsFacts) -> str {
 }
 
 priv fn dws_parse_cached_facts(raw: str) -> Option<DwsFacts> {
-    let raw_b = dws_str_bytes(raw)
+    let raw_b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
     let raw_cur = std.json.Cursor.new(raw_b.view_of())
     let doc = match host_json_parse_object(mut raw_cur) {
         .Ok(d) => d,
@@ -940,7 +902,10 @@ priv fn dws_handle_workspaces_scan(
     if (try dws_ensure_temp_tables(db)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-    let primary_id = dws_primary_machine_id(db)
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        _ => "primary",
+    }
     let claimed = match try dws_list_claimed_worktrees(db) {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -1119,7 +1084,10 @@ priv fn dws_handle_workspaces_run_now(
     mut rt: HostRuntimeState,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let primary_id = dws_primary_machine_id(db)
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        _ => "primary",
+    }
     let snapshot_list = match try dws_list_claimed_worktrees(db) {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -1346,7 +1314,10 @@ priv fn dws_handle_workspaces_remove(
     let discard_changes = acp_json_opt_bool(doc, "discardChanges") ?? false
     let discard_ignored = acp_json_opt_bool(doc, "discardIgnoredFiles") ?? false
     let delete_branches = acp_json_opt_bool(doc, "deleteBranches") ?? false
-    let primary_id = dws_primary_machine_id(db)
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        _ => "primary",
+    }
 
     let rows_json: Vec<str> = []
     let out_events: Vec<HostWireOutboundEvent> = []

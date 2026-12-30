@@ -413,8 +413,10 @@ describe.skipIf(!hasBloodBin)(
           "ssh host connected",
         );
         const metaRow = db
-          .prepare("SELECT value FROM setting WHERE key = ?")
-          .get(`ssh.remote.${sshHostId}`);
+          .prepare(
+            "SELECT remote_meta_json AS value FROM ssh_host_runtime WHERE host_id = ?",
+          )
+          .get(sshHostId);
         const meta =
           isRecord(metaRow) && typeof metaRow.value === "string"
             ? parseJsonRecord(metaRow.value)
@@ -509,18 +511,16 @@ describe.skipIf(!hasBloodBin)(
           expect(s.cwd).toBe(remoteRepo);
         }
 
-        // Verify dispatch ledger persisted `committed` with ZERO argv/env!
+        // Verify dispatch ledger persisted `committed` in `execution_dispatch` with ZERO argv/env!
         const ledgerRows = db
           .prepare(
-            "SELECT value FROM setting WHERE key LIKE 'execution.dispatch.%'",
+            "SELECT dispatch_key, phase, runtime_id, model, role, ack_json FROM execution_dispatch",
           )
           .all();
         expect(ledgerRows.length).toBeGreaterThanOrEqual(1);
-        const rawLedger1 =
-          isRecord(ledgerRows[0]) && typeof ledgerRows[0].value === "string"
-            ? ledgerRows[0].value
-            : "";
-        expect(rawLedger1).toContain('"phase":"committed"');
+        const ledgerRow = isRecord(ledgerRows[0]) ? ledgerRows[0] : {};
+        expect(ledgerRow.phase).toBe("committed");
+        const rawLedger1 = JSON.stringify(ledgerRow);
         expect(rawLedger1).not.toContain("acp-wrapper");
         expect(rawLedger1).not.toContain("envPairs");
 

@@ -770,8 +770,10 @@ exit 255
           expect(machRow.fingerprint).toBe("devbox-fp-alpha-001");
         }
         const metaRow = dbCheck
-          .prepare("SELECT value FROM setting WHERE key = ?")
-          .get(`ssh.remote.${hostId}`);
+          .prepare(
+            "SELECT remote_meta_json AS value FROM ssh_host_runtime WHERE host_id = ?",
+          )
+          .get(hostId);
         expect(isRecord(metaRow) && typeof metaRow.value === "string").toBe(
           true,
         );

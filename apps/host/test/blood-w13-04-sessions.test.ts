@@ -758,8 +758,10 @@ describe.skipIf(!hasBloodBin)(
         });
         expect(
           db1
-            .prepare("SELECT COUNT(*) AS n FROM setting WHERE key LIKE ?")
-            .get(`channel.outbound.${channelId}.%`)?.n,
+            .prepare(
+              "SELECT COUNT(*) AS n FROM channel_outbound_dedup WHERE channel_id = ?",
+            )
+            .get(channelId)?.n,
         ).toBe(1);
 
         // 3. Collaboration inbound dedup + single outbound cancellation delivery!
@@ -899,40 +901,37 @@ describe.skipIf(!hasBloodBin)(
         // Inject a `Delivered` remote dispatch to prove `sessions.resync` holds lease on `unknown` across restart!
         db1
           .prepare(
-            "INSERT OR REPLACE INTO setting (key, value, updated_at) VALUES (?, ?, 9100)",
+            `INSERT OR REPLACE INTO execution_dispatch (
+              dispatch_key, session_id, source_kind, source_id, turn_id,
+              machine_id, agent_id, runtime_id, profile_id, model, role, config_version,
+              phase, host_epoch, turn_gen, run_token, conn_gen, native_id,
+              committed_remote_seq, committed_entry_seq, ack_json, delivery_attempts, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
-            "execution.dispatch.w1304-unknown-1",
-            JSON.stringify({
-              dispatchKey: "w1304-unknown-1",
-              runRef: {
-                sessionId: "sess-remote-pm180",
-                sourceKind: "reply",
-                sourceId: "reply-pm180",
-                turnId: "reply-pm180",
-              },
-              configRef: {
-                machineId: "ssh-devbox-1",
-                agentId: "ag-remote",
-                runtimeId: "claude",
-                profileId: null,
-                model: "sonnet-4",
-                role: "chat",
-                configVersion: 1,
-                fingerprint: "fp-1",
-              },
-              phase: "delivered",
-              hostEpoch: 1,
-              turnGen: 1,
-              runToken: "rt-unk-1",
-              connGen: 5,
-              nativeId: "nat-remote-1",
-              committedRemoteSeq: 1,
-              committedEntrySeq: 2,
-              ackJson: null,
-              deliveryAttempts: 1,
-              updatedAt: 9100,
-            }),
+            "w1304-unknown-1",
+            "sess-remote-pm180",
+            "reply",
+            "reply-pm180",
+            "reply-pm180",
+            "ssh-devbox-1",
+            "ag-remote",
+            "claude",
+            null,
+            "sonnet-4",
+            "chat",
+            1,
+            "delivered",
+            1,
+            1,
+            "rt-unk-1",
+            5,
+            "nat-remote-1",
+            1,
+            2,
+            null,
+            1,
+            9100,
           );
 
         const resyncUnk = await wireCall(client1, "sessions", "resync", {
@@ -1018,16 +1017,12 @@ describe.skipIf(!hasBloodBin)(
         // Delivery attempts stayed strictly 1 (ZERO auto-resend across restart!).
         const dispRow = db2
           .prepare(
-            "SELECT value FROM setting WHERE key='execution.dispatch.w1304-unknown-1'",
+            "SELECT delivery_attempts, phase, conn_gen FROM execution_dispatch WHERE dispatch_key='w1304-unknown-1'",
           )
           .get();
-        const dispObj: unknown = JSON.parse(
-          typeof dispRow?.value === "string" ? dispRow.value : "{}",
-        );
-        expect(isRecord(dispObj) && dispObj.deliveryAttempts).toBe(1);
-
-        expect(isRecord(dispObj) && dispObj.phase).toBe("delivered");
-        expect(isRecord(dispObj) && dispObj.connGen).toBe(5);
+        expect(isRecord(dispRow) && dispRow.delivery_attempts).toBe(1);
+        expect(isRecord(dispRow) && dispRow.phase).toBe("delivered");
+        expect(isRecord(dispRow) && dispRow.conn_gen).toBe(5);
         unsubSess2();
       } finally {
         db2.close();

@@ -150,11 +150,6 @@ priv fn dws_utf8_floor_str(s: str, start: u64, max_end: u64) -> u64 {
     }
 }
 
-// TODO(w2-integrator): remove once `domain_terminal.blood` migrates to `host_str_slice`.
-priv fn dws_slice(s: str, start: u64, end: u64) -> str {
-    host_str_slice(s, start, end)
-}
-
 priv fn dws_basename(path: str) -> str {
     let end = path.len()
     while end > 1 && path.byte(end - 1) == '/' {
@@ -164,10 +159,10 @@ priv fn dws_basename(path: str) -> str {
     while i > 0 {
         i -= 1
         if path.byte(i) == '/' {
-            return dws_slice(path, i + 1, end)
+            return host_str_slice(path, i + 1, end)
         }
     }
-    dws_slice(path, 0, end)
+    host_str_slice(path, 0, end)
 }
 
 priv fn dws_dirname(path: str) -> str {
@@ -182,20 +177,10 @@ priv fn dws_dirname(path: str) -> str {
             if i == 0 {
                 return "/"
             }
-            return dws_slice(path, 0, i)
+            return host_str_slice(path, 0, i)
         }
     }
     "."
-}
-
-// TODO(w2-integrator): remove once `domain_terminal.blood` / `domain_tests.blood` migrate.
-priv fn dws_starts_with(s: str, prefix: str) -> bool {
-    host_starts_with(s, prefix)
-}
-
-// TODO(w2-integrator): remove once `domain_browser.blood` / `domain_terminal.blood` migrate.
-priv fn dws_find_byte(s: str, start: u64, needle: u8) -> Option<u64> {
-    host_str_find_byte(s, needle, start)
 }
 
 priv fn dws_find_substr(haystack: str, needle: str, start: u64) -> Option<u64> {
@@ -258,30 +243,12 @@ priv fn dws_parse_i64(text: str) -> Option<i64> {
     .Some(if neg { -acc } else { acc })
 }
 
-// TODO(w2-integrator): remove once `domain_tests.blood` migrates to `host_str_bytes`.
-priv fn dws_str_bytes(raw: str) -> std.bytes.Bytes {
-    host_str_bytes(if raw.is_empty() { "{}" } else { raw })
-}
-
-// TODO(w2-integrator): remove once `domain_tests.blood` migrates to `host_json_parse_object`.
-priv fn dws_parse_json_doc(mut cur: std.json.Cursor) -> Result<std.json.Cursor, str> {
-    host_json_parse_object(mut cur)
-}
-
-// TODO(w2-integrator): remove once `domain_tests.blood` migrates to `host_sql_primary_machine_id`.
-priv fn dws_primary_machine_id(db: SqliteDb) -> str needs { SqliteFfi } {
-    match try host_sql_primary_machine_id(db) {
-        .Ok(id) if !id.is_empty() => id,
-        _ => "primary",
-    }
-}
-
 priv fn dws_branch_prefix(db: SqliteDb) -> str needs { SqliteFfi } {
     match try host_db_get_setting(db, "tasks.branchPrefix") {
         .Ok(.Some(row)) => {
             let trimmed = row.value.trim()
             if trimmed.len() >= 2 && trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1) == '"' {
-                let inner = dws_slice(trimmed, 1, trimmed.len() - 1).trim()
+                let inner = host_str_slice(trimmed, 1, trimmed.len() - 1).trim()
                 if !inner.is_empty() { return inner }
             } else if !trimmed.is_empty() {
                 return trimmed
@@ -318,7 +285,7 @@ pub fn domain_workspace_valid_rel_path(path: str) -> bool {
         while end < n && path.byte(end) != '/' {
             end += 1
         }
-        let seg = dws_slice(path, pos, end)
+        let seg = host_str_slice(path, pos, end)
         if seg.is_empty() || seg == "." || seg == ".." || host_ascii_lower(seg) == ".git" {
             return false
         }
@@ -339,7 +306,7 @@ priv fn dws_split_rel_path(path: str) -> Vec<str> {
         while end < n && path.byte(end) != '/' {
             end += 1
         }
-        out.push(dws_slice(path, pos, end))
+        out.push(host_str_slice(path, pos, end))
         pos = end + 1
     }
     out
@@ -350,12 +317,12 @@ priv fn dws_is_under_real_root(candidate: str, root: str) -> bool {
         return true
     }
     if root == "/" {
-        return dws_starts_with(candidate, "/")
+        return host_starts_with(candidate, "/")
     }
     if candidate.len() <= root.len() {
         return false
     }
-    dws_starts_with(candidate, root) && candidate.byte(root.len()) == '/'
+    host_starts_with(candidate, root) && candidate.byte(root.len()) == '/'
 }
 
 priv enum DwsConfinedLookup {
@@ -591,9 +558,9 @@ priv fn dws_extract_base_sync_upstream(raw_opt: Option<str>) -> Option<str> {
     if raw.is_empty() {
         return .None
     }
-    let raw_b = dws_str_bytes(raw)
+    let raw_b = host_str_bytes(raw)
     let raw_cur = std.json.Cursor.new(raw_b.view_of())
-    let doc = match dws_parse_json_doc(mut raw_cur) {
+    let doc = match host_json_parse_object(mut raw_cur) {
         .Ok(d) => d,
         .Err(_) => return .None,
     }
@@ -663,7 +630,10 @@ pub fn domain_workspace_where(
         return .Err(("bad_args", "Specify one task or conversation"))
     }
 
-    let primary_id = dws_primary_machine_id(db)
+    let primary_id = match try host_sql_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        _ => "primary",
+    }
     let branch_prefix = dws_branch_prefix(db)
 
     if has_task {
@@ -1025,7 +995,7 @@ pub fn domain_workspace_dispatch(
         if !is_ours {
             return .None
         }
-        let args_bytes = dws_str_bytes(args_raw)
+        let args_bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
         let args_cur = std.json.Cursor.new(args_bytes.view_of())
         let doc = match host_json_parse_object(mut args_cur) {
             .Ok(d) => d,
@@ -1087,7 +1057,7 @@ pub fn domain_workspace_dispatch(
         if !is_ours {
             return .None
         }
-        let args_bytes = dws_str_bytes(args_raw)
+        let args_bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
         let args_cur = std.json.Cursor.new(args_bytes.view_of())
         let doc = match host_json_parse_object(mut args_cur) {
             .Ok(d) => d,

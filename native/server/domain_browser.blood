@@ -140,14 +140,6 @@ pub fn domain_browser_is_unordered(target: str, action: str) -> bool {
 // Pure String / Byte / Fixed-Point / Security Validators (ZERO Floats!)
 // ============================================================================
 
-pub fn dbrow_str_bytes(raw: str) -> std.bytes.Bytes {
-    host_str_bytes(if raw.is_empty() { "{}" } else { raw })
-}
-
-pub fn dbrow_parse_json_obj(mut cur: std.json.Cursor) -> Result<std.json.Cursor, str> {
-    host_json_parse_object(mut cur)
-}
-
 priv fn dbrow_is_ascii_alnum(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || host_is_ascii_digit(b)
 }
@@ -953,9 +945,9 @@ pub fn domain_browser_dispatch(
     if !is_host && !is_ws {
         return .None
     }
-    let args_b = dbrow_str_bytes(args_raw)
+    let args_b = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let args_cur = std.json.Cursor.new(args_b.view_of())
-    let doc = match dbrow_parse_json_obj(mut args_cur) {
+    let doc = match host_json_parse_object(mut args_cur) {
         .Ok(d) => d,
         .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("bad_request") }),
     }
@@ -1025,7 +1017,7 @@ pub fn domain_browser_project_state(
 
     if host_starts_with(target, DOMAIN_BROWSER_TAB_TARGET_PREFIX) {
         let bid = host_str_slice(target, DOMAIN_BROWSER_TAB_TARGET_PREFIX.len(), target.len())
-        if bid.is_empty() || dws_find_byte(bid, 0, '.').is_some() {
+        if bid.is_empty() || host_str_contains_byte(bid, '.') {
             return .None
         }
         let .Some(tab) = dbrow_get_tab(db, bid) else {
@@ -1049,7 +1041,7 @@ pub fn domain_browser_project_state(
 
     if host_starts_with(target, DOMAIN_BROWSER_CMD_TARGET_PREFIX) {
         let nid = host_str_slice(target, DOMAIN_BROWSER_CMD_TARGET_PREFIX.len(), target.len())
-        if nid.is_empty() || dws_find_byte(nid, 0, '.').is_some() {
+        if nid.is_empty() || host_str_contains_byte(nid, '.') {
             return .None
         }
         let .Some(node) = dbrow_get_node(db, nid) else {

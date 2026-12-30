@@ -849,20 +849,25 @@ exec sh -c "$cmd"
             .get("run-mac-ssh-keep");
           expect(runRow).toEqual({ status: "running" });
           const setupRow = mdb
-            .prepare("SELECT value FROM setting WHERE key = ?")
-            .get("devbox.autosetup.sh-dbx-1");
+            .prepare(
+              "SELECT preserve_mac_ssh_runs, preserved_mac_run_ids_json, devbox_data_dir, launch_args_json FROM devbox_autosetup WHERE host_id = ?",
+            )
+            .get("sh-dbx-1");
           expect(isRecord(setupRow)).toBe(true);
           if (isRecord(setupRow)) {
-            const setup = parseJsonRecord(stringField(setupRow, "value"));
-            expect(setup.preserveMacSshRuns).toBe(true);
-            expect(setup.preservedMacRunIds).toEqual(["run-mac-ssh-keep"]);
-            const devboxDataDir = stringField(setup, "devboxDataDir");
+            expect(setupRow.preserve_mac_ssh_runs).toBe(1);
+            expect(
+              JSON.parse(stringField(setupRow, "preserved_mac_run_ids_json")),
+            ).toEqual(["run-mac-ssh-keep"]);
+            const devboxDataDir = stringField(setupRow, "devbox_data_dir");
             expect(devboxDataDir).toBe(
               "/home/devbox-e2e/.yuki/devbox-hosts/sh-dbx-1",
             );
             expect(devboxDataDir.startsWith("~")).toBe(false);
             expect(devboxDataDir).not.toBe(macDir);
-            expect(arrayField(setup, "launchArgs")).toEqual(
+            expect(
+              JSON.parse(stringField(setupRow, "launch_args_json")),
+            ).toEqual(
               expect.arrayContaining([
                 "host",
                 "--relay",

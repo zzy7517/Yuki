@@ -1066,11 +1066,10 @@ describe.skipIf(process.platform === "win32")(
         expect(
           db
             .prepare(`
-          SELECT count(*) AS n FROM setting s JOIN agent a
-          ON a.id = json_extract(s.value, '$.configRef.agentId')
-          WHERE s.key LIKE 'execution.dispatch.%'
-            AND json_extract(s.value, '$.configRef.configVersion') = a.updated_at
-            AND json_extract(s.value, '$.configRef.role') = 'schedule'
+          SELECT count(*) AS n FROM execution_dispatch ed JOIN agent a
+          ON a.id = ed.agent_id
+          WHERE ed.config_version = a.updated_at
+            AND ed.role = 'schedule'
         `)
             .get(),
         ).toMatchObject({ n: 1 });

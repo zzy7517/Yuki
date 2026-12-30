@@ -11,10 +11,6 @@ namespace yuki_server
 //   (migration 0085, ZERO expanded argv/env)
 // ============================================================================
 
-/// Legacy setting key prefix for execution dispatch ledger entries.
-// TODO(w2-integrator): remove legacy setting key helper after w2-3 merges
-pub const EXECUTION_DISPATCH_SETTING_PREFIX: str = "execution.dispatch."
-
 /// Broker capability string negotiated in `hello.capabilities` for `session.queryDispatch`.
 pub const BROKER_CAP_QUERY_DISPATCH_V1: str = "session.queryDispatchV1"
 
@@ -483,11 +479,6 @@ pub struct DispatchLedgerRecord {
     pub updated_at: i64
 }
 
-// TODO(w2-integrator): remove legacy setting key helper after w2-3 merges
-priv fn execution_dispatch_setting_key(dispatch_key: str) -> str {
-    "$EXECUTION_DISPATCH_SETTING_PREFIX$dispatch_key"
-}
-
 pub fn DispatchLedgerRecord.to_json(rec: DispatchLedgerRecord) -> str {
     let w = std.json.Writer.with_capacity(512)
     w.begin_object()
@@ -523,79 +514,6 @@ pub fn DispatchLedgerRecord.to_json(rec: DispatchLedgerRecord) -> str {
     w.field_i64("updatedAt", rec.updated_at)
     w.end_object()
     w.finish()
-}
-
-pub fn dispatch_ledger_from_json(raw: str) -> Option<DispatchLedgerRecord> {
-    if raw.is_empty() {
-        return .None
-    }
-    let buf = host_str_bytes(raw)
-    let cur = std.json.Cursor.new(buf.view_of())
-    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
-    let .Some(doc) = doc_opt else { return .None }
-    let dispatch_key = acp_json_opt_str(doc, "dispatchKey") ?? ""
-    if dispatch_key.is_empty() {
-        return .None
-    }
-    let .Some(rr_cur) = acp_json_opt_field(doc, "runRef") else { return .None }
-    let session_id = acp_json_opt_str(rr_cur, "sessionId") ?? ""
-    let source_kind = acp_json_opt_str(rr_cur, "sourceKind") ?? ""
-    let source_id = acp_json_opt_str(rr_cur, "sourceId") ?? ""
-    let turn_id = acp_json_opt_str(rr_cur, "turnId") ?? ""
-    let .Some(source) = run_source_from_parts(source_kind, source_id) else { return .None }
-    if session_id.is_empty() || turn_id.is_empty() {
-        return .None
-    }
-
-    let .Some(cf_cur) = acp_json_opt_field(doc, "configRef") else { return .None }
-    let machine_id = acp_json_opt_str(cf_cur, "machineId") ?? ""
-    let agent_id = acp_json_opt_str(cf_cur, "agentId") ?? ""
-    let runtime_id = acp_json_opt_str(cf_cur, "runtimeId") ?? ""
-    let profile_id = acp_json_opt_str(cf_cur, "profileId")
-    let model = acp_json_opt_str(cf_cur, "model") ?? ""
-    let role = acp_json_opt_str(cf_cur, "role") ?? ""
-    let config_version = acp_json_opt_u64(cf_cur, "configVersion") ?? 0u64
-    if machine_id.is_empty() || agent_id.is_empty() || runtime_id.is_empty() {
-        return .None
-    }
-
-    let phase_raw = acp_json_opt_str(doc, "phase") ?? ""
-    let .Some(phase) = dispatch_phase_from_str(phase_raw) else { return .None }
-    let host_epoch = acp_json_opt_i64(doc, "hostEpoch") ?? 0i64
-    let turn_gen = acp_json_opt_u64(doc, "turnGen") ?? 0u64
-    let run_token = acp_json_opt_str(doc, "runToken") ?? ""
-    let conn_gen = acp_json_opt_u64(doc, "connGen") ?? 0u64
-    let native_id = acp_json_opt_str(doc, "nativeId")
-    let committed_remote_seq = acp_json_opt_i64(doc, "committedRemoteSeq")
-    let committed_entry_seq = acp_json_opt_i64(doc, "committedEntrySeq") ?? 0i64
-    let ack_json = acp_json_opt_str(doc, "ackJson")
-    let delivery_attempts = acp_json_opt_u64(doc, "deliveryAttempts") ?? 0u64
-    let updated_at = acp_json_opt_i64(doc, "updatedAt") ?? 0i64
-
-    .Some(DispatchLedgerRecord {
-        dispatch_key,
-        run_ref: RunRef { session_id, source, turn_id },
-        config_ref: RuntimeConfigRef {
-            machine_id,
-            agent_id,
-            runtime_id,
-            profile_id,
-            model,
-            role,
-            config_version,
-        },
-        phase,
-        host_epoch,
-        turn_gen,
-        run_token,
-        conn_gen,
-        native_id,
-        committed_remote_seq,
-        committed_entry_seq,
-        ack_json,
-        delivery_attempts,
-        updated_at,
-    })
 }
 
 /// Encodes a `SessionCommitAck` into canonical JSON stored alongside a committed dispatch ledger row

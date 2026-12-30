@@ -1,0 +1,1656 @@
+namespace yuki_server
+
+// Domain unit tests for tasks, swarms, schedules, artifacts, attachments, and terminal.
+
+pub fn domain_att_test_setup(dir: str) -> (SqliteDb, HostRuntimeState) needs { std.sys.Clock, SqliteFfi } fails { ServerError } {
+    let db = SqliteDb.open(std.path.join(dir, "yuki.sqlite"), 5000)?
+    errdefer SqliteDb.close_quiet(move db)
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    let _ = host_db_ensure_primary_machine(db, "local", .Some(dir.clone()), "linux", 1000i64)?
+    let _ = host_db_create_project(db, "proj-att", "AttProj", "", 1000i64)?
+    let _ = host_db_create_conversation(db, "conv-att", "proj-att", "AttChat", 1000i64)?
+    let rt = HostRuntimeState.new(false, .None, [], dir, .None, [])
+    (move db, move rt)
+}
+
+
+pub fn domain_att_str_contains(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1
+    for i in 0..limit {
+        let matched = for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+
+pub fn ds_test_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    for start in 0..(hlen - nlen + 1) {
+        let ok = for j in 0..nlen {
+            if haystack.byte(start + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+
+pub fn dt_test_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    for start in 0..(hlen - nlen + 1) {
+        let ok = for j in 0..nlen {
+            if haystack.byte(start + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+
+pub fn dt_test_open_db(tmp_dir: str) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let db_path = std.path.join(tmp_dir, "yuki.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    errdefer db.close_quiet()
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    let _ = host_db_create_project(db, "proj-1", "Proj One", "", 1000)?
+    db.exec(
+        "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 1000);
+         INSERT INTO agent (id, name, runtime, created_at, updated_at)
+           VALUES ('agent-1', 'Alpha', 'claude', 1000, 1000),
+                  ('agent-2', 'Beta', 'codex', 1000, 1000);",
+    )?
+    move db
+}
+
+
+// ---- Tests from native/server/domain_artifacts.blood ----
+
+
+test "domain_artifacts: all 14 ops, state targets, PM 153 immutability, NFD & path-escape rejection" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-art")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        assert domain_artifacts_ops().len() == 28
+
+        let ws_dir = std.path.join(tmp.path(), "workspace")
+        std.sys.Fs.make_dir_all(ws_dir)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // Seed primary machine, project, directory, conversation, message, and widget activity.
+        db.exec("INSERT OR IGNORE INTO machine (id, kind, name, created_at) VALUES ('primary', 'primary', 'Primary', 100);")?
+        let _ = host_db_create_project(db, "proj-1", "Demo", "", 100i64)?
+        db.exec("INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('dir-1', 'primary', '${ws_dir}', 0, 100, 100);")?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', 'dir-1', 0);")?
+        db.exec("INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('conv-1', 'proj-1', 'group', 'Chat', 100, 100);")?
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, text, status, data, created_at, updated_at)
+             VALUES ('msg-1', 'conv-1', 1, 'message', 'agent', '# Design Plan\nLine 1\nLine 2', 'done',
+                     '{\"activity\":[{\"id\":\"blk-1\",\"details\":{\"title\":\"Chart Widget\",\"widget_code\":\"<div>chart</div>\"}}]}',
+                     100, 100);",
+        )?
+
+        // PM 153: Reject NFD decomposed filename, path traversal, and Windows reserved name BEFORE creating anything!
+        let nfd_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Bad\",\"kind\":\"html\",\"filename\":\"Cafe\u{0301}.html\",\"content\":\"<h1>x</h1>\"}",
+            caller, 1000i64,
+        )
+        assert nfd_res is .Some(.Err { problem_code: .Some("bad_path"), .. })
+
+        let esc_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Bad\",\"kind\":\"markdown\",\"filename\":\"../escape.md\",\"content\":\"nope\"}",
+            caller, 1001i64,
+        )
+        assert esc_res is .Some(.Err { problem_code: .Some("bad_path"), .. })
+
+        let con_res = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Bad\",\"kind\":\"html\",\"filename\":\"con.html\",\"content\":\"nope\"}",
+            caller, 1002i64,
+        )
+        assert con_res is .Some(.Err { problem_code: .Some("bad_path"), .. })
+
+        // 1. create v1
+        let c1 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"title\":\"Spec\",\"kind\":\"markdown\",\"filename\":\"spec.md\",\"content\":\"line1\\nline2\\nline3\",\"summary\":\"initial\",\"projectId\":\"proj-1\"}",
+            caller, 1010i64,
+        )
+        let .Some(.Ok { result_json: c1_json, .. }) = c1 else { assert false; return }
+        let c1_doc = std.json.Value.parse(c1_json)?
+        let aid = c1_doc.get("artifact")?.get("id")?.as_str() ?? ""
+        assert !aid.is_empty()
+        assert (c1_doc.get("version")?.get("version")?.as_i64() ?? 0) == 1
+
+        // Unchanged write returns unchanged: true and does NOT bump version
+        let c1_same = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":1,\"content\":\"line1\\nline2\\nline3\"}",
+            caller, 1011i64,
+        )
+        let .Some(.Ok { result_json: same_json, .. }) = c1_same else { assert false; return }
+        assert (std.json.Value.parse(same_json)?.get("unchanged")?.as_bool() ?? false)
+
+        // Create v2 with changed content; stale expectedVersion=99 fails
+        let c_stale = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":99,\"content\":\"v2\"}",
+            caller, 1012i64,
+        )
+        assert c_stale is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+
+        let c2 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":1,\"content\":\"line1\\nline2-edited\\nline3\\nline4\",\"summary\":\"edit\"}",
+            caller, 1013i64,
+        )
+        let .Some(.Ok { result_json: c2_json, .. }) = c2 else { assert false; return }
+        assert (std.json.Value.parse(c2_json)?.get("version")?.get("version")?.as_i64() ?? 0) == 2
+
+        // PM 153 immutability: reading v1 MUST still return exact original v1 text!
+        let rt_v1 = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "readText",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1}",
+            caller, 1014i64,
+        )
+        let .Some(.Ok { result_json: rt_v1_json, .. }) = rt_v1 else { assert false; return }
+        assert (std.json.Value.parse(rt_v1_json)?.get("text")?.as_str() ?? "") == "line1\nline2\nline3"
+
+        // 2. readChunk & readSource
+        let rc = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "readChunk",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"offset\":0}",
+            caller, 1015i64,
+        )
+        let .Some(.Ok { result_json: rc_json, .. }) = rc else { assert false; return }
+        let rc_doc = std.json.Value.parse(rc_json)?
+        assert (rc_doc.get("done")?.as_bool() ?? false)
+        assert !(rc_doc.get("data")?.as_str() ?? "").is_empty()
+
+        let rsrc = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "readSource",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"path\":\"spec.md\"}",
+            caller, 1016i64,
+        )
+        let .Some(.Ok { result_json: rsrc_json, .. }) = rsrc else { assert false; return }
+        assert (std.json.Value.parse(rsrc_json)?.get("text")?.as_str() ?? "") == "line1\nline2\nline3"
+
+        // readSource path escape rejected
+        let rsrc_bad = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "readSource",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"path\":\"../v2/spec.md\"}",
+            caller, 1017i64,
+        )
+        assert rsrc_bad is .Some(.Err { problem_code: .Some("bad_path"), .. })
+
+        // 3. diff v1 -> v2
+        let df = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "diff",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"fromVersion\":1,\"toVersion\":2}",
+            caller, 1018i64,
+        )
+        let .Some(.Ok { result_json: df_json, .. }) = df else { assert false; return }
+        let diff_obj = std.json.Value.parse(df_json)?.get("diff")?
+        assert (diff_obj.get("plus")?.as_i64() ?? 0) == 2
+        assert (diff_obj.get("minus")?.as_i64() ?? 0) == 1
+        assert diff_obj.get("hunks")?.len() == 1
+
+        // 4. restoreVersion(v1) creates immutable v3 matching v1 content!
+        let rv = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "restoreVersion",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1}",
+            caller, 1019i64,
+        )
+        let .Some(.Ok { result_json: rv_json, .. }) = rv else { assert false; return }
+        assert (std.json.Value.parse(rv_json)?.get("version")?.get("version")?.as_i64() ?? 0) == 3
+
+        // 5. updateMeta (title, pinned, archived) & list & get
+        let um = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "updateMeta",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"title\":\"Spec Final\",\"pinned\":true,\"archived\":false}",
+            caller, 1020i64,
+        )
+        let .Some(.Ok { result_json: um_json, .. }) = um else { assert false; return }
+        assert (std.json.Value.parse(um_json)?.get("artifact")?.get("pinned")?.as_bool() ?? false)
+
+        let got = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "get",
+            "{\"artifactId\":${std.json.encode<str>(aid)}}",
+            caller, 1021i64,
+        )
+        let .Some(.Ok { result_json: got_json, .. }) = got else { assert false; return }
+        assert std.json.Value.parse(got_json)?.get("artifact")?.get("versions")?.len() == 3
+
+        // 6. exportToWorkspace (rejects escape, writes safely, enforces overwrite=false)
+        let exp_ok = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "exportToWorkspace",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"target\":{\"conversationId\":\"conv-1\"},\"path\":\"docs/out.md\"}",
+            caller, 1022i64,
+        )
+        assert exp_ok is .Some(.Ok { .. })
+        let exported = std.sys.Fs.read_text(std.path.join(ws_dir, "docs/out.md"))?
+        assert exported == "line1\nline2\nline3"
+
+        let exp_dup = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "exportToWorkspace",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":2,\"target\":{\"conversationId\":\"conv-1\"},\"path\":\"docs/out.md\",\"overwrite\":false}",
+            caller, 1023i64,
+        )
+        assert exp_dup is .Some(.Err { problem_code: .Some("already_exists"), .. })
+
+        // 7. createFromMessage & createFromWidget
+        let cfm = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "createFromMessage",
+            "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-1\"}",
+            caller, 1024i64,
+        )
+        let .Some(.Ok { result_json: cfm_json, .. }) = cfm else { assert false; return }
+        assert (std.json.Value.parse(cfm_json)?.get("artifact")?.get("title")?.as_str() ?? "") == "Design Plan"
+
+        let cfw = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "createFromWidget",
+            "{\"conversationId\":\"conv-1\",\"messageId\":\"msg-1\",\"blockId\":\"blk-1\"}",
+            caller, 1025i64,
+        )
+        let .Some(.Ok { result_json: cfw_json, .. }) = cfw else { assert false; return }
+        let cfw_doc = std.json.Value.parse(cfw_json)?
+        assert (cfw_doc.get("artifact")?.get("kind")?.as_str() ?? "") == "html"
+        assert (cfw_doc.get("artifact")?.get("title")?.as_str() ?? "") == "Chart Widget"
+
+        // 8. list & state projections (`artifacts` and `artifacts.<id>`)
+        let lst = domain_artifacts_dispatch(db, mut rt, "artifacts", "list", "{\"projectId\":\"proj-1\"}", caller, 1026i64)
+        let .Some(.Ok { result_json: lst_json, .. }) = lst else { assert false; return }
+        assert std.json.Value.parse(lst_json)?.get("artifacts")?.len() == 3
+
+        let snap_list = domain_artifacts_project_state(db, rt, "artifacts", false, 1027i64)
+        let .Some(sl) = snap_list else { assert false; return }
+        assert sl.sections.len() == 1 && sl.sections[0].name == "list"
+        assert std.json.Value.parse(sl.sections[0].json)?.len() == 3
+
+        let snap_one = domain_artifacts_project_state(db, rt, "artifacts.$aid", false, 1027i64)
+        let .Some(so) = snap_one else { assert false; return }
+        assert so.sections.len() == 2 && so.sections[0].name == "meta" && so.sections[1].name == "versions"
+        assert std.json.Value.parse(so.sections[1].json)?.len() == 3
+
+        // 9. delete & restore
+        let del = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "delete",
+            "{\"artifactId\":${std.json.encode<str>(aid)}}",
+            caller, 1028i64,
+        )
+        assert del is .Some(.Ok { result_json: "{\"deleted\":true}", .. })
+        let snap_del = domain_artifacts_project_state(db, rt, "artifacts.$aid", false, 1029i64)
+        let .Some(sd) = snap_del else { assert false; return }
+        assert sd.sections[0].json == "null" && sd.sections[1].json == "[]"
+
+        let rst = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "restore",
+            "{\"artifactId\":${std.json.encode<str>(aid)}}",
+            caller, 1030i64,
+        )
+        let .Some(.Ok { result_json: rst_json, .. }) = rst else { assert false; return }
+        assert (std.json.Value.parse(rst_json)?.get("artifact")?.get("id")?.as_str() ?? "") == aid
+
+        // --- Regression tests for Verifier #684 Findings 1, 2, 3 ---
+
+        // Finding 2a: nonexistent artifactId MUST return not_found (never create ghost or bypass expectedVersion)
+        let ghost = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":\"ghost-id\",\"expectedVersion\":5,\"content\":\"hi\"}",
+            caller, 1031i64,
+        )
+        assert ghost is .Some(.Err { problem_code: .Some("not_found"), .. })
+        assert (art_dom_db_get(db, "ghost-id", true)?).is_none()
+
+        // Finding 2b: kind change on existing artifact MUST fail with kind_immutable
+        let bad_kind = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"kind\":\"html\",\"content\":\"<h1>x</h1>\"}",
+            caller, 1032i64,
+        )
+        assert bad_kind is .Some(.Err { problem_code: .Some("kind_immutable"), .. })
+
+        // Finding 2c: title-only update with unchanged content MUST persist new title (NOT silently dropped!)
+        let title_only = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":3,\"title\":\"Title Changed Only\",\"content\":\"line1\\nline2\\nline3\"}",
+            caller, 1033i64,
+        )
+        let .Some(.Ok { result_json: to_json, .. }) = title_only else { assert false; return }
+        let to_doc = std.json.Value.parse(to_json)?
+        assert (to_doc.get("artifact")?.get("title")?.as_str() ?? "") == "Title Changed Only"
+        assert (to_doc.get("version")?.get("version")?.as_i64() ?? 0) == 4
+
+        // Finding 2d: soft-deleted artifactId MUST return not_found (NOT version_conflict)
+        let _ = domain_artifacts_dispatch(db, mut rt, "artifacts", "delete", "{\"artifactId\":${std.json.encode<str>(aid)}}", caller, 1034i64)
+        let del_upd = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"content\":\"after delete\"}",
+            caller, 1035i64,
+        )
+        assert del_upd is .Some(.Err { problem_code: .Some("not_found"), .. })
+        let _ = domain_artifacts_dispatch(db, mut rt, "artifacts", "restore", "{\"artifactId\":${std.json.encode<str>(aid)}}", caller, 1036i64)
+
+        // Finding 1 (PM 153): Pre-existing committed v5 dir on disk MUST NOT be wiped on version_conflict!
+        let v5_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "artifacts"), aid), "v5")
+        std.sys.Fs.create_dir_mode(v5_dir, HOST_DIR_MODE)?
+        let v5_keep = std.path.join(v5_dir, "winner.md")
+        let wb = std.bytes.Bytes.new()
+        wb.push_str("COMMITTED_WINNER_BYTES")
+        host_publish_new(v5_keep, wb.view_of())?
+        let loser = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "create",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"expectedVersion\":4,\"content\":\"loser_write\"}",
+            caller, 1037i64,
+        )
+        assert loser is .Some(.Err { problem_code: .Some("version_conflict"), .. })
+        assert std.sys.Fs.read_text(v5_keep)? == "COMMITTED_WINNER_BYTES"
+
+        // Finding 3a: explicit unattached directoryId MUST return not_found (never fall back to primary dir)
+        let exp_unattached = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "exportToWorkspace",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"target\":{\"conversationId\":\"conv-1\",\"directoryId\":\"dir-unattached\"},\"path\":\"bad.md\"}",
+            caller, 1038i64,
+        )
+        assert exp_unattached is .Some(.Err { problem_code: .Some("not_found"), .. })
+        assert (try std.sys.Fs.lstat(std.path.join(ws_dir, "bad.md"))).is_err()
+
+        // Finding 3b: task execution chat (`conversation.task_id`) MUST redirect to task_workspace worktree!
+        let wt_dir = std.path.join(tmp.path(), "worktree-t1")
+        std.sys.Fs.make_dir_all(wt_dir)?
+        let _ = host_db_create_task(db, "task-exp-1", "ExpTask", "desc", .Some("proj-1"), .None, 100i64)?
+        db.exec("INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES ('task-exp-1', 'dir-1', 0, '${wt_dir}', 'feat/exp');")?
+        db.exec("INSERT INTO conversation (id, project_id, kind, name, task_id, created_at, updated_at) VALUES ('conv-task-1', 'proj-1', 'group', 'TaskChat', 'task-exp-1', 100, 100);")?
+        let exp_wt = domain_artifacts_dispatch(
+            db, mut rt, "artifacts", "exportToWorkspace",
+            "{\"artifactId\":${std.json.encode<str>(aid)},\"version\":1,\"target\":{\"conversationId\":\"conv-task-1\"},\"path\":\"wt-only.md\"}",
+            caller, 1039i64,
+        )
+        assert exp_wt is .Some(.Ok { .. })
+        assert std.sys.Fs.read_text(std.path.join(wt_dir, "wt-only.md"))? == "line1\nline2\nline3"
+        assert (try std.sys.Fs.lstat(std.path.join(ws_dir, "wt-only.md"))).is_err()
+    }
+}
+
+// ---- Tests from native/server/domain_attachments.blood ----
+
+
+test "D09 domain_attachments_ops exports exact 1 P0 op" {
+    let ops = domain_attachments_ops()
+    assert ops.len() == 1u64
+    assert ops[0].name == "attachments.readChunk"
+    assert ops[0].target == "attachments"
+    assert ops[0].action == "readChunk"
+}
+
+
+test "D09 attachments.readChunk chunked upload, bounded read, HTTP GET, MIME and containment" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d09")?
+        defer tmp.close_quiet()
+        let (db, rt) = domain_att_test_setup(tmp.path())?
+        defer db.close_quiet()
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 2000i64)
+
+        // 1. Multi-chunk upload (2 chunks) via domain_attachments_put_chunk.
+        let p0 = std.bytes.Bytes.new()
+        p0.push_str("hello ")
+        let p1 = std.bytes.Bytes.new()
+        p1.push_str("world-attachment!")
+        let r0 = domain_attachments_put_chunk(db, tmp.path(), DomainAttachmentChunkInput {
+            owner_kind: "conversation",
+            owner_id: "conv-att",
+            upload_id: "att-txt-1",
+            name: "../../evil:name?.txt",
+            content_type: .Some("text/plain; charset=utf-8"),
+            index: 0i64,
+            last: false,
+            data_b64: host_base64_encode(p0.view_of()),
+        }, true, 2000i64)
+        assert r0 is .Ok(.None)
+
+        let r1 = domain_attachments_put_chunk(db, tmp.path(), DomainAttachmentChunkInput {
+            owner_kind: "conversation",
+            owner_id: "conv-att",
+            upload_id: "att-txt-1",
+            name: "../../evil:name?.txt",
+            content_type: .Some("text/plain; charset=utf-8"),
+            index: 1i64,
+            last: true,
+            data_b64: host_base64_encode(p1.view_of()),
+        }, true, 2001i64)
+        let .Ok(.Some(view)) = r1 else { fail ServerError.Assertion { detail: "expected assembled attachment" } }
+        assert view.id == "att-txt-1"
+        assert view.size == 23i64
+        // Stored filename must be sanitized (no path separators or colons).
+        assert !domain_att_str_contains(view.name, "/")
+        assert !domain_att_str_contains(view.name, ":")
+
+        // 2. Bounded `attachments.readChunk` pagination (offset=0, length=10 -> done=false; offset=10, length=20 -> done=true).
+        let c0 = domain_attachments_dispatch(
+            db, mut rt, "attachments", "readChunk",
+            "{\"attachmentId\":\"att-txt-1\",\"offset\":0,\"length\":10}",
+            caller, 2010i64,
+        )
+        let .Some(.Ok { result_json: j0, .. }) = c0 else { fail ServerError.Assertion { detail: "readChunk 0 failed" } }
+        assert domain_att_str_contains(j0, "\"done\":false")
+        assert domain_att_str_contains(j0, "\"offset\":0")
+        assert domain_att_str_contains(j0, "\"size\":23")
+
+        let c1 = domain_attachments_dispatch(
+            db, mut rt, "attachments", "readChunk",
+            "{\"attachmentId\":\"att-txt-1\",\"offset\":10,\"length\":20}",
+            caller, 2011i64,
+        )
+        let .Some(.Ok { result_json: j1, .. }) = c1 else { fail ServerError.Assertion { detail: "readChunk 1 failed" } }
+        assert domain_att_str_contains(j1, "\"done\":true")
+        assert domain_att_str_contains(j1, "\"offset\":10")
+
+        // Past-EOF offset returns empty data and done=true.
+        let c2 = domain_attachments_dispatch(
+            db, mut rt, "attachments", "readChunk",
+            "{\"attachmentId\":\"att-txt-1\",\"offset\":999,\"length\":10}",
+            caller, 2012i64,
+        )
+        let .Some(.Ok { result_json: j2, .. }) = c2 else { fail ServerError.Assertion { detail: "readChunk eof failed" } }
+        assert domain_att_str_contains(j2, "\"data\":\"\"")
+        assert domain_att_str_contains(j2, "\"done\":true")
+
+        // 3. HTTP GET /attachments/<id>: non-picture gets application/octet-stream + Content-Disposition + sandbox CSP.
+        let http_txt = domain_attachments_http_get(db, tmp.path(), "GET", "/attachments/att-txt-1")
+        let .Some(resp_txt) = http_txt else { fail ServerError.Assertion { detail: "expected HTTP response" } }
+        assert resp_txt.status == 200u16
+        assert resp_txt.content_type == "application/octet-stream"
+        assert resp_txt.content_disposition.is_some()
+        assert resp_txt.content_security_policy == "sandbox"
+        assert resp_txt.x_content_type_options == "nosniff"
+        assert resp_txt.body.len() == 23u64
+
+        // 4. PNG magic header validation: fake PNG fails closed, valid PNG succeeds and renders inline on HTTP GET.
+        let bad_png = domain_attachments_put_chunk(db, tmp.path(), DomainAttachmentChunkInput {
+            owner_kind: "conversation",
+            owner_id: "conv-att",
+            upload_id: "att-bad-png",
+            name: "fake.png",
+            content_type: .Some("image/png"),
+            index: 0i64,
+            last: true,
+            data_b64: host_base64_encode(p0.view_of()),
+        }, true, 2020i64)
+        assert bad_png is .Err((_, "invalid_media"))
+
+        let png_bytes = std.bytes.Bytes.new()
+        png_bytes.push_byte(0x89u8)
+        png_bytes.push_byte(0x50u8)
+        png_bytes.push_byte(0x4Eu8)
+        png_bytes.push_byte(0x47u8)
+        png_bytes.push_byte(0x0Du8)
+        png_bytes.push_byte(0x0Au8)
+        png_bytes.push_byte(0x1Au8)
+        png_bytes.push_byte(0x0Au8)
+        png_bytes.push_byte(0x00u8)
+        let ok_png = domain_attachments_put_chunk(db, tmp.path(), DomainAttachmentChunkInput {
+            owner_kind: "conversation",
+            owner_id: "conv-att",
+            upload_id: "att-ok-png",
+            name: "ok.png",
+            content_type: .Some("image/png"),
+            index: 0i64,
+            last: true,
+            data_b64: host_base64_encode(png_bytes.view_of()),
+        }, true, 2021i64)
+        assert ok_png is .Ok(.Some(_))
+
+        let http_png = domain_attachments_http_get(db, tmp.path(), "GET", "/attachments/att-ok-png")
+        let .Some(resp_png) = http_png else { fail ServerError.Assertion { detail: "expected PNG HTTP response" } }
+        assert resp_png.status == 200u16
+        assert resp_png.content_type == "image/png"
+        assert resp_png.content_disposition.is_none()
+
+        // 5. Path traversal IDs rejected.
+        let bad_id = domain_attachments_dispatch(
+            db, mut rt, "attachments", "readChunk",
+            "{\"attachmentId\":\"../etc/passwd\"}",
+            caller, 2025i64,
+        )
+        assert bad_id is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+
+        // 6. Claim, prevent drop once sent, unclaim, and drop cleanly.
+        let claimed = domain_attachments_claim_in_tx(db, "conversation", "conv-att", ["att-txt-1"])
+        assert claimed is .Ok(_)
+        assert domain_attachments_drop(db, tmp.path(), DomainAttachmentRef { owner_kind: "conversation", owner_id: "conv-att", attachment_id: "att-txt-1" }) is .Ok(false)
+        domain_attachments_unclaim_in_tx(db, "conversation", "conv-att", ["att-txt-1"])?
+        assert domain_attachments_drop(db, tmp.path(), DomainAttachmentRef { owner_kind: "conversation", owner_id: "conv-att", attachment_id: "att-txt-1" }) is .Ok(true)
+        // 7. Symlink at staged chunk leaf is refused (`symlink_blocked`) during assembly.
+        let secret_path = std.path.join(tmp.path(), "outside-secret.txt")
+        let secret_b = std.bytes.Bytes.new()
+        secret_b.push_str("TOP-SECRET")
+        host_publish_new(secret_path, secret_b.view_of())?
+        let sym_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "attachments"), ".incoming"), "att-sym-1")
+        std.sys.Fs.make_dir_all(sym_dir)?
+        std.sys.Fs.symlink(secret_path, std.path.join(sym_dir, "0"))?
+        let sym_res = domain_attachments_put_chunk(db, tmp.path(), DomainAttachmentChunkInput {
+            owner_kind: "conversation",
+            owner_id: "conv-att",
+            upload_id: "att-sym-1",
+            name: "leak.txt",
+            content_type: .Some("text/plain"),
+            index: 1i64,
+            last: true,
+            data_b64: host_base64_encode(p1.view_of()),
+        }, true, 2029i64)
+        assert sym_res is .Err((_, "symlink_blocked"))
+
+        assert domain_attachments_project_state(db, rt, "attachments", false, 2030i64).is_none()
+    }
+}
+
+
+// ---- Tests from native/server/domain_schedules.blood ----
+
+
+test "D23 domain_schedules: all 7 P0 ops, state projection, PM 199 archived refusal, and ADR-0013 offline guard" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-dsched")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_000_000_000i64
+        let primary_id = host_db_ensure_primary_machine(db, "local-box", .Some(tmp.path()), server_platform(), now)?
+        assert primary_id == "primary"
+
+        // Seed active local project + directory, archived project, remote machine + project, and agent.
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('ssh-m1', 'ssh', 'remote-box', 'offline', 1000);
+             INSERT INTO project (id, machine_id, name, archived, created_at, updated_at) VALUES
+               ('proj-local', 'primary', 'Local', 0, 1000, 1000),
+               ('proj-arch', 'primary', 'Archived', 1, 1000, 1000),
+               ('proj-remote', 'ssh-m1', 'Remote', 0, 1000, 1000);
+             INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES
+               ('dir-local', 'primary', '/tmp/local-proj', 1000, 1000),
+               ('dir-arch', 'primary', '/tmp/arch-proj', 1000, 1000),
+               ('dir-remote', 'ssh-m1', '/srv/remote-proj', 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES
+               ('proj-local', 'dir-local', 0),
+               ('proj-arch', 'dir-arch', 0),
+               ('proj-remote', 'dir-remote', 0);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES
+               ('ag-1', 'Worker', 'claude', 'primary', 1000, 1000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+
+        // 0. Exact 7 ops exported.
+        let ops = domain_schedules_ops()
+        assert ops.len() == 7
+        assert domain_schedules_dispatch(db, mut rt, "tasks", "list", "{}", owner, now).is_none()
+
+        // 1. PM 199: refuse creating schedule on archived project.
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"name\":\"Bad\",\"prompt\":\"Run check\",\"projectId\":\"proj-arch\",\"cron\":\"0 9 * * *\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("project_archived"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 2. ADR-0013: refuse creating schedule on offline remote machine.
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"name\":\"Remote\",\"prompt\":\"Check\",\"projectId\":\"proj-remote\",\"cron\":\"0 9 * * *\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("machine_offline"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 3. Invalid cron rejected fail-closed.
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"prompt\":\"Bad cron\",\"projectId\":\"proj-local\",\"cron\":\"99 99 * * *\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("bad_args"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 4. Create valid local schedule.
+        let created_json = match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"name\":\"Daily Review\",\"prompt\":\"Check status\",\"projectId\":\"proj-local\",\"agentId\":\"ag-1\",\"cron\":\"0 9 * * *\",\"timezone\":\"UTC\",\"isolation\":\"worktree\",\"archiveOnFinish\":false,\"maxRuns\":5}",
+            owner, now,
+        ) {
+            .Some(.Ok { result_json, events }) => {
+                assert events.len() == 1 && events[0].target == "schedules"
+                result_json
+            },
+            _ => { assert false; "" },
+        }
+        assert created_json.contains("\"name\":\"Daily Review\"")
+        assert created_json.contains("\"cwd\":\"/tmp/local-proj\"")
+        assert created_json.contains("\"status\":\"active\"")
+        assert created_json.contains("\"isolation\":\"worktree\"")
+        assert created_json.contains("\"archiveOnFinish\":false")
+        assert created_json.contains("\"maxRuns\":5")
+        assert created_json.contains("\"runtimeId\":\"claude\"")
+
+        // Extract created schedule id.
+        let sched_id = db.query_text("SELECT id FROM schedule WHERE name = 'Daily Review' LIMIT 1;")?
+
+        // 5. State projection `schedules` -> `list`.
+        let snap = match domain_schedules_project_state(db, rt, "schedules", false, now) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap.sections.len() == 1
+        assert snap.sections[0].name == "list"
+        assert snap.sections[0].revision.len() == 16
+        assert snap.sections[0].json.contains(sched_id)
+
+        // 6. `schedules.update` partial patch.
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "update",
+            "{\"id\":\"$sched_id\",\"name\":\"Hourly Review\",\"cron\":\"0 * * * *\",\"maxRuns\":10}",
+            owner, now + 1000,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"name\":\"Hourly Review\"")
+                assert result_json.contains("\"cron\":\"0 * * * *\"")
+                assert result_json.contains("\"maxRuns\":10")
+            },
+            _ => assert false,
+        }
+
+        // 7. `schedules.pause` -> `schedules.resume`.
+        match domain_schedules_dispatch(db, mut rt, "schedules", "pause", "{\"id\":\"$sched_id\"}", owner, now + 2000) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"status\":\"paused\"")
+                assert result_json.contains("\"nextRunAt\":null")
+            },
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "resume", "{\"id\":\"$sched_id\"}", owner, now + 3000) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"status\":\"active\"")
+                assert result_json.contains("\"pausedAt\":null")
+            },
+            _ => assert false,
+        }
+
+        // 8. PM 199: archive project -> `runNow` and `schedules.update` reactivation MUST refuse!
+        db.exec("UPDATE project SET archived = 1 WHERE id = 'proj-local';")?
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"$sched_id\"}", owner, now + 4000) {
+            .Some(.Err { problem_code: .Some("project_archived"), .. }) => (),
+            _ => assert false,
+        }
+        // PM 199 regression (#677 #2): completed schedule on archived project MUST NOT reactivate via `maxRuns: null`!
+        db.exec(
+            "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, max_runs, status, next_run_at, created_at, updated_at)
+             VALUES ('sched-arch-done', 'Done', 'ping', 'proj-arch', 'dir-arch', 'primary', '0 * * * *', 'UTC', 1, 'completed', NULL, 1000, 1000);
+             INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, finished_at, status)
+             VALUES ('srun-arch-1', 'sched-arch-done', 'schedule', 1000, 1000, 1500, 'succeeded');",
+        )?
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "update",
+            "{\"id\":\"sched-arch-done\",\"maxRuns\":null}",
+            owner, now + 4050,
+        ) {
+            .Some(.Err { problem_code: .Some("project_archived"), .. }) => (),
+            _ => assert false,
+        }
+        assert db.query_text("SELECT status FROM schedule WHERE id = 'sched-arch-done';")? == "completed"
+        db.exec("UPDATE project SET archived = 0 WHERE id = 'proj-local';")?
+
+        // 8b. Regression (#677 #4): `runNow` MUST refuse when bound agent is soft-deleted!
+        db.exec("UPDATE agent SET deleted_at = 2000 WHERE id = 'ag-1';")?
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"$sched_id\"}", owner, now + 4100) {
+            .Some(.Err { problem_code: .Some("bad_state"), .. }) => (),
+            _ => assert false,
+        }
+        db.exec("UPDATE agent SET deleted_at = NULL WHERE id = 'ag-1';")?
+
+        // 9. `schedules.runNow` succeeds on active project, records run, blocks concurrent runNow & delete.
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"$sched_id\"}", owner, now + 5000) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"trigger\":\"manual\"")
+                assert result_json.contains("\"status\":\"running\"")
+                assert result_json.contains("\"lastRunStatus\":\"running\"")
+            },
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"$sched_id\"}", owner, now + 5100) {
+            .Some(.Err { problem_code: .Some("busy"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"$sched_id\"}", owner, now + 5200) {
+            .Some(.Err { problem_code: .Some("busy"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 10. `schedules.runs` returns the manual run.
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runs", "{\"id\":\"$sched_id\",\"limit\":10}", owner, now + 5300) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"runs\":[")
+                assert result_json.contains("\"trigger\":\"manual\"")
+            },
+            _ => assert false,
+        }
+
+        // 11. ADR-0013: directly seeded remote schedule refuses pause, delete, and runNow while offline.
+        db.exec(
+            "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, status, created_at, updated_at)
+             VALUES ('sched-rem', 'Rem', 'ping', 'proj-remote', 'dir-remote', 'ssh-m1', '0 * * * *', 'UTC', 'active', 1000, 1000);",
+        )?
+        match domain_schedules_dispatch(db, mut rt, "schedules", "pause", "{\"id\":\"sched-rem\"}", owner, now + 6000) {
+            .Some(.Err { problem_code: .Some("machine_offline"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"sched-rem\"}", owner, now + 6100) {
+            .Some(.Err { problem_code: .Some("machine_offline"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"sched-rem\"}", owner, now + 6200) {
+            .Some(.Err { problem_code: .Some("machine_offline"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 12. Mark local run finished -> `schedules.delete` succeeds with non-zero `at_ms == now_ms` (#677 #4).
+        db.exec("UPDATE schedule_run SET status = 'succeeded', finished_at = 1767000006000 WHERE schedule_id = '$sched_id';")?
+        match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"$sched_id\"}", owner, now + 7000) {
+            .Some(.Ok { result_json, events }) => {
+                assert result_json == "{\"deleted\":true}"
+                assert events.len() == 1 && events[0].name == "schedule:deleted" && events[0].at_ms == now + 7000
+            },
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"$sched_id\"}", owner, now + 7100) {
+            .Some(.Ok { result_json, .. }) => assert result_json == "{\"deleted\":false}",
+            _ => assert false,
+        }
+
+        // 13. Scoped read-only caller refused on write op.
+        let readonly_caller = CallerContext.paired(2u64, "dev-ro", .ScopedBearer, .Some(["read"]), .None, now)
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"prompt\":\"x\",\"projectId\":\"proj-local\",\"cron\":\"0 * * * *\"}",
+            readonly_caller, now,
+        ) {
+            .Some(.Err { problem_code: .Some("insufficient_scope"), .. }) => (),
+            _ => assert false,
+        }
+    }
+}
+
+
+// ---- Tests from native/server/domain_swarms.blood ----
+
+
+test "domain_swarms_ops exports exact 4 P0 canonical swarms ops" {
+    let ops = domain_swarms_ops()
+    assert ops.len() == 4
+    assert ops[0].name == "swarms.get"
+    assert ops[1].name == "swarms.post"
+    assert ops[2].name == "swarms.kill"
+    assert ops[3].name == "swarms.end"
+}
+
+
+test "domain_swarms get/etag, post, kill, end, PM 132 fence & swarms state projection" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dswarms")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000)
+
+        // Seed project, agent, task, and coordinator/worker conversations for `swarm_delivery` (0084)
+        let _ = host_db_create_project(db, "proj-1", "Proj", "", 1000)?
+        db.exec(
+            "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 1000);
+             INSERT INTO agent (id, name, runtime, created_at, updated_at)
+               VALUES ('agent-1', 'Alpha', 'claude', 1000, 1000);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('task-sw1', 'Swarm Task', 'Body', 'in_progress', 'agent-1', 'proj-1', 'local', 'swarm', 1000, 1000);
+             INSERT INTO conversation (id, project_id, kind, name, task_id, scope, created_at, updated_at)
+               VALUES ('conv-coord', 'proj-1', 'group', 'Coord', 'task-sw1', 'task', 1000, 1000);
+             INSERT INTO conversation (id, project_id, kind, name, task_id, swarm_id, scope, created_at, updated_at)
+               VALUES ('conv-w1', 'proj-1', 'group', 'Worker 1', NULL, 'sw_abc1234567', 'project', 1000, 1000),
+                      ('conv-w2', 'proj-1', 'group', 'Worker 2', NULL, 'sw_abc1234567', 'project', 1000, 1000);",
+        )?
+
+        let state = SwarmState {
+            id: "sw_abc1234567",
+            task_id: "task-sw1",
+            title: "Build Swarm",
+            project_cwd: tmp.path(),
+            task_cwd: tmp.path(),
+            paused: false,
+            retired: false,
+            done_seq: .None,
+            next_seq: 1,
+            stop_epoch: 0,
+            members: [
+                SwarmMember {
+                    name: "coordinator", role: .Coordinator, conversation_id: "conv-coord",
+                    agent_id: "agent-1", cwd: tmp.path(), workdir: .None,
+                    killed: false, done: false, last_read_seq: 0, woke_at: 0, nudged_at: 0,
+                    has_intro: false, intro_through: 0,
+                },
+                SwarmMember {
+                    name: "worker-1", role: .Worker, conversation_id: "conv-w1",
+                    agent_id: "agent-1", cwd: tmp.path(), workdir: .Some(tmp.path()),
+                    killed: false, done: false, last_read_seq: 0, woke_at: 0, nudged_at: 0,
+                    has_intro: false, intro_through: 0,
+                },
+                SwarmMember {
+                    name: "worker-2", role: .Worker, conversation_id: "conv-w2",
+                    agent_id: "agent-1", cwd: tmp.path(), workdir: .Some(tmp.path()),
+                    killed: false, done: false, last_read_seq: 0, woke_at: 0, nudged_at: 0,
+                    has_intro: false, intro_through: 0,
+                },
+            ],
+            posts: [],
+        }
+        rt.subs.swarms.register(state)
+
+        // 1. State target `swarms` -> `list`
+        let .Some(sw_snap) = domain_swarms_project_state(db, rt, "swarms", false, 2000) else { assert false; return }
+        assert sw_snap.sections.len() == 1
+        assert sw_snap.sections[0].name == "list"
+        assert ds_test_contains(sw_snap.sections[0].json, "\"id\":\"sw_abc1234567\"")
+        assert ds_test_contains(sw_snap.sections[0].json, "\"workers\":2")
+
+        // 2. swarms.get returns full snapshot, then unchanged: true with matching etag
+        let g1 = domain_swarms_dispatch(db, mut rt, "swarms", "get", "{\"swarmId\":\"sw_abc1234567\"}", caller, 2010)
+        let g1_json = match g1 {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert ds_test_contains(g1_json, "\"title\":\"Build Swarm\"")
+        let etag1 = ds_compute_etag(rt.subs.swarms.swarms[0])
+        let g1_same = domain_swarms_dispatch(
+            db, mut rt, "swarms", "get",
+            "{\"swarmId\":\"sw_abc1234567\",\"etag\":\"$etag1\"}",
+            caller, 2020,
+        )
+        let g1_same_json = match g1_same {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert ds_test_contains(g1_same_json, "\"unchanged\":true")
+
+        // Unknown swarm returns { swarm: null }
+        let g_none = domain_swarms_dispatch(db, mut rt, "swarms", "get", "{\"swarmId\":\"sw_missing\"}", caller, 2025)
+        let g_none_json = match g_none {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert g_none_json == "{\"swarm\":null}"
+
+        // 3. swarms.post as "you" mentioning @worker-1 & #1 ref + durable swarm_delivery row
+        let p1 = domain_swarms_dispatch(
+            db, mut rt, "swarms", "post",
+            "{\"swarmId\":\"sw_abc1234567\",\"text\":\"@worker-1 please check #1\"}",
+            caller, 2030,
+        )
+        let p1_json = match p1 {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert ds_test_contains(p1_json, "\"agent\":\"you\"")
+        assert ds_test_contains(p1_json, "\"to\":[\"worker-1\"]")
+        assert ds_test_contains(p1_json, "\"refs\":[1]")
+        assert db.query_i64("SELECT woke_at FROM swarm_delivery WHERE swarm_id = 'sw_abc1234567' AND conversation_id = 'conv-w1';")? == 1
+
+        // 4. swarms.kill refuses coordinator, then kills worker-2
+        let kill_coord = domain_swarms_dispatch(
+            db, mut rt, "swarms", "kill",
+            "{\"swarmId\":\"sw_abc1234567\",\"name\":\"coordinator\"}",
+            caller, 2040,
+        )
+        let kc_code = match kill_coord {
+            .Some(.Err { problem_code, .. }) => problem_code ?? "",
+            _ => "",
+        }
+        assert kc_code == "coordinator"
+
+        let kill_w2 = domain_swarms_dispatch(
+            db, mut rt, "swarms", "kill",
+            "{\"swarmId\":\"sw_abc1234567\",\"name\":\"worker-2\"}",
+            caller, 2050,
+        )
+        let kw2_json = match kill_w2 {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert ds_test_contains(kw2_json, "\"killed\":[\"worker-2\"]")
+
+        // 5. swarms.end applies PM 132 board-tail fence & persists durable swarm_delivery cursors
+        let end_res = domain_swarms_dispatch(
+            db, mut rt, "swarms", "end",
+            "{\"swarmId\":\"sw_abc1234567\",\"summary\":\"All deliverables verified\"}",
+            caller, 2060,
+        )
+        let end_json = match end_res {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert ds_test_contains(end_json, "\"summary\":\"All deliverables verified\"")
+        // Verify board-tail fence persisted in `swarm_delivery` and swarm is paused with done_seq set
+        let s_after = rt.subs.swarms.swarms[0]
+        assert s_after.paused
+        assert s_after.done_seq.is_some()
+        assert s_after.stop_epoch == 1
+        assert swarm_pending_for(s_after, "worker-1").is_empty()
+        let persisted_tail = db.query_i64("SELECT woke_at FROM swarm_delivery WHERE swarm_id = 'sw_abc1234567' AND conversation_id = 'conv-w1';")?
+        assert persisted_tail >= (s_after.done_seq ?? 0)
+
+        // 6. PM 132: Full Stop board-tail fence suppresses pre-stop mentions while post-stop human mention unpauses
+        let s2 = SwarmState {
+            id: "sw_fence12345",
+            task_id: "task-sw1",
+            title: "Fence Swarm",
+            project_cwd: tmp.path(),
+            task_cwd: tmp.path(),
+            paused: false,
+            retired: false,
+            done_seq: .None,
+            next_seq: 1,
+            stop_epoch: 0,
+            members: [
+                SwarmMember {
+                    name: "coordinator", role: .Coordinator, conversation_id: "conv-coord",
+                    agent_id: "agent-1", cwd: tmp.path(), workdir: .None,
+                    killed: false, done: false, last_read_seq: 0, woke_at: 0, nudged_at: 0,
+                    has_intro: false, intro_through: 0,
+                },
+                SwarmMember {
+                    name: "worker-1", role: .Worker, conversation_id: "conv-w1",
+                    agent_id: "agent-1", cwd: tmp.path(), workdir: .Some(tmp.path()),
+                    killed: false, done: false, last_read_seq: 0, woke_at: 0, nudged_at: 0,
+                    has_intro: false, intro_through: 0,
+                },
+            ],
+            posts: [],
+        }
+        let pre_seq = swarm_append_post(mut s2, "coordinator", "@worker-1 old task", ["worker-1"], "brief")
+        assert pre_seq == 1
+        rt.subs.swarms.register(s2)
+
+        // Stale panel op targeting superseded swarm `sw_abc1234567` MUST be rejected (`swarm_inactive`)!
+        let stale_post = domain_swarms_dispatch(
+            db, mut rt, "swarms", "post",
+            "{\"swarmId\":\"sw_abc1234567\",\"text\":\"@worker-1 stale panel\"}",
+            caller, 2070,
+        )
+        let stale_code = match stale_post {
+            .Some(.Err { problem_code, .. }) => problem_code ?? "",
+            _ => "",
+        }
+        assert stale_code == "swarm_inactive"
+
+        // Full Stop via tasks.stop freezes pre-stop #1 behind board_tail, persists to `swarm_delivery`, and emits `swarm_changed`
+        let stop2 = domain_tasks_dispatch(db, mut rt, "tasks", "stop", "{\"taskId\":\"task-sw1\"}", caller, 2080)
+        let stop2_has_sc = match stop2 {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert stop2_has_sc
+        let stopped_s2 = rt.subs.swarms.swarms[1]
+        assert stopped_s2.paused
+        assert swarm_pending_for(stopped_s2, "worker-1").is_empty()
+        assert db.query_i64("SELECT woke_at FROM swarm_delivery WHERE swarm_id = 'sw_fence12345' AND conversation_id = 'conv-w1';")? == 1
+
+        // Self-mention `@you` on a paused swarm MUST NOT unpause it
+        let self_ping = domain_swarms_dispatch(
+            db, mut rt, "swarms", "post",
+            "{\"swarmId\":\"sw_fence12345\",\"text\":\"@you note to self\"}",
+            caller, 2085,
+        )
+        assert self_ping is .Some(.Ok { .. })
+        assert rt.subs.swarms.swarms[1].paused
+
+        // Post-stop human mention via swarms.post clears paused and delivers ONLY post-stop #3 (never #1)
+        let p2 = domain_swarms_dispatch(
+            db, mut rt, "swarms", "post",
+            "{\"swarmId\":\"sw_fence12345\",\"text\":\"@worker-1 fresh post-stop work\"}",
+            caller, 2090,
+        )
+        assert p2 is .Some(.Ok { .. })
+        let resumed_s2 = rt.subs.swarms.swarms[1]
+        assert !resumed_s2.paused
+        assert resumed_s2.members[1].last_read_seq >= 1
+    }
+}
+
+// ---- Tests from native/server/domain_tasks.blood ----
+
+
+test "domain_tasks_ops exports exact 24 canonical tasks ops" {
+    let ops = domain_tasks_ops()
+    assert ops.len() == 24
+    let names = [
+        "tasks.create", "tasks.createSubtask", "tasks.confirmDraft", "tasks.discardDraft",
+        "tasks.update", "tasks.delete", "tasks.interrupt", "tasks.stop", "tasks.rerun",
+        "tasks.enableSwarm", "tasks.addDependency", "tasks.removeDependency", "tasks.setParent",
+        "tasks.archive", "tasks.unarchive", "tasks.setSettings", "tasks.attach", "tasks.unattach",
+    ]
+    for i in 0..names.len() {
+        let found = for j in 0..ops.len() {
+            if ops[j].name == names[i] { break true }
+        } else { false }
+        assert found
+    }
+}
+
+
+test "domain_tasks create idempotency, deps cycle rejection, setParent, archive/unarchive, settings, attach/unattach, delete" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dtasks")?
+        defer tmp.close_quiet()
+        let db = dt_test_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.paired(1u64, "dev-1", .RelayE2ee, .None, .None, 1000)
+
+        // 1. tasks.create with batch + clientMutationId idempotency across transports
+        let create_args = "{\"projectId\":\"proj-1\",\"clientMutationId\":\"m-create-1\",\"tasks\":[{\"title\":\"Task A\",\"description\":\"First task body\",\"assignee\":\"agent-1\"},{\"title\":\"Task B\",\"description\":\"Second task\",\"assignee\":\"Alpha\",\"after\":[0]}]}"
+        let r1 = domain_tasks_dispatch(db, mut rt, "tasks", "create", create_args, caller, 2000)
+        let json1 = match r1 {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert dt_test_contains(json1, "\"title\":\"Task A\"")
+        assert dt_test_contains(json1, "\"title\":\"Task B\"")
+
+        // Same clientMutationId over different transport (DevboxUnixE2ee) replays identically without duplicating
+        let caller_devbox = CallerContext.paired(2u64, "dev-1", .DevboxUnixE2ee, .None, .None, 2100)
+        let r1_dup = domain_tasks_dispatch(db, mut rt, "tasks", "create", create_args, caller_devbox, 2100)
+        let json1_dup = match r1_dup {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert json1_dup == json1
+        assert db.query_i64("SELECT COUNT(*) FROM task;")? == 2
+
+        let tid_a = domain_tasks_find_id(db, "#1")? ?? ""
+        let tid_b = domain_tasks_find_id(db, "#2")? ?? ""
+        assert !tid_a.is_empty() && !tid_b.is_empty()
+
+        // 2. tasks.addDependency cycle rejection (B already depends on A -> adding A depends on B MUST fail!)
+        let cyc_res = domain_tasks_dispatch(
+            db, mut rt, "tasks", "addDependency",
+            "{\"taskId\":\"$tid_a\",\"dependsOn\":\"$tid_b\",\"requireDone\":true}",
+            caller, 2200,
+        )
+        let cyc_code = match cyc_res {
+            .Some(.Err { problem_code, .. }) => problem_code ?? "",
+            _ => "",
+        }
+        assert cyc_code == "dependency_cycle"
+
+        // 3. tasks.removeDependency removes B -> A, then tasks.setParent sets B under A
+        let rem_res = domain_tasks_dispatch(
+            db, mut rt, "tasks", "removeDependency",
+            "{\"taskId\":\"$tid_b\",\"dependsOn\":\"$tid_a\"}",
+            caller, 2300,
+        )
+        assert rem_res is .Some(.Ok { .. })
+
+        let par_res = domain_tasks_dispatch(
+            db, mut rt, "tasks", "setParent",
+            "{\"taskId\":\"$tid_b\",\"parent\":\"$tid_a\"}",
+            caller, 2400,
+        )
+        let par_json = match par_res {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert dt_test_contains(par_json, "\"parentId\":\"$tid_a\"")
+
+        // Self/descendant reparenting MUST be rejected
+        let bad_par = domain_tasks_dispatch(
+            db, mut rt, "tasks", "setParent",
+            "{\"taskId\":\"$tid_a\",\"parent\":\"$tid_b\"}",
+            caller, 2450,
+        )
+        assert bad_par is .Some(.Err { .. })
+
+        // Unparent B
+        let unpar = domain_tasks_dispatch(
+            db, mut rt, "tasks", "setParent",
+            "{\"taskId\":\"$tid_b\",\"parent\":null}",
+            caller, 2500,
+        )
+        assert unpar is .Some(.Ok { .. })
+
+        // 4. tasks.setSettings
+        let set_res = domain_tasks_dispatch(
+            db, mut rt, "tasks", "setSettings",
+            "{\"archiveAfterDays\":30,\"reactToResults\":true,\"branchPrefix\":\"feat/team\",\"draftTimeout\":{\"enabled\":true,\"minutes\":15,\"action\":\"accept\"}}",
+            caller, 2600,
+        )
+        let set_json = match set_res {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert dt_test_contains(set_json, "\"archiveAfterDays\":30")
+        assert dt_test_contains(set_json, "\"reactToResults\":true")
+        assert dt_test_contains(set_json, "\"branchPrefix\":\"feat/team\"")
+        assert dt_test_contains(set_json, "\"minutes\":15")
+
+        // 5. tasks.attach (2-chunk upload) & tasks.unattach
+        let c0 = host_base64_encode(std.bytes.of_str("hello ").view_of())
+        let c1 = host_base64_encode(std.bytes.of_str("world").view_of())
+        let att0 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "attach",
+            "{\"taskId\":\"$tid_a\",\"uploadId\":\"up-1\",\"name\":\"note.txt\",\"contentType\":\"text/plain\",\"index\":0,\"last\":false,\"data\":\"$c0\"}",
+            caller, 2700,
+        )
+        let att0_json = match att0 {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert att0_json == "{\"attachment\":null}"
+
+        let att1 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "attach",
+            "{\"taskId\":\"$tid_a\",\"uploadId\":\"up-1\",\"name\":\"note.txt\",\"contentType\":\"text/plain\",\"index\":1,\"last\":true,\"data\":\"$c1\"}",
+            caller, 2750,
+        )
+        let att1_json = match att1 {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert dt_test_contains(att1_json, "\"name\":\"note.txt\"")
+        assert dt_test_contains(att1_json, "\"size\":11")
+        let att_id = db.query_text("SELECT id FROM attachment WHERE task_id = '$tid_a' LIMIT 1;")?
+        let unatt = domain_tasks_dispatch(
+            db, mut rt, "tasks", "unattach",
+            "{\"taskId\":\"$tid_a\",\"attachmentId\":\"$att_id\"}",
+            caller, 2800,
+        )
+        let unatt_json = match unatt {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert unatt_json == "{\"removed\":true}"
+
+        // 6. tasks.archive & tasks.unarchive + state projection for `tasks` (list, archived, settings)
+        let arch = domain_tasks_dispatch(db, mut rt, "tasks", "archive", "{\"taskId\":\"$tid_b\"}", caller, 2900)
+        assert arch is .Some(.Ok { .. })
+
+        let snap_tasks = domain_tasks_project_state(db, rt, "tasks", false, 2950)
+        let .Some(st) = snap_tasks else { assert false; return }
+        assert st.sections.len() == 3
+        assert st.sections[0].name == "list"
+        assert st.sections[1].name == "archived"
+        assert st.sections[2].name == "settings"
+        assert dt_test_contains(st.sections[0].json, tid_a)
+        assert !dt_test_contains(st.sections[0].json, tid_b)
+        // PM 201: board list NEVER includes full task description
+        assert !dt_test_contains(st.sections[0].json, "First task body")
+        assert dt_test_contains(st.sections[1].json, tid_b)
+
+        let unarch = domain_tasks_dispatch(db, mut rt, "tasks", "unarchive", "{\"taskIds\":[\"$tid_b\"]}", caller, 3000)
+        assert unarch is .Some(.Ok { .. })
+
+        // 7. tasks.create rejects crafted hierarchy violation (`under: 0, after: [0]`) atomically with rollback
+        let before_bad_batch = db.query_i64("SELECT COUNT(*) FROM task;")?
+        let bad_batch = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"proj-1\",\"tasks\":[{\"title\":\"Root Batch\",\"assignee\":\"agent-1\"},{\"title\":\"Child Batch\",\"assignee\":\"agent-1\",\"under\":0,\"after\":[0]}]}",
+            caller, 3050,
+        )
+        let bad_batch_code = match bad_batch {
+            .Some(.Err { problem_code, .. }) => problem_code ?? "",
+            _ => "",
+        }
+        assert bad_batch_code == "invalid_dependency"
+        assert db.query_i64("SELECT COUNT(*) FROM task;")? == before_bad_batch
+
+        // 8. tasks.delete
+        let del = domain_tasks_dispatch(db, mut rt, "tasks", "delete", "{\"taskId\":\"$tid_b\"}", caller, 3100)
+        assert del is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM task;")? == 1
+    }
+}
+
+
+test "domain_tasks PM 198 cascade cancel, rerun, interrupt, stop, enableSwarm, createSubtask, drafts, compact state" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dtasks2")?
+        defer tmp.close_quiet()
+        let db = dt_test_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000)
+
+        // Create parent task + execution conversation for createSubtask & taskChats.unread
+        let c1 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"proj-1\",\"tasks\":[{\"title\":\"Parent Task\",\"assignee\":\"agent-1\"}]}",
+            caller, 2000,
+        )
+        assert c1 is .Some(.Ok { .. })
+        let parent_id = domain_tasks_find_id(db, "#1")? ?? ""
+
+        // Seed task execution conversation with 2 unread settled agent messages
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, steward_id, task_id, scope, read_seq, last_seq, created_at, updated_at)
+               VALUES ('conv-exec-1', 'proj-1', 'group', '#1 Parent Task', 'agent-1', '$parent_id', 'task', 0, 2, 2000, 2000);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, root_message_id, data, created_at, updated_at)
+               VALUES ('m1', 'conv-exec-1', 1, 'message', 'agent', 'agent-1', 'Done step 1', 'done', 'm1', '{}', 2001, 2001),
+                      ('m2', 'conv-exec-1', 2, 'message', 'agent', 'agent-1', 'Done step 2', 'done', 'm2', '{}', 2002, 2002);",
+        )?
+
+        // Verify `taskChats` -> `unread` projection
+        let .Some(tc_snap) = domain_tasks_project_state(db, rt, "taskChats", false, 2050) else { assert false; return }
+        assert tc_snap.sections.len() == 1
+        assert tc_snap.sections[0].name == "unread"
+        assert dt_test_contains(tc_snap.sections[0].json, "\"$parent_id\":2")
+
+        // tasks.createSubtask
+        let sub_res = domain_tasks_dispatch(
+            db, mut rt, "tasks", "createSubtask",
+            "{\"conversationId\":\"conv-exec-1\",\"expectedAgentId\":\"agent-1\",\"description\":\"Delegated child work\\nMore details\",\"clientMutationId\":\"sub-1\"}",
+            caller, 2100,
+        )
+        assert sub_res is .Some(.Ok { .. })
+        let child_id = domain_tasks_find_id(db, "#2")? ?? ""
+        assert !child_id.is_empty()
+
+        // tasks.rerun + tasks.interrupt + compact vs non-compact `tasks.<id>` projection
+        let rr = domain_tasks_dispatch(
+            db, mut rt, "tasks", "rerun",
+            "{\"taskId\":\"$child_id\",\"clientMutationId\":\"rr-1\"}",
+            caller, 2200,
+        )
+        assert rr is .Some(.Ok { .. })
+        let run_id = db.query_text("SELECT id FROM task_run WHERE task_id = '$child_id' LIMIT 1;")?
+        let _ = domain_tasks_log_activity(db, child_id, .Some(run_id.clone()), "run_started", "system", .None, .None, "{}", .None, 2250)?
+
+        // Full `tasks.<id>` (compact=false) emits task, timeline (no exec chat), activity, usage
+        let .Some(full_snap) = domain_tasks_project_state(db, rt, "tasks.$child_id", false, 2260) else { assert false; return }
+        let has_activity = false
+        let has_run_starts = false
+        let has_timeline = false
+        let has_usage = false
+        for i in 0..full_snap.sections.len() {
+            if full_snap.sections[i].name == "activity" { has_activity = true }
+            if full_snap.sections[i].name == "runStarts" { has_run_starts = true }
+            if full_snap.sections[i].name == "timeline" { has_timeline = true }
+            if full_snap.sections[i].name == "usage" { has_usage = true }
+        }
+        assert has_activity && !has_run_starts && has_timeline && has_usage
+
+        // Compact `tasks.<id>` (compact=true) emits task, runStarts, usage (NO activity!)
+        let .Some(cmp_snap) = domain_tasks_project_state(db, rt, "tasks.$child_id", true, 2260) else { assert false; return }
+        let cmp_activity = false
+        let cmp_run_starts = false
+        let rs_json = ""
+        for i in 0..cmp_snap.sections.len() {
+            if cmp_snap.sections[i].name == "activity" { cmp_activity = true }
+            if cmp_snap.sections[i].name == "runStarts" {
+                cmp_run_starts = true
+                rs_json = cmp_snap.sections[i].json
+            }
+        }
+        assert !cmp_activity && cmp_run_starts
+        assert dt_test_contains(rs_json, "\"$run_id\":2250")
+
+        // tasks.interrupt
+        let intr = domain_tasks_dispatch(
+            db, mut rt, "tasks", "interrupt",
+            "{\"taskId\":\"$child_id\",\"runId\":\"$run_id\"}",
+            caller, 2300,
+        )
+        assert intr is .Some(.Ok { .. })
+        assert db.query_text("SELECT status FROM task_run WHERE id = '$run_id';")? == "interrupted"
+
+        // PM 198: tasks.update(status='cancelled') with stale expectedCancelledIds MUST refuse
+        let stale_cancel = domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"$parent_id\",\"status\":\"cancelled\",\"expectedCancelledIds\":[]}",
+            caller, 2400,
+        )
+        let stale_code = match stale_cancel {
+            .Some(.Err { problem_code, .. }) => problem_code ?? "",
+            _ => "",
+        }
+        assert stale_code == "task_subtasks_changed"
+
+        // PM 198: exact expectedCancelledIds cascades cancel to parent AND child atomically!
+        let ok_cancel = domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"$parent_id\",\"status\":\"cancelled\",\"expectedCancelledIds\":[\"$child_id\"]}",
+            caller, 2450,
+        )
+        assert ok_cancel is .Some(.Ok { .. })
+        assert db.query_text("SELECT status FROM task WHERE id = '$parent_id';")? == "cancelled"
+        assert db.query_text("SELECT status FROM task WHERE id = '$child_id';")? == "cancelled"
+
+        // tasks.enableSwarm + tasks.stop on a leaf task
+        let c_leaf = domain_tasks_dispatch(
+            db, mut rt, "tasks", "create",
+            "{\"projectId\":\"proj-1\",\"tasks\":[{\"title\":\"Swarm Leaf\",\"assignee\":\"agent-1\"}]}",
+            caller, 2500,
+        )
+        assert c_leaf is .Some(.Ok { .. })
+        let leaf_id = domain_tasks_find_id(db, "#3")? ?? ""
+        let en_sw = domain_tasks_dispatch(db, mut rt, "tasks", "enableSwarm", "{\"taskId\":\"$leaf_id\"}", caller, 2550)
+        assert en_sw is .Some(.Ok { .. })
+        assert db.query_text("SELECT execution_mode FROM task WHERE id = '$leaf_id';")? == "swarm"
+        assert rt.subs.swarms.current_swarm_for_task(leaf_id).is_some()
+
+        let stop_res = domain_tasks_dispatch(db, mut rt, "tasks", "stop", "{\"taskId\":\"$leaf_id\"}", caller, 2600)
+        let (stop_json, stop_has_swarm_changed) = match stop_res {
+            .Some(.Ok { result_json, events }) => {
+                let has_sc = for ei in 0..events.len() {
+                    if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+                } else { false }
+                (result_json, has_sc)
+            },
+            _ => { assert false; ("", false) },
+        }
+        assert dt_test_contains(stop_json, "\"stoppedWorkers\":")
+        assert stop_has_swarm_changed
+
+        // PM 198 + PM 132: cancelling a swarm-mode task retires its SwarmState, clears current_swarm_for_task,
+        // persists board_tail, and emits `swarm_changed`
+        let cancel_sw = domain_tasks_dispatch(
+            db, mut rt, "tasks", "update",
+            "{\"taskId\":\"$leaf_id\",\"status\":\"cancelled\"}",
+            caller, 2620,
+        )
+        let cancel_has_sc = match cancel_sw {
+            .Some(.Ok { events, .. }) => for ei in 0..events.len() {
+                if events[ei].target == "swarms" && events[ei].name == "swarm_changed" { break true }
+            } else { false },
+            _ => false,
+        }
+        assert cancel_has_sc
+        assert rt.subs.swarms.current_swarm_for_task(leaf_id).is_none()
+
+        // tasks.confirmDraft (idempotent) & tasks.discardDraft
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, read_seq, last_seq, created_at, updated_at)
+               VALUES ('conv-chat-1', 'proj-1', 'group', 'Chat 1', 'project', 0, 2, 2600, 2600);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, data, created_at, updated_at)
+               VALUES ('msg-d1', 'conv-chat-1', 1, 'task_draft', 'agent', 'agent-1', 'Draft One', 'done',
+                       '{\"title\":\"Draft One\",\"description\":\"Body 1\",\"status\":\"todo\"}', 2601, 2601),
+                      ('msg-d2', 'conv-chat-1', 2, 'task_draft', 'agent', 'agent-1', 'Draft Two', 'done',
+                       '{\"title\":\"Draft Two\",\"description\":\"Body 2\",\"status\":\"backlog\"}', 2602, 2602);",
+        )?
+        let cf1 = domain_tasks_dispatch(
+            db, mut rt, "tasks", "confirmDraft",
+            "{\"conversationId\":\"conv-chat-1\",\"messageId\":\"msg-d1\",\"edits\":{\"title\":\"Draft One Edited\"}}",
+            caller, 2700,
+        )
+        let cf1_json = match cf1 {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert dt_test_contains(cf1_json, "\"title\":\"Draft One Edited\"")
+        assert dt_test_contains(cf1_json, "\"kind\":\"task_card\"")
+        // Second click on same draft is idempotent (no duplicate task)
+        let count_before = db.query_i64("SELECT COUNT(*) FROM task;")?
+        let cf1_again = domain_tasks_dispatch(
+            db, mut rt, "tasks", "confirmDraft",
+            "{\"conversationId\":\"conv-chat-1\",\"messageId\":\"msg-d1\"}",
+            caller, 2710,
+        )
+        assert cf1_again is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM task;")? == count_before
+
+        let disc = domain_tasks_dispatch(
+            db, mut rt, "tasks", "discardDraft",
+            "{\"conversationId\":\"conv-chat-1\",\"messageId\":\"msg-d2\"}",
+            caller, 2720,
+        )
+        let disc_json = match disc {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert dt_test_contains(disc_json, "\"discarded\":true")
+    }
+}
+
+// ---- Tests from native/server/domain_terminal.blood ----
+
+
+test "D16 terminal ops catalog exposes exact 5 canonical P0 ops" {
+    let ops = domain_terminal_ops()
+    assert ops.len() == 5
+    let names: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        names.insert(ops[i].name.clone(), true)
+    }
+    assert names.lookup("taskWorkspace.terminalOpen").is_some()
+    assert names.lookup("taskWorkspace.terminalAttach").is_some()
+    assert names.lookup("taskWorkspace.terminalInput").is_some()
+    assert names.lookup("taskWorkspace.terminalResize").is_some()
+    assert names.lookup("taskWorkspace.terminalClose").is_some()
+}
+
+
+test "D16 64 KiB sequenced ring buffer preserves UTF-16 end offsets and multi-byte CJK/emoji UTF-8 trim boundaries" {
+    // 1. Multi-byte CJK ("你好世界" = 12 UTF-8 bytes, 4 UTF-16 units) + 4-byte emoji ("🚀" = 4 UTF-8 bytes, 2 UTF-16 surrogate units)
+    let (u1, end1) = domain_terminal_ring_append("", 0u64, "你好世界")
+    assert u1 == "你好世界"
+    assert end1 == 4u64
+    let (u2, end2) = domain_terminal_ring_append(u1, end1, "🚀")
+    assert u2 == "你好世界🚀"
+    assert end2 == 6u64
+
+    // 2. Straddle 64 KiB boundary with 3-byte CJK ("中") and 4-byte emoji ("🎉"):
+    //    drop falls mid-character; trimmed tail MUST be valid UTF-8 with zero split sequences!
+    let cjk_chunk = std.bytes.Bytes.with_capacity(45_000)
+    for _ in 0..15_000 { cjk_chunk.push_str("中") } // 45,000 bytes, 15,000 UTF-16 units
+    let s_cjk = cjk_chunk.into_str_lossy()
+
+    let emoji_chunk = std.bytes.Bytes.with_capacity(40_000)
+    for _ in 0..10_000 { emoji_chunk.push_str("🎉") } // 40,000 bytes, 20,000 UTF-16 units
+    let s_emoji = emoji_chunk.into_str_lossy()
+
+    let (t1, e1) = domain_terminal_ring_append("", 0u64, s_cjk)
+    assert t1.len() == 45_000
+    assert e1 == 15_000u64
+    let (t2, e2) = domain_terminal_ring_append(t1, e1, s_emoji)
+    assert t2.len() <= DOMAIN_TERMINAL_RING_MAX_BYTES
+    assert t2.len() > DOMAIN_TERMINAL_RING_MAX_BYTES - 4
+    assert e2 == 35_000u64
+    // Leading byte must NOT be a UTF-8 continuation byte (0x80..0xBF)
+    assert (t2.byte(0) & 0xC0u8) != 0x80u8
+    let t2_bytes = host_str_bytes(if t2.is_empty() { "{}" } else { t2 })
+    assert dws_bytes_is_valid_utf8(t2_bytes.view_of())
+}
+
+
+test "D16 real native PTY lifecycle: open, input, resize, sequenced attach replay, cross-workspace isolation, state target, and process-group reap" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dterm-pty")?
+        defer tmp.close_quiet()
+
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dws_test_seed_db(db, ws1, .None, 30_000)?
+        // Seed a second task in ws2 to verify cross-workspace terminal isolation!
+        let primary_id = host_sql_primary_machine_id(db)?
+        let ins_d2 = db.prepare(
+            "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+             VALUES ('dir-2', ?1, ?2, 0, 1000, 1000);",
+        )?
+        defer ins_d2.finalize_quiet()
+        ins_d2.bind_text(1, primary_id)?
+        ins_d2.bind_text(2, ws2)?
+        let _ = ins_d2.step()?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', 'dir-2', 1);")?
+        db.exec(
+            "INSERT INTO task (id, title, description, status, project_id, assignee_agent, workspace_mode, created_at, updated_at)
+             VALUES ('task-2', 'Other task', '', 'todo', 'proj-1', 'ag-1', 'local', 1000, 1000);",
+        )?
+        let ins_tw2 = db.prepare(
+            "INSERT INTO task_workspace (task_id, directory_id, position, path, branch)
+             VALUES ('task-2', 'dir-2', 0, ?1, NULL);",
+        )?
+        defer ins_tw2.finalize_quiet()
+        ins_tw2.bind_text(1, ws2)?
+        let _ = ins_tw2.step()?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1, 30_000)
+
+        // 1a. Reject upper-32-bit wrapped u64 dimensions before narrowing (`4294967376 == (1<<32)+80`)!
+        let r_wrap = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":4294967376,\"rows\":24}", caller, 30_000)
+        assert r_wrap is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+
+        // 1. Open terminal in task-1's validated workspace directory (ignores any raw cwd!)
+        let r_open = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":100,\"rows\":30}", caller, 30_001)
+        let .Some(.Ok { result_json: open_json, .. }) = r_open else {
+            fail ServerError.Assertion { detail: "terminalOpen failed" }
+        }
+        let odoc_b = host_str_bytes(if open_json.is_empty() { "{}" } else { open_json })
+        let odoc_cur = std.json.Cursor.new(odoc_b.view_of())
+        let odoc = match host_json_parse_object(mut odoc_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let tid = acp_json_opt_str(odoc, "terminalId") ?? ""
+        assert !tid.is_empty()
+
+        // 2. Dynamic state target `taskWorkspace.terminals.<tid>` -> `status: { open: true, code: null }`
+        let state_target = "taskWorkspace.terminals.$tid"
+        let snap1 = domain_terminal_project_state(db, rt, state_target, false, 30_002)
+            ?? fail ServerError.Assertion { detail: "missing terminal state target" }
+        assert snap1.sections.len() == 1
+        assert snap1.sections[0].name == "status"
+        assert snap1.sections[0].json == "{\"open\":true,\"code\":null}"
+
+        // 3. Cross-workspace isolation: task-2 MUST NOT attach/input/resize/close task-1's terminal!
+        let r_cross = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-2\",\"terminalId\":\"$tid\"}", caller, 30_003)
+        assert r_cross is .Some(.Err { problem_code: .Some("no_terminal"), .. })
+
+        // 4. Resize via TIOCSWINSZ / SIGWINCH (and reject u64 upper-32-bit wrap!)
+        let r_rsz_wrap = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"cols\":4294967376,\"rows\":40}", caller, 30_004)
+        assert r_rsz_wrap is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+        let r_resize = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"cols\":120,\"rows\":40}", caller, 30_004)
+        let .Some(.Ok { result_json: rsz_json, .. }) = r_resize else {
+            fail ServerError.Assertion { detail: "terminalResize failed" }
+        }
+        assert rsz_json == "{\"ok\":true}"
+
+        // 5. Write command printing pwd and marker via 1 KiB non-blocking PTY slices
+        let r_in = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"data\":\"pwd && echo D16_MARKER_OK\\n\"}", caller, 30_005)
+        let .Some(.Ok { result_json: in_json, .. }) = r_in else {
+            fail ServerError.Assertion { detail: "terminalInput failed" }
+        }
+        assert in_json == "{\"ok\":true}"
+
+        // Poll & attach until marker appears in 64 KiB sequenced ring replay (event-driven deadline, no sleep)
+        let seen_marker = false
+        let last_end: u64 = 0
+        let deadline = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < deadline {
+            let _ = domain_terminal_poll(db, mut rt, 30_010)
+            let r_att = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\"}", caller, 30_011)
+            if r_att is .Some(.Ok { result_json: att_json, .. }) {
+                if dws_contains_substr(att_json, "D16_MARKER_OK") && dws_contains_substr(att_json, "ws1") {
+                    seen_marker = true
+                    let adoc_b = host_str_bytes(if att_json.is_empty() { "{}" } else { att_json })
+                    let adoc_cur = std.json.Cursor.new(adoc_b.view_of())
+                    if host_json_parse_object(mut adoc_cur) is .Ok(adoc) {
+                        last_end = acp_json_opt_u64(adoc, "end") ?? 0u64
+                    }
+                    break
+                }
+            }
+        }
+        assert seen_marker
+        assert last_end > 0
+
+        // 6. Close terminal -> verified process-group reap + dynamic state target becomes None (target:missing)
+        let r_close = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalClose", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\"}", caller, 30_020)
+        let .Some(.Ok { result_json: cls_json, .. }) = r_close else {
+            fail ServerError.Assertion { detail: "terminalClose failed" }
+        }
+        assert cls_json == "{\"closed\":true}"
+        assert domain_terminal_project_state(db, rt, state_target, false, 30_021).is_none()
+        assert !rt.subs.has_active_ptys()
+
+        // 7. Natural exit (`exit 7`) updates `taskWorkspace.terminals.<tid>.status` to { open: false, code: 7 }
+        //    and terminalInput / terminalResize return { ok: false } on exited terminal!
+        let r_open2 = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\"}", caller, 30_030)
+        let .Some(.Ok { result_json: open2_json, .. }) = r_open2 else {
+            fail ServerError.Assertion { detail: "terminalOpen2 failed" }
+        }
+        let o2_b = host_str_bytes(if open2_json.is_empty() { "{}" } else { open2_json })
+        let o2_cur = std.json.Cursor.new(o2_b.view_of())
+        let o2_doc = match host_json_parse_object(mut o2_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let tid2 = acp_json_opt_str(o2_doc, "terminalId") ?? ""
+        assert !tid2.is_empty()
+        let _ = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\",\"data\":\"exit 7\\n\"}", caller, 30_031)
+
+        let exit_seen = false
+        let exit_deadline = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < exit_deadline {
+            let _ = domain_terminal_poll(db, mut rt, 30_032)
+            if domain_terminal_project_state(db, rt, "taskWorkspace.terminals.$tid2", false, 30_033) is .Some(snap_ex) {
+                if snap_ex.sections[0].json == "{\"open\":false,\"code\":7}" {
+                    exit_seen = true
+                    break
+                }
+            }
+        }
+        assert exit_seen
+        let r_in_closed = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\",\"data\":\"ls\\n\"}", caller, 30_034)
+        assert r_in_closed is .Some(.Ok { result_json: "{\"ok\":false}", .. })
+        let r_rsz_closed = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\",\"cols\":90,\"rows\":25}", caller, 30_035)
+        assert r_rsz_closed is .Some(.Ok { result_json: "{\"ok\":false}", .. })
+        let r_att_ex = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\"}", caller, 30_036)
+        let .Some(.Ok { result_json: att_ex_json, .. }) = r_att_ex else { fail ServerError.Assertion { detail: "attach exited failed" } }
+        assert dws_contains_substr(att_ex_json, "\"open\":false")
+        assert dws_contains_substr(att_ex_json, "\"code\":7")
+    }
+}
+

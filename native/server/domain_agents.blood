@@ -151,10 +151,6 @@ priv fn da_encode_runtime_info(
 // Parsing, Validation & DB Row Helpers
 // ============================================================================
 
-priv fn da_str_bytes(raw: str) -> std.bytes.Bytes {
-    host_str_bytes(if raw.is_empty() { "{}" } else { raw })
-}
-
 priv fn da_valid_thinking_level(level: str) -> bool {
     level == "off"
         || level == "minimal"
@@ -283,7 +279,7 @@ priv fn da_list_deleted_agents(db: SqliteDb) -> Vec<DaDeletedAgentRow> needs { S
 priv fn da_load_runtime_bindings(db: SqliteDb) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
     let out: Vec<str> = []
     let .Some(row) = host_db_get_setting(db, DA_RUNTIME_BINDINGS_KEY)? else { return out }
-    let bytes = da_str_bytes(row.value)
+    let bytes = host_str_bytes(if row.value.is_empty() { "{}" } else { row.value })
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
     let .Some(doc) = doc_opt else { return out }
@@ -304,7 +300,7 @@ priv fn da_save_runtime_bindings(db: SqliteDb, ids: Vec<str>, now_ms: i64) needs
 
 priv fn da_parse_avatar_seeds(raw_json: str) -> Vec<str> {
     let out: Vec<str> = []
-    let bytes = da_str_bytes(raw_json)
+    let bytes = host_str_bytes(if raw_json.is_empty() { "{}" } else { raw_json })
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
     let .Some(doc) = doc_opt else { return out }
@@ -880,7 +876,7 @@ priv fn da_setting_references_agent(
     if raw == agent_id || raw == std.json.encode<str>(agent_id) {
         return true
     }
-    let bytes = da_str_bytes(raw)
+    let bytes = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() { .Ok(v) => v, .Err(_) => .None }
     let .Some(doc) = doc_opt else { return false }
@@ -1620,7 +1616,7 @@ pub fn domain_agents_dispatch(
     if target != "agents" {
         return .None
     }
-    let bytes = da_str_bytes(args_raw)
+    let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc = match host_json_parse_object(mut cur) {
         .Ok(d) => d,

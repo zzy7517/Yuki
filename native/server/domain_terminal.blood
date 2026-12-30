@@ -284,14 +284,6 @@ priv fn dterm_target_of(terminal_id: str) -> str {
     "$DOMAIN_TERMINAL_TARGET_PREFIX$terminal_id"
 }
 
-priv fn dterm_str_bytes(raw: str) -> std.bytes.Bytes {
-    host_str_bytes(if raw.is_empty() { "{}" } else { raw })
-}
-
-priv fn dterm_parse_json_doc(mut cur: std.json.Cursor) -> Result<std.json.Cursor, str> {
-    host_json_parse_object(mut cur)
-}
-
 /// Translates raw `host_subsystems` `terminal:data` / `terminal:exit` events into:
 /// 1. 64 KiB sequenced ring buffer updates & open/exit_code transitions in `_domain_live_terminals`
 /// 2. Canonical `taskWorkspace.terminals.<terminalId>` `data` (`{ text, end }`) & `exit` (`{ code }`) Wire events.
@@ -307,7 +299,7 @@ priv fn dterm_ingest_subsystem_events(
         if !host_starts_with(ev.target, "terminals.") {
             continue
         }
-        let ev_b = dterm_str_bytes(ev.data_json)
+        let ev_b = host_str_bytes(if ev.data_json.is_empty() { "{}" } else { ev.data_json })
         let ev_cur = std.json.Cursor.new(ev_b.view_of())
         let doc = match host_json_parse_object(mut ev_cur) {
             .Ok(d) => d,
@@ -395,7 +387,7 @@ pub fn domain_terminal_close_for_scope(
     let events: Vec<HostWireOutboundEvent> = []
     for i in 0..tids.len() {
         let tid = tids[i]
-        let payload_b = dterm_str_bytes("{\"terminalId\":${std.json.encode<str>(tid)}}")
+        let payload_b = host_str_bytes("{\"terminalId\":${std.json.encode<str>(tid)}}")
         let payload_cur = std.json.Cursor.new(payload_b.view_of())
         if host_json_parse_object(mut payload_cur) is .Ok(c_doc) {
             if host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "close", c_doc, now_ms) is .Some(.Ok { events: raw_evs, .. }) {
@@ -710,7 +702,7 @@ priv fn dterm_handle_open(
     open_w.field_u64("cols", cols.to_u64())
     open_w.field_u64("rows", rows.to_u64())
     open_w.end_object()
-    let open_b = dterm_str_bytes(open_w.finish())
+    let open_b = host_str_bytes(open_w.finish())
     let open_cur = std.json.Cursor.new(open_b.view_of())
     let open_doc = match host_json_parse_object(mut open_cur) {
         .Ok(d) => d,
@@ -743,7 +735,7 @@ priv fn dterm_handle_open(
         ssh_conn_gen: ssh_gen,
     })) is .Err(err) {
         // Reap spawned PTY on bookkeeping failure so zero process leaks occur!
-        let cb = dterm_str_bytes("{\"terminalId\":${std.json.encode<str>(tid)}}")
+        let cb = host_str_bytes("{\"terminalId\":${std.json.encode<str>(tid)}}")
         let ccur = std.json.Cursor.new(cb.view_of())
         if host_json_parse_object(mut ccur) is .Ok(cdoc) {
             let _ = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "close", cdoc, now_ms)
@@ -838,7 +830,7 @@ priv fn dterm_handle_input(
     ww.field_str("terminalId", rec.terminal_id)
     ww.field_str("data", data)
     ww.end_object()
-    let wb = dterm_str_bytes(ww.finish())
+    let wb = host_str_bytes(ww.finish())
     let wcur = std.json.Cursor.new(wb.view_of())
     let wdoc = match host_json_parse_object(mut wcur) {
         .Ok(d) => d,
@@ -895,7 +887,7 @@ priv fn dterm_handle_resize(
     rw.field_u64("cols", cols.to_u64())
     rw.field_u64("rows", rows.to_u64())
     rw.end_object()
-    let rb = dterm_str_bytes(rw.finish())
+    let rb = host_str_bytes(rw.finish())
     let rcur = std.json.Cursor.new(rb.view_of())
     let rdoc = match host_json_parse_object(mut rcur) {
         .Ok(d) => d,
@@ -932,7 +924,7 @@ priv fn dterm_handle_close(
     cw.begin_object()
     cw.field_str("terminalId", rec.terminal_id)
     cw.end_object()
-    let cb = dterm_str_bytes(cw.finish())
+    let cb = host_str_bytes(cw.finish())
     let ccur = std.json.Cursor.new(cb.view_of())
     let cdoc = match host_json_parse_object(mut ccur) {
         .Ok(d) => d,
@@ -986,9 +978,9 @@ pub fn domain_terminal_dispatch(
     if !is_ours {
         return .None
     }
-    let args_b = dterm_str_bytes(args_raw)
+    let args_b = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let args_cur = std.json.Cursor.new(args_b.view_of())
-    let doc = match dterm_parse_json_doc(mut args_cur) {
+    let doc = match host_json_parse_object(mut args_cur) {
         .Ok(d) => d,
         .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
     }

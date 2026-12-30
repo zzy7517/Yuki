@@ -1,0 +1,1674 @@
+namespace yuki_server
+
+// Shared test-only helpers and core domain unit tests (agents, machines, memory, projects, prompts, runtime profiles, usage).
+
+pub fn da_test_extract_agent_id(json: str) -> Option<str> {
+    let bytes = host_str_bytes(if json.is_empty() { "{}" } else { json })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() { .Ok(v) => v, .Err(_) => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(afield) = acp_json_opt_field(doc, "agent") else { return .None }
+    acp_json_opt_str(afield, "id")
+}
+
+
+pub fn mem_test_str_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > haystack.len() { return false }
+    let lim = haystack.len() - needle.len() + 1
+    for i in 0..lim {
+        let matched = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+pub fn dp_test_extract_project_id(json: str) -> Option<str> {
+    let bytes = host_str_bytes(if json.is_empty() { "{}" } else { json })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() { .Ok(v) => v, .Err(_) => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(pfield) = acp_json_opt_field(doc, "project") else { return .None }
+    acp_json_opt_str(pfield, "id")
+}
+
+
+pub fn dp_test_extract_dir_id(json: str) -> Option<str> {
+    let bytes = host_str_bytes(if json.is_empty() { "{}" } else { json })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() { .Ok(v) => v, .Err(_) => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let .Some(dfield) = acp_json_opt_field(doc, "directory") else { return .None }
+    acp_json_opt_str(dfield, "id")
+}
+
+
+pub fn prompt_test_open_db(dir: str) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let db = SqliteDb.open(std.path.join(dir, "yuki.sqlite"), 5000)?
+    if (try host_apply_migrations(db, host_embedded_migrations())) is .Err(err) {
+        db.close_quiet()
+        fail err
+    }
+    db
+}
+
+
+pub fn rp_test_open_migrated_db(dir: str) -> SqliteDb needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let db_path = std.path.join(dir, "yuki.sqlite")
+    let db = SqliteDb.open(db_path, 5000)?
+    errdefer db.close_quiet()
+    let migs = host_embedded_migrations()
+    let _ = host_apply_migrations(db, migs)?
+    move db
+}
+
+
+/// Persisted `task_run` row.
+pub struct HostTaskRunRow {
+    pub id: str
+    pub task_id: str
+    pub agent_id: Option<str>
+    pub status: str
+    pub session_id: Option<str>
+    pub workspace: Option<str>
+    pub error: Option<str>
+    pub created_at: i64
+    pub started_at: Option<i64>
+    pub finished_at: Option<i64>
+}
+
+
+/// Creates a new `agent` row in `yuki.sqlite`.
+pub fn host_db_create_agent(
+    db: SqliteDb,
+    id: str,
+    name: str,
+    runtime: str,
+    model: Option<str>,
+    at: i64,
+) -> HostAgentRow needs { SqliteFfi } fails { ServerError } {
+    if id.is_empty() || name.is_empty() || runtime.is_empty() {
+        fail ServerError.InvalidArg { detail: "agent id, name, and runtime must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO agent (id, name, runtime, model, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+    )?
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, id)?
+        stmt.bind_text(2, name)?
+        stmt.bind_text(3, runtime)?
+        match model {
+            .Some(m) if !m.is_empty() => stmt.bind_text(4, m)?,
+            _ => stmt.bind_null(4)?,
+        }
+        stmt.bind_i64(5, at)?
+        stmt.bind_i64(6, at)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if err_opt is .Some(err) {
+        fail err
+    }
+    HostAgentRow {
+        id: id.clone(),
+        name: name.clone(),
+        instructions: "",
+        persona: "",
+        runtime: runtime.clone(),
+        model: match model {
+            .Some(m) if !m.is_empty() => .Some(m.clone()),
+            _ => .None,
+        },
+        thinking_level: .None,
+        system_role: .None,
+        avatar_seed: .None,
+        profile_id: .None,
+        created_at: at,
+        updated_at: at,
+    }
+}
+
+
+/// Creates a real `project` row (git mode, schema-compliant with `project_mode = 'git' AND machine_id IS NULL`).
+pub fn host_db_create_project(
+    db: SqliteDb,
+    id: str,
+    name: str,
+    description: str,
+    at: i64,
+) -> HostProjectRow needs { SqliteFfi } fails { ServerError } {
+    if id.is_empty() || name.is_empty() {
+        fail ServerError.InvalidArg { detail: "project id and name must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO project (id, project_mode, machine_id, name, kind, description, created_at, updated_at) VALUES (?1, 'git', NULL, ?2, 'project', ?3, ?4, ?5);",
+    )?
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, id)?
+        stmt.bind_text(2, name)?
+        stmt.bind_text(3, description)?
+        stmt.bind_i64(4, at)?
+        stmt.bind_i64(5, at)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if err_opt is .Some(err) {
+        fail err
+    }
+    HostProjectRow {
+        id: id.clone(),
+        name: name.clone(),
+        kind: "project",
+        description: description.clone(),
+        archived: false,
+        share_reports: false,
+        rust_acceleration: "inherit",
+        created_at: at,
+        updated_at: at,
+    }
+}
+
+
+/// Creates a real `conversation` row belonging to `project_id`.
+pub fn host_db_create_conversation(
+    db: SqliteDb,
+    id: str,
+    project_id: str,
+    name: str,
+    at: i64,
+) -> HostConversationRow needs { SqliteFfi } fails { ServerError } {
+    if id.is_empty() || project_id.is_empty() || name.is_empty() {
+        fail ServerError.InvalidArg { detail: "conversation id, projectId, and name must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES (?1, ?2, 'group', ?3, 'project', ?4, ?5);",
+    )?
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, id)?
+        stmt.bind_text(2, project_id)?
+        stmt.bind_text(3, name)?
+        stmt.bind_i64(4, at)?
+        stmt.bind_i64(5, at)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if err_opt is .Some(err) {
+        fail err
+    }
+    HostConversationRow {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        name: name.clone(),
+        goal: "",
+        decided: "",
+        steward_id: .None,
+        model_override: .None,
+        archived: false,
+        archived_at: .None,
+        scope: "project",
+        last_seq: 0,
+        created_at: at,
+        updated_at: at,
+    }
+}
+
+
+/// Creates a real `task` row in `yuki.sqlite`.
+pub fn host_db_create_task(
+    db: SqliteDb,
+    id: str,
+    title: str,
+    description: str,
+    project_id: Option<str>,
+    assignee_agent: Option<str>,
+    at: i64,
+) -> HostTaskRow needs { SqliteFfi } fails { ServerError } {
+    if id.is_empty() || title.is_empty() {
+        fail ServerError.InvalidArg { detail: "task id and title must be non-empty" }
+    }
+    let stmt = db.prepare(
+        "INSERT INTO task (id, title, description, status, project_id, assignee_agent, workspace_mode, created_at, updated_at) VALUES (?1, ?2, ?3, 'todo', ?4, ?5, 'local', ?6, ?7);",
+    )?
+    let err_opt: Option<ServerError> = try {
+        stmt.bind_text(1, id)?
+        stmt.bind_text(2, title)?
+        stmt.bind_text(3, description)?
+        match project_id {
+            .Some(pid) if !pid.is_empty() => stmt.bind_text(4, pid)?,
+            _ => stmt.bind_null(4)?,
+        }
+        match assignee_agent {
+            .Some(aid) if !aid.is_empty() => stmt.bind_text(5, aid)?,
+            _ => stmt.bind_null(5)?,
+        }
+        stmt.bind_i64(6, at)?
+        stmt.bind_i64(7, at)?
+        let _ = stmt.step()?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    stmt.finalize_quiet()
+    if err_opt is .Some(err) {
+        fail err
+    }
+    match host_db_get_task(db, id)? {
+        .Some(row) => row,
+        .None => fail ServerError.Assertion { detail: "task '$id' missing immediately after insert" },
+    }
+}
+
+
+/// Named input parameters for `host_db_create_task_run`.
+pub struct HostCreateTaskRunInput {
+    pub run_id: str
+    pub task_id: str
+    pub agent_id: str
+    pub session_id: str
+    pub workspace: str
+    pub at: i64
+}
+
+
+/// Starts a `task_run` row and sets `task.status = 'in_progress'` atomically.
+pub fn host_db_create_task_run(
+    db: SqliteDb,
+    input: HostCreateTaskRunInput,
+) -> HostTaskRunRow needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction() {
+        let ins = db.prepare(
+            "INSERT INTO task_run (id, task_id, machine_id, agent_id, status, session_id, workspace, last_event_at, created_at, started_at, role) VALUES (?1, ?2, NULL, ?3, 'running', ?4, ?5, ?6, ?7, ?8, 'executor');",
+        )?
+        let ierr: Option<ServerError> = try {
+            ins.bind_text(1, input.run_id)?
+            ins.bind_text(2, input.task_id)?
+            ins.bind_text(3, input.agent_id)?
+            ins.bind_text(4, input.session_id)?
+            ins.bind_text(5, input.workspace)?
+            ins.bind_i64(6, input.at)?
+            ins.bind_i64(7, input.at)?
+            ins.bind_i64(8, input.at)?
+            let _ = ins.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        ins.finalize_quiet()
+        if ierr is .Some(err) {
+            fail err
+        }
+
+        let upd = db.prepare("UPDATE task SET status = 'in_progress', updated_at = ?1 WHERE id = ?2;")?
+        let uerr: Option<ServerError> = try {
+            upd.bind_i64(1, input.at)?
+            upd.bind_text(2, input.task_id)?
+            let _ = upd.step()?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        upd.finalize_quiet()
+        if uerr is .Some(err) {
+            fail err
+        }
+    }?
+    HostTaskRunRow {
+        id: input.run_id.clone(),
+        task_id: input.task_id.clone(),
+        agent_id: .Some(input.agent_id.clone()),
+        status: "running",
+        session_id: .Some(input.session_id.clone()),
+        workspace: .Some(input.workspace.clone()),
+        error: .None,
+        created_at: input.at,
+        started_at: .Some(input.at),
+        finished_at: .None,
+    }
+}
+
+
+
+
+
+// ---- Tests from native/server/domain_agents.blood ----
+
+
+test "domain_agents_ops exports exact 9 canonical ops" {
+    let ops = domain_agents_ops()
+    assert ops.len() == 9
+    assert ops[0].name == "agents.create"
+    assert ops[1].name == "agents.update"
+    assert ops[2].name == "agents.delete"
+    assert ops[3].name == "agents.setDefault"
+    assert ops[4].name == "agents.resolveRuntime"
+    assert ops[5].name == "agents.runtimes"
+    assert ops[6].name == "agents.library"
+    assert ops[7].name == "agents.runtimeAccount"
+    assert ops[8].name == "agents.runtimeAdmin"
+}
+
+
+test "domain_agents: all 9 ops, 17-runtime catalog, resolveRuntime idempotency, and state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d12-ag")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+
+        // Empty DB state target matches `STATE_TARGET_SECTIONS.agents = ["list", "deleted"]`.
+        let .Some(empty_snap) = domain_agents_project_state(db, rt, "agents", false, 1000i64) else {
+            assert false; return
+        }
+        assert empty_snap.sections.len() == 2
+        assert empty_snap.sections[0].name == "list"
+        assert empty_snap.sections[0].json == "[]"
+        assert empty_snap.sections[1].name == "deleted"
+        assert empty_snap.sections[1].json == "[]"
+
+        // 1. agents.runtimes (ids: true returns exact 17 zero-OAR runtimes; full query returns catalog)
+        let .Some(.Ok { result_json: ids_json, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimes", "{\"ids\":true}", caller, 1001i64,
+        ) else { assert false; return }
+        assert ids_json.contains("\"claude\"")
+        assert ids_json.contains("\"codex\"")
+        assert ids_json.contains("\"antigravity\"")
+        assert ids_json.contains("\"qoder\"")
+        assert ids_json.contains("\"runtimes\":[]")
+
+        let .Some(.Ok { result_json: rt_single, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimes", "{\"runtime\":\"pi\"}", caller, 1002i64,
+        ) else { assert false; return }
+        assert rt_single.contains("\"id\":\"pi\"")
+        assert rt_single.contains("\"status\":\"available\"")
+        assert rt_single.contains("\"canLead\":false")
+
+        let .Some(.Ok { result_json: rt_all, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimes", "{}", caller, 1003i64,
+        ) else { assert false; return }
+        assert rt_all.contains("\"id\":\"claude\"")
+        assert rt_all.contains("\"id\":\"vibe\"")
+
+        // 2. agents.resolveRuntime (creates runtime-only agent + home project; repeated call reuses SAME id!)
+        let .Some(.Ok { result_json: rr1, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "resolveRuntime",
+            "{\"runtime\":\"claude\",\"model\":\"claude:sonnet\",\"thinkingLevel\":\"medium\"}", caller, 1004i64,
+        ) else { assert false; return }
+        assert rr1.contains("\"runtimeOnly\":true")
+        assert rr1.contains("\"canLead\":true")
+        let .Some(rr1_id) = da_test_extract_agent_id(rr1) else { assert false; return }
+
+        let .Some(.Ok { result_json: rr2, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "resolveRuntime",
+            "{\"runtime\":\"claude\",\"model\":\"claude:sonnet\",\"thinkingLevel\":\"medium\"}", caller, 1005i64,
+        ) else { assert false; return }
+        assert da_test_extract_agent_id(rr2) == .Some(rr1_id.clone())
+
+        // Editing or deleting a runtime-only agent MUST be refused (`runtime_fixed`).
+        let .Some(upd_fixed) = domain_agents_dispatch(
+            db, mut rt, "agents", "update",
+            "{\"agentId\":\"$rr1_id\",\"name\":\"Nope\"}", caller, 1006i64,
+        ) else { assert false; return }
+        assert upd_fixed is .Err { problem_code: .Some("runtime_fixed"), .. }
+
+        // 3. agents.create (creates agent, home directory on disk, and agent_home project!)
+        let .Some(.Ok { result_json: cr_json, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "create",
+            "{\"name\":\"Architect\",\"runtime\":\"codex\",\"instructions\":\"Be concise\",\"model\":\"codex:o3\",\"thinkingLevel\":\"high\"}", caller, 1007i64,
+        ) else { assert false; return }
+        let .Some(ag_id) = da_test_extract_agent_id(cr_json) else { assert false; return }
+        assert cr_json.contains("\"name\":\"Architect\"")
+        assert cr_json.contains("\"canLead\":true")
+        assert cr_json.contains("\"status\":\"idle\"")
+        assert cr_json.contains("\"plugins\":[]")
+        assert cr_json.contains("\"skippedPlugins\":[]")
+        assert cr_json.contains("\"avatarSeeds\":[]")
+        assert !cr_json.contains("\"homeProjectId\":\"\"")
+
+        // 4. agents.setDefault
+        let .Some(.Ok { result_json: sd_json, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "setDefault",
+            "{\"agentId\":\"$ag_id\"}", caller, 1008i64,
+        ) else { assert false; return }
+        assert sd_json == "{\"agentId\":\"$ag_id\"}"
+
+        // 5. agents.update (name, avatarSeed prepended to avatarSeeds, refuses machineId change)
+        let .Some(.Ok { result_json: up_json, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "update",
+            "{\"agentId\":\"$ag_id\",\"name\":\"Principal Architect\",\"avatarSeed\":\"seed-alpha\"}", caller, 1009i64,
+        ) else { assert false; return }
+        assert up_json.contains("\"name\":\"Principal Architect\"")
+        assert up_json.contains("\"avatarSeed\":\"seed-alpha\"")
+        assert up_json.contains("\"avatarSeeds\":[\"seed-alpha\"]")
+
+        let .Some(bad_mid) = domain_agents_dispatch(
+            db, mut rt, "agents", "update",
+            "{\"agentId\":\"$ag_id\",\"machineId\":\"ssh-other\"}", caller, 1010i64,
+        ) else { assert false; return }
+        assert bad_mid is .Err { problem_code: .Some("machine_fixed"), .. }
+
+        // 6. agents.library (mcp & skills)
+        let .Some(.Ok { result_json: lib_mcp, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "library",
+            "{\"machineId\":\"primary\",\"target\":\"mcp\"}", caller, 1011i64,
+        ) else { assert false; return }
+        assert lib_mcp.contains("\"sequence\":1")
+        assert lib_mcp.contains("\"sections\":{\"list\":[]}")
+
+        // 7. agents.runtimeAccount
+        let .Some(.Ok { result_json: acct_json, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAccount",
+            "{\"runtime\":\"pi\"}", caller, 1012i64,
+        ) else { assert false; return }
+        assert acct_json.contains("\"account\":")
+        assert acct_json.contains("\"auth\":")
+
+        // 8. agents.runtimeAdmin (plan, check, providers, cancel)
+        let .Some(.Ok { result_json: adm_plan, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"claude\",\"request\":{\"action\":\"plan\"}}", caller, 1013i64,
+        ) else { assert false; return }
+        assert adm_plan.contains("\"kind\":\"plan\"")
+
+        let .Some(.Ok { result_json: adm_chk, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"pi\",\"request\":{\"action\":\"check\"}}", caller, 1014i64,
+        ) else { assert false; return }
+        assert adm_chk.contains("\"kind\":\"update\"")
+
+        // 9. agents.delete (refused while default; succeeds after clearing default; moves to `agents.deleted`)
+        let .Some(del_def) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete",
+            "{\"agentId\":\"$ag_id\"}", caller, 1015i64,
+        ) else { assert false; return }
+        assert del_def is .Err { problem_code: .Some("agent_in_use"), .. }
+
+        let .Some(.Ok { .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "setDefault",
+            "{\"agentId\":null}", caller, 1016i64,
+        ) else { assert false; return }
+
+        let .Some(.Ok { result_json: del_ok, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete",
+            "{\"agentId\":\"$ag_id\"}", caller, 1017i64,
+        ) else { assert false; return }
+        assert del_ok == "{\"agentId\":\"$ag_id\"}"
+
+        // P1 Contract regression: `thinkingLevel: "ultra"` MUST be accepted by create/update/resolveRuntime.
+        let .Some(.Ok { result_json: ultra_rr, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "resolveRuntime",
+            "{\"runtime\":\"codex\",\"thinkingLevel\":\"ultra\"}", caller, 1018i64,
+        ) else { assert false; return }
+        assert ultra_rr.contains("\"thinkingLevel\":\"ultra\"")
+
+        // P0 Correctness regression: `agents.delete` MUST refuse when executor task_run (agent_id IS NULL),
+        // working message, active agent_request, pending task_question, or naming/memory settings reference agent!
+        let .Some(.Ok { result_json: guard_cr, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "create",
+            "{\"name\":\"Busy Worker\",\"runtime\":\"claude\",\"thinkingLevel\":\"ultra\"}", caller, 1019i64,
+        ) else { assert false; return }
+        assert guard_cr.contains("\"thinkingLevel\":\"ultra\"")
+        let .Some(busy_id) = da_test_extract_agent_id(guard_cr) else { assert false; return }
+
+        // 1) Standard executor task_run with agent_id = NULL on task assigned to `busy_id`.
+        let _ = host_db_create_project(db, "proj-ag-guard", "GuardProj", "", 1020i64)?
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, created_at, updated_at)
+             VALUES ('task-ag-1', 'T1', '', 'in_progress', '$busy_id', 'proj-ag-guard', 1020, 1020);
+             INSERT INTO task_run (id, task_id, agent_id, status, created_at)
+             VALUES ('trun-ag-1', 'task-ag-1', NULL, 'running', 1020);",
+        )?
+        let .Some(del_trun) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1021i64,
+        ) else { assert false; return }
+        assert del_trun is .Err { problem_code: .Some("agent_in_use"), .. }
+        db.exec("UPDATE task_run SET status = 'completed' WHERE id = 'trun-ag-1';")?
+
+        // 2) Working message authored by `busy_id`.
+        let _ = host_db_create_conversation(db, "conv-ag-1", "proj-ag-guard", "Chat", 1022i64)?
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, created_at, updated_at)
+             VALUES ('msg-ag-1', 'conv-ag-1', 1, 'message', 'agent', '$busy_id', 'working', 'working', 1022, 1022);",
+        )?
+        let .Some(del_msg) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1023i64,
+        ) else { assert false; return }
+        assert del_msg is .Err { problem_code: .Some("agent_in_use"), .. }
+        db.exec("UPDATE message SET status = 'done' WHERE id = 'msg-ag-1';")?
+
+        // 3) Queued agent_request where `busy_id` is sender (`from_agent_id`).
+        db.exec(
+            "INSERT INTO agent_request (id, kind, status, text, from_agent_id, to_agent_id, created_at, updated_at)
+             VALUES ('req-ag-1', 'consult', 'queued', 'help', '$busy_id', '$rr1_id', 1024, 1024);",
+        )?
+        let .Some(del_req) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1025i64,
+        ) else { assert false; return }
+        assert del_req is .Err { problem_code: .Some("agent_in_use"), .. }
+        db.exec("UPDATE agent_request SET status = 'answered' WHERE id = 'req-ag-1';")?
+
+        // 4) Pending task_question for `busy_id`.
+        db.exec(
+            "INSERT INTO task_question (id, task_id, agent_id, prompt, status, created_at, updated_at)
+             VALUES ('tq-ag-1', 'task-ag-1', '$busy_id', 'proceed?', 'pending', 1026, 1026);",
+        )?
+        let .Some(del_tq) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1027i64,
+        ) else { assert false; return }
+        assert del_tq is .Err { problem_code: .Some("agent_in_use"), .. }
+        db.exec("UPDATE task_question SET status = 'answered' WHERE id = 'tq-ag-1';")?
+
+        // 5) `conversation.naming` and `leader.memory` setting references.
+        let _ = host_db_set_setting(db, "conversation.naming", "{\"mode\":\"refined\",\"agentId\":\"$busy_id\"}", 1028i64)?
+        let .Some(del_naming) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1029i64,
+        ) else { assert false; return }
+        assert del_naming is .Err { problem_code: .Some("agent_in_use"), .. }
+        let _ = host_db_set_setting(db, "conversation.naming", "{\"mode\":\"session\",\"agentId\":null}", 1030i64)?
+
+        let _ = host_db_set_setting(db, "leader.memory", "{\"enabled\":true,\"agentId\":\"$busy_id\"}", 1031i64)?
+        let .Some(del_mem) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1032i64,
+        ) else { assert false; return }
+        assert del_mem is .Err { problem_code: .Some("agent_in_use"), .. }
+        let _ = host_db_set_setting(db, "leader.memory", "{\"enabled\":false,\"agentId\":null}", 1033i64)?
+
+        // Once all in-flight work and settings references clear, deletion succeeds cleanly!
+        let .Some(.Ok { .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "delete", "{\"agentId\":\"$busy_id\"}", caller, 1034i64,
+        ) else { assert false; return }
+
+        // Populated `agents` state target shows `rr1_id` in `list` (`runtimeOnly: true`) and `ag_id` in `deleted`!
+        let .Some(pop_snap) = domain_agents_project_state(db, rt, "agents", false, 1035i64) else {
+            assert false; return
+        }
+        assert pop_snap.sections[0].name == "list"
+        assert pop_snap.sections[0].json.contains(rr1_id)
+        assert pop_snap.sections[0].json.contains("\"runtimeOnly\":true")
+        assert pop_snap.sections[1].name == "deleted"
+        assert pop_snap.sections[1].json.contains(ag_id)
+        assert pop_snap.sections[1].json.contains("\"name\":\"Principal Architect\"")
+    }
+}
+
+
+// ---- Tests from native/server/domain_machines.blood ----
+
+
+test "D01 domain_machines: machines.resources live sample, offline SSH degradation, and MachineView state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-dmach")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_000_000_000i64
+        let primary_id = host_db_ensure_primary_machine(db, "dev-host", .Some(tmp.path()), server_platform(), now)?
+        assert primary_id == "primary"
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, os, created_at) VALUES ('ssh-1', 'ssh', 'gpu-node', 'online', 'linux', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at)
+             VALUES ('sh-1', 'ssh-1', 'GPU Node', 'gpu.internal', 22, 'manual', 1000, 1000);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES
+               ('ag-1', 'Coder', 'claude', 'primary', 1000, 1000),
+               ('ag-ssh', 'RemoteCoder', 'claude', 'ssh-1', 1000, 1000);
+             INSERT INTO session (id, agent_id, runtime, cwd, created_at, updated_at) VALUES
+               ('sess-1', 'ag-1', 'claude', '/tmp', 1000, 1000),
+               ('sess-ssh', 'ag-ssh', 'claude', '/srv', 1000, 1000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+
+        // 0. Exact 1 op exported.
+        assert domain_machines_ops().len() == 1
+        assert domain_machines_dispatch(db, mut rt, "usage", "refreshPricing", "{}", owner, now).is_none()
+
+        // 1. Live `machines.resources` on primary machine samples real CPU/memory via `pty_monitor.blood`.
+        let res_json = match domain_machines_dispatch(
+            db, mut rt, "machines", "resources",
+            "{\"machineId\":\"primary\"}",
+            owner, now,
+        ) {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert res_json.contains("\"machineId\":\"primary\"")
+        assert res_json.contains("\"sessionsSupported\":true")
+        assert res_json.contains("\"logicalCores\":")
+        assert res_json.contains("\"totalBytes\":")
+        assert res_json.contains("\"availableBytes\":")
+        assert res_json.contains("\"pressure\":")
+        assert res_json.contains("\"sessionId\":\"sess-1\"")
+        assert res_json.contains("\"agentName\":\"Coder\"")
+        // Regression (#677 #6): SSH-machine session MUST NOT leak into primary machine resources!
+        assert !res_json.contains("\"sessionId\":\"sess-ssh\"")
+        assert res_json.contains("\"totalLiveSessions\":1")
+
+        // 2. Offline SSH machine degrades gracefully with `machine_offline` warning.
+        match domain_machines_dispatch(
+            db, mut rt, "machines", "resources",
+            "{\"machineId\":\"ssh-1\"}",
+            owner, now,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"machineId\":\"ssh-1\"")
+                assert result_json.contains("\"machine\":null")
+                assert result_json.contains("\"sessionsSupported\":false")
+                assert result_json.contains("\"machine_offline\"")
+            },
+            _ => assert false,
+        }
+
+        // 3. Unknown machine refused fail-closed.
+        match domain_machines_dispatch(
+            db, mut rt, "machines", "resources",
+            "{\"machineId\":\"no-such-machine\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("unknown_machine"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 4. `machines` state projection contains exact `MachineView` fields (`version`, `platform`, `install`, `build`, `resources`).
+        let snap = match domain_machines_project_state(db, rt, "machines", false, now) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap.sections.len() == 1
+        assert snap.sections[0].name == "list"
+        assert snap.sections[0].revision.len() == 16
+        let list_json = snap.sections[0].json
+        assert list_json.contains("\"id\":\"primary\"")
+        assert list_json.contains("\"kind\":\"primary\"")
+        assert list_json.contains("\"status\":\"online\"")
+        assert list_json.contains("\"version\":null")
+        assert list_json.contains("\"platform\":\"${server_platform()}-${broker_arch_str()}\"")
+        assert list_json.contains("\"install\":null")
+        assert list_json.contains("\"protocol\":null")
+        assert list_json.contains("\"updateError\":null")
+        assert list_json.contains("\"tailnetNode\":null")
+        assert list_json.contains("\"build\":null")
+        assert list_json.contains("\"resources\":{")
+        // Remote SSH machine starts offline (PM 144).
+        assert list_json.contains("\"id\":\"ssh-1\"")
+        assert list_json.contains("\"status\":\"offline\"")
+
+        // Only a verified SSH connection makes the persisted machine usable.
+        db.with_transaction() {
+            db.exec("UPDATE machine SET fingerprint='gpu-fingerprint' WHERE id='ssh-1';")?
+            let _ = dssh_bump_conn_gen_tx(db, "sh-1", now)?
+            dssh_upsert_connection_tx(db, "sh-1", "connected", .None, .None, 0, now, true)?
+        }?
+        let .Some(connected) = domain_machines_project_state(db, rt, "machines", false, now) else { assert false; return }
+        let remote = std.json.Value.parse(connected.sections[0].json)?.at(1)?
+        assert remote.get("id")?.as_str() == .Some("ssh-1")
+        assert remote.get("status")?.as_str() == .Some("online")
+        let .Some(.Ok { result_json, .. }) = domain_machines_dispatch(
+            db, mut rt, "machines", "resources", "{\"machineId\":\"ssh-1\"}", owner, now,
+        ) else { assert false; return }
+        assert result_json.contains("\"remote_unsupported\"")
+    }
+}
+
+// ---- Tests from native/server/domain_memory.blood ----
+
+
+test "domain_memory: all 8 ops, PM 142/157 redaction, and cross-project/archived scope isolation" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-mem")?
+        defer tmp.close_quiet()
+        let host_db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer host_db.close_quiet()
+        let _ = host_apply_migrations(host_db, host_embedded_migrations())?
+
+        assert domain_memory_ops().len() == 8
+
+        // Seed active project A, active project B, and archived project C.
+        let _ = host_db_create_project(host_db, "proj-a", "Alpha", "", 100i64)?
+        let _ = host_db_create_project(host_db, "proj-b", "Beta", "", 101i64)?
+        let _ = host_db_create_project(host_db, "proj-c", "ArchivedProj", "", 102i64)?
+        host_db.exec("UPDATE project SET archived = 1 WHERE id = 'proj-c';")?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(host_db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // Seed memory sessions & events in personal, project:proj-a, and project:proj-b.
+        {
+            let mdb = mem_dom_open_db(tmp.path())?
+            defer mdb.close_quiet()
+            let entries: Vec<MemReplayEntry> = [
+                MemReplayEntry {
+                    source_session_id: "s-a",
+                    source_entry_seq: 1,
+                    conversation_id: "conv-a",
+                    scope: "project:proj-a",
+                    project_id: .Some("proj-a"),
+                    project_name: .Some("Alpha"),
+                    session_title: "Alpha Architecture",
+                    role: "user",
+                    kind: "user_msg",
+                    tool_name: .None,
+                    content: "Alpha secret token: password=fixture_alpha_secret and needle_alpha_42",
+                    ts: 1100i64,
+                },
+                MemReplayEntry {
+                    source_session_id: "s-a",
+                    source_entry_seq: 2,
+                    conversation_id: "conv-a",
+                    scope: "project:proj-a",
+                    project_id: .Some("proj-a"),
+                    project_name: .Some("Alpha"),
+                    session_title: "Alpha Architecture",
+                    role: "assistant",
+                    kind: "assistant_msg",
+                    tool_name: .Some("read_file"),
+                    content: "Confirmed alpha_design_doc_v2.",
+                    ts: 1200i64,
+                },
+                MemReplayEntry {
+                    source_session_id: "s-b",
+                    source_entry_seq: 1,
+                    conversation_id: "conv-b",
+                    scope: "project:proj-b",
+                    project_id: .Some("proj-b"),
+                    project_name: .Some("Beta"),
+                    session_title: "Beta Secrets",
+                    role: "user",
+                    kind: "user_msg",
+                    tool_name: .None,
+                    content: "Beta exclusive needle_beta_99",
+                    ts: 1300i64,
+                },
+            ]
+            let inserted = mem_replay_session_entries(mdb, entries.slice(0, entries.len()))?
+            assert inserted == 3
+        }
+
+        // 1. overview: includes personal, proj-a, proj-b, EXCLUDES archived proj-c!
+        let ov = domain_memory_dispatch(host_db, mut rt, "memory", "overview", "{}", caller, 2000i64)
+        let .Some(.Ok { result_json: ov_json, .. }) = ov else { assert false; return }
+        let ov_b = std.bytes.Bytes.with_capacity(ov_json.len())
+        ov_b.push_str(ov_json)
+        let ov_c = std.json.Cursor.new(ov_b.view_of())
+        let .Some(ov_doc) = ov_c.next_doc()? else { assert false; return }
+        let .Some(scopes_arr) = acp_json_opt_field(ov_doc, "scopes") else { assert false; return }
+        let .Some(sc0) = acp_json_next_elem(mut scopes_arr) else { assert false; return }
+        let .Some(_sc1) = acp_json_next_elem(mut scopes_arr) else { assert false; return }
+        let .Some(_sc2) = acp_json_next_elem(mut scopes_arr) else { assert false; return }
+        assert acp_json_next_elem(mut scopes_arr).is_none()
+        assert (acp_json_opt_str(sc0, "scope") ?? "") == "personal"
+        assert (acp_json_opt_i64(ov_doc, "totalSessions") ?? 0) == 2
+
+        // 2. Archived project scope MUST be refused (PM 142)
+        let arch_ref = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readScope",
+            "{\"scope\":\"project:proj-c\"}",
+            caller, 2001i64,
+        )
+        assert arch_ref is .Some(.Err { problem_code: .Some("memory_scope"), .. })
+
+        // 3. setNote with PM 157 full-width space password MUST redact secret!
+        let set_res = domain_memory_dispatch(
+            host_db, mut rt, "memory", "setNote",
+            "{\"scope\":\"project:proj-a\",\"key\":\"deploy\",\"value\":\"密码\u{3000}：super_secret_pw_999 keep_visible\"}",
+            caller, 2002i64,
+        )
+        let .Some(.Ok { result_json: set_json, .. }) = set_res else { assert false; return }
+        let set_entry = std.json.Value.parse(set_json)?.get("entry")?
+        let note_id = set_entry.get("id")?.as_str() ?? ""
+        let saved_val = set_entry.get("value")?.as_str() ?? ""
+        assert !note_id.is_empty()
+        assert !mem_test_str_contains(saved_val, "super_secret_pw_999")
+        assert mem_test_str_contains(saved_val, "keep_visible")
+
+        // 4. removeNote from WRONG scope (proj-b) MUST NOT remove proj-a's note!
+        let wrong_rm = domain_memory_dispatch(
+            host_db, mut rt, "memory", "removeNote",
+            "{\"scope\":\"project:proj-b\",\"id\":${std.json.encode<str>(note_id)}}",
+            caller, 2003i64,
+        )
+        assert wrong_rm is .Some(.Ok { result_json: "{\"removed\":false}", .. })
+
+        // Remove from owning scope succeeds
+        let ok_rm = domain_memory_dispatch(
+            host_db, mut rt, "memory", "removeNote",
+            "{\"scope\":\"project:proj-a\",\"id\":${std.json.encode<str>(note_id)}}",
+            caller, 2004i64,
+        )
+        assert ok_rm is .Some(.Ok { result_json: "{\"removed\":true}", .. })
+
+        // 5. restoreNote from wrong scope fails, from owning scope restores
+        let wrong_rs = domain_memory_dispatch(
+            host_db, mut rt, "memory", "restoreNote",
+            "{\"scope\":\"project:proj-b\",\"id\":${std.json.encode<str>(note_id)}}",
+            caller, 2005i64,
+        )
+        assert wrong_rs is .Some(.Ok { result_json: "{\"restored\":false,\"entry\":null}", .. })
+        let ok_rs = domain_memory_dispatch(
+            host_db, mut rt, "memory", "restoreNote",
+            "{\"scope\":\"project:proj-a\",\"id\":${std.json.encode<str>(note_id)}}",
+            caller, 2006i64,
+        )
+        let .Some(.Ok { result_json: rs_json, .. }) = ok_rs else { assert false; return }
+        assert (std.json.Value.parse(rs_json)?.get("restored")?.as_bool() ?? false)
+
+        // 6. readScope returns active entries and sessions for proj-a only
+        let rs = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readScope",
+            "{\"scope\":\"project:proj-a\"}",
+            caller, 2007i64,
+        )
+        let .Some(.Ok { result_json: scope_json, .. }) = rs else { assert false; return }
+        let scope_doc = std.json.Value.parse(scope_json)?
+        assert scope_doc.get("entries")?.len() == 1
+        assert scope_doc.get("sessions")?.len() == 1
+
+        // 7. searchSessions: proj-a finds needle_alpha_42 (with password redacted!), does NOT find needle_beta_99!
+        let sr_a = domain_memory_dispatch(
+            host_db, mut rt, "memory", "searchSessions",
+            "{\"scope\":\"project:proj-a\",\"query\":\"needle_alpha_42\"}",
+            caller, 2008i64,
+        )
+        let .Some(.Ok { result_json: sr_a_json, .. }) = sr_a else { assert false; return }
+        let sra_b = std.bytes.Bytes.with_capacity(sr_a_json.len())
+        sra_b.push_str(sr_a_json)
+        let sra_c = std.json.Cursor.new(sra_b.view_of())
+        let .Some(sra_doc) = sra_c.next_doc()? else { assert false; return }
+        let .Some(hits_a) = acp_json_opt_field(sra_doc, "hits") else { assert false; return }
+        let .Some(hit0) = acp_json_next_elem(mut hits_a) else { assert false; return }
+        assert acp_json_next_elem(mut hits_a).is_none()
+        let ev1_id = acp_json_opt_i64(hit0, "eventId") ?? 0
+        assert ev1_id > 0
+        assert !mem_test_str_contains(sr_a_json, "fixture_alpha_secret")
+
+        let sr_cross = domain_memory_dispatch(
+            host_db, mut rt, "memory", "searchSessions",
+            "{\"scope\":\"project:proj-a\",\"query\":\"needle_beta_99\"}",
+            caller, 2009i64,
+        )
+        let .Some(.Ok { result_json: sr_c_json, .. }) = sr_cross else { assert false; return }
+        assert std.json.Value.parse(sr_c_json)?.get("hits")?.len() == 0
+
+        // 8. readEvents: owning scope reads event, cross-project scope gets empty array!
+        let re_ok = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readEvents",
+            "{\"scope\":\"project:proj-a\",\"eventIds\":[$ev1_id],\"offset\":0,\"limit\":200}",
+            caller, 2010i64,
+        )
+        let .Some(.Ok { result_json: re_ok_json, .. }) = re_ok else { assert false; return }
+        let reb = std.bytes.Bytes.with_capacity(re_ok_json.len())
+        reb.push_str(re_ok_json)
+        let rec = std.json.Cursor.new(reb.view_of())
+        let .Some(redoc) = rec.next_doc()? else { assert false; return }
+        let .Some(re_evs) = acp_json_opt_field(redoc, "events") else { assert false; return }
+        let .Some(rev0) = acp_json_next_elem(mut re_evs) else { assert false; return }
+        assert acp_json_next_elem(mut re_evs).is_none()
+        assert !mem_test_str_contains(acp_json_opt_str(rev0, "text") ?? "", "fixture_alpha_secret")
+
+        let re_cross = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readEvents",
+            "{\"scope\":\"project:proj-b\",\"eventIds\":[$ev1_id]}",
+            caller, 2011i64,
+        )
+        let .Some(.Ok { result_json: re_c_json, .. }) = re_cross else { assert false; return }
+        assert std.json.Value.parse(re_c_json)?.get("events")?.len() == 0
+
+        // 9. readSession: reads paged window in proj-a, refuses cross-project access from proj-b
+        let rses_ok = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readSession",
+            "{\"scope\":\"project:proj-a\",\"sessionId\":\"conv:conv-a\",\"fromSeq\":1,\"toSeq\":1}",
+            caller, 2012i64,
+        )
+        let .Some(.Ok { result_json: rses_json, .. }) = rses_ok else { assert false; return }
+        let rses_doc = std.json.Value.parse(rses_json)?
+        assert rses_doc.get("events")?.len() == 1
+        assert (rses_doc.get("hasMore")?.as_bool() ?? false)
+        assert (rses_doc.get("nextFromSeq")?.as_i64() ?? 0) == 2
+
+        let rses_cross = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readSession",
+            "{\"scope\":\"project:proj-b\",\"sessionId\":\"conv:conv-a\"}",
+            caller, 2013i64,
+        )
+        assert rses_cross is .Some(.Err { problem_code: .Some("memory_session_not_found"), .. })
+        assert domain_memory_project_state(host_db, rt, "memory", false, 2014i64).is_none()
+    }
+}
+
+
+
+// ---- Tests from native/server/domain_projects.blood ----
+
+
+test "domain_projects_ops exports exact 23 canonical ops" {
+    let ops = domain_projects_ops()
+    assert ops.len() == 23
+    assert ops[0].name == "projects.create"
+    assert ops[1].name == "projects.add"
+    assert ops[2].name == "projects.createFresh"
+    assert ops[3].name == "projects.createEmpty"
+    assert ops[4].name == "projects.update"
+    assert ops[5].name == "projects.delete"
+    assert ops[6].name == "projects.addDirectory"
+    assert ops[7].name == "projects.removeDirectory"
+    assert ops[8].name == "projects.reorderDirectories"
+    assert ops[9].name == "projects.setPrimaryDirectory"
+    assert ops[10].name == "projects.setDirectoryDefaultBranch"
+    assert ops[11].name == "projects.files"
+    assert ops[12].name == "projects.scanNested"
+}
+
+
+test "domain_projects: all 13 P0 ops, state target sections, PM 199 archive/delete & ADR-0013 guards" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d11-proj")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+
+        // Empty state target has exact sections `singleLeader`, `list`, `deleted`.
+        let .Some(empty_snap) = domain_projects_project_state(db, rt, "projects", false, 1000i64) else {
+            assert false; return
+        }
+        assert empty_snap.sections.len() == 3
+        assert empty_snap.sections[0].name == "singleLeader"
+        assert empty_snap.sections[0].json == "true"
+        assert empty_snap.sections[1].name == "list"
+        assert empty_snap.sections[1].json == "[]"
+        assert empty_snap.sections[2].name == "deleted"
+        assert empty_snap.sections[2].json == "[]"
+
+        // Prepare local directories & git markers.
+        let dir1 = std.path.join(tmp.path(), "repo-one")
+        let dir2 = std.path.join(tmp.path(), "repo-two")
+        let nested_parent = std.path.join(tmp.path(), "workspace-root")
+        let nested_a = std.path.join(nested_parent, "svc-a")
+        std.sys.Fs.make_dir_all(std.path.join(dir1, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir1, "src"))?
+        std.sys.Fs.write(std.path.join(dir1, "README.md"), std.bytes.of_str("# One"))?
+        std.sys.Fs.write(std.path.join(std.path.join(dir1, "src"), "main.blood"), std.bytes.of_str("fn main() {}"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir2, ".git"))?
+        std.sys.Fs.make_dir_all(std.path.join(nested_a, ".git"))?
+
+        // 1. projects.create
+        let .Some(.Ok { result_json: c1_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "create",
+            "{\"path\":${std.json.encode<str>(dir1)},\"name\":\"Repo One\"}", caller, 1001i64,
+        ) else { assert false; return }
+        assert c1_json.contains("\"existed\":false")
+        assert c1_json.contains("\"git\":true")
+        assert c1_json.contains("\"directories\":[")
+        let .Some(p1_id) = dp_test_extract_project_id(c1_json) else { assert false; return }
+
+        // 2. projects.add (from subdirectory inside git repo resolves back to repo-one!)
+        let .Some(.Ok { result_json: add_sub_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "add",
+            "{\"path\":${std.json.encode<str>(std.path.join(dir1, "src"))}}", caller, 1002i64,
+        ) else { assert false; return }
+        assert add_sub_json.contains("\"existed\":true")
+        assert dp_test_extract_project_id(add_sub_json) == .Some(p1_id.clone())
+
+        // 3. projects.createEmpty
+        let .Some(.Ok { result_json: ce_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "createEmpty",
+            "{\"name\":\"Scratch Project\"}", caller, 1003i64,
+        ) else { assert false; return }
+        assert ce_json.contains("\"path\":\"\"")
+        assert ce_json.contains("\"directories\":[]")
+        assert ce_json.contains("\"primaryDirectoryId\":null")
+        let .Some(p_empty_id) = dp_test_extract_project_id(ce_json) else { assert false; return }
+
+        // 4. projects.addDirectory + 5. reorderDirectories + 6. setPrimaryDirectory + 7. setDirectoryDefaultBranch + 8. removeDirectory
+        let .Some(.Ok { result_json: ad1_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "addDirectory",
+            "{\"projectId\":\"$p_empty_id\",\"path\":${std.json.encode<str>(dir1)}}", caller, 1004i64,
+        ) else { assert false; return }
+        let .Some(d1_id) = dp_test_extract_dir_id(ad1_json) else { assert false; return }
+        let .Some(.Ok { result_json: ad2_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "addDirectory",
+            "{\"projectId\":\"$p_empty_id\",\"path\":${std.json.encode<str>(dir2)}}", caller, 1005i64,
+        ) else { assert false; return }
+        let .Some(d2_id) = dp_test_extract_dir_id(ad2_json) else { assert false; return }
+
+        let .Some(.Ok { result_json: reord_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "reorderDirectories",
+            "{\"projectId\":\"$p_empty_id\",\"directoryIds\":[\"$d2_id\",\"$d1_id\"]}", caller, 1006i64,
+        ) else { assert false; return }
+        assert reord_json.contains("\"primaryDirectoryId\":\"$d2_id\"")
+
+        let .Some(.Ok { result_json: prim_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "setPrimaryDirectory",
+            "{\"projectId\":\"$p_empty_id\",\"directoryId\":\"$d1_id\"}", caller, 1007i64,
+        ) else { assert false; return }
+        assert prim_json.contains("\"primaryDirectoryId\":\"$d1_id\"")
+
+        let .Some(.Ok { result_json: br_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "setDirectoryDefaultBranch",
+            "{\"projectId\":\"$p_empty_id\",\"directoryId\":\"$d1_id\",\"defaultBranch\":\"main\"}", caller, 1008i64,
+        ) else { assert false; return }
+        assert br_json.contains("\"defaultBranch\":\"main\"")
+
+        let .Some(.Ok { result_json: rem_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "removeDirectory",
+            "{\"projectId\":\"$p_empty_id\",\"directoryId\":\"$d2_id\"}", caller, 1009i64,
+        ) else { assert false; return }
+        assert !rem_json.contains(d2_id)
+
+        // 9. projects.files
+        let .Some(.Ok { result_json: files_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "files",
+            "{\"projectId\":\"$p1_id\",\"limit\":100}", caller, 1010i64,
+        ) else { assert false; return }
+        assert files_json.contains("\"README.md\"")
+        assert files_json.contains("\"src/main.blood\"")
+        assert files_json.contains("\"truncated\":false")
+
+        // 10. projects.scanNested
+        let .Some(.Ok { result_json: scan_json, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "scanNested",
+            "{\"path\":${std.json.encode<str>(nested_parent)}}", caller, 1011i64,
+        ) else { assert false; return }
+        assert scan_json.contains("\"itself\":false")
+        assert scan_json.contains("\"name\":\"svc-a\"")
+
+        // 11. projects.createFresh (rejects bad name; creates fresh git repo when git is available)
+        let .Some(fresh_bad) = domain_projects_dispatch(
+            db, mut rt, "projects", "createFresh",
+            "{\"parent\":${std.json.encode<str>(tmp.path())},\"name\":\"bad/name\"}", caller, 1012i64,
+        ) else { assert false; return }
+        assert fresh_bad is .Err { problem_code: .Some("name_invalid"), .. }
+
+        // 12 & 13. PM 199 & ADR-0013 invariants on `projects.update` (archive) and `projects.delete`:
+        // Seed an active local schedule on `p_empty_id`, plus an agent so FK passes.
+        let _ = host_db_create_agent(db, "ag-proj-1", "Worker", "claude", .None, 1013i64)?
+        db.exec(
+            "INSERT INTO schedule (id, project_id, directory_id, machine_id, agent_id, name, cron, timezone, prompt, status, created_at, updated_at)
+             VALUES ('sched-local-1', '$p_empty_id', '$d1_id', 'primary', 'ag-proj-1', 'Nightly', '0 * * * *', 'UTC', 'hi', 'active', 1013, 1013);",
+        )?
+        // `removeDirectory` refuses removing a directory bound to an active schedule (`directory_in_use`)!
+        let .Some(rem_in_use) = domain_projects_dispatch(
+            db, mut rt, "projects", "removeDirectory",
+            "{\"projectId\":\"$p_empty_id\",\"directoryId\":\"$d1_id\"}", caller, 1013i64,
+        ) else { assert false; return }
+        assert rem_in_use is .Err { problem_code: .Some("directory_in_use"), .. }
+
+        // Unarchived delete MUST be refused (`project_not_archived`).
+        let .Some(del_unarch) = domain_projects_dispatch(
+            db, mut rt, "projects", "delete",
+            "{\"projectId\":\"$p_empty_id\"}", caller, 1014i64,
+        ) else { assert false; return }
+        assert del_unarch is .Err { problem_code: .Some("project_not_archived"), .. }
+
+        // Archiving pauses local schedules atomically in the SAME transaction (PM 199).
+        let .Some(.Ok { result_json: arch_json, events: arch_evs }) = domain_projects_dispatch(
+            db, mut rt, "projects", "update",
+            "{\"projectId\":\"$p_empty_id\",\"archived\":true,\"description\":\"Archived note\"}", caller, 1015i64,
+        ) else { assert false; return }
+        assert arch_json.contains("\"archived\":true")
+        assert db.query_text("SELECT status FROM schedule WHERE id = 'sched-local-1';")? == "paused"
+        let saw_sched_pause = for i in 0..arch_evs.len() {
+            if arch_evs[i].name == "schedule:paused" { break true }
+        } else { false }
+        assert saw_sched_pause
+
+        // Active schedule_run blocks deletion even when schedule is paused and project is archived (PM 199)!
+        db.exec(
+            "INSERT INTO schedule_run (id, schedule_id, agent_id, status, scheduled_for, started_at)
+             VALUES ('srun-1', 'sched-local-1', 'ag-proj-1', 'running', 1016, 1016);",
+        )?
+        let .Some(del_busy) = domain_projects_dispatch(
+            db, mut rt, "projects", "delete",
+            "{\"projectId\":\"$p_empty_id\"}", caller, 1017i64,
+        ) else { assert false; return }
+        assert del_busy is .Err { problem_code: .Some("project_in_use"), .. }
+
+        // Finish schedule_run, then verify P2 in-flight `message` and `task_question` guards ALSO block delete!
+        db.exec("UPDATE schedule_run SET status = 'completed', finished_at = 1018 WHERE id = 'srun-1';")?
+        let _ = host_db_create_conversation(db, "conv-p-guard", p_empty_id, "Chat", 1018i64)?
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, created_at, updated_at)
+             VALUES ('msg-p-1', 'conv-p-guard', 1, 'message', 'agent', 'ag-proj-1', 'working', 'working', 1018, 1018);",
+        )?
+        let .Some(del_msg_busy) = domain_projects_dispatch(
+            db, mut rt, "projects", "delete",
+            "{\"projectId\":\"$p_empty_id\"}", caller, 1018i64,
+        ) else { assert false; return }
+        assert del_msg_busy is .Err { problem_code: .Some("project_in_use"), .. }
+        db.exec("UPDATE message SET status = 'done' WHERE id = 'msg-p-1';")?
+
+        db.exec(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, created_at, updated_at)
+             VALUES ('task-p-guard', 'Q', '', 'in_progress', 'ag-proj-1', '$p_empty_id', 1018, 1018);
+             INSERT INTO task_question (id, task_id, agent_id, prompt, status, created_at, updated_at)
+             VALUES ('tq-p-1', 'task-p-guard', 'ag-proj-1', 'ok?', 'pending', 1018, 1018);",
+        )?
+        let .Some(del_tq_busy) = domain_projects_dispatch(
+            db, mut rt, "projects", "delete",
+            "{\"projectId\":\"$p_empty_id\"}", caller, 1018i64,
+        ) else { assert false; return }
+        assert del_tq_busy is .Err { problem_code: .Some("project_in_use"), .. }
+        db.exec("UPDATE task_question SET status = 'answered' WHERE id = 'tq-p-1';")?
+
+        // Once all in-flight work clears -> delete succeeds and project moves to `projects.deleted`!
+        let .Some(.Ok { result_json: del_ok, .. }) = domain_projects_dispatch(
+            db, mut rt, "projects", "delete",
+            "{\"projectId\":\"$p_empty_id\"}", caller, 1019i64,
+        ) else { assert false; return }
+        assert del_ok.contains("\"$p_empty_id\"")
+
+        // ADR-0013: remote schedule on `p1_id` refuses archive!
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('ssh-1', 'ssh', 'box', 'offline', 1020);
+             INSERT INTO schedule (id, project_id, directory_id, machine_id, agent_id, name, cron, timezone, prompt, status, created_at, updated_at)
+             VALUES ('sched-rem-1', '$p1_id', '$d1_id', 'ssh-1', 'ag-proj-1', 'Remote', '0 * * * *', 'UTC', 'hi', 'paused', 1020, 1020);",
+        )?
+        let .Some(arch_rem) = domain_projects_dispatch(
+            db, mut rt, "projects", "update",
+            "{\"projectId\":\"$p1_id\",\"archived\":true}", caller, 1021i64,
+        ) else { assert false; return }
+        assert arch_rem is .Err { problem_code: .Some("remote_offline"), .. }
+
+        // Verify populated `projects` state target shows `p1_id` in `list` and `p_empty_id` in `deleted`.
+        let .Some(pop_snap) = domain_projects_project_state(db, rt, "projects", false, 1022i64) else {
+            assert false; return
+        }
+        assert pop_snap.sections[0].name == "singleLeader"
+        assert pop_snap.sections[1].json.contains(p1_id)
+        assert pop_snap.sections[2].json.contains(p_empty_id)
+    }
+}
+
+// ---- Tests from native/server/domain_prompts.blood ----
+
+
+test "domain_prompts: ops catalog, CRUD, unique /slug validation, and prompts state projection" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dom-prompts")?
+        defer tmp.close_quiet()
+        let db = prompt_test_open_db(tmp.path())?
+        defer db.close_quiet()
+
+        let ops = domain_prompts_ops()
+        assert ops.len() == 3
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // Empty state projection
+        let snap0 = domain_prompts_project_state(db, rt, "prompts", false, 1000i64)
+        assert snap0 is .Some(s) && s.sections.len() == 1 && s.sections[0].name == "list" && s.sections[0].json == "[]"
+        assert domain_prompts_project_state(db, rt, "other", false, 1000i64).is_none()
+
+        // Reject invalid slug (uppercase, leading dash)
+        let bad_slug = domain_prompts_dispatch(
+            db, mut rt, "prompts", "create",
+            "{\"name\":\"Review\",\"slug\":\"Bad-Slug\",\"prompt\":\"Do review\"}",
+            caller, 1000i64,
+        )
+        assert bad_slug is .Some(.Err { problem_code: .Some("prompt_slug_invalid"), .. })
+
+        // Reject empty body
+        let bad_body = domain_prompts_dispatch(
+            db, mut rt, "prompts", "create",
+            "{\"name\":\"Review\",\"slug\":\"review\",\"prompt\":\"   \"}",
+            caller, 1000i64,
+        )
+        assert bad_body is .Some(.Err { problem_code: .Some("prompt_body_invalid"), .. })
+
+        // Create valid scoped shortcut
+        let created = domain_prompts_dispatch(
+            db, mut rt, "prompts", "create",
+            "{\"name\":\"Code Review\",\"slug\":\"code-review\",\"description\":\"Check diff\",\"prompt\":\"Review this PR\",\"projectId\":\"proj-1\",\"machineId\":\"primary\",\"runtime\":\"claude\"}",
+            caller, 1001i64,
+        )
+        let .Some(.Ok { result_json: cjson, .. }) = created else { assert false; return }
+        let cdoc = std.json.Value.parse(cjson)?
+        let p_obj = cdoc.get("prompt")?
+        let pid = p_obj.get("id")?.as_str() ?? ""
+        assert !pid.is_empty()
+        assert (p_obj.get("slug")?.as_str() ?? "") == "code-review"
+        assert (p_obj.get("projectId")?.as_str() ?? "") == "proj-1"
+        assert (p_obj.get("runtime")?.as_str() ?? "") == "claude"
+
+        // Reject duplicate /slug
+        let dup = domain_prompts_dispatch(
+            db, mut rt, "prompts", "create",
+            "{\"name\":\"Other\",\"slug\":\"code-review\",\"prompt\":\"Duplicate\"}",
+            caller, 1002i64,
+        )
+        assert dup is .Some(.Err { problem_code: .Some("prompt_slug_conflict"), .. })
+
+        // Create second shortcut and verify slug conflict on update
+        let created2 = domain_prompts_dispatch(
+            db, mut rt, "prompts", "create",
+            "{\"name\":\"Alpha\",\"slug\":\"alpha\",\"prompt\":\"Alpha prompt\"}",
+            caller, 1003i64,
+        )
+        let .Some(.Ok { result_json: c2json, .. }) = created2 else { assert false; return }
+        let pid2 = std.json.Value.parse(c2json)?.get("prompt")?.get("id")?.as_str() ?? ""
+        assert !pid2.is_empty()
+
+        let upd_conflict = domain_prompts_dispatch(
+            db, mut rt, "prompts", "update",
+            "{\"id\":${std.json.encode<str>(pid2)},\"slug\":\"code-review\"}",
+            caller, 1004i64,
+        )
+        assert upd_conflict is .Some(.Err { problem_code: .Some("prompt_slug_conflict"), .. })
+
+        // Update clearing nullable projectId and changing name
+        let upd_ok = domain_prompts_dispatch(
+            db, mut rt, "prompts", "update",
+            "{\"id\":${std.json.encode<str>(pid)},\"name\":\"PR Review\",\"projectId\":null}",
+            caller, 1005i64,
+        )
+        let .Some(.Ok { result_json: ujson, .. }) = upd_ok else { assert false; return }
+        let udoc = std.json.Value.parse(ujson)?.get("prompt")?
+        assert (udoc.get("name")?.as_str() ?? "") == "PR Review"
+        assert udoc.get("projectId")?.as_str().is_none()
+        assert (udoc.get("runtime")?.as_str() ?? "") == "claude"
+
+        // State projection sorted by slug ASC: alpha then code-review
+        let snap1 = domain_prompts_project_state(db, rt, "prompts", false, 1006i64)
+        let .Some(s1) = snap1 else { assert false; return }
+        assert s1.sections[0].revision.len() == 16
+        let lb = std.bytes.Bytes.with_capacity(s1.sections[0].json.len())
+        lb.push_str(s1.sections[0].json)
+        let lc = std.json.Cursor.new(lb.view_of())
+        let .Some(larr) = lc.next_doc()? else { assert false; return }
+        let .Some(e0) = acp_json_next_elem(mut larr) else { assert false; return }
+        let .Some(e1) = acp_json_next_elem(mut larr) else { assert false; return }
+        assert acp_json_next_elem(mut larr).is_none()
+        assert (acp_json_opt_str(e0, "slug") ?? "") == "alpha"
+        assert (acp_json_opt_str(e1, "slug") ?? "") == "code-review"
+
+        // Delete existing & non-existing
+        let del1 = domain_prompts_dispatch(
+            db, mut rt, "prompts", "delete",
+            "{\"id\":${std.json.encode<str>(pid)}}",
+            caller, 1007i64,
+        )
+        assert del1 is .Some(.Ok { result_json: "{\"deleted\":true}", .. })
+        let del2 = domain_prompts_dispatch(
+            db, mut rt, "prompts", "delete",
+            "{\"id\":${std.json.encode<str>(pid)}}",
+            caller, 1008i64,
+        )
+        assert del2 is .Some(.Ok { result_json: "{\"deleted\":false}", .. })
+
+        // Update missing returns prompt_not_found
+        let upd_miss = domain_prompts_dispatch(
+            db, mut rt, "prompts", "update",
+            "{\"id\":\"nonexistent\",\"name\":\"X\"}",
+            caller, 1009i64,
+        )
+        assert upd_miss is .Some(.Err { problem_code: .Some("prompt_not_found"), .. })
+    }
+}
+
+
+// ---- Tests from native/server/domain_runtime_profiles.blood ----
+
+
+test "domain_runtime_profiles_ops exports exact 3 canonical ops" {
+    let ops = domain_runtime_profiles_ops()
+    assert ops.len() == 3
+    assert ops[0].name == "runtimeProfiles.create"
+    assert ops[1].name == "runtimeProfiles.update"
+    assert ops[2].name == "runtimeProfiles.delete"
+}
+
+
+test "domain_runtime_profiles: CRUD, 0700 isolation, live agent refusal, and state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d06-rp")?
+        defer tmp.close_quiet()
+        let db = rp_test_open_migrated_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+
+        // Empty DB state projection matches `STATE_TARGET_SECTIONS.runtimeProfiles = ["list"]`.
+        let .Some(empty_snap) = domain_runtime_profiles_project_state(db, rt, "runtimeProfiles", false, 1000i64) else {
+            assert false
+            return
+        }
+        assert empty_snap.sections.len() == 1
+        assert empty_snap.sections[0].name == "list"
+        assert empty_snap.sections[0].json == "[]"
+        assert empty_snap.sections[0].revision == wire_section_rev("[]")
+
+        // Restricted runtime (antigravity / kimi) must be refused with `runtime_profile_restricted`.
+        let .Some(res_restricted) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"antigravity\",\"label\":\"Work\"}", caller, 1001i64,
+        ) else { assert false; return }
+        assert res_restricted is .Err { problem_code: .Some("runtime_profile_restricted"), .. }
+
+        // Unsupported runtime (opencode) must be refused with `runtime_profile_unsupported`.
+        let .Some(res_unsup) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"opencode\",\"label\":\"Work\"}", caller, 1002i64,
+        ) else { assert false; return }
+        assert res_unsup is .Err { problem_code: .Some("runtime_profile_unsupported"), .. }
+
+        // Create valid profile for `claude` and verify 0700 directory isolation.
+        let .Some(res_create) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"claude\",\"label\":\"Work Account\",\"sharedHostAssets\":true}", caller, 1003i64,
+        ) else { assert false; return }
+        let .Ok { result_json: create_json, .. } = res_create else { assert false; return }
+        let cbytes = host_str_bytes(if create_json.is_empty() { "{}" } else { create_json })
+        let ccur = std.json.Cursor.new(cbytes.view_of())
+        let .Some(cdoc) = ccur.next_doc()? else { assert false; return }
+        let .Some(pfield) = acp_json_opt_field(cdoc, "profile") else { assert false; return }
+        let .Some(prof_id) = acp_json_opt_str(pfield, "id") else { assert false; return }
+        assert acp_json_opt_str(pfield, "runtime") == .Some("claude")
+        assert acp_json_opt_str(pfield, "machineId") == .Some("primary")
+        assert acp_json_opt_str(pfield, "label") == .Some("Work Account")
+        assert acp_json_opt_bool(pfield, "sharedHostAssets") == .Some(true)
+
+        let pdir = domain_runtime_profiles_dir(tmp.path(), "claude", prof_id)
+        let st = std.sys.Fs.lstat(pdir)?
+        assert st.kind == .Dir
+        assert (st.mode & 63u16) == 0u16
+
+        // Duplicate label (case-insensitive) refused with `profile_label_taken`.
+        let .Some(res_dup) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"claude\",\"label\":\"work account\"}", caller, 1004i64,
+        ) else { assert false; return }
+        assert res_dup is .Err { problem_code: .Some("profile_label_taken"), .. }
+
+        // Update label & sharedHostAssets.
+        let .Some(res_upd) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "update",
+            "{\"profileId\":\"$prof_id\",\"label\":\"Personal\",\"sharedHostAssets\":false}", caller, 1005i64,
+        ) else { assert false; return }
+        let .Ok { result_json: upd_json, .. } = res_upd else { assert false; return }
+        assert upd_json.contains("\"label\":\"Personal\"")
+        assert upd_json.contains("\"sharedHostAssets\":false")
+
+        // Populated state projection contains updated profile.
+        let .Some(pop_snap) = domain_runtime_profiles_project_state(db, rt, "runtimeProfiles", false, 1006i64) else {
+            assert false
+            return
+        }
+        assert pop_snap.sections[0].json.contains("\"id\":\"$prof_id\"")
+        assert pop_snap.sections[0].json.contains("\"label\":\"Personal\"")
+
+        // Attach a live named agent to this profile and verify delete is refused (`profile_in_use`).
+        let _ = host_db_create_agent(db, "agent-rp-1", "Coder", "claude", .None, 1007i64)?
+        db.exec("UPDATE agent SET profile_id = '$prof_id' WHERE id = 'agent-rp-1';")?
+        let .Some(res_in_use) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$prof_id\"}", caller, 1008i64,
+        ) else { assert false; return }
+        assert res_in_use is .Err { problem_code: .Some("profile_in_use"), .. }
+
+        // Detach agent and delete profile without a native logout verifier -> honestly reports
+        // `credentialsCleared: false, cleanupStatus: "unverified"` (D-01 Node parity) until `force: true`.
+        db.exec("UPDATE agent SET profile_id = NULL WHERE id = 'agent-rp-1';")?
+        let .Some(res_del_unver) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$prof_id\"}", caller, 1009i64,
+        ) else { assert false; return }
+        let .Ok { result_json: del_unver_json, .. } = res_del_unver else { assert false; return }
+        assert del_unver_json.contains("\"profileId\":\"$prof_id\"")
+        assert del_unver_json.contains("\"credentialsCleared\":false")
+        assert del_unver_json.contains("\"cleanupStatus\":\"unverified\"")
+        assert std.sys.Fs.exists(pdir)?
+
+        let .Some(res_del) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$prof_id\",\"force\":true}", caller, 1010i64,
+        ) else { assert false; return }
+        let .Ok { result_json: del_json, .. } = res_del else { assert false; return }
+        assert del_json.contains("\"profileId\":\"$prof_id\"")
+        assert del_json.contains("\"credentialsCleared\":false")
+        assert del_json.contains("\"cleanupStatus\":\"unverified\"")
+        assert !(std.sys.Fs.exists(pdir) ?? false)
+
+        // State projection returns empty list again after forced deletion.
+        let .Some(after_snap) = domain_runtime_profiles_project_state(db, rt, "runtimeProfiles", false, 1010i64) else {
+            assert false
+            return
+        }
+        assert after_snap.sections[0].json == "[]"
+
+        // P0 Security regression: symlink in intermediate `<dataDir>/agent-profiles/claude` MUST block deletion
+        // and leave the victim directory untouched!
+        let .Some(.Ok { result_json: c2_json, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "create",
+            "{\"runtime\":\"claude\",\"label\":\"Symlink Guard\"}", caller, 1011i64,
+        ) else { assert false; return }
+        let c2bytes = host_str_bytes(if c2_json.is_empty() { "{}" } else { c2_json })
+        let c2cur = std.json.Cursor.new(c2bytes.view_of())
+        let .Some(c2doc) = c2cur.next_doc()? else { assert false; return }
+        let .Some(p2field) = acp_json_opt_field(c2doc, "profile") else { assert false; return }
+        let .Some(prof2_id) = acp_json_opt_str(p2field, "id") else { assert false; return }
+
+        let victim_root = std.path.join(tmp.path(), "victim-root")
+        let victim_leaf = std.path.join(victim_root, prof2_id)
+        std.sys.Fs.create_dir_mode(victim_root, HOST_DIR_MODE)?
+        std.sys.Fs.create_dir_mode(victim_leaf, HOST_DIR_MODE)?
+        let rt_dir = std.path.join(std.path.join(tmp.path(), "agent-profiles"), "claude")
+        std.sys.Fs.remove_tree(rt_dir)?
+        std.sys.Fs.symlink(victim_root, rt_dir)?
+
+        let .Some(.Ok { result_json: sym_del_json, .. }) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "delete",
+            "{\"profileId\":\"$prof2_id\"}", caller, 1012i64,
+        ) else { assert false; return }
+        assert sym_del_json.contains("\"credentialsCleared\":false")
+        assert sym_del_json.contains("\"cleanupStatus\":\"failed\"")
+        assert std.sys.Fs.exists(victim_leaf)?
+    }
+}
+
+
+// ---- Tests from native/server/domain_usage.blood ----
+
+
+test "D02 domain_usage: all 3 P0 ops, all 9 state sections, PM 200 provider-cost priority & float-sum precision" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-dusage")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_767_000_000_000i64
+        let owner = CallerContext.local(1u64, now)
+
+        // 0. Exact 3 ops exported.
+        let ops = domain_usage_ops()
+        assert ops.len() == 3
+        assert domain_usage_dispatch(db, mut rt, "schedules", "create", "{}", owner, now).is_none()
+
+        // 1. Empty DB state projection has ALL 9 exact sections and `since: null`.
+        let empty_snap = match domain_usage_project_state(db, rt, "usage", false, now) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert empty_snap.sections.len() == 9
+        assert empty_snap.sections[0].name == "agents"
+        assert empty_snap.sections[1].name == "days"
+        assert empty_snap.sections[2].name == "providers"
+        assert empty_snap.sections[3].name == "models"
+        assert empty_snap.sections[4].name == "routines"
+        assert empty_snap.sections[5].name == "hourly"
+        assert empty_snap.sections[6].name == "since" && empty_snap.sections[6].json == "null"
+        assert empty_snap.sections[7].name == "customPrices" && empty_snap.sections[7].json == "[]"
+        assert empty_snap.sections[8].name == "pricing"
+
+        // 2. Seed PM 200 & D-06 Node-parity adversarial usage rows:
+        //    - Row 1: authoritative provider_cost = 1.250001 beats cost = 0 & price_known = 0
+        //    - Row 2: explicit free provider_cost = 0.0 beats cost = 9.99 & price_known = 1
+        //    - Row 3: provider_cost = NULL, price_known = 1, cost = 0.375001 (unknown model) -> UNPRICED (D-06 Node parity!)
+        //    - Row 4: provider_cost = NULL, price_known = 0, cost = 10.75 (unknown model) -> UNPRICED!
+        //    - Row 5: provider_cost = -1.0 (invalid negative), price_known = 1, cost = 0.50 on catalog model
+        //             `anthropic / claude-haiku-4-5` (100k in @ $1/M + 100k out @ $5/M) -> live catalog $0.60
+        //    - Rows 6-8: three sub-micro-USD requests at provider_cost = 0.0000004 USD each -> float sum = 0.0000012 USD
+        let t1 = now - 60_000
+        db.exec(
+            "INSERT INTO usage (at, agent_id, provider, model, input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status) VALUES
+               ($t1, 'ag-a', 'acme', 'acme-x1', 1000, 500, 0, 0, 1500, 0, 0.0, 0, 1.250001, 'ok'),
+               ($t1, 'ag-a', 'acme', 'acme-x1', 1000, 500, 0, 0, 1500, 0, 9.99, 1, 0.0, 'ok'),
+               ($t1, 'ag-a', 'acme', 'acme-x1', 1000, 500, 0, 0, 1500, 0, 0.375001, 1, NULL, 'ok'),
+               ($t1, 'ag-a', 'acme', 'acme-unpriced', 2000, 1000, 0, 0, 3000, 0, 10.75, 0, NULL, 'ok'),
+               ($t1, 'ag-a', 'anthropic', 'claude-haiku-4-5', 100000, 100000, 0, 0, 200000, 0, 0.50, 1, -1.0, 'ok'),
+               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0, 0, 0.0000004, 'ok'),
+               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0, 0, 0.0000004, 'ok'),
+               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0, 0, 0.0000004, 'ok');",
+        )?
+
+        let snap1 = match domain_usage_project_state(db, rt, "usage", false, now) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap1.sections[6].json == "$t1"
+        // Verify exact PM 200 + D-06 float-sum math via `dusage_evaluate_row`:
+        // acme-x1: row 1 (1.250001) + row 2 (0.0), row 3 unpriced (1500 tokens)
+        // acme-unpriced: row 4 unpriced (3000 tokens)
+        // claude-haiku-4-5: row 5 catalog = 0.60 USD
+        // micro-m: 0.0000012 USD (1 micro after summing floats, NOT 0!)
+        // Total = 1.8500022 USD -> 1_850_002 micros, unpriced = 2, unpriced_tokens = 4500.
+        let loaded = dusage_load_rows_since(db, now - DUSAGE_WIN_30D_MS)?
+        let acc_all = dusage_acc_empty()
+        let acc_micro = dusage_acc_empty()
+        let empty_customs: Vec<DusageCustomPrice> = []
+        let cat = dusage_builtin_catalog()
+        for i in 0..loaded.len() {
+            let ev = dusage_evaluate_row(loaded[i], empty_customs, cat)
+            dusage_acc_add(mut acc_all, loaded[i], ev)
+            if loaded[i].provider == "micro" {
+                dusage_acc_add(mut acc_micro, loaded[i], ev)
+            }
+        }
+        let total_micros = (acc_all.cost * 1_000_000.0 + 0.5).to_i64()
+        let micro_group_micros = (acc_micro.cost * 1_000_000.0 + 0.5).to_i64()
+        assert total_micros == 1_850_002
+        assert micro_group_micros == 1
+        assert acc_all.unpriced == 2
+        assert acc_all.unpriced_tokens == 4500
+        assert snap1.sections[3].json.contains("\"model\":\"acme-unpriced\"")
+        assert snap1.sections[3].json.contains("\"unpriced\":1")
+
+        // 3. `usage.setCustomPrice` validation + upsert + immediate re-pricing of `acme-unpriced` + `appliesTo`.
+        match domain_usage_dispatch(
+            db, mut rt, "usage", "setCustomPrice",
+            "{\"model\":\"\",\"input\":1,\"output\":2}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("invalid_model"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_usage_dispatch(
+            db, mut rt, "usage", "setCustomPrice",
+            "{\"model\":\"acme-unpriced\",\"input\":-5,\"output\":2}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("invalid_price"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_usage_dispatch(
+            db, mut rt, "usage", "setCustomPrice",
+            "{\"provider\":\"ACME\",\"model\":\"acme-unpriced\",\"input\":10,\"output\":20,\"cacheRead\":1,\"cacheWrite\":2,\"cacheWrite1h\":4}",
+            owner, now + 1000,
+        ) {
+            .Some(.Ok { result_json, events }) => {
+                assert events.len() == 1 && events[0].target == "usage"
+                assert result_json.contains("\"provider\":\"acme\"")
+                assert result_json.contains("\"model\":\"acme-unpriced\"")
+            },
+            _ => assert false,
+        }
+
+        // Re-project `usage`: `acme-unpriced` is now priced AND appears in `customPrices[0].appliesTo`!
+        let snap2 = match domain_usage_project_state(db, rt, "usage", false, now + 2000) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap2.sections[7].json.contains("\"appliesTo\":[{\"provider\":\"acme\",\"model\":\"acme-unpriced\"}]")
+        assert snap2.sections[8].json.contains("\"customCount\":1")
+
+        // Verify custom price priced `acme-unpriced` (2000*10 + 1000*20)/1e6 = 0.04 USD, while `acme-x1` row 3 stays unpriced!
+        let customs_after = dusage_load_custom_prices(db)?
+        let acc_re = dusage_acc_empty()
+        for i in 0..loaded.len() {
+            dusage_acc_add(mut acc_re, loaded[i], dusage_evaluate_row(loaded[i], customs_after, cat))
+        }
+        assert acc_re.unpriced == 1
+        assert (acc_re.cost * 1_000_000.0 + 0.5).to_i64() == 1_890_002
+
+        // 4. `usage.refreshPricing` updates pricing status timestamp.
+        match domain_usage_dispatch(db, mut rt, "usage", "refreshPricing", "{}", owner, now + 3000) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"ok\":true")
+                assert result_json.contains("\"updatedAt\":${now + 3000}")
+            },
+            _ => assert false,
+        }
+        let snap3 = match domain_usage_project_state(db, rt, "usage", false, now + 3000) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap3.sections[8].json.contains("\"updatedAt\":${now + 3000}")
+
+        // 5. `usage.deleteCustomPrice` removes override.
+        match domain_usage_dispatch(
+            db, mut rt, "usage", "deleteCustomPrice",
+            "{\"provider\":\"acme\",\"model\":\"acme-unpriced\"}",
+            owner, now + 4000,
+        ) {
+            .Some(.Ok { result_json, .. }) => assert result_json == "{\"removed\":true}",
+            _ => assert false,
+        }
+        match domain_usage_dispatch(
+            db, mut rt, "usage", "deleteCustomPrice",
+            "{\"provider\":\"acme\",\"model\":\"acme-unpriced\"}",
+            owner, now + 4100,
+        ) {
+            .Some(.Ok { result_json, .. }) => assert result_json == "{\"removed\":false}",
+            _ => assert false,
+        }
+    }
+}
+

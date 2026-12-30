@@ -265,7 +265,7 @@ priv fn remote_poll_magpie(
     mut state: BrokerState,
     mut remote: RemoteDaemonExt,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let now_ms = broker_now_ms()
+    let now_ms = host_now_ms()
     for job in move std.mem.take(mut remote.pending_magpie) {
         let .Some(done) = remote_step_magpie_job(mut job) else {
             remote.pending_magpie.push(move job)

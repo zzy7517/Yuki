@@ -1913,17 +1913,16 @@ describe.skipIf(process.platform === "win32")(
           insDev.run("dev_empty_pubkey", "Empty Pubkey", "", 1000, 1100, null);
           ydb
             .prepare(
-              `INSERT INTO setting (key, value, updated_at) VALUES (?, ?, ?)`,
+              `INSERT INTO paired_device_meta (device_id, scopes_json, transport, token_hash, expires_at, invite_id, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
-              "paired_device.meta.dev_disjoint_bearer",
-              JSON.stringify({
-                scopes: ["a", "b"],
-                transport: "bearer",
-                tokenHash: disjointBearerHash,
-                expiresAt: null,
-                inviteId: null,
-              }),
+              "dev_disjoint_bearer",
+              JSON.stringify(["a", "b"]),
+              "bearer",
+              disjointBearerHash,
+              null,
+              null,
               1000,
             );
         } finally {
@@ -2496,21 +2495,26 @@ describe.skipIf(process.platform === "win32")(
         const ydb = new DatabaseSync(yukiDbPath, { readOnly: true });
         try {
           const metaRow = ydb
-            .prepare("SELECT value FROM setting WHERE key = ?")
-            .get("paired_device.meta.dev_scoped_bearer");
+            .prepare(
+              "SELECT scopes_json, transport FROM paired_device_meta WHERE device_id = ?",
+            )
+            .get("dev_scoped_bearer");
           expect(isRecord(metaRow)).toBe(true);
           if (isRecord(metaRow)) {
-            const meta = parseJsonRecord(stringField(metaRow, "value"));
-            expect(meta.scopes).toEqual(["projects.list", "auth.status"]);
-            expect(meta.transport).toBe("bearer");
+            expect(JSON.parse(stringField(metaRow, "scopes_json"))).toEqual([
+              "projects.list",
+              "auth.status",
+            ]);
+            expect(stringField(metaRow, "transport")).toBe("bearer");
           }
           const dualMetaRow = ydb
-            .prepare("SELECT value FROM setting WHERE key = ?")
-            .get("paired_device.meta.dev_dual_active");
+            .prepare(
+              "SELECT transport FROM paired_device_meta WHERE device_id = ?",
+            )
+            .get("dev_dual_active");
           expect(isRecord(dualMetaRow)).toBe(true);
           if (isRecord(dualMetaRow)) {
-            const meta = parseJsonRecord(stringField(dualMetaRow, "value"));
-            expect(meta.transport).toBe("relay+devbox");
+            expect(stringField(dualMetaRow, "transport")).toBe("relay+devbox");
           }
         } finally {
           ydb.close();

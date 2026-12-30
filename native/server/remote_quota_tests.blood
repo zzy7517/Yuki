@@ -113,7 +113,7 @@ test "remote_quota: remote_daemon advertises quota/magpie RPCs and enforces isol
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-rem-quota")
-        let now_ms = broker_now_ms()
+        let now_ms = host_now_ms()
         let state = BrokerState.new(move cfg, move paths, 2345u32, now_ms, std.sys.Clock.now())
         let drivers = BrokerDrivers.new()
         defer { drivers.shutdown_all(mut state.driver_registry) }

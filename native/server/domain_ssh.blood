@@ -197,10 +197,6 @@ priv struct DsshValidatedFields {
 // String, Parsing & Validation Helpers (Zero Float / Zero libm)
 // ============================================================================
 
-// Temporary cross-file compat shims for out-of-whitelist `subscription_probe.blood` & `remote_quota_tests.blood`.
-priv fn dssh_ascii_lower(s: str) -> str { host_ascii_lower(s) }
-priv fn dssh_starts_with(s: str, prefix: str) -> bool { host_starts_with(s, prefix) }
-
 priv fn dssh_has_ctrl(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -253,11 +249,6 @@ priv fn dssh_new_id(prefix: str, now_ms: i64) -> str needs { std.sys.Random } {
         },
         .Err(_) => "$prefix-$now_ms",
     }
-}
-
-// Temporary cross-file compat shim for out-of-whitelist `subscription_probe.blood` & `remote_quota_tests.blood`.
-priv fn dssh_str_bytes(raw: str) -> std.bytes.Bytes {
-    host_str_bytes(if raw.is_empty() { "{}" } else { raw })
 }
 
 priv fn dssh_parse_port_str(raw: str) -> Option<u16> {
@@ -922,15 +913,6 @@ priv fn dssh_upsert_connection_full_tx(
         },
     }
     let _ = stmt.step()?
-}
-
-// Temporary cross-file compat shims for out-of-whitelist `host_api.blood`, `subscription_probe.blood`, `remote_quota_tests.blood`.
-priv fn dssh_remote_meta_key(host_id: str) -> str {
-    "ssh.remote.$host_id"
-}
-
-priv fn dssh_pending_dispatch_key(host_id: str) -> str {
-    "ssh.pending_dispatch.$host_id"
 }
 
 /// Reads the current monotonic `ssh_conn_gen` for `host_id` (`0` if never connected) from `ssh_host_runtime`.

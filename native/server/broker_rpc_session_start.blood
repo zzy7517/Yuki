@@ -831,7 +831,7 @@ pub fn broker_complete_pending_acp_open(
     }
     let inst_id = state.next_instance_id
     state.next_instance_id += 1
-    let now_ms = broker_now_ms()
+    let now_ms = host_now_ms()
     let eng = SessionEngine.new(SessionEngineConfig {
         identity: SessionIdentity {
             session_id: meta.host_id.clone(),

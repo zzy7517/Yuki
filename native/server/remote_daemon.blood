@@ -78,7 +78,7 @@ priv fn remote_dispatch_json_frame(
     mut client: BrokerClient,
     payload: [u8],
 ) needs { PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
-    let now_ms = broker_now_ms()
+    let now_ms = host_now_ms()
     let c = std.json.Cursor.new(payload)
     let jsonrpc = try {
         c.str_or("jsonrpc", "")?
@@ -694,7 +694,7 @@ priv fn remote_run_server(
     }
 
     // 3. Write PID file before listening.
-    let started_at_ms = broker_now_ms()
+    let started_at_ms = host_now_ms()
     let started_at_ns = std.sys.Clock.now()
     let pid_text = match try broker_write_pid_file(paths.pid_file, own_pid, started_at_ms, config.fingerprint) {
         .Ok(t) => t,
@@ -842,7 +842,7 @@ priv fn remote_run_server(
             } else if ev.token.timer_slot() is .Some(slot) {
                 if timers.take_fired(slot) {
                     let now_ns = std.sys.Clock.now()
-                    let now_ms = broker_now_ms()
+                    let now_ms = host_now_ms()
                     if slot == REMOTE_TIMER_MAINT {
                         if !remote_has_live_ptys(remote) {
                             broker_maintenance_tick(mut state, now_ms)
@@ -900,7 +900,7 @@ priv fn remote_run_server(
                             if nb_ok && remote_watch_client(mut poll, cfd, false) {
                                 let cid = state.next_client_id
                                 state.next_client_id += 1
-                                let cli = BrokerClient.new(cid, cfd, broker_now_ms())
+                                let cli = BrokerClient.new(cid, cfd, host_now_ms())
                                 state.clients.insert(cfd, move cli)
                                 remote_reset_idle_timers(mut state)
                             } else {

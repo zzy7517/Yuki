@@ -218,10 +218,9 @@ test "P0 remote chat/task/schedule fail closed on offline & identity-mismatch wi
         assert db.query_i64("SELECT COUNT(*) FROM execution_dispatch;")? == 0i64
         assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'execution.dispatch.%';")? == 0i64
 
-        // 9. `api_ssh_read_remote_meta` prefers `ssh_host_runtime.remote_meta_json` over legacy `setting('ssh.remote.*')`
-        //    and falls back to `setting` when no `ssh_host_runtime` row exists.
-        let _ = host_db_set_setting(db, "ssh.remote.ssh-off", "{\"remoteRoot\":\"/legacy/root\"}", now)?
-        assert api_ssh_read_remote_meta(db, "ssh-off") == .Some("{\"remoteRoot\":\"/legacy/root\"}")
+        // 9. `api_ssh_read_remote_meta` reads strictly from `ssh_host_runtime.remote_meta_json`
+        //    (never from legacy `setting('ssh.remote.*')`).
+        assert api_ssh_read_remote_meta(db, "ssh-off").is_none()
         db.exec(
             "INSERT INTO ssh_host_runtime (host_id, remote_meta_json, updated_at)
              VALUES ('ssh-off', '{\"remoteRoot\":\"/norm/root\"}', 2000);",
@@ -271,9 +270,6 @@ test "P0 remote DriverEvent decode & queued reply restoration for UUID primary a
                ('ssh-off', 'disconnected', 0, 1000, 0);
              INSERT INTO ssh_host_runtime (host_id, conn_gen, updated_at) VALUES
                ('ssh-on', 2, 1000);
-             -- TODO(w2-integrator): remove setting fallback once w2-6 merges
-             INSERT INTO setting (key, value, updated_at) VALUES
-               ('ssh.gen.ssh-on', '2', 1000);
              INSERT INTO project (id, project_mode, machine_id, name, kind, archived, created_at, updated_at) VALUES
                ('p-prim', 'local', 'prim-uuid-9', 'Prim', 'project', 0, 1000, 1000),
                ('p-on', 'local', 'mach-rem-on', 'On', 'project', 0, 1000, 1000),

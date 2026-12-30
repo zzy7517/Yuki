@@ -51,7 +51,7 @@ priv fn dws_parse_porcelain_z(raw: [u8]) -> DwsStatusParsed {
             if !host_starts_with(rest, "HEAD ") && rest != "HEAD" {
                 let stop = match dws_find_substr(rest, "...", 0) {
                     .Some(p) => p,
-                    .None => match dws_find_byte(rest, 0, ' ') {
+                    .None => match host_str_find_byte(rest, ' ', 0) {
                         .Some(p) => p,
                         .None => rest.len(),
                     },
@@ -136,8 +136,8 @@ priv fn dws_parse_numstat_z(raw: [u8]) -> Map<str, (i64, i64)> {
             b.push_byte(raw[k])
         }
         let line = b.into_str_lossy()
-        if dws_find_byte(line, 0, '\t') is .Some(t1) {
-            if dws_find_byte(line, t1 + 1, '\t') is .Some(t2) {
+        if host_str_find_byte(line, '\t', 0) is .Some(t1) {
+            if host_str_find_byte(line, '\t', t1 + 1) is .Some(t2) {
                 let p_s = host_str_slice(line, 0, t1)
                 let m_s = host_str_slice(line, t1 + 1, t2)
                 let path = host_str_slice(line, t2 + 1, line.len())
@@ -521,14 +521,14 @@ priv fn dws_parse_hunk_header(line: str) -> Option<(i64, i64, i64, i64, str)> {
     }
     let old_part = host_str_slice(mid, 0, sp)
     let new_part = host_str_slice(mid, sp + 2, mid.len())
-    let (os, ol) = match dws_find_byte(old_part, 0, ',') {
+    let (os, ol) = match host_str_find_byte(old_part, ',', 0) {
         .Some(c) => (
             dws_parse_i64(host_str_slice(old_part, 0, c)) ?? return .None,
             dws_parse_i64(host_str_slice(old_part, c + 1, old_part.len())) ?? return .None,
         ),
         .None => (dws_parse_i64(old_part) ?? return .None, 1i64),
     }
-    let (ns, nl) = match dws_find_byte(new_part, 0, ',') {
+    let (ns, nl) = match host_str_find_byte(new_part, ',', 0) {
         .Some(c) => (
             dws_parse_i64(host_str_slice(new_part, 0, c)) ?? return .None,
             dws_parse_i64(host_str_slice(new_part, c + 1, new_part.len())) ?? return .None,

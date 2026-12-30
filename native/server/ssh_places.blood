@@ -86,7 +86,7 @@ priv fn ssh_place_read(
     let fenced = false
     for i in 0..stdout.len() {
         if stdout.byte(i) != 0u8 { continue }
-        let field = dpl_slice(stdout, start, i)
+        let field = host_str_slice(stdout, start, i)
         if !fenced {
             fenced = field == "/places"
         } else if field == "/end" && i + 1 == stdout.len() {
@@ -172,7 +172,7 @@ priv fn ssh_place_list(
     for i in 0..fields.len() {
         let field = fields[i]
         if field == "/more" && i + 1 == fields.len() { return .Ok((move entries, true)) }
-        let name = dpl_slice(field, 1, field.len())
+        let name = host_str_slice(field, 1, field.len())
         if name.is_empty() || name == "." || name == ".." || name.contains("/") {
             return .Err(ssh_place_invalid())
         }

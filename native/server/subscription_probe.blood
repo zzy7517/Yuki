@@ -253,13 +253,7 @@ priv fn dsub_remote_meta(db: SqliteDb, host_id: str) -> Option<DsubRemoteMeta> n
         host_id,
     )? {
         .Some(v) if !v.is_empty() => .Some(v),
-        _ => {
-            // TODO(w2-integrator): remove setting fallback once w2-6 lands ssh_host_runtime writes
-            match host_db_get_setting(db, "ssh.remote.$host_id")? {
-                .Some(row) => .Some(row.value),
-                .None => .None,
-            }
-        },
+        _ => .None,
     }
     let .Some(raw) = raw_opt else { return .None }
     let bytes = host_str_bytes(if raw.is_empty() { "{}" } else { raw })

@@ -95,16 +95,6 @@ pub fn domain_places_ops() -> Vec<HostWireOpDesc> {
 // Shared POSIX Path & Git Probe Helpers (also reused by `domain_projects.blood`)
 // ============================================================================
 
-// TODO(w2-integrator): remove once `ssh_places.blood` migrates to `host_str_slice`.
-priv fn dpl_slice(s: str, start: u64, end: u64) -> str {
-    host_str_slice(s, start, end)
-}
-
-// TODO(w2-integrator): remove once `domain_runtime_profiles.blood` migrates to `host_ascii_lower`.
-priv fn dpl_ascii_lower(s: str) -> str {
-    host_ascii_lower(s)
-}
-
 /// Resolves the primary machine's home directory (`HOME` env, fallback to `default_cwd` or `"/"`).
 pub fn places_primary_home(default_cwd: str) -> str needs { std.sys.Env } {
     if std.sys.Env.var("HOME") is .Some(h) {

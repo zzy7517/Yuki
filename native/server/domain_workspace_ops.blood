@@ -231,7 +231,7 @@ priv fn dws_handle_status_for_where(
             DWS_GIT_TIMEOUT_MS,
         )) is .Ok(cnt_res) && cnt_res.ok {
             let txt = cnt_res.stdout.into_str_lossy().trim()
-            if dws_find_byte(txt, 0, '\t') is .Some(tab) {
+            if host_str_find_byte(txt, '\t', 0) is .Some(tab) {
                 cmp_behind = dws_parse_i64(host_str_slice(txt, 0, tab))
                 cmp_ahead = dws_parse_i64(host_str_slice(txt, tab + 1, txt.len()))
             }

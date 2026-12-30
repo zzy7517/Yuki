@@ -908,7 +908,7 @@ pub fn broker_ingest_driver_events(
     if events.is_empty() {
         return
     }
-    let now_ms = broker_now_ms()
+    let now_ms = host_now_ms()
     let approvals_to_notify: Vec<(u64, str)> = []
     let extra_notifies: Vec<(u64, str, str)> = []
     let left_outs: Vec<(i64, u64, str)> = []
@@ -1378,7 +1378,7 @@ pub fn broker_dispatch_hold(
         state.sessions.insert(session_id.clone(), move session)
         return .Err(("session is not idle", false))
     }
-    let now_ms = broker_now_ms()
+    let now_ms = host_now_ms()
     let next_hold: Option<(str, str, str, u64)> = match std.mem.take(mut session.engine) {
         .Some(eng) => {
             let picked: Option<(str, str)> = match target_hold_id {

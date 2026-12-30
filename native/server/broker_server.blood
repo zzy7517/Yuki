@@ -255,7 +255,7 @@ pub fn broker_run_server(
     }
 
     // 3. Write PID file before listening.
-    let started_at_ms = broker_now_ms()
+    let started_at_ms = host_now_ms()
     let started_at_ns = std.sys.Clock.now()
     let pid_text = match try broker_write_pid_file(paths.pid_file, own_pid, started_at_ms, config.fingerprint) {
         .Ok(t) => t,
@@ -412,7 +412,7 @@ pub fn broker_run_server(
             } else if ev.token.timer_slot() is .Some(slot) {
                 if timers.take_fired(slot) {
                     let now_ns = std.sys.Clock.now()
-                    let now_ms = broker_now_ms()
+                    let now_ms = host_now_ms()
                     if slot == BROKER_TIMER_MAINT {
                         broker_maintenance_tick(mut state, now_ms)
                         if !state.stopping {
@@ -459,7 +459,7 @@ pub fn broker_run_server(
                             if nb_ok && broker_watch_client(mut poll, cfd, false) {
                                 let cid = state.next_client_id
                                 state.next_client_id += 1
-                                let cli = BrokerClient.new(cid, cfd, broker_now_ms())
+                                let cli = BrokerClient.new(cid, cfd, host_now_ms())
                                 state.clients.insert(cfd, move cli)
                                 broker_reset_idle_timers(mut state)
                             } else {

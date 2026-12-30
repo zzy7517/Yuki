@@ -28,8 +28,7 @@ priv fn api_target_unavailable_msg(target: ExecutionTarget) -> (str, str) {
     }
 }
 
-/// Reads remote SSH deployment metadata JSON from `ssh_host_runtime.remote_meta_json` FIRST,
-/// falling back to legacy `setting('ssh.remote.<host_id>')` until w2-6 merges.
+/// Reads remote SSH deployment metadata JSON from `ssh_host_runtime.remote_meta_json`.
 priv fn api_ssh_read_remote_meta(db: SqliteDb, host_id: str) -> Option<str> needs { SqliteFfi } {
     if (try host_sql_query_opt_text_1(
         db,
@@ -37,10 +36,6 @@ priv fn api_ssh_read_remote_meta(db: SqliteDb, host_id: str) -> Option<str> need
         host_id,
     )) is .Ok(.Some(raw)) && !raw.is_empty() {
         return .Some(raw)
-    }
-    // TODO(w2-integrator): remove setting fallback
-    if (try host_db_get_setting(db, "ssh.remote.$host_id")) is .Ok(.Some(row)) && !row.value.is_empty() {
-        return .Some(row.value)
     }
     .None
 }
@@ -66,7 +61,7 @@ priv fn api_ssh_set_pending_dispatch(
     let _ = stmt.step()?
 }
 
-/// Clears `ssh_host_runtime.pending_dispatch_json` (and legacy setting fallback if present).
+/// Clears `ssh_host_runtime.pending_dispatch_json`.
 priv fn api_ssh_clear_pending_dispatch(db: SqliteDb, host_id: str, now_ms: i64) needs { SqliteFfi } {
     if (try {
         let stmt = db.prepare(
@@ -78,10 +73,6 @@ priv fn api_ssh_clear_pending_dispatch(db: SqliteDb, host_id: str, now_ms: i64) 
         let _ = stmt.step()?
         ()
     }) is .Err(_) {
-        ()
-    }
-    // TODO(w2-integrator): remove setting fallback
-    if (try host_db_delete_setting(db, "ssh.pending_dispatch.$host_id")) is .Err(_) {
         ()
     }
 }

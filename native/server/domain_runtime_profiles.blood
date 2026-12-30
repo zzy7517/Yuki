@@ -59,10 +59,6 @@ priv fn rp_new_id(mut rt: HostRuntimeState, now_ms: i64) -> str needs { std.sys.
     host_random_id("prof-", 8u64) ?? "prof-$now_ms-${rt.subs.data_dir.len()}"
 }
 
-priv fn rp_str_bytes(raw: str) -> std.bytes.Bytes {
-    host_str_bytes(if raw.is_empty() { "{}" } else { raw })
-}
-
 priv fn rp_read_row(stmt: SqliteStmt) -> RuntimeProfileRow needs { SqliteFfi } fails { ServerError } {
     RuntimeProfileRow {
         id: stmt.column_text(0)?,
@@ -419,7 +415,7 @@ priv fn rp_machine_exists(db: SqliteDb, machine_id: str) -> bool needs { SqliteF
 priv fn rp_runtime_binding_ids(db: SqliteDb) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
     let out: Vec<str> = []
     let .Some(row) = host_db_get_setting(db, "runtime.bindings")? else { return out }
-    let bytes = rp_str_bytes(row.value)
+    let bytes = host_str_bytes(if row.value.is_empty() { "{}" } else { row.value })
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return out }
     let .Some(doc) = doc_opt else { return out }
@@ -1548,7 +1544,7 @@ priv fn rp_handle_test_connection(
     let account_hint: Option<str> = .None
     let probe_detail: Option<str> = .None
     if !trimmed_out.is_empty() && trimmed_out.byte(0) == '{' {
-        let b = rp_str_bytes(trimmed_out)
+        let b = host_str_bytes(trimmed_out)
         let c = std.json.Cursor.new(b.view_of())
         if (try c.next_doc()) is .Ok(.Some(jdoc)) {
             parsed_status = acp_json_opt_str(jdoc, "status")
@@ -1682,7 +1678,7 @@ priv fn rp_handle_query_quota(
     let pools_json = "[]"
     let detail: Option<str> = if code != 0u8 && !stderr_raw.trim().is_empty() { .Some(stderr_raw.trim()) } else { .None }
     if !trimmed_out.is_empty() && trimmed_out.byte(0) == '{' {
-        let b = rp_str_bytes(trimmed_out)
+        let b = host_str_bytes(trimmed_out)
         let c = std.json.Cursor.new(b.view_of())
         if (try c.next_doc()) is .Ok(.Some(jdoc)) {
             if acp_json_opt_str(jdoc, "status") is .Some(st) { status = st }
@@ -1738,7 +1734,7 @@ pub fn domain_runtime_profiles_dispatch(
     if target != "runtimeProfiles" {
         return .None
     }
-    let bytes = rp_str_bytes(args_raw)
+    let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc = match host_json_parse_object(mut cur) {
         .Ok(d) => d,

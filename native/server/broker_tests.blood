@@ -291,8 +291,8 @@ test "broker session.control enforces 256-entry LRU idempotency and rejects mism
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-idemp")
-        let state = BrokerState.new(move cfg, move paths, 1234, broker_now_ms(), std.sys.Clock.now())
-        let client = BrokerClient.new(1, 10, broker_now_ms())
+        let state = BrokerState.new(move cfg, move paths, 1234, host_now_ms(), std.sys.Clock.now())
+        let client = BrokerClient.new(1, 10, host_now_ms())
 
         test_dispatch_str(
             mut state,
@@ -377,10 +377,10 @@ test "broker slow-client ackWindow backpressure isolates sibling healthy client"
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-bp")
         cfg.ack_window = 2
-        let state = BrokerState.new(move cfg, move paths, 2222, broker_now_ms(), std.sys.Clock.now())
+        let state = BrokerState.new(move cfg, move paths, 2222, host_now_ms(), std.sys.Clock.now())
 
-        let slow_cli = BrokerClient.new(1, 10, broker_now_ms())
-        let fast_cli = BrokerClient.new(2, 11, broker_now_ms())
+        let slow_cli = BrokerClient.new(1, 10, host_now_ms())
+        let fast_cli = BrokerClient.new(2, 11, host_now_ms())
 
         // Start session on fast_cli.
         test_dispatch_str(
@@ -435,8 +435,8 @@ test "broker daemon.stop ifIdle returns -32007 busy when live/unread/pending wor
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-drain")
-        let state = BrokerState.new(move cfg, move paths, 3333, broker_now_ms(), std.sys.Clock.now())
-        let client = BrokerClient.new(1, 20, broker_now_ms())
+        let state = BrokerState.new(move cfg, move paths, 3333, host_now_ms(), std.sys.Clock.now())
+        let client = BrokerClient.new(1, 20, host_now_ms())
 
         // 1. Live session exists -> ifIdle must refuse with BROKER_ERR_BUSY (-32007).
         test_dispatch_str(
@@ -536,8 +536,8 @@ test "broker oversized RPC response (>4 MiB) returns -32005 error instead of han
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-ov")
-        let state = BrokerState.new(move cfg, move paths, 4444, broker_now_ms(), std.sys.Clock.now())
-        let client = BrokerClient.new(1, 30, broker_now_ms())
+        let state = BrokerState.new(move cfg, move paths, 4444, host_now_ms(), std.sys.Clock.now())
+        let client = BrokerClient.new(1, 30, host_now_ms())
 
         test_dispatch_str(
             mut state,
@@ -604,9 +604,9 @@ test "broker ackWindow enforces 8 MiB in-flight byte cap below 128 records and r
         // Default 128 record window + default 8 MiB (8,388,608 B) in-flight byte cap.
         assert cfg.ack_window == 128
         assert cfg.ack_window_bytes == 8_388_608
-        let state = BrokerState.new(move cfg, move paths, 5555, broker_now_ms(), std.sys.Clock.now())
+        let state = BrokerState.new(move cfg, move paths, 5555, host_now_ms(), std.sys.Clock.now())
 
-        let slow_cli = BrokerClient.new(1, 40, broker_now_ms())
+        let slow_cli = BrokerClient.new(1, 40, host_now_ms())
         test_dispatch_str(
             mut state,
             mut slow_cli,
@@ -654,8 +654,8 @@ test "broker abort and dispose cancel pending scheduled chunks and prevent leak 
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-ab")
-        let state = BrokerState.new(move cfg, move paths, 6666, broker_now_ms(), std.sys.Clock.now())
-        let client = BrokerClient.new(1, 50, broker_now_ms())
+        let state = BrokerState.new(move cfg, move paths, 6666, host_now_ms(), std.sys.Clock.now())
+        let client = BrokerClient.new(1, 50, host_now_ms())
 
         test_dispatch_str(
             mut state,
@@ -686,7 +686,7 @@ test "broker abort and dispose cancel pending scheduled chunks and prevent leak 
             .None => -1,
         }
         let far_future = std.sys.Clock.now() + 60_000_000_000u64
-        let _ = broker_tick_scheduled(mut state, far_future, broker_now_ms())
+        let _ = broker_tick_scheduled(mut state, far_future, host_now_ms())
         let seq_after_tick = match state.sessions.get_view("s-ab") {
             .Some(s) => s.ring.last_seq,
             .None => -1,
@@ -717,7 +717,7 @@ test "broker abort and dispose cancel pending scheduled chunks and prevent leak 
             "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-ab-2\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-ab\"}}}",
         )
         let _ = test_drain_outbox_frames(mut client)?
-        let _ = broker_tick_scheduled(mut state, far_future, broker_now_ms())
+        let _ = broker_tick_scheduled(mut state, far_future, host_now_ms())
         let reopened_last = match state.sessions.get_view("s-ab") {
             .Some(s) => s.ring.last_seq,
             .None => -1,
@@ -764,7 +764,7 @@ test "broker daemon.stop ifIdle refuses busy while SessionEngine holds uncommitt
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-unack")
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
-        let now_ms = broker_now_ms()
+        let now_ms = host_now_ms()
         let state = BrokerState.new(move cfg, move paths, 12345u32, now_ms, std.sys.Clock.now())
         let client = BrokerClient.new(1, 100, now_ms)
         client.conn_gen = 1u64
@@ -949,7 +949,7 @@ test "broker_ingest_driver_events broadcasts session.record_left_out for oversiz
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-lo")
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
-        let now_ms = broker_now_ms()
+        let now_ms = host_now_ms()
         let state = BrokerState.new(move cfg, move paths, 12346u32, now_ms, std.sys.Clock.now())
 
         let ring = BrokerRing.new(state.config.retain_bytes, .None, 0, state.config.segment_bytes)
@@ -1028,8 +1028,8 @@ test "broker resources cap at 50 and keep running sessions before idle ones" {
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-res")
-        let state = BrokerState.new(move cfg, move paths, 1234, broker_now_ms(), std.sys.Clock.now())
-        let client = BrokerClient.new(1, 10, broker_now_ms())
+        let state = BrokerState.new(move cfg, move paths, 1234, host_now_ms(), std.sys.Clock.now())
+        let client = BrokerClient.new(1, 10, host_now_ms())
         for i in 0..51 {
             test_dispatch_str(mut state, mut client,
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-$i\",\"runtimeId\":\"blood-echo\",\"options\":{\"sessionId\":\"s-$i\"}}}")
@@ -1038,7 +1038,7 @@ test "broker resources cap at 50 and keep running sessions before idle ones" {
         active.driver_kind = .Oar
         active.running = true
         state.sessions.insert("s-0", move active)
-        let result = broker_resources(mut state.resources, state.sessions, broker_now_ms(), std.sys.Clock.now())?
+        let result = broker_resources(mut state.resources, state.sessions, host_now_ms(), std.sys.Clock.now())?
         let cursor = std.json.Cursor.new(std.bytes.of_str(result))
         assert cursor.bool_or("sessionsTruncated", false)?
         assert cursor.i64_or("totalLiveSessions", 0)? == 51
@@ -1128,7 +1128,7 @@ test "broker parallel ACP session.start opens 10 slow-handshake agents concurren
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-par")
-        let now_ms = broker_now_ms()
+        let now_ms = host_now_ms()
         let state = BrokerState.new(move cfg, move paths, 7777u32, now_ms, std.sys.Clock.now())
         let drivers = BrokerDrivers.new()
 
@@ -1276,7 +1276,7 @@ test "broker pending ACP open aborts process group and releases lock on client d
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-disc")
-        let now_ms = broker_now_ms()
+        let now_ms = host_now_ms()
         let state = BrokerState.new(move cfg, move paths, 7778u32, now_ms, std.sys.Clock.now())
         let drivers = BrokerDrivers.new()
 
@@ -1349,7 +1349,7 @@ test "broker ACP session.acpEnvV1 gates profile env and verified Leader enforcem
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-env")
-        let now_ms = broker_now_ms()
+        let now_ms = host_now_ms()
         let state = BrokerState.new(move cfg, move paths, 7779u32, now_ms, std.sys.Clock.now())
         let drivers = BrokerDrivers.new()
 
@@ -1455,9 +1455,9 @@ test "broker session.start rejects legacy driverProtocol oar fail-closed" {
         let paths = BrokerPaths.for_root(tmp.path())
         broker_ensure_dirs(paths)?
         let cfg = BrokerConfig.default_for(tmp.path(), "fp-no-oar")
-        let state = BrokerState.new(move cfg, move paths, 1234, broker_now_ms(), std.sys.Clock.now())
+        let state = BrokerState.new(move cfg, move paths, 1234, host_now_ms(), std.sys.Clock.now())
         let drivers = BrokerDrivers.new()
-        let client = BrokerClient.new(1, 73, broker_now_ms())
+        let client = BrokerClient.new(1, 73, host_now_ms())
         client.kind = "host"
         state.clients.insert(73, move client)
         let cwd_j = std.json.encode<str>(tmp.path())

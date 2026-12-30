@@ -1,0 +1,1597 @@
+namespace yuki_server
+
+// Domain unit tests for conversations, inbox, sessions, and relay/devbox.
+
+pub fn domain_conv_test_contains(hay: str, needle: str) -> bool {
+    domain_conv_find_substr(hay, needle).is_some()
+}
+
+
+pub fn domain_conv_extract_nested_str(json: str, outer: str, inner: str) -> str {
+    let b = host_str_bytes(if json.is_empty() { "{}" } else { json })
+    let cur = std.json.Cursor.new(b.view_of())
+    match try cur.next_doc() {
+        .Ok(.Some(doc)) => match acp_json_opt_field(doc, outer) {
+            .Some(o) => acp_json_opt_str(o, inner) ?? "",
+            .None => "",
+        },
+        _ => "",
+    }
+}
+
+
+pub fn domain_conv_extract_first_reply_id(json: str) -> str {
+    let b = host_str_bytes(if json.is_empty() { "{}" } else { json })
+    let cur = std.json.Cursor.new(b.view_of())
+    match try cur.next_doc() {
+        .Ok(.Some(doc)) => match acp_json_opt_field(doc, "replies") {
+            .Some(arr) => {
+                let it = arr
+                match acp_json_next_elem(mut it) {
+                    .Some(elem) => acp_json_opt_str(elem, "id") ?? "",
+                    .None => "",
+                }
+            },
+            .None => "",
+        },
+        _ => "",
+    }
+}
+
+
+pub fn di_test_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    for start in 0..(hlen - nlen + 1) {
+        let ok = for j in 0..nlen {
+            if haystack.byte(start + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+
+pub fn domain_sess_test_contains(hay: str, needle: str) -> bool {
+    domain_sess_find_substr(hay, needle).is_some()
+}
+
+
+// ---- Tests from native/server/domain_conversations.blood ----
+
+
+test "D19 domain_conversations_ops exports exact 50 canonical ops" {
+    let ops = domain_conversations_ops()
+    assert ops.len() == 50u64
+    let expected = [
+        "conversations.ensureGlobalLeader",
+        "conversations.switchGlobalLeader",
+        "conversations.setLeaderInstructions",
+        "conversations.setLeaderProfile",
+        "conversations.create",
+        "conversations.openProjectChat",
+        "conversations.discardDraft",
+        "conversations.update",
+        "conversations.deleteArchived",
+        "conversations.send",
+        "conversations.stop",
+        "conversations.answerAsk",
+        "conversations.retry",
+        "conversations.rewind",
+        "conversations.retract",
+        "conversations.recall",
+        "conversations.editQueuedLock",
+        "conversations.editQueuedUnlock",
+        "conversations.editQueuedSave",
+        "conversations.deliverNow",
+        "conversations.read",
+        "conversations.history",
+        "conversations.resetContext",
+        "conversations.commands",
+        "conversations.setModelOverride",
+        "conversations.switchProjectAgent",
+        "conversations.switchTaskAgent",
+        "conversations.attach",
+        "conversations.unattach",
+        "conversations.attachment",
+    ]
+    for i in 0..expected.len() {
+        assert ops[i].name == expected[i]
+        assert ops[i].target == "conversations"
+    }
+}
+
+
+test "D19 Global Leader singleton, switch, instructions, profile, and 10-section state projection" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d19-gl")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path().clone()), "linux", 1000i64)?
+        let _ = host_db_create_agent(db, "ag-1", "Alice", "claude", .None, 1000i64)?
+        let _ = host_db_create_agent(db, "ag-2", "Bob", "codex", .None, 1001i64)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path().clone(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 2000i64)
+
+        // Empty state projection for `conversations` must have ALL 10 exact sections!
+        let empty_snap_opt = domain_conversations_project_state(db, rt, "conversations", false, 2000i64)
+        let .Some(empty_snap) = empty_snap_opt else { fail ServerError.Assertion { detail: "missing conversations snap" } }
+        assert empty_snap.sections.len() == 10u64
+        let sec_names = [
+            "list", "archiveCounts", "archiveSettings", "replySuggestions", "settings",
+            "leaderInstructions", "leaderProfile", "memory", "globalLeader", "occupied",
+        ]
+        for i in 0..sec_names.len() {
+            assert empty_snap.sections[i].name == sec_names[i]
+            assert empty_snap.sections[i].revision.len() == 16u64
+        }
+        assert empty_snap.sections[0].json == "[]"
+        assert empty_snap.sections[8].json == "null"
+        assert empty_snap.sections[9].json == "[]"
+
+        // Without default agent and with 2 local agents, omitting agentId refuses `global_leader_required`.
+        let r_req = domain_conversations_dispatch(db, mut rt, "conversations", "ensureGlobalLeader", "{}", caller, 2005i64)
+        assert r_req is .Some(.Err { problem_code: .Some("global_leader_required"), .. })
+
+        // Explicit `ensureGlobalLeader` creates singleton; second call returns the EXACT SAME conversationId!
+        let gl1 = domain_conversations_dispatch(db, mut rt, "conversations", "ensureGlobalLeader", "{\"agentId\":\"ag-1\"}", caller, 2010i64)
+        let .Some(.Ok { result_json: gl1_j, .. }) = gl1 else { fail ServerError.Assertion { detail: "ensureGlobalLeader failed" } }
+        let gl_cid = domain_conv_extract_nested_str(gl1_j, "globalLeader", "conversationId")
+        assert !gl_cid.is_empty()
+        assert domain_conv_extract_nested_str(gl1_j, "globalLeader", "agentId") == "ag-1"
+
+        let gl2 = domain_conversations_dispatch(db, mut rt, "conversations", "ensureGlobalLeader", "{\"agentId\":\"ag-2\"}", caller, 2011i64)
+        let .Some(.Ok { result_json: gl2_j, .. }) = gl2 else { fail ServerError.Assertion { detail: "ensureGlobalLeader 2 failed" } }
+        assert domain_conv_extract_nested_str(gl2_j, "globalLeader", "conversationId") == gl_cid
+        assert domain_conv_extract_nested_str(gl2_j, "globalLeader", "agentId") == "ag-1"
+
+        // Archiving the Global Leader chat is refused (`global_leader_chat`)!
+        let arch_gl = domain_conversations_dispatch(
+            db, mut rt, "conversations", "update",
+            "{\"conversationId\":\"$gl_cid\",\"archived\":true}",
+            caller, 2012i64,
+        )
+        assert arch_gl is .Some(.Err { problem_code: .Some("global_leader_chat"), .. })
+
+        // `switchGlobalLeader` verifies previousAgentId and moves singleton to `ag-2`.
+        let sw_bad = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchGlobalLeader",
+            "{\"conversationId\":\"$gl_cid\",\"previousAgentId\":\"ag-2\",\"agentId\":\"ag-1\"}",
+            caller, 2013i64,
+        )
+        assert sw_bad is .Some(.Err { problem_code: .Some("leader_changed"), .. })
+
+        let sw_ok = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchGlobalLeader",
+            "{\"conversationId\":\"$gl_cid\",\"previousAgentId\":\"ag-1\",\"agentId\":\"ag-2\"}",
+            caller, 2014i64,
+        )
+        let .Some(.Ok { result_json: sw_j, .. }) = sw_ok else { fail ServerError.Assertion { detail: "switchGlobalLeader failed" } }
+        assert domain_conv_extract_nested_str(sw_j, "globalLeader", "agentId") == "ag-2"
+
+        // `setLeaderInstructions` & `setLeaderProfile` reflected in `conversations` projection!
+        let li = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setLeaderInstructions",
+            "{\"instructions\":\"  Ship zero regressions.  \"}",
+            caller, 2015i64,
+        )
+        assert li is .Some(.Ok { result_json: "{\"instructions\":\"Ship zero regressions.\"}", .. })
+
+        let lp = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setLeaderProfile",
+            "{\"name\":\"Captain Yuki\",\"avatarSeed\":\"\"}",
+            caller, 2016i64,
+        )
+        assert lp is .Some(.Ok { result_json: "{\"name\":\"Captain Yuki\",\"avatarSeed\":\"\"}", .. })
+
+        let lp_bad = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setLeaderProfile",
+            "{\"name\":\"Bad\\nName\"}",
+            caller, 2017i64,
+        )
+        assert lp_bad is .Some(.Err { problem_code: .Some("bad_request"), .. })
+
+        let pop_snap_opt = domain_conversations_project_state(db, rt, "conversations", false, 2020i64)
+        let .Some(pop_snap) = pop_snap_opt else { fail ServerError.Assertion { detail: "missing populated snap" } }
+        assert pop_snap.sections[5].json == "\"Ship zero regressions.\""
+        assert domain_conv_test_contains(pop_snap.sections[6].json, "\"name\":\"Captain Yuki\"")
+        assert domain_conv_test_contains(pop_snap.sections[8].json, "\"agentId\":\"ag-2\"")
+    }
+}
+
+
+test "D19 PM 144 draft promote dedup, ADR-0001 default steer vs queue, busy-turn archive guard, and all remaining P0 ops" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d19-all")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path().clone()), "linux", 1000i64)?
+        let _ = host_db_create_agent(db, "ag-a", "Alpha", "claude", .Some("sonnet-4"), 1000i64)?
+        let _ = host_db_create_agent(db, "ag-b", "Beta", "codex", .Some("gpt-5"), 1001i64)?
+        let _ = host_db_create_project(db, "proj-1", "MainRepo", "", 1000i64)?
+        let _ = host_db_create_task(db, "task-1", "Feature", "Spec", .Some("proj-1"), .Some("ag-a"), 1000i64)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path().clone(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.paired(10u64, "dev-phone-1", .RelayE2ee, .None, .None, 2000i64)
+
+        // 1. `openProjectChat` draft -> project `conversations.<id>` (4 sections) -> `discardDraft`
+        let d_open = domain_conversations_dispatch(
+            db, mut rt, "conversations", "openProjectChat",
+            "{\"projectId\":\"proj-1\",\"agentId\":\"ag-a\",\"draft\":true}",
+            caller, 2000i64,
+        )
+        let .Some(.Ok { result_json: d_open_j, .. }) = d_open else { fail ServerError.Assertion { detail: "openProjectChat draft failed" } }
+        assert domain_conv_test_contains(d_open_j, "\"draft\":true")
+        let draft_discard_id = domain_conv_extract_nested_str(d_open_j, "conversation", "id")
+        let d_snap = domain_conversations_project_state(db, rt, "conversations.$draft_discard_id", false, 2001i64)
+        let .Some(ds) = d_snap else { fail ServerError.Assertion { detail: "expected draft detail snap" } }
+        assert ds.sections.len() == 4u64
+        assert ds.sections[0].name == "info"
+        assert ds.sections[1].name == "members"
+        assert ds.sections[2].name == "timeline"
+        assert ds.sections[3].name == "usage"
+
+        let disc = domain_conversations_dispatch(
+            db, mut rt, "conversations", "discardDraft",
+            "{\"conversationId\":\"$draft_discard_id\"}",
+            caller, 2002i64,
+        )
+        assert disc is .Some(.Ok { result_json: "{\"discarded\":true}", .. })
+        assert domain_conversations_project_state(db, rt, "conversations.$draft_discard_id", false, 2003i64).is_none()
+
+        // 2. PM 144: Draft first-send promotion + retry after lost reply (dedup checked BEFORE volatile draft lookup!).
+        let d2 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "create",
+            "{\"projectId\":\"proj-1\",\"agentIds\":[\"ag-a\"],\"draft\":true,\"name\":\"DraftChat\"}",
+            caller, 2010i64,
+        )
+        let .Some(.Ok { result_json: d2_j, .. }) = d2 else { fail ServerError.Assertion { detail: "create draft failed" } }
+        let cid = domain_conv_extract_nested_str(d2_j, "conversation", "id")
+
+        let send1_args = "{\"conversationId\":\"$cid\",\"text\":\"first turn\",\"clientId\":\"cid-1\",\"clientMutationId\":\"mut-1\"}"
+        let s1 = domain_conversations_dispatch(db, mut rt, "conversations", "send", send1_args, caller, 2011i64)
+        let .Some(.Ok { result_json: s1_j, .. }) = s1 else { fail ServerError.Assertion { detail: "send1 failed" } }
+        let msg1_id = domain_conv_extract_nested_str(s1_j, "message", "id")
+        let reply1_id = domain_conv_extract_first_reply_id(s1_j)
+        assert msg1_id == "cid-1" && !reply1_id.is_empty()
+
+        // Retry with SAME `clientMutationId` (even via different transport same deviceId!) -> exact replay!
+        let caller_ssh = CallerContext.paired(11u64, "dev-phone-1", .SshTunnel, .None, .None, 2012i64)
+        let s1_replay = domain_conversations_dispatch(db, mut rt, "conversations", "send", send1_args, caller_ssh, 2012i64)
+        let .Some(.Ok { result_json: s1_rep_j, .. }) = s1_replay else { fail ServerError.Assertion { detail: "PM 144 clientMutationId replay failed" } }
+        assert s1_rep_j == s1_j
+
+        // Retry with SAME `(conversationId, clientId)` without `clientMutationId` -> exact dedup (no duplicate message)!
+        let s1_cid_replay = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid\",\"text\":\"first turn\",\"clientId\":\"cid-1\"}",
+            caller, 2013i64,
+        )
+        let .Some(.Ok { result_json: s1_cr_j, .. }) = s1_cid_replay else { fail ServerError.Assertion { detail: "PM 144 clientId replay failed" } }
+        assert domain_conv_extract_nested_str(s1_cr_j, "message", "id") == msg1_id
+        assert domain_conv_extract_first_reply_id(s1_cr_j) == reply1_id
+
+        let taken = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid\",\"text\":\"new\",\"clientId\":\"$reply1_id\"}",
+            caller, 2013i64,
+        )
+        assert taken is .Some(.Err { problem_code: .Some("client_id_taken"), .. })
+
+        // 3. Busy-turn archive guard: `reply1_id` is `working`, so archiving MUST be refused (`conversation_busy`)!
+        let arch_busy = domain_conversations_dispatch(
+            db, mut rt, "conversations", "update",
+            "{\"conversationId\":\"$cid\",\"archived\":true}",
+            caller, 2014i64,
+        )
+        assert arch_busy is .Some(.Err { problem_code: .Some("conversation_busy"), .. })
+
+        // A working row without a live ACP turn must fall back to the durable queue.
+        let steer_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid\",\"text\":\"steer mid-turn\"}",
+            caller, 2015i64,
+        )
+        let .Some(.Ok { result_json: steer_j, .. }) = steer_res else { fail ServerError.Assertion { detail: "ADR-0001 default steer failed" } }
+        assert domain_conv_test_contains(steer_j, "\"status\":\"queued\"")
+        assert !domain_conv_test_contains(steer_j, "\"joined\":[\"ag-a\"]")
+
+        // Earlier Blood versions stored the clientId only in data, with a generated primary key.
+        let legacy_id = domain_conv_extract_nested_str(steer_j, "message", "id")
+        db.exec("UPDATE message SET data = json_set(data, '$.clientId', 'legacy') WHERE id = '$legacy_id';")?
+        let legacy = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid\",\"text\":\"steer mid-turn\",\"clientId\":\"legacy\"}",
+            caller, 2015i64,
+        )
+        let .Some(.Ok { result_json: replay, .. }) = legacy else { fail ServerError.Assertion { detail: "legacy replay failed" } }
+        assert domain_conv_extract_nested_str(replay, "message", "id") == legacy_id
+
+        // 5. ADR-0001: Explicit `mode: "queue"` queues a held message -> `editQueuedLock`, `editQueuedSave`, `editQueuedUnlock`, `deliverNow`, `recall`!
+        let q1 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid\",\"text\":\"queued msg 1\",\"mode\":\"queue\"}",
+            caller, 2016i64,
+        )
+        let .Some(.Ok { result_json: q1_j, .. }) = q1 else { fail ServerError.Assertion { detail: "queued send 1 failed" } }
+        let q1_msg_id = domain_conv_extract_nested_str(q1_j, "message", "id")
+
+        let lock_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "editQueuedLock",
+            "{\"conversationId\":\"$cid\",\"messageId\":\"$q1_msg_id\"}",
+            caller, 2017i64,
+        )
+        let .Some(.Ok { result_json: lock_j, .. }) = lock_res else { fail ServerError.Assertion { detail: "editQueuedLock failed" } }
+        assert domain_conv_test_contains(lock_j, "\"locked\":true")
+
+        let unlock_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "editQueuedUnlock",
+            "{\"conversationId\":\"$cid\",\"messageId\":\"$q1_msg_id\"}",
+            caller, 2018i64,
+        )
+        assert unlock_res is .Some(.Ok { result_json: _, .. })
+        let .Some(.Ok { result_json: unl_j, .. }) = unlock_res else { fail ServerError.Assertion { detail: "unlock failed" } }
+        assert domain_conv_test_contains(unl_j, "\"unlocked\":true")
+
+        let save_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "editQueuedSave",
+            "{\"conversationId\":\"$cid\",\"messageId\":\"$q1_msg_id\",\"text\":\"edited queued 1\"}",
+            caller, 2019i64,
+        )
+        let .Some(.Ok { result_json: save_j, .. }) = save_res else { fail ServerError.Assertion { detail: "editQueuedSave failed" } }
+        assert domain_conv_test_contains(save_j, "\"saved\":true")
+        assert domain_conv_test_contains(save_j, "edited queued 1")
+
+        let dn_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "deliverNow",
+            "{\"conversationId\":\"$cid\",\"messageId\":\"$q1_msg_id\"}",
+            caller, 2020i64,
+        )
+        let .Some(.Ok { result_json: dn_j, .. }) = dn_res else { fail ServerError.Assertion { detail: "deliverNow failed" } }
+        assert domain_conv_test_contains(dn_j, "\"delivered\":false")
+        assert domain_conv_test_contains(dn_j, "\"landed\":\"rejected\"")
+
+        // Second queued message -> `recall` takes it back cleanly.
+        let q2 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid\",\"text\":\"queued msg 2\",\"mode\":\"queue\"}",
+            caller, 2021i64,
+        )
+        let .Some(.Ok { result_json: q2_j, .. }) = q2 else { fail ServerError.Assertion { detail: "queued send 2 failed" } }
+        let q2_msg_id = domain_conv_extract_nested_str(q2_j, "message", "id")
+        let rec_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "recall",
+            "{\"conversationId\":\"$cid\",\"messageId\":\"$q2_msg_id\"}",
+            caller, 2022i64,
+        )
+        let .Some(.Ok { result_json: rec_j, .. }) = rec_res else { fail ServerError.Assertion { detail: "recall failed" } }
+        assert domain_conv_test_contains(rec_j, "\"recalled\":true")
+
+        // 6. `answerAsk` on waiting reply, then `stop`, then `retract`.
+        db.exec("UPDATE message SET status = 'waiting_for_input', data = '{\"ask\":{\"requestId\":\"ask-1\",\"questions\":[]}}' WHERE id = '$reply1_id';")?
+        let ans = domain_conversations_dispatch(
+            db, mut rt, "conversations", "answerAsk",
+            "{\"conversationId\":\"$cid\",\"messageId\":\"$reply1_id\",\"requestId\":\"ask-1\",\"answer\":{\"kind\":\"answered\",\"answers\":{\"q1\":{\"text\":\"yes\"}}}}",
+            caller, 2023i64,
+        )
+        assert ans is .Some(.Ok { result_json: "{\"answered\":false}", .. })
+
+        let stp = domain_conversations_dispatch(
+            db, mut rt, "conversations", "stop",
+            "{\"conversationId\":\"$cid\",\"messageId\":\"$reply1_id\"}",
+            caller, 2024i64,
+        )
+        let .Some(.Ok { result_json: stp_j, .. }) = stp else { fail ServerError.Assertion { detail: "stop failed" } }
+        assert domain_conv_test_contains(stp_j, "\"status\":\"stopped\"")
+
+        // Send a fresh tail message, stop its empty reply, and `retract` it!
+        let s_tail = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid\",\"text\":\"oops\"}",
+            caller, 2025i64,
+        )
+        let .Some(.Ok { result_json: st_j, .. }) = s_tail else { fail ServerError.Assertion { detail: "tail send failed" } }
+        let tail_uid = domain_conv_extract_nested_str(st_j, "message", "id")
+        let _ = domain_conversations_dispatch(db, mut rt, "conversations", "stop", "{\"conversationId\":\"$cid\"}", caller, 2026i64)
+        let ret = domain_conversations_dispatch(
+            db, mut rt, "conversations", "retract",
+            "{\"conversationId\":\"$cid\",\"messageId\":\"$tail_uid\"}",
+            caller, 2027i64,
+        )
+        let .Some(.Ok { result_json: ret_j, .. }) = ret else { fail ServerError.Assertion { detail: "retract failed" } }
+        assert domain_conv_test_contains(ret_j, "\"retracted\":true")
+
+        // 7. `retry` on failed reply, then `rewind`, `read`, `history`, `commands`, `resetContext`, `setModelOverride`, `switchProjectAgent`.
+        db.exec("UPDATE message SET status = 'failed' WHERE id = '$reply1_id';")?
+        let rty = domain_conversations_dispatch(
+            db, mut rt, "conversations", "retry",
+            "{\"conversationId\":\"$cid\",\"messageId\":\"$reply1_id\"}",
+            caller, 2028i64,
+        )
+        let .Some(.Ok { result_json: rty_j, .. }) = rty else { fail ServerError.Assertion { detail: "retry failed" } }
+        assert domain_conv_test_contains(rty_j, "\"status\":\"queued\"")
+
+        let rw = domain_conversations_dispatch(
+            db, mut rt, "conversations", "rewind",
+            "{\"conversationId\":\"$cid\",\"messageId\":\"$msg1_id\",\"text\":\"rewound prompt\"}",
+            caller, 2029i64,
+        )
+        let .Some(.Ok { result_json: rw_j, .. }) = rw else { fail ServerError.Assertion { detail: "rewind failed" } }
+        assert domain_conv_test_contains(rw_j, "rewound prompt")
+        // Stop queued reply so conversation is idle for metadata/context ops.
+        let _ = domain_conversations_dispatch(db, mut rt, "conversations", "stop", "{\"conversationId\":\"$cid\"}", caller, 2030i64)
+
+        let rd = domain_conversations_dispatch(
+            db, mut rt, "conversations", "read",
+            "{\"conversationId\":\"$cid\",\"seq\":999}",
+            caller, 2031i64,
+        )
+        assert rd is .Some(.Ok { .. })
+
+        let hist = domain_conversations_dispatch(
+            db, mut rt, "conversations", "history",
+            "{\"conversationId\":\"$cid\",\"limit\":10}",
+            caller, 2032i64,
+        )
+        let .Some(.Ok { result_json: hist_j, .. }) = hist else { fail ServerError.Assertion { detail: "history failed" } }
+        assert domain_conv_test_contains(hist_j, "rewound prompt")
+
+        let cmds = domain_conversations_dispatch(
+            db, mut rt, "conversations", "commands",
+            "{\"conversationId\":\"$cid\"}",
+            caller, 2033i64,
+        )
+        let .Some(.Ok { result_json: cmds_j, .. }) = cmds else { fail ServerError.Assertion { detail: "commands failed" } }
+        assert domain_conv_test_contains(cmds_j, "\"commands\":")
+
+        let rc = domain_conversations_dispatch(
+            db, mut rt, "conversations", "resetContext",
+            "{\"conversationId\":\"$cid\"}",
+            caller, 2034i64,
+        )
+        let .Some(.Ok { result_json: rc_j, .. }) = rc else { fail ServerError.Assertion { detail: "resetContext failed" } }
+        assert domain_conv_test_contains(rc_j, "\"conversations\":[\"$cid\"]")
+
+        let smo = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setModelOverride",
+            "{\"conversationId\":\"$cid\",\"agentId\":\"ag-a\",\"model\":\"claude:opus-4\"}",
+            caller, 2035i64,
+        )
+        let .Some(.Ok { result_json: smo_j, .. }) = smo else { fail ServerError.Assertion { detail: "setModelOverride failed" } }
+        assert domain_conv_test_contains(smo_j, "\"modelOverride\":\"claude:opus-4\"")
+
+        let spa = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchProjectAgent",
+            "{\"conversationId\":\"$cid\",\"previousAgentId\":\"ag-a\",\"agentId\":\"ag-b\"}",
+            caller, 2036i64,
+        )
+        let .Some(.Ok { result_json: spa_j, .. }) = spa else { fail ServerError.Assertion { detail: "switchProjectAgent failed" } }
+        assert domain_conv_test_contains(spa_j, "\"directAgentId\":\"ag-b\"")
+
+        // 8. `attach`, `attachment`, `unattach`
+        let payload = std.bytes.Bytes.new()
+        payload.push_str("note-bytes")
+        let b64 = host_base64_encode(payload.view_of())
+        let att_up = domain_conversations_dispatch(
+            db, mut rt, "conversations", "attach",
+            "{\"conversationId\":\"$cid\",\"uploadId\":\"up-1\",\"name\":\"note.txt\",\"contentType\":\"text/plain\",\"index\":0,\"last\":true,\"data\":\"$b64\"}",
+            caller, 2037i64,
+        )
+        let .Some(.Ok { result_json: att_up_j, .. }) = att_up else { fail ServerError.Assertion { detail: "attach failed" } }
+        assert domain_conv_test_contains(att_up_j, "\"id\":\"up-1\"")
+
+        let att_get = domain_conversations_dispatch(
+            db, mut rt, "conversations", "attachment",
+            "{\"conversationId\":\"$cid\",\"attachmentId\":\"up-1\"}",
+            caller, 2038i64,
+        )
+        let .Some(.Ok { result_json: att_get_j, .. }) = att_get else { fail ServerError.Assertion { detail: "attachment failed" } }
+        assert domain_conv_test_contains(att_get_j, "\"data\":\"$b64\"")
+
+        let att_un = domain_conversations_dispatch(
+            db, mut rt, "conversations", "unattach",
+            "{\"conversationId\":\"$cid\",\"attachmentId\":\"up-1\"}",
+            caller, 2039i64,
+        )
+        assert att_un is .Some(.Ok { result_json: "{\"removed\":true}", .. })
+
+        // 9. `switchTaskAgent` on a task execution conversation
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, name_source, goal, decided, steward_id, archived, read_seq, last_seq, scope, task_id, created_at, updated_at)
+             VALUES ('conv-task-1', 'proj-1', 'group', 'TaskChat', 'agent', '', '', 'ag-a', 0, 0, 0, 'task', 'task-1', 1000, 1000);",
+        )?
+        let sta = domain_conversations_dispatch(
+            db, mut rt, "conversations", "switchTaskAgent",
+            "{\"conversationId\":\"conv-task-1\",\"previousAgentId\":\"ag-a\",\"agentId\":\"ag-b\",\"modelOverride\":\"codex:gpt-5\"}",
+            caller, 2040i64,
+        )
+        assert sta is .Some(.Ok { result_json: "{\"taskId\":\"task-1\"}", .. })
+
+        // 10. Archive now that conversation is idle -> `archivedConversations` projection -> `deleteArchived`!
+        let arch_ok = domain_conversations_dispatch(
+            db, mut rt, "conversations", "update",
+            "{\"conversationId\":\"$cid\",\"archived\":true}",
+            caller, 2041i64,
+        )
+        assert arch_ok is .Some(.Ok { .. })
+        let arch_snap_opt = domain_conversations_project_state(db, rt, "archivedConversations", false, 2042i64)
+        let .Some(arch_snap) = arch_snap_opt else { fail ServerError.Assertion { detail: "expected archivedConversations snap" } }
+        assert arch_snap.sections.len() == 1u64
+        assert arch_snap.sections[0].name == "list"
+        assert domain_conv_test_contains(arch_snap.sections[0].json, "\"id\":\"$cid\"")
+
+        let del_arch = domain_conversations_dispatch(
+            db, mut rt, "conversations", "deleteArchived",
+            "{\"conversationIds\":[\"$cid\"]}",
+            caller, 2043i64,
+        )
+        let .Some(.Ok { result_json: da_j, .. }) = del_arch else { fail ServerError.Assertion { detail: "deleteArchived failed" } }
+        assert domain_conv_test_contains(da_j, "\"$cid\"")
+        assert domain_conversations_project_state(db, rt, "conversations.$cid", false, 2044i64).is_none()
+
+        // 11. Draft attach -> draft promote send claiming attachment + `conversations.<id>` usage projection!
+        let d3 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "openProjectChat",
+            "{\"projectId\":\"proj-1\",\"agentId\":\"ag-a\",\"draft\":true}",
+            caller, 2050i64,
+        )
+        let .Some(.Ok { result_json: d3_j, .. }) = d3 else { fail ServerError.Assertion { detail: "d3 draft failed" } }
+        let cid3 = domain_conv_extract_nested_str(d3_j, "conversation", "id")
+        let d_att = domain_conversations_dispatch(
+            db, mut rt, "conversations", "attach",
+            "{\"conversationId\":\"$cid3\",\"uploadId\":\"up-draft-1\",\"name\":\"spec.txt\",\"contentType\":\"text/plain\",\"index\":0,\"last\":true,\"data\":\"$b64\"}",
+            caller, 2051i64,
+        )
+        assert d_att is .Some(.Ok { .. })
+        let d_send = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid3\",\"text\":\"see spec\",\"attachments\":[\"up-draft-1\"],\"clientId\":\"c-att-1\"}",
+            caller, 2052i64,
+        )
+        let .Some(.Ok { result_json: ds_j, .. }) = d_send else { fail ServerError.Assertion { detail: "draft send with attachment failed" } }
+        assert domain_conv_test_contains(ds_j, "\"id\":\"up-draft-1\"")
+        // Verify attachment is now sent (`unattach` returns false).
+        let un_sent = domain_conversations_dispatch(
+            db, mut rt, "conversations", "unattach",
+            "{\"conversationId\":\"$cid3\",\"attachmentId\":\"up-draft-1\"}",
+            caller, 2053i64,
+        )
+        assert un_sent is .Some(.Ok { result_json: "{\"removed\":false}", .. })
+        // Populate usage row and verify `conversations.<id>` `usage` section!
+        db.exec(
+            "INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model, input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status)
+             VALUES (2054, NULL, 'ag-a', '$cid3', 'claude', 'sonnet-4', 200, 80, 20, 10, 310, 1, 0.05, 1, 0.04, 'ok');",
+        )?
+        let detail_opt = domain_conversations_project_state(db, rt, "conversations.$cid3", false, 2055i64)
+        let .Some(detail_snap) = detail_opt else { fail ServerError.Assertion { detail: "expected populated detail snap" } }
+        assert detail_snap.sections.len() == 4u64
+        assert domain_conv_test_contains(detail_snap.sections[3].json, "\"conversationId\":\"$cid3\"")
+        assert domain_conv_test_contains(detail_snap.sections[3].json, "\"total\":310")
+        assert domain_conv_test_contains(detail_snap.sections[3].json, "\"cost\":0.04")
+    }
+}
+
+
+test "D19 verifier #688 P1/P2 regressions: UTF-8 preview/unread, held queue guards, send blocks/artifactRefs/mentions/into, shared resetContext, resumeId/discardDraft/dirIds/occupied" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d19-reg688")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let primary_mid = host_db_ensure_primary_machine(db, "local", .Some(tmp.path().clone()), "linux", 1000i64)?
+        let _ = host_db_create_agent(db, "ag-a", "Alice", "claude", .None, 1000i64)?
+        let _ = host_db_create_agent(db, "ag-b", "Bob", "codex", .None, 1001i64)?
+        let _ = host_db_create_project(db, "proj-1", "Alpha", "", 1000i64)?
+        let _ = host_db_create_project(db, "proj-2", "Beta", "", 1000i64)?
+        let _ = host_db_create_task(db, "wt-1", "Workspace Task", "Spec", .Some("proj-1"), .Some("ag-a"), 1000i64)?
+        db.exec("INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES ('dir-1', '$primary_mid', '/tmp/p1', 1000, 1000);")?
+        db.exec("INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES ('dir-foreign', '$primary_mid', '/tmp/p2', 1000, 1000);")?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', 'dir-1', 0);")?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-2', 'dir-foreign', 0);")?
+        db.exec(
+            "INSERT INTO artifact (id, title, kind, current_version, created_by_kind, created_at, updated_at)
+             VALUES ('art-1', 'Spec Doc', 'markdown', 3, 'user', 1000, 1000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path().clone(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 3000i64)
+
+        // --- #1 [P1]: UTF-8 safe preview, non-empty non-system preview, unread strictly agent done/failed/stopped ---
+        let c1_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "create",
+            "{\"projectId\":\"proj-1\",\"agentIds\":[\"ag-a\"]}",
+            caller, 3001i64,
+        )
+        let .Some(.Ok { result_json: c1_j, .. }) = c1_res else { fail ServerError.Assertion { detail: "create c1 failed" } }
+        let cid1 = domain_conv_extract_nested_str(c1_j, "conversation", "id")
+        // 50 CJK chars = 150 UTF-8 bytes (> 140 byte cap, 140 is NOT a multiple of 3 -> hits mid-char boundary if naive!).
+        let long_cjk = "中文测试消息内容验证边界截断不会产生乱码字符中文测试消息内容验证边界截断不会产生乱码字符中文测试消息内容验证"
+        let s1 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid1\",\"text\":\"$long_cjk\",\"clientId\":\"cjk-1\"}",
+            caller, 3002i64,
+        )
+        let .Some(.Ok { result_json: s1_j, .. }) = s1 else { fail ServerError.Assertion { detail: "send cjk failed" } }
+        let r1_id = domain_conv_extract_first_reply_id(s1_j)
+        // Mark reply as `working` (still empty text) AND insert a trailing `system` divider row.
+        db.exec("UPDATE message SET status = 'working', text = '' WHERE id = '$r1_id';")?
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, data, created_at, updated_at)
+             VALUES ('sys-div-1', '$cid1', 3, 'system', 'system', NULL, 'Context cleared', '', 'done', 1, '[]', '{\"event\":\"context_cleared\"}', 3003, 3003);",
+        )?
+        db.exec("UPDATE conversation SET last_seq = 3, read_seq = 1 WHERE id = '$cid1';")?
+
+        let snap1_opt = domain_conversations_project_state(db, rt, "conversations", false, 3004i64)
+        let .Some(snap1) = snap1_opt else { fail ServerError.Assertion { detail: "missing snap1" } }
+        let list1 = snap1.sections[0].json
+        // `cid1` is the only conversation in `list1` (JSON array of 1 ConversationSummary).
+        let b_list1 = host_str_bytes(if list1.is_empty() { "{}" } else { list1 })
+        let c_list1 = std.json.Cursor.new(b_list1.view_of())
+        let prev1 = match try c_list1.next_doc() {
+            .Ok(.Some(arr)) => {
+                let it = arr
+                match acp_json_next_elem(mut it) {
+                    .Some(elem) => acp_json_opt_str(elem, "preview") ?? "",
+                    .None => "",
+                }
+            },
+            _ => "",
+        }
+        // Must skip system divider & empty working reply, must NOT contain U+FFFD replacement char, must truncate on a clean 3-byte CJK boundary (46 * 3 = 138 bytes <= 140)!
+        assert domain_conv_test_contains(prev1, "中文测试")
+        assert !domain_conv_test_contains(prev1, "\u{FFFD}")
+        assert prev1.len() == 138u64
+        // Unread must be 0 while reply is `working` (even though seq=2 and system seq=3 > read_seq=1).
+        assert domain_conv_test_contains(list1, "\"unread\":0")
+        // Once reply transitions to `done`, unread becomes 1!
+        db.exec("UPDATE message SET status = 'done', text = 'finished' WHERE id = '$r1_id';")?
+        let snap1b_opt = domain_conversations_project_state(db, rt, "conversations", false, 3005i64)
+        let .Some(snap1b) = snap1b_opt else { fail ServerError.Assertion { detail: "missing snap1b" } }
+        assert domain_conv_test_contains(snap1b.sections[0].json, "\"unread\":1")
+
+        // --- #4 [P1]: recall tail check + history_revision bump, editQueuedSave empty reject + blocks, deliverNow steered last_seq + joined ---
+        let c2_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "openProjectChat",
+            "{\"projectId\":\"proj-1\",\"agentId\":\"ag-a\"}",
+            caller, 3010i64,
+        )
+        let .Some(.Ok { result_json: c2_j, .. }) = c2_res else { fail ServerError.Assertion { detail: "open c2 failed" } }
+        let cid2 = domain_conv_extract_nested_str(c2_j, "conversation", "id")
+        let other_chat = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid2\",\"text\":\"new\",\"clientId\":\"cjk-1\"}",
+            caller, 3010i64,
+        )
+        assert other_chat is .Some(.Err { problem_code: .Some("client_id_taken"), .. })
+        let u0 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid2\",\"text\":\"initial task\",\"clientId\":\"q-base\"}",
+            caller, 3011i64,
+        )
+        let .Some(.Ok { result_json: u0_j, .. }) = u0 else { fail ServerError.Assertion { detail: "u0 failed" } }
+        let r0_id = domain_conv_extract_first_reply_id(u0_j)
+        db.exec("UPDATE message SET status = 'working' WHERE id = '$r0_id';")?
+
+        // Queue q1 then q2 while r0 is working (so both are held).
+        let q1_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid2\",\"text\":\"queued one\",\"mode\":\"queue\",\"clientId\":\"q-1\"}",
+            caller, 3012i64,
+        )
+        let .Some(.Ok { result_json: q1_j, .. }) = q1_res else { fail ServerError.Assertion { detail: "q1 failed" } }
+        let q1_id = domain_conv_extract_nested_str(q1_j, "message", "id")
+        let q2_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid2\",\"text\":\"queued two\",\"mode\":\"queue\",\"clientId\":\"q-2\"}",
+            caller, 3013i64,
+        )
+        let .Some(.Ok { result_json: q2_j, .. }) = q2_res else { fail ServerError.Assertion { detail: "q2 failed" } }
+        let q2_id = domain_conv_extract_nested_str(q2_j, "message", "id")
+
+        // Recalling q1 MUST fail (`recalled: false`) because q2 is later in the timeline!
+        let rec_mid = domain_conversations_dispatch(
+            db, mut rt, "conversations", "recall",
+            "{\"conversationId\":\"$cid2\",\"messageId\":\"$q1_id\"}",
+            caller, 3014i64,
+        )
+        let .Some(.Ok { result_json: rec_mid_j, .. }) = rec_mid else { fail ServerError.Assertion { detail: "recall mid failed" } }
+        assert domain_conv_test_contains(rec_mid_j, "\"recalled\":false")
+
+        // Recalling q2 (at tail) MUST succeed AND bump history_revision!
+        let hrev_before = {
+            let s = db.prepare("SELECT history_revision FROM conversation WHERE id = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid2)?
+            let _ = s.step()?
+            s.column_i64(0)
+        }
+        let rec_tail = domain_conversations_dispatch(
+            db, mut rt, "conversations", "recall",
+            "{\"conversationId\":\"$cid2\",\"messageId\":\"$q2_id\"}",
+            caller, 3015i64,
+        )
+        let .Some(.Ok { result_json: rec_tail_j, .. }) = rec_tail else { fail ServerError.Assertion { detail: "recall tail failed" } }
+        assert domain_conv_test_contains(rec_tail_j, "\"recalled\":true")
+        let hrev_after = {
+            let s = db.prepare("SELECT history_revision FROM conversation WHERE id = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid2)?
+            let _ = s.step()?
+            s.column_i64(0)
+        }
+        assert hrev_after > hrev_before
+
+        // editQueuedSave with empty text & no attachments MUST return saved:false!
+        let eq_empty = domain_conversations_dispatch(
+            db, mut rt, "conversations", "editQueuedSave",
+            "{\"conversationId\":\"$cid2\",\"messageId\":\"$q1_id\",\"text\":\"   \"}",
+            caller, 3016i64,
+        )
+        let .Some(.Ok { result_json: eq_empty_j, .. }) = eq_empty else { fail ServerError.Assertion { detail: "editQueuedSave empty failed" } }
+        assert domain_conv_test_contains(eq_empty_j, "\"saved\":false")
+
+        // editQueuedSave with blocks MUST persist `blocks` in message.data!
+        let eq_blk = domain_conversations_dispatch(
+            db, mut rt, "conversations", "editQueuedSave",
+            "{\"conversationId\":\"$cid2\",\"messageId\":\"$q1_id\",\"text\":\"edited block\",\"blocks\":[[0,6]]}",
+            caller, 3017i64,
+        )
+        let .Some(.Ok { result_json: eq_blk_j, .. }) = eq_blk else { fail ServerError.Assertion { detail: "editQueuedSave blocks failed" } }
+        assert domain_conv_test_contains(eq_blk_j, "\"saved\":true")
+        let q1_data_after_edit = {
+            let s = db.prepare("SELECT data FROM message WHERE id = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, q1_id)?
+            let _ = s.step()?
+            s.column_text(0)?
+        }
+        assert domain_conv_test_contains(q1_data_after_edit, "\"blocks\":[[0,6]]")
+
+        // Without a live driver, deliverNow preserves the queued reply and sequence.
+        let dn_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "deliverNow",
+            "{\"conversationId\":\"$cid2\",\"messageId\":\"$q1_id\"}",
+            caller, 3018i64,
+        )
+        let .Some(.Ok { result_json: dn_j, .. }) = dn_res else { fail ServerError.Assertion { detail: "deliverNow steered failed" } }
+        assert domain_conv_test_contains(dn_j, "\"landed\":\"rejected\"")
+        let (c2_last_seq, max_msg_seq, queued_data) = {
+            let s1 = db.prepare("SELECT last_seq FROM conversation WHERE id = ?1;")?
+            defer s1.finalize_quiet()
+            s1.bind_text(1, cid2)?
+            let _ = s1.step()?
+            let ls = s1.column_i64(0)
+            let s2 = db.prepare("SELECT COALESCE(MAX(seq), 0) FROM message WHERE conversation_id = ?1;")?
+            defer s2.finalize_quiet()
+            s2.bind_text(1, cid2)?
+            let _ = s2.step()?
+            let ms = s2.column_i64(0)
+            let s3 = db.prepare("SELECT data FROM message WHERE id = ?1;")?
+            defer s3.finalize_quiet()
+            s3.bind_text(1, q1_id)?
+            let _ = s3.step()?
+            let d = s3.column_text(0)?
+            (ls, ms, d)
+        }
+        assert c2_last_seq == max_msg_seq
+        assert domain_conv_test_contains(queued_data, "\"delivery\":\"queue\"")
+        assert !domain_conv_test_contains(queued_data, "\"joined\":[\"ag-a\"]")
+
+        // --- #8 [P2] occupied projection: cid2 has r0 working -> must appear in `conversations` `occupied` section! ---
+        let occ_snap_opt = domain_conversations_project_state(db, rt, "conversations", false, 3019i64)
+        let .Some(occ_snap) = occ_snap_opt else { fail ServerError.Assertion { detail: "missing occ snap" } }
+        assert occ_snap.sections[9].name == "occupied"
+        assert domain_conv_test_contains(occ_snap.sections[9].json, "\"projectId\":\"proj-1\"")
+        assert domain_conv_test_contains(occ_snap.sections[9].json, "\"agentId\":\"ag-a\"")
+        assert domain_conv_test_contains(occ_snap.sections[9].json, "\"conversationId\":\"$cid2\"")
+        assert domain_conv_test_contains(occ_snap.sections[9].json, "\"status\":\"working\"")
+
+        // --- #5 [P2]: send blocks + artifactRefs, wrong_agent mention on direct chat, `into` binding ---
+        let wrong_mention = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid2\",\"text\":\"hey bob\",\"mentions\":[\"ag-b\"]}",
+            caller, 3020i64,
+        )
+        assert wrong_mention is .Some(.Err { problem_code: .Some("wrong_agent"), .. })
+
+        let send_rich = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid2\",\"text\":\"check spec\",\"blocks\":[[0,5]],\"artifactRefs\":[{\"artifactId\":\"art-1\"}],\"into\":\"$r0_id\",\"clientId\":\"rich-1\"}",
+            caller, 3021i64,
+        )
+        let .Some(.Ok { result_json: rich_j, .. }) = send_rich else { fail ServerError.Assertion { detail: "send rich failed" } }
+        let rich_id = domain_conv_extract_nested_str(rich_j, "message", "id")
+        let rich_data = {
+            let s = db.prepare("SELECT data FROM message WHERE id = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, rich_id)?
+            let _ = s.step()?
+            s.column_text(0)?
+        }
+        assert domain_conv_test_contains(rich_data, "\"blocks\":[[0,5]]")
+        assert domain_conv_test_contains(rich_data, "\"artifactId\":\"art-1\"")
+        assert domain_conv_test_contains(rich_data, "\"title\":\"Spec Doc\"")
+        assert domain_conv_test_contains(rich_data, "\"version\":3")
+        assert domain_conv_test_contains(rich_data, "\"delivery\":\"queue\"")
+        assert !domain_conv_test_contains(rich_data, "\"into\":\"$r0_id\"")
+
+        // `into` pointing to a non-active message MUST fall back to queue without `data.into`!
+        let send_stale_into = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"$cid2\",\"text\":\"stale into\",\"into\":\"nonexistent-reply\",\"clientId\":\"stale-1\"}",
+            caller, 3022i64,
+        )
+        let .Some(.Ok { result_json: stale_j, .. }) = send_stale_into else { fail ServerError.Assertion { detail: "send stale into failed" } }
+        let stale_id = domain_conv_extract_nested_str(stale_j, "message", "id")
+        let stale_data = {
+            let s = db.prepare("SELECT data FROM message WHERE id = ?1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, stale_id)?
+            let _ = s.step()?
+            s.column_text(0)?
+        }
+        assert domain_conv_test_contains(stale_data, "\"delivery\":\"queue\"")
+        assert !domain_conv_test_contains(stale_data, "\"into\":")
+
+        // Stop cid2 -> `occupied` clears back to `[]`!
+        let _ = domain_conversations_dispatch(db, mut rt, "conversations", "stop", "{\"conversationId\":\"$cid2\"}", caller, 3023i64)
+        let occ_clear_opt = domain_conversations_project_state(db, rt, "conversations", false, 3024i64)
+        let .Some(occ_clear) = occ_clear_opt else { fail ServerError.Assertion { detail: "missing occ_clear" } }
+        assert occ_clear.sections[9].json == "[]"
+
+        // --- #6 [P2]: resetContext on shared project chat requires `scope: "project"` and resets sibling shared chats ---
+        let sh1_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "create",
+            "{\"projectId\":\"proj-1\",\"agentIds\":[\"ag-a\"]}",
+            caller, 3030i64,
+        )
+        let .Some(.Ok { result_json: sh1_j, .. }) = sh1_res else { fail ServerError.Assertion { detail: "sh1 failed" } }
+        let sh1_id = domain_conv_extract_nested_str(sh1_j, "conversation", "id")
+        let sh2_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "create",
+            "{\"projectId\":\"proj-1\",\"agentIds\":[\"ag-a\"]}",
+            caller, 3031i64,
+        )
+        let .Some(.Ok { result_json: sh2_j, .. }) = sh2_res else { fail ServerError.Assertion { detail: "sh2 failed" } }
+        let sh2_id = domain_conv_extract_nested_str(sh2_j, "conversation", "id")
+        // Mark both chats as legacy shared project context (`own_context = 0`).
+        db.exec("UPDATE conversation SET own_context = 0 WHERE id IN ('$sh1_id', '$sh2_id');")?
+        // Seed a session + agent_context row for proj-1 / ag-a.
+        let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-sh-1",
+            agent_id: .Some("ag-a"),
+            conversation_id: .Some(sh1_id.clone()),
+            project_id: .Some("proj-1"),
+            task_id: .None,
+            runtime: "claude",
+            cwd: "/tmp/p1",
+            model: "sonnet-4",
+            purpose: "chat",
+            at: 3030i64,
+        })?
+        db.exec("INSERT INTO agent_context (project_id, agent_id, session_id) VALUES ('proj-1', 'ag-a', 'sess-sh-1');")?
+
+        let rc_no_scope = domain_conversations_dispatch(
+            db, mut rt, "conversations", "resetContext",
+            "{\"conversationId\":\"$sh1_id\"}",
+            caller, 3032i64,
+        )
+        assert rc_no_scope is .Some(.Err { problem_code: .Some("shared_context_confirm"), .. })
+
+        let rc_proj = domain_conversations_dispatch(
+            db, mut rt, "conversations", "resetContext",
+            "{\"conversationId\":\"$sh1_id\",\"scope\":\"project\"}",
+            caller, 3033i64,
+        )
+        let .Some(.Ok { result_json: rc_proj_j, .. }) = rc_proj else { fail ServerError.Assertion { detail: "resetContext project failed" } }
+        assert domain_conv_test_contains(rc_proj_j, "\"$sh1_id\"")
+        assert domain_conv_test_contains(rc_proj_j, "\"$sh2_id\"")
+        let ac_left = {
+            let s = db.prepare("SELECT COUNT(*) FROM agent_context WHERE project_id = 'proj-1';")?
+            defer s.finalize_quiet()
+            let _ = s.step()?
+            s.column_i64(0)
+        }
+        assert ac_left == 0i64
+
+        // --- #8 [P2]: resumeId validation/collision, discardDraft disk unlink, update directoryIds project check ---
+        let bad_resume = domain_conversations_dispatch(
+            db, mut rt, "conversations", "create",
+            "{\"workspaceTask\":{\"taskId\":\"wt-1\",\"resumeId\":\"../evil\"},\"agentIds\":[\"ag-a\"]}",
+            caller, 3040i64,
+        )
+        assert bad_resume is .Some(.Err { problem_code: .Some("bad_args"), .. })
+
+        let dup_resume = domain_conversations_dispatch(
+            db, mut rt, "conversations", "create",
+            "{\"workspaceTask\":{\"taskId\":\"wt-1\",\"resumeId\":\"$cid1\"},\"agentIds\":[\"ag-a\"]}",
+            caller, 3041i64,
+        )
+        assert dup_resume is .Some(.Err { problem_code: .Some("id_conflict"), .. })
+
+        // discardDraft must unlink staged draft attachment files from disk!
+        let d_res = domain_conversations_dispatch(
+            db, mut rt, "conversations", "openProjectChat",
+            "{\"projectId\":\"proj-1\",\"agentId\":\"ag-a\",\"draft\":true}",
+            caller, 3042i64,
+        )
+        let .Some(.Ok { result_json: d_j, .. }) = d_res else { fail ServerError.Assertion { detail: "draft open failed" } }
+        let d_cid = domain_conv_extract_nested_str(d_j, "conversation", "id")
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("ephemeral")
+        let b64 = host_base64_encode(bytes.view_of())
+        let d_att = domain_conversations_dispatch(
+            db, mut rt, "conversations", "attach",
+            "{\"conversationId\":\"$d_cid\",\"uploadId\":\"up-disc-1\",\"name\":\"tmp.txt\",\"contentType\":\"text/plain\",\"index\":0,\"last\":true,\"data\":\"$b64\"}",
+            caller, 3043i64,
+        )
+        assert d_att is .Some(.Ok { .. })
+        let staged_disk_path = std.path.join(tmp.path(), "attachments/$d_cid/up-disc-1-tmp.txt")
+        assert std.sys.Fs.exists(staged_disk_path)?
+        let d_disc = domain_conversations_dispatch(
+            db, mut rt, "conversations", "discardDraft",
+            "{\"conversationId\":\"$d_cid\"}",
+            caller, 3044i64,
+        )
+        assert d_disc is .Some(.Ok { result_json: "{\"discarded\":true}", .. })
+        assert !std.sys.Fs.exists(staged_disk_path)?
+
+        // update directoryIds on a non-direct project topic MUST reject directories not in conv.project_id!
+        db.exec("UPDATE conversation SET direct_agent_id = NULL WHERE id = '$cid1';")?
+        let bad_dir = domain_conversations_dispatch(
+            db, mut rt, "conversations", "update",
+            "{\"conversationId\":\"$cid1\",\"directoryIds\":[\"dir-foreign\"]}",
+            caller, 3045i64,
+        )
+        assert bad_dir is .Some(.Err { problem_code: .Some("directory_not_in_project"), .. })
+    }
+}
+
+// ---- Tests from native/server/domain_inbox.blood ----
+
+
+test "domain_inbox_ops exports exact 3 P0 canonical inbox ops" {
+    let ops = domain_inbox_ops()
+    assert ops.len() == 3
+    assert ops[0].name == "inbox.review"
+    assert ops[1].name == "inbox.answer"
+    assert ops[2].name == "inbox.markRead"
+}
+
+
+test "domain_inbox state projection (4 sections) and review/answer/markRead lifecycle" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dinbox")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000)
+
+        let _ = host_db_create_project(db, "proj-1", "Proj", "", 1000)?
+        db.exec(
+            "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 1000);
+             INSERT INTO agent (id, name, runtime, created_at, updated_at)
+               VALUES ('agent-1', 'Alpha', 'claude', 1000, 1000);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+               VALUES ('t-rev', 'Review Task', 'Body', 'in_review', 'agent-1', 'proj-1', 'local', 'single', 1000, 1100),
+                      ('t-ask', 'Ask Task', 'Body', 'blocked', 'agent-1', 'proj-1', 'local', 'single', 1000, 1200);
+             INSERT INTO task_activity (id, task_id, kind, actor, body, data, created_at)
+               VALUES ('act-m1', 't-rev', 'status', 'agent', 'Implemented fix', '{\"from\":\"in_progress\",\"to\":\"in_review\"}', 1100);
+             INSERT INTO task_question (id, task_id, session_id, agent_id, prompt, options, multi, status, revision, created_at, updated_at)
+               VALUES ('q-1', 't-ask', 'sess-1', 'agent-1', 'Pick a strategy?', '[\"Fast\",\"Safe\"]', 0, 'pending', 1, 1200, 1200);
+             INSERT INTO inbox_item (id, task_id, kind, unread, archived, title, number, detail, status, at, surfaced_at)
+               VALUES ('t-rev', 't-rev', 'review', 1, 0, 'Review Task', 1, 'Ready for review', 'in_review', 1100, 1100),
+                      ('t-ask', 't-ask', 'question', 1, 0, 'Ask Task', 2, 'Pick a strategy?', 'blocked', 1200, 1200);",
+        )?
+
+        // 1. State target `inbox` has exact 4 sections: list, approvals, items, reviews
+        let .Some(snap) = domain_inbox_project_state(db, rt, "inbox", false, 1500) else { assert false; return }
+        assert snap.sections.len() == 4
+        assert snap.sections[0].name == "list"
+        assert snap.sections[1].name == "approvals"
+        assert snap.sections[2].name == "items"
+        assert snap.sections[3].name == "reviews"
+        assert di_test_contains(snap.sections[0].json, "\"id\":\"q-1\"")
+        assert snap.sections[1].json == "{\"tools\":[]}"
+        assert di_test_contains(snap.sections[2].json, "\"id\":\"t-rev\"")
+        assert di_test_contains(snap.sections[3].json, "\"id\":\"review:act-m1:\"")
+
+        // 2. inbox.markRead marks read then unread
+        let mr1 = domain_inbox_dispatch(db, mut rt, "inbox", "markRead", "{\"ids\":[\"t-rev\"]}", caller, 1600)
+        let mr1_json = match mr1 {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert mr1_json == "{\"ids\":[\"t-rev\"]}"
+        assert db.query_i64("SELECT unread FROM inbox_item WHERE id = 't-rev';")? == 0
+
+        let mr2 = domain_inbox_dispatch(db, mut rt, "inbox", "markRead", "{\"ids\":[\"t-rev\"],\"unread\":true}", caller, 1650)
+        assert mr2 is .Some(.Ok { .. })
+        assert db.query_i64("SELECT unread FROM inbox_item WHERE id = 't-rev';")? == 1
+
+        // 3. inbox.answer rejects invalid selection, then accepts valid selection and unblocks task
+        let bad_ans = domain_inbox_dispatch(
+            db, mut rt, "inbox", "answer",
+            "{\"id\":\"q-1\",\"response\":{\"kind\":\"selection\",\"selections\":[\"NotAnOption\"]}}",
+            caller, 1700,
+        )
+        assert bad_ans is .Some(.Err { .. })
+
+        let ok_ans = domain_inbox_dispatch(
+            db, mut rt, "inbox", "answer",
+            "{\"id\":\"q-1\",\"response\":{\"kind\":\"selection\",\"selections\":[\"Safe\"],\"comment\":\"Prefer safety\"}}",
+            caller, 1750,
+        )
+        let ans_json = match ok_ans {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert di_test_contains(ans_json, "\"answered\":true")
+        assert di_test_contains(ans_json, "\"status\":\"answered\"")
+        assert db.query_text("SELECT status FROM task WHERE id = 't-ask';")? == "in_progress"
+
+        // Second answer on settled question returns answered: false
+        let dup_ans = domain_inbox_dispatch(
+            db, mut rt, "inbox", "answer",
+            "{\"id\":\"q-1\",\"response\":{\"kind\":\"freeform\",\"text\":\"again\"}}",
+            caller, 1760,
+        )
+        let dup_json = match dup_ans {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert di_test_contains(dup_json, "\"answered\":false")
+
+        // 4. inbox.review rejects stale delivery id, then accepts return -> in_progress, then re-review accept -> done
+        let bad_rev = domain_inbox_dispatch(
+            db, mut rt, "inbox", "review",
+            "{\"taskId\":\"t-rev\",\"id\":\"review:stale:\",\"decision\":\"accept\"}",
+            caller, 1800,
+        )
+        let bad_rev_code = match bad_rev {
+            .Some(.Err { problem_code, .. }) => problem_code ?? "",
+            _ => "",
+        }
+        assert bad_rev_code == "expired"
+
+        let ret_rev = domain_inbox_dispatch(
+            db, mut rt, "inbox", "review",
+            "{\"taskId\":\"t-rev\",\"id\":\"review:act-m1:\",\"decision\":\"return\",\"feedback\":\"Add regression test\"}",
+            caller, 1850,
+        )
+        assert ret_rev is .Some(.Ok { .. })
+        assert db.query_text("SELECT status FROM task WHERE id = 't-rev';")? == "in_progress"
+
+        // Move back to in_review with a new delivery and accept it
+        db.exec(
+            "UPDATE task SET status = 'in_review' WHERE id = 't-rev';
+             INSERT INTO task_activity (id, task_id, kind, actor, body, data, created_at)
+               VALUES ('act-m2', 't-rev', 'status', 'agent', 'Added test', '{\"from\":\"in_progress\",\"to\":\"in_review\"}', 1900);",
+        )?
+        let acc_rev = domain_inbox_dispatch(
+            db, mut rt, "inbox", "review",
+            "{\"taskId\":\"t-rev\",\"id\":\"review:act-m2:\",\"decision\":\"accept\"}",
+            caller, 1950,
+        )
+        let acc_json = match acc_rev {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert acc_json == "{\"taskId\":\"t-rev\"}"
+        assert db.query_text("SELECT status FROM task WHERE id = 't-rev';")? == "done"
+    }
+}
+
+
+// ---- Tests from native/server/domain_relay_devbox.blood ----
+
+
+test "D04 domain_relay_devbox: all 8 P0 ops, state target, unified yuki.sqlite storage & immediate revocation" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-drelay")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_000_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "mac-studio", .Some(tmp.path()), server_platform(), now)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('ssh-dbx', 'ssh', 'devbox-1', 'offline', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at)
+             VALUES ('sh-dbx', 'ssh-dbx', 'Devbox 1', 'devbox.internal', 22, 'manual', 1000, 5000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+        let remote_caller = CallerContext.paired(2u64, "phone-001", .RelayE2ee, .Some(["*"]), .None, now)
+
+        // 0. Exact 8 ops exported.
+        assert domain_relay_devbox_ops().len() == 8
+        assert domain_relay_devbox_dispatch(db, mut rt, "machines", "resources", "{}", owner, now).is_none()
+
+        // 1. Initial `relay.status` is disabled; `relay.createPairingCode` refuses while disabled.
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "status", "{}", owner, now) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"configured\":false")
+                assert result_json.contains("\"status\":\"disabled\"")
+                assert result_json.contains("\"url\":null")
+            },
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "createPairingCode", "{}", owner, now) {
+            .Some(.Err { problem_code: .Some("relay_not_connected"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 2. `relay.configure` validates URL, normalizes https -> wss, and persists to `setting('relay.config')`.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":\"ftp://bad.example\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("bad_relay_url"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":\"https://Relay.Example.com:8443/\",\"joinSecret\":\"sec-1\"}",
+            owner, now + 100,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"configured\":true")
+                assert result_json.contains("\"url\":\"wss://relay.example.com:8443\"")
+                assert result_json.contains("\"status\":\"connecting\"")
+            },
+            _ => assert false,
+        }
+
+        // 3. `relay.startLocal` activates local managed LAN relay mode.
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "startLocal", "{}", owner, now + 200) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"configured\":true")
+                assert result_json.contains("\"managedLocal\":true")
+                assert result_json.contains("\"status\":\"connected\"")
+            },
+            _ => assert false,
+        }
+
+        // 4. `relay.createPairingCode` issues v2 `yuki://pair?v=2&code=...` URI and stores invite in `yuki.sqlite`.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "createPairingCode",
+            "{\"mode\":\"auto\"}",
+            owner, now + 300,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"uri\":\"yuki://pair?v=2&code=")
+                assert result_json.contains("\"v\":2")
+                assert result_json.contains("\"mode\":\"auto\"")
+                assert result_json.contains("\"expiresAt\":${now + 300 + HOST_RELAY_INVITE_TTL_MS}")
+            },
+            _ => assert false,
+        }
+        let inv_count = db.query_i64("SELECT COUNT(*) FROM pairing_invite;")?
+        assert inv_count == 1
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'pairing.invite.%';")? == 0
+
+        // 5. Register paired device in unified `yuki.sqlite:paired_device`, inspect via `relay.devices`,
+        //    then revoke via `relay.revokeDevice` and verify immediate revocation + event emission!
+        let _ = device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "phone-001",
+                device_name: "My Phone",
+                pub_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            now + 400,
+        )?
+        assert device_store_is_active(db, "phone-001", now + 450)
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "devices", "{}", owner, now + 450) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"id\":\"phone-001\"")
+                assert result_json.contains("\"name\":\"My Phone\"")
+                assert result_json.contains("\"revokedAt\":null")
+            },
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "revokeDevice",
+            "{\"deviceId\":\"phone-001\"}",
+            owner, now + 500,
+        ) {
+            .Some(.Ok { result_json, events }) => {
+                assert result_json == "{\"revoked\":true}"
+                assert events.len() == 1
+                assert events[0].target == "relay" && events[0].name == "device:revoked"
+                assert events[0].data_json.contains("\"deviceId\":\"phone-001\"")
+            },
+            _ => assert false,
+        }
+        assert !device_store_is_active(db, "phone-001", now + 501)
+
+        // 6. State target `relay` projects exact `status` & `devices` sections.
+        let snap = match domain_relay_devbox_project_state(db, rt, "relay", false, now + 600) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap.sections.len() == 2
+        assert snap.sections[0].name == "status" && snap.sections[0].json.contains("\"managedLocal\":true")
+        assert snap.sections[1].name == "devices" && snap.sections[1].json.contains("\"revokedAt\":${now + 500}")
+
+        // 7. `relay.devbox` & `relay.devboxPair`: local_only guard, ssh_host_changed check, and valid ticket/pair URI.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-dbx\",\"pairedHostId\":\"abcdef123456\",\"fallback\":true}",
+            remote_caller, now + 700,
+        ) {
+            .Some(.Err { problem_code: .Some("local_only"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-dbx\",\"pairedHostId\":\"abcdef123456\",\"fallback\":true}",
+            owner, now + 700,
+        ) {
+            .Some(.Ok { result_json, .. }) => assert result_json.contains("\"ticket\":\""),
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devboxPair",
+            "{\"hostId\":\"sh-dbx\",\"updatedAt\":9999}",
+            owner, now + 710,
+        ) {
+            .Some(.Err { problem_code: .Some("ssh_host_changed"), .. }) => (),
+            _ => assert false,
+        }
+        let pair_exp = now + 120_000
+        let _ = host_db_set_setting(
+            db,
+            "devbox.pair_offer.sh-dbx",
+            "{\"uri\":\"yuki://pair?v=2&code=TESTCODE\",\"expiresAt\":$pair_exp,\"inviteExpiresAt\":$pair_exp}",
+            now + 720,
+        )?
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devboxPair",
+            "{\"hostId\":\"sh-dbx\",\"updatedAt\":5000}",
+            owner, now + 730,
+        ) {
+            .Some(.Err { problem_code: .Some("devbox_pair_failed"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 7b. Regression (#677 #1): `relay.devbox` validates `url` and re-serializes ONLY canonical 8 `DevboxOffer` fields!
+        assert drelay_parse_offer("{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1}", now).is_none()
+        assert drelay_parse_offer("{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"javascript:alert(1)\"}", now).is_none()
+        assert drelay_parse_offer("{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"wss://relay.example.com\"}GARBAGE", now).is_none()
+        let .Some((_, canonical)) = drelay_parse_offer("{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"wss://relay.example.com\",\"untrustedExtra\":true}", now) else { assert false; return }
+        assert canonical.contains("wss://relay.example.com")
+        assert !canonical.contains("untrustedExtra")
+
+        // 7c. Regression (#677 #5): legacy `setting('relay.url')` is normalized to `wss://` before `createPairingCode`.
+        let _ = host_db_delete_setting(db, "relay.config")?
+        let _ = host_db_set_setting(db, "relay.url", "https://Legacy.Example.com:8443/", now + 750)?
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "createPairingCode", "{}", owner, now + 751) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"url\":\"wss://legacy.example.com:8443\"")
+                assert !result_json.contains("https://")
+            },
+            _ => assert false,
+        }
+        let _ = host_db_delete_setting(db, "relay.url")?
+
+        // 8. ZERO legacy device SQLite files created anywhere in `tmp`!
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), "pairing.sqlite"))?
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), "relay-devices.sqlite"))?
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), "devbox-devices.sqlite"))?
+
+        // 9. `relay.configure` with `url: null` disables relay cleanly.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":null}",
+            owner, now + 800,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"configured\":false")
+                assert result_json.contains("\"status\":\"disabled\"")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+
+// ---- Tests from native/server/domain_sessions.blood ----
+
+
+test "D13 domain_sessions_ops exports exact 11 canonical ops" {
+    let ops = domain_sessions_ops()
+    assert ops.len() == 11u64
+    let expected = [
+        "sessions.resync",
+        "sessions.nativeChildDetail",
+        "sessions.breakdown",
+        "sessions.stopTask",
+        "sessions.image",
+        "sessions.setGoal",
+        "sessions.clearGoal",
+    ]
+    for i in 0..expected.len() {
+        assert ops[i].name == expected[i]
+        assert ops[i].target == "sessions"
+    }
+}
+
+
+test "D13 sessions cold SQLite rehydration (all 13 sections), nativeChild (3 sections), and all 7 P0 ops" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d13")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+
+        // Phase 1: Populate session, transcript with image, usage, native child, manual child, and task_run.
+        {
+            let db = SqliteDb.open(db_path, 5000)?
+            defer db.close_quiet()
+            let _ = host_apply_migrations(db, host_embedded_migrations())?
+            let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp.path().clone()), "linux", 1000i64)?
+            let _ = host_db_create_agent(db, "agent-1", "Coder", "claude", .Some("sonnet-4"), 1000i64)?
+            db.exec("UPDATE agent SET instructions = 'Be concise.', thinking_level = 'medium' WHERE id = 'agent-1';")?
+            let _ = host_db_create_project(db, "proj-1", "Repo", "", 1000i64)?
+            let _ = host_db_create_conversation(db, "conv-1", "proj-1", "Chat", 1000i64)?
+            let _ = host_db_create_task(db, "task-1", "Build", "Do work", .Some("proj-1"), .Some("agent-1"), 1000i64)?
+            let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+                session_id: "sess-cold-1",
+                agent_id: .Some("agent-1"),
+                conversation_id: .Some("conv-1"),
+                project_id: .Some("proj-1"),
+                task_id: .Some("task-1"),
+                runtime: "claude",
+                cwd: tmp.path().clone(),
+                model: "sonnet-4",
+                purpose: "chat",
+                at: 1000i64,
+            })?
+            db.exec(
+                "UPDATE session
+                 SET context_used = 12000, context_window = 200000, context_observed_at = 1500,
+                     context_model = 'claude:sonnet-4', context_breakdown_json = '{\"total\":12000}',
+                     context_breakdown_at = 1500
+                 WHERE id = 'sess-cold-1';",
+            )?
+            db.exec(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES
+                 ('sess-cold-1', 1, 'e1', '{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"see pic\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}],\"timestamp\":1100}', 1100),
+                 ('sess-cold-1', 2, 'e2', '{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"api\":\"anthropic\",\"provider\":\"claude\",\"model\":\"sonnet-4\",\"usage\":{\"input\":100,\"output\":50,\"cacheRead\":10,\"cacheWrite\":5,\"totalTokens\":165,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0.01}},\"stopReason\":\"stop\",\"timestamp\":1200}', 1200);",
+            )?
+            db.exec(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model, input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status)
+                 VALUES (1200, 'sess-cold-1', 'agent-1', 'conv-1', 'claude', 'sonnet-4', 100, 50, 10, 5, 165, 1, 0.02, 1, 0.015, 'ok');",
+            )?
+            db.exec(
+                "INSERT INTO session_native_child (session_id, child_key, parent_key, depth, name, status, background, model, runtime, capability, no_terminal_event, summary, output, rounds, step_count, seq, source_seq, truncated, truncation_reasons, steps_json, address, started_at, updated_at)
+                 VALUES ('sess-cold-1', 'child-a', NULL, 0, 'Explorer', 'completed', 0, 'haiku', 'claude', 'live_stream', 0, 'found files', 'ok', 1, 2, 2, 2, 0, '[]',
+                 '[{\"seq\":1,\"round\":1,\"at\":1110,\"kind\":\"text\",\"text\":\"scanning\"},{\"seq\":2,\"round\":1,\"at\":1120,\"kind\":\"status\",\"status\":\"completed\",\"summary\":\"found files\"}]',
+                 'addr-1', 1105, 1120);",
+            )?
+            db.exec(
+                "INSERT INTO session_manual_child (id, session_id, runtime, task, state, report_json, updated_at)
+                 VALUES ('sub-1', 'sess-cold-1', 'claude', 'audit', 'idle', NULL, 1150);",
+            )?
+            let _ = host_db_create_task_run(db, HostCreateTaskRunInput {
+                run_id: "tr-1",
+                task_id: "task-1",
+                agent_id: "agent-1",
+                session_id: "sess-cold-1",
+                workspace: tmp.path().clone(),
+                at: 1300i64,
+            })?
+        }
+
+        // Phase 2: Reopen DB completely COLD (simulating restart, ZERO live ACP process!).
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path().clone(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(2u64, 2000i64)
+
+        // 1. Project `sessions.sess-cold-1` -> verify ALL 13 exact sections!
+        let snap_opt = domain_sessions_project_state(db, rt, "sessions.sess-cold-1", false, 2000i64)
+        let .Some(snap) = snap_opt else { fail ServerError.Assertion { detail: "expected cold session snapshot" } }
+        assert snap.sections.len() == 13u64
+        let expected_secs = [
+            "core", "transcript", "usage", "model", "context", "spend", "rate",
+            "tasks", "nativeChildren", "subagents", "nativeGoal", "ledger", "liveFacts",
+        ]
+        for i in 0..expected_secs.len() {
+            assert snap.sections[i].name == expected_secs[i]
+            assert snap.sections[i].revision.len() == 16u64
+        }
+        assert domain_sess_test_contains(snap.sections[0].json, "\"session\":\"sess-cold-1\"")
+        assert domain_sess_test_contains(snap.sections[1].json, "\"entryId\":\"e1\"")
+        assert domain_sess_test_contains(snap.sections[1].json, "\"entryId\":\"e2\"")
+        assert domain_sess_test_contains(snap.sections[2].json, "\"totalTokens\":165")
+        assert domain_sess_test_contains(snap.sections[2].json, "\"total\":0.015")
+        assert domain_sess_test_contains(snap.sections[3].json, "\"id\":\"claude:sonnet-4\"")
+        assert domain_sess_test_contains(snap.sections[3].json, "\"thinkingLevel\":\"medium\"")
+        assert domain_sess_test_contains(snap.sections[4].json, "\"used\":12000")
+        assert domain_sess_test_contains(snap.sections[8].json, "\"id\":\"child-a\"")
+        assert domain_sess_test_contains(snap.sections[9].json, "\"id\":\"sub-1\"")
+        assert snap.sections[10].json == "null"
+
+        // Missing session returns .None
+        assert domain_sessions_project_state(db, rt, "sessions.does-not-exist", false, 2000i64).is_none()
+
+        // 2. Project `sessions.sess-cold-1.nativeChild.child-a` -> ALL 3 exact sections!
+        let csnap_opt = domain_sessions_project_state(db, rt, "sessions.sess-cold-1.nativeChild.child-a", false, 2000i64)
+        let .Some(csnap) = csnap_opt else { fail ServerError.Assertion { detail: "expected native child snapshot" } }
+        assert csnap.sections.len() == 3u64
+        assert csnap.sections[0].name == "meta"
+        assert csnap.sections[1].name == "committed"
+        assert csnap.sections[2].name == "tail"
+        assert domain_sess_test_contains(csnap.sections[0].json, "\"childKey\":\"child-a\"")
+        assert domain_sess_test_contains(csnap.sections[1].json, "\"scanning\"")
+        assert csnap.sections[2].json == "[]"
+
+        // 3. `sessions.resync`
+        let resync = domain_sessions_dispatch(db, mut rt, "sessions", "resync", "{\"session\":\"sess-cold-1\"}", caller, 2010i64)
+        let .Some(.Ok { result_json: rj, events: revs }) = resync else { fail ServerError.Assertion { detail: "resync failed" } }
+        assert rj == "{\"session\":\"sess-cold-1\"}"
+        assert revs.len() == 1u64 && revs[0].target == "sessions.sess-cold-1"
+
+        // 4. `sessions.nativeChildDetail` (with afterSeq=1 filtering and forbidden task check)
+        let ncd = domain_sessions_dispatch(
+            db, mut rt, "sessions", "nativeChildDetail",
+            "{\"session\":\"sess-cold-1\",\"childKey\":\"child-a\",\"afterSeq\":1}",
+            caller, 2011i64,
+        )
+        let .Some(.Ok { result_json: nj, .. }) = ncd else { fail ServerError.Assertion { detail: "nativeChildDetail failed" } }
+        assert domain_sess_test_contains(nj, "\"streamTarget\":\"sessions.sess-cold-1.nativeChild.child-a\"")
+        assert !domain_sess_test_contains(nj, "\"scanning\"")
+        assert domain_sess_test_contains(nj, "\"found files\"")
+
+        let ncd_bad = domain_sessions_dispatch(
+            db, mut rt, "sessions", "nativeChildDetail",
+            "{\"session\":\"sess-cold-1\",\"childKey\":\"child-a\",\"taskId\":\"wrong-task\"}",
+            caller, 2012i64,
+        )
+        assert ncd_bad is .Some(.Err { problem_code: .Some("forbidden"), .. })
+
+        // 5. `sessions.breakdown`
+        let bd = domain_sessions_dispatch(
+            db, mut rt, "sessions", "breakdown",
+            "{\"session\":\"sess-cold-1\",\"includeRuntime\":false}",
+            caller, 2013i64,
+        )
+        let .Some(.Ok { result_json: bj, .. }) = bd else { fail ServerError.Assertion { detail: "breakdown failed" } }
+        assert domain_sess_test_contains(bj, "\"status\":\"cached\"")
+        assert domain_sess_test_contains(bj, "\"totalChars\":11")
+
+        // 6. `sessions.image`
+        let img = domain_sessions_dispatch(
+            db, mut rt, "sessions", "image",
+            "{\"session\":\"sess-cold-1\",\"entryId\":\"e1\"}",
+            caller, 2014i64,
+        )
+        let .Some(.Ok { result_json: ij, .. }) = img else { fail ServerError.Assertion { detail: "image failed" } }
+        assert domain_sess_test_contains(ij, "\"mimeType\":\"image/png\"")
+        assert domain_sess_test_contains(ij, "\"data\":\"iVBORw0KGgo=\"")
+
+        let img_oob = domain_sessions_dispatch(
+            db, mut rt, "sessions", "image",
+            "{\"session\":\"sess-cold-1\",\"entryId\":\"e1\",\"index\":5}",
+            caller, 2015i64,
+        )
+        assert img_oob is .Some(.Err { problem_code: .Some("not_found"), .. })
+
+        // 7. `sessions.setGoal` & `sessions.clearGoal` (reflected in `sessions.<id>.nativeGoal`)
+        let sg = domain_sessions_dispatch(
+            db, mut rt, "sessions", "setGoal",
+            "{\"session\":\"sess-cold-1\",\"objective\":\"Ship Wave 11B\",\"tokenBudget\":50000}",
+            caller, 2016i64,
+        )
+        assert sg is .Some(.Ok { result_json: "{\"set\":true}", .. })
+        let snap_goal = domain_sessions_project_state(db, rt, "sessions.sess-cold-1", false, 2017i64)
+        let .Some(sg_snap) = snap_goal else { fail ServerError.Assertion { detail: "missing snap after setGoal" } }
+        assert domain_sess_test_contains(sg_snap.sections[10].json, "\"objective\":\"Ship Wave 11B\"")
+        assert domain_sess_test_contains(sg_snap.sections[10].json, "\"tokenBudget\":50000")
+
+        let cg = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-cold-1\"}", caller, 2018i64)
+        assert cg is .Some(.Ok { result_json: "{\"cleared\":true}", .. })
+        let cg2 = domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-cold-1\"}", caller, 2019i64)
+        assert cg2 is .Some(.Ok { result_json: "{\"cleared\":false}", .. })
+
+        // 8. `sessions.stopTask`: mismatching taskId MUST be refused (`forbidden`) without cancelling `task-1`!
+        let st_bad = domain_sessions_dispatch(
+            db, mut rt, "sessions", "stopTask",
+            "{\"session\":\"sess-cold-1\",\"taskId\":\"unrelated-task\"}",
+            caller, 2019i64,
+        )
+        assert st_bad is .Some(.Err { problem_code: .Some("forbidden"), .. })
+
+        let st = domain_sessions_dispatch(
+            db, mut rt, "sessions", "stopTask",
+            "{\"session\":\"sess-cold-1\",\"taskId\":\"task-1\"}",
+            caller, 2020i64,
+        )
+        assert st is .Some(.Ok { result_json: "{\"stopped\":true}", .. })
+        let st2 = domain_sessions_dispatch(
+            db, mut rt, "sessions", "stopTask",
+            "{\"session\":\"sess-cold-1\",\"taskId\":\"task-1\"}",
+            caller, 2021i64,
+        )
+        assert st2 is .Some(.Ok { result_json: "{\"stopped\":false}", .. })
+
+        // 9. P2 regression tests:
+        //    - `context.observedAt` revision stability when `context_observed_at IS NULL`
+        //    - `model.id` does NOT double-prefix `runtime:` when `session.model` already has `claude:`
+        //    - `nativeChildDetail` `conversationId` matches via `participant.session_id` fallback
+        //    - `sessions.breakdown` uses persisted `context_sources_json` (`basis: "observed"`)
+        let _ = host_db_create_conversation(db, "conv-shared", "proj-1", "Shared", 1000i64)?
+        let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-p2",
+            agent_id: .Some("agent-1"),
+            conversation_id: .None,
+            project_id: .Some("proj-1"),
+            task_id: .None,
+            runtime: "claude",
+            cwd: tmp.path().clone(),
+            model: "claude:opus-4",
+            purpose: "chat",
+            at: 1000i64,
+        })?
+        db.exec(
+            "INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+             VALUES ('conv-shared', 'agent-1', 'sess-p2', 0, 1000);
+             UPDATE session SET context_sources_json = '{\"launch\":{\"observedAt\":1600,\"instructionsChars\":42,\"mcpServers\":[\"git\"],\"supportsBreakdown\":true}}'
+             WHERE id = 'sess-p2';
+             INSERT INTO session_native_child (session_id, child_key, parent_key, depth, name, status, background, model, runtime, capability, no_terminal_event, summary, output, rounds, step_count, seq, source_seq, truncated, truncation_reasons, steps_json, address, started_at, updated_at)
+             VALUES ('sess-p2', 'child-p2', NULL, 0, 'Worker', 'completed', 0, NULL, 'claude', 'live_stream', 0, NULL, NULL, 1, 0, 1, 1, 0, '[]', '[]', 'a', 1600, 1600);",
+        )?
+        let s_t1 = domain_sessions_project_state(db, rt, "sessions.sess-p2", false, 3000i64)
+        let s_t2 = domain_sessions_project_state(db, rt, "sessions.sess-p2", false, 9999i64)
+        let (.Some(p1), .Some(p2)) = (s_t1, s_t2) else { fail ServerError.Assertion { detail: "missing p2 snap" } }
+        // `context` (index 4) revision MUST stay identical across different `now_ms`!
+        assert p1.sections[4].revision == p2.sections[4].revision
+        // `model.id` (index 3) MUST NOT double-prefix `claude:claude:opus-4`!
+        assert domain_sess_test_contains(p1.sections[3].json, "\"id\":\"claude:opus-4\"")
+        assert !domain_sess_test_contains(p1.sections[3].json, "claude:claude:")
+        // `nativeChildDetail` accepts `conv-shared` via `participant.session_id`!
+        let ncd_shared = domain_sessions_dispatch(
+            db, mut rt, "sessions", "nativeChildDetail",
+            "{\"session\":\"sess-p2\",\"childKey\":\"child-p2\",\"conversationId\":\"conv-shared\"}",
+            caller, 3001i64,
+        )
+        assert ncd_shared is .Some(.Ok { .. })
+        // `sessions.breakdown` uses persisted `context_sources_json` (`basis: "observed"`, `totalChars: 42`, `mcp_servers`)!
+        let bd_obs = domain_sessions_dispatch(
+            db, mut rt, "sessions", "breakdown",
+            "{\"session\":\"sess-p2\",\"includeRuntime\":false}",
+            caller, 3002i64,
+        )
+        let .Some(.Ok { result_json: bd_obs_j, .. }) = bd_obs else { fail ServerError.Assertion { detail: "observed breakdown failed" } }
+        assert domain_sess_test_contains(bd_obs_j, "\"basis\":\"observed\"")
+        assert domain_sess_test_contains(bd_obs_j, "\"totalChars\":42")
+        assert domain_sess_test_contains(bd_obs_j, "\"kind\":\"mcp_servers\"")
+    }
+}
+

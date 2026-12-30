@@ -709,12 +709,16 @@ describe.skipIf(!hasBloodBin)(
       try {
         // Verify durable fence + swarm_delivery persisted cleanly across restart.
         const fenceRow = db2
-          .prepare("SELECT value FROM setting WHERE key = ?")
-          .get(`swarm.fence.${swarmId}`);
-        const fenceObj = parseJsonRecord(asStr(fenceRow?.value));
-        expect(fenceObj.stopEpoch).toBe(1);
-        expect(fenceObj.paused).toBe(true);
-        expect(asNum(fenceObj.boardTail)).toBeGreaterThanOrEqual(1);
+          .prepare(
+            "SELECT stop_epoch, paused, stop_board_tail FROM swarm WHERE id = ?",
+          )
+          .get(swarmId);
+        expect(isRecord(fenceRow)).toBe(true);
+        if (isRecord(fenceRow)) {
+          expect(fenceRow.stop_epoch).toBe(1);
+          expect(fenceRow.paused).toBe(1);
+          expect(asNum(fenceRow.stop_board_tail)).toBeGreaterThanOrEqual(1);
+        }
 
         expect(
           Number(

@@ -4,11 +4,6 @@ namespace yuki_server
 // Unit Tests (`D11 Projects` — Wave 12 P1 Cross-Machine Git Ops & URL Security)
 // ============================================================================
 
-// TODO(w2-integrator): remove once `domain_tests.blood` migrates to `host_str_bytes`.
-priv fn dp_str_bytes(raw: str) -> std.bytes.Bytes {
-    host_str_bytes(if raw.is_empty() { "{}" } else { raw })
-}
-
 test "D11 domain_projects_ops exports exact 23 canonical ops (13 P0 + 10 P1)" {
     let ops = domain_projects_ops()
     assert ops.len() == 23u64

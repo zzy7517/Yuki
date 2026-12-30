@@ -384,7 +384,7 @@ pub fn broker_dispatch_json_frame(
     mut client: BrokerClient,
     payload: [u8],
 ) needs { PtyFfi, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
-    let now_ms = broker_now_ms()
+    let now_ms = host_now_ms()
     let now_ns = std.sys.Clock.now()
 
     let c = std.json.Cursor.new(payload)

@@ -963,8 +963,8 @@ it.skipIf(!hasBloodBin)(
     const db = openDatabase(join(dataDir, "yuki.sqlite"));
     try {
       db.prepare(
-        "UPDATE setting SET value=json_set(value,'$.readings[0].askedAt',1) WHERE key=?",
-      ).run(`subscription.cache.${machineId}`);
+        "UPDATE subscription_machine_cache SET readings_json=json_set(readings_json,'$[0].askedAt',1) WHERE machine_id=?",
+      ).run(machineId);
     } finally {
       db.close();
     }

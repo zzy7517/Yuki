@@ -48,14 +48,14 @@ priv fn dws_extract_repo_from_remote(remote_url: str) -> Option<str> {
     if clean.starts_with("https://") || clean.starts_with("http://") {
         let off = if clean.starts_with("https://") { 8u64 } else { 7u64 }
         let rest = host_str_slice(clean, off, clean.len())
-        if dws_find_byte(rest, 0, '/') is .Some(sp) {
+        if host_str_find_byte(rest, '/', 0) is .Some(sp) {
             if sp + 1u64 < rest.len() {
                 return .Some(host_str_slice(rest, sp + 1u64, rest.len()))
             }
         }
         return .None
     }
-    if dws_find_byte(clean, 0, ':') is .Some(cp) {
+    if host_str_find_byte(clean, ':', 0) is .Some(cp) {
         if cp + 1u64 < clean.len() {
             return .Some(host_str_slice(clean, cp + 1u64, clean.len()))
         }
@@ -451,7 +451,7 @@ priv fn dws_observe_delivery(
     let grant_step: Option<str> = .None
     let grant_reason: Option<str> = .None
     if grant_json_opt is .Some(gj) {
-        let gb = dws_str_bytes(gj)
+        let gb = host_str_bytes(if gj.is_empty() { "{}" } else { gj })
         let gc = std.json.Cursor.new(gb.view_of())
         if (try gc.next_doc()) is .Ok(.Some(gdoc)) {
             grant_id = acp_json_opt_str(gdoc, "id")

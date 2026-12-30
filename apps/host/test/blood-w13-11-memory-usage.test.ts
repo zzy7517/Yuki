@@ -1060,8 +1060,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       const db = openDatabase(join(dataDir, "yuki.sqlite"));
       try {
         db.prepare(
-          "UPDATE setting SET value=json_set(value,'$.readings[2].askedAt',1) WHERE key=?",
-        ).run(`subscription.cache.${remoteMachineId}`);
+          "UPDATE subscription_machine_cache SET readings_json=json_set(readings_json,'$[2].askedAt',1) WHERE machine_id=?",
+        ).run(remoteMachineId);
       } finally {
         db.close();
       }
