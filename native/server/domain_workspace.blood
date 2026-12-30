@@ -3746,7 +3746,171 @@ priv fn dws_list_claimed_worktrees(db: SqliteDb) -> Vec<DwsClaimedRow> needs { S
     out
 }
 
-priv fn dws_read_live_ws_claims(db: SqliteDb) -> Vec<WsClaim> needs { SqliteFfi } {
+/// Returns `true` iff any live task run, active agent reply, in-flight execution dispatch,
+/// or live PTY process occupies `task_id` or `wt_path` (PM 131 pre-delete occupancy check).
+/// When `include_own_pty` is `true` (automatic cleanup), the task's own open PTY also blocks;
+/// when `false` (manual removal), foreign-scope PTYs still block while the task's own PTY
+/// is closed cleanly only after pre-delete verification and removal succeed.
+priv fn dws_has_live_occupancy(
+    db: SqliteDb,
+    task_id: str,
+    wt_path: str,
+    scope: str,
+    include_own_pty: bool,
+) -> bool needs { SqliteFfi } {
+    let run_busy = match try host_task_running(db, task_id) {
+        .Ok(v) => v,
+        .Err(_) => true, // Fail-closed on DB read error!
+    }
+    if run_busy {
+        return true
+    }
+    // Check active agent reply turns in any conversation bound to this task.
+    let reply_busy = match try {
+        let s = db.prepare(
+            "SELECT 1 FROM message m
+             JOIN conversation c ON c.id = m.conversation_id
+             WHERE (c.task_id = ?1 OR c.workspace_task_id = ?1)
+               AND m.author = 'agent'
+               AND m.status IN ('working', 'waiting_for_input')
+             LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, task_id)?
+        s.step()? is .Row
+    } {
+        .Ok(v) => v,
+        .Err(_) => true,
+    }
+    if reply_busy {
+        return true
+    }
+    // Check active execution dispatch ledger rows (`pending` / `claimed` / `delivered`).
+    let disp_pat = "$EXECUTION_DISPATCH_SETTING_PREFIX%"
+    let disp_busy = match try {
+        let s = db.prepare("SELECT value FROM setting WHERE key LIKE ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, disp_pat)?
+        let found = false
+        while s.step()? is .Row {
+            let raw = s.column_text(0)?
+            if dispatch_ledger_from_json(raw) is .Some(rec) {
+                if rec.phase is .Pending | .Claimed | .Delivered {
+                    let ss = db.prepare("SELECT task_id, cwd FROM session WHERE id = ?1 AND retired = 0 LIMIT 1;")?
+                    defer ss.finalize_quiet()
+                    ss.bind_text(1, rec.run_ref.session_id)?
+                    if ss.step()? is .Row {
+                        let stid = ss.column_text_opt(0)?
+                        let scwd = ss.column_text(1)?
+                        if stid == .Some(task_id.clone()) || (!wt_path.is_empty() && ws_is_under_dir(scwd, wt_path)) {
+                            found = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        found
+    } {
+        .Ok(v) => v,
+        .Err(_) => true,
+    }
+    if disp_busy {
+        return true
+    }
+    // Check live open PTY terminals occupying this scope or path.
+    if dws_has_temp_table(db, "_domain_live_terminals") {
+        let pty_busy = match try {
+            let ts = db.prepare("SELECT scope, cwd FROM _domain_live_terminals WHERE open = 1;")?
+            defer ts.finalize_quiet()
+            let found = false
+            while ts.step()? is .Row {
+                let tscope = ts.column_text(0)?
+                let tcwd = ts.column_text(1)?
+                let under_wt = !wt_path.is_empty() && ws_is_under_dir(tcwd, wt_path)
+                if include_own_pty {
+                    if tscope == scope || under_wt {
+                        found = true
+                        break
+                    }
+                } else if tscope != scope && under_wt {
+                    found = true
+                    break
+                }
+            }
+            found
+        } {
+            .Ok(v) => v,
+            .Err(_) => true,
+        }
+        if pty_busy {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether any active session dispatch or open PTY occupies an unclaimed leftover path.
+priv fn dws_leftover_has_live_occupancy(db: SqliteDb, lpath: str) -> bool needs { SqliteFfi } {
+    if lpath.is_empty() {
+        return false
+    }
+    let disp_pat = "$EXECUTION_DISPATCH_SETTING_PREFIX%"
+    let disp_busy = match try {
+        let s = db.prepare("SELECT value FROM setting WHERE key LIKE ?1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, disp_pat)?
+        let found = false
+        while s.step()? is .Row {
+            let raw = s.column_text(0)?
+            if dispatch_ledger_from_json(raw) is .Some(rec) {
+                if rec.phase is .Pending | .Claimed | .Delivered {
+                    let ss = db.prepare("SELECT cwd FROM session WHERE id = ?1 AND retired = 0 LIMIT 1;")?
+                    defer ss.finalize_quiet()
+                    ss.bind_text(1, rec.run_ref.session_id)?
+                    if ss.step()? is .Row {
+                        let scwd = ss.column_text(0)?
+                        if ws_is_under_dir(scwd, lpath) {
+                            found = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        found
+    } {
+        .Ok(v) => v,
+        .Err(_) => true,
+    }
+    if disp_busy {
+        return true
+    }
+    if dws_has_temp_table(db, "_domain_live_terminals") {
+        let pty_busy = match try {
+            let ts = db.prepare("SELECT cwd FROM _domain_live_terminals WHERE open = 1;")?
+            defer ts.finalize_quiet()
+            let found = false
+            while ts.step()? is .Row {
+                let tcwd = ts.column_text(0)?
+                if ws_is_under_dir(tcwd, lpath) {
+                    found = true
+                    break
+                }
+            }
+            found
+        } {
+            .Ok(v) => v,
+            .Err(_) => true,
+        }
+        if pty_busy {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dws_read_live_ws_claims_for_mode(db: SqliteDb, include_own_pty: bool) -> Vec<WsClaim> needs { SqliteFfi } {
     let out: Vec<WsClaim> = []
     let claimed = match try dws_list_claimed_worktrees(db) {
         .Ok(r) => r,
@@ -3754,10 +3918,13 @@ priv fn dws_read_live_ws_claims(db: SqliteDb) -> Vec<WsClaim> needs { SqliteFfi 
     }
     for i in 0..claimed.len() {
         let c = claimed[i]
-        let is_run = match try host_task_running(db, c.task_id) {
-            .Ok(v) => v,
-            .Err(_) => true, // Fail-closed on DB read error!
-        }
+        let scope = dws_make_scope(DwsScopeParts {
+            owner_kind: "task",
+            owner_id: c.task_id.clone(),
+            directory_id: c.directory_id.clone(),
+            machine_id: c.machine_id.clone(),
+        })
+        let is_run = dws_has_live_occupancy(db, c.task_id, c.path, scope, include_own_pty)
         let is_fin = c.status == "done" || c.status == "cancelled" || c.archived
         out.push(WsClaim {
             task_id: c.task_id.clone(),
@@ -3840,7 +4007,7 @@ priv fn dws_inspect_local_worktree(
             size_bytes: .None,
         }
     }
-    let st_res = match try ws_git_run(wt_path, ["status", "--porcelain", "--untracked-files=normal"], DWS_GIT_TIMEOUT_MS) {
+    let st_res = match try ws_git_run(wt_path, ["status", "--porcelain", "--untracked-files=all"], DWS_GIT_TIMEOUT_MS) {
         .Ok(r) if r.ok => r,
         _ => return DwsFacts {
             state: "unreadable",
@@ -4138,6 +4305,13 @@ priv fn dws_clear_worktree_path(
         s.bind_text(2, directory_id)?
         s.bind_text(3, expected_path)?
         let _ = s.step()?
+        let t = db.prepare(
+            "UPDATE task SET worktree_path = NULL, worktree_branch = NULL WHERE id = ?1 AND worktree_path = ?2;",
+        )?
+        defer t.finalize_quiet()
+        t.bind_text(1, task_id)?
+        t.bind_text(2, expected_path)?
+        let _ = t.step()?
     } else {
         let s = db.prepare(
             "UPDATE task_workspace SET path = NULL WHERE task_id = ?1 AND directory_id = ?2 AND path = ?3;",
@@ -4147,6 +4321,13 @@ priv fn dws_clear_worktree_path(
         s.bind_text(2, directory_id)?
         s.bind_text(3, expected_path)?
         let _ = s.step()?
+        let t = db.prepare(
+            "UPDATE task SET worktree_path = NULL WHERE id = ?1 AND worktree_path = ?2;",
+        )?
+        defer t.finalize_quiet()
+        t.bind_text(1, task_id)?
+        t.bind_text(2, expected_path)?
+        let _ = t.step()?
     }
 }
 
@@ -4233,6 +4414,7 @@ priv fn dws_take_one_claimed(
     delete_branch: bool,
     discard_changes: bool,
     discard_ignored_files: bool,
+    include_own_pty: bool,
     now_ms: i64,
 ) -> (str, str, Vec<HostWireOutboundEvent>) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let key = dws_task_key(one.task_id, one.directory_id)
@@ -4263,8 +4445,8 @@ priv fn dws_take_one_claimed(
         branch: one.branch.clone(),
     }
 
-    // PM 143 / PM 147: `read_live` re-queries `task_workspace` claims, `host_task_running`,
-    // and live `setting('workspaces.cleanup')` BEFORE AND AFTER Git status / ignored scans!
+    // PM 131 / PM 143 / PM 147: `read_live` re-queries `task_workspace` claims, live process/session/PTY
+    // occupancy, and live `setting('workspaces.cleanup')` BEFORE AND AFTER Git status / ignored scans!
     let outcome = match try ws_safe_take_away_worktree_live(
         mut guard,
         req,
@@ -4275,7 +4457,7 @@ priv fn dws_take_one_claimed(
                 discard_ignored_files,
             })
             WsLivePreDeleteSnapshot {
-                claims: dws_read_live_ws_claims(db),
+                claims: dws_read_live_ws_claims_for_mode(db, include_own_pty),
                 keep_ignored_files: cur_keep,
                 discard_changes,
             }
@@ -4588,7 +4770,13 @@ priv fn dws_handle_workspaces_run_now(
             kept_n += 1
             continue
         }
-        let is_run = match try host_task_running(db, live.task_id) { .Ok(v) => v, .Err(_) => true }
+        let live_scope = dws_make_scope(DwsScopeParts {
+            owner_kind: "task",
+            owner_id: live.task_id.clone(),
+            directory_id: live.directory_id.clone(),
+            machine_id: live.machine_id.clone(),
+        })
+        let is_run = dws_has_live_occupancy(db, live.task_id, live.path, live_scope, true)
         if is_run {
             rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("run-going"), .None, .None))
             kept_n += 1
@@ -4610,7 +4798,7 @@ priv fn dws_handle_workspaces_run_now(
         for pass in 0..2 {
             let facts = dws_inspect_local_worktree(live.path, live_proj_path, live_base)
             let _ = dws_cache_facts(db, key, facts, now_ms)
-            let is_run_now = match try host_task_running(db, live.task_id) { .Ok(v) => v, .Err(_) => true }
+            let is_run_now = dws_has_live_occupancy(db, live.task_id, live.path, live_scope, true)
             let cur_settings = dws_read_settings(db)
             let vcode = dws_auto_verdict_code(
                 false,
@@ -4654,6 +4842,7 @@ priv fn dws_handle_workspaces_run_now(
             live_settings.delete_merged_branch,
             false,
             false,
+            true,
             now_ms,
         )
         for tev in move term_evs {
@@ -4667,6 +4856,41 @@ priv fn dws_handle_workspaces_run_now(
         } else {
             kept_n += 1
         }
+    }
+
+    // Reclaim idle finished / ghost / orphan LayerFS slots on the primary machine (skipping busy/locked slots).
+    let layer_guard = WsCleanupGuard.new()
+    for si in 0..snapshot_list.len() {
+        let tid = snapshot_list[si].task_id
+        if rt.subs.cleanup_lock.is_taking(tid) {
+            let _ = layer_guard.taking.insert(tid.clone())
+        }
+    }
+    match try task_checkout_reclaim_layer_slots(db, primary_id, false, mut layer_guard) {
+        .Ok(lrep) => {
+            for lri in 0..lrep.rows.len() {
+                let lr = lrep.rows[lri]
+                match lr.outcome {
+                    .Unmounted => {
+                        rows_json.push(dws_encode_run_row(lr.key, "removed", .Some("finished"), .None, .Some("none"), .None))
+                        removed_n += 1
+                    },
+                    .SkippedBusy | .SkippedRunning => {
+                        rows_json.push(dws_encode_run_row(lr.key, "kept", .None, .Some("run-going"), .None, .None))
+                        kept_n += 1
+                    },
+                    .SkippedRetained | .SkippedNotMounted => (),
+                    .Failed { error } => {
+                        rows_json.push(dws_encode_run_row(lr.key, "failed", .None, .None, .None, .Some(error.clone())))
+                        failed_n += 1
+                    },
+                }
+            }
+        },
+        .Err(lerr) => {
+            rows_json.push(dws_encode_run_row("layerfs:$primary_id", "failed", .None, .None, .None, .Some(lerr.format())))
+            failed_n += 1
+        },
     }
 
     let rows_arr = std.bytes.Bytes.with_capacity(128 + rows_json.len() * 96)
@@ -4790,7 +5014,13 @@ priv fn dws_handle_workspaces_remove(
                 rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("machine-offline"), .None, .None))
                 continue
             }
-            let is_run = match try host_task_running(db, one.task_id) { .Ok(v) => v, .Err(_) => true }
+            let one_scope = dws_make_scope(DwsScopeParts {
+                owner_kind: "task",
+                owner_id: one.task_id.clone(),
+                directory_id: one.directory_id.clone(),
+                machine_id: one.machine_id.clone(),
+            })
+            let is_run = dws_has_live_occupancy(db, one.task_id, one.path, one_scope, false)
             if is_run {
                 rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("run-going"), .None, .None))
                 continue
@@ -4799,7 +5029,7 @@ priv fn dws_handle_workspaces_remove(
             let facts = dws_inspect_local_worktree(one.path, .Some(one.directory_path.clone()), one.base.clone())
             let _ = dws_cache_facts(db, key, facts, now_ms)
             let live_settings = dws_read_settings(db)
-            let is_run_now = match try host_task_running(db, one.task_id) { .Ok(v) => v, .Err(_) => true }
+            let is_run_now = dws_has_live_occupancy(db, one.task_id, one.path, one_scope, false)
             let decision = task_workspace_manual_verdict(TaskManualCleanupInput {
                 is_leftover: false,
                 claimed_now: true,
@@ -4825,6 +5055,7 @@ priv fn dws_handle_workspaces_remove(
                 delete_branches,
                 discard_changes,
                 discard_ignored,
+                false,
                 now_ms,
             )
             for tev in move term_evs {
@@ -4855,13 +5086,17 @@ priv fn dws_handle_workspaces_remove(
                 _ => .None,
             }
             // Check if reclaimed by any task since scan!
-            let live_claims = dws_read_live_ws_claims(db)
+            let live_claims = dws_read_live_ws_claims_for_mode(db, true)
             let reclaimed = for ci in 0..live_claims.len() {
                 if live_claims[ci].path == lpath { break true }
             } else { false }
             if reclaimed {
                 let _ = dws_delete_leftover_row(db, key)
                 rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None))
+                continue
+            }
+            if dws_leftover_has_live_occupancy(db, lpath) {
+                rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("run-going"), .None, .None))
                 continue
             }
             let facts = dws_inspect_local_worktree(lpath, lproj_path, .None)
@@ -4927,8 +5162,18 @@ priv fn dws_handle_workspaces_remove(
                     req,
                     { =>
                         let cs = dws_read_settings(db)
+                        let claims = dws_read_live_ws_claims_for_mode(db, true)
+                        if dws_leftover_has_live_occupancy(db, lpath) {
+                            claims.push(WsClaim {
+                                task_id: key.clone(),
+                                directory_id: "",
+                                path: lpath.clone(),
+                                finished: false,
+                                running: true,
+                            })
+                        }
                         WsLivePreDeleteSnapshot {
-                            claims: dws_read_live_ws_claims(db),
+                            claims,
                             keep_ignored_files: task_effective_keep_ignored(TaskKeepIgnoredPolicy {
                                 setting_keep_ignored: cs.keep_ignored_files,
                                 discard_ignored_files: discard_ignored,
@@ -4945,6 +5190,7 @@ priv fn dws_handle_workspaces_remove(
                     },
                     .Ok(.KeptIgnoredFiles { .. }) => rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("ignored-files"), .None, .None)),
                     .Ok(.KeptUncommitted) => rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("uncommitted"), .None, .None)),
+                    .Ok(.AbortedRunning) | .Ok(.SkippedBusy) => rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("run-going"), .None, .None)),
                     .Ok(_) => rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None)),
                     .Err(err) => rows_json.push(dws_encode_run_row(key, "failed", .None, .None, .None, .Some(err.format()))),
                 }

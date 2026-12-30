@@ -729,34 +729,50 @@ priv fn dpl_opt_bool(doc: std.json.Cursor, key: str) -> Result<Option<bool>, str
     }
 }
 
+priv fn dpl_primary_machine_id(db: SqliteDb) -> str needs { SqliteFfi } {
+    match try host_db_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        _ => "primary",
+    }
+}
+
 priv fn dpl_check_machine(db: SqliteDb, doc: std.json.Cursor) -> Result<str, HostApiCallResult> needs { SqliteFfi } {
+    let primary_id = dpl_primary_machine_id(db)
     let machine_id = match dpl_opt_nullable_str(doc, "machineId") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
-        .Ok(_) => "primary",
+        .Ok(_) => return .Ok(primary_id),
         .Err(m) => return .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
     }
-    if machine_id == "primary" {
-        return .Ok("primary")
-    }
-    let exists = match (try {
-        let stmt = db.prepare("SELECT 1 FROM machine WHERE id = ?1 LIMIT 1;")?
+    let kind_res: Result<Option<str>, ServerError> = try {
+        let stmt = db.prepare("SELECT kind FROM machine WHERE id = ?1 LIMIT 1;")?
         defer stmt.finalize_quiet()
         stmt.bind_text(1, machine_id)?
-        stmt.step()? is .Row
-    }) {
-        .Ok(b) => b,
+        match stmt.step()? {
+            .Row => Option.Some(stmt.column_text(0)?),
+            .Done => Option.None,
+        }
+    }
+    let kind_opt = match kind_res {
+        .Ok(k) => k,
         .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
     }
-    if !exists {
-        return .Err(.Err {
-            message: "Unknown machine $machine_id",
-            problem_code: .Some("unknown_machine"),
-        })
+    match kind_opt {
+        .Some(kind) if kind == "primary" => .Ok(machine_id),
+        .Some(_) => .Err(.Err {
+            message: "Machine $machine_id is offline.",
+            problem_code: .Some("offline"),
+        }),
+        .None => {
+            if machine_id == "primary" {
+                .Ok(primary_id)
+            } else {
+                .Err(.Err {
+                    message: "Unknown machine $machine_id",
+                    problem_code: .Some("unknown_machine"),
+                })
+            }
+        },
     }
-    .Err(.Err {
-        message: "Machine $machine_id is offline.",
-        problem_code: .Some("offline"),
-    })
 }
 
 priv fn dpl_write_ref(mut w: std.json.Writer, path: str, home: str) {
@@ -2562,6 +2578,7 @@ pub fn domain_places_project_state(
         return .None
     }
     let home = places_primary_home(rt.default_cwd)
+    let primary_id = dpl_primary_machine_id(db)
     let recent_rows = match try dpl_load_recent(db) {
         .Ok(r) => r,
         .Err(_) => return .None,
@@ -2574,24 +2591,25 @@ pub fn domain_places_project_state(
             continue
         }
         seen.insert(r.path.clone(), true)
-        let pid: Option<str> = match try dpl_project_id_at(db, "primary", r.path) { .Ok(v) => v, .Err(_) => .None }
+        let pid: Option<str> = match try dpl_project_id_at(db, primary_id, r.path) { .Ok(v) => v, .Err(_) => .None }
         merged.push(DplRecentProjectEntry {
             path: r.path.clone(),
             project_id: pid,
             used_at: r.used_at,
         })
     }
-    // Include local non-deleted projects' primary directories on `primary` (matching `Places.recent()`).
+    // Include local non-deleted projects' primary directories on the primary machine (matching `Places.recent()`).
     let proj_query = try {
         let stmt = db.prepare(
             "SELECT p.id, d.path, p.created_at
              FROM project p
              JOIN project_directory pd ON pd.project_id = p.id AND pd.position = 0
              JOIN directory d ON d.id = pd.directory_id
-             WHERE p.deleted_at IS NULL AND p.project_mode = 'local' AND p.machine_id = 'primary'
+             WHERE p.deleted_at IS NULL AND p.project_mode = 'local' AND p.machine_id IN (?1, 'primary')
              ORDER BY p.created_at DESC;",
         )?
         defer stmt.finalize_quiet()
+        stmt.bind_text(1, primary_id)?
         while stmt.step()? is .Row {
             let pid = stmt.column_text(0)?
             let ppath = stmt.column_text(1)?
@@ -2618,7 +2636,7 @@ pub fn domain_places_project_state(
         rw.begin_object()
         rw.field_str("path", m.path)
         rw.field_str("display", places_display_path(m.path, home))
-        rw.field_str("machineId", "primary")
+        rw.field_str("machineId", primary_id)
         match m.project_id {
             .Some(pid) => rw.field_str("projectId", pid),
             .None => rw.field_null("projectId"),
