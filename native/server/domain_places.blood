@@ -1160,6 +1160,17 @@ priv fn dpl_handle_capabilities(
     .Ok { result_json: w.finish(), events: [] }
 }
 
+priv fn dpl_fs_error(err: std.sys.IoError) -> HostApiCallResult {
+    let code = match err.kind {
+        .Denied | .NotPermitted => "denied",
+        .NotFound => "not_found",
+        .NotDir => "not_directory",
+        .Exists => "exists",
+        _ => "other",
+    }
+    .Err { message: "${err.kind.message()}: ${err.path}", problem_code: .Some(code) }
+}
+
 priv fn dpl_handle_resolve(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -1192,12 +1203,7 @@ priv fn dpl_handle_resolve(
             (true, dir, rp)
         },
         .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => (false, false, Option.None),
-        .Err(err) => {
-            if err.kind.message() == "permission denied" {
-                return .Err { message: "permission denied: $norm", problem_code: .Some("denied") }
-            }
-            (false, false, Option.None)
-        },
+        .Err(err) => return dpl_fs_error(err),
     }
 
     let w = std.json.Writer.with_capacity(224)
@@ -1263,20 +1269,12 @@ priv fn dpl_handle_list(
                 problem_code: .Some("not_found"),
             }
         },
-        .Err(err) => {
-            let msg = err.kind.message()
-            let code = if msg == "permission denied" { "denied" } else { "other" }
-            return .Err { message: "$msg: $target_path", problem_code: .Some(code) }
-        },
+        .Err(err) => return dpl_fs_error(err),
     }
 
     let raw_entries = match try std.sys.Fs.list(target_path) {
         .Ok(list) => list,
-        .Err(err) => {
-            let msg = err.kind.message()
-            let code = if msg == "permission denied" { "denied" } else { "other" }
-            return .Err { message: "$msg: $target_path", problem_code: .Some(code) }
-        },
+        .Err(err) => return dpl_fs_error(err),
     }
 
     let candidates: Vec<DplListedEntry> = []
@@ -1486,7 +1484,7 @@ priv fn dpl_handle_clone(
         .Err(std.sys.IoError { kind: .NotFound, .. }) => {
             return .Err { message: "directory not found: $parent_path", problem_code: .Some("not_found") }
         },
-        .Err(err) => return .Err { message: io_err("places.clone.stat", err).format(), problem_code: .Some("other") },
+        .Err(err) => return dpl_fs_error(err),
     }
 
     let folder_name = match name_opt {
@@ -1518,11 +1516,7 @@ priv fn dpl_handle_clone(
                 problem_code: .Some("exists"),
             }
         },
-        .Err(err) => {
-            let msg = err.kind.message()
-            let code = if msg == "permission denied" { "denied" } else { "other" }
-            return .Err { message: "$msg: $target_path", problem_code: .Some(code) }
-        },
+        .Err(err) => return dpl_fs_error(err),
     }
 
     let clone_id = dpl_new_clone_id(now_ms)
@@ -1797,11 +1791,7 @@ priv fn dpl_handle_remember(
         .Err(std.sys.IoError { kind: .NotFound, .. }) => {
             return .Err { message: "directory not found: $norm", problem_code: .Some("not_found") }
         },
-        .Err(err) => {
-            let msg = err.kind.message()
-            let code = if msg == "permission denied" { "denied" } else { "other" }
-            return .Err { message: "$msg: $norm", problem_code: .Some(code) }
-        },
+        .Err(err) => return dpl_fs_error(err),
     }
 
     let save_res = try {
@@ -1953,11 +1943,7 @@ priv fn dpl_handle_mkdir(
                 problem_code: .Some("not_found"),
             }
         },
-        .Err(err) => {
-            let msg = err.kind.message()
-            let code = if msg == "permission denied" { "denied" } else { "other" }
-            return .Err { message: "$msg: $parent_path", problem_code: .Some(code) }
-        },
+        .Err(err) => return dpl_fs_error(err),
     }
     let real_parent = match try std.sys.Fs.resolve(parent_path) {
         .Ok(r) => r,
@@ -1972,12 +1958,7 @@ priv fn dpl_handle_mkdir(
         }
     }
     if (try std.sys.Fs.create_dir(target_path)) is .Err(err) {
-        let code = match err.kind {
-            .Exists => "exists",
-            .NotFound => "not_found",
-            _ => if err.kind.message() == "permission denied" { "denied" } else { "other" },
-        }
-        return .Err { message: "${err.kind.message()}: $target_path", problem_code: .Some(code) }
+        return dpl_fs_error(err)
     }
     // Post-create containment check: resolved target must stay directly inside `real_parent`.
     let expected_real = if real_parent == "/" { "/$name_raw" } else { "$real_parent/$name_raw" }
@@ -2691,7 +2672,14 @@ test "D07 domain_places_ops exports exact 10 canonical ops (6 P0 + 4 P1)" {
     assert seen.lookup("places.importRecent").is_some()
 }
 
-test "D07 domain_places P1: mkdir path/symlink safety, bounded search, repos, and importRecent" {
+priv layer DplListFailure(code: i32): std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        fail std.sys.io_of(code, dir)
+    }
+    ..
+}
+
+test "D07 domain_places: directory access, mkdir safety, bounded search, repos, and importRecent" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("ys-d07-p1")?
         defer tmp.close_quiet()
@@ -2703,9 +2691,18 @@ test "D07 domain_places P1: mkdir path/symlink safety, bounded search, repos, an
         let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
         let now = 1_700_000_000_000i64
 
-        // 1. places.mkdir: rejects `..` traversal, invalid folder names, `.git`, symlink parent escape.
         let base_dir = std.path.join(tmp.path(), "root")
         std.sys.Fs.create_dir(base_dir)?
+        let args = "{\"path\":${std.json.encode<str>(base_dir)}}"
+        for (code, expected) in [(std.os.EPERM, "denied"), (std.os.EACCES, "denied"), (std.os.EIO, "other")] {
+            let result = provide { DplListFailure(code) } {
+                domain_places_dispatch(db, mut rt, "places", "list", args, caller, now)
+            }
+            let .Some(.Err { problem_code: .Some(problem), .. }) = result else { assert false; continue }
+            assert problem == expected
+        }
+
+        // 1. places.mkdir: rejects `..` traversal, invalid folder names, `.git`, symlink parent escape.
         let outside_dir = std.path.join(tmp.path(), "outside")
         std.sys.Fs.create_dir(outside_dir)?
         let sym_parent = std.path.join(base_dir, "sym-escape")
