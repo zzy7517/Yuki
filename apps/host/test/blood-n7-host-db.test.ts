@@ -173,7 +173,7 @@ function copyAllMigrationsTo(targetDir: string): void {
 }
 
 describe.skipIf(process.platform === "win32")(
-  "N7 standalone Blood Host boot, 84-migration SQLite parity, and Node<->Blood handover/rollback gate",
+  "N7 standalone Blood Host boot, 85-migration SQLite parity, and Node<->Blood handover/rollback gate",
   () => {
     const dirs: string[] = [];
     const children: ChildProcess[] = [];
@@ -274,19 +274,19 @@ describe.skipIf(process.platform === "win32")(
 
     const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
 
-    test("1. Node -> Blood -> Node full cross-engine handover preserves all 84 SHA-256 migrations, transcripts, usage, cursors, and enforces exclusive host.lock", async () => {
+    test("1. Node -> Blood -> Node full cross-engine handover preserves all 85 SHA-256 migrations, transcripts, usage, cursors, and enforces exclusive host.lock", async () => {
       expect(existsSync(bloodServerBin)).toBe(true);
       const dataDir = makeTempDir("yuki-n7-handover-");
       const dbPath = `${dataDir}/yuki.sqlite`;
       const expectedMigs = computeExpectedMigrationsDigest();
 
-      // Step 1: Boot real Node db.ts + SessionStore -> migrate to 0084 & commit Turn 1 ("Before").
+      // Step 1: Boot real Node db.ts + SessionStore -> migrate to 0085 & commit Turn 1 ("Before").
       {
         const db = openDatabase(dbPath);
         try {
           const applied = applyMigrations(db, loadMigrations(migrationsDir));
           expect(applied).toHaveLength(expectedMigs.count);
-          expect(applied.at(-1)).toBe("0084-swarm-delivery");
+          expect(applied.at(-1)).toBe("0085-blood-native-tables");
           db.exec(`
             INSERT INTO agent (id, name, runtime, created_at, updated_at)
               VALUES ('a-n7', 'N7 Agent', 'claude', 1, 1);
@@ -671,7 +671,7 @@ describe.skipIf(process.platform === "win32")(
       expect(await host.exited).toEqual({ code: 0, signal: null });
 
       const dbPath = `${dataDir}/yuki.sqlite`;
-      // Verify Node accepts ALL 84 Blood-written migration checksums byte-for-byte!
+      // Verify Node accepts ALL 85 Blood-written migration checksums byte-for-byte!
       {
         const db = openDatabase(dbPath);
         try {
@@ -732,11 +732,11 @@ describe.skipIf(process.platform === "win32")(
         "0025-mcp-catalog changed after it was applied",
       );
 
-      // Failure refusal B: broken SQL rebuild migration (0085-broken-rebuild.sql violating FK).
+      // Failure refusal B: broken SQL rebuild migration (0086-broken-rebuild.sql violating FK).
       const brokenMigs = makeTempDir("yuki-n7-broken-migs-");
       copyAllMigrationsTo(brokenMigs);
       writeFileSync(
-        `${brokenMigs}/0085-broken-rebuild.sql`,
+        `${brokenMigs}/0086-broken-rebuild.sql`,
         `-- rebuild: foreign keys off
 CREATE TABLE broken_table (id INTEGER PRIMARY KEY);
 UPDATE session SET agent_id = 'missing-agent';
@@ -760,7 +760,7 @@ UPDATE session SET agent_id = 'missing-agent';
       );
       expect(brokenRun.status).not.toBe(0);
       expect(existsSync(badReadyB)).toBe(false);
-      expect(brokenRun.stderr).toContain("0085-broken-rebuild");
+      expect(brokenRun.stderr).toContain("0086-broken-rebuild");
 
       // Original DB must remain completely intact, rolled back, and readable by Node!
       {
@@ -896,7 +896,7 @@ UPDATE session SET agent_id = 'missing-agent';
       const dbPath = `${workDir}/yuki.sqlite`;
       const snapPath = `${workDir}/pre-upgrade.snapshot.json`;
 
-      // Create baseline 0084 DB with "Before" agent.
+      // Create baseline 0085 DB with "Before" agent.
       {
         const db = openDatabase(dbPath);
         try {
@@ -1121,14 +1121,14 @@ UPDATE session SET agent_id = 'missing-agent';
         foreignKeysOk: false,
       });
 
-      // Case D: Candidate applied a new migration (0085) -> old 0084 Host MUST hard-block downgrade!
-      const upgradedCopy = `${workDir}/upgraded-0085.sqlite`;
+      // Case D: Candidate applied a new migration (0086) -> old 0085 Host MUST hard-block downgrade!
+      const upgradedCopy = `${workDir}/upgraded-0086.sqlite`;
       copyFileSync(dbPath, upgradedCopy);
       {
         const db = openDatabase(upgradedCopy);
         try {
           db.exec(
-            "CREATE TABLE candidate_0085 (id INTEGER PRIMARY KEY); INSERT INTO schema_migration (id, checksum, applied_at) VALUES ('0085-candidate', 'abcd1234', 100);",
+            "CREATE TABLE candidate_0086 (id INTEGER PRIMARY KEY); INSERT INTO schema_migration (id, checksum, applied_at) VALUES ('0086-candidate', 'abcd1234', 100);",
           );
         } finally {
           db.close();
@@ -1156,7 +1156,7 @@ UPDATE session SET agent_id = 'missing-agent';
         snapshotMatched: false,
       });
       expect(String(upJson.reason)).toContain(
-        "unknown migration '0085-candidate'",
+        "unknown migration '0086-candidate'",
       );
     });
 
@@ -1251,7 +1251,7 @@ UPDATE session SET agent_id = 'missing-agent';
       const dir = makeTempDir("yuki-n7-incomplete-host-");
       const ready = `${dir}/ready.json`;
       copyAllMigrationsTo(migs);
-      rmSync(`${migs}/0084-swarm-delivery.sql`);
+      rmSync(`${migs}/0085-blood-native-tables.sql`);
       const result = spawnSync(
         bloodServerBin,
         [

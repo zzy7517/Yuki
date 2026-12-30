@@ -378,9 +378,9 @@ pub fn host_load_migrations(
         numbers.insert(num, id.clone())
     }
     migrations.sort_by { left, right => left.id.cmp(right.id) }
-    // The Host requires the complete product schema through the swarm delivery migration.
-    if migrations.len() < 84 || migrations[83].id != "0084-swarm-delivery" {
-        fail ServerError.InvalidArg { detail: "$migrations_dir: incomplete product migrations through 0084" }
+    // The Host requires the complete product schema through the blood-native tables migration.
+    if migrations.len() < 85 || migrations[84].id != "0085-blood-native-tables" {
+        fail ServerError.InvalidArg { detail: "$migrations_dir: incomplete product migrations through 0085" }
     }
     for i in 0..migrations.len() {
         let number = host_slice_str(migrations[i].id, 0, 4)

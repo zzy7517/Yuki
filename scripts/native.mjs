@@ -17,8 +17,8 @@ import { deflateRawSync } from "node:zlib";
 
 const root = resolve(import.meta.dirname, "..");
 const MIGRATION_FILE_RE = /^(\d{4})-([a-z0-9-]+)\.sql$/u;
-const MIN_PRODUCT_MIGRATIONS = 84;
-const EXPECTED_84TH_MIGRATION_ID = "0084-swarm-delivery";
+const MIN_PRODUCT_MIGRATIONS = 85;
+const EXPECTED_85TH_MIGRATION_ID = "0085-blood-native-tables";
 const EMBEDDED_MIGRATIONS_REL_PATH = join(
   "native",
   "server",
@@ -149,10 +149,10 @@ export function loadProductMigrations(repoRoot = root) {
 
   if (
     migrations.length < MIN_PRODUCT_MIGRATIONS ||
-    migrations[MIN_PRODUCT_MIGRATIONS - 1]?.id !== EXPECTED_84TH_MIGRATION_ID
+    migrations[MIN_PRODUCT_MIGRATIONS - 1]?.id !== EXPECTED_85TH_MIGRATION_ID
   ) {
     throw new Error(
-      `${hostMigrationsDir}: incomplete product migrations through 0084`,
+      `${hostMigrationsDir}: incomplete product migrations through 0085`,
     );
   }
 

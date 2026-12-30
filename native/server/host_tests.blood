@@ -20,28 +20,28 @@ test "host_sha256_str matches exact SHA-256 test vectors" {
     assert host_sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 }
 
-test "host_load_migrations loads all 84 real product + library migrations and rejects malformed names" {
+test "host_load_migrations loads all 85 real product + library migrations and rejects malformed names" {
     provide { std.sys.Host } {
         let dir = host_test_migrations_dir()
         let migs = host_load_migrations(dir)?
-        assert migs.len() >= 84
+        assert migs.len() >= 85
         assert migs[0].id == "0001-init"
         assert migs[0].checksum.len() == 64
         // Verify shared library migrations were merged in numeric order.
         let found_0025 = false
         let found_0062 = false
-        let found_0084 = false
+        let found_0085 = false
         for i in 0..migs.len() {
             if migs[i].id == "0025-mcp-catalog" { found_0025 = true }
             if migs[i].id == "0062-library-sync-applied" { found_0062 = true }
-            if migs[i].id == "0084-swarm-delivery" { found_0084 = true }
+            if migs[i].id == "0085-blood-native-tables" { found_0085 = true }
             if i > 0 {
                 assert migs[i - 1].id < migs[i].id
             }
         }
         assert found_0025
         assert found_0062
-        assert found_0084
+        assert found_0085
 
         // Malformed filename must be rejected, never silently skipped.
         let tmp = std.r#test.TempDir.with_prefix("ys-hbad")?
@@ -123,14 +123,14 @@ test "host_apply_migrations, tamper/unknown refusal, product writes, and downgra
         let mig_dir = host_test_migrations_dir()
         let migs = host_load_migrations(mig_dir)?
 
-        // 1. Fresh DB migrated across all 84 real product migrations.
+        // 1. Fresh DB migrated across all 85 real product migrations.
         {
             let db = SqliteDb.open(db_path, 5000)?
             defer db.close_quiet()
             let r1 = host_apply_migrations(db, migs)?
-            assert r1.total_migrations >= 84
+            assert r1.total_migrations >= 85
             assert r1.applied_now.len() == r1.total_migrations
-            assert r1.latest_id == "0084-swarm-delivery"
+            assert r1.latest_id == "0085-blood-native-tables"
             assert r1.latest_checksum.len() == 64
 
             // Re-applying is idempotent.
@@ -246,7 +246,7 @@ test "host_apply_migrations, tamper/unknown refusal, product writes, and downgra
             assert db.query_text("SELECT charged_usage FROM session WHERE id = 's1';")? == "{\"root\":{\"input\":30,\"output\":7}}"
 
             let counts = host_read_product_counts(db)?
-            assert counts.schema_migrations >= 84
+            assert counts.schema_migrations >= 85
             assert counts.agents == 1
             assert counts.projects == 1
             assert counts.conversations == 1
@@ -674,5 +674,242 @@ test "host_registry canonical 292-op dispatch, eager 19-target projection, and r
             assert state_json.contains("Alpha")
             host_verify_integrity(db2)?
         }
+    }
+}
+
+test "migration 0085 backfills structured settings into normalized tables, guards orphan FKs and corrupt JSON, preserves scalars, and is idempotent" {
+    provide { std.sys.Host, SqliteFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("ys-m0085")?
+        defer tmp.close_quiet()
+        let db_path = std.path.join(tmp.path(), "yuki.sqlite")
+        let all_migs = host_embedded_migrations()
+        assert all_migs.len() == 85
+        assert all_migs[84].id == "0085-blood-native-tables"
+
+        let pre_migs: Vec<HostMigration> = []
+        for i in 0..84 {
+            pre_migs.push(all_migs[i].clone())
+        }
+
+        let db = SqliteDb.open(db_path, 5000)?
+        defer db.close_quiet()
+        let pre = host_apply_migrations(db, pre_migs)?
+        assert pre.total_migrations == 84
+        assert pre.latest_id == "0084-swarm-delivery"
+
+        // Seed parent rows for every FK-constrained normalized table.
+        db.exec(
+            "INSERT INTO machine (id, kind, name, created_at) VALUES ('m-primary', 'primary', 'Mac', 100);
+             INSERT INTO machine (id, kind, name, created_at) VALUES ('m-ssh', 'ssh', 'Box', 100);
+             INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('a1', 'Ada', 'claude', 100, 100);
+             INSERT INTO project (id, machine_id, name, created_at, updated_at) VALUES ('p1', 'm-primary', 'Proj', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('c1', 'p1', 'group', 'Chat', 100, 100);
+             INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, created_at, updated_at)
+               VALUES ('s1', 'a1', 'c1', 'p1', 'claude', 'nat1', '/tmp', 100, 100);
+             INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at)
+               VALUES ('dev1', 'Phone', 'ed25519:abc', 100, 100);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at)
+               VALUES ('h1', 'm-ssh', 'Devbox', '10.0.0.2', 22, 'dev', 'manual', 100, 100);
+             INSERT INTO channel (id, platform, name, conversation_id, allowed_senders, enabled, token, mirror, created_at, updated_at)
+               VALUES ('ch1', 'telegram', 'Ops', 'c1', '[]', 1, 'tok', 1, 100, 100);
+             INSERT INTO agent_request (id, kind, status, text, depth, from_agent_id, to_agent_id, created_at, updated_at)
+               VALUES ('req1', 'consult', 'queued', 'help', 0, 'a1', 'a1', 100, 100);
+             INSERT INTO mcp_server (id, name, enabled, direct, transport, args, env, url, headers, agents, disabled_tools, auth_required, created_at, updated_at)
+               VALUES ('mcp1', 'Linear', 1, 0, 'http', '[]', '{}', 'https://example.test/mcp', '{}', '[]', '[]', 0, 100, 100);",
+        )?
+
+        // Seed scalar settings that MUST remain untouched in `setting`.
+        let _ = host_db_set_setting(db, "host.writer_epoch", "7", 100)?
+        let _ = host_db_set_setting(db, "chat.defaultAgent", "\"a1\"", 100)?
+        let _ = host_db_set_setting(db, "relay.config", "{\"mode\":\"auto\"}", 100)?
+        let _ = host_db_set_setting(db, "places.recent", "[{\"path\":\"/tmp\",\"usedAt\":100}]", 100)?
+
+        // Seed valid structured settings for backfill across all domains.
+        let _ = host_db_set_setting(
+            db,
+            "execution.dispatch.dk1",
+            "{\"dispatchKey\":\"dk1\",\"runRef\":{\"sessionId\":\"s1\",\"sourceKind\":\"reply\",\"sourceId\":\"m1\",\"turnId\":\"t1\"},\"configRef\":{\"machineId\":\"m-primary\",\"agentId\":\"a1\",\"runtimeId\":\"claude\",\"profileId\":null,\"model\":\"sonnet\",\"role\":\"worker\",\"configVersion\":2},\"phase\":\"committed\",\"hostEpoch\":7,\"turnGen\":3,\"runToken\":\"rt1\",\"connGen\":1,\"nativeId\":\"nat1\",\"committedRemoteSeq\":9,\"committedEntrySeq\":4,\"ackJson\":\"{\\\"ok\\\":true}\",\"deliveryAttempts\":1,\"updatedAt\":200}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "swarm.state.sw1",
+            "{\"id\":\"sw1\",\"taskId\":\"tk1\",\"taskRunId\":\"tr1\",\"title\":\"Refactor\",\"projectCwd\":\"/p\",\"taskCwd\":\"/t\",\"paused\":false,\"retired\":false,\"doneSeq\":null,\"nextSeq\":2,\"stopEpoch\":1,\"stopBoardTail\":1,\"members\":[{\"name\":\"coord\",\"role\":\"coordinator\",\"conversationId\":\"c1\",\"sessionId\":\"s1\",\"agentId\":\"a1\",\"cwd\":\"/t\",\"killed\":false,\"done\":false,\"running\":true,\"lastReadSeq\":1,\"wokeAt\":100,\"nudgedAt\":0,\"hasIntro\":true,\"introThrough\":1}],\"posts\":[{\"seq\":1,\"agent\":\"coord\",\"text\":\"go\",\"to\":[\"all\"],\"kind\":\"post\"}]}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "swarm.fence.sw1",
+            "{\"swarmId\":\"sw1\",\"taskId\":\"tk1\",\"stopEpoch\":3,\"boardTail\":5,\"paused\":true,\"retired\":false,\"updatedAt\":250}",
+            250,
+        )?
+        let _ = host_db_set_setting(db, "swarm.task.tk1", "sw1", 250)?
+        let _ = host_db_set_setting(
+            db,
+            "paired_device.meta.dev1",
+            "{\"scopes\":[\"read\"],\"transport\":\"bearer\",\"tokenHash\":\"th1\",\"expiresAt\":999,\"inviteId\":\"inv1\"}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "pairing.invite.inv1",
+            "{\"inviteId\":\"inv1\",\"inviteHash\":\"ih1\",\"label\":\"Phone\",\"scopes\":[\"*\"],\"maxUses\":1,\"usesLeft\":0,\"expiresAt\":999,\"redeemedAt\":200,\"redeemedDeviceId\":\"dev1\",\"createdAt\":150}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "relay.live_state",
+            "{\"connected\":true,\"url\":\"wss://relay.test\",\"relayEpoch\":4,\"relayHostId\":\"rh1\",\"connectedDeviceIds\":[\"dev1\"],\"updatedAt\":210}",
+            210,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "relay.pending_invite.rq1",
+            "{\"reqId\":\"rq1\",\"inviteHash\":\"ih1\",\"pairNonce\":\"pn1\",\"expiresAt\":999,\"maxUses\":2,\"scopes\":[\"read\"],\"registered\":true}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "relay.pending_revoke.dev1",
+            "{\"reqId\":\"rv1\",\"deviceId\":\"dev1\",\"revokedAt\":220}",
+            220,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "devbox.autosetup.h1",
+            "{\"hostId\":\"h1\",\"machineId\":\"m-ssh\",\"sshHostUpdatedAt\":100,\"relayUrl\":\"wss://relay.test\",\"relayEpoch\":4,\"devboxDataDir\":\"/var/dbx\",\"socketPath\":\"/var/dbx/host.sock\",\"launchArgs\":[\"host\",\"--devbox\"],\"macOwnerHostId\":\"mac1\",\"preserveMacSshRuns\":true,\"preservedMacRunIds\":[\"r1\"],\"plannedAt\":200}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "devbox.ticket.tkh1",
+            "{\"hostId\":\"h1\",\"pairedHostId\":\"ph1\",\"fallback\":true,\"createdAt\":200}",
+            200,
+        )?
+        let _ = host_db_set_setting(db, "ssh.gen.h1", "5", 200)?
+        let _ = host_db_set_setting(db, "ssh.log.h1", "100 connected", 210)?
+        let _ = host_db_set_setting(db, "ssh.remote.h1", "{\"version\":\"1\"}", 220)?
+        let _ = host_db_set_setting(
+            db,
+            "ssh.prompt",
+            "{\"id\":\"pr1\",\"hostId\":\"h1\",\"kind\":\"password\",\"detail\":\"pw\",\"expiresAt\":999}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "managedCli.config.m-primary.claude",
+            "{\"explicitCliPath\":\"/usr/bin/claude\",\"reuseLocalCli\":true,\"autoInstall\":false,\"customAcpArgs\":[\"--stdio\"]}",
+            200,
+        )?
+        let _ = host_db_set_setting(db, "runtimeProfile.selected.m-primary.claude", "prof-work", 220)?
+        let _ = host_db_set_setting(
+            db,
+            "managedCli.job.fk1",
+            "{\"jobId\":\"job1\",\"flightKey\":\"fk1\",\"machineId\":\"m-primary\",\"runtime\":\"claude\",\"platform\":\"linux\",\"arch\":\"x64\",\"version\":\"1.0\",\"binaryName\":\"claude\",\"url\":\"https://x/c\",\"expectedSha256\":\"aa\",\"state\":\"done\",\"phase\":\"done\",\"waiters\":[\"w1\"],\"startedAt\":100,\"updatedAt\":200}",
+            200,
+        )?
+        let _ = host_db_set_setting(db, "managedCli.jobId.job1", "fk1", 200)?
+        let _ = host_db_set_setting(db, "managedCli.activeJob.m-primary.claude", "job1", 200)?
+        let _ = host_db_set_setting(
+            db,
+            "runtimeProfile.probe.m-primary.claude.default",
+            "{\"state\":\"ready\",\"checkedAt\":200,\"accountHint\":\"ada\"}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "channel.outbound.ch1.deadbeef",
+            "{\"channelId\":\"ch1\",\"conversationId\":\"c1\",\"replyMessageId\":\"rm1\",\"deliveredAt\":200}",
+            200,
+        )?
+        let _ = host_db_set_setting(db, "collab.inbound.h123", "req1", 200)?
+        let _ = host_db_set_setting(
+            db,
+            "mcp.oauth.pending.mcp1",
+            "{\"pendingId\":\"pnd1\",\"serverId\":\"mcp1\",\"state\":\"st1\",\"verifier\":\"v1\",\"challenge\":\"c1\",\"resource\":\"https://example.test/mcp\",\"tokenEndpoint\":\"https://example.test/tok\",\"redirectUri\":\"http://127.0.0.1/cb\",\"clientId\":\"yuki\",\"createdAt\":100,\"expiresAt\":999}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "session.goal.s1",
+            "{\"objective\":\"Ship 0085\",\"status\":\"active\",\"tokenBudget\":5000}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "subscription.cache.m-primary",
+            "{\"magpieDetected\":true,\"magpieUnread\":false,\"readings\":[{\"provider\":\"claude\"}],\"magpieAccounts\":[]}",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "places.clones",
+            "[{\"id\":\"cl1\",\"machineId\":\"m-primary\",\"repo\":\"org/repo\",\"target\":{\"path\":\"/tmp/r\",\"display\":\"~/r\"},\"status\":\"running\",\"startedAt\":100}]",
+            200,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            "places.clone_pids",
+            "[{\"cloneId\":\"cl1\",\"pid\":4242,\"targetPath\":\"/tmp/r\"}]",
+            200,
+        )?
+
+        // Seed orphan FK & corrupt JSON rows that MUST NOT abort migration 0085.
+        let _ = host_db_set_setting(db, "paired_device.meta.ghost-dev", "{\"scopes\":[\"*\"],\"transport\":\"relay\"}", 200)?
+        let _ = host_db_set_setting(db, "session.goal.ghost-session", "{\"objective\":\"Orphan\"}", 200)?
+        let _ = host_db_set_setting(db, "collab.inbound.ghost-hash", "ghost-req", 200)?
+        let _ = host_db_set_setting(db, "swarm.state.corrupt", "{not valid json", 200)?
+        let _ = host_db_set_setting(db, "execution.dispatch.scalar", "123", 200)?
+        let _ = host_db_set_setting(db, "devbox.autosetup.ghost-host", "{\"hostId\":\"ghost-host\"}", 200)?
+        let _ = host_db_set_setting(db, "ssh.gen.ghost-host", "9", 200)?
+
+        // Apply migration 0085 and verify integrity + FKs + exact backfill counts.
+        let post = host_apply_migrations(db, all_migs)?
+        assert post.applied_now.len() == 1
+        assert post.applied_now[0] == "0085-blood-native-tables"
+        host_verify_integrity(db)?
+
+        assert db.query_i64("SELECT COUNT(*) FROM execution_dispatch WHERE dispatch_key = 'dk1' AND phase = 'committed' AND committed_entry_seq = 4;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM swarm WHERE id = 'sw1' AND stop_epoch = 3 AND stop_board_tail = 5 AND paused = 1 AND is_current_for_task = 1;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM swarm_member WHERE swarm_id = 'sw1' AND name = 'coord' AND role = 'coordinator';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM swarm_post WHERE swarm_id = 'sw1' AND seq = 1 AND to_json = '[\"all\"]';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM paired_device_meta WHERE device_id = 'dev1' AND token_hash = 'th1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM paired_device_meta;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM pairing_invite WHERE invite_id = 'inv1' AND redeemed_device_id = 'dev1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM relay_live_state WHERE id = 1 AND connected = 1 AND relay_epoch = 4;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM relay_pending_invite WHERE req_id = 'rq1' AND registered = 1;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM relay_pending_revoke WHERE device_id = 'dev1' AND req_id = 'rv1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM devbox_autosetup WHERE host_id = 'h1' AND preserve_mac_ssh_runs = 1;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM devbox_ticket WHERE token_hash = 'tkh1' AND fallback = 1;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_host_runtime WHERE host_id = 'h1' AND conn_gen = 5 AND log_text = '100 connected';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_host_runtime;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM ssh_credential_prompt WHERE id = 'pr1' AND host_id = 'h1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM managed_cli_config WHERE machine_id = 'm-primary' AND runtime = 'claude' AND auto_install = 0 AND selected_profile_id = 'prof-work';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM managed_cli_job WHERE flight_key = 'fk1' AND job_id = 'job1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM runtime_profile_probe WHERE machine_id = 'm-primary' AND runtime = 'claude' AND profile_key = 'default' AND state = 'ready';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup WHERE channel_id = 'ch1' AND reply_message_id = 'rm1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM collab_inbound_dedup WHERE dedup_hash = 'h123' AND request_id = 'req1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM mcp_oauth_pending WHERE server_id = 'mcp1' AND pending_id = 'pnd1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM session_goal WHERE session_id = 's1' AND token_budget = 5000;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM subscription_machine_cache WHERE machine_id = 'm-primary' AND magpie_detected = 1;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM places_clone WHERE id = 'cl1' AND pid = 4242;")? == 1
+
+        // Scalar settings MUST survive; migrated structured prefixes MUST be deleted.
+        assert db.query_text("SELECT value FROM setting WHERE key = 'host.writer_epoch';")? == "7"
+        assert db.query_text("SELECT value FROM setting WHERE key = 'chat.defaultAgent';")? == "\"a1\""
+        assert db.query_text("SELECT value FROM setting WHERE key = 'relay.config';")? == "{\"mode\":\"auto\"}"
+        assert db.query_text("SELECT value FROM setting WHERE key = 'places.recent';")? == "[{\"path\":\"/tmp\",\"usedAt\":100}]"
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key NOT IN ('host.writer_epoch', 'chat.defaultAgent', 'relay.config', 'places.recent');")? == 0
+
+        // Re-running migration 0085 SQL directly must be strictly idempotent.
+        db.exec(all_migs[84].sql)?
+        host_verify_integrity(db)?
+        assert db.query_i64("SELECT COUNT(*) FROM swarm;")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM places_clone WHERE id = 'cl1' AND pid = 4242;")? == 1
     }
 }
