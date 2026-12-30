@@ -429,7 +429,9 @@ describe.skipIf(!hasBloodBin)(
 
     it("enforces strict resolution precedence without ever overwriting user-installed local CLIs", async () => {
       const dataDir = makeTempDir("ys-w1301-prec-");
-      const userBinDir = makeTempDir("ys-w1301-userbin-");
+      // Place user local CLI in `<dataDir>/managed-clis-user` to guard against prefix-boundary bugs (#798).
+      const userBinDir = join(dataDir, "managed-clis-user");
+      mkdirSync(userBinDir, { recursive: true, mode: 0o700 });
       const userLocalCodex = join(userBinDir, "codex");
       const userSentinel = "#!/bin/sh\necho USER_LOCAL_SENTINEL\n";
       writeFileSync(userLocalCodex, userSentinel, { mode: 0o755 });
@@ -843,6 +845,12 @@ describe.skipIf(!hasBloodBin)(
       expect(start2.joined).toBe(true);
       expect(start2.remainingWaiters).toBe(2);
       expect(srv.requestCount("/codex-3.0.0")).toBe(1);
+
+      // Omitting `waiterId` without explicit `cancelAll: true` MUST fail closed (`invalid_args`)
+      // and leave BOTH concurrent waiters alive!
+      await expect(
+        client.callObj("runtimeProfiles", "cliInstallCancel", { jobId }),
+      ).rejects.toThrow(/waiterId/u);
 
       // Cancel Waiter 1 ONLY -> underlying download MUST continue for Waiter 2!
       const cancel1 = await client.callObj(

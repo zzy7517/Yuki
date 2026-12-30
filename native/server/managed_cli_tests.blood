@@ -147,9 +147,13 @@ test "W13-01 official source selection matrix enforces platform, arch, version, 
     }
 
     // Platform + arch matrix selection for darwin/linux x arm64/x64.
+    // Official catalog carries real HTTPS URLs and empty (unpinned) sha256 — NEVER fake placeholder digests!
     let .Ok(mac_arm) = mcli_select_artifact(base_cfg, .Some("darwin"), .Some("arm64"), .None) else { assert false; return }
     assert mac_arm.platform == "darwin" && mac_arm.arch == "arm64" && mac_arm.version == "0.2.0"
-    assert mac_arm.url.starts_with("https://") && mac_arm.sha256.len() == 64u64
+    assert mac_arm.url.starts_with("https://") && mac_arm.sha256.is_empty()
+    for i in 0..catalog.len() {
+        assert catalog[i].sha256.is_empty()
+    }
 
     let .Ok(lin_x64) = mcli_select_artifact(base_cfg, .Some("linux"), .Some("x86_64"), .None) else { assert false; return }
     assert lin_x64.platform == "linux" && lin_x64.arch == "x64"
@@ -339,6 +343,14 @@ test "W13-01 single-flight dedup, single-waiter cancel, interrupted download, di
         assert mcli_test_parse_field_bool(start2, "joined") == .Some(true)
         assert mcli_test_parse_field_i64(start2, "remainingWaiters") == .Some(2i64)
         assert mcli_test_server_accept(srv).is_none()
+
+        // Omitting `waiterId` without `cancelAll: true` MUST fail closed (`invalid_args`) and NOT cancel other waiters!
+        let .Some(can_missing_wid) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallCancel",
+            "{\"jobId\":\"$job_id\"}",
+            caller, 2004i64,
+        ) else { assert false; return }
+        assert can_missing_wid is .Err { problem_code: .Some("invalid_args"), .. }
 
         // Cancelling waiter-a MUST NOT cancel waiter-b or the underlying download!
         let .Some(.Ok { result_json: can1, .. }) = domain_runtime_profiles_dispatch(
@@ -720,5 +732,59 @@ exit 1
         std.sys.Fs.symlink(decoy, p_home)?
         assert rp_adapter_env(data_via_sym, "codex", psid).is_none()
         assert domain_runtime_profiles_exec_env(data_via_sym, "codex", .Some(psid.clone()), .None).is_none()
+
+        // Security regression (#798 item 1): non-owner scoped caller MUST be refused on
+        // `resolveRuntimeCli`, `testConnection`, and `queryQuota` (`insufficient_scope`), while
+        // read-only `runtimeStatus` remains allowed.
+        let non_owner = CallerContext.paired(2u64, "dev-ro", .ScopedBearer, .Some(["read"]), .None, 4009i64)
+        let .Some(ro_resolve) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "resolveRuntimeCli",
+            "{\"runtime\":\"codex\"}",
+            non_owner, 4010i64,
+        ) else { assert false; return }
+        assert ro_resolve is .Err { problem_code: .Some("insufficient_scope"), .. }
+        let .Some(ro_tc) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "testConnection",
+            "{\"runtime\":\"codex\"}",
+            non_owner, 4011i64,
+        ) else { assert false; return }
+        assert ro_tc is .Err { problem_code: .Some("insufficient_scope"), .. }
+        let .Some(ro_qq) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "queryQuota",
+            "{\"runtime\":\"codex\"}",
+            non_owner, 4012i64,
+        ) else { assert false; return }
+        assert ro_qq is .Err { problem_code: .Some("insufficient_scope"), .. }
+        let .Some(ro_status) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "runtimeStatus",
+            "{\"runtime\":\"codex\"}",
+            non_owner, 4013i64,
+        ) else { assert false; return }
+        assert ro_status is .Ok { .. }
+
+        // Security regression (#798 item 3): official catalog entry with no pinned SHA-256
+        // MUST fail closed BEFORE connecting (`unpinned_digest`) — never download unverified bytes!
+        let .Some(unpinned_res) = domain_runtime_profiles_dispatch(
+            db, mut rt, "runtimeProfiles", "cliInstallStart",
+            "{\"runtime\":\"codex\",\"waiterId\":\"w-unpinned\"}",
+            caller, 4014i64,
+        ) else { assert false; return }
+        assert unpinned_res is .Err { problem_code: .Some("unpinned_digest"), .. }
+
+        // Boundary regression (#798 item 4): sibling PATH dir `<dataDir>/managed-clis-user` MUST NOT
+        // be falsely skipped by the `<dataDir>/managed-clis` exclusion prefix!
+        let sibling_dir = std.path.join(tmp.path(), "managed-clis-user")
+        std.sys.Fs.create_dir_mode(sibling_dir, 448u32)?
+        let sibling_bin = std.path.join(sibling_dir, "codex")
+        mcli_test_write_script(sibling_bin, "#!/bin/sh\necho sibling\n")?
+        // Oversized-file cap regression (#798 item 3): reject before reading into memory.
+        assert mcli_read_file_bytes_capped(sibling_bin, 4u64) is .Err(("download_too_large", _))
+        assert mcli_read_file_bytes_capped(sibling_bin, 1024u64) is .Ok(_)
+        let norm_managed = mcli_trim_trailing_slash(mcli_root_dir(tmp.path()))
+        let managed_slash = "$norm_managed/"
+        let norm_sib = mcli_trim_trailing_slash(sibling_dir)
+        assert !(norm_sib == norm_managed || norm_sib.starts_with(managed_slash))
+        let norm_inside = mcli_trim_trailing_slash(std.path.join(mcli_root_dir(tmp.path()), "codex"))
+        assert norm_inside == norm_managed || norm_inside.starts_with(managed_slash)
     }
 }

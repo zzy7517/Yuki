@@ -377,10 +377,13 @@ pub fn mcli_normalize_arch(raw: Option<str>) -> Result<str, (str, str)> {
 }
 
 /// Built-in official release catalog keyed by `(runtime, platform, arch, version)`.
-/// URLs point to official vendor distribution hosts over HTTPS with pinned SHA-256 digests.
+/// URLs point to official vendor distribution hosts over HTTPS. `sha256` stays empty until
+/// populated by a verified signed release manifest or explicit `sourceOverride`, so
+/// `mcli_flight_start` ALWAYS fails closed (`unpinned_digest`) before connecting instead
+/// of shipping placeholder hashes.
 pub fn mcli_official_catalog() -> Vec<McliArtifactSpec> {
     let out: Vec<McliArtifactSpec> = Vec.with_capacity(8)
-    // Codex official pinned release matrix (darwin/linux x arm64/x64)
+    // Codex official release matrix (darwin/linux x arm64/x64)
     out.push(McliArtifactSpec {
         runtime: "codex",
         platform: "darwin",
@@ -388,7 +391,7 @@ pub fn mcli_official_catalog() -> Vec<McliArtifactSpec> {
         version: "0.2.0",
         binary_name: "codex",
         url: "https://github.com/openai/codex/releases/download/rust-v0.2.0/codex-aarch64-apple-darwin",
-        sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+        sha256: "",
     })
     out.push(McliArtifactSpec {
         runtime: "codex",
@@ -397,7 +400,7 @@ pub fn mcli_official_catalog() -> Vec<McliArtifactSpec> {
         version: "0.2.0",
         binary_name: "codex",
         url: "https://github.com/openai/codex/releases/download/rust-v0.2.0/codex-x86_64-apple-darwin",
-        sha256: "2222222222222222222222222222222222222222222222222222222222222222",
+        sha256: "",
     })
     out.push(McliArtifactSpec {
         runtime: "codex",
@@ -406,7 +409,7 @@ pub fn mcli_official_catalog() -> Vec<McliArtifactSpec> {
         version: "0.2.0",
         binary_name: "codex",
         url: "https://github.com/openai/codex/releases/download/rust-v0.2.0/codex-aarch64-unknown-linux-gnu",
-        sha256: "3333333333333333333333333333333333333333333333333333333333333333",
+        sha256: "",
     })
     out.push(McliArtifactSpec {
         runtime: "codex",
@@ -415,9 +418,9 @@ pub fn mcli_official_catalog() -> Vec<McliArtifactSpec> {
         version: "0.2.0",
         binary_name: "codex",
         url: "https://github.com/openai/codex/releases/download/rust-v0.2.0/codex-x86_64-unknown-linux-gnu",
-        sha256: "4444444444444444444444444444444444444444444444444444444444444444",
+        sha256: "",
     })
-    // Claude Code official pinned release matrix (darwin/linux x arm64/x64)
+    // Claude Code official release matrix (darwin/linux x arm64/x64)
     out.push(McliArtifactSpec {
         runtime: "claude",
         platform: "darwin",
@@ -425,7 +428,7 @@ pub fn mcli_official_catalog() -> Vec<McliArtifactSpec> {
         version: "1.0.0",
         binary_name: "claude",
         url: "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/1.0.0/darwin-arm64/claude",
-        sha256: "5555555555555555555555555555555555555555555555555555555555555555",
+        sha256: "",
     })
     out.push(McliArtifactSpec {
         runtime: "claude",
@@ -434,7 +437,7 @@ pub fn mcli_official_catalog() -> Vec<McliArtifactSpec> {
         version: "1.0.0",
         binary_name: "claude",
         url: "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/1.0.0/darwin-x64/claude",
-        sha256: "6666666666666666666666666666666666666666666666666666666666666666",
+        sha256: "",
     })
     out.push(McliArtifactSpec {
         runtime: "claude",
@@ -443,7 +446,7 @@ pub fn mcli_official_catalog() -> Vec<McliArtifactSpec> {
         version: "1.0.0",
         binary_name: "claude",
         url: "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/1.0.0/linux-arm64/claude",
-        sha256: "7777777777777777777777777777777777777777777777777777777777777777",
+        sha256: "",
     })
     out.push(McliArtifactSpec {
         runtime: "claude",
@@ -452,7 +455,7 @@ pub fn mcli_official_catalog() -> Vec<McliArtifactSpec> {
         version: "1.0.0",
         binary_name: "claude",
         url: "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/1.0.0/linux-x64/claude",
-        sha256: "8888888888888888888888888888888888888888888888888888888888888888",
+        sha256: "",
     })
     out
 }
@@ -705,7 +708,7 @@ priv fn mcli_ensure_runtime_dirs(data_dir: str, runtime: str) -> Result<(), (str
     .Ok(())
 }
 
-priv fn mcli_read_file_bytes(path: str) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
+priv fn mcli_read_file_bytes_capped(path: str, max_bytes: u64) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
     let st = match try std.sys.Fs.lstat(path) {
         .Ok(s) => s,
         .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err(("not_found", "file not found: $path")),
@@ -714,6 +717,12 @@ priv fn mcli_read_file_bytes(path: str) -> Result<std.bytes.Bytes, (str, str)> n
     if st.kind != .File {
         return .Err(("corrupt_cache", "expected regular file (no symlinks): $path"))
     }
+    if st.len > max_bytes {
+        return .Err((
+            "download_too_large",
+            "file exceeds maximum allowed size (${st.len} > $max_bytes): $path",
+        ))
+    }
     let raw = match try std.sys.Fs.read(path) {
         .Ok(v) => v,
         .Err(err) => return .Err(("io_error", "cannot read $path: ${err.kind.message()}")),
@@ -721,6 +730,10 @@ priv fn mcli_read_file_bytes(path: str) -> Result<std.bytes.Bytes, (str, str)> n
     let out = std.bytes.Bytes.with_capacity(raw.len())
     out.push_bytes(raw.slice(0, raw.len()))
     .Ok(out)
+}
+
+priv fn mcli_read_file_bytes(path: str) -> Result<std.bytes.Bytes, (str, str)> needs { std.sys.Fs } {
+    mcli_read_file_bytes_capped(path, MCLI_MAX_DOWNLOAD_BYTES)
 }
 
 priv fn mcli_write_file_mode(path: str, data: [u8], mode: u32) -> Result<(), (str, str)> needs { std.sys.Fs } {
@@ -2068,6 +2081,13 @@ pub fn mcli_flight_start(
 } {
     let wid = if waiter_id.trim().is_empty() { "w-${mcli_nonce(now_ms)}" } else { waiter_id.trim() }
     let spec = mcli_select_artifact(cfg, platform_raw, arch_raw, version_override)?
+    let .Some(pinned_sha) = mcli_normalize_sha256(spec.sha256) else {
+        return .Err((
+            "unpinned_digest",
+            "artifact ${spec.runtime}@${spec.version} (${spec.platform}-${spec.arch}) has no verified pinned SHA-256 digest; refusing unverified download",
+        ))
+    }
+    spec.sha256 = pinned_sha
     let fkey = mcli_flight_key(cfg.machine_id, spec)
     let cur_pid = std.sys.Process.pid().to_i64()
 
@@ -2275,11 +2295,13 @@ pub fn mcli_flight_poll(
 }
 
 /// Cancels one waiter on a single-flight job. If other waiters remain, the download keeps running!
-/// Only when the final waiter cancels is the socket closed and staging cleaned up.
+/// Requires an explicit non-empty `waiter_id` unless `cancel_all` is explicitly `true`, so omitting
+/// `waiter_id` NEVER silently aborts other concurrent waiters.
 pub fn mcli_flight_cancel(
     db: SqliteDb,
     job_id: str,
     waiter_id: str,
+    cancel_all: bool,
     now_ms: i64,
 ) -> Result<(McliJobState, bool, bool), (str, str)> needs {
     SqliteFfi,
@@ -2287,25 +2309,30 @@ pub fn mcli_flight_cancel(
     std.sys.Net,
     std.sys.Process,
 } {
+    let wid = waiter_id.trim()
+    if !cancel_all && wid.is_empty() {
+        return .Err((
+            "invalid_args",
+            "cliInstallCancel requires a non-empty waiterId unless cancelAll is explicitly true",
+        ))
+    }
     let job = match try mcli_load_job_by_id(db, job_id) {
         .Ok(.Some(j)) => j,
         .Ok(.None) => return .Err(("unknown_job", "no managed CLI install job '$job_id'")),
         .Err(err) => return .Err(("db_error", err.format())),
     }
-    let wid = waiter_id.trim()
     let next_waiters: Vec<str> = Vec.with_capacity(job.waiters.len())
     let waiter_removed = false
-    for i in 0..job.waiters.len() {
-        if !wid.is_empty() && job.waiters[i] == wid {
-            waiter_removed = true
-        } else {
-            next_waiters.push(job.waiters[i].clone())
+    if cancel_all {
+        waiter_removed = !job.waiters.is_empty()
+    } else {
+        for i in 0..job.waiters.len() {
+            if job.waiters[i] == wid {
+                waiter_removed = true
+            } else {
+                next_waiters.push(job.waiters[i].clone())
+            }
         }
-    }
-    if wid.is_empty() {
-        // Explicit cancel-all when no waiterId is provided.
-        next_waiters = []
-        waiter_removed = true
     }
     job.waiters = next_waiters
     let job_cancelled = false
@@ -2352,7 +2379,7 @@ priv fn mcli_install_blocking(
     let cur_job = job
     while cur_job.state == "downloading" || cur_job.state == "verifying" {
         if std.sys.Clock.now() >= deadline {
-            let _ = mcli_flight_cancel(db, cur_job.job_id, wid, now_ms)
+            let _ = mcli_flight_cancel(db, cur_job.job_id, wid, false, now_ms)
             return .Err(("timeout", "managed CLI download timed out"))
         }
         let (polled, _) = mcli_flight_poll(db, data_dir, cur_job.job_id, .Some(wid.clone()), now_ms)?
@@ -2396,14 +2423,16 @@ priv fn mcli_validate_explicit_path(raw_path: str) -> Result<str, (str, str)> ne
     }
 }
 
-/// Detects an existing user-installed CLI on `PATH`, strictly ignoring Yuki's own managed dir.
+/// Detects an existing user-installed CLI on `PATH`, strictly ignoring Yuki's own managed dir
+/// (with path-component boundary check so sibling dirs like `<dataDir>/managed-clis-user` are NOT skipped).
 pub fn mcli_detect_local_cli(
     data_dir: str,
     runtime: str,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let bin_name = mcli_default_binary_name(runtime)
     if bin_name.is_empty() { return .None }
-    let managed_prefix = mcli_root_dir(data_dir)
+    let norm_managed = mcli_trim_trailing_slash(mcli_root_dir(data_dir))
+    let managed_slash = "$norm_managed/"
     let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
     let n = path_env.len()
     let pos: u64 = 0
@@ -2413,10 +2442,14 @@ pub fn mcli_detect_local_cli(
             end += 1
         }
         let dir = mcli_slice(path_env, pos, end)
-        if !dir.is_empty() && !dir.starts_with(managed_prefix) {
-            let cand = std.path.join(dir, bin_name)
-            if places_is_exec_file(cand) {
-                return .Some(cand)
+        if !dir.is_empty() {
+            let norm_dir = mcli_trim_trailing_slash(dir)
+            let inside_managed = norm_dir == norm_managed || norm_dir.starts_with(managed_slash)
+            if !inside_managed {
+                let cand = std.path.join(dir, bin_name)
+                if places_is_exec_file(cand) {
+                    return .Some(cand)
+                }
             }
         }
         pos = end + 1

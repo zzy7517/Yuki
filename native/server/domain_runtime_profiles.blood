@@ -1410,7 +1410,8 @@ priv fn rp_handle_cli_install_cancel(
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
     let waiter_id = match rp_opt_str(doc, "waiterId") { .Ok(.Some(v)) => v, .Ok(.None) => "", .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
-    match mcli_flight_cancel(db, job_id, waiter_id, now_ms) {
+    let cancel_all = match rp_opt_bool(doc, "cancelAll") { .Ok(v) => v ?? false, .Err(m) => return .Err { message: m.clone(), problem_code: .Some("invalid_args") } }
+    match mcli_flight_cancel(db, job_id, waiter_id, cancel_all, now_ms) {
         .Ok((job, waiter_cancelled, job_cancelled)) => {
             let w = std.json.Writer.with_capacity(192)
             w.begin_object()
@@ -1884,6 +1885,13 @@ pub fn domain_runtime_profiles_dispatch(
     if action == "runtimeStatus" {
         return .Some(rp_handle_runtime_status(db, rt, doc, now_ms))
     }
+    // Mutating / subprocess-executing W13-01 managed CLI & account actions require owner authority.
+    if !caller_is_owner(caller) {
+        return .Some(.Err {
+            message: "owner scope required for runtimeProfiles.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
     if action == "resolveRuntimeCli" {
         return .Some(rp_handle_resolve_runtime_cli(db, rt, doc, now_ms))
     }
@@ -1892,13 +1900,6 @@ pub fn domain_runtime_profiles_dispatch(
     }
     if action == "queryQuota" {
         return .Some(rp_handle_query_quota(db, rt, doc, now_ms))
-    }
-    // Mutating W13-01 managed CLI / account switch actions require owner authority.
-    if !caller_is_owner(caller) {
-        return .Some(.Err {
-            message: "owner scope required for runtimeProfiles.$action",
-            problem_code: .Some("insufficient_scope"),
-        })
     }
     if action == "configureRuntime" {
         return .Some(rp_handle_configure_runtime(db, doc, now_ms))
