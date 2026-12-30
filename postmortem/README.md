@@ -276,3 +276,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 225  | 2026-12-30 | [本机已安装 Claude Code，运行配置仍只能手填模型](225-runtime-model-discovery.md)                                                       | #460              |
 | 226  | 2026-12-30 | [独立 Host 启动 Leader 时到数据目录查找自身程序](226-leader-host-self-path.md)                                                         | #460              |
 | 227  | 2026-12-30 | [浏览目录时权限错误显示为原始 WireError](227-places-directory-permission.md)                                                           | #460              |
+| 228  | 2026-12-30 | [底栏无法读取随包 Codex 和 Claude 的订阅额度](228-subscription-bundled-adapter.md)                                                     | #460              |

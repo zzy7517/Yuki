@@ -439,10 +439,17 @@ for await (const line of createInterface({ input: process.stdin })) {
       id: msg.id,
       result: {
         protocolVersion: 1,
-        agentCapabilities: { loadSession: true, promptCapabilities: { image: false } },
+        agentCapabilities: { loadSession: true, promptCapabilities: { image: false }, _meta: { lody: { rateLimits: { version: 1, query: true } } } },
         agentInfo: { name: ${JSON.stringify(opts.tag)}, version: "1.0.0" },
       },
     });
+  } else if (msg.method === "_lody/rate_limits/get") {
+    const cli = process.env.CODEX_PATH ?? process.env.CLAUDE_CODE_EXECUTABLE;
+    if (!cli?.endsWith("/configured-" + ${JSON.stringify(opts.tag)})) process.exit(1);
+    send({ id: msg.id, result: { rateLimits: [{
+      scope: { providerId: "acp" }, limitId: "default",
+      windows: [{ usedPercent: 27, windowDurationSeconds: 18000, resetsAtEpochSeconds: null }],
+    }] } });
   } else if (msg.method === "session/new") {
     send({ id: msg.id, result: { sessionId: sid } });
   } else if (msg.method === "session/prompt") {
@@ -701,6 +708,40 @@ done
       });
       expect(JSON.stringify(opencodePlan)).toContain(
         '"source":"native-acp-direct"',
+      );
+
+      // The footer polls all sources at once and renders the subscribed snapshot.
+      client.wire.subscribe("subscription");
+      for (const runtime of ["codex", "claude"]) {
+        const explicitCliPath = writeExecFile(
+          join(root, `configured-bundled-${runtime}`),
+          "#!/bin/sh\nexit 0\n",
+        );
+        await client.wire.call("runtimeProfiles", "configureRuntime", {
+          runtime,
+          explicitCliPath,
+        });
+      }
+      const quotas = await client.wire.call("subscription", "refresh", {
+        machineId: "primary",
+        force: false,
+      });
+      assert(isRecord(quotas) && Array.isArray(quotas.readings));
+      for (const source of ["codex", "claude"]) {
+        expect(
+          quotas.readings.find(
+            (r: unknown) => isRecord(r) && r.source === source,
+          ),
+        ).toMatchObject({
+          status: "ok",
+          pools: [{ windows: [{ usedRatio: 0.27 }] }],
+        });
+      }
+      await waitUntil(
+        () =>
+          JSON.stringify(client.state().targets.subscription?.sections.list) ===
+          JSON.stringify([quotas]),
+        "footer subscription update",
       );
 
       // Run bundled Codex adapter through real `yuki-server acp-run` with isolated PATH & profile!

@@ -521,7 +521,7 @@ priv fn dsub_handle_refresh(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
     let machine_id = match dsub_opt_str(doc, "machineId") {
         .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => return .Err { message: "subscription.refresh requires machineId", problem_code: .Some("invalid_args") },
@@ -708,7 +708,7 @@ pub fn domain_subscription_dispatch(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
     if target != "subscription" {
         return .None
     }

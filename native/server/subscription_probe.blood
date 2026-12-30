@@ -273,7 +273,7 @@ priv fn dsub_verify_isolated_profile(
 
 priv fn dsub_probe_source(
     db: SqliteDb, mut rt: HostRuntimeState, mid: str, r: DsubReading,
-) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } fails { ServerError } {
     let src = r.source
     let adapter = match src {
         "codex" => "acp-extension-codex",
@@ -292,6 +292,30 @@ priv fn dsub_probe_source(
             match dsub_verify_isolated_profile(rt.subs.data_dir, src, id) {
                 .Ok(profile_env) => { env = move profile_env },
                 .Err(reason) => return reason,
+            }
+        }
+        if mcli_is_managed_vendor_runtime(src) {
+            let cfg = mcli_load_config(db, mid, src)?
+            let cli = mcli_resolve_runtime(db, rt.subs.data_dir, cfg, .None, .None, false, 0)
+            if cli.ok && cli.source != "custom_acp" && cli.binary_path is .Some(path) {
+                let req = adapter_launch_request(src, "primary", r.profile_id, rt.subs.data_dir, "subscription", rt.subs.data_dir)
+                req.vendor_cli_path = .Some(path.clone())
+                match adapter_build_launch_config(move req) {
+                    .Ok(launch) => {
+                        let cmd = std.sys.command(launch.executable)
+                        for arg in launch.argv { std.sys.arg(mut cmd, arg) }
+                        cmd.env = .Some(launch.env_pairs.clone())
+                        return dsub_spawn(mut rt.subs, mid, r, .None, cmd)
+                    },
+                    // Older standalone installs may provide the adapter on PATH.
+                    .Err(.MissingBundle { .. }) => {
+                        let .Some(pairs) = domain_runtime_profiles_exec_env(rt.subs.data_dir, src, r.profile_id, .Some(path.clone())) else { return "unreadable" }
+                        env = move pairs
+                    },
+                    .Err(_) => return "unreadable",
+                }
+            } else if cfg.explicit_cli_path.is_some() {
+                return "not_installed"
             }
         }
         let .Some(path) = places_find_in_path(adapter) else {
@@ -322,6 +346,12 @@ priv fn dsub_probe_source(
     let cmd = std.sys.command(bin)
     for arg in args { std.sys.arg(mut cmd, arg) }
     cmd.env = .Some(env)
+    dsub_spawn(mut rt.subs, mid, r, generation, cmd)
+}
+
+priv fn dsub_spawn(
+    mut subs: HostSubsystemsState, mid: str, r: DsubReading, generation: Option<i64>, cmd: std.sys.Command,
+) -> str needs { std.sys.Process, std.sys.Clock } {
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
@@ -333,8 +363,8 @@ priv fn dsub_probe_source(
         child.abort()
         return "provider_error"
     }
-    rt.subs.quota_probes.push(DsubProbe {
-        machine_id: mid.clone(), is_primary, connection_at: generation, reading: dsub_clone_reading(r),
+    subs.quota_probes.push(DsubProbe {
+        machine_id: mid.clone(), is_primary: generation.is_none(), connection_at: generation, reading: dsub_clone_reading(r),
         deadline: std.sys.Clock.now() + 30_000_000_000u64, initialized: false,
         child: move child, output: std.bytes.Bytes.with_capacity(4096),
     })
