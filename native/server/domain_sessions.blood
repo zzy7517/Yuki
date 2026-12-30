@@ -149,7 +149,22 @@ pub fn domain_sessions_dispatch(
     if target != "sessions" {
         return .None
     }
-    let known = action == "resync"
+    let is_internal = action == "_compact"
+        || action == "_enqueueHold"
+        || action == "_sendHeld"
+        || action == "_withdrawHold"
+        || action == "_answerApproval"
+        || action == "_consumeForkMeta"
+        || action == "_saveContextSources"
+    if is_internal {
+        // Strictly in-process internal callers only (`conn_id == 0`, no device_id, LocalLoopback).
+        // Wire WS/HTTP connections always have `conn_id >= 1` (`host_boot.blood`), so clients can never invoke `_*`.
+        if caller.conn_id != 0u64 || caller.device_id.is_some() || caller.transport != .LocalLoopback {
+            return .None
+        }
+    }
+    let known = is_internal
+        || action == "resync"
         || action == "nativeChildDetail"
         || action == "breakdown"
         || action == "stopTask"
@@ -164,13 +179,6 @@ pub fn domain_sessions_dispatch(
         || action == "subagent"
         || action == "resources"
         || action == "nativeFile"
-        || action == "_compact"
-        || action == "_enqueueHold"
-        || action == "_sendHeld"
-        || action == "_withdrawHold"
-        || action == "_answerApproval"
-        || action == "_consumeForkMeta"
-        || action == "_saveContextSources"
     if !known {
         return .None
     }

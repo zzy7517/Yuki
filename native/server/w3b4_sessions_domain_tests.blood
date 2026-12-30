@@ -382,7 +382,34 @@ test "W3B-4 M-049 sessions.history, sessions.subagent, sessions.resources (+look
         assert owner.agent_name == .Some("Alpha")
         assert owner.conversation_title == .Some("MainChat")
 
-        // Test `sessions.nativeFile`: create isolated profile codex JSONL under TempDir `<data_dir>/profiles/prof-1/sessions/...`!
+        // Test `sessions.nativeFile` profile isolation & `$HOME` fallback:
+        // 1) Isolated profile MUST NOT fall through to ambient `CODEX_HOME`!
+        let ambient_codex = std.path.join(tmp.path(), "ambient-codex")
+        let ambient_sess_dir = std.path.join(ambient_codex, "sessions")
+        std.sys.Fs.make_dir_all(ambient_sess_dir)?
+        let ambient_rollout = std.path.join(ambient_sess_dir, "rollout-ambient-nat-mock-1.jsonl")
+        std.sys.write_text(ambient_rollout, "{\"type\":\"session_meta\"}\n")?
+        let fake_home = std.path.join(tmp.path(), "fake-home")
+        let home_codex_dir = std.path.join(std.path.join(fake_home, ".codex"), "sessions")
+        std.sys.Fs.make_dir_all(home_codex_dir)?
+        let home_rollout = std.path.join(home_codex_dir, "rollout-home-nat-mock-1.jsonl")
+        std.sys.write_text(home_rollout, "{\"type\":\"session_meta\"}\n")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CODEX_HOME", ambient_codex)
+            std.sys.Env.Test.set("HOME", fake_home)
+            // Isolated profile without a JSONL returns .None (MUST NOT leak ambient CODEX_HOME or HOME!)
+            assert domain_sess_probe_local_native_file("codex", "nat-mock-1", tmp.path(), .Some("empty-prof")).is_none()
+            // Non-isolated session uses CODEX_HOME when set
+            assert domain_sess_probe_local_native_file("codex", "nat-mock-1", tmp.path(), .None) == .Some(ambient_rollout.clone())
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", fake_home)
+            // Non-isolated session with CODEX_HOME unset falls back to `$HOME/.codex/sessions`!
+            assert domain_sess_probe_local_native_file("codex", "nat-mock-1", tmp.path(), .None) == .Some(home_rollout.clone())
+        }
+
+        // Create isolated profile codex JSONL under TempDir `<data_dir>/profiles/prof-1/sessions/...`!
         let .Some(lidx) = domain_sess_find_live(rt, "sess-m49") else { assert false; return }
         rt.sessions[lidx].open_profile_id = .Some("prof-1")
         let codex_sess_dir = std.path.join(std.path.join(std.path.join(tmp.path(), "profiles"), "prof-1"), "sessions")
@@ -431,6 +458,10 @@ test "W3B-4 M-049 sessions.history, sessions.subagent, sessions.resources (+look
         ) else { assert false; return }
         assert sh_evs.len() == 2u64
         assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id='conv-1' AND text LIKE '%subagent-answer%';")? == 1i64
+        // `share` MUST atomically update `conversation.last_seq`, write `message.mentions`, and set `root_message_id = id`!
+        assert db.query_i64("SELECT last_seq FROM conversation WHERE id='conv-1';")? == 1i64
+        assert db.query_text("SELECT mentions FROM message WHERE conversation_id='conv-1' AND seq=1;")? == "[\"ag-1\"]"
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id='conv-1' AND seq=1 AND root_message_id = id;")? == 1i64
         // Sharing the same turn twice MUST fail with `stale_report`!
         let dup_share = domain_sessions_dispatch(
             db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"share\",\"id\":\"$sub1\",\"turn\":2}", caller, 2048i64,
@@ -440,6 +471,36 @@ test "W3B-4 M-049 sessions.history, sessions.subagent, sessions.resources (+look
             db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"close\",\"id\":\"$sub1\"}", caller, 2049i64,
         ) is .Some(.Ok { .. })
         assert db.query_i64("SELECT COUNT(*) FROM session_manual_child WHERE session_id='sess-m49';")? == 0i64
+
+        // Production-path subagent test (`rt.default_acp_cmd == .None`):
+        // Parent session is `codex`, request `runtime: "acp.sub"` configured via `managed_cli_config` custom ACP!
+        rt.default_acp_cmd = .None
+        let primary_mid = host_db_primary_machine_id(db)?
+        let custom_sub_sc = w3b4_mock_acp_script(tmp.path(), "custom_sub_prod", "echo_subagent")?
+        mcli_save_config(db, McliRuntimeConfig {
+            machine_id: primary_mid.clone(), runtime: "acp.sub", explicit_cli_path: .None, reuse_local_cli: false,
+            auto_install: false, pinned_version: .None, custom_acp_command: .Some(custom_sub_sc),
+            custom_acp_args: [], registry_base_url: .None, source_override: .None,
+        }, 2050i64)?
+        mcli_save_config(db, McliRuntimeConfig {
+            machine_id: primary_mid, runtime: "codex", explicit_cli_path: .Some("/nonexistent-codex-acp-w3b4"), reuse_local_cli: false,
+            auto_install: false, pinned_version: .None, custom_acp_command: .None,
+            custom_acp_args: [], registry_base_url: .None, source_override: .None,
+        }, 2050i64)?
+        // 1) Requested `runtime: "acp.sub"` executes WITHOUT `default_acp_cmd` and lands report turn 1 with `state = 'idle'`!
+        let .Some(.Ok { result_json: sp_prod, .. }) = domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"spawn\",\"runtime\":\"acp.sub\",\"text\":\"Cross runtime\"}", caller, 2051i64,
+        ) else { assert false; return }
+        let sub_prod = std.json.Value.parse(sp_prod)?.get("id")?.as_str() ?? ""
+        assert !sub_prod.is_empty()
+        assert db.query_text("SELECT runtime || ':' || state FROM session_manual_child WHERE id='$sub_prod';")? == "acp.sub:idle"
+        assert db.query_text("SELECT COALESCE(report_json,'') FROM session_manual_child WHERE id='$sub_prod';")?.contains("subagent-answer")
+        // 2) Failed runtime launch returns `spawn_failed` and leaves ZERO orphan `session_manual_child` row!
+        let sp_fail = domain_sessions_dispatch(
+            db, mut rt, "sessions", "subagent", "{\"session\":\"sess-m49\",\"action\":\"spawn\",\"runtime\":\"codex\",\"text\":\"Should fail\"}", caller, 2052i64,
+        )
+        assert sp_fail is .Some(.Err { problem_code: .Some("spawn_failed"), .. })
+        assert db.query_i64("SELECT COUNT(*) FROM session_manual_child WHERE session_id='sess-m49';")? == 1i64
     }
 }
 
@@ -571,18 +632,28 @@ test "W3B-4 M-051 real structuredOutput (Claude native vs no-fallback, Codex fal
         assert domain_sessions_dispatch(db, mut rt, "sessions", "clearGoal", "{\"session\":\"sess-m51\"}", caller, 1115i64) is .Some(.Ok { result_json: "{\"cleared\":true}", .. })
         assert rt.sessions[idx].engine.goal.is_none()
 
+        // Security gate: WS wire clients (`conn_id >= 1`) MUST receive `.None` for all unadvertised `sessions._*` internal actions!
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_compact", "{\"session\":\"sess-m51\"}", caller, 1118i64) is .None
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"x\",\"text\":\"x\"}", caller, 1118i64) is .None
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_answerApproval", "{\"session\":\"sess-m51\",\"turnId\":\"t\",\"requestId\":\"r\",\"options\":[],\"answer\":{}}", caller, 1118i64) is .None
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_consumeForkMeta", "{\"conversationId\":\"conv-1\",\"targetSessionId\":\"s2\"}", caller, 1118i64) is .None
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_saveContextSources", "{\"session\":\"sess-m51\",\"launch\":{}}", caller, 1118i64) is .None
+
+        // Strictly in-process internal caller (`conn_id == 0`, `device_id == .None`, `LocalLoopback`) can invoke live controls:
+        let internal_caller = CallerContext.local(0u64, 1120i64)
+
         // Live compact
-        assert domain_sessions_dispatch(db, mut rt, "sessions", "_compact", "{\"session\":\"sess-m51\"}", caller, 1120i64) is .Some(.Ok { result_json: "{\"compacted\":true}", .. })
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_compact", "{\"session\":\"sess-m51\"}", internal_caller, 1120i64) is .Some(.Ok { result_json: "{\"compacted\":true}", .. })
         assert db.query_i64("SELECT COALESCE(context_compacted_at, 0) FROM session WHERE id='sess-m51';")? == 1120i64
 
         // Live holds: enqueue -> withdraw -> enqueue -> sendHeld (prompts idle session) -> enqueue -> sendHeld (steers running session)
-        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"h1\",\"text\":\"first\"}", caller, 1130i64) is .Some(.Ok { result_json: "{\"queued\":true}", .. })
-        assert domain_sessions_dispatch(db, mut rt, "sessions", "_withdrawHold", "{\"session\":\"sess-m51\",\"holdId\":\"h1\"}", caller, 1131i64) is .Some(.Ok { result_json: "{\"withdrawn\":true}", .. })
-        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"h2\",\"text\":\"go\"}", caller, 1132i64) is .Some(.Ok { result_json: "{\"queued\":true}", .. })
-        let .Some(.Ok { result_json: sh1, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "_sendHeld", "{\"session\":\"sess-m51\",\"holdId\":\"h2\"}", caller, 1133i64) else { assert false; return }
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"h1\",\"text\":\"first\"}", internal_caller, 1130i64) is .Some(.Ok { result_json: "{\"queued\":true}", .. })
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_withdrawHold", "{\"session\":\"sess-m51\",\"holdId\":\"h1\"}", internal_caller, 1131i64) is .Some(.Ok { result_json: "{\"withdrawn\":true}", .. })
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"h2\",\"text\":\"go\"}", internal_caller, 1132i64) is .Some(.Ok { result_json: "{\"queued\":true}", .. })
+        let .Some(.Ok { result_json: sh1, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "_sendHeld", "{\"session\":\"sess-m51\",\"holdId\":\"h2\"}", internal_caller, 1133i64) else { assert false; return }
         assert sh1 == "{\"landed\":\"prompted\"}"
-        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"h3\",\"text\":\"steer me\"}", caller, 1134i64) is .Some(.Ok { result_json: "{\"queued\":true}", .. })
-        let .Some(.Ok { result_json: sh2, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "_sendHeld", "{\"session\":\"sess-m51\",\"holdId\":\"h3\"}", caller, 1135i64) else { assert false; return }
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_enqueueHold", "{\"session\":\"sess-m51\",\"holdId\":\"h3\",\"text\":\"steer me\"}", internal_caller, 1134i64) is .Some(.Ok { result_json: "{\"queued\":true}", .. })
+        let .Some(.Ok { result_json: sh2, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "_sendHeld", "{\"session\":\"sess-m51\",\"holdId\":\"h3\"}", internal_caller, 1135i64) else { assert false; return }
         assert sh2 == "{\"landed\":\"steered\"}"
 
         // Full runtime-supplied approval choices (`allow_always`, `reject_always`, custom `"allow_workspace"`)!
@@ -610,7 +681,9 @@ test "W3B-4 M-051 real structuredOutput (Claude native vs no-fallback, Codex fal
             other => api_restore_backend(mut rt.sessions[lidx], move other),
         }
         let ans_args = "{\"session\":\"sess-m51\",\"turnId\":\"$atid\",\"requestId\":\"req-custom-1\",\"options\":[\"allow\",\"deny\",\"allow_always\",\"allow_workspace\"],\"answer\":{\"kind\":\"answered\",\"answers\":{\"decision\":{\"selected\":[\"allow_workspace\"]}}}}"
-        let .Some(.Ok { result_json: ans_j, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "_answerApproval", ans_args, caller, 1145i64) else {
+        // WS client CANNOT answer via `_answerApproval`, while internal caller succeeds!
+        assert domain_sessions_dispatch(db, mut rt, "sessions", "_answerApproval", ans_args, caller, 1144i64) is .None
+        let .Some(.Ok { result_json: ans_j, .. }) = domain_sessions_dispatch(db, mut rt, "sessions", "_answerApproval", ans_args, internal_caller, 1145i64) else {
             assert false; return
         }
         assert ans_j.contains("\"outcome\":\"answered\"")

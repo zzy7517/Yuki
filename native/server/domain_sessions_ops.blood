@@ -1510,18 +1510,26 @@ priv fn domain_sess_probe_local_native_file(
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if native_id.is_empty() || host_str_has_nul(native_id) { return .None }
     let sub = if runtime == "codex" { "sessions" } else if runtime == "claude" { "projects" } else { return .None }
-    let env_key = if runtime == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }
-    let roots: Vec<str> = []
-    if profile_id is .Some(pid) && !pid.is_empty() {
-        roots.push(std.path.join(std.path.join(std.path.join(data_dir, "profiles"), pid), sub))
+    let root: str = match profile_id {
+        .Some(pid) if !pid.is_empty() => {
+            // Isolated profile: probe ONLY `<data_dir>/profiles/<pid>/<sub>` (never fall through to ambient env or $HOME).
+            std.path.join(std.path.join(std.path.join(data_dir, "profiles"), pid), sub)
+        },
+        _ => {
+            let env_key = if runtime == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }
+            match std.sys.Env.var(env_key) {
+                .Some(ev) if !ev.is_empty() => std.path.join(ev, sub),
+                _ => match std.sys.Env.var("HOME") {
+                    .Some(h) if !h.is_empty() => {
+                        let dot = if runtime == "codex" { ".codex" } else { ".claude" }
+                        std.path.join(std.path.join(h, dot), sub)
+                    },
+                    _ => return .None,
+                },
+            }
+        },
     }
-    if std.sys.Env.var(env_key) is .Some(ev) && !ev.is_empty() {
-        roots.push(std.path.join(ev, sub))
-    }
-    for i in 0..roots.len() {
-        if domain_sess_find_jsonl_in_dir(roots[i], native_id, 0u64) is .Some(p) { return .Some(p) }
-    }
-    .None
+    domain_sess_find_jsonl_in_dir(root, native_id, 0u64)
 }
 
 priv fn domain_sess_handle_native_file(

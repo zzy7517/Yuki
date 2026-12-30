@@ -804,44 +804,114 @@ priv fn domain_sess_cursor_matches_schema(val: std.json.Cursor, schema: std.json
     false
 }
 
-priv struct DomainSessStructuredReq {
+priv struct DomainSessOneshotReq {
     agent_id: str
+    runtime_id: str
+    model: str
     conversation_id: str
     cwd: str
     prompt: str
-    schema_raw: str
+    schema_raw: Option<str>
     timeout_ms: u64
 }
 
-/// Executes a real `oneshot` naming turn carrying `outputSchema`, capturing BOTH native
-/// `structured_output` signals and streamed text (`apps/host/src/sessions/wire.ts:289-325`).
-priv fn domain_sess_run_structured_oneshot(
+priv fn domain_sess_build_remote_oneshot_prompt(
+    bridge: HostRemoteBridge,
+    req: DomainSessOneshotReq,
+    sid: str,
+) -> str {
+    let pw = std.json.Writer.with_capacity(256 + req.prompt.len())
+    pw.begin_object()
+    pw.field_str("sessionId", bridge.remote_native_id)
+    pw.field_str("op", "prompt")
+    pw.field_str("dispatchKey", "oneshot:$sid")
+    pw.field_str("runToken", "tok-oneshot-$sid")
+    pw.field_str("hostOwner", bridge.owner_host_id)
+    pw.key("args")
+    pw.begin_object()
+    pw.field_u64("connGen", bridge.remote_conn_gen)
+    pw.field_str("input", req.prompt)
+    pw.key("options")
+    pw.begin_object()
+    pw.field_str("turnId", "oneshot-$sid")
+    if req.schema_raw is .Some(sr) && !sr.is_empty() { pw.field_raw("outputSchema", sr) ?? () }
+    pw.end_object()
+    pw.end_object()
+    pw.end_object()
+    pw.finish()
+}
+
+/// Executes a real `oneshot` `.Naming` turn across `.Local`, `.Broker`, AND `.Remote` SSH backends,
+/// honoring explicit `runtime_id`/`model` and optional `outputSchema` (`wire.ts:289-325`, `children.ts`).
+priv fn domain_sess_run_oneshot(
     db: SqliteDb,
     mut rt: HostRuntimeState,
-    req: DomainSessStructuredReq,
+    req: DomainSessOneshotReq,
     now_ms: i64,
 ) -> (Option<str>, str, str, bool) needs {
     std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock,
 } fails { ServerError } {
     let .Some(agent) = host_db_get_agent(db, req.agent_id)? else {
-        fail ServerError.InvalidArg { detail: "unknown agent '${req.agent_id}' for structuredOutput" }
+        fail ServerError.InvalidArg { detail: "unknown agent '${req.agent_id}'" }
     }
-    let sid = api_next_id(mut rt, "sess-struct", now_ms)
+    let eff_runtime = if req.runtime_id.is_empty() { agent.runtime.clone() } else { req.runtime_id.clone() }
+    let eff_model = if !req.model.is_empty() {
+        req.model.clone()
+    } else if eff_runtime == agent.runtime {
+        agent.model.clone() ?? ""
+    } else { "" }
+
+    let agent_machine_id = host_sql_query_opt_text_1(db, "SELECT machine_id FROM agent WHERE id = ?1 LIMIT 1;", agent.id)?
+        ?? host_db_primary_machine_id(db)?
+    let target = execution_resolve_target(db, agent_machine_id, .None, rt.writer_epoch)?
+    if target.reject_code().is_some() {
+        let (_, msg) = api_target_unavailable_msg(target)
+        fail ServerError.Process { detail: msg }
+    }
+    let remote_target: Option<HostRemoteTarget> = if target.is_local_ready() {
+        .None
+    } else {
+        match target {
+            .RemoteSsh { machine_id, owner_host_id, ssh_conn_gen, .. } => .Some(HostRemoteTarget {
+                machine_id, owner_host_id, ssh_conn_gen,
+            }),
+            other => {
+                let (_, msg) = api_target_unavailable_msg(other)
+                fail ServerError.Process { detail: msg }
+            },
+        }
+    }
+
+    let sid = api_next_id(mut rt, "sess-oneshot", now_ms)
     let row = host_db_ensure_session(db, HostEnsureSessionInput {
         session_id: sid.clone(), agent_id: .Some(agent.id.clone()), conversation_id: .Some(req.conversation_id.clone()),
-        project_id: .None, task_id: .None, runtime: agent.runtime.clone(), cwd: req.cwd.clone(),
-        model: agent.model.clone() ?? "", purpose: "naming", at: now_ms,
+        project_id: .None, task_id: .None, runtime: eff_runtime.clone(), cwd: req.cwd.clone(),
+        model: eff_model, purpose: "naming", at: now_ms,
     })?
     defer { if (try host_db_retire_session(db, sid, host_now_ms())) is .Err(_) { () } }
-    let sess = api_open_live_session(db, mut rt, row, .Naming, .None, .None, .None, now_ms)?
-    let turn_id = "struct-$sid"
+
+    let turn_id = "oneshot-$sid"
+    let dkey = "oneshot:$sid"
+    let rtok = "tok-oneshot-$sid"
+    let sess = match remote_target {
+        .Some(rtgt) => {
+            let (s, _) = api_open_remote_session(db, mut rt, row, rtgt, dkey, rtok, .Naming, .None, .None, .None, now_ms)?
+            move s
+        },
+        .None => api_open_live_session(db, mut rt, row, .Naming, .None, .None, .None, now_ms)?,
+    }
     let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(req.prompt.clone()), now_ms)
     sess.active_turn_id = .Some(turn_id.clone())
-    let meta_w = std.json.Writer.with_capacity(64 + req.schema_raw.len())
-    meta_w.begin_object()
-    meta_w.field_raw("outputSchema", req.schema_raw) ?? ()
-    meta_w.end_object()
-    let prompt_opts = meta_w.finish()
+    let prompt_opts = match req.schema_raw {
+        .Some(sr) if !sr.is_empty() => {
+            let meta_w = std.json.Writer.with_capacity(64 + sr.len())
+            meta_w.begin_object()
+            meta_w.field_raw("outputSchema", sr) ?? ()
+            meta_w.end_object()
+            meta_w.finish()
+        },
+        _ => "{}",
+    }
 
     let b = std.mem.replace(mut sess.backend, .Closed)
     let init_evs: Vec<DriverEvent> = match move b {
@@ -851,17 +921,17 @@ priv fn domain_sess_run_structured_oneshot(
             match r {
                 .Ok(evs) => move evs,
                 .Err(err) => {
-                    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "structured_error", 100u64)
+                    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
                     fail err
                 },
             }
         },
         .Broker { conn, gen_fp, native_id, capabilities } => {
-            let pw = std.json.Writer.with_capacity(128 + req.prompt.len() + req.schema_raw.len())
+            let pw = std.json.Writer.with_capacity(128 + req.prompt.len())
             pw.begin_object()
             pw.field_str("turnId", turn_id)
             pw.field_str("input", req.prompt)
-            pw.field_raw("outputSchema", req.schema_raw) ?? ()
+            if req.schema_raw is .Some(sr) && !sr.is_empty() { pw.field_raw("outputSchema", sr) ?? () }
             pw.end_object()
             let side: Vec<DriverEvent> = []
             let cr = host_broker_session_control(mut conn, HostBrokerControlReq {
@@ -869,12 +939,43 @@ priv fn domain_sess_run_structured_oneshot(
             }, req.timeout_ms, mut side)
             api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
             if cr is .Err(msg) {
-                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "structured_error", 100u64)
+                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
                 fail ServerError.Process { detail: msg }
             }
             move side
         },
-        other => { api_restore_backend(mut sess, move other); [] },
+        .Remote { bridge } => {
+            let side: Vec<DriverEvent> = []
+            let p1 = domain_sess_build_remote_oneshot_prompt(bridge, req, sid)
+            let cr: Result<str, (i64, str, Option<str>)> = match api_remote_rpc_call(mut bridge, "session.control", p1, sid, req.timeout_ms, mut side) {
+                .Ok(res) if api_remote_is_stale_owner(res) => {
+                    match api_remote_refresh_conn_gen(mut bridge, sid, eff_runtime, true, mut side) {
+                        .Ok(_) => {
+                            let p2 = domain_sess_build_remote_oneshot_prompt(bridge, req, sid)
+                            api_remote_rpc_call(mut bridge, "session.control", p2, sid, req.timeout_ms, mut side)
+                        },
+                        .Err(msg) => .Err((-1i64, msg, .None)),
+                    }
+                },
+                other => other,
+            }
+            api_restore_backend(mut sess, .Remote { bridge: move bridge })
+            match cr {
+                .Ok(res) if api_remote_is_rejected(res) => {
+                    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
+                    fail ServerError.Process { detail: "remote prompt rejected: $res" }
+                },
+                .Ok(_) => move side,
+                .Err((_, msg, _)) => {
+                    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
+                    fail ServerError.Process { detail: msg }
+                },
+            }
+        },
+        .Closed => {
+            let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_error", 100u64)
+            fail ServerError.Process { detail: "session backend closed" }
+        },
     }
 
     let acc = std.bytes.Bytes.with_capacity(256)
@@ -909,11 +1010,16 @@ priv fn domain_sess_run_structured_oneshot(
                 api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
                 move got
             },
-            other => { api_restore_backend(mut sess, move other); done = true; [] },
+            .Remote { bridge } => {
+                let got = api_remote_poll_events(mut bridge, sid, 10u64)
+                api_restore_backend(mut sess, .Remote { bridge: move bridge })
+                move got
+            },
+            .Closed => { done = true; [] },
         }
     }
     let timed_out = !done
-    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "structured_done", 150u64)
+    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "oneshot_done", 150u64)
     if timed_out { (.None, "", "aborted", true) } else { (native_structured, acc.into_str_lossy().trim(), status, false) }
 }
 
@@ -959,13 +1065,15 @@ priv fn domain_sess_handle_structured_output(
         .Some(t) if t >= 100i64 && t <= 120_000i64 => t.to_u64(),
         _ => 120_000u64,
     }
-    let (native_opt, text_out, status, timed_out) = match try domain_sess_run_structured_oneshot(
-        db, mut rt, DomainSessStructuredReq {
+    let (native_opt, text_out, status, timed_out) = match try domain_sess_run_oneshot(
+        db, mut rt, DomainSessOneshotReq {
             agent_id: ctx.rec.agent_id,
+            runtime_id: ctx.rec.runtime.clone(),
+            model: ctx.rec.model.clone() ?? "",
             conversation_id: ctx.conv_id,
             cwd: ctx.rec.cwd,
             prompt,
-            schema_raw,
+            schema_raw: .Some(schema_raw),
             timeout_ms,
         }, now_ms,
     ) {
@@ -1086,15 +1194,25 @@ priv fn domain_sess_handle_subagent(
             .Ok(v) => v,
             .Err(_) => api_next_id(mut rt, "sub", now_ms),
         }
-        let init_state = "running"
-        let init_report: Option<str> = .None
-        if rt.default_acp_cmd.is_some() {
-            if (try host_api_oneshot(db, mut rt, ctx.rec.agent_id, .Some(ctx.conv_id), ctx.rec.cwd, task, 30_000u64, now_ms)) is .Ok((reply_text, status, timed_out)) {
-                let outcome = if timed_out { "aborted" } else if status == "completed" { "completed" } else { "failed" }
-                init_state = "idle"
-                init_report = .Some(domain_sess_encode_subagent_report(1i64, reply_text, outcome, false))
-            }
+        let child_model = if runtime_id == ctx.rec.runtime { ctx.rec.model.clone() ?? "" } else { "" }
+        let (_, reply_text, status, timed_out) = match try domain_sess_run_oneshot(
+            db, mut rt, DomainSessOneshotReq {
+                agent_id: ctx.rec.agent_id,
+                runtime_id: runtime_id.clone(),
+                model: child_model,
+                conversation_id: ctx.conv_id,
+                cwd: ctx.rec.cwd,
+                prompt: task.clone(),
+                schema_raw: .None,
+                timeout_ms: 30_000u64,
+            }, now_ms,
+        ) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
         }
+        let outcome = if timed_out { "aborted" } else if status == "completed" { "completed" } else { "failed" }
+        let init_state = "idle"
+        let init_report: Option<str> = .Some(domain_sess_encode_subagent_report(1i64, reply_text, outcome, false))
         let ins_res: Result<(), ServerError> = try {
             let s = db.prepare("INSERT INTO session_manual_child (id, session_id, runtime, task, state, report_json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);")?
             defer s.finalize_quiet()
@@ -1141,15 +1259,25 @@ priv fn domain_sess_handle_subagent(
             },
             _ => 0i64,
         }
-        let next_state = "running"
-        let next_report = child.report_json.clone()
-        if rt.default_acp_cmd.is_some() {
-            if (try host_api_oneshot(db, mut rt, ctx.rec.agent_id, .Some(ctx.conv_id), ctx.rec.cwd, follow_up, 30_000u64, now_ms)) is .Ok((reply_text, status, timed_out)) {
-                let outcome = if timed_out { "aborted" } else if status == "completed" { "completed" } else { "failed" }
-                next_state = "idle"
-                next_report = .Some(domain_sess_encode_subagent_report(prev_turn + 1i64, reply_text, outcome, false))
-            }
+        let child_model = if child.runtime == ctx.rec.runtime { ctx.rec.model.clone() ?? "" } else { "" }
+        let (_, reply_text, status, timed_out) = match try domain_sess_run_oneshot(
+            db, mut rt, DomainSessOneshotReq {
+                agent_id: ctx.rec.agent_id,
+                runtime_id: child.runtime.clone(),
+                model: child_model,
+                conversation_id: ctx.conv_id,
+                cwd: ctx.rec.cwd,
+                prompt: follow_up,
+                schema_raw: .None,
+                timeout_ms: 30_000u64,
+            }, now_ms,
+        ) {
+            .Ok(r) => r,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("spawn_failed") },
         }
+        let outcome = if timed_out { "aborted" } else if status == "completed" { "completed" } else { "failed" }
+        let next_state = "idle"
+        let next_report: Option<str> = .Some(domain_sess_encode_subagent_report(prev_turn + 1i64, reply_text, outcome, false))
         if (try {
             let s = db.prepare("UPDATE session_manual_child SET state = ?1, report_json = ?2, updated_at = ?3 WHERE session_id = ?4 AND id = ?5;")?
             defer s.finalize_quiet()
@@ -1196,20 +1324,28 @@ priv fn domain_sess_handle_subagent(
                 defer u.finalize_quiet()
                 u.bind_text(1, updated_report)?; u.bind_i64(2, now_ms)?; u.bind_text(3, ctx.rec.id)?; u.bind_text(4, child_id)?
                 let _ = u.step()?
-                let next_seq = (host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) FROM message WHERE conversation_id = ?1;", ctx.conv_id)? ?? 0i64) + 1i64
+                let max_msg = host_sql_query_opt_i64_1(db, "SELECT COALESCE(MAX(seq), 0) FROM message WHERE conversation_id = ?1;", ctx.conv_id)? ?? 0i64
+                let cur_last = host_sql_query_opt_i64_1(db, "SELECT COALESCE(last_seq, 0) FROM conversation WHERE id = ?1;", ctx.conv_id)? ?? 0i64
+                let next_seq = (if max_msg > cur_last { max_msg } else { cur_last }) + 1i64
+                let mw = std.json.Writer.with_capacity(64)
+                mw.begin_array(); mw.str(ctx.rec.agent_id); mw.end_array()
+                let mentions_json = mw.finish()
                 let dw = std.json.Writer.with_capacity(96)
                 dw.begin_object()
-                dw.key("mentions"); dw.begin_array(); dw.str(ctx.rec.agent_id); dw.end_array()
                 dw.field_str("subagentId", child_id)
                 dw.end_object()
                 let m = db.prepare(
-                    "INSERT INTO message (id, conversation_id, seq, author, agent_id, kind, text, status, data, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, 'user', NULL, 'message', ?4, 'done', ?5, ?6, ?6);",
+                    "INSERT INTO message (id, conversation_id, seq, author, agent_id, kind, text, status, mentions, root_message_id, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'user', NULL, 'message', ?4, 'done', ?5, ?1, ?6, ?7, ?7);",
                 )?
                 defer m.finalize_quiet()
                 m.bind_text(1, msg_id)?; m.bind_text(2, ctx.conv_id)?; m.bind_i64(3, next_seq)?
-                m.bind_text(4, formatted)?; m.bind_text(5, dw.finish())?; m.bind_i64(6, now_ms)?
-                let _ = m.step()?; .Ok(())
+                m.bind_text(4, formatted)?; m.bind_text(5, mentions_json)?; m.bind_text(6, dw.finish())?; m.bind_i64(7, now_ms)?
+                let _ = m.step()?
+                let cu = db.prepare("UPDATE conversation SET last_seq = MAX(last_seq, ?1), updated_at = ?2 WHERE id = ?3;")?
+                defer cu.finalize_quiet()
+                cu.bind_i64(1, next_seq)?; cu.bind_i64(2, now_ms)?; cu.bind_text(3, ctx.conv_id)?
+                let _ = cu.step()?; .Ok(())
             } catch { err => .Err(err) }
             match move inner {
                 .Ok(()) => { db.exec("COMMIT;")?; .Ok(()) },
