@@ -1,8 +1,4 @@
-/*
- * Local Yuki session helpers replacing small legacy runtime utilities
- * (`userQuestionOf`, `redactRecord`, `openVoyage`, `createSubagents`, `formatReport`)
- * with 100% behavioral parity.
- */
+import { isList, isRecord } from "@yuki/json";
 import { closeSync, openSync, writeSync } from "node:fs";
 import type {
   AvailableInstallation,
@@ -22,20 +18,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
     out[key] = entry;
-  }
-  return out;
-}
-
-function asRecordList(value: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  const out: Record<string, unknown>[] = [];
-  for (const entry of value) {
-    const rec = asRecord(entry);
-    if (rec !== null) {
-      out.push(rec);
-    }
   }
   return out;
 }
@@ -100,15 +82,23 @@ function questionItem(
   }
   const header = nonBlankText(question.header);
   const options: UserQuestionOption[] = [];
-  for (const option of asRecordList(question.options)) {
-    const label = nonBlankText(option.label);
-    if (label !== undefined) {
-      const description = nonBlankText(option.description);
-      options.push({
-        label,
-        ...(description === undefined ? {} : { description }),
-      });
+  const choices = question.options ?? [];
+  if (!isList(choices)) {
+    return null;
+  }
+  for (const option of choices) {
+    if (!isRecord(option)) {
+      return null;
     }
+    const label = nonBlankText(option.label);
+    if (label === undefined) {
+      return null;
+    }
+    const description = nonBlankText(option.description);
+    options.push({
+      label,
+      ...(description === undefined ? {} : { description }),
+    });
   }
   return {
     id: key,
@@ -116,6 +106,7 @@ function questionItem(
     ...(header === undefined ? {} : { header }),
     ...(options.length === 0 ? {} : { options }),
     ...own,
+    allowOther: own.allowOther || options.length === 0,
   };
 }
 
@@ -135,9 +126,15 @@ export function userQuestionOf(
   if (asked === null) {
     return null;
   }
-  const rawQuestions = asRecordList(asked.questions);
+  const rawQuestions = asked.questions;
+  if (!isList(rawQuestions) || rawQuestions.length === 0) {
+    return null;
+  }
   const read: UserQuestionItem[] = [];
   for (const question of rawQuestions) {
+    if (!isRecord(question)) {
+      return null;
+    }
     let parsed: UserQuestionItem | null = null;
     if (claude !== null) {
       parsed = questionItem(question, question.question, {
@@ -155,22 +152,17 @@ export function userQuestionOf(
     } else {
       parsed = questionItem(question, question.id, {
         multiSelect: false,
-        allowOther:
-          question.isOther === true ||
-          asRecordList(question.options).length === 0,
+        allowOther: question.isOther === true,
         secret: question.isSecret === true,
       });
     }
-    if (parsed !== null) {
-      read.push(parsed);
+    if (parsed === null) {
+      return null;
     }
+    read.push(parsed);
   }
   const ids = new Set(read.map((question) => question.id));
-  if (
-    read.length === 0 ||
-    read.length !== rawQuestions.length ||
-    ids.size !== read.length
-  ) {
+  if (ids.size !== read.length) {
     return null;
   }
   return { questions: read };
