@@ -87,18 +87,6 @@ priv fn ds_starts_with(s: str, prefix: str) -> bool {
     true
 }
 
-priv fn ds_sub(s: str, start: u64, end: u64) -> str {
-    if end <= start || start >= s.len() {
-        return ""
-    }
-    let cap = if end > s.len() { s.len() } else { end }
-    let out = std.bytes.Bytes.with_capacity(cap - start)
-    for i in start..cap {
-        out.push_byte(s.byte(i))
-    }
-    out.into_str_lossy()
-}
-
 priv fn ds_meta_key(device_id: str) -> str {
     "${DEVICE_STORE_META_PREFIX}$device_id"
 }
@@ -373,12 +361,14 @@ priv fn ds_decode_meta_json(raw: str) -> PairedDeviceMeta fails { ServerError } 
 }
 
 priv fn ds_default_meta(pub_key: str) -> PairedDeviceMeta {
+    // Legacy Node Host never wrote synthetic `"bearer-sha256:"` rows.
+    // Missing metadata on a synthetic bearer row MUST fail closed (never escalate to `["*"]`
+    // or reconstruct a usable `token_hash` from `pub_key`).
     if device_store_is_bearer_only_pubkey(pub_key) {
-        let rest = ds_sub(pub_key, DEVICE_STORE_BEARER_PUBKEY_PREFIX.len(), pub_key.len())
         return PairedDeviceMeta {
-            scopes: ["*"],
+            scopes: [],
             transport: "bearer",
-            token_hash: if rest.is_empty() { .None } else { .Some(rest) },
+            token_hash: .None,
             expires_at: .None,
             invite_id: .None,
         }
@@ -741,7 +731,8 @@ pub fn device_store_revoke(
 }
 
 /// Returns `true` iff `device_id` exists in `yuki.sqlite`, is not revoked, is not expired,
-/// and has valid metadata (fails closed on missing row or corrupt metadata).
+/// has at least one granted scope, and has valid metadata (fails closed on empty scopes,
+/// missing row, or corrupt metadata).
 pub fn device_store_is_active(
     db: SqliteDb,
     device_id: str,
@@ -752,7 +743,7 @@ pub fn device_store_is_active(
         .Err(_) => return false,
     }
     let .Some(dev) = dev_opt else { return false }
-    if dev.revoked_at.is_some() {
+    if dev.revoked_at.is_some() || dev.scopes.is_empty() {
         return false
     }
     if dev.expires_at is .Some(exp) {
@@ -818,11 +809,12 @@ pub fn device_store_lookup_by_bearer_hash(
                 if dev.token_hash is .Some(th) {
                     if host_token_matches(candidate_token_hash, th) {
                         let not_revoked = dev.revoked_at.is_none()
+                        let has_scope = !dev.scopes.is_empty()
                         let not_expired = match dev.expires_at {
                             .Some(exp) => now_ms < exp,
                             .None => true,
                         }
-                        if not_revoked && not_expired {
+                        if not_revoked && has_scope && not_expired {
                             matched = .Some(dev)
                         }
                     }
@@ -1412,10 +1404,100 @@ priv fn ds_checkpoint_passive(db: SqliteDb) needs { SqliteFfi } fails { ServerEr
     let _ = stmt.step()?
 }
 
+/// Verifies via `lstat` (no symlink traversal) whether a legacy DB path exists as a
+/// regular file. Returns `false` if absent (`.NotFound`), `true` if a regular file (and
+/// any present `-wal`/`-shm` sidecars are also regular files), or fails closed via
+/// `ds_fail_legacy_corrupt` if it is a symlink/non-regular file or cannot be inspected.
+priv fn ds_check_legacy_regular_file(
+    path: str,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { ServerError } {
+    let st_res: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        err => {
+            if err.kind is .NotFound {
+                .None
+            } else {
+                fail ds_fail_legacy_corrupt(path, err.kind.message())
+            }
+        },
+    }
+    let .Some(st) = st_res else { return false }
+    if st.kind != .File {
+        fail ds_fail_legacy_corrupt(path, "refusing symlink or non-regular file")
+    }
+    // Also refuse symlinks / non-regular files at SQLite sidecars and backup destination paths.
+    let sidecars: Vec<str> = ["$path-wal", "$path-shm", "$path.migrated-v1.bak"]
+    for i in 0..sidecars.len() {
+        let sc = sidecars[i]
+        let sc_res: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(sc)?)
+        } catch {
+            err => {
+                if err.kind is .NotFound {
+                    .None
+                } else {
+                    fail ds_fail_legacy_corrupt(sc, err.kind.message())
+                }
+            },
+        }
+        if sc_res is .Some(sc_st) {
+            if sc_st.kind != .File {
+                fail ds_fail_legacy_corrupt(sc, "refusing symlink or non-regular SQLite sidecar/backup path")
+            }
+        }
+    }
+    true
+}
+
+priv fn ds_remove_regular_sidecar(path: str) needs { std.sys.Fs } {
+    let is_reg = try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind == .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if is_reg {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
 /// Archives `legacy_path` to `<legacy_path>.migrated-v1.bak` with exact `0600` mode,
-/// then removes the original legacy file and any `-wal` / `-shm` sidecars.
-priv fn ds_archive_legacy_file_0600(legacy_path: str) -> str needs { std.sys.Fs } fails { ServerError } {
+/// refusing symlinks/non-regular files on both `legacy_path` and any pre-existing `bak_path`,
+/// then removes the original legacy file and any regular `-wal` / `-shm` sidecars.
+priv fn ds_archive_legacy_file_0600(
+    legacy_path: str,
+) -> str needs { std.sys.Fs, std.sys.Stdio } fails { ServerError } {
+    let src_st = try {
+        std.sys.Fs.lstat(legacy_path)?
+    } catch {
+        err => fail ds_fail_legacy_corrupt(legacy_path, err.kind.message()),
+    }
+    if src_st.kind != .File {
+        fail ds_fail_legacy_corrupt(legacy_path, "refusing to archive symlink or non-regular file")
+    }
+
     let bak_path = "$legacy_path.migrated-v1.bak"
+    let bak_existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(bak_path)?)
+    } catch {
+        err => {
+            if err.kind is .NotFound {
+                .None
+            } else {
+                fail io_err("device_store.lstat_bak", err)
+            }
+        },
+    }
+    if bak_existing is .Some(bst) {
+        if bst.kind != .File {
+            fail ServerError.Io {
+                context: "device_store.archive_legacy",
+                detail: "refusing to overwrite symlink or non-regular backup path '$bak_path'",
+            }
+        }
+    }
+
     let (pid, nonce) = std.sys.Fs.temp_seed(bak_path)
     let tmp_os = std.path.OsPath.from_str("$bak_path.tmp-$pid-$nonce")
     let bak_os = std.path.OsPath.from_str(bak_path)
@@ -1453,9 +1535,9 @@ priv fn ds_archive_legacy_file_0600(legacy_path: str) -> str needs { std.sys.Fs 
         },
     }
 
-    // Unlink SQLite WAL/SHM sidecars if present.
-    std.sys.Fs.remove("$legacy_path-wal") ?? ()
-    std.sys.Fs.remove("$legacy_path-shm") ?? ()
+    // Unlink regular SQLite WAL/SHM sidecars if present (never symlinks).
+    ds_remove_regular_sidecar("$legacy_path-wal")
+    ds_remove_regular_sidecar("$legacy_path-shm")
     bak_path
 }
 
@@ -1480,21 +1562,9 @@ pub fn consolidate_legacy_device_dbs(
     let relay_path = std.path.join(data_dir, "relay-devices.sqlite")
     let devbox_path = std.path.join(data_dir, "devbox-devices.sqlite")
 
-    let has_pairing = try {
-        std.sys.Fs.exists(pairing_path)?
-    } catch {
-        err => fail io_err("device_store.exists_pairing", err),
-    }
-    let has_relay = try {
-        std.sys.Fs.exists(relay_path)?
-    } catch {
-        err => fail io_err("device_store.exists_relay", err),
-    }
-    let has_devbox = try {
-        std.sys.Fs.exists(devbox_path)?
-    } catch {
-        err => fail io_err("device_store.exists_devbox", err),
-    }
+    let has_pairing = ds_check_legacy_regular_file(pairing_path)?
+    let has_relay = ds_check_legacy_regular_file(relay_path)?
+    let has_devbox = ds_check_legacy_regular_file(devbox_path)?
 
     if !has_pairing && !has_relay && !has_devbox {
         return LegacyConsolidationReport {

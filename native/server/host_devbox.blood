@@ -984,7 +984,7 @@ priv fn devbox_process_client_ws(
                                         .Some(exp) => now_ms >= exp,
                                         .None => false,
                                     }
-                                    if dev.revoked_at.is_some() || dev_expired || device_store_is_bearer_only_pubkey(dev.pub_key) {
+                                    if dev.revoked_at.is_some() || dev_expired || dev.scopes.is_empty() || !device_store_is_ed25519_pubkey(dev.pub_key) {
                                         host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                         conn.closing = true
                                         return true

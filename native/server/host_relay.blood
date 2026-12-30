@@ -587,7 +587,7 @@ priv fn relay_count_active_devices(db: SqliteDb, now_ms: i64) -> u64 needs { Sql
     let count: u64 = 0u64
     for i in 0..devs.len() {
         let d = devs[i]
-        if d.revoked_at.is_none() {
+        if d.revoked_at.is_none() && !d.scopes.is_empty() {
             let not_expired = match d.expires_at {
                 .Some(exp) => now_ms < exp,
                 .None => true,
@@ -3407,7 +3407,7 @@ pub fn host_relay_run_bridge(
                                                                         .Some(exp) => tick_ms >= exp,
                                                                         .None => false,
                                                                     }
-                                                                    if dev.revoked_at.is_some() || dev_expired || device_store_is_bearer_only_pubkey(dev.pub_key) {
+                                                                    if dev.revoked_at.is_some() || dev_expired || dev.scopes.is_empty() || !device_store_is_ed25519_pubkey(dev.pub_key) {
                                                                         relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                                                         break
                                                                     }

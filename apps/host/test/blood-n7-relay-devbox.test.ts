@@ -51,10 +51,12 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, request as httpRequest, type Server } from "node:http";
@@ -1597,44 +1599,74 @@ describe.skipIf(process.platform === "win32")(
       const bearerTokenHash = createHash("sha256")
         .update(bearerTokenPlain)
         .digest("hex");
+      const disjointBearerPlain = "yuki-disjoint-scopes-bearer-token-w11a";
+      const disjointBearerHash = createHash("sha256")
+        .update(disjointBearerPlain)
+        .digest("hex");
+      const nometaBearerPlain = "yuki-nometa-bearer-token-w11a";
+      const nometaBearerHash = createHash("sha256")
+        .update(nometaBearerPlain)
+        .digest("hex");
       const nowMs = Date.now();
 
-      // Seed DB 1: `yuki.sqlite` (Node-paired row with NO meta + revoked device + placeholder for scoped bearer).
+      // Seed DB 1: `yuki.sqlite` (Node-paired row with NO meta + revoked device + placeholder for scoped bearer
+      // + disjoint-scope bearer + missing-meta synthetic bearer + empty-pubkey placeholder).
       {
         const ydb = new DatabaseSync(yukiDbPath);
         try {
+          const insDev = ydb.prepare(
+            `INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          );
+          insDev.run(
+            "dev_node_active",
+            "Node Paired Phone",
+            nodeActiveSer.publicKeyB64,
+            1000,
+            1500,
+            null,
+          );
+          insDev.run(
+            "dev_revoked_in_yuki",
+            "Revoked In Yuki",
+            revokedInYukiSer.publicKeyB64,
+            1000,
+            1200,
+            2000,
+          );
+          insDev.run("dev_scoped_bearer", "Scoped CLI", "", 1000, 1100, null);
+          insDev.run(
+            "dev_disjoint_bearer",
+            "Disjoint Scopes",
+            `bearer-sha256:${disjointBearerHash}`,
+            1000,
+            1100,
+            null,
+          );
+          insDev.run(
+            "dev_nometa_bearer",
+            "NoMeta Bearer",
+            `bearer-sha256:${nometaBearerHash}`,
+            1000,
+            1100,
+            null,
+          );
+          insDev.run("dev_empty_pubkey", "Empty Pubkey", "", 1000, 1100, null);
           ydb
             .prepare(
-              `INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
-               VALUES (?, ?, ?, ?, ?, ?)`,
+              `INSERT INTO setting (key, value, updated_at) VALUES (?, ?, ?)`,
             )
             .run(
-              "dev_node_active",
-              "Node Paired Phone",
-              nodeActiveSer.publicKeyB64,
+              "paired_device.meta.dev_disjoint_bearer",
+              JSON.stringify({
+                scopes: ["a", "b"],
+                transport: "bearer",
+                tokenHash: disjointBearerHash,
+                expiresAt: null,
+                inviteId: null,
+              }),
               1000,
-              1500,
-              null,
             );
-          ydb
-            .prepare(
-              `INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
-               VALUES (?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              "dev_revoked_in_yuki",
-              "Revoked In Yuki",
-              revokedInYukiSer.publicKeyB64,
-              1000,
-              1200,
-              2000,
-            );
-          ydb
-            .prepare(
-              `INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
-               VALUES (?, ?, ?, ?, ?, ?)`,
-            )
-            .run("dev_scoped_bearer", "Scoped CLI", "", 1000, 1100, null);
         } finally {
           ydb.close();
         }
@@ -1777,20 +1809,29 @@ describe.skipIf(process.platform === "win32")(
               created_at INTEGER NOT NULL
             );
           `);
-          pdb
-            .prepare(
-              "INSERT INTO pairing_device_tokens VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .run(
-              "dev_scoped_bearer",
-              bearerTokenHash,
-              JSON.stringify(["projects.list", "auth.status"]),
-              "inv_legacy_1",
-              nowMs + 3_600_000,
-              null,
-              5000,
-              950,
-            );
+          const insTok = pdb.prepare(
+            "INSERT INTO pairing_device_tokens VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          );
+          insTok.run(
+            "dev_scoped_bearer",
+            bearerTokenHash,
+            JSON.stringify(["projects.list", "auth.status"]),
+            "inv_legacy_1",
+            nowMs + 3_600_000,
+            null,
+            5000,
+            950,
+          );
+          insTok.run(
+            "dev_disjoint_bearer",
+            disjointBearerHash,
+            JSON.stringify(["c", "d"]),
+            null,
+            null,
+            null,
+            5000,
+            950,
+          );
           pdb
             .prepare(
               "INSERT INTO pairing_invites VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)",
@@ -1824,7 +1865,7 @@ describe.skipIf(process.platform === "win32")(
         }
       }
 
-      // 6c. Also verify fail-closed on a corrupt legacy DB in a separate temp dir.
+      // 6c. Also verify fail-closed on a corrupt legacy DB AND a symlink legacy DB in separate temp dirs.
       const corruptDir = makeTempDir("yuki-w11a-f5-corrupt-");
       writeFileSync(
         `${corruptDir}/pairing.sqlite`,
@@ -1844,6 +1885,41 @@ describe.skipIf(process.platform === "win32")(
       expect(existsSync(`${corruptDir}/pairing.sqlite.migrated-v1.bak`)).toBe(
         false,
       );
+
+      // Symlink legacy DB MUST fail closed without importing external rows or unlinking symlink.
+      const symlinkDir = makeTempDir("yuki-w11a-f5-symlink-");
+      const extDbPath = `${corruptDir}/external-injected.sqlite`;
+      {
+        const edb = new DatabaseSync(extDbPath);
+        try {
+          edb.exec(`
+            CREATE TABLE paired_device (
+              id TEXT PRIMARY KEY, name TEXT NOT NULL, pub_key TEXT NOT NULL,
+              created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked_at INTEGER
+            );
+            INSERT INTO paired_device VALUES ('injected_via_symlink', 'Evil', 'EdKeyInjected', 1000, 2000, NULL);
+          `);
+        } finally {
+          edb.close();
+        }
+      }
+      symlinkSync(extDbPath, `${symlinkDir}/relay-devices.sqlite`);
+      const symProc = spawnServer([
+        "devbox-serve",
+        "--data-dir",
+        symlinkDir,
+        "--host-ws",
+        "ws://127.0.0.1:9999/ws",
+      ]);
+      const symExit = await symProc.exited;
+      expect(symExit.code).toBe(1);
+      expect(symProc.output()).toContain("refusing symlink");
+      expect(
+        lstatSync(`${symlinkDir}/relay-devices.sqlite`).isSymbolicLink(),
+      ).toBe(true);
+      expect(
+        existsSync(`${symlinkDir}/relay-devices.sqlite.migrated-v1.bak`),
+      ).toBe(false);
 
       // 6d. Boot Blood Host + Devbox + Relay Bridge ALL sharing the SAME `dataDir` (`yuki.sqlite`)!
       const host = await bootBloodHost({ dataDir, authToken: hostAuthToken });
@@ -2027,6 +2103,34 @@ describe.skipIf(process.platform === "win32")(
       );
       expect(await bearerWs.hello()).toMatchObject({ type: "hello" });
       await bearerWs.close();
+
+      // - Disjoint-scope bearer (`scopes: []`) and missing-meta synthetic bearer MUST fail closed (401)!
+      await expect(
+        PlainWireWsClient.connect(
+          `ws+unix://${socketPath}:/ws`,
+          disjointBearerPlain,
+        ),
+      ).rejects.toThrow(/401/u);
+      await expect(
+        PlainWireWsClient.connect(
+          `ws+unix://${socketPath}:/ws`,
+          nometaBearerPlain,
+        ),
+      ).rejects.toThrow(/401/u);
+
+      // - Empty-pubkey placeholder device MUST be rejected immediately on E2EE `/connect` (`4401 device_revoked`)!
+      await expect(
+        dialE2eeClient({
+          wsUrl: `ws+unix://${socketPath}:/connect/${relayHostId}`,
+          direct: true,
+          relayHostId,
+          hostX25519PubB64,
+          hostEd25519PubB64,
+          deviceId: "dev_empty_pubkey",
+          deviceKeyPair: nodeActiveKey,
+          mode: "device",
+        }),
+      ).rejects.toThrow(/4401.*device_revoked/u);
 
       // - Pair a brand-new device via `relay-bridge`, then verify it immediately works on
       //   `devbox-serve` (single DB!), then revoke it via devbox `POST /devices/revoke` and

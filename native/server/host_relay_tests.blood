@@ -963,3 +963,121 @@ test "in-process host_relay_run_bridge respects stop_flag without opening Signal
         assert active_devs == 1u64
     }
 }
+
+test "verifier-4 regressions: symlink refusal, disjoint empty scopes fail-closed, missing-meta bearer fail-closed, empty pubkey E2EE guard" {
+    provide { SqliteFfi, std.sys.Host } {
+        // 1. Symlink legacy DB and symlink backup destination MUST fail closed with zero imports.
+        let tmp_sym = std.r#test.TempDir.with_prefix("ys-ds-sym")?
+        defer tmp_sym.close_quiet()
+
+        let ext_dir = std.path.join(tmp_sym.path(), "ext")
+        std.sys.Fs.create_dir_mode(ext_dir, 448u32)?
+        let ext_db_path = std.path.join(ext_dir, "external.sqlite")
+        {
+            let edb = SqliteDb.open(ext_db_path, 5000)?
+            defer edb.close_quiet()
+            edb.exec(
+                "CREATE TABLE paired_device (
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL, pub_key TEXT NOT NULL,
+                   created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked_at INTEGER
+                 );
+                 INSERT INTO paired_device VALUES ('injected_via_symlink', 'Evil', 'EdKeyInjected', 1000, 2000, NULL);",
+            )?
+        }
+
+        let data_dir = std.path.join(tmp_sym.path(), "data")
+        std.sys.Fs.create_dir_mode(data_dir, 448u32)?
+        let yuki_path = std.path.join(data_dir, "yuki.sqlite")
+        let yuki_db = SqliteDb.open(yuki_path, 5000)?
+        defer yuki_db.close_quiet()
+        device_store_ensure_tables(yuki_db)?
+
+        let relay_link = std.path.join(data_dir, "relay-devices.sqlite")
+        std.sys.Fs.symlink(ext_db_path, relay_link)?
+
+        assert (try consolidate_legacy_device_dbs(yuki_db, data_dir, 5000)) is .Err(_)
+        assert device_store_list_all(yuki_db)?.len() == 0
+        assert std.sys.Fs.lstat(relay_link)?.kind == .Symlink
+        assert !std.sys.Fs.exists("$relay_link.migrated-v1.bak")?
+
+        // Replace symlink with real file, but put a symlink at `<name>.migrated-v1.bak` -> must ALSO fail closed before writing!
+        std.sys.Fs.remove(relay_link)?
+        {
+            let rdb = SqliteDb.open(relay_link, 5000)?
+            defer rdb.close_quiet()
+            rdb.exec(
+                "CREATE TABLE paired_device (
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL, pub_key TEXT NOT NULL,
+                   created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked_at INTEGER
+                 );
+                 INSERT INTO paired_device VALUES ('dev_from_real_relay', 'Real', 'EdKeyReal', 1000, 2000, NULL);",
+            )?
+        }
+        let bak_link = "$relay_link.migrated-v1.bak"
+        std.sys.Fs.symlink(ext_db_path, bak_link)?
+        assert (try consolidate_legacy_device_dbs(yuki_db, data_dir, 5000)) is .Err(_)
+        assert device_store_list_all(yuki_db)?.len() == 0
+        std.sys.Fs.remove(bak_link)?
+        std.sys.Fs.remove(relay_link)?
+
+        // 2. Disjoint scope intersection (`["a","b"]` vs `["c","d"]`) MUST fail closed (not active, not lookupable).
+        let disjoint_tok_hash = host_sha256_str("disjoint-bearer-token")
+        yuki_db.exec(
+            "INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+             VALUES ('dev_disjoint', 'Disjoint', 'bearer-sha256:$disjoint_tok_hash', 1000, 1100, NULL);",
+        )?
+        yuki_db.exec(
+            "INSERT INTO setting (key, value, updated_at)
+             VALUES ('paired_device.meta.dev_disjoint', '{\"scopes\":[\"a\",\"b\"],\"transport\":\"bearer\",\"tokenHash\":\"$disjoint_tok_hash\",\"expiresAt\":null,\"inviteId\":null}', 1000);",
+        )?
+
+        // 3. Synthetic `"bearer-sha256:"` row with MISSING setting meta MUST fail closed (never escalate to `["*"]`).
+        let nometa_tok_hash = host_sha256_str("nometa-bearer-token")
+        yuki_db.exec(
+            "INSERT INTO paired_device (id, name, pub_key, created_at, last_seen_at, revoked_at)
+             VALUES ('dev_nometa_bearer', 'NoMeta', 'bearer-sha256:$nometa_tok_hash', 1000, 1100, NULL);",
+        )?
+        let .Some(nm_before) = device_store_get(yuki_db, "dev_nometa_bearer")? else { assert false; return }
+        assert nm_before.scopes.is_empty()
+        assert nm_before.token_hash.is_none()
+        assert !device_store_is_active(yuki_db, "dev_nometa_bearer", 2000)
+        assert device_store_lookup_by_bearer_hash(yuki_db, nometa_tok_hash, 2000).is_none()
+
+        // Seed pairing.sqlite with disjoint scopes for `dev_disjoint`.
+        let pairing_path = std.path.join(data_dir, "pairing.sqlite")
+        {
+            let pdb = SqliteDb.open(pairing_path, 5000)?
+            defer pdb.close_quiet()
+            pdb.exec(
+                "CREATE TABLE pairing_device_tokens (
+                   device_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
+                   invite_id TEXT, expires_at INTEGER, revoked_at INTEGER,
+                   last_used_at INTEGER, created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO pairing_device_tokens VALUES
+                   ('dev_disjoint', '$disjoint_tok_hash', '[\"c\",\"d\"]', NULL, NULL, NULL, 1200, 1000);",
+            )?
+        }
+
+        let rep = consolidate_legacy_device_dbs(yuki_db, data_dir, 5000)?
+        assert rep.migrated_files.len() == 1
+
+        // Verify `dev_disjoint` has empty scopes and fails closed on both `is_active` and `lookup_by_bearer_hash`!
+        let .Some(dj) = device_store_get(yuki_db, "dev_disjoint")? else { assert false; return }
+        assert dj.scopes.is_empty()
+        assert !device_store_is_active(yuki_db, "dev_disjoint", 5001)
+        assert device_store_lookup_by_bearer_hash(yuki_db, disjoint_tok_hash, 5001).is_none()
+
+        // Verify `dev_nometa_bearer` STILL has empty scopes and `token_hash: .None` after consolidation!
+        let .Some(nm_after) = device_store_get(yuki_db, "dev_nometa_bearer")? else { assert false; return }
+        assert nm_after.scopes.is_empty()
+        assert nm_after.token_hash.is_none()
+        assert !device_store_is_active(yuki_db, "dev_nometa_bearer", 5001)
+        assert device_store_lookup_by_bearer_hash(yuki_db, nometa_tok_hash, 5001).is_none()
+
+        // 4. Empty `""` and `"bearer-sha256:..."` pubkeys are both rejected by `device_store_is_ed25519_pubkey`.
+        assert !device_store_is_ed25519_pubkey("")
+        assert !device_store_is_ed25519_pubkey("bearer-sha256:$nometa_tok_hash")
+        assert device_store_is_ed25519_pubkey("EdKeyValid123")
+    }
+}
