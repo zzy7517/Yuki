@@ -1,0 +1,1417 @@
+namespace yuki_server
+
+// ============================================================================
+// D21 Swarms — All 10 `swarm_*` MCP Tools & Coordinator/Worker Prompts/Skills
+// (`native/server/domain_swarms_mcp.blood` · Layer L5)
+//
+// Reference: `apps/host/src/swarms/{prompts,tools}.ts`
+// Security invariant: caller identity (`conversation_id`, `agent_id`) comes
+// strictly from `SwarmMcpCaller` bound by the host session closure; no tool
+// accepts `conversationId`, `pane`, `as`, or `sender` from model input, and
+// every tool validates JSON keys against its closed allowlist at runtime.
+// ============================================================================
+
+/// Standing coordinator & worker skill injected once into a Task Swarm Coordinator session (`ADR-0014`).
+pub const SWARM_COORDINATOR_SKILL: str = "This task is running in Swarm mode. You are the Swarm Coordinator on a shared message board using Setsuna's `swarm_*` MCP tools.\n\n## Coordinator Rules\n- Do NOT do technical work yourself (investigations, coding, builds, tests, fixes all go to workers). You read the board, judge, decide, coordinate, land worker branches into the task workspace, and report the outcome.\n- Split the task into non-colliding pieces and include ~1 verifier per 2–4 authors. Each worker owns distinct files or verification scope.\n- On your first coordination turn: call `swarm_add` for your initial workers (with a clear `title` and self-contained `brief` per worker or numbered group via `n`/`tasks`), call `swarm_plan` with `goal`, `tasks`, and `threads`, give a short status update, and end your turn.\n- Ending a normal coordination turn keeps this task `in_progress` while workers run — it does NOT move the task to `in_review`. You will be woken automatically when workers post `@coordinator` updates.\n- Leave `runtime` and `model` unset so workers use your own setup unless explicitly asked for another runtime or model.\n- Use `workspace: \"share\"` (git worktree off this task workspace HEAD) or `workspace: \"branch\"` (independent clone off this task workspace HEAD) for authors editing or building in parallel; keep `workspace: \"inherit\"` (default, sharing this task workspace) for readers, investigators, and verifiers.\n- Use `swarm_channel` when running >~8 workers or independent workstreams; posting with `channel` keeps chatter scoped, while `@#channel` wakes subscribers.\n- When you receive `@coordinator [stall]`, inspect the board (`swarm_status` / `swarm_read`), ping whoever should act next, or close the swarm. Never reply to `@monitor`.\n- When the task is finished and verified, land any worker branches into this task workspace first, then close the swarm AND move the task to `in_review` by calling `swarm_post` with `\"[done] <summary>\"` (NO leading `@mention` in the swarm-closing post) or by calling `finish_task`.\n- Only call `swarm_kill` when a worker has nothing left to do (waiting costs nothing). Killed names are never reused.\n\n## Board & Worker Rules\n- Every worker runs in its own folder with its own tools; the board is only for talking.\n- `swarm_post` writes to the board: `@name` wakes only whoever acts next, `@group` wakes a numbered group, `@#channel` wakes channel subscribers, `@all` wakes every member (only for swarm-wide rules/decisions), `@you` asks the user, `#seq` cites an earlier post without waking anyone.\n- Workers post `\"@<adder> [done] <what you did, where it is, what is left>\"` when done, then end their turn.\n- Ending your turn parks you; a post naming you wakes you with it. Never loop on `swarm_read` or `swarm_wait`.\n- Keep posts short: no greetings, acks, or empty status chatter — post results, questions, and decisions.\n- Workers may split their own work by calling `swarm_add` for helpers; the adder integrates their work and may `swarm_kill` or `swarm_model` its own descendants."
+
+/// Concise MCP instructions mounted alongside `swarm_*` tools on Coordinators and workers.
+pub const SWARM_TOOLS_INSTRUCTIONS: str = "Swarm tools (`swarm_add`, `swarm_post`, `swarm_read`, `swarm_wait`, `swarm_status`, `swarm_title`, `swarm_plan`, `swarm_channel`, `swarm_kill`, `swarm_model`) coordinate multiple independent agent conversations over a shared message board.\nThese tools are mounted because this task runs in Swarm mode (as Coordinator) or this conversation is a Swarm worker. Coordinate work through the board rather than creating task-board subtasks; as Coordinator, close the swarm with `swarm_post` `\"[done] <summary>\"` (no leading `@mention`) or `finish_task` when the task is ready for review."
+
+/// Concise worker identity header injected in `TurnContext` for swarm workers.
+pub fn swarm_worker_identity_header(member_name: str, swarm_title: str) -> str {
+    let title = swarm_clip_line(swarm_title, SWARM_WAKE_TITLE_MAX)
+    "You are @$member_name in swarm \"$title\".\n\nOnly you can reply here. Coordinate with your peers through the swarm board tools (`swarm_post`, `swarm_read`, `swarm_wait`, `swarm_status`), not task-board tools.\n\nThis chat has its own independent context."
+}
+
+/// Composes a member's personalized brief with optional group slice and working-copy paragraph.
+pub fn swarm_format_member_brief(
+    brief: str,
+    member_name: str,
+    group_size: u64,
+    task_opt: Option<str>,
+    workdir_opt: Option<str>,
+    workspace: SwarmWorkspaceStrategy,
+    prompt_branch_opt: Option<str>,
+    adder: str,
+) -> str {
+    let own = brief.clone()
+    if group_size > 0u64 {
+        own = match task_opt {
+            .Some(t) if !t.is_empty() => "$brief\n\nYour own part (you are $member_name of $group_size): $t",
+            _ => "$brief\n\n(You are $member_name, one of $group_size doing this.)",
+        }
+    }
+    if workdir_opt is .Some(wd) && !wd.is_empty() {
+        let kind = if workspace == .Branch { "clone" } else { "git worktree" }
+        let branch = match prompt_branch_opt {
+            .Some(b) if !b.is_empty() => b,
+            _ => "swarm/$member_name",
+        }
+        own = "$own\n\nYou work in your own $kind of the repository, $wd (branch $branch). Commit your change there; @$adder lands it."
+    }
+    own
+}
+
+/// Formats the initial intro prompt delivered to a newly added worker (Alma §8.2).
+pub fn swarm_worker_prompt(
+    state: SwarmState,
+    member: SwarmMember,
+    brief_seq: i64,
+    brief: str,
+    adder: str,
+) -> str {
+    let ob = std.bytes.Bytes.with_capacity(128)
+    let count: u64 = 0u64
+    for i in 0..state.members.len() {
+        let cand = state.members[i]
+        if !cand.killed && cand.name != member.name {
+            if count > 0u64 { ob.push_byte(' ') }
+            ob.push_byte('@')
+            ob.push_str(cand.name)
+            count += 1u64
+        }
+    }
+    let others = if count > 0u64 { ob.into_str_lossy() } else { "@$adder" }
+    "You are @${member.name}, a member of the swarm \"${state.title}\". @$adder added you; the swarm's board is shared by: $others.\n\nYour brief (#$brief_seq, from @$adder) — it is everything you get, so read it closely:\n\n$brief\n\nHow the swarm works:\n- Do the work in this folder yourself, with your own tools. The board is only for talking.\n- `swarm_post` with `\"@<name> <text>\"` writes to the board; @name wakes that member, @all every member (only for rules and decisions everyone needs). Refer to earlier posts as #<seq>.\n- When your piece is finished, post the result: `swarm_post` with `\"@$adder [done] <what you did, where it is, what is left>\"`, then end your turn.\n- Ending your turn parks you; a post that names you wakes you with it. Never loop on `swarm_read` waiting for replies.\n- No greetings, acks or status chatter: post results, questions and decisions, short.\n- When your work splits, add helpers of your own with `swarm_add` (give each a self-contained brief)."
+}
+
+/// Formats the revival prompt for a stopped worker picking up pending mentions (Alma §8.3).
+pub fn swarm_revive_prompt(
+    state: SwarmState,
+    member: SwarmMember,
+    brief_post_text_opt: Option<str>,
+    shown_posts: Vec<SwarmPost>,
+    total_pending: u64,
+    first_pending_seq: i64,
+) -> str {
+    let extracted = match brief_post_text_opt {
+        .Some(t) => swarm_brief_text(t),
+        .None => "",
+    }
+    let brief_body = if !extracted.is_empty() { extracted } else { "(see the board)" }
+    let adder = match member.parent { .Some(p) if !p.is_empty() => p, _ => "coordinator" }
+    let base = swarm_worker_prompt(state, member, member.brief_seq ?? 0i64, brief_body, adder)
+    let lb = std.bytes.Bytes.with_capacity(256)
+    for i in 0..shown_posts.len() {
+        if i > 0u64 { lb.push_str("\n\n") }
+        lb.push_str(swarm_post_line(shown_posts[i], SWARM_WAKE_POST_LINE_MAX))
+    }
+    let lines = lb.into_str_lossy()
+    let hint = if total_pending > shown_posts.len() {
+        let earlier = total_pending - shown_posts.len()
+        let since_v = first_pending_seq - 1i64
+        "\n($earlier earlier posts for you: call `swarm_read` with `since: $since_v`)"
+    } else { "" }
+    "$base\n\nYour agent in this chat had exited, so this one picks up your piece. Catch up first with `swarm_read` (`since: 0`). What woke you:\n\n$lines$hint"
+}
+
+/// Formats the board wake batch delivered when a waiting member has pending mentions (Alma §6.2).
+pub fn swarm_wake_text(
+    member: SwarmMember,
+    shown_posts: Vec<SwarmPost>,
+    swarm_title: str,
+    total_pending: u64,
+    first_pending_seq: i64,
+) -> str {
+    let clipped = swarm_clip_line(swarm_title, SWARM_WAKE_TITLE_MAX)
+    let lb = std.bytes.Bytes.with_capacity(256)
+    for i in 0..shown_posts.len() {
+        if i > 0u64 { lb.push_str("\n\n") }
+        lb.push_str(swarm_post_line(shown_posts[i], SWARM_WAKE_POST_LINE_MAX))
+    }
+    let lines = lb.into_str_lossy()
+    let base = "[swarm \"$clipped\"] New on the board for @${member.name}:\n\n$lines\n\nAnswer with `swarm_post` (`\"@<name> …\"`); `swarm_read` shows the whole board."
+    if total_pending > shown_posts.len() {
+        let earlier = total_pending - shown_posts.len()
+        let since_v = first_pending_seq - 1i64
+        return "$base\n($earlier earlier posts for you: call `swarm_read` with `since: $since_v`)"
+    }
+    base
+}
+
+/// Formats the direct silent turn-end nudge sent to a worker that went idle without posting (Alma §8.4).
+pub fn swarm_nudge_text(member: SwarmMember, parent: str) -> str {
+    "[swarm] @${member.name}, your turn ended with nothing on the board, so nobody knows what you found. Post your result or your question now: call `swarm_post` with `\"@$parent [done] <result>\"` when your piece is finished, or `\"@$parent <question>\"`."
+}
+
+/// Formats the monitor stall post written to the board for `@coordinator` (Alma §8.5).
+pub fn swarm_stall_text(
+    state: SwarmState,
+    states: Map<str, str>,
+    posts: Vec<SwarmPost>,
+) -> str {
+    let waiting: Vec<str> = []
+    let open_workers: Vec<str> = []
+    for i in 0..state.members.len() {
+        let m = state.members[i]
+        if m.killed { continue }
+        let ms = states.get(m.name) ?? "waiting"
+        if !(m.role is .Coordinator) {
+            if ms == "waiting" {
+                waiting.push(m.name.clone())
+            } else if ms == "blocked" {
+                waiting.push("${m.name} (waiting on the user)")
+            }
+        }
+        if m.role is .Worker && !m.done {
+            open_workers.push(m.name.clone())
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("@coordinator [stall] Nobody has worked for 3 minutes.")
+    if !waiting.is_empty() {
+        out.push_str(" Waiting: ")
+        for i in 0..waiting.len() {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str(waiting[i])
+        }
+        out.push_byte('.')
+    }
+    if !open_workers.is_empty() {
+        out.push_str(" Not done yet: ")
+        for i in 0..open_workers.len() {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str(open_workers[i])
+        }
+        out.push_byte('.')
+    }
+    if !posts.is_empty() {
+        let start = if posts.len() > 3u64 { posts.len() - 3u64 } else { 0u64 }
+        out.push_str(" Last posts:")
+        for i in start..posts.len() {
+            out.push_str(" #")
+            out.push_i64(posts[i].seq)
+        }
+        out.push_byte('.')
+    }
+    out.push_str(" Ping who should go on, or post \"[done] <summary>\" if the job is finished.")
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Coordinator Skill Injection Persistence (`coordinatorSkillInjected`)
+// ============================================================================
+
+/// True when the Task Swarm Coordinator for `task_id` has not yet received `SWARM_COORDINATOR_SKILL`.
+pub fn domain_swarms_needs_coordinator_skill(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    task_id: str,
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
+    let .Some(idx) = ds_find_active_index_by_task(rt.subs.swarms, task_id.trim()) else {
+        return true
+    }
+    !rt.subs.swarms.swarms[idx].coordinator_skill_injected
+}
+
+/// Persists `coordinator_skill_injected` on the active Task Swarm in `0085` `swarm` table.
+pub fn domain_swarms_mark_coordinator_skill_injected(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    task_id: str,
+    injected: bool,
+    now_ms: i64,
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
+    let .Some(idx) = ds_find_active_index_by_task(rt.subs.swarms, task_id.trim()) else {
+        return false
+    }
+    let state = rt.subs.swarms.swarms[idx].clone()
+    if state.coordinator_skill_injected == injected { return true }
+    state.coordinator_skill_injected = injected
+    state.updated_at = now_ms
+    state.revision += 1
+    rt.subs.swarms.register(state)
+    (try swarm_persist_state_tx(db, state, now_ms)) is .Ok(_)
+}
+
+// ============================================================================
+// All 10 `swarm_*` MCP Tools Registration & Authenticated Execution
+// ============================================================================
+
+/// Host-bound session identity for `swarm_*` MCP tool execution (NEVER taken from model input).
+pub struct SwarmMcpCaller {
+    pub conversation_id: str
+    pub agent_id: str
+}
+
+/// Registers all 10 canonical `swarm_*` MCP tools on `srv` (role `.Yuki`) and mounts `SWARM_TOOLS_INSTRUCTIONS`.
+pub fn domain_swarms_register_mcp_tools(mut srv: HostMcpServer) fails { ServerError } {
+    if srv.instructions.is_none() {
+        srv.instructions = .Some(SWARM_TOOLS_INSTRUCTIONS)
+    }
+    srv.register_tool(HostMcpTool {
+        name: "swarm_add",
+        role: .Yuki,
+        description: .Some("Add a worker (or numbered group via `n` or `tasks`) to this task's Swarm."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"brief\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":12},\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"runtime\":{\"type\":\"string\"},\"assignee\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"channels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"workspace\":{\"type\":\"string\",\"enum\":[\"inherit\",\"share\",\"branch\"]},\"title\":{\"type\":\"string\"}},\"required\":[\"name\",\"brief\"],\"additionalProperties\":false}",
+        annotations_json: .None,
+        mutating: true,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "swarm_post",
+        role: .Yuki,
+        description: .Some("Post a message to the swarm board. `@name`, `@group`, `@#channel`, `@all` wake recipients; `@you` flags an ask for the user; `#N` cites post N without waking anyone."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"channel\":{\"type\":\"string\"}},\"required\":[\"text\"],\"additionalProperties\":false}",
+        annotations_json: .None,
+        mutating: true,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "swarm_read",
+        role: .Yuki,
+        description: .Some("Read visible posts on the swarm board (defaults to the last 40 visible posts) and advance your read cursor to the board head."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0},\"mentions\":{\"type\":\"boolean\"}},\"additionalProperties\":false}",
+        annotations_json: .Some("{\"readOnlyHint\":true}"),
+        mutating: false,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "swarm_wait",
+        role: .Yuki,
+        description: .Some("Wait in-host for the next board post naming you (or any visible post when `all: true`)."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0},\"all\":{\"type\":\"boolean\"},\"timeout\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":280}},\"additionalProperties\":false}",
+        annotations_json: .Some("{\"readOnlyHint\":true}"),
+        mutating: false,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "swarm_status",
+        role: .Yuki,
+        description: .Some("Inspect the swarm title, completion status, live member states, channels, open `@you` asks, and stall count."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+        annotations_json: .Some("{\"readOnlyHint\":true}"),
+        mutating: false,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "swarm_title",
+        role: .Yuki,
+        description: .Some("Rename the swarm (coordinator only; capped at 80 UTF-16 code units)."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}},\"required\":[\"title\"],\"additionalProperties\":false}",
+        annotations_json: .None,
+        mutating: true,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "swarm_plan",
+        role: .Yuki,
+        description: .Some("Set or replace the structured swarm plan (`goal`, `tasks`, and up to 12 `threads`) shown in the Overview tab (coordinator only)."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"line\":{\"type\":\"string\"}},\"additionalProperties\":false},\"tasks\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"threads\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"goal\":{\"type\":\"string\"},\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"title\",\"tasks\"],\"additionalProperties\":false}}},\"additionalProperties\":false}",
+        annotations_json: .None,
+        mutating: true,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "swarm_channel",
+        role: .Yuki,
+        description: .Some("Manage swarm channels: `list`, `create` (or unarchive), `subscribe`, `unsubscribe`, or `archive` (`main` is always open and protected)."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"create\",\"subscribe\",\"unsubscribe\",\"archive\"]},\"name\":{\"type\":\"string\"},\"members\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"member\":{\"type\":\"string\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
+        annotations_json: .None,
+        mutating: true,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "swarm_kill",
+        role: .Yuki,
+        description: .Some("Permanently kill a worker or numbered group you manage (non-recursive; coordinator cannot be killed; killed names are never reused)."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}",
+        annotations_json: .Some("{\"destructiveHint\":true}"),
+        mutating: true,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "swarm_model",
+        role: .Yuki,
+        description: .Some("Switch a single non-working member's model (allowed for yourself or a managed descendant; refuses group names)."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"}},\"required\":[\"name\",\"model\"],\"additionalProperties\":false}",
+        annotations_json: .None,
+        mutating: true,
+        static_response: .None,
+    })?
+}
+
+priv fn dsm_err(code: str, msg: str) -> HostMcpToolCallResult {
+    let w = std.json.Writer.with_capacity(code.len() + msg.len() + 48)
+    w.begin_object()
+    w.field_str("error", msg)
+    w.field_str("code", code)
+    w.end_object()
+    HostMcpToolCallResult.err_text(w.finish())
+}
+
+priv fn dsm_assert_allowed_keys(doc: std.json.Cursor, allowed: Vec<str>, tool_name: str) -> Result<(), (str, str)> {
+    let cur = doc
+    loop {
+        let .Some(field) = (cur.next_field() ?? .None) else { break }
+        let k = field.key_str() ?? ""
+        if !host_vec_contains_str(allowed, k) {
+            return .Err(("bad_input", "$tool_name: unexpected field \"$k\""))
+        }
+    }
+    .Ok(())
+}
+
+priv fn dsm_req_str(doc: std.json.Cursor, key: str) -> Result<str, (str, str)> {
+    let .Some(fc) = acp_json_opt_field(doc, key) else {
+        return .Err(("bad_input", "$key must be a string"))
+    }
+    match acp_json_as_str_opt(fc) {
+        .Some(s) => .Ok(s),
+        .None => .Err(("bad_input", "$key must be a string")),
+    }
+}
+
+priv fn dsm_opt_str(doc: std.json.Cursor, key: str) -> Result<Option<str>, (str, str)> {
+    let .Some(fc) = acp_json_opt_field(doc, key) else { return .Ok(.None) }
+    match acp_json_as_str_opt(fc) {
+        .Some(s) => .Ok(.Some(s)),
+        .None => .Err(("bad_input", "$key must be a string")),
+    }
+}
+
+priv fn dsm_opt_i64(doc: std.json.Cursor, key: str) -> Result<Option<i64>, (str, str)> {
+    let .Some(fc) = acp_json_opt_field(doc, key) else { return .Ok(.None) }
+    match try fc.as_i64() {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(_) => .Err(("bad_input", "$key must be an integer")),
+    }
+}
+
+priv fn dsm_opt_bool(doc: std.json.Cursor, key: str) -> Result<Option<bool>, (str, str)> {
+    let .Some(fc) = acp_json_opt_field(doc, key) else { return .Ok(.None) }
+    match try fc.as_bool() {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(_) => .Err(("bad_input", "$key must be a boolean")),
+    }
+}
+
+priv fn dsm_opt_str_list(doc: std.json.Cursor, key: str) -> Result<Option<Vec<str>>, (str, str)> {
+    let .Some(fc) = acp_json_opt_field(doc, key) else { return .Ok(.None) }
+    if acp_json_kind_or_null(fc) != .Array {
+        return .Err(("bad_input", "$key must be an array of strings"))
+    }
+    let arr = fc
+    let out: Vec<str> = []
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        match acp_json_as_str_opt(el) {
+            .Some(s) => out.push(s),
+            .None => return .Err(("bad_input", "$key must be an array of strings")),
+        }
+    }
+    .Ok(.Some(out))
+}
+
+priv fn dsm_parse_plan(doc: std.json.Cursor) -> Result<SwarmPlan, (str, str)> {
+    dsm_assert_allowed_keys(doc, ["goal", "tasks", "threads"], "swarm_plan")?
+    let goal_opt: Option<SwarmPlanGoal> = match acp_json_opt_field(doc, "goal") {
+        .None => .None,
+        .Some(gc) => {
+            if acp_json_kind_or_null(gc) != .Object {
+                return .Err(("bad_input", "goal must be an object"))
+            }
+            dsm_assert_allowed_keys(gc, ["title", "line"], "swarm_plan.goal")?
+            let t = dsm_opt_str(gc, "title")?
+            let l = dsm_opt_str(gc, "line")?
+            .Some(SwarmPlanGoal { title: t, line: l })
+        },
+    }
+    let tasks: Vec<SwarmPlanTaskEntry> = []
+    if acp_json_opt_field(doc, "tasks") is .Some(tc) {
+        if acp_json_kind_or_null(tc) != .Object {
+            return .Err(("bad_input", "tasks must be an object mapping member names to strings"))
+        }
+        let obj = tc
+        loop {
+            let .Some(field) = (obj.next_field() ?? .None) else { break }
+            let k = field.key_str() ?? ""
+            match acp_json_as_str_opt(field.value) {
+                .Some(v) => tasks.push(SwarmPlanTaskEntry { key: k, text: v }),
+                .None => return .Err(("bad_input", "tasks[\"$k\"] must be a string")),
+            }
+        }
+    }
+    let threads: Vec<SwarmPlanThread> = []
+    if acp_json_opt_field(doc, "threads") is .Some(thc) {
+        if acp_json_kind_or_null(thc) != .Array {
+            return .Err(("bad_input", "threads must be an array"))
+        }
+        let arr = thc
+        loop {
+            let .Some(el) = acp_json_next_elem(mut arr) else { break }
+            if acp_json_kind_or_null(el) != .Object {
+                return .Err(("bad_input", "each thread entry must be an object"))
+            }
+            dsm_assert_allowed_keys(el, ["id", "title", "goal", "tasks"], "swarm_plan.threads[]")?
+            let id = dsm_opt_str(el, "id")? ?? ""
+            let title = dsm_req_str(el, "title")?
+            let tgoal = dsm_opt_str(el, "goal")?
+            let .Some(ttasks) = dsm_opt_str_list(el, "tasks")? else {
+                return .Err(("bad_input", "each thread requires a tasks string array"))
+            }
+            threads.push(SwarmPlanThread { id, title, goal: tgoal, tasks: ttasks })
+        }
+    }
+    .Ok(SwarmPlan { goal: goal_opt, tasks, threads })
+}
+
+/// Executes one of the 10 `swarm_*` MCP tools bound strictly to `caller` (`conversation_id`, `agent_id`).
+/// Returns `.None` if `tool_name` is not a `swarm_*` tool.
+pub fn domain_swarms_execute_mcp_tool(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    caller: SwarmMcpCaller,
+    tool_name: str,
+    args_json: str,
+    now_ms: i64,
+) -> Option<HostMcpToolCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !host_starts_with(tool_name, "swarm_") { return .None }
+    let is_known = tool_name == "swarm_add" || tool_name == "swarm_post" || tool_name == "swarm_read"
+        || tool_name == "swarm_wait" || tool_name == "swarm_status" || tool_name == "swarm_title"
+        || tool_name == "swarm_plan" || tool_name == "swarm_channel" || tool_name == "swarm_kill"
+        || tool_name == "swarm_model"
+    if !is_known { return .None }
+    if caller.conversation_id.trim().is_empty() {
+        return .Some(dsm_err("no_pane", "missing conversation identity"))
+    }
+
+    let bytes = host_str_bytes(if args_json.trim().is_empty() { "{}" } else { args_json })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(m) => return .Some(dsm_err("bad_input", m)),
+    }
+
+    if tool_name == "swarm_add" {
+        if dsm_assert_allowed_keys(doc, ["name", "brief", "n", "tasks", "runtime", "assignee", "model", "channels", "cwd", "workspace", "title"], "swarm_add") is .Err((c, m)) {
+            return .Some(dsm_err(c, m))
+        }
+        let name = match dsm_req_str(doc, "name") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let brief = match dsm_req_str(doc, "brief") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let n_opt = match dsm_opt_i64(doc, "n") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let tasks_opt = match dsm_opt_str_list(doc, "tasks") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        if n_opt.is_some() && tasks_opt.is_some() {
+            return .Some(dsm_err("bad_input", "specify either n or tasks, not both"))
+        }
+        if n_opt is .Some(nv) && (nv < 1 || nv.to_u64() > SWARM_GROUP_N_MAX) {
+            return .Some(dsm_err("bad_input", "n must be an integer between 1 and 12"))
+        }
+        if tasks_opt is .Some(tl) && tl.len() > SWARM_MEMBERS_MAX {
+            return .Some(dsm_err("too_many", "a swarm has at most 40 members"))
+        }
+        let runtime = match dsm_opt_str(doc, "runtime") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let assignee = match dsm_opt_str(doc, "assignee") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let model = match dsm_opt_str(doc, "model") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let channels = match dsm_opt_str_list(doc, "channels") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let cwd = match dsm_opt_str(doc, "cwd") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let ws_raw = match dsm_opt_str(doc, "workspace") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let ws_strat = match swarm_parse_workspace_strategy(ws_raw ?? "inherit") {
+            .Ok(s) => s,
+            .Err((c, m)) => return .Some(dsm_err(c, m)),
+        }
+        let title = match dsm_opt_str(doc, "title") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+
+        domain_swarms_restore_from_db(db, mut rt)
+        let .Some(sidx) = ds_find_active_index_by_conv(rt.subs.swarms, caller.conversation_id) else {
+            return .Some(dsm_err("not_in_swarm", "no swarm for this conversation"))
+        }
+        let swarm_id = rt.subs.swarms.swarms[sidx].id.clone()
+        let adder_name = for mi in 0..rt.subs.swarms.swarms[sidx].members.len() {
+            if rt.subs.swarms.swarms[sidx].members[mi].conversation_id == caller.conversation_id && !rt.subs.swarms.swarms[sidx].members[mi].killed {
+                break rt.subs.swarms.swarms[sidx].members[mi].name.clone()
+            }
+        } else { "coordinator" }
+        let count_u: u64 = match n_opt {
+            .Some(nv) if nv > 0 => if nv.to_u64() > SWARM_GROUP_N_MAX { SWARM_GROUP_N_MAX } else { nv.to_u64() },
+            _ => 1u64,
+        }
+        let req = SwarmSpawnWorkerReq {
+            swarm_id,
+            name,
+            agent_id: assignee,
+            cwd,
+            workdir: .None,
+            brief: .Some(brief),
+            parent: .Some(adder_name),
+            count: count_u,
+            tasks: tasks_opt ?? [],
+            workspace: ws_strat,
+            runtime,
+            model,
+            channels: channels ?? [],
+            title,
+            strict_names: true,
+        }
+        return match domain_swarms_spawn_worker(db, mut rt, req, now_ms) {
+            .Ok(res) => {
+                let st_title = match ds_find_active_index_by_id(rt.subs.swarms, res.swarm_id) {
+                    .Some(i) => rt.subs.swarms.swarms[i].title.clone(),
+                    .None => SWARM_DEFAULT_TITLE,
+                }
+                let w = std.json.Writer.with_capacity(384)
+                w.begin_object()
+                w.field_str("swarm", res.swarm_id)
+                w.field_str("title", st_title)
+                w.key("added")
+                w.begin_array()
+                for i in 0..res.members.len() {
+                    w.begin_object()
+                    w.field_str("name", res.members[i])
+                    w.field_str("conversationId", res.conversation_ids[i])
+                    w.end_object()
+                }
+                w.end_array()
+                w.key("errors")
+                w.begin_array()
+                w.end_array()
+                w.end_object()
+                .Some(HostMcpToolCallResult.ok_text(w.finish()))
+            },
+            .Err((c, m)) => .Some(dsm_err(c, m)),
+        }
+    }
+
+    if tool_name == "swarm_post" {
+        if dsm_assert_allowed_keys(doc, ["text", "channel"], "swarm_post") is .Err((c, m)) { return .Some(dsm_err(c, m)) }
+        let text = match dsm_req_str(doc, "text") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let ch = match dsm_opt_str(doc, "channel") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        domain_swarms_restore_from_db(db, mut rt)
+        let .Some(sidx) = ds_find_active_index_by_conv(rt.subs.swarms, caller.conversation_id) else {
+            return .Some(dsm_err("not_in_swarm", "no swarm for this conversation"))
+        }
+        let sid = rt.subs.swarms.swarms[sidx].id.clone()
+        return match domain_swarms_member_post(
+            db, mut rt,
+            SwarmMemberPostReq { swarm_id: sid.clone(), sender_conv_id: caller.conversation_id.clone(), text, kind: "", channel: ch },
+            now_ms,
+        ) {
+            .Ok(res) => {
+                let etag = match ds_find_active_index_by_id(rt.subs.swarms, sid) {
+                    .Some(i) => ds_compute_etag(rt.subs.swarms.swarms[i]),
+                    .None => "",
+                }
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.field_i64("seq", res.seq)
+                w.field_str("sender", res.sender)
+                host_json_write_str_array(mut w, "to", res.to)
+                w.field_bool("all", res.all)
+                w.field_str("etag", etag)
+                w.end_object()
+                .Some(HostMcpToolCallResult.ok_text(w.finish()))
+            },
+            .Err((c, m)) => .Some(dsm_err(c, m)),
+        }
+    }
+
+    if tool_name == "swarm_read" {
+        if dsm_assert_allowed_keys(doc, ["since", "mentions"], "swarm_read") is .Err((c, m)) { return .Some(dsm_err(c, m)) }
+        let since = match dsm_opt_i64(doc, "since") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let mentions = match dsm_opt_bool(doc, "mentions") { .Ok(v) => v ?? false, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        return match domain_swarms_read(db, mut rt, caller.conversation_id, since, mentions, now_ms) {
+            .Ok((text, last)) => {
+                let w = std.json.Writer.with_capacity(text.len() + 48)
+                w.begin_object()
+                w.field_str("text", text)
+                w.field_i64("last", last)
+                w.end_object()
+                .Some(HostMcpToolCallResult.ok_text(w.finish()))
+            },
+            .Err((c, m)) => .Some(dsm_err(c, m)),
+        }
+    }
+
+    if tool_name == "swarm_wait" {
+        if dsm_assert_allowed_keys(doc, ["since", "all", "timeout"], "swarm_wait") is .Err((c, m)) { return .Some(dsm_err(c, m)) }
+        let since = match dsm_opt_i64(doc, "since") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let all = match dsm_opt_bool(doc, "all") { .Ok(v) => v ?? false, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let timeout = match dsm_opt_i64(doc, "timeout") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        return match domain_swarms_wait(db, mut rt, caller.conversation_id, since, all, timeout, now_ms) {
+            .Ok((text, last, timed_out)) => {
+                let w = std.json.Writer.with_capacity(text.len() + 64)
+                w.begin_object()
+                w.field_str("text", text)
+                w.field_i64("last", last)
+                w.field_bool("timedOut", timed_out)
+                w.end_object()
+                .Some(HostMcpToolCallResult.ok_text(w.finish()))
+            },
+            .Err((c, m)) => .Some(dsm_err(c, m)),
+        }
+    }
+
+    if tool_name == "swarm_status" {
+        if dsm_assert_allowed_keys(doc, [], "swarm_status") is .Err((c, m)) { return .Some(dsm_err(c, m)) }
+        return match domain_swarms_status_text(db, mut rt, .None, .Some(caller.conversation_id.clone()), now_ms) {
+            .Ok(text) => .Some(HostMcpToolCallResult.ok_text(text)),
+            .Err((c, m)) => .Some(dsm_err(c, m)),
+        }
+    }
+
+    if tool_name == "swarm_title" {
+        if dsm_assert_allowed_keys(doc, ["title"], "swarm_title") is .Err((c, m)) { return .Some(dsm_err(c, m)) }
+        let title = match dsm_req_str(doc, "title") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        return match domain_swarms_set_title_by_conv(db, mut rt, caller.conversation_id, title, now_ms) {
+            .Ok(clipped) => {
+                let w = std.json.Writer.with_capacity(clipped.len() + 32)
+                w.begin_object()
+                w.field_str("title", clipped)
+                w.end_object()
+                .Some(HostMcpToolCallResult.ok_text(w.finish()))
+            },
+            .Err((c, m)) => .Some(dsm_err(c, m)),
+        }
+    }
+
+    if tool_name == "swarm_plan" {
+        let parsed_plan = match dsm_parse_plan(doc) {
+            .Ok(p) => p,
+            .Err((c, m)) => return .Some(dsm_err(c, m)),
+        }
+        return match domain_swarms_set_plan_by_conv(db, mut rt, caller.conversation_id, parsed_plan, now_ms) {
+            .Ok(sanitized) => {
+                let pjson = swarm_encode_plan_json(sanitized)
+                .Some(HostMcpToolCallResult.ok_text("{\"ok\":true,\"plan\":$pjson}"))
+            },
+            .Err((c, m)) => .Some(dsm_err(c, m)),
+        }
+    }
+
+    if tool_name == "swarm_channel" {
+        if dsm_assert_allowed_keys(doc, ["action", "name", "members", "member"], "swarm_channel") is .Err((c, m)) { return .Some(dsm_err(c, m)) }
+        let action = match dsm_req_str(doc, "action") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        if action != "list" && action != "create" && action != "subscribe" && action != "unsubscribe" && action != "archive" {
+            return .Some(dsm_err("invalid_action", "invalid channel action \"$action\""))
+        }
+        let name = match dsm_opt_str(doc, "name") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let members = match dsm_opt_str_list(doc, "members") { .Ok(v) => v ?? [], .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let target_member = match dsm_opt_str(doc, "member") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        return match domain_swarms_channel_op_by_conv(db, mut rt, caller.conversation_id, action, name, members, target_member, now_ms) {
+            .Ok(res_json) => .Some(HostMcpToolCallResult.ok_text(res_json)),
+            .Err((c, m)) => .Some(dsm_err(c, m)),
+        }
+    }
+
+    if tool_name == "swarm_kill" {
+        if dsm_assert_allowed_keys(doc, ["name"], "swarm_kill") is .Err((c, m)) { return .Some(dsm_err(c, m)) }
+        let target = match dsm_req_str(doc, "name") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        return match domain_swarms_kill_by_conv(db, mut rt, caller.conversation_id, target, now_ms) {
+            .Ok((killed, etag)) => {
+                let w = std.json.Writer.with_capacity(160)
+                w.begin_object()
+                host_json_write_str_array(mut w, "killed", killed)
+                w.field_str("etag", etag)
+                w.end_object()
+                .Some(HostMcpToolCallResult.ok_text(w.finish()))
+            },
+            .Err((c, m)) => .Some(dsm_err(c, m)),
+        }
+    }
+
+    if tool_name == "swarm_model" {
+        if dsm_assert_allowed_keys(doc, ["name", "model"], "swarm_model") is .Err((c, m)) { return .Some(dsm_err(c, m)) }
+        let target = match dsm_req_str(doc, "name") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        let model = match dsm_req_str(doc, "model") { .Ok(v) => v, .Err((c, m)) => return .Some(dsm_err(c, m)) }
+        return match domain_swarms_switch_model_by_conv(db, mut rt, caller.conversation_id, target, model, now_ms) {
+            .Ok(resolved_model) => {
+                let w = std.json.Writer.with_capacity(96)
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("model", resolved_model)
+                w.end_object()
+                .Some(HostMcpToolCallResult.ok_text(w.finish()))
+            },
+            .Err((c, m)) => .Some(dsm_err(c, m)),
+        }
+    }
+
+    .None
+}
+
+/// Routes a JSON-RPC 2.0 payload against `HostMcpServer` wired with all 10 `swarm_*` tools
+/// bound strictly to `caller` (`conversation_id`, `agent_id`).
+pub fn domain_swarms_route_mcp_jsonrpc(
+    mut srv: HostMcpServer,
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    caller: SwarmMcpCaller,
+    bridge_id: str,
+    shim_epoch: i64,
+    raw_json: str,
+    now_ms: i64,
+) -> HostMcpRouteOutcome needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let no_db: Option<SqliteDb> = .None
+    let out = srv.route_jsonrpc_with(no_db, bridge_id, shim_epoch, raw_json, now_ms, { tname, ajson =>
+        domain_swarms_execute_mcp_tool(db, mut rt, caller, tname, ajson, now_ms)
+    })
+    match move no_db { .Some(d) => SqliteDb.close_quiet(move d), .None => () }
+    out
+}
+
+/// Strips leading `@<target>` mention prefix from a public brief post.
+pub fn swarm_brief_text(text: str) -> str {
+    let t = swarm_trim_js(text)
+    if t.is_empty() || t.byte(0) != '@' { return t }
+    let i: u64 = 1u64
+    let n = t.len()
+    while i < n {
+        let (cp, blen) = sw_decode_utf8(t, i)
+        if sw_is_js_ws_cp(cp) { break }
+        i += blen
+    }
+    swarm_trim_js(host_str_slice(t, i, n))
+}
+
+/// Whether `post` is visible to `member` (explicit mentions penetrate channels).
+pub fn swarm_is_visible_to(member: SwarmMember, post: SwarmPost) -> bool {
+    let .Some(ch) = post.channel else { return true }
+    if ch.is_empty() || ch == SWARM_MAIN_CHANNEL { return true }
+    sw_member_in_channel(member, ch) || host_vec_contains_str(post.to, member.name)
+}
+
+/// Whether `post` wakes a `swarm_wait` call for `member`.
+pub fn swarm_matches_wait(member: SwarmMember, post: SwarmPost, since: i64, mentions_only: bool) -> bool {
+    if post.seq <= since || post.agent == member.name { return false }
+    if host_vec_contains_str(post.to, member.name) { return true }
+    if mentions_only { return false }
+    swarm_is_visible_to(member, post)
+}
+
+/// Formats a board post as `#<seq> <agent><to><ch>: <body>` with UTF-16 body cap.
+pub fn swarm_post_line(post: SwarmPost, max_body_units: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(128 + post.text.len())
+    b.push_byte('#')
+    b.push_i64(post.seq)
+    b.push_byte(' ')
+    b.push_str(post.agent)
+    if post.all_flag {
+        b.push_str(" → @all")
+    } else if !post.to.is_empty() {
+        b.push_str(" → ")
+        for i in 0..post.to.len() {
+            if i > 0 { b.push_byte(' ') }
+            b.push_byte('@')
+            b.push_str(post.to[i])
+        }
+    }
+    if post.channel is .Some(ch) && !ch.is_empty() && ch != SWARM_MAIN_CHANNEL {
+        b.push_str(" [#")
+        b.push_str(ch)
+        b.push_byte(']')
+    }
+    b.push_str(": ")
+    b.push_str(swarm_truncate16(post.text, max_body_units))
+    b.into_str_lossy()
+}
+
+// ============================================================================
+// Pure State Machine (`stateOf`, `openAsks`, `stallTick`, `sanitizePlan`)
+// ============================================================================
+
+/// Determines raw member runtime state (before Snapshot's `usage_limit`/`disconnected` remap).
+pub fn swarm_state_of(member: SwarmMember, probe_opt: Option<SwarmMemberProbe>, started_recently: bool) -> str {
+    if member.killed { return "killed" }
+    if member.lost_dir_reason.is_some() { return "stopped" }
+    let .Some(probe) = probe_opt else { return if member.running { "working" } else { "waiting" } }
+    if !probe.exists || probe.archived || !probe.agent_exists {
+        return if started_recently { "starting" } else { "stopped" }
+    }
+    if probe.status == "working" { return "working" }
+    if probe.status == "blocked" { return "blocked" }
+    if probe.status == "idle" || probe.status == "done" { return "waiting" }
+    if probe.status == "missing" { return if started_recently { "starting" } else { "waiting" } }
+    "waiting"
+}
+
+/// Remaps `blocked(usage_limit | disconnected)` to `stopped` for Snapshot/List/Stall views.
+pub fn swarm_remap_snapshot_state(raw_state: str, probe_opt: Option<SwarmMemberProbe>) -> str {
+    if raw_state == "blocked" {
+        if probe_opt is .Some(probe) {
+            if probe.blocked_kind is .Some(bk) && (bk == "usage_limit" || bk == "disconnected") {
+                return "stopped"
+            }
+        }
+    }
+    raw_state.clone()
+}
+
+/// True when a probed member is actively working or awaiting user input (excludes quota/disconnected).
+pub fn swarm_is_active_probe(probe_opt: Option<SwarmMemberProbe>) -> bool {
+    let .Some(probe) = probe_opt else { return false }
+    if probe.lane_busy || probe.status == "working" { return true }
+    if probe.status == "blocked" {
+        return match probe.blocked_kind {
+            .Some(bk) => bk != "usage_limit" && bk != "disconnected",
+            .None => true,
+        }
+    }
+    false
+}
+
+/// Computes ascending sequence numbers of open `@you` asks (Alma §5.3).
+pub fn swarm_open_asks(state: SwarmState, raw_states: Map<str, str>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if state.done_seq.is_some() || state.retired { return out }
+    let coord_answered: i64 = 0
+    for i in 0..state.members.len() {
+        if state.members[i].name == "coordinator" {
+            coord_answered = state.members[i].answered_seq
+            break
+        }
+    }
+    let written_to: Vec<str> = []
+    let idx = state.posts.len()
+    while idx > 0 {
+        idx -= 1
+        let post = state.posts[idx]
+        if post.agent == "you" { break }
+        let author_opt: Option<SwarmMember> = .None
+        for mi in 0..state.members.len() {
+            if state.members[mi].name == post.agent {
+                author_opt = .Some(state.members[mi].clone())
+                break
+            }
+        }
+        if author_opt is .Some(author) {
+            let raw_st = raw_states.get(post.agent) ?? "waiting"
+            let is_worker_written = (author.role is .Worker) && host_vec_contains_str(written_to, author.name)
+            if (post.kind.is_empty() || post.kind == "post")
+                && host_vec_contains_str(post.to, "you")
+                && !author.killed
+                && !author.done
+                && post.seq > author.answered_seq
+                && post.seq > coord_answered
+                && !is_worker_written
+                && raw_st != "working"
+                && raw_st != "starting"
+            {
+                out.push(post.seq)
+            }
+        }
+        for ri in 0..post.to.len() {
+            let r = post.to[ri]
+            if r != post.agent && !host_vec_contains_str(written_to, r) {
+                written_to.push(r.clone())
+            }
+        }
+    }
+    // Reverse to ascending order
+    let rev: Vec<i64> = Vec.with_capacity(out.len())
+    let k = out.len()
+    while k > 0 {
+        k -= 1
+        rev.push(out[k])
+    }
+    rev
+}
+
+/// Evaluates stall monitor transition (Alma §5.5). Returns `(next_monitor, should_alert)`.
+pub fn swarm_stall_tick(
+    done: bool,
+    states: Map<str, str>,
+    pending_counts: Map<str, i64>,
+    monitor: SwarmMonitorState,
+    now_ms: i64,
+    silence_ms: i64,
+    repeat_ms: i64,
+    max_alerts: i64,
+) -> (SwarmMonitorState, bool) {
+    let keys = states.keys()
+    let live_count: i64 = 0
+    let working = false
+    let delivering = false
+    for i in 0..keys.len() {
+        let name = keys[i]
+        let st = states.get(name) ?? "waiting"
+        if st == "killed" || st == "stopped" { continue }
+        live_count += 1
+        if st == "working" || st == "starting" { working = true }
+        if st == "waiting" && (pending_counts.get(name) ?? 0i64) > 0i64 { delivering = true }
+    }
+    if done || live_count == 0 {
+        return (SwarmMonitorState { alerts: monitor.alerts, last_alert_at: monitor.last_alert_at, quiet_since: .None }, false)
+    }
+    if working {
+        return (SwarmMonitorState { alerts: 0, last_alert_at: monitor.last_alert_at, quiet_since: .None }, false)
+    }
+    if delivering {
+        return (SwarmMonitorState { alerts: monitor.alerts, last_alert_at: monitor.last_alert_at, quiet_since: .None }, false)
+    }
+    let .Some(qs) = monitor.quiet_since else {
+        return (SwarmMonitorState { alerts: monitor.alerts, last_alert_at: monitor.last_alert_at, quiet_since: .Some(now_ms) }, false)
+    }
+    if now_ms - qs < silence_ms {
+        return (monitor, false)
+    }
+    if monitor.alerts >= max_alerts {
+        return (monitor, false)
+    }
+    if monitor.last_alert_at is .Some(la) && now_ms - la < repeat_ms {
+        return (monitor, false)
+    }
+    (SwarmMonitorState { alerts: monitor.alerts + 1, last_alert_at: .Some(now_ms), quiet_since: .Some(qs) }, true)
+}
+
+// ============================================================================
+// Channels, Plan, Title, Model, Read, Wait, Enable, Retire & Rerun (`M-080`)
+// ============================================================================
+
+priv fn ds_resolve_conv_member(reg: SwarmRegistry, conv_id: str) -> Result<(u64, u64), (str, str)> {
+    let .Some(sidx) = ds_find_active_index_by_conv(reg, conv_id.trim()) else {
+        return .Err(("not_in_swarm", "no swarm for this conversation"))
+    }
+    let s = reg.swarms[sidx]
+    if s.paused || s.retired { return .Err(("swarm_inactive", "This swarm is inactive.")) }
+    for mi in 0..s.members.len() {
+        if !s.members[mi].killed && s.members[mi].conversation_id == conv_id.trim() {
+            if s.members[mi].role is .Worker && s.done_seq.is_some() {
+                return .Err(("swarm_inactive", "This swarm is inactive."))
+            }
+            return .Ok((sidx, mi))
+        }
+    }
+    .Err(("not_in_swarm", "no swarm for this conversation"))
+}
+
+pub fn domain_swarms_read(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    conv_id: str,
+    since_opt: Option<i64>,
+    mentions_only: bool,
+    now_ms: i64,
+) -> Result<(str, i64), (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
+    let (sidx, midx) = match ds_resolve_conv_member(rt.subs.swarms, conv_id) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let state = rt.subs.swarms.swarms[sidx].clone()
+    let member = state.members[midx].clone()
+    let visible: Vec<SwarmPost> = []
+    for i in 0..state.posts.len() {
+        if swarm_is_visible_to(member, state.posts[i]) { visible.push(state.posts[i].clone()) }
+    }
+    let filtered: Vec<SwarmPost> = []
+    match since_opt {
+        .Some(s) => {
+            for i in 0..visible.len() { if visible[i].seq > s { filtered.push(visible[i].clone()) } }
+        },
+        .None => {
+            let start = if visible.len() > SWARM_READ_DEFAULT_WINDOW { visible.len() - SWARM_READ_DEFAULT_WINDOW } else { 0u64 }
+            for i in start..visible.len() { filtered.push(visible[i].clone()) }
+        },
+    }
+    let final_posts: Vec<SwarmPost> = if mentions_only {
+        let out: Vec<SwarmPost> = []
+        for i in 0..filtered.len() {
+            if host_vec_contains_str(filtered[i].to, member.name) { out.push(filtered[i].clone()) }
+        }
+        out
+    } else { filtered }
+
+    let last = state.next_seq - 1
+    if last > state.members[midx].last_read_seq {
+        state.members[midx].last_read_seq = last
+        state.updated_at = now_ms
+        state.revision += 1
+        rt.subs.swarms.register(state)
+        if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
+    }
+    let header = "Swarm \"${state.title}\" — you are @${member.name}."
+    if final_posts.is_empty() { return .Ok(("$header\n(nothing new)", last)) }
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str(header)
+    b.push_byte('\n')
+    for i in 0..final_posts.len() {
+        if i > 0u64 { b.push_str("\n\n") }
+        b.push_str(swarm_post_line(final_posts[i], SWARM_READ_POST_LINE_MAX))
+    }
+    .Ok((b.into_str_lossy(), last))
+}
+
+pub fn domain_swarms_wait(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    conv_id: str,
+    since_opt: Option<i64>,
+    all_flag: bool,
+    timeout_sec_opt: Option<i64>,
+    now_ms: i64,
+) -> Result<(str, i64, bool), (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
+    let (sidx, midx) = match ds_resolve_conv_member(rt.subs.swarms, conv_id) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let state = rt.subs.swarms.swarms[sidx].clone()
+    let member = state.members[midx].clone()
+    let since = since_opt ?? member.last_read_seq
+    let mentions_only = !all_flag
+    let _clamped_sec = match timeout_sec_opt {
+        .Some(t) if t > 0 => if t < SWARM_WAIT_MIN_SEC { SWARM_WAIT_MIN_SEC } else if t > SWARM_WAIT_MAX_SEC { SWARM_WAIT_MAX_SEC } else { t },
+        _ => SWARM_WAIT_DEFAULT_SEC,
+    }
+    let hits: Vec<SwarmPost> = []
+    for i in 0..state.posts.len() {
+        if swarm_matches_wait(member, state.posts[i], since, mentions_only) { hits.push(state.posts[i].clone()) }
+    }
+    if !hits.is_empty() {
+        let last = hits[hits.len() - 1].seq
+        if last > state.members[midx].last_read_seq {
+            state.members[midx].last_read_seq = last
+            state.updated_at = now_ms
+            state.revision += 1
+            rt.subs.swarms.register(state)
+            if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
+        }
+        let b = std.bytes.Bytes.with_capacity(256)
+        for i in 0..hits.len() {
+            if i > 0u64 { b.push_str("\n\n") }
+            b.push_str(swarm_post_line(hits[i], SWARM_READ_POST_LINE_MAX))
+        }
+        return .Ok((b.into_str_lossy(), last, false))
+    }
+    .Ok(("", state.next_seq - 1, true))
+}
+
+pub fn domain_swarms_status_text(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    swarm_id_opt: Option<str>,
+    conv_id_opt: Option<str>,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
+    let from = "you"
+    let sidx_opt: Option<u64> = match swarm_id_opt {
+        .Some(sid) if !sid.trim().is_empty() => ds_find_active_index_by_id(rt.subs.swarms, sid.trim()),
+        _ => match conv_id_opt {
+            .Some(cid) if !cid.trim().is_empty() => {
+                let (si, mi) = match ds_resolve_conv_member(rt.subs.swarms, cid) { .Ok(p) => p, .Err(e) => return .Err(e) }
+                from = rt.subs.swarms.swarms[si].members[mi].name.clone()
+                .Some(si)
+            },
+            _ => .None,
+        },
+    }
+    let .Some(sidx) = sidx_opt else { return .Err(("not_found", "swarm not found")) }
+    let state = rt.subs.swarms.swarms[sidx].clone()
+    let raw_states: Map<str, str> = Map.new()
+    let snap_states: Map<str, str> = Map.new()
+    for i in 0..state.members.len() {
+        let m = state.members[i]
+        if m.killed { raw_states.insert(m.name.clone(), "killed"); snap_states.insert(m.name.clone(), "killed"); continue }
+        let probe = domain_swarms_probe_member(db, rt, state, m.name, now_ms)
+        let raw_st = if state.paused { "stopped" } else { swarm_state_of(m, .Some(probe.clone()), false) }
+        raw_states.insert(m.name.clone(), raw_st.clone())
+        snap_states.insert(m.name.clone(), swarm_remap_snapshot_state(raw_st, .Some(probe)))
+    }
+    let asks = swarm_open_asks(state, raw_states)
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("Swarm \"${state.title}\" (${state.id}) · ${state.posts.len()} posts (last #${state.next_seq - 1})")
+    if state.done_seq.is_some() { b.push_str(" [done: ${state.done_summary ?? "Done."}]") }
+    b.push_str("\nChannels: ")
+    let ch_cnt: u64 = 0u64
+    let chs: Vec<SwarmChannel> = if state.channels.is_empty() { [SwarmChannel { name: SWARM_MAIN_CHANNEL }] } else { state.channels.clone() }
+    for ci in 0..chs.len() {
+        if chs[ci].archived { continue }
+        if ch_cnt > 0u64 { b.push_str(", ") }
+        b.push_byte('#')
+        b.push_str(chs[ci].name)
+        ch_cnt += 1u64
+    }
+    for i in 0..state.members.len() {
+        let m = state.members[i]
+        if m.killed { continue }
+        let st = snap_states.get(m.name) ?? "waiting"
+        let you_tag = if m.name == from { " (you)" } else { "" }
+        let done_tag = if m.done { ", done" } else { "" }
+        let model_tag = match m.model { .Some(md) if !md.is_empty() => " · $md", _ => "" }
+        b.push_str("\n- @${m.name}$you_tag (${match m.role { .Coordinator => "coordinator", .Worker => "worker" }}, $st$done_tag) [${m.runtime}$model_tag]")
+    }
+    if !asks.is_empty() {
+        b.push_str("\nOpen asks (@you):")
+        for i in 0..asks.len() { b.push_str(" #"); b.push_i64(asks[i]) }
+    }
+    if state.monitor.alerts > 0 { b.push_str("\nStall alerts: ${state.monitor.alerts}") }
+    .Ok(b.into_str_lossy())
+}
+
+pub fn domain_swarms_set_title_by_conv(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    conv_id: str,
+    raw_title: str,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
+    let (sidx, midx) = match ds_resolve_conv_member(rt.subs.swarms, conv_id) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let state = rt.subs.swarms.swarms[sidx].clone()
+    if !(state.members[midx].role is .Coordinator) {
+        return .Err(("coordinator_only", "only the coordinator can change the swarm title"))
+    }
+    let clipped = swarm_slice16(swarm_trim_js(raw_title), SWARM_TITLE_MAX)
+    if clipped.is_empty() { return .Err(("bad_title", "title is required")) }
+    state.title = clipped.clone()
+    state.updated_at = now_ms
+    state.revision += 1
+    rt.subs.swarms.register(state)
+    if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
+    .Ok(clipped)
+}
+
+pub fn domain_swarms_set_plan_by_conv(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    conv_id: str,
+    raw_plan: SwarmPlan,
+    now_ms: i64,
+) -> Result<SwarmPlan, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
+    let (sidx, midx) = match ds_resolve_conv_member(rt.subs.swarms, conv_id) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let state = rt.subs.swarms.swarms[sidx].clone()
+    if !(state.members[midx].role is .Coordinator) {
+        return .Err(("coordinator_only", "only the coordinator can update the swarm plan"))
+    }
+    let sanitized = swarm_sanitize_plan(raw_plan)
+    if state.title == SWARM_DEFAULT_TITLE || state.title.is_empty() {
+        if sanitized.goal is .Some(g) && g.title is .Some(gt) {
+            let prom = swarm_clip_line(gt, SWARM_TITLE_MAX)
+            if !prom.is_empty() { state.title = prom }
+        }
+    }
+    state.plan = .Some(sanitized.clone())
+    state.updated_at = now_ms
+    state.revision += 1
+    rt.subs.swarms.register(state)
+    if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
+    .Ok(sanitized)
+}
+
+pub fn domain_swarms_channel_op_by_conv(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    conv_id: str,
+    action: str,
+    name_opt: Option<str>,
+    members_to_add: Vec<str>,
+    target_member_opt: Option<str>,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
+    let (sidx, midx) = match ds_resolve_conv_member(rt.subs.swarms, conv_id) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let state = rt.subs.swarms.swarms[sidx].clone()
+    if state.channels.is_empty() { state.channels.push(SwarmChannel { name: SWARM_MAIN_CHANNEL }) }
+    let from = state.members[midx].name.clone()
+
+    if action == "create" {
+        let ch_name = match swarm_validate_channel_name(name_opt ?? "") { .Ok(c) => c, .Err(m) => return .Err(("bad_channel", m)) }
+        let ex_idx: Option<u64> = .None
+        for i in 0..state.channels.len() { if state.channels[i].name == ch_name { ex_idx = .Some(i); break } }
+        if ch_name != SWARM_MAIN_CHANNEL && ex_idx.is_none() && state.channels.len() >= SWARM_CHANNELS_MAX {
+            return .Err(("too_many_channels", "a swarm has at most $SWARM_CHANNELS_MAX channels"))
+        }
+        let target_idxs: Vec<u64> = []
+        for i in 0..members_to_add.len() {
+            let tn = host_ascii_lower(swarm_trim_js(members_to_add[i]))
+            for mi in 0..state.members.len() {
+                if state.members[mi].name == tn {
+                    if tn != from && !swarm_may_manage(state, from, tn) {
+                        return .Err(("not_yours", "cannot manage channel subscriptions for \"$tn\""))
+                    }
+                    target_idxs.push(mi)
+                    break
+                }
+            }
+        }
+        if ch_name != SWARM_MAIN_CHANNEL {
+            match ex_idx {
+                .Some(ei) => state.channels[ei].archived = false,
+                .None => state.channels.push(SwarmChannel { name: ch_name.clone(), archived: false, created_by: .Some(from.clone()) }),
+            }
+        }
+        if !host_vec_contains_str(state.members[midx].channels, ch_name) { state.members[midx].channels.push(ch_name.clone()) }
+        for ti in 0..target_idxs.len() {
+            let k = target_idxs[ti]
+            if !host_vec_contains_str(state.members[k].channels, ch_name) { state.members[k].channels.push(ch_name.clone()) }
+        }
+        state.updated_at = now_ms
+        state.revision += 1
+        rt.subs.swarms.register(state)
+        if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
+    } else if action == "subscribe" || action == "unsubscribe" {
+        let ch_name = match swarm_validate_channel_name(name_opt ?? "") { .Ok(c) => c, .Err(m) => return .Err(("bad_channel", m)) }
+        if ch_name == SWARM_MAIN_CHANNEL { return .Err(("main", "cannot $action #main")) }
+        let open = for i in 0..state.channels.len() { if state.channels[i].name == ch_name && !state.channels[i].archived { break true } } else { false }
+        if !open { return .Err(("no_channel", "no open channel \"#$ch_name\"")) }
+        let tidx = match target_member_opt {
+            .Some(tm) if !swarm_trim_js(tm).is_empty() => {
+                let tn = host_ascii_lower(swarm_trim_js(tm))
+                let found: Option<u64> = .None
+                for mi in 0..state.members.len() { if state.members[mi].name == tn { found = .Some(mi); break } }
+                let .Some(fi) = found else { return .Err(("no_member", "no member \"$tn\"")) }
+                if tn != from && !swarm_may_manage(state, from, tn) {
+                    return .Err(("not_yours", "cannot manage channel subscriptions for \"$tn\""))
+                }
+                fi
+            },
+            _ => midx,
+        }
+        if action == "subscribe" {
+            if !host_vec_contains_str(state.members[tidx].channels, ch_name) { state.members[tidx].channels.push(ch_name) }
+        } else {
+            let kept: Vec<str> = []
+            for ci in 0..state.members[tidx].channels.len() {
+                if state.members[tidx].channels[ci] != ch_name { kept.push(state.members[tidx].channels[ci].clone()) }
+            }
+            state.members[tidx].channels = kept
+        }
+        state.updated_at = now_ms
+        state.revision += 1
+        rt.subs.swarms.register(state)
+        if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
+    } else if action == "archive" {
+        let ch_name = match swarm_validate_channel_name(name_opt ?? "") { .Ok(c) => c, .Err(m) => return .Err(("bad_channel", m)) }
+        if ch_name == SWARM_MAIN_CHANNEL { return .Err(("main", "cannot archive #main")) }
+        let found: Option<u64> = .None
+        for i in 0..state.channels.len() { if state.channels[i].name == ch_name { found = .Some(i); break } }
+        let .Some(ci) = found else { return .Err(("no_channel", "no channel \"#$ch_name\"")) }
+        let is_creator = match state.channels[ci].created_by { .Some(cb) => cb == from, .None => false }
+        if from != "coordinator" && from != "you" && !is_creator {
+            return .Err(("not_yours", "only the coordinator or creator can archive \"#$ch_name\""))
+        }
+        state.channels[ci].archived = true
+        state.updated_at = now_ms
+        state.revision += 1
+        rt.subs.swarms.register(state)
+        if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
+    } else if action != "list" {
+        return .Err(("invalid_action", "invalid channel action \"$action\""))
+    }
+
+    let chs_json = swarm_encode_channels_json(state.channels)
+    let yours = swarm_live_channels(state, state.members[midx].channels)
+    let yours_json = host_json_encode_str_array(yours)
+    .Ok("{\"channels\":$chs_json,\"yours\":$yours_json}")
+}
+
+pub fn domain_swarms_kill_by_conv(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    conv_id: str,
+    target_raw: str,
+    now_ms: i64,
+) -> Result<(Vec<str>, str), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
+    let (sidx, midx) = match ds_resolve_conv_member(rt.subs.swarms, conv_id) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let state = rt.subs.swarms.swarms[sidx].clone()
+    let from = state.members[midx].name.clone()
+    let target_name = host_ascii_lower(swarm_trim_js(target_raw))
+
+    let targets: Vec<u64> = []
+    for i in 0..state.members.len() {
+        let m = state.members[i]
+        if m.killed { continue }
+        let g_hit = match m.group { .Some(g) => g == target_name, .None => false }
+        if m.name == target_name || g_hit {
+            if m.role is .Coordinator { return .Err(("coordinator", "cannot kill the coordinator")) }
+            if !swarm_may_manage(state, from, m.name) { return .Err(("not_yours", "\"${m.name}\" is not your helper")) }
+            targets.push(i)
+        }
+    }
+    if targets.is_empty() { return .Err(("no_member", "no live member \"$target_name\"")) }
+
+    let killed_names: Vec<str> = []
+    let names_b = std.bytes.Bytes.with_capacity(64)
+    for k in 0..targets.len() {
+        let ti = targets[k]
+        state.members[ti].killed = true
+        state.members[ti].running = false
+        if k > 0u64 { names_b.push_str(", ") }
+        names_b.push_str(state.members[ti].name)
+        killed_names.push(state.members[ti].name.clone())
+    }
+    let _ = swarm_append_post_full(mut state, from, "Killed ${names_b.into_str_lossy()}.", [], false, .None, "system", now_ms)
+    rt.subs.swarms.register(state)
+    if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
+
+    for k in 0..targets.len() {
+        let m = state.members[targets[k]]
+        if !m.conversation_id.is_empty() {
+            if (try ds_cancel_queued_replies_for_conv(db, mut rt, m.conversation_id, .None, now_ms)) is .Err(err) {
+                return .Err(("db_error", err.format()))
+            }
+            let _ = host_api_reap_sessions_for_conversation(mut rt, m.conversation_id, "swarm_member_killed")
+        }
+        if m.workdir is .Some(wd) && !wd.is_empty() {
+            let _ = domain_swarms_cleanup_working_copy(db, rt, state.machine_id, state.task_cwd, wd, m.branch, m.dir_identity)
+        }
+    }
+    .Ok((killed_names, ds_compute_etag(state)))
+}
+
+pub fn domain_swarms_switch_model_by_conv(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    conv_id: str,
+    target_raw: str,
+    model_raw: str,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
+    let (sidx, midx) = match ds_resolve_conv_member(rt.subs.swarms, conv_id) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let state = rt.subs.swarms.swarms[sidx].clone()
+    let from = state.members[midx].name.clone()
+    let target_name = host_ascii_lower(swarm_trim_js(target_raw))
+    // Refuses group base names: exact live member name match ONLY.
+    let tidx_opt: Option<u64> = .None
+    for i in 0..state.members.len() {
+        if !state.members[i].killed && state.members[i].name == target_name { tidx_opt = .Some(i); break }
+    }
+    let .Some(tidx) = tidx_opt else { return .Err(("no_member", "no live member \"$target_name\"")) }
+    if target_name != from && !swarm_may_manage(state, from, target_name) {
+        return .Err(("not_yours", "\"$target_name\" is not your helper"))
+    }
+    let clean_model = match swarm_validate_model_name(model_raw) { .Ok(m) => m, .Err(msg) => return .Err(("bad_model", msg)) }
+    let probe = domain_swarms_probe_member(db, rt, state, target_name, now_ms)
+    let raw_st = swarm_state_of(state.members[tidx], .Some(probe.clone()), false)
+    let cur_st = swarm_remap_snapshot_state(raw_st, .Some(probe.clone()))
+    if cur_st == "working" || cur_st == "blocked" || probe.lane_busy {
+        return .Err(("busy", "@$target_name is currently busy"))
+    }
+    let rt_name = state.members[tidx].runtime
+    let scoped = if host_starts_with(clean_model, "$rt_name:") { clean_model.clone() } else { "$rt_name:$clean_model" }
+    let stripped = swarm_strip_runtime_model_prefix(rt_name, .Some(scoped.clone())) ?? clean_model
+    let upd_res = try {
+        if (state.members[tidx].role is .Coordinator) && !state.task_id.is_empty() && host_sql_has_table(db, "task") {
+            let up = db.prepare("UPDATE task SET model_override = ?1, updated_at = ?2 WHERE id = ?3;")?
+            defer up.finalize_quiet()
+            up.bind_text(1, scoped)?
+            up.bind_i64(2, now_ms)?
+            up.bind_text(3, state.task_id)?
+            let _ = up.step()?
+        } else if !state.members[tidx].conversation_id.is_empty() && host_sql_has_table(db, "conversation") {
+            let has_col = match try db.prepare("SELECT model_override FROM conversation LIMIT 0;") {
+                .Ok(s) => { s.finalize_quiet(); true }, .Err(_) => false,
+            }
+            if has_col {
+                let up = db.prepare("UPDATE conversation SET model_override = ?1, updated_at = ?2 WHERE id = ?3;")?
+                defer up.finalize_quiet()
+                up.bind_text(1, scoped)?
+                up.bind_i64(2, now_ms)?
+                up.bind_text(3, state.members[tidx].conversation_id)?
+                let _ = up.step()?
+            }
+        }
+        ()
+    }
+    if upd_res is .Err(err) { return .Err(("db_error", err.format())) }
+    if !state.members[tidx].conversation_id.is_empty() {
+        let _ = host_api_reap_sessions_for_conversation(mut rt, state.members[tidx].conversation_id, "swarm_model_switch")
+    }
+    state.members[tidx].model = .Some(stripped.clone())
+    state.members[tidx].prompted_at = .Some(now_ms)
+    state.updated_at = now_ms
+    state.revision += 1
+    rt.subs.swarms.register(state)
+    if (try swarm_persist_state_tx(db, state, now_ms)) is .Err(err) { return .Err(("db_error", err.format())) }
+    .Ok(stripped)
+}

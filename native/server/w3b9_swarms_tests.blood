@@ -1,0 +1,820 @@
+namespace yuki_server
+
+// ============================================================================
+// Mega-Wave Track 10 (`w3b-9-swarms`): Comprehensive Revert-Fails Tests
+// Closing M-077, M-078, M-079, and M-080.
+//
+// Strictly isolated to temporary directories (`std.r#test.TempDir`) +
+// embedded 85 migrations. NEVER touches live `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3b9_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let ok = for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn w3b9_run_git(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { ServerError } {
+    let cmd = std.sys.command("git")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+    let st = match try std.sys.Process.run_status(cmd) {
+        .Ok(s) => s,
+        .Err(e) => fail ServerError.Process { detail: "git exec failed: $e" },
+    }
+    match st.status {
+        .Code { code: 0u8 } => (),
+        .Code { code } => fail ServerError.Process { detail: "git exited with code $code in $cwd: ${st.stderr}" },
+        _ => fail ServerError.Process { detail: "git terminated abnormally in $cwd" },
+    }
+}
+
+priv fn w3b9_seed_task_db(
+    db: SqliteDb,
+    task_id: str,
+    title: str,
+    project_cwd: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let _ = host_db_create_project(db, "proj-w3b9", "W3B9 Project", project_cwd, now_ms)?
+    db.exec(
+        "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at)
+           VALUES ('primary', 'primary', 'local', 'online', $now_ms);
+         INSERT OR IGNORE INTO agent (id, name, runtime, model, created_at, updated_at)
+           VALUES ('agent-w3b9', 'SwarmAgent', 'codex', 'acp-default', $now_ms, $now_ms);",
+    )?
+    let dir_s = db.prepare(
+        "INSERT OR IGNORE INTO directory (id, machine_id, path, created_at, updated_at)
+         VALUES ('dir-proj-w3b9', 'primary', ?1, ?2, ?2);",
+    )?
+    defer dir_s.finalize_quiet()
+    dir_s.bind_text(1, project_cwd)?
+    dir_s.bind_i64(2, now_ms)?
+    let _ = dir_s.step()?
+    db.exec(
+        "INSERT OR IGNORE INTO project_directory (project_id, directory_id, position)
+           VALUES ('proj-w3b9', 'dir-proj-w3b9', 0);",
+    )?
+    let task_s = db.prepare(
+        "INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+         VALUES (?1, ?2, 'Swarm task description', 'in_progress', 'agent-w3b9', 'proj-w3b9', 'local', 'swarm', ?3, ?3);",
+    )?
+    defer task_s.finalize_quiet()
+    task_s.bind_text(1, task_id)?
+    task_s.bind_text(2, title)?
+    task_s.bind_i64(3, now_ms)?
+    let _ = task_s.step()?
+}
+
+priv fn w3b9_mcp_call(
+    mut srv: HostMcpServer,
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    caller: SwarmMcpCaller,
+    rpc_id: i64,
+    tool_name: str,
+    args_json: str,
+    now_ms: i64,
+) -> HostMcpRouteOutcome needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let payload = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode<str>(tool_name)},\"arguments\":$args_json}}"
+    domain_swarms_route_mcp_jsonrpc(mut srv, db, mut rt, caller, "bridge-w3b9", 1i64, payload, now_ms)
+}
+
+test "W3B-9 M-077: all 10 swarm_* MCP tools, closed allowlist, batch JSON-RPC, coordinatorSkillInjected & 9 prompts" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b9-m077")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let data_dir = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(data_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3b9_seed_task_db(db, "task-m077", "M077 MCP Swarm", repo_dir, 10_000)?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let bound = match domain_swarms_bind_task_coordinator(db, mut rt, "task-m077", .Some("trun-m077"), 10_100) {
+            .Ok(st) => st,
+            .Err((_, msg)) => fail ServerError.Assertion { detail: msg },
+        }
+        let coord_conv = bound.members[0].conversation_id.clone()
+        let caller = SwarmMcpCaller { conversation_id: coord_conv, agent_id: "agent-w3b9" }
+
+        // 1. Register all 10 swarm_* tools on HostMcpServer & verify tools/list.
+        let srv = HostMcpServer.new("yuki", .Yuki, .Some(SWARM_TOOLS_INSTRUCTIONS), "tok-m077")?
+        domain_swarms_register_mcp_tools(mut srv)?
+        let list_out = domain_swarms_route_mcp_jsonrpc(
+            mut srv, db, mut rt, caller, "bridge-w3b9", 1i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", 10_200,
+        )
+        assert list_out.status_code == 200u16
+        assert w3b9_contains(list_out.body, "\"swarm_add\"")
+        assert w3b9_contains(list_out.body, "\"swarm_post\"")
+        assert w3b9_contains(list_out.body, "\"swarm_read\"")
+        assert w3b9_contains(list_out.body, "\"swarm_wait\"")
+        assert w3b9_contains(list_out.body, "\"swarm_status\"")
+        assert w3b9_contains(list_out.body, "\"swarm_title\"")
+        assert w3b9_contains(list_out.body, "\"swarm_plan\"")
+        assert w3b9_contains(list_out.body, "\"swarm_channel\"")
+        assert w3b9_contains(list_out.body, "\"swarm_kill\"")
+        assert w3b9_contains(list_out.body, "\"swarm_model\"")
+
+        // 2. Closed allowlist rejects spoofed identity keys (`conversationId`, `as`, `sender`).
+        let spoof_add = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 2, "swarm_add",
+            "{\"name\":\"alpha\",\"brief\":\"hi\",\"conversationId\":\"conv-evil\"}", 10_210,
+        )
+        assert w3b9_contains(spoof_add.body, "\"isError\":true")
+        assert w3b9_contains(spoof_add.body, "bad_input")
+
+        let spoof_post = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 3, "swarm_post",
+            "{\"text\":\"hello\",\"sender\":\"coordinator\"}", 10_220,
+        )
+        assert w3b9_contains(spoof_post.body, "\"isError\":true")
+        assert w3b9_contains(spoof_post.body, "bad_input")
+
+        // 3. Reject `-<digits>` member name (`bad_name`), `n` + `tasks`, and `n > 12`.
+        let bad_dash = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 4, "swarm_add",
+            "{\"name\":\"worker-1\",\"brief\":\"bad suffix\"}", 10_230,
+        )
+        assert w3b9_contains(bad_dash.body, "bad_name")
+
+        let bad_both = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 5, "swarm_add",
+            "{\"name\":\"alpha\",\"brief\":\"b\",\"n\":2,\"tasks\":[\"a\",\"b\"]}", 10_235,
+        )
+        assert w3b9_contains(bad_both.body, "bad_input")
+
+        let bad_n = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 6, "swarm_add",
+            "{\"name\":\"alpha\",\"brief\":\"b\",\"n\":13}", 10_240,
+        )
+        assert w3b9_contains(bad_n.body, "bad_input")
+
+        // 4. swarm_add (single + group), swarm_title, swarm_plan, swarm_channel, swarm_post, swarm_read, swarm_wait, swarm_status, swarm_model, swarm_kill.
+        let add_ok = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 7, "swarm_add",
+            "{\"name\":\"alpha\",\"brief\":\"Implement parser\"}", 10_300,
+        )
+        assert !w3b9_contains(add_ok.body, "\"isError\":true")
+        assert w3b9_contains(add_ok.body, "alpha")
+
+        let add_grp = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 8, "swarm_add",
+            "{\"name\":\"shard\",\"brief\":\"Shard work\",\"tasks\":[\"part A\",\"part B\"]}", 10_310,
+        )
+        assert !w3b9_contains(add_grp.body, "\"isError\":true")
+        assert w3b9_contains(add_grp.body, "shard-1")
+        assert w3b9_contains(add_grp.body, "shard-2")
+
+        // Plan auto-promotes default title when goal.title is set.
+        let plan_ok = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 9, "swarm_plan",
+            "{\"goal\":{\"title\":\"Parser Overhaul\",\"line\":\"Ship parser\"},\"tasks\":{\"alpha\":\"Write lexer\"},\"threads\":[{\"id\":\"th1\",\"title\":\"Core\",\"tasks\":[\"Lexer\"]}]}",
+            10_320,
+        )
+        assert !w3b9_contains(plan_ok.body, "\"isError\":true")
+        assert w3b9_contains(plan_ok.body, "Parser Overhaul")
+
+        let title_ok = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 10, "swarm_title",
+            "{\"title\":\"Custom Title\"}", 10_330,
+        )
+        assert w3b9_contains(title_ok.body, "Custom Title")
+
+        let ch_create = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 11, "swarm_channel",
+            "{\"action\":\"create\",\"name\":\"backend\",\"members\":[\"alpha\"]}", 10_340,
+        )
+        assert !w3b9_contains(ch_create.body, "\"isError\":true")
+        assert w3b9_contains(ch_create.body, "backend")
+
+        let ch_arc_main = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 12, "swarm_channel",
+            "{\"action\":\"archive\",\"name\":\"main\"}", 10_345,
+        )
+        assert w3b9_contains(ch_arc_main.body, "\"isError\":true")
+
+        let post_ok = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 13, "swarm_post",
+            "{\"text\":\"@alpha please check #backend\",\"channel\":\"backend\"}", 10_350,
+        )
+        assert !w3b9_contains(post_ok.body, "\"isError\":true")
+        assert w3b9_contains(post_ok.body, "alpha")
+
+        // Look up alpha's conversation to call swarm_read / swarm_wait as alpha.
+        let alpha_conv = for mi in 0..rt.subs.swarms.swarms[0].members.len() {
+            if rt.subs.swarms.swarms[0].members[mi].name == "alpha" {
+                break rt.subs.swarms.swarms[0].members[mi].conversation_id.clone()
+            }
+        } else { "" }
+        assert !alpha_conv.is_empty()
+        let alpha_caller = SwarmMcpCaller { conversation_id: alpha_conv.clone(), agent_id: "agent-w3b9" }
+
+        let wait_hit = w3b9_mcp_call(
+            mut srv, db, mut rt, alpha_caller, 14, "swarm_wait",
+            "{\"since\":0}", 10_360,
+        )
+        assert w3b9_contains(wait_hit.body, "please check #backend")
+        assert w3b9_contains(wait_hit.body, "\\\"timedOut\\\":false")
+
+        let wait_to = w3b9_mcp_call(
+            mut srv, db, mut rt, alpha_caller, 15, "swarm_wait",
+            "{}", 10_365,
+        )
+        assert w3b9_contains(wait_to.body, "\\\"timedOut\\\":true")
+
+        let read_ok = w3b9_mcp_call(
+            mut srv, db, mut rt, alpha_caller, 16, "swarm_read",
+            "{\"since\":0}", 10_370,
+        )
+        assert w3b9_contains(read_ok.body, "you are @alpha")
+
+        // JSON-RPC 2.0 batch array executes real swarm handlers (never stub).
+        let batch_payload = "[{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"swarm_title\",\"arguments\":{\"title\":\"Batch Title\"}}},{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"swarm_status\",\"arguments\":{}}}]"
+        let batch_out = domain_swarms_route_mcp_jsonrpc(mut srv, db, mut rt, caller, "bridge-w3b9", 1i64, batch_payload, 10_380)
+        assert batch_out.is_batch
+        assert batch_out.replies.len() == 2u64
+        assert w3b9_contains(batch_out.body, "Batch Title")
+        assert w3b9_contains(batch_out.body, "@alpha")
+
+        // While alpha still has its queued intro message (working), swarm_model refuses busy member.
+        let model_busy = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 19, "swarm_model",
+            "{\"name\":\"alpha\",\"model\":\"gpt-5\"}", 10_384,
+        )
+        assert w3b9_contains(model_busy.body, "\"isError\":true")
+
+        // Mark alpha idle (message done + on_lane_settled) so swarm_model succeeds; refuse group name `shard`.
+        let done_alpha = db.prepare("UPDATE message SET status = 'done' WHERE conversation_id = ?1;")?
+        defer done_alpha.finalize_quiet()
+        done_alpha.bind_text(1, alpha_conv)?
+        let _ = done_alpha.step()?
+        let _ = domain_swarms_on_lane_settled(db, mut rt, alpha_conv, 10_385)
+        let model_grp = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 20, "swarm_model",
+            "{\"name\":\"shard\",\"model\":\"gpt-5\"}", 10_390,
+        )
+        assert w3b9_contains(model_grp.body, "\"isError\":true")
+
+        let model_ok = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 21, "swarm_model",
+            "{\"name\":\"alpha\",\"model\":\"codex/gpt-5\"}", 10_395,
+        )
+        assert !w3b9_contains(model_ok.body, "\"isError\":true")
+        assert w3b9_contains(model_ok.body, "gpt-5")
+
+        let kill_coord = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 22, "swarm_kill",
+            "{\"name\":\"coordinator\"}", 10_400,
+        )
+        assert w3b9_contains(kill_coord.body, "\"isError\":true")
+
+        let kill_grp = w3b9_mcp_call(
+            mut srv, db, mut rt, caller, 23, "swarm_kill",
+            "{\"name\":\"shard\"}", 10_410,
+        )
+        assert !w3b9_contains(kill_grp.body, "\"isError\":true")
+        assert w3b9_contains(kill_grp.body, "shard-1")
+        assert w3b9_contains(kill_grp.body, "shard-2")
+
+        // 5. coordinatorSkillInjected persists in `swarm` table across reload (0 setting blobs).
+        assert domain_swarms_needs_coordinator_skill(db, mut rt, "task-m077")
+        assert domain_swarms_mark_coordinator_skill_injected(db, mut rt, "task-m077", true, 10_420)
+        assert !domain_swarms_needs_coordinator_skill(db, mut rt, "task-m077")
+        rt.subs.swarms.swarms.clear()
+        domain_swarms_restore_from_db(db, mut rt)
+        assert !domain_swarms_needs_coordinator_skill(db, mut rt, "task-m077")
+        let setting_sw = db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE '%swarm%';")?
+        assert setting_sw == 0i64
+
+        // 6. All 9 prompt constants & builders produce expected structured prompt text.
+        assert w3b9_contains(SWARM_COORDINATOR_SKILL, "swarm_add")
+        assert w3b9_contains(SWARM_TOOLS_INSTRUCTIONS, "swarm_post")
+        let hdr = swarm_worker_identity_header("alpha", "Batch Title")
+        assert w3b9_contains(hdr, "@alpha") && w3b9_contains(hdr, "Batch Title")
+        let br = swarm_format_member_brief("Fix bug", "alpha", 2u64, .Some("Slice 1"), .Some("/tmp/wt"), .Share, .Some("swarm/abc/alpha"), "coordinator")
+        assert w3b9_contains(br, "Slice 1") && w3b9_contains(br, "swarm/abc/alpha") && w3b9_contains(br, "@coordinator")
+        let cur_state = rt.subs.swarms.swarms[0].clone()
+        let alpha_m = cur_state.members[1].clone()
+        let wp = swarm_worker_prompt(cur_state, alpha_m, 1i64, br, "coordinator")
+        assert w3b9_contains(wp, "@alpha") && w3b9_contains(wp, "swarm_post")
+        let rp = swarm_revive_prompt(cur_state, alpha_m, .Some("@alpha Fix bug"), cur_state.posts, cur_state.posts.len(), 1i64)
+        assert w3b9_contains(rp, "@alpha") && w3b9_contains(rp, "exited")
+        let wt = swarm_wake_text(alpha_m, cur_state.posts, cur_state.title, cur_state.posts.len(), 1i64)
+        assert w3b9_contains(wt, "@alpha")
+        let nt = swarm_nudge_text(alpha_m, "coordinator")
+        assert w3b9_contains(nt, "@coordinator") && w3b9_contains(nt, "swarm_post")
+        let st_map: Map<str, str> = Map.new()
+        st_map.insert("coordinator", "waiting")
+        st_map.insert("alpha", "waiting")
+        let stxt = swarm_stall_text(cur_state, st_map, cur_state.posts)
+        assert w3b9_contains(stxt, "@coordinator") && w3b9_contains(stxt, "[stall]")
+    }
+}
+
+test "W3B-9 M-078: sweep, probeMember, m.running clear, 4s settle debounce, silent-end nudge, 3m stall monitor, 2m revival & openAsks" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b9-m078")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let data_dir = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(data_dir)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3b9_seed_task_db(db, "task-m078", "M078 Sweep Swarm", repo_dir, 20_000)?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let bound = match domain_swarms_bind_task_coordinator(db, mut rt, "task-m078", .Some("trun-m078"), 20_100) {
+            .Ok(st) => st,
+            .Err((_, msg)) => fail ServerError.Assertion { detail: msg },
+        }
+        let sw_id = bound.id.clone()
+        let coord_conv = bound.members[0].conversation_id.clone()
+
+        let sp = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "alpha", brief: .Some("Do work"), strict_names: true },
+            20_200,
+        ) {
+            .Ok(r) => r,
+            .Err((_, msg)) => fail ServerError.Assertion { detail: msg },
+        }
+        let alpha_conv = sp.conversation_ids[0].clone()
+
+        // 1. Mark queued messages in alpha_conv as done so probeMember sees idle; verify m.running clears on sweep!
+        let done_up = db.prepare("UPDATE message SET status = 'done' WHERE conversation_id = ?1;")?
+        defer done_up.finalize_quiet()
+        done_up.bind_text(1, alpha_conv)?
+        let _ = done_up.step()?
+
+        // Confirm alpha starts with running == true after spawn wake.
+        let s0 = rt.subs.swarms.swarms[0].clone()
+        let alpha_running_before = for i in 0..s0.members.len() {
+            if s0.members[i].name == "alpha" { break s0.members[i].running }
+        } else { false }
+        assert alpha_running_before
+
+        // Sweep clears stale `m.running` when ordinary worker turn finished!
+        let rep_clear = domain_swarms_sweep_tick(db, mut rt, 20_500, true)
+        assert host_vec_contains_str(rep_clear.cleared_running, "alpha")
+
+        // 2. 4s settle debounce: post mention @alpha while alpha just settled at 20_500 -> NOT woken at 22_000, woken at 25_000.
+        let _ = match domain_swarms_member_post(
+            db, mut rt,
+            SwarmMemberPostReq { swarm_id: sw_id.clone(), sender_conv_id: coord_conv.clone(), text: "@alpha please check tests" },
+            21_000,
+        ) {
+            .Ok(r) => r,
+            .Err((_, msg)) => fail ServerError.Assertion { detail: msg },
+        }
+        // Finish the turn triggered by 21_000 and record lane settle at 21_100 to test 4s settle window cleanly.
+        let done_up1b = db.prepare("UPDATE message SET status = 'done' WHERE conversation_id = ?1;")?
+        defer done_up1b.finalize_quiet()
+        done_up1b.bind_text(1, alpha_conv)?
+        let _ = done_up1b.step()?
+        assert domain_swarms_on_lane_settled(db, mut rt, alpha_conv, 21_100)
+        // Post another mention without immediate dispatch by appending a post at 21_200 while stopped_at = 21_100.
+        let st_mid = rt.subs.swarms.swarms[0].clone()
+        let res_m = swarm_resolve_mentions(st_mid, "coordinator", "@alpha second ping")
+        let _ = swarm_append_post_full(mut st_mid, "coordinator", "@alpha second ping", res_m.to, res_m.all, .None, "post", 21_200)
+        rt.subs.swarms.register(st_mid)
+        swarm_persist_state_tx(db, st_mid, 21_200)?
+
+        // Before 4s settle (21_100 + 2_000 = 23_100 < 25_100): must NOT wake alpha yet!
+        let rep_early = domain_swarms_sweep_tick(db, mut rt, 23_100, true)
+        assert !host_vec_contains_str(rep_early.woken_members, "alpha")
+
+        // After 4s settle (21_100 + 4_500 = 25_600 >= 25_100): MUST wake alpha!
+        let rep_wake = domain_swarms_sweep_tick(db, mut rt, 25_600, true)
+        assert host_vec_contains_str(rep_wake.woken_members, "alpha")
+
+        // 3. Silent turn-end nudge: alpha finishes its turn without posting to the board.
+        let done_up2 = db.prepare("UPDATE message SET status = 'done' WHERE conversation_id = ?1;")?
+        defer done_up2.finalize_quiet()
+        done_up2.bind_text(1, alpha_conv)?
+        let _ = done_up2.step()?
+        assert domain_swarms_on_lane_settled(db, mut rt, alpha_conv, 26_000)
+
+        // After 4s settle (30_500): sweep sends exactly ONE silent-end nudge to alpha.
+        let rep_nudge = domain_swarms_sweep_tick(db, mut rt, 30_500, true)
+        assert host_vec_contains_str(rep_nudge.nudged_members, "alpha")
+
+        // Finish nudge turn silently -> second sweep does NOT re-nudge for same woke_at.
+        let done_up3 = db.prepare("UPDATE message SET status = 'done' WHERE conversation_id = ?1;")?
+        defer done_up3.finalize_quiet()
+        done_up3.bind_text(1, alpha_conv)?
+        let _ = done_up3.step()?
+        assert domain_swarms_on_lane_settled(db, mut rt, alpha_conv, 31_000)
+        let rep_no_renudge = domain_swarms_sweep_tick(db, mut rt, 36_000, true)
+        assert !host_vec_contains_str(rep_no_renudge.nudged_members, "alpha")
+
+        // 4. 3m stall monitor (`SWARM_STALL_SILENCE_MS = 180_000`): starts quiet timer at 36_000, fires at 220_000!
+        let rep_stall = domain_swarms_sweep_tick(db, mut rt, 220_000, true)
+        assert host_vec_contains_str(rep_stall.stalled_swarms, sw_id)
+        let has_stall_post = for pi in 0..rt.subs.swarms.swarms[0].posts.len() {
+            if rt.subs.swarms.swarms[0].posts[pi].kind == "stall" { break true }
+        } else { false }
+        assert has_stall_post
+
+        // 5. Stopped worker revival (2m cooldown): archive alpha's conversation so probeMember reports missing/stopped.
+        let arch_s = db.prepare("UPDATE conversation SET archived = 1, archived_at = 230000 WHERE id = ?1;")?
+        defer arch_s.finalize_quiet()
+        arch_s.bind_text(1, alpha_conv)?
+        let _ = arch_s.step()?
+
+        // Move alpha.started_at back past SWARM_START_GRACE_MS so probe maps missing -> stopped (not starting), and post @alpha.
+        let st_rev = rt.subs.swarms.swarms[0].clone()
+        for mi in 0..st_rev.members.len() {
+            if st_rev.members[mi].name == "alpha" {
+                st_rev.members[mi].started_at = 1_000
+                st_rev.members[mi].stopped_at = .Some(230_000)
+            }
+        }
+        let res_r = swarm_resolve_mentions(st_rev, "coordinator", "@alpha wake back up")
+        let _ = swarm_append_post_full(mut st_rev, "coordinator", "@alpha wake back up", res_r.to, res_r.all, .None, "post", 231_000)
+        rt.subs.swarms.register(st_rev)
+        swarm_persist_state_tx(db, st_rev, 231_000)?
+
+        let rep_rev = domain_swarms_sweep_tick(db, mut rt, 240_000, true)
+        assert host_vec_contains_str(rep_rev.revived_members, "alpha")
+        let new_alpha_conv = for mi in 0..rt.subs.swarms.swarms[0].members.len() {
+            if rt.subs.swarms.swarms[0].members[mi].name == "alpha" {
+                break rt.subs.swarms.swarms[0].members[mi].conversation_id.clone()
+            }
+        } else { "" }
+        assert !new_alpha_conv.is_empty() && new_alpha_conv != alpha_conv
+
+        // 6. openAsks (`@you` question) + on_user_chat_message / on_native_ask_answered.
+        let st_ask = rt.subs.swarms.swarms[0].clone()
+        let _ = swarm_append_post_full(mut st_ask, "coordinator", "@you Should we proceed?", ["you"], false, .None, "", 245_000)
+        st_ask.paused = true
+        let rmap: Map<str, str> = Map.new()
+        rmap.insert("coordinator", "waiting")
+        rmap.insert("alpha", "waiting")
+        let asks_before = swarm_open_asks(st_ask, rmap)
+        assert asks_before.len() >= 1u64
+        rt.subs.swarms.register(st_ask)
+        swarm_persist_state_tx(db, st_ask, 245_000)?
+
+        assert domain_swarms_on_user_chat_message(db, mut rt, coord_conv, 246_000)
+        let st_after_ans = rt.subs.swarms.swarms[0].clone()
+        assert !st_after_ans.paused
+        let asks_after = swarm_open_asks(st_after_ans, rmap)
+        assert asks_after.is_empty()
+        assert domain_swarms_on_native_ask_answered(db, mut rt, coord_conv, 247_000) == false
+    }
+}
+
+test "W3B-9 M-079: share/branch working copies, subdir preservation, dev:ino rollback, CWD containment & LayerFS binding" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b9-m079")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let sub_dir = std.path.join(repo_dir, "packages/sub")
+        let data_dir = std.path.join(tmp.path(), "data")
+        let outside_dir = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        // Create a real temp git repository with a commit in `packages/sub/hello.txt`.
+        w3b9_run_git(repo_dir, ["init"])?
+        w3b9_run_git(repo_dir, ["config", "user.name", "W3B9 Test"])?
+        w3b9_run_git(repo_dir, ["config", "user.email", "w3b9@example.com"])?
+        std.sys.write_text(std.path.join(sub_dir, "hello.txt"), "hello-from-sub\n")?
+        w3b9_run_git(repo_dir, ["add", "."])?
+        w3b9_run_git(repo_dir, ["commit", "-m", "init"])?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3b9_seed_task_db(db, "task-m079", "M079 Workdir", repo_dir, 30_000)?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // 1. Inherit working copy.
+        let inh = match domain_swarms_prepare_working_copy(db, rt, SwarmWorkingCopyReq {
+            swarm_id: "sw_m079abcd", member_name: "w-inh", base_cwd: sub_dir.clone(),
+            workspace: .Inherit, machine_id: "primary", data_dir: data_dir.clone(),
+        }) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert !inh.created
+        assert inh.cwd == sub_dir
+        assert inh.dir_identity.is_some()
+
+        // 2. Share working copy (git worktree + subdir preservation + branch + cleanup).
+        let sh = match domain_swarms_prepare_working_copy(db, rt, SwarmWorkingCopyReq {
+            swarm_id: "sw_m079abcd", member_name: "w-share", base_cwd: sub_dir.clone(),
+            workspace: .Share, machine_id: "primary", data_dir: data_dir.clone(),
+        }) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert sh.created
+        assert w3b9_contains(sh.cwd, "packages/sub")
+        assert sh.branch == .Some("swarm/w-share-m079ab")
+        assert sh.prompt_branch == .Some("swarm/w-share")
+        assert sh.dir_identity.is_some()
+        let sh_file = std.sys.Fs.read_text(std.path.join(sh.cwd, "hello.txt"))?
+        assert sh_file == "hello-from-sub\n"
+        assert domain_swarms_cleanup_working_copy(db, rt, "primary", repo_dir, sh.cwd, sh.branch, sh.dir_identity)
+
+        // 3. Branch working copy (local `--no-hardlinks` clone + HEAD checkout + subdir preservation + cleanup).
+        let br = match domain_swarms_prepare_working_copy(db, rt, SwarmWorkingCopyReq {
+            swarm_id: "sw_m079abcd", member_name: "w-branch", base_cwd: sub_dir.clone(),
+            workspace: .Branch, machine_id: "primary", data_dir: data_dir.clone(),
+        }) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert br.created
+        assert w3b9_contains(br.cwd, "packages/sub")
+        assert br.branch == .Some("swarm/w-branch-m079ab")
+        assert br.prompt_branch == .Some("swarm/w-branch")
+        let br_file = std.sys.Fs.read_text(std.path.join(br.cwd, "hello.txt"))?
+        assert br_file == "hello-from-sub\n"
+        assert domain_swarms_cleanup_working_copy(db, rt, "primary", repo_dir, br.cwd, br.branch, br.dir_identity)
+
+        // 4. (dev, ino) rollback safety: matching inode removed, mismatched inode preserved!
+        let rb_dir = std.path.join(tmp.path(), "rb-match")
+        std.sys.Fs.make_dir_all(rb_dir)?
+        let .Some(rb_id) = swarm_read_dir_identity(rb_dir) else {
+            fail ServerError.Assertion { detail: "missing dir identity" }
+        }
+        let rb_res1 = swarm_safe_rollback_dir(rb_dir, rb_id)?
+        assert rb_res1 == .Removed
+
+        let keep_dir = std.path.join(tmp.path(), "rb-keep")
+        std.sys.Fs.make_dir_all(keep_dir)?
+        let fake_id = SwarmDirIdentity { dev: 999_999u64, ino: 888_888u64 }
+        let rb_res2 = swarm_safe_rollback_dir(keep_dir, fake_id)?
+        assert rb_res2 == .PreservedIdentityMismatch
+        assert swarm_read_dir_identity(keep_dir).is_some()
+
+        // 5. CWD containment: allows subdir, blocks outside & `<dataDir>`, allows trusted LayerFS root inside `<dataDir>`.
+        let layer_root = domain_swarms_layer_task_dir(data_dir, "task-layer-1")
+        std.sys.Fs.make_dir_all(layer_root)?
+        let secret_dir = std.path.join(data_dir, "secrets")
+        std.sys.Fs.make_dir_all(secret_dir)?
+
+        assert domain_swarms_validate_local_cwd(sub_dir, data_dir, [repo_dir.clone()], [layer_root.clone()], .None).is_ok()
+        assert domain_swarms_validate_local_cwd(outside_dir, data_dir, [repo_dir.clone()], [layer_root.clone()], .None).is_err()
+        assert domain_swarms_validate_local_cwd(secret_dir, data_dir, [repo_dir.clone()], [layer_root.clone()], .None).is_err()
+        assert domain_swarms_validate_local_cwd(layer_root, data_dir, [repo_dir.clone()], [layer_root.clone()], .None).is_ok()
+
+        // 6. LayerFS task-dir binding (`task.layerfs_machine_id = 'primary'` -> `<dataDir>/layerfs-tasks/<taskId>`).
+        let lt_s = db.prepare(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, layerfs_machine_id, created_at, updated_at)
+             VALUES ('task-layer-1', 'LayerFS Swarm', 'desc', 'in_progress', 'agent-w3b9', 'proj-w3b9', 'local', 'swarm', 'primary', 30100, 30100);",
+        )?
+        defer lt_s.finalize_quiet()
+        let _ = lt_s.step()?
+
+        let layer_bound = match domain_swarms_bind_task_coordinator(db, mut rt, "task-layer-1", .Some("trun-layer-1"), 30_200) {
+            .Ok(st) => st,
+            .Err((_, msg)) => fail ServerError.Assertion { detail: msg },
+        }
+        assert layer_bound.task_cwd == layer_root
+
+        // 7. Bug Review child task must be refused by `domain_swarms_bind_task_coordinator` (even if execution_mode='swarm').
+        let br_t = db.prepare(
+            "INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, execution_mode, created_at, updated_at)
+             VALUES ('task-bugrev-child', 'Bug Review Child', 'desc', 'in_progress', 'agent-w3b9', 'proj-w3b9', 'local', 'swarm', 30300, 30300);",
+        )?
+        defer br_t.finalize_quiet()
+        let _ = br_t.step()?
+        db.exec(
+            "INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, review_task_id, updated_at)
+             VALUES ('task-m079', '{}', 'agent-w3b9', 'reviewing', 1, 2, 'task-bugrev-child', 30300);",
+        )?
+        let br_refused = domain_swarms_bind_task_coordinator(db, mut rt, "task-bugrev-child", .Some("trun-br-1"), 30_350)
+        assert br_refused.is_err()
+    }
+}
+
+test "W3B-9 M-080: swarms.list, channels, legacy migration, UTF-16, exact kill, done/reopen, Bug Review, retire/rerun & caller_permits_op" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w3b9-m080")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let data_dir = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(data_dir)?
+
+        // 1. Canonical 5 ops includes `swarms.list`.
+        let ops = domain_swarms_ops()
+        assert ops.len() == 5u64
+        assert ops[0].name == "swarms.list"
+        assert ops[1].name == "swarms.get"
+        assert ops[2].name == "swarms.post"
+        assert ops[3].name == "swarms.kill"
+        assert ops[4].name == "swarms.end"
+
+        // 2. UTF-16 `len16`/`slice16`/`truncate16` (16k CJK chars accepted; surrogate pairs never split).
+        let cjk_buf = std.bytes.Bytes.with_capacity(48_000u64)
+        for _ in 0..16_000u64 { cjk_buf.push_str("中") }
+        let cjk16k = cjk_buf.into_str_lossy()
+        assert cjk16k.len() == 48_000u64
+        assert swarm_len16(cjk16k) == 16_000u64
+        assert swarm_truncate16(cjk16k, SWARM_POST_TEXT_MAX) == cjk16k
+        let emojis = "😀😀😀"
+        assert swarm_len16(emojis) == 6u64
+        // Slicing at odd code unit 3 must NOT split the second surrogate pair (yields 2 units = 1 emoji).
+        let sliced_emoji = swarm_slice16(emojis, 3u64)
+        assert sliced_emoji == "😀"
+        assert swarm_len16(sliced_emoji) == 2u64
+
+        // 3. Seed legacy `<dataDir>/swarms/sw_abcdef0123/{swarm.json, board.jsonl, plan.json}` (with torn trailing line).
+        let leg_dir = std.path.join(data_dir, "swarms/sw_abcdef0123")
+        std.sys.Fs.make_dir_all(leg_dir)?
+        let leg_swarm_json = "{\"id\":\"sw_abcdef0123\",\"title\":\"Migrated Swarm\",\"projectId\":\"proj-w3b9\",\"machineId\":\"primary\",\"cwd\":${std.json.encode<str>(repo_dir)},\"taskId\":\"task-legacy\",\"coordinatorSkillInjected\":true,\"createdAt\":\"2026-06-01T12:00:00.000Z\",\"updatedAt\":\"2026-06-01T12:05:00.000Z\",\"channels\":[{\"name\":\"ops\",\"archived\":false,\"createdBy\":\"coordinator\"}],\"members\":{\"coordinator\":{\"name\":\"coordinator\",\"role\":\"coordinator\",\"conversationId\":\"conv-leg-coord\",\"agentId\":\"agent-w3b9\",\"cwd\":${std.json.encode<str>(repo_dir)},\"runtime\":\"codex\",\"model\":\"gpt-5\",\"joinedAt\":\"2026-06-01T12:00:00.000Z\"},\"worker-a\":{\"name\":\"worker-a\",\"role\":\"worker\",\"conversationId\":\"conv-leg-a\",\"agentId\":\"agent-w3b9\",\"cwd\":${std.json.encode<str>(repo_dir)},\"runtime\":\"claude\",\"model\":\"sonnet\",\"branch\":\"swarm/worker-a-abcdef\",\"channels\":[\"ops\"],\"joinedAt\":\"2026-06-01T12:01:00.000Z\"}}}"
+        let leg_board_jsonl = "{\"seq\":1,\"agent\":\"coordinator\",\"text\":\"@worker-a migrate check\",\"to\":[\"worker-a\"],\"all\":false,\"kind\":\"post\",\"time\":\"2026-06-01T12:02:00.000Z\",\"channel\":\"ops\"}\n{\"seq\":2,\"broken_torn_line"
+        let leg_plan_json = "{\"goal\":{\"title\":\"Migrated Goal\",\"line\":\"Verify 0085 migration\"},\"tasks\":{\"worker-a\":\"Check DB\"},\"threads\":[]}"
+        std.sys.write_text(std.path.join(leg_dir, "swarm.json"), leg_swarm_json)?
+        std.sys.write_text(std.path.join(leg_dir, "board.jsonl"), leg_board_jsonl)?
+        std.sys.write_text(std.path.join(leg_dir, "plan.json"), leg_plan_json)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3b9_seed_task_db(db, "task-m080", "M080 Swarm", repo_dir, 40_000)?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        let mig1 = domain_swarms_migrate_legacy_files(db, data_dir, 40_050)
+        assert mig1 == 1i64
+        // Idempotent second run migrates 0 duplicates.
+        let mig2 = domain_swarms_migrate_legacy_files(db, data_dir, 40_060)
+        assert mig2 == 0i64
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE '%swarm%';")? == 0i64
+
+        // Verify migrated swarm loads via `swarms.get` with real ISO-converted timestamps, plan, channels & member metadata.
+        let owner = CallerContext.local(1u64, 40_100)
+        let get_leg = domain_swarms_dispatch(db, mut rt, "swarms", "get", "{\"swarmId\":\"sw_abcdef0123\"}", owner, 40_100)
+        let .Some(.Ok { result_json: leg_snap, .. }) = get_leg else {
+            fail ServerError.Assertion { detail: "expected migrated swarm snapshot" }
+        }
+        assert w3b9_contains(leg_snap, "\"title\":\"Migrated Swarm\"")
+        assert w3b9_contains(leg_snap, "\"runtime\":\"claude\"")
+        assert w3b9_contains(leg_snap, "\"model\":\"sonnet\"")
+        assert w3b9_contains(leg_snap, "\"branch\":\"swarm/worker-a-abcdef\"")
+        assert w3b9_contains(leg_snap, "Migrated Goal")
+
+        // 4. Top-level `caller_permits_op` rejects scoped paired caller without `swarms.*` permission.
+        let scoped_denied = CallerContext.paired(2u64, "dev-denied", .ScopedBearer, .Some(["tasks.list"]), .None, 40_120)
+        let denied_list = domain_swarms_dispatch(db, mut rt, "swarms", "list", "{}", scoped_denied, 40_120)
+        assert match denied_list {
+            .Some(.Err { problem_code: .Some(c), .. }) => c == "insufficient_scope",
+            _ => false,
+        }
+
+        // 5. Enable swarm for task at a timestamp strictly newer than migrated 2026-06-01 ISO timestamp.
+        let enabled = match domain_swarms_enable_for_task(db, mut rt, "task-m080", 1_800_000_040_200) {
+            .Ok(st) => st,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let sw_id = enabled.id.clone()
+        let coord_conv = enabled.members[0].conversation_id.clone()
+
+        // `swarms.list` returns newest active swarms (enabled > migrated) and honors `limit`.
+        let list_res = domain_swarms_dispatch(db, mut rt, "swarms", "list", "{\"limit\":1}", owner, 1_800_000_040_250)
+        let .Some(.Ok { result_json: list_json, .. }) = list_res else {
+            fail ServerError.Assertion { detail: "swarms.list failed" }
+        }
+        assert w3b9_contains(list_json, sw_id)
+        assert !w3b9_contains(list_json, "sw_abcdef0123")
+
+        // Exact `swarms.kill` group match: independent worker `foo` and independent `foo-1` (group: None) — killing `foo` must NOT kill `foo-1`!
+        let _ = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "foo", brief: .Some("solo foo"), strict_names: false },
+            40_300,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let _ = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "foo-1", brief: .Some("unrelated foo-1"), strict_names: false },
+            40_310,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let kill_foo = domain_swarms_dispatch(db, mut rt, "swarms", "kill", "{\"swarmId\":${std.json.encode<str>(sw_id)},\"name\":\"foo\"}", owner, 40_320)
+        let .Some(.Ok { result_json: kf_json, .. }) = kill_foo else {
+            fail ServerError.Assertion { detail: "kill foo failed" }
+        }
+        assert w3b9_contains(kf_json, "\"foo\"")
+        assert !w3b9_contains(kf_json, "\"foo-1\"")
+
+        // Multi-channel `@#backend` mention routing: create `#backend` with `foo-1`, verify `@#backend` targets `foo-1` (not unrelated `beta`).
+        let _ = match domain_swarms_channel_op_by_conv(db, mut rt, coord_conv, "create", .Some("backend"), ["foo-1"], .None, 40_330) {
+            .Ok(s) => s,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let _ = match domain_swarms_spawn_worker(
+            db, mut rt,
+            SwarmSpawnWorkerReq { swarm_id: sw_id.clone(), name: "beta", brief: .Some("frontend"), channels: ["main"], strict_names: true },
+            40_340,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        let ch_post = match domain_swarms_member_post(
+            db, mut rt,
+            SwarmMemberPostReq { swarm_id: sw_id.clone(), sender_conv_id: coord_conv.clone(), text: "@#backend deploy api" },
+            40_350,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert host_vec_contains_str(ch_post.to, "foo-1")
+        assert !host_vec_contains_str(ch_post.to, "beta")
+
+        // Coordinator `[done]` mentioning `@foo-1` in body MUST still mark swarm done & move task to `in_review`!
+        let done_post = match domain_swarms_member_post(
+            db, mut rt,
+            SwarmMemberPostReq { swarm_id: sw_id.clone(), sender_conv_id: coord_conv.clone(), text: "[done] Merged changes from @foo-1" },
+            40_400,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert done_post.coordinator_completed_task
+        assert host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", "task-m080")? == .Some("in_review")
+
+        // Directed human post after `done_seq` reopens swarm AND reverts task `in_review` -> `in_progress`!
+        let reopen_res = domain_swarms_dispatch(
+            db, mut rt, "swarms", "post",
+            "{\"swarmId\":${std.json.encode<str>(sw_id)},\"text\":\"@coordinator please fix one more edge case\"}",
+            owner, 40_450,
+        )
+        assert reopen_res is .Some(.Ok { .. })
+        assert host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", "task-m080")? == .Some("in_progress")
+
+        // Bug Review completion routing: attach an idle `task_bug_review` row -> coordinator `[done]` routes to `reviewing` instead of `in_review`!
+        db.exec(
+            "INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, phase, round, max_rounds, updated_at)
+             VALUES ('task-m080', '{}', 'agent-w3b9', 'idle', 0, 2, 40460);",
+        )?
+        let br_done = match domain_swarms_member_post(
+            db, mut rt,
+            SwarmMemberPostReq { swarm_id: sw_id.clone(), sender_conv_id: coord_conv.clone(), text: "[done] Ready for bug review" },
+            40_500,
+        ) {
+            .Ok(r) => r,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert br_done.coordinator_completed_task
+        assert host_sql_query_opt_text_1(db, "SELECT phase FROM task_bug_review WHERE task_id = ?1;", "task-m080")? == .Some("reviewing")
+        assert host_sql_query_opt_text_1(db, "SELECT status FROM task WHERE id = ?1;", "task-m080")? == .Some("in_progress")
+
+        // `domain_swarms_on_task_rerun` reopens swarm and resets `coordinator_skill_injected = false`.
+        assert domain_swarms_mark_coordinator_skill_injected(db, mut rt, "task-m080", true, 40_510)
+        assert !domain_swarms_needs_coordinator_skill(db, mut rt, "task-m080")
+        assert domain_swarms_on_task_rerun(db, mut rt, "task-m080", 40_520)
+        assert domain_swarms_needs_coordinator_skill(db, mut rt, "task-m080")
+
+        // `domain_swarms_retire_by_task` kills/archives worker chats; `swarms.get` STILL serves retired swarm while `swarms.list` omits it!
+        let archived_chats = match domain_swarms_retire_by_task(db, mut rt, "task-m080", "Task archived", 40_600) {
+            .Ok(v) => v,
+            .Err((_, m)) => fail ServerError.Assertion { detail: m },
+        }
+        assert archived_chats.len() >= 2u64
+        let get_ret = domain_swarms_dispatch(db, mut rt, "swarms", "get", "{\"swarmId\":${std.json.encode<str>(sw_id)}}", owner, 40_610)
+        let .Some(.Ok { result_json: ret_snap, .. }) = get_ret else {
+            fail ServerError.Assertion { detail: "swarms.get on retired swarm should succeed" }
+        }
+        assert w3b9_contains(ret_snap, sw_id)
+        let list_after_ret = domain_swarms_dispatch(db, mut rt, "swarms", "list", "{}", owner, 40_620)
+        let .Some(.Ok { result_json: list_ret_json, .. }) = list_after_ret else {
+            fail ServerError.Assertion { detail: "swarms.list failed" }
+        }
+        assert !w3b9_contains(list_ret_json, sw_id)
+    }
+}
