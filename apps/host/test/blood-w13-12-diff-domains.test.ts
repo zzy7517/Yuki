@@ -8,7 +8,7 @@
  *     `GET /attachments/<id>` security headers: `nosniff`, SVG sandbox/attachment disposition, 404)
  *   - `channels`, `collaboration`, `memory`, `swarms`, `relay`, `upgrade`, `workspaces`, `subscription`
  *   - Static client guard: asserts ALL 20 legacy ops have 0 live production callers in
- *     `apps/client/src`, and all 13 optional helper ops remain `host.can(...)` capability-gated.
+ *     `apps/client/src`, and checks the 13 unavailable helpers against the standalone Host greeting.
  *
  * Zero `~/.yuki` access; temp dirs and loopback TCP only.
  */
@@ -188,14 +188,6 @@ describe("W13-12 Day-1 Catalog & Client Caller Audit Guard", () => {
       }
     }
     expect(legacyHits).toEqual([]);
-
-    // Verify every optional helper family is capability-gated via `host.can(...)` in apps/client/src.
-    const allClientSrc = clientFiles
-      .map((f) => readFileSync(f, "utf8"))
-      .join("\n");
-    expect(allClientSrc).toContain('host.can("layerfs.status")');
-    expect(allClientSrc).toContain('host.can("rustAcceleration.status")');
-    expect(allClientSrc).toContain('host.can("workspaces.unmountFinished")');
   });
 });
 
@@ -1215,6 +1207,12 @@ describe.skipIf(!hasBloodBin)(
     it("swarms, relay, upgrade, workspaces, subscription: snapshots, ops, refusals, and restart", async () => {
       const harness = await DifferentialHarness.create();
       activeHarnesses.push(harness);
+
+      // A client must see the absence of every unsupported helper in the real handshake.
+      for (const [target, action] of OPTIONAL_HELPER_OPS) {
+        const op = `${target}.${action}`;
+        expect(harness.bloodWire?.wire.can(op), op).toBe(false);
+      }
 
       // --- Swarms ---
       await waitForSection(harness, "swarms", "list");
