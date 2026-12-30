@@ -2014,7 +2014,11 @@ priv fn host_db_commit_live_turn_tx(
     // the turn id, so a retry cannot append a second pair or finish a newer reply.
     if c.conversation_id is .Some(cid) && !has_a {
         let status = if c.status == "aborted" { "stopped" } else if c.status == "failed" { "failed" } else { "done" }
-        host_db_finish_reply(db, c.turn_id, status, c.assistant_text, c.at)?
+        if status == "failed" && c.assistant_text.is_empty() {
+            host_db_finish_reply(db, c.turn_id, status, acp_reply_failure_text(c.error), c.at)?
+        } else {
+            host_db_finish_reply(db, c.turn_id, status, c.assistant_text, c.at)?
+        }
         let upd = db.prepare(
             "UPDATE participant SET last_seq = (SELECT seq FROM message WHERE id=?1)
              WHERE conversation_id=?2 AND session_id=?3;",

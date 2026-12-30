@@ -15,6 +15,15 @@ pub const ACP_MAX_COMMANDS: u64 = 512
 /// Default ACP protocol version advertised by Yuki's native client.
 pub const ACP_CLIENT_PROTOCOL_VERSION: u64 = 1
 
+// Only host-authored diagnostics may be displayed. ACP error strings can contain credentials.
+priv fn acp_reply_failure_text(error: Option<str>) -> str {
+    match error {
+        .Some(reason) if reason == CODEX_CONNECTION_FAILED || reason == CODEX_AUTH_FAILED || reason == CODEX_TURN_FAILED => reason.clone(),
+        .Some("agent exited before turn completed") => "The agent exited before completing the reply.",
+        _ => "",
+    }
+}
+
 // ============================================================================
 // Typed JSON cursor helpers (explicit `std.json.Bad` handling, zero silent `_`)
 // ============================================================================

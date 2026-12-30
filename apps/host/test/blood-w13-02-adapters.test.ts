@@ -113,6 +113,13 @@ rl.on("line", (line) => {
     });
   } else if (msg.method === "turn/start") {
     send({ id: msg.id, result: { turn: { id: "lt-1", status: "inProgress" } } });
+    const input = msg.params.input[0].text;
+    if (input.includes("simulate-exit")) process.exit(1);
+    const error = { message: "private failure text", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } };
+    const params = { threadId: "leader-thread-1", turnId: "lt-1", error, willRetry: false };
+    send({ method: "error", params: { ...params, turnId: "stale" } });
+    send({ method: "error", params: { ...params, willRetry: true } });
+    if (input.includes("simulate-disconnect")) return send({ method: "error", params });
     send({ method: "item/agentMessage/delta", params: { threadId: "leader-thread-1", turnId: "lt-1", delta: "leader-codex-ok" } });
     send({ method: "turn/completed", params: { threadId: "leader-thread-1", turn: { id: "lt-1", status: "completed" } } });
   }
@@ -901,6 +908,31 @@ done
         expect(state).not.toContain("missing yuki-server binary");
         return state.includes("leader-codex-ok");
       }, "restricted Leader reply");
+
+      for (const [text, reason] of [
+        ["simulate-disconnect", "Codex could not connect"],
+        ["simulate-exit", "The agent exited"],
+      ] as const) {
+        await client.wire.call("conversations", "send", {
+          conversationId,
+          text,
+        });
+        await waitUntil(() => {
+          const timeline = client.state().targets[target]?.sections.timeline;
+          if (!isRecord(timeline) || !Array.isArray(timeline.messages)) {
+            return false;
+          }
+          const reply: unknown = timeline.messages.at(-1);
+          return (
+            isRecord(reply) &&
+            reply.status === "failed" &&
+            String(reply.text).includes(reason)
+          );
+        }, reason);
+        expect(JSON.stringify(client.state().targets[target])).not.toContain(
+          "private failure text",
+        );
+      }
     }, 15_000);
 
     it("preserves PM 196 restricted Leader permission checks for Codex and Claude via yuki-server leader-acp (isolated PATH, no YUKI_ACP_COMMAND)", async () => {
