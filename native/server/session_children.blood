@@ -550,6 +550,10 @@ pub fn session_redact_secret_text(raw: str) -> str {
     redact_kv_secrets(s)
 }
 
+pub fn session_is_secret_key_name(key: str) -> bool {
+    is_secret_key_name_lower(to_lower_str(key))
+}
+
 priv fn clip_utf8_bytes(s: str, max_bytes: u64) -> (str, bool) {
     if s.len() <= max_bytes {
         return (s.clone(), false)
@@ -1563,5 +1567,120 @@ pub fn SessionChildren.snapshot_detail(
         seq: entry.seq,
         live,
         steps: move steps,
+    })
+}
+
+/// Public snapshot of one child entry for SQLite persistence (`session_children_store.blood`).
+pub struct SessionNativeChildPersistRow {
+    pub child_key: str
+    pub parent_key: Option<str>
+    pub depth: u32
+    pub name: str
+    pub status: str
+    pub background: bool
+    pub model: Option<str>
+    pub runtime: str
+    pub capability: str
+    pub no_terminal_event: bool
+    pub summary: Option<str>
+    pub output: Option<str>
+    pub rounds: u32
+    pub step_count: u64
+    pub seq: u64
+    pub source_seq: i64
+    pub truncated: bool
+    pub truncation_reasons_json: str
+    pub steps_json: str
+    pub started_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+/// Exports all tracked native children as structured rows ready for SQLite UPSERT.
+pub fn SessionChildren.export_persist_rows(c: SessionChildren) -> Vec<SessionNativeChildPersistRow> {
+    let out: Vec<SessionNativeChildPersistRow> = []
+    for key in c.order {
+        if c.entries.get_view(key) is .Some(e) {
+            let rw = std.json.Writer.with_capacity(64)
+            rw.begin_array()
+            for r in e.truncation_reasons { rw.str(child_trunc_reason_str(r)) }
+            rw.end_array()
+            let sw = std.json.Writer.with_capacity(512)
+            sw.begin_array()
+            for s in e.steps { write_child_step_json(mut sw, s) }
+            sw.end_array()
+            out.push(SessionNativeChildPersistRow {
+                child_key: e.child_key.clone(),
+                parent_key: e.parent_key.clone(),
+                depth: e.depth,
+                name: e.name.clone(),
+                status: child_status_str(e.status),
+                background: e.background,
+                model: e.model.clone(),
+                runtime: e.runtime.clone(),
+                capability: child_cap_str(e.capability),
+                no_terminal_event: e.no_terminal_event,
+                summary: e.summary.clone(),
+                output: e.output.clone(),
+                rounds: e.rounds,
+                step_count: e.steps.len(),
+                seq: e.seq,
+                source_seq: e.source_seq,
+                truncated: !e.truncation_reasons.is_empty(),
+                truncation_reasons_json: rw.finish(),
+                steps_json: sw.finish(),
+                started_at_ms: e.started_at_ms,
+                updated_at_ms: e.updated_at_ms,
+            })
+        }
+    }
+    out
+}
+
+/// Hydrates one persisted `session_native_child` row into `SessionChildren` (on reopen/reattach).
+pub fn SessionChildren.hydrate_row(
+    mut c: SessionChildren,
+    row: SessionNativeChildPersistRow,
+    move steps: Vec<SessionChildStep>,
+    move reasons: Vec<SessionChildTruncationReason>,
+) {
+    let status: SessionChildStatus = if row.status == "completed" {
+        .Completed
+    } else if row.status == "failed" {
+        .Failed
+    } else if row.status == "stopped" {
+        .Stopped
+    } else {
+        .Running
+    }
+    let cap: SessionChildCapability = if row.capability == "summary_only" { .SummaryOnly } else { .LiveStream }
+    let approx: u64 = 0u64
+    for s in steps { approx += approx_step_bytes(s) }
+    if !c.entries.contains(row.child_key) {
+        c.order.push(row.child_key.clone())
+    }
+    c.entries.insert(row.child_key.clone(), NativeChildEntry {
+        child_key: row.child_key.clone(),
+        parent_key: row.parent_key.clone(),
+        child_session_id: .None,
+        owner_session_id: "",
+        depth: row.depth,
+        name: row.name.clone(),
+        explicit_name: !row.name.is_empty(),
+        status,
+        background: row.background,
+        model: row.model.clone(),
+        runtime: row.runtime.clone(),
+        capability: cap,
+        no_terminal_event: row.no_terminal_event,
+        summary: row.summary.clone(),
+        output: row.output.clone(),
+        rounds: if row.rounds == 0u32 { 1u32 } else { row.rounds },
+        seq: row.seq,
+        source_seq: row.source_seq,
+        steps,
+        approx_bytes: approx,
+        truncation_reasons: reasons,
+        started_at_ms: row.started_at_ms,
+        updated_at_ms: row.updated_at_ms,
     })
 }

@@ -40,6 +40,9 @@ priv fn api_flush_commit(
     let commit_err_opt: Option<str> = .None
     match outcome {
         .Ok(.StaleFence { .. }) => {
+            if sess.conversation_id is .Some(scid) && entry_seq > 0 {
+                if (try host_db_session_mark_told(db, sess.session_id, scid, entry_seq)) is .Err(_) { () }
+            }
             sess.pending_commit = .None
             sess.pending_dispatch_key = .None
             sess.pending_fence = .None
@@ -49,6 +52,13 @@ priv fn api_flush_commit(
             sess.remote_seq = cr.remote_seq
             sess.usage_seq = cr.usage_seq
             sess.engine.cursors.committed_seq = .Some(cr.remote_seq)
+            if c.batch is .Some(b) {
+                let _ = sess.engine.apply_commit_ack(SessionCommitAck {
+                    conn_gen: b.conn_gen, session_id: b.session_id.clone(), native_id: b.native_id.clone(),
+                    turn_id: b.turn_id.clone(), batch_seq: b.batch_seq, ok: true,
+                    committed_remote_seq: .Some(cr.remote_seq), committed_entry_seq: cr.entry_seq, error: .None,
+                })
+            }
             sess.cumulative_input_tokens = c.charged_input
             sess.cumulative_output_tokens = c.charged_output
             sess.last_commit_ack_json = .Some(ack_json.clone())
@@ -58,6 +68,16 @@ priv fn api_flush_commit(
             usage_seq = cr.usage_seq
             let b_ack = std.mem.replace(mut sess.backend, .Closed)
             match move b_ack {
+                .Broker { conn, gen_fp, native_id, capabilities } => {
+                    if conn.pending_final_batch_seq is .Some(bseq) {
+                        let ack_tid = conn.pending_final_turn_id ?? c.turn_id.clone()
+                        let ack_rseq = if conn.pending_final_to_seq >= 0i64 { conn.pending_final_to_seq } else { cr.remote_seq }
+                        host_broker_send_commit_ack(mut conn, sess.session_id, native_id, ack_tid, bseq, ack_rseq, cr.entry_seq)
+                        conn.pending_final_batch_seq = .None
+                        conn.pending_final_turn_id = .None
+                    }
+                    api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
+                },
                 .Remote { bridge } => {
                     if bridge.pending_final_batch_seq is .Some(bseq) {
                         let ack_tid = bridge.pending_final_turn_id ?? c.turn_id.clone()
@@ -83,6 +103,16 @@ priv fn api_flush_commit(
             usage_seq = cr.usage_seq
             let b_ack2 = std.mem.replace(mut sess.backend, .Closed)
             match move b_ack2 {
+                .Broker { conn, gen_fp, native_id, capabilities } => {
+                    if conn.pending_final_batch_seq is .Some(bseq) {
+                        let ack_tid = conn.pending_final_turn_id ?? c.turn_id.clone()
+                        let ack_rseq = if conn.pending_final_to_seq >= 0i64 { conn.pending_final_to_seq } else { cr.remote_seq }
+                        host_broker_send_commit_ack(mut conn, sess.session_id, native_id, ack_tid, bseq, ack_rseq, cr.entry_seq)
+                        conn.pending_final_batch_seq = .None
+                        conn.pending_final_turn_id = .None
+                    }
+                    api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
+                },
                 .Remote { bridge } => {
                     if bridge.pending_final_batch_seq is .Some(bseq) {
                         let ack_tid = bridge.pending_final_turn_id ?? c.turn_id.clone()
@@ -168,6 +198,8 @@ priv fn api_process_driver_events(
     now_ms: i64,
     mut out: Vec<HostWireOutboundEvent>,
     mut pending: Vec<str>,
+    mut observed_commands: SessionCommandCache,
+    mut child_flusher: NativeChildFlushTracker,
 ) needs { SqliteFfi, std.sys.Process } {
     let turn_fence_ok = match incoming_fence {
         .Some(inc) => host_api_accept_turn_callback(sess.active_fence, sess.conn_gen, inc, current_host_epoch),
@@ -176,11 +208,29 @@ priv fn api_process_driver_events(
     for ev in move events {
         let at = if ev.received_at_ms > 0 { ev.received_at_ms.to_i64() } else { now_ms }
         let is_session_level = match ev.payload {
-            .Exited { .. } | .ProtocolError { .. } => true,
+            .Exited { .. } | .ProtocolError { .. } | .CommandsUpdated { .. } | .TitleUpdated { .. } => true,
             _ => false,
         }
         if !is_session_level && !turn_fence_ok {
             continue
+        }
+        // Two-world bridge (`M-009`): feed EVERY DriverEvent through `SessionEngine` (`Fold`,
+        // `SessionPromptFilter`, `SessionChildren`, `SessionContextState`, `session_extract_title`).
+        let (_, ch_dirty, ext_title, upd_cmds) = sess.engine.on_driver_event(ev.clone(), at)
+        if ch_dirty {
+            child_flusher.mark_dirty(sess.session_id, at)
+        }
+        if ext_title is .Some(t) {
+            if (try host_db_set_session_title(db, sess.session_id, t, true)) is .Err(_) { () }
+        }
+        if upd_cmds is .Some(cmds) {
+            let entries: Vec<SessionCommandEntry> = []
+            for cn in cmds {
+                if session_clean_command_name(cn) is .Some(clean) {
+                    entries.push(SessionCommandEntry { name: clean, description: .None, argument_hint: .None, source: .Some("command") })
+                }
+            }
+            observed_commands.put("primary", sess.provider, "", SessionCommands { entries, observed_at_ms: at })
         }
         match ev.payload {
             .TurnStarted { turn_id } => {
@@ -264,7 +314,7 @@ priv fn api_process_driver_events(
                             error: .Some("scheduled run requires interaction"),
                         },
                     }
-                    api_process_driver_events(db, mut sess, incoming_fence, current_host_epoch, [move failed], at, mut out, mut pending)
+                    api_process_driver_events(db, mut sess, incoming_fence, current_host_epoch, [move failed], at, mut out, mut pending, mut observed_commands, mut child_flusher)
                     return
                 }
                 let _ = sess.engine.register_approval(request_id, kind, title, at)
@@ -378,13 +428,29 @@ priv fn api_process_driver_events(
                 if !(sess.active_turn_id is .Some(active) && active == turn_id) { continue }
                 let assistant_text = sess.active_assistant_text.into_str_lossy()
                 sess.active_assistant_text = std.bytes.Bytes.new()
+                let run_end: SessionRunEnd = if status == "aborted" {
+                    SessionRunEnd.aborted()
+                } else if status == "failed" {
+                    let raw_err = error.clone() ?? "turn failed"
+                    let (fcls, cred) = session_classify_error_text(raw_err)
+                    let friendly = session_explain_failure(fcls, cred, sess.provider, .None)
+                    SessionRunEnd.failed(friendly, .Some("failed"), .None)
+                } else {
+                    SessionRunEnd.completed()
+                }
+                let final_batch = sess.engine.finish_turn(run_end.clone(), at)
+                let ctx_saved: Option<SessionContextSaved> = .Some(sess.engine.context.reading.clone())
+                child_flusher.clear(sess.session_id)
+                if (try session_native_child_save_all(db, sess.session_id, sess.engine.children, SESSION_MAX_NATIVE_CHILDREN)) is .Err(_) { () }
                 let remote_ring_seq = match sess.backend {
                     .Remote { bridge } => bridge.last_remote_seq,
+                    .Broker { conn, .. } => conn.last_remote_seq,
                     _ => -1i64,
                 }
                 let next_seq = if remote_ring_seq > sess.remote_seq { remote_ring_seq } else { sess.remote_seq + 1 }
                 let turn_in = sess.turn_input_tokens
                 let turn_out = sess.turn_output_tokens
+                let display_error = if status == "failed" { run_end.error.clone() } else { error.clone() }
                 let commit = HostLiveTurnCommit {
                     session_id: sess.session_id.clone(),
                     conversation_id: match sess.conversation_id { .Some(c) => .Some(c.clone()), .None => .None },
@@ -398,7 +464,7 @@ priv fn api_process_driver_events(
                     assistant_entry_id: "a-$turn_id",
                     assistant_text: assistant_text.clone(),
                     status: status.clone(),
-                    error: match error { .Some(e) => .Some(e.clone()), .None => .None },
+                    error: display_error,
                     request_key: "$turn_id:$next_seq:0",
                     provider: sess.provider.clone(),
                     model: sess.model.clone(),
@@ -409,14 +475,12 @@ priv fn api_process_driver_events(
                     charged_input: sess.cumulative_input_tokens + turn_in,
                     charged_output: sess.cumulative_output_tokens + turn_out,
                     at: now_ms,
+                    batch: move final_batch,
+                    context_saved: ctx_saved,
                 }
                 sess.pending_commit = .Some(move commit)
                 sess.pending_dispatch_key = std.mem.replace(mut sess.active_dispatch_key, .None)
                 sess.pending_fence = std.mem.replace(mut sess.active_fence, .None)
-                sess.engine.phase = .Idle
-                sess.engine.active_turn_id = .None
-                sess.engine.stopping_turn_id = .None
-                sess.engine.pending_approvals.clear()
                 sess.active_turn_id = .None
                 sess.task_run_id = .None
                 let _ = api_flush_commit(db, mut sess, current_host_epoch, at, false, mut out)
@@ -458,8 +522,9 @@ pub fn host_api_poll_live_sessions(
     mut rt: HostRuntimeState,
 ) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let out = std.mem.replace(mut rt.recovered_events, [])
+    let now_ms = host_now_ms()
+    let _ = host_broker_drain_tick(mut rt.local_broker, now_ms)
     if !rt.sessions.is_empty() {
-        let now_ms = host_now_ms()
         let active = std.mem.replace(mut rt.sessions, [])
         for sess in move active {
             let b_poll = std.mem.replace(mut sess.backend, .Closed)
@@ -470,6 +535,11 @@ pub fn host_api_poll_live_sessions(
                     api_restore_backend(mut sess, .Local { client: move client })
                     move got
                 },
+                .Broker { conn, gen_fp, native_id, capabilities } => {
+                    let got = host_broker_poll_events(mut conn, sess.session_id)
+                    api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
+                    move got
+                },
                 .Remote { bridge } => {
                     let got = api_remote_poll_events(mut bridge, sess.session_id, 1u64)
                     api_restore_backend(mut sess, .Remote { bridge: move bridge })
@@ -477,17 +547,35 @@ pub fn host_api_poll_live_sessions(
                 },
             }
             if evs.len() > 0 {
+                let was_active = sess.active_turn_id.is_some()
                 let inc_fence: Option<ExecutionFence> = match sess.driver_turn_fence {
                     .Some(f) => .Some(f.clone_fence()),
                     .None => .None,
                 }
-                api_process_driver_events(db, mut sess, inc_fence, rt.writer_epoch, move evs, now_ms, mut out, mut rt.pending_replies)
+                api_process_driver_events(
+                    db, mut sess, inc_fence, rt.writer_epoch, move evs, now_ms,
+                    mut out, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+                )
+                if was_active && sess.active_turn_id.is_none() {
+                    if sess.conversation_id is .Some(scid) { let _ = rt.retirement.end_run(scid) }
+                }
             }
-            // If `session.commitBatch(final: true)` arrived after local SQLite already committed
-            // `TurnEnded`, emit `session.commitAck` now so the remote daemon clears `pending_final_end`.
             if sess.pending_commit.is_none() && sess.active_turn_id.is_none() {
                 let b_post = std.mem.replace(mut sess.backend, .Closed)
                 match move b_post {
+                    .Broker { conn, gen_fp, native_id, capabilities } => {
+                        if conn.pending_final_batch_seq is .Some(bseq) {
+                            let ack_tid = conn.pending_final_turn_id ?? ""
+                            let ack_rseq = if conn.pending_final_to_seq >= 0i64 { conn.pending_final_to_seq } else { sess.remote_seq }
+                            host_broker_send_commit_ack(mut conn, sess.session_id, native_id, ack_tid, bseq, ack_rseq, sess.remote_seq)
+                            conn.pending_final_batch_seq = .None
+                            conn.pending_final_turn_id = .None
+                            if sess.provider == "codex" {
+                                host_session_reconcile_codex_broker(db, mut conn, sess.session_id, native_id, now_ms)
+                            }
+                        }
+                        api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
+                    },
                     .Remote { bridge } => {
                         if bridge.pending_final_batch_seq is .Some(bseq) {
                             let ack_tid = bridge.pending_final_turn_id ?? ""
@@ -501,10 +589,44 @@ pub fn host_api_poll_live_sessions(
                     other => { api_restore_backend(mut sess, move other) },
                 }
             }
-            if (api_backend_is_exited(sess.backend) || ((sess.schedule_id.is_some() || sess.task_id.is_some()) && sess.active_turn_id.is_none())) && sess.pending_commit.is_none() {
-                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "exited", 10u64)
+            // Drain deferred `#owed` retirements & idle timeout retirement once turn settles.
+            let should_retire = false
+            if sess.active_turn_id.is_none() && sess.pending_commit.is_none() {
+                if rt.retirement.take_owed(sess.session_id) is .Some(owed) {
+                    match owed {
+                        .Remodel { model } => {
+                            if (try host_db_save_session_model(db, sess.session_id, model)) is .Err(_) { () }
+                            should_retire = true
+                        },
+                        .RetireAgent => {
+                            if (try host_db_retire_session(db, sess.session_id, now_ms)) is .Err(_) { () }
+                            should_retire = true
+                        },
+                        .ReleaseProfile | .ReleaseConversation => { should_retire = true },
+                    }
+                } else if sess.conversation_id is .Some(scid) && rt.retirement.consume_deferred_conversation(scid) {
+                    should_retire = true
+                } else if sess.engine.can_retire_idle(now_ms) {
+                    should_retire = true
+                }
+            }
+            let done_bg = api_backend_is_exited(sess.backend)
+                || ((sess.schedule_id.is_some() || sess.task_id.is_some()) && sess.active_turn_id.is_none())
+            if (done_bg || should_retire) && sess.pending_commit.is_none() {
+                if (try session_native_child_save_all(db, sess.session_id, sess.engine.children, SESSION_MAX_NATIVE_CHILDREN)) is .Err(_) { () }
+                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, if should_retire { "idle_retired" } else { "exited" }, 10u64)
             } else {
                 rt.sessions.push(move sess)
+            }
+        }
+        // Flush due 250ms coalesced `session_native_child` updates.
+        let due_sids = rt.child_flusher.take_due(now_ms)
+        for dsid in due_sids {
+            for j in 0..rt.sessions.len() {
+                if rt.sessions[j].session_id == dsid {
+                    if (try session_native_child_save_all(db, dsid, rt.sessions[j].engine.children, SESSION_MAX_NATIVE_CHILDREN)) is .Err(_) { () }
+                    break
+                }
             }
         }
     }
@@ -559,14 +681,35 @@ priv fn api_start_acp_turn(
     now_ms: i64,
 ) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } {
     let sid = session_row.id.clone()
+    let asked_leader = if session_row.conversation_id is .Some(cid) {
+        match try domain_conv_get_global_leader(db) { .Ok(.Some((gid, _))) => cid == gid, _ => false }
+    } else { false }
+    let asked_profile: Option<str> = match try host_db_get_agent(db, session_row.agent_id) {
+        .Ok(.Some(ag)) => ag.profile_id,
+        _ => .None,
+    }
     let live_opt: Option<HostLiveSession> = match move rt_take_session(mut rt, sid) {
         .Some(existing) => {
             let backend_matches = match (existing.backend, remote_target) {
-                (.Local { .. }, .None) => true,
+                (.Local { .. }, .None) | (.Broker { .. }, .None) => true,
                 (.Remote { bridge }, .Some(rtgt)) => bridge.machine_id == rtgt.machine_id && bridge.ssh_conn_gen == rtgt.ssh_conn_gen,
                 _ => false,
             }
-            if api_backend_is_exited(existing.backend) || !backend_matches {
+            let needs_reopen = session_context_needs_reopen(SessionReopenCheck {
+                open_model_override: existing.open_model_override.clone(),
+                asked_model_override: session_row.model.clone(),
+                open_leader: existing.open_leader,
+                asked_leader,
+                open_profile_id: existing.open_profile_id.clone(),
+                asked_profile_id: asked_profile.clone(),
+                open_dirs: existing.open_dirs.clone(),
+                asked_dirs: existing.open_dirs.clone(),
+                open_rust_sig: existing.open_rust_sig.clone(),
+                asked_rust_sig: "off",
+                open_draining: existing.is_draining_gen,
+                is_idle: existing.active_turn_id.is_none(),
+            })
+            if api_backend_is_exited(existing.backend) || !backend_matches || needs_reopen {
                 let _ = api_reap_session(move existing, mut rt.driver_registry, rt.subs.data_dir, "reopen", 10u64)
                 .None
             } else {
@@ -575,6 +718,7 @@ priv fn api_start_acp_turn(
         },
         .None => .None,
     }
+    let reused_existing = live_opt.is_some()
     let open_side_evs: Vec<DriverEvent> = []
     let sess = match move live_opt {
         .Some(existing) => {
@@ -659,7 +803,54 @@ priv fn api_start_acp_turn(
         }
     }
 
-    let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(prompt_text.clone()), now_ms)
+    // `/goal` slash command interception (`commands.ts` `executeGoalCommand`).
+    let effective_prompt = session_with_instructions_inline(sess.inline_instructions.clone(), prompt_text)
+    if session_parse_goal_command(prompt_text) is .Some(gact) {
+        match gact {
+            .Invalid { message } => {
+                rt_put_session(mut rt, move sess)
+                return .Err { message: message.clone(), problem_code: .Some("invalid_goal") }
+            },
+            .Clear => {
+                sess.engine.goal = .None
+                sess.engine.goal_status = .None
+                sess.engine.goal_token_budget = .None
+                if sess.conversation_id is .Some(_) {
+                    if (try host_db_finish_reply(db, turn_id, "done", "Goal cleared", now_ms)) is .Err(_) { () }
+                }
+                if (try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms)) is .Err(_) { () }
+                rt_put_session(mut rt, move sess)
+                return .Ok { result_json: "{\"controlText\":\"Goal cleared\"}", events: [] }
+            },
+            .Show | .SetStatus { .. } => {
+                if gact is .SetStatus { status: gst } && sess.engine.goal.is_some() {
+                    sess.engine.goal_status = .Some(gst.clone())
+                }
+                let txt = match sess.engine.goal {
+                    .Some(obj) => "$obj",
+                    .None => "No goal set",
+                }
+                if sess.conversation_id is .Some(_) {
+                    if (try host_db_finish_reply(db, turn_id, "done", txt, now_ms)) is .Err(_) { () }
+                }
+                if (try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms)) is .Err(_) { () }
+                rt_put_session(mut rt, move sess)
+                return .Ok { result_json: "{\"controlText\":${std.json.encode<str>(txt)}}", events: [] }
+            },
+            .SetObjective { objective, token_budget } => {
+                sess.engine.goal = .Some(objective.clone())
+                sess.engine.goal_status = .Some("active")
+                sess.engine.goal_token_budget = token_budget
+                effective_prompt = objective.clone()
+            },
+        }
+    }
+
+    if sess.conversation_id is .Some(scid) {
+        rt.retirement.set_spoke_in(sess.session_id, scid)
+        rt.retirement.begin_run(scid)
+    }
+    let _ = sess.engine.begin_turn(.Some(turn_id.clone()), .Some(effective_prompt.clone()), now_ms)
     sess.conn_gen = fence.conn_gen
     sess.engine.identity.conn_gen = fence.conn_gen
     api_backend_set_conn_gen(mut sess, fence.conn_gen)
@@ -667,7 +858,7 @@ priv fn api_start_acp_turn(
     sess.active_fence = .Some(fence.clone_fence())
     sess.driver_turn_fence = .Some(fence.clone_fence())
     sess.active_turn_id = .Some(turn_id.clone())
-    sess.active_user_text = prompt_text.clone()
+    sess.active_user_text = effective_prompt.clone()
     sess.active_assistant_text = std.bytes.Bytes.new()
     sess.turn_input_tokens = 0
     sess.turn_output_tokens = 0
@@ -677,11 +868,29 @@ priv fn api_start_acp_turn(
         .Closed => .Err(ServerError.Process { detail: "session backend closed" }),
         .Local { client } => {
             let r: Result<Vec<DriverEvent>, ServerError> = try {
-                .Ok(client.start_prompt_with_images(turn_id, prompt_text, images, std.json.Cursor.new("{}"))?)
+                .Ok(client.start_prompt_with_images(turn_id, effective_prompt, images, std.json.Cursor.new("{}"))?)
             } catch {
                 err => .Err(err),
             }
             api_restore_backend(mut sess, .Local { client: move client })
+            move r
+        },
+        .Broker { conn, gen_fp, native_id, capabilities } => {
+            let pw = std.json.Writer.with_capacity(192 + effective_prompt.len())
+            pw.begin_object()
+            pw.field_str("turnId", turn_id)
+            pw.field_str("input", effective_prompt)
+            pw.field_str("dispatchKey", dispatch_key)
+            pw.field_str("runToken", fence.turn.run_token)
+            pw.end_object()
+            let side: Vec<DriverEvent> = []
+            let r: Result<Vec<DriverEvent>, ServerError> = match host_broker_session_control(mut conn, HostBrokerControlReq {
+                native_id: native_id.clone(), host_id: sess.session_id.clone(), op: "prompt", args_json: pw.finish(),
+            }, 15_000u64, mut side) {
+                .Ok(_) => .Ok(move side),
+                .Err(msg) => .Err(ServerError.Process { detail: msg }),
+            }
+            api_restore_backend(mut sess, .Broker { conn: move conn, gen_fp, native_id, capabilities })
             move r
         },
         .Remote { bridge } => {
@@ -727,9 +936,19 @@ priv fn api_start_acp_turn(
             move r
         },
     }
+    // Single `Gone` auto-retry (`turns.ts`): if a reused live session died right before prompt send,
+    // reap it and retry once with a freshly opened local session.
+    if start_res is .Err(ref_err) && reused_existing && remote_target.is_none() && session_is_gone_error(ref_err.format()) {
+        let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "gone_retry", 50u64)
+        return api_start_acp_turn(
+            db, mut rt, session_row, .None, dispatch_key, fence, turn_id, prompt_text, images,
+            purpose, task_run_id, schedule_id, schedule_run_id, now_ms,
+        )
+    }
     let start_evs = match move start_res {
         .Ok(evs) => move evs,
         .Err(err) => {
+            if sess.conversation_id is .Some(scid) { let _ = rt.retirement.end_run(scid) }
             sess.active_turn_id = .None
             sess.active_dispatch_key = .None
             sess.active_fence = .None
@@ -775,7 +994,10 @@ priv fn api_start_acp_turn(
             }
         }
     }
-    api_process_driver_events(db, mut sess, .Some(fence.clone_fence()), rt.writer_epoch, move start_evs, now_ms, mut rt.recovered_events, mut rt.pending_replies)
+    api_process_driver_events(
+        db, mut sess, .Some(fence.clone_fence()), rt.writer_epoch, move start_evs, now_ms,
+        mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+    )
     rt_put_session(mut rt, move sess)
     .Ok { result_json: "{}", events: [] }
 }
@@ -1249,7 +1471,8 @@ priv fn api_run_reply(
     }
     let cid = q.column_text(0)?
     let aid = q.column_text(1)?
-    let sid = q.column_text_opt(3)? ?? api_next_id(mut rt, "sess-chat", at)
+    let part_sid = q.column_text_opt(3)?
+    let sid = part_sid.clone() ?? api_next_id(mut rt, "sess-chat", at)
     if rt_session_is_busy(rt, sid) || q.column_bool(13) {
         rt.pending_replies.push(id.clone())
         return .Ok { result_json: "{}", events: [] }
@@ -1303,6 +1526,13 @@ priv fn api_run_reply(
         } else {
             rt.default_cwd.clone()
         },
+    }
+    if part_sid.is_none() {
+        if q.column_text_opt(4)? is .Some(pid) {
+            if (try host_context_select_for_turn(db, aid, runtime, .Some(model.clone()), pid, .Some(cid.clone()), resolved_cwd, sid, [], at)) is .Ok((ctx_row, _, _, _)) {
+                sid = ctx_row.id
+            }
+        }
     }
     let input = HostEnsureSessionInput {
         session_id: sid.clone(), agent_id: .Some(aid.clone()), conversation_id: .Some(cid.clone()),

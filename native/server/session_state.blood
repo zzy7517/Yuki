@@ -1213,3 +1213,467 @@ pub fn SessionEngine.can_retire_idle(eng: SessionEngine, now_ms: i64) -> bool {
         .None => false,
     }
 }
+
+/// Feeds a single normalized `DriverEvent` from either an in-process `AcpClient`, a detached
+/// local `yuki-server broker`, or a remote SSH daemon directly through `SessionEngine` (`Fold`,
+/// `SessionPromptFilter`, `SessionChildren`, `SessionContextState`, `session_extract_title`).
+/// Returns `(verdict, children_dirty, extracted_title, updated_commands)`.
+pub fn SessionEngine.on_driver_event(
+    mut eng: SessionEngine,
+    ev: DriverEvent,
+    now_ms: i64,
+) -> (SessionFaultVerdict, bool, Option<str>, Option<Vec<str>>) {
+    let at_ms = if ev.received_at_ms > 0u64 { ev.received_at_ms.to_i64() } else { now_ms }
+    let seq = if ev.seq > 0u64 {
+        ev.seq.to_i64()
+    } else {
+        (eng.last_root_seq ?? 0i64) + 1i64
+    }
+    let root_nid = if !eng.identity.native_id.is_empty() {
+        eng.identity.native_id.clone()
+    } else {
+        ev.native_id.clone()
+    }
+    let children_dirty = false
+    let extracted_title: Option<str> = .None
+    let updated_commands: Option<Vec<str>> = .None
+
+    match ev.payload {
+        .TurnStarted { .. } => (.Ok, false, .None, .None),
+        .TextDelta { text } => {
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .TextDelta { text: text.clone(), message_id: .None },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+        },
+        .ThinkingDelta { text } => {
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .Reasoning { text: text.clone(), redacted: false, empty: false, message_id: .None },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+        },
+        .ToolCallStarted { call_id, name, raw_input } => {
+            eng.context.see_claude_boundary()
+            let red_in = session_redact_json_value(raw_input)
+            if eng.children.observe_acp_tool(AcpToolObserveEvent {
+                root_session_id: root_nid.clone(), tool_name: name.clone(), call_id: call_id.clone(),
+                raw_input: red_in, raw_output: "", is_finished: false, is_error: false, seq, at_ms,
+            }) {
+                children_dirty = true
+            }
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .ToolCallStarted {
+                    call_id: call_id.clone(),
+                    tool: name.clone(),
+                    input: if raw_input.is_empty() { .None } else { .Some(raw_input.clone()) },
+                },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), children_dirty, .None, .None)
+        },
+        .ToolCallInput { call_id, delta } => {
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .ToolCallInputDelta { call_id: call_id.clone(), delta: delta.clone() },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+        },
+        .ToolCallFinished { call_id, result, is_error } => {
+            let tname = match eng.fold {
+                .Some(f) => f.pending_call_name(call_id) ?? "",
+                .None => "",
+            }
+            if !tname.is_empty() && eng.children.observe_acp_tool(AcpToolObserveEvent {
+                root_session_id: root_nid.clone(), tool_name: tname, call_id: call_id.clone(),
+                raw_input: "{}", raw_output: result.clone(), is_finished: true, is_error, seq, at_ms,
+            }) {
+                children_dirty = true
+            }
+            let parts: Vec<SessionToolOutputPart> = [.Text { text: result.clone() }]
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .ToolCallEnded { call_id: call_id.clone(), parts, failed: is_error, exit_code: .None },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), children_dirty, .None, .None)
+        },
+        .ModelChanged { model } => {
+            eng.context.see_claude_assistant_model(model)
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .ModelChanged { model: model.clone() },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+        },
+        .ContextUsage { used, size } => {
+            let sample = SessionContextSample {
+                tokens: .Some(used.to_i64()),
+                context_window: if size > 0u64 { .Some(size.to_i64()) } else { .None },
+                percent: .None,
+            }
+            eng.context.sample(.Some(sample), at_ms)
+            (.Ok, false, .None, .None)
+        },
+        .UsageReported { input, output, cache_read, cache_write } => {
+            let cr = cache_read ?? 0i64
+            let cw = cache_write ?? 0i64
+            let prev_root: Option<SessionTokenTotals> = match eng.charged_baseline {
+                .Some(b) => b.root,
+                .None => .None,
+            }
+            let base_in = match prev_root { .Some(r) => r.input, .None => 0i64 }
+            let base_out = match prev_root { .Some(r) => r.output, .None => 0i64 }
+            let base_cr = match prev_root { .Some(r) => r.cache_read ?? 0i64, .None => 0i64 }
+            let base_cw = match prev_root { .Some(r) => r.cache_write ?? 0i64, .None => 0i64 }
+            // Driver `UsageReported` carries per-request counts; fold expects cumulative root totals
+            // where input includes cache_read + cache_write.
+            let totals = SessionTokenTotals {
+                input: base_in + input + cr + cw,
+                output: base_out + output,
+                cache_read: if cache_read.is_some() { .Some(base_cr + cr) } else { .None },
+                cache_write: if cache_write.is_some() { .Some(base_cw + cw) } else { .None },
+                reasoning: .None,
+            }
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .Usage {
+                    tokens: .Some(totals),
+                    total: .None,
+                    cache_write_1h: .None,
+                    context: .None,
+                },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+        },
+        .Metered { totals, meter, .. } => {
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .Metered { totals, meter: meter.clone() },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+        },
+        .CommandsUpdated { commands } => {
+            eng.context.set_commands(commands.view_of(), at_ms)
+            let owned_cmds: Vec<str> = []
+            for c in commands { owned_cmds.push(c.clone()) }
+            updated_commands = .Some(owned_cmds)
+            (.Ok, false, .None, updated_commands)
+        },
+        .TitleUpdated { title } => {
+            let ftype = if eng.identity.runtime == "claude" {
+                "session_title_changed"
+            } else if eng.identity.runtime == "codex" {
+                "thread/name/updated"
+            } else {
+                "session_info_update"
+            }
+            if session_extract_title(SessionTitleFrame {
+                runtime: eng.identity.runtime.clone(),
+                root_session_id: root_nid.clone(),
+                frame_session_id: root_nid,
+                frame_type: ftype,
+                title: .Some(title.clone()),
+                is_root_path: true,
+            }) is .Some(clean_title) {
+                if session_filter_echo_title(clean_title) is .Some(accepted) {
+                    eng.context.title = .Some(accepted.clone())
+                    extracted_title = .Some(accepted)
+                }
+            }
+            (.Ok, false, extracted_title, .None)
+        },
+        .AppRequest { request_id, kind, title, .. } => {
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .AppRequest { request_id: request_id.clone(), kind: kind.clone(), summary: title.clone() },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+        },
+        .AppRequestCancelled { request_id } => {
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .AppRequestCancelled { request_id: request_id.clone() },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+        },
+        .AppAnswered { request_id, .. } => {
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .AppAnswered { request_id: request_id.clone() },
+            }
+            (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+        },
+        .Signal { name, data } => {
+            if name == "compaction_started" {
+                eng.context.see_claude_boundary()
+                let sev = SessionEvent {
+                    session_id: root_nid,
+                    agent_path: [],
+                    span_id: eng.active_turn_id.clone(),
+                    seq,
+                    received_at_ms: at_ms,
+                    kind: .CompactionStarted,
+                }
+                return (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+            }
+            if name == "compaction_ended" {
+                let completed = acp_json_bool_or(std.json.Cursor.new(data), "completed", true)
+                let sev = SessionEvent {
+                    session_id: root_nid,
+                    agent_path: [],
+                    span_id: eng.active_turn_id.clone(),
+                    seq,
+                    received_at_ms: at_ms,
+                    kind: .CompactionEnded { completed },
+                }
+                return (eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev), false, .None, .None)
+            }
+            if name == "claude_result_fallback" {
+                let cur = std.json.Cursor.new(data)
+                let _ = eng.context.apply_claude_result_fallback(
+                    acp_json_opt_str(cur, "subtype") ?? "success",
+                    acp_json_opt_i64(cur, "numTurns") ?? 1i64,
+                    acp_json_opt_i64(cur, "input") ?? 0i64,
+                    acp_json_opt_i64(cur, "cacheRead") ?? 0i64,
+                    acp_json_opt_i64(cur, "cacheWrite") ?? 0i64,
+                    acp_json_opt_i64(cur, "contextWindow") ?? 0i64,
+                    at_ms,
+                )
+                return (.Ok, false, .None, .None)
+            }
+            if name == "goal_changed" {
+                let cur = std.json.Cursor.new(data)
+                eng.goal = acp_json_opt_str(cur, "objective")
+                eng.goal_status = acp_json_opt_str(cur, "status")
+                eng.goal_token_budget = acp_json_opt_i64(cur, "tokenBudget")
+                return (.Ok, false, .None, .None)
+            }
+            if name == "image_block" {
+                let cur = std.json.Cursor.new(data)
+                let mime = acp_json_opt_str(cur, "mimeType") ?? "image/png"
+                let b64 = acp_json_opt_str(cur, "data") ?? ""
+                if !b64.is_empty() {
+                    let cur_fold = std.mem.take(mut eng.fold)
+                    if cur_fold is .Some(f) {
+                        f.push_assistant_image(mime, b64, at_ms)
+                        eng.fold = .Some(move f)
+                    }
+                }
+                return (.Ok, false, .None, .None)
+            }
+            (.Ok, false, .None, .None)
+        },
+        .Exited { code, reason, .. } => {
+            let code_i32: Option<i32> = match code { .Some(c) => .Some(c.to_i32()), .None => .None }
+            let sev = SessionEvent {
+                session_id: root_nid,
+                agent_path: [],
+                span_id: eng.active_turn_id.clone(),
+                seq,
+                received_at_ms: at_ms,
+                kind: .Exited { code: code_i32, reason: .Some(reason.clone()) },
+            }
+            let v = eng.ingest_event(eng.identity.conn_gen, eng.identity.native_id, sev)
+            (v, true, .None, .None)
+        },
+        _ => (.Ok, false, .None, .None),
+    }
+}
+
+/// Finishes the active turn in `SessionEngine` and returns the final `SessionCommitBatch`
+/// containing ALL folded rows (user, assistant thinking/text/toolCall/images, toolResult),
+/// usage deltas, extra usage, and updated `charged_baseline`.
+pub fn SessionEngine.finish_turn(
+    mut eng: SessionEngine,
+    end: SessionRunEnd,
+    at_ms: i64,
+) -> Option<SessionCommitBatch> {
+    eng.finish_active_turn(end, at_ms)
+    eng.peek_commit_batch(SessionCommitBatchOptions {
+        flush_cursor: true,
+        is_final: true,
+        end: .Some(end.clone()),
+    })
+}
+
+// ============================================================================
+// Deferred Retirement, `#opening`/`#lettingGo` Serialization & `spokeIn`
+// Mirrors `apps/host/src/sessions/{retirement,lifecycle,spoke-in}.ts`.
+// ============================================================================
+
+/// Deferred action owed to a session once its active turn settles (`retirement.ts` `#owed`).
+@derive(Eq)
+pub enum OwedRetirementAction {
+    Remodel { model: Option<str> }
+    RetireAgent
+    ReleaseProfile
+    ReleaseConversation
+}
+
+/// Coordinates `#opening` dedupe, `#lettingGo` serialization, conversation `beginRun`/`endRun`
+/// refcounts, `#owed` deferred actions, and shared-context `spokeIn` attribution.
+pub struct SessionRetirementQueue {
+    priv active_runs: Map<str, u64>
+    priv opening_convs: Map<str, u64>
+    priv deferred_convs: Set<str>
+    priv opening_sessions: Set<str>
+    priv letting_go_sessions: Set<str>
+    priv owed: Map<str, OwedRetirementAction>
+    priv spoke_in: Map<str, str>
+}
+
+pub fn SessionRetirementQueue.new() -> SessionRetirementQueue {
+    SessionRetirementQueue {
+        active_runs: Map.new(),
+        opening_convs: Map.new(),
+        deferred_convs: Set.new(),
+        opening_sessions: Set.new(),
+        letting_go_sessions: Set.new(),
+        owed: Map.new(),
+        spoke_in: Map.new(),
+    }
+}
+
+pub fn SessionRetirementQueue.begin_run(mut q: SessionRetirementQueue, conversation_id: str) {
+    let prev = q.active_runs.lookup(conversation_id) ?? 0u64
+    q.active_runs.insert(conversation_id.clone(), prev + 1u64)
+}
+
+/// Decrements active run refcount; returns `true` iff this conversation now has a due deferred release.
+pub fn SessionRetirementQueue.end_run(mut q: SessionRetirementQueue, conversation_id: str) -> bool {
+    let prev = q.active_runs.lookup(conversation_id) ?? 0u64
+    if prev > 1u64 {
+        q.active_runs.insert(conversation_id.clone(), prev - 1u64)
+        return false
+    }
+    let _ = q.active_runs.remove(conversation_id)
+    q.can_flush_deferred_conversation(conversation_id)
+}
+
+pub fn SessionRetirementQueue.begin_open(mut q: SessionRetirementQueue, conversation_id: str) {
+    let prev = q.opening_convs.lookup(conversation_id) ?? 0u64
+    q.opening_convs.insert(conversation_id.clone(), prev + 1u64)
+}
+
+pub fn SessionRetirementQueue.end_open(mut q: SessionRetirementQueue, conversation_id: str, failed: bool) -> bool {
+    let prev = q.opening_convs.lookup(conversation_id) ?? 0u64
+    if prev > 1u64 {
+        q.opening_convs.insert(conversation_id.clone(), prev - 1u64)
+        return false
+    }
+    let _ = q.opening_convs.remove(conversation_id)
+    failed && q.can_flush_deferred_conversation(conversation_id)
+}
+
+pub fn SessionRetirementQueue.defer_conversation_release(mut q: SessionRetirementQueue, conversation_id: str) -> bool {
+    if (q.active_runs.lookup(conversation_id) ?? 0u64) > 0u64
+        || (q.opening_convs.lookup(conversation_id) ?? 0u64) > 0u64
+    {
+        q.deferred_convs.insert(conversation_id.clone())
+        return true
+    }
+    false
+}
+
+pub fn SessionRetirementQueue.can_flush_deferred_conversation(q: SessionRetirementQueue, conversation_id: str) -> bool {
+    q.deferred_convs.contains(conversation_id)
+        && (q.active_runs.lookup(conversation_id) ?? 0u64) == 0u64
+        && (q.opening_convs.lookup(conversation_id) ?? 0u64) == 0u64
+}
+
+pub fn SessionRetirementQueue.consume_deferred_conversation(mut q: SessionRetirementQueue, conversation_id: str) -> bool {
+    if q.can_flush_deferred_conversation(conversation_id) {
+        let _ = q.deferred_convs.remove(conversation_id)
+        return true
+    }
+    false
+}
+
+/// `#opening` dedupe guard (`lifecycle.ts`): returns `false` if this session is already opening.
+pub fn SessionRetirementQueue.try_begin_session_open(mut q: SessionRetirementQueue, session_id: str) -> bool {
+    if q.opening_sessions.contains(session_id) || q.letting_go_sessions.contains(session_id) {
+        return false
+    }
+    q.opening_sessions.insert(session_id.clone())
+    true
+}
+
+pub fn SessionRetirementQueue.end_session_open(mut q: SessionRetirementQueue, session_id: str) {
+    let _ = q.opening_sessions.remove(session_id)
+}
+
+/// `#lettingGo` serialization guard (`lifecycle.ts`): returns `false` if already letting go.
+pub fn SessionRetirementQueue.try_begin_letting_go(mut q: SessionRetirementQueue, session_id: str) -> bool {
+    if q.letting_go_sessions.contains(session_id) {
+        return false
+    }
+    q.letting_go_sessions.insert(session_id.clone())
+    true
+}
+
+pub fn SessionRetirementQueue.end_letting_go(mut q: SessionRetirementQueue, session_id: str) {
+    let _ = q.letting_go_sessions.remove(session_id)
+}
+
+/// Records an `#owed` deferred action to execute once the session finishes its active turn.
+pub fn SessionRetirementQueue.owe(mut q: SessionRetirementQueue, session_id: str, action: OwedRetirementAction) {
+    q.owed.insert(session_id.clone(), action.clone())
+}
+
+pub fn SessionRetirementQueue.take_owed(mut q: SessionRetirementQueue, session_id: str) -> Option<OwedRetirementAction> {
+    q.owed.remove(session_id)
+}
+
+/// Records which conversation a shared-context session last spoke in (`spoke-in.ts`).
+pub fn SessionRetirementQueue.set_spoke_in(mut q: SessionRetirementQueue, session_id: str, conversation_id: str) {
+    q.spoke_in.insert(session_id.clone(), conversation_id.clone())
+}
+
+pub fn SessionRetirementQueue.spoke_in_of(q: SessionRetirementQueue, session_id: str) -> Option<str> {
+    q.spoke_in.lookup(session_id)
+}

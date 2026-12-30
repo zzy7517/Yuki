@@ -1547,3 +1547,250 @@ pub fn Fold.on_disconnect_unacked(mut f: Fold) {
         f.uncommitted_turn = true
     }
 }
+
+pub fn Fold.pending_call_name(f: Fold, call_id: str) -> Option<str> {
+    match f.pending_calls.get_view(call_id) {
+        .Some(c) => .Some(c.name.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Fold.push_assistant_image(mut f: Fold, mime_type: str, data: str, at_ms: i64) {
+    let cur = std.mem.take(mut f.open)
+    let open_msg = match cur {
+        .Some(o) => move o,
+        .None => {
+            f.next_open_id += 1
+            FoldOpenMessage {
+                open_id: f.next_open_id,
+                native_id: .None,
+                message: SessionMessage {
+                    role: .Assistant, content: [], api: "messages", provider: f.runtime.clone(),
+                    model: f.model.clone(), stop_reason: "stop", error_message: .None,
+                    tool_call_id: .None, tool_name: .None, is_error: false, exit_code: .None,
+                    child_steps: [], usage: SessionUsageCounts.zero(), usage_reported: false,
+                    cache_reported: false, cache_write_1h: .None, timestamp_ms: f.stamp(at_ms),
+                },
+            }
+        },
+    }
+    open_msg.message.content.push(.Image { mime_type: mime_type.clone(), data: data.clone() })
+    f.open = .Some(move open_msg)
+}
+
+// ============================================================================
+// Canonical SQLite Serialization Helpers (`sessions/store.ts` & `counters.ts`)
+// ============================================================================
+
+priv fn fold_write_token_totals_json(mut w: std.json.Writer, t: SessionTokenTotals) {
+    w.begin_object()
+    w.field_i64("input", t.input)
+    w.field_i64("output", t.output)
+    if t.cache_read is .Some(v) { w.field_i64("cacheRead", v) }
+    if t.cache_write is .Some(v) { w.field_i64("cacheWrite", v) }
+    if t.reasoning is .Some(v) { w.field_i64("reasoning", v) }
+    w.end_object()
+}
+
+/// Encodes `SessionChargedBaseline` as JSON matching Node Host `parseChargedBaseline` (`counters.ts`).
+pub fn SessionChargedBaseline.to_json(b: SessionChargedBaseline) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    if b.root is .Some(r) {
+        w.key("root")
+        fold_write_token_totals_json(mut w, r)
+    }
+    if b.total is .Some(t) {
+        w.key("total")
+        fold_write_token_totals_json(mut w, t)
+    }
+    if b.children.len() > 0 {
+        w.key("children")
+        w.begin_object()
+        let keys = b.children.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if b.children.lookup(k) is .Some(ct) {
+                w.key(k)
+                fold_write_token_totals_json(mut w, ct)
+            }
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_token_totals_cur(cur: std.json.Cursor) -> Option<SessionTokenTotals> {
+    let inp = acp_json_opt_i64(cur, "input") ?? 0
+    let outp = acp_json_opt_i64(cur, "output") ?? 0
+    .Some(SessionTokenTotals {
+        input: inp,
+        output: outp,
+        cache_read: acp_json_opt_i64(cur, "cacheRead"),
+        cache_write: acp_json_opt_i64(cur, "cacheWrite"),
+        reasoning: acp_json_opt_i64(cur, "reasoning"),
+    })
+}
+
+/// Parses persisted `session.charged_usage` JSON into a full `SessionChargedBaseline`.
+pub fn session_parse_charged_baseline(raw_opt: Option<str>) -> Option<SessionChargedBaseline> {
+    let .Some(raw) = raw_opt else { return .None }
+    if raw.is_empty() { return .None }
+    let bytes = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let root: Option<SessionTokenTotals> = match acp_json_opt_field(doc, "root") {
+        .Some(rc) => parse_token_totals_cur(rc),
+        .None => .None,
+    }
+    let total: Option<SessionTokenTotals> = match acp_json_opt_field(doc, "total") {
+        .Some(tc) => parse_token_totals_cur(tc),
+        .None => .None,
+    }
+    let children: Map<str, SessionTokenTotals> = Map.new()
+    if acp_json_opt_field(doc, "children") is .Some(cc) {
+        let ch = cc
+        loop {
+            let .Some(field) = (try { ch.next_field()? } catch { std.json.Bad { .. } => .None }) else { break }
+            let k = field.key_str() ?? ""
+            if !k.is_empty() {
+                if parse_token_totals_cur(field.value) is .Some(ct) {
+                    children.insert(k, ct)
+                }
+            }
+        }
+    }
+    if root.is_none() && total.is_none() && children.len() == 0 {
+        return .None
+    }
+    .Some(SessionChargedBaseline { root, total, children })
+}
+
+/// Deterministic `session_entry.entry_id` matching Node Host `bloodEntryIdFor` (`sessions/store.ts`).
+pub fn session_blood_entry_id(
+    turn_id: str,
+    from_remote_seq: i64,
+    row_index: u64,
+    msg: SessionMessage,
+) -> str {
+    let role_tag = match msg.role {
+        .User => "u",
+        .Assistant => "a",
+        .ToolResult => "t",
+    }
+    "b-$turn_id-$from_remote_seq-$row_index-$role_tag"
+}
+
+/// Encodes a `Fold`-produced `SessionMessage` into canonical Node Host `AgentMessage` JSON
+/// preserving thinking, tool calls, tool results, images, child steps, and full token usage.
+pub fn SessionMessage.to_agent_message_json(msg: SessionMessage) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    let role_str = match msg.role {
+        .User => "user",
+        .Assistant => "assistant",
+        .ToolResult => "toolResult",
+    }
+    w.field_str("role", role_str)
+    w.key("content")
+    w.begin_array()
+    for block in msg.content {
+        match block {
+            .Text { text } => {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", text)
+                w.end_object()
+            },
+            .Thinking { thinking, redacted } => {
+                w.begin_object()
+                w.field_str("type", "thinking")
+                w.field_str("thinking", thinking)
+                if redacted { w.field_bool("redacted", true) }
+                w.end_object()
+            },
+            .ToolCall { id, name, arguments_json } => {
+                w.begin_object()
+                w.field_str("type", "toolCall")
+                w.field_str("id", id)
+                w.field_str("name", name)
+                w.field_raw("arguments", if arguments_json.is_empty() { "{}" } else { arguments_json })
+                    ?? w.field_raw("arguments", "{}") ?? ()
+                w.end_object()
+            },
+            .Image { mime_type, data } => {
+                w.begin_object()
+                w.field_str("type", "image")
+                w.field_str("mimeType", mime_type)
+                w.field_str("data", data)
+                w.end_object()
+            },
+        }
+    }
+    w.end_array()
+    match msg.role {
+        .User => (),
+        .Assistant => {
+            w.field_str("api", if msg.api.is_empty() { "messages" } else { msg.api })
+            w.field_str("provider", msg.provider)
+            w.field_str("model", msg.model)
+            w.key("usage")
+            w.begin_object()
+            w.field_i64("input", msg.usage.input)
+            w.field_i64("output", msg.usage.output)
+            w.field_i64("cacheRead", msg.usage.cache_read)
+            w.field_i64("cacheWrite", msg.usage.cache_write)
+            w.field_i64("totalTokens", msg.usage.total_tokens)
+            if msg.usage.reasoning is .Some(r) { w.field_i64("reasoning", r) }
+            w.key("cost")
+            w.begin_object()
+            w.field_i64("input", 0)
+            w.field_i64("output", 0)
+            w.field_i64("cacheRead", 0)
+            w.field_i64("cacheWrite", 0)
+            w.field_i64("total", 0)
+            w.end_object()
+            w.end_object()
+            w.field_str("stopReason", if msg.stop_reason.is_empty() { "stop" } else { msg.stop_reason })
+            if msg.error_message is .Some(em) { w.field_str("errorMessage", em) }
+        },
+        .ToolResult => {
+            if msg.tool_call_id is .Some(cid) { w.field_str("toolCallId", cid) }
+            if msg.tool_name is .Some(tn) { w.field_str("toolName", tn) }
+            w.field_bool("isError", msg.is_error)
+            if msg.exit_code is .Some(ec) { w.field_i64("exitCode", ec) }
+            if !msg.child_steps.is_empty() {
+                w.key("childSteps")
+                w.begin_array()
+                for cs in msg.child_steps {
+                    match cs {
+                        .Text { text } => {
+                            w.begin_object()
+                            w.field_str("kind", "text")
+                            w.field_str("text", text)
+                            w.end_object()
+                        },
+                        .Tool { id, name, input, status, output, output_truncated, exit_code } => {
+                            w.begin_object()
+                            w.field_str("kind", "tool")
+                            w.field_str("id", id)
+                            w.field_str("name", name)
+                            if input is .Some(inp) { w.field_str("input", inp) }
+                            w.field_str("status", status)
+                            if output is .Some(outp) { w.field_str("output", outp) }
+                            if output_truncated { w.field_bool("outputTruncated", true) }
+                            if exit_code is .Some(ec) { w.field_i64("exitCode", ec) }
+                            w.end_object()
+                        },
+                    }
+                }
+                w.end_array()
+            }
+        },
+    }
+    w.field_i64("timestamp", msg.timestamp_ms)
+    w.end_object()
+    w.finish()
+}

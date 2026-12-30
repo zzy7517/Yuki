@@ -1481,3 +1481,25 @@ pub fn host_db_get_machine(
         .Row => .Some(host_db_read_machine_row(stmt)?),
     }
 }
+
+/// Retires a session row in SQLite (`store.ts` `retire`).
+pub fn host_db_retire_session(db: SqliteDb, session_id: str, at: i64) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("UPDATE session SET retired = 1, updated_at = ?1 WHERE id = ?2 AND retired = 0;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, at)?
+    stmt.bind_text(2, session_id)?
+    let _ = stmt.step()?
+}
+
+/// Updates `session.model` on an existing session (`store.ts` `saveModel`).
+pub fn host_db_save_session_model(
+    db: SqliteDb,
+    session_id: str,
+    model: Option<str>,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("UPDATE session SET model = ?1 WHERE id = ?2;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_opt_text(1, host_db_nonempty_opt(model))?
+    stmt.bind_text(2, session_id)?
+    let _ = stmt.step()?
+}

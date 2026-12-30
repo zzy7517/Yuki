@@ -66,11 +66,142 @@ priv fn leader_sandbox_ok(result: std.json.Cursor) -> bool {
         acp_json_opt_bool(sandbox,"networkAccess") == .Some(false)
 }
 
+priv fn leader_emit_update(session: str, update_json: str) needs { std.sys.Stdio } {
+    let id = std.json.encode<str>(session)
+    write_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":$id,\"update\":$update_json}}")
+}
+
 priv fn leader_emit_text(session: str, text: str) needs { std.sys.Stdio } {
     if text.is_empty() { return }
     let msg = std.json.encode<str>(text)
-    let id = std.json.encode<str>(session)
-    write_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":$id,\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":$msg}}}}")
+    leader_emit_update(session, "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":$msg}}")
+}
+
+priv fn leader_emit_thinking(session: str, text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    let msg = std.json.encode<str>(text)
+    leader_emit_update(session, "{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":$msg}}")
+}
+
+priv fn leader_emit_image(session: str, mime_type: str, data: str) needs { std.sys.Stdio } {
+    if data.is_empty() { return }
+    let w = std.json.Writer.with_capacity(128 + data.len())
+    w.begin_object()
+    w.field_str("sessionUpdate", "agent_message_chunk")
+    w.key("content")
+    w.begin_object()
+    w.field_str("type", "image")
+    w.field_str("mimeType", if mime_type.is_empty() { "image/png" } else { mime_type })
+    w.field_str("data", data)
+    w.end_object()
+    w.end_object()
+    leader_emit_update(session, w.finish())
+}
+
+priv struct LeaderToolStart {
+    call_id: str
+    name: str
+    raw_input_json: str
+}
+
+priv fn leader_emit_tool_started(session: str, tool: LeaderToolStart) needs { std.sys.Stdio } {
+    if tool.call_id.is_empty() { return }
+    let w = std.json.Writer.with_capacity(160 + tool.raw_input_json.len())
+    w.begin_object()
+    w.field_str("sessionUpdate", "tool_call")
+    w.field_str("toolCallId", tool.call_id)
+    w.field_str("name", if tool.name.is_empty() { "tool" } else { tool.name })
+    w.field_str("title", if tool.name.is_empty() { "tool" } else { tool.name })
+    w.field_str("status", "in_progress")
+    if !tool.raw_input_json.is_empty() {
+        w.field_raw("rawInput", tool.raw_input_json) ?? w.field_str("rawInput", tool.raw_input_json)
+    }
+    w.end_object()
+    leader_emit_update(session, w.finish())
+}
+
+priv fn leader_emit_tool_finished(session: str, call_id: str, output: str, is_error: bool) needs { std.sys.Stdio } {
+    if call_id.is_empty() { return }
+    let w = std.json.Writer.with_capacity(160 + output.len())
+    w.begin_object()
+    w.field_str("sessionUpdate", "tool_call_update")
+    w.field_str("toolCallId", call_id)
+    w.field_str("status", if is_error { "failed" } else { "completed" })
+    w.field_str("rawOutput", output)
+    w.end_object()
+    leader_emit_update(session, w.finish())
+}
+
+priv fn leader_emit_usage(
+    session: str,
+    input: i64,
+    output: i64,
+    cache_read: Option<i64>,
+    cache_write: Option<i64>,
+    used_opt: Option<u64>,
+    size_opt: Option<u64>,
+) needs { std.sys.Stdio } {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("sessionUpdate", "usage_update")
+    w.field_i64("inputTokens", input)
+    w.field_i64("outputTokens", output)
+    if cache_read is .Some(cr) { w.field_i64("cacheReadTokens", cr) }
+    if cache_write is .Some(cw) { w.field_i64("cacheWriteTokens", cw) }
+    if used_opt is .Some(u) { w.field_u64("used", u) }
+    if size_opt is .Some(sz) { w.field_u64("size", sz) }
+    w.end_object()
+    leader_emit_update(session, w.finish())
+}
+
+priv fn leader_emit_model(session: str, model: str) needs { std.sys.Stdio } {
+    if model.is_empty() { return }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("sessionUpdate", "config_option_update")
+    w.key("configOptions")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", "model")
+    w.field_str("currentValue", model)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    leader_emit_update(session, w.finish())
+}
+
+priv fn leader_emit_title(session: str, title: str) needs { std.sys.Stdio } {
+    if title.is_empty() { return }
+    let w = std.json.Writer.with_capacity(96 + title.len())
+    w.begin_object()
+    w.field_str("sessionUpdate", "session_info_update")
+    w.field_str("title", title)
+    w.end_object()
+    leader_emit_update(session, w.finish())
+}
+
+priv fn leader_extract_claude_tool_result_text(block: std.json.Cursor) -> str {
+    let .Some(content) = acp_json_opt_field(block, "content") else { return "" }
+    if acp_json_kind_or_null(content) == .Str {
+        let s_opt: Option<str> = try { .Some(content.as_str()?) } catch { std.json.Bad { .. } => .None }
+        return s_opt ?? ""
+    }
+    if acp_json_kind_or_null(content) == .Array {
+        let out = std.bytes.Bytes.with_capacity(256)
+        let iter = content
+        let first = true
+        loop {
+            let .Some(el) = acp_json_next_elem(mut iter) else { break }
+            let t = ext_str(el, "text")
+            if !t.is_empty() {
+                if !first { out.push_byte('\n') }
+                out.push_str(t)
+                first = false
+            }
+        }
+        return out.into_str_lossy()
+    }
+    ext_raw(content)
 }
 
 priv struct LeaderPeer {
@@ -79,6 +210,8 @@ priv struct LeaderPeer {
     session: str
     claude: bool
     streamed: bool
+    streamed_thinking: bool
+    last_model: str
     pending: str
     turn: str
     retry_deadline_ms: u64 = 0
@@ -185,7 +318,8 @@ priv fn leader_open(args: Vec<str>, params: std.json.Cursor, resume: Option<str>
     }
     let peer = LeaderPeer {
         child: move child, output: std.bytes.Bytes.with_capacity(4096),
-        claude, session: args[3].clone(), streamed: false, pending: "", turn: "",
+        claude, session: args[3].clone(), streamed: false, streamed_thinking: false,
+        last_model: "", pending: "", turn: "",
     }
     if claude { return move peer }
     try {
@@ -229,6 +363,7 @@ priv fn LeaderPeer.prompt(mut peer: LeaderPeer, id: str, params: std.json.Cursor
     let sid = std.json.encode<str>(peer.session)
     peer.pending = id.clone()
     peer.streamed = false
+    peer.streamed_thinking = false
     peer.turn = ""
     if peer.claude {
         peer.send("{\"type\":\"user\",\"session_id\":$sid,\"parent_tool_use_id\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":$text}]}}")?
@@ -248,39 +383,162 @@ priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdi
     }
     if peer.pending.is_empty() { return }
     if peer.claude {
-        if ext_str(msg,"type") == "assistant" {
-            if !ext_str(msg,"parent_tool_use_id").is_empty() { return }
-            let .Some(message) = acp_json_opt_field(msg,"message") else { return }
-            let .Some(blocks) = acp_json_opt_field(message,"content") else { return }
-            loop {
-                let .Some(block) = acp_json_next_elem(mut blocks) else { break }
-                if ext_str(block,"type") == "text" {
-                    leader_emit_text(peer.session,ext_str(block,"text"))
-                    peer.streamed = true
+        let mtype = ext_str(msg, "type")
+        if mtype == "system" && ext_str(msg, "subtype") == "init" {
+            let model = ext_str(msg, "model")
+            if !model.is_empty() && model != peer.last_model {
+                peer.last_model = model.clone()
+                leader_emit_model(peer.session, model)
+            }
+            if acp_json_opt_field(msg, "slash_commands") is .Some(sc) && acp_json_kind_or_null(sc) == .Array {
+                let cw = std.json.Writer.with_capacity(256)
+                cw.begin_object()
+                cw.field_str("sessionUpdate", "available_commands_update")
+                cw.key("availableCommands")
+                cw.begin_array()
+                let iter = sc
+                loop {
+                    let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                    let cname_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+                    if cname_opt is .Some(cname) && !cname.is_empty() {
+                        cw.begin_object()
+                        cw.field_str("name", cname)
+                        cw.end_object()
+                    }
+                }
+                cw.end_array()
+                cw.end_object()
+                leader_emit_update(peer.session, cw.finish())
+            }
+            return
+        }
+        if mtype == "assistant" {
+            if !ext_str(msg, "parent_tool_use_id").is_empty() { return }
+            let .Some(message) = acp_json_opt_field(msg, "message") else { return }
+            let model = ext_str(message, "model")
+            if !model.is_empty() && model != "<synthetic>" && model != peer.last_model {
+                peer.last_model = model.clone()
+                leader_emit_model(peer.session, model)
+            }
+            if acp_json_opt_field(message, "content") is .Some(blocks) {
+                let biter = blocks
+                loop {
+                    let .Some(block) = acp_json_next_elem(mut biter) else { break }
+                    let btype = ext_str(block, "type")
+                    if btype == "text" {
+                        leader_emit_text(peer.session, ext_str(block, "text"))
+                        peer.streamed = true
+                    } else if btype == "thinking" {
+                        leader_emit_thinking(peer.session, ext_str(block, "thinking"))
+                    } else if btype == "tool_use" {
+                        let cid = ext_str(block, "id")
+                        let tname = ext_str(block, "name")
+                        let raw_in = match acp_json_opt_field(block, "input") {
+                            .Some(ic) => ext_raw(ic),
+                            .None => "{}",
+                        }
+                        leader_emit_tool_started(peer.session, LeaderToolStart { call_id: cid, name: tname, raw_input_json: raw_in })
+                    } else if btype == "image" {
+                        if acp_json_opt_field(block, "source") is .Some(src) {
+                            leader_emit_image(peer.session, ext_str(src, "media_type"), ext_str(src, "data"))
+                        }
+                    }
+                }
+            }
+            if acp_json_opt_field(message, "usage") is .Some(u) {
+                let inp = acp_json_opt_i64(u, "input_tokens") ?? 0
+                let outp = acp_json_opt_i64(u, "output_tokens") ?? 0
+                let cr = acp_json_opt_i64(u, "cache_read_input_tokens")
+                let cw = acp_json_opt_i64(u, "cache_creation_input_tokens")
+                if inp > 0 || outp > 0 || cr.is_some() || cw.is_some() {
+                    leader_emit_usage(peer.session, inp, outp, cr, cw, .None, .None)
                 }
             }
             return
         }
-        if ext_str(msg,"type") != "result" { return }
-        if acp_json_bool_or(msg,"is_error",true) || ext_str(msg,"subtype") != "success" {
+        if mtype == "user" {
+            if !ext_str(msg, "parent_tool_use_id").is_empty() { return }
+            let .Some(message) = acp_json_opt_field(msg, "message") else { return }
+            let .Some(blocks) = acp_json_opt_field(message, "content") else { return }
+            loop {
+                let .Some(block) = acp_json_next_elem(mut blocks) else { break }
+                if ext_str(block, "type") == "tool_result" {
+                    let cid = ext_str(block, "tool_use_id")
+                    let is_err = acp_json_bool_or(block, "is_error", false)
+                    let out_txt = leader_extract_claude_tool_result_text(block)
+                    leader_emit_tool_finished(peer.session, cid, out_txt, is_err)
+                }
+            }
+            return
+        }
+        if mtype != "result" { return }
+        if acp_json_bool_or(msg, "is_error", true) || ext_str(msg, "subtype") != "success" {
             fail ServerError.Process { detail: "Claude Leader turn failed" }
         }
-        if !peer.streamed { leader_emit_text(peer.session,ext_str(msg,"result")) }
+        if acp_json_opt_field(msg, "usage") is .Some(u) {
+            let inp = acp_json_opt_i64(u, "input_tokens") ?? 0
+            let outp = acp_json_opt_i64(u, "output_tokens") ?? 0
+            let cr = acp_json_opt_i64(u, "cache_read_input_tokens")
+            let cw = acp_json_opt_i64(u, "cache_creation_input_tokens")
+            let used_opt: Option<u64> = .None
+            let size_opt: Option<u64> = .None
+            if acp_json_opt_i64(msg, "num_turns") == .Some(1i64) && !peer.last_model.is_empty() {
+                if acp_json_opt_field(msg, "modelUsage") is .Some(mu) {
+                    if acp_json_opt_field(mu, peer.last_model) is .Some(mmu) {
+                        if acp_json_opt_u64(mmu, "contextWindow") is .Some(win) && win > 0u64 {
+                            let used_i = inp + (cr ?? 0) + (cw ?? 0)
+                            if used_i > 0 && used_i.to_u64() <= win {
+                                used_opt = .Some(used_i.to_u64())
+                                size_opt = .Some(win)
+                            }
+                        }
+                    }
+                }
+            }
+            if inp > 0 || outp > 0 || used_opt.is_some() {
+                leader_emit_usage(peer.session, inp, outp, cr, cw, used_opt, size_opt)
+            }
+        }
+        if !peer.streamed { leader_emit_text(peer.session, ext_str(msg, "result")) }
     } else {
-        if acp_json_opt_field(msg,"id") is .Some(id) {
+        if acp_json_opt_field(msg, "id") is .Some(id) {
             if ext_raw(id) != peer.pending { return }
-            let .Some(result) = acp_json_opt_field(msg,"result") else { fail ServerError.Process { detail: "Codex Leader rejected turn" } }
-            let .Some(turn) = acp_json_opt_field(result,"turn") else { fail ServerError.Process { detail: "Missing Leader turn" } }
-            peer.turn = ext_str(turn,"id")
+            let .Some(result) = acp_json_opt_field(msg, "result") else { fail ServerError.Process { detail: "Codex Leader rejected turn" } }
+            let .Some(turn) = acp_json_opt_field(result, "turn") else { fail ServerError.Process { detail: "Missing Leader turn" } }
+            peer.turn = ext_str(turn, "id")
             if peer.turn.is_empty() { fail ServerError.Process { detail: "Missing Leader turn id" } }
             return
         }
+        let .Some(params) = acp_json_opt_field(msg, "params") else { return }
+        if ext_str(params, "threadId") != peer.session { return }
+        if method == "thread/name/updated" {
+            let t = ext_str(params, "name")
+            if !t.is_empty() { leader_emit_title(peer.session, t) }
+            return
+        }
+        if method == "thread/tokenUsage/updated" {
+            if acp_json_opt_field(params, "tokenUsage") is .Some(tu) {
+                let last_opt = acp_json_opt_field(tu, "last")
+                let total_opt = acp_json_opt_field(tu, "total")
+                let src: Option<std.json.Cursor> = match total_opt { .Some(t) => .Some(t), .None => last_opt }
+                let win_opt = acp_json_opt_u64(tu, "modelContextWindow")
+                let used_opt: Option<u64> = match last_opt {
+                    .Some(l) => acp_json_opt_u64(l, "totalTokens"),
+                    .None => .None,
+                }
+                if src is .Some(s) {
+                    let inp = acp_json_opt_i64(s, "inputTokens") ?? 0
+                    let outp = acp_json_opt_i64(s, "outputTokens") ?? 0
+                    let cr = acp_json_opt_i64(s, "cachedInputTokens")
+                    leader_emit_usage(peer.session, inp, outp, cr, .None, used_opt, win_opt)
+                }
+            }
+            return
+        }
         if peer.turn.is_empty() { return }
-        let .Some(params) = acp_json_opt_field(msg,"params") else { return }
-        if ext_str(params,"threadId") != peer.session { return }
         if method == "error" {
-            if ext_str(params,"turnId") != peer.turn { return }
-            let .Some(retry) = acp_json_opt_bool(params,"willRetry") else { return }
+            if ext_str(params, "turnId") != peer.turn { return }
+            let .Some(retry) = acp_json_opt_bool(params, "willRetry") else { return }
             let reason = codex_turn_failure(params)
             if !retry {
                 peer.reject(reason)
@@ -291,27 +549,73 @@ priv fn LeaderPeer.receive(mut peer: LeaderPeer, line: str) needs { std.sys.Stdi
             return
         }
         if method.starts_with("item/") {
-            if ext_str(params,"turnId") != peer.turn { return }
+            if ext_str(params, "turnId") != peer.turn { return }
             peer.retry_deadline_ms = 0
         }
         if method == "item/agentMessage/delta" {
-            leader_emit_text(peer.session,ext_str(params,"delta"))
+            leader_emit_text(peer.session, ext_str(params, "delta"))
             peer.streamed = true
             return
         }
+        if method == "item/reasoning/summaryTextDelta" || method == "item/reasoning/textDelta" {
+            leader_emit_thinking(peer.session, ext_str(params, "delta"))
+            peer.streamed_thinking = true
+            return
+        }
+        if method == "item/started" {
+            if acp_json_opt_field(params, "item") is .Some(item) {
+                let itype = ext_str(item, "type")
+                if itype == "mcpToolCall" || itype == "commandExecution" || itype == "fileChange" {
+                    let cid = ext_str(item, "id")
+                    let tname = if itype == "mcpToolCall" {
+                        let srv = ext_str(item, "server")
+                        let tn = ext_str(item, "tool")
+                        if !srv.is_empty() && !tn.is_empty() { "mcp__${srv}__${tn}" } else if !tn.is_empty() { tn } else { itype }
+                    } else { itype }
+                    let raw_in = match acp_json_opt_field(item, "arguments") {
+                        .Some(a) => ext_raw(a),
+                        .None => match acp_json_opt_str(item, "command") {
+                            .Some(c) => "{\"command\":${std.json.encode<str>(c)}}",
+                            .None => "{}",
+                        },
+                    }
+                    leader_emit_tool_started(peer.session, LeaderToolStart { call_id: cid, name: tname, raw_input_json: raw_in })
+                }
+            }
+            return
+        }
         if method == "item/completed" {
-            if acp_json_opt_field(params,"item") is .Some(item) {
-                if ext_str(item,"type") == "agentMessage" {
-                    if !peer.streamed { leader_emit_text(peer.session,ext_str(item,"text")) }
+            if acp_json_opt_field(params, "item") is .Some(item) {
+                let itype = ext_str(item, "type")
+                if itype == "agentMessage" {
+                    if !peer.streamed { leader_emit_text(peer.session, ext_str(item, "text")) }
                     peer.streamed = false
+                } else if itype == "reasoning" {
+                    if !peer.streamed_thinking {
+                        let t = ext_str(item, "text")
+                        if !t.is_empty() { leader_emit_thinking(peer.session, t) }
+                    }
+                    peer.streamed_thinking = false
+                } else if itype == "mcpToolCall" || itype == "commandExecution" || itype == "fileChange" {
+                    let cid = ext_str(item, "id")
+                    let st = ext_str(item, "status")
+                    let is_err = st == "failed" || st == "error" || acp_json_opt_field(item, "error").is_some()
+                    let out_txt = match acp_json_opt_field(item, "result") {
+                        .Some(r) => ext_raw(r),
+                        .None => match acp_json_opt_str(item, "aggregatedOutput") {
+                            .Some(ao) => ao,
+                            .None => ext_str(item, "error"),
+                        },
+                    }
+                    leader_emit_tool_finished(peer.session, cid, out_txt, is_err)
                 }
             }
             return
         }
         if method != "turn/completed" { return }
-        let .Some(turn) = acp_json_opt_field(params,"turn") else { return }
-        if ext_str(turn,"id") != peer.turn { return }
-        if ext_str(turn,"status") != "completed" {
+        let .Some(turn) = acp_json_opt_field(params, "turn") else { return }
+        if ext_str(turn, "id") != peer.turn { return }
+        if ext_str(turn, "status") != "completed" {
             peer.reject(codex_turn_failure(turn))
             return
         }
@@ -410,7 +714,7 @@ pub fn leader_acp_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Proce
 }
 
 priv fn LeaderPeer.stop(move peer: LeaderPeer) needs { std.sys.Process } {
-    let LeaderPeer { child, output: _, session: _, claude: _, streamed: _, pending: _, turn: _, retry_deadline_ms: _ } = move peer
+    let LeaderPeer { child, output: _, session: _, claude: _, streamed: _, streamed_thinking: _, last_model: _, pending: _, turn: _, retry_deadline_ms: _ } = move peer
     child.abort()
 }
 

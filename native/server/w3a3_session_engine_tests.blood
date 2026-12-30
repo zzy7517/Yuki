@@ -1,0 +1,699 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3A Track 3 (`M-008`, `M-009`, `M-010`) Regression & Parity Test Suite
+// Isolated TempDir + SQLite only — NEVER touches `~/.yuki`.
+// ============================================================================
+
+priv fn w3a3_seed_db(db: SqliteDb) needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    db.exec(
+        "INSERT INTO machine (id, kind, name, status, created_at)
+           VALUES ('m-local', 'primary', 'Workstation', 'online', 100);
+         INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+           VALUES ('ag-claude', 'ClaudeA', 'claude', 'claude-sonnet-4-6', 'm-local', 100, 100),
+                  ('ag-codex', 'CodexA', 'codex', 'gpt-5', 'm-local', 100, 100),
+                  ('ag-ag', 'AntiA', 'antigravity', 'gemini-2.5-pro', 'm-local', 100, 100);
+         INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+           VALUES ('proj-w3', 'm-local', 'W3Proj', 'project', 100, 100);
+         INSERT INTO conversation (id, project_id, kind, name, name_source, goal, decided, steward_id, direct_agent_id, archived, read_seq, last_seq, scope, own_context, created_at, updated_at)
+           VALUES ('conv-a', 'proj-w3', 'group', 'Alpha', 'user', '', '', 'ag-claude', 'ag-claude', 0, 0, 5, 'project', 0, 100, 100),
+                  ('conv-b', 'proj-w3', 'group', 'Beta', 'user', '', '', 'ag-claude', 'ag-claude', 0, 0, 8, 'project', 0, 100, 100);
+         INSERT INTO session (id, agent_id, conversation_id, project_id, runtime, native_id, cwd, model, purpose, last_seq, created_at, updated_at)
+           VALUES ('sess-c1', 'ag-claude', 'conv-a', 'proj-w3', 'claude', 'nat-c1', '/tmp/w3', 'claude-sonnet-4-6', 'chat', 0, 100, 100),
+                  ('sess-x1', 'ag-codex', 'conv-a', 'proj-w3', 'codex', 'nat-x1', '/tmp/w3', 'gpt-5', 'chat', 0, 100, 100);
+         INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+           VALUES ('conv-a', 'ag-claude', 'sess-c1', 0, 100),
+                  ('conv-b', 'ag-claude', NULL, 0, 100),
+                  ('conv-a', 'ag-codex', 'sess-x1', 0, 100);",
+    )?
+}
+
+priv fn w3a3_make_engine(sid: str, nid: str, runtime: str, now_ms: i64) -> SessionEngine {
+    SessionEngine.new(SessionEngineConfig {
+        identity: SessionIdentity {
+            session_id: sid.clone(),
+            native_id: nid.clone(),
+            runtime: runtime.clone(),
+            conn_gen: 1u64,
+            instance_id: 1u64,
+        },
+        purpose: .Chat,
+        restricted: false,
+        capabilities: SessionCapabilities {
+            steer: true,
+            queue: true,
+            withdraw: true,
+            stop_task: true,
+            resume: true,
+            images: .Some(true),
+            subagent_no_terminal: false,
+        },
+        model: if runtime == "codex" { "gpt-5" } else { "claude-sonnet-4-6" },
+        scope: .ProjectShared,
+        persisted_committed_seq: .None,
+        persisted_baseline: .None,
+        charged_unknown: false,
+        now_ms,
+    })
+}
+
+// ----------------------------------------------------------------------------
+// M-008: Detached Broker Generations, Socket Resolution & Dual-Gen Drain
+// ----------------------------------------------------------------------------
+
+test "W3A-3 M-008 generations.json roundtrip, socket resolution, and test-env fallback" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a3-m008-gen")?
+        defer tmp.close_quiet()
+
+        // Fingerprint sanitization strips unsafe path characters.
+        let fp = host_broker_sanitize_fingerprint("v0.1.0/dev:2026+build!")
+        assert !fp.contains("/")
+        assert !fp.contains(":")
+        assert fp.starts_with("v0.1.0")
+
+        // Atomic save + load of generations.json.
+        let base_root = std.path.join(tmp.path(), "local-daemon")
+        let gen_a = host_broker_gen_root(base_root, "gen-alpha")
+        let gen_b = host_broker_gen_root(base_root, "gen-beta")
+        let sock_a = BrokerPaths.for_root(gen_a).socket_path
+        let sock_b = BrokerPaths.for_root(gen_b).socket_path
+
+        host_broker_save_generations(base_root, "gen-beta", [
+            HostBrokerGenRecord { fingerprint: "gen-alpha", root: gen_a.clone(), socket: sock_a.clone(), pid: 1001u32, started_at: 1000i64 },
+            HostBrokerGenRecord { fingerprint: "gen-beta", root: gen_b.clone(), socket: sock_b.clone(), pid: 1002u32, started_at: 2000i64 },
+        ])
+        let (cur_fp, loaded) = host_broker_load_generations(base_root)
+        assert cur_fp == "gen-beta"
+        assert loaded.len() == 2u64
+        assert loaded[0].fingerprint == "gen-alpha"
+        assert loaded[1].pid == 1002u32
+
+        // Socket resolution prefers run/agent-1.sock and falls back to agent.sock.
+        let run_dir = std.path.join(gen_a, "run")
+        if (try broker_ensure_private_dir(run_dir)) is .Err(_) { assert false }
+        let direct_sock = std.path.join(gen_a, "agent.sock")
+        std.sys.Fs.write(direct_sock, std.bytes.of_str("sock"))?
+        assert host_broker_resolve_socket_path(gen_a) == direct_sock
+        std.sys.Fs.write(sock_a, std.bytes.of_str("sock"))?
+        assert host_broker_resolve_socket_path(gen_a) == sock_a
+
+        // In unit test runner (`blood test`), lazy broker initialization disables spawning cleanly.
+        let mgr = HostLocalBrokerManager.new(tmp.path())
+        host_broker_ensure_initialized(mut mgr)
+        if mgr.broker_bin.is_none() {
+            assert !mgr.enabled
+        }
+    }
+}
+
+test "W3A-3 M-008 dual-gen detached broker drain, expectedLaunch reject, ring replay, and detach" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a3-m008-live")?
+        defer tmp.close_quiet()
+
+        // Locate built `yuki-server` binary (created by `server:build`) for real detached broker E2E test.
+        let candidates: Vec<str> = [
+            "dist/yuki-server",
+            "native/server/dist/yuki-server",
+        ]
+        let bin_opt: Option<str> = .None
+        for c in candidates {
+            if (try std.sys.Fs.exists(c)) == .Ok(true) {
+                bin_opt = .Some(c.clone())
+                break
+            }
+        }
+        let .Some(broker_bin) = bin_opt else {
+            // Even without prebuilt binary, verify BrokerState dual-gen stop({ifIdle:true}) directly.
+            let root = std.path.join(tmp.path(), "broker-direct")
+            let cfg = BrokerConfig.default_for(root, "fp-old")
+            let paths = BrokerPaths.for_root(root)
+            let st = BrokerState.new(move cfg, move paths, 100u32, 1000i64, 0u64)
+            let c1 = BrokerClient.new(1u64, -1i32, 1000i64)
+            test_dispatch_str(mut st, mut c1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"protocolVersion\":1,\"clientId\":\"host-1\"}}")
+            let _ = test_drain_outbox_frames(mut c1)?
+            test_dispatch_str(mut st, mut c1, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"daemon.stop\",\"params\":{\"ifIdle\":true}}")
+            let frames = test_drain_outbox_frames(mut c1)?
+            assert frames.len() >= 1u64
+            assert st.stopping
+            return
+        }
+
+        // Use a short `/tmp` root so `<root>/ld/gen-<fp>/run/agent-1.sock` stays well under Linux's 108-byte `UNIX_PATH_MAX`.
+        let short_root = "/tmp/ys-w3b-${std.os.current_pid()}-${std.sys.Clock.now() % 100000u64}"
+        defer { if (try std.sys.Fs.remove_tree(short_root)) is .Err(_) { () } }
+        let base_root = std.path.join(short_root, "ld")
+        // 1. Spawn legacy generation `fp-old` as a real detached `yuki-server broker`.
+        let old_mgr = HostLocalBrokerManager {
+            enabled: true, initialized: true, base_root: base_root.clone(),
+            fingerprint: "fp-old", broker_bin: .Some(broker_bin.clone()),
+            legacy_gens: [], session_sockets: Map.new(), last_drain_check_ms: 0i64,
+        }
+        let old_sock = match host_broker_ensure_current_socket(mut old_mgr, 1000i64) {
+            .Ok(s) => s,
+            .Err(msg) => { assert msg == ""; return },
+        }
+        assert !old_sock.is_empty()
+
+        // 2. Spawn current generation `fp-cur` as a second detached `yuki-server broker`.
+        let cur_mgr = HostLocalBrokerManager {
+            enabled: true, initialized: true, base_root: base_root.clone(),
+            fingerprint: "fp-cur", broker_bin: .Some(broker_bin.clone()),
+            legacy_gens: [], session_sockets: Map.new(), last_drain_check_ms: 0i64,
+        }
+        let cur_sock = match host_broker_ensure_current_socket(mut cur_mgr, 2000i64) {
+            .Ok(s) => s,
+            .Err(msg) => { assert msg == ""; return },
+        }
+        assert cur_sock != old_sock
+
+        // 3. Discover & drain: idle `fp-old` MUST stop via `daemon.stop({ifIdle:true})` and be removed;
+        //    `fp-cur` MUST survive!
+        let drained = host_broker_discover_and_drain(mut cur_mgr, 3000i64)
+        assert drained == 1u64
+        assert cur_mgr.legacy_gens.is_empty()
+
+        // 4. Connect to surviving `fp-cur`, verify `detach()` leaves it alive and reconnectable!
+        let conn1 = match host_broker_connect_socket(broker_bin, cur_sock, .Some("fp-cur"), 3_000u64) {
+            .Ok(c) => move c,
+            .Err(msg) => { assert false; let _ = msg; return },
+        }
+        assert conn1.fingerprint == "fp-cur"
+        host_broker_detach(move conn1)
+
+        // Reconnect proves detach did NOT kill the detached broker!
+        let conn2 = match host_broker_connect_socket(broker_bin, cur_sock, .Some("fp-cur"), 3_000u64) {
+            .Ok(c) => move c,
+            .Err(msg) => { assert false; let _ = msg; return },
+        }
+        // Verify `session.attach` rejects unknown session cleanly.
+        let replay: Vec<DriverEvent> = []
+        let att_err = host_broker_session_attach(mut conn2, "nonexistent-sid", -1i64, "h1", "claude", .None, false, mut replay)
+        assert att_err is .Err(_)
+
+        // Cleanly stop `fp-cur` so zero detached processes leak out of the test.
+        let stop_res = host_broker_daemon_stop_if_idle(mut conn2)
+        assert stop_res == .Ok(true)
+        host_broker_detach(move conn2)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// M-009: Two-World SessionEngine/Fold + Full CommitBatch + saveLaunch + Cursor
+// ----------------------------------------------------------------------------
+
+test "W3A-3 M-009 SessionEngine.on_driver_event + finish_turn persists thinking, tools, images, usage, and context" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a3-m009-fold")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a3_seed_db(db)?
+
+        let eng = w3a3_make_engine("sess-c1", "nat-c1", "claude", 10_000i64)
+        let _ = eng.begin_turn(.Some("turn-1"), .Some("Explain and run MCP tool"), 10_000i64)
+
+        // Feed full sequence of DriverEvents through SessionEngine.on_driver_event.
+        let (v1, _, _, _) = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 1u64, received_at_ms: 10_010u64,
+            payload: .ThinkingDelta { text: "Planning the call..." },
+        }, 10_010i64)
+        assert v1 == .Ok
+
+        // Antigravity/MCP tool with secret key in raw_input.
+        let (v2, _, _, _) = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 2u64, received_at_ms: 10_020u64,
+            payload: .ToolCallStarted {
+                call_id: "call-1",
+                name: "search_docs",
+                raw_input: "{\"query\":\"fold\",\"apiKey\":\"sk-secret-value-12345\"}",
+            },
+        }, 10_020i64)
+        assert v2 == .Ok
+
+        let (v3, _, _, _) = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 3u64, received_at_ms: 10_030u64,
+            payload: .ToolCallFinished { call_id: "call-1", result: "found 3 hits", is_error: false },
+        }, 10_030i64)
+        assert v3 == .Ok
+
+        let (v4, _, _, _) = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 4u64, received_at_ms: 10_040u64,
+            payload: .Signal { name: "image_block", data: "{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}" },
+        }, 10_040i64)
+        assert v4 == .Ok
+
+        let (v5, _, _, _) = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 5u64, received_at_ms: 10_050u64,
+            payload: .TextDelta { text: "All done with 3 hits." },
+        }, 10_050i64)
+        assert v5 == .Ok
+
+        let (v6, _, _, _) = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 6u64, received_at_ms: 10_060u64,
+            payload: .UsageReported { input: 100i64, output: 45i64, cache_read: .Some(300i64), cache_write: .Some(50i64) },
+        }, 10_060i64)
+        assert v6 == .Ok
+
+        let (v7, _, _, _) = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 7u64, received_at_ms: 10_070u64,
+            payload: .ContextUsage { used: 12_500u64, size: 200_000u64 },
+        }, 10_070i64)
+        assert v7 == .Ok
+
+        let (_, _, title_echo, _) = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 8u64, received_at_ms: 10_080u64,
+            payload: .TitleUpdated { title: "# Heading echo" },
+        }, 10_080i64)
+        assert title_echo.is_none()
+
+        let (_, _, title_ok, _) = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 9u64, received_at_ms: 10_090u64,
+            payload: .TitleUpdated { title: "MCP Fold Summary" },
+        }, 10_090i64)
+        assert title_ok == .Some("MCP Fold Summary")
+
+        let (_, _, _, cmds_opt) = eng.on_driver_event(DriverEvent {
+            session_id: "sess-c1", native_id: "nat-c1", seq: 10u64, received_at_ms: 10_100u64,
+            payload: .CommandsUpdated { commands: ["/compact", "/clear"] },
+        }, 10_100i64)
+        assert cmds_opt is .Some(cs) && cs.len() == 2u64
+
+        // Finish turn and commit via host_db_apply_commit_batch.
+        let batch_opt = eng.finish_turn(SessionRunEnd.completed(), 10_110i64)
+        let .Some(batch) = batch_opt else { assert false; return }
+        assert batch.rows.len() >= 3u64
+        assert batch.usage_deltas.len() >= 1u64
+
+        let ack1 = host_db_apply_commit_batch(db, batch, .None, 10_110i64)
+        assert ack1.ok
+        let entry_count_1 = db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id='sess-c1';")?
+        let usage_count_1 = db.query_i64("SELECT COUNT(*) FROM usage WHERE session_id='sess-c1';")?
+        assert entry_count_1 >= 3i64
+        assert usage_count_1 >= 1i64
+
+        // Verify persisted JSON contains thinking, toolCall, toolResult, and image blocks!
+        let all_json = db.query_text("SELECT GROUP_CONCAT(message, '\n') FROM session_entry WHERE session_id='sess-c1';")?
+        assert all_json.contains("Planning the call...")
+        assert all_json.contains("search_docs")
+        assert all_json.contains("found 3 hits")
+        assert all_json.contains("iVBORw0KGgo=")
+        assert all_json.contains("All done with 3 hits.")
+
+        // Idempotent replay of the exact same batch MUST NOT duplicate session_entry or usage rows!
+        let ack2 = host_db_apply_commit_batch(db, batch, .None, 10_120i64)
+        assert ack2.ok
+        assert db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id='sess-c1';")? == entry_count_1
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE session_id='sess-c1';")? == usage_count_1
+
+        // Persist & hydrate context reading from SQLite (`context_used`, `context_window`, `context_source`).
+        let ctx_saved = eng.context.reading.clone()
+        assert ctx_saved.used == .Some(12_500i64)
+        assert ctx_saved.window == .Some(200_000i64)
+        db.with_transaction() {
+            host_db_save_session_context_tx(db, "sess-c1", ctx_saved)?
+        }?
+        let eng2 = w3a3_make_engine("sess-c1", "nat-c1", "claude", 10_200i64)
+        host_session_hydrate_context_from_db(db, "sess-c1", mut eng2.context)
+        assert eng2.context.reading.used == .Some(12_500i64)
+        assert eng2.context.reading.window == .Some(200_000i64)
+        assert eng2.context.reading.reason == .Valid
+    }
+}
+
+test "W3A-3 M-009 Claude TurnResult single-turn fallback, atomic saveLaunch, and checkRemoteCursor" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a3-m009-launch")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a3_seed_db(db)?
+
+        // 1. Claude single-turn TurnResult fallback succeeds when num_turns == 1 & no boundary crossed.
+        let ctx1 = SessionContextState.new("sess-c1", "claude", .Solo, "claude-sonnet-4-6", .None, 1000i64)
+        ctx1.start_run("r1")
+        ctx1.see_claude_assistant_model("claude-sonnet-4-6")
+        assert ctx1.apply_claude_result_fallback("success", 1i64, 500i64, 2000i64, 100i64, 200_000i64, 1050i64)
+        assert ctx1.reading.used == .Some(2600i64)
+        assert ctx1.reading.window == .Some(200_000i64)
+
+        // 2. Suppressed after tool boundary or when num_turns > 1.
+        let ctx2 = SessionContextState.new("sess-c1", "claude", .Solo, "claude-sonnet-4-6", .None, 1000i64)
+        ctx2.start_run("r2")
+        ctx2.see_claude_assistant_model("claude-sonnet-4-6")
+        ctx2.see_claude_boundary()
+        assert !ctx2.apply_claude_result_fallback("success", 1i64, 500i64, 2000i64, 100i64, 200_000i64, 1050i64)
+        assert ctx2.reading.used.is_none()
+
+        let ctx3 = SessionContextState.new("sess-c1", "claude", .Solo, "claude-sonnet-4-6", .None, 1000i64)
+        ctx3.start_run("r3")
+        ctx3.see_claude_assistant_model("claude-sonnet-4-6")
+        assert !ctx3.apply_claude_result_fallback("success", 2i64, 500i64, 2000i64, 100i64, 200_000i64, 1050i64)
+
+        // 3. Atomic saveLaunch clears native_session_file & breakdown when native_id changes,
+        //    and resets Codex charged_usage on every launch while preserving Claude charged_usage.
+        db.exec(
+            "UPDATE session SET native_session_file='/tmp/old.jsonl', context_breakdown_json='{\"a\":1}',
+                    charged_usage='{\"input\":10,\"output\":5}', remote_seq=12
+             WHERE id='sess-x1';
+             UPDATE session SET charged_usage='{\"input\":20,\"output\":8}' WHERE id='sess-c1';",
+        )?
+        host_db_save_launch(db, "sess-c1", "nat-c1", .Some(5i64), .Some("{\"launch\":true}"), .Some("claude-sonnet-4-6"), .None, 2000i64)?
+        assert db.query_text("SELECT COALESCE(charged_usage,'') FROM session WHERE id='sess-c1';")? == "{\"input\":20,\"output\":8}"
+
+        host_db_save_launch(db, "sess-x1", "nat-x1", .Some(12i64), .Some("{\"launch\":true}"), .Some("gpt-5"), .None, 2000i64)?
+        // Same native_id preserves native_session_file & breakdown, while Codex resets charged_usage to NULL.
+        assert db.query_text("SELECT COALESCE(native_session_file,'') FROM session WHERE id='sess-x1';")? == "/tmp/old.jsonl"
+        assert db.query_text("SELECT COALESCE(context_breakdown_json,'') FROM session WHERE id='sess-x1';")? == "{\"a\":1}"
+        assert db.query_text("SELECT COALESCE(charged_usage,'NULL') FROM session WHERE id='sess-x1';")? == "NULL"
+
+        // Changed native_id clears native_session_file, context_breakdown_json, and Codex charged_usage!
+        host_db_save_launch(db, "sess-x1", "nat-x2-fresh", .None, .Some("{\"launch\":2}"), .Some("gpt-5"), .None, 2100i64)?
+        assert db.query_text("SELECT COALESCE(native_session_file,'NULL') FROM session WHERE id='sess-x1';")? == "NULL"
+        assert db.query_text("SELECT COALESCE(context_breakdown_json,'NULL') FROM session WHERE id='sess-x1';")? == "NULL"
+        assert db.query_text("SELECT COALESCE(charged_usage,'NULL') FROM session WHERE id='sess-x1';")? == "NULL"
+
+        // 4. checkRemoteCursor heals remote_seq > ring_last_seq to NULL and preserves valid cursors.
+        db.exec("UPDATE session SET remote_seq=50 WHERE id='sess-x1';")?
+        assert !host_db_check_remote_cursor(db, "sess-x1", 60i64)?
+        assert db.query_i64("SELECT remote_seq FROM session WHERE id='sess-x1';")? == 50i64
+        assert host_db_check_remote_cursor(db, "sess-x1", 10i64)?
+        assert db.query_text("SELECT COALESCE(CAST(remote_seq AS TEXT),'NULL') FROM session WHERE id='sess-x1';")? == "NULL"
+    }
+}
+
+// ----------------------------------------------------------------------------
+// M-010: Launch Options, Reopen, Unlisted Resume Replace, /goal, & Title
+// ----------------------------------------------------------------------------
+
+test "W3A-3 M-010 launch options, reopen detection, unlisted resume replace, /goal, and title" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a3-m010-opts")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a3_seed_db(db)?
+
+        // Reopen detection across all 6 conditions.
+        let base_reopen = SessionReopenCheck {
+            open_model_override: .Some("gpt-5"), asked_model_override: .Some("gpt-5"),
+            open_leader: false, asked_leader: false,
+            open_profile_id: .Some("prof-1"), asked_profile_id: .Some("prof-1"),
+            open_dirs: ["/a", "/b"], asked_dirs: ["/b", "/a"],
+            open_rust_sig: "off", asked_rust_sig: "off",
+            open_draining: false, is_idle: true,
+        }
+        assert !session_context_needs_reopen(base_reopen)
+        let model_changed = base_reopen.clone()
+        model_changed.asked_model_override = .Some("gpt-5-mini")
+        assert session_context_needs_reopen(model_changed)
+        let leader_changed = base_reopen.clone()
+        leader_changed.asked_leader = true
+        assert session_context_needs_reopen(leader_changed)
+        let dir_changed = base_reopen.clone()
+        dir_changed.asked_dirs = ["/a", "/c"]
+        assert session_context_needs_reopen(dir_changed)
+        let draining_idle = base_reopen.clone()
+        draining_idle.open_draining = true
+        draining_idle.is_idle = true
+        assert session_context_needs_reopen(draining_idle)
+        let draining_busy = base_reopen.clone()
+        draining_busy.open_draining = true
+        draining_busy.is_idle = false
+        assert !session_context_needs_reopen(draining_busy)
+
+        // Model selection, efforts, disallowed tools, keptOnResume, inline instructions, errors.
+        assert session_model_for_launch(.Some("Display Name With Spaces"), .Some("claude-sonnet-4-6")) == .Some("claude-sonnet-4-6")
+        assert session_efforts_for("claude", .Some("xhigh")) == .Some("max")
+        assert session_efforts_for("codex", .Some("max")) == .Some("xhigh")
+        assert session_efforts_for("claude", .Some("off")).is_none()
+        let claude_leader_deny = session_disallowed_tools_for(SessionToolPolicy { is_leader: true, is_bug_review: false }, "claude")
+        assert claude_leader_deny.len() >= 4u64
+        assert session_kept_on_resume("claude")
+        assert session_kept_on_resume("codex")
+        assert !session_kept_on_resume("opencode")
+        assert session_with_instructions_inline(.Some("Be brief"), "Hi").contains("<instructions>\nBe brief\n</instructions>")
+        assert session_is_unlisted_resume_error("Error: No conversation found with session ID abc")
+        assert session_is_gone_error("session gone: broker exited")
+
+        // /goal parser.
+        assert session_parse_goal_command("/goal clear") == .Some(.Clear)
+        assert session_parse_goal_command("/goal pause") == .Some(.SetStatus { status: "paused" })
+        assert session_parse_goal_command("/goal resume") == .Some(.SetStatus { status: "active" })
+        assert session_parse_goal_command("/goal --tokens 5000 Ship parity") == .Some(.SetObjective { objective: "Ship parity", token_budget: .Some(5000i64) })
+        assert session_parse_goal_command("/goal --tokens 0 Bad") is .Some(.Invalid { .. })
+
+        // Unlisted resume replacement retires old session & rebinds participant.
+        let .Some(old_row) = host_db_get_session(db, "sess-c1")? else { assert false; return }
+        let rep = host_db_replace_session(db, old_row, "sess-c1-rep", 3000i64)?
+        assert rep.id == "sess-c1-rep"
+        assert rep.native_id.is_none()
+        assert db.query_i64("SELECT retired FROM session WHERE id='sess-c1';")? == 1i64
+        assert db.query_text("SELECT session_id FROM participant WHERE conversation_id='conv-a' AND agent_id='ag-claude';")? == "sess-c1-rep"
+
+        // Title filter + session_title update semantics (`from_session` vs first-claim).
+        assert session_filter_echo_title("# Echo").is_none()
+        assert session_filter_echo_title("Clean Title") == .Some("Clean Title")
+        assert host_db_set_session_title(db, "sess-c1-rep", "Auto Title", false)?
+        assert db.query_text("SELECT session_title FROM session WHERE id='sess-c1-rep';")? == "Auto Title"
+        assert !host_db_set_session_title(db, "sess-c1-rep", "No Overwrite", false)?
+        assert host_db_set_session_title(db, "sess-c1-rep", "Session Authoritative", true)?
+        assert db.query_text("SELECT session_title FROM session WHERE id='sess-c1-rep';")? == "Session Authoritative"
+    }
+}
+
+// ----------------------------------------------------------------------------
+// M-010: Project-Shared Contexts, Handoff & Interrupted Continuations
+// ----------------------------------------------------------------------------
+
+test "W3A-3 M-010 project-shared contexts, session_seen, handoff, and interrupted continuations" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a3-m010-ctx")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a3_seed_db(db)?
+
+        // Select shared context for conv-a, then conv-b in the same project (`proj-w3`).
+        let marks: Vec<HostProjectContextMark> = [
+            HostProjectContextMark { conversation_id: "conv-a", session_id: .Some("sess-c1"), last_seq: 5i64, from_seq: 0i64 },
+            HostProjectContextMark { conversation_id: "conv-b", session_id: .None, last_seq: 8i64, from_seq: 0i64 },
+        ]
+        let (row1, _, ctx1, _) = host_context_select_for_turn(
+            db, "ag-claude", "claude", .Some("claude-sonnet-4-6"), "proj-w3", .Some("conv-a"),
+            "/tmp/w3", "sess-shared-1", marks, 4000i64,
+        )?
+        assert !ctx1.is_empty()
+        let (row2, _, ctx2, _) = host_context_select_for_turn(
+            db, "ag-claude", "claude", .Some("claude-sonnet-4-6"), "proj-w3", .Some("conv-b"),
+            "/tmp/w3", "sess-shared-2", marks, 4100i64,
+        )?
+        // Both conversations in `proj-w3` share the SAME active context session!
+        assert row1.id == row2.id
+        assert ctx2 == "current"
+
+        // Mark told advances `session_seen` and `participant.last_seq`.
+        host_db_session_mark_told(db, row1.id, "conv-a", 12i64)?
+        let seen = host_db_session_seen_get(db, row1.id, "conv-a")?
+        assert seen == 12i64
+
+        // Provisional handoff + atomic commit retires old session and binds new one.
+        let prov = host_db_insert_provisional_session(db, HostEnsureSessionInput {
+            session_id: "sess-handoff-1", agent_id: .Some("ag-claude"), conversation_id: .Some("conv-a"),
+            project_id: .Some("proj-w3"), task_id: .None, runtime: "claude", cwd: "/tmp/w3",
+            model: "claude-sonnet-4-6", purpose: "chat", at: 4200i64,
+        })?
+        assert prov.id == "sess-handoff-1"
+        let retired = host_db_commit_handoff(db, "sess-handoff-1", "conv-a", "ag-claude", 4300i64)?
+        assert retired.len() >= 1u64
+        assert db.query_text("SELECT session_id FROM participant WHERE conversation_id='conv-a' AND agent_id='ag-claude';")? == "sess-handoff-1"
+
+        // Interrupted turn continuation planner (chat + task).
+        db.exec(
+            "UPDATE session SET native_id='nat-handoff-1' WHERE id='sess-handoff-1';
+             INSERT INTO message (id, conversation_id, seq, kind, author, text, status, created_at, updated_at)
+               VALUES ('msg-u-1', 'conv-a', 19, 'message', 'user', 'Please continue', 'done', 4350, 4350);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, root_message_id, reply_to_id, created_at, updated_at)
+               VALUES ('msg-int-1', 'conv-a', 20, 'message', 'agent', 'ag-claude', '', 'failed', 'msg-u-1', 'msg-u-1', 4400, 4400);
+             INSERT INTO task (id, project_id, title, description, status, assignee_agent, created_at, updated_at)
+               VALUES ('task-int-1', 'proj-w3', 'Interrupted Task', 'Resume me', 'in_progress', 'ag-codex', 4400, 4400);
+             INSERT INTO task_run (id, task_id, role, session_id, status, error, reported, created_at, finished_at)
+               VALUES ('run-int-1', 'task-int-1', 'executor', 'sess-x1', 'interrupted', 'host_restarted', 0, 4400, 4450);",
+        )?
+        let (chat_plans, task_plans) = host_plan_interrupted_continuations(db, 4500i64)?
+        assert chat_plans.len() >= 1u64
+        assert task_plans.len() >= 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// M-010: Native Children Persistence, 250ms Coalesce, Redact, Budget & Retirement
+// ----------------------------------------------------------------------------
+
+test "W3A-3 M-010 native children persist/hydrate/boot-recover, Antigravity/Vibe mirror, redact, and retirement" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a3-m010-child")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a3_seed_db(db)?
+
+        // 1. Recursive JSON redaction + binary-search maxFittingLength.
+        let red = session_redact_json_value("{\"nested\":{\"apiKey\":\"topsecret\",\"note\":\"Bearer sk-1234567890abcdef1234567890\"},\"ok\":42}")
+        assert !red.contains("topsecret")
+        assert red.contains("[REDACTED]")
+        assert red.contains("42")
+        let clipped = session_max_fitting_length("hello 世界 世界 世界", 16u64)
+        assert std.json.encode<str>(clipped).len() <= 16u64
+        assert !clipped.is_empty()
+
+        // 2. Antigravity invoke_subagent + manage_subagents(kill / kill_all) + Vibe agents.spawn.
+        let ag_ch = SessionChildren.new("antigravity", false)
+        assert ag_ch.observe_acp_tool(AcpToolObserveEvent {
+            root_session_id: "root-ag", tool_name: "invoke_subagent", call_id: "c-ag-1",
+            raw_input: "{\"Role\":\"verifier\",\"Model\":\"gemini-2.5-pro\"}",
+            raw_output: "{\"conversationId\":\"child-conv-1\"}",
+            is_finished: true, is_error: false, seq: 1i64, at_ms: 5000i64,
+        })
+        assert ag_ch.observe_acp_tool(AcpToolObserveEvent {
+            root_session_id: "root-ag", tool_name: "invoke_subagent", call_id: "c-ag-2",
+            raw_input: "{\"Role\":\"builder\"}",
+            raw_output: "{\"conversationId\":\"child-conv-2\"}",
+            is_finished: true, is_error: false, seq: 2i64, at_ms: 5010i64,
+        })
+        assert ag_ch.active_count() == 2u64
+        assert ag_ch.observe_acp_tool(AcpToolObserveEvent {
+            root_session_id: "root-ag", tool_name: "manage_subagents", call_id: "c-kill",
+            raw_input: "{\"Action\":\"kill\",\"ConversationIds\":[\"child-conv-1\"]}",
+            raw_output: "{}", is_finished: true, is_error: false, seq: 3i64, at_ms: 5020i64,
+        })
+        assert ag_ch.active_count() == 1u64
+
+        // 3. Persist, hydrate, and boot-recover running native children.
+        session_native_child_save_all(db, "sess-c1", ag_ch, SESSION_MAX_NATIVE_CHILDREN)?
+        let hydrated = SessionChildren.new("antigravity", false)
+        let n_hyd = session_native_child_hydrate(db, "sess-c1", mut hydrated)?
+        assert n_hyd == 2u64
+        assert hydrated.active_count() == 1u64
+
+        let live_empty: Set<str> = Set.new()
+        let recovered = session_native_child_recover_on_boot(db, live_empty, 6000i64)?
+        assert recovered == 1u64
+        let hydrated2 = SessionChildren.new("antigravity", false)
+        let _ = session_native_child_hydrate(db, "sess-c1", mut hydrated2)?
+        assert hydrated2.active_count() == 0u64
+
+        // Vibe agents.spawn + error settle.
+        let vibe_ch = SessionChildren.new("vibe", false)
+        assert vibe_ch.observe_acp_tool(AcpToolObserveEvent {
+            root_session_id: "root-v", tool_name: "agents.spawn", call_id: "v-1",
+            raw_input: "{\"task\":\"lint\",\"child_session_id\":\"v-child-1\"}",
+            raw_output: "", is_finished: false, is_error: false, seq: 1i64, at_ms: 6100i64,
+        })
+        assert vibe_ch.active_count() == 1u64
+        assert vibe_ch.observe_acp_tool(AcpToolObserveEvent {
+            root_session_id: "root-v", tool_name: "agents.spawn", call_id: "v-1",
+            raw_input: "{}", raw_output: "boom", is_finished: true, is_error: true, seq: 2i64, at_ms: 6200i64,
+        })
+        assert vibe_ch.active_count() == 0u64
+
+        // 4. 250ms coalesce tracker.
+        let flusher = NativeChildFlushTracker.new()
+        flusher.mark_dirty("sess-c1", 7000i64)
+        assert flusher.take_due(7100i64).is_empty()
+        let due = flusher.take_due(7250i64)
+        assert due.len() == 1u64 && due[0] == "sess-c1"
+
+        // 5. Codex native_session_file fencing + idempotent usage reconciliation.
+        assert host_db_save_native_file(db, "sess-x1", "nat-x1", "/tmp/codex-rollout.jsonl", 8000i64)?
+        assert !host_db_save_native_file(db, "sess-x1", "wrong-native-id", "/tmp/stale.jsonl", 8010i64)?
+        assert db.query_text("SELECT native_session_file FROM session WHERE id='sess-x1';")? == "/tmp/codex-rollout.jsonl"
+        let .Some(xrow) = host_db_get_session(db, "sess-x1")? else { assert false; return }
+        let cdeltas: Vec<SessionUsageDelta> = [SessionUsageDelta {
+            idempotency_key: "codex-rec-1", turn_id: "t-x1", seq: 1i64, index: 0u64,
+            model: "gpt-5", provider_cost: .None,
+            usage: SessionUsageCounts { input: 200i64, output: 80i64, cache_read: 50i64, cache_write: 0i64, reasoning: .Some(20i64), total_tokens: 280i64 },
+            cache_reported: true, cache_write_1h: .None, aggregate: false, thread: "root", parent: .None, span_id: .None, at_ms: 8100i64,
+        }]
+        assert host_db_reconcile_codex_usage(db, xrow, .None, cdeltas, 8100i64)? == 1u64
+        assert host_db_reconcile_codex_usage(db, xrow, .None, cdeltas, 8100i64)? == 0u64
+
+        // 6. FailureClass + observedCommands LRU + deferred retirement queue.
+        let (fcls, fcred) = session_classify_error_text("401 unauthorized: invalid api key")
+        assert fcls == .Auth && fcred == .Some(.Rejected)
+        assert session_machine_in_sentence("Workstation").contains("Workstation")
+        let expl = session_explain_failure(fcls, fcred, "claude", .Some("Workstation"))
+        assert !expl.is_empty()
+
+        let cache = SessionCommandCache.new()
+        cache.max_entries = 2u64
+        cache.put("m-local", "claude", "/a", SessionCommands { entries: [SessionCommandEntry { name: "/a", description: .None, argument_hint: .None, source: .None }], observed_at_ms: 9000i64 })
+        cache.put("m-local", "codex", "/b", SessionCommands { entries: [SessionCommandEntry { name: "/b", description: .None, argument_hint: .None, source: .None }], observed_at_ms: 9001i64 })
+        cache.put("m-local", "vibe", "/c", SessionCommands { entries: [SessionCommandEntry { name: "/c", description: .None, argument_hint: .None, source: .None }], observed_at_ms: 9002i64 })
+        assert cache.get("m-local", "claude", "/a").is_none()
+        assert cache.get("m-local", "vibe", "/c").is_some()
+
+        let rq = SessionRetirementQueue.new()
+        assert rq.try_begin_session_open("sess-c1")
+        assert !rq.try_begin_session_open("sess-c1")
+        rq.end_session_open("sess-c1")
+        rq.set_spoke_in("sess-c1", "conv-a")
+        assert rq.spoke_in_of("sess-c1") == .Some("conv-a")
+        rq.begin_run("conv-a")
+        assert rq.defer_conversation_release("conv-a")
+        assert !rq.consume_deferred_conversation("conv-a")
+        rq.end_run("conv-a")
+        assert rq.consume_deferred_conversation("conv-a")
+        rq.owe("sess-c1", .RetireAgent)
+        assert rq.take_owed("sess-c1") == .Some(.RetireAgent)
+        assert rq.try_begin_letting_go("sess-c1")
+        assert !rq.try_begin_letting_go("sess-c1")
+        rq.end_letting_go("sess-c1")
+    }
+}
+
+test "W3A-3 M-010 oneshot naming session execution and immediate retirement" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3a3-m010-oneshot")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        w3a3_seed_db(db)?
+
+        let mock_acp = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"oneshot-nat-1"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"oneshot-nat-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Concise Chat Title"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#
+        let rt = HostRuntimeState.new(false, .Some("/bin/sh"), ["-c", mock_acp], tmp.path(), .None, [])
+        let res = try host_api_oneshot(
+            db, mut rt, "ag-claude", .Some("conv-a"), tmp.path(), "Name this chat", 5_000u64, 9500i64,
+        )
+        let empty_after = rt.sessions.is_empty()
+        let _ = host_api_shutdown_all(db, move rt)
+        let (text, status, timed_out) = match res {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+        assert text == "Concise Chat Title"
+        assert status == "completed"
+        assert !timed_out
+        assert empty_after
+        // The ephemeral `purpose='naming'` session must be retired immediately after oneshot completes.
+        assert db.query_i64("SELECT COUNT(*) FROM session WHERE purpose='naming' AND retired=1;")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM session WHERE purpose='naming' AND retired=0;")? == 0i64
+    }
+}
