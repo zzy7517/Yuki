@@ -462,7 +462,62 @@ describe("W13-11: Memory, Accounting & Subscription Parity", () => {
       });
       expect(requireRecordArray(incSearch, "hits")).toHaveLength(1);
 
-      // 4. Archiving Beta immediately hides it from memory scope access (PM 166).
+      // 4. PM 166: Even when `memory.logIndexEnabled == "false"`, archiving a conversation inside an
+      //    active project immediately hides its already-indexed events while NOT indexing new entries!
+      const dbPause = openDatabase(join(dataDir, "yuki.sqlite"));
+      try {
+        dbPause
+          .prepare(
+            "INSERT INTO setting (key, value, updated_at) VALUES ('memory.logIndexEnabled', 'false', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+          )
+          .run(now + 10);
+        dbPause
+          .prepare(
+            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?, ?, ?, ?, ?)",
+          )
+          .run(
+            "sess-a",
+            4,
+            "ea-4-paused",
+            JSON.stringify({
+              role: "user",
+              content: [{ type: "text", text: "Paused amber-unindexed-99" }],
+            }),
+            now + 11,
+          );
+      } finally {
+        dbPause.close();
+      }
+      const pausedSearch = await client.wire.call("memory", "searchSessions", {
+        scope: `project:${alphaId}`,
+        query: "amber-unindexed-99",
+      });
+      expect(requireRecordArray(pausedSearch, "hits")).toHaveLength(0);
+
+      const dbArchConv = openDatabase(join(dataDir, "yuki.sqlite"));
+      try {
+        dbArchConv
+          .prepare("UPDATE conversation SET archived = 1 WHERE id = 'conv-a'")
+          .run();
+      } finally {
+        dbArchConv.close();
+      }
+      const archConvSearch = await client.wire.call(
+        "memory",
+        "searchSessions",
+        {
+          scope: `project:${alphaId}`,
+          query: "obsidian-falcon-42",
+        },
+      );
+      expect(requireRecordArray(archConvSearch, "hits")).toHaveLength(0);
+      const archConvEvents = await client.wire.call("memory", "readEvents", {
+        scope: `project:${alphaId}`,
+        eventIds: [alphaEvId],
+      });
+      expect(archConvEvents).toEqual({ events: [] });
+
+      // 5. Archiving Beta immediately hides it from memory scope access (PM 166).
       await client.wire.call("projects", "update", {
         projectId: betaId,
         archived: true,
@@ -473,7 +528,7 @@ describe("W13-11: Memory, Accounting & Subscription Parity", () => {
         }),
       ).rejects.toThrow(/active project/iu);
 
-      // 5. Verify session ledger in yuki.sqlite was NEVER mutated by memory operations.
+      // 6. Verify session ledger in yuki.sqlite was NEVER mutated by memory operations.
       const db3 = openDatabase(join(dataDir, "yuki.sqlite"));
       try {
         const sA = db3
@@ -611,6 +666,16 @@ describe("W13-11: Memory, Accounting & Subscription Parity", () => {
         expect(db.prepare("SELECT COUNT(*) AS n FROM usage").get()).toEqual({
           n: 3,
         });
+        // Row D (D-06 Node parity): stale stored_cost=0.125 with price_known=1 & provider_cost=NULL
+        // on a model absent from the live catalog MUST remain unpriced (cost=0, unpriced=1)!
+        db.prepare(
+          `INSERT INTO usage (at, session_id, agent_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, total, cache_reported, cost, price_known, provider_cost, status, native_root, thread_id, turn_id, request_key, usage_source)
+           VALUES (?, 'sess-u1', ?, 'meter', 'stored', 100, 50, 0, 0, 0, 150, 0, 0.125, 1, NULL, 'ok', 'root-1', 'root-1', 'turn-d', 'rk-d', 'live')
+           ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING`,
+        ).run(now - 250, agentId);
+        expect(db.prepare("SELECT COUNT(*) AS n FROM usage").get()).toEqual({
+          n: 4,
+        });
       } finally {
         db.close();
       }
@@ -629,7 +694,14 @@ describe("W13-11: Memory, Accounting & Subscription Parity", () => {
             : [];
         };
         const initialModels = getUsageModels();
-        expect(initialModels).toHaveLength(3);
+        expect(initialModels).toHaveLength(4);
+        const storedStaleRow = initialModels.find((m) => m.model === "stored");
+        expect(storedStaleRow).toMatchObject({
+          requests: 1,
+          cost: 0,
+          unpriced: 1,
+          unpricedTokens: 150,
+        });
         const sonnetRow = initialModels.find(
           (m) => m.model === "claude-sonnet-4-5-20250929",
         );

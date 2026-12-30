@@ -5369,13 +5369,14 @@ test "D02 domain_usage: all 3 P0 ops, all 9 state sections, PM 200 provider-cost
         assert empty_snap.sections[7].name == "customPrices" && empty_snap.sections[7].json == "[]"
         assert empty_snap.sections[8].name == "pricing"
 
-        // 2. Seed PM 200 adversarial usage rows:
+        // 2. Seed PM 200 & D-06 Node-parity adversarial usage rows:
         //    - Row 1: authoritative provider_cost = 1.250001 beats cost = 0 & price_known = 0
         //    - Row 2: explicit free provider_cost = 0.0 beats cost = 9.99 & price_known = 1
-        //    - Row 3: provider_cost = NULL, price_known = 1, cost = 0.375001 -> priced
+        //    - Row 3: provider_cost = NULL, price_known = 1, cost = 0.375001 (unknown model) -> UNPRICED (D-06 Node parity!)
         //    - Row 4: provider_cost = NULL, price_known = 0, cost = 10.75 (unknown model) -> UNPRICED!
-        //    - Row 5: provider_cost = -1.0 (invalid negative), price_known = 1, cost = 0.50 -> falls back to 0.50
-        //    - Rows 6-8: three sub-micro-USD requests at 0.0000004 USD each -> float sum = 0.0000012 USD
+        //    - Row 5: provider_cost = -1.0 (invalid negative), price_known = 1, cost = 0.50 on catalog model
+        //             `anthropic / claude-haiku-4-5` (100k in @ $1/M + 100k out @ $5/M) -> live catalog $0.60
+        //    - Rows 6-8: three sub-micro-USD requests at provider_cost = 0.0000004 USD each -> float sum = 0.0000012 USD
         let t1 = now - 60_000
         db.exec(
             "INSERT INTO usage (at, agent_id, provider, model, input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status) VALUES
@@ -5383,10 +5384,10 @@ test "D02 domain_usage: all 3 P0 ops, all 9 state sections, PM 200 provider-cost
                ($t1, 'ag-a', 'acme', 'acme-x1', 1000, 500, 0, 0, 1500, 0, 9.99, 1, 0.0, 'ok'),
                ($t1, 'ag-a', 'acme', 'acme-x1', 1000, 500, 0, 0, 1500, 0, 0.375001, 1, NULL, 'ok'),
                ($t1, 'ag-a', 'acme', 'acme-unpriced', 2000, 1000, 0, 0, 3000, 0, 10.75, 0, NULL, 'ok'),
-               ($t1, 'ag-a', 'acme', 'acme-x1', 100, 100, 0, 0, 200, 0, 0.50, 1, -1.0, 'ok'),
-               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0000004, 1, NULL, 'ok'),
-               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0000004, 1, NULL, 'ok'),
-               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0000004, 1, NULL, 'ok');",
+               ($t1, 'ag-a', 'anthropic', 'claude-haiku-4-5', 100000, 100000, 0, 0, 200000, 0, 0.50, 1, -1.0, 'ok'),
+               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0, 0, 0.0000004, 'ok'),
+               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0, 0, 0.0000004, 'ok'),
+               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0, 0, 0.0000004, 'ok');",
         )?
 
         let snap1 = match domain_usage_project_state(db, rt, "usage", false, now) {
@@ -5394,10 +5395,12 @@ test "D02 domain_usage: all 3 P0 ops, all 9 state sections, PM 200 provider-cost
             .None => { assert false; WireTargetSnapshot.from_pairs([]) },
         }
         assert snap1.sections[6].json == "$t1"
-        // Verify exact PM 200 float-sum math via `dusage_evaluate_row`:
-        // acme-x1 cost = 1.250001 + 0.0 + 0.375001 + 0.50 = 2.125002 USD (2_125_002 micros)
-        // acme-unpriced = unpriced (cost = 0, unpriced = 1, unpricedTokens = 3000)
-        // micro-m = 0.0000012 USD (1 micro after summing floats, NOT 0!)
+        // Verify exact PM 200 + D-06 float-sum math via `dusage_evaluate_row`:
+        // acme-x1: row 1 (1.250001) + row 2 (0.0), row 3 unpriced (1500 tokens)
+        // acme-unpriced: row 4 unpriced (3000 tokens)
+        // claude-haiku-4-5: row 5 catalog = 0.60 USD
+        // micro-m: 0.0000012 USD (1 micro after summing floats, NOT 0!)
+        // Total = 1.8500022 USD -> 1_850_002 micros, unpriced = 2, unpriced_tokens = 4500.
         let loaded = dusage_load_rows_since(db, now - DUSAGE_WIN_30D_MS)?
         let acc_all = dusage_acc_empty()
         let acc_micro = dusage_acc_empty()
@@ -5412,10 +5415,10 @@ test "D02 domain_usage: all 3 P0 ops, all 9 state sections, PM 200 provider-cost
         }
         let total_micros = (acc_all.cost * 1_000_000.0 + 0.5).to_i64()
         let micro_group_micros = (acc_micro.cost * 1_000_000.0 + 0.5).to_i64()
-        assert total_micros == 2_125_003
+        assert total_micros == 1_850_002
         assert micro_group_micros == 1
-        assert acc_all.unpriced == 1
-        assert acc_all.unpriced_tokens == 3000
+        assert acc_all.unpriced == 2
+        assert acc_all.unpriced_tokens == 4500
         assert snap1.sections[3].json.contains("\"model\":\"acme-unpriced\"")
         assert snap1.sections[3].json.contains("\"unpriced\":1")
 
@@ -5457,14 +5460,14 @@ test "D02 domain_usage: all 3 P0 ops, all 9 state sections, PM 200 provider-cost
         assert snap2.sections[7].json.contains("\"appliesTo\":[{\"provider\":\"acme\",\"model\":\"acme-unpriced\"}]")
         assert snap2.sections[8].json.contains("\"customCount\":1")
 
-        // Verify custom price priced `acme-unpriced` (2000*10 + 1000*20)/1e6 = 0.04 USD, while `acme-x1` provider_cost STILL wins!
+        // Verify custom price priced `acme-unpriced` (2000*10 + 1000*20)/1e6 = 0.04 USD, while `acme-x1` row 3 stays unpriced!
         let customs_after = dusage_load_custom_prices(db)?
         let acc_re = dusage_acc_empty()
         for i in 0..loaded.len() {
             dusage_acc_add(mut acc_re, loaded[i], dusage_evaluate_row(loaded[i], customs_after, cat))
         }
-        assert acc_re.unpriced == 0
-        assert (acc_re.cost * 1_000_000.0 + 0.5).to_i64() == 2_165_003
+        assert acc_re.unpriced == 1
+        assert (acc_re.cost * 1_000_000.0 + 0.5).to_i64() == 1_890_002
 
         // 4. `usage.refreshPricing` updates pricing status timestamp.
         match domain_usage_dispatch(db, mut rt, "usage", "refreshPricing", "{}", owner, now + 3000) {

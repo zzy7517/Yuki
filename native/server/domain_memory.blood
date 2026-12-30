@@ -111,16 +111,52 @@ priv fn mem_dom_global_leader_conv_id(host_db: SqliteDb) -> Option<str> needs { 
     .Some(raw.clone())
 }
 
+/// Refreshes archived/deleted/removed visibility in `memory_sessions` from `host_db`
+/// WITHOUT indexing new `session_entry` rows or advancing `memory_cursor` (used when
+/// `memory.logIndexEnabled == "false"` so PM 166 hiding still takes effect immediately).
+priv fn mem_dom_refresh_visibility_only(
+    host_db: SqliteDb,
+    mdb: SqliteDb,
+    leader_id: Option<str>,
+) needs { SqliteFfi } fails { ServerError } {
+    let conv_rows = load_host_conversations(host_db)?
+    let host_conv_ids: Vec<str> = Vec.with_capacity(conv_rows.len())
+    mdb.with_transaction() {
+        for i in 0..conv_rows.len() {
+            let c = conv_rows[i]
+            host_conv_ids.push(c.id.clone())
+            let sid = "conv:${c.id}"
+            let scope_opt = mem_resolve_scope(MemScopeInput {
+                conv_id: c.id.clone(),
+                conv_scope: c.scope.clone(),
+                project_id: c.project_id.clone(),
+                project_kind: c.project_kind.clone(),
+                task_id: c.task_id.clone(),
+                swarm_id: c.swarm_id.clone(),
+                workspace_task_id: c.workspace_task_id.clone(),
+                is_main: c.is_main,
+                archived: c.archived,
+                deleted: c.deleted,
+                project_archived: c.project_archived,
+                project_deleted: c.project_deleted,
+                task_archived: c.task_archived,
+                global_leader_conv_id: leader_id.clone(),
+            })
+            if scope_opt.is_none() {
+                let is_arch = c.archived || c.project_archived || c.task_archived
+                hide_memory_session(mdb, sid, is_arch, c.deleted || c.project_deleted || !is_arch)?
+            }
+        }
+        mark_removed_conversations_deleted(mdb, host_conv_ids.slice(0, host_conv_ids.len()))?
+    }?
+}
+
 /// Incrementally syncs committed host `session_entry` rows & conversation/task visibility
-/// into `<data_dir>/memory.sqlite` when log indexing is enabled.
+/// into `<data_dir>/memory.sqlite` when log indexing is enabled; when disabled (`"false"`),
+/// skips indexing new entries while still refreshing archived/deleted visibility (PM 166).
 /// Strictly READ-ONLY on `host_db` (NEVER writes to `session`, `session_entry`, or cursors
 /// in `host_db`; owns only `memory.sqlite`'s independent `memory_cursor`).
 priv fn mem_dom_sync_if_enabled(host_db: SqliteDb, mdb: SqliteDb) needs { SqliteFfi } fails { ServerError } {
-    if host_db_get_setting(host_db, "memory.logIndexEnabled")? is .Some(row) {
-        if row.value.trim() == "false" {
-            return
-        }
-    }
     let has_host_rows = host_db.query_i64(
         "SELECT EXISTS(SELECT 1 FROM conversation) OR EXISTS(SELECT 1 FROM session_entry);",
     )? != 0i64
@@ -129,6 +165,14 @@ priv fn mem_dom_sync_if_enabled(host_db: SqliteDb, mdb: SqliteDb) needs { Sqlite
         return
     }
     let leader_id = mem_dom_global_leader_conv_id(host_db)?
+    let log_disabled = match host_db_get_setting(host_db, "memory.logIndexEnabled")? {
+        .Some(row) => row.value.trim() == "false",
+        .None => false,
+    }
+    if log_disabled {
+        mem_dom_refresh_visibility_only(host_db, mdb, leader_id)?
+        return
+    }
     let _ = mem_sync_from_host(host_db, mdb, leader_id)?
 }
 

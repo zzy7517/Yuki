@@ -253,15 +253,61 @@ test "W13-11 memory: identical two-project isolation, incremental cursor sync, r
         assert mem_utf8_to_utf16(note_bounded).len() <= 180u64
         assert !note_bounded.contains("conv:conv-beta")
 
-        // 5. Archiving Beta hides it immediately on read (PM 166) and refuses scope.
+        // 5. PM 166: Even when `memory.logIndexEnabled == "false"`, archiving a conversation inside an
+        //    active project MUST immediately hide it on read while NOT indexing newly appended entries!
+        let _ = host_db_set_setting(host_db, "memory.logIndexEnabled", "false", now + 58)?
+        {
+            let ins = host_db.prepare(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, "sess-alpha")?
+            ins.bind_i64(2, 4i64)?
+            ins.bind_text(3, "e-a-4-paused")?
+            ins.bind_text(4, "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Paused entry should-not-index-99\"}]}")?
+            ins.bind_i64(5, now + 59)?
+            let _ = ins.step()?
+        }
+        // New entry MUST NOT be indexed while paused:
+        let .Some(.Ok { result_json: sr_paused, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "searchSessions",
+            "{\"scope\":\"project:proj-alpha\",\"query\":\"should-not-index-99\"}",
+            caller, now + 59,
+        ) else { assert false; return }
+        assert std.json.Value.parse(sr_paused)?.get("hits")?.len() == 0
+
+        // Archive `conv-alpha` inside active `proj-alpha` while logIndexEnabled == "false":
+        // MUST immediately hide `conv:conv-alpha` across searchSessions, readEvents, and readSession!
+        host_db.exec("UPDATE conversation SET archived = 1 WHERE id = 'conv-alpha';")?
+        let .Some(.Ok { result_json: sr_arch_conv, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "searchSessions",
+            "{\"scope\":\"project:proj-alpha\",\"query\":\"blue-phoenix-42\"}",
+            caller, now + 60,
+        ) else { assert false; return }
+        assert std.json.Value.parse(sr_arch_conv)?.get("hits")?.len() == 0
+        let .Some(.Ok { result_json: ev_arch_conv, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readEvents",
+            "{\"scope\":\"project:proj-alpha\",\"eventIds\":[$alpha_long_id]}",
+            caller, now + 60,
+        ) else { assert false; return }
+        assert std.json.Value.parse(ev_arch_conv)?.get("events")?.len() == 0
+        assert domain_memory_dispatch(
+            host_db, mut rt, "memory", "readSession",
+            "{\"scope\":\"project:proj-alpha\",\"sessionId\":\"conv:conv-alpha\"}",
+            caller, now + 60,
+        ) is .Some(.Err { problem_code: .Some("memory_session_not_found"), .. })
+
+        // Unarchive `conv-alpha` & re-enable indexing, then archive Beta project -> hides Beta.
+        host_db.exec("UPDATE conversation SET archived = 0 WHERE id = 'conv-alpha';")?
+        let _ = host_db_set_setting(host_db, "memory.logIndexEnabled", "true", now + 61)?
         host_db.exec("UPDATE project SET archived = 1 WHERE id = 'proj-beta';")?
         assert domain_memory_dispatch(
             host_db, mut rt, "memory", "readScope",
             "{\"scope\":\"project:proj-beta\"}",
-            caller, now + 60,
+            caller, now + 62,
         ) is .Some(.Err { problem_code: .Some("memory_scope"), .. })
         let .Some(.Ok { result_json: ov_after, .. }) =
-            domain_memory_dispatch(host_db, mut rt, "memory", "overview", "{}", caller, now + 61)
+            domain_memory_dispatch(host_db, mut rt, "memory", "overview", "{}", caller, now + 63)
         else { assert false; return }
         assert (std.json.Value.parse(ov_after)?.get("totalSessions")?.as_i64() ?? 0) == 1
 
@@ -353,33 +399,52 @@ test "W13-11 usage: cache savings parity, model normalization, rollback & replay
         db.exec(insert_cache_sql)?
         assert db.query_i64("SELECT COUNT(*) FROM usage WHERE request_key = 'req-cache-1';")? == 1
 
-        // 4. Verify exact `yuki_price` parity on cache_read/cache_write/cache_write_1h + provider_cost + model normalization:
+        // 3b. D-06 Node parity: a row with `provider_cost = NULL, cost = 0.125, price_known = 1` on a model
+        //     absent from the live catalog MUST evaluate as `{ cost: 0.0, price_known: false }` (NEVER fall back to stale stored_cost!).
+        db.exec(
+            "INSERT INTO usage (at, session_id, agent_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, total, cache_reported, cost, price_known, provider_cost, status, native_root, thread_id, turn_id, request_key, usage_source)
+             VALUES (${now + 1}, 'sess-u', 'ag-u', 'meter', 'stored', 100, 50, 0, 0, 0, 150, 0, 0.125, 1, NULL, 'ok', 'native-root-1', 'native-root-1', 'turn-d06', 'req-d06', 'live')
+             ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+        )?
+
+        // 4. Verify exact `yuki_price` + D-06 parity on cache_read/cache_write/cache_write_1h + provider_cost + model normalization:
         //    - Row 1 (`anthropic/claude-sonnet-4-6:high`, no provider_cost):
         //      catalog (input=3, output=15) -> (100k*3 + 50k*15)/1e6 = 1.05 USD, cache_savings = 0.0
         //    - Row 2 (`claude-sonnet-4-5-20250929`, provider_cost=1.25, cache_read=400k, cw=100k, cw1h=40k):
         //      authoritative cost = 1.25 USD, provider_cost = 1.25 USD,
         //      cache_savings = (400k*(3-0.3) - (60k*(3.75-3) + 40k*(6.0-3))) / 1e6 = (1080k - 165k)/1e6 = 0.915 USD!
+        //    - Row 3 (`meter/stored`, provider_cost=NULL, cost=0.125, price_known=1):
+        //      D-06 Node parity -> unpriced (`price_known == false`, `cost == 0.0`)!
         let rows = dusage_load_rows_since(db, now - DUSAGE_WIN_30D_MS)?
-        assert rows.len() == 2
+        assert rows.len() == 3
         let cat = dusage_builtin_catalog()
         let empty_c: Vec<DusageCustomPrice> = []
         let ev0 = dusage_evaluate_row(rows[0], empty_c, cat)
         let ev1 = dusage_evaluate_row(rows[1], empty_c, cat)
+        let ev2 = dusage_evaluate_row(rows[2], empty_c, cat)
         assert ev0.price_known
         assert (ev0.cost * 1_000_000.0 + 0.5).to_i64() == 1_050_000
         assert ev1.price_known
         assert (ev1.cost * 1_000_000.0 + 0.5).to_i64() == 1_250_000
         assert (ev1.provider_cost * 1_000_000.0 + 0.5).to_i64() == 1_250_000
         assert (ev1.cache_savings * 1_000_000.0 + 0.5).to_i64() == 915_000
+        assert !ev2.price_known
+        assert ev2.cost == 0.0
+
+        // Model normalization parity: `[1m]` before `:high` tag (`claude-sonnet-4-6[1m]:high`) MUST match catalog!
+        assert dusage_strip_model_prefix("claude-sonnet-4-6[1m]:high") == "claude-sonnet-4-6"
+        assert dusage_match_catalog_index(cat, "anthropic", "claude-sonnet-4-6[1m]:high").is_some()
 
         // 5. Project full `usage` state target & run usage ops; verify session ledger is NEVER modified!
-        let .Some(snap) = domain_usage_project_state(db, rt, "usage", false, now) else { assert false; return }
+        let .Some(snap) = domain_usage_project_state(db, rt, "usage", false, now + 5) else { assert false; return }
         assert snap.sections.len() == 9
         let models_val = std.json.Value.parse(snap.sections[3].json)?
-        assert models_val.len() == 2
+        assert models_val.len() == 3
         assert snap.sections[3].json.contains("\"cacheRead\":400000")
         assert snap.sections[3].json.contains("\"cacheWrite\":100000")
         assert snap.sections[3].json.contains("\"cacheWrite1h\":40000")
+        assert snap.sections[3].json.contains("\"model\":\"stored\"")
+        assert snap.sections[3].json.contains("\"unpriced\":1")
 
         let _ = domain_usage_dispatch(
             db, mut rt, "usage", "setCustomPrice",
@@ -411,9 +476,9 @@ test "W13-11 subscription: quota & reset time parity and strict account-scoped f
         let caller = CallerContext.local(1u64, 1_767_200_000_000i64)
         let now = 1_767_200_000_000i64
 
-        // 1. Quota & reset time parsing parity (including 0% usage, float epoch seconds, shortest-first sorting).
+        // 1. Quota & reset time parsing parity (including 0% usage, fractional float epoch seconds, shortest-first sorting).
         let snap_r = dsub_idle_reading("codex", .None, .None)
-        let snap_payload = "{\"fetchedAtEpochSeconds\":1767200000.0,\"rateLimited\":false,\"rateLimits\":[{\"scope\":{\"providerId\":\"acp\",\"accountId\":\"hidden@invalid.test\"},\"planName\":\"plus\",\"limitId\":\"account\",\"windows\":[{\"usedPercent\":42.5,\"label\":\"Weekly\",\"windowDurationSeconds\":604800,\"resetsAtEpochSeconds\":1767804800.0},{\"usedPercent\":0,\"label\":\"5h\",\"windowDurationSeconds\":18000.0,\"resetsAtEpochSeconds\":1767218000}]}]}"
+        let snap_payload = "{\"fetchedAtEpochSeconds\":1767200000.0,\"rateLimited\":false,\"rateLimits\":[{\"scope\":{\"providerId\":\"acp\",\"accountId\":\"hidden@invalid.test\"},\"planName\":\"plus\",\"limitId\":\"account\",\"windows\":[{\"usedPercent\":42.5,\"label\":\"Weekly\",\"windowDurationSeconds\":604800,\"resetsAtEpochSeconds\":1767804800.5},{\"usedPercent\":0,\"label\":\"5h\",\"windowDurationSeconds\":18000.0,\"resetsAtEpochSeconds\":1767218000}]}]}"
         let snap_err = dsub_snapshot(mut snap_r, std.json.Cursor.new(snap_payload))
         assert snap_err.is_empty()
         assert snap_r.status == "ok"
@@ -423,12 +488,12 @@ test "W13-11 subscription: quota & reset time parity and strict account-scoped f
         let pools_val = std.json.Value.parse(snap_r.pools_json)?
         let wins = pools_val.at(0)?.get("windows")?
         assert wins.len() == 2
-        // Shortest window (5h, 0% used) sorted first!
+        // Shortest window (5h, 0% used) sorted first; fractional `.5` second preserved (`500` ms)!
         assert (wins.at(0)?.get("durationMs")?.as_i64() ?? 0) == 18_000_000
         assert (wins.at(0)?.get("resetsAt")?.as_i64() ?? 0) == 1_767_218_000_000
         assert (wins.at(0)?.get("usedRatio")?.as_f64() ?? -1.0) == 0.0
         assert (wins.at(1)?.get("durationMs")?.as_i64() ?? 0) == 604_800_000
-        assert (wins.at(1)?.get("resetsAt")?.as_i64() ?? 0) == 1_767_804_800_000
+        assert (wins.at(1)?.get("resetsAt")?.as_i64() ?? 0) == 1_767_804_800_500
 
         // Malformed usedPercent MUST return `"unreadable"`.
         let bad_r = dsub_idle_reading("codex", .None, .None)
@@ -485,6 +550,29 @@ test "W13-11 subscription: quota & reset time parity and strict account-scoped f
         assert miss_prof.get("pools")?.len() == 0
         // Local default reading stays completely separate & intact!
         assert miss_json.contains("\"usedRatio\":0.11")
+
+        // 3b. Symlinked parent above `data_dir` (e.g. macOS `/var -> /private/var`) MUST succeed,
+        //     while a symlink AT `home` MUST fail closed with `credentials_missing`!
+        let real_root = std.path.join(tmp.path(), "real-parent")
+        std.sys.Fs.create_dir_mode(real_root, HOST_DIR_MODE)?
+        let sym_parent = std.path.join(tmp.path(), "sym-parent")
+        std.sys.Fs.symlink(real_root, sym_parent)?
+        let sym_data_dir = std.path.join(sym_parent, "data")
+        std.sys.Fs.create_dir_mode(sym_data_dir, HOST_DIR_MODE)?
+        let _ = rp_prepare_local_dir(sym_data_dir, "codex", "prof-sym-ok")?
+        match dsub_verify_isolated_profile(sym_data_dir, "codex", "prof-sym-ok") {
+            .Ok(env) => {
+                let has_codex = for e in env { if e.starts_with("CODEX_HOME=") { break true } } else { false }
+                assert has_codex
+            },
+            .Err(_) => assert false,
+        }
+        let escape_dir = std.path.join(tmp.path(), "escape-home")
+        std.sys.Fs.create_dir_mode(escape_dir, HOST_DIR_MODE)?
+        let sym_prof_base = std.path.join(std.path.join(std.path.join(sym_data_dir, "agent-profiles"), "codex"), "prof-sym-bad")
+        std.sys.Fs.create_dir_mode(sym_prof_base, HOST_DIR_MODE)?
+        std.sys.Fs.symlink(escape_dir, std.path.join(sym_prof_base, "home"))?
+        assert dsub_verify_isolated_profile(sym_data_dir, "codex", "prof-sym-bad") is .Err("credentials_missing")
 
         // Unknown / deleted profile MUST be refused (`unknown_profile`), NEVER falling back to local default.
         assert domain_subscription_dispatch(

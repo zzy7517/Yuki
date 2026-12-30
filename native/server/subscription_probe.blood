@@ -73,18 +73,18 @@ priv fn dsub_display(raw: str, fallback: str) -> str {
 }
 
 priv fn dsub_ms(c: std.json.Cursor, key: str) -> Option<i64> {
-    let sec = match acp_json_opt_i64(c, key) {
-        .Some(v) => v,
-        .None => match acp_json_opt_field(c, key) {
-            .Some(f) => match try f.as_f64() {
-                .Ok(v) if v.is_finite() && v > 0.0 && v <= 9_007_199_254_740.0 => v.to_i64(),
-                _ => 0i64,
-            },
-            .None => 0i64,
-        },
+    if acp_json_opt_i64(c, key) is .Some(sec) {
+        if sec <= 0 || sec > 9_007_199_254_740 { return .None }
+        return .Some(sec * 1000)
     }
-    if sec <= 0 || sec > 9_007_199_254_740 { return .None }
-    .Some(sec * 1000)
+    let .Some(f) = acp_json_opt_field(c, key) else { return .None }
+    match try f.as_f64() {
+        .Ok(v) if v.is_finite() && v > 0.0 && v <= 9_007_199_254_740.0 => {
+            let ms = (v * 1000.0 + 0.5).to_i64()
+            if ms <= 0 || ms > 9_007_199_254_740_000i64 { .None } else { .Some(ms) }
+        },
+        _ => .None,
+    }
 }
 
 priv fn dsub_snapshot(mut r: DsubReading, doc: std.json.Cursor) -> str {
@@ -220,53 +220,55 @@ priv fn dsub_remote(db: SqliteDb, mid: str) -> Option<(DsshHostRow, i64)> needs 
     .None
 }
 
-/// Verifies an isolated local profile's home directory is present, non-symlinked, private (0700),
-/// and actually readable by this process BEFORE spawning an adapter so an unreadable or missing
-/// isolated account reports an explicit account-scoped failure and NEVER falls back to the
-/// local default account.
+priv fn dsub_verify_profile_dir_step(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Err("credentials_missing"),
+        .Err(_) => .Err("unreadable"),
+        .Ok(st) => {
+            // `lstat` returns `.Symlink` for symlinks; require a real directory with 0700 privacy
+            // (no group/other bits) and owner read+traverse bits (`0500`) so an unreadable
+            // directory (e.g. `chmod 000`) fails explicitly instead of risking CLI `$HOME` fallback.
+            if st.kind != .Dir || (st.mode & 63u16) != 0u16 {
+                return .Err("credentials_missing")
+            }
+            if (st.mode & 0o500u16) != 0o500u16 {
+                return .Err("unreadable")
+            }
+            .Ok(())
+        },
+    }
+}
+
+/// Verifies the 4 profile-relative directories below `data_dir` (`agent-profiles`,
+/// `agent-profiles/<src>`, `agent-profiles/<src>/<id>`, `agent-profiles/<src>/<id>/home`)
+/// with `lstat` (no symlink, real Dir, 0700 privacy, owner readable) — intentionally NOT walking
+/// parents above `data_dir` so macOS (`/var -> /private/var`, `/tmp -> /private/tmp`) and
+/// symlinked `$HOME`/`dataDir` remain valid — and builds the isolated adapter environment.
 priv fn dsub_verify_isolated_profile(
     data_dir: str,
     src: str,
     id: str,
 ) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Fs } {
-    if !(src == "codex" || src == "claude") || !domain_attachments_valid_id(id) {
+    if !(src == "codex" || src == "claude") || !domain_attachments_valid_id(id) || data_dir.is_empty() {
         return .Err("usage_unsupported")
     }
-    let home = std.path.join(domain_runtime_profiles_dir(data_dir, src, id), "home")
-    if dpl_has_symlink_component(home) {
-        return .Err("credentials_missing")
-    }
-    match try std.sys.Fs.lstat(home) {
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err("credentials_missing"),
-        .Err(_) => return .Err("unreadable"),
-        .Ok(st) => {
-            if st.kind != .Dir || (st.mode & 63u16) != 0u16 {
-                return .Err("credentials_missing")
-            }
-            // Reject directories missing owner read/traverse bits (e.g. chmod 000):
-            // launching an adapter with an unreadable CODEX_HOME/CLAUDE_CONFIG_DIR
-            // could cause a vendor CLI to silently fall back to $HOME.
-            if (st.mode & 0o500u16) != 0o500u16 {
-                return .Err("unreadable")
-            }
-        },
-    }
+    let base = std.path.join(data_dir, "agent-profiles")
+    let rt_dir = std.path.join(base, src)
+    let prof_dir = domain_runtime_profiles_dir(data_dir, src, id)
+    let home = std.path.join(prof_dir, "home")
+    if dsub_verify_profile_dir_step(base) is .Err(r) { return .Err(r) }
+    if dsub_verify_profile_dir_step(rt_dir) is .Err(r) { return .Err(r) }
+    if dsub_verify_profile_dir_step(prof_dir) is .Err(r) { return .Err(r) }
+    if dsub_verify_profile_dir_step(home) is .Err(r) { return .Err(r) }
     if (try std.sys.Fs.list(home)) is .Err(_) {
         return .Err("unreadable")
     }
-    let .Some(profile_env) = rp_adapter_env(data_dir, src, id) else {
-        return .Err("credentials_missing")
+    let key = if src == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }
+    let env: Vec<str> = ["$key=$home"]
+    for name in ["HOME","PATH","LANG","TMPDIR","CODEX_PATH","CLAUDE_CODE_EXECUTABLE"] {
+        if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") }
     }
-    let expected_prefix = if src == "codex" { "CODEX_HOME=" } else { "CLAUDE_CONFIG_DIR=" }
-    let has_override = for entry in profile_env {
-        if entry.starts_with(expected_prefix) { break true }
-    } else {
-        false
-    }
-    if !has_override {
-        return .Err("credentials_missing")
-    }
-    .Ok(move profile_env)
+    .Ok(move env)
 }
 
 priv fn dsub_probe_source(

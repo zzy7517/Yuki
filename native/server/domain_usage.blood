@@ -11,11 +11,12 @@ namespace yuki_server
 //   `customPrices`, `pricing`.
 //
 // Invariants enforced:
-// - Postmortem 200: authoritative non-negative finite `provider_cost` (including
-//   explicit `0.0` free requests) ALWAYS takes precedence over custom overrides
-//   and stored `cost`. Next priority is host-persisted `usage_custom_price`,
-//   then `price_known = 1` valid `cost`, then built-in catalog pricing. Unpriced
-//   requests keep `cost = 0.0` and increment `unpriced` + `unpricedTokens`.
+// - Postmortem 200 & D-06 Node parity (`apps/host/src/usage/aggregate.ts`):
+//   authoritative non-negative finite `provider_cost` (including explicit `0.0`
+//   free requests) ALWAYS takes precedence over custom overrides and catalog
+//   rates. Next priority is host-persisted `usage_custom_price`, then built-in
+//   catalog pricing — NEVER falling back to stale write-time `stored_cost`.
+//   Unpriced requests keep `cost = 0.0` and increment `unpriced` + `unpricedTokens`.
 // - Sub-micro-USD precision: sums `f64` USD across all rows in every aggregate
 //   group before any rounding/micro-USD conversion (never truncating per row).
 
@@ -61,8 +62,6 @@ priv struct DusageRawRow {
     reasoning: i64
     total: i64
     cache_reported: bool
-    stored_cost: f64
-    stored_price_known: bool
     provider_cost: Option<f64>
     failed: bool
 }
@@ -312,23 +311,27 @@ priv fn dusage_strip_date_suffix(s: str) -> str {
     s[0..(n - 9u64)].clone()
 }
 
-/// Normalizes a lowercased model id matching `apps/host/src/usage/pricing.ts`:
-/// strips leading `provider:` or `route/.../` prefixes, trailing `:variant` tags
-/// (`:high`, `:thinking`, `:free`), trailing `[1m]`/`[200k]` context marks, and
-/// `-YYYYMMDD` snapshot date suffixes.
-priv fn dusage_strip_model_prefix(model_lower: str) -> str {
-    let s = model_lower.trim()
-    // Strip trailing `[...]` context window mark (e.g., `[1m]`, `[200k]`).
-    if s.len() >= 3u64 && s.byte(s.len() - 1u64) == ']' {
-        let open: Option<u64> = for i in 0..s.len() {
-            if s.byte(i) == '[' { break .Some(i) }
+priv fn dusage_strip_trailing_bracket(s: str) -> str {
+    let cur = s.trim()
+    if cur.len() >= 3u64 && cur.byte(cur.len() - 1u64) == ']' {
+        let open: Option<u64> = for i in 0..cur.len() {
+            if cur.byte(i) == '[' { break .Some(i) }
         } else {
             .None
         }
         if open is .Some(idx) && idx > 0u64 {
-            s = s[0..idx].trim()
+            return cur[0..idx].trim()
         }
     }
+    cur.clone()
+}
+
+/// Normalizes a lowercased model id matching `apps/host/src/usage/pricing.ts`:
+/// strips leading `provider:` or `route/.../` prefixes, trailing `:variant` tags
+/// (`:high`, `:thinking`, `:free`), trailing `[1m]`/`[200k]` context marks (both
+/// before and after `:tag`), and `-YYYYMMDD` snapshot date suffixes.
+priv fn dusage_strip_model_prefix(model_lower: str) -> str {
+    let s = dusage_strip_trailing_bracket(model_lower)
     // Handle leading `provider:rest` only for known provider prefixes with no `/` before `:`.
     let first_colon: Option<u64> = for i in 0..s.len() {
         let b = s.byte(i)
@@ -362,6 +365,8 @@ priv fn dusage_strip_model_prefix(model_lower: str) -> str {
     if tag_colon is .Some(tc) && tc > 0u64 {
         s = s[0..tc].trim()
     }
+    // Re-strip trailing `[...]` context mark in case it preceded `:tag` (e.g. `claude-sonnet-4-6[1m]:high`).
+    s = dusage_strip_trailing_bracket(s)
     // Strip trailing `-latest` or `-YYYYMMDD` date snapshot suffix.
     if s.ends_with("-latest") && s.len() > 7u64 {
         s = s[0..(s.len() - 7u64)].clone()
@@ -503,13 +508,12 @@ priv fn dusage_quote_rates(
     (cost, savings)
 }
 
-/// Evaluates one usage row honoring Postmortem 200 priority and `yuki_price` cache-savings parity:
+/// Evaluates one usage row honoring Postmortem 200, D-06 Node parity, and `yuki_price` cache-savings parity:
 /// 1. Authoritative non-negative finite `provider_cost` (including explicit `0.0`) ALWAYS wins
 ///    for `cost` & `provider_cost`, while still computing `cache_savings` from custom/catalog rates.
 /// 2. User custom price override (`usage_custom_price`).
-/// 3. Stored `cost` when `price_known = 1` and non-negative finite (with catalog `cache_savings` if matched).
-/// 4. Built-in pricing catalog match.
-/// 5. Unpriced (`cost = 0.0, price_known = false`).
+/// 3. Built-in pricing catalog match.
+/// 4. Unpriced (`cost = 0.0, price_known = false`) — NEVER falls back to stale `stored_cost`.
 priv fn dusage_evaluate_row(
     row: DusageRawRow,
     customs: Vec<DusageCustomPrice>,
@@ -551,22 +555,7 @@ priv fn dusage_evaluate_row(
             cache_savings: savings,
         }
     }
-    // Priority 3: stored priced row (`price_known = 1` with valid non-negative cost).
-    if row.stored_price_known && dusage_is_finite_nonneg(row.stored_cost) {
-        let savings = if catalog_idx is .Some(cidx) {
-            let rate = catalog[cidx]
-            dusage_quote_rates(row, rate.input, rate.output, rate.cache_read, rate.cache_write, rate.cache_write_1h).1
-        } else {
-            0.0
-        }
-        return DusageEval {
-            cost: row.stored_cost,
-            provider_cost: 0.0,
-            price_known: true,
-            cache_savings: savings,
-        }
-    }
-    // Priority 4: built-in catalog match.
+    // Priority 3: built-in catalog match.
     if catalog_idx is .Some(cidx) {
         let rate = catalog[cidx]
         let (cost, savings) = dusage_quote_rates(row, rate.input, rate.output, rate.cache_read, rate.cache_write, rate.cache_write_1h)
@@ -577,7 +566,7 @@ priv fn dusage_evaluate_row(
             cache_savings: savings,
         }
     }
-    // Priority 5: unpriced.
+    // Priority 4: unpriced (strict Node parity: never falls back to stale `stored_cost`).
     DusageEval {
         cost: 0.0,
         provider_cost: 0.0,
@@ -698,7 +687,6 @@ priv fn dusage_load_rows_since(db: SqliteDb, since_ms: i64) -> Vec<DusageRawRow>
                 COALESCE(cache_read, 0), COALESCE(cache_write, 0),
                 COALESCE(cache_write_1h, 0), COALESCE(reasoning, 0),
                 COALESCE(total, 0), COALESCE(cache_reported, 0),
-                CAST(COALESCE(cost, 0) AS TEXT), COALESCE(price_known, 0),
                 CAST(provider_cost AS TEXT), status
          FROM usage
          WHERE at >= ?1
@@ -714,11 +702,11 @@ priv fn dusage_load_rows_since(db: SqliteDb, since_ms: i64) -> Vec<DusageRawRow>
         let cache_write = stmt.column_i64(7)
         let raw_total = stmt.column_i64(10)
         let total = if raw_total > 0 { raw_total } else { input + output + cache_read + cache_write }
-        let pcost: Option<f64> = match dusage_parse_opt_f64_text(stmt.column_text_opt(14)?) {
+        let pcost: Option<f64> = match dusage_parse_opt_f64_text(stmt.column_text_opt(12)?) {
             .Some(v) if dusage_is_finite_nonneg(v) => .Some(v),
             _ => .None,
         }
-        let st_str = stmt.column_text(15)?
+        let st_str = stmt.column_text(13)?
         out.push(DusageRawRow {
             at: stmt.column_i64(0),
             agent_id: stmt.column_text_opt(1)?,
@@ -732,8 +720,6 @@ priv fn dusage_load_rows_since(db: SqliteDb, since_ms: i64) -> Vec<DusageRawRow>
             reasoning: stmt.column_i64(9),
             total,
             cache_reported: stmt.column_i64(11) != 0,
-            stored_cost: dusage_parse_opt_f64_text(stmt.column_text_opt(12)?) ?? 0.0,
-            stored_price_known: stmt.column_i64(13) != 0,
             provider_cost: pcost,
             failed: st_str == "error",
         })
