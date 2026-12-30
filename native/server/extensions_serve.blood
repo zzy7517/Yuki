@@ -1,24 +1,29 @@
 namespace yuki_server
 
 // ============================================================================
-// N6 / T13: Native Blood Supervisor for Isolated On-Demand JS Plugin Host
+// N6 / T13 + N7 / S4: Native Blood Supervisor for Isolated On-Demand JS Plugin Host
 //
 // Communicates with the isolated JS plugin host child process (`blood-plugin-host.ts --worker`)
-// via framed NDJSON JSON-RPC 2.0 over stdin/stdout pipes, backed by `extensions_engine.blood`
-// SQLite tables (`ext_plugins`, `ext_subscriptions`, `ext_plugin_generations`).
+// via bidirectional framed NDJSON JSON-RPC 2.0 over stdin/stdout pipes, backed by
+// `extensions_engine.blood` SQLite tables (`ext_plugins`, `ext_subscriptions`,
+// `ext_plugin_generations`).
 //
 // Guarantees:
 // - On-demand lazy startup: child process is NEVER spawned until a plugin is activated/invoked.
-// - Monotonic generation tokens across disable/uninstall/reinstall (postmortems 144/149).
-// - Uninstall tears down all subscriptions (0 residual) without touching sibling plugins.
+// - Full S4 `plugin.register` transmission of `modulePath`, `manifest`, and `dataDir`.
+// - Bidirectional reverse JSON-RPC callbacks (`host.workspace.read`,
+//   `host.reviewSession.runReadOnly`, `host.peer.sendEvent`) with fail-closed capability checks.
+// - Monotonic generation tokens across disable/uninstall/reinstall (postmortems 144/149/165).
+// - Disable / uninstall tears down all subscriptions (0 residual) and reaps idle workers.
 // - Isolated failure boundary: throwing inside a plugin OR SIGKILLing the JS plugin host
-//   returns `ExtHookOutcome.Faulted` (recording fault_count in SQLite and reaping the dead child)
-//   and NEVER terminates Blood server or interrupts active ACP sessions.
+//   returns `ExtHookOutcome.Faulted` / `ExtServeRpcOutcome.Faulted` (recording fault_count in
+//   SQLite and reaping the dead child) and NEVER terminates Blood server or interrupts ACP.
 // ============================================================================
 
 pub const EXT_SERVE_MAX_LINE_BYTES: u64 = 1_048_576
 pub const EXT_SERVE_STDERR_CAP_BYTES: u64 = 4_096
 pub const EXT_SERVE_MAX_TIMEOUT_MS: u64 = 30_000
+
 /// In-flight non-blocking `plugin.invoke` request tracked by an event loop.
 pub struct ExtPendingInvoke {
     pub req_id: u64
@@ -33,8 +38,35 @@ pub struct ExtServePluginSpec {
     pub name: str
     pub version: str
     pub behavior: str
-    pub error_message: str
-    pub delay_ms: i64
+    pub error_message: str = ""
+    pub delay_ms: i64 = 0
+    pub module_path: str = ""
+    pub manifest_json: str = ""
+    pub data_dir: str = ""
+}
+
+/// Structured error returned by Blood when rejecting a reverse JSON-RPC host callback.
+pub struct ExtServeHostCallError {
+    pub rpc_code: i32
+    pub message: str
+    pub error_code: str
+}
+
+/// Activation metadata reported by the isolated worker on `plugin.activate`.
+pub struct ExtServeActivationMeta {
+    pub token: ExtActivationToken
+    pub wire_ops_json: str
+    pub actions_json: str
+    pub tools_json: str
+    pub events_json: str
+}
+
+/// Outcome of invoking `plugin.invokeWireOp`, `plugin.invokeAction`, `plugin.runSlash`, or
+/// `plugin.dispatchEvent` inside the isolated failure boundary.
+pub enum ExtServeRpcOutcome {
+    Ok { result_json: str, generation: i64 }
+    RejectedStale
+    Faulted { plugin_id: str, error: str, code: Option<str>, crashed: bool }
 }
 
 /// On-demand supervisor for the isolated JS Plugin Host child process.
@@ -151,7 +183,7 @@ priv fn ext_serve_drain_stderr(mut host: ExtServeHost) {
     }
 }
 
-priv fn ext_serve_teardown_dead_child(mut host: ExtServeHost, reason: str) needs { std.sys.Process } {
+priv fn ext_serve_reap_child_clean(mut host: ExtServeHost) needs { std.sys.Process } {
     while host.child.len() > 0 {
         let popped: Option<std.sys.IoChild> = try {
             .Some(host.child.pop()?)
@@ -166,8 +198,33 @@ priv fn ext_serve_teardown_dead_child(mut host: ExtServeHost, reason: str) needs
     host.stdout_buf.clear()
     host.buffered_lines = []
     host.active_invoke_ids = []
+}
+
+priv fn ext_serve_teardown_dead_child(mut host: ExtServeHost, reason: str) needs { std.sys.Process } {
+    ext_serve_reap_child_clean(mut host)
     host.crash_count += 1
     host.last_crash = .Some(reason.clone())
+}
+
+/// Public fault teardown used by `domain_plugins.blood` on crash/SIGKILL detection.
+pub fn ext_serve_teardown_on_crash(mut host: ExtServeHost, reason: str) needs { std.sys.Process } {
+    ext_serve_teardown_dead_child(mut host, reason)
+}
+
+priv fn ext_serve_raw_slice_to_str(raw_slice: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw_slice.len)
+    b.push_bytes(raw_slice)
+    b.into_str_lossy()
+}
+
+priv fn ext_serve_field_raw_json(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    match acp_json_opt_field(cur, key) {
+        .Some(f) => match try f.raw() {
+            .Ok(slice) => ext_serve_raw_slice_to_str(slice),
+            .Err(_) => fallback.clone(),
+        },
+        .None => fallback.clone(),
+    }
 }
 
 priv fn ext_serve_line_extract_id(line: str) -> Option<u64> {
@@ -210,28 +267,58 @@ pub fn ext_serve_compute_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock 
     now + delta_ns
 }
 
-priv fn ext_serve_rpc_roundtrip(
-    mut host: ExtServeHost,
-    expected_id: u64,
-    req_json: str,
-    timeout_ms: u64,
-) -> str needs { std.sys.Clock } fails { ServerError } {
-    if host.child.len() == 0 {
-        fail ServerError.Process { detail: "plugin host process not running" }
-    }
-    let deadline = ext_serve_compute_deadline(timeout_ms)?
-    let wire = std.bytes.Bytes.with_capacity(req_json.len() + 1)
-    encode_line_frame(mut wire, req_json, EXT_SERVE_MAX_LINE_BYTES)?
+priv fn ext_serve_write_line(mut host: ExtServeHost, json_line: str) fails { ServerError } {
+    let wire = std.bytes.Bytes.with_capacity(json_line.len() + 1)
+    encode_line_frame(mut wire, json_line, EXT_SERVE_MAX_LINE_BYTES)?
     try {
         host.child[0].write_all(wire.view_of())?
     } catch {
         err => fail io_err("ext_serve.write_stdin", err),
     }
+}
+
+/// Performs one JSON-RPC roundtrip while servicing any interleaved worker->host reverse
+/// JSON-RPC requests (`host.workspace.read`, `host.reviewSession.runReadOnly`, `host.peer.sendEvent`).
+pub fn ext_serve_rpc_roundtrip_cb(
+    mut host: ExtServeHost,
+    expected_id: u64,
+    req_json: str,
+    timeout_ms: u64,
+    on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+) -> str needs { std.sys.Clock } fails { ServerError } {
+    if host.child.len() == 0 {
+        fail ServerError.Process { detail: "plugin host process not running" }
+    }
+    let deadline = ext_serve_compute_deadline(timeout_ms)?
+    ext_serve_write_line(mut host, req_json)?
     loop {
         match decode_line_frame(host.stdout_buf, EXT_SERVE_MAX_LINE_BYTES)? {
             .Ready { line, consumed } => {
                 host.stdout_buf.consume(consumed)
-                if ext_serve_line_extract_id(line) is .Some(got_id) {
+                let bytes = std.bytes.Bytes.with_capacity(line.len())
+                bytes.push_str(line)
+                let cur = std.json.Cursor.new(bytes.view_of())
+                let valid_obj: bool = try {
+                    let _ = cur.raw()?
+                    true
+                } catch {
+                    std.json.Bad { .. } => false,
+                }
+                if !valid_obj {
+                    continue
+                }
+                // Detect reverse JSON-RPC request from isolated worker (carries `"method"`).
+                if acp_json_opt_str(cur, "method") is .Some(rev_method) {
+                    let rev_id_raw = ext_serve_field_raw_json(cur, "id", "null")
+                    let rev_params_raw = ext_serve_field_raw_json(cur, "params", "{}")
+                    let reply_json = match on_host_call(rev_method, rev_params_raw) {
+                        .Ok(res_json) => "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"result\":$res_json}",
+                        .Err(e) => "{\"jsonrpc\":\"2.0\",\"id\":$rev_id_raw,\"error\":{\"code\":${e.rpc_code},\"message\":${std.json.encode<str>(e.message)},\"data\":{\"code\":${std.json.encode<str>(e.error_code)}}}}",
+                    }
+                    ext_serve_write_line(mut host, reply_json)?
+                    continue
+                }
+                if acp_json_opt_u64(cur, "id") is .Some(got_id) {
                     if got_id == expected_id {
                         return line
                     }
@@ -266,12 +353,29 @@ priv fn ext_serve_rpc_roundtrip(
     }
 }
 
-priv fn ext_serve_ack(
+priv fn ext_serve_deny_reverse(method: str, _params: str) -> Result<str, ExtServeHostCallError> {
+    .Err(ExtServeHostCallError {
+        rpc_code: -32_003,
+        message: "capability_denied: reverse callback '$method' not permitted during lifecycle sync",
+        error_code: "capability_denied",
+    })
+}
+
+priv fn ext_serve_rpc_roundtrip(
+    mut host: ExtServeHost,
+    expected_id: u64,
+    req_json: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Clock } fails { ServerError } {
+    ext_serve_rpc_roundtrip_cb(mut host, expected_id, req_json, timeout_ms, ext_serve_deny_reverse)?
+}
+
+priv fn ext_serve_ack_line(
     mut host: ExtServeHost,
     rid: u64,
     request: str,
     timeout_ms: u64,
-) needs { std.sys.Clock } fails { ServerError } {
+) -> str needs { std.sys.Clock } fails { ServerError } {
     let line = ext_serve_rpc_roundtrip(mut host, rid, request, timeout_ms)?
     let bytes = std.bytes.Bytes.with_capacity(line.len())
     bytes.push_str(line)
@@ -284,9 +388,85 @@ priv fn ext_serve_ack(
         fail ServerError.Process { detail }
     }
     if acp_json_opt_field(cur, "result") is .Some(result) && acp_json_bool_or(result, "ok", false) {
-        return
+        return line
     }
     fail ServerError.Framing { detail: "missing plugin host acknowledgement" }
+}
+
+priv fn ext_serve_ack(
+    mut host: ExtServeHost,
+    rid: u64,
+    request: str,
+    timeout_ms: u64,
+) needs { std.sys.Clock } fails { ServerError } {
+    let _ = ext_serve_ack_line(mut host, rid, request, timeout_ms)?
+}
+
+/// Builds the `plugin.register` JSON-RPC request payload, transmitting `modulePath`,
+/// `manifest`, and `dataDir` whenever present so real `HostPlugin` modules load fail-closed.
+pub fn ext_serve_build_register_json(rid: u64, spec: ExtServePluginSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + spec.module_path.len() + spec.manifest_json.len() + spec.data_dir.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(rid)
+    out.push_str(",\"method\":\"plugin.register\",\"params\":{\"pluginId\":")
+    out.push_str(std.json.encode<str>(spec.plugin_id))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode<str>(spec.name))
+    out.push_str(",\"version\":")
+    out.push_str(std.json.encode<str>(spec.version))
+    out.push_str(",\"behavior\":")
+    out.push_str(std.json.encode<str>(spec.behavior))
+    out.push_str(",\"errorMessage\":")
+    out.push_str(std.json.encode<str>(spec.error_message))
+    out.push_str(",\"delayMs\":")
+    out.push_i64(spec.delay_ms)
+    if !spec.module_path.is_empty() {
+        out.push_str(",\"modulePath\":")
+        out.push_str(std.json.encode<str>(spec.module_path))
+    }
+    if !spec.manifest_json.is_empty() {
+        out.push_str(",\"manifest\":")
+        out.push_str(spec.manifest_json)
+    }
+    if !spec.data_dir.is_empty() {
+        out.push_str(",\"dataDir\":")
+        out.push_str(std.json.encode<str>(spec.data_dir))
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn ext_serve_parse_activation_meta(
+    move token: ExtActivationToken,
+    line: str,
+) -> ExtServeActivationMeta {
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let res_opt = acp_json_opt_field(cur, "result")
+    let wire_ops_json = match res_opt {
+        .Some(r) => ext_serve_field_raw_json(r, "wireOps", "[]"),
+        .None => "[]",
+    }
+    let actions_json = match res_opt {
+        .Some(r) => ext_serve_field_raw_json(r, "actions", "[]"),
+        .None => "[]",
+    }
+    let tools_json = match res_opt {
+        .Some(r) => ext_serve_field_raw_json(r, "tools", "[]"),
+        .None => "[]",
+    }
+    let events_json = match res_opt {
+        .Some(r) => ext_serve_field_raw_json(r, "events", "[]"),
+        .None => "[]",
+    }
+    ExtServeActivationMeta {
+        token,
+        wire_ops_json,
+        actions_json,
+        tools_json,
+        events_json,
+    }
 }
 
 priv fn ext_serve_sync_spec(
@@ -294,17 +474,20 @@ priv fn ext_serve_sync_spec(
     spec: ExtServePluginSpec,
     generation: i64,
     active: bool,
-) needs { std.sys.Clock } fails { ServerError } {
+) -> Option<ExtServeActivationMeta> needs { std.sys.Clock } fails { ServerError } {
     let rid = host.next_req_id
     host.next_req_id += 1
-    let reg_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.register\",\"params\":{\"pluginId\":${std.json.encode<str>(spec.plugin_id)},\"name\":${std.json.encode<str>(spec.name)},\"version\":${std.json.encode<str>(spec.version)},\"behavior\":${std.json.encode<str>(spec.behavior)},\"errorMessage\":${std.json.encode<str>(spec.error_message)},\"delayMs\":${spec.delay_ms}}}"
+    let reg_json = ext_serve_build_register_json(rid, spec)
     ext_serve_ack(mut host, rid, reg_json, 5000)?
     if active {
         let aid = host.next_req_id
         host.next_req_id += 1
         let act_json = "{\"jsonrpc\":\"2.0\",\"id\":$aid,\"method\":\"plugin.activate\",\"params\":{\"pluginId\":${std.json.encode<str>(spec.plugin_id)},\"generation\":$generation}}"
-        ext_serve_ack(mut host, aid, act_json, 5000)?
+        let line = ext_serve_ack_line(mut host, aid, act_json, 10_000)?
+        let token = ExtActivationToken { plugin_id: spec.plugin_id.clone(), generation }
+        return .Some(ext_serve_parse_activation_meta(move token, line))
     }
+    .None
 }
 
 priv fn ext_serve_find_spec(host: ExtServeHost, plugin_id: str) -> Option<ExtServePluginSpec> {
@@ -354,7 +537,7 @@ pub fn ext_serve_ensure_started(
         let pid = active_ids[i]
         let gen = active_gens[i]
         if ext_serve_find_spec(host, pid) is .Some(spec) {
-            ext_serve_sync_spec(mut host, spec, gen, true)?
+            let _ = ext_serve_sync_spec(mut host, spec, gen, true)?
             let token = ExtActivationToken { plugin_id: pid.clone(), generation: gen }
             let subs = db.prepare(
                 "SELECT sub_id, kind, target FROM ext_subscriptions WHERE plugin_id = ?1 AND generation = ?2 ORDER BY sub_id;",
@@ -385,21 +568,44 @@ pub fn ext_serve_register(
     ext_serve_upsert_spec(mut host, spec)
 }
 
-/// Activates a plugin in SQLite (monotonic generation token) and syncs it to the lazy JS worker.
-pub fn ext_serve_activate(
+/// Upserts a plugin spec in memory and ensures a row exists in `ext_plugins` (idempotent across restarts).
+pub fn ext_serve_ensure_registered(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    spec: ExtServePluginSpec,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let exists_stmt = db.prepare("SELECT 1 FROM ext_plugins WHERE plugin_id = ?1 LIMIT 1;")?
+    defer exists_stmt.finalize_quiet()
+    exists_stmt.bind_text(1, spec.plugin_id)?
+    if exists_stmt.step()? is .Done {
+        ext_register_plugin(db, spec.plugin_id, spec.name, spec.version, now_ms)?
+    }
+    ext_serve_upsert_spec(mut host, spec)
+}
+
+/// Activates a plugin in SQLite (monotonic generation token), syncs it to the lazy JS worker,
+/// and returns its activation token alongside `{ wireOps, actions, tools, events }` metadata.
+pub fn ext_serve_activate_with_meta(
     db: SqliteDb,
     mut host: ExtServeHost,
     plugin_id: str,
     now_ms: i64,
-) -> ExtActivationToken needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+) -> ExtServeActivationMeta needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
     let spec = match ext_serve_find_spec(host, plugin_id) {
         .Some(s) => s,
         .None => fail ServerError.InvalidArg { detail: "missing worker spec: $plugin_id" },
     }
     let token = ext_activate_plugin(db, plugin_id, now_ms)?
+    let meta_opt: Option<ExtServeActivationMeta> = .None
     try {
-        if !ext_serve_ensure_started(db, mut host)? {
-            ext_serve_sync_spec(mut host, spec, token.generation, true)?
+        let spawned_fresh = ext_serve_ensure_started(db, mut host)?
+        if spawned_fresh {
+            // `ext_serve_ensure_started` already activated all enabled plugins; re-sync this plugin
+            // explicitly to capture its `{ wireOps, actions, tools, events }` payload cleanly.
+            meta_opt = ext_serve_sync_spec(mut host, spec, token.generation, true)?
+        } else {
+            meta_opt = ext_serve_sync_spec(mut host, spec, token.generation, true)?
         }
         if !ext_verify_token(db, token)? {
             fail ServerError.InvalidArg { detail: "plugin_disabled: activation revoked" }
@@ -418,7 +624,27 @@ pub fn ext_serve_activate(
             fail err
         },
     }
-    token
+    match meta_opt {
+        .Some(m) => m,
+        .None => ExtServeActivationMeta {
+            token,
+            wire_ops_json: "[]",
+            actions_json: "[]",
+            tools_json: "[]",
+            events_json: "[]",
+        },
+    }
+}
+
+/// Activates a plugin in SQLite (monotonic generation token) and syncs it to the lazy JS worker.
+pub fn ext_serve_activate(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    plugin_id: str,
+    now_ms: i64,
+) -> ExtActivationToken needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let meta = ext_serve_activate_with_meta(db, mut host, plugin_id, now_ms)?
+    meta.token
 }
 
 priv fn ext_serve_sync_subscription(
@@ -518,6 +744,101 @@ priv fn ext_serve_parse_invoke_line(
     .Ok { output }
 }
 
+priv fn ext_serve_parse_rpc_line(
+    db: SqliteDb,
+    token: ExtActivationToken,
+    line: str,
+    now_ms: i64,
+) -> ExtServeRpcOutcome needs { SqliteFfi } fails { ServerError } {
+    if !ext_verify_token(db, token)? {
+        return .RejectedStale
+    }
+    let bytes = std.bytes.Bytes.with_capacity(line.len())
+    bytes.push_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if acp_json_opt_field(cur, "error") is .Some(err_obj) {
+        let err_msg = match acp_json_opt_str(err_obj, "message") {
+            .Some(m) => m,
+            .None => "plugin host error",
+        }
+        let code_opt: Option<str> = match acp_json_opt_field(err_obj, "data") {
+            .Some(data_obj) => acp_json_opt_str(data_obj, "code"),
+            .None => .None,
+        }
+        if code_opt is .Some(code) && code == "stale_generation" {
+            return .RejectedStale
+        }
+        if !ext_serve_record_fault(db, token, err_msg, now_ms)? {
+            return .RejectedStale
+        }
+        return .Faulted {
+            plugin_id: token.plugin_id.clone(),
+            error: err_msg,
+            code: code_opt,
+            crashed: false,
+        }
+    }
+    let result_json = match acp_json_opt_field(cur, "result") {
+        .Some(res_obj) => ext_serve_field_raw_json(res_obj, "result", "null"),
+        .None => "null",
+    }
+    .Ok { result_json, generation: token.generation }
+}
+
+priv fn ext_serve_dispatch_rpc_method(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    token: ExtActivationToken,
+    req_json: str,
+    rid: u64,
+    now_ms: i64,
+    timeout_ms: u64,
+    on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+) -> ExtServeRpcOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if !ext_verify_token(db, token)? {
+        return .RejectedStale
+    }
+    let start_err: Option<ServerError> = try {
+        let _ = ext_serve_ensure_started(db, mut host)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if start_err is .Some(err) {
+        let msg = err.format()
+        if !ext_serve_record_fault(db, token, msg, now_ms)? {
+            return .RejectedStale
+        }
+        return .Faulted {
+            plugin_id: token.plugin_id.clone(),
+            error: msg,
+            code: .Some("plugin_worker_start_failed"),
+            crashed: true,
+        }
+    }
+    let resp_res: Result<str, ServerError> = try {
+        .Ok(ext_serve_rpc_roundtrip_cb(mut host, rid, req_json, timeout_ms, on_host_call)?)
+    } catch {
+        err => .Err(err),
+    }
+    match resp_res {
+        .Err(err) => {
+            let msg = err.format()
+            ext_serve_teardown_dead_child(mut host, msg)
+            if !ext_serve_record_fault(db, token, msg, now_ms)? {
+                return .RejectedStale
+            }
+            .Faulted {
+                plugin_id: token.plugin_id.clone(),
+                error: msg,
+                code: .Some("plugin_worker_crashed"),
+                crashed: true,
+            }
+        },
+        .Ok(line) => ext_serve_parse_rpc_line(db, token, line, now_ms)?,
+    }
+}
+
 /// Dispatches `plugin.invoke` to the isolated JS plugin host process inside a strict fault boundary.
 /// - Rejects stale generation tokens without touching the worker.
 /// - Traps both in-plugin exceptions AND worker process crashes / SIGKILL, recording only this
@@ -571,6 +892,148 @@ pub fn ext_serve_invoke(
     }
 }
 
+/// Dispatches `plugin.invokeWireOp` to a real `HostPlugin` in the isolated worker with
+/// bidirectional capability-gated reverse JSON-RPC callbacks.
+pub fn ext_serve_invoke_wire_op(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    token: ExtActivationToken,
+    target: str,
+    action: str,
+    args_json: str,
+    conn_id: Option<u64>,
+    now_ms: i64,
+    timeout_ms: u64,
+    on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+) -> ExtServeRpcOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    let safe_args = if args_json.is_empty() { "{}" } else { args_json }
+    let conn_field = match conn_id {
+        .Some(cid) => ",\"connId\":$cid",
+        .None => "",
+    }
+    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.invokeWireOp\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"target\":${std.json.encode<str>(target)},\"action\":${std.json.encode<str>(action)},\"args\":$safe_args$conn_field}}"
+    ext_serve_dispatch_rpc_method(db, mut host, token, req_json, rid, now_ms, timeout_ms, on_host_call)?
+}
+
+/// Dispatches `plugin.invokeAction` to a real `HostPlugin` in the isolated worker.
+pub fn ext_serve_invoke_action(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    token: ExtActivationToken,
+    action_id: str,
+    context_json: str,
+    now_ms: i64,
+    timeout_ms: u64,
+    on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+) -> ExtServeRpcOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    let safe_ctx = if context_json.is_empty() { "{}" } else { context_json }
+    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.invokeAction\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"actionId\":${std.json.encode<str>(action_id)},\"context\":$safe_ctx}}"
+    ext_serve_dispatch_rpc_method(db, mut host, token, req_json, rid, now_ms, timeout_ms, on_host_call)?
+}
+
+/// Dispatches `plugin.runSlash` to a real `HostPlugin` in the isolated worker.
+pub fn ext_serve_run_slash(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    token: ExtActivationToken,
+    command: str,
+    context_json: str,
+    now_ms: i64,
+    timeout_ms: u64,
+    on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+) -> ExtServeRpcOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    let safe_ctx = if context_json.is_empty() { "{}" } else { context_json }
+    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.runSlash\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"command\":${std.json.encode<str>(command)},\"context\":$safe_ctx}}"
+    ext_serve_dispatch_rpc_method(db, mut host, token, req_json, rid, now_ms, timeout_ms, on_host_call)?
+}
+
+/// Dispatches `plugin.dispatchEvent` to a real `HostPlugin` in the isolated worker.
+pub fn ext_serve_dispatch_event(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    token: ExtActivationToken,
+    event_json: str,
+    now_ms: i64,
+    timeout_ms: u64,
+    on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
+) -> ExtServeRpcOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    let safe_ev = if event_json.is_empty() { "{}" } else { event_json }
+    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.dispatchEvent\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"event\":$safe_ev}}"
+    ext_serve_dispatch_rpc_method(db, mut host, token, req_json, rid, now_ms, timeout_ms, on_host_call)?
+}
+
+/// Notifies the isolated worker (if running) that client connection `conn_id` closed.
+pub fn ext_serve_drop_conn(
+    mut host: ExtServeHost,
+    conn_id: u64,
+) needs { std.sys.Process, std.sys.Clock } {
+    if host.child.len() == 0 {
+        return
+    }
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.dropConn\",\"params\":{\"connId\":$conn_id}}"
+    try {
+        ext_serve_ack(mut host, rid, req_json, 2000)?
+    } catch {
+        err => ext_serve_teardown_dead_child(mut host, err.format()),
+    }
+}
+
+/// Shuts down and cleanly reaps the isolated worker process when 0 enabled plugins remain.
+/// Does NOT increment `crash_count`. Returns `true` if a running worker was shut down.
+pub fn ext_serve_stop_if_idle(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+) -> bool needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if host.child.len() == 0 {
+        return false
+    }
+    let stmt = db.prepare("SELECT COUNT(*) FROM ext_plugins WHERE enabled = 1;")?
+    defer stmt.finalize_quiet()
+    let active_count: i64 = if stmt.step()? is .Row { stmt.column_i64(0) } else { 0i64 }
+    if active_count > 0i64 {
+        return false
+    }
+    let rid = host.next_req_id
+    host.next_req_id += 1
+    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"host.shutdown\",\"params\":{}}"
+    let _ = try ext_serve_ack(mut host, rid, req_json, 1000)
+    ext_serve_reap_child_clean(mut host)
+    true
+}
+
+/// Disables a plugin in SQLite (0 residual subscriptions, generation high-water preserved),
+/// notifies the worker if running, and shuts down the idle worker when 0 plugins remain enabled.
+pub fn ext_serve_disable(
+    db: SqliteDb,
+    mut host: ExtServeHost,
+    plugin_id: str,
+    now_ms: i64,
+) -> i64 needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let removed = ext_disable_plugin(db, plugin_id, now_ms)?
+    if host.child.len() > 0 {
+        let rid = host.next_req_id
+        host.next_req_id += 1
+        let json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.disable\",\"params\":{\"pluginId\":${std.json.encode<str>(plugin_id)}}}"
+        try {
+            ext_serve_ack(mut host, rid, json, 2000)?
+        } catch {
+            err => ext_serve_teardown_dead_child(mut host, err.format()),
+        }
+    }
+    let _ = ext_serve_stop_if_idle(db, mut host)?
+    removed
+}
+
 /// Uninstalls a plugin in SQLite (0 residual subscriptions, generation high-water preserved)
 /// and notifies the worker if running.
 pub fn ext_serve_uninstall(
@@ -609,6 +1072,7 @@ pub fn ext_serve_stop(move host: ExtServeHost) needs { std.sys.Process } {
         buffered_lines: _,
         active_invoke_ids: _,
     } = move host
+    let _ = next_req_id
     for c in move child {
         c.abort()
     }
@@ -771,4 +1235,133 @@ done
 "#
     let args: Vec<str> = ["-c", script]
     ext_serve_probe(work_dir, "/bin/sh", args)?
+}
+
+// ============================================================================
+// Unit Tests (`ext_serve_*` S4 modulePath / manifest / dataDir + reverse RPC)
+// ============================================================================
+
+test "ext_serve_build_register_json transmits modulePath, manifest, and dataDir" {
+    let spec = ExtServePluginSpec {
+        plugin_id: "yuki.code-review",
+        name: "Code Review",
+        version: "1.0.0",
+        behavior: "module",
+        module_path: "/opt/yuki/plugins/code-review/index.ts",
+        manifest_json: "{\"id\":\"yuki.code-review\",\"capabilities\":[\"workspace:read\",\"wire:ops\"]}",
+        data_dir: "/tmp/yuki-data",
+    }
+    let json = ext_serve_build_register_json(7u64, spec)
+    assert json.contains("\"method\":\"plugin.register\"")
+    assert json.contains("\"modulePath\":\"/opt/yuki/plugins/code-review/index.ts\"")
+    assert json.contains("\"manifest\":{\"id\":\"yuki.code-review\"")
+    assert json.contains("\"dataDir\":\"/tmp/yuki-data\"")
+}
+
+test "ext_serve bidirectional reverse callback roundtrip and idle worker shutdown" {
+    provide { SqliteFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-ext-s4")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "extensions.sqlite"), 5000)?
+        defer db.close_quiet()
+        ext_init_schema(db)?
+
+        // Minimal shell worker that asserts modulePath/dataDir arrived and issues a reverse
+        // `host.workspace.read` JSON-RPC callback during `plugin.invokeWireOp`!
+        let script = r#"
+mod_seen=""
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"host.shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      exit 0
+      ;;
+    *'"method":"plugin.register"'*)
+      case "$line" in
+        *'"modulePath":"/abs/mod.mjs"'*'"dataDir":"/abs/data"'*) mod_seen="yes" ;;
+        *) mod_seen="no" ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+    *'"method":"plugin.activate"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":1,"wireOps":[{"name":"demo.ping","target":"demo","action":"ping","description":"Demo"}],"actions":[],"tools":[],"events":[]}}\n' "$id"
+      ;;
+    *'"method":"plugin.invokeWireOp"'*)
+      printf '{"jsonrpc":"2.0","id":"cb-1","method":"host.workspace.read","params":{"pluginId":"plug.demo","generation":1,"method":"status"}}\n'
+      IFS= read -r cb_reply
+      case "$cb_reply" in
+        *'"branch":"main"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":1,"result":{"seen":"%s","branch":"main"}}}\n' "$id" "$mod_seen"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32003,"message":"cb_denied","data":{"code":"capability_denied"}}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        let host = ext_serve_new("/bin/sh", ["-c", script], tmp.path())
+        defer ext_serve_stop(move host)
+        assert ext_serve_pid(host) is .None
+
+        ext_serve_register(
+            db,
+            mut host,
+            ExtServePluginSpec {
+                plugin_id: "plug.demo",
+                name: "Demo",
+                version: "1.0.0",
+                behavior: "module",
+                module_path: "/abs/mod.mjs",
+                manifest_json: "{\"id\":\"plug.demo\",\"capabilities\":[\"workspace:read\",\"wire:ops\"]}",
+                data_dir: "/abs/data",
+            },
+            1000i64,
+        )?
+        assert ext_serve_pid(host) is .None
+
+        let meta = ext_serve_activate_with_meta(db, mut host, "plug.demo", 1001i64)?
+        assert ext_serve_pid(host) is .Some(_)
+        assert meta.wire_ops_json.contains("\"demo.ping\"")
+
+        let outcome = ext_serve_invoke_wire_op(
+            db,
+            mut host,
+            meta.token,
+            "demo",
+            "ping",
+            "{}",
+            .Some(42u64),
+            1002i64,
+            5000u64,
+            |method: str, _params: str| -> Result<str, ExtServeHostCallError> {
+                if method == "host.workspace.read" {
+                    return .Ok("{\"branch\":\"main\"}")
+                }
+                .Err(ExtServeHostCallError {
+                    rpc_code: -32_003,
+                    message: "denied",
+                    error_code: "capability_denied",
+                })
+            },
+        )?
+        match outcome {
+            .Ok { result_json, generation } => {
+                assert generation == 1i64
+                assert result_json.contains("\"seen\":\"yes\"")
+                assert result_json.contains("\"branch\":\"main\"")
+            },
+            _ => assert false,
+        }
+
+        // Disabling the last enabled plugin must cleanly shut down & reap the idle worker (0 crashes).
+        let _ = ext_serve_disable(db, mut host, "plug.demo", 1003i64)?
+        assert ext_serve_pid(host) is .None
+        assert host.crash_count == 0u64
+    }
 }
