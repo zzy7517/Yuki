@@ -1,0 +1,743 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3D Track 1 (`M-017`) Revert-Fails Tests (`w3d1_boot_registry_tests.blood`)
+//
+// Isolated TempDir only — ZERO `~/.yuki` or `~/.ssh` touches!
+// Covers:
+//   1. Full canonical 325-op & state-target parity (`layerfs.*`, `rustAcceleration.*`,
+//      `sshHosts.{sessions, stopSession}`, `rustAcceleration` state target, unlisted `"upgrade"` absent).
+//   2. `reg_is_read_only_action(target, action)` & complete dirty-target map:
+//      `conversations.read`, `agents.resolveRuntime`, `rustAcceleration.status`,
+//      `layerfs.status`/`guide` MUST NOT be read-only (must emit state pushes!).
+//   3. Boot hooks (`host_boot_run_startup_hooks` & `host_boot_resolve_relay_config`).
+//   4. Periodic non-blocking timers (`host_boot_timers_tick` & `host_boot_retire_idle_sessions`,
+//      including `domain_channels_poll` forwarding `out_reply_ids` -> `rt.pending_replies`,
+//      `domain_inbox_wake_due`, `domain_usage_prune_old`, `domain_browser_sweep_pending_cmds`,
+//      `domain_swarms_sweep_tick`, `domain_layerfs_checkpoint_active`, `can_retire_idle`).
+//   5. Ordered graceful shutdown (`host_boot_graceful_shutdown` + `host_broker_detach_all`).
+//   6. HTTP `/artifacts/_libs/fonts.css` & `/artifacts/_libs/marked.js` serving via
+//      `host_try_serve_artifact_lib_http` (`domain_artifacts_load_lib_http`).
+// ============================================================================
+
+priv fn w3d1_seed_base_db(db: SqliteDb, tmp_path: str, now_ms: i64) needs { SqliteFfi, std.sys.Clock } fails { ServerError } {
+    let _ = host_apply_migrations(db, host_embedded_migrations())?
+    let _ = host_db_ensure_primary_machine(db, "local", .Some(tmp_path.clone()), "linux", now_ms)?
+    let pmid = host_db_primary_machine_id(db)?
+    let s1 = db.prepare(
+        "INSERT OR IGNORE INTO agent (id, name, runtime, created_at, updated_at) VALUES ('a-w3d1', 'W3D1 Agent', 'codex', ?1, ?1);",
+    )?
+    defer s1.finalize_quiet()
+    s1.bind_i64(1, now_ms)?
+    let _ = s1.step()?
+
+    let s2 = db.prepare(
+        "INSERT OR IGNORE INTO agent (id, name, runtime, created_at, updated_at) VALUES ('a-w3d1-b', 'W3D1 Peer', 'codex', ?1, ?1);",
+    )?
+    defer s2.finalize_quiet()
+    s2.bind_i64(1, now_ms)?
+    let _ = s2.step()?
+
+    let s3 = db.prepare(
+        "INSERT OR IGNORE INTO project (id, machine_id, name, created_at, updated_at) VALUES ('p-w3d1', ?1, 'W3D1 Proj', ?2, ?2);",
+    )?
+    defer s3.finalize_quiet()
+    s3.bind_text(1, pmid)?
+    s3.bind_i64(2, now_ms)?
+    let _ = s3.step()?
+
+    let s4 = db.prepare(
+        "INSERT OR IGNORE INTO conversation (id, project_id, kind, name, steward_id, created_at, updated_at) VALUES ('c-w3d1', 'p-w3d1', 'group', 'W3D1 Chat', 'a-w3d1', ?1, ?1);",
+    )?
+    defer s4.finalize_quiet()
+    s4.bind_i64(1, now_ms)?
+    let _ = s4.step()?
+}
+
+test "W3D1-1: canonical 325-op registry mounts layerfs, rustAcceleration, sshHosts.{sessions,stopSession}, projects rustAcceleration, and excludes unlisted upgrade target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d1-reg")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let now = 1_700_000_000_000i64
+        w3d1_seed_base_db(db, tmp.path(), now)?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, now)
+
+        // Exact 325 canonical static ops with zero duplicates.
+        let ops = host_registry_ops()
+        assert ops.len() == 325u64
+        let seen: Map<str, bool> = Map.new()
+        for i in 0..ops.len() {
+            assert ops[i].name == "${ops[i].target}.${ops[i].action}"
+            assert seen.lookup(ops[i].name).is_none()
+            seen.insert(ops[i].name.clone(), true)
+        }
+        // Top-level layerfs (6 ops)
+        for act in ["status", "guide", "install", "disable", "setLimit", "installChat"] {
+            assert seen.lookup("layerfs.$act").is_some()
+        }
+        // Top-level rustAcceleration (6 ops)
+        for act in ["status", "setEnabled", "install", "update", "rollback", "uninstall"] {
+            assert seen.lookup("rustAcceleration.$act").is_some()
+        }
+        // Canonical sshHosts.sessions & sshHosts.stopSession
+        assert seen.lookup("sshHosts.sessions").is_some()
+        assert seen.lookup("sshHosts.stopSession").is_some()
+
+        // Top-level dispatch for `layerfs.*` and `rustAcceleration.*` succeeds (never unknown_op!).
+        let pmid = host_db_primary_machine_id(db)?
+        let mid_arg = "{\"machineId\":${std.json.encode<str>(pmid)}}"
+        let lfs_st = host_registry_dispatch(db, mut rt, "layerfs", "status", mid_arg, caller, now)
+        assert lfs_st is .Ok { .. }
+        let lfs_guide = host_registry_dispatch(db, mut rt, "layerfs", "guide", mid_arg, caller, now)
+        assert lfs_guide is .Ok { .. }
+
+        let ra_en = host_registry_dispatch(
+            db, mut rt, "rustAcceleration", "setEnabled",
+            "{\"machineId\":${std.json.encode<str>(pmid)},\"enabled\":false}",
+            caller, now,
+        )
+        assert ra_en is .Ok { .. }
+        let ra_st = host_registry_dispatch(db, mut rt, "rustAcceleration", "status", mid_arg, caller, now)
+        assert ra_st is .Ok { .. }
+
+        // Top-level `rustAcceleration` state target projects `hosts` section with 16-hex revision.
+        let ra_snap_opt = host_registry_project_state(db, rt, "rustAcceleration", false, now)
+        let .Some(ra_snap) = ra_snap_opt else { assert false; return }
+        assert ra_snap.sections.len() == 1u64
+        assert ra_snap.sections[0].name == "hosts"
+        assert ra_snap.sections[0].revision.len() == 16u64
+
+        // Unlisted `"upgrade"` wire state target is NOT projected; `upgrade.status` op still works.
+        assert host_registry_project_state(db, rt, "upgrade", false, now).is_none()
+        assert host_registry_dispatch(db, mut rt, "upgrade", "status", "{}", caller, now) is .Ok { .. }
+
+        // `sshHosts.sessions` & `sshHosts.stopSession` dispatch (validate args / unknown host, NOT unknown_op).
+        let ssh_s_empty = host_registry_dispatch(db, mut rt, "sshHosts", "sessions", "{}", caller, now)
+        assert ssh_s_empty is .Err { problem_code: .Some("invalid_args"), .. }
+        let ssh_s_miss = host_registry_dispatch(db, mut rt, "sshHosts", "sessions", "{\"hostId\":\"no-such-host\"}", caller, now)
+        assert ssh_s_miss is .Err { problem_code: .Some("not_found"), .. }
+        let ssh_stop_empty = host_registry_dispatch(db, mut rt, "sshHosts", "stopSession", "{}", caller, now)
+        assert ssh_stop_empty is .Err { problem_code: .Some("invalid_args"), .. }
+        let ssh_stop_miss = host_registry_dispatch(db, mut rt, "sshHosts", "stopSession", "{\"hostId\":\"no-such-host\",\"sessionId\":\"s1\"}", caller, now)
+        assert ssh_stop_miss is .Err { problem_code: .Some("not_found"), .. }
+    }
+}
+
+test "W3D1-2: reg_is_read_only_action keyed on (target, action) never classifies conversations.read or agents.resolveRuntime as read-only and covers all 32+ dirty targets" {
+    let empty_evs: Vec<HostWireOutboundEvent> = []
+
+    // Mutating actions with read-like names MUST emit dirty targets and dynamic prefixes!
+    let conv_read_dirty = host_registry_dirty_targets_for_call("conversations", "read", empty_evs)
+    assert host_vec_contains_str(conv_read_dirty, "conversations")
+    assert host_vec_contains_str(conv_read_dirty, "taskChats")
+    assert host_vec_contains_str(conv_read_dirty, "inbox")
+    let conv_read_dyn = host_registry_dynamic_prefixes_for_call("conversations", "read")
+    assert host_vec_contains_str(conv_read_dyn, "conversations.")
+
+    let ag_res_dirty = host_registry_dirty_targets_for_call("agents", "resolveRuntime", empty_evs)
+    assert host_vec_contains_str(ag_res_dirty, "agents")
+    assert host_vec_contains_str(ag_res_dirty, "conversations")
+    let ag_res_dyn = host_registry_dynamic_prefixes_for_call("agents", "resolveRuntime")
+    assert host_vec_contains_str(ag_res_dyn, "conversations.")
+
+    // `rustAcceleration.status` and `layerfs.status`/`guide` update cached state -> NOT read-only!
+    let ra_st_dirty = host_registry_dirty_targets_for_call("rustAcceleration", "status", empty_evs)
+    assert host_vec_contains_str(ra_st_dirty, "rustAcceleration")
+    let lfs_st_dirty = host_registry_dirty_targets_for_call("layerfs", "status", empty_evs)
+    assert host_vec_contains_str(lfs_st_dirty, "workspaces")
+    assert host_vec_contains_str(lfs_st_dirty, "conversations")
+    let lfs_g_dirty = host_registry_dirty_targets_for_call("layerfs", "guide", empty_evs)
+    assert host_vec_contains_str(lfs_g_dirty, "workspaces")
+
+    // Strictly read-only actions emit NO dirty targets (unless events explicitly name one).
+    assert host_registry_dirty_targets_for_call("artifacts", "list", empty_evs).is_empty()
+    assert host_registry_dirty_targets_for_call("memory", "overview", empty_evs).is_empty()
+    assert host_registry_dirty_targets_for_call("sshHosts", "sessions", empty_evs).is_empty()
+    assert host_registry_dirty_targets_for_call("sshHosts", "details", empty_evs).is_empty()
+    assert host_registry_dirty_targets_for_call("upgrade", "check", empty_evs).is_empty()
+    assert host_registry_dirty_targets_for_call("upgrade", "status", empty_evs).is_empty()
+    assert host_registry_dirty_targets_for_call("taskWorkspace", "browserFrameAck", empty_evs).is_empty()
+    assert host_registry_dirty_targets_for_call("skills", "read", empty_evs).is_empty()
+    assert host_registry_dirty_targets_for_call("relay", "status", empty_evs).is_empty()
+    assert host_registry_dirty_targets_for_call("machines", "resources", empty_evs).is_empty()
+
+    // Complete dirty-target coverage across all domain families.
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("runtimeProfiles", "create", empty_evs), "subscription")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("agents", "runtimeAdmin", empty_evs), "subscription")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("inbox", "markRead", empty_evs), "inbox")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("swarms", "post", empty_evs), "swarms")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("schedules", "create", empty_evs), "schedules")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("channels", "add", empty_evs), "channels")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("collaboration", "cancel", empty_evs), "collaboration")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("plugins", "setEnabled", empty_evs), "plugins")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("memory", "setNote", empty_evs), "conversations")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("artifacts", "create", empty_evs), "artifacts")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("browserHost", "register", empty_evs), "tasks")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("workspaces", "setSettings", empty_evs), "workspaces")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("tasks", "create", empty_evs), "tasks")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("sessions", "setGoal", empty_evs), "conversations")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("projects", "update", empty_evs), "projects")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("places", "remember", empty_evs), "places")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("sshHosts", "add", empty_evs), "sshHosts")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("sshHosts", "add", empty_evs), "machines")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("subscription", "refresh", empty_evs), "subscription")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("usage", "refreshPricing", empty_evs), "usage")
+    assert host_vec_contains_str(host_registry_dirty_targets_for_call("relay", "configure", empty_evs), "relay")
+}
+
+test "W3D1-3: host_boot_run_startup_hooks and host_boot_resolve_relay_config execute all 8 boot hooks cleanly in isolated temp dir" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, TlsFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d1-boot")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let now = 1_700_100_000_000i64
+        w3d1_seed_base_db(db, tmp.path(), now)?
+
+        // 1. Persisted `relay.config` resolution via `host_boot_resolve_relay_config` (`host_relay_boot_load_config`).
+        let _ = host_db_set_setting(
+            db,
+            "relay.config",
+            "{\"mode\":\"remote\",\"url\":\"wss://relay.example.test\",\"joinSecret\":\"sec-boot-1\",\"status\":\"connecting\"}",
+            now,
+        )?
+        let (r_url, r_sec) = host_boot_resolve_relay_config(db, .None, .None)
+        assert r_url == .Some("wss://relay.example.test")
+        assert r_sec == .Some("sec-boot-1")
+        // Explicit CLI `--relay` wins over persisted setting.
+        let (cli_u, cli_s) = host_boot_resolve_relay_config(db, .Some("wss://cli.example.test"), .Some("cli-sec"))
+        assert cli_u == .Some("wss://cli.example.test")
+        assert cli_s == .Some("cli-sec")
+        // Persisted `mode: "local"` resolves to `"local"`.
+        let _ = host_db_set_setting(db, "relay.config", "{\"mode\":\"local\",\"managedLocal\":true}", now)?
+        let (loc_u, _) = host_boot_resolve_relay_config(db, .None, .None)
+        assert loc_u == .Some("local")
+
+        // 2. Seed orphan SSH control socket in `<dataDir>/ssh/m-orphan.sock` (no ~/.ssh touch!).
+        let ssh_dir = std.path.join(tmp.path(), "ssh")
+        std.sys.Fs.make_dir_all(ssh_dir)?
+        let orphan_sock = std.path.join(ssh_dir, "m-orphan.sock")
+        let _ = try std.sys.Fs.write(orphan_sock, std.bytes.of_str("stale"))
+
+        // 3. Seed expired unsent attachment row (`sent = 0`, older than 24h).
+        let old_att_ts = now - DOMAIN_ATTACH_DRAFT_TTL_MS - 10_000i64
+        let sa = db.prepare(
+            "INSERT INTO attachment (id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at)
+             VALUES ('att-exp-1', 'c-w3d1', NULL, 'old.txt', 'text/plain', 5, '0000', 0, ?1);",
+        )?
+        defer sa.finalize_quiet()
+        sa.bind_i64(1, old_att_ts)?
+        let _ = sa.step()?
+
+        // 4. Seed interrupted collaboration `agent_request` in `'working'` status.
+        db.exec(
+            "INSERT INTO agent_request (
+               id, kind, status, text, depth,
+               from_agent_id, from_conversation_id, to_agent_id, to_project_id,
+               created_at, updated_at
+             ) VALUES (
+               'req-boot-1', 'delegate', 'working', 'Interrupted work', 0,
+               'a-w3d1', 'c-w3d1', 'a-w3d1-b', 'p-w3d1',
+               1000, 1000
+             );",
+        )?
+
+        // 5. Seed legacy `<dataDir>/swarms/sw_abcdef0123/swarm.json`.
+        let leg_sw_dir = std.path.join(std.path.join(tmp.path(), "swarms"), "sw_abcdef0123")
+        std.sys.Fs.make_dir_all(leg_sw_dir)?
+        let leg_sw_json = "{\"id\":\"sw_abcdef0123\",\"title\":\"Legacy Boot Swarm\",\"projectId\":\"p-w3d1\",\"machineId\":\"primary\",\"cwd\":\"/tmp\",\"taskId\":\"tk-leg\",\"createdAt\":\"2026-06-01T12:00:00.000Z\",\"updatedAt\":\"2026-06-01T12:05:00.000Z\",\"members\":{}}"
+        let _ = try std.sys.Fs.write(std.path.join(leg_sw_dir, "swarm.json"), std.bytes.of_str(leg_sw_json))
+
+        // 6. Seed waiting `task_draft` message for `domain_inbox_scan_drafts`.
+        let sm = db.prepare(
+            "INSERT INTO message (id, conversation_id, seq, author, kind, text, data, created_at, updated_at)
+             VALUES ('msg-draft-1', 'c-w3d1', 1, 'agent', 'task_draft', 'Boot Draft Task', '{\"title\":\"Boot Draft Task\"}', ?1, ?1);",
+        )?
+        defer sm.finalize_quiet()
+        sm.bind_i64(1, now - 500i64)?
+        let _ = sm.step()?
+        db.exec("UPDATE conversation SET last_seq = 1 WHERE id = 'c-w3d1';")?
+
+        // Run all startup hooks!
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let boot_evs: Vec<HostWireOutboundEvent> = []
+        let boot_dirty: Vec<str> = []
+        let rep = host_boot_run_startup_hooks(db, mut rt, now, mut boot_evs, mut boot_dirty)
+
+        // Verify EVERY hook mutated state cleanly!
+        assert !(std.sys.Fs.exists(orphan_sock) ?? true)
+        assert rep.attachments_swept == 1u64
+        assert db.query_i64("SELECT COUNT(*) FROM attachment WHERE id = 'att-exp-1';")? == 0i64
+        assert rep.collab_failed == 1u64
+        assert db.query_text("SELECT status FROM agent_request WHERE id = 'req-boot-1';")? == "failed"
+        assert rep.swarms_migrated == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM swarm WHERE id = 'sw_abcdef0123';")? == 1i64
+        assert rep.inbox_drafts_scanned >= 1u64
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE archived = 0;")? >= 1i64
+        assert host_vec_contains_str(boot_dirty, "collaboration")
+        assert host_vec_contains_str(boot_dirty, "swarms")
+        assert host_vec_contains_str(boot_dirty, "inbox")
+    }
+}
+
+test "W3D1-4: host_boot_timers_tick executes periodic inbox wake, daily usage prune, browser timeout sweep, idle session retirement, and graceful shutdown teardown" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d1-tick")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let now_ms = 1_700_200_000_000i64
+        w3d1_seed_base_db(db, tmp.path(), now_ms)?
+
+        // 1. Seed a due snoozed inbox item (`snooze_until <= now_ms`).
+        let si = db.prepare(
+            "INSERT INTO inbox_item (id, kind, status, title, conversation_id, snooze_until, unread, archived, at, surfaced_at)
+             VALUES ('inb-due-1', 'draft', 'waiting', 'Due Snooze', 'c-w3d1', ?1, 0, 0, ?2, ?2);",
+        )?
+        defer si.finalize_quiet()
+        si.bind_i64(1, now_ms - 1000i64)?
+        si.bind_i64(2, now_ms - 5000i64)?
+        let _ = si.step()?
+
+        // 2. Seed one >90d expired `usage` row and one recent `usage` row.
+        let old_usage_at = now_ms - DUSAGE_RETENTION_MS - 60_000i64
+        let su1 = db.prepare(
+            "INSERT INTO usage (provider, model, input, output, status, at) VALUES ('claude', 'sonnet', 10, 5, 'ok', ?1);",
+        )?
+        defer su1.finalize_quiet()
+        su1.bind_i64(1, old_usage_at)?
+        let _ = su1.step()?
+        let su2 = db.prepare(
+            "INSERT INTO usage (provider, model, input, output, status, at) VALUES ('claude', 'sonnet', 10, 5, 'ok', ?1);",
+        )?
+        defer su2.finalize_quiet()
+        su2.bind_i64(1, now_ms - 1000i64)?
+        let _ = su2.step()?
+
+        // 3. Seed an expired pending Scenario B browser command (`deadline_at <= now_ms`).
+        dbrow_ensure_tables(db)?
+        let sb = db.prepare(
+            "INSERT INTO _domain_browser_pending_cmds (
+               command_id, node_id, browser_id, kind, request_id, caller_conn_id,
+               command_json, issued_at, deadline_at, status
+             ) VALUES ('cmd-exp-1', 'node-1', NULL, 'navigate', 'req-br-1', 7, '{}', ?1, ?2, 'pending');",
+        )?
+        defer sb.finalize_quiet()
+        sb.bind_i64(1, now_ms - 60_000i64)?
+        sb.bind_i64(2, now_ms - 1000i64)?
+        let _ = sb.step()?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        rt.wire.register_conn(7u64, CallerContext.local(7u64, now_ms), [])
+
+        // 4. Seed two live sessions: one idle past `idle_timeout_ms` (`can_retire_idle == true`),
+        //    and one freshly idle (`can_retire_idle == false`).
+        let idle_eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "sess-idle-1", native_id: "nat-idle", runtime: "codex", conn_gen: 1u64, instance_id: 1u64 },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: SessionCapabilities {
+                steer: false,
+                queue: true,
+                withdraw: false,
+                stop_task: false,
+                resume: false,
+                images: .Some(false),
+                subagent_no_terminal: false,
+            },
+            model: "codex",
+            scope: .Solo,
+            persisted_committed_seq: .None,
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: now_ms - SESSION_DEFAULT_IDLE_MS - 10_000i64,
+        })
+        assert idle_eng.can_retire_idle(now_ms)
+        rt.sessions.push(HostLiveSession {
+            session_id: "sess-idle-1",
+            conversation_id: .Some("c-w3d1"),
+            task_id: .None,
+            task_run_id: .None,
+            schedule_id: .None,
+            schedule_run_id: .None,
+            agent_id: "a-w3d1",
+            provider: "codex",
+            model: "codex",
+            conn_gen: 1u64,
+            active_dispatch_key: .None,
+            active_fence: .None,
+            driver_turn_fence: .None,
+            pending_dispatch_key: .None,
+            pending_fence: .None,
+            last_commit_ack_json: .None,
+            engine: move idle_eng,
+            backend: .Closed,
+            cli_lease_id: .None,
+            active_turn_id: .None,
+            active_user_text: "",
+            active_assistant_text: std.bytes.Bytes.new(),
+            turn_input_tokens: 0,
+            turn_output_tokens: 0,
+            cumulative_input_tokens: 0,
+            cumulative_output_tokens: 0,
+            remote_seq: 0,
+            usage_seq: 0,
+            pending_commit: .None,
+            open_model_override: .None,
+            open_leader: false,
+            open_profile_id: .None,
+        })
+
+        let fresh_eng = SessionEngine.new(SessionEngineConfig {
+            identity: SessionIdentity { session_id: "sess-fresh-1", native_id: "nat-fresh", runtime: "codex", conn_gen: 2u64, instance_id: 2u64 },
+            purpose: .Chat,
+            restricted: false,
+            capabilities: SessionCapabilities {
+                steer: false,
+                queue: true,
+                withdraw: false,
+                stop_task: false,
+                resume: false,
+                images: .Some(false),
+                subagent_no_terminal: false,
+            },
+            model: "codex",
+            scope: .Solo,
+            persisted_committed_seq: .None,
+            persisted_baseline: .None,
+            charged_unknown: false,
+            now_ms: now_ms - 1000i64,
+        })
+        assert !fresh_eng.can_retire_idle(now_ms)
+        rt.sessions.push(HostLiveSession {
+            session_id: "sess-fresh-1",
+            conversation_id: .Some("c-w3d1"),
+            task_id: .None,
+            task_run_id: .None,
+            schedule_id: .None,
+            schedule_run_id: .None,
+            agent_id: "a-w3d1",
+            provider: "codex",
+            model: "codex",
+            conn_gen: 2u64,
+            active_dispatch_key: .None,
+            active_fence: .None,
+            driver_turn_fence: .None,
+            pending_dispatch_key: .None,
+            pending_fence: .None,
+            last_commit_ack_json: .None,
+            engine: move fresh_eng,
+            backend: .Closed,
+            cli_lease_id: .None,
+            active_turn_id: .None,
+            active_user_text: "",
+            active_assistant_text: std.bytes.Bytes.new(),
+            turn_input_tokens: 0,
+            turn_output_tokens: 0,
+            cumulative_input_tokens: 0,
+            cumulative_output_tokens: 0,
+            remote_seq: 0,
+            usage_seq: 0,
+            pending_commit: .None,
+            open_model_override: .None,
+            open_leader: false,
+            open_profile_id: .None,
+        })
+
+        // Advance past ALL periodic deadlines (including 24h usage prune & 60s LayerFS checkpoint).
+        let timers = HostBootTimers.new(1_000_000u64)
+        let tick_ns = 1_000_000u64 + HOST_TIMER_USAGE_PRUNE_NS + 1_000u64
+        let evs: Vec<HostWireOutboundEvent> = []
+        let dirty: Vec<str> = []
+        let rep = host_boot_timers_tick(db, mut rt, mut timers, tick_ns, now_ms, mut evs, mut dirty)
+
+        assert !rep.exit_for_upgrade
+        assert rep.inbox_woke == 1u64
+        assert host_vec_contains_str(dirty, "inbox")
+        assert rep.usage_pruned == 1i64
+        assert host_vec_contains_str(dirty, "usage")
+        assert (try db.query_i64("SELECT COUNT(*) FROM usage;")) is .Ok(1i64)
+        assert rep.browser_settled.len() == 1u64
+        assert rep.browser_settled[0].conn_id == 7u64
+        assert rep.browser_settled[0].frame_json.contains("browser_timeout")
+        assert rep.idle_retired == 1u64
+        assert rt.sessions.len() == 1u64
+        assert rt.sessions[0].session_id == "sess-fresh-1"
+
+        // 5. Ordered graceful shutdown teardown:
+        //    Seed active host-owned upgrade-status.json + kept=1 connected ssh_connection.
+        let upg_json = "{\"id\":\"upg-sd-1\",\"state\":\"running\",\"phase\":\"waiting\",\"owner\":\"host\",\"pid\":1,\"startedAt\":1000,\"updatedAt\":1000,\"log\":[]}"
+        let _ = try std.sys.Fs.write(std.path.join(tmp.path(), "upgrade-status.json"), std.bytes.of_str(upg_json))
+        let seed_sd_ok = (try db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-ssh-sd', 'ssh', 'Box', 'online', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, username, source, created_at, updated_at)
+               VALUES ('h-sd-1', 'm-ssh-sd', 'Box', '10.0.0.9', 22, 'dev', 'manual', 1000, 1000);
+             INSERT INTO ssh_connection (host_id, status, kept, at)
+               VALUES ('h-sd-1', 'connected', 1, 1000);",
+        )).is_ok()
+
+        host_boot_graceful_shutdown(db, mut rt, move timers, now_ms + 5000i64)
+        let _ = host_api_shutdown_all(db, move rt)
+        assert seed_sd_ok
+
+        // Verify upgrade was halted (`cancelled`) and SSH connection transitioned to `disconnected` preserving `kept = 1`!
+        let upg_after = match try std.sys.Fs.read(std.path.join(tmp.path(), "upgrade-status.json")) {
+            .Ok(b) => std.bytes.Bytes.from_vec(b).into_str_lossy(),
+            .Err(_) => "",
+        }
+        assert upg_after.contains("\"state\":\"cancelled\"")
+        assert db.query_text("SELECT status FROM ssh_connection WHERE host_id = 'h-sd-1';")? == "disconnected"
+        assert db.query_i64("SELECT kept FROM ssh_connection WHERE host_id = 'h-sd-1';")? == 1i64
+    }
+}
+
+test "W3D1-5: HTTP /artifacts/_libs/fonts.css and /artifacts/_libs/marked.js delegate to domain_artifacts_load_lib_http with inlined woff2, gzip inflate, ETag/304, HEAD, and CSP" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d1-libs")?
+        defer tmp.close_quiet()
+
+        // 1. GET /artifacts/_libs/fonts.css -> 200 OK, text/css, base64-inlined woff2, CSP, CORP, ETag.
+        let out_css = std.bytes.Bytes.new()
+        let handled = host_try_serve_artifact_lib_http(
+            tmp.path(),
+            HostHttpRequestInfo {
+                method: "GET",
+                path: "/artifacts/_libs/fonts.css",
+                query: "",
+                headers_text: "GET /artifacts/_libs/fonts.css HTTP/1.1\r\nHost: 127.0.0.1",
+            },
+            .None,
+            mut out_css,
+        )
+        assert handled
+        let css_resp = out_css.into_str_lossy()
+        assert css_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert css_resp.contains("Content-Type: text/css; charset=utf-8\r\n")
+        assert css_resp.contains("Content-Security-Policy: default-src 'none'; sandbox\r\n")
+        assert css_resp.contains("Cross-Origin-Resource-Policy: same-origin\r\n")
+        assert css_resp.contains("X-Content-Type-Options: nosniff\r\n")
+        assert css_resp.contains("data:font/woff2;base64,")
+        assert !css_resp.contains("url('/artifacts/_libs/inter.woff2')")
+
+        // Extract ETag and verify 304 Not Modified on If-None-Match!
+        let etag_hdr = host_header_get(css_resp, "etag") ?? ""
+        assert !etag_hdr.is_empty()
+        let out_304 = std.bytes.Bytes.new()
+        assert host_try_serve_artifact_lib_http(
+            tmp.path(),
+            HostHttpRequestInfo {
+                method: "GET",
+                path: "/artifacts/_libs/fonts.css",
+                query: "",
+                headers_text: "GET /artifacts/_libs/fonts.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: $etag_hdr",
+            },
+            .None,
+            mut out_304,
+        )
+        let resp_304 = out_304.into_str_lossy()
+        assert resp_304.starts_with("HTTP/1.1 304 Not Modified\r\n")
+        assert !resp_304.contains("data:font/woff2;base64,")
+
+        // 2. HEAD /artifacts/_libs/fonts.css -> 200 OK, non-zero Content-Length, empty body.
+        let out_head = std.bytes.Bytes.new()
+        assert host_try_serve_artifact_lib_http(
+            tmp.path(),
+            HostHttpRequestInfo {
+                method: "HEAD",
+                path: "/artifacts/_libs/fonts.css",
+                query: "",
+                headers_text: "HEAD /artifacts/_libs/fonts.css HTTP/1.1\r\nHost: 127.0.0.1",
+            },
+            .None,
+            mut out_head,
+        )
+        let head_resp = out_head.into_str_lossy()
+        assert head_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert head_resp.contains("Content-Length: ")
+        assert !head_resp.contains("data:font/woff2;base64,")
+
+        // 3. GET /artifacts/_libs/marked.js -> gzip inflate + marked_safe helper appended!
+        let out_js = std.bytes.Bytes.new()
+        assert host_try_serve_artifact_lib_http(
+            tmp.path(),
+            HostHttpRequestInfo {
+                method: "GET",
+                path: "/artifacts/_libs/marked.js",
+                query: "",
+                headers_text: "GET /artifacts/_libs/marked.js HTTP/1.1\r\nHost: 127.0.0.1",
+            },
+            .None,
+            mut out_js,
+        )
+        let js_resp = out_js.into_str_lossy()
+        assert js_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert js_resp.contains("Content-Type: text/javascript; charset=utf-8\r\n")
+        assert js_resp.contains("marked")
+
+        // 4. Reject unknown lib, path traversal, and non-GET/HEAD methods.
+        let out_404 = std.bytes.Bytes.new()
+        assert host_try_serve_artifact_lib_http(
+            tmp.path(),
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/_libs/../secret.js", query: "", headers_text: "GET / HTTP/1.1" },
+            .None,
+            mut out_404,
+        )
+        assert out_404.into_str_lossy().starts_with("HTTP/1.1 404 Not Found\r\n")
+
+        let out_405 = std.bytes.Bytes.new()
+        assert host_try_serve_artifact_lib_http(
+            tmp.path(),
+            HostHttpRequestInfo { method: "POST", path: "/artifacts/_libs/fonts.css", query: "", headers_text: "POST / HTTP/1.1" },
+            .None,
+            mut out_405,
+        )
+        assert out_405.into_str_lossy().starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+
+        // Non-lib paths return false so `host_serve_artifact_http` handles them.
+        let out_other = std.bytes.Bytes.new()
+        assert !host_try_serve_artifact_lib_http(
+            tmp.path(),
+            HostHttpRequestInfo { method: "GET", path: "/artifacts/_blob/0123456789abcdef0123456789abcdef", query: "", headers_text: "GET / HTTP/1.1" },
+            .None,
+            mut out_other,
+        )
+    }
+}
+
+test "W3D1-6: host_boot_timers_tick runs domain_channels_poll and appends returned out_reply_ids to runtime.pending_replies" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi, std.tasks.PoolTasks } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER { return }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d1-ch")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let now = 1_700_300_000_000i64
+        w3d1_seed_base_db(db, tmp.path(), now)?
+
+        // Start a minimal loopback HTTP server answering Telegram `getMe` and `getUpdates`.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let lfd = std.os.into_raw(move listener)
+        assert port > 0u16
+        let stop_srv = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop_srv)
+
+        scope {
+            let srv = fork {
+                let stop_c = stop_srv.share()
+                defer std.sync.Shared.release_atomic(move stop_c)
+                let lf = std.os.from_raw(lfd)
+                if (try std.sys.Poll.open()) is .Ok(poller) {
+                    let _ = host_watch_token(mut poller, lfd, 1u64, std.sys.Interest.of(.Readable))
+                    let pevs: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+                    let served_updates = false
+                    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+                    while !stop_c.with({ a => a.load(std.sync.Ordering.SeqCst) }) && std.sys.Clock.now() < deadline {
+                        let _ = try std.sys.Poll.wait(mut poller, mut pevs, .Some(10_000_000u64))
+                        match try std.sys.Net.accept_nonblocking(lf) {
+                            .Ok(sock) => {
+                                let _ = try std.sys.Net.set_nonblocking(sock, true)
+                                let sfd = std.os.into_raw(move sock)
+                                if (try std.sys.Poll.open()) is .Ok(sp) {
+                                    let _ = host_watch_token(mut sp, sfd, 2u64, std.sys.Interest.of(.Readable))
+                                    let spevs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+                                    let req_buf = std.bytes.Bytes.with_capacity(1024)
+                                    let rdl = std.sys.Clock.now() + 500_000_000u64
+                                    while std.sys.Clock.now() < rdl {
+                                        match host_fd_read(sfd, mut req_buf) {
+                                            .Done { .. } => {
+                                                if req_buf.clone().into_str_lossy().contains("\r\n\r\n") { break }
+                                            },
+                                            .WouldBlock => {
+                                                let _ = try std.sys.Poll.wait(mut sp, mut spevs, .Some(10_000_000u64))
+                                            },
+                                            .Eof | .Err { .. } => break,
+                                        }
+                                    }
+                                    let req_str = req_buf.into_str_lossy()
+                                    let body = if req_str.contains("/getMe") {
+                                        "{\"ok\":true,\"result\":{\"id\":999,\"is_bot\":true,\"username\":\"w3d1_bot\"}}"
+                                    } else if req_str.contains("/getUpdates") && !served_updates {
+                                        served_updates = true
+                                        "{\"ok\":true,\"result\":[{\"update_id\":101,\"message\":{\"message_id\":55,\"date\":1700300000,\"chat\":{\"id\":42,\"type\":\"private\"},\"from\":{\"id\":42,\"username\":\"alice\",\"first_name\":\"Alice\"},\"text\":\"hello from telegram\"}}]}"
+                                    } else {
+                                        "{\"ok\":true,\"result\":[]}"
+                                    }
+                                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                                    let rb = host_str_bytes(resp)
+                                    let off: u64 = 0u64
+                                    while off < rb.len() {
+                                        match host_fd_write(sfd, rb, off) {
+                                            .Done { n } if n > 0u64 => { off += n },
+                                            .WouldBlock => {
+                                                let _ = try std.sys.Poll.wait(mut sp, mut spevs, .Some(10_000_000u64))
+                                            },
+                                            _ => break,
+                                        }
+                                    }
+                                    std.sys.Poll.close(mut sp) ?? ()
+                                }
+                                host_fd_close(sfd)
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                    std.sys.Poll.close(mut poller) ?? ()
+                }
+                std.sys.Net.close_quiet(move lf)
+                0u8
+            }
+
+            let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+            let caller = CallerContext.local(1u64, now)
+            assert domain_channels_dispatch(
+                db,
+                mut rt,
+                "channels",
+                "add",
+                "{\"platform\":\"telegram\",\"name\":\"W3D1 TG\",\"token\":\"tg-w3d1-tok\",\"allowedSenders\":[\"42\"],\"conversationId\":\"c-w3d1\",\"enabled\":true}",
+                caller,
+                now,
+            ) is .Some(.Ok { .. })
+
+            let timers = HostBootTimers.new(0u64)
+            let ep = ChannelEndpoints.for_loopback("http://127.0.0.1:$port")
+            let prev_ch = std.mem.replace(mut timers.channels, .Some(ChannelRuntimeState.new(move ep)))
+            if move prev_ch is .Some(old_c) { domain_channels_stop_all(move old_c) }
+
+            let got_replies = false
+            for step in 0u64..8u64 {
+                let t_ns = (step + 1u64) * HOST_TIMER_CHANNELS_NS
+                let t_ms = now + (step + 1u64).to_i64() * 500i64
+                let evs: Vec<HostWireOutboundEvent> = []
+                let dirty: Vec<str> = []
+                let rep = host_boot_timers_tick(db, mut rt, mut timers, t_ns, t_ms, mut evs, mut dirty)
+                if rep.channel_replies_queued > 0u64 || !rt.pending_replies.is_empty() {
+                    got_replies = true
+                    break
+                }
+            }
+            assert got_replies
+            assert !rt.pending_replies.is_empty()
+
+            stop_srv.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+            host_boot_graceful_shutdown(db, mut rt, move timers, now + 10_000i64)
+            let _ = host_api_shutdown_all(db, move rt)
+            let _ = std.tasks.Task.join_ok(move srv)
+        }
+    }
+}

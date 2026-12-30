@@ -1341,6 +1341,59 @@ priv fn host_handle_create_project(db: SqliteDb, body: str) -> (u16, str, str) n
     (200u16, "OK", w.finish())
 }
 
+/// Delegates `GET`/`HEAD` `/artifacts/_libs/<name>` directly to `domain_artifacts_load_lib_http`
+/// so offline `_libs/*` (gzip inflate, `fonts.css` base64 font inlining, `marked_safe`/`jsx_runner`,
+/// and `twind.install()`) serve identically over HTTP and Wire `artifacts.resource` (`M-017`).
+pub fn host_try_serve_artifact_lib_http(
+    data_dir: str,
+    req: HostHttpRequestInfo,
+    cors_origin: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let method = req.method
+    let path = req.path
+    if !host_starts_with(path, "/artifacts/_libs/") {
+        return false
+    }
+    if method != "GET" && method != "HEAD" {
+        host_write_http_response(
+            mut out,
+            405u16,
+            "Method Not Allowed",
+            "application/json; charset=utf-8",
+            host_json_error("method_not_allowed"),
+            cors_origin,
+        )
+        return true
+    }
+    let name = host_str_slice(path, 17u64, path.len())
+    if name.is_empty() || host_str_contains_byte(name, '/') {
+        host_write_http_response(mut out, 404u16, "Not Found", "text/plain; charset=utf-8", "not found", cors_origin)
+        return true
+    }
+    let .Some((bytes, ct)) = domain_artifacts_load_lib_http(name, data_dir) else {
+        host_write_http_response(mut out, 404u16, "Not Found", "text/plain; charset=utf-8", "not found", cors_origin)
+        return true
+    }
+    let etag = host_etag_for_bytes(bytes.view_of())
+    host_write_artifact_response(
+        mut out,
+        HostArtifactRespMeta {
+            ct,
+            etag,
+            cache_control: "private, max-age=3600",
+            corp: "same-origin",
+            csp: .Some("default-src 'none'; sandbox"),
+            disposition: .None,
+        },
+        bytes.view_of(),
+        method == "HEAD",
+        req.headers_text,
+        cors_origin,
+    )
+    true
+}
+
 priv fn host_dispatch_http(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1509,6 +1562,9 @@ priv fn host_dispatch_http(
             host_write_attachment_http_response(mut out, att_resp, is_head, cors_origin)
             return
         }
+    }
+    if host_try_serve_artifact_lib_http(rt.subs.data_dir, req, cors_origin, mut out) {
+        return
     }
     if host_starts_with(path, "/artifacts/") {
         host_serve_artifact_http(db, rt.subs.data_dir, meta, req, cors_origin, mut out)

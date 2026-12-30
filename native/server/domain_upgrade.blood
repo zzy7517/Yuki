@@ -1739,24 +1739,6 @@ pub fn domain_upgrade_dispatch(
     .None
 }
 
-/// Projects the `upgrade` state target (`{ status }`) when queried.
-pub fn domain_upgrade_project_state(
-    _db: SqliteDb,
-    rt: HostRuntimeState,
-    target: str,
-    _compact: bool,
-    now_ms: i64,
-) -> Option<WireTargetSnapshot> needs { std.sys.Fs, std.sys.Process } {
-    if target != "upgrade" {
-        return .None
-    }
-    let status_json = match upg_read_public_status(rt.subs.data_dir, now_ms) {
-        .Some(st) => upg_encode_status_json(st, false),
-        .None => "null",
-    }
-    .Some(WireTargetSnapshot.from_pairs([("status", status_json)]))
-}
-
 // ============================================================================
 // Unit Tests (`D27 Upgrade`) — isolated TempDir, NEVER touches ~/.yuki
 // ============================================================================

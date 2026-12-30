@@ -314,6 +314,49 @@ function extractTargetsFromProjectState(
   return results;
 }
 
+const BLOOD_OP_DESC_RE =
+  /HostWireOpDesc\s*\{\s*name:\s*"([^"]+)",\s*target:\s*"([^"]+)",\s*action:\s*"([^"]+)"/gu;
+const BLOOD_OP_HELPER_RE = /\b(domain_[a-z0-9_]+_ops_[a-z0-9_]+)\s*\(/gu;
+
+function appendOpDescsFromBody(
+  fnInfo: BloodFnMatch,
+  appendLine: (file: string, line: string) => void,
+): number {
+  let emitted = 0;
+  for (const opMatch of fnInfo.body.matchAll(BLOOD_OP_DESC_RE)) {
+    const target = opMatch[2];
+    const action = opMatch[3];
+    if (target !== "" && action !== "") {
+      appendLine(
+        fnInfo.file,
+        `op(wire, ${JSON.stringify(target)}, ${JSON.stringify(action)});`,
+      );
+      emitted += 1;
+    }
+  }
+  return emitted;
+}
+
+function appendBloodDomainOps(
+  fnInfo: BloodFnMatch,
+  domainTexts: ReadonlyMap<string, string>,
+  appendLine: (file: string, line: string) => void,
+): void {
+  if (appendOpDescsFromBody(fnInfo, appendLine) > 0) {
+    return;
+  }
+  for (const helperMatch of fnInfo.body.matchAll(BLOOD_OP_HELPER_RE)) {
+    const [, helperName = ""] = helperMatch;
+    if (helperName === "") {
+      continue;
+    }
+    const helperInfo = findBloodFn(domainTexts, helperName);
+    if (helperInfo !== null) {
+      appendOpDescsFromBody(helperInfo, appendLine);
+    }
+  }
+}
+
 /**
  * Scan Blood's canonical host registry (`native/server/host_registry.blood` + wired
  * `native/server/domain_*.blood` modules) and project its registered ops and state targets
@@ -349,26 +392,14 @@ export function bloodHostRegistrationSources(): HostRegistrationSource[] {
   const opsRegistryBody = extractBloodFnBody(registryText, "host_registry_ops");
   if (opsRegistryBody !== null) {
     const opFnRe = /\b(domain_[a-z0-9_]+_ops)\s*\(/gu;
-    const opDescRe =
-      /HostWireOpDesc\s*\{\s*name:\s*"([^"]+)",\s*target:\s*"([^"]+)",\s*action:\s*"([^"]+)"/gu;
     for (const match of opsRegistryBody.matchAll(opFnRe)) {
       const [, fnName = ""] = match;
       if (fnName === "") {
         continue;
       }
       const fnInfo = findBloodFn(domainTexts, fnName);
-      if (fnInfo === null) {
-        continue;
-      }
-      for (const opMatch of fnInfo.body.matchAll(opDescRe)) {
-        const target = opMatch[2];
-        const action = opMatch[3];
-        if (target !== "" && action !== "") {
-          appendLine(
-            fnInfo.file,
-            `op(wire, ${JSON.stringify(target)}, ${JSON.stringify(action)});`,
-          );
-        }
+      if (fnInfo !== null) {
+        appendBloodDomainOps(fnInfo, domainTexts, appendLine);
       }
     }
   }

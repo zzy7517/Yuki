@@ -1120,3 +1120,206 @@ priv fn dssh_parse_query_dispatch_replies(
     remote_parse_query_dispatch_response(remote_caps, false, "", .None, dispatch_key, run_token)
 }
 
+// ============================================================================
+// Remote Daemon Session Listing & Disposal (`sshHosts.sessions` / `sshHosts.stopSession`)
+// ============================================================================
+
+priv struct DsshSessionOwner {
+    id: str
+    agent_id: str
+    task_id: Option<str>
+    conversation_id: Option<str>
+}
+
+priv fn dssh_lookup_session_owner(
+    db: SqliteDb,
+    host_id_opt: Option<str>,
+    native_id: str,
+) -> Option<DsshSessionOwner> needs { SqliteFfi } {
+    if host_id_opt is .Some(hid) && !hid.is_empty() {
+        let found: Option<DsshSessionOwner> = match try {
+            let s = db.prepare(
+                "SELECT id, agent_id, task_id, conversation_id FROM session WHERE id = ?1 LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, hid)?
+            let row: Option<DsshSessionOwner> = if s.step()? is .Row {
+                .Some(DsshSessionOwner {
+                    id: s.column_text(0)?,
+                    agent_id: s.column_text(1)?,
+                    task_id: s.column_text_opt(2)?,
+                    conversation_id: s.column_text_opt(3)?,
+                })
+            } else {
+                .None
+            }
+            row
+        } {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        if found.is_some() { return found }
+    }
+    if native_id.is_empty() { return .None }
+    match try {
+        let s = db.prepare(
+            "SELECT id, agent_id, task_id, conversation_id FROM session WHERE native_id = ?1 LIMIT 1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, native_id)?
+        let row: Option<DsshSessionOwner> = if s.step()? is .Row {
+            .Some(DsshSessionOwner {
+                id: s.column_text(0)?,
+                agent_id: s.column_text(1)?,
+                task_id: s.column_text_opt(2)?,
+                conversation_id: s.column_text_opt(3)?,
+            })
+        } else {
+            .None
+        }
+        row
+    } {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn dssh_handle_sessions(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host_id = acp_json_opt_str(doc, "hostId") ?? ""
+    if host_id.is_empty() {
+        return .Err { message: "sshHosts.sessions requires hostId", problem_code: .Some("invalid_args") }
+    }
+    let rec = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(r)) if r.removed_at.is_none() => r,
+        .Ok(_) => return .Err { message: "SSH host '$host_id' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let raw = match ssh_remote_machine_rpc(db, rt, rec.machine_id, "daemon.status", "{}", 15_000u64, .None) {
+        .Ok((r, _)) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("sessions")
+    w.begin_array()
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    if (try cur.next_doc()) is .Ok(.Some(sdoc)) {
+        if acp_json_opt_field(sdoc, "sessions") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+            let iter = arr
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                let sid = acp_json_opt_str(el, "sessionId") ?? ""
+                if sid.is_empty() { continue }
+                let remote_hid = acp_json_opt_str(el, "hostId")
+                let runtime_id = acp_json_opt_str(el, "runtimeId") ?? ""
+                let cwd = acp_json_opt_str(el, "cwd") ?? ""
+                let live = acp_json_opt_bool(el, "live") ?? false
+                let age_ms = acp_json_opt_i64(el, "ageMs") ?? 0i64
+                let started_at = acp_json_opt_i64(el, "startedAt") ?? (now_ms - age_ms)
+                let own_opt = dssh_lookup_session_owner(db, remote_hid, sid)
+                w.begin_object()
+                w.field_str("sessionId", sid)
+                match own_opt {
+                    .Some(own) => {
+                        w.field_str("hostId", own.id)
+                        w.field_str("agentId", own.agent_id)
+                        match own.task_id {
+                            .Some(tid) if !tid.is_empty() => {
+                                w.field_str("taskId", tid)
+                                w.field_null("conversationId")
+                            },
+                            _ => {
+                                w.field_null("taskId")
+                                match own.conversation_id {
+                                    .Some(cid) if !cid.is_empty() => w.field_str("conversationId", cid),
+                                    _ => w.field_null("conversationId"),
+                                }
+                            },
+                        }
+                    },
+                    .None => w.field_null("hostId"),
+                }
+                w.field_str("runtimeId", runtime_id)
+                w.field_str("cwd", cwd)
+                w.field_bool("live", live)
+                w.field_i64("startedAt", started_at)
+                w.end_object()
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dssh_handle_stop_session(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let host_id = acp_json_opt_str(doc, "hostId") ?? ""
+    let session_id = acp_json_opt_str(doc, "sessionId") ?? ""
+    if host_id.is_empty() || session_id.is_empty() {
+        return .Err { message: "sshHosts.stopSession requires hostId and sessionId", problem_code: .Some("invalid_args") }
+    }
+    let rec = match try dssh_get_host(db, host_id) {
+        .Ok(.Some(r)) if r.removed_at.is_none() => r,
+        .Ok(_) => return .Err { message: "SSH host '$host_id' not found", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let raw = match ssh_remote_machine_rpc(db, rt, rec.machine_id, "daemon.status", "{}", 15_000u64, .None) {
+        .Ok((r, _)) => r,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let found_session = false
+    let is_live = false
+    let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+    let cur = std.json.Cursor.new(rb.view_of())
+    if (try cur.next_doc()) is .Ok(.Some(sdoc)) {
+        if acp_json_opt_field(sdoc, "sessions") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+            let iter = arr
+            loop {
+                let .Some(el) = acp_json_next_elem(mut iter) else { break }
+                if acp_json_kind_or_null(el) != .Object { continue }
+                if acp_json_opt_str(el, "sessionId") is .Some(found_sid) && found_sid == session_id {
+                    found_session = true
+                    is_live = acp_json_opt_bool(el, "live") ?? false
+                    break
+                }
+            }
+        }
+    }
+    if !found_session {
+        return .Err {
+            message: "no session of that id is on the machine",
+            problem_code: .Some("unknown_session"),
+        }
+    }
+    if !is_live {
+        return .Ok { result_json: "{}", events: [] }
+    }
+    let pw = std.json.Writer.with_capacity(128)
+    pw.begin_object()
+    pw.field_str("sessionId", session_id)
+    pw.field_str("op", "dispose")
+    pw.key("args")
+    pw.begin_object()
+    pw.end_object()
+    pw.end_object()
+    if ssh_remote_machine_rpc(db, rt, rec.machine_id, "session.control", pw.finish(), 30_000u64, .None) is .Err((code, msg)) {
+        return .Err { message: msg, problem_code: .Some(code) }
+    }
+    let short_id = if session_id.len() > 8u64 { host_str_slice(session_id, 0u64, 8u64) } else { session_id.clone() }
+    dssh_append_log_best_effort(db, rec.id, "the session $short_id on the machine was ended from here", now_ms)
+    let _ = rt.auth_required
+    .Ok { result_json: "{}", events: [] }
+}
+

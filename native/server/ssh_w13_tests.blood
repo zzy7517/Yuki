@@ -717,9 +717,9 @@ test "W13-07 remote SSH terminal launch refuses offline hosts (never falls back 
 // Unit Tests (`D05 SSH` — all 11 P1 ops, `sshHosts` target, delete-refusal guards)
 // ============================================================================
 
-test "D05 domain_ssh_ops exports exact 11 canonical P1 ops (omitting dead sessions/stopSession)" {
+test "D05 domain_ssh_ops exports exact 13 canonical P1 ops (including sessions/stopSession)" {
     let ops = domain_ssh_ops()
-    assert ops.len() == 11u64
+    assert ops.len() == 13u64
     let seen: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         assert ops[i].target == "sshHosts"
@@ -734,12 +734,12 @@ test "D05 domain_ssh_ops exports exact 11 canonical P1 ops (omitting dead sessio
     assert seen.lookup("sshHosts.disconnect").is_some()
     assert seen.lookup("sshHosts.submit").is_some()
     assert seen.lookup("sshHosts.details").is_some()
+    assert seen.lookup("sshHosts.sessions").is_some()
+    assert seen.lookup("sshHosts.stopSession").is_some()
     assert seen.lookup("sshHosts.test").is_some()
     assert seen.lookup("sshHosts.configHosts").is_some()
     assert seen.lookup("sshHosts.resolveConfigHost").is_some()
     assert seen.lookup("sshHosts.importConfig").is_some()
-    assert seen.lookup("sshHosts.sessions").is_none()
-    assert seen.lookup("sshHosts.stopSession").is_none()
 }
 
 test "D05 domain_ssh: all 11 P1 ops, sshHosts state target, delete-refusal guards, and config import" {
