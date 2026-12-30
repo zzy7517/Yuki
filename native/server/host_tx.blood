@@ -657,6 +657,9 @@ pub fn host_tx_mark_clean_handoff(
     errdefer {
         db.exec("ROLLBACK") ?? ()
     }
+    if host_tx_read_writer_epoch(db)? != epoch {
+        fail ServerError.InvalidArg { detail: "stale host writer epoch" }
+    }
     let _ = host_db_set_setting(db, HOST_SETTING_CLEAN_HANDOFF_EPOCH, "$epoch", now_ms)?
     db.exec("COMMIT")?
 }

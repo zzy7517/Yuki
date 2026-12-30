@@ -250,3 +250,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 199  | 2026-12-30 | [独立主机归档项目后仍能启动计划，删除时漏检在途工作](199-archived-project-schedules.md)                                                | Wave 10 复审      |
 | 200  | 2026-12-30 | [独立 Blood 主机漏算供应商费用，免费请求也可能被计费](200-blood-usage-provider-cost.md)                                                | Wave 10 复审      |
 | 201  | 2026-12-30 | [独立主机首屏列表为空，任务多时重连失败](201-host-handshake-board-size.md)                                                             | Wave 10 复审      |
+| 202  | 2026-12-30 | [通用设置接口暴露主机交接和配对记录](202-host-internal-settings.md)                                                                    | Wave 11A 复审     |

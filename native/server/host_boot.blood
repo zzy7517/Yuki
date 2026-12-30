@@ -2852,8 +2852,8 @@ pub fn host_boot_server(
     if (try host_db_sweep_orphaned_runs(db, "host_shutdown", stop_now_ms)) is .Err(err) {
         if commit_err.is_none() { commit_err = .Some(err) }
     }
-    if (try host_tx_mark_clean_handoff(db, writer_epoch, stop_now_ms)) is .Err(err) {
-        if commit_err.is_none() { commit_err = .Some(err) }
+    if commit_err.is_none() && (try host_tx_mark_clean_handoff(db, writer_epoch, stop_now_ms)) is .Err(err) {
+        commit_err = .Some(err)
     }
 
     match move sig_watcher_opt {

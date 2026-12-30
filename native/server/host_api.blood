@@ -1425,6 +1425,10 @@ pub fn host_api_dispatch_call(
         return .Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") }
     }
 
+    if target == "settings" && host_is_internal_setting(acp_json_opt_str(doc, "key") ?? "") {
+        return .Err { message: "reserved setting key", problem_code: .Some("invalid_args") }
+    }
+
     // ---- auth ----
     if target == "auth" && action == "status" {
         let w = std.json.Writer.with_capacity(128)

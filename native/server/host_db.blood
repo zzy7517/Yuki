@@ -3244,14 +3244,22 @@ pub fn host_db_get_setting(
     }
 }
 
-/// Lists all rows from the `setting` table ordered by key.
+/// Host ownership and pairing records share storage with user preferences.
+pub fn host_is_internal_setting(key: str) -> bool {
+    key == HOST_SETTING_WRITER_EPOCH || key == HOST_SETTING_CLEAN_HANDOFF_EPOCH ||
+        host_starts_with(key, DEVICE_STORE_META_PREFIX) || host_starts_with(key, DEVICE_STORE_INVITE_PREFIX)
+}
+
+/// Lists client-visible settings ordered by key.
 pub fn host_db_list_settings(db: SqliteDb) -> Vec<HostSettingRow> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare("SELECT key, value, updated_at FROM setting ORDER BY key ASC;")?
     defer stmt.finalize_quiet()
     let out: Vec<HostSettingRow> = []
     while stmt.step()? is .Row {
+        let key = stmt.column_text(0)?
+        if host_is_internal_setting(key) { continue }
         out.push(HostSettingRow {
-            key: stmt.column_text(0)?,
+            key,
             value: stmt.column_text(1)?,
             updated_at: stmt.column_i64(2),
         })

@@ -231,6 +231,8 @@ test "S1 writer_epoch monotonic advance, crash vs clean handoff detection, and 4
         // Instance 3 starts -> observes prev_epoch=2 WAS clean, advances to epoch 3.
         let e3 = host_tx_advance_writer_epoch(db, 3000i64)?
         assert e3 == 3i64
+        assert (try host_tx_mark_clean_handoff(db, e1, 3500i64)) is .Err(ServerError.InvalidArg { .. })
+        assert host_tx_was_clean_handoff(db, e2)?
         assert !host_tx_was_clean_handoff(db, e3)?
 
         // 4-tuple TurnFence validation: all 4 components must match strictly.

@@ -526,6 +526,31 @@ suite("Wave 10 Standalone Blood Host Client Ops Parity E2E", () => {
     expect(unchanged.revisions).toEqual(after.revisions);
   });
 
+  it("keeps host and device metadata out of client settings", async () => {
+    const { connect } = await fixture();
+    const client = await connect();
+    const initial = recordField(await client.hello(), "state");
+    const settings = recordField(recordField(initial, "settings"), "sections");
+    expect(recordField(settings, "values")).not.toHaveProperty([
+      "host.writer_epoch",
+    ]);
+    for (const key of [
+      "host.writer_epoch",
+      "host.clean_handoff_epoch",
+      "paired_device.meta.fixture",
+      "pairing.invite.fixture",
+    ]) {
+      for (const action of ["get", "set", "delete"]) {
+        await client.callErr(
+          "settings",
+          action,
+          { key, value: "fixture" },
+          "invalid_args",
+        );
+      }
+    }
+  });
+
   it("reconnects to a board larger than the outbox without loading task details", async () => {
     const { connect } = await fixture((db) => {
       db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 1100)
