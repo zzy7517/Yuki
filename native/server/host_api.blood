@@ -1328,17 +1328,13 @@ priv fn api_start_acp_turn(
     }
 
     // PM 179 `canStart` live revocation recheck: if this is a schedule run, re-verify the
-    // schedule row was NOT paused or deleted while ACP was opening before sending the prompt!
+    // run is still authorized after opening ACP, before sending the prompt.
     let live_sched_id: Option<str> = match sess.schedule_id {
         .Some(s) => .Some(s.clone()),
         .None => .None,
     }
     if live_sched_id is .Some(sch_id) {
-        let still_active = match try host_db_get_schedule(db, sch_id) {
-            .Ok(.Some(srow)) => srow.status == "active",
-            _ => false,
-        }
-        if !still_active {
+        if !(api_schedule_can_start(db, sch_id, sess.schedule_run_id) ?? false) {
             sess.schedule_run_id = .None
             rt_put_session(mut rt, move sess)
             let note = match try host_db_dispatch_mark_failed(db, dispatch_key, .Some(fence.clone_fence()), now_ms) {
@@ -1480,9 +1476,8 @@ priv fn api_dispatch_acp_turn(
         },
     }
     if schedule_id is .Some(sch_id) {
-        let sched_active = match try host_db_get_schedule(db, sch_id) {
-            .Ok(.Some(srow)) => srow.status == "active",
-            .Ok(.None) => false,
+        let sched_active = match try api_schedule_can_start(db, sch_id, schedule_run_id) {
+            .Ok(ok) => ok,
             .Err(err) => {
                 stager.abort_scope(db, err.format())
                 fail err
@@ -1594,6 +1589,21 @@ priv fn api_dispatch_acp_turn(
     out_res
 }
 
+// Pause only revokes automatic triggers. All three dispatch checkpoints must
+// still see the same running claim, including after the ACP handshake.
+priv fn api_schedule_can_start(db: SqliteDb, id: str, run_id: Option<str>) -> bool needs { SqliteFfi } fails { ServerError } {
+    let .Some(rid) = run_id else { return false }
+    let q = db.prepare(
+        "SELECT 1 FROM schedule s JOIN schedule_run r ON r.schedule_id=s.id
+         WHERE s.id=?1 AND r.id=?2 AND r.status='running'
+           AND (s.status='active' OR (s.status='paused' AND r.trigger='manual'));",
+    )?
+    defer q.finalize_quiet()
+    q.bind_text(1, id)?
+    q.bind_text(2, rid)?
+    q.step()? is .Row
+}
+
 // Both kinds of schedule have already claimed a run before opening an ACP process.
 priv fn api_run_schedule(
     db: SqliteDb, mut rt: HostRuntimeState, id: str, run_id: str, at: i64,
@@ -1602,7 +1612,7 @@ priv fn api_run_schedule(
         fail ServerError.InvalidArg { detail: "schedule no longer exists" }
     }
     let target = execution_resolve_target(db, row.machine_id, .None, rt.writer_epoch)?
-    if !target.is_local_ready() || row.status != "active" {
+    if !target.is_local_ready() || !api_schedule_can_start(db, id, .Some(run_id.clone()))? {
         fail ServerError.InvalidArg { detail: "schedule is no longer active on this machine" }
     }
     if host_schedule_project_error(db, row.project_id) is .Some(err) { return err }

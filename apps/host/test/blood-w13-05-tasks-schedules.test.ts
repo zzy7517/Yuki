@@ -631,6 +631,21 @@ describe.skipIf(!hasBloodBin)(
             .prepare("SELECT status, next_run_at FROM schedule WHERE id=?")
             .get(schedId),
         ).toEqual({ status: "paused", next_run_at: null });
+        await checkedCall(client1, "schedules", "runNow", { id: schedId });
+        await waitUntil(
+          () =>
+            db
+              .prepare(
+                "SELECT COUNT(*) AS n FROM schedule_run WHERE schedule_id=? AND trigger='manual' AND status='completed' AND output='echo:sched-check'",
+              )
+              .get(schedId)?.n === 2,
+          "manual run on a paused schedule reaches ACP",
+        );
+        expect(
+          db
+            .prepare("SELECT status, next_run_at FROM schedule WHERE id=?")
+            .get(schedId),
+        ).toEqual({ status: "paused", next_run_at: null });
         await checkedCall(client1, "schedules", "delete", { id: schedId });
         expect(
           db

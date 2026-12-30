@@ -270,3 +270,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 219  | 2026-12-30 | [工作区清理误删新文件或误报卸载](219-workspace-cleanup-evidence.md)                                                                    | #460              |
 | 220  | 2026-12-30 | [设置页展示的 Devbox 二维码无法兑换](220-devbox-unregistered-pairing.md)                                                               | #460              |
 | 221  | 2026-12-30 | [蜂群协调者收不到消息，停止后还有待执行工作](221-swarm-wake-stop.md)                                                                   | #460              |
+| 222  | 2026-12-30 | [暂停的计划点立即运行后没有结果](222-paused-schedule-manual-run.md)                                                                    | #460              |
