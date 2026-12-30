@@ -158,7 +158,7 @@ priv fn w3b3_init_git_repo(git_bin: str, dir: str, remote_url: Option<str>) need
 priv fn w3b3_mock_remote_daemon_py(remote_home: str) -> str {
     let b = std.bytes.Bytes.with_capacity(8192)
     b.push_str("#!/usr/bin/env python3\n")
-    b.push_str("import json, struct, sys\n")
+    b.push_str("import json, os, select, struct, sys\n")
     b.push_str("RHOME = ${std.json.encode<str>(remote_home)}\n")
     b.push_str("SHA = 'b' * 64\n")
     b.push_str("sys.stdout.buffer.write(b'YUKI-REMOTE v1 READY\\n')\n")
@@ -224,6 +224,9 @@ priv fn w3b3_mock_remote_daemon_py(remote_home: str) -> str {
     b.push_str("            }}})\n")
     b.push_str("        elif kind_op == 'list':\n")
     b.push_str("            p = op.get('path', RHOME)\n")
+    b.push_str("            if p.endswith('/forbidden'):\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':False,'failure':{'code':'denied','detail':'permission denied on remote'}}})\n")
+    b.push_str("                continue\n")
     b.push_str("            if p.endswith('/src'):\n")
     b.push_str("                entries = [{'name':'lib.rs','path':p+'/lib.rs','kind':'file','hidden':False,'git':False}]\n")
     b.push_str("            else:\n")
@@ -244,6 +247,15 @@ priv fn w3b3_mock_remote_daemon_py(remote_home: str) -> str {
     b.push_str("                'repos':[{'nameWithOwner':'acme/repo-a','url':'https://github.com/acme/repo-a'}]\n")
     b.push_str("            }}})\n")
     b.push_str("        elif kind_op == 'clone':\n")
+    b.push_str("            url = op.get('url', '')\n")
+    b.push_str("            if 'silent-drop.git' in url:\n")
+    b.push_str("                sys.exit(0)\n")
+    b.push_str("            rlist, _, _ = select.select([sys.stdin.buffer], [], [], 0.05)\n")
+    b.push_str("            if rlist:\n")
+    b.push_str("                peek = os.read(sys.stdin.buffer.fileno(), 1)\n")
+    b.push_str("                if peek == b'':\n")
+    b.push_str("                    send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':False,'failure':{'code':'cancelled','detail':'stdin_eof_detected'}}})\n")
+    b.push_str("                    continue\n")
     b.push_str("            send_json({'jsonrpc':'2.0','method':'places.event','params':{\n")
     b.push_str("                'callId':params.get('callId',''),'event':{'phase':'Receiving objects','percent':75}\n")
     b.push_str("            }})\n")
@@ -458,7 +470,16 @@ test "W3B-3 M-043 & M-045: Remote SSH RPC routing for projects and places includ
             let .Some(.Ok { result_json: rp_j, .. }) = rp_r else { assert false; return }
             assert rp_j.contains("repo-a")
 
-            // 2. Remote async `places.clone` streams `places.event` progress & settles to `done` via `domain_places_poll_clones`.
+            // Remote `places.serve(list)` refusal (`denied`) MUST propagate directly without shell fallback!
+            let denied_r = domain_places_dispatch(
+                db, mut rt, "places", "list",
+                "{\"machineId\":\"mach-ssh-live\",\"path\":\"${remote_home}/forbidden\"}",
+                caller, now + 4i64,
+            )
+            assert denied_r is .Some(.Err { problem_code: .Some("denied"), .. })
+
+            // 2. Remote async `places.clone` keeps stdin open (no premature EOF), streams `places.event`,
+            //    and settles to `done` via `domain_places_poll_clones`.
             let cl_r = domain_places_dispatch(
                 db, mut rt, "places", "clone",
                 "{\"machineId\":\"mach-ssh-live\",\"url\":\"https://github.com/acme/demo.git\",\"parent\":${std.json.encode<str>(remote_home)},\"name\":\"cloned-remote\"}",
@@ -485,6 +506,32 @@ test "W3B-3 M-043 & M-045: Remote SSH RPC routing for projects and places includ
             }
             assert saw_prog
             assert settled_done
+
+            // 2b. Remote bridge exiting 0 WITHOUT sending an `id: 2` reply MUST settle `"failed"`, NOT `"done"`!
+            let drop_r = domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"machineId\":\"mach-ssh-live\",\"url\":\"https://github.com/acme/silent-drop.git\",\"parent\":${std.json.encode<str>(remote_home)},\"name\":\"dropped-remote\"}",
+                caller, now + 15i64,
+            )
+            let .Some(.Ok { result_json: drop_j, .. }) = drop_r else { assert false; return }
+            assert drop_j.contains("\"status\":\"running\"")
+            let drop_failed = false
+            for step in 0..80 {
+                let pevs: Vec<HostWireOutboundEvent> = []
+                let pdirty: Vec<str> = []
+                domain_places_poll_clones(db, rt, now + 16i64 + step.to_i64() * 50i64, mut pevs, mut pdirty)
+                for j in 0..pevs.len() {
+                    if pevs[j].name == "place:clone_updated" {
+                        assert !pevs[j].data_json.contains("\"status\":\"done\"")
+                        if pevs[j].data_json.contains("\"status\":\"failed\"") {
+                            drop_failed = true
+                        }
+                    }
+                }
+                if drop_failed { break }
+                w3b3_wait_ms(25i64)
+            }
+            assert drop_failed
 
             // 3. Remote `projects.createFresh`, `files`, `scanNested`
             let cf_r = domain_projects_dispatch(
@@ -724,6 +771,47 @@ test "W3B-3 M-045 & M-048: Async places.clone progress parser, polling, failure 
         }
         assert failed_ok
         assert !(std.sys.Fs.exists(bad_target) ?? false)
+
+        // 3. `places.cancelClone` MUST reject path traversal (`..`, `../../victim`) without deleting `<dataDir>`!
+        let db_file = std.path.join(tmp.path(), "yuki.sqlite")
+        let trav1 = domain_places_dispatch(
+            db, mut rt, "places", "cancelClone", "{\"cloneId\":\"..\"}", caller, now + 600i64,
+        )
+        let .Some(.Ok { result_json: trav1_j, .. }) = trav1 else { assert false; return }
+        assert trav1_j == "{\"cancelled\":false}"
+        assert std.sys.Fs.exists(db_file)?
+
+        let trav2 = domain_places_dispatch(
+            db, mut rt, "places", "cancelClone", "{\"cloneId\":\"../../victim\"}", caller, now + 601i64,
+        )
+        let .Some(.Ok { result_json: trav2_j, .. }) = trav2 else { assert false; return }
+        assert trav2_j == "{\"cancelled\":false}"
+        assert std.sys.Fs.exists(db_file)?
+
+        // 4. Cancelling a real running async clone returns `cancelled: true` and removes the partial target dir.
+        let slow_git_dir = std.path.join(tmp.path(), "slow-git-bin")
+        std.sys.Fs.create_dir(slow_git_dir)?
+        w3b3_write_exec(std.path.join(slow_git_dir, "git"), "#!/bin/sh\nsleep 30\n")?
+        let orig_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let slow_target = std.path.join(tmp.path(), "slow-cancel-clone")
+        let slow_res = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$slow_git_dir:$orig_path")
+            domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"url\":\"file://$src_bare\",\"parent\":${std.json.encode<str>(tmp.path())},\"name\":\"slow-cancel-clone\"}",
+                caller, now + 610i64,
+            )
+        }
+        let .Some(.Ok { result_json: slow_j, .. }) = slow_res else { assert false; return }
+        let .Some(slow_cid) = w3b3_extract_nested_str(slow_j, "clone", "id") else { assert false; return }
+        assert std.sys.Fs.exists(slow_target)?
+        let cancel_res = domain_places_dispatch(
+            db, mut rt, "places", "cancelClone",
+            "{\"cloneId\":${std.json.encode<str>(slow_cid)}}", caller, now + 611i64,
+        )
+        let .Some(.Ok { result_json: cancel_j, .. }) = cancel_res else { assert false; return }
+        assert cancel_j == "{\"cancelled\":true}"
+        assert !(std.sys.Fs.exists(slow_target) ?? false)
     }
 }
 
@@ -777,7 +865,17 @@ test "W3B-3 M-046: projects.delete preserves conversations, filters removed SSH 
             db, mut rt, "projects", "update",
             "{\"projectId\":${std.json.encode<str>(del_pid)},\"archived\":true}", caller, now + 2i64,
         )
-        assert arch_res is .Some(.Ok { .. })
+        let .Some(.Ok { events: arch_evs, .. }) = arch_res else { assert false; return }
+        let saw_mem_discard = false
+        for i in 0..arch_evs.len() {
+            if arch_evs[i].target == "memory"
+                && arch_evs[i].name == "memory:project_discarded"
+                && arch_evs[i].data_json.contains(del_pid)
+            {
+                saw_mem_discard = true
+            }
+        }
+        assert saw_mem_discard
 
         let del_res = domain_projects_dispatch(
             db, mut rt, "projects", "delete",

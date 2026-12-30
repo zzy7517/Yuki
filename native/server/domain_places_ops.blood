@@ -11,6 +11,13 @@ namespace yuki_server
 // P0 Op Handlers (`places.*`)
 // ============================================================================
 
+priv fn dpl_remote_err_allows_shell_fallback(res: HostApiCallResult) -> bool {
+    match res {
+        .Err { problem_code: .Some(c), .. } => c == "machine_offline" || c == "remote_upgrade_required",
+        _ => false,
+    }
+}
+
 priv fn dpl_handle_capabilities(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -21,31 +28,39 @@ priv fn dpl_handle_capabilities(
         .Err(e) => return e,
     }
     if remote is .Some(host) {
-        // M-045: Try remote daemon `places.serve(capabilities)` first; attach `cloneParent`.
-        if dpl_remote_places_serve(db, rt, machine_id, "{\"op\":\"capabilities\"}", 10_000u64) is .Ok(val_json) {
-            let vb = host_str_bytes(val_json)
-            let vc = std.json.Cursor.new(vb.view_of())
-            if host_json_parse_object(mut vc) is .Ok(vdoc) {
-                let r_flavor = acp_json_opt_str(vdoc, "flavor") ?? "posix"
-                let r_home = acp_json_opt_str(vdoc, "home") ?? dpl_home(rt, .Some(host))
-                let r_git = acp_json_bool_or(vdoc, "git", false)
-                let r_gh = acp_json_opt_str(vdoc, "gh") ?? "missing"
-                let r_mkdir = acp_json_bool_or(vdoc, "mkdir", true)
-                let w = std.json.Writer.with_capacity(224)
-                w.begin_object()
-                w.field_str("flavor", r_flavor)
-                w.field_str("home", r_home)
-                w.field_bool("git", r_git)
-                w.field_str("gh", r_gh)
-                w.field_bool("mkdir", r_mkdir)
-                w.key("cloneParent")
-                w.begin_object()
-                w.field_str("path", r_home)
-                w.field_str("display", "~")
-                w.end_object()
-                w.end_object()
-                return .Ok { result_json: w.finish(), events: [] }
-            }
+        // M-045: Try remote daemon `places.serve(capabilities)` first; only fall back to
+        // daemon-less shell probe on `machine_offline` / `remote_upgrade_required`.
+        match dpl_remote_places_serve(db, rt, machine_id, "{\"op\":\"capabilities\"}", 10_000u64) {
+            .Ok(val_json) => {
+                let vb = host_str_bytes(val_json)
+                let vc = std.json.Cursor.new(vb.view_of())
+                if host_json_parse_object(mut vc) is .Ok(vdoc) {
+                    let r_flavor = acp_json_opt_str(vdoc, "flavor") ?? "posix"
+                    let r_home = acp_json_opt_str(vdoc, "home") ?? dpl_home(rt, .Some(host))
+                    let r_git = acp_json_bool_or(vdoc, "git", false)
+                    let r_gh = acp_json_opt_str(vdoc, "gh") ?? "missing"
+                    let r_mkdir = acp_json_bool_or(vdoc, "mkdir", true)
+                    let w = std.json.Writer.with_capacity(224)
+                    w.begin_object()
+                    w.field_str("flavor", r_flavor)
+                    w.field_str("home", r_home)
+                    w.field_bool("git", r_git)
+                    w.field_str("gh", r_gh)
+                    w.field_bool("mkdir", r_mkdir)
+                    w.key("cloneParent")
+                    w.begin_object()
+                    w.field_str("path", r_home)
+                    w.field_str("display", "~")
+                    w.end_object()
+                    w.end_object()
+                    return .Ok { result_json: w.finish(), events: [] }
+                }
+            },
+            .Err(e) => {
+                if !dpl_remote_err_allows_shell_fallback(e) {
+                    return e
+                }
+            },
         }
         // Fallback: daemon-less SSH shell capabilities (with real `command -v git` probe!).
         let home = (host.machine_home ?? "").clone()
@@ -142,14 +157,19 @@ priv fn dpl_handle_resolve(
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
     if remote.is_some() {
-        if dpl_remote_places_serve(
+        match dpl_remote_places_serve(
             db,
             rt,
             machine_id,
             "{\"op\":\"resolve\",\"path\":${std.json.encode<str>(raw_path)}}",
             15_000u64,
-        ) is .Ok(val_json) {
-            return .Ok { result_json: val_json, events: [] }
+        ) {
+            .Ok(val_json) => return .Ok { result_json: val_json, events: [] },
+            .Err(e) => {
+                if !dpl_remote_err_allows_shell_fallback(e) {
+                    return e
+                }
+            },
         }
     }
     let home = dpl_home(rt, remote)
@@ -347,9 +367,16 @@ priv fn dpl_handle_list(
         }
         op_w.field_bool("files", include_files)
         op_w.end_object()
-        if dpl_remote_places_serve(db, rt, machine_id, op_w.finish(), 20_000u64) is .Ok(val_json) {
-            let enriched = dpl_enrich_remote_list_with_projects(db, machine_id, val_json) ?? val_json
-            return .Ok { result_json: enriched, events: [] }
+        match dpl_remote_places_serve(db, rt, machine_id, op_w.finish(), 20_000u64) {
+            .Ok(val_json) => {
+                let enriched = dpl_enrich_remote_list_with_projects(db, machine_id, val_json) ?? val_json
+                return .Ok { result_json: enriched, events: [] }
+            },
+            .Err(e) => {
+                if !dpl_remote_err_allows_shell_fallback(e) {
+                    return e
+                }
+            },
         }
     }
     let target_path = match raw_path_opt {

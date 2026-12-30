@@ -348,6 +348,7 @@ priv fn dpl_spawn_remote_async_clone(
         return .Err(.Err { message: err.format(), problem_code: .Some("other") })
     }
     let req_file = std.path.join(clone_dir, "remote_req.bin")
+    let fifo_file = std.path.join(clone_dir, "in.fifo")
     let out_file = std.path.join(clone_dir, "remote_out.bin")
     let err_file = std.path.join(clone_dir, "stderr.log")
     let exit_tmp = std.path.join(clone_dir, "exit.tmp")
@@ -358,14 +359,17 @@ priv fn dpl_spawn_remote_async_clone(
     let q_sock = ssh_shell_quote(spec.socket_path)
     let bridge_script = "BIN=$q_bin; SOCK=$q_sock; if [ ! -x \"$$BIN\" ]; then BIN=$$(dirname \"$$SOCK\")/../versions/current/yuki-server; fi; exec \"$$BIN\" remote-daemon --stdio-bridge \"$$SOCK\""
 
+    // Keep ssh stdin open via a read-write FIFO so the remote daemon does NOT observe
+    // immediate stdin EOF (which would cancel the in-flight `places.serve` call!).
     let wrapper = std.sys.command("/bin/sh")
     std.sys.arg(mut wrapper, "-c")
     std.sys.arg(
         mut wrapper,
-        "req=\"$$1\"; out=\"$$2\"; err=\"$$3\"; tmp=\"$$4\"; fin=\"$$5\"; shift 5; \"$$@\" <\"$$req\" >\"$$out\" 2>\"$$err\"; rc=$$?; printf '%d\\n' \"$$rc\" >\"$$tmp\" && mv -f \"$$tmp\" \"$$fin\"",
+        "req=\"$$1\"; fifo=\"$$2\"; out=\"$$3\"; err=\"$$4\"; tmp=\"$$5\"; fin=\"$$6\"; shift 6; rm -f \"$$fifo\" && mkfifo \"$$fifo\"; exec 3<>\"$$fifo\"; cat \"$$req\" >&3; \"$$@\" <&3 >\"$$out\" 2>\"$$err\"; rc=$$?; exec 3>&-; rm -f \"$$fifo\"; printf '%d\\n' \"$$rc\" >\"$$tmp\" && mv -f \"$$tmp\" \"$$fin\"",
     )
     std.sys.arg(mut wrapper, "yuki-remote-clone")
     std.sys.arg(mut wrapper, req_file)
+    std.sys.arg(mut wrapper, fifo_file)
     std.sys.arg(mut wrapper, out_file)
     std.sys.arg(mut wrapper, err_file)
     std.sys.arg(mut wrapper, exit_tmp)
@@ -618,6 +622,9 @@ pub fn domain_places_poll_clones(
             }
             ("failed", .Some("timeout"), .Some("git clone timed out"))
         } else if remote_settled is .Some((ok, _, rcode, rdet)) {
+            if pid_opt is .Some(pid) {
+                dpl_reap_clone_process_group(pid)
+            }
             if ok {
                 ("done", .None, .None)
             } else if rcode == .Some("cancelled") {
@@ -625,6 +632,15 @@ pub fn domain_places_poll_clones(
             } else {
                 ("failed", .Some(rcode ?? "other"), rdet)
             }
+        } else if is_remote {
+            // Remote bridge exited or died without ever sending an `id: 2` JSON-RPC reply:
+            // NEVER falsely mark `"done"` on exit 0!
+            if pid_opt is .Some(pid) {
+                dpl_reap_clone_process_group(pid)
+            }
+            let det = dpl_sanitize_git_detail(stderr_text, 600u64)
+            let msg = if det.is_empty() { "remote clone ended before replying" } else { det }
+            ("failed", .Some("machine_offline"), .Some(msg))
         } else if exit_code_opt == .Some(0i32) {
             ("done", .None, .None)
         } else {
@@ -1016,6 +1032,19 @@ priv fn dpl_handle_clone(
     .Ok { result_json: "{\"clone\":$clone_json}", events: move evs }
 }
 
+priv fn dpl_valid_clone_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b == '/' || b == '\\' || b == '\0' {
+            return false
+        }
+    }
+    true
+}
+
 priv fn dpl_handle_cancel_clone(
     db: SqliteDb,
     rt: HostRuntimeState,
@@ -1026,6 +1055,9 @@ priv fn dpl_handle_cancel_clone(
         .Ok(.Some(id)) if !id.trim().is_empty() => id.trim(),
         .Ok(_) => return .Err { message: "places.cancelClone requires cloneId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
+    }
+    if !dpl_valid_clone_id(clone_id) {
+        return .Ok { result_json: "{\"cancelled\":false}", events: [] }
     }
     let (cancelled, tracked_opt) = match (try {
         db.with_transaction() {
@@ -1075,31 +1107,33 @@ priv fn dpl_handle_cancel_clone(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    let clone_dir = if rt.subs.data_dir.is_empty() { "" } else { dpl_clone_run_dir(rt.subs.data_dir, clone_id) }
-    let is_remote = !clone_dir.is_empty() && (std.sys.Fs.exists(std.path.join(clone_dir, "remote_call_id")) ?? false)
-    if is_remote {
-        let rcall = (dpl_read_text_opt(std.path.join(clone_dir, "remote_call_id")) ?? "").trim()
-        let rmid = (dpl_read_text_opt(std.path.join(clone_dir, "remote_machine_id")) ?? "").trim()
-        if !rcall.is_empty() && !rmid.is_empty() {
-            let _ = ssh_remote_machine_rpc(
-                db,
-                rt,
-                rmid,
-                "places.cancel",
-                "{\"callId\":${std.json.encode<str>(rcall)}}",
-                5_000u64,
-                .Some("places.cancel"),
-            )
+    if cancelled {
+        let clone_dir = if rt.subs.data_dir.is_empty() { "" } else { dpl_clone_run_dir(rt.subs.data_dir, clone_id) }
+        let is_remote = !clone_dir.is_empty() && (std.sys.Fs.exists(std.path.join(clone_dir, "remote_call_id")) ?? false)
+        if is_remote {
+            let rcall = (dpl_read_text_opt(std.path.join(clone_dir, "remote_call_id")) ?? "").trim()
+            let rmid = (dpl_read_text_opt(std.path.join(clone_dir, "remote_machine_id")) ?? "").trim()
+            if !rcall.is_empty() && !rmid.is_empty() {
+                let _ = ssh_remote_machine_rpc(
+                    db,
+                    rt,
+                    rmid,
+                    "places.cancel",
+                    "{\"callId\":${std.json.encode<str>(rcall)}}",
+                    5_000u64,
+                    .Some("places.cancel"),
+                )
+            }
         }
-    }
-    if tracked_opt is .Some(tr) {
-        dpl_reap_clone_process_group(tr.pid)
-        if !is_remote && !tr.target_path.is_empty() {
-            let _ = std.sys.Fs.remove_tree(tr.target_path) ?? ()
+        if tracked_opt is .Some(tr) {
+            dpl_reap_clone_process_group(tr.pid)
+            if !is_remote && !tr.target_path.is_empty() {
+                let _ = std.sys.Fs.remove_tree(tr.target_path) ?? ()
+            }
         }
-    }
-    if !clone_dir.is_empty() {
-        let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+        if !clone_dir.is_empty() {
+            let _ = std.sys.Fs.remove_tree(clone_dir) ?? ()
+        }
     }
 
     let json = if cancelled { "{\"cancelled\":true}" } else { "{\"cancelled\":false}" }

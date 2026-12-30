@@ -554,6 +554,12 @@ priv fn pl_update_project_tx(
     ]
     if archiving {
         pl_pause_project_schedules_tx(db, project_id, now_ms, mut evs)?
+        evs.push(HostWireOutboundEvent {
+            target: "memory",
+            name: "memory:project_discarded",
+            data_json: "{\"projectId\":${std.json.encode<str>(project_id)}}",
+            at_ms: now_ms,
+        })
     }
     .Ok { result_json: "{\"project\":$view_json}", events: move evs }
 }
