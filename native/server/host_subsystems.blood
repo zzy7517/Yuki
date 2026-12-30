@@ -61,6 +61,7 @@ pub struct HostSubsystemsState {
     priv revoked_device_ids: Vec<str>
     pub plugins: Option<DomainPluginsManager>
     priv ptys: Vec<HostLivePty>
+    priv quota_probes: Vec<DsubProbe>
     pub plugin_cmd: Option<str>
     pub plugin_args: Vec<str>
 }
@@ -88,6 +89,7 @@ pub fn HostSubsystemsState.new(
         revoked_device_ids: [],
         plugins: .None,
         ptys: [],
+        quota_probes: [],
         plugin_cmd: match plugin_cmd {
             .Some(c) => .Some(c.clone()),
             .None => .None,
@@ -1312,9 +1314,13 @@ pub fn host_subsystems_shutdown_all(
         ext_db,
         plugins,
         ptys,
+        quota_probes,
         ..
     } = move subs
 
+    for probe in move quota_probes {
+        probe.child.abort()
+    }
     for entry in move ptys {
         let HostLivePty { pty, .. } = move entry
         let _ = pty.cancel_and_close()

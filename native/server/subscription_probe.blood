@@ -1,0 +1,340 @@
+namespace yuki_server
+
+// A quota query needs initialize, never session/new or a prompt. Poll the child
+// from the host loop so a slow vendor cannot block unrelated Wire connections.
+priv struct DsubProbe {
+    machine_id: str
+    connection_at: Option<i64>
+    reading: DsubReading
+    deadline: u64
+    initialized: bool
+    child: std.sys.IoChild
+    output: std.bytes.Bytes
+}
+
+priv fn dsub_pending(subs: HostSubsystemsState, mid: str) -> bool {
+    for job in subs.quota_probes {
+        if job.machine_id == mid { return true }
+    }
+    false
+}
+
+priv fn dsub_failure(mut r: DsubReading, reason: str) {
+    r.reason = .Some(reason.clone())
+    if reason == "machine_offline" || reason == "timeout" || reason == "provider_error"
+        || reason == "rate_limited" || reason == "unreadable" || reason == "unknown" {
+        r.status = "error"
+        return
+    }
+    r.status = "unavailable"
+    r.sampled_at = .None
+    r.pools_json = "[]"
+    r.plan = .None
+    r.rate_limited = false
+}
+
+priv fn dsub_rpc_reason(code: Option<i64>, data: Option<str>) -> str {
+    let reason = ext_str(std.json.Cursor.new(data ?? "{}"), "reason")
+    for key in ["not_installed","not_signed_in","credentials_missing","credentials_expired","credentials_rejected",
+        "scope_missing","no_subscription","usage_unsupported","rate_limited","timeout","unreadable"] {
+        if reason == key { return key.clone() }
+    }
+    if code == .Some(-32601) { return "usage_unsupported" }
+    if reason == "not_authenticated" { return "not_signed_in" }
+    if code == .Some(429) { return "rate_limited" }
+    "provider_error"
+}
+
+// Allow only quota metadata across the daemon/client boundary. Account IDs,
+// vendor text, arbitrary plan names and the adapter error message stay private.
+priv fn dsub_display(raw: str, fallback: str) -> str {
+    if raw.is_empty() || raw.len() > 96 { return fallback.clone() }
+    let lower = dssh_ascii_lower(raw)
+    for bad in ["token","secret","bearer","sk-"] {
+        if lower.contains(bad) { return fallback.clone() }
+    }
+    let run = 0u64
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+            run += 1
+            if run >= 32 { return fallback.clone() }
+        } else if b == ' ' || b == '.' || b == '(' || b == ')' || b == '/' || b == '+' || b == '&' {
+            run = 0
+        } else {
+            return fallback.clone()
+        }
+    }
+    raw.clone()
+}
+
+priv fn dsub_ms(c: std.json.Cursor, key: str) -> Option<i64> {
+    let sec = acp_json_opt_i64(c, key) ?? 0
+    if sec <= 0 || sec > 9_007_199_254_740 { return .None }
+    .Some(sec * 1000)
+}
+
+priv fn dsub_snapshot(mut r: DsubReading, doc: std.json.Cursor) -> str {
+    if !ext_limits(doc) { return "unreadable" }
+    let .Some(limits) = acp_json_opt_field(doc, "rateLimits") else { return "unreadable" }
+    let pools = std.json.Writer.with_capacity(512)
+    pools.begin_array()
+    let plan: Option<str> = .None
+    let count = 0u64
+    loop {
+        let .Some(row) = acp_json_next_elem(mut limits) else { break }
+        let .Some(scope) = acp_json_opt_field(row, "scope") else { return "unreadable" }
+        let .Some(wins) = acp_json_opt_field(row, "windows") else { return "unreadable" }
+        let windows: Vec<(i64, str)> = []
+        loop {
+            let .Some(win) = acp_json_next_elem(mut wins) else { break }
+            let .Some(pct) = acp_json_opt_field(win, "usedPercent") else { return "unreadable" }
+            let used = pct.as_f64() ?? -1.0
+            if !(used >= 0.0 && used <= 100.0) || windows.len() >= 128 { return "unreadable" }
+            let duration = dsub_ms(win, "windowDurationSeconds")
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            let id = "window:${windows.len()}"
+            w.field_str("id", id)
+            w.field_str("label", dsub_display(ext_str(win, "label"), id))
+            w.field_f64("usedRatio", used / 100.0)
+            if duration is .Some(ms) { w.field_i64("durationMs", ms) }
+            if dsub_ms(win, "resetsAtEpochSeconds") is .Some(ms) { w.field_i64("resetsAt", ms) }
+            w.end_object()
+            let sort_key = duration ?? 9_007_199_254_740_991i64
+            let idx = windows.len()
+            windows.push((sort_key, w.finish()))
+            while idx > 0 && windows[idx - 1].0 > sort_key {
+                let tmp = windows[idx - 1].1.clone()
+                let old_key = windows[idx - 1].0
+                windows[idx - 1] = (sort_key, windows[idx].1.clone())
+                windows[idx] = (old_key, tmp)
+                idx -= 1
+            }
+        }
+        if windows.is_empty() { continue }
+        if count >= 64 { return "unreadable" }
+        let p = dssh_ascii_lower(ext_str(row, "planName"))
+        for key in ["free","pro","plus","business","enterprise","team","max","ultra","go","edu"] {
+            if p == key { plan = .Some(p.clone()) }
+        }
+        let model = dsub_display(ext_str(scope, "modelId"), "")
+        let name = dsub_display(ext_str(row, "limitName"), "")
+        pools.begin_object()
+        if !model.is_empty() {
+            pools.field_str("scope", "model")
+            pools.field_str("name", model)
+            pools.field_str("id", "model:$model:$count")
+        } else if !name.is_empty() {
+            pools.field_str("scope", "models")
+            pools.field_str("name", name)
+            pools.field_str("id", "models:$name:$count")
+        } else {
+            pools.field_str("scope", "account")
+            pools.field_str("id", if count == 0 { "account" } else { "account:$count" })
+        }
+        pools.key("windows")
+        pools.begin_array()
+        for (_, json) in windows { pools.raw(json) ?? () }
+        pools.end_array()
+        pools.end_object()
+        count += 1
+    }
+    if count == 0 { return "usage_unsupported" }
+    pools.end_array()
+    r.status = "ok"
+    r.reason = .None
+    r.pools_json = pools.finish()
+    r.sampled_at = dsub_ms(doc, "fetchedAtEpochSeconds")
+    r.rate_limited = acp_json_bool_or(doc, "rateLimited", false)
+    r.plan = plan
+    ""
+}
+
+priv fn dsub_step(mut job: DsubProbe) -> Option<str> needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= job.deadline { return .Some("timeout") }
+    for _ in 0..32 {
+        let frame = match try decode_line_frame(job.output, 262_144) {
+            .Err(_) => return .Some("unreadable"),
+            .Ok(.Ready { line, consumed }) => {
+                job.output.consume(consumed)
+                line
+            },
+            .Ok(.Incomplete) => {
+                let got = try {
+                    job.child.read_stdout_within(mut job.output, 0)?
+                } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => return .None,
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if got == 0 {
+                    return .Some(if job.machine_id != "primary" && !job.initialized { "machine_offline" } else { "provider_error" })
+                }
+                continue
+            },
+        }
+        match try acp_parse_frame(frame) {
+            .Err(_) => return .Some("unreadable"),
+            .Ok(.Notification { .. }) => continue,
+            .Ok(.Request { .. }) => return .Some("provider_error"),
+            .Ok(.Response { id_raw, result_raw, error_code, error_data_raw, .. }) => {
+                if id_raw != (if job.initialized { "2" } else { "1" }) { return .Some("unreadable") }
+                if error_code.is_some() { return .Some(dsub_rpc_reason(error_code, error_data_raw)) }
+                let .Some(raw) = result_raw else { return .Some("unreadable") }
+                if job.initialized { return .Some(dsub_snapshot(mut job.reading, std.json.Cursor.new(raw))) }
+                let caps = acp_parse_initialize_result(raw) ?? { return .Some("unreadable") }
+                if !caps.features.contains("queryLimits") { return .Some("usage_unsupported") }
+                let query = acp_rpc(2, "_lody/rate_limits/get", "{}")
+                if !acp_try_write_line(mut job.child, query) { return .Some("provider_error") }
+                job.initialized = true
+            },
+        }
+    }
+    .None
+}
+
+priv fn dsub_remote(db: SqliteDb, mid: str) -> Option<(DsshHostRow, i64)> needs { SqliteFfi } fails { ServerError } {
+    let hosts = dssh_list_hosts(db)?
+    for h in move hosts {
+        if h.machine_id != mid { continue }
+        let link = dssh_get_connection(db, h.id, h.created_at)?
+        // connect records intent before SSH answers. Require a successful ACP
+        // handshake over strict, noninteractive SSH before accepting any data.
+        if link.status == "connected" || (link.kept && (link.status == "connecting" || link.status == "reconnecting")) {
+            return .Some((move h, link.at))
+        }
+    }
+    .None
+}
+
+priv fn dsub_probe_source(
+    db: SqliteDb, mut rt: HostRuntimeState, mid: str, r: DsubReading,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let src = r.source
+    let adapter = match src {
+        "codex" => "acp-extension-codex",
+        "claude" => "acp-extension-claude",
+        "antigravity" => "agy",
+        "vibe" => "vibe-acp",
+        _ => "",
+    }
+    let args: Vec<str> = []
+    let bin = ""
+    let env = domain_upgrade_sanitized_child_env()
+    let generation: Option<i64> = .None
+    if mid == "primary" {
+        let .Some(path) = places_find_in_path(adapter) else {
+            return if places_find_in_path(dsub_binary_for_source(src)).is_some() { "usage_unsupported" } else { "not_installed" }
+        }
+        bin = path
+        if src == "antigravity" { args.push("acp") }
+        if r.profile_id is .Some(id) {
+            if !(src == "codex" || src == "claude") || !domain_attachments_valid_id(id) { return "usage_unsupported" }
+            let home = std.path.join(domain_runtime_profiles_dir(rt.subs.data_dir, src, id), "home")
+            if dpl_has_symlink_component(home) || !(rp_verify_dir_nofollow_0700(home) is .Ok(true)) {
+                return "credentials_missing"
+            }
+            let key = if src == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }
+            env = ["$key=$home"]
+            for name in ["HOME","PATH","LANG","TMPDIR","CODEX_PATH","CLAUDE_CODE_EXECUTABLE"] {
+                if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") }
+            }
+        }
+    } else {
+        let .Some((h, at)) = dsub_remote(db, mid)? else { return "machine_offline" }
+        generation = .Some(at)
+        let .Some(ssh) = places_find_in_path("ssh") else { return "machine_offline" }
+        if adapter.is_empty() || r.profile_id.is_some() { return "usage_unsupported" }
+        bin = ssh
+        let dir = dssh_config_dir(rt)
+        let config = std.path.join(dir, "config")
+        let cfg: Option<str> = if dssh_is_confined_file_no_symlink(dir, config) { .Some(config) } else { .None }
+        args = dssh_batch_args(h, cfg, true)
+        // Only allowlisted constants go to the remote shell. No local account,
+        // profile directory, adapter path or caller-supplied argument is sent.
+        let command = if src == "antigravity" { "agy acp" } else { adapter.clone() }
+        let absent = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"data":{"reason":"not_installed"}}}"#
+        args.push("if command -v $adapter >/dev/null; then exec $command; else printf '%s\\n' '$absent'; fi")
+        env = ["SSH_ASKPASS_REQUIRE=never"]
+        for key in ["PATH","HOME","USER","SSH_AUTH_SOCK","LANG"] {
+            if std.sys.Env.var(key) is .Some(v) { env.push("$key=$v") }
+        }
+    }
+    let cmd = std.sys.command(bin)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(env)
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return "provider_error",
+    }
+    if !acp_try_write_line(mut child, acp_encode_initialize(1, ACP_CLIENT_PROTOCOL_VERSION)) {
+        child.abort()
+        return "provider_error"
+    }
+    rt.subs.quota_probes.push(DsubProbe {
+        machine_id: mid.clone(), connection_at: generation, reading: dsub_clone_reading(r),
+        deadline: std.sys.Clock.now() + 30_000_000_000u64, initialized: false,
+        child: move child, output: std.bytes.Bytes.with_capacity(4096),
+    })
+    ""
+}
+
+priv fn dsub_reply(db: SqliteDb, mid: str, rid: str) -> str needs { SqliteFfi } {
+    let result = try {
+        let cache = dsub_load_cache(db, mid)?
+        dsub_encode_machine(db, mid, cache)?
+    }
+    match result {
+        .Ok(body) => host_wire_encode_reply_ok(rid, body),
+        .Err(_) => host_wire_encode_reply_err(rid, "Cannot read quota cache", .Some("db_error")),
+    }
+}
+
+priv fn dsub_poll(
+    db: SqliteDb, mut subs: HostSubsystemsState, now: i64,
+    mut events: Vec<HostWireOutboundEvent>, mut dirty: Vec<str>,
+) needs { SqliteFfi, std.sys.Clock, std.sys.Process } {
+    let completed: Vec<str> = []
+    for job in move std.mem.take(mut subs.quota_probes) {
+        let .Some(result) = dsub_step(mut job) else {
+            subs.quota_probes.push(move job)
+            continue
+        }
+        let DsubProbe { machine_id, child, connection_at, reading, .. } = move job
+        child.abort()
+        let reason = result
+        let saved = try {
+            let cache = dsub_load_cache(db, machine_id)?
+            if connection_at is .Some(at) {
+                if !(dsub_remote(db, machine_id)? is .Some((_, ts)) && ts == at) { reason = "machine_offline" }
+            }
+            reading.read_at = .Some(now)
+            if !reason.is_empty() {
+                // A disconnected route may already have sent its reply. Only
+                // the cache from before this ask can supply fallback values.
+                let prior = dsub_find_cached(cache, reading.source, reading.profile_id) ??
+                    dsub_idle_reading(reading.source, reading.profile_id, reading.profile_label)
+                prior.asked_at = reading.asked_at
+                prior.read_at = .Some(now)
+                dsub_failure(mut prior, reason)
+                reading = prior
+            } else if reading.sampled_at.is_none() {
+                reading.sampled_at = .Some(now)
+            }
+            dsub_upsert_cached(mut cache, reading)
+            dsub_save_cache(db, machine_id, cache, now)?
+        }
+        if saved is .Err(_) { dirty.push("subscription") }
+        reg_push_unique(mut completed, machine_id)
+    }
+    for mid in completed {
+        if dsub_pending(subs, mid) { continue }
+        dirty.push("subscription")
+        let cache = dsub_load_cache(db, mid) ?? { continue }
+        let body = dsub_encode_machine(db, mid, cache) ?? { continue }
+        events.push(HostWireOutboundEvent { target: "subscription", name: "subscription:updated", data_json: body, at_ms: now })
+    }
+}

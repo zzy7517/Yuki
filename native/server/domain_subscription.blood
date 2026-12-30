@@ -495,66 +495,16 @@ priv fn dsub_should_reuse(prev: Option<DsubReading>, force: bool, now_ms: i64) -
     age < threshold
 }
 
-priv fn dsub_probe_source(
-    machine_id: str,
-    source: str,
-    profile_id: Option<str>,
-    profile_label: Option<str>,
-    prev: Option<DsubReading>,
-    now_ms: i64,
-) -> DsubReading needs { std.sys.Env, std.sys.Fs } {
-    // Remote SSH machines without an online daemon degrade to `machine_offline`,
-    // preserving prior `sampledAt`/`pools` so bars never blank out on transient disconnects.
-    if machine_id != "primary" {
-        let (kept_pools, kept_sampled, kept_plan, kept_rl): (str, Option<i64>, Option<str>, bool) = match prev {
-            .Some(p) if p.sampled_at.is_some() => (p.pools_json.clone(), p.sampled_at, p.plan.clone(), p.rate_limited),
-            _ => ("[]", .None, .None, false),
-        }
-        return DsubReading {
-            source: source.clone(),
-            profile_id: profile_id.clone(),
-            profile_label: profile_label.clone(),
-            brand_id: .None,
-            via_magpie: false,
-            status: "error",
-            pools_json: kept_pools,
-            sampled_at: kept_sampled,
-            read_at: .Some(now_ms),
-            asked_at: .Some(now_ms),
-            plan: kept_plan,
-            rate_limited: kept_rl,
-            reason: .Some("machine_offline"),
-        }
-    }
-    let bin = dsub_binary_for_source(source)
-    let installed = !bin.is_empty() && places_find_in_path(bin).is_some()
-    let reason = if !installed { "not_installed" } else { "usage_unsupported" }
-    DsubReading {
-        source: source.clone(),
-        profile_id: profile_id.clone(),
-        profile_label: profile_label.clone(),
-        brand_id: .None,
-        via_magpie: false,
-        status: "unavailable",
-        pools_json: "[]",
-        sampled_at: .None,
-        read_at: .Some(now_ms),
-        asked_at: .Some(now_ms),
-        plan: .None,
-        rate_limited: false,
-        reason: .Some(reason),
-    }
-}
-
 // ============================================================================
 // P1 Op Handlers (`subscription.refresh`, `subscription.setMagpie`)
 // ============================================================================
 
 priv fn dsub_handle_refresh(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let machine_id = match dsub_opt_str(doc, "machineId") {
         .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => return .Err { message: "subscription.refresh requires machineId", problem_code: .Some("invalid_args") },
@@ -622,74 +572,48 @@ priv fn dsub_handle_refresh(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    // Handle single isolated profile refresh.
-    if profile_id is .Some(pid) {
-        let matched_opt: Option<DsubProfileMeta> = .None
-        for i in 0..profiles.len() {
-            if profiles[i].id == pid {
-                matched_opt = .Some(DsubProfileMeta {
-                    id: profiles[i].id.clone(),
-                    source: profiles[i].source.clone(),
-                    label: profiles[i].label.clone(),
-                })
-                break
+    let targets: Vec<DsubReading> = []
+    if profile_id.is_none() {
+        for src in dsub_native_sources() {
+            if wanted_source.is_none() || wanted_source == .Some(src.clone()) {
+                targets.push(dsub_idle_reading(src, .None, .None))
             }
         }
-        let .Some(prof) = matched_opt else {
-            return .Err { message: "No such account profile", problem_code: .Some("unknown_profile") }
-        }
-        if wanted_source is .Some(ws) && ws != prof.source {
-            return .Err { message: "No such account profile", problem_code: .Some("unknown_profile") }
-        }
-        let prev = dsub_find_cached(cache, prof.source, .Some(prof.id.clone()))
-        if !dsub_should_reuse(prev, force, now_ms) {
-            let next_r = dsub_probe_source(machine_id, prof.source, .Some(prof.id.clone()), .Some(prof.label), prev, now_ms)
-            dsub_upsert_cached(mut cache, next_r)
-            if (try dsub_save_cache(db, machine_id, cache, now_ms)) is .Err(err) {
-                return .Err { message: err.format(), problem_code: .Some("db_error") }
-            }
-        }
-        let body = match try dsub_encode_machine(db, machine_id, cache) {
-            .Ok(j) => j,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let evs: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent { target: "subscription", name: "subscription:updated", data_json: body.clone(), at_ms: now_ms },
-        ]
-        return .Ok { result_json: body, events: move evs }
     }
-
-    // Refresh one native source or all 5 native sources + all active profiles on `machine_id`.
-    let targets: Vec<str> = match wanted_source {
-        .Some(ws) => [ws.clone()],
-        .None => dsub_native_sources(),
+    if profile_id.is_some() || wanted_source.is_none() {
+        for p in profiles {
+            if profile_id.is_some() && profile_id != .Some(p.id.clone()) { continue }
+            if wanted_source.is_some() && wanted_source != .Some(p.source.clone()) { continue }
+            targets.push(dsub_idle_reading(p.source, .Some(p.id.clone()), .Some(p.label.clone())))
+        }
+    }
+    if targets.is_empty() {
+        return .Err { message: "No such account profile", problem_code: .Some("unknown_profile") }
     }
     let mutated = false
-    for i in 0..targets.len() {
-        let src = targets[i]
-        let prev = dsub_find_cached(cache, src, .None)
-        if !dsub_should_reuse(prev, force, now_ms) {
-            let next_r = dsub_probe_source(machine_id, src, .None, .None, prev, now_ms)
-            dsub_upsert_cached(mut cache, next_r)
-            mutated = true
+    for next in move targets {
+        let prev = dsub_find_cached(cache, next.source, next.profile_id)
+        if dsub_should_reuse(prev, force, now_ms) { continue }
+        let busy = for job in rt.subs.quota_probes {
+            if job.machine_id == machine_id && job.reading.source == next.source &&
+                job.reading.profile_id == next.profile_id { break true }
+        } else { false }
+        if busy { continue }
+        if rt.subs.quota_probes.len() >= 32 {
+            return .Err { message: "Quota probes busy", problem_code: .Some("busy") }
         }
-    }
-    if wanted_source.is_none() {
-        for i in 0..profiles.len() {
-            let p = profiles[i]
-            let prev = dsub_find_cached(cache, p.source, .Some(p.id.clone()))
-            if !dsub_should_reuse(prev, force, now_ms) {
-                let next_r = dsub_probe_source(
-                    machine_id,
-                    p.source.clone(),
-                    .Some(p.id.clone()),
-                    .Some(p.label.clone()),
-                    prev,
-                    now_ms,
-                )
-                dsub_upsert_cached(mut cache, next_r)
-                mutated = true
-            }
+        next.asked_at = .Some(now_ms)
+        let reason = match try dsub_probe_source(db, mut rt, machine_id, next) {
+            .Ok(s) => s,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        if !reason.is_empty() {
+            let reading = prev ?? next
+            reading.asked_at = .Some(now_ms)
+            reading.read_at = .Some(now_ms)
+            dsub_failure(mut reading, reason)
+            dsub_upsert_cached(mut cache, reading)
+            mutated = true
         }
     }
     if mutated {
@@ -767,7 +691,7 @@ pub fn domain_subscription_dispatch(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if target != "subscription" {
         return .None
     }
@@ -798,7 +722,7 @@ pub fn domain_subscription_dispatch(
         return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") })
     }
     if action == "refresh" {
-        return .Some(dsub_handle_refresh(db, doc, now_ms))
+        return .Some(dsub_handle_refresh(db, mut rt, doc, now_ms))
     }
     if action == "setMagpie" {
         return .Some(dsub_handle_set_magpie(db, doc, now_ms))
@@ -887,18 +811,22 @@ test "D10 domain_subscription: refresh, floor/cache enforcement, setMagpie, prof
         let bad_s = domain_subscription_dispatch(db, mut rt, "subscription", "refresh", "{\"machineId\":\"primary\",\"source\":\"grok\"}", caller, now)
         assert bad_s is .Some(.Err { problem_code: .Some("unknown_source"), .. })
 
-        // Refresh one source (`claude`) on primary -> persists readAt and leaves other sources idle.
+        // Use a disconnected machine even if real adapters happen to be on PATH.
+        let _ = domain_ssh_dispatch(db, mut rt, "sshHosts", "add", "{\"host\":\"quota.invalid\"}", caller, now)
+        let machines = dsub_known_machines(db)?
+        assert machines.len() == 2
+        let mid = machines[1]
         let r1 = domain_subscription_dispatch(
             db,
             mut rt,
             "subscription",
             "refresh",
-            "{\"machineId\":\"primary\",\"source\":\"claude\"}",
+            "{\"machineId\":\"$mid\",\"source\":\"claude\"}",
             caller,
             now,
         )
         let .Some(.Ok { result_json: r1_json, .. }) = r1 else { assert false; return }
-        assert r1_json.contains("\"machineId\":\"primary\"")
+        assert r1_json.contains("\"machineId\":\"$mid\"")
         assert r1_json.contains("\"readAt\":1700000000000")
 
         // Forced refresh inside SUBSCRIPTION_FLOOR_MS (30s) returns cached timestamp without re-probing!
@@ -907,7 +835,7 @@ test "D10 domain_subscription: refresh, floor/cache enforcement, setMagpie, prof
             mut rt,
             "subscription",
             "refresh",
-            "{\"machineId\":\"primary\",\"source\":\"claude\",\"force\":true}",
+            "{\"machineId\":\"$mid\",\"source\":\"claude\",\"force\":true}",
             caller,
             now + 10_000i64,
         )
@@ -921,7 +849,7 @@ test "D10 domain_subscription: refresh, floor/cache enforcement, setMagpie, prof
             mut rt,
             "subscription",
             "refresh",
-            "{\"machineId\":\"primary\",\"source\":\"claude\",\"force\":true}",
+            "{\"machineId\":\"$mid\",\"source\":\"claude\",\"force\":true}",
             caller,
             now + 31_000i64,
         )

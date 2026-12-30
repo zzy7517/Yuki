@@ -558,3 +558,153 @@ describe.skipIf(!hasBloodBin)(
     }, 30_000);
   },
 );
+
+// Wave 12 subscription.refresh through the standalone host and real Wire.
+it.skipIf(!hasBloodBin)(
+  "samples local and SSH subscription quotas and retains the last offline reading",
+  async () => {
+    const dataDir = makeTempDir("ys-sub-");
+    const fixture = new URL("fixtures/subscription-acp.ts", import.meta.url)
+      .pathname;
+    for (const cmd of ["codex", "claude", "ssh"]) {
+      const name = cmd === "ssh" ? cmd : `acp-extension-${cmd}`;
+      writeFileSync(
+        join(dataDir, name),
+        `#!/bin/sh\nexec "${process.execPath}" "${fixture}" ${cmd} "$@"\n`,
+        { mode: 0o700 },
+      );
+    }
+    const host = await launchStandaloneBloodHost({
+      dataDir,
+      bloodServerBin,
+      sqliteLib: resolveTestSqliteLib(),
+      env: { HOME: dataDir, PATH: dataDir, OPENAI_API_KEY: "must-stay-local" },
+    });
+    hosts.push(host);
+    const client = connectRealWire(host.wsUrl);
+    clients.push(client);
+    await client.greeted;
+    const refresh = async (
+      machineId: string,
+      source = "codex",
+      profileId?: string,
+    ) => {
+      const result = await client.wire.call("subscription", "refresh", {
+        machineId,
+        source,
+        profileId,
+        force: true,
+      });
+      expect(JSON.stringify(result)).not.toContain("private@invalid.test");
+      if (!isRecord(result)) {
+        throw new Error("missing subscription result");
+      }
+      const readings =
+        profileId === undefined ? result.readings : result.profileReadings;
+      if (!Array.isArray(readings)) {
+        throw new TypeError("missing readings");
+      }
+      const reading: unknown = readings.find(
+        (r: unknown) => isRecord(r) && r.source === source,
+      );
+      if (!isRecord(reading)) {
+        throw new Error("missing reading");
+      }
+      return reading;
+    };
+    const [local, concurrent] = await Promise.all([
+      refresh("primary"),
+      refresh("primary"),
+    ]);
+    expect(local).toMatchObject({
+      status: "ok",
+      plan: "plus",
+      pools: [
+        {
+          windows: [
+            {
+              usedRatio: 0,
+              durationMs: 18_000_000,
+              resetsAt: 1_700_000_001_000,
+            },
+            { usedRatio: 0 },
+          ],
+        },
+      ],
+    });
+    expect(concurrent).toEqual(local);
+    expect(await refresh("primary")).toEqual(local);
+    const { readFileSync } = await import("node:fs");
+    expect(readFileSync(join(dataDir, "asked-codex"), "utf8")).toBe("1");
+    const profile = await client.wire.call("runtimeProfiles", "create", {
+      runtime: "codex",
+      label: "isolated",
+    });
+    if (
+      !isRecord(profile) ||
+      !isRecord(profile.profile) ||
+      typeof profile.profile.id !== "string"
+    ) {
+      throw new Error("missing profile");
+    }
+    expect(await refresh("primary", "codex", profile.profile.id)).toMatchObject(
+      {
+        status: "ok",
+        pools: [{ windows: [{ usedRatio: 0.19 }, { usedRatio: 0.19 }] }],
+      },
+    );
+    expect(await refresh("primary", "claude")).toMatchObject({
+      status: "error",
+      reason: "rate_limited",
+    });
+    expect(await refresh("primary", "vibe")).toMatchObject({
+      status: "unavailable",
+      reason: "not_installed",
+    });
+    const added = await client.wire.call("sshHosts", "add", {
+      host: "quota.invalid",
+    });
+    if (
+      !isRecord(added) ||
+      !isRecord(added.host) ||
+      typeof added.host.machineId !== "string"
+    ) {
+      throw new Error("missing SSH machine");
+    }
+    const machineId = added.host.machineId;
+    const hostId = added.host.id;
+    await client.wire.call("sshHosts", "connect", { hostId });
+    const online = await refresh(machineId);
+    expect(online).toMatchObject({
+      status: "ok",
+      pools: [{ windows: [{ usedRatio: 0.73 }, { usedRatio: 0.73 }] }],
+    });
+    const inFlight = refresh(machineId, "claude");
+    await waitUntil(() => existsSync(join(dataDir, "started")), "quota query");
+    await client.wire.call("sshHosts", "disconnect", { hostId });
+    writeFileSync(join(dataDir, "release"), "");
+    expect(await inFlight).toMatchObject({
+      status: "error",
+      reason: "machine_offline",
+      pools: [],
+    });
+    // Expire just the per-source request floor without replacing the real sample.
+    const db = openDatabase(join(dataDir, "yuki.sqlite"));
+    try {
+      db.prepare(
+        "UPDATE setting SET value=json_set(value,'$.readings[0].askedAt',1) WHERE key=?",
+      ).run(`subscription.cache.${machineId}`);
+    } finally {
+      db.close();
+    }
+    expect(await refresh(machineId)).toMatchObject({
+      status: "error",
+      reason: "machine_offline",
+      sampledAt: online.sampledAt,
+      pools: online.pools,
+      plan: "plus",
+    });
+    expect(readFileSync(join(dataDir, "asked-ssh"), "utf8")).toBe("1");
+  },
+  15_000,
+);

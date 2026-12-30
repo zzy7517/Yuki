@@ -2321,7 +2321,7 @@ priv fn dssh_parse_test_probe_stdout(stdout: str) -> Option<(str, Option<str>)> 
     .None
 }
 
-priv fn dssh_build_test_args(rec: DsshHostRow, cfg_file_opt: Option<str>) -> Vec<str> {
+priv fn dssh_batch_args(rec: DsshHostRow, cfg_file_opt: Option<str>, require_known_host: bool) -> Vec<str> {
     let args: Vec<str> = Vec.with_capacity(32)
     if cfg_file_opt is .Some(cfg_file) {
         args.push("-F")
@@ -2345,7 +2345,7 @@ priv fn dssh_build_test_args(rec: DsshHostRow, cfg_file_opt: Option<str>) -> Vec
     args.push("-o")
     args.push("ConnectTimeout=5")
     args.push("-o")
-    args.push("StrictHostKeyChecking=accept-new")
+    args.push(if require_known_host { "StrictHostKeyChecking=yes" } else { "StrictHostKeyChecking=accept-new" })
     args.push("-o")
     args.push("ControlMaster=no")
     let by_alias = rec.source == "ssh-config" && rec.config_host.is_some()
@@ -2370,7 +2370,12 @@ priv fn dssh_build_test_args(rec: DsshHostRow, cfg_file_opt: Option<str>) -> Vec
         }
     }
     args.push("--")
-    args.push(rec.host.clone())
+    args.push(if by_alias { rec.config_host.clone() ?? rec.host.clone() } else { rec.host.clone() })
+    args
+}
+
+priv fn dssh_build_test_args(rec: DsshHostRow, cfg_file_opt: Option<str>) -> Vec<str> {
+    let args = dssh_batch_args(rec, cfg_file_opt, false)
     args.push("printf 'YUKI_OK\\t%s\\t%s\\n' \"$$HOME\" \"$$(uname -s)\"")
     args
 }

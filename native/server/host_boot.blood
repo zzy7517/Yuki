@@ -57,6 +57,7 @@ priv struct HostHttpConn {
     ws_closing: bool
     ws_frag: HostWsFragmenter
     ws_deferred: Vec<str>
+    quota_replies: Vec<(str, str)>
     auth_device_id: Option<str>
     auth_scopes: Option<Vec<str>>
     last_activity_ns: u64
@@ -74,6 +75,7 @@ priv fn HostHttpConn.new(conn_id: u64, now_ns: u64) -> HostHttpConn {
         ws_closing: false,
         ws_frag: HostWsFragmenter.new(),
         ws_deferred: [],
+        quota_replies: [],
         auth_device_id: .None,
         auth_scopes: .None,
         last_activity_ns: now_ns,
@@ -1723,6 +1725,16 @@ priv fn host_ws_handle_text(
             let _unordered_lane = host_registry_is_unordered(target, action)
             match host_registry_dispatch(db, mut rt, target, action, args_raw, call_caller, call_now_ms) {
                 .Ok { result_json, events } => {
+                    if target == "subscription" && action == "refresh" {
+                        let mid = ext_str(std.json.Cursor.new(result_json), "machineId")
+                        if dsub_pending(rt.subs, mid) {
+                            if request_id is .Some(rid) {
+                                if conn.quota_replies.len() >= 128 { return false }
+                                conn.quota_replies.push((mid, rid.clone()))
+                            }
+                            return true
+                        }
+                    }
                     let dirty_list = host_registry_dirty_targets_for_call(target, action, events)
                     for di in 0..dirty_list.len() {
                         if !host_tx_vec_contains(out_dirty, dirty_list[di]) {
@@ -2276,6 +2288,20 @@ priv fn host_fanout_events(
                         let frame = rt.wire.catalog.encode_ops_frame_for_caller(caller)
                         keep = host_ws_queue_text(mut conn.outbox, frame, max_outbox)
                         queued_any = keep
+                    }
+                    if !conn.quota_replies.is_empty() {
+                        for (mid, rid) in move std.mem.take(mut conn.quota_replies) {
+                            if dsub_pending(rt.subs, mid) {
+                                conn.quota_replies.push((mid.clone(), rid.clone()))
+                                continue
+                            }
+                            let reply = dsub_reply(db, mid, rid)
+                            if !host_ws_queue_text(mut conn.outbox, reply, max_outbox) {
+                                keep = false
+                                break
+                            }
+                            queued_any = true
+                        }
                     }
                     for j in 0..events.len() {
                         let ev = events[j]
@@ -3113,6 +3139,10 @@ pub fn host_boot_server(
                         pending_events.push(move ev)
                     }
                 }
+            }
+
+            if !stopping && !runtime.subs.quota_probes.is_empty() {
+                dsub_poll(db, mut runtime.subs, tick_wall_ms, mut pending_events, mut pending_dirty)
             }
 
             let ops_changed = !stopping && domain_plugins_poll(db, mut runtime, tick_wall_ms, mut pending_events)
