@@ -1,22 +1,6 @@
 namespace yuki_server
 
-// ============================================================================
-// Live Turn Prompt Assembly, Reply Folding, Crash Recovery, Attachments.tell,
-// Task Briefing, TaskOutputTracker & Schedule Helpers (`host_api_prompt.blood`)
-//
-// Ports:
-//   - `M-053` `conversations/reply.ts` (`replyOf`, live streaming fold & split)
-//   - `M-056` `conversations/reply-recovery.ts` (`RESTART_TEXT`, `AwayReply`,
-//     `withdrawQueuedHolds`, `detachRemote`)
-//   - `M-055` `conversations/{briefing,handoff,turn-context,compose-reply,slash}.ts`
-//     + `reply-style.ts` (`ADHD_STYLE`)
-//   - `M-104` Live memory injection (`domain_memory_prompt_note`),
-//     `<project_facts_delta>`, `SharedReports`, Rust accel & LayerFS env
-//   - `M-094` `attachments.ts` (`Attachments.tell` for chat & task, `MAX_IMAGES=4`,
-//     vision check, SSH `ssh_put_bytes`)
-//   - `M-066` `tasks/{briefing,output}.ts` (`TaskBriefing`, `TaskOutputTracker`,
-//     execution conversation binding, dispatch guards)
-// ============================================================================
+// Live Turn Prompt Assembly, Attachments.tell, Task Briefing & Output Tracker (`M-055`/`M-066`/`M-094`/`M-104`).
 
 pub const HOST_RESTART_TEXT: str = "The host restarted before this reply finished."
 pub const HOST_RUN_RESTART_TEXT: str = "The host restarted before this run finished."
@@ -364,10 +348,12 @@ pub fn host_clears_context(data_json: str, agent_id: str) -> bool {
     let cur = std.json.Cursor.new(b.view_of())
     let .Ok(.Some(doc)) = try cur.next_doc() else { return false }
     if (acp_json_opt_str(doc, "event") ?? "") != "context_cleared" { return false }
-    if acp_json_opt_str(doc, "agentId") is .Some(aid) && !aid.is_empty() {
-        return aid == agent_id
+    if acp_json_opt_str(doc, "agentId") is .Some(aid) && !aid.is_empty() { return aid == agent_id }
+    let arr_opt: Option<std.json.Cursor> = match acp_json_opt_field(doc, "agents") {
+        .Some(a) => .Some(a),
+        .None => acp_json_opt_field(doc, "agentIds"),
     }
-    if acp_json_opt_field(doc, "agents") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+    if arr_opt is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
         let it = arr
         let count = 0u64
         while acp_json_next_elem(mut it) is .Some(el) {
@@ -1204,6 +1190,13 @@ pub fn host_compose_chat_turn_prompt(
     let solo = is_direct || part_cnt <= 1i64
     let trig_has_files = !host_parse_attachment_refs(trigger.data_json, .Some("attachments")).is_empty()
     let reserved_slashes: Set<str> = Set.new()
+    if rt.subs.plugins is .Some(mgr) {
+        for pi in 0..mgr.active.len() {
+            for ai in 0..mgr.active[pi].actions.len() {
+                if mgr.active[pi].actions[ai].slash is .Some(sl) && !sl.is_empty() { reserved_slashes.insert(sl.clone()) }
+            }
+        }
+    }
     let slash_cmd: Option<str> = if solo && !trig_has_files && !session_is_continuation_id(trigger.id) {
         host_runtime_slash(trigger.text, reserved_slashes)
     } else {
@@ -1305,7 +1298,7 @@ pub fn host_compose_chat_turn_prompt(
         }
     }
 
-    let is_channel_msg = trigger.data_json.contains("\"channel\"")
+    let is_channel_msg = host_json_has_non_null_field(trigger.data_json, "channel")
     if trigger.author == "user" && !is_channel_msg {
         if memory_note_override is .Some(mn) && !mn.is_empty() {
             prefix.push_str(mn)

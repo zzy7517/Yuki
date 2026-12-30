@@ -155,14 +155,56 @@ pub fn host_api_resolve_session_mcp_role(
     .ProjectChat
 }
 
-/// Checks whether the SQLite memory log index is enabled (default `true` when unset, matching `memory/product.ts`).
-priv fn host_mcp_memory_tools_enabled(db: SqliteDb) -> bool needs { SqliteFfi } {
+/// Checks whether a session belongs to Bug Review (`task_run.role IN ('bug_review','reviewer')`
+/// or companion review subtask via `dt_br_is_review_task`), keeping MCP role & session open in parity.
+pub fn host_api_is_bug_review_session(
+    db: SqliteDb,
+    task_id: Option<str>,
+    task_run_id: Option<str>,
+) -> bool needs { SqliteFfi } {
+    if task_run_id is .Some(rid) && !rid.is_empty() {
+        if (try host_sql_query_opt_text_1(
+            db,
+            "SELECT role FROM task_run WHERE id = ?1 LIMIT 1;",
+            rid,
+        )) is .Ok(.Some(rrole)) {
+            if rrole == "bug_review" || rrole == "reviewer" { return true }
+        }
+    }
+    if task_id is .Some(tid) && !tid.is_empty() {
+        if (try dt_br_is_review_task(db, tid)) is .Ok(true) { return true }
+    }
+    false
+}
+
+/// True iff JSON object `raw_json` has key `field` with a non-null JSON value.
+pub fn host_json_has_non_null_field(raw_json: str, field: str) -> bool {
+    if raw_json.trim().is_empty() { return false }
+    let b = host_str_bytes(raw_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return false }
+    match acp_json_opt_field(doc, field) {
+        .Some(f) => acp_json_kind_or_null(f) != .Null,
+        .None => false,
+    }
+}
+
+/// Checks whether the SQLite memory log index is enabled (default `true` when unset,
+/// falling back to `leader.memory.logIndexEnabled`, matching `domain_memory.blood:325-333`).
+pub fn host_mcp_memory_tools_enabled(db: SqliteDb) -> bool needs { SqliteFfi } {
     if !host_sql_has_table(db, "setting") {
         return true
     }
     match try host_db_get_setting(db, "memory.logIndexEnabled") {
         .Ok(.Some(row)) => row.value.trim() != "false" && row.value.trim() != "0",
-        _ => true,
+        .Ok(.None) => match try host_db_get_setting(db, "leader.memory") {
+            .Ok(.Some(lrow)) => match host_json_with_object(lrow.value, { d => acp_json_opt_bool(d, "logIndexEnabled") }) {
+                .Ok(.Some(false)) => false,
+                _ => true,
+            },
+            _ => true,
+        },
+        .Err(_) => true,
     }
 }
 
@@ -377,21 +419,48 @@ pub fn host_api_attach_session_mcp(
 }
 
 /// Routes a single JSON-RPC 2.0 MCP line through a live session's attached `HostMcpServer`
-/// and `HostMcpBridge` (enforcing per-shim-epoch `mcp_tool_idempotency` dedup).
+/// and `HostMcpBridge` with durable SQLite `mcp_tool_idempotency` dedup on `db`.
 pub fn host_api_route_session_mcp_line(
+    db: SqliteDb,
     mut rt: HostRuntimeState,
-    db_opt: Option<SqliteDb>,
     session_id: str,
     line: str,
     now_ms: i64,
 ) -> Vec<str> needs { SqliteFfi, std.sys.Random } {
     let bridge_id = "mcp-$session_id"
+    let shim_epoch: i64 = match rt.mcp_bridge.targets.get_view(bridge_id) {
+        .Some(t) => t.shim_epoch,
+        .None => 0i64,
+    }
+    let idem_key_opt: Option<str> = {
+        let lb = host_str_bytes(line)
+        let lcur = std.json.Cursor.new(lb.view_of())
+        match try lcur.next_doc() {
+            .Ok(.Some(doc)) => host_mcp_tool_call_idempotency_key(bridge_id, shim_epoch, doc),
+            _ => .None,
+        }
+    }
     for i in 0..rt.sessions.len() {
         if rt.sessions[i].session_id == session_id {
             let srv_opt = std.mem.replace(mut rt.sessions[i].mcp_server, .None)
             return match move srv_opt {
                 .Some(srv) => {
-                    let replies = rt.mcp_bridge.from_remote(mut srv, db_opt, bridge_id, line, now_ms)
+                    if idem_key_opt is .Some(key) {
+                        if (try lib_mcp_idem_get(db, key, now_ms, HOST_MCP_IDEMPOTENCY_TTL_MS)) is .Ok(.Some(cached)) {
+                            srv.dedup_hits += 1u64
+                            rt.sessions[i].mcp_server = .Some(move srv)
+                            return [cached]
+                        }
+                    }
+                    let no_db: Option<SqliteDb> = .None
+                    defer { match move no_db { .Some(d) => d.close_quiet(), .None => () } }
+                    let replies = rt.mcp_bridge.from_remote(mut srv, no_db, bridge_id, line, now_ms)
+                    if idem_key_opt is .Some(key) && replies.len() == 1u64 {
+                        let r0 = replies[0]
+                        if !r0.contains("\"error\"") && !r0.contains("\"isError\":true") {
+                            if (try lib_mcp_idem_set(db, key, r0, now_ms)) is .Err(_) { () }
+                        }
+                    }
                     rt.sessions[i].mcp_server = .Some(move srv)
                     move replies
                 },
@@ -407,8 +476,9 @@ pub fn host_api_route_session_mcp_line(
 }
 
 /// Owner HTTP handler for `POST /api/v1/sessions/mcp` (`{ sessionId, line }`) routing JSON-RPC
-/// through a live session's attached `HostMcpServer`.
+/// through a live session's attached `HostMcpServer` with SQLite `mcp_tool_idempotency` dedup.
 pub fn host_api_try_http_mcp(
+    db: SqliteDb,
     mut rt: HostRuntimeState,
     body: str,
     now_ms: i64,
@@ -419,9 +489,7 @@ pub fn host_api_try_http_mcp(
     if sid.is_empty() || line.is_empty() {
         return (400u16, "Bad Request", "{\"ok\":false,\"error\":\"sessionId and line are required\"}")
     }
-    let no_db: Option<SqliteDb> = .None
-    defer { match move no_db { .Some(d) => d.close_quiet(), .None => () } }
-    let replies = host_api_route_session_mcp_line(mut rt, no_db, sid, line, now_ms)
+    let replies = host_api_route_session_mcp_line(db, mut rt, sid, line, now_ms)
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
     w.field_bool("ok", true)
@@ -431,6 +499,101 @@ pub fn host_api_try_http_mcp(
     w.end_array()
     w.end_object()
     (200u16, "OK", w.finish())
+}
+
+/// Per-turn metadata attached onto `HostLiveSession` BEFORE prompt send so synchronous turn
+/// settlement inside `api_start_acp_turn` still receives seen_seq, cursors, and schedule workspace.
+pub struct HostTurnLaunchExtras {
+    pub briefing_seen_seq: Option<i64> = .None
+    pub facts_delta_snaps: Vec<DtFactsCursorSnap> = []
+    pub shared_reports_cursor: Option<(str, str, i64, str)> = .None
+    pub schedule_workspace: Option<DschedPreparedWorkspace> = .None
+    pub schedule_deadline_ms: Option<i64> = .None
+}
+
+/// Runs post-settlement hooks for a session whose turn just finished (either synchronously inside
+/// `api_start_acp_turn` or asynchronously inside `host_api_poll_live_sessions`).
+pub fn host_api_finish_settled_session(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut sess: HostLiveSession,
+    settled_turn_id: str,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let pre_cid = sess.conversation_id.clone()
+    let pre_sch_id = sess.schedule_id.clone()
+    let pre_srun_id = sess.schedule_run_id.clone()
+    if pre_cid is .Some(scid) { let _ = rt.retirement.end_run(scid) }
+    sess.briefing_seen_seq = .None
+    sess.schedule_deadline_ms = .None
+    let snaps = std.mem.replace(mut sess.pending_facts_snaps, [])
+    let rep_cur = std.mem.replace(mut sess.pending_reports_cursor, .None)
+    let ws_opt = std.mem.replace(mut sess.schedule_workspace, .None)
+    let snap = host_reply_fold_snapshot(sess.reply_fold, true)
+    let st_str = sess.reply_fold.last_status.clone()
+    let err_str = sess.reply_fold.last_error.clone()
+    host_api_after_turn_settled(
+        db, mut rt, pre_cid, settled_turn_id, pre_sch_id, pre_srun_id, st_str, snap.text, err_str,
+        snaps, rep_cur, ws_opt, now_ms, mut out,
+    )
+}
+
+/// Actively reaps a schedule session that hit its 30m timeout OR requested interactive input
+/// (`schedule_deadline_ms == .Some(0i64)`), settling the run as failed and cleaning its worktree.
+pub fn host_api_reap_expired_schedule(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    move sess: HostLiveSession,
+    deadline_ms: i64,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sch_id_opt = sess.schedule_id.clone()
+    let srun_id_opt = sess.schedule_run_id.clone()
+    let dk_opt = sess.active_dispatch_key.clone()
+    let f_opt: Option<ExecutionFence> = match sess.active_fence { .Some(f) => .Some(f.clone_fence()), .None => .None }
+    let ws_opt = std.mem.replace(mut sess.schedule_workspace, .None)
+    let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "schedule_timeout", 200u64)
+    if dk_opt is .Some(dk) { if (try host_db_dispatch_mark_failed(db, dk, f_opt, now_ms)) is .Err(_) { () } }
+    let err_txt = if deadline_ms == 0i64 {
+        "Scheduled session requested interactive input"
+    } else {
+        "Scheduled session timed out after 1800s"
+    }
+    if sch_id_opt is .Some(sid) && srun_id_opt is .Some(rid) {
+        host_api_settle_schedule_prep_failure(db, sid, rid, false, .None, err_txt, now_ms, mut out)
+    }
+    if ws_opt is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) }
+}
+
+/// Cleans up a schedule worktree on session cancel (removing both the directory AND its
+/// `.git/worktrees/` registration via `git worktree remove --force`) without requiring `std.sys.Env`.
+pub fn host_api_cleanup_schedule_workspace_on_cancel(
+    ws: DschedPreparedWorkspace,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(target) = ws.worktree_path else { return true }
+    let reserved = SwarmDirIdentity { dev: ws.worktree_dev, ino: ws.worktree_ino }
+    let owned = match swarm_read_dir_identity(target) {
+        .Some(cur) => cur.dev == reserved.dev && cur.ino == reserved.ino,
+        .None => false,
+    }
+    if !owned { return false }
+    if ws.repo_cwd is .Some(repo) && !repo.is_empty() {
+        let cmd = std.sys.command("git")
+        std.sys.arg(mut cmd, "worktree")
+        std.sys.arg(mut cmd, "remove")
+        std.sys.arg(mut cmd, "--force")
+        std.sys.arg(mut cmd, target)
+        std.sys.in_dir(mut cmd, repo)
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code { code: 0u8 } {
+            return true
+        }
+    }
+    match try swarm_safe_rollback_dir(target, reserved) {
+        .Ok(.Removed) => true,
+        _ => match try std.sys.Fs.exists(target) { .Ok(false) => true, _ => false },
+    }
 }
 
 // ============================================================================

@@ -64,6 +64,7 @@ pub struct HostLiveTurnCommit {
     pub reply_snap: Option<HostReplySnapshot> = .None
     pub fork_session: Option<str> = .None
     pub fork_anchor: Option<str> = .None
+    pub briefing_seen_seq: Option<i64> = .None
 }
 
 /// Outcome of attempting an atomic `Pending -> Claimed` CAS transition on `execution_dispatch`.
@@ -566,15 +567,27 @@ priv fn host_db_commit_live_turn_tx(
         } else {
             host_db_finish_reply(db, c.turn_id, status, c.assistant_text, c.at)?
         }
-        let upd = db.prepare(
-            "UPDATE participant SET last_seq = MAX(last_seq, COALESCE((SELECT seq FROM message WHERE id=?1), last_seq))
-             WHERE conversation_id=?2 AND session_id=?3;",
-        )?
-        defer upd.finalize_quiet()
-        upd.bind_text(1, c.turn_id)?
-        upd.bind_text(2, cid)?
-        upd.bind_text(3, c.session_id)?
-        let _ = upd.step()?
+        if c.briefing_seen_seq is .Some(bseq) {
+            let upd = db.prepare(
+                "UPDATE participant SET last_seq = MAX(last_seq, ?1)
+                 WHERE conversation_id=?2 AND session_id=?3;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, bseq)?
+            upd.bind_text(2, cid)?
+            upd.bind_text(3, c.session_id)?
+            let _ = upd.step()?
+        } else {
+            let upd = db.prepare(
+                "UPDATE participant SET last_seq = MAX(last_seq, COALESCE((SELECT seq FROM message WHERE id=?1), last_seq))
+                 WHERE conversation_id=?2 AND session_id=?3;",
+            )?
+            defer upd.finalize_quiet()
+            upd.bind_text(1, c.turn_id)?
+            upd.bind_text(2, cid)?
+            upd.bind_text(3, c.session_id)?
+            let _ = upd.step()?
+        }
     }
     let after_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
 

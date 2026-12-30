@@ -303,21 +303,9 @@ priv fn api_process_driver_events(
             },
             .AppRequest { turn_id, request_id, kind, call_id, title, raw_payload } => {
                 // Unattended schedule jobs cannot wait for interactive input (`M-075`):
-                // mark deadline=0 so `host_api_poll_live_sessions` actively cancels + reaps the child.
+                // mark deadline=0 so caller immediately cancels + reaps the child and settles the run.
                 if sess.schedule_run_id.is_some() {
                     sess.schedule_deadline_ms = .Some(0i64)
-                    let failed = DriverEvent {
-                        session_id: sess.session_id.clone(),
-                        native_id: api_backend_native_id(sess.backend),
-                        seq: 0u64,
-                        received_at_ms: at.to_u64(),
-                        payload: .TurnEnded {
-                            turn_id: turn_id.clone(),
-                            status: "failed",
-                            error: .Some("Scheduled session requested interactive input"),
-                        },
-                    }
-                    api_process_driver_events(db, mut sess, incoming_fence, current_host_epoch, [move failed], at, mut out, mut pending, mut observed_commands, mut child_flusher)
                     return
                 }
                 let _ = sess.engine.register_approval(request_id, kind, title, at)
@@ -490,6 +478,7 @@ priv fn api_process_driver_events(
                     reply_snap: .Some(final_snap),
                     fork_session: sess.reply_fold.fork_session.clone(),
                     fork_anchor: sess.reply_fold.fork_anchor.clone(),
+                    briefing_seen_seq: sess.briefing_seen_seq,
                 }
                 sess.pending_commit = .Some(move commit)
                 sess.pending_dispatch_key = std.mem.replace(mut sess.active_dispatch_key, .None)
@@ -542,25 +531,11 @@ pub fn host_api_poll_live_sessions(
         let active = std.mem.replace(mut rt.sessions, [])
         for sess in move active {
             // M-075: enforce 30m local schedule timeout & active cancel+reap on interactive AppRequest.
-            if sess.schedule_deadline_ms is .Some(dl) && now_ms >= dl && sess.active_turn_id.is_some() {
-                let sch_id_opt = sess.schedule_id.clone()
-                let srun_id_opt = sess.schedule_run_id.clone()
-                let dk_opt = sess.active_dispatch_key.clone()
-                let f_opt: Option<ExecutionFence> = match sess.active_fence { .Some(f) => .Some(f.clone_fence()), .None => .None }
-                let ws_opt = std.mem.replace(mut sess.schedule_workspace, .None)
-                let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "schedule_timeout", 200u64)
-                if dk_opt is .Some(dk) { if (try host_db_dispatch_mark_failed(db, dk, f_opt, now_ms)) is .Err(_) { () } }
-                let err_txt = if dl == 0i64 { "Scheduled session requested interactive input" } else { "Scheduled session timed out after 1800s" }
-                if sch_id_opt is .Some(sid) && srun_id_opt is .Some(rid) {
-                    host_api_settle_schedule_prep_failure(db, sid, rid, false, .None, err_txt, now_ms, mut out)
-                }
-                if ws_opt is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) }
+            if sess.schedule_deadline_ms is .Some(dl) && (dl == 0i64 || (now_ms >= dl && sess.active_turn_id.is_some())) {
+                host_api_reap_expired_schedule(db, mut rt, move sess, dl, now_ms, mut out)
                 continue
             }
             let pre_turn_id = sess.active_turn_id.clone()
-            let pre_cid = sess.conversation_id.clone()
-            let pre_sch_id = sess.schedule_id.clone()
-            let pre_srun_id = sess.schedule_run_id.clone()
             let b_poll = std.mem.replace(mut sess.backend, .Closed)
             let evs: Vec<DriverEvent> = match move b_poll {
                 .Closed => [],
@@ -590,18 +565,12 @@ pub fn host_api_poll_live_sessions(
                     db, mut sess, inc_fence, rt.writer_epoch, move evs, now_ms,
                     mut out, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
                 )
+                if sess.schedule_deadline_ms == .Some(0i64) {
+                    host_api_reap_expired_schedule(db, mut rt, move sess, 0i64, now_ms, mut out)
+                    continue
+                }
                 if pre_turn_id is .Some(ptid) && sess.active_turn_id.is_none() {
-                    if pre_cid is .Some(scid) { let _ = rt.retirement.end_run(scid) }
-                    let snaps = std.mem.replace(mut sess.pending_facts_snaps, [])
-                    let rep_cur = std.mem.replace(mut sess.pending_reports_cursor, .None)
-                    let ws_opt = std.mem.replace(mut sess.schedule_workspace, .None)
-                    let snap = host_reply_fold_snapshot(sess.reply_fold, true)
-                    let st_str = sess.reply_fold.last_status.clone()
-                    let err_str = sess.reply_fold.last_error.clone()
-                    host_api_after_turn_settled(
-                        db, mut rt, pre_cid, ptid, pre_sch_id, pre_srun_id, st_str, snap.text, err_str,
-                        snaps, rep_cur, ws_opt, now_ms, mut out,
-                    )
+                    host_api_finish_settled_session(db, mut rt, mut sess, ptid, now_ms, mut out)
                 }
             }
             if sess.pending_commit.is_none() && sess.active_turn_id.is_none() {
@@ -724,8 +693,11 @@ priv fn api_start_acp_turn(
     task_run_id: Option<str>,
     schedule_id: Option<str>,
     schedule_run_id: Option<str>,
+    move extras: HostTurnLaunchExtras,
     now_ms: i64,
 ) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } {
+    let ws_guard = std.mem.replace(mut extras.schedule_workspace, .None)
+    defer { if ws_guard is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) } }
     let sid = session_row.id.clone()
     let asked_leader = if session_row.conversation_id is .Some(cid) {
         match try domain_conv_get_global_leader(db) { .Ok(.Some((gid, _))) => cid == gid, _ => false }
@@ -917,6 +889,11 @@ priv fn api_start_acp_turn(
     sess.active_assistant_text = std.bytes.Bytes.new()
     sess.turn_input_tokens = 0
     sess.turn_output_tokens = 0
+    sess.briefing_seen_seq = extras.briefing_seen_seq
+    sess.pending_facts_snaps = extras.facts_delta_snaps
+    sess.pending_reports_cursor = extras.shared_reports_cursor
+    sess.schedule_workspace = std.mem.replace(mut ws_guard, .None)
+    sess.schedule_deadline_ms = extras.schedule_deadline_ms
 
     let b_start = std.mem.replace(mut sess.backend, .Closed)
     let start_res: Result<Vec<DriverEvent>, ServerError> = match move b_start {
@@ -1000,16 +977,28 @@ priv fn api_start_acp_turn(
     // Single `Gone` auto-retry (`turns.ts`): if a reused live session died right before prompt send,
     // reap it and retry once with a freshly opened local session.
     if start_res is .Err(ref_err) && reused_existing && remote_target.is_none() && session_is_gone_error(ref_err.format()) {
+        let retry_extras = HostTurnLaunchExtras {
+            briefing_seen_seq: sess.briefing_seen_seq,
+            facts_delta_snaps: std.mem.replace(mut sess.pending_facts_snaps, []),
+            shared_reports_cursor: std.mem.replace(mut sess.pending_reports_cursor, .None),
+            schedule_workspace: std.mem.replace(mut sess.schedule_workspace, .None),
+            schedule_deadline_ms: sess.schedule_deadline_ms,
+        }
         let _ = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, "gone_retry", 50u64)
         return api_start_acp_turn(
             db, mut rt, session_row, .None, dispatch_key, fence, turn_id, prompt_text, images,
-            purpose, task_run_id, schedule_id, schedule_run_id, now_ms,
+            purpose, task_run_id, schedule_id, schedule_run_id, move retry_extras, now_ms,
         )
     }
     let start_evs = match move start_res {
         .Ok(evs) => move evs,
         .Err(err) => {
             if sess.conversation_id is .Some(scid) { let _ = rt.retirement.end_run(scid) }
+            if std.mem.replace(mut sess.schedule_workspace, .None) is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) }
+            sess.briefing_seen_seq = .None
+            sess.pending_facts_snaps = []
+            sess.pending_reports_cursor = .None
+            sess.schedule_deadline_ms = .None
             sess.active_turn_id = .None
             sess.active_dispatch_key = .None
             sess.active_fence = .None
@@ -1060,6 +1049,17 @@ priv fn api_start_acp_turn(
         db, mut sess, .Some(fence.clone_fence()), rt.writer_epoch, move start_evs, now_ms,
         mut rt.recovered_events, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
     )
+    if sess.schedule_deadline_ms == .Some(0i64) {
+        let reap_out: Vec<HostWireOutboundEvent> = []
+        host_api_reap_expired_schedule(db, mut rt, move sess, 0i64, now_ms, mut reap_out)
+        for ev in move reap_out { rt.recovered_events.push(move ev) }
+        return .Ok { result_json: "{}", events: [] }
+    }
+    if sess.active_turn_id.is_none() {
+        let post_out: Vec<HostWireOutboundEvent> = []
+        host_api_finish_settled_session(db, mut rt, mut sess, turn_id, now_ms, mut post_out)
+        for ev in move post_out { rt.recovered_events.push(move ev) }
+    }
     rt_put_session(mut rt, move sess)
     .Ok { result_json: "{}", events: [] }
 }
@@ -1082,8 +1082,11 @@ priv fn api_dispatch_acp_turn(
     task_run_id: Option<str>,
     schedule_id: Option<str>,
     schedule_run_id: Option<str>,
+    move extras: HostTurnLaunchExtras,
     now_ms: i64,
 ) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let ws_guard = std.mem.replace(mut extras.schedule_workspace, .None)
+    defer { if ws_guard is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) } }
     let target = execution_resolve_target(db, config_ref.machine_id, .None, rt.writer_epoch)?
     if target.reject_code().is_some() {
         let (code, message) = api_target_unavailable_msg(target)
@@ -1247,21 +1250,10 @@ priv fn api_dispatch_acp_turn(
                 },
                 conn_gen,
             }
+            extras.schedule_workspace = std.mem.replace(mut ws_guard, .None)
             out_res = api_start_acp_turn(
-                db,
-                mut rt,
-                session_row,
-                remote_target,
-                dispatch_key,
-                fence,
-                io_run.turn_id,
-                prompt_text,
-                images,
-                purpose,
-                task_run_id,
-                schedule_id,
-                schedule_run_id,
-                now_ms,
+                db, mut rt, session_row, remote_target, dispatch_key, fence, io_run.turn_id,
+                prompt_text, images, purpose, task_run_id, schedule_id, schedule_run_id, move extras, now_ms,
             )
             break
         }
@@ -1356,18 +1348,11 @@ priv fn api_run_schedule(
         let _ = host_db_dispatch_put_pending_tx(db, run_ref, config, rt.writer_epoch, at)?
         (srow, config)
     }?
-    let res = api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, row.prompt, [], .Chat, .None, .Some(id.clone()), .Some(run_id.clone()), at)?
-    if res is .Ok { .. } {
-        for si in 0..rt.sessions.len() {
-            if rt.sessions[si].session_id == sid {
-                rt.sessions[si].schedule_workspace = prepared_ws
-                rt.sessions[si].schedule_deadline_ms = .Some(at + HOST_DSCHED_DEFAULT_TIMEOUT_MS)
-                return res
-            }
-        }
+    let sched_extras = HostTurnLaunchExtras {
+        schedule_workspace: prepared_ws,
+        schedule_deadline_ms: .Some(at + HOST_DSCHED_DEFAULT_TIMEOUT_MS),
     }
-    if prepared_ws is .Some(ws) { let _ = dsched_cleanup_run_workspace(ws) }
-    res
+    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, row.prompt, [], .Chat, .None, .Some(id.clone()), .Some(run_id.clone()), move sched_extras, at)?
 }
 
 priv struct PendingScheduleFailure {
@@ -1567,17 +1552,12 @@ priv fn api_run_reply_with_mem(
         }
         let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
     }?
-    let res = api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, composed.prompt, composed.images, .Chat, .None, .None, .None, at)?
-    if res is .Ok { .. } {
-        for si in 0..rt.sessions.len() {
-            if rt.sessions[si].session_id == sid {
-                rt.sessions[si].pending_facts_snaps = composed.facts_delta_snaps
-                rt.sessions[si].pending_reports_cursor = composed.shared_reports_cursor
-                break
-            }
-        }
+    let chat_extras = HostTurnLaunchExtras {
+        briefing_seen_seq: .Some(composed.seen_seq),
+        facts_delta_snaps: composed.facts_delta_snaps,
+        shared_reports_cursor: composed.shared_reports_cursor,
     }
-    res
+    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, composed.prompt, composed.images, .Chat, .None, .None, .None, move chat_extras, at)?
 }
 
 priv fn api_run_task(
@@ -1590,7 +1570,10 @@ priv fn api_run_task_with_mem(
     db: SqliteDb, mut rt: HostRuntimeState, run: str, tid: str, mem_note: Option<str>, at: i64,
 ) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
     if host_task_guard_can_dispatch(db, rt, tid).is_some() { return .Ok { result_json: "{}", events: [] } }
-    let gate = host_task_gate(db, tid)?
+    let dir_gate = host_task_gate(db, tid)?
+    if dir_gate.code == TASK_GATE_WAITING { return .Ok { result_json: "{}", events: [] } }
+    if dir_gate.code == TASK_GATE_BROKEN { fail ServerError.InvalidArg { detail: "dependency cancelled" } }
+    let gate = dt_task_gate_inherited(db, tid)?
     if gate.code == TASK_GATE_WAITING { return .Ok { result_json: "{}", events: [] } }
     if gate.code == TASK_GATE_BROKEN { fail ServerError.InvalidArg { detail: "dependency cancelled" } }
     let primary_mid = host_db_primary_machine_id(db)?
@@ -1730,7 +1713,7 @@ priv fn api_run_task_with_mem(
         let _ = host_db_dispatch_put_pending_tx(db, run_ref, config_ref, rt.writer_epoch, at)?
         row
     }?
-    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, images, .Task, .Some(run.clone()), .None, .None, at)?
+    api_dispatch_acp_turn(db, mut rt, session, run_ref, config_ref, prompt, images, .Task, .Some(run.clone()), .None, .None, HostTurnLaunchExtras {}, at)?
 }
 
 priv fn api_start_error(move result: Result<HostApiCallResult, ServerError>) -> Option<str> {

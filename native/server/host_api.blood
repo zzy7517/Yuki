@@ -136,6 +136,7 @@ priv struct HostLiveSession {
     schedule_deadline_ms: Option<i64> = .None
     pending_facts_snaps: Vec<DtFactsCursorSnap> = []
     pending_reports_cursor: Option<(str, str, i64, str)> = .None
+    briefing_seen_seq: Option<i64> = .None
 }
 
 /// Shared standalone Blood Host runtime state owned by `host_boot.blood`.
@@ -645,11 +646,7 @@ pub fn host_api_cancel_session_live(
     let cancel_sched_ws: Option<DschedPreparedWorkspace> = std.mem.replace(mut sess.schedule_workspace, .None)
     if conv_id_opt is .Some(cid) && reply.is_some() { let _ = rt.retirement.end_run(cid) }
     let receipt = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, reason, 250u64)
-    if cancel_sched_ws is .Some(ws) {
-        if ws.worktree_path is .Some(wt_p) {
-            if (try swarm_safe_rollback_dir(wt_p, SwarmDirIdentity { dev: ws.worktree_dev, ino: ws.worktree_ino })) is .Err(_) { () }
-        }
-    }
+    if cancel_sched_ws is .Some(ws) { let _ = host_api_cleanup_schedule_workspace_on_cancel(ws) }
     if cancel_dk is .Some(dk) {
         if (try host_db_dispatch_mark_failed(db, dk, cancel_fence, now_ms)) is .Err(err) {
             return .SettlementFailed { message: err.format() }
@@ -980,9 +977,7 @@ priv fn api_open_live_session(
     let leader = if row.conversation_id is .Some(cid) && domain_conv_get_global_leader(db)? is .Some((global_id, _)) {
         cid == global_id
     } else { false }
-    let is_bug_review = if task_run_id is .Some(rid) && !rid.is_empty() {
-        (try host_sql_query_opt_text_1(db, "SELECT role FROM task_run WHERE id = ?1 LIMIT 1;", rid)) is .Ok(.Some("bug_review"))
-    } else { false }
+    let is_bug_review = host_api_is_bug_review_session(db, row.task_id, task_run_id)
     if host_db_get_agent(db, row.agent_id)? is .Some(agent) {
         agent_model_opt = agent.model.clone()
         effort = session_efforts_for(row.runtime, agent.thinking_level)
@@ -1691,7 +1686,7 @@ pub fn host_api_try_http(
         }
     }
     if method == "POST" && path == "/api/v1/sessions/mcp" && caller_is_owner(caller) {
-        return .Some(host_api_try_http_mcp(mut rt, body, now_ms))
+        return .Some(host_api_try_http_mcp(db, mut rt, body, now_ms))
     }
     if method == "POST" && path == "/api/v1/sessions/oneshot" && caller_is_owner(caller) {
         let cur = std.json.Cursor.new(body)
