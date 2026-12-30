@@ -283,6 +283,24 @@ pub fn relay_get_device_expiry(
     }
 }
 
+/// Returns the grace resume expiry (`grace_expires_at`) for a device on `relay_host_id`.
+pub fn relay_get_device_grace_expiry(
+    db: SqliteDb,
+    relay_host_id: str,
+    device_id: str,
+) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT grace_expires_at FROM relay_device_credentials WHERE relay_host_id = ?1 AND device_id = ?2 AND revoked_at IS NULL;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, relay_host_id)?
+    stmt.bind_text(2, device_id)?
+    match stmt.step()? {
+        .Row => stmt.column_i64_opt(0)?,
+        .Done => .None,
+    }
+}
+
 /// Sweeps expired pairing invites and expired grace credentials in the Relay ledger.
 pub fn relay_sweep_expired(db: SqliteDb, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
     db.with_transaction({ =>
@@ -871,6 +889,39 @@ pub fn relay_splice_push(
     decision
 }
 
+/// Credits bytes drained from a peer outbox so queued counters and pause state recover cleanly.
+pub fn relay_splice_on_drain(
+    mut state: RelaySpliceState,
+    drained_bytes: u64,
+    remaining_outbox: u64,
+) {
+    if remaining_outbox == 0u64 {
+        state.queued_frames = 0u64
+        state.queued_bytes = 0u64
+        state.budget_used_bytes = 0u64
+        state.paused = false
+        return
+    }
+    if drained_bytes > 0u64 {
+        state.queued_bytes = if drained_bytes >= state.queued_bytes {
+            0u64
+        } else {
+            state.queued_bytes - drained_bytes
+        }
+        state.budget_used_bytes = if drained_bytes >= state.budget_used_bytes {
+            0u64
+        } else {
+            state.budget_used_bytes - drained_bytes
+        }
+        if state.queued_bytes == 0u64 {
+            state.queued_frames = 0u64
+        }
+    }
+    if state.paused && state.queued_bytes + remaining_outbox <= state.low_water_bytes {
+        state.paused = false
+    }
+}
+
 /// Maps a peer close code/reason across a splice, matching `packages/relay-core/src/splice.ts::resolveSpliceClose`.
 /// Only forwards the 4 explicit Host 4401 authentication reasons; everything else fails closed to 4408 `peer_closed`.
 pub fn relay_resolve_splice_close(from_host: bool, code: i32, reason: str) -> RelayCloseResult {
@@ -1336,6 +1387,121 @@ priv fn relay_srv_write_ready_file(
     }
 }
 
+priv fn relay_srv_check_client_admit(
+    srv: HostRelayServer,
+    host_id: str,
+) -> Option<(u16, str)> {
+    if srv.draining {
+        return .Some((RELAY_CLOSE_DRAINING.to_u16(), "draining"))
+    }
+    let active_count = match srv.hosts.get_view(host_id) {
+        .Some(h) if h.control_fd >= 0 && h.detached_at_ms.is_none() => h.active_conn_ids.len(),
+        _ => return .Some((RELAY_CLOSE_HOST_OFFLINE.to_u16(), "host_offline")),
+    }
+    let pend_count = relay_srv_count_pending_for_host(srv.pending_attaches, host_id)
+    if active_count + pend_count >= srv.config.max_conns_per_host {
+        return .Some((RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "host_conn_limit"))
+    }
+    .None
+}
+
+priv fn relay_srv_tag_splice_device(
+    mut splices: Map<str, RelaySrvSplice>,
+    relay_host_id: str,
+    opt_conn_id: Option<str>,
+    device_id: str,
+) {
+    match opt_conn_id {
+        .Some(cid) if !cid.is_empty() => {
+            if splices.remove(cid) is .Some(sp) {
+                if sp.relay_host_id == relay_host_id && sp.device_id.is_none() {
+                    sp.device_id = .Some(device_id.clone())
+                }
+                splices.insert(sp.conn_id.clone(), move sp)
+            }
+        },
+        _ => {
+            let keys = splices.keys()
+            let matched_cid: Option<str> = .None
+            let untracked_count: u64 = 0u64
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if splices.get_view(k) is .Some(sp) {
+                    if sp.relay_host_id == relay_host_id && sp.device_id.is_none() {
+                        untracked_count += 1u64
+                        if untracked_count == 1u64 {
+                            matched_cid = .Some(k.clone())
+                        }
+                    }
+                }
+            }
+            if untracked_count == 1u64 {
+                if matched_cid is .Some(cid) {
+                    if splices.remove(cid) is .Some(sp) {
+                        if sp.relay_host_id == relay_host_id && sp.device_id.is_none() {
+                            sp.device_id = .Some(device_id.clone())
+                        }
+                        splices.insert(sp.conn_id.clone(), move sp)
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn relay_srv_write_stats(srv: HostRelayServer, mut outbox: std.bytes.Bytes) {
+    let hkeys = srv.hosts.keys()
+    let online_hosts: u64 = 0u64
+    for i in 0..hkeys.len() {
+        if srv.hosts.get_view(hkeys[i]) is .Some(h) {
+            if h.control_fd >= 0 && h.detached_at_ms.is_none() {
+                online_hosts += 1u64
+            }
+        }
+    }
+    let sw = std.json.Writer.with_capacity(128)
+    sw.begin_object()
+    sw.field_u64("hosts", online_hosts)
+    sw.field_u64("activeSplices", srv.splices.len())
+    sw.field_u64("pendingAttaches", srv.pending_attaches.len())
+    sw.field_bool("draining", srv.draining)
+    sw.end_object()
+    relay_srv_write_http(mut outbox, 200u16, "OK", "application/json; charset=utf-8", sw.finish())
+}
+
+priv fn relay_cli_parse_u64(flag: str, val: str) -> u64 fails { ServerError } {
+    try {
+        std.num.parse_u64(val)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg { detail: "invalid $flag: $val" },
+    }
+}
+
+/// Stops the Relay server cleanly, closing all sockets & freeing the bound TCP port (PM 100).
+pub fn HostRelayServer.stop(
+    move srv: HostRelayServer,
+    mut poll: std.sys.Poller,
+) needs { SqliteFfi, std.sys.Net, std.sys.Poll } {
+    srv.draining = true
+    let ckeys = srv.conns.keys()
+    for i in 0..ckeys.len() {
+        if srv.conns.remove(ckeys[i]) is .Some(conn) {
+            if conn.role != .Http && !conn.closing {
+                host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_DRAINING.to_u16(), "shutdown")
+                let _ = relay_flush_outbox(conn.fd, mut conn.outbox)
+            }
+            std.sys.Poll.deregister(mut poll, conn.fd) ?? ()
+            host_fd_close(conn.fd)
+        }
+    }
+    srv.pending_attaches.clear()
+    srv.splices.clear()
+    srv.hosts.clear()
+    std.sys.Poll.deregister(mut poll, srv.listener_fd) ?? ()
+    host_fd_close(srv.listener_fd)
+    srv.db.close_quiet()
+}
+
 /// Runs a standalone `HostRelayServer` loop until `SIGTERM`/`SIGINT` or `stop_flag`.
 /// Publishes `bound_port` into `port_slot` (when provided) immediately after bind.
 pub fn host_relay_server_run(
@@ -1501,8 +1667,12 @@ pub fn host_relay_server_run_cli(
     let hostname = "0.0.0.0"
     let home = std.sys.Env.var("HOME") ?? "."
     let data_dir = std.path.join(home, ".yuki-relay")
+    let db_path_override: Option<str> = .None
     let join_secret: Option<str> = std.sys.Env.var("YUKI_RELAY_JOIN_SECRET")
     let ready_file: Option<str> = .None
+    let invite_cooldown_ms: i64 = RELAY_INVITE_COOLDOWN_MS
+    let detached_host_ttl_ms: u64 = 30_000u64
+    let attach_deadline_ms: u64 = 10_000u64
     let show_help = false
     let show_version = false
 
@@ -1533,11 +1703,7 @@ pub fn host_relay_server_run_cli(
                 fail ServerError.InvalidArg { detail: "$key requires a value" }
             }
             if key == "--port" {
-                let p = try {
-                    std.num.parse_u64(val)?
-                } catch {
-                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg { detail: "invalid --port: $val" },
-                }
+                let p = relay_cli_parse_u64("--port", val)?
                 if p > 65_535u64 {
                     fail ServerError.InvalidArg { detail: "invalid --port: $val" }
                 }
@@ -1546,10 +1712,18 @@ pub fn host_relay_server_run_cli(
                 hostname = val
             } else if key == "--data-dir" {
                 data_dir = val
+            } else if key == "--db-path" {
+                db_path_override = .Some(val)
             } else if key == "--join-secret" {
                 join_secret = .Some(val)
             } else if key == "--ready-file" {
                 ready_file = .Some(val)
+            } else if key == "--invite-cooldown-ms" {
+                invite_cooldown_ms = relay_cli_parse_u64("--invite-cooldown-ms", val)?.to_i64()
+            } else if key == "--detached-host-ttl-ms" {
+                detached_host_ttl_ms = relay_cli_parse_u64("--detached-host-ttl-ms", val)?
+            } else if key == "--attach-deadline-ms" {
+                attach_deadline_ms = relay_cli_parse_u64("--attach-deadline-ms", val)?
             } else {
                 fail ServerError.InvalidArg { detail: "unknown flag: $key" }
             }
@@ -1579,13 +1753,19 @@ pub fn host_relay_server_run_cli(
         return 0u8
     }
 
-    let db_path = std.path.join(data_dir, "relay.sqlite")
+    let db_path = match db_path_override {
+        .Some(p) => p,
+        .None => std.path.join(data_dir, "relay.sqlite"),
+    }
     let cfg = HostRelayServerConfig {
         hostname: hostname.clone(),
         port,
         fallback_ephemeral_on_in_use: false,
         db_path: db_path.clone(),
         join_secret,
+        attach_deadline_ms,
+        detached_host_ttl_ms,
+        invite_cooldown_ms,
         ready_file,
     }
     let port_slot = std.sync.Shared.new_atomic<u16>(0u16)

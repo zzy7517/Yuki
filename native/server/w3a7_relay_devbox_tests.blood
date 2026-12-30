@@ -1479,3 +1479,138 @@ test "W3A7 M-029/M-030: Devbox live E2EE relayEpoch, e2ee-relay-available, .Rota
         }
     }
 }
+
+// ============================================================================
+// Test 5: Phase 4 Relay Cutover Parity Fixes (Grace Expiry, Splice Drain,
+//         Immediate Upgrade Admission 4404, Fallback Splice Attribution, /stats)
+// ============================================================================
+
+test "P4 relay parity: grace expiry, splice counter drain, fallback splice tagging, immediate 4404, and loopback /stats" {
+    provide { SqliteFfi, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-p4-relay")?
+        defer tmp.close_quiet()
+
+        // 1. Grace expiry returns grace_expires_at (distinct from current_expires_at).
+        let db = SqliteDb.open(std.path.join(tmp.path(), "grace.sqlite"), 5000)?
+        defer db.close_quiet()
+        relay_init_schema(db)?
+        relay_register_host(db, "host_p4_00000001", "xpub", "edpub", .MacHost, 1, 1000)?
+        let _ = relay_authorize_device(db, RelayAuthorizeRequest {
+            relay_host_id: "host_p4_00000001",
+            device_id: "dev-1",
+            device_name: "Phone",
+            device_pub_key: "pk",
+            req_id: "r1",
+            resume_hash: "h1",
+            expires_at: 500_000,
+            grace_ms: 86_400,
+            now_ms: 1000,
+        })?
+        let _ = relay_authorize_device(db, RelayAuthorizeRequest {
+            relay_host_id: "host_p4_00000001",
+            device_id: "dev-1",
+            device_name: "Phone",
+            device_pub_key: "pk",
+            req_id: "r2",
+            resume_hash: "h2",
+            expires_at: 900_000,
+            grace_ms: 86_400,
+            now_ms: 2000,
+        })?
+        assert relay_get_device_expiry(db, "host_p4_00000001", "dev-1")? == .Some(900_000)
+        assert relay_get_device_grace_expiry(db, "host_p4_00000001", "dev-1")? == .Some(88_400)
+
+        // 2. Splice counter drain clears queued_frames/queued_bytes/budget_used_bytes/paused on flush.
+        let sp = relay_splice_state_new(64, 128, 256, 2, 256)
+        assert relay_splice_push(mut sp, true, 128, 128) == .Enqueue
+        assert relay_splice_push(mut sp, true, 128, 128) == .Enqueue
+        assert sp.queued_frames == 2 && sp.paused
+        relay_splice_on_drain(mut sp, 256, 0)
+        assert sp.queued_frames == 0 && sp.queued_bytes == 0 && sp.budget_used_bytes == 0 && !sp.paused
+        assert relay_splice_push(mut sp, true, 0, 128) == .ForwardNow
+
+        // 3. Fallback splice attribution tags unique untracked splice & blocks cross-host connId tagging.
+        let smap: Map<str, RelaySrvSplice> = Map.new()
+        smap.insert("hostA.c1", RelaySrvSplice {
+            conn_id: "hostA.c1",
+            relay_host_id: "hostA",
+            client_fd: 10,
+            host_fd: 11,
+            device_id: .None,
+            c2h_state: relay_splice_state_new(64, 128, 256, 4, 1024),
+            h2c_state: relay_splice_state_new(64, 128, 256, 4, 1024),
+        })
+        smap.insert("hostB.c2", RelaySrvSplice {
+            conn_id: "hostB.c2",
+            relay_host_id: "hostB",
+            client_fd: 12,
+            host_fd: 13,
+            device_id: .None,
+            c2h_state: relay_splice_state_new(64, 128, 256, 4, 1024),
+            h2c_state: relay_splice_state_new(64, 128, 256, 4, 1024),
+        })
+        // Cross-host explicit connId MUST NOT tag hostB's splice!
+        relay_srv_tag_splice_device(mut smap, "hostA", .Some("hostB.c2"), "evil-dev")
+        assert smap.get_view("hostB.c2").get()?.device_id.is_none()
+        // Omitted connId tags hostA's unique untracked splice (hostB untouched).
+        relay_srv_tag_splice_device(mut smap, "hostA", .None, "dev-a")
+        assert smap.get_view("hostA.c1").get()?.device_id == .Some("dev-a")
+        assert smap.get_view("hostB.c2").get()?.device_id.is_none()
+
+        // 4. Loopback server: /stats returns 200 JSON, /v1/connect/<missing> fast-fails 4404 without waiting!
+        let lo_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move lo_stop)
+        let lo_port = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move lo_port)
+        let lan_stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move lan_stop)
+        let lan_port = std.sync.Shared.new_atomic<u16>(0u16)
+        defer std.sync.Shared.release_atomic(move lan_port)
+        scope {
+            let t_lo = fork {
+                let cfg = HostRelayServerConfig {
+                    hostname: "127.0.0.1",
+                    port: 0u16,
+                    db_path: ":memory:",
+                }
+                let _ = try host_relay_server_run(cfg, move .Some(lo_stop.share()), .None, move .Some(lo_port.share()))
+                0u8
+            }
+            defer {
+                lo_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move t_lo)
+            }
+            let t_lan = fork {
+                let cfg = HostRelayServerConfig {
+                    hostname: "0.0.0.0",
+                    port: 0u16,
+                    db_path: ":memory:",
+                }
+                let _ = try host_relay_server_run(cfg, move .Some(lan_stop.share()), .None, move .Some(lan_port.share()))
+                0u8
+            }
+            defer {
+                lan_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+                let _ = std.tasks.Task.join_ok(move t_lan)
+            }
+            let p_lo = w3a7_wait_port(lo_port, 4_000u64)
+            let p_lan = w3a7_wait_port(lan_port, 4_000u64)
+
+            let stats_ok = w3a7_http_get_tcp(p_lo, "/stats")?
+            assert stats_ok.contains("200 OK") && stats_ok.contains("\"hosts\":0") && stats_ok.contains("\"activeSplices\":0")
+            let stats_denied = w3a7_http_get_tcp(p_lan, "/stats")?
+            assert stats_denied.contains("404 Not Found")
+
+            // Immediate 4404 host_offline without sending relay-auth!
+            let ws = w3a7_ws_connect_tcp(p_lo, "/v1/connect/missinghost1234")?
+            defer host_fd_close(ws.fd)
+            match w3a7_ws_recv(mut ws, 1_000u64) {
+                .Close { code, reason } => {
+                    assert code == RELAY_CLOSE_HOST_OFFLINE.to_u16()
+                    assert reason == "host_offline"
+                },
+                _ => assert false,
+            }
+        }
+    }
+}

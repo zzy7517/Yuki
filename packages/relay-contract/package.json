@@ -6,12 +6,13 @@
   "description": "Shared wire contract, pairing offers, E2EE v1 framing, and crash-safe credential state machine for Yuki Relay.",
   "license": "Apache-2.0",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./blood-server": "./src/blood-relay-server.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "scripts": {
-    "test": "vitest --run --passWithNoTests",
+    "test": "vitest run --root ../.. packages/relay-contract/test",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {
