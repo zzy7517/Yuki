@@ -1719,18 +1719,6 @@ priv fn domain_conv_handle_send(
             if (try conv_titles_after_user_message(db, cid, user_row.id, now_ms)) is .Err(_) {
                 ()
             }
-            // M-063: Sweep any completed agent reply carrying pending `@Name` mentions in multi-agent chats.
-            if conv.direct_agent_id.is_none() && conv.swarm_id.is_none() {
-                if (try host_sql_query_opt_text_1(
-                    db,
-                    "SELECT id FROM message WHERE conversation_id = ?1 AND author = 'agent' AND status = 'done' AND mentions = '[]' AND text LIKE '%@%' ORDER BY seq DESC LIMIT 1;",
-                    cid,
-                )) is .Ok(.Some(prev_rid)) {
-                    if (try domain_conv_mentions_wake(db, mut rt, prev_rid, now_ms)) is .Err(_) {
-                        ()
-                    }
-                }
-            }
         }
         let evs: Vec<HostWireOutboundEvent> = [
             HostWireOutboundEvent { target: "conversations.$cid", name: "message:created", data_json: result_json.clone(), at_ms: now_ms },

@@ -908,12 +908,12 @@ test "W3B-5 M-060/M-062/M-063/M-064/M-084 dictation, naming, commands, asks, men
                       ('mr-6', 'c-grp', 8, 'message', 'agent', 'a2', '@Alice sixth capped', 'done', 'mr-0', 236, 236);
              UPDATE conversation SET last_seq = 8 WHERE id = 'c-grp';",
         )?
-        let w1 = domain_conv_mentions_wake(db, mut rt, "mr-1", 241i64)?
-        let w2 = domain_conv_mentions_wake(db, mut rt, "mr-2", 242i64)?
-        let w3 = domain_conv_mentions_wake(db, mut rt, "mr-3", 243i64)?
-        let w4 = domain_conv_mentions_wake(db, mut rt, "mr-4", 244i64)?
-        let w5 = domain_conv_mentions_wake(db, mut rt, "mr-5", 245i64)?
-        let w6 = domain_conv_mentions_wake(db, mut rt, "mr-6", 246i64)?
+        let w1 = domain_conv_mentions_wake(db, "mr-1", 241i64)?
+        let w2 = domain_conv_mentions_wake(db, "mr-2", 242i64)?
+        let w3 = domain_conv_mentions_wake(db, "mr-3", 243i64)?
+        let w4 = domain_conv_mentions_wake(db, "mr-4", 244i64)?
+        let w5 = domain_conv_mentions_wake(db, "mr-5", 245i64)?
+        let w6 = domain_conv_mentions_wake(db, "mr-6", 246i64)?
         assert w1.len() == 1u64
         assert w2.len() == 1u64
         assert w3.len() == 1u64
@@ -1008,5 +1008,202 @@ test "W3B-5 M-060/M-062/M-063/M-064/M-084 dictation, naming, commands, asks, men
         assert r_rc is .Some(.Ok { .. })
         let rc_seq = db.query_i64("SELECT seq FROM message WHERE conversation_id = 'c-grp' AND text = 'Context cleared. New session.' LIMIT 1;")?
         assert db.query_i64("SELECT last_seq FROM participant WHERE conversation_id = 'c-grp' AND agent_id = 'a1';")? >= rc_seq
+    }
+}
+
+// ============================================================================
+// 7. #1058 Regressions: Live Local Graceful Cancel & withdraw_hold, No
+//    Retroactive Mention Wake, Real Oneshot tryTitle/suggestReply + Dedup,
+//    and scope.ts:251 isSoloChat Parity
+// ============================================================================
+
+test "W3B-5 #1058 regressions live graceful cancel, no retroactive wake, real oneshot tryTitle/suggestReply, isSoloChat" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b5-1058")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        let cancel_log = std.path.join(tmp.path(), "cancel.log")
+        let oneshot_count = std.path.join(tmp.path(), "oneshot.count")
+        let mock_acp_body = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nat-live-1"}}\n'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '%s\n' "$line" >> "$CANCEL_LOG"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nat-live-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CANCEL_ACK"}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '1\n' >> "$COUNT_FILE"
+      case "$line" in
+        *'Predict the next message'*)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nat-live-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Run the integration suite"}}}}\n'
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nat-live-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Auth Sidebar Fix"}}}}\n'
+          ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#
+        let mock_acp = "CANCEL_LOG='${cancel_log}'\nCOUNT_FILE='${oneshot_count}'\n${mock_acp_body}"
+        let rt = HostRuntimeState.new(false, .Some("/bin/sh"), ["-c", mock_acp], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alice', 'claude', 'm1', 100, 100),
+                      ('a2', 'Bob', 'codex', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'RegProj', 'project', 100, 100);
+             INSERT INTO task (id, project_id, title, description, status, assignee_agent, created_at, updated_at)
+               VALUES ('t1', 'p1', 'Task1', '', 'in_progress', 'a1', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, task_id, steward_id, last_seq, created_at, updated_at)
+               VALUES ('c-live', 'p1', 'group', 'LiveChat', 'free', NULL, 'a1', 2, 100, 100),
+                      ('c-multi', 'p1', 'group', 'MultiChat', 'free', NULL, 'a1', 2, 100, 100),
+                      ('c-sug', 'p1', 'group', 'SugChat', 'free', NULL, 'a1', 2, 100, 100),
+                      ('c-task', 'p1', 'group', 'TaskChat', 'task', 't1', 'a1', 0, 100, 100),
+                      ('c-proj', 'p1', 'group', 'ProjChat', 'project', NULL, 'a1', 0, 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at)
+               VALUES ('c-live', 'a1', 0, 100),
+                      ('c-multi', 'a1', 0, 100), ('c-multi', 'a2', 0, 100),
+                      ('c-sug', 'a1', 0, 100),
+                      ('c-task', 'a1', 0, 100), ('c-task', 'a2', 0, 100),
+                      ('c-proj', 'a1', 0, 100), ('c-proj', 'a2', 0, 100);
+             INSERT INTO session (id, conversation_id, agent_id, runtime, cwd, purpose, retired, created_at, updated_at)
+               VALUES ('s-sug', 'c-sug', 'a1', 'claude', '${tmp.path()}', 'chat', 0, 100, 100);
+             UPDATE participant SET session_id = 's-sug' WHERE conversation_id = 'c-sug' AND agent_id = 'a1';
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, status, revision, root_message_id, reply_to_id, created_at, updated_at)
+               VALUES ('live-u1', 'c-live', 1, 'message', 'user', NULL, 'Start work', 'done', 1, NULL, NULL, 100, 100),
+                      ('live-r1', 'c-live', 2, 'message', 'agent', 'a1', '', 'working', 1, 'live-u1', 'live-u1', 101, 101),
+                      ('multi-u1', 'c-multi', 1, 'message', 'user', NULL, 'Old turn', 'done', 1, NULL, NULL, 100, 100),
+                      ('multi-r1', 'c-multi', 2, 'message', 'agent', 'a1', '@Bob historical mention', 'done', 1, 'multi-u1', 'multi-u1', 101, 101),
+                      ('sug-u1', 'c-sug', 1, 'message', 'user', NULL, 'Fixed the parser bug', 'done', 1, NULL, NULL, 100, 100),
+                      ('sug-r1', 'c-sug', 2, 'message', 'agent', 'a1', 'Great, all unit tests pass now.', 'done', 1, 'sug-u1', 'sug-u1', 101, 101);",
+        )?
+
+        // 1. Live local AcpClient graceful cancel sends `session/cancel` without killing child & queued withdraw calls `engine.withdraw_hold`!
+        let live_row = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "s-live", agent_id: .Some("a1"), conversation_id: .Some("c-live"),
+            project_id: .Some("p1"), task_id: .None, runtime: "claude", cwd: tmp.path(),
+            model: "", purpose: "chat", at: 150i64,
+        })?
+        let live_sess = api_open_live_session(db, mut rt, live_row, .Chat, .None, .None, .None, 150i64)?
+        live_sess.active_turn_id = .Some("live-r1")
+        live_sess.engine.capabilities.withdraw = true
+        assert live_sess.engine.enqueue_hold("hold-r2", "queued prompt", 155i64)
+        rt.sessions.push(move live_sess)
+
+        // Queued withdraw calls engine.withdraw_hold (NOT client.control)!
+        assert conv_graceful_cancel_live_turn(mut rt, "c-live", "hold-r2", true)
+        assert rt.sessions[0].engine.holds.is_empty()
+
+        // Active turn stop sends real JSON-RPC `session/cancel` and keeps child alive, marking row `'stopping'`!
+        let r_stop = domain_conversations_dispatch(
+            db, mut rt, "conversations", "stop",
+            "{\"conversationId\":\"c-live\"}",
+            caller, 160i64,
+        )
+        let .Some(.Ok { result_json: stop_j, .. }) = r_stop else { assert false; return }
+        assert stop_j.contains("\"status\":\"stopping\"")
+        assert host_api_session_is_live(rt.sessions[0])
+        // Wait event-driven via AcpClient.poll_events for the mock ACP's CANCEL_ACK after `session/cancel`!
+        let saw_cancel_ack = false
+        for _attempt in 0u64..40u64 {
+            let b = std.mem.replace(mut rt.sessions[0].backend, .Closed)
+            let got: Vec<DriverEvent> = match move b {
+                .Local { client } => {
+                    let evs = client.poll_events(50u64)
+                    api_restore_backend(mut rt.sessions[0], .Local { client: move client })
+                    move evs
+                },
+                other => { api_restore_backend(mut rt.sessions[0], move other); [] },
+            }
+            for ev in move got {
+                if ev.payload is .TextDelta { text } && text.contains("CANCEL_ACK") {
+                    saw_cancel_ack = true
+                }
+            }
+            if saw_cancel_ack { break }
+        }
+        assert saw_cancel_ack
+        let log_buf = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(cancel_log, mut log_buf)?
+        assert log_buf.into_str_lossy().contains("\"method\":\"session/cancel\"")
+
+        // 2. User `conversations.send` in a multi-agent chat MUST NOT retroactively wake older agent reply `@Bob`!
+        let r_send = domain_conversations_dispatch(
+            db, mut rt, "conversations", "send",
+            "{\"conversationId\":\"c-multi\",\"text\":\"Fresh unrelated user message\"}",
+            caller, 200i64,
+        )
+        assert r_send is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM message WHERE conversation_id = 'c-multi' AND json_extract(data, '$.wokeBy') = 'mention';")? == 0i64
+        assert db.query_text("SELECT mentions FROM message WHERE id = 'multi-r1';")? == "[]"
+        // Direct call on the now-superseded historical reply must also refuse to wake!
+        assert domain_conv_mentions_wake(db, "multi-r1", 205i64)?.is_empty()
+
+        // 3. Real oneshot `tryTitle` + `suggestReply` + `(cid, last_seq)` cache dedup!
+        let r_try = domain_conversations_dispatch(
+            db, mut rt, "conversations", "tryTitle",
+            "{\"agentId\":\"a1\",\"text\":\"Completely different raw input text\"}",
+            caller, 250i64,
+        )
+        let .Some(.Ok { result_json: try_j, .. }) = r_try else { assert false; return }
+        assert try_j.contains("\"title\":\"Auth Sidebar Fix\"")
+        assert !try_j.contains("Completely different raw input text")
+
+        let r_en = domain_conversations_dispatch(
+            db, mut rt, "conversations", "setReplySuggestions",
+            "{\"enabled\":true}",
+            caller, 260i64,
+        )
+        assert r_en is .Some(.Ok { .. })
+
+        let r_sug1 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "suggestReply",
+            "{\"conversationId\":\"c-sug\",\"messageId\":\"sug-r1\",\"revision\":1}",
+            caller, 270i64,
+        )
+        let .Some(.Ok { result_json: sug1_j, .. }) = r_sug1 else { assert false; return }
+        assert sug1_j == "{\"text\":\"Run the integration suite\"}"
+
+        // Second identical suggestReply MUST serve from `(cid, last_seq)` cache without invoking oneshot again!
+        let r_sug2 = domain_conversations_dispatch(
+            db, mut rt, "conversations", "suggestReply",
+            "{\"conversationId\":\"c-sug\",\"messageId\":\"sug-r1\",\"revision\":1}",
+            caller, 280i64,
+        )
+        let .Some(.Ok { result_json: sug2_j, .. }) = r_sug2 else { assert false; return }
+        assert sug2_j == "{\"text\":\"Run the integration suite\"}"
+        let cnt_buf = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(oneshot_count, mut cnt_buf)?
+        let cnt_text = cnt_buf.into_str_lossy()
+        // Exactly 2 oneshot turns total: 1 for tryTitle + 1 for suggestReply (2nd suggestReply hit cache)!
+        let oneshot_lines: u64 = 0
+        for ci in 0..cnt_text.len() {
+            if cnt_text.byte(ci) == '\n' { oneshot_lines += 1u64 }
+        }
+        assert oneshot_lines == 2u64
+
+        // 4. `conv_is_solo_chat` parity with `scope.ts:251`!
+        let .Some(c_free2) = domain_conv_load_persisted(db, "c-multi")? else { assert false; return }
+        let .Some(c_proj2) = domain_conv_load_persisted(db, "c-proj")? else { assert false; return }
+        let .Some(c_task2) = domain_conv_load_persisted(db, "c-task")? else { assert false; return }
+        assert conv_is_solo_chat(c_free2, 2u64)
+        assert conv_is_solo_chat(c_proj2, 2u64)
+        assert conv_is_solo_chat(c_task2, 1u64)
+        assert !conv_is_solo_chat(c_task2, 2u64)
     }
 }

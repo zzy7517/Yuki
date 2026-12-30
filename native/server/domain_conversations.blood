@@ -107,7 +107,7 @@ pub fn domain_conversations_dispatch(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if target != "conversations" {
         return .None
     }
@@ -220,9 +220,9 @@ pub fn domain_conversations_dispatch(
     if action == "setSettings" { return .Some(domain_conv_handle_set_settings(db, doc, now_ms)) }
     if action == "setArchiveSettings" { return .Some(domain_conv_handle_set_archive_settings(db, doc, now_ms)) }
     if action == "regenerateName" { return .Some(domain_conv_handle_regenerate_name(db, rt, doc, now_ms)) }
-    if action == "tryTitle" { return .Some(domain_conv_handle_try_title(db, doc)) }
+    if action == "tryTitle" { return .Some(domain_conv_handle_try_title(db, mut rt, doc, now_ms)) }
     if action == "setReplySuggestions" { return .Some(domain_conv_handle_set_reply_suggestions(db, doc, now_ms)) }
-    if action == "suggestReply" { return .Some(domain_conv_handle_suggest_reply(db, doc, now_ms)) }
+    if action == "suggestReply" { return .Some(domain_conv_handle_suggest_reply(db, mut rt, doc, now_ms)) }
     if action == "dictation" { return .Some(domain_conv_handle_dictation(db, rt, doc)) }
     if action == "inventory" { return .Some(domain_conv_handle_inventory(db, rt, doc, now_ms)) }
     if action == "setMemory" { return .Some(domain_conv_handle_set_memory(db, doc, now_ms)) }

@@ -1052,7 +1052,7 @@ pub fn conv_graceful_cancel_live_turn(
     reply_id: str,
     is_queued: bool,
 ) -> bool needs { std.sys.Process, std.sys.Clock } {
-    let op = if is_queued { "withdrawHold" } else { "abort" }
+    let op = if is_queued { "withdraw" } else { "abort" }
     for i in 0..rt.sessions.len() {
         let s = rt.sessions[i]
         let cid_match = s.conversation_id == .Some(cid.clone())
@@ -1062,16 +1062,23 @@ pub fn conv_graceful_cancel_live_turn(
         }
         let b = std.mem.replace(mut rt.sessions[i].backend, .Closed)
         let args = if is_queued {
-            "{\"id\":${std.json.encode<str>(reply_id)}}"
+            "{\"value\":${std.json.encode<str>(reply_id)}}"
         } else {
             "{\"turnId\":${std.json.encode<str>(reply_id)}}"
         }
         let sent = match move b {
             .Closed => false,
             .Local { client } => {
-                let ok = (try client.control(op, std.json.Cursor.new(args))) is .Ok(_)
-                api_restore_backend(mut rt.sessions[i], .Local { client: move client })
-                ok
+                if is_queued {
+                    let ok = rt.sessions[i].engine.withdraw_hold(reply_id)
+                    api_restore_backend(mut rt.sessions[i], .Local { client: move client })
+                    ok
+                } else {
+                    let (_cleared, _cancel_evs) = client.send_graceful_cancel()
+                    let ok = !client.exited
+                    api_restore_backend(mut rt.sessions[i], .Local { client: move client })
+                    ok
+                }
             },
             .Broker { conn, gen_fp, native_id, capabilities } => {
                 let side: Vec<DriverEvent> = []
@@ -1079,14 +1086,22 @@ pub fn conv_graceful_cancel_live_turn(
                     native_id: native_id.clone(), host_id: rt.sessions[i].session_id.clone(), op: op.clone(), args_json: args.clone(),
                 }, 3_000u64, mut side) is .Ok(_)
                 for ev in move side { conn.pending_events.push(move ev) }
+                if ok && is_queued {
+                    let _ = rt.sessions[i].engine.withdraw_hold(reply_id)
+                }
                 api_restore_backend(mut rt.sessions[i], .Broker { conn: move conn, gen_fp, native_id, capabilities })
                 ok
             },
             .Remote { bridge } => {
                 let side_evs: Vec<DriverEvent> = []
+                let rem_sid = if !bridge.remote_native_id.is_empty() {
+                    bridge.remote_native_id.clone()
+                } else {
+                    rt.sessions[i].session_id.clone()
+                }
                 let pw = std.json.Writer.with_capacity(128)
                 pw.begin_object()
-                pw.field_str("sessionId", rt.sessions[i].session_id)
+                pw.field_str("sessionId", rem_sid)
                 pw.field_str("op", op)
                 pw.field_raw("args", args) ?? ()
                 pw.end_object()
@@ -1094,6 +1109,9 @@ pub fn conv_graceful_cancel_live_turn(
                     mut bridge, "session.control", pw.finish(), rt.sessions[i].session_id, 3_000u64, mut side_evs,
                 ) is .Ok(_)
                 api_remote_stash_events(mut bridge, move side_evs)
+                if ok && is_queued {
+                    let _ = rt.sessions[i].engine.withdraw_hold(reply_id)
+                }
                 api_restore_backend(mut rt.sessions[i], .Remote { bridge: move bridge })
                 ok
             },

@@ -824,9 +824,11 @@ priv fn domain_conv_handle_regenerate_name(
 
 priv fn domain_conv_handle_try_title(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Clock } {
-    conv_handle_try_title(db, doc)
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    conv_handle_try_title(db, mut rt, doc, now_ms)
 }
 
 priv fn domain_conv_handle_set_reply_suggestions(
@@ -859,10 +861,11 @@ priv fn domain_conv_handle_set_reply_suggestions(
 
 priv fn domain_conv_handle_suggest_reply(
     db: SqliteDb,
+    mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
-    conv_handle_suggest_reply(db, doc, now_ms)
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    conv_handle_suggest_reply(db, mut rt, doc, now_ms)
 }
 
 priv fn domain_conv_handle_dictation(

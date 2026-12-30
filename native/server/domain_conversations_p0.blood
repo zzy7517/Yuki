@@ -23,6 +23,8 @@ priv fn domain_conv_restore_queue(db: SqliteDb) -> Vec<str> needs { SqliteFfi } 
     let _ = domain_conv_steers_recover(db, 0i64)?
     // M-063: Mirror any waiting native asks into `inbox_item` (`ask:<msg>:<req>`).
     conv_sync_pending_native_asks(db, 0i64)?
+    // M-063: Wake `@Name` mentions ONLY on latest completed agent replies (`seq == conv.last_seq`).
+    conv_sweep_latest_mention_wakes(db, 0i64)?
     let primary_mid = host_sql_primary_machine_id(db)?
     let q = db.prepare(
         "SELECT m.id, COALESCE(a.machine_id,'primary'), COALESCE(p.machine_id,'primary'), COALESCE(p.project_mode,'local')
