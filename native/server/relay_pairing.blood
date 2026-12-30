@@ -237,6 +237,69 @@ priv fn relay_host_exists(db: SqliteDb, relay_host_id: str) -> bool needs { Sqli
     stmt.step()? is .Row
 }
 
+/// Constant-time string comparison (avoids timing side channels on secrets/hashes).
+pub fn relay_safe_equal(a: str, b: str) -> bool {
+    let alen = a.len()
+    let blen = b.len()
+    let max_len = if alen > blen { alen } else { blen }
+    let diff: u8 = if alen == blen { 0u8 } else { 1u8 }
+    for i in 0..max_len {
+        let ba = if i < alen { a.byte(i) } else { 0u8 }
+        let bb = if i < blen { b.byte(i) } else { 0u8 }
+        diff = diff | (ba ^ bb)
+    }
+    diff == 0u8
+}
+
+/// Returns the stored `relay_epoch` for `relay_host_id`, or `.None` if unregistered.
+pub fn relay_get_host_epoch(
+    db: SqliteDb,
+    relay_host_id: str,
+) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT relay_epoch FROM relay_hosts WHERE relay_host_id = ?1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, relay_host_id)?
+    match stmt.step()? {
+        .Row => .Some(stmt.column_i64(0)),
+        .Done => .None,
+    }
+}
+
+/// Returns the current resume expiry (`current_expires_at`) for a device on `relay_host_id`.
+pub fn relay_get_device_expiry(
+    db: SqliteDb,
+    relay_host_id: str,
+    device_id: str,
+) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT current_expires_at FROM relay_device_credentials WHERE relay_host_id = ?1 AND device_id = ?2 AND revoked_at IS NULL;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, relay_host_id)?
+    stmt.bind_text(2, device_id)?
+    match stmt.step()? {
+        .Row => .Some(stmt.column_i64(0)),
+        .Done => .None,
+    }
+}
+
+/// Sweeps expired pairing invites and expired grace credentials in the Relay ledger.
+pub fn relay_sweep_expired(db: SqliteDb, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    db.with_transaction({ =>
+        let del = db.prepare("DELETE FROM relay_invites WHERE expires_at <= ?1;")?
+        defer del.finalize_quiet()
+        del.bind_i64(1, now_ms)?
+        let _ = del.step()?
+
+        let upd = db.prepare(
+            "UPDATE relay_device_credentials SET grace_hash = NULL, grace_expires_at = NULL WHERE grace_expires_at IS NOT NULL AND grace_expires_at <= ?1;",
+        )?
+        defer upd.finalize_quiet()
+        upd.bind_i64(1, now_ms)?
+        let _ = upd.step()?
+    })?
+}
+
 /// Issues a pairing invite for `relay_host_id` (single-use when `max_uses == 1`, capped at `RELAY_INVITE_MAX_USES`).
 pub fn relay_issue_invite(
     db: SqliteDb,
@@ -1049,4 +1112,495 @@ pub fn relay_run_probe(work_dir: str) -> (bool, bool, bool) needs { SqliteFfi } 
     db2.close()?
     let _ = reopen_check?
     result
+}
+
+// ============================================================================
+// Relay Server Bind, HTTP Parsing, & Standalone CLI (`yuki-server relay`)
+// ============================================================================
+
+priv fn relay_srv_is_addr_in_use(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == std.os.EADDRINUSE,
+        _ => false,
+    }
+}
+
+priv fn relay_srv_parse_bind_addr(hostname: str, port: u16) -> std.sys.SocketAddr fails { ServerError } {
+    let trimmed = hostname.trim()
+    if trimmed.is_empty() || trimmed == "0.0.0.0" {
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port)
+    }
+    if trimmed == "::" {
+        return std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, port)
+    }
+    if trimmed == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    match try std.sys.SocketAddr.parse_ip(trimmed, port) {
+        .Ok(addr) => addr,
+        .Err(_) => fail ServerError.InvalidArg { detail: "invalid relay bind host '$hostname'" },
+    }
+}
+
+priv fn relay_srv_bind_tcp(
+    hostname: str,
+    port: u16,
+    fallback_ephemeral: bool,
+) -> (i32, u16) needs { std.sys.Net } fails { ServerError } {
+    let addr = relay_srv_parse_bind_addr(hostname, port)?
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 128 }
+    let listener = match try std.sys.Net.listen(addr, opts) {
+        .Ok(fd) => move fd,
+        .Err(err) => {
+            if fallback_ephemeral && port != 0u16 && relay_srv_is_addr_in_use(err) {
+                let addr0 = relay_srv_parse_bind_addr(hostname, 0u16)?
+                match try std.sys.Net.listen(addr0, opts) {
+                    .Ok(fd0) => move fd0,
+                    .Err(err0) => fail io_err("relay_server.listen_fallback", err0),
+                }
+            } else {
+                fail io_err("relay_server.listen", err)
+            }
+        },
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail io_err("relay_server.local_port", err)
+        },
+    }
+    let nb_err: Option<ServerError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(io_err("relay_server.set_nonblocking", err)),
+    }
+    let raw = std.os.into_raw(move listener)
+    if nb_err is .Some(err) {
+        host_fd_close(raw)
+        fail err
+    }
+    (raw, actual_port)
+}
+
+/// Probes binding `0.0.0.0:preferred_port` (falling back to port `0` on `EADDRINUSE`) and returns
+/// the bound port, immediately closing the probe socket. Used as offline fallback when no live bridge exists.
+pub fn host_relay_server_probe_local_port(
+    preferred_port: u16,
+) -> u16 needs { std.sys.Net } fails { ServerError } {
+    let (fd, actual) = relay_srv_bind_tcp("0.0.0.0", preferred_port, true)?
+    host_fd_close(fd)
+    actual
+}
+
+priv fn relay_srv_valid_host_id_seg(s: str) -> bool {
+    host_relay_valid_device_id(s)
+}
+
+priv fn relay_srv_valid_conn_id_seg(s: str) -> bool {
+    if s.len() < 8u64 || s.len() > 128u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn relay_srv_parse_request_line(headers_text: str) -> Option<(str, str, str)> {
+    let line_end: u64 = 0u64
+    while line_end < headers_text.len()
+        && headers_text.byte(line_end) != '\r'
+        && headers_text.byte(line_end) != '\n'
+    {
+        line_end += 1u64
+    }
+    let line = host_str_slice(headers_text, 0u64, line_end)
+    let sp1 = host_str_find_byte(line, ' ', 0u64) ?? line.len()
+    if sp1 == 0u64 || sp1 >= line.len() {
+        return .None
+    }
+    let method = host_str_slice(line, 0u64, sp1)
+    let sp2 = host_str_find_byte(line, ' ', sp1 + 1u64) ?? line.len()
+    if sp2 <= sp1 + 1u64 || sp2 >= line.len() {
+        return .None
+    }
+    let raw_target = host_str_slice(line, sp1 + 1u64, sp2)
+    if raw_target.is_empty() || raw_target.byte(0) != '/' {
+        return .None
+    }
+    let qpos = host_str_find_byte(raw_target, '?', 0u64) ?? raw_target.len()
+    let path = host_str_slice(raw_target, 0u64, qpos)
+    let query = if qpos + 1u64 < raw_target.len() {
+        host_str_slice(raw_target, qpos + 1u64, raw_target.len())
+    } else {
+        ""
+    }
+    .Some((method, path, query))
+}
+
+priv fn relay_srv_query_param(query: str, name: str) -> Option<str> {
+    let n = query.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = host_str_find_byte(query, '&', pos) ?? n
+        let pair = host_str_slice(query, pos, end)
+        pos = end + 1u64
+        if host_str_find_byte(pair, '=', 0u64) is .Some(eq) {
+            let k = host_str_slice(pair, 0u64, eq)
+            if k == name {
+                let v = host_str_slice(pair, eq + 1u64, pair.len())
+                return if v.is_empty() { .None } else { .Some(v) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn relay_srv_write_http(
+    mut out: std.bytes.Bytes,
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: str,
+) {
+    out.push_str("HTTP/1.1 $status $reason\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    if !content_type.is_empty() {
+        out.push_str("Content-Type: $content_type\r\n")
+    }
+    out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(body)
+}
+
+priv fn relay_srv_parse_e2ee_ready_cursor(c: std.json.Cursor) -> Option<HostRelayE2eeReady> {
+    if (acp_json_opt_i64(c, "v") ?? 0i64) != HOST_RELAY_E2EE_VERSION {
+        return .None
+    }
+    let sid = match acp_json_opt_str(c, "sessionIdB64") {
+        .Some(s) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    let eph = match acp_json_opt_str(c, "hostEphemeralPubB64") {
+        .Some(s) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    let nonce = match acp_json_opt_str(c, "hostNonceB64") {
+        .Some(s) if !s.is_empty() => s,
+        _ => return .None,
+    }
+    .Some(HostRelayE2eeReady {
+        session_id_b64: sid,
+        host_ephemeral_pub_b64: eph,
+        host_nonce_b64: nonce,
+    })
+}
+
+priv fn relay_srv_write_ready_file(
+    path: str,
+    hostname: str,
+    port: u16,
+    http_url: str,
+    ws_url: str,
+) needs { std.sys.Fs } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("ready", true)
+    w.field_str("name", "yuki-relay")
+    w.field_str("version", HOST_RELAY_SERVER_VERSION)
+    w.field_i64("protocol", HOST_RELAY_PROTOCOL_VERSION)
+    w.field_u64("pid", std.os.current_pid().to_u64())
+    w.field_str("hostname", hostname)
+    w.field_u64("port", port.to_u64())
+    w.field_str("url", http_url)
+    w.field_str("wsUrl", ws_url)
+    w.end_object()
+    let bytes = w.finish_bytes()
+    bytes.push_byte('\n')
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        err => fail io_err("relay_server.write_ready", err),
+    }
+}
+
+/// Runs a standalone `HostRelayServer` loop until `SIGTERM`/`SIGINT` or `stop_flag`.
+/// Publishes `bound_port` into `port_slot` (when provided) immediately after bind.
+pub fn host_relay_server_run(
+    config: HostRelayServerConfig,
+    move stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    wake_fd: Option<i32> = .None,
+    move port_slot: Option<std.sync.Shared<std.sync.Atomic<u16>>> = .None,
+) -> u8 needs {
+    SqliteFfi,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Random,
+} fails { ServerError } {
+    defer {
+        match move stop_flag {
+            .Some(sf) => std.sync.Shared.release_atomic(move sf),
+            .None => (),
+        }
+        match move port_slot {
+            .Some(ps) => std.sync.Shared.release_atomic(move ps),
+            .None => (),
+        }
+    }
+    let srv = HostRelayServer.start(config)?
+    if port_slot is .Some(ps) {
+        ps.with({ a => a.store(srv.bound_port, std.sync.Ordering.SeqCst) })
+    }
+    let poll = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(err) => {
+            host_fd_close(srv.listener_fd)
+            srv.db.close_quiet()
+            fail io_err("relay_server.poll_open", err)
+        },
+    }
+    if !srv.register_in_poller(mut poll) {
+        srv.stop(mut poll)
+        std.sys.Poll.close(mut poll) ?? ()
+        fail ServerError.Io { context: "relay_server.poll_register", detail: "failed to watch listener" }
+    }
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = if stop_flag.is_none() {
+        try {
+            let sigs: Vec<std.sys.Signal> = [.Term, .Int, .Hup]
+            let sw = std.sys.Signals.open(sigs)?
+            if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                let _ = relay_watch_token(mut poll, sfd.raw_fd(), HOST_RELAY_SRV_TOKEN_SIGNAL, std.sys.Interest.of(.Readable))
+            }
+            .Some(move sw)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    } else {
+        .None
+    }
+    if wake_fd is .Some(wfd) {
+        if wfd >= 0 {
+            let wf = std.os.from_raw(wfd)
+            std.sys.Net.set_nonblocking(wf, true) ?? ()
+            let _ = std.os.into_raw(move wf)
+            let _ = relay_watch_token(mut poll, wfd, HOST_RELAY_SRV_TOKEN_WAKE, std.sys.Interest.of(.Readable))
+        }
+    }
+
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let stopping = false
+    loop {
+        if stopping {
+            break
+        }
+        if stop_flag is .Some(sf) {
+            if sf.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+                stopping = true
+                break
+            }
+        }
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(25_000_000u64))?
+            true
+        } catch {
+            err => err.is_interrupted(),
+        }
+        if !waited {
+            break
+        }
+        let now_ms = host_now_ms()
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == HOST_RELAY_SRV_TOKEN_WAKE {
+                if wake_fd is .Some(wfd) {
+                    if wfd >= 0 {
+                        relay_drain_wake_fd(wfd)
+                    }
+                }
+                if stop_flag is .Some(sf) {
+                    if sf.with({ a => a.load(std.sync.Ordering.SeqCst) }) {
+                        stopping = true
+                        break
+                    }
+                }
+                continue
+            }
+            if ev.token.raw == HOST_RELAY_SRV_TOKEN_SIGNAL {
+                if sig_watcher_opt is .Some(sw) {
+                    loop {
+                        let got = try {
+                            std.sys.Signals.try_recv(sw)?
+                        } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        match got {
+                            .None => break,
+                            .Some(.Term) | .Some(.Int) | .Some(.Hup) => {
+                                stopping = true
+                                break
+                            },
+                            .Some(_) => continue,
+                        }
+                    }
+                }
+                continue
+            }
+            srv.handle_event(mut poll, ev, now_ms)
+        }
+        if !stopping {
+            srv.tick(mut poll, now_ms)
+        }
+    }
+
+    if wake_fd is .Some(wfd) {
+        if wfd >= 0 {
+            std.sys.Poll.deregister(mut poll, wfd) ?? ()
+        }
+    }
+    match move sig_watcher_opt {
+        .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+        .None => (),
+    }
+    srv.stop(mut poll)
+    std.sys.Poll.close(mut poll) ?? ()
+    0u8
+}
+
+/// CLI entrypoint for standalone `yuki-server relay` (`apps/relay/src/main.ts` parity).
+pub fn host_relay_server_run_cli(
+    args: Vec<str>,
+) -> u8 needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let port: u16 = HOST_RELAY_DEFAULT_PORT
+    let hostname = "0.0.0.0"
+    let home = std.sys.Env.var("HOME") ?? "."
+    let data_dir = std.path.join(home, ".yuki-relay")
+    let join_secret: Option<str> = std.sys.Env.var("YUKI_RELAY_JOIN_SECRET")
+    let ready_file: Option<str> = .None
+    let show_help = false
+    let show_version = false
+
+    let parse_err: Option<ServerError> = try {
+        let idx: u64 = 1u64
+        while idx < args.len() {
+            let arg = args[idx]
+            if arg == "--help" || arg == "-h" {
+                show_help = true
+                idx += 1u64
+                continue
+            }
+            if arg == "--version" || arg == "-v" {
+                show_version = true
+                idx += 1u64
+                continue
+            }
+            let (key, val, step) = match host_str_find_byte(arg, '=', 0u64) {
+                .Some(eq) => (host_str_slice(arg, 0u64, eq), host_str_slice(arg, eq + 1u64, arg.len()), 1u64),
+                .None => {
+                    if idx + 1u64 >= args.len() {
+                        fail ServerError.InvalidArg { detail: "$arg requires a value" }
+                    }
+                    (arg.clone(), args[idx + 1u64].clone(), 2u64)
+                },
+            }
+            if val.is_empty() {
+                fail ServerError.InvalidArg { detail: "$key requires a value" }
+            }
+            if key == "--port" {
+                let p = try {
+                    std.num.parse_u64(val)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg { detail: "invalid --port: $val" },
+                }
+                if p > 65_535u64 {
+                    fail ServerError.InvalidArg { detail: "invalid --port: $val" }
+                }
+                port = p.to_u16()
+            } else if key == "--host" {
+                hostname = val
+            } else if key == "--data-dir" {
+                data_dir = val
+            } else if key == "--join-secret" {
+                join_secret = .Some(val)
+            } else if key == "--ready-file" {
+                ready_file = .Some(val)
+            } else {
+                fail ServerError.InvalidArg { detail: "unknown flag: $key" }
+            }
+            idx += step
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+
+    if parse_err is .Some(err) {
+        std.sys.Stdio.eprintln("yuki-server relay: ${err.format()}")
+        return 2u8
+    }
+    if show_help {
+        host_stdio_write_line("Yuki Relay $HOST_RELAY_SERVER_VERSION: zero-trust WebSocket splice relay (LAN or public VPS).")
+        host_stdio_write_line("  --port <n>            port to listen on (default $HOST_RELAY_DEFAULT_PORT; 0 takes any free port)")
+        host_stdio_write_line("  --host <addr>         interface to bind (default 0.0.0.0)")
+        host_stdio_write_line("  --data-dir <dir>      where relay.sqlite is stored (default ~/.yuki-relay)")
+        host_stdio_write_line("  --join-secret <str>   optional shared secret required for hosts to register")
+        host_stdio_write_line("  --ready-file <path>   optional JSON readiness file path")
+        host_stdio_write_line("  --version / --help")
+        return 0u8
+    }
+    if show_version {
+        host_stdio_write_line(HOST_RELAY_SERVER_VERSION)
+        return 0u8
+    }
+
+    let db_path = std.path.join(data_dir, "relay.sqlite")
+    let cfg = HostRelayServerConfig {
+        hostname: hostname.clone(),
+        port,
+        fallback_ephemeral_on_in_use: false,
+        db_path: db_path.clone(),
+        join_secret,
+        ready_file,
+    }
+    let port_slot = std.sync.Shared.new_atomic<u16>(0u16)
+    defer std.sync.Shared.release_atomic(move port_slot)
+    if host_relay_pick_lan_ipv4() is .Some(lan_ip) {
+        if hostname == "0.0.0.0" || hostname == "::" {
+            host_stdio_write_line("Yuki Relay $HOST_RELAY_SERVER_VERSION starting on $hostname:$port (Wi-Fi candidate: $lan_ip, Data: $db_path)")
+        }
+    }
+    try {
+        host_relay_server_run(cfg, move .None, .None, move .Some(port_slot.share()))?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("yuki-server relay: ${err.format()}")
+            1u8
+        },
+    }
 }

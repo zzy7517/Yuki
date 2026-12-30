@@ -170,7 +170,7 @@ priv fn devbox_process_client_ws(
     host_header: str,
     config: HostDevboxConfig,
     now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     loop {
         if conn.closing {
             return true
@@ -345,6 +345,19 @@ priv fn devbox_process_client_ws(
                                     if !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, reply, config.max_outbox_bytes) {
                                         return false
                                     }
+                                    // M-029: Push `e2ee-relay-available` immediately if relay is connected.
+                                    if host_relay_read_live_state(db) is .Some(ls) {
+                                        if ls.connected && !ls.url.is_empty() {
+                                            let nw = std.json.Writer.with_capacity(128)
+                                            nw.begin_object()
+                                            nw.field_str("type", "e2ee-relay-available")
+                                            nw.field_str("url", ls.url)
+                                            nw.end_object()
+                                            if devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, nw.finish(), config.max_outbox_bytes) {
+                                                conn.last_notified_relay_url = ls.url
+                                            }
+                                        }
+                                    }
                                     if !devbox_dial_upstream(
                                         mut poll,
                                         mut conn,
@@ -422,6 +435,19 @@ priv fn devbox_process_client_ws(
                                     if !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, reply, config.max_outbox_bytes) {
                                         return false
                                     }
+                                    // M-029: Push `e2ee-relay-available` immediately if relay is connected.
+                                    if host_relay_read_live_state(db) is .Some(ls) {
+                                        if ls.connected && !ls.url.is_empty() {
+                                            let nw = std.json.Writer.with_capacity(128)
+                                            nw.begin_object()
+                                            nw.field_str("type", "e2ee-relay-available")
+                                            nw.field_str("url", ls.url)
+                                            nw.end_object()
+                                            if devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, nw.finish(), config.max_outbox_bytes) {
+                                                conn.last_notified_relay_url = ls.url
+                                            }
+                                        }
+                                    }
                                     if !devbox_dial_upstream(
                                         mut poll,
                                         mut conn,
@@ -436,13 +462,65 @@ priv fn devbox_process_client_ws(
                                         return true
                                     }
                                 },
-                                .Rotate { req_id, .. } => {
-                                    let rw = std.json.Writer.with_capacity(192)
+                                .Rotate { req_id, resume_token_hash } => {
+                                    // M-029: Forward `.Rotate` `credential-install` over live Relay bridge control plane!
+                                    if !conn.e2ee_authed {
+                                        continue
+                                    }
+                                    let .Some(dev_id) = conn.device_id else { continue }
+                                    if !device_store_is_active(db, dev_id, now_ms) {
+                                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                                        conn.closing = true
+                                        return true
+                                    }
+                                    let exp_at = now_ms + HOST_RELAY_RESUME_TTL_MS
+                                    let body_parts = std.bytes.Bytes.with_capacity(256)
+                                    body_parts.push_str("\"op\":\"credential-install\",\"reqId\":")
+                                    body_parts.push_str(std.json.encode<str>(req_id))
+                                    body_parts.push_str(",\"deviceId\":")
+                                    body_parts.push_str(std.json.encode<str>(dev_id))
+                                    body_parts.push_str(",\"connId\":")
+                                    body_parts.push_str(std.json.encode<str>(conn.conn_id))
+                                    body_parts.push_str(",\"resumeTokenHash\":")
+                                    body_parts.push_str(std.json.encode<str>(resume_token_hash))
+                                    body_parts.push_str(",\"expiresAt\":")
+                                    body_parts.push_i64(exp_at)
+                                    let rw = std.json.Writer.with_capacity(256)
                                     rw.begin_object()
                                     rw.field_str("type", "e2ee-rotate-credential-result")
                                     rw.field_str("reqId", req_id)
-                                    rw.field_bool("ok", false)
-                                    rw.field_str("error", "relay control is not connected")
+                                    match host_relay_ctl_call(config.data_dir, body_parts.into_str_lossy(), 8_000u64) {
+                                        .Some(resp_json) => {
+                                            let rb = host_str_bytes(resp_json)
+                                            let rc = std.json.Cursor.new(rb.view_of())
+                                            let rdoc_opt: Option<std.json.Cursor> = match try rc.next_doc() {
+                                                .Ok(d) => d,
+                                                .Err(_) => .None,
+                                            }
+                                            match rdoc_opt {
+                                                .Some(rdoc) => {
+                                                    let committed = acp_json_bool_or(rdoc, "committed", false)
+                                                    let res_exp = acp_json_opt_i64(rdoc, "expiresAt") ?? 0i64
+                                                    let res_err = acp_json_opt_str(rdoc, "error") ?? "relay did not commit rotation"
+                                                    rw.field_bool("ok", committed)
+                                                    rw.field_bool("committed", committed)
+                                                    if committed {
+                                                        rw.field_i64("expiresAt", res_exp)
+                                                    } else {
+                                                        rw.field_str("error", res_err)
+                                                    }
+                                                },
+                                                .None => {
+                                                    rw.field_bool("ok", false)
+                                                    rw.field_str("error", "malformed relay control response")
+                                                },
+                                            }
+                                        },
+                                        .None => {
+                                            rw.field_bool("ok", false)
+                                            rw.field_str("error", "relay control is not connected")
+                                        },
+                                    }
                                     rw.end_object()
                                     let _ = devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, rw.finish(), config.max_outbox_bytes)
                                 },
@@ -493,7 +571,7 @@ priv fn devbox_try_handle_http(
     host_header: str,
     config: HostDevboxConfig,
     now_ms: i64,
-) -> bool needs { SqliteFfi, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if conn.mode != .Http {
         return devbox_process_client_ws(
             db,
@@ -563,15 +641,21 @@ priv fn devbox_try_handle_http(
             .Ok(t) => t,
             .Err(_) => "direct-conn",
         }
+        conn.conn_id = conn_id.clone()
         conn.e2ee.push(move e2ee_sess)
 
+        // M-029: Read live `relay_epoch` from `relay_live_state` instead of hardcoded `1`.
+        let live_epoch = match host_relay_read_live_state(db) {
+            .Some(ls) if ls.relay_epoch > 0i64 => ls.relay_epoch,
+            _ => 1i64,
+        }
         let rw = std.json.Writer.with_capacity(384)
         rw.begin_object()
         rw.field_str("type", "relay-hello")
         rw.field_bool("ok", true)
         rw.field_str("connId", conn_id)
         rw.field_str("credentialKind", "resume")
-        rw.field_i64("relayEpoch", 1)
+        rw.field_i64("relayEpoch", live_epoch)
         rw.key("e2eeReady")
         rw.begin_object()
         rw.field_i64("v", HOST_RELAY_E2EE_VERSION)
@@ -879,8 +963,8 @@ priv fn devbox_try_handle_http(
             return true
         }
         let (live_epoch, live_url) = match host_relay_read_live_state(db) {
-            .Some(ls) if ls.connected && !ls.url.is_empty() => (ls.relay_epoch, ls.url),
-            _ => (1i64, ""),
+            .Some(ls) => (if ls.relay_epoch > 0i64 { ls.relay_epoch } else { 1i64 }, if ls.connected { ls.url } else { "" }),
+            .None => (1i64, ""),
         }
         let offer_json = host_devbox_encode_offer_json(
             identity,
@@ -974,24 +1058,67 @@ priv fn devbox_try_handle_http(
             .Some(sc) if sc == "read" || sc == "client" || sc == "*" => [sc],
             _ => ["*"],
         }
+        let req_id_full = "dbx-$req_id_tok"
+        let acked_via_ctl = false
+        let ctl_body = std.bytes.Bytes.with_capacity(256)
+        ctl_body.push_str("\"op\":\"invite-create\",\"reqId\":")
+        ctl_body.push_str(std.json.encode<str>(req_id_full))
+        ctl_body.push_str(",\"inviteTokenHash\":")
+        ctl_body.push_str(std.json.encode<str>(inv_hash))
+        ctl_body.push_str(",\"pairNonce\":")
+        ctl_body.push_str(std.json.encode<str>(pnonce))
+        ctl_body.push_str(",\"expiresAt\":")
+        ctl_body.push_i64(expires_at)
+        ctl_body.push_str(",\"maxUses\":")
+        ctl_body.push_i64(RELAY_INVITE_MAX_USES)
+        ctl_body.push_str(",\"scopes\":")
+        ctl_body.push_str(host_json_encode_str_array(q_scopes))
+        if host_relay_ctl_call(config.data_dir, ctl_body.into_str_lossy(), 8_000u64) is .Some(resp_json) {
+            let rb = host_str_bytes(resp_json)
+            let rc = std.json.Cursor.new(rb.view_of())
+            let ok_ack = match try rc.next_doc() {
+                .Ok(.Some(rdoc)) => {
+                    if acp_json_bool_or(rdoc, "ok", false) {
+                        if acp_json_opt_str(rdoc, "url") is .Some(u) {
+                            if !u.is_empty() { live_url = u }
+                        }
+                        if acp_json_opt_i64(rdoc, "relayEpoch") is .Some(ep) {
+                            if ep > 0i64 { live_epoch = ep }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                },
+                _ => false,
+            }
+            if !ok_ack {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "relay invite failed\n")
+                conn.handled = true
+                return true
+            }
+            acked_via_ctl = true
+        }
         if (try device_store_create_invite(db, inv, now_ms)) is .Err(_) {
             devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "text/plain", "invite persist failed\n")
             conn.handled = true
             return true
         }
-        if (try host_relay_queue_pending_invite(
-            db,
-            "dbx-$req_id_tok",
-            inv_hash,
-            pnonce.clone(),
-            expires_at,
-            RELAY_INVITE_MAX_USES,
-            q_scopes,
-            now_ms,
-        )) is .Err(_) {
-            devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "text/plain", "invite queue failed\n")
-            conn.handled = true
-            return true
+        if !acked_via_ctl {
+            if (try host_relay_queue_pending_invite(
+                db,
+                req_id_full,
+                inv_hash,
+                pnonce.clone(),
+                expires_at,
+                RELAY_INVITE_MAX_USES,
+                q_scopes,
+                now_ms,
+            )) is .Err(_) {
+                devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "text/plain", "invite queue failed\n")
+                conn.handled = true
+                return true
+            }
         }
         let uri = host_relay_encode_pairing_uri(
             identity,
@@ -1009,11 +1136,13 @@ priv fn devbox_try_handle_http(
     if path == "/relay" {
         let url_opt = host_header_get(headers_text, "x-yuki-relay")
         let auth_opt = host_header_get(headers_text, "authorization")
+        // M-030: Enforce `wss://` on non-test `POST /relay` (matching `apps/host/src/devbox/socket.ts`).
         let relay_url = match url_opt {
-            .Some(u) if host_starts_with(u, "wss://")
-                || host_starts_with(u, "ws://127.0.0.1:")
-                || host_starts_with(u, "ws://localhost:")
-                || host_starts_with(u, "ws://[::1]:") => u,
+            .Some(u) if host_starts_with(u, "wss://") => u,
+            .Some(u) if config.allow_insecure_loopback_relay
+                && (host_starts_with(u, "ws://127.0.0.1:")
+                    || host_starts_with(u, "ws://localhost:")
+                    || host_starts_with(u, "ws://[::1]:")) => u,
             _ => {
                 devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "")
                 conn.handled = true
@@ -1049,6 +1178,8 @@ priv fn devbox_try_handle_http(
             conn.handled = true
             return true
         }
+        // M-027: Notify live relay bridge to dynamically reconfigure immediately.
+        let _ = host_relay_ctl_call(config.data_dir, "\"op\":\"reconfigure\"", 1_500u64)
         devbox_write_http(
             mut conn.outbox,
             200u16,

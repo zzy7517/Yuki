@@ -15,12 +15,8 @@ priv const HOST_RELAY_TOKEN_WAKE: u64 = 9_223_372_036_854_775_831
 priv const HOST_RELAY_MAX_EARLY_WIRE_FRAMES: u64 = 64
 
 /// Runs the native Blood outbound Relay bridge event loop until `SIGTERM`/`SIGINT` or `stop_flag`.
-/// Ready for both standalone CLI (`yuki-server relay-bridge`) and in-process `host_boot.blood` use:
-/// - Only calls `std.sys.Signals.open` when `stop_flag.is_none()` (standalone CLI mode), so an
-///   in-process worker thread never steals `SIGTERM`/`SIGINT` from `host_boot.blood`.
-/// - When `wake_fd` is provided, registers it in the loop's `Poller` so `host_boot.blood` can
-///   wake and join the thread in `< 1ms`.
-/// - Updates `snapshot_slot` (when provided) with live connection & paired-device metrics.
+/// Supports dynamic start/stop/reconfigure (`M-027`), embedded local LAN relay (`M-028`),
+/// and synchronous `invite-create` / `credential-install` control forwarding (`M-029`).
 pub fn host_relay_run_bridge(
     config: HostRelayBridgeConfig,
     move stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
@@ -48,17 +44,56 @@ pub fn host_relay_run_bridge(
             .None => (),
         }
     }
-    let relay_parsed = host_relay_parse_url(config.relay_url, true)?
-    host_relay_require_tls_if_needed(relay_parsed)?
     let host_parsed = host_relay_parse_url(config.host_ws_url)?
     let host_ws_path = if host_parsed.path_prefix.is_empty() { "/ws" } else { host_parsed.path_prefix.clone() }
-    let relay_addr = host_relay_resolve_addr(relay_parsed.host, relay_parsed.port)?
     let host_addr = host_relay_resolve_addr(host_parsed.host, host_parsed.port)?
+
+    let dyn = RelayBridgeDynState {
+        active_enabled: false,
+        active_managed_local: false,
+        active_advertise_url: "",
+        active_join_secret: match config.join_secret {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        relay_parsed: HostRelayUrl {
+            host: "127.0.0.1",
+            port: 8799u16,
+            use_tls: false,
+            path_prefix: "",
+            origin: "",
+            host_header: "127.0.0.1:8799",
+        },
+        relay_addr: std.sys.SocketAddr.localhost(8799u16),
+        control_resume_secret: .None,
+        reconnect_attempts: 0u32,
+        next_connect_at_ms: 0i64,
+        last_cfg_updated_at: 0i64,
+        last_db_sync_ms: 0i64,
+    }
+    let start_in_local_mode = false
+
+    let init_url_trimmed = config.relay_url.trim()
+    if init_url_trimmed == "local" {
+        start_in_local_mode = true
+    } else if !init_url_trimmed.is_empty() {
+        dyn.relay_parsed = host_relay_parse_url(init_url_trimmed, true)?
+        host_relay_require_tls_if_needed(dyn.relay_parsed)?
+        dyn.relay_addr = host_relay_resolve_addr(dyn.relay_parsed.host, dyn.relay_parsed.port)?
+        dyn.active_enabled = true
+        dyn.active_advertise_url = dyn.relay_parsed.origin.clone()
+    }
 
     let identity = host_relay_load_or_create_identity(config.data_dir)?
     let start_ms = host_now_ms()
     let db = device_store_open_bridge(config.data_dir, stop_flag.is_none(), start_ms)?
     defer db.close_quiet()
+
+    let boot_cfg_initial = match try host_relay_boot_load_config(db) {
+        .Ok(c) => c,
+        .Err(_) => HostRelayBootConfig.disabled(),
+    }
+    dyn.last_cfg_updated_at = boot_cfg_initial.updated_at
 
     let poll = try {
         std.sys.Poll.open()?
@@ -72,6 +107,52 @@ pub fn host_relay_run_bridge(
             }
         }
         std.sys.Poll.close(mut poll) ?? ()
+    }
+
+    // Bind private loopback control listener (`<dataDir>/relay-bridge.ctl`, 0600).
+    let ctl_listener_fd: i32 = -1
+    let ctl_token = ""
+    if relay_ctl_bind_listener(config.data_dir) is .Some((cfd, _, ctok)) {
+        if relay_watch_token(mut poll, cfd, HOST_RELAY_CTL_TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
+            ctl_listener_fd = cfd
+            ctl_token = ctok
+        } else {
+            host_fd_close(cfd)
+            host_relay_ctl_remove_if_owned(config.data_dir, ctok)
+        }
+    }
+
+    let local_srv: Vec<HostRelayServer> = []
+    defer relay_bridge_consume_local_srv(move local_srv, mut poll)
+    if start_in_local_mode {
+        let lan_ip = match config.lan_ip_override {
+            .Some(ip) if !ip.is_empty() => ip.clone(),
+            _ => match host_relay_pick_lan_ipv4_net() {
+                .Some(ip) => ip,
+                .None => "127.0.0.1",
+            },
+        }
+        let local_secret = match dyn.active_join_secret {
+            .Some(s) if !s.is_empty() => s.clone(),
+            _ => host_relay_random_token(24u64)?,
+        }
+        let srv = HostRelayServer.start(HostRelayServerConfig {
+            hostname: "0.0.0.0",
+            port: config.local_relay_port,
+            fallback_ephemeral_on_in_use: true,
+            db_path: std.path.join(config.data_dir, "relay.sqlite"),
+            join_secret: .Some(local_secret.clone()),
+        })?
+        let _ = srv.register_in_poller(mut poll)
+        let bp = srv.bound_port
+        local_srv.push(move srv)
+        let dial_u = "ws://127.0.0.1:$bp"
+        dyn.relay_parsed = host_relay_parse_url(dial_u, true)?
+        dyn.relay_addr = std.sys.SocketAddr.localhost(bp)
+        dyn.active_enabled = true
+        dyn.active_managed_local = true
+        dyn.active_advertise_url = "ws://$lan_ip:$bp"
+        dyn.active_join_secret = .Some(local_secret)
     }
 
     // CRITICAL: Only install a process-wide SignalWatcher in standalone CLI mode (`stop_flag.is_none()`).
@@ -103,17 +184,14 @@ pub fn host_relay_run_bridge(
     let ctrl: Vec<RelayControlSock> = []
     let relay_epoch: i64 = 1
     let generation: i64 = 0
-    let control_resume_secret: Option<str> = .None
     let ping_interval_ms: u64 = HOST_RELAY_PING_INTERVAL_MS
     let silent_timeout_ms: u64 = if config.silent_timeout_ms_override > 0 {
         config.silent_timeout_ms_override
     } else {
         HOST_RELAY_SILENT_TIMEOUT_MS
     }
-    let reconnect_attempts: u32 = 0u32
     let reconnect_count: u64 = 0u64
     let ever_connected = false
-    let next_connect_at_ms: i64 = 0
     let last_close_code: u16 = 0u16
 
     let nonces = relay_nonce_store_new()
@@ -124,13 +202,16 @@ pub fn host_relay_run_bridge(
     let pending_db_invites: Map<str, PendingDbInvite> = Map.new()
     let pending_db_revokes: Map<str, str> = Map.new()
     let nonce_scopes: Map<str, Vec<str>> = Map.new()
+    let ctl_conns: Map<i32, RelayCtlConn> = Map.new()
+    let pending_ctl_invites: Map<str, PendingCtlInvite> = Map.new()
+    let pending_ctl_installs: Map<str, i32> = Map.new()
+    let pending_start_local_fds: Vec<i32> = []
     let pair_offer_written = false
-    let last_db_sync_ms: i64 = 0i64
 
     relay_publish_snapshot(
         snapshot_slot,
         false,
-        relay_parsed.origin,
+        dyn.active_advertise_url,
         identity,
         relay_epoch,
         generation,
@@ -139,6 +220,15 @@ pub fn host_relay_run_bridge(
         relay_count_active_devices(db, start_ms),
         0,
         0u16,
+        start_ms,
+    )
+    relay_persist_live_state(
+        db,
+        false,
+        dyn.active_advertise_url,
+        relay_epoch,
+        identity.relay_host_id,
+        [],
         start_ms,
     )
 
@@ -158,11 +248,11 @@ pub fn host_relay_run_bridge(
 
         let now_ms = host_now_ms()
 
-        // Dial outbound control WebSocket when disconnected and backoff elapsed.
-        if ctrl.len() == 0 && now_ms >= next_connect_at_ms {
-            let ctrl_path = "${relay_parsed.path_prefix}/v1/host/control?hostId=${identity.relay_host_id}"
+        // Dial outbound control WebSocket when enabled, disconnected, and backoff elapsed.
+        if dyn.active_enabled && ctrl.len() == 0 && now_ms >= dyn.next_connect_at_ms {
+            let ctrl_path = "${dyn.relay_parsed.path_prefix}/v1/host/control?hostId=${identity.relay_host_id}"
             let empty_hdrs: Vec<(str, str)> = []
-            match try relay_dial_ws_nonblocking(relay_addr, ctrl_path, relay_parsed.host_header, empty_hdrs) {
+            match try relay_dial_ws_nonblocking(dyn.relay_addr, ctrl_path, dyn.relay_parsed.host_header, empty_hdrs) {
                 .Ok((cfd, cstage, caccept, cout)) => {
                     let cs = RelayControlSock {
                         fd: cfd,
@@ -184,10 +274,10 @@ pub fn host_relay_run_bridge(
                         close_code: 0u16,
                     }
                     let flush_ok = if cs.stage == .WsHandshaking {
-                        if relay_parsed.use_tls {
+                        if dyn.relay_parsed.use_tls {
                             relay_begin_or_step_tls(
                                 cs.fd,
-                                relay_parsed.host,
+                                dyn.relay_parsed.host,
                                 mut cs.tls_handle,
                                 mut cs.stage,
                                 mut cs.tls_hs_want_read,
@@ -215,17 +305,17 @@ pub fn host_relay_run_bridge(
                         ctrl.push(move cs)
                     } else {
                         relay_close_sock(cs.fd, cs.tls_handle)
-                        reconnect_attempts += 1u32
+                        dyn.reconnect_attempts += 1u32
                         let jit = relay_jitter_or_half()
-                        let delay = host_relay_backoff_ms(reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
-                        next_connect_at_ms = now_ms + delay.to_i64()
+                        let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
+                        dyn.next_connect_at_ms = now_ms + delay.to_i64()
                     }
                 },
                 .Err(_) => {
-                    reconnect_attempts += 1u32
+                    dyn.reconnect_attempts += 1u32
                     let jit = relay_jitter_or_half()
-                    let delay = host_relay_backoff_ms(reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
-                    next_connect_at_ms = now_ms + delay.to_i64()
+                    let delay = host_relay_backoff_ms(dyn.reconnect_attempts, last_close_code, jit, config.reconnect_base_ms)
+                    dyn.next_connect_at_ms = now_ms + delay.to_i64()
                 },
             }
         }
@@ -283,6 +373,46 @@ pub fn host_relay_run_bridge(
                 continue
             }
 
+            // ---- Embedded local Relay server events (M-028) ----
+            if local_srv.len() > 0 && local_srv[0].owns_token(ev.token.raw) {
+                local_srv[0].handle_event(mut poll, ev, tick_ms)
+                continue
+            }
+
+            // ---- Loopback bridge control listener (`relay-bridge.ctl`) ----
+            if ev.token.raw == HOST_RELAY_CTL_TOKEN_LISTENER && ctl_listener_fd >= 0 {
+                relay_bridge_accept_ctl(ctl_listener_fd, mut poll, mut ctl_conns, tick_ms)
+                continue
+            }
+
+            // ---- Loopback bridge control client FD ----
+            if ev.token.raw >= HOST_RELAY_CTL_FD_BASE && ev.token.raw < HOST_RELAY_CTL_FD_MAX {
+                relay_bridge_handle_ctl_client(
+                    ev,
+                    ctl_token,
+                    config,
+                    relay_epoch,
+                    mut dyn,
+                    mut poll,
+                    mut ctrl,
+                    mut legs,
+                    mut upstream_to_leg,
+                    mut nonces,
+                    mut nonce_scopes,
+                    mut pending_installs,
+                    mut pending_invite,
+                    mut pending_db_invites,
+                    mut pending_db_revokes,
+                    mut local_srv,
+                    mut ctl_conns,
+                    mut pending_ctl_invites,
+                    mut pending_ctl_installs,
+                    mut pending_start_local_fds,
+                    tick_ms,
+                )
+                continue
+            }
+
             let fd = (ev.token.raw - 1).to_i32()
 
             // ---- Case 1: Control WebSocket FD ----
@@ -298,10 +428,10 @@ pub fn host_relay_run_bridge(
                     if keep && cs.stage == .TcpConnecting {
                         if ev.writable {
                             if relay_finish_tcp_connect(cs.fd) {
-                                if relay_parsed.use_tls {
+                                if dyn.relay_parsed.use_tls {
                                     keep = relay_begin_or_step_tls(
                                         cs.fd,
-                                        relay_parsed.host,
+                                        dyn.relay_parsed.host,
                                         mut cs.tls_handle,
                                         mut cs.stage,
                                         mut cs.tls_hs_want_read,
@@ -324,7 +454,7 @@ pub fn host_relay_run_bridge(
                         if ev.readable || ev.writable {
                             keep = relay_begin_or_step_tls(
                                 cs.fd,
-                                relay_parsed.host,
+                                dyn.relay_parsed.host,
                                 mut cs.tls_handle,
                                 mut cs.stage,
                                 mut cs.tls_hs_want_read,
@@ -388,10 +518,10 @@ pub fn host_relay_run_bridge(
                                                 hw.field_i64("relayEpoch", relay_epoch)
                                                 hw.field_str("hostX25519PubB64", identity.x25519_pub_b64)
                                                 hw.field_str("hostEd25519PubB64", identity.ed25519_pub_b64)
-                                                if control_resume_secret is .Some(crs) {
+                                                if dyn.control_resume_secret is .Some(crs) {
                                                     hw.field_str("controlResumeSecret", crs)
                                                 }
-                                                if config.join_secret is .Some(js) {
+                                                if dyn.active_join_secret is .Some(js) {
                                                     if !js.is_empty() {
                                                         hw.field_str("joinSecret", js)
                                                     }
@@ -479,7 +609,7 @@ pub fn host_relay_run_bridge(
                                                                 }
                                                                 if acp_json_opt_str(doc, "controlResumeSecret") is .Some(sec) {
                                                                     if !sec.is_empty() {
-                                                                        control_resume_secret = .Some(sec)
+                                                                        dyn.control_resume_secret = .Some(sec)
                                                                     }
                                                                 }
                                                                 if acp_json_opt_u64(doc, "pingIntervalMs") is .Some(pi) {
@@ -497,11 +627,11 @@ pub fn host_relay_run_bridge(
                                                                     reconnect_count += 1u64
                                                                 }
                                                                 ever_connected = true
-                                                                reconnect_attempts = 0u32
+                                                                dyn.reconnect_attempts = 0u32
                                                                 relay_publish_snapshot(
                                                                     snapshot_slot,
                                                                     true,
-                                                                    relay_parsed.origin,
+                                                                    dyn.active_advertise_url,
                                                                     identity,
                                                                     relay_epoch,
                                                                     generation,
@@ -515,18 +645,33 @@ pub fn host_relay_run_bridge(
                                                                 relay_persist_live_state(
                                                                     db,
                                                                     true,
-                                                                    relay_parsed.origin,
+                                                                    dyn.active_advertise_url,
                                                                     relay_epoch,
                                                                     identity.relay_host_id,
                                                                     relay_collect_connected_devices(legs),
                                                                     tick_ms,
                                                                 )
-                                                                last_db_sync_ms = 0i64
+                                                                if !pending_start_local_fds.is_empty() && local_srv.len() > 0 {
+                                                                    let slw = std.json.Writer.with_capacity(192)
+                                                                    slw.begin_object()
+                                                                    slw.field_bool("ok", true)
+                                                                    slw.field_str("url", dyn.active_advertise_url)
+                                                                    slw.field_str("connectUrl", local_srv[0].ws_url)
+                                                                    slw.field_u64("port", local_srv[0].bound_port.to_u64())
+                                                                    slw.field_i64("relayEpoch", relay_epoch)
+                                                                    slw.end_object()
+                                                                    let sl_reply = slw.finish()
+                                                                    for sli in 0..pending_start_local_fds.len() {
+                                                                        relay_ctl_finish_reply(mut poll, mut ctl_conns, pending_start_local_fds[sli], sl_reply)
+                                                                    }
+                                                                    pending_start_local_fds.clear()
+                                                                }
+                                                                dyn.last_db_sync_ms = 0i64
                                                                 if config.ready_file is .Some(rf) {
                                                                     match try relay_write_ready_file(
                                                                         rf,
                                                                         identity,
-                                                                        relay_parsed.origin,
+                                                                        dyn.active_advertise_url,
                                                                         relay_epoch,
                                                                         generation,
                                                                         reconnect_count,
@@ -588,6 +733,7 @@ pub fn host_relay_run_bridge(
                                                             } else if mtype == "invite-created" {
                                                                 let rid = acp_json_opt_str(doc, "reqId") ?? ""
                                                                 let ok = acp_json_bool_or(doc, "ok", false)
+                                                                let inv_err = acp_json_opt_str(doc, "error") ?? "Relay refused to create pairing invite"
                                                                 let clear_invite = false
                                                                 if pending_invite is .Some(pi) {
                                                                     if pi.req_id == rid {
@@ -598,7 +744,7 @@ pub fn host_relay_run_bridge(
                                                                                 config.host_name,
                                                                                 pi.pair_nonce,
                                                                                 pi.expires_at,
-                                                                                relay_parsed.origin,
+                                                                                dyn.active_advertise_url,
                                                                                 relay_epoch,
                                                                                 pi.invite_token,
                                                                             )
@@ -609,7 +755,7 @@ pub fn host_relay_run_bridge(
                                                                                 pi.pair_nonce,
                                                                                 pi.invite_token,
                                                                                 pi.expires_at,
-                                                                                relay_parsed.origin,
+                                                                                dyn.active_advertise_url,
                                                                                 relay_epoch,
                                                                             )) is .Ok(()) {
                                                                                 pair_offer_written = true
@@ -621,6 +767,21 @@ pub fn host_relay_run_bridge(
                                                                 }
                                                                 if clear_invite {
                                                                     pending_invite = .None
+                                                                }
+                                                                if pending_ctl_invites.remove(rid) is .Some(pci) {
+                                                                    if ok && pci.expires_at > tick_ms {
+                                                                        let rw = std.json.Writer.with_capacity(192)
+                                                                        rw.begin_object()
+                                                                        rw.field_bool("ok", true)
+                                                                        rw.field_str("url", dyn.active_advertise_url)
+                                                                        rw.field_i64("relayEpoch", relay_epoch)
+                                                                        rw.end_object()
+                                                                        relay_ctl_finish_reply(mut poll, mut ctl_conns, pci.ctl_fd, rw.finish())
+                                                                    } else {
+                                                                        let _ = nonce_scopes.remove(pci.pair_nonce)
+                                                                        let _ = relay_nonce_claim(mut nonces, pci.pair_nonce, .Relay, tick_ms)
+                                                                        relay_ctl_finish_reply(mut poll, mut ctl_conns, pci.ctl_fd, relay_ctl_err_json("relay_invite_failed", inv_err))
+                                                                    }
                                                                 }
                                                                 if pending_db_invites.remove(rid) is .Some(dbi) {
                                                                     if !ok || dbi.expires_at <= tick_ms {
@@ -639,6 +800,18 @@ pub fn host_relay_run_bridge(
                                                                 let committed = acp_json_bool_or(doc, "committed", false)
                                                                 let exp_at = acp_json_opt_i64(doc, "expiresAt") ?? 0
                                                                 let err_txt = acp_json_opt_str(doc, "error")
+                                                                if pending_ctl_installs.remove(rid) is .Some(ctl_fd) {
+                                                                    let cw = std.json.Writer.with_capacity(256)
+                                                                    cw.begin_object()
+                                                                    cw.field_bool("ok", committed)
+                                                                    cw.field_bool("committed", committed)
+                                                                    cw.field_i64("expiresAt", exp_at)
+                                                                    if !committed {
+                                                                        cw.field_str("error", err_txt ?? "relay did not commit rotation")
+                                                                    }
+                                                                    cw.end_object()
+                                                                    relay_ctl_finish_reply(mut poll, mut ctl_conns, ctl_fd, cw.finish())
+                                                                }
                                                                 if pending_installs.remove(rid) is .Some(pi) {
                                                                     if legs.remove(pi.leg_fd) is .Some(leg) {
                                                                         if !host_relay_pending_install_matches(
@@ -702,29 +875,8 @@ pub fn host_relay_run_bridge(
                                                                                 leg.device_id = .Some(pi.device_id.clone())
                                                                                 let conn_devs = relay_collect_connected_devices(legs)
                                                                                 conn_devs.push(pi.device_id.clone())
-                                                                                relay_persist_live_state(
-                                                                                    db,
-                                                                                    cs.authed,
-                                                                                    relay_parsed.origin,
-                                                                                    relay_epoch,
-                                                                                    identity.relay_host_id,
-                                                                                    conn_devs,
-                                                                                    tick_ms,
-                                                                                )
-                                                                                relay_publish_snapshot(
-                                                                                    snapshot_slot,
-                                                                                    cs.authed,
-                                                                                    relay_parsed.origin,
-                                                                                    identity,
-                                                                                    relay_epoch,
-                                                                                    generation,
-                                                                                    reconnect_count,
-                                                                                    legs.len() + 1u64,
-                                                                                    relay_count_active_devices(db, tick_ms),
-                                                                                    cs.connected_since_ms,
-                                                                                    last_close_code,
-                                                                                    tick_ms,
-                                                                                )
+                                                                                relay_persist_live_state(db, cs.authed, dyn.active_advertise_url, relay_epoch, identity.relay_host_id, conn_devs, tick_ms)
+                                                                                relay_publish_snapshot(snapshot_slot, cs.authed, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, legs.len() + 1u64, relay_count_active_devices(db, tick_ms), cs.connected_since_ms, last_close_code, tick_ms)
                                                                                 let auth_reply = host_relay_encode_authenticated_json(
                                                                                     identity,
                                                                                     leg.e2ee.transcript_hash_b64,
@@ -812,20 +964,7 @@ pub fn host_relay_run_bridge(
                                                                                 }
                                                                             }
                                                                         }
-                                                                        relay_publish_snapshot(
-                                                                            snapshot_slot,
-                                                                            cs.authed,
-                                                                            relay_parsed.origin,
-                                                                            identity,
-                                                                            relay_epoch,
-                                                                            generation,
-                                                                            reconnect_count,
-                                                                            legs.len(),
-                                                                            relay_count_active_devices(db, tick_ms),
-                                                                            cs.connected_since_ms,
-                                                                            last_close_code,
-                                                                            tick_ms,
-                                                                        )
+                                                                        relay_publish_snapshot(snapshot_slot, cs.authed, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, legs.len(), relay_count_active_devices(db, tick_ms), cs.connected_since_ms, last_close_code, tick_ms)
                                                                     }
                                                                 }
                                                             } else if mtype == "conn-open" {
@@ -834,8 +973,8 @@ pub fn host_relay_run_bridge(
                                                                     mut legs,
                                                                     doc,
                                                                     identity,
-                                                                    relay_parsed,
-                                                                    relay_addr,
+                                                                    dyn.relay_parsed,
+                                                                    dyn.relay_addr,
                                                                     generation,
                                                                     config.max_conns,
                                                                     tick_ms,
@@ -903,15 +1042,16 @@ pub fn host_relay_run_bridge(
                             mut pending_db_invites,
                             mut pending_db_revokes,
                             mut last_close_code,
-                            mut reconnect_attempts,
-                            mut next_connect_at_ms,
+                            mut dyn.reconnect_attempts,
+                            mut dyn.next_connect_at_ms,
                             tick_ms,
                             config.reconnect_base_ms,
                         )
+                        relay_bridge_fail_ctl_waiters(mut poll, mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs, "relay control closed")
                         relay_persist_live_state(
                             db,
                             false,
-                            relay_parsed.origin,
+                            dyn.active_advertise_url,
                             relay_epoch,
                             identity.relay_host_id,
                             [],
@@ -920,7 +1060,7 @@ pub fn host_relay_run_bridge(
                         relay_publish_snapshot(
                             snapshot_slot,
                             false,
-                            relay_parsed.origin,
+                            dyn.active_advertise_url,
                             identity,
                             relay_epoch,
                             generation,
@@ -942,10 +1082,10 @@ pub fn host_relay_run_bridge(
                 if keep && leg.data_stage == .TcpConnecting {
                     if ev.writable {
                         if relay_finish_tcp_connect(leg.data_fd) {
-                            if relay_parsed.use_tls {
+                            if dyn.relay_parsed.use_tls {
                                 keep = relay_begin_or_step_tls(
                                     leg.data_fd,
-                                    relay_parsed.host,
+                                    dyn.relay_parsed.host,
                                     mut leg.data_tls_handle,
                                     mut leg.data_stage,
                                     mut leg.data_tls_hs_want_read,
@@ -968,7 +1108,7 @@ pub fn host_relay_run_bridge(
                     if ev.readable || ev.writable {
                         keep = relay_begin_or_step_tls(
                             leg.data_fd,
-                            relay_parsed.host,
+                            dyn.relay_parsed.host,
                             mut leg.data_tls_handle,
                             mut leg.data_stage,
                             mut leg.data_tls_hs_want_read,
@@ -1301,29 +1441,8 @@ pub fn host_relay_run_bridge(
                                                                     dev_conns.push(dev.id.clone())
                                                                     let ctrl_authed_now = ctrl.len() > 0 && ctrl[0].authed
                                                                     let ctrl_since_now = if ctrl.len() > 0 { ctrl[0].connected_since_ms } else { 0i64 }
-                                                                    relay_persist_live_state(
-                                                                        db,
-                                                                        ctrl_authed_now,
-                                                                        relay_parsed.origin,
-                                                                        relay_epoch,
-                                                                        identity.relay_host_id,
-                                                                        dev_conns,
-                                                                        tick_ms,
-                                                                    )
-                                                                    relay_publish_snapshot(
-                                                                        snapshot_slot,
-                                                                        ctrl_authed_now,
-                                                                        relay_parsed.origin,
-                                                                        identity,
-                                                                        relay_epoch,
-                                                                        generation,
-                                                                        reconnect_count,
-                                                                        legs.len() + 1u64,
-                                                                        relay_count_active_devices(db, tick_ms),
-                                                                        ctrl_since_now,
-                                                                        last_close_code,
-                                                                        tick_ms,
-                                                                    )
+                                                                    relay_persist_live_state(db, ctrl_authed_now, dyn.active_advertise_url, relay_epoch, identity.relay_host_id, dev_conns, tick_ms)
+                                                                    relay_publish_snapshot(snapshot_slot, ctrl_authed_now, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, legs.len() + 1u64, relay_count_active_devices(db, tick_ms), ctrl_since_now, last_close_code, tick_ms)
                                                                     let auth_reply = host_relay_encode_authenticated_json(
                                                                         identity,
                                                                         leg.e2ee.transcript_hash_b64,
@@ -1445,58 +1564,22 @@ pub fn host_relay_run_bridge(
                     if was_authed {
                         let ctrl_authed_now = ctrl.len() > 0 && ctrl[0].authed
                         let ctrl_since_now = if ctrl.len() > 0 { ctrl[0].connected_since_ms } else { 0i64 }
-                        relay_persist_live_state(
-                            db,
-                            ctrl_authed_now,
-                            relay_parsed.origin,
-                            relay_epoch,
-                            identity.relay_host_id,
-                            relay_collect_connected_devices(legs),
-                            tick_ms,
-                        )
-                        relay_publish_snapshot(
-                            snapshot_slot,
-                            ctrl_authed_now,
-                            relay_parsed.origin,
-                            identity,
-                            relay_epoch,
-                            generation,
-                            reconnect_count,
-                            legs.len(),
-                            relay_count_active_devices(db, tick_ms),
-                            ctrl_since_now,
-                            last_close_code,
-                            tick_ms,
-                        )
+                        relay_persist_live_state(db, ctrl_authed_now, dyn.active_advertise_url, relay_epoch, identity.relay_host_id, relay_collect_connected_devices(legs), tick_ms)
+                        relay_publish_snapshot(snapshot_slot, ctrl_authed_now, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, legs.len(), relay_count_active_devices(db, tick_ms), ctrl_since_now, last_close_code, tick_ms)
                     }
                 }
                 continue
             }
 
             // ---- Case 3: Upstream Loopback Host Wire WebSocket FD ----
-            relay_handle_upstream_event(
-                db,
-                mut poll,
-                ev,
-                fd,
-                ctrl,
-                mut legs,
-                mut upstream_to_leg,
-                mut pending_installs,
-                snapshot_slot,
-                relay_parsed.origin,
-                identity,
-                relay_epoch,
-                generation,
-                reconnect_count,
-                last_close_code,
-                config,
-                tick_ms,
-            )
+            relay_handle_upstream_event(db, mut poll, ev, fd, ctrl, mut legs, mut upstream_to_leg, mut pending_installs, snapshot_slot, dyn.active_advertise_url, identity, relay_epoch, generation, reconnect_count, last_close_code, config, tick_ms)
         }
 
-        // Periodic liveness ping, silence/handshake timeout, DB command sync, and leg revocation/timeout sweep.
+        // Periodic liveness ping, silence/handshake timeout, dynamic config reload, DB command sync, and sweeps.
         if !stopping {
+            if local_srv.len() > 0 {
+                local_srv[0].tick(mut poll, tick_ms)
+            }
             relay_handle_control_liveness(
                 db,
                 mut poll,
@@ -1508,9 +1591,9 @@ pub fn host_relay_run_bridge(
                 mut pending_db_invites,
                 mut pending_db_revokes,
                 mut last_close_code,
-                mut reconnect_attempts,
-                mut next_connect_at_ms,
-                relay_parsed.origin,
+                mut dyn.reconnect_attempts,
+                mut dyn.next_connect_at_ms,
+                dyn.active_advertise_url,
                 identity,
                 relay_epoch,
                 config,
@@ -1518,8 +1601,42 @@ pub fn host_relay_run_bridge(
                 silent_timeout_ms,
                 tick_ms,
             )
-            if tick_ms - last_db_sync_ms >= 20i64 {
-                last_db_sync_ms = tick_ms
+            relay_bridge_sweep_ctl_timeouts(
+                mut poll,
+                mut ctl_conns,
+                mut pending_ctl_invites,
+                mut pending_ctl_installs,
+                mut pending_start_local_fds,
+                tick_ms,
+            )
+            if tick_ms - dyn.last_db_sync_ms >= 20i64 {
+                dyn.last_db_sync_ms = tick_ms
+                relay_bridge_apply_dynamic_config(
+                    db,
+                    config,
+                    identity,
+                    relay_epoch,
+                    generation,
+                    reconnect_count,
+                    last_close_code,
+                    snapshot_slot,
+                    mut dyn,
+                    mut poll,
+                    mut ctrl,
+                    mut legs,
+                    mut upstream_to_leg,
+                    mut nonces,
+                    mut nonce_scopes,
+                    mut pending_installs,
+                    mut pending_invite,
+                    mut pending_db_invites,
+                    mut pending_db_revokes,
+                    mut local_srv,
+                    mut ctl_conns,
+                    mut pending_ctl_invites,
+                    mut pending_ctl_installs,
+                    tick_ms,
+                )
                 relay_sync_db_commands(
                     db,
                     mut poll,
@@ -1540,7 +1657,7 @@ pub fn host_relay_run_bridge(
                 mut upstream_to_leg,
                 mut pending_installs,
                 snapshot_slot,
-                relay_parsed.origin,
+                dyn.active_advertise_url,
                 identity,
                 relay_epoch,
                 generation,
@@ -1552,8 +1669,24 @@ pub fn host_relay_run_bridge(
         continue
     }
 
-    // Graceful shutdown: send WS Close 1001 on control & all legs, close every FD cleanly.
+    // Graceful shutdown: send WS 4408 `host_stopping` on all legs, stop local relay, clean ctl socket.
     let stop_ms = host_now_ms()
+    relay_bridge_fail_ctl_waiters(mut poll, mut ctl_conns, mut pending_ctl_invites, mut pending_ctl_installs, "host_stopping")
+    for sli in 0..pending_start_local_fds.len() {
+        relay_ctl_finish_reply(mut poll, mut ctl_conns, pending_start_local_fds[sli], relay_ctl_err_json("local_relay_failed", "host_stopping"))
+    }
+    let cc_fds = ctl_conns.keys()
+    for ci in 0..cc_fds.len() {
+        if ctl_conns.remove(cc_fds[ci]) is .Some(cc) {
+            std.sys.Poll.deregister(mut poll, cc.fd) ?? ()
+            host_fd_close(cc.fd)
+        }
+    }
+    if ctl_listener_fd >= 0 {
+        std.sys.Poll.deregister(mut poll, ctl_listener_fd) ?? ()
+        host_fd_close(ctl_listener_fd)
+        host_relay_ctl_remove_if_owned(config.data_dir, ctl_token)
+    }
     relay_shutdown_bridge(
         db,
         mut poll,
@@ -1562,7 +1695,7 @@ pub fn host_relay_run_bridge(
         mut upstream_to_leg,
         mut pending_installs,
         snapshot_slot,
-        relay_parsed.origin,
+        dyn.active_advertise_url,
         identity,
         relay_epoch,
         generation,
@@ -1570,185 +1703,10 @@ pub fn host_relay_run_bridge(
         last_close_code,
         stop_ms,
     )
+    relay_bridge_stop_local_srv(mut local_srv, mut poll)
     match move sig_watcher_opt {
         .Some(sw) => std.sys.Signals.close(move sw) ?? (),
         .None => (),
     }
     0u8
-}
-
-/// CLI entrypoint for `yuki-server relay-bridge`.
-pub fn host_relay_run_cli(
-    args: Vec<str>,
-) -> u8 needs {
-    SqliteFfi,
-    TlsFfi,
-    std.sys.Env,
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Dns,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Signals,
-    std.sys.Random,
-    std.sys.Stdio,
-} {
-    let relay_url = ""
-    let join_secret: Option<str> = std.sys.Env.var("YUKI_RELAY_JOIN_SECRET")
-    let data_dir = ""
-    let host_ws_url = ""
-    let host_auth_token: Option<str> = std.sys.Env.var("YUKI_HOST_AUTH_TOKEN")
-    let host_name = "yuki-blood-host"
-    let ready_file: Option<str> = .None
-    let pair_offer_file: Option<str> = .None
-    let reconnect_base_ms: u64 = 0u64
-    let handshake_timeout_ms: u64 = HOST_RELAY_CHALLENGE_TIMEOUT_MS
-    let silent_timeout_ms_override: u64 = 0u64
-
-    let parse_err: Option<ServerError> = try {
-        let idx: u64 = 1
-        while idx < args.len() {
-            let a = args[idx]
-            if a == "--relay" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--relay requires a ws:// URL" }
-                }
-                relay_url = args[idx + 1].clone()
-                idx += 2
-            } else if a == "--relay-join-secret" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--relay-join-secret requires a value" }
-                }
-                join_secret = .Some(args[idx + 1].clone())
-                idx += 2
-            } else if a == "--data-dir" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--data-dir requires a path" }
-                }
-                data_dir = args[idx + 1].clone()
-                idx += 2
-            } else if a == "--host-ws" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--host-ws requires a ws:// URL" }
-                }
-                host_ws_url = args[idx + 1].clone()
-                idx += 2
-            } else if a == "--host-auth-token" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--host-auth-token requires a value" }
-                }
-                host_auth_token = .Some(args[idx + 1].clone())
-                idx += 2
-            } else if a == "--host-name" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--host-name requires a value" }
-                }
-                host_name = args[idx + 1].clone()
-                idx += 2
-            } else if a == "--ready-file" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--ready-file requires a path" }
-                }
-                ready_file = .Some(args[idx + 1].clone())
-                idx += 2
-            } else if a == "--pair-offer-file" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--pair-offer-file requires a path" }
-                }
-                pair_offer_file = .Some(args[idx + 1].clone())
-                idx += 2
-            } else if a == "--reconnect-base-ms" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--reconnect-base-ms requires milliseconds" }
-                }
-                let raw_ms = args[idx + 1]
-                let ms = try {
-                    std.num.parse_u64(raw_ms)?
-                } catch {
-                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
-                        detail: "invalid --reconnect-base-ms '$raw_ms'",
-                    },
-                }
-                reconnect_base_ms = ms
-                idx += 2
-            } else if a == "--handshake-timeout-ms" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--handshake-timeout-ms requires milliseconds" }
-                }
-                let raw_ms = args[idx + 1]
-                let ms = try {
-                    std.num.parse_u64(raw_ms)?
-                } catch {
-                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
-                        detail: "invalid --handshake-timeout-ms '$raw_ms'",
-                    },
-                }
-                if ms < 50u64 {
-                    fail ServerError.InvalidArg { detail: "--handshake-timeout-ms must be >= 50" }
-                }
-                handshake_timeout_ms = ms
-                idx += 2
-            } else if a == "--silent-timeout-ms" {
-                if idx + 1 >= args.len() {
-                    fail ServerError.InvalidArg { detail: "--silent-timeout-ms requires milliseconds" }
-                }
-                let raw_ms = args[idx + 1]
-                let ms = try {
-                    std.num.parse_u64(raw_ms)?
-                } catch {
-                    std.Malformed { .. } | std.Overflow { .. } => fail ServerError.InvalidArg {
-                        detail: "invalid --silent-timeout-ms '$raw_ms'",
-                    },
-                }
-                if ms < 100u64 {
-                    fail ServerError.InvalidArg { detail: "--silent-timeout-ms must be >= 100" }
-                }
-                silent_timeout_ms_override = ms
-                idx += 2
-            } else {
-                fail ServerError.InvalidArg { detail: "unknown relay-bridge argument '$a'" }
-            }
-        }
-        if relay_url.is_empty() {
-            fail ServerError.InvalidArg { detail: "requires --relay <ws://...>" }
-        }
-        if data_dir.is_empty() {
-            fail ServerError.InvalidArg { detail: "requires --data-dir <dir>" }
-        }
-        if host_ws_url.is_empty() {
-            fail ServerError.InvalidArg { detail: "requires --host-ws <ws://127.0.0.1:port/ws>" }
-        }
-        .None
-    } catch {
-        err => .Some(err),
-    }
-
-    if parse_err is .Some(err) {
-        std.sys.Stdio.eprintln("yuki-server relay-bridge: ${err.format()}")
-        return 2u8
-    }
-
-    let cfg = HostRelayBridgeConfig {
-        relay_url,
-        join_secret,
-        data_dir,
-        host_ws_url,
-        host_auth_token,
-        host_name,
-        ready_file,
-        pair_offer_file,
-        reconnect_base_ms,
-        handshake_timeout_ms,
-        silent_timeout_ms_override,
-    }
-    let snap_slot = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(cfg.relay_url.clone()))
-    defer std.sync.Shared.release_mutex(move snap_slot)
-    try {
-        host_relay_run_bridge(cfg, move .None, .None, move .Some(snap_slot.share()))?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("yuki-server relay-bridge: ${err.format()}")
-            1u8
-        },
-    }
 }

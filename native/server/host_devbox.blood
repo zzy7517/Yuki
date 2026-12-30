@@ -41,6 +41,7 @@ pub struct HostDevboxConfig {
     pub max_outbox_bytes: u64 = HOST_WS_MAX_OUTBOX_BYTES
     pub idle_timeout_ms: u64 = HOST_DEVBOX_DEFAULT_IDLE_MS
     pub expected_peer_uid: Option<u32> = .None
+    pub allow_insecure_loopback_relay: bool = false
 }
 
 // ============================================================================
@@ -63,9 +64,55 @@ priv fn devbox_has_parent_traversal(path: str) -> bool {
     false
 }
 
-/// Validates that `data_dir` exists, is a real directory (not a symlink), and has no
-/// group/other permission bits (`0700` or stricter), matching `checkDevboxDirectory`.
-pub fn host_devbox_check_dir(data_dir: str) needs { std.sys.Fs } fails { ServerError } {
+/// Reads the POSIX owner UID of `path` without following symlinks (`lstat` semantics).
+priv fn host_devbox_path_uid(path: str) -> u32 needs { std.sys.Process } fails { ServerError } {
+    let cmd = std.sys.command("stat")
+    if std.os.macos() {
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, "%u")
+    } else {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "%u")
+    }
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        err => fail io_err("devbox.stat_uid", err),
+    }
+    match out.status {
+        .Code { code: 0u8 } => {
+            let trimmed = out.stdout.trim()
+            let parsed = try {
+                std.num.parse_u64(trimmed)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail ServerError.Io {
+                    context: "devbox.stat_uid",
+                    detail: "unexpected stat uid output for $path: $trimmed",
+                },
+            }
+            if parsed > 4_294_967_295u64 {
+                fail ServerError.Io {
+                    context: "devbox.stat_uid",
+                    detail: "stat uid overflow for $path: $trimmed",
+                }
+            }
+            parsed.to_u32()
+        },
+        _ => fail ServerError.Io {
+            context: "devbox.stat_uid",
+            detail: "stat failed for $path: ${out.stderr.trim()}",
+        },
+    }
+}
+
+/// Validates that `data_dir` exists, is a real directory (not a symlink), has no
+/// group/other permission bits (`0700` or stricter), AND is owned by `expected_uid` (`M-029`).
+pub fn host_devbox_check_dir_owned_by(
+    data_dir: str,
+    expected_uid: u32,
+) needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
     if data_dir.is_empty() {
         fail ServerError.InvalidArg { detail: "Devbox requires a non-empty private data directory (0700)" }
     }
@@ -79,6 +126,22 @@ pub fn host_devbox_check_dir(data_dir: str) needs { std.sys.Fs } fails { ServerE
             detail: "Devbox requires a private data directory (0700): $data_dir",
         }
     }
+    let dir_uid = host_devbox_path_uid(data_dir)?
+    if dir_uid != expected_uid {
+        fail ServerError.InvalidArg {
+            detail: "Devbox data directory '$data_dir' uid ($dir_uid) does not match euid ($expected_uid)",
+        }
+    }
+}
+
+/// Validates that `data_dir` exists, is a real directory (not a symlink), has no
+/// group/other permission bits (`0700` or stricter), and is owned by `euid()`, matching `checkDevboxDirectory`.
+pub fn host_devbox_check_dir(data_dir: str) needs { std.sys.Fs, std.sys.Process } fails { ServerError } {
+    let euid = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => fail ServerError.Io { context: "devbox.current_euid", detail: "could not determine current euid" },
+    }
+    host_devbox_check_dir_owned_by(data_dir, euid)?
 }
 
 /// Validates Unix domain socket path bytes against `max_len` (`107` Linux / `103` macOS)
@@ -349,6 +412,8 @@ priv struct DevboxClientConn {
     frag: RelayWsFragmenter
     e2ee: Vec<HostRelayE2eeSession>
     e2ee_authed: bool
+    conn_id: str
+    last_notified_relay_url: str
     device_id: Option<str>
     opened_at_ms: i64
     last_activity_ms: i64
@@ -372,6 +437,8 @@ priv fn DevboxClientConn.new(fd: i32, now_ms: i64) -> DevboxClientConn {
         frag: RelayWsFragmenter.new(),
         e2ee: [],
         e2ee_authed: false,
+        conn_id: "",
+        last_notified_relay_url: "",
         device_id: .None,
         opened_at_ms: now_ms,
         last_activity_ms: now_ms,
@@ -568,6 +635,7 @@ pub fn host_devbox_serve(
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
+    std.sys.Process,
     std.sys.Random,
     std.sys.Stdio,
 } fails { ServerError } {
@@ -976,8 +1044,13 @@ pub fn host_devbox_serve(
             }
         }
 
-        // Sweep idle HTTP / WebSocket connections, E2EE auth challenge deadlines, AND revoked live devices.
+        // Sweep idle HTTP / WebSocket connections, E2EE auth challenge deadlines, revoked live devices,
+        // AND push `e2ee-relay-available` to authenticated direct legs whenever the relay becomes available (`M-029`).
         if !stopping && conns.len() > 0 {
+            let live_relay_url = match host_relay_read_live_state(db) {
+                .Some(ls) if ls.connected && !ls.url.is_empty() => ls.url,
+                _ => "",
+            }
             let fds = conns.keys()
             for k in 0..fds.len() {
                 let cfd = fds[k]
@@ -1006,6 +1079,18 @@ pub fn host_devbox_serve(
                     } else if timed_out {
                         devbox_close_client(mut poll, move conn, mut upstream_to_client)
                     } else {
+                        if conn.mode == .E2eeDirect && conn.e2ee_authed && !conn.closing && !live_relay_url.is_empty() && conn.last_notified_relay_url != live_relay_url {
+                            let nw = std.json.Writer.with_capacity(128)
+                            nw.begin_object()
+                            nw.field_str("type", "e2ee-relay-available")
+                            nw.field_str("url", live_relay_url)
+                            nw.end_object()
+                            if devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_AUTH_JSON, nw.finish(), config.max_outbox_bytes) {
+                                conn.last_notified_relay_url = live_relay_url.clone()
+                                let _ = devbox_flush_outbox(conn.fd, mut conn.outbox)
+                                let _ = devbox_watch_fd(mut poll, conn.fd, conn.outbox.len() > 0u64, true)
+                            }
+                        }
                         conns.insert(cfd, move conn)
                     }
                 }
@@ -1014,12 +1099,14 @@ pub fn host_devbox_serve(
         continue
     }
 
-    // Graceful teardown: close all clients & upstreams, close poller & listener, unlink owned socket inode.
+    // Graceful teardown: close E2EE direct legs with WS 4408 `host_stopping` (`M-030`), unlink owned socket inode.
     let fds = conns.keys()
     for i in 0..fds.len() {
         if conns.remove(fds[i]) is .Some(conn) {
             if conn.mode != .Http && !conn.closing {
-                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "devbox_shutdown")
+                let close_code = if conn.mode == .E2eeDirect { RELAY_CLOSE_PEER_GONE.to_u16() } else { HOST_WS_CLOSE_GOING_AWAY }
+                let close_reason = if conn.mode == .E2eeDirect { "host_stopping" } else { "devbox_shutdown" }
+                host_ws_encode_close(mut conn.outbox, close_code, close_reason)
                 let _ = devbox_flush_outbox(conn.fd, mut conn.outbox)
             }
             devbox_close_client(mut poll, move conn, mut upstream_to_client)
@@ -1058,6 +1145,7 @@ pub fn host_devbox_run_cli(
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
+    std.sys.Process,
     std.sys.Random,
     std.sys.Stdio,
 } {
