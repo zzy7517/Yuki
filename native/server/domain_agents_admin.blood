@@ -150,12 +150,16 @@ pub fn da_create_remote_agent_home(
     let root_dir = "$base_home/$SSH_REMOTE_ROOT_NAME"
     let agents_dir = "$root_dir/agents"
 
-    // 1. Ensure `<home>/.yuki-remote/agents` exists (allowing `"exists"`).
-    let w1 = std.json.Writer.with_capacity(128)
+    // 1. Ensure `<home>/.yuki-remote/agents` exists using canonical `{ callId, op }` envelope.
+    let w1 = std.json.Writer.with_capacity(160)
+    w1.begin_object()
+    w1.field_str("callId", "agent-home-root-$agent_id")
+    w1.key("op")
     w1.begin_object()
     w1.field_str("op", "mkdir")
     w1.field_str("parent", root_dir)
     w1.field_str("name", "agents")
+    w1.end_object()
     w1.end_object()
     match client.rpc_call("places.serve", w1.finish(), 30_000u64) {
         .Ok(raw1) => {
@@ -176,12 +180,16 @@ pub fn da_create_remote_agent_home(
         },
     }
 
-    // 2. Create `<home>/.yuki-remote/agents/<agent_id>`.
-    let w2 = std.json.Writer.with_capacity(160)
+    // 2. Create `<home>/.yuki-remote/agents/<agent_id>` using canonical `{ callId, op }` envelope.
+    let w2 = std.json.Writer.with_capacity(192)
+    w2.begin_object()
+    w2.field_str("callId", "agent-home-$agent_id")
+    w2.key("op")
     w2.begin_object()
     w2.field_str("op", "mkdir")
     w2.field_str("parent", agents_dir)
     w2.field_str("name", agent_id)
+    w2.end_object()
     w2.end_object()
     let made = client.rpc_call("places.serve", w2.finish(), 30_000u64)
     client.close()
@@ -238,77 +246,7 @@ priv fn da_places_serve_extract_path(raw: str) -> Option<str> {
 // Section 2: Remote Forwarding for `agents.{runtimes,library,runtimeAdmin}`
 // ============================================================================
 
-priv fn da_forward_remote_runtimes(
-    db: SqliteDb,
-    rt: HostRuntimeState,
-    machine_id: str,
-    ids_only: bool,
-    filter: str,
-    fresh: bool,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if ids_only {
-        if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
-            let meta_rts = da_remote_meta_str_array(meta, "runtimes")
-            if !meta_rts.is_empty() {
-                let w = std.json.Writer.with_capacity(256)
-                w.begin_object()
-                w.key("runtimes")
-                w.begin_array()
-                w.end_array()
-                host_json_write_str_array(mut w, "ids", meta_rts)
-                w.end_object()
-                return .Ok { result_json: w.finish(), events: [] }
-            }
-        }
-        let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
-            .Ok(pair) => move pair,
-            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
-        }
-        let (client, _) = move opened
-        let rts = client.hello.runtimes.clone()
-        client.close()
-        let w = std.json.Writer.with_capacity(256)
-        w.begin_object()
-        w.key("runtimes")
-        w.begin_array()
-        w.end_array()
-        host_json_write_str_array(mut w, "ids", rts)
-        w.end_object()
-        return .Ok { result_json: w.finish(), events: [] }
-    }
-
-    let pw = std.json.Writer.with_capacity(128)
-    pw.begin_object()
-    if !filter.is_empty() {
-        pw.field_str("runtimeId", filter)
-    }
-    if fresh {
-        pw.field_bool("fresh", true)
-    }
-    pw.end_object()
-    match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.inventory", pw.finish(), 120_000u64, .None) {
-        .Ok((raw, _)) => {
-            let trimmed = raw.trim()
-            if !trimmed.is_empty() && trimmed.byte(0) == '{' {
-                let b = host_str_bytes(trimmed)
-                let cur = std.json.Cursor.new(b.view_of())
-                if (try cur.next_doc()) is .Ok(.Some(doc)) {
-                    if acp_json_opt_field(doc, "runtimes").is_some() {
-                        return .Ok { result_json: trimmed, events: [] }
-                    }
-                    if acp_json_opt_str(doc, "id").is_some() {
-                        return .Ok { result_json: "{\"runtimes\":[$trimmed]}", events: [] }
-                    }
-                }
-            }
-            if !trimmed.is_empty() && trimmed.byte(0) == '[' {
-                return .Ok { result_json: "{\"runtimes\":$trimmed}", events: [] }
-            }
-            .Ok { result_json: "{\"runtimes\":[]}", events: [] }
-        },
-        .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
-    }
-}
+// `da_forward_remote_runtimes` & `da_check_remote_runtime_available` live in `domain_runtime_profiles_assets.blood`.
 
 pub fn da_forward_remote_library(
     db: SqliteDb,
@@ -857,7 +795,7 @@ priv fn da_admin_lock_key(runtime: str, profile_id_opt: Option<str>) -> str {
     }
 }
 
-priv fn da_admin_save_ticket(data_dir: str, t: DaAdminTicket) -> Result<(), str> needs { std.sys.Fs } {
+priv fn da_admin_save_ticket(data_dir: str, t: DaAdminTicket) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
     let _ = da_admin_ensure_tickets_dir(data_dir)?
     let .Some(path) = da_admin_ticket_path(data_dir, t.ticket) else {
         return .Err("invalid ticket id")
@@ -887,9 +825,18 @@ priv fn da_admin_save_ticket(data_dir: str, t: DaAdminTicket) -> Result<(), str>
     w.field_i64("expiresAt", t.expires_at)
     w.end_object()
     let bytes = host_str_bytes(w.finish())
-    match try std.sys.Fs.write_atomic(path, bytes.view_of()) {
+    let nonce = host_random_id("tmp-", 6u64) ?? "tmp-${t.owner_pid}-${t.prompt_seq}"
+    let staging = "$path.$nonce"
+    match mcli_write_file_mode(staging, bytes.view_of(), MCLI_FILE_MODE) {
+        .Ok(_) => (),
+        .Err((_, msg)) => return .Err(msg),
+    }
+    match try std.sys.Fs.rename(staging, path) {
         .Ok(_) => .Ok(()),
-        .Err(err) => .Err(err.kind.message()),
+        .Err(err) => {
+            match try std.sys.Fs.remove(staging) { .Ok(_) | .Err(_) => () }
+            .Err(err.kind.message())
+        },
     }
 }
 
@@ -1696,8 +1643,15 @@ priv fn da_handle_admin_ticket_op(
         }
         return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"expired\"}", events: [] }
     }
+    // Reject cross-runtime / cross-profile ticket access WITHOUT killing or deleting the owner's ticket!
+    if t.lock_key != lock_key {
+        if req_action == "cancel" {
+            return .Ok { result_json: "{\"kind\":\"done\",\"status\":\"cancelled\"}", events: [] }
+        }
+        return .Ok { result_json: "{\"kind\":\"failed\",\"reason\":\"expired\"}", events: [] }
+    }
     let cur_pid = std.os.current_pid().to_i64()
-    if t.lock_key != lock_key || t.owner_pid != cur_pid || now_ms >= t.expires_at {
+    if t.owner_pid != cur_pid || now_ms >= t.expires_at {
         da_admin_cleanup_ticket_process(t)
         da_admin_delete_ticket_file(rt.subs.data_dir, t.ticket)
         if req_action == "cancel" {

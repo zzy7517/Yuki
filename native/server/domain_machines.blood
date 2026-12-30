@@ -1207,7 +1207,9 @@ priv fn dmach_handle_resources(
     }
 
     // 2. Sample direct primary machine with stateful CPU delta baseline + real disk + proc_table!
-    let now_ns = std.sys.Clock.now()
+    // Use the exact same Unix-epoch nanosecond domain as `dmach_encode_machine_list` so the 1s
+    // `BROKER_MIN_CPU_WINDOW_NS` guard is never skewed across `machines.resources` and state projections.
+    let now_ns = if now_ms > 0i64 { now_ms.to_u64() * 1_000_000u64 } else { 0u64 }
     let base = dmach_load_baseline(rt.subs.data_dir)
     let warnings: Vec<str> = broker_warnings
     let machine_snap = dmach_sample_primary_snapshot(mut base, rt.subs.data_dir, now_ms, now_ns)

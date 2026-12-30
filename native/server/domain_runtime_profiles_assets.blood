@@ -740,13 +740,45 @@ pub fn rp_forward_remote_management_op(
     profile_id: Option<str>,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let prof_opt: Option<RuntimeProfileRow> = match profile_id {
+        .Some(pid) if !pid.trim().is_empty() => {
+            match try domain_runtime_profiles_require_for(db, pid.trim(), machine_id, runtime) {
+                .Ok(.Ok(row)) => .Some(row),
+                .Ok(.Err(e)) => return e,
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+            }
+        },
+        _ => .None,
+    }
     if action == "testConnection" {
-        let pw = std.json.Writer.with_capacity(128)
-        pw.begin_object()
-        pw.field_str("runtimeId", runtime)
-        if profile_id is .Some(pid) { pw.field_str("profileId", pid) }
-        pw.end_object()
-        return match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.authStatus", pw.finish(), 60_000u64, .None) {
+        let rpc_res = match prof_opt {
+            .Some(prof) => {
+                // `runtime.authStatus` has no profile parameter in the remote daemon; probe isolated
+                // profiles via `runtime.admin` `{ runtimeId, request: { action: "account" }, profile }`.
+                let pw = std.json.Writer.with_capacity(256)
+                pw.begin_object()
+                pw.field_str("runtimeId", runtime)
+                pw.key("request")
+                pw.begin_object()
+                pw.field_str("action", "account")
+                pw.end_object()
+                pw.key("profile")
+                pw.begin_object()
+                pw.field_str("id", prof.id)
+                pw.field_bool("sharedHostAssets", prof.shared_host_assets)
+                pw.end_object()
+                pw.end_object()
+                ssh_remote_machine_rpc(db, rt, machine_id, "runtime.admin", pw.finish(), 60_000u64, .Some("runtime.profilePrepare"))
+            },
+            .None => {
+                let pw = std.json.Writer.with_capacity(128)
+                pw.begin_object()
+                pw.field_str("runtimeId", runtime)
+                pw.end_object()
+                ssh_remote_machine_rpc(db, rt, machine_id, "runtime.authStatus", pw.finish(), 60_000u64, .None)
+            },
+        }
+        return match rpc_res {
             .Ok((raw, _)) => {
                 let state = "ready"
                 let account_hint: Option<str> = .None
@@ -755,7 +787,18 @@ pub fn rp_forward_remote_management_op(
                 let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
                 let cur = std.json.Cursor.new(b.view_of())
                 if (try cur.next_doc()) is .Ok(.Some(doc)) {
-                    let kind = acp_json_opt_str(doc, "kind") ?? acp_json_opt_str(doc, "status") ?? "ready"
+                    let auth_doc = if acp_json_opt_str(doc, "kind") == .Some("account") {
+                        match acp_json_opt_field(doc, "account") {
+                            .Some(acc) => match acp_json_opt_field(acc, "auth") {
+                                .Some(af) => af,
+                                .None => doc,
+                            },
+                            .None => doc,
+                        }
+                    } else {
+                        doc
+                    }
+                    let kind = acp_json_opt_str(auth_doc, "kind") ?? acp_json_opt_str(auth_doc, "status") ?? "ready"
                     if kind == "logged_out" || kind == "needs_login" {
                         state = "needs_login"
                         err_code = .Some("needs_login")
@@ -765,8 +808,8 @@ pub fn rp_forward_remote_management_op(
                         state = "failed"
                         err_code = .Some("connection_failed")
                     }
-                    account_hint = match acp_json_opt_str(doc, "email") { .Some(v) => .Some(v), .None => acp_json_opt_str(doc, "account") }
-                    detail = acp_json_opt_str(doc, "detail")
+                    account_hint = match acp_json_opt_str(auth_doc, "email") { .Some(v) => .Some(v), .None => acp_json_opt_str(auth_doc, "account") }
+                    detail = acp_json_opt_str(auth_doc, "detail")
                 }
                 match try mcli_save_probe_status(
                     db,
@@ -801,12 +844,22 @@ pub fn rp_forward_remote_management_op(
     }
 
     if action == "queryQuota" {
-        let pw = std.json.Writer.with_capacity(128)
+        let pw = std.json.Writer.with_capacity(224)
         pw.begin_object()
         pw.field_str("runtimeId", runtime)
-        if profile_id is .Some(pid) { pw.field_str("profileId", pid) }
+        let req_cap: Option<str> = match prof_opt {
+            .Some(prof) => {
+                pw.key("profile")
+                pw.begin_object()
+                pw.field_str("id", prof.id)
+                pw.field_bool("sharedHostAssets", prof.shared_host_assets)
+                pw.end_object()
+                .Some("runtime.profilePrepare")
+            },
+            .None => .None,
+        }
         pw.end_object()
-        return match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.accountUsage", pw.finish(), 60_000u64, .None) {
+        return match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.accountUsage", pw.finish(), 60_000u64, req_cap) {
             .Ok((raw, _)) => {
                 let status = "ok"
                 let plan: Option<str> = .None
@@ -1048,4 +1101,154 @@ priv fn da_ensure_agent_home_tx(
         let _ = link.step()?
     }
     proj_id
+}
+
+/// Checks whether a connected SSH machine advertises `runtime` in `hello.runtimes`
+/// (consulting `ssh_host_runtime.remote_meta_json` first, falling back to live `hello`).
+priv fn da_check_remote_runtime_available(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    runtime: str,
+) -> Result<(), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if da_check_machine_online(db, rt, machine_id) is .Err(e) {
+        return .Err(e)
+    }
+    if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
+        let meta_rts = da_remote_meta_str_array(meta, "runtimes")
+        if !meta_rts.is_empty() {
+            if host_vec_contains_str(meta_rts, runtime) {
+                return .Ok(())
+            }
+            return .Err(.Err {
+                message: "that SSH host has no runtime '$runtime'",
+                problem_code: .Some("unknown_runtime"),
+            })
+        }
+    }
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let (client, _) = move opened
+    let offered = host_vec_contains_str(client.hello.runtimes, runtime)
+    client.close()
+    if !offered {
+        return .Err(.Err {
+            message: "that SSH host has no runtime '$runtime'",
+            problem_code: .Some("unknown_runtime"),
+        })
+    }
+    .Ok(())
+}
+
+/// Forwards `agents.runtimes` to a connected SSH machine. Always passes `runtimeId` on every
+/// `runtime.inventory` call (enumerating remote `hello.runtimes` when `filter` is empty).
+priv fn da_forward_remote_runtimes(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    ids_only: bool,
+    filter: str,
+    fresh: bool,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ids_only {
+        if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
+            let meta_rts = da_remote_meta_str_array(meta, "runtimes")
+            if !meta_rts.is_empty() {
+                let w = std.json.Writer.with_capacity(256)
+                w.begin_object()
+                w.key("runtimes")
+                w.begin_array()
+                w.end_array()
+                host_json_write_str_array(mut w, "ids", meta_rts)
+                w.end_object()
+                return .Ok { result_json: w.finish(), events: [] }
+            }
+        }
+        let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+            .Ok(pair) => move pair,
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        let (client, _) = move opened
+        let rts = client.hello.runtimes.clone()
+        client.close()
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.key("runtimes")
+        w.begin_array()
+        w.end_array()
+        host_json_write_str_array(mut w, "ids", rts)
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    if !filter.is_empty() {
+        let pw = std.json.Writer.with_capacity(128)
+        pw.begin_object()
+        pw.field_str("runtimeId", filter)
+        if fresh { pw.field_bool("fresh", true) }
+        pw.end_object()
+        return match ssh_remote_machine_rpc(db, rt, machine_id, "runtime.inventory", pw.finish(), 120_000u64, .None) {
+            .Ok((raw, _)) => {
+                let trimmed = raw.trim()
+                if !trimmed.is_empty() && trimmed.byte(0) == '{' {
+                    let b = host_str_bytes(trimmed)
+                    let cur = std.json.Cursor.new(b.view_of())
+                    if (try cur.next_doc()) is .Ok(.Some(doc)) {
+                        if acp_json_opt_field(doc, "runtimes").is_some() {
+                            return .Ok { result_json: trimmed, events: [] }
+                        }
+                        if acp_json_opt_str(doc, "id").is_some() {
+                            return .Ok { result_json: "{\"runtimes\":[$trimmed]}", events: [] }
+                        }
+                    }
+                }
+                if !trimmed.is_empty() && trimmed.byte(0) == '[' {
+                    return .Ok { result_json: "{\"runtimes\":$trimmed}", events: [] }
+                }
+                .Ok { result_json: "{\"runtimes\":[]}", events: [] }
+            },
+            .Err((code, msg)) => .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+
+    // Unfiltered remote `agents.runtimes`: enumerate each offered runtime with explicit `runtimeId`.
+    let opened = match ssh_remote_open_for_machine(db, rt, machine_id, false) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let (client, _) = move opened
+    let rts: Vec<str> = if !client.hello.runtimes.is_empty() {
+        client.hello.runtimes.clone()
+    } else if da_read_ssh_remote_meta(db, machine_id) is .Some(meta) {
+        da_remote_meta_str_array(meta, "runtimes")
+    } else {
+        []
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"runtimes\":[")
+    let emitted: u64 = 0u64
+    for i in 0..rts.len() {
+        let rt_id = rts[i]
+        let pw = std.json.Writer.with_capacity(96)
+        pw.begin_object()
+        pw.field_str("runtimeId", rt_id)
+        if fresh { pw.field_bool("fresh", true) }
+        pw.end_object()
+        match client.rpc_call("runtime.inventory", pw.finish(), 60_000u64) {
+            .Ok(raw) => {
+                let tr = raw.trim()
+                if !tr.is_empty() && tr.byte(0) == '{' {
+                    if emitted > 0u64 { out.push_byte(',') }
+                    out.push_str(tr)
+                    emitted += 1u64
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    client.close()
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
 }

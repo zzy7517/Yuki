@@ -118,20 +118,33 @@ priv fn w3b2_make_mock_ssh(
     b.push_str("            'home':REMOTE_HOME,'runtimes':['claude','codex'],'capabilities':CAPS\n")
     b.push_str("        }})\n")
     b.push_str("    elif method == 'places.serve':\n")
-    b.push_str("        parent = params.get('parent', '')\n")
-    b.push_str("        name = params.get('name', '')\n")
+    b.push_str("        cid = params.get('callId')\n")
+    b.push_str("        op = params.get('op')\n")
+    b.push_str("        if not isinstance(cid, str) or not cid or not isinstance(op, dict) or op.get('op') != 'mkdir':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: places.serve requires {callId, op}'}})\n")
+    b.push_str("            continue\n")
+    b.push_str("        parent = op.get('parent', '')\n")
+    b.push_str("        name = op.get('name', '')\n")
     b.push_str("        full = parent.rstrip('/') + '/' + name\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{'path':full,'display':full}}})\n")
     b.push_str("    elif method == 'runtime.inventory':\n")
-    b.push_str("        rt_id = params.get('runtimeId', 'claude')\n")
+    b.push_str("        rt_id = params.get('runtimeId')\n")
+    b.push_str("        if not isinstance(rt_id, str) or not rt_id:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: runtime.inventory requires runtimeId'}})\n")
+    b.push_str("            continue\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'id':rt_id,'label':'Remote '+rt_id,'status':'available','version':'2.3.4','canLead':True,'models':[]}})\n")
     b.push_str("    elif method == 'runtime.library':\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'sequence':9,'remoteMachine':params.get('machineId'),'action':params.get('action'),'sections':{'list':[{'id':'rem-1','name':'remote-mcp'}]}}})\n")
     b.push_str("    elif method == 'runtime.admin':\n")
     b.push_str("        req = params.get('request', {})\n")
     b.push_str("        act = req.get('action', '')\n")
+    b.push_str("        prof = params.get('profile')\n")
+    b.push_str("        if prof is not None and (not isinstance(prof, dict) or not isinstance(prof.get('id'), str) or not isinstance(prof.get('sharedHostAssets'), bool)):\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: invalid profile object'}})\n")
+    b.push_str("            continue\n")
     b.push_str("        if act == 'account':\n")
-    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'account','account':{'auth':{'kind':'logged_in','email':'remote@devbox.test','plan':'max'},'usage':{'kind':'unsupported','reason':'remote'}}}})\n")
+    b.push_str("            em = ('profile-' + prof['id'] + '@devbox.test') if prof else 'remote@devbox.test'\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'account','account':{'auth':{'kind':'logged_in','email':em,'plan':'max'},'usage':{'kind':'unsupported','reason':'remote'}}}})\n")
     b.push_str("        elif act == 'logout':\n")
     b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'done','status':'logged_out'}})\n")
     b.push_str("        elif act == 'install':\n")
@@ -143,9 +156,20 @@ priv fn w3b2_make_mock_ssh(
     b.push_str("    elif method == 'runtime.profileRemove':\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'removed':True,'credentialsCleared':True,'cleanupStatus':'cleared'}})\n")
     b.push_str("    elif method == 'runtime.authStatus':\n")
+    b.push_str("        if 'profileId' in params or 'profile' in params:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: runtime.authStatus has no profile parameter'}})\n")
+    b.push_str("            continue\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'logged_in','email':'ssh-user@devbox.test'}})\n")
     b.push_str("    elif method == 'runtime.accountUsage':\n")
-    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'available','plan':'pro','email':'ssh-user@devbox.test','pools':[{'id':'rem-5h','usedPercent':33}]}})\n")
+    b.push_str("        if 'profileId' in params:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: runtime.accountUsage expects profile object, not flat profileId'}})\n")
+    b.push_str("            continue\n")
+    b.push_str("        prof = params.get('profile')\n")
+    b.push_str("        if prof is not None and (not isinstance(prof, dict) or not isinstance(prof.get('id'), str) or not isinstance(prof.get('sharedHostAssets'), bool)):\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32602,'message':'bad_request: invalid profile object'}})\n")
+    b.push_str("            continue\n")
+    b.push_str("        em = ('quota-' + prof['id'] + '@devbox.test') if prof else 'ssh-user@devbox.test'\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'kind':'available','plan':'pro','email':em,'pools':[{'id':'rem-5h','usedPercent':33}]}})\n")
     b.push_str("    elif method == 'schedules.guard':\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'allowed':(not GUARD_BUSY),'busy':GUARD_BUSY}})\n")
     b.push_str("    elif method == 'schedules.sync':\n")
@@ -251,7 +275,8 @@ test "M-038: agents remote forwarding (create home, runtimes, library, runtimeAc
             let local_home = std.path.join(std.path.join(tmp.path(), "agents"), ag_id)
             assert !(std.sys.Fs.exists(local_home) ?? false)
 
-            // 3. Remote runtime not offered by remote `hello.runtimes` is rejected (`unknown_runtime`).
+            // 3. Remote runtime not offered by remote `hello.runtimes` is rejected (`unknown_runtime`)
+            //    on BOTH `agents.create` and `agents.update`!
             let .Some(bad_rt) = domain_agents_dispatch(
                 db, mut rt, "agents", "create",
                 "{\"name\":\"BadRemoteRt\",\"runtime\":\"pi\",\"machineId\":\"mach-ssh-m038\"}",
@@ -259,13 +284,29 @@ test "M-038: agents remote forwarding (create home, runtimes, library, runtimeAc
             ) else { assert false; return }
             assert bad_rt is .Err { problem_code: .Some("unknown_runtime"), .. }
 
-            // 4. `agents.runtimes` forwards to remote `runtime.inventory` (both `ids: true` and filtered).
+            let .Some(bad_upd_rt) = domain_agents_dispatch(
+                db, mut rt, "agents", "update",
+                "{\"agentId\":\"$ag_id\",\"runtime\":\"pi\"}",
+                caller, now + 2i64,
+            ) else { assert false; return }
+            assert bad_upd_rt is .Err { problem_code: .Some("unknown_runtime"), .. }
+
+            // 4. `agents.runtimes` forwards to remote `runtime.inventory` (`ids: true`, unfiltered
+            //    per-runtime enumeration with explicit `runtimeId`, and single-runtime filtered).
             let .Some(.Ok { result_json: rt_ids, .. }) = domain_agents_dispatch(
                 db, mut rt, "agents", "runtimes",
                 "{\"machineId\":\"mach-ssh-m038\",\"ids\":true}",
                 caller, now + 3i64,
             ) else { assert false; return }
             assert rt_ids.contains("\"claude\"") && rt_ids.contains("\"codex\"") && !rt_ids.contains("\"qoder\"")
+
+            let .Some(.Ok { result_json: rt_all, .. }) = domain_agents_dispatch(
+                db, mut rt, "agents", "runtimes",
+                "{\"machineId\":\"mach-ssh-m038\"}",
+                caller, now + 3i64,
+            ) else { assert false; return }
+            assert rt_all.contains("\"label\":\"Remote claude\"")
+            assert rt_all.contains("\"label\":\"Remote codex\"")
 
             let .Some(.Ok { result_json: rt_one, .. }) = domain_agents_dispatch(
                 db, mut rt, "agents", "runtimes",
@@ -445,6 +486,26 @@ test "M-039: interactive PTY runtimeAdmin (login/poll/answer/cancel/logout/provi
         let prompt_id = ldoc.get("prompt")?.get("id")?.as_str() ?? ""
         assert !prompt_id.is_empty()
 
+        // Ticket file must be created with private 0600 permissions!
+        let ticket_file = std.path.join(std.path.join(std.path.join(tmp.path(), "runtime-admin"), "tickets"), "$ticket.json")
+        let tst = std.sys.Fs.lstat(ticket_file)?
+        assert (tst.mode & 511u16) == 384u16
+
+        // Cross-runtime `poll` / `cancel` with another runtime's ticket MUST NOT kill or delete the owner's ticket!
+        let .Some(.Ok { result_json: x_poll, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"claude\",\"request\":{\"action\":\"poll\",\"ticket\":\"$ticket\"}}",
+            caller, now + 5i64,
+        ) else { assert false; return }
+        assert x_poll.contains("\"reason\":\"expired\"")
+        let .Some(.Ok { result_json: x_cancel, .. }) = domain_agents_dispatch(
+            db, mut rt, "agents", "runtimeAdmin",
+            "{\"runtime\":\"claude\",\"request\":{\"action\":\"cancel\",\"ticket\":\"$ticket\"}}",
+            caller, now + 5i64,
+        ) else { assert false; return }
+        assert x_cancel.contains("\"status\":\"cancelled\"")
+        assert (std.sys.Fs.exists(ticket_file) ?? false)
+
         // Stale promptId is rejected without killing the ticket.
         let .Some(.Ok { result_json: stale_ans, .. }) = domain_agents_dispatch(
             db, mut rt, "agents", "runtimeAdmin",
@@ -590,6 +651,11 @@ test "M-040: leader.globalChat guard, UUID-primary delete + auto-pause schedule 
         ) else { assert false; return }
         assert u_pers is .Err { problem_code: .Some("no_persona"), .. }
 
+        // Seed a cold SQLite session (`retired = 0`) and prove runtime switch retires it (`retired = 1`)!
+        db.exec(
+            "INSERT INTO session (id, agent_id, runtime, cwd, retired, created_at, updated_at)
+             VALUES ('sess-m040-old', '$ag_id', 'claude', '/tmp', 0, 1000, 1000);",
+        )?
         let .Some(.Ok { result_json: u_sw, .. }) = domain_agents_dispatch(
             db, mut rt, "agents", "update",
             "{\"agentId\":\"$ag_id\",\"runtime\":\"codex\"}",
@@ -598,6 +664,7 @@ test "M-040: leader.globalChat guard, UUID-primary delete + auto-pause schedule 
         assert u_sw.contains("\"runtime\":\"codex\"")
         assert u_sw.contains("\"thinkingLevel\":null")
         assert u_sw.contains("\"model\":null")
+        assert (host_sql_query_opt_i64_1(db, "SELECT retired FROM session WHERE id = ?1;", "sess-m040-old")? ?? 0i64) == 1i64
 
         for i in 0..10 {
             let .Some(.Ok { .. }) = domain_agents_dispatch(
@@ -851,7 +918,7 @@ test "M-041: sharedHostAssets materialization & reconciliation, delete guards, p
                 caller, now + 23i64,
             ) else { assert false; return }
             assert rtc.contains("\"state\":\"ready\"")
-            assert rtc.contains("\"ssh-user@devbox.test\"")
+            assert rtc.contains("\"profile-$rpid@devbox.test\"")
 
             let .Some(.Ok { result_json: rqq, .. }) = domain_runtime_profiles_dispatch(
                 db, mut rt, "runtimeProfiles", "queryQuota",
@@ -860,6 +927,7 @@ test "M-041: sharedHostAssets materialization & reconciliation, delete guards, p
             ) else { assert false; return }
             assert rqq.contains("\"status\":\"ok\"")
             assert rqq.contains("\"rem-5h\"")
+            assert rqq.contains("\"quota-$rpid@devbox.test\"")
 
             // Remote delete with unbound (`agent_id IS NULL`) schedule on `mach-ssh-m041`:
             // invokes `schedules.guard`, then `runtime.profileRemove`!
@@ -879,7 +947,7 @@ test "M-041: sharedHostAssets materialization & reconciliation, delete guards, p
 
             let log_txt = std.sys.Fs.read_text(rpc_log)?
             assert log_txt.contains("\"runtime.profilePrepare\"")
-            assert log_txt.contains("\"runtime.authStatus\"")
+            assert log_txt.contains("\"runtime.admin\"")
             assert log_txt.contains("\"runtime.accountUsage\"")
             assert log_txt.contains("\"schedules.guard\"")
             assert log_txt.contains("\"runtime.profileRemove\"")
@@ -960,7 +1028,15 @@ test "M-042: primary stateful CPU delta + disk + process-tree metrics, remote SS
         ) else { assert false; return }
         let d2 = std.json.Value.parse(r2)?
         assert d2.get("machine")?.get("cpu")?.get("percent")?.as_u64().is_some()
-        assert d2.get("machine")?.get("cpu")?.get("usedCores")?.as_f64().is_some()
+        let r2_cores = d2.get("machine")?.get("cpu")?.get("usedCores")?.as_f64()
+        assert r2_cores.is_some()
+        // Baseline `atNs` must use the exact same Unix-epoch ns domain as `dmach_encode_machine_list`
+        // so calling `machines` state projection 500ms later respects the 1s window without clock skew!
+        let bdoc2 = std.json.Value.parse(std.sys.Fs.read_text(base_path)?)?
+        assert bdoc2.get("atNs")?.as_u64() == .Some((now + 2000i64).to_u64() * 1_000_000u64)
+        let .Some(snap_sub1s) = domain_machines_project_state(db, rt, "machines", false, now + 2500i64) else { assert false; return }
+        let p_sub1s = std.json.Value.parse(snap_sub1s.sections[0].json)?.at(0)?
+        assert p_sub1s.get("resources")?.get("cpu")?.get("usedCores")?.as_f64() == r2_cores
 
         // 2. Remote SSH `machines.resources` forwarding + SQLite enrichment + SSH `MachineView` metadata!
         let bin_dir = std.path.join(tmp.path(), "mock-ssh-m042")

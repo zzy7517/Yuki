@@ -766,8 +766,16 @@ priv fn da_handle_update(
             if !domain_agents_is_valid_runtime(trimmed) {
                 return .Err { message: "unknown runtime '$trimmed'", problem_code: .Some("unknown_runtime") }
             }
-            if is_primary && trimmed != existing.runtime && !da_runtime_is_installed_primary(db, rt, primary_id, trimmed) {
-                return .Err { message: "this machine has no runtime '$trimmed'", problem_code: .Some("unknown_runtime") }
+            if trimmed != existing.runtime {
+                if is_primary {
+                    if !da_runtime_is_installed_primary(db, rt, primary_id, trimmed) {
+                        return .Err { message: "this machine has no runtime '$trimmed'", problem_code: .Some("unknown_runtime") }
+                    }
+                } else {
+                    if da_check_remote_runtime_available(db, rt, current_mid, trimmed) is .Err(e) {
+                        return e
+                    }
+                }
             }
             trimmed
         },
@@ -869,6 +877,15 @@ priv fn da_handle_update(
             up.bind_i64(2, now_ms)?
             up.bind_text(3, agent_id)?
             let _ = up.step()?
+        }
+        if switching_runtime || next_profile != existing.profile_id {
+            let ret = db.prepare(
+                "UPDATE session SET retired = 1, updated_at = ?1 WHERE agent_id = ?2 AND retired = 0;",
+            )?
+            defer ret.finalize_quiet()
+            ret.bind_i64(1, now_ms)?
+            ret.bind_text(2, agent_id)?
+            let _ = ret.step()?
         }
         let .Some(row) = da_get_full_agent(db, agent_id)? else {
             fail ServerError.Assertion { detail: "agent '$agent_id' disappeared" }
