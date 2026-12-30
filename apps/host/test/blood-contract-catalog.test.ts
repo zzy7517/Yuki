@@ -32,8 +32,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
   validateStateSection,
+  validateStateSnapshot,
   type SchemaValidationError,
 } from "../../../packages/client-contracts/test/runtime-schema-validator";
+import { openDatabase } from "../src/db";
 import {
   launchStandaloneBloodHost,
   type StandaloneBloodHostHandle,
@@ -209,142 +211,52 @@ const CANONICAL_OPERATION_SET = new Set<string>(
 const CORE_OPERATION_TARGETS = new Set<string>(Object.keys(OPERATION_ACTIONS));
 
 /**
- * Temporary ratchet for the 63 legacy Blood-only op names present at baseline `0a373505`.
- *
- * Rules:
- * - NEVER add a new entry here. Any new non-canonical op fails Layer 1 immediately.
- * - As Wave 11A-Track4 / Wave 11B removes legacy names, delete them from this set until size === 0.
+ * Zero legacy Blood-only op names remain after Wave 11B integration.
+ * `hello.ops \ OPERATION_ACTIONS === ∅`.
  */
-export const KNOWN_LEGACY_NON_CANONICAL_OPS: ReadonlySet<string> = new Set([
-  "auth.status",
-  "devices.list",
-  "devices.register",
-  "devices.revoke",
-  "agents.list",
-  "projects.list",
-  "conversations.list",
-  "conversations.delete",
-  "conversations.archive",
-  "conversations.unarchive",
-  "chat.send",
-  "chat.approve",
-  "chat.cancel",
-  "sessions.list",
-  "sessions.delete",
-  "sessions.cancel",
-  "tasks.run",
-  "tasks.complete",
-  "tasks.gate",
-  "tasks.cleanupLock",
-  "tasks.cancel",
-  "tasks.dependencies.add",
-  "tasks.dependencies.remove",
-  "swarms.stopAll",
-  "schedules.list",
-  "schedules.trigger",
-  "memory.sync",
-  "memory.search",
-  "memory.status",
-  "library.mcp.upsert",
-  "library.mcp.list",
-  "library.skills.upsert",
-  "library.skills.list",
-  "terminal.open",
-  "terminal.write",
-  "terminal.resize",
-  "terminal.close",
-  "plugins.activate",
-  "plugins.invoke",
-  "plugins.disable",
-  "plugins.status",
-  "settings.get",
-  "settings.set",
-  "settings.list",
-  "settings.delete",
-  "workspaces.status",
-  "artifacts.publish",
-  "artifacts.read",
-  "attachments.put",
-  "attachments.get",
-  "channels.create",
-  "channels.list",
-  "channels.send",
-  "collab.mention",
-  "pairing.createInvite",
-  "pairing.redeem",
-  "pairing.revoke",
-  "pairing.status",
-  "usage.summary",
-  "usage.requests",
-  "machines.list",
-  "machines.status",
-  "runtimes.list",
-]);
+export const KNOWN_LEGACY_NON_CANONICAL_OPS: ReadonlySet<string> = new Set();
 
-/** Monotonic canonical ops floor (20 at `0a373505` -> 175 in Wave 11B -> 292 in Wave 12). */
-const MIN_CANONICAL_BLOOD_OPS = 20;
+/** Exact canonical P0 ops count in Wave 11B. */
+const EXACT_CANONICAL_BLOOD_OPS = 175;
 
-/** Temporary `0a373505` delta ratchet for legacy non-canonical `hello.state` targets. */
+/** All 16 implemented Eager P0 static state targets advertised in `hello.state`. */
+const EXPECTED_EAGER_STATE_TARGETS = [
+  "agents",
+  "projects",
+  "conversations",
+  "machines",
+  "runtimeProfiles",
+  "tasks",
+  "taskChats",
+  "inbox",
+  "swarms",
+  "schedules",
+  "prompts",
+  "workspaces",
+  "mcp",
+  "skills",
+  "artifacts",
+  "relay",
+] as const;
+
+/** Zero legacy non-canonical `hello.state` targets remain after Wave 11B. */
 export const KNOWN_LEGACY_NON_CANONICAL_STATE_TARGETS: ReadonlySet<string> =
-  new Set(["runtimes", "settings"]);
+  new Set();
 
-/** Temporary `0a373505` delta ratchet for legacy non-canonical sections on canonical targets. */
+/** Zero legacy non-canonical sections remain on canonical targets. */
 export const KNOWN_LEGACY_NON_CANONICAL_STATE_SECTIONS: Readonly<
   Record<string, ReadonlySet<string>>
-> = {
-  agents: new Set(["defaultAgentId"]),
-  usage: new Set(["summary"]),
-};
+> = {};
 
-/** Temporary `0a373505` delta ratchet for missing eager sections on advertised canonical targets. */
+/** Zero missing eager sections remain on advertised canonical targets. */
 export const KNOWN_MISSING_EAGER_STATE_SECTIONS: Readonly<
   Record<string, ReadonlySet<string>>
-> = {
-  agents: new Set(["deleted"]),
-  projects: new Set(["singleLeader", "deleted"]),
-  conversations: new Set([
-    "archiveCounts",
-    "archiveSettings",
-    "replySuggestions",
-    "settings",
-    "leaderInstructions",
-    "leaderProfile",
-    "memory",
-    "globalLeader",
-    "occupied",
-  ]),
-  tasks: new Set(["archived", "settings"]),
-  usage: new Set([
-    "agents",
-    "days",
-    "providers",
-    "models",
-    "routines",
-    "hourly",
-    "since",
-    "customPrices",
-    "pricing",
-  ]),
-};
+> = {};
 
-/**
- * Temporary `0a373505` schema-drift ratchet for canonical state section payloads emitted on an
- * empty DB (e.g. `machines.list[0]` missing `MachineView` fields at `0a373505`).
- * Shrink strictly to empty as Wave 11B aligns every encoder to `@yuki/client-contracts`.
- */
+/** Zero schema drift paths remain on canonical state section payloads. */
 const KNOWN_EMPTY_DB_SECTION_SCHEMA_DRIFT_PATHS: Readonly<
   Record<string, ReadonlySet<string>>
-> = {
-  "machines.list": new Set([
-    "machines.list[0].version",
-    "machines.list[0].platform",
-    "machines.list[0].install",
-    "machines.list[0].protocol",
-    "machines.list[0].updateError",
-    "machines.list[0].tailnetNode",
-    "machines.list[0].build",
-  ]),
-};
+> = {};
 
 /* --------------------------------------------------------------------------
  * Layer 2: Dynamic Plugin Namespace Isolation (`carbon-n7-design.md` §2.5 F4)
@@ -504,7 +416,11 @@ function isAdminOnlyOp(target: string, action: string): boolean {
       (action === "createInvite" || action === "revoke")) ||
     (target === "devices" && (action === "register" || action === "revoke")) ||
     (target === "relay" &&
-      (action === "createPairingCode" || action === "revokeDevice"))
+      (action === "configure" ||
+        action === "startLocal" ||
+        action === "createPairingCode" ||
+        action === "revokeDevice" ||
+        action === "devboxPair"))
   );
 }
 
@@ -560,7 +476,8 @@ export function callerPermitsStateTarget(
   return (
     callerPermitsOp(scopes, `${opTarget}.read`) ||
     callerPermitsOp(scopes, `${opTarget}.list`) ||
-    callerPermitsOp(scopes, `${opTarget}.status`)
+    callerPermitsOp(scopes, `${opTarget}.status`) ||
+    callerPermitsOp(scopes, `${opTarget}.get`)
   );
 }
 
@@ -794,11 +711,17 @@ describe.skipIf(!hasBloodBin)(
       const agents = () => reader.state().targets.agents;
       const leave = reader.wire.subscribe("agents");
       await waitUntil(() => agents()?.version === 1, "first snapshot");
-      await writer.wire.call("agents", "create", {
-        id: "a",
+      const created = await writer.wire.call("agents", "create", {
         name: "First",
         runtime: "codex",
       });
+      const agentId =
+        isRecord(created) &&
+        isRecord(created.agent) &&
+        typeof created.agent.id === "string"
+          ? created.agent.id
+          : "";
+      expect(agentId).not.toBe("");
       await waitUntil(
         () => agents()?.version === 2,
         "agent creation patch",
@@ -810,7 +733,7 @@ describe.skipIf(!hasBloodBin)(
       expect(writer.state().targets.agents?.version).toBe(0);
       leave();
       await reader.wire.call("agents", "update", {
-        agentId: "a",
+        agentId,
         name: "Second",
       });
       const release = reader.wire.subscribe("agents");
@@ -824,7 +747,7 @@ describe.skipIf(!hasBloodBin)(
       release();
     });
 
-    it("Layer 1 & 2: enforces static op catalog, state target/section catalog, and zero undeclared plugin ops on live yuki-server host", async () => {
+    it("Layer 1 & 2: enforces exact 175 canonical ops, 16 Eager hello.state targets, and zero TypeChecker errors on static + dynamic snapshots", async () => {
       const dataDir = makeTempDir("yuki-blood-catalog-l1-");
       const host = await launchStandaloneBloodHost({
         dataDir,
@@ -841,14 +764,15 @@ describe.skipIf(!hasBloodBin)(
       const wireState = client.state();
       expect(wireState.status).toBe("open");
 
-      // 1. No duplicate ops, all well-formed `target.action`
+      // 1. No duplicate ops, all well-formed `target.action`, exact 175 canonical P0 ops
       const uniqueOps = new Set(wireState.ops);
       expect(uniqueOps.size).toBe(wireState.ops.length);
+      expect(wireState.ops.length).toBe(EXACT_CANONICAL_BLOOD_OPS);
       for (const op of wireState.ops) {
         expect(splitOpName(op), `malformed op name "${op}"`).not.toBeNull();
       }
 
-      // 2. Partition into canonical vs non-canonical ops; ANY new non-canonical op fails immediately!
+      // 2. Partition into canonical vs non-canonical ops: ZERO non-canonical ops allowed!
       const canonicalOps: string[] = [];
       const nonCanonicalOps: string[] = [];
       for (const op of wireState.ops) {
@@ -859,19 +783,11 @@ describe.skipIf(!hasBloodBin)(
         }
       }
 
-      const unexpectedNonCanonical = nonCanonicalOps.filter(
-        (op) => !KNOWN_LEGACY_NON_CANONICAL_OPS.has(op),
-      );
       expect(
-        unexpectedNonCanonical,
-        "new non-canonical op added to yuki-server host (not in OPERATION_ACTIONS)",
+        nonCanonicalOps,
+        String.raw`non-canonical ops found in yuki-server host (hello.ops \ OPERATION_ACTIONS must be empty)`,
       ).toEqual([]);
-      expect(nonCanonicalOps.length).toBeLessThanOrEqual(
-        KNOWN_LEGACY_NON_CANONICAL_OPS.size,
-      );
-      expect(canonicalOps.length).toBeGreaterThanOrEqual(
-        MIN_CANONICAL_BLOOD_OPS,
-      );
+      expect(canonicalOps.length).toBe(EXACT_CANONICAL_BLOOD_OPS);
 
       // 3. Layer 2: with no `wire:ops` plugins enabled, zero dynamic plugin ops may appear in hello.ops
       const pluginOpNames = new Set(DECLARED_PLUGIN_WIRE_OPS.map((p) => p.op));
@@ -880,68 +796,228 @@ describe.skipIf(!hasBloodBin)(
       );
       expect(leakedPluginOps).toEqual([]);
 
-      // 4. Validate `hello.state` target names and section keys against `STATE_TARGET_SECTIONS`
-      const advertisedTargets = Object.keys(wireState.targets);
-      expect(advertisedTargets.length).toBeGreaterThan(0);
+      // 4. Validate exact 16 Eager `hello.state` targets + TypeChecker `validateStateSnapshot` (0 errors!)
+      const advertisedTargets = Object.keys(wireState.targets).toSorted();
+      expect(advertisedTargets).toEqual(
+        [...EXPECTED_EAGER_STATE_TARGETS].toSorted(),
+      );
 
       for (const target of advertisedTargets) {
         const declaredSections = sectionsOfStateTarget(target);
+        expect(
+          declaredSections,
+          `unexpected non-canonical state target "${target}" in hello.state`,
+        ).toBeDefined();
         if (declaredSections === undefined) {
-          expect(
-            KNOWN_LEGACY_NON_CANONICAL_STATE_TARGETS.has(target),
-            `unexpected non-canonical state target "${target}" in hello.state`,
-          ).toBe(true);
           continue;
         }
-
         const targetState = wireState.targets[target];
         expect(targetState).toBeDefined();
         const sectionsObj = targetState?.sections ?? {};
-        const actualKeys = Object.keys(sectionsObj);
-        const declaredSet = new Set<string>(declaredSections);
-        const allowedLegacyExtras =
-          KNOWN_LEGACY_NON_CANONICAL_STATE_SECTIONS[target] ??
-          new Set<string>();
-        const allowedMissing =
-          KNOWN_MISSING_EAGER_STATE_SECTIONS[target] ?? new Set<string>();
-
-        const unexpectedSections = actualKeys.filter(
-          (key) => !declaredSet.has(key) && !allowedLegacyExtras.has(key),
+        const snapshotErrors: SchemaValidationError[] = validateStateSnapshot(
+          target,
+          sectionsObj,
         );
         expect(
-          unexpectedSections,
-          `unexpected non-canonical sections on hello.state.${target}`,
+          snapshotErrors,
+          `TypeChecker schema errors on hello.state.${target}`,
         ).toEqual([]);
 
-        const unexpectedMissing = declaredSections.filter(
-          (key) => !Object.hasOwn(sectionsObj, key) && !allowedMissing.has(key),
-        );
-        expect(
-          unexpectedMissing,
-          `missing canonical sections on hello.state.${target}`,
-        ).toEqual([]);
-
-        // 5. Run TypeChecker runtime-schema-validator on every canonical section present!
-        for (const key of actualKeys) {
-          if (!declaredSet.has(key)) {
-            continue;
-          }
-          const errors: SchemaValidationError[] = validateStateSection(
-            target,
-            key,
-            sectionsObj[key],
-          );
+        for (const key of Object.keys(sectionsObj)) {
+          const errors = validateStateSection(target, key, sectionsObj[key]);
           const knownDrift =
             KNOWN_EMPTY_DB_SECTION_SCHEMA_DRIFT_PATHS[`${target}.${key}`] ??
             new Set<string>();
-          const unexpectedErrors = errors.filter(
-            (err) => !knownDrift.has(err.path),
-          );
           expect(
-            unexpectedErrors,
-            `unexpected schema drift on hello.state.${target}.${key}`,
+            errors.filter((err) => !knownDrift.has(err.path)),
+            `TypeChecker schema error on hello.state.${target}.${key}`,
           ).toEqual([]);
         }
+      }
+
+      // 5. Dynamic `subscribe` snapshots validated against TypeChecker (`validateStateSnapshot`, 0 errors!)
+      const agentRes = await client.wire.call("agents", "create", {
+        name: "Leader",
+        runtime: "codex",
+      });
+      const leaderAgentId =
+        isRecord(agentRes) &&
+        isRecord(agentRes.agent) &&
+        typeof agentRes.agent.id === "string"
+          ? agentRes.agent.id
+          : "";
+      expect(leaderAgentId).not.toBe("");
+
+      const leaderRes = await client.wire.call(
+        "conversations",
+        "ensureGlobalLeader",
+        { agentId: leaderAgentId },
+      );
+      const convId =
+        isRecord(leaderRes) &&
+        isRecord(leaderRes.globalLeader) &&
+        typeof leaderRes.globalLeader.conversationId === "string"
+          ? leaderRes.globalLeader.conversationId
+          : "";
+      expect(convId).not.toBe("");
+
+      const sendRes = await client.wire.call("conversations", "send", {
+        conversationId: convId,
+        text: "Hello Global Leader",
+      });
+      expect(isRecord(sendRes)).toBe(true);
+
+      const projDir = makeTempDir("yuki-blood-catalog-proj-");
+      const projRes = await client.wire.call("projects", "create", {
+        name: "CatalogProj",
+        path: projDir,
+      });
+      const projectId =
+        isRecord(projRes) &&
+        isRecord(projRes.project) &&
+        typeof projRes.project.id === "string"
+          ? projRes.project.id
+          : "";
+      expect(projectId).not.toBe("");
+
+      const projDirectoryId =
+        isRecord(projRes) &&
+        isRecord(projRes.project) &&
+        Array.isArray(projRes.project.directories) &&
+        projRes.project.directories.length > 0 &&
+        isRecord(projRes.project.directories[0]) &&
+        typeof projRes.project.directories[0].id === "string"
+          ? projRes.project.directories[0].id
+          : undefined;
+
+      const taskRes = await client.wire.call("tasks", "create", {
+        projectId,
+        tasks: [
+          {
+            projectId,
+            directoryId: projDirectoryId,
+            workspaceMode: "direct",
+            title: "TypeChecker Dynamic Snapshot Task",
+            description: "Validate dynamic tasks.<id> snapshot",
+            assignee: leaderAgentId,
+          },
+        ],
+      });
+      const taskId =
+        isRecord(taskRes) &&
+        Array.isArray(taskRes.tasks) &&
+        taskRes.tasks.length > 0 &&
+        isRecord(taskRes.tasks[0]) &&
+        typeof taskRes.tasks[0].id === "string"
+          ? taskRes.tasks[0].id
+          : "";
+      expect(taskId).not.toBe("");
+
+      const artRes = await client.wire.call("artifacts", "create", {
+        title: "TypeChecker Artifact",
+        kind: "html",
+        filename: "index.html",
+        content: "<h1>ok</h1>",
+      });
+      const artId =
+        isRecord(artRes) &&
+        isRecord(artRes.artifact) &&
+        typeof artRes.artifact.id === "string"
+          ? artRes.artifact.id
+          : "";
+      expect(artId).not.toBe("");
+
+      const termRes = await client.wire.call("taskWorkspace", "terminalOpen", {
+        taskId,
+        cols: 80,
+        rows: 24,
+      });
+      const termId =
+        isRecord(termRes) && typeof termRes.terminalId === "string"
+          ? termRes.terminalId
+          : "";
+      expect(termId).not.toBe("");
+
+      const dynamicTargets = [
+        `conversations.${convId}`,
+        `tasks.${taskId}`,
+        `artifacts.${artId}`,
+        `taskWorkspace.terminals.${termId}`,
+      ];
+      const unsubs = dynamicTargets.map((t) => client.wire.subscribe(t));
+      try {
+        for (const dynTarget of dynamicTargets) {
+          await waitUntil(
+            () => (client.state().targets[dynTarget]?.version ?? 0) >= 1,
+            `dynamic snapshot ${dynTarget}`,
+          );
+          const snap = client.state().targets[dynTarget]?.sections ?? {};
+          const errs = validateStateSnapshot(dynTarget, snap, {
+            allowPartialOptional: true,
+          });
+          expect(
+            errs,
+            `TypeChecker schema errors on dynamic subscribe ${dynTarget}`,
+          ).toEqual([]);
+        }
+
+        // Also validate dynamic `sessions.<id>` on a persisted session in yuki.sqlite
+        const firstSessionId = "sess-catalog-dyn-1";
+        const seededDb = openDatabase(join(dataDir, "yuki.sqlite"));
+        try {
+          const ts = Date.now();
+          seededDb
+            .prepare(
+              "INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, last_seq, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?);",
+            )
+            .run(
+              firstSessionId,
+              leaderAgentId,
+              convId,
+              "codex",
+              projDir,
+              ts,
+              ts,
+            );
+          seededDb
+            .prepare(
+              "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?, 1, 'e-cat-1', ?, ?);",
+            )
+            .run(
+              firstSessionId,
+              JSON.stringify({
+                role: "user",
+                content: "Catalog dynamic session check",
+                timestamp: ts,
+              }),
+              ts,
+            );
+        } finally {
+          seededDb.close();
+        }
+        const sessTarget = `sessions.${firstSessionId}`;
+        const unsubSess = client.wire.subscribe(sessTarget);
+        try {
+          await waitUntil(
+            () => (client.state().targets[sessTarget]?.version ?? 0) >= 1,
+            `dynamic snapshot ${sessTarget}`,
+          );
+          const sessSnap = client.state().targets[sessTarget]?.sections ?? {};
+          expect(
+            validateStateSnapshot(sessTarget, sessSnap),
+            `TypeChecker schema errors on dynamic subscribe ${sessTarget}`,
+          ).toEqual([]);
+        } finally {
+          unsubSess();
+        }
+      } finally {
+        for (const unsub of unsubs) {
+          unsub();
+        }
+        await client.wire.call("taskWorkspace", "terminalClose", {
+          taskId,
+          terminalId: termId,
+        });
       }
     });
 
@@ -965,26 +1041,48 @@ describe.skipIf(!hasBloodBin)(
 
       const fullOps = master.state().ops;
       const fullStateTargets = Object.keys(master.state().targets);
-      expect(fullOps.length).toBeGreaterThanOrEqual(MIN_CANONICAL_BLOOD_OPS);
+      expect(fullOps.length).toBe(EXACT_CANONICAL_BLOOD_OPS);
 
-      expect(master.wire.can("pairing.createInvite")).toBe(true);
+      expect(master.wire.can("relay.revokeDevice")).toBe(true);
+      expect(master.wire.can("pairing.createInvite")).toBe(false);
       const scopes = ["read", "artifacts.read"];
-      const inviteRes = await master.wire.call("pairing", "createInvite", {
-        label: "Layer3 Scoped Reader",
-        ttlMs: 60_000,
-        maxUses: 1,
-        scopes,
-      });
+      const inviteHttpRes = await fetch(
+        `${host.baseUrl}/api/v1/pairing/invites`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${masterToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            label: "Layer3 Scoped Reader",
+            ttlMs: 60_000,
+            maxUses: 1,
+            scopes,
+          }),
+        },
+      );
+      expect(inviteHttpRes.status).toBe(200);
+      const inviteRes: unknown = await inviteHttpRes.json();
       expect(isRecord(inviteRes)).toBe(true);
       const inviteToken = isRecord(inviteRes) ? inviteRes.inviteToken : "";
       expect(typeof inviteToken).toBe("string");
 
-      const redeemRes = await master.wire.call("pairing", "redeem", {
-        inviteToken,
-        deviceId: "dev-layer3-scoped",
-        deviceName: "Scoped Reader",
-        pubKey: "ed25519:layer3-reader",
-      });
+      const redeemHttpRes = await fetch(
+        `${host.baseUrl}/api/v1/pairing/redeem`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            inviteToken,
+            deviceId: "dev-layer3-scoped",
+            deviceName: "Scoped Reader",
+            pubKey: "ed25519:layer3-reader",
+          }),
+        },
+      );
+      expect(redeemHttpRes.status).toBe(200);
+      const redeemRes: unknown = await redeemHttpRes.json();
       expect(isRecord(redeemRes)).toBe(true);
       const scopedToken = isRecord(redeemRes) ? redeemRes.deviceToken : "";
       expect(typeof scopedToken).toBe("string");
@@ -1000,16 +1098,20 @@ describe.skipIf(!hasBloodBin)(
       expect(isRecord(allowedList)).toBe(true);
 
       for (const forbidden of [
-        { target: "agents", action: "create", args: { name: "Blocked" } },
         {
-          target: "settings",
-          action: "set",
-          args: { key: "k", value: "v" },
+          target: "agents",
+          action: "create",
+          args: { name: "Blocked", runtime: "codex" },
         },
         {
-          target: "pairing",
-          action: "createInvite",
-          args: { label: "Escalate", scopes: ["*"] },
+          target: "prompts",
+          action: "create",
+          args: { name: "Blocked", content: "no" },
+        },
+        {
+          target: "relay",
+          action: "createPairingCode",
+          args: { mode: "relay-only" },
         },
       ]) {
         let caught: unknown = undefined;
@@ -1038,8 +1140,6 @@ describe.skipIf(!hasBloodBin)(
       unsub();
 
       // 3. Audit scoped `hello.ops` and `hello.state` against Layer 3 invariants:
-      //    - NEVER drops any authorized op or target.
-      //    - NEVER exposes any op/target outside the host's full catalog.
       const scopedOps = scoped.state().ops;
       const response = await fetch(`${host.baseUrl}/api/v1/ops`, {
         headers: { Authorization: `Bearer ${String(scopedToken)}` },
@@ -1067,8 +1167,8 @@ describe.skipIf(!hasBloodBin)(
       const fullOpSet = new Set(fullOps);
       expect(scopedOps.filter((op) => !fullOpSet.has(op))).toEqual([]);
 
-      // 4. Live revocation evicts the scoped WS connection immediately (`1001 device_revoked`)
-      await master.wire.call("pairing", "revoke", {
+      // 4. Live revocation via canonical `relay.revokeDevice` evicts the scoped WS connection immediately (`1001 device_revoked`)
+      await master.wire.call("relay", "revokeDevice", {
         deviceId: "dev-layer3-scoped",
       });
       const closeInfo = await scoped.closed;

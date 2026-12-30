@@ -40,7 +40,7 @@ const short = (commit: string): string => commit.slice(0, 7);
 
 const HELP = `Yuki host ${VERSION}: agents on runtimes (Claude Code, Codex, ...), in conversations.
 The Node host supports updates via its supervisor ("pnpm start").
-YUKI_HOST_BACKEND=blood runs the standalone Blood host (--port, --host, --data-dir, --worktrees-dir, --web-dir, --token-file, --allow-origin).
+YUKI_HOST_BACKEND=blood runs the standalone Blood host (--port, --host, --data-dir, --worktrees-dir, --web-dir, --token-file, --allow-origin, --relay, --relay-join-secret, --devbox).
 
   --port <n>            the port to listen on (default ${DEFAULT_PORT}; 0 takes any free one)
   --host <addr>         the interface to listen on (default 127.0.0.1; beyond loopback the token gate is on)
@@ -187,14 +187,9 @@ async function main(): Promise<number> {
   const dataDir = parsed.dataDir ?? join(homedir(), ".yuki");
   const webDir = parsed.webDir ?? builtClient();
   if (backend.backend === "blood") {
-    if (
-      parsed.devbox ||
-      parsed.relayUrl !== undefined ||
-      parsed.relayJoinSecret !== undefined ||
-      parsed.checkout !== undefined
-    ) {
+    if (parsed.checkout !== undefined) {
       throw new Error(
-        "Blood Host does not yet support --devbox, --relay, --relay-join-secret or --checkout. Use the Node Host for those options.",
+        "Blood Host does not support --checkout (self-upgrade is Node Host only).",
       );
     }
     return execBloodHost(backend, {
@@ -205,6 +200,9 @@ async function main(): Promise<number> {
       tokenFile: parsed.tokenFile,
       allowOrigins: parsed.allowOrigins,
       worktreesDir: parsed.worktreesDir,
+      relayUrl: parsed.relayUrl,
+      relayJoinSecret: parsed.relayJoinSecret,
+      devbox: parsed.devbox,
     });
   }
   const { startHost } = await import("./host");

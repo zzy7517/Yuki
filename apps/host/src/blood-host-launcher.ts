@@ -42,6 +42,9 @@ export interface StandaloneBloodHostOptions {
   readonly allowOrigins?: readonly string[] | undefined;
   readonly worktreesDir?: string | undefined;
   readonly authToken?: string | undefined;
+  readonly relayUrl?: string | undefined;
+  readonly relayJoinSecret?: string | undefined;
+  readonly devbox?: boolean | undefined;
   readonly acpCmd?: string | undefined;
   readonly acpArgs?: readonly string[] | undefined;
   readonly pluginCmd?: string | undefined;
@@ -67,6 +70,9 @@ export interface ExecBloodHostOptions {
   readonly tokenFile?: string | undefined;
   readonly allowOrigins?: readonly string[] | undefined;
   readonly worktreesDir?: string | undefined;
+  readonly relayUrl?: string | undefined;
+  readonly relayJoinSecret?: string | undefined;
+  readonly devbox?: boolean | undefined;
 }
 
 export interface StandaloneBloodHostExit {
@@ -396,6 +402,17 @@ function buildHostArgs(
   if (options.authToken !== undefined) {
     args.push("--auth-token", options.authToken);
   }
+  const relayUrl = nonEmpty(options.relayUrl);
+  if (relayUrl !== undefined) {
+    args.push("--relay", relayUrl);
+  }
+  const relayJoinSecret = nonEmpty(options.relayJoinSecret);
+  if (relayJoinSecret !== undefined) {
+    args.push("--relay-join-secret", relayJoinSecret);
+  }
+  if (options.devbox === true) {
+    args.push("--devbox");
+  }
   if (options.acpCmd !== undefined) {
     args.push("--acp-cmd", options.acpCmd);
     for (const arg of options.acpArgs ?? []) {
@@ -444,6 +461,9 @@ export function execBloodHost(
     tokenFile: options.tokenFile,
     allowOrigins: options.allowOrigins,
     worktreesDir: options.worktreesDir,
+    relayUrl: options.relayUrl,
+    relayJoinSecret: options.relayJoinSecret,
+    devbox: options.devbox,
     acpCmd: nonEmpty(env.YUKI_ACP_COMMAND),
     acpArgs: nonEmpty(env.YUKI_ACP_ARGS)?.split(/\s+/u),
   });

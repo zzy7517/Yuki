@@ -8,6 +8,22 @@ pub struct HostWireOutboundEvent {
     pub at_ms: i64
 }
 
+/// Outcome of attempting to cancel a live in-process ACP session.
+pub enum HostSessionCancelOutcome {
+    NotLive
+    CommitPending
+    Cancelled { receipt_json: str, events: Vec<HostWireOutboundEvent> }
+    SettlementFailed { message: str }
+}
+
+/// Outcome of pre-checking and reaping an idle live session before `sessions.delete`.
+@derive(Copy, Eq)
+pub enum HostSessionDeletePrecheck {
+    Ready
+    Busy
+    CommitPending
+}
+
 /// Result of dispatching one Wire `call` op.
 pub enum HostApiCallResult {
     Ok { result_json: str, events: Vec<HostWireOutboundEvent> }
@@ -49,6 +65,7 @@ pub struct HostRuntimeState {
     priv sessions: Vec<HostLiveSession>
     priv recovered_events: Vec<HostWireOutboundEvent>
     pub subs: HostSubsystemsState
+    pub relay_live: Option<RelayLiveSnapshot>
     priv failed_runs: Vec<PendingScheduleFailure>
     priv next_id: u64
     pub auth_required: bool
@@ -70,7 +87,7 @@ pub fn HostRuntimeState.new(
         args_copy.push(default_acp_args[i].clone())
     }
     let wire = HostStateEngine.new()
-    let core_ops = host_api_ops()
+    let core_ops = host_registry_ops()
     for op in move core_ops { wire.catalog.register_core_op(op) }
     HostRuntimeState {
         wire: move wire,
@@ -78,6 +95,7 @@ pub fn HostRuntimeState.new(
         sessions: [],
         recovered_events: [],
         subs: HostSubsystemsState.new(default_cwd, default_cwd, plugin_cmd, plugin_args),
+        relay_live: .None,
         failed_runs: [],
         next_id: 1,
         auth_required,
@@ -94,16 +112,6 @@ pub fn HostRuntimeState.has_active_sessions(rt: HostRuntimeState) -> bool {
     !rt.sessions.is_empty()
         || !rt.recovered_events.is_empty()
         || rt.subs.has_active_ptys()
-        || rt.subs.has_pending_plugin_invokes()
-}
-
-priv fn rt_contains_session(rt: HostRuntimeState, session_id: str) -> bool {
-    for i in 0..rt.sessions.len() {
-        if rt.sessions[i].session_id == session_id {
-            return true
-        }
-    }
-    false
 }
 
 priv fn rt_session_is_busy(rt: HostRuntimeState, session_id: str) -> bool {
@@ -144,10 +152,6 @@ priv fn api_next_id(mut rt: HostRuntimeState, prefix: str, now_ms: i64) -> str {
 
 priv fn api_now_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000i64
-}
-
-pub fn host_api_live_session_count(rt: HostRuntimeState) -> u64 {
-    rt.sessions.len()
 }
 
 pub fn host_api_has_active_turn_for_agent(rt: HostRuntimeState, agent_id: str) -> bool {
@@ -407,191 +411,6 @@ pub fn host_api_prepare_delete_session_live(
     let _ = client.cancel_and_reap(mut rt.driver_registry, "session_deleted", 200u64)
     let _ = rt.driver_registry.release(session_id)
     .Ready
-}
-
-/// Returns the EXACT, HONEST list of Wire ops implemented by standalone `yuki-server host` (ADR-0012).
-/// Every op published here is implemented in `host_api_dispatch_call`; zero unimplemented ops are advertised.
-pub fn host_api_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(83)
-    ops.push(HostWireOpDesc { name: "auth.status", target: "auth", action: "status", description: "Return authentication and protocol status" })
-    ops.push(HostWireOpDesc { name: "devices.list", target: "devices", action: "list", description: "List paired devices" })
-    ops.push(HostWireOpDesc { name: "devices.register", target: "devices", action: "register", description: "Register a paired device" })
-    ops.push(HostWireOpDesc { name: "devices.revoke", target: "devices", action: "revoke", description: "Revoke a paired device" })
-    ops.push(HostWireOpDesc { name: "agents.create", target: "agents", action: "create", description: "Create an agent" })
-    ops.push(HostWireOpDesc { name: "agents.list", target: "agents", action: "list", description: "List agents" })
-    ops.push(HostWireOpDesc { name: "projects.create", target: "projects", action: "create", description: "Create a project" })
-    ops.push(HostWireOpDesc { name: "projects.list", target: "projects", action: "list", description: "List projects" })
-    ops.push(HostWireOpDesc { name: "conversations.create", target: "conversations", action: "create", description: "Create a conversation" })
-    ops.push(HostWireOpDesc { name: "conversations.list", target: "conversations", action: "list", description: "List conversations" })
-    ops.push(HostWireOpDesc { name: "conversations.history", target: "conversations", action: "history", description: "Read persisted conversation messages, session entries, and usage" })
-    ops.push(HostWireOpDesc { name: "chat.send", target: "chat", action: "send", description: "Send a chat prompt via in-process Blood SessionEngine and ACP client" })
-    ops.push(HostWireOpDesc { name: "chat.approve", target: "chat", action: "approve", description: "Answer a pending interactive permission request" })
-    ops.push(HostWireOpDesc { name: "chat.cancel", target: "chat", action: "cancel", description: "Cancel an active turn and reap child process group" })
-    ops.push(HostWireOpDesc { name: "sessions.list", target: "sessions", action: "list", description: "List persisted sessions" })
-    ops.push(HostWireOpDesc { name: "sessions.history", target: "sessions", action: "history", description: "Read persisted transcript entries and usage for a session" })
-    ops.push(HostWireOpDesc { name: "tasks.create", target: "tasks", action: "create", description: "Create a task" })
-    ops.push(HostWireOpDesc { name: "tasks.list", target: "tasks", action: "list", description: "List tasks" })
-    ops.push(HostWireOpDesc { name: "tasks.run", target: "tasks", action: "run", description: "Run a task via in-process Blood ACP session" })
-    ops.push(HostWireOpDesc { name: "tasks.complete", target: "tasks", action: "complete", description: "Update or complete a task" })
-    ops.push(HostWireOpDesc { name: "tasks.gate", target: "tasks", action: "gate", description: "Evaluate task dependency gate and cycle-checked dependency edges" })
-    ops.push(HostWireOpDesc { name: "tasks.cleanupLock", target: "tasks", action: "cleanupLock", description: "Acquire, inspect, or release non-reentrant per-task cleanup lock" })
-    ops.push(HostWireOpDesc { name: "swarms.post", target: "swarms", action: "post", description: "Append a board post to a task swarm with PM 132 delivery tracking" })
-    ops.push(HostWireOpDesc { name: "swarms.stopAll", target: "swarms", action: "stopAll", description: "Stop a task swarm with PM 132 board-tail fence and reap worker ACP sessions" })
-    ops.push(HostWireOpDesc { name: "schedules.create", target: "schedules", action: "create", description: "Create a cron-validated schedule persisted in yuki.sqlite" })
-    ops.push(HostWireOpDesc { name: "schedules.list", target: "schedules", action: "list", description: "List schedules and execution runs" })
-    ops.push(HostWireOpDesc { name: "schedules.pause", target: "schedules", action: "pause", description: "Pause a schedule and revoke future launches" })
-    ops.push(HostWireOpDesc { name: "schedules.delete", target: "schedules", action: "delete", description: "Delete a schedule and revoke future launches" })
-    ops.push(HostWireOpDesc { name: "schedules.trigger", target: "schedules", action: "trigger", description: "Trigger an idempotent in-process Blood ACP run for an active schedule" })
-    ops.push(HostWireOpDesc { name: "memory.sync", target: "memory", action: "sync", description: "Sync committed session entries into single-writer Blood memory engine with secret redaction" })
-    ops.push(HostWireOpDesc { name: "memory.search", target: "memory", action: "search", description: "Run scope-isolated FTS5/LIKE memory precheck search" })
-    ops.push(HostWireOpDesc { name: "memory.status", target: "memory", action: "status", description: "Return Blood memory engine cursor and index statistics" })
-    ops.push(HostWireOpDesc { name: "library.mcp.upsert", target: "library.mcp", action: "upsert", description: "Upsert a per-machine isolated MCP server definition" })
-    ops.push(HostWireOpDesc { name: "library.mcp.list", target: "library.mcp", action: "list", description: "List MCP servers isolated to a specific machineId" })
-    ops.push(HostWireOpDesc { name: "library.skills.upsert", target: "library.skills", action: "upsert", description: "Upsert a per-machine isolated skill record" })
-    ops.push(HostWireOpDesc { name: "library.skills.list", target: "library.skills", action: "list", description: "List skills isolated to a specific machineId" })
-    ops.push(HostWireOpDesc { name: "terminal.open", target: "terminal", action: "open", description: "Open a native Linux PTY terminal session" })
-    ops.push(HostWireOpDesc { name: "terminal.write", target: "terminal", action: "write", description: "Write data to a live PTY terminal with non-blocking 1 KiB slicing" })
-    ops.push(HostWireOpDesc { name: "terminal.resize", target: "terminal", action: "resize", description: "Resize a live PTY terminal via TIOCSWINSZ/SIGWINCH" })
-    ops.push(HostWireOpDesc { name: "terminal.close", target: "terminal", action: "close", description: "Close a PTY terminal and reap its verified process group" })
-    ops.push(HostWireOpDesc { name: "plugins.activate", target: "plugins", action: "activate", description: "Activate a plugin and lazily start the isolated JS plugin worker on demand" })
-    ops.push(HostWireOpDesc { name: "plugins.invoke", target: "plugins", action: "invoke", description: "Invoke an isolated JS plugin behind crash/exception fault isolation" })
-    ops.push(HostWireOpDesc { name: "plugins.disable", target: "plugins", action: "disable", description: "Disable a plugin and tear down all of its subscriptions" })
-    ops.push(HostWireOpDesc { name: "plugins.status", target: "plugins", action: "status", description: "Return isolated JS plugin worker and plugin registry status" })
-    ops.push(HostWireOpDesc { name: "settings.get", target: "settings", action: "get", description: "Read one or all host settings from yuki.sqlite" })
-    ops.push(HostWireOpDesc { name: "settings.set", target: "settings", action: "set", description: "Persist a host setting in yuki.sqlite" })
-    ops.push(HostWireOpDesc { name: "workspaces.status", target: "workspaces", action: "status", description: "Evaluate live pre-delete workspace status and keepIgnoredFiles recheck" })
-    ops.push(HostWireOpDesc { name: "artifacts.publish", target: "artifacts", action: "publish", description: "Publish an immutable artifact version with PM 153 entry and layout validation" })
-    ops.push(HostWireOpDesc { name: "artifacts.list", target: "artifacts", action: "list", description: "List persisted artifacts and current version metadata" })
-    ops.push(HostWireOpDesc { name: "artifacts.read", target: "artifacts", action: "read", description: "Read an immutable artifact version entry or companion file" })
-    ops.push(HostWireOpDesc { name: "attachments.put", target: "attachments", action: "put", description: "Store a bounded, media- and path-validated attachment under dataDir/attachments" })
-    ops.push(HostWireOpDesc { name: "attachments.get", target: "attachments", action: "get", description: "Retrieve a persisted attachment metadata record and payload" })
-    ops.push(HostWireOpDesc { name: "channels.create", target: "channels", action: "create", description: "Create a persisted messaging channel bound to a conversation" })
-    ops.push(HostWireOpDesc { name: "channels.list", target: "channels", action: "list", description: "List persisted messaging channels" })
-    ops.push(HostWireOpDesc { name: "channels.send", target: "channels", action: "send", description: "Send a channel message with idempotent clientMutationId dedup and live Wire broadcast" })
-    ops.push(HostWireOpDesc { name: "collab.mention", target: "collab", action: "mention", description: "Record an idempotent collaboration mention and route live channel:message events" })
-    ops.push(HostWireOpDesc { name: "pairing.createInvite", target: "pairing", action: "createInvite", description: "Issue a short-lived cryptographically random pairing invite" })
-    ops.push(HostWireOpDesc { name: "pairing.redeem", target: "pairing", action: "redeem", description: "Redeem a valid pairing invite to register a paired device and issue a scoped device token" })
-    ops.push(HostWireOpDesc { name: "pairing.revoke", target: "pairing", action: "revoke", description: "Revoke a pairing invite or paired device token immediately" })
-    ops.push(HostWireOpDesc { name: "pairing.status", target: "pairing", action: "status", description: "Return active pairing invites, paired devices, and relay/devbox pairing status" })
-    host_client_ops_register(mut ops)
-    ops
-}
-
-// ============================================================================
-// JSON Serializers
-// ============================================================================
-
-priv fn api_encode_device(d: HostDeviceRow) -> str {
-    let w = std.json.Writer.with_capacity(160)
-    w.begin_object()
-    w.field_str("id", d.id)
-    w.field_str("name", d.name)
-    w.field_str("pubKey", d.pub_key)
-    w.field_i64("createdAt", d.created_at)
-    match d.revoked_at {
-        .Some(r) => w.field_i64("revokedAt", r),
-        .None => w.field_null("revokedAt"),
-    }
-    w.end_object()
-    w.finish()
-}
-
-priv fn api_encode_message(m: HostMessageRow) -> str {
-    let w = std.json.Writer.with_capacity(192 + m.text.len())
-    w.begin_object()
-    w.field_str("id", m.id)
-    w.field_str("conversationId", m.conversation_id)
-    w.field_i64("seq", m.seq)
-    w.field_str("author", m.author)
-    match m.agent_id {
-        .Some(aid) => w.field_str("agentId", aid),
-        .None => w.field_null("agentId"),
-    }
-    w.field_str("text", m.text)
-    w.field_str("status", m.status)
-    w.field_i64("createdAt", m.created_at)
-    w.end_object()
-    w.finish()
-}
-
-priv fn api_encode_session(s: HostSessionRow, is_live: bool) -> str {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"id\":")
-    out.push_str(std.json.encode<str>(s.id))
-    out.push_str(",\"agentId\":")
-    out.push_str(std.json.encode<str>(s.agent_id))
-    out.push_str(",\"conversationId\":")
-    match s.conversation_id {
-        .Some(cid) => out.push_str(std.json.encode<str>(cid)),
-        .None => out.push_str("null"),
-    }
-    out.push_str(",\"projectId\":")
-    match s.project_id {
-        .Some(pid) => out.push_str(std.json.encode<str>(pid)),
-        .None => out.push_str("null"),
-    }
-    out.push_str(",\"taskId\":")
-    match s.task_id {
-        .Some(tid) => out.push_str(std.json.encode<str>(tid)),
-        .None => out.push_str("null"),
-    }
-    out.push_str(",\"runtime\":")
-    out.push_str(std.json.encode<str>(s.runtime))
-    out.push_str(",\"nativeId\":")
-    match s.native_id {
-        .Some(nid) => out.push_str(std.json.encode<str>(nid)),
-        .None => out.push_str("null"),
-    }
-    out.push_str(",\"cwd\":")
-    out.push_str(std.json.encode<str>(s.cwd))
-    out.push_str(",\"model\":")
-    match s.model {
-        .Some(m) => out.push_str(std.json.encode<str>(m)),
-        .None => out.push_str("null"),
-    }
-    out.push_str(",\"purpose\":")
-    out.push_str(std.json.encode<str>(s.purpose))
-    out.push_str(",\"lastSeq\":")
-    out.push_i64(s.last_seq)
-    out.push_str(",\"remoteSeq\":")
-    match s.remote_seq {
-        .Some(v) => out.push_i64(v),
-        .None => out.push_str("null"),
-    }
-    out.push_str(",\"usageSeq\":")
-    match s.usage_seq {
-        .Some(v) => out.push_i64(v),
-        .None => out.push_str("null"),
-    }
-    out.push_str(",\"chargedUsage\":")
-    match s.charged_usage {
-        .Some(cu) if !cu.is_empty() => out.push_str(cu),
-        _ => out.push_str("null"),
-    }
-    out.push_str(",\"live\":")
-    out.push_str(if is_live { "true" } else { "false" })
-    out.push_str(",\"createdAt\":")
-    out.push_i64(s.created_at)
-    out.push_str(",\"updatedAt\":")
-    out.push_i64(s.updated_at)
-    out.push_byte('}')
-    out.into_str_lossy()
-}
-
-priv fn api_encode_session_entry(e: HostSessionEntryRow) -> str {
-    let out = std.bytes.Bytes.with_capacity(128 + e.message_json.len())
-    out.push_str("{\"sessionId\":")
-    out.push_str(std.json.encode<str>(e.session_id))
-    out.push_str(",\"seq\":")
-    out.push_i64(e.seq)
-    out.push_str(",\"entryId\":")
-    out.push_str(std.json.encode<str>(e.entry_id))
-    out.push_str(",\"message\":")
-    out.push_str(e.message_json)
-    out.push_str(",\"createdAt\":")
-    out.push_i64(e.created_at)
-    out.push_byte('}')
-    out.into_str_lossy()
 }
 
 // ============================================================================
@@ -1116,8 +935,9 @@ priv fn api_process_driver_events(
     }
 }
 
-/// Non-blocking poll of all live in-process Blood ACP sessions and PTY terminals.
-/// Returns outbound Wire events to fan out to subscribed WebSocket clients.
+/// Non-blocking poll of all live in-process Blood ACP sessions.
+/// PTY terminals are polled separately via `domain_terminal_poll` so canonical
+/// `taskWorkspace.terminals.<id>` events and 64 KiB replay rings stay synchronized.
 pub fn host_api_poll_live_sessions(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1141,63 +961,7 @@ pub fn host_api_poll_live_sessions(
             }
         }
     }
-    if rt.subs.has_active_ptys() {
-        let pty_evs = host_subsystems_poll_ptys(mut rt.subs)
-        for ev in move pty_evs {
-            out.push(move ev)
-        }
-    }
     out
-}
-
-/// Non-blocking start for WebSocket `plugins.invoke` so slow plugins never block the event loop.
-pub fn host_api_begin_plugin_invoke_ws(
-    mut rt: HostRuntimeState,
-    args_raw: str,
-    conn_fd: i32,
-    conn_id: u64,
-    request_id: Option<str>,
-) -> HostAsyncCallOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
-    let now_ms = api_now_ms()
-    let args_bytes = api_str_bytes(args_raw)
-    let args_cur = std.json.Cursor.new(args_bytes.view_of())
-    let doc_opt = try {
-        args_cur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => return .Immediate {
-            result: .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") },
-        },
-    }
-    let .Some(doc) = doc_opt else {
-        return .Immediate {
-            result: .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") },
-        }
-    }
-    let doc_kind = try {
-        doc.kind()?
-    } catch {
-        std.json.Bad { .. } => return .Immediate {
-            result: .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") },
-        },
-    }
-    if doc_kind != .Object {
-        return .Immediate {
-            result: .Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") },
-        }
-    }
-    host_subsystems_begin_plugin_invoke_ws(mut rt.subs, doc, conn_fd, conn_id, request_id, now_ms)
-}
-
-/// Prunes any pending async plugin invokes owned by a closed WebSocket connection.
-pub fn host_api_drop_conn_invokes(mut rt: HostRuntimeState, conn_id: u64) {
-    host_subsystems_drop_conn_invokes(mut rt.subs, conn_id)
-}
-
-/// Polls completed non-blocking WebSocket `plugins.invoke` calls.
-pub fn host_api_poll_plugin_invokes(
-    mut rt: HostRuntimeState,
-) -> Vec<HostDeferredWsReply> needs { SqliteFfi, std.sys.Process, std.sys.Clock } {
-    host_subsystems_poll_plugin_invokes(mut rt.subs)
 }
 
 /// Gracefully cancels and reaps all live in-process ACP child process groups, PTY process groups,
@@ -1402,15 +1166,12 @@ priv fn api_start_acp_turn(
     .Ok { result_json: w.finish(), events: move out_events }
 }
 
-/// Dispatches one Wire `call` `(target, action, args_raw)` against `yuki.sqlite` and live Blood runtime.
-pub fn host_api_dispatch_call(
+priv fn api_trigger_due_schedule(
     db: SqliteDb,
     mut rt: HostRuntimeState,
-    target: str,
-    action: str,
     args_raw: str,
-) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let now_ms = api_now_ms()
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let args_bytes = api_str_bytes(args_raw)
     let args_cur = std.json.Cursor.new(args_bytes.view_of())
     let doc_opt = try {
@@ -1421,917 +1182,190 @@ pub fn host_api_dispatch_call(
     let .Some(doc) = doc_opt else {
         return .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") }
     }
-    let doc_kind = try {
-        doc.kind()?
-    } catch {
-        std.json.Bad { .. } => return .Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") },
+    let sched_id = acp_json_opt_str(doc, "scheduleId") ?? acp_json_opt_str(doc, "id") ?? ""
+    if sched_id.is_empty() {
+        return .Err { message: "schedules.trigger requires scheduleId", problem_code: .Some("invalid_args") }
     }
-    if doc_kind != .Object {
-        return .Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") }
+    let srow_opt = match try host_db_get_schedule(db, sched_id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-
-    if target == "settings" && host_is_internal_setting(acp_json_opt_str(doc, "key") ?? "") {
-        return .Err { message: "reserved setting key", problem_code: .Some("invalid_args") }
+    let .Some(srow) = srow_opt else {
+        return .Err { message: "schedule '$sched_id' not found", problem_code: .Some("not_found") }
     }
-
-    // ---- auth ----
-    if target == "auth" && action == "status" {
-        let w = std.json.Writer.with_capacity(128)
-        w.begin_object()
-        w.field_bool("authenticated", true)
-        w.field_bool("authRequired", rt.auth_required)
-        w.field_str("engine", "blood")
-        w.field_i64("protocolVersion", HOST_WIRE_PROTOCOL_VERSION)
-        w.end_object()
-        return .Ok { result_json: w.finish(), events: [] }
+    if srow.machine_id != "primary" {
+        return .Err { message: "remote schedule requires a verified machine connection", problem_code: .Some("remote_offline") }
     }
-
-    // ---- devices ----
-    if target == "devices" && action == "list" {
-        let rows = match try host_db_list_devices(db) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let out = std.bytes.Bytes.with_capacity(256)
-        out.push_str("{\"devices\":[")
-        for i in 0..rows.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str(api_encode_device(rows[i]))
-        }
-        out.push_str("]}")
-        return .Ok { result_json: out.into_str_lossy(), events: [] }
+    let trigger_kind = acp_json_opt_str(doc, "trigger") ?? "manual"
+    if trigger_kind != "manual" && trigger_kind != "schedule" {
+        return .Err { message: "invalid schedule trigger", problem_code: .Some("invalid_args") }
     }
-    if target == "devices" && action == "register" {
-        let id = acp_json_opt_str(doc, "id") ?? api_next_id(mut rt, "dev", now_ms)
-        let name = acp_json_opt_str(doc, "name") ?? ""
-        let pub_key = acp_json_opt_str(doc, "pubKey") ?? ""
-        if (try host_db_register_device(db, id, name, pub_key, now_ms)) is .Err(err) {
-            return .Err { message: err.format(), problem_code: .Some("invalid_args") }
-        }
-        let row = HostDeviceRow { id, name, pub_key, created_at: now_ms, revoked_at: .None }
-        return .Ok { result_json: api_encode_device(row), events: [] }
-    }
-    if target == "devices" && action == "revoke" {
-        let id = acp_json_opt_str(doc, "id") ?? ""
-        if id.is_empty() {
-            return .Err { message: "devices.revoke requires id", problem_code: .Some("invalid_args") }
-        }
-        let revoked = match try device_store_revoke(db, id, now_ms) {
-            .Ok(v) => v,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        if revoked { host_subsystems_queue_revoked_device(mut rt.subs, id) }
-        let w = std.json.Writer.with_capacity(96)
-        w.begin_object()
-        w.field_str("id", id)
-        w.field_bool("revoked", revoked)
-        w.end_object()
-        return .Ok { result_json: w.finish(), events: [] }
-    }
-
-    // ---- agents ----
-    if target == "agents" && action == "list" {
-        let rows = match try host_db_list_agents(db) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let default_agent = match try host_db_get_default_agent(db) {
-            .Ok(d) => d,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let out = std.bytes.Bytes.with_capacity(256)
-        out.push_str("{\"defaultAgentId\":")
-        match default_agent {
-            .Some(did) => out.push_str(std.json.encode<str>(did)),
-            .None => out.push_str("null"),
-        }
-        out.push_str(",\"agents\":[")
-        for i in 0..rows.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str(host_client_encode_agent(rows[i], default_agent))
-        }
-        out.push_str("]}")
-        return .Ok { result_json: out.into_str_lossy(), events: [] }
-    }
-    if target == "agents" && action == "create" {
-        let id = acp_json_opt_str(doc, "id") ?? api_next_id(mut rt, "agent", now_ms)
-        let name = acp_json_opt_str(doc, "name") ?? ""
-        let runtime = acp_json_opt_str(doc, "runtime") ?? "acp"
-        let model = acp_json_opt_str(doc, "model")
-        let row = match try host_db_create_agent(db, id, name, runtime, model, now_ms) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
-        }
-        let json = host_client_encode_agent(row, .None)
-        let evs: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent { target: "agents", name: "agent:created", data_json: json.clone(), at_ms: now_ms },
-        ]
-        return .Ok { result_json: json, events: move evs }
-    }
-
-    // ---- projects ----
-    if target == "projects" && action == "list" {
-        let rows = match try host_db_list_projects(db) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let out = std.bytes.Bytes.with_capacity(256)
-        out.push_str("{\"projects\":[")
-        for i in 0..rows.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str(host_client_encode_project(rows[i]))
-        }
-        out.push_str("]}")
-        return .Ok { result_json: out.into_str_lossy(), events: [] }
-    }
-    if target == "projects" && action == "create" {
-        let id = acp_json_opt_str(doc, "id") ?? api_next_id(mut rt, "proj", now_ms)
-        let name = acp_json_opt_str(doc, "name") ?? ""
-        let desc = acp_json_opt_str(doc, "description") ?? ""
-        let row = match try host_db_create_project(db, id, name, desc, now_ms) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
-        }
-        let json = host_client_encode_project(row)
-        let evs: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent { target: "projects", name: "project:created", data_json: json.clone(), at_ms: now_ms },
-        ]
-        return .Ok { result_json: json, events: move evs }
-    }
-
-    // ---- conversations ----
-    if target == "conversations" && action == "list" {
-        let pid_filter = acp_json_opt_str(doc, "projectId")
-        let rows = match try host_db_list_conversations(db, pid_filter) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let out = std.bytes.Bytes.with_capacity(256)
-        out.push_str("{\"conversations\":[")
-        for i in 0..rows.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str(host_client_encode_conversation(rows[i]))
-        }
-        out.push_str("]}")
-        return .Ok { result_json: out.into_str_lossy(), events: [] }
-    }
-    if target == "conversations" && action == "create" {
-        let id = acp_json_opt_str(doc, "id") ?? api_next_id(mut rt, "conv", now_ms)
-        let project_id = acp_json_opt_str(doc, "projectId") ?? ""
-        let name = acp_json_opt_str(doc, "name") ?? ""
-        let row = match try host_db_create_conversation(db, id, project_id, name, now_ms) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
-        }
-        let json = host_client_encode_conversation(row)
-        let evs: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent { target: "conversations", name: "conversation:created", data_json: json.clone(), at_ms: now_ms },
-        ]
-        return .Ok { result_json: json, events: move evs }
-    }
-    if target == "conversations" && action == "history" {
-        let cid = acp_json_opt_str(doc, "conversationId") ?? ""
-        if cid.is_empty() {
-            return .Err { message: "conversations.history requires conversationId", problem_code: .Some("invalid_args") }
-        }
-        let msgs = match try host_db_list_messages(db, cid) {
-            .Ok(m) => m,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let sess_opt = match try host_db_find_session_for_conversation(db, cid) {
-            .Ok(s) => s,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let out = std.bytes.Bytes.with_capacity(512)
-        out.push_str("{\"conversationId\":")
-        out.push_str(std.json.encode<str>(cid))
-        out.push_str(",\"messages\":[")
-        for i in 0..msgs.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str(api_encode_message(msgs[i]))
-        }
-        out.push_str("]")
-        if sess_opt is .Some(srow) {
-            let entries = match try host_db_list_session_entries(db, srow.id) {
-                .Ok(e) => e,
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-            }
-            let usage = match try host_db_session_usage_summary(db, srow.id) {
-                .Ok(u) => u,
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-            }
-            let is_live = rt_contains_session(rt, srow.id)
-            out.push_str(",\"session\":")
-            out.push_str(api_encode_session(srow, is_live))
-            out.push_str(",\"entries\":[")
-            for i in 0..entries.len() {
-                if i > 0 { out.push_byte(',') }
-                out.push_str(api_encode_session_entry(entries[i]))
-            }
-            out.push_str("],\"usage\":{\"rows\":")
-            out.push_i64(usage.rows)
-            out.push_str(",\"input\":")
-            out.push_i64(usage.total_input)
-            out.push_str(",\"output\":")
-            out.push_i64(usage.total_output)
-            out.push_str(",\"total\":")
-            out.push_i64(usage.total_tokens)
-            out.push_byte('}')
-        } else {
-            out.push_str(",\"session\":null,\"entries\":[],\"usage\":{\"rows\":0,\"input\":0,\"output\":0,\"total\":0}")
-        }
-        out.push_byte('}')
-        return .Ok { result_json: out.into_str_lossy(), events: [] }
-    }
-
-    // ---- chat ----
-    if target == "chat" && action == "send" {
-        let cid = acp_json_opt_str(doc, "conversationId") ?? ""
-        let text = acp_json_opt_str(doc, "text") ?? ""
-        if cid.is_empty() || text.is_empty() {
-            return .Err { message: "chat.send requires conversationId and text", problem_code: .Some("invalid_args") }
-        }
-        let pid_opt = match try host_db_conversation_project_id(db, cid) {
-            .Ok(p) => p,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let .Some(project_id) = pid_opt else {
-            return .Err { message: "conversation '$cid' not found", problem_code: .Some("not_found") }
-        }
-        let requested = acp_json_opt_str(doc, "sessionId")
-        let sid = match try host_db_conversation_session_id(db, cid) {
-            .Ok(.Some(existing)) => {
-                if requested is .Some(id) && id != existing {
-                    return .Err { message: "conversation '$cid' has a different session", problem_code: .Some("session_conflict") }
-                }
-                existing
-            },
-            .Ok(.None) => requested ?? "sess-$cid",
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let session_row = match api_prepare_session(db, mut rt, HostEnsureSessionInput {
-            session_id: sid,
-            agent_id: acp_json_opt_str(doc, "agentId"),
-            conversation_id: .Some(cid.clone()),
-            project_id: .Some(project_id),
-            task_id: .None,
-            runtime: acp_json_opt_str(doc, "runtime") ?? "acp",
-            cwd: acp_json_opt_str(doc, "cwd") ?? rt.default_cwd.clone(),
-            model: acp_json_opt_str(doc, "model") ?? "acp-default",
-            purpose: "chat",
-            at: now_ms,
-        }, doc) {
-            .Ok(s) => s,
-            .Err(reply) => return reply,
-        }
-        return api_start_acp_turn(db, mut rt, session_row, doc, text, .Chat, .None, .None, .None, now_ms)
-    }
-
-    if target == "chat" && action == "approve" {
-        let sid = acp_json_opt_str(doc, "sessionId") ?? ""
-        let turn_id = acp_json_opt_str(doc, "turnId") ?? ""
-        let request_id = acp_json_opt_str(doc, "requestId") ?? ""
-        let decision = acp_json_opt_str(doc, "decision") ?? ""
-        if sid.is_empty() || turn_id.is_empty() || request_id.is_empty() || decision.is_empty() {
-            return .Err {
-                message: "chat.approve requires sessionId, turnId, requestId, and decision",
-                problem_code: .Some("invalid_args"),
-            }
-        }
-        let sess_opt = rt_take_session(mut rt, sid)
-        let .Some(sess) = move sess_opt else {
-            return .Err { message: "session '$sid' is not active", problem_code: .Some("stale_approval") }
-        }
-        // Strict Contract C R4 approval scoping check (read-only) BEFORE touching ACP child,
-        // so an invalid/unsupported `decision` NEVER consumes the pending approval!
-        let scope_ok = sess.engine.identity.session_id == sid
-            && sess.engine.phase == .Running
-            && (sess.engine.active_turn_id is .Some(at) && at == turn_id)
-            && !(sess.engine.stopping_turn_id is .Some(st) && st == turn_id)
-            && sess.engine.pending_approvals.contains(request_id)
-        if !scope_ok {
-            rt_put_session(mut rt, move sess)
-            return .Err {
-                message: "approval '$request_id' is not pending for active session '$sid' turn '$turn_id'",
-                problem_code: .Some("stale_approval"),
-            }
-        }
-        let reply = DriverApprovalReply {
-            session_id: sid.clone(),
-            turn_id: turn_id.clone(),
-            request_id: request_id.clone(),
-            decision: decision.clone(),
-        }
-        let answer_res: Result<(DriverApprovalOutcome, Vec<DriverEvent>), ServerError> = try {
-            .Ok(sess.client.answer_approval(reply)?)
-        } catch {
-            err => .Err(err),
-        }
-        match move answer_res {
-            .Err(err) => {
-                rt_put_session(mut rt, move sess)
-                return .Err { message: err.format(), problem_code: .Some("approval_failed") }
-            },
-            .Ok((outcome, evs)) => {
-                let out_events: Vec<HostWireOutboundEvent> = []
-                api_process_driver_events(db, mut sess, move evs, now_ms, mut out_events)
-                match outcome {
-                    .Accepted { request_id: rid, cancelled, selected_option_id, .. } => {
-                        let _ = sess.engine.resolve_approval(sid, turn_id, rid)
-                        rt_put_session(mut rt, move sess)
-                        let label = if cancelled {
-                            "cancelled"
-                        } else {
-                            match selected_option_id {
-                                .Some(o) => o,
-                                .None => "cancelled",
-                            }
-                        }
-                        let w = std.json.Writer.with_capacity(192)
-                        w.begin_object()
-                        w.field_bool("ok", true)
-                        w.field_str("sessionId", sid)
-                        w.field_str("turnId", turn_id)
-                        w.field_str("requestId", rid)
-                        w.field_str("outcome", label)
-                        w.end_object()
-                        return .Ok { result_json: w.finish(), events: move out_events }
-                    },
-                    .Rejected { code, reason } => {
-                        rt_put_session(mut rt, move sess)
-                        return .Err { message: reason, problem_code: .Some(code) }
-                    },
-                }
-            },
-        }
-    }
-
-    if target == "chat" && action == "cancel" {
-        let sid = acp_json_opt_str(doc, "sessionId") ?? ""
-        if sid.is_empty() {
-            return .Err { message: "chat.cancel requires sessionId", problem_code: .Some("invalid_args") }
-        }
-        let sess_opt = rt_take_session(mut rt, sid)
-        let .Some(sess) = move sess_opt else {
-            return .Err { message: "session '$sid' is not active", problem_code: .Some("not_found") }
-        }
-        if sess.pending_commit.is_some() {
-            rt_put_session(mut rt, move sess)
-            return .Err { message: "session '$sid' is awaiting commit", problem_code: .Some("commit_pending") }
-        }
-        let _ = sess.engine.cancel_active_turn()
-        let conv_id_opt: Option<str> = match sess.conversation_id {
-            .Some(c) => .Some(c.clone()),
-            .None => .None,
-        }
-        let task_id_opt: Option<str> = match sess.task_id {
-            .Some(t) => .Some(t.clone()),
-            .None => .None,
-        }
-        let task_run_id_opt: Option<str> = match sess.task_run_id {
-            .Some(r) => .Some(r.clone()),
-            .None => .None,
-        }
-        let schedule_id_opt: Option<str> = match sess.schedule_id {
-            .Some(s) => .Some(s.clone()),
-            .None => .None,
-        }
-        let schedule_run_id_opt: Option<str> = match sess.schedule_run_id {
-            .Some(r) => .Some(r.clone()),
-            .None => .None,
-        }
-        let HostLiveSession { client, .. } = move sess
-        let (receipt, _evs) = client.cancel_and_reap(mut rt.driver_registry, "cancelled", 250u64)
-        if task_id_opt is .Some(tid) {
-            if !tid.is_empty() {
-                let _ = match try host_db_complete_task(db, tid, "cancelled", task_run_id_opt, now_ms) {
-                    .Ok(_) => true,
-                    .Err(_) => false,
-                }
-            }
-        }
-        if schedule_run_id_opt is .Some(srun_id) {
-            if api_fail_schedule(db, mut rt, srun_id, "cancelled", now_ms) is .Some(err) {
-                return .Err { message: err, problem_code: .Some("commit_pending") }
-            }
-        }
-        let receipt_json = receipt.to_json()
-        let out_events: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent {
-                target: "sessions.$sid",
-                name: "chat:cancelled",
-                data_json: receipt_json.clone(),
-                at_ms: now_ms,
-            },
-        ]
-        if conv_id_opt is .Some(cid) {
-            if !cid.is_empty() {
-                out_events.push(HostWireOutboundEvent {
-                    target: "conversations.$cid",
-                    name: "chat:cancelled",
-                    data_json: receipt_json.clone(),
-                    at_ms: now_ms,
-                })
-            }
-        }
-        if task_id_opt is .Some(tid) {
-            if !tid.is_empty() {
-                out_events.push(HostWireOutboundEvent {
-                    target: "tasks.$tid",
-                    name: "chat:cancelled",
-                    data_json: receipt_json.clone(),
-                    at_ms: now_ms,
-                })
-            }
-        }
-        if schedule_id_opt is .Some(sch_id) {
-            if !sch_id.is_empty() {
-                out_events.push(HostWireOutboundEvent {
-                    target: "schedules",
-                    name: "schedule:run_completed",
-                    data_json: receipt_json.clone(),
-                    at_ms: now_ms,
-                })
-                out_events.push(HostWireOutboundEvent {
-                    target: "schedules.$sch_id",
-                    name: "schedule:run_completed",
-                    data_json: receipt_json.clone(),
-                    at_ms: now_ms,
-                })
-            }
-        }
-        return .Ok { result_json: receipt_json, events: move out_events }
-    }
-
-    // ---- sessions ----
-    if target == "sessions" && action == "list" {
-        let rows = match try host_db_list_sessions(db) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let out = std.bytes.Bytes.with_capacity(256)
-        out.push_str("{\"sessions\":[")
-        for i in 0..rows.len() {
-            if i > 0 { out.push_byte(',') }
-            let is_live = rt_contains_session(rt, rows[i].id)
-            out.push_str(api_encode_session(rows[i], is_live))
-        }
-        out.push_str("]}")
-        return .Ok { result_json: out.into_str_lossy(), events: [] }
-    }
-    if target == "sessions" && action == "history" {
-        let sid = acp_json_opt_str(doc, "sessionId") ?? ""
-        if sid.is_empty() {
-            return .Err { message: "sessions.history requires sessionId", problem_code: .Some("invalid_args") }
-        }
-        let srow_opt = match try host_db_get_session(db, sid) {
-            .Ok(s) => s,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let .Some(srow) = srow_opt else {
-            return .Err { message: "session '$sid' not found", problem_code: .Some("not_found") }
-        }
-        let entries = match try host_db_list_session_entries(db, sid) {
-            .Ok(e) => e,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let usage = match try host_db_session_usage_summary(db, sid) {
-            .Ok(u) => u,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let out = std.bytes.Bytes.with_capacity(512)
-        out.push_str("{\"session\":")
-        out.push_str(api_encode_session(srow, rt_contains_session(rt, sid)))
-        out.push_str(",\"entries\":[")
-        for i in 0..entries.len() {
-            if i > 0 { out.push_byte(',') }
-            out.push_str(api_encode_session_entry(entries[i]))
-        }
-        out.push_str("],\"usage\":{\"rows\":")
-        out.push_i64(usage.rows)
-        out.push_str(",\"input\":")
-        out.push_i64(usage.total_input)
-        out.push_str(",\"output\":")
-        out.push_i64(usage.total_output)
-        out.push_str(",\"total\":")
-        out.push_i64(usage.total_tokens)
-        out.push_str("}}")
-        return .Ok { result_json: out.into_str_lossy(), events: [] }
-    }
-
-    // ---- tasks ----
-    if target == "tasks" && action == "list" {
-        let rows = match try host_db_list_tasks(db) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let out = std.bytes.Bytes.with_capacity(256)
-        out.push_str("{\"tasks\":[")
-        for i in 0..rows.len() {
-            if i > 0 { out.push_byte(',') }
-            let runs = match try host_db_list_task_runs(db, rows[i].id) {
-                .Ok(r) => r,
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-            }
-            let deps = match try host_db_list_task_deps_for(db, rows[i].id) {
-                .Ok(d) => d,
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-            }
-            out.push_str(host_client_encode_task(rows[i], runs, deps))
-        }
-        out.push_str("]}")
-        return .Ok { result_json: out.into_str_lossy(), events: [] }
-    }
-    if target == "tasks" && action == "create" {
-        let id = acp_json_opt_str(doc, "id") ?? api_next_id(mut rt, "task", now_ms)
-        let title = acp_json_opt_str(doc, "title") ?? ""
-        let desc = acp_json_opt_str(doc, "description") ?? ""
-        let pid = acp_json_opt_str(doc, "projectId")
-        let assignee = acp_json_opt_str(doc, "assigneeAgent")
-        let row = match try host_db_create_task(db, id, title, desc, pid, assignee, now_ms) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
-        }
-        let json = host_client_encode_task(row, [], [])
-        let evs: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent { target: "tasks", name: "task:created", data_json: json.clone(), at_ms: now_ms },
-        ]
-        return .Ok { result_json: json, events: move evs }
-    }
-    if target == "tasks" && action == "run" {
-        let tid = acp_json_opt_str(doc, "taskId") ?? ""
-        if tid.is_empty() {
-            return .Err { message: "tasks.run requires taskId", problem_code: .Some("invalid_args") }
-        }
-        let task_opt = match try host_db_get_task(db, tid) {
-            .Ok(t) => t,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let .Some(task_row) = task_opt else {
-            return .Err { message: "task '$tid' not found", problem_code: .Some("not_found") }
-        }
-        if rt.subs.cleanup_lock.is_taking(tid) {
-            return .Err { message: "task '$tid' is being cleaned up", problem_code: .Some("cleanup_locked") }
-        }
-        let gate = match try host_task_gate(db, tid) {
-            .Ok(g) => g,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        if gate.code != TASK_GATE_RESOLVED {
-            let reason = if gate.code == TASK_GATE_BROKEN { "dependency_cancelled" } else { "dependency_waiting" }
-            return .Err { message: "task '$tid' has unresolved dependencies", problem_code: .Some(reason) }
-        }
-        let agent_id: Option<str> = match task_row.assignee_agent {
-            .Some(owner) => {
-                if acp_json_opt_str(doc, "agentId") is .Some(id) && id != owner {
-                    return .Err { message: "task '$tid' has a different assignee", problem_code: .Some("session_conflict") }
-                }
-                .Some(owner)
-            },
-            .None => acp_json_opt_str(doc, "agentId"),
-        }
-        let runtime_name = acp_json_opt_str(doc, "runtime") ?? "acp"
-        let model_name = acp_json_opt_str(doc, "model") ?? "acp-default"
-        let cwd = acp_json_opt_str(doc, "cwd") ?? rt.default_cwd.clone()
-        let prompt_text = acp_json_opt_str(doc, "prompt") ?? (if !task_row.description.is_empty() { task_row.description.clone() } else { task_row.title.clone() })
-        let sid = acp_json_opt_str(doc, "sessionId") ?? "sess-task-$tid"
-        // A different session id cannot bypass an unsettled run of this task.
-        for sess in rt.sessions {
-            if sess.task_id is .Some(id) && id == tid && sess.session_id != sid && sess.pending_commit.is_some() {
-                return .Err { message: "task '$tid' is awaiting commit on '${sess.session_id}'", problem_code: .Some("commit_pending") }
-            }
-        }
-        if rt_session_is_busy(rt, sid) {
-            return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
-        }
-        match try host_task_running(db, tid) {
-            .Ok(true) => return .Err { message: "task '$tid' is running", problem_code: .Some("task_busy") },
-            .Ok(false) => {},
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let session_row = match api_prepare_session(
-            db, mut rt,
-            HostEnsureSessionInput {
-                session_id: sid.clone(),
-                agent_id,
-                conversation_id: .None,
-                project_id: task_row.project_id,
-                task_id: .Some(tid.clone()),
-                runtime: runtime_name,
-                cwd: cwd.clone(),
-                model: model_name,
-                purpose: "task",
-                at: now_ms,
-            }, doc,
-        ) {
-            .Ok(s) => s,
-            .Err(reply) => return reply,
-        }
-        let run_id = api_next_id(mut rt, "run", now_ms)
-        if (try host_db_create_task_run(
-            db,
-            HostCreateTaskRunInput {
-                run_id: run_id.clone(),
-                task_id: tid.clone(),
-                agent_id: session_row.agent_id.clone(),
-                session_id: sid,
-                workspace: cwd,
-                at: now_ms,
-            },
-        )) is .Err(err) {
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
-        }
-        let res = api_start_acp_turn(db, mut rt, session_row, doc, prompt_text, .Task, .Some(run_id.clone()), .None, .None, now_ms)
-        if res is .Err { message, .. } {
-            let _ = match try host_db_fail_task_run(db, tid, run_id, message, now_ms) {
-                .Ok(_) => true,
-                .Err(_) => false,
-            }
-        }
-        return res
-    }
-    if target == "tasks" && action == "complete" {
-        let tid = acp_json_opt_str(doc, "taskId") ?? ""
-        let status = acp_json_opt_str(doc, "status") ?? "done"
-        let run_id = acp_json_opt_str(doc, "runId")
-        if tid.is_empty() {
-            return .Err { message: "tasks.complete requires taskId", problem_code: .Some("invalid_args") }
-        }
-        let row = match try host_db_complete_task(db, tid, status, run_id, now_ms) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_args") },
-        }
-        let runs = match try host_db_list_task_runs(db, row.id) {
-            .Ok(r) => r,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let deps = match try host_db_list_task_deps_for(db, row.id) {
-            .Ok(d) => d,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        let json = host_client_encode_task(row, runs, deps)
-        let evs: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: json.clone(), at_ms: now_ms },
-        ]
-        return .Ok { result_json: json, events: move evs }
-    }
-
-    // ---- swarms.stopAll (PM 132 board-tail fence + reap any active worker ACP sessions) ----
-    if target == "swarms" && action == "stopAll" {
-        let stop_out = match host_subsystems_swarm_stop_all(mut rt.subs, doc) {
-            .Ok(o) => o,
-            .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
-        }
-        let reaped_sessions: u64 = 0
-        let prev_sessions = std.mem.replace(mut rt.sessions, [])
-        for sess in move prev_sessions {
-            let should_reap = match sess.conversation_id {
-                .Some(cid) => {
-                    for k in 0..stop_out.active_worker_conv_ids.len() {
-                        if stop_out.active_worker_conv_ids[k] == cid {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                },
-                .None => false,
-            }
-            if should_reap {
-                let HostLiveSession { client, .. } = move sess
-                let _ = client.cancel_and_reap(mut rt.driver_registry, "swarm_stop_all", 200u64)
-                reaped_sessions += 1
+    let explicit_scheduled_for = acp_json_opt_i64(doc, "scheduledFor")
+    let scheduled_for = explicit_scheduled_for ?? now_ms
+    let idemp_key = acp_json_opt_str(doc, "idempotencyKey")
+    let explicit_run_id = acp_json_opt_str(doc, "runId")
+    let has_explicit_dedup = (idemp_key is .Some(k) && !k.is_empty())
+        || (explicit_run_id is .Some(r) && !r.is_empty())
+        || explicit_scheduled_for.is_some()
+    let run_id = match idemp_key {
+        .Some(k) if !k.is_empty() => "srun-key-${sched_id.len()}-$sched_id-$k",
+        _ => match explicit_run_id {
+            .Some(r) if !r.is_empty() => r,
+            _ => if explicit_scheduled_for.is_some() {
+                "srun-slot-${sched_id.len()}-$sched_id-$scheduled_for"
             } else {
-                rt.sessions.push(move sess)
-            }
+                api_next_id(mut rt, "srun-$sched_id", now_ms)
+            },
+        },
+    }
+    // Idempotency check ONLY when caller supplied an idempotencyKey, runId, or scheduledFor slot;
+    // ad-hoc manual triggers without one allocate a fresh runId so repeat manual runs execute.
+    let existing_run: Option<HostScheduleRunRow> = if has_explicit_dedup {
+        match try host_db_get_schedule_run(db, run_id) {
+            .Ok(.Some(r)) => .Some(r),
+            .Ok(.None) => if explicit_scheduled_for.is_some() {
+                match try host_db_find_schedule_run_by_slot(db, sched_id, scheduled_for) {
+                    .Ok(r) => r,
+                    .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+                }
+            } else {
+                .None
+            },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
-
+    } else {
+        .None
+    }
+    if existing_run is .Some(prev) {
+        if prev.schedule_id != sched_id {
+            return .Err { message: "runId belongs to a different schedule", problem_code: .Some("run_conflict") }
+        }
         let w = std.json.Writer.with_capacity(256)
         w.begin_object()
-        w.field_str("swarmId", stop_out.swarm_id)
-        w.field_str("taskId", stop_out.task_id)
-        w.field_bool("paused", true)
-        w.field_i64("boardTail", stop_out.board_tail)
-        w.field_u64("stopEpoch", stop_out.stop_epoch)
-        w.field_u64("stoppedWorkers", stop_out.active_worker_conv_ids.len())
-        w.field_u64("reapedSessions", reaped_sessions)
+        w.field_bool("deduplicated", true)
+        w.field_str("scheduleId", sched_id)
+        w.field_str("scheduleRunId", prev.id)
+        w.field_str("status", prev.status)
+        w.field_i64("scheduledFor", prev.scheduled_for)
+        match prev.output {
+            .Some(o) => w.field_str("output", o),
+            .None => w.field_null("output"),
+        }
         w.end_object()
-        let json = w.finish()
-        let evs: Vec<HostWireOutboundEvent> = [
-            HostWireOutboundEvent {
-                target: "swarms.${stop_out.swarm_id}",
-                name: "swarm:stopped",
-                data_json: json.clone(),
-                at_ms: now_ms,
-            },
-            HostWireOutboundEvent {
-                target: "swarms",
-                name: "swarm:stopped",
-                data_json: json.clone(),
-                at_ms: now_ms,
-            },
-        ]
-        return .Ok { result_json: json, events: move evs }
+        return .Ok { result_json: w.finish(), events: [] }
     }
-
-    // ---- schedules.trigger (in-process Blood ACP without OAR; honors pause/delete & idempotency) ----
-    if target == "schedules" && action == "trigger" {
-        let sched_id = acp_json_opt_str(doc, "scheduleId") ?? acp_json_opt_str(doc, "id") ?? ""
-        if sched_id.is_empty() {
-            return .Err { message: "schedules.trigger requires scheduleId", problem_code: .Some("invalid_args") }
+    if srow.status == "paused" {
+        return .Err {
+            message: "schedule '$sched_id' is paused",
+            problem_code: .Some("schedule_paused"),
         }
-        let srow_opt = match try host_db_get_schedule(db, sched_id) {
-            .Ok(r) => r,
+    }
+    if srow.status != "active" {
+        return .Err {
+            message: "schedule '$sched_id' is not active (status=${srow.status})",
+            problem_code: .Some("schedule_inactive"),
+        }
+    }
+    if host_schedule_project_error(db, srow.project_id) is .Some(err) { return err }
+    let already_running = match try host_db_has_running_schedule_run(db, sched_id) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if already_running {
+        return .Err {
+            message: "schedule '$sched_id' already has a run in flight",
+            problem_code: .Some("schedule_busy"),
+        }
+    }
+    let agent_id = acp_json_opt_str(doc, "agentId") ?? (srow.agent_id ?? "agent-blood-default")
+    let runtime_name = acp_json_opt_str(doc, "runtime") ?? (srow.runtime_id ?? "acp")
+    let model_name = acp_json_opt_str(doc, "model") ?? (srow.model ?? "acp-default")
+    let cwd = if srow.directory_id == "dir-default" {
+        acp_json_opt_str(doc, "cwd") ?? rt.default_cwd.clone()
+    } else {
+        match try host_db_schedule_directory(db, srow.project_id, srow.directory_id) {
+            .Ok(.Some(path)) => path,
+            .Ok(.None) => return .Err { message: "schedule directory no longer local", problem_code: .Some("directory_unavailable") },
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
-        let .Some(srow) = srow_opt else {
-            return .Err { message: "schedule '$sched_id' not found", problem_code: .Some("not_found") }
-        }
-        if srow.machine_id != "primary" {
-            return .Err { message: "remote schedule requires a verified machine connection", problem_code: .Some("remote_offline") }
-        }
-        let trigger_kind = acp_json_opt_str(doc, "trigger") ?? "manual"
-        if trigger_kind != "manual" && trigger_kind != "schedule" {
-            return .Err { message: "invalid schedule trigger", problem_code: .Some("invalid_args") }
-        }
-        let explicit_scheduled_for = acp_json_opt_i64(doc, "scheduledFor")
-        let scheduled_for = explicit_scheduled_for ?? now_ms
-        let idemp_key = acp_json_opt_str(doc, "idempotencyKey")
-        let explicit_run_id = acp_json_opt_str(doc, "runId")
-        let has_explicit_dedup = (idemp_key is .Some(k) && !k.is_empty())
-            || (explicit_run_id is .Some(r) && !r.is_empty())
-            || explicit_scheduled_for.is_some()
-        let run_id = match idemp_key {
-            .Some(k) if !k.is_empty() => "srun-key-${sched_id.len()}-$sched_id-$k",
-            _ => match explicit_run_id {
-                .Some(r) if !r.is_empty() => r,
-                _ => if explicit_scheduled_for.is_some() {
-                    "srun-slot-${sched_id.len()}-$sched_id-$scheduled_for"
-                } else {
-                    api_next_id(mut rt, "srun-$sched_id", now_ms)
-                },
-            },
-        }
-        // Idempotency check ONLY when caller supplied an idempotencyKey, runId, or scheduledFor slot;
-        // ad-hoc manual triggers without one allocate a fresh runId so repeat manual runs execute.
-        let existing_run: Option<HostScheduleRunRow> = if has_explicit_dedup {
-            match try host_db_get_schedule_run(db, run_id) {
-                .Ok(.Some(r)) => .Some(r),
-                .Ok(.None) => if explicit_scheduled_for.is_some() {
-                    match try host_db_find_schedule_run_by_slot(db, sched_id, scheduled_for) {
-                        .Ok(r) => r,
-                        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-                    }
-                } else {
-                    .None
-                },
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-            }
-        } else {
-            .None
-        }
-        if existing_run is .Some(prev) {
-            if prev.schedule_id != sched_id {
-                return .Err { message: "runId belongs to a different schedule", problem_code: .Some("run_conflict") }
-            }
-            let w = std.json.Writer.with_capacity(256)
-            w.begin_object()
-            w.field_bool("deduplicated", true)
-            w.field_str("scheduleId", sched_id)
-            w.field_str("scheduleRunId", prev.id)
-            w.field_str("status", prev.status)
-            w.field_i64("scheduledFor", prev.scheduled_for)
-            match prev.output {
-                .Some(o) => w.field_str("output", o),
-                .None => w.field_null("output"),
-            }
-            w.end_object()
-            return .Ok { result_json: w.finish(), events: [] }
-        }
-        if srow.status == "paused" {
-            return .Err {
-                message: "schedule '$sched_id' is paused",
-                problem_code: .Some("schedule_paused"),
-            }
-        }
-        if srow.status != "active" {
-            return .Err {
-                message: "schedule '$sched_id' is not active (status=${srow.status})",
-                problem_code: .Some("schedule_inactive"),
-            }
-        }
-        if host_schedule_project_error(db, srow.project_id) is .Some(err) { return err }
-        let already_running = match try host_db_has_running_schedule_run(db, sched_id) {
-            .Ok(v) => v,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        if already_running {
-            return .Err {
-                message: "schedule '$sched_id' already has a run in flight",
-                problem_code: .Some("schedule_busy"),
-            }
-        }
-        let agent_id = acp_json_opt_str(doc, "agentId") ?? (srow.agent_id ?? "agent-blood-default")
-        let runtime_name = acp_json_opt_str(doc, "runtime") ?? (srow.runtime_id ?? "acp")
-        let model_name = acp_json_opt_str(doc, "model") ?? (srow.model ?? "acp-default")
-        let cwd = if srow.directory_id == "dir-default" {
-            acp_json_opt_str(doc, "cwd") ?? rt.default_cwd.clone()
-        } else {
-            match try host_db_schedule_directory(db, srow.project_id, srow.directory_id) {
-                .Ok(.Some(path)) => path,
-                .Ok(.None) => return .Err { message: "schedule directory no longer local", problem_code: .Some("directory_unavailable") },
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-            }
-        }
-        if acp_json_opt_str(doc, "cwd") is .Some(requested) && requested != cwd {
-            return .Err { message: "schedule directory mismatch", problem_code: .Some("invalid_args") }
-        }
-        let prompt_text = acp_json_opt_str(doc, "prompt") ?? srow.prompt.clone()
-        if (try host_db_ensure_default_agent(db, agent_id, "Blood ACP Agent", runtime_name, now_ms)) is .Err(err) {
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
-        }
-        let sid = api_next_id(mut rt, "sess-sched", now_ms)
-        if rt_session_is_busy(rt, sid) {
-            return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
-        }
-        let session_row = match api_prepare_session(
-            db,
-            mut rt,
-            HostEnsureSessionInput {
-                session_id: sid.clone(),
-                agent_id: .Some(agent_id.clone()),
-                conversation_id: .None,
-                project_id: .None,
-                task_id: .None,
-                runtime: runtime_name.clone(),
-                cwd: cwd.clone(),
-                model: model_name,
-                purpose: "chat",
-                at: now_ms,
-            },
-            doc,
-        ) {
-            .Ok(s) => s,
-            .Err(err_res) => return err_res,
-        }
-        let next: Option<i64> = if trigger_kind == "schedule" {
-            match try host_schedule_next(srow.cron, srow.timezone, now_ms) {
-                .Ok(t) => t,
-                .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_cron") },
-            }
-        } else {
-            .None
-        }
-        if (try host_db_claim_schedule_run(
-            db,
-            HostCreateScheduleRunInput {
-                run_id: run_id.clone(),
-                schedule_id: sched_id.clone(),
-                trigger: trigger_kind,
-                scheduled_for,
-                agent_id: .Some(agent_id),
-                runtime_id: .Some(runtime_name),
-                cwd: .Some(cwd),
-                at: now_ms,
-            },
-            next,
-        )) is .Err(err) {
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
-        }
-        let res = api_start_acp_turn(
-            db,
-            mut rt,
-            session_row,
-            doc,
-            prompt_text,
-            .Chat,
-            .None,
-            .Some(sched_id.clone()),
-            .Some(run_id.clone()),
-            now_ms,
-        )
-        if res is .Err { message, .. } {
-            if api_fail_schedule(db, mut rt, run_id, message, now_ms) is .Some(err) {
-                return .Err { message: err, problem_code: .Some("commit_pending") }
-            }
-        }
-        return res
     }
-
-    // ---- Wave 10 client lifecycle CRUD & inspection ops (`host_client_ops.blood`) ----
-    if host_client_ops_try_dispatch(db, mut rt, target, action, doc, now_ms) is .Some(res) {
-        return res
+    if acp_json_opt_str(doc, "cwd") is .Some(requested) && requested != cwd {
+        return .Err { message: "schedule directory mismatch", problem_code: .Some("invalid_args") }
     }
-
-    // ---- Modular in-process subsystems (`host_subsystems.blood`) ----
-    if host_subsystems_try_dispatch(db, mut rt.subs, target, action, doc, now_ms) is .Some(res) {
-        return res
+    let prompt_text = acp_json_opt_str(doc, "prompt") ?? srow.prompt.clone()
+    if (try host_db_ensure_default_agent(db, agent_id, "Blood ACP Agent", runtime_name, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
-
-    .Err { message: "unknown op: $target.$action", problem_code: .Some("unknown_op") }
+    let sid = api_next_id(mut rt, "sess-sched", now_ms)
+    if rt_session_is_busy(rt, sid) {
+        return .Err { message: "a turn is already active on session '$sid'", problem_code: .Some("session_busy") }
+    }
+    let session_row = match api_prepare_session(
+        db,
+        mut rt,
+        HostEnsureSessionInput {
+            session_id: sid.clone(),
+            agent_id: .Some(agent_id.clone()),
+            conversation_id: .None,
+            project_id: .None,
+            task_id: .None,
+            runtime: runtime_name.clone(),
+            cwd: cwd.clone(),
+            model: model_name,
+            purpose: "chat",
+            at: now_ms,
+        },
+        doc,
+    ) {
+        .Ok(s) => s,
+        .Err(err_res) => return err_res,
+    }
+    let next: Option<i64> = if trigger_kind == "schedule" {
+        match try host_schedule_next(srow.cron, srow.timezone, now_ms) {
+            .Ok(t) => t,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("invalid_cron") },
+        }
+    } else {
+        .None
+    }
+    if (try host_db_claim_schedule_run(
+        db,
+        HostCreateScheduleRunInput {
+            run_id: run_id.clone(),
+            schedule_id: sched_id.clone(),
+            trigger: trigger_kind,
+            scheduled_for,
+            agent_id: .Some(agent_id),
+            runtime_id: .Some(runtime_name),
+            cwd: .Some(cwd),
+            at: now_ms,
+        },
+        next,
+    )) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let res = api_start_acp_turn(
+        db,
+        mut rt,
+        session_row,
+        doc,
+        prompt_text,
+        .Chat,
+        .None,
+        .Some(sched_id.clone()),
+        .Some(run_id.clone()),
+        now_ms,
+    )
+    if res is .Err { message, .. } {
+        if api_fail_schedule(db, mut rt, run_id, message, now_ms) is .Some(err) {
+            return .Err { message: err, problem_code: .Some("commit_pending") }
+        }
+    }
+    return res
 }
 
-/// Optional REST HTTP JSON API under `/api/v1/*` backed by the exact same domain handlers.
+/// Optional REST HTTP JSON API under `/api/v1/*` backed by the canonical Wave 11B registry
+/// plus HTTP-only pairing redemption (`/api/v1/pairing/*`, not exposed as Wire ops).
 /// Returns `.Some((status, reason, json_body))` if matched, or `.None` to fall through.
 pub fn host_api_try_http(
     db: SqliteDb,
@@ -2342,8 +1376,9 @@ pub fn host_api_try_http(
     caller: CallerContext,
     mut out_events: Vec<HostWireOutboundEvent>,
 ) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let now_ms = api_now_ms()
     if method == "GET" && path == "/api/v1/ops" {
-        let out = std.bytes.Bytes.with_capacity(1024)
+        let out = std.bytes.Bytes.with_capacity(2048)
         out.push_str("{\"protocolVersion\":")
         out.push_i64(HOST_WIRE_PROTOCOL_VERSION)
         out.push_str(",\"ops\":")
@@ -2351,49 +1386,106 @@ pub fn host_api_try_http(
         out.push_byte('}')
         return .Some((200u16, "OK", out.into_str_lossy()))
     }
-    let route: Option<(str, str)> = if method == "GET" && path == "/api/v1/agents" {
-        .Some(("agents", "list"))
+    // HTTP-only pairing management (never advertised in Wire `hello.ops`).
+    let pairing_action: Option<str> = if method == "POST" && path == "/api/v1/pairing/invites" {
+        .Some("createInvite")
+    } else if method == "POST" && path == "/api/v1/pairing/redeem" {
+        .Some("redeem")
+    } else if method == "POST" && path == "/api/v1/pairing/revoke" {
+        .Some("revoke")
+    } else if method == "GET" && path == "/api/v1/pairing/status" {
+        .Some("status")
+    } else {
+        .None
+    }
+    if pairing_action is .Some(p_act) {
+        if p_act != "redeem" && !caller_is_owner(caller) {
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_bool("ok", false)
+            w.field_str("error", "device token scope does not permit pairing.$p_act")
+            w.field_str("code", "insufficient_scope")
+            w.end_object()
+            return .Some((403u16, "Forbidden", w.finish()))
+        }
+        let args = if method == "GET" { "{}" } else { body }
+        let args_bytes = api_str_bytes(args)
+        let args_cur = std.json.Cursor.new(args_bytes.view_of())
+        let doc_opt = try { args_cur.next_doc()? } catch { std.json.Bad { .. } => .None }
+        let .Some(doc) = doc_opt else {
+            return .Some((400u16, "Bad Request", "{\"ok\":false,\"error\":\"invalid JSON arguments\",\"code\":\"invalid_args\"}"))
+        }
+        let res = match host_subsystems_try_dispatch(db, mut rt.subs, "pairing", p_act, doc, now_ms) {
+            .Some(r) => r,
+            .None => HostApiCallResult.Err { message: "unknown pairing route", problem_code: .Some("not_found") },
+        }
+        return match res {
+            .Ok { result_json, events } => {
+                for ev in move events { out_events.push(move ev) }
+                .Some((200u16, "OK", result_json))
+            },
+            .Err { message, problem_code } => {
+                let (status, reason) = match problem_code {
+                    .Some("rate_limited") => (429u16, "Too Many Requests"),
+                    .Some("invalid_invite") => (401u16, "Unauthorized"),
+                    .Some("invite_expired") | .Some("invite_revoked") | .Some("invite_exhausted") => (403u16, "Forbidden"),
+                    _ => (400u16, "Bad Request"),
+                }
+                let w = std.json.Writer.with_capacity(160)
+                w.begin_object()
+                w.field_bool("ok", false)
+                w.field_str("error", message)
+                if problem_code is .Some(code) { w.field_str("code", code) }
+                w.end_object()
+                .Some((status, reason, w.finish()))
+            },
+        }
+    }
+    // Read-only state projections over HTTP `/api/v1/<target>`.
+    let state_target: Option<str> = if method == "GET" && path == "/api/v1/agents" {
+        .Some("agents")
     } else if method == "GET" && path == "/api/v1/projects" {
-        .Some(("projects", "list"))
-    } else if method == "POST" && path == "/api/v1/projects" {
-        .Some(("projects", "create"))
+        .Some("projects")
     } else if method == "GET" && path == "/api/v1/conversations" {
-        .Some(("conversations", "list"))
+        .Some("conversations")
+    } else if method == "GET" && path == "/api/v1/tasks" {
+        .Some("tasks")
+    } else if method == "GET" && path == "/api/v1/machines" {
+        .Some("machines")
+    } else if method == "GET" && path == "/api/v1/relay" {
+        .Some("relay")
+    } else {
+        .None
+    }
+    if state_target is .Some(st_target) {
+        if !caller_permits_target_read(caller, st_target) {
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_bool("ok", false)
+            w.field_str("error", "device token scope does not permit reading $st_target")
+            w.field_str("code", "insufficient_scope")
+            w.end_object()
+            return .Some((403u16, "Forbidden", w.finish()))
+        }
+        return match host_registry_project_state(db, rt, st_target, false, now_ms) {
+            .Some(snap) => .Some((200u16, "OK", snap.encode_sections_json())),
+            .None => .Some((404u16, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}")),
+        }
+    }
+    // Canonical op routes over HTTP.
+    let route: Option<(str, str)> = if method == "POST" && path == "/api/v1/projects" {
+        .Some(("projects", "create"))
     } else if method == "POST" && path == "/api/v1/conversations" {
         .Some(("conversations", "create"))
-    } else if method == "GET" && path == "/api/v1/tasks" {
-        .Some(("tasks", "list"))
     } else if method == "POST" && path == "/api/v1/tasks" {
         .Some(("tasks", "create"))
-    } else if method == "GET" && path == "/api/v1/sessions" {
-        .Some(("sessions", "list"))
-    } else if method == "GET" && path == "/api/v1/machines" {
-        .Some(("machines", "list"))
-    } else if method == "GET" && path == "/api/v1/runtimes" {
-        .Some(("runtimes", "list"))
-    } else if method == "GET" && path == "/api/v1/usage/summary" {
-        .Some(("usage", "summary"))
-    } else if method == "GET" && path == "/api/v1/usage/requests" {
-        .Some(("usage", "requests"))
-    } else if method == "GET" && path == "/api/v1/settings" {
-        .Some(("settings", "list"))
-    } else if method == "GET" && path == "/api/v1/devices" {
-        .Some(("devices", "list"))
-    } else if method == "POST" && path == "/api/v1/devices" {
-        .Some(("devices", "register"))
     } else if method == "GET" && path == "/api/v1/artifacts" {
         .Some(("artifacts", "list"))
-    } else if method == "GET" && path == "/api/v1/channels" {
-        .Some(("channels", "list"))
-    } else if method == "GET" && path == "/api/v1/pairing/status" {
-        .Some(("pairing", "status"))
-    } else if method == "POST" && path == "/api/v1/pairing/redeem" {
-        .Some(("pairing", "redeem"))
     } else {
         .None
     }
     let .Some((target, action)) = route else { return .None }
-    if !(target == "pairing" && action == "redeem") && !caller_permits_op(caller, target, action) {
+    if !caller_permits_op(caller, target, action) {
         let w = std.json.Writer.with_capacity(128)
         w.begin_object()
         w.field_bool("ok", false)
@@ -2403,7 +1495,7 @@ pub fn host_api_try_http(
         return .Some((403u16, "Forbidden", w.finish()))
     }
     let args = if method == "GET" { "{}" } else { body }
-    match host_api_dispatch_call(db, mut rt, target, action, args) {
+    match host_registry_dispatch(db, mut rt, target, action, args, caller, now_ms) {
         .Ok { result_json, events } => {
             for ev in move events {
                 out_events.push(move ev)
@@ -2412,9 +1504,8 @@ pub fn host_api_try_http(
         },
         .Err { message, problem_code } => {
             let (status, reason) = match problem_code {
-                .Some("rate_limited") => (429u16, "Too Many Requests"),
-                .Some("invalid_invite") => (401u16, "Unauthorized"),
-                .Some("invite_expired") | .Some("invite_revoked") | .Some("invite_exhausted") => (403u16, "Forbidden"),
+                .Some("insufficient_scope") => (403u16, "Forbidden"),
+                .Some("not_found") => (404u16, "Not Found"),
                 _ => (400u16, "Bad Request"),
             }
             let w = std.json.Writer.with_capacity(160)
@@ -2449,7 +1540,7 @@ priv fn api_fail_schedule(
 
 pub fn host_api_tick_schedules(
     db: SqliteDb, mut rt: HostRuntimeState, now_ms: i64, startup: bool,
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ServerError } {
+) needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { ServerError } {
     let failed = std.mem.replace(mut rt.failed_runs, [])
     for run in move failed {
         if api_fail_schedule(db, mut rt, run.id, run.reason, run.at) is .Some(err) {
@@ -2489,7 +1580,7 @@ pub fn host_api_tick_schedules(
         args.field_str("trigger", "schedule")
         args.field_i64("scheduledFor", slot)
         args.end_object()
-        match host_api_dispatch_call(db, mut rt, "schedules", "trigger", args.finish()) {
+        match api_trigger_due_schedule(db, mut rt, args.finish(), now_ms) {
             .Ok { events, .. } => {
                 running += 1
                 for ev in move events { rt.recovered_events.push(move ev) }

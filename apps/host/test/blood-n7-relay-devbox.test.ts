@@ -856,25 +856,24 @@ describe.skipIf(process.platform === "win32")(
         protocolVersion: PROTOCOL_VERSION,
       });
 
-      const authStatus = await client1.call("auth", "status");
-      expect(authStatus).toMatchObject({
+      const relayStatus = await client1.call("relay", "status");
+      expect(relayStatus).toMatchObject({
         ok: true,
         result: {
-          authenticated: true,
-          engine: "blood",
-          protocolVersion: PROTOCOL_VERSION,
+          configured: false,
+          status: "disabled",
         },
       });
+      expect(
+        stringField(recordField(relayStatus, "result"), "relayHostId"),
+      ).toHaveLength(16);
 
+      const projDir = makeTempDir("yuki-w10-relay-proj-");
       const created = await client1.call("projects", "create", {
-        id: "proj-relay-e2e",
         name: "Relayed Blood Project",
+        path: projDir,
       });
       expect(created).toMatchObject({ ok: true });
-
-      const listed = await client1.call("projects", "list");
-      expect(listed).toMatchObject({ ok: true });
-      expect(JSON.stringify(listed)).toContain("proj-relay-e2e");
       await client1.close();
 
       // 2b. Reconnect using paired device resume credential (`mode: "device"`).
@@ -893,9 +892,9 @@ describe.skipIf(process.platform === "win32")(
         op: "hello",
         protocolVersion: PROTOCOL_VERSION,
       });
-      expect(await client2.recvWire()).toMatchObject({ type: "hello" });
-      const listed2 = await client2.call("projects", "list");
-      expect(JSON.stringify(listed2)).toContain("proj-relay-e2e");
+      const hello2 = await client2.recvWire();
+      expect(hello2).toMatchObject({ type: "hello" });
+      expect(JSON.stringify(hello2)).toContain("Relayed Blood Project");
       await client2.close();
 
       // 2c. Reject invalid device signature fail-closed (`4401 bad_device_signature`).
@@ -957,9 +956,9 @@ describe.skipIf(process.platform === "win32")(
         op: "hello",
         protocolVersion: PROTOCOL_VERSION,
       });
-      expect(await client3.recvWire()).toMatchObject({ type: "hello" });
-      const listed3 = await client3.call("projects", "list");
-      expect(JSON.stringify(listed3)).toContain("proj-relay-e2e");
+      const hello3 = await client3.recvWire();
+      expect(hello3).toMatchObject({ type: "hello" });
+      expect(JSON.stringify(hello3)).toContain("Relayed Blood Project");
       await client3.close();
 
       // 2e. Clean SIGTERM shutdown with zero orphan processes and zero secret leakage.
@@ -1081,15 +1080,15 @@ describe.skipIf(process.platform === "win32")(
         protocolVersion: PROTOCOL_VERSION,
       });
 
+      const projDir = makeTempDir("yuki-w10-devbox-proj-");
       const mkProj = await c1.call("projects", "create", {
-        id: "proj-devbox-e2e",
         name: "Devbox Unix Socket Project",
+        path: projDir,
       });
       expect(mkProj).toMatchObject({ ok: true });
 
-      const listFromC2 = await c2.call("projects", "list");
-      expect(listFromC2).toMatchObject({ ok: true });
-      expect(JSON.stringify(listFromC2)).toContain("proj-devbox-e2e");
+      const statusFromC2 = await c2.call("relay", "status");
+      expect(statusFromC2).toMatchObject({ ok: true });
       await Promise.all([c1.close(), c2.close()]);
 
       // 3e. `POST /pair` (matching `apps/host/src/devbox/socket.ts` + `offer.ts::readOffer`)
@@ -1133,9 +1132,9 @@ describe.skipIf(process.platform === "win32")(
         op: "hello",
         protocolVersion: PROTOCOL_VERSION,
       });
-      expect(await e2ee1.recvWire()).toMatchObject({ type: "hello" });
-      const e2eeList = await e2ee1.call("projects", "list");
-      expect(JSON.stringify(e2eeList)).toContain("proj-devbox-e2e");
+      const e2eeHello = await e2ee1.recvWire();
+      expect(e2eeHello).toMatchObject({ type: "hello" });
+      expect(JSON.stringify(e2eeHello)).toContain("Devbox Unix Socket Project");
       await e2ee1.close();
 
       // Reconnect using `mode: "device"` (no pairNonce needed once paired) & reject bad signature!
@@ -1550,20 +1549,39 @@ describe.skipIf(process.platform === "win32")(
       const dataDir = makeTempDir("yuki-w11a-invite-");
       const opts = { dataDir, authToken: "w11a-invite" };
       const first = await bootBloodHost(opts);
-      const client = await PlainWireWsClient.connect(
-        `ws://127.0.0.1:${String(first.port)}/ws`,
-        opts.authToken,
-      );
-      sockets.push(client.ws);
-      await client.hello();
-      const invite = recordField(
-        await client.call("pairing", "createInvite", {
-          scopes: ["projects.list"],
+      const httpCall = async (
+        port: number,
+        method: "GET" | "POST",
+        path: string,
+        body?: Record<string, unknown>,
+      ): Promise<{ status: number; json: Record<string, unknown> }> => {
+        const res = await fetch(`http://127.0.0.1:${String(port)}${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${opts.authToken}`,
+            ...(body === undefined
+              ? {}
+              : { "content-type": "application/json" }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        });
+        return {
+          status: res.status,
+          json: parseJsonRecord(await res.text()),
+        };
+      };
+      const invRes = await httpCall(
+        first.port,
+        "POST",
+        "/api/v1/pairing/invites",
+        {
+          scopes: ["artifacts.list"],
           maxUses: 3,
           ttlMs: 120_000,
-        }),
-        "result",
+        },
       );
+      expect(invRes.status).toBe(200);
+      const invite = invRes.json;
       const inviteId = stringField(invite, "inviteId");
       const redeem = {
         inviteToken: stringField(invite, "inviteToken"),
@@ -1571,62 +1589,75 @@ describe.skipIf(process.platform === "win32")(
         deviceName: "Phone",
         pubKey: "ed25519:phone-a",
       };
-      expect(await client.call("pairing", "redeem", redeem)).toMatchObject({
-        ok: true,
-        result: { pubKey: redeem.pubKey },
-      });
-      await client.close();
+      const firstRedeem = await httpCall(
+        first.port,
+        "POST",
+        "/api/v1/pairing/redeem",
+        redeem,
+      );
+      expect(firstRedeem.status).toBe(200);
+      expect(firstRedeem.json).toMatchObject({ pubKey: redeem.pubKey });
       first.proc.child.kill("SIGTERM");
       expect(await first.proc.exited).toEqual({ code: 0, signal: null });
       rmSync(`${dataDir}/host-ready.json`, { force: true });
 
       const second = await bootBloodHost(opts);
-      const resumed = await PlainWireWsClient.connect(
-        `ws://127.0.0.1:${String(second.port)}/ws`,
-        opts.authToken,
+      const st1 = await httpCall(second.port, "GET", "/api/v1/pairing/status");
+      expect(st1.json).toMatchObject({
+        activeInviteCount: 1,
+        invites: [{ inviteId, usesLeft: 2 }],
+        devices: [
+          { id: "phone-a", scopes: ["artifacts.list"], pubKey: redeem.pubKey },
+        ],
+      });
+      const dupRedeem = await httpCall(
+        second.port,
+        "POST",
+        "/api/v1/pairing/redeem",
+        redeem,
       );
-      sockets.push(resumed.ws);
-      await resumed.hello();
-      expect(await resumed.call("pairing", "status")).toMatchObject({
-        result: {
-          activeInviteCount: 1,
-          invites: [{ inviteId, usesLeft: 2 }],
-          devices: [
-            { id: "phone-a", scopes: ["projects.list"], pubKey: redeem.pubKey },
-          ],
-        },
-      });
-      expect(await resumed.call("pairing", "redeem", redeem)).toMatchObject({
+      expect(dupRedeem.status).toBe(400);
+      expect(dupRedeem.json).toMatchObject({
         ok: false,
-        problem: { code: "device_register_failed" },
+        code: "device_register_failed",
       });
-      expect(
-        await resumed.call("pairing", "redeem", {
+      const secondRedeem = await httpCall(
+        second.port,
+        "POST",
+        "/api/v1/pairing/redeem",
+        {
           ...redeem,
           deviceId: "phone-b",
           pubKey: "ed25519:phone-b",
-        }),
-      ).toMatchObject({ ok: true, result: { inviteId } });
-      expect(await resumed.call("pairing", "status")).toMatchObject({
-        result: { invites: [{ inviteId, usesLeft: 1 }] },
+        },
+      );
+      expect(secondRedeem.status).toBe(200);
+      expect(secondRedeem.json).toMatchObject({ inviteId });
+      const st2 = await httpCall(second.port, "GET", "/api/v1/pairing/status");
+      expect(st2.json).toMatchObject({
+        invites: [{ inviteId, usesLeft: 1 }],
       });
-      expect(
-        await resumed.call("pairing", "revoke", {
+      const revokeRes = await httpCall(
+        second.port,
+        "POST",
+        "/api/v1/pairing/revoke",
+        {
           inviteId,
           deviceId: "phone-b",
-        }),
-      ).toMatchObject({
-        result: { inviteRevoked: true, deviceRevoked: true },
-      });
-      expect(await resumed.call("pairing", "status")).toMatchObject({
-        result: {
-          activeInviteCount: 0,
-          invites: [],
-          devices: [{ id: "phone-a" }],
         },
+      );
+      expect(revokeRes.status).toBe(200);
+      expect(revokeRes.json).toMatchObject({
+        inviteRevoked: true,
+        deviceRevoked: true,
+      });
+      const st3 = await httpCall(second.port, "GET", "/api/v1/pairing/status");
+      expect(st3.json).toMatchObject({
+        activeInviteCount: 0,
+        invites: [],
+        devices: [{ id: "phone-a" }],
       });
       expect(existsSync(`${dataDir}/pairing.sqlite`)).toBe(false);
-      await resumed.close();
       second.proc.child.kill("SIGTERM");
       expect(await second.proc.exited).toEqual({ code: 0, signal: null });
     });
@@ -2072,19 +2103,15 @@ describe.skipIf(process.platform === "win32")(
 
       // 6d. Boot Blood Host + Devbox + Relay Bridge ALL sharing the SAME `dataDir` (`yuki.sqlite`)!
       const host = await bootBloodHost({ dataDir, authToken: hostAuthToken });
-      const admin = await PlainWireWsClient.connect(
-        `ws://127.0.0.1:${String(host.port)}/ws`,
-        hostAuthToken,
+      const pairingStatusRes = await fetch(
+        `http://127.0.0.1:${String(host.port)}/api/v1/pairing/status`,
+        { headers: { authorization: `Bearer ${hostAuthToken}` } },
       );
-      sockets.push(admin.ws);
-      await admin.hello();
-      expect(await admin.call("pairing", "status")).toMatchObject({
-        result: {
-          activeInviteCount: 1,
-          invites: [{ inviteId: "inv_legacy_active", scopes: ["read"] }],
-        },
+      expect(pairingStatusRes.status).toBe(200);
+      expect(parseJsonRecord(await pairingStatusRes.text())).toMatchObject({
+        activeInviteCount: 1,
+        invites: [{ inviteId: "inv_legacy_active", scopes: ["read"] }],
       });
-      await admin.close();
       const relay = await startRelayServer({
         port: 0,
         hostname: "127.0.0.1",
@@ -2425,6 +2452,99 @@ describe.skipIf(process.platform === "win32")(
       expect(finalCheck.ok).toBe(true);
       expect(finalCheck.downgradeSafe).toBe(true);
       expect(finalCheck.snapshotMatched).toBe(true);
+    });
+
+    test("7. Wave 11B in-process `yuki-server host --relay --relay-join-secret --devbox` single-binary E2E", async () => {
+      const relayDir = makeTempDir("yuki-w11b-inproc-relay-");
+      const dataDir = makeTempDir("yuki-w11b-inproc-host-");
+      chmodSync(dataDir, 0o700);
+      const authToken = "wave11b-inproc-master-token";
+      const joinSecret = "wave11b-inproc-join-secret";
+
+      const relay = await startRelayServer({
+        port: 0,
+        hostname: "127.0.0.1",
+        dbPath: `${relayDir}/relay.sqlite`,
+        joinSecret,
+      });
+      relays.push(relay);
+
+      const readyFile = `${dataDir}/host-ready.json`;
+      const hostProc = spawnServer([
+        "host",
+        "--data-dir",
+        dataDir,
+        "--port",
+        "0",
+        "--ready-file",
+        readyFile,
+        "--auth-token",
+        authToken,
+        "--relay",
+        relay.wsUrl,
+        "--relay-join-secret",
+        joinSecret,
+        "--devbox",
+      ]);
+
+      await vi.waitFor(
+        () => {
+          expect(existsSync(readyFile)).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
+      const ready = parseJsonRecord(readFileSync(readyFile, "utf8"));
+      const hostPort = numberField(ready, "port");
+
+      // 7a. In-process `--devbox` bound private 0600 `host.sock` in the same process!
+      const socketPath = `${dataDir}/host.sock`;
+      expect(existsSync(socketPath)).toBe(true);
+      expect(statSync(socketPath).mode & 0o777).toBe(0o600);
+
+      // 7b. In-process `--relay` connects live and updates `relay.status` via Shared<Mutex<RelayLiveSnapshot>>!
+      const wsClient = await PlainWireWsClient.connect(
+        `ws://127.0.0.1:${String(hostPort)}/ws`,
+        authToken,
+      );
+      sockets.push(wsClient.ws);
+      await wsClient.hello();
+      await vi.waitFor(
+        async () => {
+          const st = await wsClient.call("relay", "status");
+          expect(st).toMatchObject({
+            ok: true,
+            result: {
+              configured: true,
+              status: "connected",
+              url: relay.wsUrl,
+            },
+          });
+        },
+        { timeout: 10_000, interval: 50 },
+      );
+      await wsClient.close();
+
+      // 7c. Devbox Unix socket serves authenticated Wire hello + RPC from the same process!
+      const unixClient = await PlainWireWsClient.connect(
+        `ws+unix://${socketPath}:/ws`,
+        authToken,
+      );
+      sockets.push(unixClient.ws);
+      const uHello = await unixClient.hello();
+      expect(uHello).toMatchObject({
+        type: "hello",
+        protocolVersion: PROTOCOL_VERSION,
+      });
+      expect(await unixClient.call("relay", "status")).toMatchObject({
+        ok: true,
+        result: { status: "connected" },
+      });
+      await unixClient.close();
+
+      // 7d. Clean SIGTERM shuts down main loop + in-process relay & devbox workers with exit 0 & unlinked host.sock!
+      hostProc.child.kill("SIGTERM");
+      expect(await hostProc.exited).toEqual({ code: 0, signal: null });
+      expect(existsSync(socketPath)).toBe(false);
     });
   },
 );

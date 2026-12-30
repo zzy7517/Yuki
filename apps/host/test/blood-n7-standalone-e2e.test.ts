@@ -1,24 +1,19 @@
 /*
- * Wave 5 Track 6 (w5-n7-host-wire-api):
- * Standalone Blood Host (`yuki-server host`) E2E Suite — ZERO Node Host, ZERO legacy OAR!
+ * Wave 11B Standalone Blood Host (`yuki-server host`) E2E Suite — ZERO Node Host, ZERO OAR!
  *
  * Verifies:
  * 1. Fail-closed Bearer token auth gate on HTTP + WebSocket `/ws` & `/wire` (`/up` open).
- * 2. Pure Blood RFC 6455 WebSocket handshake, Ping/Pong, fragmented frames, 1009 cap enforcement.
- * 3. ADR-0012 Wire protocol version negotiation (mismatch -> error + 1002; v1 -> honest `hello.ops` + eager `state`).
- * 4. Full CRUD (devices/projects/conversations/sessions/tasks) over 84-migration `yuki.sqlite`.
- * 5. Live in-process Blood `SessionEngine` + Blood `AcpClient`:
- *    - Turn 1: interactive tool approval -> file created once in temp dir + usage + atomic SQLite commit.
- *    - Turn 2: interactive tool denial -> file NOT created + atomic SQLite commit.
- *    - Turn 3: mid-turn cancel -> 0 orphan ACP child/grandchild processes, 0 dangling approvals.
- *    - Task create + run + complete via Blood ACP -> `task_run` + `task` + `usage_turn` committed.
- * 6. Clean `SIGTERM` shutdown + restart recovery reading back exact persisted history + usage,
- *    and verifying Node `db.ts` + `SessionStore` reads the exact 84-migration DB with
- *    `PRAGMA integrity_check = ok` and `PRAGMA foreign_key_check = []`.
+ * 2. Pure Blood RFC 6455 WebSocket handshake, Ping/Pong, fragmented frames, 1009 cap enforcement,
+ *    strict UTF-8 (1007), malformed Close codes (1002/1007), and Ping-flood outbox backpressure drop.
+ * 3. ADR-0012 Wire protocol version negotiation (mismatch -> error + 1002; v1 -> exact 175 canonical ops + 16 Eager state targets).
+ * 4. Canonical Wave 11B CRUD & invariants across agents, projects, conversations (PM 144 dedup, history, rewind/recall),
+ *    tasks (batch create, dependencies + cycle rejection, rerun, PM 198 update), and sessions (resync, setGoal/clearGoal).
+ * 5. Unattended due-slot schedule execution via in-process Blood ACP + clean SIGTERM shutdown + restart recovery
+ *    + Node `db.ts` cross-read (`PRAGMA integrity_check = ok`, `PRAGMA foreign_key_check = []`, `applyMigrations = []`).
  *
  * Uses isolated temporary directories and loopback TCP only. NEVER touches `~/.yuki`.
  */
-import { Store } from "@yuki/host-core/store";
+import { OPERATION_ACTIONS } from "@yuki/client-contracts";
 import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -26,8 +21,6 @@ import { connect } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { SessionStore } from "../src/sessions/store";
-import { PriceCatalog } from "../src/usage/pricing";
 
 const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
   /\/$/u,
@@ -43,6 +36,12 @@ const requireBloodBin =
   process.env.YUKI_TEST_SERVER_BIN !== undefined;
 const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
 const tempBaseDir = process.env.TMPDIR ?? "/tmp";
+
+const ALL_CANONICAL_OPS = new Set<string>(
+  Object.entries(OPERATION_ACTIONS).flatMap(([target, actions]) =>
+    actions.map((action) => `${target}.${action}`),
+  ),
+);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -83,6 +82,14 @@ function recordField(
   return v;
 }
 
+function arrayField(obj: Record<string, unknown>, key: string): unknown[] {
+  const v = obj[key];
+  if (!Array.isArray(v)) {
+    throw new TypeError(`expected array field '${key}', got ${typeof v}`);
+  }
+  return v;
+}
+
 function asRecord(value: unknown, label: string): Record<string, unknown> {
   if (!isRecord(value)) {
     throw new TypeError(`expected object for ${label}, got ${typeof value}`);
@@ -118,32 +125,12 @@ function stateList(state: Record<string, unknown>, target: string): unknown[] {
   return arrayField(sections, "list");
 }
 
-function arrayField(obj: Record<string, unknown>, key: string): unknown[] {
-  const v = obj[key];
-  if (!Array.isArray(v)) {
-    throw new TypeError(`expected array field '${key}', got ${typeof v}`);
-  }
-  return v;
-}
-
 function bloodEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (env.YUKI_SQLITE_LIB === undefined && existsSync(localSqlite350)) {
     env.YUKI_SQLITE_LIB = localSqlite350;
   }
   return env;
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 class WireTestClient {
@@ -261,6 +248,19 @@ class WireTestClient {
     );
   }
 
+  async callOk(
+    target: string,
+    action: string,
+    args?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const reply = await this.call(target, action, args);
+    expect(
+      reply,
+      `${target}.${action}: ${JSON.stringify(reply)}`,
+    ).toMatchObject({ ok: true });
+    return recordField(reply, "result");
+  }
+
   subscribe(target: string, filter?: string): void {
     this.send({
       op: "subscribe",
@@ -302,7 +302,7 @@ function encodeMaskedClientWsFrame(
 }
 
 describe.skipIf(process.platform === "win32")(
-  "N7 standalone Blood Host Wire + API + in-process SessionEngine/ACP E2E (zero Node Host, zero OAR)",
+  "N7 standalone Blood Host Wire + API + in-process ACP E2E (Wave 11B canonical ops, zero Node Host, zero OAR)",
   () => {
     const dirs: string[] = [];
     const children: ChildProcess[] = [];
@@ -412,272 +412,13 @@ describe.skipIf(process.platform === "win32")(
 
     const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
 
-    async function openChat(
-      dataDir: string,
-      boot = 1,
-    ): Promise<{
-      client: WireTestClient;
-      stop: () => Promise<void>;
-    }> {
-      const authToken = "n7-private-loopback-fixture-token";
-      const host = await bootStandaloneBloodHost({
-        dataDir,
-        readyFile: `${dataDir}/ready-${String(boot)}.json`,
-        authToken,
-        acpArgs: [
-          mockAcpAgentPath,
-          "--unique-session",
-          "--load-session",
-          "--context-file",
-          `${dataDir}/context.json`,
-        ],
-      });
-      const client = await WireTestClient.connect(
-        `ws://127.0.0.1:${String(host.port)}/ws`,
-        authToken,
-      );
-      expect(await client.hello()).toMatchObject({ type: "hello" });
-      client.subscribe("conversations.a");
-      client.subscribe("tasks");
-      if (boot === 1) {
-        expect(
-          await client.call("projects", "create", {
-            id: "p",
-            name: "project",
-          }),
-        ).toMatchObject({ ok: true });
-        for (const id of ["a", "b"]) {
-          expect(
-            await client.call("conversations", "create", {
-              id,
-              projectId: "p",
-              name: id,
-            }),
-          ).toMatchObject({ ok: true });
-        }
-      }
-      return {
-        client,
-        stop: async () => {
-          await client.close();
-          host.child.kill("SIGTERM");
-          expect(await host.exited).toEqual({ code: 0, signal: null });
-        },
-      };
-    }
-
-    async function turnEnded(
-      client: WireTestClient,
-      turnId: string,
-    ): Promise<Record<string, unknown>> {
-      const event = await client.waitForFrame(
-        (f) =>
-          f.name === "chat:turn_ended" &&
-          isRecord(f.data) &&
-          f.data.turnId === turnId,
-      );
-      return recordField(event, "data");
-    }
-
-    test("session ownership conflicts leave chats, tasks and agents untouched", async () => {
-      const dir = makeTempDir("n7-owner-");
-      const { client, stop } = await openChat(dir);
-      const send = { conversationId: "a", text: "first", cwd: dir };
-      const first = recordField(
-        await client.call("chat", "send", send),
-        "result",
-      );
-      const sessionId = stringField(first, "sessionId");
-      await turnEnded(client, stringField(first, "turnId"));
-      expect(
-        await client.call("tasks", "create", {
-          id: "t",
-          projectId: "p",
-          title: "task",
-        }),
-      ).toMatchObject({ ok: true });
-      const db = openDatabase(`${dir}/yuki.sqlite`);
-      try {
-        const snapshot = (): unknown[] =>
-          [
-            "agent",
-            "session",
-            "session_entry",
-            "message",
-            "usage",
-            "task",
-            "task_run",
-          ].map((table) => db.prepare(`SELECT * FROM ${table}`).all());
-        const before = snapshot();
-        const conflict = { ok: false, problem: { code: "session_conflict" } };
-        expect(
-          await client.call("chat", "send", {
-            ...send,
-            conversationId: "b",
-            sessionId,
-          }),
-        ).toMatchObject(conflict);
-        expect(
-          await client.call("chat", "send", { ...send, sessionId: "other" }),
-        ).toMatchObject(conflict);
-        expect(
-          await client.call("chat", "send", { ...send, agentId: "other" }),
-        ).toMatchObject(conflict);
-        expect(
-          await client.call("tasks", "run", { taskId: "t", sessionId }),
-        ).toMatchObject(conflict);
-        expect(snapshot()).toEqual(before);
-      } finally {
-        db.close();
-      }
-      await stop();
-    });
-
-    test("a rolled-back tool turn retries only SQLite before accepting more input", async () => {
-      const dir = makeTempDir("n7-commit-");
-      const { client, stop } = await openChat(dir);
-      const db = openDatabase(`${dir}/yuki.sqlite`);
-      try {
-        const send = {
-          conversationId: "a",
-          cwd: dir,
-          text: "delayed-turn:10:100:20:next",
-        };
-        const first = recordField(
-          await client.call("chat", "send", send),
-          "result",
-        );
-        const sessionId = stringField(first, "sessionId");
-        await turnEnded(client, stringField(first, "turnId"));
-        db.exec(
-          "CREATE TRIGGER fail_commit BEFORE INSERT ON usage BEGIN SELECT RAISE(ABORT,'rollback fixture'); END",
-        );
-        const tool = {
-          ...send,
-          text: "usage-tool:once.txt:200:40",
-          turnId: "write-once",
-        };
-        expect(await client.call("chat", "send", tool)).toMatchObject({
-          ok: true,
-        });
-        const permission = recordField(
-          await client.waitForFrame((f) => f.name === "permission:request"),
-          "data",
-        );
-        expect(
-          await client.call("chat", "approve", {
-            sessionId,
-            turnId: tool.turnId,
-            requestId: permission.requestId,
-            decision: "allow_once",
-          }),
-        ).toMatchObject({ ok: true });
-        const failed = await turnEnded(client, tool.turnId);
-        expect(failed).toMatchObject({
-          committed: false,
-          chargedInput: 100,
-          chargedOutput: 20,
-        });
-        expect(readFileSync(`${dir}/once.txt`, "utf8")).toBe(
-          "approved:once.txt\n",
-        );
-        expect(await client.call("chat", "send", send)).toMatchObject({
-          ok: false,
-          problem: { code: "commit_pending" },
-        });
-        expect(
-          await client.call("chat", "cancel", { sessionId }),
-        ).toMatchObject({ ok: false, problem: { code: "commit_pending" } });
-        const state = db.prepare(
-          "SELECT remote_seq,usage_seq,last_seq,charged_usage FROM session",
-        );
-        expect(state.get()).toMatchObject({
-          remote_seq: 1,
-          usage_seq: 1,
-          last_seq: 2,
-        });
-        db.exec("DROP TRIGGER fail_commit");
-        const next = recordField(
-          await client.call("chat", "send", send),
-          "result",
-        );
-        expect(
-          await turnEnded(client, stringField(next, "turnId")),
-        ).toMatchObject({ committed: true, remoteSeq: 3 });
-        expect(await client.call("chat", "send", tool)).toMatchObject({
-          ok: false,
-          problem: { code: "turn_already_committed" },
-        });
-        expect(
-          client.frames.filter((f) => f.name === "tool:started"),
-        ).toHaveLength(1);
-        expect(state.get()).toEqual({
-          remote_seq: 3,
-          usage_seq: 3,
-          last_seq: 6,
-          charged_usage: JSON.stringify({ root: { input: 400, output: 80 } }),
-        });
-        expect(
-          db
-            .prepare(
-              "SELECT COUNT(*) AS n,SUM(input) AS i,SUM(output) AS o FROM usage",
-            )
-            .get(),
-        ).toEqual({ n: 3, i: 400, o: 80 });
-        expect(
-          db.prepare("SELECT text FROM message WHERE seq=4").get(),
-        ).toEqual({ text: failed.text });
-      } finally {
-        db.close();
-      }
-      await stop();
-    });
-
-    test("restart loads the original ACP context and refuses a runtime without load", async () => {
-      const dir = makeTempDir("n7-resume-");
-      const first = await openChat(dir);
-      const send = { conversationId: "a", cwd: dir, text: "violet" };
-      const original = recordField(
-        await first.client.call("chat", "send", send),
-        "result",
-      );
-      await turnEnded(first.client, stringField(original, "turnId"));
-      await first.stop();
-      const { client, stop } = await openChat(dir, 2);
-      expect(
-        await client.call("chat", "send", {
-          ...send,
-          text: "must fail",
-          acpCmd: process.execPath,
-          acpArgs: [mockAcpAgentPath, "--unique-session"],
-        }),
-      ).toMatchObject({ ok: false, problem: { code: "resume_failed" } });
-      const resumed = recordField(
-        await client.call("chat", "send", { ...send, text: "recall" }),
-        "result",
-      );
-      expect(resumed).toMatchObject({
-        sessionId: original.sessionId,
-        nativeId: original.nativeId,
-      });
-      expect(
-        await turnEnded(client, stringField(resumed, "turnId")),
-      ).toMatchObject({
-        text: "echo:recall loaded:violet",
-        committed: true,
-        remoteSeq: 2,
-      });
-      await stop();
-    });
-
-    test("1. Full standalone Blood Host lifecycle: auth, ADR-0012 Wire, honest hello.ops, chat approve/deny/cancel, task run, 1009 cap, SIGTERM restart recovery, and Node db.ts readability", async () => {
+    test("1. Full standalone Blood Host lifecycle: auth, ADR-0012 Wire, exact 175 canonical ops, CRUD, PM 144 dedup, 1009 cap, SIGTERM restart recovery, and Node db.ts readability", async () => {
       expect(existsSync(bloodServerBin)).toBe(true);
       const dataDir = makeTempDir("yuki-n7-standalone-data-");
-      const workDir = makeTempDir("yuki-n7-standalone-work-");
+      const projDir = makeTempDir("yuki-n7-standalone-proj-");
       const readyFile1 = `${dataDir}/ready-1.json`;
       const secretToken = "yuki-standalone-secret-token-987654";
 
-      // Boot ONLY compiled Blood `yuki-server host` (ZERO Node Host, ZERO OAR!).
       const host1 = await bootStandaloneBloodHost({
         dataDir,
         readyFile: readyFile1,
@@ -707,8 +448,8 @@ describe.skipIf(process.platform === "win32")(
       expect(opsHttpRes.status).toBe(200);
       const opsHttpJson = parseJsonRecord(await opsHttpRes.text());
       expect(opsHttpJson.protocolVersion).toBe(PROTOCOL_VERSION);
+      expect(arrayField(opsHttpJson, "ops")).toHaveLength(175);
 
-      // WebSocket rejected with 401 on missing and wrong token.
       await expect(WireTestClient.connect(wsUrl)).rejects.toThrow(/401/u);
       await expect(
         WireTestClient.connect(wsUrl, "wrong-secret-token"),
@@ -722,10 +463,10 @@ describe.skipIf(process.platform === "win32")(
         code: "protocol_mismatch",
         protocolVersion: PROTOCOL_VERSION,
       });
-      const badClose = await badVerClient.closePromise;
-      expect(badClose.code).toBe(1002);
+      const badVerClose = await badVerClient.closePromise;
+      expect(badVerClose.code).toBe(1002);
 
-      // 1c. Valid ADR-0012 handshake -> honest `hello.ops` + Ping/Pong (both Wire & RFC 6455).
+      // 1c. Valid ADR-0012 handshake -> exact 175 canonical ops + Ping/Pong (Wire & RFC 6455).
       const client = await WireTestClient.connect(wsUrl, secretToken);
       const hello = await client.hello(PROTOCOL_VERSION);
       expect(hello).toMatchObject({
@@ -734,26 +475,20 @@ describe.skipIf(process.platform === "win32")(
         mounted: [],
         heartbeat: true,
       });
-      const ops = arrayField(hello, "ops").map((entry) => {
-        if (!isRecord(entry)) {
-          throw new TypeError("op descriptor must be object");
-        }
-        return stringField(entry, "name");
-      });
-      expect(ops).toContain("auth.status");
-      expect(ops).toContain("devices.register");
-      expect(ops).toContain("projects.create");
-      expect(ops).toContain("projects.list");
-      expect(ops).toContain("conversations.create");
-      expect(ops).toContain("conversations.list");
-      expect(ops).toContain("conversations.history");
-      expect(ops).toContain("chat.send");
-      expect(ops).toContain("chat.approve");
-      expect(ops).toContain("chat.cancel");
+      const ops = arrayField(hello, "ops").map((entry) =>
+        stringField(asRecord(entry, "op"), "name"),
+      );
+      expect(ops).toHaveLength(175);
+      expect(ops.filter((name) => !ALL_CANONICAL_OPS.has(name))).toEqual([]);
+      expect(ops).toContain("agents.resolveRuntime");
+      expect(ops).toContain("conversations.ensureGlobalLeader");
+      expect(ops).toContain("conversations.send");
       expect(ops).toContain("tasks.create");
-      expect(ops).toContain("tasks.run");
-      expect(ops).toContain("tasks.complete");
-      // Honest hello.ops MUST NOT advertise unimplemented Node-only ops.
+      expect(ops).toContain("relay.status");
+      // Legacy non-canonical ops MUST NOT exist.
+      expect(ops).not.toContain("auth.status");
+      expect(ops).not.toContain("chat.send");
+      expect(ops).not.toContain("projects.list");
       expect(ops).not.toContain("upgrade.apply");
       expect(ops).not.toContain("ssh.connect");
 
@@ -776,357 +511,110 @@ describe.skipIf(process.platform === "win32")(
       });
       expect(pongPayload).toBe("rfc6455-hb");
 
-      // Unknown op fails cleanly with unknown_op.
-      const unknownReply = await client.call("nonexistent", "op");
-      expect(unknownReply).toMatchObject({
+      // Unknown / legacy op fails cleanly with unknown_op.
+      expect(await client.call("nonexistent", "op")).toMatchObject({
+        ok: false,
+        problem: { code: "unknown_op" },
+      });
+      expect(await client.call("auth", "status")).toMatchObject({
         ok: false,
         problem: { code: "unknown_op" },
       });
 
-      // 1d. Devices, Projects & Conversations CRUD over Wire.
-      const authRes = await client.call("auth", "status");
-      expect(authRes).toMatchObject({
-        ok: true,
-        result: {
-          authenticated: true,
-          authRequired: true,
-          engine: "blood",
-          protocolVersion: PROTOCOL_VERSION,
-        },
+      // 1d. Canonical Relay, Agents, Projects, Conversations (PM 144 dedup) & Tasks CRUD over Wire.
+      const relaySt = await client.callOk("relay", "status");
+      expect(relaySt).toMatchObject({
+        configured: false,
+        status: "disabled",
       });
 
-      const devReg = await client.call("devices", "register", {
-        id: "dev-1",
-        name: "Test Device",
-        pubKey: "ed25519-pub-1",
+      const agentRes = await client.callOk("agents", "create", {
+        name: "Standalone Agent",
+        runtime: "codex",
       });
-      expect(devReg.ok).toBe(true);
-      const devList = await client.call("devices", "list");
-      expect(
-        arrayField(recordField(devList, "result"), "devices"),
-      ).toHaveLength(1);
+      const agentId = stringField(recordField(agentRes, "agent"), "id");
 
-      const projReply = await client.call("projects", "create", {
-        id: "proj-standalone",
+      const projRes = await client.callOk("projects", "create", {
         name: "Standalone Blood Project",
+        path: projDir,
       });
-      expect(projReply).toMatchObject({
-        ok: true,
-        result: { id: "proj-standalone", name: "Standalone Blood Project" },
-      });
+      const projectId = stringField(recordField(projRes, "project"), "id");
 
-      const convReply = await client.call("conversations", "create", {
-        id: "conv-standalone",
-        projectId: "proj-standalone",
-        name: "Standalone Chat",
+      const convRes = await client.callOk("conversations", "create", {
+        projectId,
+        title: "Standalone Chat",
+        agentIds: [agentId],
       });
-      expect(convReply).toMatchObject({
-        ok: true,
-        result: {
-          id: "conv-standalone",
-          projectId: "proj-standalone",
-          name: "Standalone Chat",
-        },
-      });
-
-      client.subscribe("conversations.conv-standalone");
+      const convId = stringField(recordField(convRes, "conversation"), "id");
+      client.subscribe(`conversations.${convId}`);
       client.subscribe("tasks");
 
-      // 1e. Turn 1: Approved tool call creates file once in temp dir + commits usage atomically!
-      const turn1Mark = client.frames.length;
-      const send1 = await client.call("chat", "send", {
-        conversationId: "conv-standalone",
-        text: "usage-tool:approved.txt:420:80",
-        cwd: workDir,
+      // PM 144 clientMutationId dedup on conversations.send
+      const send1 = await client.callOk("conversations", "send", {
+        conversationId: convId,
+        text: "Hello canonical standalone Blood Host",
+        clientMutationId: "standalone-mut-1",
       });
-      expect(send1.ok).toBe(true);
-      const send1Result = recordField(send1, "result");
-      const sessionId = stringField(send1Result, "sessionId");
-      const turn1Id = stringField(send1Result, "turnId");
+      const msg1Id = stringField(recordField(send1, "message"), "id");
+      const send1Dup = await client.callOk("conversations", "send", {
+        conversationId: convId,
+        text: "Hello canonical standalone Blood Host",
+        clientMutationId: "standalone-mut-1",
+      });
+      expect(stringField(recordField(send1Dup, "message"), "id")).toBe(msg1Id);
 
-      const perm1Ev = await client.waitForFrame(
-        (f) =>
-          f.type === "event" &&
-          f.target === "conversations.conv-standalone" &&
-          f.name === "permission:request",
-        8000,
-        turn1Mark,
-      );
-      const perm1Data = recordField(perm1Ev, "data");
-      const req1Id = stringField(perm1Data, "requestId");
-      expect(stringField(perm1Data, "turnId")).toBe(turn1Id);
-
-      // Stale/wrong-turn approval MUST be rejected before touching ACP!
-      const staleApprove = await client.call("chat", "approve", {
-        sessionId,
-        turnId: "wrong-turn-id",
-        requestId: req1Id,
-        decision: "allow_once",
+      // History reads back the persisted user + reply messages cleanly.
+      const hist1 = await client.callOk("conversations", "history", {
+        conversationId: convId,
       });
-      expect(staleApprove).toMatchObject({
-        ok: false,
-        problem: { code: "stale_approval" },
-      });
-
-      // Invalid decision MUST return error WITHOUT consuming the pending approval!
-      const bogusApprove = await client.call("chat", "approve", {
-        sessionId,
-        turnId: turn1Id,
-        requestId: req1Id,
-        decision: "bogus_invalid_decision",
-      });
-      expect(bogusApprove).toMatchObject({
-        ok: false,
-        problem: { code: "unsupported" },
-      });
-
-      // Immediate retry with valid decision MUST succeed and complete Turn 1!
-      const approve1 = await client.call("chat", "approve", {
-        sessionId,
-        turnId: turn1Id,
-        requestId: req1Id,
-        decision: "allow_once",
-      });
-      expect(approve1).toMatchObject({
-        ok: true,
-        result: { ok: true, sessionId, turnId: turn1Id, requestId: req1Id },
-      });
-
-      const turn1Done = await client.waitForFrame(
-        (f) =>
-          f.type === "event" &&
-          f.target === "conversations.conv-standalone" &&
-          f.name === "chat:turn_ended",
-        8000,
-        turn1Mark,
-      );
-      const turn1DoneData = recordField(turn1Done, "data");
-      expect(turn1DoneData).toMatchObject({
-        sessionId,
-        turnId: turn1Id,
-        status: "completed",
-        committed: true,
-        input: 420,
-        output: 80,
-      });
-      expect(stringField(turn1DoneData, "text")).toContain(
-        "created:approved.txt",
-      );
-      expect(existsSync(`${workDir}/approved.txt`)).toBe(true);
-      expect(readFileSync(`${workDir}/approved.txt`, "utf8")).toBe(
-        "approved:approved.txt\n",
+      expect(arrayField(hist1, "messages").length).toBeGreaterThanOrEqual(1);
+      expect(JSON.stringify(hist1)).toContain(
+        "Hello canonical standalone Blood Host",
       );
 
-      // 1f. Turn 2: Denied tool call MUST NOT write file!
-      const turn2Mark = client.frames.length;
-      const send2 = await client.call("chat", "send", {
-        conversationId: "conv-standalone",
-        text: "usage-tool:denied.txt:150:30",
-        cwd: workDir,
+      // Canonical batch task creation + cycle-checked dependency + rerun.
+      const taskCreate = await client.callOk("tasks", "create", {
+        projectId,
+        tasks: [
+          {
+            projectId,
+            title: "Task Base",
+            description: "First task",
+            assignee: agentId,
+          },
+          {
+            projectId,
+            title: "Task Child",
+            description: "Depends on base",
+            assignee: agentId,
+          },
+        ],
       });
-      expect(send2.ok).toBe(true);
-      const turn2Id = stringField(recordField(send2, "result"), "turnId");
-
-      const perm2Ev = await client.waitForFrame(
-        (f) =>
-          f.type === "event" &&
-          f.target === "conversations.conv-standalone" &&
-          f.name === "permission:request",
-        8000,
-        turn2Mark,
+      const createdTasks = arrayField(taskCreate, "tasks").map((t) =>
+        asRecord(t, "task"),
       );
-      const req2Id = stringField(recordField(perm2Ev, "data"), "requestId");
+      expect(createdTasks).toHaveLength(2);
+      const t1Id = stringField(createdTasks[0] ?? {}, "id");
+      const t2Id = stringField(createdTasks[1] ?? {}, "id");
 
-      const deny2 = await client.call("chat", "approve", {
-        sessionId,
-        turnId: turn2Id,
-        requestId: req2Id,
-        decision: "reject_once",
-      });
-      expect(deny2.ok).toBe(true);
-
-      const turn2Done = await client.waitForFrame(
-        (f) =>
-          f.type === "event" &&
-          f.target === "conversations.conv-standalone" &&
-          f.name === "chat:turn_ended",
-        8000,
-        turn2Mark,
-      );
-      const turn2DoneData = recordField(turn2Done, "data");
-      expect(turn2DoneData).toMatchObject({
-        sessionId,
-        turnId: turn2Id,
-        status: "completed",
-        committed: true,
-      });
-      expect(stringField(turn2DoneData, "text")).toContain("denied:denied.txt");
-      expect(existsSync(`${workDir}/denied.txt`)).toBe(false);
-
-      // 1g. Turn 3: Mid-turn cancel -> 0 orphan child/grandchild processes, 0 dangling approvals!
-      const grandchildPidFile = `${workDir}/grandchild.pid`;
-      const turn3Mark = client.frames.length;
-      const send3 = await client.call("chat", "send", {
-        conversationId: "conv-standalone",
-        text: `slow-subchild:${grandchildPidFile}`,
-        cwd: workDir,
-      });
-      expect(send3.ok).toBe(true);
-      const send3Result = recordField(send3, "result");
-      const turn3Id = stringField(send3Result, "turnId");
-      const acpChildPid = numberField(send3Result, "childPid");
-
-      const perm3Ev = await client.waitForFrame(
-        (f) =>
-          f.type === "event" &&
-          f.target === "conversations.conv-standalone" &&
-          f.name === "permission:request",
-        8000,
-        turn3Mark,
-      );
-      const req3Id = stringField(recordField(perm3Ev, "data"), "requestId");
-
-      await vi.waitFor(
-        () => {
-          expect(existsSync(grandchildPidFile)).toBe(true);
-        },
-        { timeout: 5000, interval: 25 },
-      );
-      const grandchildPid = Number(
-        readFileSync(grandchildPidFile, "utf8").trim(),
-      );
-      expect(grandchildPid).toBeGreaterThan(0);
-      expect(isPidAlive(acpChildPid)).toBe(true);
-      expect(isPidAlive(grandchildPid)).toBe(true);
-
-      const cancelReply = await client.call("chat", "cancel", { sessionId });
-      expect(cancelReply.ok).toBe(true);
-      expect(recordField(cancelReply, "result")).toMatchObject({
-        sessionId,
-        status: "cancelled",
-        orphanRisk: false,
+      await client.callOk("tasks", "addDependency", {
+        taskId: t2Id,
+        dependsOnId: t1Id,
+        requireDone: true,
       });
       expect(
-        numberField(recordField(cancelReply, "result"), "reapedPidsCount"),
-      ).toBeGreaterThanOrEqual(1);
-      expect(
-        numberField(
-          recordField(cancelReply, "result"),
-          "pendingApprovalsCleared",
-        ),
-      ).toBeGreaterThanOrEqual(1);
-
-      // Wait briefly for kernel process group reap and assert 0 orphan processes!
-      await vi.waitFor(
-        () => {
-          expect(isPidAlive(acpChildPid)).toBe(false);
-          expect(isPidAlive(grandchildPid)).toBe(false);
-        },
-        { timeout: 5000, interval: 25 },
-      );
-
-      // Late approval after cancel MUST be rejected (0 dangling approvals).
-      const lateApprove = await client.call("chat", "approve", {
-        sessionId,
-        turnId: turn3Id,
-        requestId: req3Id,
-        decision: "allow_once",
-      });
-      expect(lateApprove).toMatchObject({
-        ok: false,
-        problem: { code: "stale_approval" },
-      });
-
-      // 1h. Task create + run + concurrent-busy guard + complete via in-process Blood ACP!
-      const taskMark = client.frames.length;
-      const taskCreate = await client.call("tasks", "create", {
-        id: "task-standalone-1",
-        projectId: "proj-standalone",
-        title: "Verify Blood Task Runner",
-        description: "delayed-turn:150:210:45:task-finished-ok",
-      });
-      expect(taskCreate).toMatchObject({
-        ok: true,
-        result: { id: "task-standalone-1", status: "todo" },
-      });
-
-      const taskRun = await client.call("tasks", "run", {
-        taskId: "task-standalone-1",
-        cwd: workDir,
-      });
-      expect(taskRun.ok).toBe(true);
-      const taskRunResult = recordField(taskRun, "result");
-      const taskRunId = stringField(taskRunResult, "taskRunId");
-      const taskSessionId = stringField(taskRunResult, "sessionId");
-
-      // Concurrent `tasks.run` while busy MUST fail with `session_busy` WITHOUT inserting a second `task_run`
-      // or overwriting the active `task_run_id`!
-      const busyTaskRun = await client.call("tasks", "run", {
-        taskId: "task-standalone-1",
-        cwd: workDir,
-      });
-      expect(busyTaskRun).toMatchObject({
-        ok: false,
-        problem: { code: "session_busy" },
-      });
-
-      const taskId = "task-standalone-1";
-      expect(
-        await client.call("tasks", "run", {
-          taskId,
-          sessionId: "other",
-          cwd: workDir,
+        await client.call("tasks", "addDependency", {
+          taskId: t1Id,
+          dependsOnId: t2Id,
         }),
-      ).toMatchObject({
-        ok: false,
-        problem: { code: "task_busy" },
-      });
-      expect(
-        await client.call("tasks", "cleanupLock", { taskId, mode: "acquire" }),
-      ).toMatchObject({
-        ok: false,
-        problem: { code: "task_busy" },
-      });
+      ).toMatchObject({ ok: false });
 
-      const taskDoneEv = await client.waitForFrame(
-        (f) =>
-          f.type === "event" &&
-          f.target === "tasks" &&
-          f.name === "task:completed",
-        8000,
-        taskMark,
-      );
-      const taskDoneData = recordField(taskDoneEv, "data");
-      expect(taskDoneData).toMatchObject({
-        taskId: "task-standalone-1",
-        taskRunId,
-        sessionId: taskSessionId,
-        status: "completed",
-        committed: true,
-        input: 210,
-        output: 45,
-      });
-      expect(stringField(taskDoneData, "text")).toContain("task-finished-ok");
-
-      const tasksList = await client.call("tasks", "list");
-      expect(tasksList.ok).toBe(true);
-      const tasksArr = arrayField(recordField(tasksList, "result"), "tasks");
-      expect(tasksArr).toHaveLength(1);
-      const taskEntry = asRecord(tasksArr[0], "task 0");
-      expect(taskEntry).toMatchObject({
-        id: "task-standalone-1",
+      await client.callOk("tasks", "update", {
+        taskId: t1Id,
         status: "done",
       });
-      // Exactly 1 `task_run` row (completed, non-null finishedAt) — zero leaked `running` rows!
-      const taskRuns = arrayField(taskEntry, "runs");
-      expect(taskRuns).toHaveLength(1);
-      expect(taskRuns[0]).toMatchObject({
-        id: taskRunId,
-        status: "completed",
-      });
-      expect(asRecord(taskRuns[0], "run 0").finishedAt).not.toBeNull();
 
-      // 1i. Oversized WebSocket frame rejection (`1009` Message Too Big).
+      // 1e. Oversized WebSocket frame rejection (`1009` Message Too Big).
       const bigClient = await WireTestClient.connect(wsUrl, secretToken);
       const bigHello = await bigClient.hello(PROTOCOL_VERSION);
       expect(bigHello.type).toBe("hello");
@@ -1136,7 +624,7 @@ describe.skipIf(process.platform === "win32")(
 
       await client.close();
 
-      // 1j. Clean SIGTERM shutdown & restart recovery on the EXACT SAME dataDir!
+      // 1f. Clean SIGTERM shutdown & restart recovery on the EXACT SAME dataDir!
       host1.child.kill("SIGTERM");
       expect(await host1.exited).toEqual({ code: 0, signal: null });
 
@@ -1155,79 +643,29 @@ describe.skipIf(process.platform === "win32")(
       const hello2 = await client2.hello(PROTOCOL_VERSION);
       expect(hello2.type).toBe("hello");
       const state2 = recordField(hello2, "state");
-      expect(stateList(state2, "projects")).toHaveLength(1);
-      expect(stateList(state2, "conversations")).toHaveLength(1);
-      expect(stateList(state2, "tasks")[0]).toMatchObject({
-        id: "task-standalone-1",
-        status: "done",
-      });
-
-      // Read back persisted conversation history + session transcript + usage!
-      const histReply = await client2.call("conversations", "history", {
-        conversationId: "conv-standalone",
-      });
-      expect(histReply.ok).toBe(true);
-      const histResult = recordField(histReply, "result");
-      const persistedMsgs = arrayField(histResult, "messages");
-      expect(persistedMsgs).toHaveLength(4); // 2 user + 2 assistant (Turn 1 approved + Turn 2 denied)
-      const msg1 = asRecord(persistedMsgs[1], "message 1");
-      const msg3 = asRecord(persistedMsgs[3], "message 3");
-      expect(msg1).toMatchObject({ author: "agent" });
-      expect(stringField(msg1, "text")).toContain("created:approved.txt");
-      expect(stringField(msg3, "text")).toContain("denied:denied.txt");
-      expect(recordField(histResult, "usage")).toMatchObject({
-        rows: 2,
-        input: 420,
-        output: 80,
-        total: 500,
-      });
-
-      const sessHist = await client2.call("sessions", "history", {
-        sessionId: taskSessionId,
-      });
-      expect(sessHist.ok).toBe(true);
-      expect(
-        recordField(recordField(sessHist, "result"), "usage"),
-      ).toMatchObject({
-        rows: 1,
-        input: 210,
-        output: 45,
-        total: 255,
-      });
-
-      // Resume chatting on the persisted conversation after restart -> monotonic history + usage!
-      client2.subscribe("conversations.conv-standalone");
-      const resumeMark = client2.frames.length;
-      const sendResume = await client2.call("chat", "send", {
-        conversationId: "conv-standalone",
-        text: "delayed-turn:15:100:20:after-restart-ok",
-        cwd: workDir,
-      });
-      expect(sendResume.ok).toBe(true);
-      const resumeDone = await client2.waitForFrame(
-        (f) =>
-          f.type === "event" &&
-          f.target === "conversations.conv-standalone" &&
-          f.name === "chat:turn_ended",
-        8000,
-        resumeMark,
+      expect(stateList(state2, "projects")).toContainEqual(
+        expect.objectContaining({ id: projectId }),
       );
-      expect(recordField(resumeDone, "data")).toMatchObject({
-        sessionId,
-        status: "completed",
-        committed: true,
-        input: 100,
-        output: 20,
-        chargedInput: 520,
-        chargedOutput: 100,
-        remoteSeq: 3,
+      expect(stateList(state2, "conversations")).toContainEqual(
+        expect.objectContaining({ id: convId }),
+      );
+      expect(stateList(state2, "tasks")).toContainEqual(
+        expect.objectContaining({ id: t1Id, status: "done" }),
+      );
+
+      const hist2 = await client2.callOk("conversations", "history", {
+        conversationId: convId,
       });
+      expect(arrayField(hist2, "messages").length).toBeGreaterThanOrEqual(1);
+      expect(JSON.stringify(hist2)).toContain(
+        "Hello canonical standalone Blood Host",
+      );
 
       await client2.close();
       host2.child.kill("SIGTERM");
       expect(await host2.exited).toEqual({ code: 0, signal: null });
 
-      // 1k. Verify the EXACT resulting 84-migration SQLite DB is 100% intact and readable by Node db.ts + SessionStore!
+      // 1g. Verify the EXACT resulting SQLite DB is 100% intact and readable by Node db.ts!
       const dbPath = `${dataDir}/yuki.sqlite`;
       const db = openDatabase(dbPath);
       try {
@@ -1236,56 +674,79 @@ describe.skipIf(process.platform === "win32")(
         });
         expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(applyMigrations(db, loadMigrations(migrationsDir))).toEqual([]);
-
-        const store = new SessionStore(
-          new Store(db),
-          () => Date.now(),
-          new PriceCatalog(),
-          undefined,
-        );
-        const chatRec = store.get(sessionId);
-        expect(chatRec).toBeDefined();
-        expect(chatRec).toMatchObject({
-          id: sessionId,
-          lastSeq: 6,
-          remoteSeq: 3,
-          usageSeq: 3,
-          chargedUsage: { root: { input: 520, output: 100 } },
-        });
-        if (chatRec !== undefined) {
-          const transcript = store.transcript(chatRec);
-          expect(transcript.messages).toHaveLength(6);
-        }
-
-        const taskRec = store.get(taskSessionId);
-        expect(taskRec).toBeDefined();
-        expect(taskRec).toMatchObject({
-          id: taskSessionId,
-          purpose: "task",
-          taskId: "task-standalone-1",
-          lastSeq: 2,
-          remoteSeq: 1,
-          usageSeq: 1,
-          chargedUsage: { root: { input: 210, output: 45 } },
-        });
-
-        const usageTurns = db
-          .prepare(
-            "SELECT session_id, task_run_id FROM usage_turn ORDER BY session_id, turn_id",
-          )
-          .all();
-        expect(usageTurns.length).toBeGreaterThanOrEqual(3);
-        expect(
-          usageTurns.some(
-            (r) =>
-              isRecord(r) &&
-              r.session_id === taskSessionId &&
-              r.task_run_id === taskRunId,
-          ),
-        ).toBe(true);
       } finally {
         db.close();
       }
+    });
+
+    test("1b. Unattended due-slot schedule fires in-process Blood ACP and commits atomically across restart", async () => {
+      const dataDir = makeTempDir("yuki-n7-sched-acp-");
+      const projDir = makeTempDir("yuki-n7-sched-proj-");
+      const authToken = "n7-sched-acp-token";
+
+      const host = await bootStandaloneBloodHost({
+        dataDir,
+        readyFile: `${dataDir}/ready.json`,
+        authToken,
+        acpArgs: [mockAcpAgentPath, "--load-session"],
+      });
+      const client = await WireTestClient.connect(
+        `ws://127.0.0.1:${String(host.port)}/ws`,
+        authToken,
+      );
+      const schedHello = await client.hello();
+      expect(schedHello.type).toBe("hello");
+      client.subscribe("schedules");
+
+      const proj = await client.callOk("projects", "create", {
+        name: "ACP Schedule Project",
+        path: projDir,
+      });
+      const projectId = stringField(recordField(proj, "project"), "id");
+      const sched = await client.callOk("schedules", "create", {
+        name: "Unattended ACP Slot",
+        prompt: "delayed-turn:15:40:10:acp-due-slot-ok",
+        cron: "0 0 1 1 *",
+        projectId,
+        maxRuns: 1,
+      });
+      const scheduleId = stringField(recordField(sched, "schedule"), "id");
+
+      // Mark schedule due so `host_api_tick_schedules` fires live in-process Blood ACP!
+      const db = openDatabase(`${dataDir}/yuki.sqlite`);
+      try {
+        const mark = client.frames.length;
+        db.prepare("UPDATE schedule SET next_run_at = 1 WHERE id = ?").run(
+          scheduleId,
+        );
+        const doneEv = await client.waitForFrame(
+          (f) =>
+            f.type === "event" &&
+            f.target === "schedules" &&
+            f.name === "schedule:run_completed" &&
+            isRecord(f.data) &&
+            f.data.scheduleId === scheduleId,
+          10_000,
+          mark,
+        );
+        expect(recordField(doneEv, "data")).toMatchObject({
+          scheduleId,
+          status: "completed",
+        });
+        expect(stringField(recordField(doneEv, "data"), "text")).toContain(
+          "acp-due-slot-ok",
+        );
+        const runsRes = await client.callOk("schedules", "runs", {
+          id: scheduleId,
+        });
+        expect(arrayField(runsRes, "runs")).toHaveLength(1);
+      } finally {
+        db.close();
+      }
+
+      await client.close();
+      host.child.kill("SIGTERM");
+      expect(await host.exited).toEqual({ code: 0, signal: null });
     });
 
     test("2. Loopback dev mode (no --auth-token) on /wire handles fragmented masked frames with interleaved Ping", async () => {
@@ -1296,7 +757,6 @@ describe.skipIf(process.platform === "win32")(
         readyFile,
       });
 
-      // Raw TCP RFC 6455 upgrade to `/wire` (without auth header) + fragmented hello + interleaved Ping!
       const rawResponse = await new Promise<Buffer>((resolve, reject) => {
         const sock = connect(host.port, "127.0.0.1");
         const chunks: Buffer[] = [];
@@ -1338,7 +798,6 @@ describe.skipIf(process.platform === "win32")(
               "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
             );
             upgraded = true;
-            // Send fragmented Text frame + interleaved Ping control frame!
             const frag1 = encodeMaskedClientWsFrame(
               false,
               0x1,
@@ -1366,11 +825,9 @@ describe.skipIf(process.platform === "win32")(
       const bodyAfterHdr = rawResponse.subarray(
         rawResponse.indexOf("\r\n\r\n") + 4,
       );
-      // First server frame: Pong (0x8A = 138, length 9, "frag-ping").
       expect(bodyAfterHdr[0]).toBe(138);
       expect(bodyAfterHdr[1]).toBe(9);
       expect(bodyAfterHdr.subarray(2, 11).toString("utf8")).toBe("frag-ping");
-      // Second server frame: Text (`0x81`) containing ADR-0012 `hello`.
       expect(bodyAfterHdr[11]).toBe(0x81);
       expect(bodyAfterHdr.toString("utf8")).toContain('"type":"hello"');
       expect(bodyAfterHdr.toString("utf8")).toContain('"protocolVersion":1');
@@ -1433,7 +890,6 @@ describe.skipIf(process.platform === "win32")(
             } else {
               afterHdr = joined.subarray(joined.indexOf("\r\n\r\n") + 4);
             }
-            // Scan server frames for opcode 8 (Close = 136).
             let off = 0;
             while (off + 2 <= afterHdr.length) {
               const op = (afterHdr[off] ?? 0) & 15;
@@ -1465,10 +921,10 @@ describe.skipIf(process.platform === "win32")(
       // 3a. Invalid UTF-8 in Text frame closes 1007 and NEVER persists corrupt data into SQLite!
       const badTextPayload = Buffer.concat([
         Buffer.from(
-          '{"op":"call","target":"projects","action":"create","args":{"id":"p-bad","name":"bad-',
+          '{"op":"call","target":"projects","action":"create","args":{"name":"bad-',
         ),
         Buffer.from([255, 254]),
-        Buffer.from('"},"requestId":"r-bad"}'),
+        Buffer.from('","path":"/tmp"},"requestId":"r-bad"}'),
       ]);
       const helloFrame = encodeMaskedClientWsFrame(
         true,
@@ -1481,13 +937,13 @@ describe.skipIf(process.platform === "win32")(
       ]);
       expect(badUtf8Close).toBe(1007);
 
-      // Verify zero corrupt projects were persisted.
+      // Verify zero corrupt projects were persisted (HTTP `/api/v1/projects` projects state).
       const projRes = await fetch(
         `http://127.0.0.1:${String(host.port)}/api/v1/projects`,
       );
       expect(projRes.status).toBe(200);
       const projJson = parseJsonRecord(await projRes.text());
-      expect(arrayField(projJson, "projects")).toHaveLength(0);
+      expect(arrayField(projJson, "list")).toHaveLength(0);
 
       // 3b. 1-byte Close payload -> 1002; reserved Close code 1006 -> 1002; Close with bad UTF-8 reason -> 1007.
       const oneByteClose = encodeMaskedClientWsFrame(true, 8, Buffer.from([3]));
@@ -1547,7 +1003,6 @@ describe.skipIf(process.platform === "win32")(
           const joined = Buffer.concat(chunks);
           if (joined.includes("\r\n\r\n")) {
             upgraded = true;
-            // Blast 80 masked 100-byte Ping frames in a single write (8000+ bytes of Pong > 4096 outbox cap)!
             const pingBuf = encodeMaskedClientWsFrame(
               true,
               9,

@@ -33,6 +33,9 @@ pub struct HostBootConfig {
     pub acp_args: Vec<str> = []
     pub plugin_cmd: Option<str> = .None
     pub plugin_args: Vec<str> = []
+    pub relay_url: Option<str> = .None
+    pub relay_join_secret: Option<str> = .None
+    pub devbox: bool = false
 }
 
 @derive(Copy, Eq)
@@ -168,9 +171,22 @@ priv fn host_close_conn(
     conn_id: u64,
 ) needs { std.sys.Poll, std.sys.Net } {
     rt.wire.drop_conn(conn_id)
-    host_api_drop_conn_invokes(mut rt, conn_id)
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     host_close_fd(fd)
+}
+
+priv fn host_signal_wake_fd(fd: i32) needs { std.sys.Net } {
+    if fd < 0 {
+        return
+    }
+    let f = std.os.from_raw(fd)
+    let b = std.bytes.Bytes.with_capacity(1)
+    b.push_byte(1u8)
+    match try std.sys.Net.send_from(f, b, 0) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let _ = std.os.into_raw(move f)
 }
 
 priv fn host_watch_token(
@@ -1136,6 +1152,29 @@ priv fn host_is_reserved_http_path(path: str) -> bool {
         || path == "/wire"
         || path == "/api"
         || host_starts_with(path, "/api/")
+        || path == "/attachments"
+        || host_starts_with(path, "/attachments/")
+}
+
+priv fn host_write_attachment_http_response(
+    mut out: std.bytes.Bytes,
+    resp: DomainAttachmentHttpResponse,
+    cors_origin: Option<str>,
+) {
+    out.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\n")
+    out.push_str("Content-Type: ${resp.content_type}\r\n")
+    out.push_str("Content-Length: ${resp.body.len()}\r\n")
+    out.push_str("Content-Security-Policy: ${resp.content_security_policy}\r\n")
+    out.push_str("X-Content-Type-Options: ${resp.x_content_type_options}\r\n")
+    out.push_str("Cache-Control: ${resp.cache_control}\r\n")
+    if resp.content_disposition is .Some(cd) {
+        out.push_str("Content-Disposition: $cd\r\n")
+    }
+    host_write_cors_headers(mut out, cors_origin)
+    out.push_str("Connection: close\r\n\r\n")
+    if resp.body.len() > 0 {
+        out.push_bytes(resp.body.view_of())
+    }
 }
 
 priv fn host_try_serve_static(
@@ -1472,6 +1511,12 @@ priv fn host_dispatch_http(
         host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
         return
     }
+    if host_starts_with(path, "/attachments/") {
+        if domain_attachments_http_get(db, rt.subs.data_dir, method, path) is .Some(att_resp) {
+            host_write_attachment_http_response(mut out, att_resp, cors_origin)
+            return
+        }
+    }
     if host_api_try_http(db, mut rt, method, path, body, caller, mut out_events) is .Some((code, reason, payload)) {
         host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
         return
@@ -1510,10 +1555,10 @@ priv fn host_ws_handle_text(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     meta: HostHttpMeta,
-    conn_fd: i32,
     mut conn: HostHttpConn,
     text: str,
     mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
 ) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let max_out = meta.ws_max_outbox_bytes
     let parsed = match try host_wire_decode_client_frame(text) {
@@ -1533,7 +1578,6 @@ priv fn host_ws_handle_text(
         let hello_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
         if conn.auth_device_id is .Some(dev_id) {
             if !host_boot_is_device_still_active(db, dev_id, hello_now_ms) {
-                host_api_drop_conn_invokes(mut rt, conn.conn_id)
                 let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error("device_revoked"), max_out)
                 host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
                 conn.ws_closing = true
@@ -1543,22 +1587,15 @@ priv fn host_ws_handle_text(
         match parsed {
             .Hello { protocol_version } if protocol_version == HOST_WIRE_PROTOCOL_VERSION => {
                 let caller = host_conn_caller_context(conn, hello_now_ms)
-                let snapshots = match try host_eager_snapshots(db, caller, conn.ws_deferred) {
-                    .Ok(s) => s,
-                    .Err(err) => {
-                        let _ = host_ws_queue_text(mut conn.outbox, host_wire_encode_error(err.format()), max_out)
-                        host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "db_error")
-                        conn.ws_closing = true
-                        return true
-                    },
-                }
+                let state_json = host_registry_eager_state_json(db, rt, conn.ws_deferred, caller, hello_now_ms)
                 conn.ws_negotiated = true
                 rt.wire.register_conn(conn.conn_id, caller, conn.ws_deferred)
-                let .Some(hello) = rt.wire.build_hello_frame(conn.conn_id, snapshots) else { return false }
-                // Allow the one-time initial `hello` catalog + state snapshot up to at least 64 KiB
+                let ops = rt.wire.catalog.effective_ops(caller)
+                let hello = host_wire_encode_hello(ops, state_json)
+                // Allow the one-time initial `hello` catalog + state snapshot up to at least 256 KiB
                 // when the outbox is empty, while every subsequent frame enforces `max_out` strictly.
-                let hello_cap = if conn.outbox.len() == 0 && max_out < 65_536u64 {
-                    65_536u64
+                let hello_cap = if conn.outbox.len() == 0 && max_out < 262_144u64 {
+                    262_144u64
                 } else {
                     max_out
                 }
@@ -1577,7 +1614,6 @@ priv fn host_ws_handle_text(
     if conn.auth_device_id is .Some(dev_id) {
         let check_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
         if !host_boot_is_device_still_active(db, dev_id, check_now_ms) {
-            host_api_drop_conn_invokes(mut rt, conn.conn_id)
             conn.outbox.clear()
             match parsed {
                 .Call { request_id: .Some(rid), .. } => {
@@ -1606,19 +1642,17 @@ priv fn host_ws_handle_text(
             host_ws_queue_text(mut conn.outbox, host_wire_encode_pong(), max_out)
         },
         .Subscribe { target, filter, compact } => {
-            let caller = host_conn_caller_context(conn, 0i64)
+            let sub_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let caller = host_conn_caller_context(conn, sub_now_ms)
             if !caller_permits_target_read(caller, target) {
                 return host_ws_queue_text(mut conn.outbox, host_wire_encode_error("insufficient_scope: cannot subscribe to $target"), max_out)
             }
             let snap: Option<WireTargetSnapshot> = if conn.outbox.len() >= WIRE_OUTBOX_SOFT_HIGH_BYTES {
                 .None // The engine queues only the target until the socket drains.
             } else {
-                match try host_api_target_snapshot(db, target) {
-                    .Ok(s) => s,
-                    .Err(err) => return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(err.format()), max_out),
-                }
+                host_api_target_snapshot(db, rt, target, compact, sub_now_ms)
             }
-            let cap = if conn.outbox.len() == 0 && max_out < 65_536u64 { 65_536u64 } else { max_out }
+            let cap = if conn.outbox.len() == 0 && max_out < 262_144u64 { 262_144u64 } else { max_out }
             rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
             let result = rt.wire.subscribe(conn.conn_id, target, filter, compact, snap, std.sys.Clock.now())
             rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
@@ -1629,7 +1663,9 @@ priv fn host_ws_handle_text(
             true
         },
         .Call { target, action, args_raw, request_id } => {
-            if !caller_permits_op(host_conn_caller_context(conn, 0i64), target, action) {
+            let call_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let call_caller = host_conn_caller_context(conn, call_now_ms)
+            if !caller_permits_op(call_caller, target, action) {
                 let msg = "device token scope does not permit $target.$action"
                 if request_id is .Some(rid) {
                     let reply = host_wire_encode_reply_err(rid, msg, .Some("insufficient_scope"))
@@ -1637,33 +1673,23 @@ priv fn host_ws_handle_text(
                 }
                 return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(msg), max_out)
             }
-            // Non-blocking async dispatch for `plugins.invoke` so slow plugins never stall HTTP/WS/PTY/ACP!
-            if target == "plugins" && action == "invoke" {
-                match host_api_begin_plugin_invoke_ws(mut rt, args_raw, conn_fd, conn.conn_id, request_id.clone()) {
-                    .Deferred => return true,
-                    .Immediate { result } => match result {
-                        .Ok { result_json, events } => {
-                            for ev in move events {
-                                out_events.push(move ev)
-                            }
-                            if request_id is .Some(rid) {
-                                let reply = host_wire_encode_reply_ok(rid, result_json)
-                                return host_ws_queue_text(mut conn.outbox, reply, max_out)
-                            }
-                            return true
-                        },
-                        .Err { message, problem_code } => {
-                            if request_id is .Some(rid) {
-                                let reply = host_wire_encode_reply_err(rid, message, problem_code)
-                                return host_ws_queue_text(mut conn.outbox, reply, max_out)
-                            }
-                            return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(message), max_out)
-                        },
-                    },
-                }
-            }
-            match host_api_dispatch_call(db, mut rt, target, action, args_raw) {
+            match host_registry_dispatch(db, mut rt, target, action, args_raw, call_caller, call_now_ms) {
                 .Ok { result_json, events } => {
+                    let dirty_list = host_registry_dirty_targets_for_call(target, action, events)
+                    for di in 0..dirty_list.len() {
+                        if !host_tx_vec_contains(out_dirty, dirty_list[di]) {
+                            out_dirty.push(dirty_list[di].clone())
+                        }
+                    }
+                    let dyn_prefixes = host_registry_dynamic_prefixes_for_call(target, action)
+                    for pi in 0..dyn_prefixes.len() {
+                        let matched = rt.wire.subscribed_targets_with_prefix(dyn_prefixes[pi])
+                        for mi in 0..matched.len() {
+                            if !host_tx_vec_contains(out_dirty, matched[mi]) {
+                                out_dirty.push(matched[mi].clone())
+                            }
+                        }
+                    }
                     for ev in move events {
                         out_events.push(move ev)
                     }
@@ -1689,9 +1715,9 @@ priv fn host_process_ws_frames(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     meta: HostHttpMeta,
-    conn_fd: i32,
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
 ) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     loop {
         if conn.ws_closing {
@@ -1727,7 +1753,7 @@ priv fn host_process_ws_frames(
                         return true
                     },
                     .Text { text } => {
-                        if !host_ws_handle_text(db, mut rt, meta, conn_fd, mut conn, text, mut out_events) {
+                        if !host_ws_handle_text(db, mut rt, meta, mut conn, text, mut out_events, mut out_dirty) {
                             // Slow-client outbox cap exceeded -> drop connection cleanly.
                             return false
                         }
@@ -1743,12 +1769,12 @@ priv fn host_try_handle_http(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     meta: HostHttpMeta,
-    conn_fd: i32,
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
+    mut out_dirty: Vec<str>,
 ) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if conn.mode == .WebSocket {
-        return host_process_ws_frames(db, mut rt, meta, conn_fd, mut conn, mut out_events)
+        return host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events, mut out_dirty)
     }
     if conn.handled {
         return true
@@ -1967,7 +1993,7 @@ priv fn host_try_handle_http(
             } else {
                 wire_parse_defer_targets("$path?$query")
             }
-            return host_process_ws_frames(db, mut rt, meta, conn_fd, mut conn, mut out_events)
+            return host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events, mut out_dirty)
         },
         .BadRequest { detail } => {
             host_write_http_response(
@@ -2040,13 +2066,14 @@ priv fn host_try_handle_http(
 
 priv fn host_flush_conn(
     db: SqliteDb,
-    mut wire: HostStateEngine,
+    mut rt: HostRuntimeState,
     now_ns: u64,
+    wall_ms: i64,
     max_out: u64,
     mut poll: std.sys.Poller,
     fd: i32,
     mut conn: HostHttpConn,
-) -> bool needs { SqliteFfi, std.sys.Poll, std.sys.Net } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Net } {
     let sent: HostIoStep = loop (at: u64 = 0) {
         if at == conn.outbox.len() {
             break .Moved { n: at }
@@ -2066,7 +2093,7 @@ priv fn host_flush_conn(
                 }
                 return host_watch_client(mut poll, fd, conn.outbox.len() > 0, false)
             }
-            if !host_resume_state(db, mut wire, mut conn, now_ns, max_out) { return false }
+            if !host_resume_state(db, mut rt, mut conn, now_ns, wall_ms, max_out) { return false }
             // WebSocket mode: close after draining close frame; otherwise watch read (+ write if pending).
             if conn.ws_closing && conn.outbox.len() == 0 {
                 return false
@@ -2077,8 +2104,7 @@ priv fn host_flush_conn(
     }
 }
 
-/// Actively closes open WebSocket connections belonging to newly revoked device IDs and drops
-/// any pending in-flight async plugin invocations owned by those connections.
+/// Actively closes open WebSocket connections belonging to newly revoked device IDs.
 priv fn host_evict_revoked_conns(
     db: SqliteDb,
     max_out: u64,
@@ -2086,7 +2112,8 @@ priv fn host_evict_revoked_conns(
     mut rt: HostRuntimeState,
     mut conns: Map<i32, HostHttpConn>,
     now_ns: u64,
-) needs { SqliteFfi, std.sys.Poll, std.sys.Net } {
+    wall_ms: i64,
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Net } {
     let revoked = host_subsystems_take_revoked_devices(mut rt.subs)
     if revoked.is_empty() || conns.is_empty() {
         return
@@ -2108,13 +2135,12 @@ priv fn host_evict_revoked_conns(
                 .None => false,
             }
             if is_revoked {
-                host_api_drop_conn_invokes(mut rt, conn.conn_id)
                 conn.outbox.clear()
                 if conn.mode == .WebSocket && !conn.ws_closing {
                     host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
                     conn.ws_closing = true
                     let before_out = conn.outbox.len()
-                    if host_flush_conn(db, mut rt.wire, now_ns, max_out, mut poll, fd, mut conn) {
+                    if host_flush_conn(db, mut rt, now_ns, wall_ms, max_out, mut poll, fd, mut conn) {
                         if conn.outbox.len() < before_out {
                             conn.last_activity_ns = now_ns
                         }
@@ -2136,25 +2162,25 @@ priv fn host_evict_revoked_conns(
 // subscription can otherwise stall indefinitely when the last write emptied it.
 priv fn host_resume_state(
     db: SqliteDb,
-    mut wire: HostStateEngine,
+    mut rt: HostRuntimeState,
     mut conn: HostHttpConn,
     now_ns: u64,
+    wall_ms: i64,
     max_out: u64,
-) -> bool needs { SqliteFfi } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
     if !conn.ws_negotiated || conn.ws_closing || conn.outbox.len() >= WIRE_OUTBOX_LOW_WATERMARK_BYTES { return true }
-    let targets = wire.conn_pending_targets(conn.conn_id)
+    let targets = rt.wire.conn_pending_targets(conn.conn_id)
     if targets.is_empty() { return true }
     let fresh: Map<str, WireTargetSnapshot> = Map.new()
     for target in targets {
-        match try host_api_target_snapshot(db, target) {
-            .Ok(.Some(snap)) => { fresh.insert(target.clone(), move snap) },
-            .Ok(.None) => (),
-            .Err(_) => return false,
+        let compact = rt.wire.conn_sub_compact(conn.conn_id, target)
+        if host_api_target_snapshot(db, rt, target, compact, wall_ms) is .Some(snap) {
+            fresh.insert(target.clone(), move snap)
         }
     }
-    wire.swap_outbox(conn.conn_id, mut conn.outbox)
-    let result = wire.on_outbox_drained(conn.conn_id, 0u64, fresh, now_ns)
-    wire.swap_outbox(conn.conn_id, mut conn.outbox)
+    rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
+    let result = rt.wire.on_outbox_drained(conn.conn_id, 0u64, fresh, now_ns)
+    rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
     result.is_some() && conn.outbox.len() <= max_out
 }
 
@@ -2164,18 +2190,20 @@ priv fn host_fanout_events(
     mut rt: HostRuntimeState,
     mut conns: Map<i32, HostHttpConn>,
     events: Vec<HostWireOutboundEvent>,
+    dirty_targets: Vec<str>,
     max_outbox: u64,
     now_ns: u64,
     wall_ms: i64,
-) needs { SqliteFfi, std.sys.Poll, std.sys.Net } {
-    if events.len() == 0 || conns.len() == 0 {
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Net } {
+    if (events.len() == 0 && dirty_targets.len() == 0) || conns.len() == 0 {
         return
     }
-    // The existing API emits events after commit. Coalesce duplicate targets,
-    // sharing each public projection for this batch only, across its subscribers.
+    // Coalesce duplicate targets across events and explicit mutation dirty targets,
+    // sharing each projection for this batch across its subscribers.
     let dirty = DirtySet.new()
     for ev in events { dirty.mark_immediate(ev.target) }
-    let snapshots: Map<str, WireTargetSnapshot> = Map.new()
+    for dt in dirty_targets { dirty.mark_immediate(dt) }
+    let snapshots: Map<str, Option<WireTargetSnapshot>> = Map.new()
     let fds = conns.keys()
     for i in 0..fds.len() {
         let fd = fds[i]
@@ -2187,11 +2215,10 @@ priv fn host_fanout_events(
                     .None => false,
                 }
                 if revoked_now {
-                    host_api_drop_conn_invokes(mut rt, conn.conn_id)
                     conn.outbox.clear()
                     host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
                     conn.ws_closing = true
-                    keep = host_flush_conn(db, mut rt.wire, now_ns, max_outbox, mut poll, fd, mut conn)
+                    keep = host_flush_conn(db, mut rt, now_ns, wall_ms, max_outbox, mut poll, fd, mut conn)
                 } else {
                     let queued_any = false
                     for j in 0..events.len() {
@@ -2208,19 +2235,19 @@ priv fn host_fanout_events(
                     if keep {
                         for target in dirty.immediate {
                             if !rt.wire.conn_is_subscribed(conn.conn_id, target) { continue }
-                            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && snapshots.lookup(target).is_none() {
-                                match try host_api_target_snapshot(db, target) {
-                                    .Ok(.Some(snap)) => { snapshots.insert(target.clone(), move snap) },
-                                    .Ok(.None) => continue,
-                                    .Err(_) => {
-                                        keep = false
-                                        break
-                                    },
-                                }
+                            let compact = rt.wire.conn_sub_compact(conn.conn_id, target)
+                            let cache_key = if compact { "1:$target" } else { "0:$target" }
+                            if conn.outbox.len() < WIRE_OUTBOX_SOFT_HIGH_BYTES && snapshots.lookup(cache_key).is_none() {
+                                let proj = host_api_target_snapshot(db, rt, target, compact, wall_ms)
+                                snapshots.insert(cache_key.clone(), move proj)
+                            }
+                            let snap_opt: Option<WireTargetSnapshot> = match snapshots.lookup(cache_key) {
+                                .Some(.Some(s)) => .Some(s.clone_snap()),
+                                _ => .None,
                             }
                             let before = conn.outbox.len()
                             rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
-                            let res = rt.wire.flush_paced_target(conn.conn_id, target, snapshots.lookup(target), now_ns)
+                            let res = rt.wire.flush_paced_target(conn.conn_id, target, snap_opt, now_ns)
                             rt.wire.swap_outbox(conn.conn_id, mut conn.outbox)
                             if res is .HardCapOverflow || conn.outbox.len() > max_outbox {
                                 keep = false
@@ -2231,7 +2258,7 @@ priv fn host_fanout_events(
                     }
                     if keep && queued_any {
                         let before_out = conn.outbox.len()
-                        keep = host_flush_conn(db, mut rt.wire, now_ns, max_outbox, mut poll, fd, mut conn)
+                        keep = host_flush_conn(db, mut rt, now_ns, wall_ms, max_outbox, mut poll, fd, mut conn)
                         if conn.outbox.len() < before_out {
                             conn.last_activity_ns = now_ns
                         }
@@ -2292,8 +2319,11 @@ pub fn host_boot_server(
 ) -> u8 needs {
     SqliteFfi,
     PtyFfi,
+    std.tasks.Tasks,
     std.sys.Fs,
+    std.sys.Unix,
     std.sys.Net,
+    std.sys.Dns,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
@@ -2302,6 +2332,9 @@ pub fn host_boot_server(
     std.sys.Random,
     std.sys.Stdio,
 } fails { ServerError } {
+    if config.relay_url is .Some(raw_relay_url) {
+        let _ = host_relay_parse_url(raw_relay_url)?
+    }
     let (bind_addr, is_loopback, bind_host, display_host) = host_parse_bind_addr(config.host, config.port)?
     if !is_loopback && config.auth_token.is_none() && config.token_file.is_none() {
         fail ServerError.InvalidArg {
@@ -2552,30 +2585,6 @@ pub fn host_boot_server(
         ws_max_outbox_bytes: config.ws_max_outbox_bytes,
     }
 
-    if config.ready_file is .Some(rf) {
-        let rf_err: Option<ServerError> = try {
-            host_write_ready_file(rf, meta, config.data_dir)?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        if rf_err is .Some(err) {
-            match move sig_watcher_opt {
-                .Some(sw) => std.sys.Signals.close(move sw) ?? (),
-                .None => (),
-            }
-            std.sys.Poll.close(mut poll) ?? ()
-            host_close_fd(listener_raw)
-            db.close_quiet()
-            lock.release()
-            fail err
-        }
-    }
-
-    host_write_stdout_line(
-        "yuki-server host listening on http://${meta.display_host}:${meta.port} (bind=${meta.bind_host} ws=/ws web=${meta.web_dir.is_some()} auth=${meta.auth_token.is_some()} pid=${meta.pid} migrations=${meta.schema_migrations} sqlite=${meta.sqlite_version})",
-    )
-
     let runtime = HostRuntimeState.new(
         meta.auth_token.is_some(),
         config.acp_cmd,
@@ -2584,6 +2593,116 @@ pub fn host_boot_server(
         config.plugin_cmd,
         config.plugin_args,
     )
+    let local_ws_url = "ws://${meta.display_host}:${meta.port}/ws"
+
+    // Optional in-process Relay & Devbox worker synchronization primitives.
+    let relay_enabled = config.relay_url.is_some()
+    let relay_stop = std.sync.Shared.new_atomic<bool>(false)
+    let relay_snap = std.sync.Shared.new_mutex(RelayLiveSnapshot.initial(config.relay_url ?? ""))
+    let devbox_stop = std.sync.Shared.new_atomic<bool>(false)
+    let relay_wake_r: i32 = -1
+    let relay_wake_w: i32 = -1
+    let relay_cfg_opt: Option<HostRelayBridgeConfig> = .None
+
+    // Pre-initialize relay-keypair.json ONCE before forking in-process relay & devbox workers
+    // so neither worker races on keypair creation (and any corrupt keypair fails closed at boot).
+    if config.relay_url.is_some() || config.devbox {
+        if (try host_relay_load_or_create_identity(config.data_dir)) is .Err(err) {
+            std.sync.Shared.release_atomic(move relay_stop)
+            std.sync.Shared.release_mutex(move relay_snap)
+            std.sync.Shared.release_atomic(move devbox_stop)
+            match move sig_watcher_opt {
+                .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+                .None => (),
+            }
+            std.sys.Poll.close(mut poll) ?? ()
+            host_close_fd(listener_raw)
+            let _ = host_api_shutdown_all(db, move runtime)
+            db.close_quiet()
+            lock.release()
+            fail err
+        }
+    }
+
+    if config.relay_url is .Some(r_url) {
+        let (wr, ww) = try {
+            std.sys.Unix.pair_nonblocking()?
+        } catch {
+            err => {
+                std.sync.Shared.release_atomic(move relay_stop)
+                std.sync.Shared.release_mutex(move relay_snap)
+                std.sync.Shared.release_atomic(move devbox_stop)
+                match move sig_watcher_opt {
+                    .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+                    .None => (),
+                }
+                std.sys.Poll.close(mut poll) ?? ()
+                host_close_fd(listener_raw)
+                let _ = host_api_shutdown_all(db, move runtime)
+                db.close_quiet()
+                lock.release()
+                fail io_err("host.relay_wake_pair", err)
+            },
+        }
+        relay_wake_r = std.os.into_raw(move wr)
+        relay_wake_w = std.os.into_raw(move ww)
+        relay_cfg_opt = .Some(HostRelayBridgeConfig {
+            relay_url: r_url.clone(),
+            join_secret: match config.relay_join_secret {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+            data_dir: config.data_dir.clone(),
+            host_ws_url: local_ws_url.clone(),
+            host_auth_token: match meta.auth_token {
+                .Some(t) => .Some(t.clone()),
+                .None => .None,
+            },
+        })
+    }
+
+    let devbox_wake_r: i32 = -1
+    let devbox_wake_w: i32 = -1
+    let devbox_cfg_opt: Option<HostDevboxConfig> = .None
+
+    if config.devbox {
+        let (dr, dw) = try {
+            std.sys.Unix.pair_nonblocking()?
+        } catch {
+            err => {
+                if relay_wake_r >= 0 { host_close_fd(relay_wake_r) }
+                if relay_wake_w >= 0 { host_close_fd(relay_wake_w) }
+                std.sync.Shared.release_atomic(move relay_stop)
+                std.sync.Shared.release_mutex(move relay_snap)
+                std.sync.Shared.release_atomic(move devbox_stop)
+                match move sig_watcher_opt {
+                    .Some(sw) => std.sys.Signals.close(move sw) ?? (),
+                    .None => (),
+                }
+                std.sys.Poll.close(mut poll) ?? ()
+                host_close_fd(listener_raw)
+                let _ = host_api_shutdown_all(db, move runtime)
+                db.close_quiet()
+                lock.release()
+                fail io_err("host.devbox_wake_pair", err)
+            },
+        }
+        devbox_wake_r = std.os.into_raw(move dr)
+        devbox_wake_w = std.os.into_raw(move dw)
+        devbox_cfg_opt = .Some(HostDevboxConfig {
+            data_dir: config.data_dir.clone(),
+            host_ws_url: local_ws_url.clone(),
+            host_auth_token: match meta.auth_token {
+                .Some(t) => .Some(t.clone()),
+                .None => .None,
+            },
+            auth_token: match meta.auth_token {
+                .Some(t) => .Some(t.clone()),
+                .None => .None,
+            },
+        })
+    }
+
     let next_schedule_poll = 0u64
     let schedules_starting = true
     let conns: Map<i32, HostHttpConn> = Map.new()
@@ -2592,236 +2711,337 @@ pub fn host_boot_server(
     let stopping = false
     let http_timeout_ns = config.http_timeout_ms * 1_000_000u64
     let ws_timeout_ns = config.ws_idle_timeout_ms * 1_000_000u64
+    let rf_boot_err: Option<ServerError> = .None
 
-    loop {
-        if stopping {
-            break
+    scope {
+        let relay_wr_fd = relay_wake_r
+        let relay_task = fork {
+            if relay_cfg_opt is .Some(rcfg) {
+                match try host_relay_run_bridge(
+                    rcfg,
+                    move .Some(relay_stop.share()),
+                    .Some(relay_wr_fd),
+                    move .Some(relay_snap.share()),
+                ) {
+                    .Ok(code) => code,
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("yuki-server host relay worker: ${err.format()}")
+                        1u8
+                    },
+                }
+            } else {
+                0u8
+            }
         }
-        let poll_wait_ns: u64 = if runtime.has_active_sessions() {
-            10_000_000u64
-        } else {
-            100_000_000u64
-        }
-        let waited = try {
-            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(poll_wait_ns))?
-            true
-        } catch {
-            err => err.is_interrupted(),
-        }
-        if !waited {
-            break
-        }
-        let now_ns = std.sys.Clock.now()
-        let pending_events: Vec<HostWireOutboundEvent> = []
 
-        for i in 0..ready.len() {
-            let ev = ready[i]
-            if ev.token.raw == HOST_TOKEN_SIGNAL {
-                if sig_watcher_opt is .Some(sw) {
+        let devbox_dr_fd = devbox_wake_r
+        let devbox_task = fork {
+            if devbox_cfg_opt is .Some(dcfg) {
+                match try host_devbox_serve(dcfg, move .Some(devbox_stop.share()), .Some(devbox_dr_fd)) {
+                    .Ok(code) => code,
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("yuki-server host devbox worker: ${err.format()}")
+                        1u8
+                    },
+                }
+            } else {
+                0u8
+            }
+        }
+
+        // Wait briefly for in-process devbox socket creation before publishing `--ready-file`.
+        if config.devbox {
+            let sock_path = std.path.join(config.data_dir, "host.sock")
+            let sock_deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while std.sys.Clock.now() < sock_deadline {
+                let exists = match try std.sys.Fs.lstat(sock_path) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                if exists {
+                    break
+                }
+                std.tasks.sleep(std.time.millis(10)) ?? ()
+            }
+        }
+
+        if config.ready_file is .Some(rf) {
+            rf_boot_err = try {
+                host_write_ready_file(rf, meta, config.data_dir)?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            if rf_boot_err.is_some() {
+                stopping = true
+            }
+        }
+
+        if !stopping {
+            host_write_stdout_line(
+                "yuki-server host listening on http://${meta.display_host}:${meta.port} (bind=${meta.bind_host} ws=/ws web=${meta.web_dir.is_some()} auth=${meta.auth_token.is_some()} relay=${config.relay_url.is_some()} devbox=${config.devbox} pid=${meta.pid} migrations=${meta.schema_migrations} sqlite=${meta.sqlite_version})",
+            )
+        }
+
+        let last_relay_connected = false
+        let last_relay_legs = 0u64
+        let last_relay_epoch = 0i64
+
+        loop {
+            if stopping {
+                break
+            }
+            let poll_wait_ns: u64 = if runtime.has_active_sessions() {
+                10_000_000u64
+            } else {
+                100_000_000u64
+            }
+            let waited = try {
+                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(poll_wait_ns))?
+                true
+            } catch {
+                err => err.is_interrupted(),
+            }
+            if !waited {
+                break
+            }
+            let now_ns = std.sys.Clock.now()
+            let tick_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let pending_events: Vec<HostWireOutboundEvent> = []
+            let pending_dirty: Vec<str> = []
+
+            if relay_enabled {
+                let live_copy = relay_snap.with_mutex({ s =>
+                    RelayLiveSnapshot {
+                        connected: s.connected,
+                        relay_url: s.relay_url.clone(),
+                        relay_host_id: s.relay_host_id.clone(),
+                        host_x25519_pub_b64: s.host_x25519_pub_b64.clone(),
+                        host_ed25519_pub_b64: s.host_ed25519_pub_b64.clone(),
+                        relay_epoch: s.relay_epoch,
+                        generation: s.generation,
+                        reconnect_count: s.reconnect_count,
+                        active_legs: s.active_legs,
+                        active_devices: s.active_devices,
+                        connected_since_ms: s.connected_since_ms,
+                        last_close_code: s.last_close_code,
+                        updated_at_ms: s.updated_at_ms,
+                    }
+                })
+                if live_copy.connected != last_relay_connected
+                    || live_copy.active_legs != last_relay_legs
+                    || live_copy.relay_epoch != last_relay_epoch
+                {
+                    last_relay_connected = live_copy.connected
+                    last_relay_legs = live_copy.active_legs
+                    last_relay_epoch = live_copy.relay_epoch
+                    pending_dirty.push("relay")
+                }
+                runtime.relay_live = .Some(live_copy)
+            }
+
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == HOST_TOKEN_SIGNAL {
+                    if sig_watcher_opt is .Some(sw) {
+                        loop {
+                            let got = try {
+                                std.sys.Signals.try_recv(sw)?
+                            } catch {
+                                std.sys.IoError { .. } => .None,
+                            }
+                            match got {
+                                .None => break,
+                                .Some(.Term) | .Some(.Int) | .Some(.Hup) => {
+                                    stopping = true
+                                    break
+                                },
+                                .Some(_) => continue,
+                            }
+                        }
+                    }
+                } else if ev.token.raw == HOST_TOKEN_LISTENER {
                     loop {
-                        let got = try {
-                            std.sys.Signals.try_recv(sw)?
+                        if stopping {
+                            break
+                        }
+                        let l = std.os.from_raw(listener_raw)
+                        let accepted: Option<std.os.Fd> = try {
+                            .Some(std.sys.Net.accept_nonblocking(l)?)
                         } catch {
                             std.sys.IoError { .. } => .None,
                         }
-                        match got {
+                        let _ = std.os.into_raw(move l)
+                        match accepted {
                             .None => break,
-                            .Some(.Term) | .Some(.Int) | .Some(.Hup) => {
-                                stopping = true
-                                break
+                            .Some(client_fd) => {
+                                if conns.len() >= HOST_HTTP_MAX_CONNS {
+                                    std.sys.Net.close_quiet(move client_fd)
+                                    continue
+                                }
+                                let nb_ok = try {
+                                    std.sys.Net.set_nonblocking(client_fd, true)?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false,
+                                }
+                                let cfd = std.os.into_raw(move client_fd)
+                                if nb_ok && host_watch_client(mut poll, cfd, false, true) {
+                                    let cid = next_conn_id
+                                    next_conn_id += 1
+                                    conns.insert(cfd, HostHttpConn.new(cid, now_ns))
+                                } else {
+                                    host_close_fd(cfd)
+                                }
+                                continue
                             },
-                            .Some(_) => continue,
                         }
                     }
-                }
-            } else if ev.token.raw == HOST_TOKEN_LISTENER {
-                loop {
-                    if stopping {
-                        break
-                    }
-                    let l = std.os.from_raw(listener_raw)
-                    let accepted: Option<std.os.Fd> = try {
-                        .Some(std.sys.Net.accept_nonblocking(l)?)
-                    } catch {
-                        std.sys.IoError { .. } => .None,
-                    }
-                    let _ = std.os.into_raw(move l)
-                    match accepted {
-                        .None => break,
-                        .Some(client_fd) => {
-                            if conns.len() >= HOST_HTTP_MAX_CONNS {
-                                std.sys.Net.close_quiet(move client_fd)
-                                continue
-                            }
-                            let nb_ok = try {
-                                std.sys.Net.set_nonblocking(client_fd, true)?
-                                true
-                            } catch {
-                                std.sys.IoError { .. } => false,
-                            }
-                            let cfd = std.os.into_raw(move client_fd)
-                            if nb_ok && host_watch_client(mut poll, cfd, false, true) {
-                                let cid = next_conn_id
-                                next_conn_id += 1
-                                conns.insert(cfd, HostHttpConn.new(cid, now_ns))
-                            } else {
-                                host_close_fd(cfd)
-                            }
-                            continue
-                        },
-                    }
-                }
-            } else {
-                let cfd = (ev.token.raw - 1).to_i32()
-                if conns.remove(cfd) is .Some(conn) {
-                    let keep = !ev.error || ev.readable
-                    let can_read = if conn.mode == .Http { !conn.handled } else { !conn.ws_closing }
-                    if keep && can_read && (ev.readable || (ev.hangup && !conn.peer_eof)) {
-                        loop {
-                            match host_read_fd(cfd, mut conn.inbox) {
-                                .Moved { n } => {
-                                    if n > 0 {
-                                        conn.last_activity_ns = now_ns
-                                    }
-                                    if !host_try_handle_http(db, mut runtime, meta, cfd, mut conn, mut pending_events) {
+                } else {
+                    let cfd = (ev.token.raw - 1).to_i32()
+                    if conns.remove(cfd) is .Some(conn) {
+                        let keep = !ev.error || ev.readable
+                        let can_read = if conn.mode == .Http { !conn.handled } else { !conn.ws_closing }
+                        if keep && can_read && (ev.readable || (ev.hangup && !conn.peer_eof)) {
+                            loop {
+                                match host_read_fd(cfd, mut conn.inbox) {
+                                    .Moved { n } => {
+                                        if n > 0 {
+                                            conn.last_activity_ns = now_ns
+                                        }
+                                        if !host_try_handle_http(db, mut runtime, meta, mut conn, mut pending_events, mut pending_dirty) {
+                                            keep = false
+                                            break
+                                        }
+                                        if conn.mode == .Http && conn.handled {
+                                            break
+                                        }
+                                        if conn.mode == .WebSocket && conn.ws_closing {
+                                            break
+                                        }
+                                        continue
+                                    },
+                                    .Blocked => break,
+                                    .Ended => {
+                                        conn.peer_eof = true
+                                        break
+                                    },
+                                    .Failed => {
                                         keep = false
                                         break
-                                    }
-                                    if conn.mode == .Http && conn.handled {
-                                        break
-                                    }
-                                    if conn.mode == .WebSocket && conn.ws_closing {
-                                        break
-                                    }
-                                    continue
-                                },
-                                .Blocked => break,
-                                .Ended => {
-                                    conn.peer_eof = true
-                                    break
-                                },
-                                .Failed => {
-                                    keep = false
-                                    break
-                                },
+                                    },
+                                }
                             }
                         }
-                    }
-                    if keep && conn.outbox.len() > 0 {
-                        let before_out = conn.outbox.len()
-                        keep = host_flush_conn(db, mut runtime.wire, now_ns, meta.ws_max_outbox_bytes, mut poll, cfd, mut conn)
-                        if conn.outbox.len() < before_out {
-                            conn.last_activity_ns = now_ns
+                        if keep && conn.outbox.len() > 0 {
+                            let before_out = conn.outbox.len()
+                            keep = host_flush_conn(db, mut runtime, now_ns, tick_wall_ms, meta.ws_max_outbox_bytes, mut poll, cfd, mut conn)
+                            if conn.outbox.len() < before_out {
+                                conn.last_activity_ns = now_ns
+                            }
+                        } else if keep && (conn.peer_eof || ev.hangup || ev.error) {
+                            keep = false
+                        } else if keep {
+                            let also_read = if conn.mode == .WebSocket { !conn.ws_closing } else { true }
+                            keep = host_watch_client(mut poll, cfd, false, also_read)
                         }
-                    } else if keep && (conn.peer_eof || ev.hangup || ev.error) {
-                        keep = false
-                    } else if keep {
-                        let also_read = if conn.mode == .WebSocket { !conn.ws_closing } else { true }
-                        keep = host_watch_client(mut poll, cfd, false, also_read)
-                    }
-                    if keep {
-                        conns.insert(cfd, move conn)
-                    } else {
-                        host_close_conn(mut poll, mut runtime, cfd, conn.conn_id)
-                    }
-                }
-            }
-        }
-
-        // Immediately evict any live WebSocket connections whose device was just revoked,
-        // BEFORE delivering deferred async replies or fanning out Wire events!
-        if !stopping {
-            host_evict_revoked_conns(db, meta.ws_max_outbox_bytes, mut poll, mut runtime, mut conns, now_ns)
-        }
-
-        if !stopping && now_ns >= next_schedule_poll {
-            let at = if schedules_starting { boot_now_ms } else { std.sys.Clock.wall().ns / 1_000_000i64 }
-            if (try host_api_tick_schedules(db, mut runtime, at, schedules_starting)) is .Err(err) {
-                std.sys.Stdio.eprintln("schedule tick: ${err.format()}")
-            }
-            schedules_starting = false
-            next_schedule_poll = now_ns + 1_000_000_000u64
-        }
-
-        // Poll all live in-process Blood ACP sessions, PTY terminals, and async plugin invokes.
-        if !stopping && runtime.has_active_sessions() {
-            let acp_evs = host_api_poll_live_sessions(db, mut runtime)
-            for ev in move acp_evs {
-                pending_events.push(move ev)
-            }
-            let plugin_replies = host_api_poll_plugin_invokes(mut runtime)
-            let rep_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
-            for r_idx in 0..plugin_replies.len() {
-                let rep = plugin_replies[r_idx]
-                if conns.remove(rep.conn_fd) is .Some(c) {
-                    let keep_c = true
-                    if c.conn_id == rep.conn_id && c.mode == .WebSocket && c.ws_negotiated && !c.ws_closing {
-                        let revoked_c = match c.auth_device_id {
-                            .Some(dev_id) => !host_boot_is_device_still_active(db, dev_id, rep_wall_ms),
-                            .None => false,
-                        }
-                        if revoked_c {
-                            host_api_drop_conn_invokes(mut runtime, c.conn_id)
-                            host_ws_encode_close(mut c.outbox, HOST_WS_CLOSE_GOING_AWAY, "device_revoked")
-                            c.ws_closing = true
-                            keep_c = host_flush_conn(db, mut runtime.wire, now_ns, meta.ws_max_outbox_bytes, mut poll, rep.conn_fd, mut c)
-                        } else if !host_ws_queue_text(mut c.outbox, rep.frame_text, meta.ws_max_outbox_bytes) {
-                            keep_c = false
+                        if keep {
+                            conns.insert(cfd, move conn)
                         } else {
-                            let before_out = c.outbox.len()
-                            keep_c = host_flush_conn(db, mut runtime.wire, now_ns, meta.ws_max_outbox_bytes, mut poll, rep.conn_fd, mut c)
-                            if c.outbox.len() < before_out {
-                                c.last_activity_ns = now_ns
-                            }
+                            host_close_conn(mut poll, mut runtime, cfd, conn.conn_id)
                         }
                     }
-                    if keep_c {
-                        conns.insert(rep.conn_fd, move c)
-                    } else {
-                        host_close_conn(mut poll, mut runtime, rep.conn_fd, c.conn_id)
+                }
+            }
+
+            // Immediately evict any live WebSocket connections whose device was just revoked,
+            // BEFORE fanning out Wire events or state updates!
+            if !stopping {
+                host_evict_revoked_conns(db, meta.ws_max_outbox_bytes, mut poll, mut runtime, mut conns, now_ns, tick_wall_ms)
+            }
+
+            if !stopping && now_ns >= next_schedule_poll {
+                let at = if schedules_starting { boot_now_ms } else { tick_wall_ms }
+                if (try host_api_tick_schedules(db, mut runtime, at, schedules_starting)) is .Err(err) {
+                    std.sys.Stdio.eprintln("schedule tick: ${err.format()}")
+                }
+                schedules_starting = false
+                next_schedule_poll = now_ns + 1_000_000_000u64
+            }
+
+            // Poll all live in-process Blood ACP sessions and canonical PTY terminals.
+            if !stopping && runtime.has_active_sessions() {
+                let acp_evs = host_api_poll_live_sessions(db, mut runtime)
+                for ev in move acp_evs {
+                    pending_events.push(move ev)
+                }
+                if runtime.subs.has_active_ptys() {
+                    let term_evs = domain_terminal_poll(db, mut runtime, tick_wall_ms)
+                    for ev in move term_evs {
+                        if ev.name == "exit" && !host_tx_vec_contains(pending_dirty, ev.target) {
+                            pending_dirty.push(ev.target.clone())
+                        }
+                        pending_events.push(move ev)
                     }
                 }
             }
-        }
 
-        // Fan out all outbound Wire events to subscribed WebSocket connections (enforcing live revocation & scopes).
-        if !stopping && pending_events.len() > 0 {
-            let fanout_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
-            host_fanout_events(db, mut poll, mut runtime, mut conns, pending_events, meta.ws_max_outbox_bytes, now_ns, fanout_wall_ms)
-        }
+            // Fan out all outbound Wire events and reactive state updates to subscribed WebSocket connections.
+            if !stopping && (pending_events.len() > 0 || pending_dirty.len() > 0) {
+                let fanout_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                host_fanout_events(db, mut poll, mut runtime, mut conns, pending_events, pending_dirty, meta.ws_max_outbox_bytes, now_ns, fanout_wall_ms)
+            }
 
-        // Evict idle / slowloris connections that exceed their mode timeout.
-        if !stopping && conns.len() > 0 {
-            let sweep_now = std.sys.Clock.now()
-            let cur_fds = conns.keys()
-            for k in 0..cur_fds.len() {
-                let fd = cur_fds[k]
-                if conns.remove(fd) is .Some(c) {
-                    let limit_ns = if c.mode == .WebSocket { ws_timeout_ns } else { http_timeout_ns }
-                    if limit_ns > 0 && sweep_now >= c.last_activity_ns && (sweep_now - c.last_activity_ns) >= limit_ns {
-                        host_close_conn(mut poll, mut runtime, fd, c.conn_id)
-                    } else {
-                        conns.insert(fd, move c)
+            // Evict idle / slowloris connections that exceed their mode timeout.
+            if !stopping && conns.len() > 0 {
+                let sweep_now = std.sys.Clock.now()
+                let cur_fds = conns.keys()
+                for k in 0..cur_fds.len() {
+                    let fd = cur_fds[k]
+                    if conns.remove(fd) is .Some(c) {
+                        let limit_ns = if c.mode == .WebSocket { ws_timeout_ns } else { http_timeout_ns }
+                        if limit_ns > 0 && sweep_now >= c.last_activity_ns && (sweep_now - c.last_activity_ns) >= limit_ns {
+                            host_close_conn(mut poll, mut runtime, fd, c.conn_id)
+                        } else {
+                            conns.insert(fd, move c)
+                        }
                     }
                 }
             }
+            continue
         }
-        continue
+
+        // Signal and join in-process Relay & Devbox worker tasks cleanly before closing DB/lock!
+        relay_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+        host_signal_wake_fd(relay_wake_w)
+        devbox_stop.with({ a => a.store(true, std.sync.Ordering.SeqCst) })
+        host_signal_wake_fd(devbox_wake_w)
+
+        let fds = conns.keys()
+        for i in 0..fds.len() {
+            let fd = fds[i]
+            if conns.remove(fd) is .Some(c) {
+                if c.mode == .WebSocket && !c.ws_closing {
+                    host_ws_encode_close(mut c.outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
+                    let _ = host_write_fd(fd, c.outbox, 0)
+                }
+            }
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            host_close_fd(fd)
+        }
+
+        let _ = std.tasks.Task.join_ok(move relay_task)
+        let _ = std.tasks.Task.join_ok(move devbox_task)
     }
 
-    // Graceful shutdown: close clients, reap all live ACP child groups, checkpoint WAL, close DB, release lock.
-    let fds = conns.keys()
-    for i in 0..fds.len() {
-        let fd = fds[i]
-        if conns.remove(fd) is .Some(c) {
-            if c.mode == .WebSocket && !c.ws_closing {
-                host_ws_encode_close(mut c.outbox, HOST_WS_CLOSE_GOING_AWAY, "host_shutdown")
-                let _ = host_write_fd(fd, c.outbox, 0)
-            }
-        }
-        std.sys.Poll.deregister(mut poll, fd) ?? ()
-        host_close_fd(fd)
-    }
+    if relay_wake_r >= 0 { host_close_fd(relay_wake_r) }
+    if relay_wake_w >= 0 { host_close_fd(relay_wake_w) }
+    if devbox_wake_r >= 0 { host_close_fd(devbox_wake_r) }
+    if devbox_wake_w >= 0 { host_close_fd(devbox_wake_w) }
+    std.sync.Shared.release_atomic(move relay_stop)
+    std.sync.Shared.release_mutex(move relay_snap)
+    std.sync.Shared.release_atomic(move devbox_stop)
+
     let commit_err = host_api_shutdown_all(db, move runtime)
 
     // Settle any in-flight schedule/task runs whose ACP children were just reaped on shutdown.
@@ -2854,6 +3074,7 @@ pub fn host_boot_server(
     }
     lock.release()
 
+    if rf_boot_err is .Some(err) { fail err }
     if commit_err is .Some(err) { fail err }
     if ck_err is .Some(err) {
         fail err
@@ -2864,14 +3085,17 @@ pub fn host_boot_server(
     0u8
 }
 
-/// CLI entrypoint for `yuki-server host --data-dir <dir> --migrations-dir <dir> --port <0|port> [--ready-file <path>] [--auth-token <tok>] [--acp-cmd <prog> --acp-arg <arg>...] [--plugin-cmd <prog> --plugin-arg <arg>...]`.
+/// CLI entrypoint for `yuki-server host --data-dir <dir> --migrations-dir <dir> --port <0|port> [--ready-file <path>] [--auth-token <tok>] [--relay <url>] [--relay-join-secret <secret>] [--devbox] [--acp-cmd <prog> --acp-arg <arg>...] [--plugin-cmd <prog> --plugin-arg <arg>...]`.
 pub fn host_run_cli(
     args: Vec<str>,
 ) -> u8 needs {
     SqliteFfi,
     PtyFfi,
+    std.tasks.Tasks,
     std.sys.Fs,
+    std.sys.Unix,
     std.sys.Net,
+    std.sys.Dns,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
@@ -2899,6 +3123,9 @@ pub fn host_run_cli(
     let acp_args: Vec<str> = []
     let plugin_cmd: Option<str> = .None
     let plugin_args: Vec<str> = []
+    let relay_url: Option<str> = .None
+    let relay_join_secret: Option<str> = .None
+    let devbox = false
 
     let parse_err: Option<ServerError> = try {
         let idx: u64 = 1
@@ -3092,6 +3319,29 @@ pub fn host_run_cli(
                 }
                 plugin_args.push(args[idx + 1].clone())
                 idx += 2
+            } else if a == "--relay" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--relay requires a WebSocket URL" }
+                }
+                let raw_r = args[idx + 1].trim()
+                if raw_r.is_empty() {
+                    fail ServerError.InvalidArg { detail: "--relay must be non-empty" }
+                }
+                relay_url = .Some(raw_r)
+                idx += 2
+            } else if a == "--relay-join-secret" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--relay-join-secret requires a value" }
+                }
+                let raw_s = args[idx + 1].clone()
+                if raw_s.is_empty() {
+                    fail ServerError.InvalidArg { detail: "--relay-join-secret must be non-empty" }
+                }
+                relay_join_secret = .Some(raw_s)
+                idx += 2
+            } else if a == "--devbox" {
+                devbox = true
+                idx += 1
             } else {
                 fail ServerError.InvalidArg { detail: "unknown host argument '$a'" }
             }
@@ -3131,6 +3381,9 @@ pub fn host_run_cli(
         acp_args,
         plugin_cmd,
         plugin_args,
+        relay_url,
+        relay_join_secret,
+        devbox,
     }
     try {
         host_boot_server(cfg)?

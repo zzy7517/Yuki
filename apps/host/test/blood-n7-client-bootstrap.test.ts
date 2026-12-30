@@ -1,0 +1,560 @@
+/**
+ * Wave 11B Real Client Bootstrap Parity Test (`@yuki/client-transport` `Wire` <-> live `yuki-server host`).
+ *
+ * Proves that a real Yuki client can boot cleanly against standalone Blood Host with ZERO Node Host
+ * and ZERO schema drift:
+ * 1. `hello.ops` == exact 175 canonical P0 ops (`agents.resolveRuntime` present so `<Onboard />` never traps).
+ * 2. All 16 Eager `hello.state` targets validate with 0 TypeChecker errors (`runtime-schema-validator.ts`).
+ * 3. Full Global Leader & workspace flow:
+ *    `agents.resolveRuntime` -> `agents.create` -> `conversations.ensureGlobalLeader` -> `conversations.send` ->
+ *    `projects.create` -> `tasks.create` -> `taskWorkspace.status` -> `taskWorkspace.terminalOpen` /
+ *    `terminalAttach` / `terminalClose` -> `tasks.enableSwarm` -> `swarms.post` -> `relay.status` ->
+ *    `attachments.putChunk` + HTTP `GET`/`HEAD /attachments/<id>` (sandbox + nosniff).
+ * 4. Clean `SIGTERM` restart + reconnect + `sessions.resync` + reactive state push validation.
+ * 5. EVERY op result and EVERY static/dynamic state snapshot validates against `runtime-schema-validator.ts` (0 errors).
+ *
+ * Uses isolated temporary directories and loopback TCP only. NEVER touches `~/.yuki`.
+ */
+import { OPERATION_ACTIONS } from "@yuki/client-contracts";
+import { Wire, initialWireState, type WireState } from "@yuki/client-transport";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import {
+  validateOperationResult,
+  validateStateSnapshot,
+} from "../../../packages/client-contracts/test/runtime-schema-validator";
+import { openDatabase } from "../src/db";
+import {
+  launchStandaloneBloodHost,
+  type StandaloneBloodHostHandle,
+} from "../src/blood-host-launcher";
+
+const repoRoot = new URL("../../..", import.meta.url).pathname.replace(
+  /\/$/u,
+  "",
+);
+const bloodServerBin =
+  process.env.YUKI_TEST_SERVER_BIN ??
+  `${repoRoot}/native/server/dist/yuki-server`;
+const requireBloodBin =
+  process.env.YUKI_REQUIRE_BLOOD_BIN === "1" ||
+  process.env.YUKI_TEST_SERVER_BIN !== undefined;
+const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
+const tempBaseDir = process.env.TMPDIR ?? "/tmp";
+
+function resolveTestSqliteLib(): string | undefined {
+  const fromEnv = process.env.YUKI_SQLITE_LIB?.trim();
+  if (fromEnv !== undefined && fromEnv !== "") {
+    return fromEnv;
+  }
+  return existsSync(localSqlite350) ? localSqlite350 : undefined;
+}
+
+function decodeWsPayload(data: unknown): string | undefined {
+  if (typeof data === "string") {
+    return data;
+  }
+  if (Buffer.isBuffer(data)) {
+    return data.toString("utf8");
+  }
+  if (Array.isArray(data)) {
+    return Buffer.concat(
+      data.filter((part): part is Buffer => Buffer.isBuffer(part)),
+    ).toString("utf8");
+  }
+  if (data instanceof ArrayBuffer) {
+    return Buffer.from(data).toString("utf8");
+  }
+  return undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+interface LiveWireClient {
+  readonly wire: Wire;
+  state(): WireState;
+  readonly greeted: Promise<void>;
+  close(): void;
+}
+
+function connectRealWire(
+  url: string,
+  headers: Record<string, string> = {},
+): LiveWireClient {
+  let state = initialWireState();
+  const store = {
+    getState: (): WireState => state,
+    setState: (
+      update: Partial<WireState> | ((current: WireState) => Partial<WireState>),
+    ): void => {
+      state = {
+        ...state,
+        ...(typeof update === "function" ? update(state) : update),
+      };
+    },
+  };
+  let resolveHello: (() => void) | undefined = undefined;
+  let rejectHello: ((err: Error) => void) | undefined = undefined;
+  const greeted = new Promise<void>((resolve, reject) => {
+    resolveHello = resolve;
+    rejectHello = reject;
+  });
+
+  const wire = new Wire({
+    store,
+    initialRetryMs: 60_000,
+    maxRetryMs: 60_000,
+    observer: {
+      hello: () => {
+        resolveHello?.();
+      },
+      incompatible: () => {
+        rejectHello?.(new Error("wire protocol incompatible"));
+      },
+      attemptFailed: () => {
+        rejectHello?.(new Error("wire connection failed before hello"));
+      },
+    },
+    open: (events) => {
+      const ws = new WebSocket(url, { headers });
+      ws.once("open", () => {
+        events.open();
+      });
+      ws.on("message", (data) => {
+        const text = decodeWsPayload(data);
+        if (text !== undefined) {
+          events.message(text);
+        }
+      });
+      ws.once("close", () => {
+        events.close();
+      });
+      ws.on("error", () => {
+        ws.close();
+      });
+      return {
+        send: (text: string): void => {
+          ws.send(text);
+        },
+        close: (): void => {
+          ws.close();
+        },
+      };
+    },
+  });
+  wire.connect();
+
+  return {
+    wire,
+    state: () => state,
+    greeted,
+    close: () => {
+      wire.close();
+    },
+  };
+}
+
+async function waitUntil(
+  predicate: () => boolean,
+  label: string,
+  timeoutMs = 5000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${label}`);
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+  }
+}
+
+const CANONICAL_OP_SET = new Set<string>(
+  Object.entries(OPERATION_ACTIONS).flatMap(([target, actions]) =>
+    actions.map((action) => `${target}.${action}`),
+  ),
+);
+
+const tempDirs: string[] = [];
+const hosts: StandaloneBloodHostHandle[] = [];
+const clients: LiveWireClient[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tempBaseDir, prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (clients.length > 0) {
+    clients.pop()?.close();
+  }
+  while (hosts.length > 0) {
+    const h = hosts.pop();
+    if (h !== undefined) {
+      await h.stop().catch(() => undefined);
+    }
+  }
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop();
+    if (d !== undefined) {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }
+});
+
+const hasBloodBin =
+  process.platform !== "win32" &&
+  (requireBloodBin || existsSync(bloodServerBin));
+
+describe.skipIf(!hasBloodBin)(
+  "Wave 11B Client Bootstrap Parity (Real @yuki/client-transport Wire <-> Live yuki-server host)",
+  () => {
+    it("boots Global Leader, workspace/PTY, swarm, relay, attachments HTTP, and restart + sessions.resync with 0 TypeChecker errors", async () => {
+      const dataDir = makeTempDir("yuki-w11b-boot-data-");
+      const repoDir = makeTempDir("yuki-w11b-boot-repo-");
+      writeFileSync(join(repoDir, "README.md"), "# Bootstrap Repo\n", "utf8");
+
+      const host1 = await launchStandaloneBloodHost({
+        dataDir,
+        port: 0,
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+      });
+      hosts.push(host1);
+
+      const client1 = connectRealWire(host1.wsUrl);
+      clients.push(client1);
+      await client1.greeted;
+
+      // 1. Exact 175 canonical ops; `agents.resolveRuntime` MUST be advertised so <Onboard /> never traps.
+      const helloState = client1.state();
+      expect(helloState.ops.length).toBe(175);
+      expect(helloState.ops.filter((op) => !CANONICAL_OP_SET.has(op))).toEqual(
+        [],
+      );
+      expect(client1.wire.can("agents.resolveRuntime")).toBe(true);
+      expect(client1.wire.can("conversations.ensureGlobalLeader")).toBe(true);
+
+      // 2. Validate ALL 16 Eager hello.state targets against TypeChecker (0 errors).
+      const eagerTargets = Object.keys(helloState.targets);
+      expect(eagerTargets.length).toBe(16);
+      for (const target of eagerTargets) {
+        const sections = helloState.targets[target]?.sections ?? {};
+        expect(
+          validateStateSnapshot(target, sections),
+          `hello.state.${target}`,
+        ).toEqual([]);
+      }
+
+      // Helper that invokes Wire op AND validates its result against TypeChecker!
+      const checkedCall = async (
+        target: string,
+        action: string,
+        args: Record<string, unknown> = {},
+      ): Promise<Record<string, unknown>> => {
+        const res = await client1.wire.call(target, action, args);
+        const errors = validateOperationResult(target, action, res);
+        expect(errors, `TypeChecker errors on ${target}.${action}`).toEqual([]);
+        expect(isRecord(res)).toBe(true);
+        return isRecord(res) ? res : {};
+      };
+
+      // 3. Onboard + Global Leader boot: agents.resolveRuntime -> conversations.ensureGlobalLeader -> conversations.send.
+      const resolvedRt = await checkedCall("agents", "resolveRuntime", {
+        runtime: "codex",
+      });
+      expect(isRecord(resolvedRt.agent)).toBe(true);
+      const leaderAgentId =
+        isRecord(resolvedRt.agent) && typeof resolvedRt.agent.id === "string"
+          ? resolvedRt.agent.id
+          : "";
+      expect(leaderAgentId).not.toBe("");
+
+      const leaderRes = await checkedCall(
+        "conversations",
+        "ensureGlobalLeader",
+        { agentId: leaderAgentId },
+      );
+      const globalLeader = isRecord(leaderRes.globalLeader)
+        ? leaderRes.globalLeader
+        : {};
+      const convId =
+        typeof globalLeader.conversationId === "string"
+          ? globalLeader.conversationId
+          : "";
+      expect(convId).not.toBe("");
+
+      // Subscribe to conversations.<id> and verify reactive push on conversations.send.
+      const unsubConv = client1.wire.subscribe(`conversations.${convId}`);
+      await waitUntil(
+        () =>
+          (client1.state().targets[`conversations.${convId}`]?.version ?? 0) >=
+          1,
+        "conversations.<id> initial snapshot",
+      );
+      expect(
+        validateStateSnapshot(
+          `conversations.${convId}`,
+          client1.state().targets[`conversations.${convId}`]?.sections ?? {},
+        ),
+      ).toEqual([]);
+
+      await checkedCall("conversations", "send", {
+        conversationId: convId,
+        text: "Hello Global Leader on Blood Host",
+        clientMutationId: "boot-msg-1",
+      });
+      await waitUntil(
+        () =>
+          (client1.state().targets[`conversations.${convId}`]?.version ?? 0) >=
+          2,
+        "conversations.<id> reactive update after send",
+      );
+      const convSectionsAfter =
+        client1.state().targets[`conversations.${convId}`]?.sections ?? {};
+      expect(
+        validateStateSnapshot(`conversations.${convId}`, convSectionsAfter),
+      ).toEqual([]);
+      unsubConv();
+
+      // 4. Project + Task + TaskWorkspace status + live PTY terminal lifecycle.
+      const projRes = await checkedCall("projects", "create", {
+        name: "BootstrapProject",
+        path: repoDir,
+      });
+      const proj = isRecord(projRes.project) ? projRes.project : {};
+      const projectId = typeof proj.id === "string" ? proj.id : "";
+      const dirId =
+        Array.isArray(proj.directories) &&
+        proj.directories.length > 0 &&
+        isRecord(proj.directories[0]) &&
+        typeof proj.directories[0].id === "string"
+          ? proj.directories[0].id
+          : undefined;
+      expect(projectId).not.toBe("");
+
+      const taskRes = await checkedCall("tasks", "create", {
+        projectId,
+        tasks: [
+          {
+            projectId,
+            directoryId: dirId,
+            workspaceMode: "direct",
+            title: "Bootstrap Task",
+            description: "Verify live workspace, terminal, and swarm",
+            assignee: leaderAgentId,
+          },
+        ],
+      });
+      const tasksArr = Array.isArray(taskRes.tasks) ? taskRes.tasks : [];
+      const taskId =
+        tasksArr.length > 0 &&
+        isRecord(tasksArr[0]) &&
+        typeof tasksArr[0].id === "string"
+          ? tasksArr[0].id
+          : "";
+      expect(taskId).not.toBe("");
+
+      const wsStatus = await checkedCall("taskWorkspace", "status", {
+        taskId,
+      });
+      expect(isRecord(wsStatus)).toBe(true);
+
+      const termOpen = await checkedCall("taskWorkspace", "terminalOpen", {
+        taskId,
+        cols: 80,
+        rows: 24,
+      });
+      const terminalId =
+        typeof termOpen.terminalId === "string" ? termOpen.terminalId : "";
+      expect(terminalId).not.toBe("");
+
+      const unsubTerm = client1.wire.subscribe(
+        `taskWorkspace.terminals.${terminalId}`,
+      );
+      await waitUntil(
+        () =>
+          (client1.state().targets[`taskWorkspace.terminals.${terminalId}`]
+            ?.version ?? 0) >= 1,
+        "terminal snapshot",
+      );
+      expect(
+        validateStateSnapshot(
+          `taskWorkspace.terminals.${terminalId}`,
+          client1.state().targets[`taskWorkspace.terminals.${terminalId}`]
+            ?.sections ?? {},
+        ),
+      ).toEqual([]);
+
+      await checkedCall("taskWorkspace", "terminalAttach", {
+        taskId,
+        terminalId,
+      });
+      await checkedCall("taskWorkspace", "terminalClose", {
+        taskId,
+        terminalId,
+      });
+      unsubTerm();
+
+      // 5. Swarm enable + reactive `swarms` state push + swarms.post + relay.status.
+      const unsubSwarms = client1.wire.subscribe("swarms");
+      await waitUntil(
+        () => (client1.state().targets.swarms?.version ?? 0) >= 1,
+        "initial swarms snapshot",
+      );
+      await checkedCall("tasks", "enableSwarm", {
+        taskId,
+      });
+      await waitUntil(() => {
+        const list = client1.state().targets.swarms?.sections.list;
+        return Array.isArray(list) && list.length > 0;
+      }, "swarms list after enableSwarm");
+      const swarmsSections = client1.state().targets.swarms?.sections ?? {};
+      expect(
+        validateStateSnapshot("swarms", swarmsSections),
+        "TypeChecker errors on swarms state after enableSwarm",
+      ).toEqual([]);
+      const swarmsList = Array.isArray(swarmsSections.list)
+        ? swarmsSections.list
+        : [];
+      const swarmId =
+        swarmsList.length > 0 &&
+        isRecord(swarmsList[0]) &&
+        typeof swarmsList[0].id === "string"
+          ? swarmsList[0].id
+          : "";
+      expect(swarmId).not.toBe("");
+      unsubSwarms();
+
+      await checkedCall("swarms", "post", {
+        swarmId,
+        text: "Bootstrap swarm check-in",
+      });
+
+      const relayStatus = await checkedCall("relay", "status", {});
+      expect(relayStatus.status).toBe("disabled");
+
+      // 6. Canonical `conversations.attach` + `attachments.readChunk` + HTTP GET/HEAD /attachments/<id> with sandbox + nosniff.
+      const payloadText = "hello from Wave 11B attachment";
+      const putRes = await checkedCall("conversations", "attach", {
+        conversationId: convId,
+        uploadId: "upl-boot-1",
+        name: "notes.txt",
+        contentType: "text/plain",
+        index: 0,
+        last: true,
+        data: Buffer.from(payloadText, "utf8").toString("base64"),
+      });
+      const attId =
+        isRecord(putRes.attachment) && typeof putRes.attachment.id === "string"
+          ? putRes.attachment.id
+          : "";
+      expect(attId).not.toBe("");
+
+      const chunkRes = await checkedCall("attachments", "readChunk", {
+        attachmentId: attId,
+        offset: 0,
+        length: 64,
+      });
+      expect(typeof chunkRes.data).toBe("string");
+
+      const attGet = await fetch(`${host1.baseUrl}/attachments/${attId}`);
+      expect(attGet.status).toBe(200);
+      expect(attGet.headers.get("content-security-policy")).toBe("sandbox");
+      expect(attGet.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(attGet.headers.get("content-disposition")).toContain("attachment");
+      expect(await attGet.text()).toBe(payloadText);
+
+      const attHead = await fetch(`${host1.baseUrl}/attachments/${attId}`, {
+        method: "HEAD",
+      });
+      expect(attHead.status).toBe(200);
+      expect(attHead.headers.get("content-security-policy")).toBe("sandbox");
+
+      // 7. Clean SIGTERM restart + seed persisted session transcript + reconnect + sessions.resync + TypeChecker validation.
+      client1.close();
+      const exit1 = await host1.stop();
+      expect(exit1.code).toBe(0);
+
+      const liveSessionId = "sess-bootstrap-resync-1";
+      const seededDb = openDatabase(join(dataDir, "yuki.sqlite"));
+      try {
+        const ts = Date.now();
+        seededDb
+          .prepare(
+            "INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, last_seq, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?);",
+          )
+          .run(liveSessionId, leaderAgentId, convId, "codex", repoDir, ts, ts);
+        seededDb
+          .prepare(
+            "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?, 1, 'e-1', ?, ?);",
+          )
+          .run(
+            liveSessionId,
+            JSON.stringify({
+              role: "user",
+              content: "Hello Global Leader on Blood Host",
+              timestamp: ts,
+            }),
+            ts,
+          );
+      } finally {
+        seededDb.close();
+      }
+
+      const host2 = await launchStandaloneBloodHost({
+        dataDir,
+        port: 0,
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+      });
+      hosts.push(host2);
+
+      const client2 = connectRealWire(host2.wsUrl);
+      clients.push(client2);
+      await client2.greeted;
+
+      const state2 = client2.state();
+      for (const target of Object.keys(state2.targets)) {
+        expect(
+          validateStateSnapshot(target, state2.targets[target]?.sections ?? {}),
+          `post-restart hello.state.${target}`,
+        ).toEqual([]);
+      }
+      expect(state2.targets.projects?.sections.list).toContainEqual(
+        expect.objectContaining({ id: projectId, name: "BootstrapProject" }),
+      );
+      expect(state2.targets.tasks?.sections.list).toContainEqual(
+        expect.objectContaining({ id: taskId, title: "Bootstrap Task" }),
+      );
+
+      const resyncRes = await client2.wire.call("sessions", "resync", {
+        session: liveSessionId,
+      });
+      expect(
+        validateOperationResult("sessions", "resync", resyncRes),
+        "TypeChecker errors on sessions.resync",
+      ).toEqual([]);
+      const unsubSess = client2.wire.subscribe(`sessions.${liveSessionId}`);
+      await waitUntil(
+        () =>
+          (client2.state().targets[`sessions.${liveSessionId}`]?.version ??
+            0) >= 1,
+        "post-restart sessions.<id> snapshot",
+      );
+      expect(
+        validateStateSnapshot(
+          `sessions.${liveSessionId}`,
+          client2.state().targets[`sessions.${liveSessionId}`]?.sections ?? {},
+        ),
+      ).toEqual([]);
+      unsubSess();
+    }, 30_000);
+  },
+);

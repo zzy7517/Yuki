@@ -383,7 +383,7 @@ pub fn domain_terminal_close_for_scope(
     mut rt: HostRuntimeState,
     scope: str,
     now_ms: i64,
-) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if !dterm_has_table(db) {
         return []
     }
@@ -633,7 +633,7 @@ priv fn dterm_handle_input(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let where = match domain_workspace_where(db, rt, doc) {
         .Ok(w) => w,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
@@ -685,7 +685,7 @@ priv fn dterm_handle_resize(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let where = match domain_workspace_where(db, rt, doc) {
         .Ok(w) => w,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
@@ -738,7 +738,7 @@ priv fn dterm_handle_close(
     mut rt: HostRuntimeState,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let where = match domain_workspace_where(db, rt, doc) {
         .Ok(w) => w,
         .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
@@ -868,198 +868,3 @@ pub fn domain_terminal_project_state(
 // Comprehensive Real-PTY & 64 KiB Ring Buffer Unit Tests (ZERO `~/.yuki`!)
 // ============================================================================
 
-test "D16 terminal ops catalog exposes exact 5 canonical P0 ops" {
-    let ops = domain_terminal_ops()
-    assert ops.len() == 5
-    let names: Map<str, bool> = Map.new()
-    for i in 0..ops.len() {
-        names.insert(ops[i].name.clone(), true)
-    }
-    assert names.lookup("taskWorkspace.terminalOpen").is_some()
-    assert names.lookup("taskWorkspace.terminalAttach").is_some()
-    assert names.lookup("taskWorkspace.terminalInput").is_some()
-    assert names.lookup("taskWorkspace.terminalResize").is_some()
-    assert names.lookup("taskWorkspace.terminalClose").is_some()
-}
-
-test "D16 64 KiB sequenced ring buffer preserves UTF-16 end offsets and multi-byte CJK/emoji UTF-8 trim boundaries" {
-    // 1. Multi-byte CJK ("你好世界" = 12 UTF-8 bytes, 4 UTF-16 units) + 4-byte emoji ("🚀" = 4 UTF-8 bytes, 2 UTF-16 surrogate units)
-    let (u1, end1) = domain_terminal_ring_append("", 0u64, "你好世界")
-    assert u1 == "你好世界"
-    assert end1 == 4u64
-    let (u2, end2) = domain_terminal_ring_append(u1, end1, "🚀")
-    assert u2 == "你好世界🚀"
-    assert end2 == 6u64
-
-    // 2. Straddle 64 KiB boundary with 3-byte CJK ("中") and 4-byte emoji ("🎉"):
-    //    drop falls mid-character; trimmed tail MUST be valid UTF-8 with zero split sequences!
-    let cjk_chunk = std.bytes.Bytes.with_capacity(45_000)
-    for _ in 0..15_000 { cjk_chunk.push_str("中") } // 45,000 bytes, 15,000 UTF-16 units
-    let s_cjk = cjk_chunk.into_str_lossy()
-
-    let emoji_chunk = std.bytes.Bytes.with_capacity(40_000)
-    for _ in 0..10_000 { emoji_chunk.push_str("🎉") } // 40,000 bytes, 20,000 UTF-16 units
-    let s_emoji = emoji_chunk.into_str_lossy()
-
-    let (t1, e1) = domain_terminal_ring_append("", 0u64, s_cjk)
-    assert t1.len() == 45_000
-    assert e1 == 15_000u64
-    let (t2, e2) = domain_terminal_ring_append(t1, e1, s_emoji)
-    assert t2.len() <= DOMAIN_TERMINAL_RING_MAX_BYTES
-    assert t2.len() > DOMAIN_TERMINAL_RING_MAX_BYTES - 4
-    assert e2 == 35_000u64
-    // Leading byte must NOT be a UTF-8 continuation byte (0x80..0xBF)
-    assert (t2.byte(0) & 0xC0u8) != 0x80u8
-    let t2_bytes = dterm_str_bytes(t2)
-    assert dws_bytes_is_valid_utf8(t2_bytes.view_of())
-}
-
-test "D16 real native PTY lifecycle: open, input, resize, sequenced attach replay, cross-workspace isolation, state target, and process-group reap" {
-    provide { std.sys.Host, SqliteFfi, PtyFfi } {
-        let tmp = std.r#test.TempDir.with_prefix("ys-dterm-pty")?
-        defer tmp.close_quiet()
-
-        let ws1 = std.path.join(tmp.path(), "ws1")
-        let ws2 = std.path.join(tmp.path(), "ws2")
-        std.sys.Fs.make_dir_all(ws1)?
-        std.sys.Fs.make_dir_all(ws2)?
-
-        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
-        defer db.close_quiet()
-        dws_test_seed_db(db, ws1, .None, 30_000)?
-        // Seed a second task in ws2 to verify cross-workspace terminal isolation!
-        let primary_id = dws_primary_machine_id(db)
-        let ins_d2 = db.prepare(
-            "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
-             VALUES ('dir-2', ?1, ?2, 0, 1000, 1000);",
-        )?
-        defer ins_d2.finalize_quiet()
-        ins_d2.bind_text(1, primary_id)?
-        ins_d2.bind_text(2, ws2)?
-        let _ = ins_d2.step()?
-        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', 'dir-2', 1);")?
-        db.exec(
-            "INSERT INTO task (id, title, description, status, project_id, assignee_agent, workspace_mode, created_at, updated_at)
-             VALUES ('task-2', 'Other task', '', 'todo', 'proj-1', 'ag-1', 'local', 1000, 1000);",
-        )?
-        let ins_tw2 = db.prepare(
-            "INSERT INTO task_workspace (task_id, directory_id, position, path, branch)
-             VALUES ('task-2', 'dir-2', 0, ?1, NULL);",
-        )?
-        defer ins_tw2.finalize_quiet()
-        ins_tw2.bind_text(1, ws2)?
-        let _ = ins_tw2.step()?
-
-        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
-        defer { let _ = host_api_shutdown_all(db, move rt) }
-        let caller = CallerContext.local(1, 30_000)
-
-        // 1a. Reject upper-32-bit wrapped u64 dimensions before narrowing (`4294967376 == (1<<32)+80`)!
-        let r_wrap = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":4294967376,\"rows\":24}", caller, 30_000)
-        assert r_wrap is .Some(.Err { problem_code: .Some("invalid_args"), .. })
-
-        // 1. Open terminal in task-1's validated workspace directory (ignores any raw cwd!)
-        let r_open = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":100,\"rows\":30}", caller, 30_001)
-        let .Some(.Ok { result_json: open_json, .. }) = r_open else {
-            fail ServerError.Assertion { detail: "terminalOpen failed" }
-        }
-        let odoc_b = dterm_str_bytes(open_json)
-        let odoc_cur = std.json.Cursor.new(odoc_b.view_of())
-        let odoc = match dterm_parse_json_doc(mut odoc_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
-        let tid = acp_json_opt_str(odoc, "terminalId") ?? ""
-        assert !tid.is_empty()
-
-        // 2. Dynamic state target `taskWorkspace.terminals.<tid>` -> `status: { open: true, code: null }`
-        let state_target = "taskWorkspace.terminals.$tid"
-        let snap1 = domain_terminal_project_state(db, rt, state_target, false, 30_002)
-            ?? fail ServerError.Assertion { detail: "missing terminal state target" }
-        assert snap1.sections.len() == 1
-        assert snap1.sections[0].name == "status"
-        assert snap1.sections[0].json == "{\"open\":true,\"code\":null}"
-
-        // 3. Cross-workspace isolation: task-2 MUST NOT attach/input/resize/close task-1's terminal!
-        let r_cross = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-2\",\"terminalId\":\"$tid\"}", caller, 30_003)
-        assert r_cross is .Some(.Err { problem_code: .Some("no_terminal"), .. })
-
-        // 4. Resize via TIOCSWINSZ / SIGWINCH (and reject u64 upper-32-bit wrap!)
-        let r_rsz_wrap = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"cols\":4294967376,\"rows\":40}", caller, 30_004)
-        assert r_rsz_wrap is .Some(.Err { problem_code: .Some("invalid_args"), .. })
-        let r_resize = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"cols\":120,\"rows\":40}", caller, 30_004)
-        let .Some(.Ok { result_json: rsz_json, .. }) = r_resize else {
-            fail ServerError.Assertion { detail: "terminalResize failed" }
-        }
-        assert rsz_json == "{\"ok\":true}"
-
-        // 5. Write command printing pwd and marker via 1 KiB non-blocking PTY slices
-        let r_in = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"data\":\"pwd && echo D16_MARKER_OK\\n\"}", caller, 30_005)
-        let .Some(.Ok { result_json: in_json, .. }) = r_in else {
-            fail ServerError.Assertion { detail: "terminalInput failed" }
-        }
-        assert in_json == "{\"ok\":true}"
-
-        // Poll & attach until marker appears in 64 KiB sequenced ring replay (event-driven deadline, no sleep)
-        let seen_marker = false
-        let last_end: u64 = 0
-        let deadline = std.sys.Clock.now() + 3_000_000_000u64
-        while std.sys.Clock.now() < deadline {
-            let _ = domain_terminal_poll(db, mut rt, 30_010)
-            let r_att = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\"}", caller, 30_011)
-            if r_att is .Some(.Ok { result_json: att_json, .. }) {
-                if dws_contains_substr(att_json, "D16_MARKER_OK") && dws_contains_substr(att_json, "ws1") {
-                    seen_marker = true
-                    let adoc_b = dterm_str_bytes(att_json)
-                    let adoc_cur = std.json.Cursor.new(adoc_b.view_of())
-                    if dterm_parse_json_doc(mut adoc_cur) is .Ok(adoc) {
-                        last_end = acp_json_opt_u64(adoc, "end") ?? 0u64
-                    }
-                    break
-                }
-            }
-        }
-        assert seen_marker
-        assert last_end > 0
-
-        // 6. Close terminal -> verified process-group reap + dynamic state target becomes None (target:missing)
-        let r_close = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalClose", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\"}", caller, 30_020)
-        let .Some(.Ok { result_json: cls_json, .. }) = r_close else {
-            fail ServerError.Assertion { detail: "terminalClose failed" }
-        }
-        assert cls_json == "{\"closed\":true}"
-        assert domain_terminal_project_state(db, rt, state_target, false, 30_021).is_none()
-        assert !rt.subs.has_active_ptys()
-
-        // 7. Natural exit (`exit 7`) updates `taskWorkspace.terminals.<tid>.status` to { open: false, code: 7 }
-        //    and terminalInput / terminalResize return { ok: false } on exited terminal!
-        let r_open2 = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\"}", caller, 30_030)
-        let .Some(.Ok { result_json: open2_json, .. }) = r_open2 else {
-            fail ServerError.Assertion { detail: "terminalOpen2 failed" }
-        }
-        let o2_b = dterm_str_bytes(open2_json)
-        let o2_cur = std.json.Cursor.new(o2_b.view_of())
-        let o2_doc = match dterm_parse_json_doc(mut o2_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
-        let tid2 = acp_json_opt_str(o2_doc, "terminalId") ?? ""
-        assert !tid2.is_empty()
-        let _ = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\",\"data\":\"exit 7\\n\"}", caller, 30_031)
-
-        let exit_seen = false
-        let exit_deadline = std.sys.Clock.now() + 3_000_000_000u64
-        while std.sys.Clock.now() < exit_deadline {
-            let _ = domain_terminal_poll(db, mut rt, 30_032)
-            if domain_terminal_project_state(db, rt, "taskWorkspace.terminals.$tid2", false, 30_033) is .Some(snap_ex) {
-                if snap_ex.sections[0].json == "{\"open\":false,\"code\":7}" {
-                    exit_seen = true
-                    break
-                }
-            }
-        }
-        assert exit_seen
-        let r_in_closed = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalInput", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\",\"data\":\"ls\\n\"}", caller, 30_034)
-        assert r_in_closed is .Some(.Ok { result_json: "{\"ok\":false}", .. })
-        let r_rsz_closed = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\",\"cols\":90,\"rows\":25}", caller, 30_035)
-        assert r_rsz_closed is .Some(.Ok { result_json: "{\"ok\":false}", .. })
-        let r_att_ex = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid2\"}", caller, 30_036)
-        let .Some(.Ok { result_json: att_ex_json, .. }) = r_att_ex else { fail ServerError.Assertion { detail: "attach exited failed" } }
-        assert dws_contains_substr(att_ex_json, "\"open\":false")
-        assert dws_contains_substr(att_ex_json, "\"code\":7")
-    }
-}

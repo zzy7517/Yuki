@@ -259,18 +259,29 @@ describe.skipIf(process.platform === "win32")(
         worktreesDir,
       ]);
 
-      // Still fails closed on flags not yet wired into host_boot.blood.
-      for (const flagArgs of [
-        ["--devbox"],
-        ["--relay", "wss://relay.example"],
-        ["--relay-join-secret", "secret"],
-        ["--checkout", dir],
-      ]) {
-        const res = run(...flagArgs);
-        expect(res.status, flagArgs.join(" ")).not.toBe(42);
-        expect(res.status, flagArgs.join(" ")).not.toBe(0);
-        expect(res.stderr.toString()).toMatch(/Blood Host/u);
-      }
+      // Forwards `--devbox`, `--relay`, and `--relay-join-secret` directly to Blood Host.
+      const withRelayDevbox = run(
+        "--devbox",
+        "--relay",
+        "wss://relay.example",
+        "--relay-join-secret",
+        "secret",
+      );
+      expect(withRelayDevbox.status, withRelayDevbox.stderr.toString()).toBe(
+        42,
+      );
+      const rdArgs = withRelayDevbox.stdout.toString().trim().split("\n");
+      expect(rdArgs).toContain("--devbox");
+      expect(rdArgs).toContain("--relay");
+      expect(rdArgs).toContain("wss://relay.example");
+      expect(rdArgs).toContain("--relay-join-secret");
+      expect(rdArgs).toContain("secret");
+
+      // Still fails closed on Node-only self-upgrade `--checkout`.
+      const checkoutRes = run("--checkout", dir);
+      expect(checkoutRes.status, "--checkout").not.toBe(42);
+      expect(checkoutRes.status, "--checkout").not.toBe(0);
+      expect(checkoutRes.stderr.toString()).toMatch(/Blood Host/u);
     });
   },
 );

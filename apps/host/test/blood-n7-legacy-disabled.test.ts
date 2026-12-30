@@ -602,7 +602,7 @@ registerHooks({
     );
 
     posixBloodTest(
-      "launches real standalone yuki-server host and serves /up, /version (engine=blood), and WS auth.status",
+      "launches real standalone yuki-server host and serves /up, /version (engine=blood), and WS relay.status",
       async () => {
         expect(existsSync(bloodServerBin)).toBe(true);
         const dir = makeTempDir("yuki-n7-standalone-live-");
@@ -669,15 +669,15 @@ registerHooks({
                 ws.send(
                   JSON.stringify({
                     op: "call",
-                    target: "auth",
+                    target: "relay",
                     action: "status",
-                    requestId: "legacy-disabled-auth-1",
+                    requestId: "legacy-disabled-relay-1",
                     args: {},
                   }),
                 );
               } else if (
                 parsed.type === "reply" &&
-                parsed.requestId === "legacy-disabled-auth-1"
+                parsed.requestId === "legacy-disabled-relay-1"
               ) {
                 clearTimeout(timer);
                 ws.close();

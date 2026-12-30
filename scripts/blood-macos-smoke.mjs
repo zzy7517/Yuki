@@ -13,7 +13,7 @@
  *  4. Binary & broker verification (`yuki-server --version` + isolated temp-dir
  *     `yuki-server broker` socket startup & clean `SIGTERM` exit).
  *  5. Isolated temp-dir standalone `yuki-server host` E2E (`GET /up`, `GET /version`,
- *     RFC 6455 WebSocket `hello` + `auth.status` round-trip, clean `SIGTERM` exit,
+ *     RFC 6455 WebSocket `hello` + `relay.status` round-trip, clean `SIGTERM` exit,
  *     ZERO `~/.yuki` access).
  *  6. Clean PASS/FAIL summary table + exact client launch commands.
  */
@@ -844,7 +844,7 @@ function decodeWsServerFrames(buffer) {
 }
 
 /**
- * Perform a real RFC 6455 WebSocket Wire `hello` + `auth.status` round-trip
+ * Perform a real RFC 6455 WebSocket Wire `hello` + `relay.status` round-trip
  * against `yuki-server host` using only Node built-ins (supports Bearer auth).
  */
 export function wsWireHelloAndAuthStatus({
@@ -954,7 +954,9 @@ export function wsWireHelloAndAuthStatus({
             continue;
           }
           if (frame.opcode === WS_OP_CLOSE) {
-            finishError(new Error("WebSocket closed before auth.status reply"));
+            finishError(
+              new Error("WebSocket closed before relay.status reply"),
+            );
             return;
           }
           if (frame.opcode !== WS_OP_TEXT) {
@@ -975,26 +977,26 @@ export function wsWireHelloAndAuthStatus({
             helloFrame = msg;
             sendJson({
               op: "call",
-              target: "auth",
+              target: "relay",
               action: "status",
-              requestId: "smoke-auth-status",
+              requestId: "smoke-relay-status",
               args: {},
             });
           } else if (
             msg.type === "reply" &&
-            msg.requestId === "smoke-auth-status"
+            msg.requestId === "smoke-relay-status"
           ) {
             if (!msg.ok) {
               finishError(
                 new Error(
-                  `auth.status failed: ${String(msg.error ?? "unknown")}`,
+                  `relay.status failed: ${String(msg.error ?? "unknown")}`,
                 ),
               );
               return;
             }
             finishOk({
               hello: helloFrame,
-              authStatus: msg.result,
+              relayStatus: msg.result,
             });
             return;
           }
@@ -1046,7 +1048,7 @@ function tryReadReadyFile(readyFile, expectedPid) {
 
 /**
  * Boot standalone `yuki-server host` in an isolated temp dir (NEVER touches `~/.yuki`),
- * verify `GET /up`, `GET /version`, WebSocket `hello` + `auth.status`, and clean `SIGTERM` exit.
+ * verify `GET /up`, `GET /version`, WebSocket `hello` + `relay.status`, and clean `SIGTERM` exit.
  */
 export async function runStandaloneHostSmoke({
   binPath,
@@ -1168,14 +1170,22 @@ export async function runStandaloneHostSmoke({
     const opNames = ops.map((o) =>
       o && typeof o.name === "string" ? o.name : "",
     );
-    if (wire.hello?.protocolVersion !== 1 || !opNames.includes("auth.status")) {
+    if (
+      wire.hello?.protocolVersion !== 1 ||
+      ops.length !== 175 ||
+      !opNames.includes("relay.status")
+    ) {
       throw new Error(
         `Unexpected WS hello frame: protocolVersion=${String(wire.hello?.protocolVersion)}, ops=${ops.length}`,
       );
     }
-    if (wire.authStatus?.protocolVersion !== 1) {
+    if (
+      !wire.relayStatus ||
+      typeof wire.relayStatus !== "object" ||
+      typeof wire.relayStatus.status !== "string"
+    ) {
       throw new Error(
-        `Unexpected auth.status result: ${JSON.stringify(wire.authStatus)}`,
+        `Unexpected relay.status result: ${JSON.stringify(wire.relayStatus)}`,
       );
     }
 
@@ -1196,7 +1206,7 @@ export async function runStandaloneHostSmoke({
       pid: ready.pid,
       version: versionJson,
       opsCount: ops.length,
-      authStatus: wire.authStatus,
+      relayStatus: wire.relayStatus,
       exitCode: exit.code,
     };
   } finally {
@@ -1372,7 +1382,7 @@ export async function runSmoke({
       binPath: resolvedBin,
       env: buildEnv,
     });
-    return `engine=${res.version.engine} sqlite=${res.version.sqliteVersion} ws_hello_ops=${res.opsCount} auth.status=v${res.authStatus.protocolVersion} sigterm=0`;
+    return `engine=${res.version.engine} sqlite=${res.version.sqliteVersion} ws_hello_ops=${res.opsCount} relay.status=${String(res.relayStatus.status)} sigterm=0`;
   });
 
   const ok = prereqOk && linkOk && brokerOk && hostOk;

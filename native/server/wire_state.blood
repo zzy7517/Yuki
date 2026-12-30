@@ -1007,6 +1007,32 @@ pub fn HostStateEngine.conn_is_subscribed(eng: HostStateEngine, conn_id: u64, ta
     }
 }
 
+pub fn HostStateEngine.conn_sub_compact(eng: HostStateEngine, conn_id: u64, target: str) -> bool {
+    match eng.conns.lookup(conn_id) {
+        .Some(conn) => match conn.subs.lookup(target) {
+            .Some(sub) => sub.compact,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn HostStateEngine.subscribed_targets_with_prefix(eng: HostStateEngine, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let ids = eng.conns.keys()
+    for i in 0..ids.len() {
+        let .Some(conn) = eng.conns.lookup(ids[i]) else { continue }
+        let keys = conn.subs.keys()
+        for j in 0..keys.len() {
+            let t = keys[j]
+            if t.starts_with(prefix) && !host_tx_vec_contains(out, t) {
+                out.push(t.clone())
+            }
+        }
+    }
+    out
+}
+
 pub fn HostStateEngine.conn_baseline(
     eng: HostStateEngine,
     conn_id: u64,

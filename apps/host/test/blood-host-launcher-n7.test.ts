@@ -51,92 +51,6 @@ const requireBloodBin =
 const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
 const tempBaseDir = process.env.TMPDIR ?? "/tmp";
 
-const EXPECTED_HONEST_OPS: readonly string[] = [
-  "auth.status",
-  "devices.list",
-  "devices.register",
-  "devices.revoke",
-  "agents.create",
-  "agents.list",
-  "projects.create",
-  "projects.list",
-  "conversations.create",
-  "conversations.list",
-  "conversations.history",
-  "chat.send",
-  "chat.approve",
-  "chat.cancel",
-  "sessions.list",
-  "sessions.history",
-  "tasks.create",
-  "tasks.list",
-  "tasks.run",
-  "tasks.complete",
-  "tasks.gate",
-  "tasks.cleanupLock",
-  "swarms.post",
-  "swarms.stopAll",
-  "schedules.create",
-  "schedules.list",
-  "schedules.pause",
-  "schedules.delete",
-  "schedules.trigger",
-  "memory.sync",
-  "memory.search",
-  "memory.status",
-  "library.mcp.upsert",
-  "library.mcp.list",
-  "library.skills.upsert",
-  "library.skills.list",
-  "terminal.open",
-  "terminal.write",
-  "terminal.resize",
-  "terminal.close",
-  "plugins.activate",
-  "plugins.invoke",
-  "plugins.disable",
-  "plugins.status",
-  "settings.get",
-  "settings.set",
-  "workspaces.status",
-  "artifacts.publish",
-  "artifacts.list",
-  "artifacts.read",
-  "attachments.put",
-  "attachments.get",
-  "channels.create",
-  "channels.list",
-  "channels.send",
-  "collab.mention",
-  "pairing.createInvite",
-  "pairing.redeem",
-  "pairing.revoke",
-  "pairing.status",
-  "agents.update",
-  "agents.delete",
-  "agents.setDefault",
-  "projects.update",
-  "projects.delete",
-  "conversations.update",
-  "conversations.delete",
-  "conversations.archive",
-  "conversations.unarchive",
-  "tasks.update",
-  "tasks.delete",
-  "tasks.cancel",
-  "tasks.dependencies.add",
-  "tasks.dependencies.remove",
-  "sessions.delete",
-  "sessions.cancel",
-  "usage.summary",
-  "usage.requests",
-  "machines.list",
-  "machines.status",
-  "runtimes.list",
-  "settings.list",
-  "settings.delete",
-];
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -370,9 +284,14 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
         "0",
         ...(detectedWebDir === undefined ? [] : ["--web-dir", detectedWebDir]),
       ]);
-      const unsupported = run("--devbox");
+      const withDevbox = run("--devbox");
+      expect(withDevbox.status, withDevbox.stderr.toString()).toBe(42);
+      expect(withDevbox.stdout.toString().trim().split("\n")).toContain(
+        "--devbox",
+      );
+      const unsupported = run("--checkout", dir);
       expect(unsupported.status).not.toBe(42);
-      expect(unsupported.stderr.toString()).toContain("--devbox");
+      expect(unsupported.stderr.toString()).toContain("--checkout");
     },
   );
 
@@ -632,7 +551,7 @@ liveDescribe(
       expect(await health("null")).toBe(403);
     });
 
-    it("boots standalone yuki-server host, serves /up + 83 honest WS hello.ops, and shuts down cleanly with 0 orphans", async () => {
+    it("boots standalone yuki-server host, serves /up + 175 canonical WS hello.ops, and shuts down cleanly with 0 orphans", async () => {
       if (!hasBloodBin) {
         throw new Error(
           `YUKI_REQUIRE_BLOOD_BIN=1 but binary missing at ${bloodServerBin}`,
@@ -732,8 +651,13 @@ liveDescribe(
       const opNames = ops.map((entry) =>
         isRecord(entry) && typeof entry.name === "string" ? entry.name : "",
       );
-      expect(opNames).toEqual(EXPECTED_HONEST_OPS);
-      expect(opNames.length).toBe(83);
+      expect(opNames.length).toBe(175);
+      expect(new Set(opNames).size).toBe(175);
+      expect(opNames).toContain("agents.resolveRuntime");
+      expect(opNames).toContain("conversations.ensureGlobalLeader");
+      expect(opNames).toContain("relay.status");
+      expect(opNames).not.toContain("auth.status");
+      expect(opNames).not.toContain("pairing.createInvite");
 
       // 4. Clean `SIGTERM` shutdown with 0 orphans & listener cleanup.
       const exit = await host.stop();
@@ -844,58 +768,43 @@ liveDescribe(
         });
         expect("at" in missingEv).toBe(false);
 
-        // 3. Mint a scoped read-only device token and verify `hello.ops` is filtered via CallerContext.
-        const markInv = frames.length;
-        ws.send(
-          JSON.stringify({
-            op: "call",
-            requestId: "req-inv",
-            target: "pairing",
-            action: "createInvite",
-            args: {
-              label: "W11A Reader",
-              ttlMs: 60_000,
-              maxUses: 1,
-              scopes: ["read"],
-            },
+        // 3. Mint a scoped read-only device token via HTTP `/api/v1/pairing/*` and verify `hello.ops` is filtered via CallerContext.
+        const invHttp = await fetch(`${host.baseUrl}/api/v1/pairing/invites`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${masterToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            label: "W11A Reader",
+            ttlMs: 60_000,
+            maxUses: 1,
+            scopes: ["read"],
           }),
-        );
-        const invRep = await waitFrame(
-          (f) => f.type === "reply" && f.requestId === "req-inv",
-          "invite reply",
-          markInv,
-        );
+        });
+        expect(invHttp.status).toBe(200);
+        const invRep: unknown = await invHttp.json();
         const inviteToken =
-          isRecord(invRep.result) &&
-          typeof invRep.result.inviteToken === "string"
-            ? invRep.result.inviteToken
+          isRecord(invRep) && typeof invRep.inviteToken === "string"
+            ? invRep.inviteToken
             : "";
         expect(inviteToken).not.toBe("");
 
-        const markRed = frames.length;
-        ws.send(
-          JSON.stringify({
-            op: "call",
-            requestId: "req-red",
-            target: "pairing",
-            action: "redeem",
-            args: {
-              inviteToken,
-              deviceId: "dev-w11a-reader",
-              deviceName: "W11A Reader",
-              pubKey: "ed25519:w11a-reader",
-            },
+        const redHttp = await fetch(`${host.baseUrl}/api/v1/pairing/redeem`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            inviteToken,
+            deviceId: "dev-w11a-reader",
+            deviceName: "W11A Reader",
+            pubKey: "ed25519:w11a-reader",
           }),
-        );
-        const redRep = await waitFrame(
-          (f) => f.type === "reply" && f.requestId === "req-red",
-          "redeem reply",
-          markRed,
-        );
+        });
+        expect(redHttp.status).toBe(200);
+        const redRep: unknown = await redHttp.json();
         const deviceToken =
-          isRecord(redRep.result) &&
-          typeof redRep.result.deviceToken === "string"
-            ? redRep.result.deviceToken
+          isRecord(redRep) && typeof redRep.deviceToken === "string"
+            ? redRep.deviceToken
             : "";
         expect(deviceToken).not.toBe("");
 
