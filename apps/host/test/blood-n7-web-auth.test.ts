@@ -277,11 +277,13 @@ describe.skipIf(process.platform === "win32")(
       expect(rdArgs).toContain("--relay-join-secret");
       expect(rdArgs).toContain("secret");
 
-      // Still fails closed on Node-only self-upgrade `--checkout`.
-      const checkoutRes = run("--checkout", dir);
-      expect(checkoutRes.status, "--checkout").not.toBe(42);
-      expect(checkoutRes.status, "--checkout").not.toBe(0);
-      expect(checkoutRes.stderr.toString()).toMatch(/Blood Host/u);
+      // Wave 12: `--checkout` and `--dev` are cleanly forwarded to Blood Host.
+      const checkoutRes = run("--checkout", dir, "--dev");
+      expect(checkoutRes.status, checkoutRes.stderr.toString()).toBe(42);
+      const coArgs = checkoutRes.stdout.toString().trim().split("\n");
+      expect(coArgs).toContain("--checkout");
+      expect(coArgs).toContain(dir);
+      expect(coArgs).toContain("--dev");
     });
   },
 );

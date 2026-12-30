@@ -1,16 +1,19 @@
 namespace yuki_server
 
 // ============================================================================
-// Wave 11B Canonical Host Domain Registry (`host_registry.blood`)
+// Wave 12 Canonical Host Domain Registry (`host_registry.blood`)
 // ============================================================================
 //
-// Single authoritative entry point wiring all 20 verified Wave 11B domain
+// Single authoritative entry point wiring all 27 verified Wave 12 domain
 // modules into `host_boot.blood` and `host_snapshot.blood`:
-//   - `host_registry_ops()` -> exact 175 canonical P0 Wire ops (`hello.ops \ OPERATION_ACTIONS == ∅`)
-//   - `host_registry_dispatch(...)` -> caller-scoped dispatch across all 20 domains
-//   - `host_registry_project_state(...)` -> static & dynamic state projections
+//   - `host_registry_ops()` -> exact 292 canonical static Wire ops (`175` P0 + `117` Wave 12;
+//       `hello.ops \ OPERATION_ACTIONS == ∅`, 0 non-canonical ops)
+//   - `host_registry_effective_ops(...)` -> caller-scoped static + active dynamic plugin ops
+//   - `host_registry_is_unordered(...)` -> browser fast-lane vs connection-ordered dispatch hint
+//   - `host_registry_dispatch(...)` -> caller-scoped dispatch across all 27 domains + dynamic plugin ops
+//   - `host_registry_project_state(...)` -> all 32 regular static & dynamic state targets
 //   - `host_registry_eager_snapshots(...)` / `host_registry_eager_state_json(...)` ->
-//       all 16 Eager P0 static state targets with real 16-hex SHA-256 `revisions`
+//       all 19 Eager static state targets with real 16-hex SHA-256 `revisions`
 //   - `host_registry_dirty_targets_for_call(...)` -> reactive post-mutation state push targets
 
 priv fn reg_append_ops(mut out: Vec<HostWireOpDesc>, src: Vec<HostWireOpDesc>) {
@@ -49,36 +52,81 @@ priv fn reg_push_unique(mut out: Vec<str>, item: str) {
     out.push(item.clone())
 }
 
-/// Returns the exact union of all 20 canonical Wave 11B domain `*_ops()` functions:
-/// 175 canonical P0 ops matching `OPERATION_ACTIONS` in `@yuki/client-contracts`,
+/// Returns the exact union of all 27 canonical Wave 12 domain `*_ops()` functions:
+/// 292 canonical static ops matching `OPERATION_ACTIONS` in `@yuki/client-contracts`,
 /// with zero duplicates and zero legacy non-canonical ops.
 pub fn host_registry_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(175)
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(292)
     reg_append_ops(mut ops, domain_agents_ops())           // 9
     reg_append_ops(mut ops, domain_runtime_profiles_ops()) // 3
-    reg_append_ops(mut ops, domain_projects_ops())         // 13
-    reg_append_ops(mut ops, domain_places_ops())           // 6
+    reg_append_ops(mut ops, domain_projects_ops())         // 23
+    reg_append_ops(mut ops, domain_places_ops())           // 10
     reg_append_ops(mut ops, domain_attachments_ops())      // 1
-    reg_append_ops(mut ops, domain_sessions_ops())         // 7
-    reg_append_ops(mut ops, domain_conversations_ops())    // 30
-    reg_append_ops(mut ops, domain_tasks_ops())            // 18
+    reg_append_ops(mut ops, domain_sessions_ops())         // 11
+    reg_append_ops(mut ops, domain_conversations_ops())    // 50
+    reg_append_ops(mut ops, domain_tasks_ops())            // 24
     reg_append_ops(mut ops, domain_inbox_ops())            // 3
     reg_append_ops(mut ops, domain_swarms_ops())           // 4
-    reg_append_ops(mut ops, domain_workspace_ops())        // 15
+    reg_append_ops(mut ops, domain_workspace_ops())        // 19
     reg_append_ops(mut ops, domain_terminal_ops())         // 5
-    reg_append_ops(mut ops, domain_library_ops())          // 17
+    reg_append_ops(mut ops, domain_browser_ops())          // 14
+    reg_append_ops(mut ops, domain_library_ops())          // 28
     reg_append_ops(mut ops, domain_memory_ops())           // 8
-    reg_append_ops(mut ops, domain_artifacts_ops())        // 14
+    reg_append_ops(mut ops, domain_artifacts_ops())        // 28
     reg_append_ops(mut ops, domain_prompts_ops())          // 3
     reg_append_ops(mut ops, domain_schedules_ops())        // 7
     reg_append_ops(mut ops, domain_usage_ops())            // 3
     reg_append_ops(mut ops, domain_machines_ops())         // 1
     reg_append_ops(mut ops, domain_relay_devbox_ops())     // 8
+    reg_append_ops(mut ops, domain_ssh_ops())              // 11
+    reg_append_ops(mut ops, domain_subscription_ops())     // 2
+    reg_append_ops(mut ops, domain_channels_ops())         // 7
+    reg_append_ops(mut ops, domain_collaboration_ops())    // 2
+    reg_append_ops(mut ops, domain_upgrade_ops())          // 4
+    reg_append_ops(mut ops, domain_plugins_ops())          // 4
     ops
 }
 
-/// Dispatches a canonical Wire `call` `(target, action, args_raw)` through the owning Wave 11B
-/// domain module after verifying `caller_permits_op`. Returns `unknown op: <target>.<action>` on miss.
+/// Returns the caller-scoped union of static core ops and currently active dynamic plugin ops.
+pub fn host_registry_effective_ops(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    caller: CallerContext,
+) -> Vec<HostWireOpDesc> needs { SqliteFfi } {
+    let out = rt.wire.catalog.effective_ops(caller)
+    let dyn_ops = domain_plugins_active_dynamic_ops(db, rt)
+    if dyn_ops.is_empty() {
+        return out
+    }
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..out.len() {
+        seen.insert(out[i].name.clone(), true)
+    }
+    for i in 0..dyn_ops.len() {
+        let d = dyn_ops[i]
+        if seen.lookup(d.name).is_none() && caller_permits_op(caller, d.target, d.action) {
+            seen.insert(d.name.clone(), true)
+            out.push(HostWireOpDesc {
+                name: d.name.clone(),
+                target: d.target.clone(),
+                action: d.action.clone(),
+                description: d.description.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Returns `true` when `(target, action)` may execute on the unordered fast lane
+/// (e.g. `taskWorkspace.browserFrameAck` and `browserHost.*`), and `false` for
+/// connection-ordered ops (including `taskWorkspace.browserAttach` and `browserInput`).
+pub fn host_registry_is_unordered(target: str, action: str) -> bool {
+    domain_browser_is_unordered(target, action)
+}
+
+/// Dispatches a canonical Wire `call` `(target, action, args_raw)` through the owning Wave 12
+/// domain module (or active dynamic plugin op) after verifying `caller_permits_op`.
+/// Returns `unknown op: <target>.<action>` on miss.
 pub fn host_registry_dispatch(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -92,6 +140,7 @@ pub fn host_registry_dispatch(
     PtyFfi,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Net,
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
@@ -146,7 +195,14 @@ pub fn host_registry_dispatch(
         if domain_terminal_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
             return res
         }
+        if domain_browser_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
         if domain_workspace_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
+    } else if target == "browserHost" {
+        if domain_browser_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
             return res
         }
     } else if target == "workspaces" {
@@ -162,6 +218,9 @@ pub fn host_registry_dispatch(
             return res
         }
     } else if target == "artifacts" {
+        if action == "lan" {
+            return domain_artifacts_dispatch_lan_net(db, mut rt, args_raw)
+        }
         if domain_artifacts_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
             return res
         }
@@ -185,6 +244,34 @@ pub fn host_registry_dispatch(
         if domain_relay_devbox_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
             return res
         }
+    } else if target == "sshHosts" {
+        if domain_ssh_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
+    } else if target == "subscription" {
+        if domain_subscription_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
+    } else if target == "channels" {
+        if domain_channels_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
+    } else if target == "collaboration" {
+        if domain_collaboration_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
+    } else if target == "upgrade" {
+        if domain_upgrade_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
+    } else if target == "plugins" {
+        if domain_plugins_dispatch(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
+    } else {
+        if domain_plugins_dispatch_dynamic_op(db, mut rt, target, action, args_raw, caller, now_ms) is .Some(res) {
+            return res
+        }
     }
     .Err {
         message: "unknown op: $target.$action",
@@ -192,7 +279,8 @@ pub fn host_registry_dispatch(
     }
 }
 
-/// Projects any static or dynamic canonical state target through the owning Wave 11B domain.
+/// Projects any static or dynamic canonical state target through the owning Wave 12 domain.
+/// Covers all 32 regular state target families (19 Eager static + 5 Non-Eager static + 8 Dynamic).
 /// Returns `.None` for unknown or missing targets (causing `HostStateEngine` to emit `target:missing`).
 pub fn host_registry_project_state(
     db: SqliteDb,
@@ -205,6 +293,7 @@ pub fn host_registry_project_state(
     PtyFfi,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Random,
 } {
     if target == "agents" {
@@ -240,6 +329,9 @@ pub fn host_registry_project_state(
     if reg_starts_with(target, "taskWorkspace.terminals.") {
         return domain_terminal_project_state(db, rt, target, compact, now_ms)
     }
+    if reg_starts_with(target, "taskWorkspace.browsers.") || reg_starts_with(target, "browserHost.commands.") {
+        return domain_browser_project_state(db, rt, target, compact, now_ms)
+    }
     if target == "mcp" || target == "skills" {
         return domain_library_project_state(db, rt, target, compact, now_ms)
     }
@@ -261,6 +353,24 @@ pub fn host_registry_project_state(
     if target == "relay" {
         return domain_relay_devbox_project_state(db, rt, target, compact, now_ms)
     }
+    if target == "sshHosts" {
+        return domain_ssh_project_state(db, rt, target, compact, now_ms)
+    }
+    if target == "subscription" {
+        return domain_subscription_project_state(db, rt, target, compact, now_ms)
+    }
+    if target == "channels" {
+        return domain_channels_project_state(db, rt, target, compact, now_ms)
+    }
+    if target == "collaboration" {
+        return domain_collaboration_project_state(db, rt, target, compact, now_ms)
+    }
+    if target == "plugins" {
+        return domain_plugins_project_state(db, rt, target, compact, now_ms)
+    }
+    if target == "upgrade" {
+        return domain_upgrade_project_state(db, rt, target, compact, now_ms)
+    }
     if target == "attachments" {
         return domain_attachments_project_state(db, rt, target, compact, now_ms)
     }
@@ -270,7 +380,7 @@ pub fn host_registry_project_state(
     .None
 }
 
-/// Projects all 16 implemented Eager P0 static state targets for `hello.state`,
+/// Projects all 19 implemented Eager static state targets for `hello.state`,
 /// skipping `?defer=` targets and targets unauthorized for `caller`.
 /// ZERO legacy fake `"runtimes"` or `"settings"` state targets!
 pub fn host_registry_eager_snapshots(
@@ -284,6 +394,7 @@ pub fn host_registry_eager_snapshots(
     PtyFfi,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Random,
 } {
     let eager_targets: Vec<str> = [
@@ -303,8 +414,11 @@ pub fn host_registry_eager_snapshots(
         "skills",
         "artifacts",
         "relay",
+        "sshHosts",
+        "channels",
+        "collaboration",
     ]
-    let snapshots: Vec<(str, WireTargetSnapshot)> = Vec.with_capacity(16)
+    let snapshots: Vec<(str, WireTargetSnapshot)> = Vec.with_capacity(19)
     for i in 0..eager_targets.len() {
         let target = eager_targets[i]
         if !wire_is_target_deferred(defer_targets, target) && caller_permits_target_read(caller, target) {
@@ -316,7 +430,7 @@ pub fn host_registry_eager_snapshots(
     snapshots
 }
 
-/// Serializes all 16 implemented Eager P0 static state targets into `hello.state` JSON
+/// Serializes all 19 implemented Eager static state targets into `hello.state` JSON
 /// with real 16-hex SHA-256 section `revisions`, skipping deferred and unauthorized targets.
 pub fn host_registry_eager_state_json(
     db: SqliteDb,
@@ -329,6 +443,7 @@ pub fn host_registry_eager_state_json(
     PtyFfi,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Random,
 } {
     let snaps = host_eager_snapshots(db, rt, caller, defer_targets, now_ms)
@@ -372,10 +487,20 @@ priv fn reg_is_read_only_action(target: str, action: str) -> bool {
         || action == "terminalAttach"
         || action == "terminalInput"
         || action == "terminalResize"
+        || action == "browserNodes"
+        || action == "browserList"
+        || action == "browserConsole"
+        || action == "browserFrameAck"
     {
         return true
     }
     if target == "memory" && (action == "status" || action == "search" || action == "stats" || action == "get") {
+        return true
+    }
+    if target == "sshHosts" && (action == "sessions" || action == "resources" || action == "diagnose") {
+        return true
+    }
+    if target == "upgrade" && action == "check" {
         return true
     }
     false
@@ -459,12 +584,26 @@ pub fn host_registry_dirty_targets_for_call(
         reg_push_unique(mut dirty, "machines")
     } else if target == "relay" {
         reg_push_unique(mut dirty, "relay")
+    } else if target == "sshHosts" {
+        reg_push_unique(mut dirty, "sshHosts")
+        reg_push_unique(mut dirty, "machines")
+    } else if target == "subscription" {
+        reg_push_unique(mut dirty, "subscription")
+    } else if target == "channels" {
+        reg_push_unique(mut dirty, "channels")
+    } else if target == "collaboration" {
+        reg_push_unique(mut dirty, "collaboration")
+    } else if target == "plugins" {
+        reg_push_unique(mut dirty, "plugins")
+    } else if target == "upgrade" {
+        reg_push_unique(mut dirty, "upgrade")
     }
     dirty
 }
 
 /// Returns dynamic state target prefixes that may have changed or disappeared after a mutating
-/// call so live subscribers to e.g. `conversations.<id>` or `tasks.<id>` receive patches or `target:missing`.
+/// call so live subscribers to e.g. `conversations.<id>`, `tasks.<id>`, `taskWorkspace.browsers.<id>`,
+/// or `browserHost.commands.<nodeId>` receive patches or `target:missing`.
 pub fn host_registry_dynamic_prefixes_for_call(target: str, action: str) -> Vec<str> {
     if reg_is_read_only_action(target, action) {
         return []
@@ -482,7 +621,10 @@ pub fn host_registry_dynamic_prefixes_for_call(target: str, action: str) -> Vec<
         return ["artifacts."]
     }
     if target == "taskWorkspace" || target == "workspaces" {
-        return ["taskWorkspace.terminals.", "tasks."]
+        return ["taskWorkspace.terminals.", "taskWorkspace.browsers.", "browserHost.commands.", "tasks."]
+    }
+    if target == "browserHost" {
+        return ["browserHost.commands.", "taskWorkspace.browsers."]
     }
     if target == "swarms" {
         return ["tasks.", "conversations."]
@@ -500,9 +642,9 @@ pub fn host_registry_dynamic_prefixes_for_call(target: str, action: str) -> Vec<
 // Unit Tests (isolated temp dir, ZERO `~/.yuki` touches)
 // ============================================================================
 
-test "host_registry_ops exposes exact 175 unique canonical P0 ops with target.action names" {
+test "host_registry_ops exposes exact 292 unique canonical static ops with target.action names" {
     let ops = host_registry_ops()
-    assert ops.len() == 175u64
+    assert ops.len() == 292u64
     let seen: Map<str, bool> = Map.new()
     for i in 0..ops.len() {
         let op = ops[i]
@@ -519,16 +661,27 @@ test "host_registry_ops exposes exact 175 unique canonical P0 ops with target.ac
     assert seen.lookup("runtimes.list").is_none()
     assert seen.lookup("pairing.createInvite").is_none()
     assert seen.lookup("chat.send").is_none()
-    // Verify canonical client boot ops are present.
+    // Verify canonical client boot + Wave 12 ops are present.
     assert seen.lookup("agents.resolveRuntime").is_some()
     assert seen.lookup("conversations.ensureGlobalLeader").is_some()
     assert seen.lookup("conversations.send").is_some()
     assert seen.lookup("tasks.create").is_some()
     assert seen.lookup("taskWorkspace.terminalOpen").is_some()
+    assert seen.lookup("taskWorkspace.browserOpen").is_some()
+    assert seen.lookup("browserHost.register").is_some()
+    assert seen.lookup("sshHosts.add").is_some()
+    assert seen.lookup("subscription.refresh").is_some()
+    assert seen.lookup("channels.add").is_some()
+    assert seen.lookup("collaboration.list").is_some()
+    assert seen.lookup("upgrade.status").is_some()
+    assert seen.lookup("plugins.list").is_some()
     assert seen.lookup("relay.status").is_some()
+    assert host_registry_is_unordered("taskWorkspace", "browserFrameAck")
+    assert !host_registry_is_unordered("taskWorkspace", "browserAttach")
+    assert !host_registry_is_unordered("taskWorkspace", "browserInput")
 }
 
-test "host_registry projects all 16 Eager P0 static state targets with real 16-hex revisions and zero fake targets" {
+test "host_registry projects all 19 Eager static + non-eager subscription/plugins state targets with 16-hex revisions" {
     provide { SqliteFfi, PtyFfi, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ys-reg")?
         defer tmp.close_quiet()
@@ -540,7 +693,7 @@ test "host_registry projects all 16 Eager P0 static state targets with real 16-h
 
         let caller = CallerContext.local(1u64, 1000i64)
         let snaps = host_registry_eager_snapshots(db, rt, caller, [], 1000i64)
-        assert snaps.len() == 16u64
+        assert snaps.len() == 19u64
         let names: Map<str, bool> = Map.new()
         for i in 0..snaps.len() {
             let (tgt, snap) = snaps[i]
@@ -566,12 +719,24 @@ test "host_registry projects all 16 Eager P0 static state targets with real 16-h
         assert names.lookup("skills").is_some()
         assert names.lookup("artifacts").is_some()
         assert names.lookup("relay").is_some()
+        assert names.lookup("sshHosts").is_some()
+        assert names.lookup("channels").is_some()
+        assert names.lookup("collaboration").is_some()
         assert names.lookup("runtimes").is_none()
         assert names.lookup("settings").is_none()
 
+        // Non-eager static targets project cleanly on demand.
+        assert host_registry_project_state(db, rt, "subscription", false, 1000i64).is_some()
+        assert host_registry_project_state(db, rt, "plugins", false, 1000i64).is_some()
+        assert host_registry_project_state(db, rt, "archivedConversations", false, 1000i64).is_some()
+        assert host_registry_project_state(db, rt, "places", false, 1000i64).is_some()
+        assert host_registry_project_state(db, rt, "usage", false, 1000i64).is_some()
+
         let json = host_registry_eager_state_json(db, rt, ["tasks"], caller, 1000i64)
         assert json.contains("\"agents\":{\"sections\"")
-        assert json.contains("\"relay\":{\"sections\"")
+        assert json.contains("\"sshHosts\":{\"sections\"")
+        assert json.contains("\"channels\":{\"sections\"")
+        assert json.contains("\"collaboration\":{\"sections\"")
         assert !json.contains("\"tasks\":{\"sections\"")
         assert !json.contains("\"runtimes\":{\"sections\"")
         assert !json.contains("\"settings\":{\"sections\"")

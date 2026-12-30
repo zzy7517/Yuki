@@ -3,7 +3,7 @@
  *
  * Proves that a real Yuki client can boot cleanly against standalone Blood Host with ZERO Node Host
  * and ZERO schema drift:
- * 1. `hello.ops` == exact 175 canonical P0 ops (`agents.resolveRuntime` present so `<Onboard />` never traps).
+ * 1. `hello.ops` == exact 292 canonical static ops (`agents.resolveRuntime` present so `<Onboard />` never traps).
  * 2. All 16 Eager `hello.state` targets validate with 0 TypeChecker errors (`runtime-schema-validator.ts`).
  * 3. Full Global Leader & workspace flow:
  *    `agents.resolveRuntime` -> `agents.create` -> `conversations.ensureGlobalLeader` -> `conversations.send` ->
@@ -232,18 +232,18 @@ describe.skipIf(!hasBloodBin)(
       clients.push(client1);
       await client1.greeted;
 
-      // 1. Exact 175 canonical ops; `agents.resolveRuntime` MUST be advertised so <Onboard /> never traps.
+      // 1. Exact 292 canonical ops; `agents.resolveRuntime` MUST be advertised so <Onboard /> never traps.
       const helloState = client1.state();
-      expect(helloState.ops.length).toBe(175);
+      expect(helloState.ops.length).toBe(292);
       expect(helloState.ops.filter((op) => !CANONICAL_OP_SET.has(op))).toEqual(
         [],
       );
       expect(client1.wire.can("agents.resolveRuntime")).toBe(true);
       expect(client1.wire.can("conversations.ensureGlobalLeader")).toBe(true);
 
-      // 2. Validate ALL 16 Eager hello.state targets against TypeChecker (0 errors).
+      // 2. Validate ALL 19 Eager hello.state targets against TypeChecker (0 errors).
       const eagerTargets = Object.keys(helloState.targets);
-      expect(eagerTargets.length).toBe(16);
+      expect(eagerTargets.length).toBe(19);
       for (const target of eagerTargets) {
         const sections = helloState.targets[target]?.sections ?? {};
         expect(

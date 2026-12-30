@@ -1172,7 +1172,7 @@ export async function runStandaloneHostSmoke({
     );
     if (
       wire.hello?.protocolVersion !== 1 ||
-      ops.length !== 175 ||
+      ops.length !== 292 ||
       !opNames.includes("relay.status")
     ) {
       throw new Error(

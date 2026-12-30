@@ -36,6 +36,8 @@ pub struct HostBootConfig {
     pub relay_url: Option<str> = .None
     pub relay_join_secret: Option<str> = .None
     pub devbox: bool = false
+    pub checkout_dir: Option<str> = .None
+    pub dev_mode: bool = false
 }
 
 @derive(Copy, Eq)
@@ -139,6 +141,8 @@ priv struct HostHttpMeta {
     latest_migration_sha256: str
     probe_token: str
     auth_token: Option<str>
+    checkout_dir: str
+    running_commit: Option<str>
     ws_max_frame_bytes: u64
     ws_max_outbox_bytes: u64
 }
@@ -165,11 +169,18 @@ priv fn host_close_fd(fd: i32) needs { std.sys.Net } {
 }
 
 priv fn host_close_conn(
+    db: SqliteDb,
     mut poll: std.sys.Poller,
     mut rt: HostRuntimeState,
     fd: i32,
     conn_id: u64,
-) needs { std.sys.Poll, std.sys.Net } {
+    now_ms: i64,
+    mut out_events: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, std.sys.Poll, std.sys.Net } {
+    let browser_evs = domain_browser_on_socket_drop(db, mut rt, conn_id, now_ms)
+    for ev in move browser_evs {
+        out_events.push(move ev)
+    }
     rt.wire.drop_conn(conn_id)
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     host_close_fd(fd)
@@ -1154,6 +1165,8 @@ priv fn host_is_reserved_http_path(path: str) -> bool {
         || host_starts_with(path, "/api/")
         || path == "/attachments"
         || host_starts_with(path, "/attachments/")
+        || path == "/upgrade/status"
+        || path == "/upgrade/verification"
 }
 
 priv fn host_write_attachment_http_response(
@@ -1402,7 +1415,7 @@ priv fn host_dispatch_http(
     cors_origin: Option<str>,
     mut out: std.bytes.Bytes,
     mut out_events: Vec<HostWireOutboundEvent>,
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let is_head = method == "HEAD"
     if (method == "GET" || is_head) && path == "/up" {
         let up_bytes = std.bytes.Bytes.with_capacity(3)
@@ -1517,6 +1530,39 @@ priv fn host_dispatch_http(
             return
         }
     }
+    if path == "/upgrade/status" || path == "/upgrade/verification" {
+        let upg_req = UpgradeHttpRequest {
+            method: method.clone(),
+            pathname: path.clone(),
+            data_dir: rt.subs.data_dir.clone(),
+            checkout_dir: meta.checkout_dir.clone(),
+            running_commit: match meta.running_commit {
+                .Some(c) => .Some(c.clone()),
+                .None => .None,
+            },
+            now_ms: std.sys.Clock.wall().ns / 1_000_000i64,
+        }
+        if domain_upgrade_http_handle(upg_req) is .Some(upg_resp) {
+            if upg_resp.status == 204u16 {
+                out.push_str("HTTP/1.1 204 No Content\r\n")
+                out.push_str("Cache-Control: ${upg_resp.cache_control}\r\n")
+                out.push_str("X-Content-Type-Options: nosniff\r\n")
+                host_write_cors_headers(mut out, cors_origin)
+                out.push_str("Content-Length: 0\r\n")
+                out.push_str("Connection: close\r\n\r\n")
+            } else {
+                host_write_http_response(
+                    mut out,
+                    upg_resp.status,
+                    "OK",
+                    upg_resp.content_type,
+                    upg_resp.body,
+                    cors_origin,
+                )
+            }
+            return
+        }
+    }
     if host_api_try_http(db, mut rt, method, path, body, caller, mut out_events) is .Some((code, reason, payload)) {
         host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
         return
@@ -1559,7 +1605,7 @@ priv fn host_ws_handle_text(
     text: str,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let max_out = meta.ws_max_outbox_bytes
     let parsed = match try host_wire_decode_client_frame(text) {
         .Ok(f) => f,
@@ -1590,7 +1636,7 @@ priv fn host_ws_handle_text(
                 let state_json = host_registry_eager_state_json(db, rt, conn.ws_deferred, caller, hello_now_ms)
                 conn.ws_negotiated = true
                 rt.wire.register_conn(conn.conn_id, caller, conn.ws_deferred)
-                let ops = rt.wire.catalog.effective_ops(caller)
+                let ops = host_registry_effective_ops(db, rt, caller)
                 let hello = host_wire_encode_hello(ops, state_json)
                 // Allow the one-time initial `hello` catalog + state snapshot up to at least 256 KiB
                 // when the outbox is empty, while every subsequent frame enforces `max_out` strictly.
@@ -1673,6 +1719,7 @@ priv fn host_ws_handle_text(
                 }
                 return host_ws_queue_text(mut conn.outbox, host_wire_encode_error(msg), max_out)
             }
+            let _unordered_lane = host_registry_is_unordered(target, action)
             match host_registry_dispatch(db, mut rt, target, action, args_raw, call_caller, call_now_ms) {
                 .Ok { result_json, events } => {
                     let dirty_list = host_registry_dirty_targets_for_call(target, action, events)
@@ -1718,7 +1765,7 @@ priv fn host_process_ws_frames(
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     loop {
         if conn.ws_closing {
             return true
@@ -1772,7 +1819,7 @@ priv fn host_try_handle_http(
     mut conn: HostHttpConn,
     mut out_events: Vec<HostWireOutboundEvent>,
     mut out_dirty: Vec<str>,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if conn.mode == .WebSocket {
         return host_process_ws_frames(db, mut rt, meta, mut conn, mut out_events, mut out_dirty)
     }
@@ -2073,7 +2120,7 @@ priv fn host_flush_conn(
     mut poll: std.sys.Poller,
     fd: i32,
     mut conn: HostHttpConn,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Net } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
     let sent: HostIoStep = loop (at: u64 = 0) {
         if at == conn.outbox.len() {
             break .Moved { n: at }
@@ -2113,7 +2160,8 @@ priv fn host_evict_revoked_conns(
     mut conns: Map<i32, HostHttpConn>,
     now_ns: u64,
     wall_ms: i64,
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Net } {
+    mut out_events: Vec<HostWireOutboundEvent>,
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
     let revoked = host_subsystems_take_revoked_devices(mut rt.subs)
     if revoked.is_empty() || conns.is_empty() {
         return
@@ -2146,10 +2194,10 @@ priv fn host_evict_revoked_conns(
                         }
                         conns.insert(fd, move conn)
                     } else {
-                        host_close_conn(mut poll, mut rt, fd, conn.conn_id)
+                        host_close_conn(db, mut poll, mut rt, fd, conn.conn_id, wall_ms, mut out_events)
                     }
                 } else {
-                    host_close_conn(mut poll, mut rt, fd, conn.conn_id)
+                    host_close_conn(db, mut poll, mut rt, fd, conn.conn_id, wall_ms, mut out_events)
                 }
             } else {
                 conns.insert(fd, move conn)
@@ -2167,7 +2215,7 @@ priv fn host_resume_state(
     now_ns: u64,
     wall_ms: i64,
     max_out: u64,
-) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     if !conn.ws_negotiated || conn.ws_closing || conn.outbox.len() >= WIRE_OUTBOX_LOW_WATERMARK_BYTES { return true }
     let targets = rt.wire.conn_pending_targets(conn.conn_id)
     if targets.is_empty() { return true }
@@ -2194,7 +2242,7 @@ priv fn host_fanout_events(
     max_outbox: u64,
     now_ns: u64,
     wall_ms: i64,
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Net } {
+) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
     if (events.len() == 0 && dirty_targets.len() == 0) || conns.len() == 0 {
         return
     }
@@ -2268,7 +2316,8 @@ priv fn host_fanout_events(
             if keep {
                 conns.insert(fd, move conn)
             } else {
-                host_close_conn(mut poll, mut rt, fd, conn.conn_id)
+                let drop_evs: Vec<HostWireOutboundEvent> = []
+                host_close_conn(db, mut poll, mut rt, fd, conn.conn_id, wall_ms, mut drop_evs)
             }
         }
     }
@@ -2390,6 +2439,37 @@ pub fn host_boot_server(
         .None => std.path.join(config.data_dir, "worktrees"),
     }
 
+    // Capture supervisor env ONCE at startup and build sanitized child env (stripping
+    // `YUKI_SUPERVISOR` & `YUKI_SUPERVISOR_TOKEN` so child ACP/git/plugin procs never inherit them).
+    let supervisor_cfg = domain_upgrade_capture_supervisor_env()
+    let child_env_sanitized: Vec<str> = if supervisor_cfg.is_some() {
+        domain_upgrade_strip_supervisor_env(domain_upgrade_sanitized_child_env())
+    } else {
+        []
+    }
+    let resolved_checkout_dir = match config.checkout_dir {
+        .Some(raw_co) => {
+            if raw_co.is_empty() || host_has_header_crlf_or_nul(raw_co) {
+                fail ServerError.InvalidArg { detail: "invalid --checkout path" }
+            }
+            let co_st = try {
+                std.sys.Fs.stat(raw_co)?
+            } catch {
+                err => fail io_err("host.checkout_dir", err),
+            }
+            if co_st.kind != .Dir {
+                fail ServerError.InvalidArg { detail: "--checkout is not a directory: $raw_co" }
+            }
+            std.path.normalize(raw_co)
+        },
+        .None => "",
+    }
+    let running_commit: Option<str> = if !resolved_checkout_dir.is_empty() {
+        domain_upgrade_checkout_head(resolved_checkout_dir)
+    } else {
+        .None
+    }
+
     let sqlite_ver = host_require_product_sqlite()?
     // Load & validate migrations directory BEFORE touching data_dir or yuki.sqlite on disk!
     let migrations = host_load_migrations(config.migrations_dir)?
@@ -2499,6 +2579,30 @@ pub fn host_boot_server(
         fail err
     }
 
+    // Persist `--checkout`, startup HEAD commit, `--web-dir`, `--dev`, and supervisor state
+    // so `upgrade.check` / `upgrade.start` / `/upgrade/verification` know the running checkout.
+    if (try domain_upgrade_configure_checkout(
+        db,
+        UpgradeCheckoutConfig {
+            checkout_dir: resolved_checkout_dir.clone(),
+            running_commit: match running_commit {
+                .Some(c) => .Some(c.clone()),
+                .None => .None,
+            },
+            web_dir: match resolved_web_dir {
+                .Some(w) => .Some(w.clone()),
+                .None => .None,
+            },
+            dev_mode: config.dev_mode,
+            supervised: supervisor_cfg.is_some(),
+        },
+        boot_now_ms,
+    )) is .Err(err) {
+        db.close_quiet()
+        lock.release()
+        fail err
+    }
+
     // Bind TCP ONLY AFTER lock, auth token, migration, and integrity checks all passed!
     let listener = match try std.sys.Net.listen(
         bind_addr,
@@ -2563,6 +2667,10 @@ pub fn host_boot_server(
     }
 
     let pid = std.os.current_pid()
+    if supervisor_cfg is .Some(sup) {
+        let _ = domain_upgrade_supervisor_ping(sup)
+        let _ = domain_upgrade_supervisor_hello(sup, pid.to_u64())
+    }
     let allow_origins_copy: Vec<str> = Vec.with_capacity(config.allow_origins.len())
     for i in 0..config.allow_origins.len() {
         allow_origins_copy.push(config.allow_origins[i].clone())
@@ -2583,6 +2691,11 @@ pub fn host_boot_server(
         latest_migration_sha256: mig_report.latest_checksum,
         probe_token: std.sys.Env.var("YUKI_N7_TEST_TOKEN") ?? "",
         auth_token: effective_auth_token,
+        checkout_dir: resolved_checkout_dir.clone(),
+        running_commit: match running_commit {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
         ws_max_frame_bytes: config.ws_max_frame_bytes,
         ws_max_outbox_bytes: config.ws_max_outbox_bytes,
     }
@@ -2595,6 +2708,7 @@ pub fn host_boot_server(
         config.plugin_cmd,
         config.plugin_args,
     )
+    runtime.child_env = child_env_sanitized
     let local_ws_url = "ws://${meta.display_host}:${meta.port}/ws"
 
     // Optional in-process Relay & Devbox worker synchronization primitives.
@@ -2780,6 +2894,9 @@ pub fn host_boot_server(
         }
 
         if !stopping {
+            if supervisor_cfg is .Some(sup) {
+                let _ = domain_upgrade_supervisor_ready(sup, running_commit, meta.port)
+            }
             host_write_stdout_line(
                 "yuki-server host listening on http://${meta.display_host}:${meta.port} (bind=${meta.bind_host} ws=/ws web=${meta.web_dir.is_some()} auth=${meta.auth_token.is_some()} relay=${config.relay_url.is_some()} devbox=${config.devbox} pid=${meta.pid} migrations=${meta.schema_migrations} sqlite=${meta.sqlite_version})",
             )
@@ -2950,7 +3067,7 @@ pub fn host_boot_server(
                         if keep {
                             conns.insert(cfd, move conn)
                         } else {
-                            host_close_conn(mut poll, mut runtime, cfd, conn.conn_id)
+                            host_close_conn(db, mut poll, mut runtime, cfd, conn.conn_id, tick_wall_ms, mut pending_events)
                         }
                     }
                 }
@@ -2959,7 +3076,7 @@ pub fn host_boot_server(
             // Immediately evict any live WebSocket connections whose device was just revoked,
             // BEFORE fanning out Wire events or state updates!
             if !stopping {
-                host_evict_revoked_conns(db, meta.ws_max_outbox_bytes, mut poll, mut runtime, mut conns, now_ns, tick_wall_ms)
+                host_evict_revoked_conns(db, meta.ws_max_outbox_bytes, mut poll, mut runtime, mut conns, now_ns, tick_wall_ms, mut pending_events)
             }
 
             if !stopping && now_ns >= next_schedule_poll {
@@ -3003,7 +3120,11 @@ pub fn host_boot_server(
                     if conns.remove(fd) is .Some(c) {
                         let limit_ns = if c.mode == .WebSocket { ws_timeout_ns } else { http_timeout_ns }
                         if limit_ns > 0 && sweep_now >= c.last_activity_ns && (sweep_now - c.last_activity_ns) >= limit_ns {
-                            host_close_conn(mut poll, mut runtime, fd, c.conn_id)
+                            let drop_evs: Vec<HostWireOutboundEvent> = []
+                            host_close_conn(db, mut poll, mut runtime, fd, c.conn_id, tick_wall_ms, mut drop_evs)
+                            if !drop_evs.is_empty() {
+                                host_fanout_events(db, mut poll, mut runtime, mut conns, drop_evs, [], meta.ws_max_outbox_bytes, sweep_now, tick_wall_ms)
+                            }
                         } else {
                             conns.insert(fd, move c)
                         }
@@ -3043,6 +3164,10 @@ pub fn host_boot_server(
     std.sync.Shared.release_atomic(move relay_stop)
     std.sync.Shared.release_mutex(move relay_snap)
     std.sync.Shared.release_atomic(move devbox_stop)
+
+    let shutdown_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let _ = domain_browser_shutdown(db, mut runtime, shutdown_now_ms)
+    domain_plugins_shutdown(db, mut runtime)
 
     let commit_err = host_api_shutdown_all(db, move runtime)
 
@@ -3129,6 +3254,8 @@ pub fn host_run_cli(
     let relay_url: Option<str> = .None
     let relay_join_secret: Option<str> = .None
     let devbox = false
+    let checkout_dir: Option<str> = .None
+    let dev_mode = false
 
     let parse_err: Option<ServerError> = try {
         let idx: u64 = 1
@@ -3345,6 +3472,19 @@ pub fn host_run_cli(
             } else if a == "--devbox" {
                 devbox = true
                 idx += 1
+            } else if a == "--checkout" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--checkout requires a directory path" }
+                }
+                let raw_co = args[idx + 1].clone()
+                if raw_co.trim().is_empty() {
+                    fail ServerError.InvalidArg { detail: "--checkout must be non-empty" }
+                }
+                checkout_dir = .Some(raw_co)
+                idx += 2
+            } else if a == "--dev" {
+                dev_mode = true
+                idx += 1
             } else {
                 fail ServerError.InvalidArg { detail: "unknown host argument '$a'" }
             }
@@ -3387,6 +3527,8 @@ pub fn host_run_cli(
         relay_url,
         relay_join_secret,
         devbox,
+        checkout_dir,
+        dev_mode,
     }
     try {
         host_boot_server(cfg)?

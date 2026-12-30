@@ -232,7 +232,7 @@ pub fn AcpOpening.start(
         for i in 0..req.env_pairs.len() {
             env_list.push(req.env_pairs[i].clone())
         }
-        cmd.env = .Some(env_list)
+        cmd.env = .Some(domain_upgrade_strip_supervisor_env(env_list))
     }
 
     let spawn_opts = std.sys.SpawnOptions {

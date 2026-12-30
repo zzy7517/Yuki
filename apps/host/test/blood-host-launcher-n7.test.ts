@@ -289,9 +289,12 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
       expect(withDevbox.stdout.toString().trim().split("\n")).toContain(
         "--devbox",
       );
-      const unsupported = run("--checkout", dir);
-      expect(unsupported.status).not.toBe(42);
-      expect(unsupported.stderr.toString()).toContain("--checkout");
+      const withCheckout = run("--checkout", dir, "--dev");
+      expect(withCheckout.status, withCheckout.stderr.toString()).toBe(42);
+      const checkoutArgs = withCheckout.stdout.toString().trim().split("\n");
+      expect(checkoutArgs).toContain("--checkout");
+      expect(checkoutArgs).toContain(dir);
+      expect(checkoutArgs).toContain("--dev");
     },
   );
 
@@ -551,7 +554,7 @@ liveDescribe(
       expect(await health("null")).toBe(403);
     });
 
-    it("boots standalone yuki-server host, serves /up + 175 canonical WS hello.ops, and shuts down cleanly with 0 orphans", async () => {
+    it("boots standalone yuki-server host, serves /up + 292 canonical WS hello.ops, and shuts down cleanly with 0 orphans", async () => {
       if (!hasBloodBin) {
         throw new Error(
           `YUKI_REQUIRE_BLOOD_BIN=1 but binary missing at ${bloodServerBin}`,
@@ -605,7 +608,7 @@ liveDescribe(
         }),
       ).rejects.toThrow(/401/u);
 
-      // 3. Authenticated `/ws` `hello` advertises exact 83 honest ops.
+      // 3. Authenticated `/ws` `hello` advertises exact 292 canonical ops.
       const helloFrame = await new Promise<Record<string, unknown>>(
         (resolve, reject) => {
           const ws = new WebSocket(host.wsUrl, {
@@ -651,10 +654,18 @@ liveDescribe(
       const opNames = ops.map((entry) =>
         isRecord(entry) && typeof entry.name === "string" ? entry.name : "",
       );
-      expect(opNames.length).toBe(175);
-      expect(new Set(opNames).size).toBe(175);
+      expect(opNames.length).toBe(292);
+      expect(new Set(opNames).size).toBe(292);
       expect(opNames).toContain("agents.resolveRuntime");
       expect(opNames).toContain("conversations.ensureGlobalLeader");
+      expect(opNames).toContain("sshHosts.add");
+      expect(opNames).toContain("channels.add");
+      expect(opNames).toContain("collaboration.list");
+      expect(opNames).toContain("subscription.refresh");
+      expect(opNames).toContain("upgrade.status");
+      expect(opNames).toContain("taskWorkspace.browserOpen");
+      expect(opNames).toContain("browserHost.register");
+      expect(opNames).toContain("plugins.list");
       expect(opNames).toContain("relay.status");
       expect(opNames).not.toContain("auth.status");
       expect(opNames).not.toContain("pairing.createInvite");

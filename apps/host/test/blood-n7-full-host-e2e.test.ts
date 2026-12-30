@@ -1,11 +1,11 @@
 /*
  * Wave 11B Full-Surface Standalone Blood Host (`yuki-server host`) E2E Suite
- * ZERO Node Host, ZERO legacy OAR, 100% canonical 175-op catalog!
+ * ZERO Node Host, ZERO legacy OAR, 100% canonical 292-op catalog!
  *
  * Boots ONE compiled `yuki-server host` process and drives EVERY embedded
  * Wave 11B Blood domain engine over real RFC 6455 WebSocket Wire + HTTP:
  *   1. Auth gate (`/up` open, HTTP & WS fail-closed 401) + ADR-0012 `hello`
- *      with exact 175 canonical ops & 16 Eager state targets.
+ *      with exact 292 canonical ops & 19 Eager state targets.
  *   2. Agents, Runtime Profiles, Projects, Places, Conversations, Global Leader & Sessions.
  *   3. Tasks (`tasks.create`, `tasks.addDependency` cycle check, `tasks.enableSwarm`,
  *      `tasks.update`, `tasks.stop`) & Swarms (`swarms.post`, `swarms.end`).
@@ -291,7 +291,7 @@ class FullHostWireClient {
 }
 
 describe.skipIf(process.platform === "win32")(
-  "N7 Full-Surface Standalone Blood Host E2E (Wave 11B 175 canonical ops, zero Node Host, zero OAR)",
+  "N7 Full-Surface Standalone Blood Host E2E (Wave 12 292 canonical ops, zero Node Host, zero OAR)",
   () => {
     const dirs: string[] = [];
     const children: ChildProcess[] = [];
@@ -442,7 +442,7 @@ describe.skipIf(process.platform === "win32")(
       const advertisedOps = arrayField(hello, "ops").map((entry) =>
         stringField(asRecord(entry, "op"), "name"),
       );
-      expect(advertisedOps).toHaveLength(175);
+      expect(advertisedOps).toHaveLength(292);
       expect(advertisedOps.filter((op) => !ALL_CANONICAL_OPS.has(op))).toEqual(
         [],
       );

@@ -216,10 +216,10 @@ const CORE_OPERATION_TARGETS = new Set<string>(Object.keys(OPERATION_ACTIONS));
  */
 export const KNOWN_LEGACY_NON_CANONICAL_OPS: ReadonlySet<string> = new Set();
 
-/** Exact canonical P0 ops count in Wave 11B. */
-const EXACT_CANONICAL_BLOOD_OPS = 175;
+/** Exact canonical static ops count in Wave 12 (175 P0 + 117 Wave 12 = 292). */
+const EXACT_CANONICAL_BLOOD_OPS = 292;
 
-/** All 16 implemented Eager P0 static state targets advertised in `hello.state`. */
+/** All 19 implemented Eager static state targets advertised in `hello.state`. */
 const EXPECTED_EAGER_STATE_TARGETS = [
   "agents",
   "projects",
@@ -237,6 +237,9 @@ const EXPECTED_EAGER_STATE_TARGETS = [
   "skills",
   "artifacts",
   "relay",
+  "sshHosts",
+  "channels",
+  "collaboration",
 ] as const;
 
 /** Zero legacy non-canonical `hello.state` targets remain after Wave 11B. */
@@ -747,7 +750,7 @@ describe.skipIf(!hasBloodBin)(
       release();
     });
 
-    it("Layer 1 & 2: enforces exact 175 canonical ops, 16 Eager hello.state targets, and zero TypeChecker errors on static + dynamic snapshots", async () => {
+    it("Layer 1 & 2: enforces exact 292 canonical ops, 19 Eager hello.state targets + non-eager/dynamic targets, and zero TypeChecker errors", async () => {
       const dataDir = makeTempDir("yuki-blood-catalog-l1-");
       const host = await launchStandaloneBloodHost({
         dataDir,
@@ -764,7 +767,7 @@ describe.skipIf(!hasBloodBin)(
       const wireState = client.state();
       expect(wireState.status).toBe("open");
 
-      // 1. No duplicate ops, all well-formed `target.action`, exact 175 canonical P0 ops
+      // 1. No duplicate ops, all well-formed `target.action`, exact 292 canonical static ops
       const uniqueOps = new Set(wireState.ops);
       expect(uniqueOps.size).toBe(wireState.ops.length);
       expect(wireState.ops.length).toBe(EXACT_CANONICAL_BLOOD_OPS);
@@ -796,7 +799,7 @@ describe.skipIf(!hasBloodBin)(
       );
       expect(leakedPluginOps).toEqual([]);
 
-      // 4. Validate exact 16 Eager `hello.state` targets + TypeChecker `validateStateSnapshot` (0 errors!)
+      // 4. Validate exact 19 Eager `hello.state` targets + TypeChecker `validateStateSnapshot` (0 errors!)
       const advertisedTargets = Object.keys(wireState.targets).toSorted();
       expect(advertisedTargets).toEqual(
         [...EXPECTED_EAGER_STATE_TARGETS].toSorted(),
@@ -1009,6 +1012,97 @@ describe.skipIf(!hasBloodBin)(
           ).toEqual([]);
         } finally {
           unsubSess();
+        }
+
+        // 6. Validate non-eager static targets (`subscription`, `plugins`, `places`, `usage`, `archivedConversations`)
+        for (const nonEagerTarget of [
+          "subscription",
+          "plugins",
+          "places",
+          "usage",
+          "archivedConversations",
+        ]) {
+          const unsubStatic = client.wire.subscribe(nonEagerTarget);
+          try {
+            await waitUntil(
+              () => (client.state().targets[nonEagerTarget]?.version ?? 0) >= 1,
+              `non-eager snapshot ${nonEagerTarget}`,
+            );
+            const snap = client.state().targets[nonEagerTarget]?.sections ?? {};
+            expect(
+              validateStateSnapshot(nonEagerTarget, snap),
+              `TypeChecker schema errors on non-eager subscribe ${nonEagerTarget}`,
+            ).toEqual([]);
+          } finally {
+            unsubStatic();
+          }
+        }
+
+        // 7. Validate Wave 12 S3 dynamic browser targets (`browserHost.commands.<nodeId>` + `taskWorkspace.browsers.<browserId>`)
+        const regNodeId = "catalog-browser-node-1";
+        await client.wire.call("browserHost", "register", {
+          nodeId: regNodeId,
+          label: "Catalog Test Browser",
+          platform: "linux",
+          arch: "x64",
+          defaultMode: "managed",
+          supportedModes: ["managed"],
+          capabilities: {
+            managed: true,
+            attach: false,
+            headless: true,
+            persistentProfiles: true,
+            maxTabs: 4,
+            maxFrameBytes: 262_144,
+          },
+        });
+        const openBrowserRes = await client.wire.call(
+          "taskWorkspace",
+          "browserOpen",
+          {
+            taskId,
+            nodeId: regNodeId,
+            url: "https://example.com/",
+          },
+        );
+        const browserId =
+          isRecord(openBrowserRes) &&
+          isRecord(openBrowserRes.browser) &&
+          typeof openBrowserRes.browser.browserId === "string"
+            ? openBrowserRes.browser.browserId
+            : "";
+        expect(browserId).not.toBe("");
+
+        const browserDynTargets = [
+          `browserHost.commands.${regNodeId}`,
+          `taskWorkspace.browsers.${browserId}`,
+        ];
+        const unsubBrowsers = browserDynTargets.map((t) =>
+          client.wire.subscribe(t),
+        );
+        try {
+          for (const bTarget of browserDynTargets) {
+            await waitUntil(
+              () => (client.state().targets[bTarget]?.version ?? 0) >= 1,
+              `dynamic browser snapshot ${bTarget}`,
+            );
+            const snap = client.state().targets[bTarget]?.sections ?? {};
+            expect(
+              validateStateSnapshot(bTarget, snap),
+              `TypeChecker schema errors on dynamic subscribe ${bTarget}`,
+            ).toEqual([]);
+          }
+        } finally {
+          for (const u of unsubBrowsers) {
+            u();
+          }
+          await client.wire.call("taskWorkspace", "browserClose", {
+            taskId,
+            browserId,
+          });
+          await client.wire.call("browserHost", "unregister", {
+            nodeId: regNodeId,
+          });
         }
       } finally {
         for (const unsub of unsubs) {

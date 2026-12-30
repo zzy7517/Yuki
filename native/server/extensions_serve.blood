@@ -206,11 +206,6 @@ priv fn ext_serve_teardown_dead_child(mut host: ExtServeHost, reason: str) needs
     host.last_crash = .Some(reason.clone())
 }
 
-/// Public fault teardown used by `domain_plugins.blood` on crash/SIGKILL detection.
-pub fn ext_serve_teardown_on_crash(mut host: ExtServeHost, reason: str) needs { std.sys.Process } {
-    ext_serve_teardown_dead_child(mut host, reason)
-}
-
 priv fn ext_serve_raw_slice_to_str(raw_slice: [u8]) -> str {
     let b = std.bytes.Bytes.with_capacity(raw_slice.len)
     b.push_bytes(raw_slice)
@@ -225,22 +220,6 @@ priv fn ext_serve_field_raw_json(cur: std.json.Cursor, key: str, fallback: str) 
         },
         .None => fallback.clone(),
     }
-}
-
-priv fn ext_serve_line_extract_id(line: str) -> Option<u64> {
-    let bytes = std.bytes.Bytes.with_capacity(line.len())
-    bytes.push_str(line)
-    let cur = std.json.Cursor.new(bytes.view_of())
-    let valid_obj: bool = try {
-        let _ = cur.raw()?
-        true
-    } catch {
-        std.json.Bad { .. } => false,
-    }
-    if !valid_obj {
-        return .None
-    }
-    acp_json_opt_u64(cur, "id")
 }
 
 priv fn ext_serve_is_active_invoke(host: ExtServeHost, req_id: u64) -> bool {
@@ -784,7 +763,10 @@ pub fn ext_serve_activate_with_meta(
         ext_serve_rollback_activation(db, plugin_id, token.generation)?
         // Do NOT kill healthy sibling plugins' worker or bump `crash_count` on logical JSON-RPC error!
         // Reap cleanly ONLY when 0 enabled plugins remain.
-        let _ = try ext_serve_stop_if_idle(db, mut host)
+        match try ext_serve_stop_if_idle(db, mut host) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
         fail ServerError.Process { detail }
     }
     match move meta_opt {
@@ -1163,49 +1145,6 @@ pub fn ext_serve_run_slash(
     ext_serve_dispatch_rpc_method(db, mut host, token, req_json, rid, now_ms, timeout_ms, on_host_call)?
 }
 
-/// Dispatches `plugin.dispatchEvent` to a real `HostPlugin` in the isolated worker.
-pub fn ext_serve_dispatch_event(
-    db: SqliteDb,
-    mut host: ExtServeHost,
-    token: ExtActivationToken,
-    event_json: str,
-    now_ms: i64,
-    timeout_ms: u64,
-    on_host_call: (str, str) -> Result<str, ExtServeHostCallError>,
-) -> ExtServeRpcOutcome needs { SqliteFfi, std.sys.Process, std.sys.Clock } fails { ServerError } {
-    let safe_ev = match ext_serve_validate_compact_json_object(event_json) {
-        .Ok(v) => v,
-        .Err(err) => return .Faulted {
-            plugin_id: token.plugin_id.clone(),
-            error: err.format(),
-            code: .Some("bad_args"),
-            crashed: false,
-        },
-    }
-    let rid = host.next_req_id
-    host.next_req_id += 1
-    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.dispatchEvent\",\"params\":{\"pluginId\":${std.json.encode<str>(token.plugin_id)},\"generation\":${token.generation},\"event\":$safe_ev}}"
-    ext_serve_dispatch_rpc_method(db, mut host, token, req_json, rid, now_ms, timeout_ms, on_host_call)?
-}
-
-/// Notifies the isolated worker (if running) that client connection `conn_id` closed.
-pub fn ext_serve_drop_conn(
-    mut host: ExtServeHost,
-    conn_id: u64,
-) needs { std.sys.Process, std.sys.Clock } {
-    if host.child.len() == 0 {
-        return
-    }
-    let rid = host.next_req_id
-    host.next_req_id += 1
-    let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"plugin.dropConn\",\"params\":{\"connId\":$conn_id}}"
-    try {
-        ext_serve_ack(mut host, rid, req_json, 2000)?
-    } catch {
-        err => ext_serve_teardown_dead_child(mut host, err.format()),
-    }
-}
-
 /// Shuts down and cleanly reaps the isolated worker process when 0 enabled plugins remain.
 /// Does NOT increment `crash_count`. Returns `true` if a running worker was shut down.
 pub fn ext_serve_stop_if_idle(
@@ -1224,7 +1163,10 @@ pub fn ext_serve_stop_if_idle(
     let rid = host.next_req_id
     host.next_req_id += 1
     let req_json = "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"host.shutdown\",\"params\":{}}"
-    let _ = try ext_serve_ack(mut host, rid, req_json, 1000)
+    match try ext_serve_ack(mut host, rid, req_json, 1000) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
     ext_serve_reap_child_clean(mut host)
     true
 }

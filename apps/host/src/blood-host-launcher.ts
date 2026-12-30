@@ -45,6 +45,8 @@ export interface StandaloneBloodHostOptions {
   readonly relayUrl?: string | undefined;
   readonly relayJoinSecret?: string | undefined;
   readonly devbox?: boolean | undefined;
+  readonly checkout?: string | undefined;
+  readonly dev?: boolean | undefined;
   readonly acpCmd?: string | undefined;
   readonly acpArgs?: readonly string[] | undefined;
   readonly pluginCmd?: string | undefined;
@@ -73,6 +75,8 @@ export interface ExecBloodHostOptions {
   readonly relayUrl?: string | undefined;
   readonly relayJoinSecret?: string | undefined;
   readonly devbox?: boolean | undefined;
+  readonly checkout?: string | undefined;
+  readonly dev?: boolean | undefined;
 }
 
 export interface StandaloneBloodHostExit {
@@ -413,6 +417,13 @@ function buildHostArgs(
   if (options.devbox === true) {
     args.push("--devbox");
   }
+  const checkout = nonEmpty(options.checkout);
+  if (checkout !== undefined) {
+    args.push("--checkout", resolvePath(checkout));
+  }
+  if (options.dev === true) {
+    args.push("--dev");
+  }
   if (options.acpCmd !== undefined) {
     args.push("--acp-cmd", options.acpCmd);
     for (const arg of options.acpArgs ?? []) {
@@ -448,8 +459,6 @@ export function execBloodHost(
     throw new Error("Blood Host requires Node with execve support");
   }
   const env = { ...process.env };
-  delete env.YUKI_SUPERVISOR;
-  delete env.YUKI_SUPERVISOR_TOKEN;
   if (backend.sqliteLib !== undefined) {
     env.YUKI_SQLITE_LIB = backend.sqliteLib;
   }
@@ -464,6 +473,8 @@ export function execBloodHost(
     relayUrl: options.relayUrl,
     relayJoinSecret: options.relayJoinSecret,
     devbox: options.devbox,
+    checkout: options.checkout,
+    dev: options.dev,
     acpCmd: nonEmpty(env.YUKI_ACP_COMMAND),
     acpArgs: nonEmpty(env.YUKI_ACP_ARGS)?.split(/\s+/u),
   });
@@ -523,6 +534,11 @@ export async function launchStandaloneBloodHost(
         "allowOrigins entries must be non-empty without control characters",
       );
     }
+  }
+  if (options.checkout !== undefined && options.checkout.trim() === "") {
+    throw new Error(
+      "checkout must be a non-empty directory path when specified",
+    );
   }
   if (options.authToken !== undefined && options.authToken.trim() === "") {
     throw new Error("authToken must be non-empty when specified");

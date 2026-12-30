@@ -72,6 +72,7 @@ pub struct HostRuntimeState {
     pub default_acp_cmd: Option<str>
     pub default_acp_args: Vec<str>
     pub default_cwd: str
+    pub child_env: Vec<str>
 }
 
 pub fn HostRuntimeState.new(
@@ -105,6 +106,7 @@ pub fn HostRuntimeState.new(
         },
         default_acp_args: args_copy,
         default_cwd: default_cwd.clone(),
+        child_env: [],
     }
 }
 
@@ -553,7 +555,13 @@ priv fn api_open_live_session(
         has_injected_env: false,
         has_given_env: false,
         restricted: false,
-        env_pairs: [],
+        env_pairs: {
+            let env_copy: Vec<str> = Vec.with_capacity(rt.child_env.len())
+            for ei in 0..rt.child_env.len() {
+                env_copy.push(rt.child_env[ei].clone())
+            }
+            env_copy
+        },
     }
     let (client, _init_events) = AcpClient.spawn(mut rt.driver_registry, open_req, program, args, 10_000u64)?
     let native_id = client.machine.native_id.clone()
@@ -1375,14 +1383,14 @@ pub fn host_api_try_http(
     body: str,
     caller: CallerContext,
     mut out_events: Vec<HostWireOutboundEvent>,
-) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<(u16, str, str)> needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let now_ms = api_now_ms()
     if method == "GET" && path == "/api/v1/ops" {
         let out = std.bytes.Bytes.with_capacity(2048)
         out.push_str("{\"protocolVersion\":")
         out.push_i64(HOST_WIRE_PROTOCOL_VERSION)
         out.push_str(",\"ops\":")
-        host_wire_write_ops_array(mut out, rt.wire.catalog.effective_ops(caller))
+        host_wire_write_ops_array(mut out, host_registry_effective_ops(db, rt, caller))
         out.push_byte('}')
         return .Some((200u16, "OK", out.into_str_lossy()))
     }

@@ -4,7 +4,7 @@
  *
  * ZERO Node Host, ZERO `~/.yuki` access (fresh temp `dataDir` + loopback TCP only).
  * Verifies:
- *   - Exact 175 canonical P0 ops (`hello.ops \ OPERATION_ACTIONS === ∅`) and 16 Eager state targets
+ *   - Exact 292 canonical static ops (`hello.ops \ OPERATION_ACTIONS === ∅`) and 19 Eager state targets
  *     (ZERO fake legacy `"settings"` or `"runtimes"` state targets!).
  *   - Snapshot section revision changes on mutation and stability when unchanged.
  *   - Large initial `hello` (> 4 MiB) drains completely before subsequent `state` subscriptions.
@@ -50,7 +50,7 @@ const requireBloodBin =
 const localSqlite350 = "/tmp/yuki-sqlite-3.50.2/libsqlite3.so.0";
 const tempBaseDir = process.env.TMPDIR ?? "/tmp";
 
-const EXPECTED_TOTAL_CANONICAL_OPS = 175;
+const EXPECTED_TOTAL_CANONICAL_OPS = 292;
 const EXPECTED_EAGER_TARGETS = [
   "agents",
   "projects",
@@ -68,6 +68,9 @@ const EXPECTED_EAGER_TARGETS = [
   "skills",
   "artifacts",
   "relay",
+  "sshHosts",
+  "channels",
+  "collaboration",
 ] as const;
 
 const ALL_CANONICAL_OPS = new Set<string>(
@@ -825,7 +828,7 @@ suite("Wave 11B Standalone Blood Host Client Ops Parity E2E", () => {
       await observer.close();
     });
 
-    // 1. ADR-0012 hello handshake: exact 175 canonical ops + all 16 Eager targets.
+    // 1. ADR-0012 hello handshake: exact 292 canonical ops + all 19 Eager targets.
     const hello = await client.hello();
     await observer.hello();
     expect(hello).toMatchObject({
@@ -999,7 +1002,7 @@ suite("Wave 11B Standalone Blood Host Client Ops Parity E2E", () => {
     });
     await client.callOk("tasks", "delete", { taskId: tDelId });
 
-    // Verify REST /api/v1/ops exposes all 175 canonical ops cleanly.
+    // Verify REST /api/v1/ops exposes all 292 canonical ops cleanly.
     const restOpsRes = await fetch(`${host1.baseUrl}/api/v1/ops`, {
       headers: { authorization: `Bearer ${token}` },
     });

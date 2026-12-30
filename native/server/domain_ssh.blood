@@ -698,18 +698,6 @@ priv fn dssh_same_route(a: DsshHostRow, b: DsshValidatedFields) -> bool {
 // Failure Classification Mapping (Reuses `ssh_policy.blood`)
 // ============================================================================
 
-priv fn dssh_failure_kind_str(kind: SshFailureKind) -> str {
-    match kind {
-        .HostKey => "host-key",
-        .Auth => "auth",
-        .Refused => "refused",
-        .HostName => "host-name",
-        .Unreachable => "unreachable",
-        .Timeout => "timeout",
-        .Other => "other",
-    }
-}
-
 priv fn dssh_failure_for_kind(kind: SshFailureKind) -> DsshFailure {
     match kind {
         .HostKey => DsshFailure {

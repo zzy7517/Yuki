@@ -13,6 +13,7 @@ pub fn host_api_target_snapshot(
     PtyFfi,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Random,
 } {
     host_registry_project_state(db, rt, target, compact, now_ms)
@@ -30,6 +31,7 @@ pub fn host_eager_snapshots(
     PtyFfi,
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Random,
 } {
     host_registry_eager_snapshots(db, rt, caller, deferred, now_ms)

@@ -5,7 +5,7 @@
  * 1. Fail-closed Bearer token auth gate on HTTP + WebSocket `/ws` & `/wire` (`/up` open).
  * 2. Pure Blood RFC 6455 WebSocket handshake, Ping/Pong, fragmented frames, 1009 cap enforcement,
  *    strict UTF-8 (1007), malformed Close codes (1002/1007), and Ping-flood outbox backpressure drop.
- * 3. ADR-0012 Wire protocol version negotiation (mismatch -> error + 1002; v1 -> exact 175 canonical ops + 16 Eager state targets).
+ * 3. ADR-0012 Wire protocol version negotiation (mismatch -> error + 1002; v1 -> exact 292 canonical ops + 19 Eager state targets).
  * 4. Canonical Wave 11B CRUD & invariants across agents, projects, conversations (PM 144 dedup, history, rewind/recall),
  *    tasks (batch create, dependencies + cycle rejection, rerun, PM 198 update), and sessions (resync, setGoal/clearGoal).
  * 5. Unattended due-slot schedule execution via in-process Blood ACP + clean SIGTERM shutdown + restart recovery
@@ -412,7 +412,7 @@ describe.skipIf(process.platform === "win32")(
 
     const test = it.skipIf(!requireBloodBin && !existsSync(bloodServerBin));
 
-    test("1. Full standalone Blood Host lifecycle: auth, ADR-0012 Wire, exact 175 canonical ops, CRUD, PM 144 dedup, 1009 cap, SIGTERM restart recovery, and Node db.ts readability", async () => {
+    test("1. Full standalone Blood Host lifecycle: auth, ADR-0012 Wire, exact 292 canonical ops, CRUD, PM 144 dedup, 1009 cap, SIGTERM restart recovery, and Node db.ts readability", async () => {
       expect(existsSync(bloodServerBin)).toBe(true);
       const dataDir = makeTempDir("yuki-n7-standalone-data-");
       const projDir = makeTempDir("yuki-n7-standalone-proj-");
@@ -448,7 +448,7 @@ describe.skipIf(process.platform === "win32")(
       expect(opsHttpRes.status).toBe(200);
       const opsHttpJson = parseJsonRecord(await opsHttpRes.text());
       expect(opsHttpJson.protocolVersion).toBe(PROTOCOL_VERSION);
-      expect(arrayField(opsHttpJson, "ops")).toHaveLength(175);
+      expect(arrayField(opsHttpJson, "ops")).toHaveLength(292);
 
       await expect(WireTestClient.connect(wsUrl)).rejects.toThrow(/401/u);
       await expect(
@@ -466,7 +466,7 @@ describe.skipIf(process.platform === "win32")(
       const badVerClose = await badVerClient.closePromise;
       expect(badVerClose.code).toBe(1002);
 
-      // 1c. Valid ADR-0012 handshake -> exact 175 canonical ops + Ping/Pong (Wire & RFC 6455).
+      // 1c. Valid ADR-0012 handshake -> exact 292 canonical ops + Ping/Pong (Wire & RFC 6455).
       const client = await WireTestClient.connect(wsUrl, secretToken);
       const hello = await client.hello(PROTOCOL_VERSION);
       expect(hello).toMatchObject({
@@ -478,7 +478,7 @@ describe.skipIf(process.platform === "win32")(
       const ops = arrayField(hello, "ops").map((entry) =>
         stringField(asRecord(entry, "op"), "name"),
       );
-      expect(ops).toHaveLength(175);
+      expect(ops).toHaveLength(292);
       expect(ops.filter((name) => !ALL_CANONICAL_OPS.has(name))).toEqual([]);
       expect(ops).toContain("agents.resolveRuntime");
       expect(ops).toContain("conversations.ensureGlobalLeader");
