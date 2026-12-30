@@ -76,12 +76,13 @@ pub struct PluginActiveState {
     pub token: ExtActivationToken
     pub wire_ops: Vec<HostWireOpDesc>
     pub actions: Vec<PluginActionEntry>
+    pub tools: Vec<PluginToolEntry>
     pub tools_json: str
     pub events_json: str
 }
 
 /// Persistent stateful supervisor for D26 Plugins (manages lazy worker lifecycle,
-/// monotonic generations, dynamic wireOps, actions, slash routing, and crash teardown).
+/// monotonic generations, dynamic wireOps, actions, slash routing, MCP tools, and crash teardown).
 pub struct DomainPluginsManager {
     pub data_dir: str
     pub builtin_root: str
@@ -90,6 +91,7 @@ pub struct DomainPluginsManager {
     pub entries: Vec<PluginManifestEntry>
     pub rejected: Vec<(str, str)>
     pub active: Vec<PluginActiveState>
+    pub mcp_server: Option<HostMcpServer>
     pub ops_broadcast_needed: bool
     pub peers: Map<u64, bool>
 }
@@ -139,7 +141,7 @@ priv fn dplug_clone_entry(e: PluginManifestEntry) -> PluginManifestEntry {
     }
 }
 
-priv fn dplug_clone_entries(src: Vec<PluginManifestEntry>) -> Vec<PluginManifestEntry> {
+pub fn dplug_clone_entries(src: Vec<PluginManifestEntry>) -> Vec<PluginManifestEntry> {
     let out: Vec<PluginManifestEntry> = Vec.with_capacity(src.len())
     for i in 0..src.len() {
         out.push(dplug_clone_entry(src[i]))
@@ -747,7 +749,7 @@ pub fn domain_plugins_open_ext_db(data_dir: str) -> SqliteDb needs { SqliteFfi, 
 // Capability-Gated Reverse JSON-RPC Callback Dispatcher
 // ============================================================================
 
-priv fn dplug_find_entry(entries: Vec<PluginManifestEntry>, plugin_id: str) -> Option<PluginManifestEntry> {
+pub fn dplug_find_entry(entries: Vec<PluginManifestEntry>, plugin_id: str) -> Option<PluginManifestEntry> {
     for i in 0..entries.len() {
         if entries[i].id == plugin_id {
             return .Some(dplug_clone_entry(entries[i]))
@@ -756,112 +758,41 @@ priv fn dplug_find_entry(entries: Vec<PluginManifestEntry>, plugin_id: str) -> O
     .None
 }
 
-priv fn dplug_cb_err(rpc_code: i32, error_code: str, message: str) -> Result<str, ExtServeHostCallError> {
+pub fn dplug_cb_err(rpc_code: i32, error_code: str, message: str) -> Result<str, ExtServeHostCallError> {
     .Err(ExtServeHostCallError { rpc_code, message: message.clone(), error_code: error_code.clone() })
 }
 
-priv fn dplug_handle_workspace_read(
-    db: SqliteDb,
+priv fn dplug_verify_callback_auth(
+    ext_db: SqliteDb,
+    entries: Vec<PluginManifestEntry>,
     doc: std.json.Cursor,
-) -> Result<str, ExtServeHostCallError> needs { SqliteFfi } {
-    let sub_method = acp_json_opt_str(doc, "method") ?? ""
-    let params_opt = acp_json_opt_field(doc, "params")
-
-    if sub_method == "resolveTaskId" {
-        let tid = match params_opt { .Some(p) => acp_json_opt_str(p, "taskId") ?? "", .None => "" }
-        if !tid.is_empty() { return .Ok("{\"taskId\":${std.json.encode<str>(tid)}}") }
-        let cid = match params_opt { .Some(p) => acp_json_opt_str(p, "conversationId") ?? "", .None => "" }
-        if !cid.is_empty() {
-            let found: Option<str> = match try host_sql_query_opt_text_1(db, "SELECT task_id FROM conversation WHERE id = ?1 LIMIT 1;", cid) {
-                .Ok(v) => v,
-                .Err(_) => .None,
-            }
-            if found is .Some(ftid) && !ftid.is_empty() {
-                return .Ok("{\"taskId\":${std.json.encode<str>(ftid)}}")
-            }
-        }
-        return .Ok("{\"taskId\":null}")
+) -> Result<PluginManifestEntry, ExtServeHostCallError> needs { SqliteFfi } {
+    let plugin_id = acp_json_opt_str(doc, "pluginId") ?? ""
+    let generation = acp_json_opt_i64(doc, "generation") ?? 0i64
+    if plugin_id.is_empty() || generation <= 0i64 {
+        return .Err(ExtServeHostCallError {
+            rpc_code: -32_001,
+            message: "plugin_disabled: missing pluginId or generation on host callback",
+            error_code: "stale_generation",
+        })
     }
-
-    if sub_method == "listTasks" {
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("{\"tasks\":[")
-        let first = true
-        match try {
-            let s = db.prepare("SELECT id, title, status, project_id FROM task WHERE archived_at IS NULL ORDER BY updated_at DESC LIMIT 100;")?
-            defer s.finalize_quiet()
-            while s.step()? is .Row {
-                if !first { out.push_byte(',') }
-                first = false
-                let w = std.json.Writer.with_capacity(128)
-                w.begin_object()
-                w.field_str("id", s.column_text(0)?)
-                w.field_str("title", s.column_text(1)?)
-                w.field_str("status", s.column_text(2)?)
-                host_json_write_opt_str(mut w, "projectId", s.column_text_opt(3)?)
-                w.end_object()
-                out.push_str(w.finish())
-            }
-            ()
-        } { .Ok(_) => (), .Err(_) => () }
-        out.push_str("]}")
-        return .Ok(out.into_str_lossy())
+    let token = ExtActivationToken { plugin_id: plugin_id.clone(), generation }
+    let valid_token = match try ext_verify_token(ext_db, token) { .Ok(v) => v, .Err(_) => false }
+    if !valid_token {
+        return .Err(ExtServeHostCallError {
+            rpc_code: -32_001,
+            message: "plugin_disabled: stale generation token on host callback",
+            error_code: "stale_generation",
+        })
     }
-
-    if sub_method == "getTask" || sub_method == "readSnapshot" {
-        let task_id = match params_opt { .Some(p) => acp_json_opt_str(p, "taskId") ?? "", .None => "" }
-        if task_id.is_empty() { return dplug_cb_err(-32_602, "bad_args", "workspace read requires taskId") }
-        let dir_id_req = match params_opt { .Some(p) => acp_json_opt_str(p, "directoryId") ?? "default", .None => "default" }
-        let task_row: Option<(str, str, str, Option<str>)> = match try {
-            let s = db.prepare("SELECT id, title, status, project_id FROM task WHERE id = ?1 LIMIT 1;")?
-            defer s.finalize_quiet()
-            s.bind_text(1, task_id)?
-            let out: Option<(str, str, str, Option<str>)> = if s.step()? is .Row {
-                .Some((s.column_text(0)?, s.column_text(1)?, s.column_text(2)?, s.column_text_opt(3)?))
-            } else { .None }
-            out
-        } { .Ok(v) => v, .Err(_) => .None }
-        let .Some((tid, title, status, proj_id)) = task_row else {
-            return dplug_cb_err(-32_000, "unknown_task", "unknown task: $task_id")
-        }
-        let w = std.json.Writer.with_capacity(256)
-        w.begin_object()
-        w.field_str("taskId", tid)
-        w.field_i64("taskNumber", 1i64)
-        w.field_str("taskTitle", title)
-        w.field_str("taskStatus", status)
-        w.field_null("executorAgentId")
-        host_json_write_opt_str(mut w, "projectId", proj_id)
-        w.field_str("directoryId", dir_id_req)
-        w.field_str("repoPath", "")
-        w.field_str("branch", "main")
-        w.field_str("baseRef", "HEAD")
-        w.field_str("headSha", "0000000000000000000000000000000000000000")
-        w.end_object()
-        let snap_head = w.finish()
-        let body = snap_head[0..(snap_head.len() - 1)]
-        return .Ok("{\"snapshot\":$body,\"changes\":[],\"status\":{\"available\":true,\"truncated\":false,\"changes\":[]}}}")
+    match dplug_find_entry(entries, plugin_id) {
+        .Some(entry) => .Ok(entry),
+        .None => .Err(ExtServeHostCallError {
+            rpc_code: -32_002,
+            message: "plugin_not_found: $plugin_id",
+            error_code: "plugin_not_found",
+        }),
     }
-
-    if sub_method == "readDiff" {
-        let file = match params_opt { .Some(p) => acp_json_opt_str(p, "path") ?? "", .None => "" }
-        let w = std.json.Writer.with_capacity(128)
-        w.begin_object()
-        w.field_str("path", file)
-        w.field_null("from")
-        w.field_bool("binary", false)
-        w.field_bool("truncated", false)
-        w.field_i64("plus", 0i64)
-        w.field_i64("minus", 0i64)
-        w.end_object()
-        let head = w.finish()
-        let body = head[0..(head.len() - 1)]
-        return .Ok("{\"diff\":$body,\"hunks\":[]}}")
-    }
-    if sub_method == "readDiffs" { return .Ok("{\"diffs\":[]}") }
-    if sub_method == "readProjectDocs" { return .Ok("{\"docs\":[]}") }
-    if sub_method == "listWorkspaces" { return .Ok("{\"workspaces\":[]}") }
-    dplug_cb_err(-32_601, "method_not_found", "unsupported host.workspace.read method: $sub_method")
 }
 
 priv fn dplug_target_root(target: str) -> str {
@@ -883,14 +814,9 @@ priv fn dplug_is_core_event_target(catalog: WireOpCatalog, target: str) -> bool 
         || catalog.has_core_target(root)
 }
 
-/// Capability-gated reverse JSON-RPC callback dispatcher invoked when the isolated JS worker
-/// calls `host.workspace.read`, `host.reviewSession.runReadOnly`, or `host.peer.sendEvent`.
-///
-/// Enforces:
-/// 1. Active monotonic generation token check via `ext_verify_token` (`-32001 stale_generation`).
-/// 2. Manifest capability check (`workspace:read`, `review:session`, `wire:ops` -> `-32003 capability_denied`).
-/// 3. `host.peer.sendEvent` target namespace containment within `manifest.allowed_wire_targets`
-///    AND strict core-target exclusion (cannot spoof `tasks`, `plugins`, or any `WireOpCatalog` core target!).
+/// Capability-gated reverse JSON-RPC callback dispatcher (DB-only & `host.peer.sendEvent` path).
+/// Preserves the 8-argument surface while delegating live workspace & review-session calls to
+/// `domain_plugins_handle_host_callback_rt`.
 pub fn domain_plugins_handle_host_callback(
     db: SqliteDb,
     ext_db: SqliteDb,
@@ -907,25 +833,22 @@ pub fn domain_plugins_handle_host_callback(
         .Ok(d) => d,
         .Err(msg) => return dplug_cb_err(-32_602, "bad_args", msg),
     }
-    let plugin_id = acp_json_opt_str(doc, "pluginId") ?? ""
-    let generation = acp_json_opt_i64(doc, "generation") ?? 0i64
-    if plugin_id.is_empty() || generation <= 0i64 {
-        return dplug_cb_err(-32_001, "stale_generation", "plugin_disabled: missing pluginId or generation on host callback")
+    let entry = match dplug_verify_callback_auth(ext_db, entries, doc) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
     }
-    let token = ExtActivationToken { plugin_id: plugin_id.clone(), generation }
-    let valid_token = match try ext_verify_token(ext_db, token) { .Ok(v) => v, .Err(_) => false }
-    if !valid_token {
-        return dplug_cb_err(-32_001, "stale_generation", "plugin_disabled: stale generation token on host callback")
-    }
-    let .Some(entry) = dplug_find_entry(entries, plugin_id) else {
-        return dplug_cb_err(-32_002, "plugin_not_found", "plugin_not_found: $plugin_id")
-    }
+    let plugin_id = entry.id.clone()
 
     if method == "host.workspace.read" {
         if !host_vec_contains_str(entry.capabilities, "workspace:read") {
             return dplug_cb_err(-32_003, "capability_denied", "capability_denied: plugin $plugin_id lacks workspace:read")
         }
-        return dplug_handle_workspace_read(db, doc)
+        let sub_method = acp_json_opt_str(doc, "method") ?? ""
+        let params_opt = acp_json_opt_field(doc, "params")
+        if dplug_svc_workspace_read_db_only(db, sub_method, params_opt) is .Some(res) {
+            return res
+        }
+        return dplug_cb_err(-32_601, "method_not_found", "unsupported host.workspace.read method: $sub_method")
     }
     if method == "host.reviewSession.runReadOnly" {
         if !host_vec_contains_str(entry.capabilities, "review:session") {
@@ -959,9 +882,76 @@ pub fn domain_plugins_handle_host_callback(
     dplug_cb_err(-32_601, "method_not_found", "unknown host callback method: $method")
 }
 
+/// Full runtime-aware reverse JSON-RPC callback dispatcher (`M-102` & `M-103`) backing live
+/// `host.workspace.read` (local + SSH), `host.reviewSession.runReadOnly`, `host.mcp.route`,
+/// and `host.peer.sendEvent`.
+pub fn domain_plugins_handle_host_callback_rt(
+    db: SqliteDb,
+    ext_db: SqliteDb,
+    mut rt: HostRuntimeState,
+    entries: Vec<PluginManifestEntry>,
+    method: str,
+    params_json: str,
+    now_ms: i64,
+    mut peer_events: Vec<HostWireOutboundEvent>,
+) -> Result<str, ExtServeHostCallError> needs {
+    SqliteFfi,
+    PtyFfi,
+    std.sys.Net,
+    std.sys.Random,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    if method == "host.peer.sendEvent" {
+        return domain_plugins_handle_host_callback(
+            db, ext_db, rt.wire.catalog, entries, method, params_json, now_ms, mut peer_events,
+        )
+    }
+    let params_bytes = host_str_bytes(if params_json.is_empty() { "{}" } else { params_json })
+    let params_cur = std.json.Cursor.new(params_bytes.view_of())
+    let doc = match host_json_parse_object(mut params_cur) {
+        .Ok(d) => d,
+        .Err(msg) => return dplug_cb_err(-32_602, "bad_args", msg),
+    }
+    let entry = match dplug_verify_callback_auth(ext_db, entries, doc) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    let plugin_id = entry.id.clone()
+    if method == "host.workspace.read" {
+        if !host_vec_contains_str(entry.capabilities, "workspace:read") {
+            return dplug_cb_err(-32_003, "capability_denied", "capability_denied: plugin $plugin_id lacks workspace:read")
+        }
+        return dplug_svc_handle_workspace_read(db, mut rt, doc, now_ms)
+    }
+    if method == "host.reviewSession.runReadOnly" {
+        if !host_vec_contains_str(entry.capabilities, "review:session") {
+            return dplug_cb_err(-32_003, "capability_denied", "capability_denied: plugin $plugin_id lacks review:session")
+        }
+        return dplug_svc_handle_review_session(db, mut rt, doc, now_ms)
+    }
+    dplug_cb_err(-32_601, "method_not_found", "unknown host callback method: $method")
+}
+
 // ============================================================================
 // DomainPluginsManager Implementation (Lazy Worker + Full Lifecycle + Crash Isolation)
 // ============================================================================
+
+priv fn dplug_new_mcp_server() -> Option<HostMcpServer> {
+    match try HostMcpServer.new("plugins", .Plugins, .None, "") {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn dplug_sync_mgr_mcp(mut mgr: DomainPluginsManager) {
+    if std.mem.take(mut mgr.mcp_server) is .Some(srv) {
+        match try domain_plugins_register_mcp_tools(mgr, mut srv) { .Ok(_) => (), .Err(_) => () }
+        mgr.mcp_server = .Some(move srv)
+    }
+}
 
 /// Creates a lazy `DomainPluginsManager` (discovers manifests without spawning any worker process).
 pub fn DomainPluginsManager.new(
@@ -980,6 +970,7 @@ pub fn DomainPluginsManager.new(
         entries: disc.entries,
         rejected: disc.rejected,
         active: [],
+        mcp_server: dplug_new_mcp_server(),
         ops_broadcast_needed: false,
         peers: Map.new(),
     }
@@ -1019,6 +1010,7 @@ pub fn DomainPluginsManager.teardown_after_crash(
     }
     mgr.active = []
     mgr.peers = Map.new()
+    dplug_sync_mgr_mcp(mut mgr)
     mgr.ops_broadcast_needed = true
 }
 
@@ -1036,7 +1028,12 @@ pub fn DomainPluginsManager.set_enabled(
     enabled: bool,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let .Some(entry) = dplug_find_entry(mgr.entries, plugin_id) else {
+    let entry_opt: Option<PluginManifestEntry> = if plugin_id == DPLUG_ID_MEMORY_LOG {
+        .Some(domain_plugins_memory_log_entry())
+    } else {
+        dplug_find_entry(mgr.entries, plugin_id)
+    }
+    let .Some(entry) = entry_opt else {
         return .Err {
             message: "Unknown plugin: $plugin_id",
             problem_code: .Some("unknown_plugin"),
@@ -1062,6 +1059,7 @@ pub fn DomainPluginsManager.set_enabled(
         }
         let _ = rt.wire.catalog.unregister_plugin_ops(plugin_id)
         dmgr_remove_active(mut mgr, plugin_id)
+        dplug_sync_mgr_mcp(mut mgr)
         mgr.ops_broadcast_needed = true
         if (try dplug_write_persisted_enabled(db, plugin_id, false, now_ms)) is .Err(err) {
             return .Err { message: err.format(), problem_code: .Some("db_error") }
@@ -1119,6 +1117,7 @@ pub fn DomainPluginsManager.set_enabled(
 
     let wire_ops = dplug_parse_wire_ops_json(meta.wire_ops_json)
     let actions = dplug_parse_actions_json(plugin_id, meta.actions_json)
+    let tools = dplug_parse_tools_json(plugin_id, meta.tools_json)
 
     // Capability gate: plugins without `ui:actions` MUST NOT publish declarative actions or slashes!
     if !actions.is_empty() && !host_vec_contains_str(entry.capabilities, "ui:actions") {
@@ -1190,9 +1189,11 @@ pub fn DomainPluginsManager.set_enabled(
         token: meta.token,
         wire_ops,
         actions,
+        tools,
         tools_json: meta.tools_json,
         events_json: meta.events_json,
     })
+    dplug_sync_mgr_mcp(mut mgr)
     mgr.ops_broadcast_needed = true
 
     let view_json = dplug_encode_plugin_view(entry, true)
@@ -1237,7 +1238,7 @@ pub fn DomainPluginsManager.dispatch_dynamic_op(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let op_name = "$target.$action"
     let owner_token: Option<ExtActivationToken> = .None
     for i in 0..mgr.active.len() {
@@ -1270,7 +1271,7 @@ pub fn DomainPluginsManager.dispatch_dynamic_op(
     let outcome = match try ext_serve_invoke_wire_op(
         ext_db, mut mgr.host, token, target, action, safe_args, .Some(caller.conn_id), now_ms, dplug_timeout_ms(token.plugin_id),
         |rev_method: str, rev_params: str| -> Result<str, ExtServeHostCallError> {
-            domain_plugins_handle_host_callback(db, ext_db, rt.wire.catalog, entries_snapshot, rev_method, rev_params, now_ms, mut peer_events)
+            domain_plugins_handle_host_callback_rt(db, ext_db, mut rt, entries_snapshot, rev_method, rev_params, now_ms, mut peer_events)
         },
     ) {
         .Ok(o) => o,
@@ -1287,7 +1288,7 @@ pub fn DomainPluginsManager.invoke_action(
     action_id: str,
     context_json: str,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let owner_token: Option<ExtActivationToken> = .None
     for i in 0..mgr.active.len() {
         let act = mgr.active[i]
@@ -1317,7 +1318,7 @@ pub fn DomainPluginsManager.invoke_action(
     let outcome = match try ext_serve_invoke_action(
         ext_db, mut mgr.host, token, action_id, safe_ctx, now_ms, dplug_timeout_ms(token.plugin_id),
         |rev_method: str, rev_params: str| -> Result<str, ExtServeHostCallError> {
-            domain_plugins_handle_host_callback(db, ext_db, rt.wire.catalog, entries_snapshot, rev_method, rev_params, now_ms, mut peer_events)
+            domain_plugins_handle_host_callback_rt(db, ext_db, mut rt, entries_snapshot, rev_method, rev_params, now_ms, mut peer_events)
         },
     ) {
         .Ok(o) => o,
@@ -1334,7 +1335,7 @@ pub fn DomainPluginsManager.run_slash(
     command: str,
     context_json: str,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let (slash_name, _rest) = match dplug_parse_slash_command(command) {
         .Ok(pair) => pair,
         .Err(msg) => return .Err { message: msg, problem_code: .Some("invalid_slash") },
@@ -1368,7 +1369,7 @@ pub fn DomainPluginsManager.run_slash(
     let outcome = match try ext_serve_run_slash(
         ext_db, mut mgr.host, token, command, safe_ctx, now_ms, dplug_timeout_ms(token.plugin_id),
         |rev_method: str, rev_params: str| -> Result<str, ExtServeHostCallError> {
-            domain_plugins_handle_host_callback(db, ext_db, rt.wire.catalog, entries_snapshot, rev_method, rev_params, now_ms, mut peer_events)
+            domain_plugins_handle_host_callback_rt(db, ext_db, mut rt, entries_snapshot, rev_method, rev_params, now_ms, mut peer_events)
         },
     ) {
         .Ok(o) => o,
@@ -1416,13 +1417,23 @@ pub fn DomainPluginsManager.take_ops_broadcast_needed(mut mgr: DomainPluginsMana
     was
 }
 
-priv fn dmgr_list_json(mgr: DomainPluginsManager) -> str {
-    let out = std.bytes.Bytes.with_capacity(256 + mgr.entries.len() * 192)
+priv fn dmgr_list_json_with_mem(mgr: DomainPluginsManager, mem_enabled: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512 + mgr.entries.len() * 192)
     out.push_byte('[')
+    let written: u64 = 0u64
+    let has_mem_log = false
     for i in 0..mgr.entries.len() {
-        if i > 0 { out.push_byte(',') }
         let e = mgr.entries[i]
+        if e.id == DPLUG_ID_MEMORY_LOG {
+            has_mem_log = true
+        }
+        if written > 0 { out.push_byte(',') }
+        written += 1u64
         out.push_str(dplug_encode_plugin_view(e, dmgr_is_active(mgr, e.id)))
+    }
+    if !has_mem_log {
+        if written > 0 { out.push_byte(',') }
+        out.push_str(dplug_encode_plugin_view(domain_plugins_memory_log_entry(), mem_enabled))
     }
     out.push_byte(']')
     out.into_str_lossy()
@@ -1446,7 +1457,14 @@ priv fn dmgr_actions_json(mgr: DomainPluginsManager) -> str {
 
 /// Projects state target `plugins` -> `{ list, actions }` (`STATE_TARGET_SECTIONS["plugins"]`).
 pub fn DomainPluginsManager.project_state(mgr: DomainPluginsManager) -> WireTargetSnapshot {
-    let list_json = dmgr_list_json(mgr)
+    mgr.project_state_with_mem(false)
+}
+
+pub fn DomainPluginsManager.project_state_with_mem(
+    mgr: DomainPluginsManager,
+    mem_enabled: bool,
+) -> WireTargetSnapshot {
+    let list_json = dmgr_list_json_with_mem(mgr, mem_enabled)
     let actions_json = dmgr_actions_json(mgr)
     let pairs: Vec<(str, str)> = [("list", list_json), ("actions", actions_json)]
     WireTargetSnapshot.from_pairs(pairs)
@@ -1462,7 +1480,7 @@ pub fn DomainPluginsManager.dispatch(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if target != "plugins" {
         return .None
     }
@@ -1503,7 +1521,8 @@ pub fn DomainPluginsManager.dispatch(
         mgr.rejected = move disc.rejected
     }
     if action == "list" {
-        let plugins_json = dmgr_list_json(mgr)
+        let mem_enabled = dplug_memory_log_is_enabled(db)
+        let plugins_json = dmgr_list_json_with_mem(mgr, mem_enabled)
         let actions_json = dmgr_actions_json(mgr)
         return .Some(.Ok {
             result_json: "{\"plugins\":$plugins_json,\"actions\":$actions_json}",
@@ -1577,7 +1596,9 @@ pub fn dplug_return_manager(mut rt: HostRuntimeState, move mgr: DomainPluginsMan
     }
 }
 
-/// Revoke stale process generations before restoring explicitly enabled plugins.
+/// Revoke stale process generations before restoring enabled plugins.
+/// Respects `entry.default_enabled` when `plugins.enabled.<id>` setting is absent (`M-103`)
+/// without overriding explicit user preferences (`"true"` / `"false"`).
 pub fn domain_plugins_restore(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1594,8 +1615,17 @@ pub fn domain_plugins_restore(
         }
     }
     for i in 0..mgr.entries.len() {
-        let id = mgr.entries[i].id.clone()
-        if (try host_db_get_setting(db, dplug_setting_key(id))) is .Ok(.Some(row)) && row.value == "true" {
+        let entry = mgr.entries[i]
+        if !entry.toggleable {
+            continue
+        }
+        let id = entry.id.clone()
+        let should_enable = match try host_db_get_setting(db, dplug_setting_key(id)) {
+            .Ok(.Some(row)) => row.value == "true",
+            .Ok(.None) => entry.default_enabled,
+            .Err(_) => false,
+        }
+        if should_enable {
             if mgr.set_enabled(db, mut rt, id, true, now_ms) is .Err { message, .. } {
                 std.sys.Stdio.eprintln("plugin restore $id: $message")
             }
@@ -1613,7 +1643,7 @@ pub fn domain_plugins_dispatch(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let mgr = dplug_take_manager(mut rt)
     let res = mgr.dispatch(db, mut rt, target, action, args_raw, caller, now_ms)
     dplug_return_manager(mut rt, move mgr)
@@ -1628,7 +1658,7 @@ pub fn domain_plugins_dispatch_dynamic_op(
     args_raw: str,
     caller: CallerContext,
     now_ms: i64,
-) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<HostApiCallResult> needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Some(mgr) = std.mem.take(mut rt.subs.plugins) else { return .None }
     let res = mgr.dispatch_dynamic_op(db, mut rt, target, action, args_raw, caller, now_ms)
     dplug_return_manager(mut rt, move mgr)
@@ -1636,16 +1666,19 @@ pub fn domain_plugins_dispatch_dynamic_op(
 }
 
 pub fn domain_plugins_project_state(
-    _db: SqliteDb,
+    db: SqliteDb,
     rt: HostRuntimeState,
     target: str,
     _compact: bool,
     _now_ms: i64,
-) -> Option<WireTargetSnapshot> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if target != "plugins" { return .None }
-    if rt.subs.plugins is .Some(mgr) { return .Some(mgr.project_state()) }
+    let mem_enabled = dplug_memory_log_is_enabled(db)
+    if rt.subs.plugins is .Some(mgr) {
+        return .Some(if mem_enabled { mgr.project_state_with_mem(true) } else { mgr.project_state() })
+    }
     let empty = DomainPluginsManager.new(rt.subs.data_dir, "", "", [])
-    let snap = empty.project_state()
+    let snap = if mem_enabled { empty.project_state_with_mem(true) } else { empty.project_state() }
     dplug_stop(move empty)
     .Some(snap)
 }
@@ -1675,14 +1708,25 @@ pub fn domain_plugins_drop_conn(mut rt: HostRuntimeState, conn_id: u64) needs { 
     }
 }
 
-/// Drain a bounded batch of callbacks even when no Wire call is in flight.
+/// Drain a bounded batch of callbacks even when no Wire call is in flight, and forward
+/// subscribed domain events (`task:status_changed`, `task:updated`, `workspace:changed`,
+/// `conversation:message`) to active plugins.
 /// Returns whether to replace the scoped operation catalog on every live connection.
 pub fn domain_plugins_poll(
     db: SqliteDb,
     mut rt: HostRuntimeState,
     now_ms: i64,
     mut events: Vec<HostWireOutboundEvent>,
-) -> bool needs { SqliteFfi, std.sys.Fs, std.sys.Process } {
+) -> bool needs { SqliteFfi, PtyFfi, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !events.is_empty() && rt.subs.plugins.is_some() {
+        let _ = dplug_forward_wire_events(db, mut rt, events, now_ms)
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.target == "plugins:mcp" && ev.name == "mcp:request" {
+                let _ = domain_plugins_route_mcp_jsonrpc(db, mut rt, "plugins", 1i64, ev.data_json, "{}", now_ms)
+            }
+        }
+    }
     let .Some(mgr) = std.mem.take(mut rt.subs.plugins) else { return false }
     let ready = ext_serve_poll_output(mut mgr.host)
     if ready || (mgr.host.child.is_empty() && !mgr.active.is_empty()) {
@@ -1690,9 +1734,9 @@ pub fn domain_plugins_poll(
             .Ok(edb) => {
                 defer edb.close_quiet()
                 if ready {
-                    let entries = mgr.entries
+                    let entries = dplug_clone_entries(mgr.entries)
                     if (try ext_serve_dispatch_output(mut mgr.host, |method: str, params: str| -> Result<str, ExtServeHostCallError> {
-                        domain_plugins_handle_host_callback(db, edb, rt.wire.catalog, entries, method, params, now_ms, mut events)
+                        domain_plugins_handle_host_callback_rt(db, edb, mut rt, entries, method, params, now_ms, mut events)
                     })) is .Err(err) {
                         ext_serve_teardown_dead_child(mut mgr.host, err.format())
                     }
@@ -1707,6 +1751,7 @@ pub fn domain_plugins_poll(
                     let _ = rt.wire.catalog.unregister_plugin_ops(active.token.plugin_id)
                 }
                 mgr.active = []
+                dplug_sync_mgr_mcp(mut mgr)
                 mgr.ops_broadcast_needed = true
             },
         }

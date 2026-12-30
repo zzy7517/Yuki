@@ -303,10 +303,12 @@ export class GenerativeUiPlugin implements HostPlugin {
         }
 
         const workspace = this.#ctx.readWorkspace();
-        const taskId = workspace.resolveTaskId({
-          ...(taskIdArg === undefined ? {} : { taskId: taskIdArg }),
-          ...(conversationId === undefined ? {} : { conversationId }),
-        });
+        const taskId = await Promise.resolve(
+          workspace.resolveTaskId({
+            ...(taskIdArg === undefined ? {} : { taskId: taskIdArg }),
+            ...(conversationId === undefined ? {} : { conversationId }),
+          }),
+        );
         if (taskId === undefined || taskId === "") {
           throw new Refusal(
             "task_context_required",

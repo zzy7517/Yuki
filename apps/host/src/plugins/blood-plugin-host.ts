@@ -62,6 +62,7 @@ export interface BloodPluginActionSummary {
 export interface BloodPluginToolSummary {
   readonly name: string;
   readonly description: string;
+  readonly inputSchema?: Record<string, unknown>;
 }
 
 export interface BloodPluginActivationInfo {
@@ -70,6 +71,7 @@ export interface BloodPluginActivationInfo {
   readonly wireOps: readonly BloodPluginWireOpSummary[];
   readonly actions: readonly BloodPluginActionSummary[];
   readonly tools: readonly BloodPluginToolSummary[];
+  readonly toolInstructions?: readonly string[];
   readonly events: readonly string[];
 }
 
@@ -284,6 +286,35 @@ function errorCodeOf(error: unknown): string | undefined {
   return undefined;
 }
 
+function unknownArray(value: unknown): readonly unknown[] {
+  const out: unknown[] = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function normalizeToolCallResult(raw: unknown): Record<string, unknown> {
+  if (typeof raw === "string") {
+    return {
+      content: [{ type: "text", text: raw }],
+      isError: false,
+    };
+  }
+  if (isRecord(raw) && Array.isArray(raw.content)) {
+    return {
+      content: raw.content,
+      isError: raw.isError === true,
+    };
+  }
+  return {
+    content: [{ type: "text", text: JSON.stringify(raw ?? null) }],
+    isError: false,
+  };
+}
+
 function strParam(p: Record<string, unknown>, key: string): string {
   const value = p[key];
   return typeof value === "string" ? value : "";
@@ -377,6 +408,7 @@ function parseToolSummaries(raw: unknown): BloodPluginToolSummary[] {
     out.push({
       name,
       description: strParam(item, "description"),
+      ...(isRecord(item.inputSchema) ? { inputSchema: item.inputSchema } : {}),
     });
   }
   return out;
@@ -387,12 +419,16 @@ function parseActivationInfo(
   generation: number,
   result: Record<string, unknown>,
 ): BloodPluginActivationInfo {
+  const toolInstructions = isStringArray(result.toolInstructions)
+    ? [...result.toolInstructions]
+    : [];
   return {
     pluginId,
     generation,
     wireOps: parseWireOpSummaries(result.wireOps),
     actions: parseActionSummaries(result.actions),
     tools: parseToolSummaries(result.tools),
+    ...(toolInstructions.length > 0 ? { toolInstructions } : {}),
     events: isStringArray(result.events) ? [...result.events] : [],
   };
 }
@@ -820,6 +856,29 @@ export class BloodPluginHost {
         pluginId: token.pluginId,
         generation: token.generation,
         event,
+      },
+      timeoutMs,
+    );
+    return outcome;
+  }
+
+  /** Invoke an MCP session tool registered by a `HostPlugin` in the isolated worker. */
+  async callTool(
+    token: BloodPluginToken,
+    toolName: string,
+    args: Record<string, unknown> = {},
+    context: Record<string, unknown> = {},
+    timeoutMs?: number,
+  ): Promise<BloodPluginRpcCallOutcome> {
+    const outcome = await this.#callPluginMethod(
+      token,
+      "plugin.callTool",
+      {
+        pluginId: token.pluginId,
+        generation: token.generation,
+        toolName,
+        arguments: args,
+        context,
       },
       timeoutMs,
     );
@@ -1728,6 +1787,14 @@ interface WorkerActionEntry {
   readonly run: (context: Record<string, unknown>) => unknown;
 }
 
+interface WorkerToolEntry {
+  readonly summary: BloodPluginToolSummary;
+  readonly handler: (
+    input: Record<string, unknown>,
+    context: Record<string, unknown>,
+  ) => unknown;
+}
+
 interface WorkerActiveHostPlugin {
   readonly plugin: WorkerHostPluginInstance;
   readonly controller: AbortController;
@@ -1735,7 +1802,8 @@ interface WorkerActiveHostPlugin {
   readonly wireOps: Map<string, WorkerWireOpEntry>;
   readonly actions: Map<string, WorkerActionEntry>;
   readonly slashToAction: Map<string, string>;
-  readonly tools: BloodPluginToolSummary[];
+  readonly tools: Map<string, WorkerToolEntry>;
+  readonly toolInstructions: string[];
   readonly eventListeners: Set<(event: Record<string, unknown>) => void>;
   readonly peerDropListeners: Map<number, Set<() => void>>;
 }
@@ -1971,6 +2039,8 @@ async function closeActiveHostPlugin(
   active.wireOps.clear();
   active.actions.clear();
   active.slashToAction.clear();
+  active.tools.clear();
+  active.toolInstructions.length = 0;
   active.eventListeners.clear();
   active.peerDropListeners.clear();
   try {
@@ -2108,21 +2178,51 @@ function runIsolatedPluginWorker(): void {
     };
 
     return {
-      resolveTaskId(input: Record<string, unknown>): string | undefined {
+      async resolveTaskId(
+        input: Record<string, unknown>,
+      ): Promise<string | undefined> {
         const tid = strParam(input, "taskId").trim();
         if (tid !== "") {
           return tid;
         }
-        return undefined;
+        const cid = strParam(input, "conversationId").trim();
+        if (cid === "") {
+          return undefined;
+        }
+        const res = await hostRead("resolveTaskId", { conversationId: cid });
+        const resolved = strParam(res, "taskId").trim();
+        return resolved !== "" ? resolved : undefined;
       },
-      listTasks(): readonly unknown[] {
-        return [];
+      async listTasks(): Promise<readonly unknown[]> {
+        const res = await hostRead("listTasks", {});
+        return unknownArray(res.tasks);
       },
-      getTask(): unknown {
-        return undefined;
+      async getTask(taskId: string): Promise<unknown> {
+        if (typeof taskId !== "string" || taskId.trim() === "") {
+          return undefined;
+        }
+        try {
+          const res = await hostRead("getTask", { taskId: taskId.trim() });
+          if (isRecord(res.task)) {
+            return res.task;
+          }
+          if (res.task === null) {
+            return undefined;
+          }
+          return isRecord(res.snapshot) ? res.snapshot : undefined;
+        } catch (error) {
+          if (
+            isHostCallbackError(error) &&
+            error.errorCode === "unknown_task"
+          ) {
+            return undefined;
+          }
+          throw error;
+        }
       },
-      listWorkspaces(): readonly unknown[] {
-        return [];
+      async listWorkspaces(): Promise<readonly unknown[]> {
+        const res = await hostRead("listWorkspaces", {});
+        return unknownArray(res.workspaces);
       },
       async readPullRequestDiff(
         taskId: string,
@@ -2220,8 +2320,8 @@ function runIsolatedPluginWorker(): void {
     const wireOps = new Map<string, WorkerWireOpEntry>();
     const actions = new Map<string, WorkerActionEntry>();
     const slashToAction = new Map<string, string>();
-    const tools: BloodPluginToolSummary[] = [];
-    const seenToolNames = new Set<string>();
+    const tools = new Map<string, WorkerToolEntry>();
+    const toolInstructions: string[] = [];
     const eventListeners = new Set<(event: Record<string, unknown>) => void>();
     const peerDropListeners = new Map<number, Set<() => void>>();
 
@@ -2288,8 +2388,16 @@ function runIsolatedPluginWorker(): void {
       track,
       registerSessionTools: (
         provider: (context: Record<string, unknown>) => readonly unknown[],
+        options?: Record<string, unknown>,
       ): (() => void) => {
         requireCapability("mcp:tools");
+        const addedNames: string[] = [];
+        const instruction =
+          isRecord(options) &&
+          typeof options.instructions === "string" &&
+          options.instructions.trim() !== ""
+            ? options.instructions.trim()
+            : undefined;
         try {
           const supplied = provider({
             agentId: "introspect",
@@ -2301,19 +2409,54 @@ function runIsolatedPluginWorker(): void {
                 continue;
               }
               const name = strParam(item, "name");
-              if (name !== "" && !seenToolNames.has(name)) {
-                seenToolNames.add(name);
-                tools.push({
-                  name,
-                  description: strParam(item, "description"),
-                });
+              const rawHandler = item.handler;
+              if (name === "" || tools.has(name)) {
+                continue;
               }
+              const inputSchema: Record<string, unknown> = isRecord(
+                item.inputSchema,
+              )
+                ? item.inputSchema
+                : { type: "object", properties: {} };
+              const summary: BloodPluginToolSummary = {
+                name,
+                description: strParam(item, "description"),
+                inputSchema,
+              };
+              const handler = (
+                input: Record<string, unknown>,
+                callContext: Record<string, unknown>,
+              ): unknown => {
+                if (typeof rawHandler !== "function") {
+                  throw new TypeError(`Plugin tool "${name}" has no handler.`);
+                }
+                return Reflect.apply(rawHandler, item, [input, callContext]);
+              };
+              tools.set(name, { summary, handler });
+              addedNames.push(name);
             }
+          }
+          if (
+            addedNames.length > 0 &&
+            instruction !== undefined &&
+            !toolInstructions.includes(instruction)
+          ) {
+            toolInstructions.push(instruction);
           }
         } catch {
           // Introspection must not break plugin activation.
         }
-        return track(() => {});
+        return track(() => {
+          for (const name of addedNames) {
+            tools.delete(name);
+          }
+          if (instruction !== undefined) {
+            const idx = toolInstructions.indexOf(instruction);
+            if (idx !== -1) {
+              toolInstructions.splice(idx, 1);
+            }
+          }
+        });
       },
       registerPromptNote: (): (() => void) => {
         requireCapability("prompt:note");
@@ -2421,6 +2564,7 @@ function runIsolatedPluginWorker(): void {
       actions,
       slashToAction,
       tools,
+      toolInstructions,
       eventListeners,
       peerDropListeners,
     };
@@ -2659,7 +2803,10 @@ function runIsolatedPluginWorker(): void {
           const actions = active
             ? [...active.actions.values()].map((entry) => entry.summary)
             : [];
-          const tools = active ? [...active.tools] : [];
+          const tools = active
+            ? [...active.tools.values()].map((entry) => entry.summary)
+            : [];
+          const toolInstructions = active ? [...active.toolInstructions] : [];
           const events =
             active && active.eventListeners.size > 0 ? ["domain:event"] : [];
           sendWorkerOk(req.id, {
@@ -2669,6 +2816,7 @@ function runIsolatedPluginWorker(): void {
             wireOps,
             actions,
             tools,
+            toolInstructions,
             events,
           });
           return;
@@ -3094,6 +3242,77 @@ function runIsolatedPluginWorker(): void {
           ok: true,
           generation: gen,
           result: enriched ?? null,
+        });
+      } catch (error) {
+        if (isHostCallbackError(error)) {
+          sendWorkerErr(req.id, error.rpcCode, error.message, {
+            code: error.errorCode,
+            pluginId,
+            generation: gen,
+          });
+          return;
+        }
+        sendWorkerErr(req.id, -32_000, errorText(error), {
+          code: errorCodeOf(error) ?? "plugin_fault",
+          pluginId,
+          generation: gen,
+        });
+      }
+      return;
+    }
+
+    if (req.method === "plugin.callTool") {
+      const pl = plugins.get(pluginId);
+      const gen = numParam(p, "generation");
+      if (!pl || !pl.enabled || pl.generation !== gen) {
+        sendWorkerErr(
+          req.id,
+          PLUGIN_STALE_GENERATION_CODE,
+          "plugin_disabled: stale generation token",
+          { code: "stale_generation", pluginId, generation: gen },
+        );
+        return;
+      }
+      const active = pl.activeHostPlugin;
+      const toolName = strParam(p, "toolName") || strParam(p, "name");
+      const entry = active?.tools.get(toolName);
+      if (!active || !entry) {
+        sendWorkerErr(req.id, -32_601, `unknown plugin tool: ${toolName}`, {
+          code: "unknown_tool",
+          pluginId,
+          toolName,
+        });
+        return;
+      }
+      let argsObj: Record<string, unknown> = {};
+      if (isRecord(p.arguments)) {
+        argsObj = p.arguments;
+      } else if (isRecord(p.args)) {
+        argsObj = p.args;
+      }
+      const callContext = isRecord(p.context) ? p.context : {};
+      try {
+        const raw = await Promise.resolve(entry.handler(argsObj, callContext));
+        const current = plugins.get(pluginId);
+        if (
+          !current ||
+          !current.enabled ||
+          current.generation !== gen ||
+          active.controller.signal.aborted
+        ) {
+          sendWorkerErr(
+            req.id,
+            PLUGIN_STALE_GENERATION_CODE,
+            "plugin_disabled: generation revoked during callTool",
+            { code: "stale_generation", pluginId, generation: gen },
+          );
+          return;
+        }
+        const normalized = normalizeToolCallResult(raw);
+        sendWorkerOk(req.id, {
+          ok: true,
+          generation: gen,
+          result: normalized,
         });
       } catch (error) {
         if (isHostCallbackError(error)) {

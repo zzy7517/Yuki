@@ -149,9 +149,20 @@ export class CodeReviewPlugin implements HostPlugin {
     if (!ctx) {
       throw disabled();
     }
+    const workspace = ctx.readWorkspace();
+    const resolvedTaskId = await Promise.resolve(
+      workspace.resolveTaskId(context),
+    );
+    const resolvedContext: PluginActionContext =
+      resolvedTaskId !== undefined && resolvedTaskId !== ""
+        ? { ...context, taskId: resolvedTaskId }
+        : context;
     const { target, path } = diffAction(
-      ctx.readWorkspace(),
-      context,
+      {
+        ...workspace,
+        resolveTaskId: () => resolvedTaskId,
+      },
+      resolvedContext,
       "/review",
     );
     const report = await this.runReview({
