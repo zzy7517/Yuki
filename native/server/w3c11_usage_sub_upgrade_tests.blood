@@ -310,6 +310,28 @@ exit 1
         assert cur5.plan == .Some("team")
         assert cur5.pools_json.contains("0.42")
         assert cur5.pools_json.contains("604800000")
+
+        // 8. Unified `cursor-agent` exiting non-zero MUST report `provider_error` (not `unreadable`)!
+        let fail_cli = std.path.join(tmp.path(), "mock-cursor-agent-fail")
+        w3c11_write_file(
+            fail_cli,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'grok 2.0.0 [unified]'; exit 0; fi
+if [ "$1" = "usage" ]; then echo '{"status":"ok","usedPercent":42}'; exit 1; fi
+exit 1
+"#,
+        )?
+        w3c11_chmod_exec(fail_cli)?
+        let _ = host_db_set_setting(db, DSUB_CURSOR_SETTING_CLI, fail_cli, now + 280_000i64)?
+        let _ = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"cursor\",\"force\":true}", caller, now + 280_000i64,
+        )
+        w3c11_poll_dsub_until_idle(db, mut rt, "primary", now + 280_000i64)
+        let cache6 = dsub_load_cache(db, "primary")?
+        let .Some(cur6) = dsub_find_cached(cache6, "cursor", .None) else { assert false; return }
+        assert cur6.status == "error"
+        assert cur6.reason == .Some("provider_error")
     }
 }
 
@@ -780,9 +802,17 @@ setTimeout(() => process.exit(0), 25000);
         let mid_st = upg_read_public_status(data_dir, now + 20i64)
         assert mid_st is .Some(UpgStoredStatus { phase: "waiting", .. })
 
-        // Complete the chat reply and pump `domain_upgrade_poll` to confirmed supervisor hand-off!
+        // Complete the chat reply and verify the host poll loop (`dsub_poll`) advances
+        // stage out of `"waiting"` into `"fetching"` WITHOUT calling `domain_upgrade_poll` directly!
         db.exec("UPDATE message SET status = 'done' WHERE id = 'msg-1';")?
-        let (exit_req, tick_ms) = w3c11_poll_upgrade_until_exit(db, mut rt, now + 100i64)
+        let dsub_evs: Vec<HostWireOutboundEvent> = []
+        let dsub_dirty: Vec<str> = []
+        dsub_poll(db, mut rt, now + 100i64, mut dsub_evs, mut dsub_dirty)
+        let .Some(after_dsub_run) = upg_runner_load(data_dir) else { assert false; return }
+        assert after_dsub_run.stage == "fetching"
+
+        // Pump `domain_upgrade_poll` to confirmed supervisor hand-off!
+        let (exit_req, tick_ms) = w3c11_poll_upgrade_until_exit(db, mut rt, now + 150i64)
         assert exit_req
         assert domain_upgrade_checkout_head(work_dir) == .Some(v2_sha.clone())
         assert std.sys.Fs.exists(std.path.join(work_dir, "apps/client/dist/.upgrade-next/index.html"))?
@@ -800,6 +830,57 @@ setTimeout(() => process.exit(0), 25000);
         assert !upg_writer_can_write(mut coop)
         // Cancel / halt MUST refuse once handoff is confirmed!
         assert !domain_upgrade_halt(db, mut rt, tick_ms + 10i64)
+
+        // Cancel / halt during active `"stopping"` hand-off (`handoff == "asking"`) MUST
+        // return `false` AND preserve `upgrade-runner.json` on disk!
+        let cur_pid = std.sys.Process.pid().to_i64()
+        let stop_id = "upg-stopping-test"
+        let _ = upg_write_status_file(data_dir, UpgStoredStatus {
+            id: stop_id.clone(),
+            state: "running",
+            phase: "stopping",
+            failed_phase: .None,
+            from_sha: v1_sha.clone(),
+            to_sha: .Some(v2_sha.clone()),
+            started_at: tick_ms + 20i64,
+            finished_at: .None,
+            busy: .None,
+            error: .None,
+            log: [],
+            owner: "host",
+            pid: cur_pid,
+        })
+        upg_runner_save(data_dir, UpgRunnerState {
+            id: stop_id,
+            from_sha: v1_sha,
+            target_sha: v2_sha,
+            branch: "main",
+            upstream: "origin/main",
+            release_pin: .None,
+            force: true,
+            moved: true,
+            handoff: "asking",
+            stage: "stopping",
+            checkout_dir: work_dir,
+            web_dir: .None,
+            started_at: tick_ms + 20i64,
+            last_poll_ms: tick_ms + 20i64,
+            next_wait_poll_ms: tick_ms + 20i64,
+            wait_ms: 600_000i64,
+            poll_ms: 2_000i64,
+            install_ms: 60_000i64,
+            build_ms: 60_000i64,
+            dry_run_ms: 60_000i64,
+            exit_requested: false,
+            tail_lines: [],
+            cmd_label: "",
+        })
+        let cancel_stop = domain_upgrade_dispatch(db, mut rt, "upgrade", "cancel", "{}", caller, tick_ms + 30i64)
+        let .Some(.Ok { result_json: cancel_stop_j, .. }) = cancel_stop else { assert false; return }
+        assert cancel_stop_j.contains("\"cancelled\":false")
+        assert std.sys.Fs.exists(upg_runner_path(data_dir))?
+        assert !domain_upgrade_halt(db, mut rt, tick_ms + 40i64)
+        assert std.sys.Fs.exists(upg_runner_path(data_dir))?
     }
 }
 

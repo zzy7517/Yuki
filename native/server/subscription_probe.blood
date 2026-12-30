@@ -663,6 +663,17 @@ priv fn dsub_probe_cursor_primary(
 }
 
 priv fn dsub_step_cursor(mut job: DsubProbe) -> Option<str> {
+    if job.kind == .CursorUnified && job.initialized {
+        return match try job.child.try_wait() {
+            .Ok(.Some(.Code { code: 0u8 })) => {
+                let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
+                .Some(dsub_cursor_parse_unified(mut job.reading, full_b.into_str_lossy()))
+            },
+            .Ok(.Some(_)) => .Some("provider_error"),
+            .Ok(.None) => .None,
+            .Err(_) => .Some("provider_error"),
+        }
+    }
     for _ in 0..32 {
         let got = try {
             job.child.read_stdout_within(mut job.output, 0)?
@@ -674,11 +685,20 @@ priv fn dsub_step_cursor(mut job: DsubProbe) -> Option<str> {
             return .Some("unreadable")
         }
         if got == 0 {
+            if job.kind == .CursorUnified {
+                job.initialized = true
+                return match try job.child.try_wait() {
+                    .Ok(.Some(.Code { code: 0u8 })) => {
+                        let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
+                        .Some(dsub_cursor_parse_unified(mut job.reading, full_b.into_str_lossy()))
+                    },
+                    .Ok(.Some(_)) => .Some("provider_error"),
+                    .Ok(.None) => .None,
+                    .Err(_) => .Some("provider_error"),
+                }
+            }
             let full_b = std.mem.replace(mut job.output, std.bytes.Bytes.new())
             let full = full_b.into_str_lossy()
-            if job.kind == .CursorUnified {
-                return .Some(dsub_cursor_parse_unified(mut job.reading, full))
-            }
             // Split trailing `\n<http_code>` appended by `--write-out "\n%{http_code}"`.
             let last_nl: Option<u64> = .None
             for i in 0..full.len() {
@@ -1308,7 +1328,7 @@ priv fn dsub_poll(
         if saved is .Err(_) { dirty.push("subscription") }
         reg_push_unique(mut completed, machine_id)
     }
-    if has_upgrade_child {
+    if has_upgrade_child || upg_runner_exists(rt.subs.data_dir) {
         let _ = domain_upgrade_poll(db, mut rt, now, mut events, mut dirty)
     }
     for mid in completed {
