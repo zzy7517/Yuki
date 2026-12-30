@@ -648,10 +648,153 @@ test "M-088 SSH ControlPath + -i key reuse & unified remote binding guards (work
         let r_rem_ok = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-ok\"}", caller, now + 10i64)
         assert r_rem_ok is .Some(.Ok { result_json: "{\"terminals\":[]}", .. })
 
+        // Matching legacy projectId succeeds; mismatched/unknown projectId MUST refuse with `no_workspace`!
+        let r_rem_proj_ok = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-ok\",\"projectId\":\"proj-rem\"}", caller, now + 10i64)
+        assert r_rem_proj_ok is .Some(.Ok { result_json: "{\"terminals\":[]}", .. })
+        let r_rem_proj_bad = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-ok\",\"projectId\":\"wrong-proj\"}", caller, now + 10i64)
+        assert r_rem_proj_bad is .Some(.Err { problem_code: .Some("no_workspace"), .. })
+
+        // Unbound directoryId on a remote local-mode task that HAS explicit task_workspace rows MUST refuse with `no_workspace`!
+        {
+            let ins_d2 = db.prepare(
+                "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+                 VALUES ('dir-rem-2', ?1, '/remote/proj/other', 0, ?2, ?2);",
+            )?
+            defer ins_d2.finalize_quiet()
+            ins_d2.bind_text(1, machine_id)?
+            ins_d2.bind_i64(2, now)?
+            let _ = ins_d2.step()?
+            db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-rem', 'dir-rem-2', 1);")?
+            let ins_tb = db.prepare(
+                "INSERT INTO task (id, project_id, machine_id, assignee_agent, title, description, status, workspace_mode, created_at, updated_at)
+                 VALUES ('t-rem-bound', 'proj-rem', ?1, 'ag-rem', 'Bound Only Dir1', '', 'in_progress', 'local', ?2, ?2);",
+            )?
+            defer ins_tb.finalize_quiet()
+            ins_tb.bind_text(1, machine_id)?
+            ins_tb.bind_i64(2, now)?
+            let _ = ins_tb.step()?
+            db.exec("INSERT INTO task_workspace (task_id, directory_id, position, path, branch) VALUES ('t-rem-bound', 'dir-rem', 0, '/remote/proj/app', NULL);")?
+
+            // Foreign project with its own directory + remote group conversation
+            let ins_pf = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, archived, description, created_at, updated_at)
+                 VALUES ('proj-foreign', 'local', ?1, 'Foreign', 'project', 0, '', ?2, ?2);",
+            )?
+            defer ins_pf.finalize_quiet()
+            ins_pf.bind_text(1, machine_id)?
+            ins_pf.bind_i64(2, now)?
+            let _ = ins_pf.step()?
+            let ins_df = db.prepare(
+                "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+                 VALUES ('dir-foreign', ?1, '/remote/foreign/app', 0, ?2, ?2);",
+            )?
+            defer ins_df.finalize_quiet()
+            ins_df.bind_text(1, machine_id)?
+            ins_df.bind_i64(2, now)?
+            let _ = ins_df.step()?
+            db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-foreign', 'dir-foreign', 0);")?
+
+            let ins_c = db.prepare(
+                "INSERT INTO conversation (id, kind, name, project_id, created_at, updated_at)
+                 VALUES ('conv-rem', 'group', 'Rem Chat', 'proj-rem', ?1, ?1);",
+            )?
+            defer ins_c.finalize_quiet()
+            ins_c.bind_i64(1, now)?
+            let _ = ins_c.step()?
+            db.exec("INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES ('conv-rem', 'dir-rem', 0);")?
+            db.exec("INSERT INTO participant (conversation_id, agent_id, invited_at) VALUES ('conv-rem', 'ag-rem', 1000);")?
+        }
+        let r_bound_ok = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-bound\",\"directoryId\":\"dir-rem\"}", caller, now + 10i64)
+        assert r_bound_ok is .Some(.Ok { result_json: "{\"terminals\":[]}", .. })
+        let r_bound_bypass = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-bound\",\"directoryId\":\"dir-rem-2\"}", caller, now + 10i64)
+        assert r_bound_bypass is .Some(.Err { problem_code: .Some("no_workspace"), .. })
+        let r_foreign_proj = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-ok\",\"projectId\":\"proj-foreign\"}", caller, now + 10i64)
+        assert r_foreign_proj is .Some(.Err { problem_code: .Some("no_workspace"), .. })
+        let r_conv_ok = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"conversationId\":\"conv-rem\"}", caller, now + 10i64)
+        assert r_conv_ok is .Some(.Ok { result_json: "{\"terminals\":[]}", .. })
+        let r_conv_bad_proj = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"conversationId\":\"conv-rem\",\"projectId\":\"proj-foreign\"}", caller, now + 10i64)
+        assert r_conv_bad_proj is .Some(.Err { problem_code: .Some("no_workspace"), .. })
+
         let r_rem_wt_null = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-wt-null\"}", caller, now + 11i64)
         assert r_rem_wt_null is .Some(.Err { problem_code: .Some("no_workspace"), .. })
 
         let r_rem_home_bad = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalList", "{\"taskId\":\"t-rem-home-bad\"}", caller, now + 12i64)
         assert r_rem_home_bad is .Some(.Err { problem_code: .Some("no_workspace"), .. })
+    }
+}
+
+test "M-088 subsystem hardening: explicit empty envPairs never inherits host environ & close drops queued write_buf" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c3-sub")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        // 1. Explicit `envPairs: []` MUST NOT fall back to inheriting parent OS `environ` (`YUKI_SQLITE_LIB` must be empty)!
+        let open_json = "{\"terminalId\":\"t-empty-env\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"printf 'SQL=[%s]|TERM=[%s]\\n' \\\"$$YUKI_SQLITE_LIB\\\" \\\"$$TERM\\\"\"],\"cwd\":${std.json.encode<str>(tmp.path())},\"envPairs\":[],\"cols\":80,\"rows\":24}"
+        let ob = host_str_bytes(open_json)
+        let ocur = std.json.Cursor.new(ob.view_of())
+        let odoc = match host_json_parse_object(mut ocur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let res_open = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "open", odoc, 43_000i64)
+        let .Some(.Ok { events: init_evs, .. }) = res_open else {
+            fail ServerError.Assertion { detail: "terminal.open with empty envPairs failed" }
+        }
+        let collected = std.bytes.Bytes.new()
+        for i in 0..init_evs.len() {
+            if init_evs[i].name == "terminal:data" {
+                collected.push_str(init_evs[i].data_json)
+            }
+        }
+        let dl = std.sys.Clock.now() + 3_000_000_000u64
+        while std.sys.Clock.now() < dl && rt.subs.has_active_ptys() {
+            let evs = host_subsystems_poll_ptys(mut rt.subs)
+            for i in 0..evs.len() {
+                if evs[i].name == "terminal:data" {
+                    collected.push_str(evs[i].data_json)
+                }
+            }
+        }
+        let out_str = collected.into_str_lossy()
+        assert dws_contains_substr(out_str, "SQL=[]|TERM=[xterm-256color]")
+
+        // 2. `terminal.close` drops queued `write_buf` bytes instead of flushing them to the dying PTY!
+        //    Spawn a slave that sleeps before reading stdin, queue 128 KiB (exceeding 16x1 KiB slices so
+        //    `pendingBytes > 0` remains in `write_buf`) ending with a sentinel command, then immediately
+        //    call `terminal.close` and verify the sentinel file is NEVER created.
+        let sentinel = std.path.join(tmp.path(), "must-not-run")
+        let close_open = "{\"terminalId\":\"t-drop-close\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"stty -echo; read -r line; printf '%s' \\\"$$line\\\" > ${sentinel}\"],\"cwd\":${std.json.encode<str>(tmp.path())},\"envPairs\":[\"PATH=/usr/bin:/bin\"],\"cols\":80,\"rows\":24}"
+        let cob = host_str_bytes(close_open)
+        let cocur = std.json.Cursor.new(cob.view_of())
+        let codoc = match host_json_parse_object(mut cocur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let res_co = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "open", codoc, 43_010i64)
+        assert res_co is .Some(.Ok { .. })
+
+        // Queue 64 KiB of spaces + trailing newline so > 48 KiB remains queued in `entry.write_buf`
+        // after `subs_step_pty_io`'s 16x1 KiB slices; immediately close so the trailing `\n` is dropped!
+        let pad = std.bytes.Bytes.with_capacity(65_537)
+        for _ in 0..65_536 { pad.push_byte('x') }
+        pad.push_byte('\n')
+        let wr_json = "{\"terminalId\":\"t-drop-close\",\"data\":${std.json.encode<str>(pad.into_str_lossy())}}"
+        let wrb = host_str_bytes(wr_json)
+        let wrcur = std.json.Cursor.new(wrb.view_of())
+        let wrdoc = match host_json_parse_object(mut wrcur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let res_wr = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "write", wrdoc, 43_011i64)
+        let .Some(.Ok { result_json: wr_out, .. }) = res_wr else {
+            fail ServerError.Assertion { detail: "terminal.write failed" }
+        }
+        let wr_out_b = host_str_bytes(wr_out)
+        let wr_out_cur = std.json.Cursor.new(wr_out_b.view_of())
+        let wr_out_doc = match host_json_parse_object(mut wr_out_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        assert (acp_json_opt_u64(wr_out_doc, "pendingBytes") ?? 0u64) > 0u64
+
+        let clb = host_str_bytes("{\"terminalId\":\"t-drop-close\"}")
+        let clcur = std.json.Cursor.new(clb.view_of())
+        let cldoc = match host_json_parse_object(mut clcur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let res_cl = host_subsystems_try_dispatch(db, mut rt.subs, "terminal", "close", cldoc, 43_012i64)
+        assert res_cl is .Some(.Ok { .. })
+        assert !std.sys.Fs.exists(sentinel)?
     }
 }

@@ -279,16 +279,10 @@ priv fn dterm_insert(db: SqliteDb, rec: DtermRecord) needs { SqliteFfi } fails {
     ins.bind_i64(7, rec.rows)?
     ins.bind_i64(8, rec.started_at)?
     ins.bind_i64(9, if rec.open { 1 } else { 0 })?
-    match rec.exit_code {
-        .Some(c) => ins.bind_i64(10, c)?,
-        .None => ins.bind_null(10)?,
-    }
+    ins.bind_opt_i64(10, rec.exit_code)?
     ins.bind_text(11, rec.ring_text)?
     ins.bind_i64(12, rec.ring_end.to_i64())?
-    match rec.ssh_host_id {
-        .Some(hid) => ins.bind_text(13, hid)?,
-        .None => ins.bind_null(13)?,
-    }
+    ins.bind_opt_text(13, rec.ssh_host_id)?
     ins.bind_i64(14, rec.ssh_conn_gen.to_i64())?
     let _ = ins.step()?
 }
@@ -328,10 +322,7 @@ priv fn dterm_mark_exited(db: SqliteDb, terminal_id: str, code_opt: Option<i64>)
     match try {
         let u = db.prepare("UPDATE _domain_live_terminals SET open = 0, exit_code = ?1 WHERE terminal_id = ?2;")?
         defer u.finalize_quiet()
-        match code_opt {
-            .Some(c) => u.bind_i64(1, c)?,
-            .None => u.bind_null(1)?,
-        }
+        u.bind_opt_i64(1, code_opt)?
         u.bind_text(2, terminal_id)?
         let _ = u.step()?
         true
@@ -471,10 +462,7 @@ priv fn dterm_ingest_subsystem_events(
             let _ = dterm_mark_exited(db, tid, code_opt)
             let w = std.json.Writer.with_capacity(32)
             w.begin_object()
-            match code_opt {
-                .Some(c) => w.field_i64("code", c),
-                .None => w.field_null("code"),
-            }
+            host_json_write_opt_i64(mut w, "code", code_opt)
             w.end_object()
             out.push(HostWireOutboundEvent {
                 target: dterm_target_of(tid),
@@ -808,10 +796,11 @@ priv fn dterm_run_probe_cmd(
     let out = std.bytes.Bytes.with_capacity(512)
     let deadline = std.sys.Clock.now() + timeout_ns
     loop {
-        if std.sys.Clock.now() >= deadline || out.len() >= 16_384u64 {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline || out.len() >= 16_384u64 {
             break
         }
-        let rem = deadline - std.sys.Clock.now()
+        let rem = deadline - now_ns
         let slice = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
         let got: i64 = try {
             child.read_stdout_within(mut out, slice)?.to_i64()
@@ -892,15 +881,11 @@ pub fn domain_terminal_resolve_shell_with_probe(
     if account_shell_opt is .Some(acc) && !acc.trim().is_empty() {
         candidates.push(acc.trim().clone())
     }
-    candidates.push("/bin/zsh")
-    candidates.push("/usr/bin/zsh")
-    candidates.push("/usr/local/bin/zsh")
-    candidates.push("/opt/homebrew/bin/zsh")
-    candidates.push("/bin/bash")
-    candidates.push("/usr/bin/bash")
-    candidates.push("/usr/local/bin/bash")
-    candidates.push("/opt/homebrew/bin/bash")
-    candidates.push("/bin/sh")
+    let known_shells: Vec<str> = [
+        "/bin/zsh", "/usr/bin/zsh", "/usr/local/bin/zsh", "/opt/homebrew/bin/zsh",
+        "/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash", "/bin/sh",
+    ]
+    for i in 0..known_shells.len() { candidates.push(known_shells[i].clone()) }
 
     let chosen = "/bin/sh"
     for i in 0..candidates.len() {
@@ -1069,6 +1054,37 @@ priv fn dterm_check_agent_binding_guards(
     true
 }
 
+priv fn dterm_resolve_legacy_dir_id(
+    db: SqliteDb,
+    owner_project_id: str,
+    req_dir_opt: Option<str>,
+    req_proj_opt: Option<str>,
+) -> Result<Option<str>, (str, str)> needs { SqliteFfi } {
+    if req_dir_opt is .Some(d) && !d.is_empty() {
+        return .Ok(.Some(d.clone()))
+    }
+    let .Some(legacy_pid) = req_proj_opt else { return .Ok(.None) }
+    if legacy_pid.is_empty() || legacy_pid == owner_project_id {
+        return .Ok(.None)
+    }
+    let dir_opt: Option<str> = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT directory_id FROM (
+             SELECT directory_id, position, 0 AS grp FROM project_directory WHERE project_id = ?1
+             UNION ALL
+             SELECT directory_id, created_at AS position, 1 AS grp FROM project_repo_checkout WHERE project_id = ?1
+         ) ORDER BY grp ASC, position ASC, directory_id ASC LIMIT 1;",
+        legacy_pid,
+    ) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(("db_error", err.format())),
+    }
+    match dir_opt {
+        .Some(did) if !did.is_empty() => .Ok(.Some(did)),
+        _ => .Err(("no_workspace", "This workspace is unavailable")),
+    }
+}
+
 /// Resolves validated task/conversation workspace binding, preferring `domain_workspace_where`
 /// and applying an aligned remote-SSH fallback (canonical scope format, `tasks.branchPrefix`,
 /// `project_repo_checkout`, `worktree` path check, `agent_home` & `machineForAgent` guards)
@@ -1089,8 +1105,22 @@ priv fn dterm_resolve_where(
     let task_id_opt = acp_json_opt_str(doc, "taskId")
     let conv_id_opt = acp_json_opt_str(doc, "conversationId")
     let req_dir_opt = acp_json_opt_str(doc, "directoryId")
+    let req_proj_opt = acp_json_opt_str(doc, "projectId")
     let branch_prefix = dterm_read_branch_prefix(db)
     if task_id_opt is .Some(tid) && !tid.is_empty() && conv_id_opt.is_none() {
+        let task_proj = match try host_sql_query_opt_text_1(
+            db,
+            "SELECT project_id FROM task WHERE id = ?1 AND archived_at IS NULL LIMIT 1;",
+            tid,
+        ) {
+            .Ok(.Some(pid)) if !pid.is_empty() => pid,
+            .Ok(_) => return .Err(("no_workspace", "This workspace is unavailable")),
+            .Err(err) => return .Err(("db_error", err.format())),
+        }
+        let eff_dir = match dterm_resolve_legacy_dir_id(db, task_proj, req_dir_opt, req_proj_opt) {
+            .Ok(v) => v ?? "",
+            .Err(e) => return .Err(e),
+        }
         let row_opt: Result<Option<(str, str, Option<str>, str, Option<str>, str, str, Option<str>, str)>, ServerError> = try {
             let s = db.prepare(
                 "SELECT t.project_id, p.kind, p.owner_agent_id, t.workspace_mode, t.assignee_agent,
@@ -1104,7 +1134,9 @@ priv fn dterm_resolve_where(
                      SELECT project_id, directory_id, 1000000 AS position FROM project_repo_checkout
                  ) pd ON pd.project_id = t.project_id
                    AND ((w.directory_id IS NOT NULL AND pd.directory_id = w.directory_id)
-                        OR (w.directory_id IS NULL AND (?2 = '' OR pd.directory_id = ?2)))
+                        OR (w.directory_id IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM task_workspace w2 WHERE w2.task_id = t.id)
+                            AND (?2 = '' OR pd.directory_id = ?2)))
                  JOIN directory d ON d.id = pd.directory_id
                  JOIN machine m ON m.id = d.machine_id
                  WHERE t.id = ?1 AND t.archived_at IS NULL AND p.archived = 0 AND p.deleted_at IS NULL
@@ -1114,7 +1146,7 @@ priv fn dterm_resolve_where(
             )?
             defer s.finalize_quiet()
             s.bind_text(1, tid)?
-            s.bind_text(2, req_dir_opt ?? "")?
+            s.bind_text(2, eff_dir)?
             match s.step()? {
                 .Done => Option.None,
                 .Row => Option.Some((
@@ -1177,6 +1209,19 @@ priv fn dterm_resolve_where(
         }
     }
     if conv_id_opt is .Some(cid) && !cid.is_empty() && task_id_opt.is_none() {
+        let conv_proj = match try host_sql_query_opt_text_1(
+            db,
+            "SELECT project_id FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+            cid,
+        ) {
+            .Ok(.Some(pid)) if !pid.is_empty() => pid,
+            .Ok(_) => return .Err(("no_workspace", "This workspace is unavailable")),
+            .Err(err) => return .Err(("db_error", err.format())),
+        }
+        let eff_dir = match dterm_resolve_legacy_dir_id(db, conv_proj, req_dir_opt, req_proj_opt) {
+            .Ok(v) => v ?? "",
+            .Err(e) => return .Err(e),
+        }
         let row_opt: Result<Option<(str, str, Option<str>, str, str, str)>, ServerError> = try {
             let s = db.prepare(
                 "SELECT c.project_id, p.kind, p.owner_agent_id, d.id, d.machine_id, d.path
@@ -1195,7 +1240,7 @@ priv fn dterm_resolve_where(
             )?
             defer s.finalize_quiet()
             s.bind_text(1, cid)?
-            s.bind_text(2, req_dir_opt ?? "")?
+            s.bind_text(2, eff_dir)?
             match s.step()? {
                 .Done => Option.None,
                 .Row => Option.Some((
@@ -1484,10 +1529,7 @@ priv fn dterm_handle_attach(
     w.field_str("text", rec.ring_text)
     w.field_u64("end", rec.ring_end)
     w.field_bool("open", rec.open)
-    match rec.exit_code {
-        .Some(c) => w.field_i64("code", c),
-        .None => w.field_null("code"),
-    }
+    host_json_write_opt_i64(mut w, "code", rec.exit_code)
     w.end_object()
     .Ok { result_json: w.finish(), events: move all_events }
 }
