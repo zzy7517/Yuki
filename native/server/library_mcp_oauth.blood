@@ -1,0 +1,1461 @@
+namespace yuki_server
+
+// ============================================================================
+// M-107: Real MCP OAuth 2.1 (RFC 9728 / RFC 8414 / RFC 7591 DCR /
+// Ephemeral 127.0.0.1:0 Loopback Callback + Manual Paste Fallback + Real PKCE
+// Token Exchange & Refresh) and Real Streamable HTTP & Legacy SSE MCP Probing
+// (`library_mcp_oauth.blood`).
+// ============================================================================
+
+priv const LIB_MCP_HTTP_TIMEOUT_MS: u64 = 15_000
+priv const LIB_MCP_PROTOCOL_VERSION: str = "2025-03-26"
+
+// ============================================================================
+// PART 1: Real MCP OAuth 2.1 Discovery (RFC 9728 -> RFC 8414 -> RFC 7591 DCR),
+//         Ephemeral Loopback Callback Server (`127.0.0.1:0`), PKCE Exchange & Refresh
+// ============================================================================
+
+/// Extracts `resource_metadata="..."` or `resource_metadata=...` from a `WWW-Authenticate` header (RFC 9728).
+pub fn lib_oauth_metadata_from_header(header: str) -> Option<str> {
+    let low = host_ascii_lower(header)
+    let needle = "resource_metadata="
+    if needle.len() > low.len() { return .None }
+    let lim = low.len() - needle.len() + 1
+    let found_pos: Option<u64> = for i in 0..lim {
+        let ok = for j in 0..needle.len() {
+            if low.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if ok { break .Some(i + needle.len()) }
+    } else { .None }
+    let .Some(start) = found_pos else { return .None }
+    if start >= header.len() { return .None }
+    if header.byte(start) == '"' {
+        let end = host_str_find_byte(header, '"', start + 1) ?? header.len()
+        let val = host_str_slice(header, start + 1, end)
+        return if val.is_empty() { .None } else { .Some(val) }
+    }
+    let end = for i in start..header.len() {
+        let c = header.byte(i)
+        if c == ' ' || c == '\t' || c == ',' || c == ';' { break i }
+    } else { header.len() }
+    let val = host_str_slice(header, start, end)
+    if val.is_empty() { .None } else { .Some(val) }
+}
+
+priv fn lib_oauth_resource_metadata_urls(resource: str, www_auth: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if www_auth is .Some(hdr) {
+        if lib_oauth_metadata_from_header(hdr) is .Some(named) {
+            if lib_http_resolve_url(resource, named) is .Ok(resolved) {
+                out.push(resolved)
+            }
+        }
+    }
+    if lib_http_parse_url(resource) is .Ok(u) {
+        let p = host_trim_trailing_slash(u.path)
+        if !p.is_empty() && p != "/" {
+            out.push("${u.origin}/.well-known/oauth-protected-resource$p")
+        }
+        out.push("${u.origin}/.well-known/oauth-protected-resource")
+    }
+    out
+}
+
+priv fn lib_oauth_issuer_urls(issuer: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if lib_http_parse_url(issuer) is .Ok(u) {
+        let p = if u.path == "/" { "" } else { host_trim_trailing_slash(u.path) }
+        if !p.is_empty() {
+            out.push("${u.origin}/.well-known/oauth-authorization-server$p")
+            out.push("${u.origin}/.well-known/openid-configuration$p")
+            out.push("${u.origin}$p/.well-known/openid-configuration")
+            out.push("${u.origin}$p/.well-known/oauth-authorization-server")
+        } else {
+            out.push("${u.origin}/.well-known/oauth-authorization-server")
+            out.push("${u.origin}/.well-known/openid-configuration")
+        }
+    }
+    out
+}
+
+priv fn lib_oauth_get_json_obj(url: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let resp = match lib_http_request("GET", url, [("Accept", "application/json")], .None, 8_000u64) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .None
+    }
+    let ok = try {
+        std.json.Value.parse(resp.body)?.is_object()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if ok { .Some(resp.body) } else { .None }
+}
+
+priv struct LibOAuthDiscovered {
+    authorization_endpoint: str
+    token_endpoint: str
+    registration_endpoint: Option<str>
+}
+
+priv fn lib_oauth_discover(
+    resource_url: str,
+) -> Result<LibOAuthDiscovered, (str, bool)> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let probe = match lib_http_request("GET", resource_url, [], .None, 8_000u64) {
+        .Ok(r) => r,
+        .Err((_, msg)) => return .Err(("the server could not be reached: $msg", false)),
+    }
+    let challenged = probe.status == 401u16
+    let www_auth = lib_http_header_get(probe.headers, "www-authenticate")
+    let prm_urls = lib_oauth_resource_metadata_urls(resource_url, www_auth)
+    let issuer_opt: Option<str> = .None
+    for i in 0..prm_urls.len() {
+        let .Some(body) = lib_oauth_get_json_obj(prm_urls[i]) else { continue }
+        let b = host_str_bytes(body)
+        let c = std.json.Cursor.new(b.view_of())
+        if (try c.next_doc()) is .Ok(.Some(doc)) {
+            if acp_json_opt_field(doc, "authorization_servers") is .Some(arr_init) {
+                if acp_json_kind_or_null(arr_init) == .Array {
+                    let arr = arr_init
+                    loop {
+                        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+                        if acp_json_as_str_opt(el) is .Some(s) && !s.is_empty() {
+                            issuer_opt = .Some(s)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if issuer_opt.is_some() { break }
+    }
+    let .Some(issuer) = issuer_opt else {
+        let msg = if challenged {
+            "this server asked for a sign-in but did not say where"
+        } else {
+            "this server did not ask for a sign-in"
+        }
+        return .Err((msg, challenged))
+    }
+    let as_urls = lib_oauth_issuer_urls(issuer)
+    for i in 0..as_urls.len() {
+        let .Some(body) = lib_oauth_get_json_obj(as_urls[i]) else { continue }
+        let b = host_str_bytes(body)
+        let c = std.json.Cursor.new(b.view_of())
+        if (try c.next_doc()) is .Ok(.Some(doc)) {
+            let auth_ep = acp_json_opt_str(doc, "authorization_endpoint") ?? ""
+            let tok_ep = acp_json_opt_str(doc, "token_endpoint") ?? ""
+            if !auth_ep.is_empty() && !tok_ep.is_empty() {
+                let reg_ep: Option<str> = match acp_json_opt_str(doc, "registration_endpoint") {
+                    .Some(r) if !r.is_empty() => Option.Some(r),
+                    _ => Option.None,
+                }
+                return .Ok(LibOAuthDiscovered {
+                    authorization_endpoint: auth_ep,
+                    token_endpoint: tok_ep,
+                    registration_endpoint: reg_ep,
+                })
+            }
+        }
+    }
+    .Err(("the sign-in server did not answer", challenged))
+}
+
+/// RFC 7591 Dynamic Client Registration.
+priv fn lib_oauth_dcr_register(
+    reg_endpoint: str,
+    redirect_uri: str,
+) -> Result<(str, Option<str>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("client_name", "Yuki")
+    w.key("redirect_uris")
+    w.begin_array()
+    w.str(redirect_uri)
+    w.end_array()
+    w.key("grant_types")
+    w.begin_array()
+    w.str("authorization_code")
+    w.str("refresh_token")
+    w.end_array()
+    w.key("response_types")
+    w.begin_array()
+    w.str("code")
+    w.end_array()
+    w.field_str("token_endpoint_auth_method", "none")
+    w.end_object()
+    let resp = match lib_http_request(
+        "POST",
+        reg_endpoint,
+        [("Content-Type", "application/json"), ("Accept", "application/json")],
+        .Some(w.finish()),
+        8_000u64,
+    ) {
+        .Ok(r) => r,
+        .Err((_, msg)) => return .Err("the sign-in server refused to register: $msg"),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("the sign-in server refused to register")
+    }
+    let b = host_str_bytes(resp.body)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try c.next_doc() else {
+        return .Err("the sign-in server refused to register")
+    }
+    let cid = acp_json_opt_str(doc, "client_id") ?? ""
+    if cid.is_empty() {
+        return .Err("the sign-in server refused to register")
+    }
+    let csec: Option<str> = match acp_json_opt_str(doc, "client_secret") {
+        .Some(s) if !s.is_empty() => Option.Some(s),
+        _ => Option.None,
+    }
+    .Ok((cid, csec))
+}
+
+priv fn lib_oauth_pack_verifier(verifier: str, client_secret: Option<str>) -> str {
+    match client_secret {
+        .Some(sec) if !sec.is_empty() => "$verifier\n$sec",
+        _ => verifier.clone(),
+    }
+}
+
+priv fn lib_oauth_unpack_verifier(packed: str) -> (str, Option<str>) {
+    match host_str_find_byte(packed, '\n', 0u64) {
+        .Some(idx) => {
+            let v = host_str_slice(packed, 0u64, idx)
+            let s = host_str_slice(packed, idx + 1, packed.len())
+            (v, if s.is_empty() { .None } else { .Some(s) })
+        },
+        .None => (packed.clone(), .None),
+    }
+}
+
+/// Real ephemeral loopback callback listener on `127.0.0.1:0` for one MCP OAuth sign-in.
+pub struct LibMcpOAuthListener {
+    pub server_id: str
+    pub port: u16
+    pub redirect_uri: str
+    pub expected_state: str
+    pub expires_at: i64
+    raw_fd: i32
+}
+
+@derive(Copy, Eq)
+pub enum LibMcpOAuthPollOutcome {
+    Waiting
+    Completed
+    Failed
+    Expired
+}
+
+pub struct LibMcpOAuthBeginResult {
+    pub pending_id: str
+    pub authorization_url: str
+    pub redirect_uri: str
+    pub client_id: str
+}
+
+priv fn lib_mcp_oauth_listener_bind(
+    server_id: str,
+    expected_state: str,
+    expires_at: i64,
+) -> Option<LibMcpOAuthListener> needs { std.sys.Net } {
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) {
+        .Ok(fd) => move fd,
+        .Err(_) => return .None,
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            return .None
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        return .None
+    }
+    let raw_fd = std.os.into_raw(move listener)
+    .Some(LibMcpOAuthListener {
+        server_id: server_id.clone(),
+        port,
+        redirect_uri: "http://127.0.0.1:$port/callback",
+        expected_state: expected_state.clone(),
+        expires_at,
+        raw_fd,
+    })
+}
+
+pub fn lib_mcp_oauth_listener_close(mut listener: LibMcpOAuthListener) needs { std.sys.Net } {
+    if listener.raw_fd >= 0 {
+        host_fd_close(listener.raw_fd)
+        listener.raw_fd = -1
+    }
+}
+
+priv fn lib_oauth_landed_html(ok: bool) -> str {
+    let title = if ok { "Signed in" } else { "The sign-in did not complete" }
+    let line = if ok {
+        "You can close this tab and go back to Yuki."
+    } else {
+        "Go back to Yuki and start the sign-in again."
+    }
+    let zh = if ok {
+        "已登录，可以关掉这个页面回到 Yuki。"
+    } else {
+        "没有登录成功，回到 Yuki 重新登录一次。"
+    }
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>$title</title></head><body style=\"font-family:system-ui,sans-serif;padding:40px;color:#111\"><h1 style=\"font-size:20px\">$title</h1><p>$line</p><p lang=\"zh\">$zh</p></body></html>"
+}
+
+priv fn lib_oauth_send_http_html(client_fd: i32, ok: bool) needs { std.sys.Net, std.sys.Clock } {
+    let html = lib_oauth_landed_html(ok)
+    let status_line = if ok { "200 OK" } else { "400 Bad Request" }
+    let resp = std.bytes.Bytes.with_capacity(256 + html.len())
+    resp.push_str("HTTP/1.1 $status_line\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.len()}\r\nConnection: close\r\n\r\n")
+    resp.push_str(html)
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    let _ = lib_http_write_all(client_fd, resp, deadline)
+}
+
+/// Executes a real `POST token_endpoint` OAuth 2.1 token exchange (`authorization_code` or `refresh_token`).
+priv fn lib_oauth_token_exchange(
+    token_endpoint: str,
+    client_id: str,
+    client_secret: Option<str>,
+    resource: str,
+    fields: Vec<(str, str)>,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let form = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    for i in 0..fields.len() {
+        let (k, v) = fields[i]
+        if !first { form.push_byte('&') }
+        first = false
+        form.push_str(lib_dom_url_encode_component(k))
+        form.push_byte('=')
+        form.push_str(lib_dom_url_encode_component(v))
+    }
+    if !first { form.push_byte('&') }
+    form.push_str("client_id=${lib_dom_url_encode_component(client_id)}&resource=${lib_dom_url_encode_component(resource)}")
+    if client_secret is .Some(sec) && !sec.is_empty() {
+        form.push_str("&client_secret=${lib_dom_url_encode_component(sec)}")
+    }
+    let resp = match lib_http_request(
+        "POST",
+        token_endpoint,
+        [
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Accept", "application/json"),
+        ],
+        .Some(form.into_str_lossy()),
+        10_000u64,
+    ) {
+        .Ok(r) => r,
+        .Err((_, msg)) => return .Err("the sign-in did not complete: $msg"),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("the sign-in did not complete (HTTP ${resp.status})")
+    }
+    let b = host_str_bytes(resp.body)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try c.next_doc() else {
+        return .Err("the sign-in did not complete")
+    }
+    let access_token = acp_json_opt_str(doc, "access_token") ?? ""
+    if access_token.is_empty() {
+        return .Err("the sign-in did not complete")
+    }
+    let refresh_opt: Option<str> = match acp_json_opt_str(doc, "refresh_token") {
+        .Some(rt) if !rt.is_empty() => Option.Some(rt),
+        _ => Option.None,
+    }
+    let expires_at_opt: Option<i64> = match acp_json_opt_field(doc, "expires_in") {
+        .Some(ef) => match try ef.as_i64() {
+            .Ok(secs) if secs > 0i64 => Option.Some(now_ms + secs * 1000i64),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("accessToken", access_token)
+    if refresh_opt is .Some(rt) {
+        w.field_str("refreshToken", rt)
+    }
+    if expires_at_opt is .Some(ea) {
+        w.field_i64("expiresAt", ea)
+    }
+    w.field_str("tokenType", "Bearer")
+    w.field_str("tokenEndpoint", token_endpoint)
+    w.field_str("clientId", client_id)
+    if client_secret is .Some(sec) && !sec.is_empty() {
+        w.field_str("clientSecret", sec)
+    }
+    w.field_str("resource", resource)
+    w.field_i64("obtainedAt", now_ms)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Begins MCP OAuth 2.1 sign-in with real RFC 9728/8414/7591 discovery and ephemeral `127.0.0.1:0` listener.
+pub fn lib_mcp_oauth_begin_with_listener(
+    db: SqliteDb,
+    server_id: str,
+    resource_url: str,
+    now_ms: i64,
+) -> Result<(LibMcpOAuthBeginResult, Option<LibMcpOAuthListener>), (str, str)> needs {
+    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random
+} {
+    let offline_non_loopback = lib_http_is_offline_env() && !lib_http_is_loopback_url(resource_url)
+    let verifier = match try host_relay_random_token(32u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err((err.format(), "io_error")),
+    }
+    let vb = host_str_bytes(verifier)
+    let challenge = host_relay_sha256_b64url(vb.view_of())
+    let state = match try host_relay_random_token(16u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err((err.format(), "io_error")),
+    }
+    let pending_id = match try host_relay_random_token(16u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err((err.format(), "io_error")),
+    }
+    let expires_at = now_ms + LIB_DOM_OAUTH_WAIT_MS
+
+    let auth_endpoint = ""
+    let token_endpoint = ""
+    let client_id = "yuki"
+    let client_secret: Option<str> = .None
+    let redirect_uri = "http://127.0.0.1/callback"
+    let listener_opt: Option<LibMcpOAuthListener> = .None
+
+    if offline_non_loopback {
+        let origin = lib_dom_url_origin(resource_url)
+        auth_endpoint = "$origin/oauth/authorize"
+        token_endpoint = "$origin/oauth/token"
+    } else {
+        let disc = match lib_oauth_discover(resource_url) {
+            .Ok(d) => d,
+            .Err((msg, challenged)) => {
+                if challenged {
+                    match try {
+                        let up = db.prepare("UPDATE mcp_server SET auth = NULL, auth_required = 1, updated_at = ?1 WHERE id = ?2;")?
+                        defer up.finalize_quiet()
+                        up.bind_i64(1, now_ms)?
+                        up.bind_text(2, server_id)?
+                        let _ = up.step()?
+                        ()
+                    } {
+                        .Ok(()) | .Err(_) => (),
+                    }
+                }
+                return .Err((msg, "oauth_discovery_failed"))
+            },
+        }
+        auth_endpoint = disc.authorization_endpoint
+        token_endpoint = disc.token_endpoint
+        listener_opt = lib_mcp_oauth_listener_bind(server_id, state, expires_at)
+        if listener_opt is .Some(l) {
+            redirect_uri = l.redirect_uri.clone()
+        }
+        if disc.registration_endpoint is .Some(reg_ep) {
+            match lib_oauth_dcr_register(reg_ep, redirect_uri) {
+                .Ok((cid, csec)) => {
+                    client_id = cid
+                    client_secret = csec
+                },
+                .Err(msg) => {
+                    if listener_opt is .Some(l) {
+                        let l_mut = l
+                        lib_mcp_oauth_listener_close(mut l_mut)
+                    }
+                    return .Err((msg, "oauth_dcr_failed"))
+                },
+            }
+        }
+    }
+
+    let sep = if host_str_contains_byte(auth_endpoint, '?') { "&" } else { "?" }
+    let auth_url = "$auth_endpoint${sep}response_type=code&client_id=${lib_dom_url_encode_component(client_id)}&redirect_uri=${lib_dom_url_encode_component(redirect_uri)}&state=${lib_dom_url_encode_component(state)}&code_challenge=${lib_dom_url_encode_component(challenge)}&code_challenge_method=S256&resource=${lib_dom_url_encode_component(resource_url)}"
+    let packed_verifier = lib_oauth_pack_verifier(verifier, client_secret)
+
+    let save_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let ins = db.prepare(
+                "INSERT INTO mcp_oauth_pending (
+                    server_id, pending_id, state, verifier, challenge, resource,
+                    token_endpoint, redirect_uri, client_id, created_at, expires_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(server_id) DO UPDATE SET
+                    pending_id = excluded.pending_id,
+                    state = excluded.state,
+                    verifier = excluded.verifier,
+                    challenge = excluded.challenge,
+                    resource = excluded.resource,
+                    token_endpoint = excluded.token_endpoint,
+                    redirect_uri = excluded.redirect_uri,
+                    client_id = excluded.client_id,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at;",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, server_id)?
+            ins.bind_text(2, pending_id)?
+            ins.bind_text(3, state)?
+            ins.bind_text(4, packed_verifier)?
+            ins.bind_text(5, challenge)?
+            ins.bind_text(6, resource_url)?
+            ins.bind_text(7, token_endpoint)?
+            ins.bind_text(8, redirect_uri)?
+            ins.bind_text(9, client_id)?
+            ins.bind_i64(10, now_ms)?
+            ins.bind_i64(11, expires_at)?
+            let _ = ins.step()?
+
+            let up = db.prepare("UPDATE mcp_server SET auth_required = 1, updated_at = ?1 WHERE id = ?2;")?
+            defer up.finalize_quiet()
+            up.bind_i64(1, now_ms)?
+            up.bind_text(2, server_id)?
+            let _ = up.step()?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if save_res is .Err(err) {
+        if listener_opt is .Some(l) {
+            let l_mut = l
+            lib_mcp_oauth_listener_close(mut l_mut)
+        }
+        return .Err((err.format(), "db_error"))
+    }
+    .Ok((
+        LibMcpOAuthBeginResult {
+            pending_id,
+            authorization_url: auth_url,
+            redirect_uri,
+            client_id,
+        },
+        listener_opt,
+    ))
+}
+
+/// Completes a pending OAuth sign-in via real `POST token_endpoint` PKCE `authorization_code` exchange.
+pub fn lib_mcp_oauth_complete_callback(
+    db: SqliteDb,
+    server_id: str,
+    callback: str,
+    now_ms: i64,
+) -> Result<(), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let pending_opt: Option<(str, i64, str, str, str, str, str)> = match try {
+        let ps = db.prepare(
+            "SELECT state, expires_at, token_endpoint, client_id, verifier, redirect_uri, resource
+             FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;",
+        )?
+        defer ps.finalize_quiet()
+        ps.bind_text(1, server_id)?
+        let r: Option<(str, i64, str, str, str, str, str)> = match ps.step()? {
+            .Row => .Some((
+                ps.column_text(0)?,
+                ps.column_i64(1),
+                ps.column_text(2)?,
+                ps.column_text(3)?,
+                ps.column_text(4)?,
+                ps.column_text(5)?,
+                ps.column_text(6)?,
+            )),
+            .Done => .None,
+        }
+        r
+    } {
+        .Ok(opt) => opt,
+        .Err(err) => return .Err((err.format(), "db_error")),
+    }
+    let .Some((expected_state, expires_at, token_endpoint, raw_client_id, packed_verifier, redirect_uri, resource)) = pending_opt else {
+        return .Err(("no sign-in is waiting for this server", "oauth_expired"))
+    }
+    if expected_state.is_empty() || (expires_at > 0i64 && now_ms > expires_at) {
+        match try host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", server_id) {
+            .Ok(()) | .Err(_) => (),
+        }
+        return .Err(("the sign-in expired; start again", "oauth_expired"))
+    }
+    let client_id = if raw_client_id.is_empty() { "yuki" } else { raw_client_id }
+    let (verifier, client_secret) = lib_oauth_unpack_verifier(packed_verifier)
+
+    let cb_trimmed = callback.trim().clone()
+    let cb_for_parse = if host_starts_with_ci(cb_trimmed, "http://") || host_starts_with_ci(cb_trimmed, "https://") {
+        cb_trimmed
+    } else if cb_trimmed.starts_with("?") {
+        "http://127.0.0.1/callback$cb_trimmed"
+    } else {
+        "http://127.0.0.1/callback?$cb_trimmed"
+    }
+    let params = lib_dom_parse_query_params(cb_for_parse)
+    if lib_dom_map_lookup(params, "error") is .Some(e) && !e.is_empty() {
+        let desc = lib_dom_map_lookup(params, "error_description") ?? e
+        match try host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", server_id) {
+            .Ok(()) | .Err(_) => (),
+        }
+        return .Err(("sign-in refused: $desc", "oauth_denied"))
+    }
+    let state_opt = lib_dom_map_lookup(params, "state")
+    if state_opt != .Some(expected_state) {
+        return .Err(("the sign-in state did not match", "oauth_state_mismatch"))
+    }
+    let .Some(auth_code) = lib_dom_map_lookup(params, "code") else {
+        return .Err(("callback URL is missing authorization code", "bad_args"))
+    }
+    if auth_code.is_empty() {
+        return .Err(("callback URL is missing authorization code", "bad_args"))
+    }
+
+    let offline_non_loopback = lib_http_is_offline_env() && !lib_http_is_loopback_url(token_endpoint)
+    let auth_json = if offline_non_loopback {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("accessToken", "offline-test-${host_sha256_str("$server_id:$auth_code:$now_ms")}")
+        w.field_str("tokenType", "Bearer")
+        w.field_str("clientId", client_id)
+        w.field_str("tokenEndpoint", token_endpoint)
+        w.field_str("resource", resource)
+        w.field_i64("obtainedAt", now_ms)
+        w.end_object()
+        w.finish()
+    } else {
+        match lib_oauth_token_exchange(
+            token_endpoint,
+            client_id,
+            client_secret,
+            resource,
+            [
+                ("grant_type", "authorization_code"),
+                ("code", auth_code),
+                ("redirect_uri", redirect_uri),
+                ("code_verifier", verifier),
+            ],
+            now_ms,
+        ) {
+            .Ok(j) => j,
+            .Err(msg) => {
+                match try host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", server_id) {
+                    .Ok(()) | .Err(_) => (),
+                }
+                return .Err((msg, "oauth_exchange_failed"))
+            },
+        }
+    }
+
+    let commit_res: Result<(), ServerError> = try {
+        db.with_transaction() {
+            let up = db.prepare("UPDATE mcp_server SET auth = ?1, auth_required = 0, updated_at = ?2 WHERE id = ?3;")?
+            defer up.finalize_quiet()
+            up.bind_text(1, auth_json)?
+            up.bind_i64(2, now_ms)?
+            up.bind_text(3, server_id)?
+            let _ = up.step()?
+            host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", server_id)?
+        }?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match commit_res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err((err.format(), "db_error")),
+    }
+}
+
+/// Polls an open loopback OAuth callback listener for up to `wait_ms`.
+pub fn lib_mcp_oauth_listener_poll(
+    db: SqliteDb,
+    mut listener: LibMcpOAuthListener,
+    now_ms: i64,
+    wait_ms: u64,
+) -> LibMcpOAuthPollOutcome needs {
+    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock
+} {
+    if listener.raw_fd < 0 {
+        return .Failed
+    }
+    if listener.expires_at > 0i64 && now_ms > listener.expires_at {
+        lib_mcp_oauth_listener_close(mut listener)
+        return .Expired
+    }
+    let deadline_ns = std.sys.Clock.now() + wait_ms * 1_000_000u64
+    loop {
+        let lfd = std.os.from_raw(listener.raw_fd)
+        let accepted: Option<i32> = match try std.sys.Net.accept_nonblocking(lfd) {
+            .Ok(cfd) => .Some(std.os.into_raw(move cfd)),
+            .Err(_) => .None,
+        }
+        let _ = std.os.into_raw(move lfd)
+        let .Some(client_fd) = accepted else {
+            if wait_ms == 0u64 || std.sys.Clock.now() >= deadline_ns {
+                return .Waiting
+            }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            continue
+        }
+        let cf = std.os.from_raw(client_fd)
+        std.sys.Net.set_nonblocking(cf, true) ?? ()
+        let _ = std.os.into_raw(move cf)
+
+        let req_buf = std.bytes.Bytes.with_capacity(2048)
+        let req_dl = std.sys.Clock.now() + 2_000_000_000u64
+        loop {
+            if lib_http_find_hdr_sep(req_buf).is_some() || req_buf.len() >= 16_384u64 {
+                break
+            }
+            match host_fd_read(client_fd, mut req_buf) {
+                .Done { .. } => continue,
+                .WouldBlock => {
+                    if std.sys.Clock.now() >= req_dl { break }
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                },
+                .Eof | .Err { .. } => break,
+            }
+        }
+        let req_text = req_buf.into_str_lossy()
+        let lines = lib_split_lines(req_text)
+        let req_target = if !lines.is_empty() {
+            let line0 = lines[0]
+            match host_str_find_byte(line0, ' ', 0u64) {
+                .Some(s1) => match host_str_find_byte(line0, ' ', s1 + 1) {
+                    .Some(s2) => host_str_slice(line0, s1 + 1, s2),
+                    .None => host_str_slice(line0, s1 + 1, line0.len()),
+                },
+                .None => "/",
+            }
+        } else {
+            "/"
+        }
+        let q_idx = host_str_find_byte(req_target, '?', 0u64) ?? req_target.len()
+        let req_path = host_str_slice(req_target, 0u64, q_idx)
+        if req_path != "/callback" {
+            lib_oauth_send_http_html(client_fd, false)
+            host_fd_close(client_fd)
+            if wait_ms == 0u64 || std.sys.Clock.now() >= deadline_ns { return .Waiting }
+            continue
+        }
+        let full_cb = "http://127.0.0.1:${listener.port}$req_target"
+        let params = lib_dom_parse_query_params(full_cb)
+        if lib_dom_map_lookup(params, "state") != .Some(listener.expected_state.clone()) {
+            lib_oauth_send_http_html(client_fd, false)
+            host_fd_close(client_fd)
+            if wait_ms == 0u64 || std.sys.Clock.now() >= deadline_ns { return .Waiting }
+            continue
+        }
+        let done_ok = lib_mcp_oauth_complete_callback(db, listener.server_id, full_cb, now_ms) is .Ok(())
+        lib_oauth_send_http_html(client_fd, done_ok)
+        host_fd_close(client_fd)
+        lib_mcp_oauth_listener_close(mut listener)
+        return if done_ok { .Completed } else { .Failed }
+    }
+}
+
+/// Returns a valid Bearer access token for `server_id`, automatically performing a real
+/// `POST token_endpoint` `grant_type=refresh_token` refresh if within 60s of expiration.
+pub fn lib_mcp_oauth_get_token(
+    db: SqliteDb,
+    server_id: str,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let raw_auth = match try host_sql_query_opt_text_1(db, "SELECT auth FROM mcp_server WHERE id = ?1 LIMIT 1;", server_id) {
+        .Ok(.Some(a)) if !a.is_empty() => a,
+        _ => return .None,
+    }
+    let b = host_str_bytes(raw_auth)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try c.next_doc() else { return .None }
+    let access_token = acp_json_opt_str(doc, "accessToken") ?? ""
+    if access_token.is_empty() { return .None }
+    let expires_at_opt: Option<i64> = match acp_json_opt_field(doc, "expiresAt") {
+        .Some(ef) => match try ef.as_i64() { .Ok(v) => Option.Some(v), .Err(_) => Option.None },
+        .None => Option.None,
+    }
+    let needs_refresh = match expires_at_opt {
+        .Some(ea) => ea <= now_ms + 60_000i64,
+        .None => false,
+    }
+    if !needs_refresh {
+        return .Some(access_token)
+    }
+    let refresh_token = acp_json_opt_str(doc, "refreshToken") ?? ""
+    let token_endpoint = acp_json_opt_str(doc, "tokenEndpoint") ?? ""
+    let client_id = acp_json_opt_str(doc, "clientId") ?? "yuki"
+    let client_secret = acp_json_opt_str(doc, "clientSecret")
+    let resource = acp_json_opt_str(doc, "resource") ?? ""
+    if refresh_token.is_empty() || token_endpoint.is_empty() {
+        lib_mcp_oauth_mark_rejected(db, server_id, now_ms)
+        return .None
+    }
+    match lib_oauth_token_exchange(
+        token_endpoint,
+        client_id,
+        client_secret,
+        resource,
+        [("grant_type", "refresh_token"), ("refresh_token", refresh_token.clone())],
+        now_ms,
+    ) {
+        .Ok(new_auth_raw) => {
+            let final_auth = new_auth_raw.clone()
+            let nb = host_str_bytes(new_auth_raw)
+            let nc = std.json.Cursor.new(nb.view_of())
+            if (try nc.next_doc()) is .Ok(.Some(ndoc)) {
+                let new_access = acp_json_opt_str(ndoc, "accessToken") ?? ""
+                if acp_json_opt_str(ndoc, "refreshToken").is_none() {
+                    let w = std.json.Writer.with_capacity(new_auth_raw.len() + refresh_token.len() + 32)
+                    w.begin_object()
+                    w.field_str("accessToken", new_access)
+                    w.field_str("refreshToken", refresh_token)
+                    if acp_json_opt_field(ndoc, "expiresAt") is .Some(ea_f) {
+                        if (try ea_f.as_i64()) is .Ok(ea_v) { w.field_i64("expiresAt", ea_v) }
+                    }
+                    w.field_str("tokenType", "Bearer")
+                    w.field_str("tokenEndpoint", token_endpoint)
+                    w.field_str("clientId", client_id)
+                    if client_secret is .Some(cs) && !cs.is_empty() { w.field_str("clientSecret", cs) }
+                    w.field_str("resource", resource)
+                    w.field_i64("obtainedAt", now_ms)
+                    w.end_object()
+                    final_auth = w.finish()
+                }
+                match try {
+                    let up = db.prepare("UPDATE mcp_server SET auth = ?1, auth_required = 0, updated_at = ?2 WHERE id = ?3;")?
+                    defer up.finalize_quiet()
+                    up.bind_text(1, final_auth)?
+                    up.bind_i64(2, now_ms)?
+                    up.bind_text(3, server_id)?
+                    let _ = up.step()?
+                    ()
+                } {
+                    .Ok(()) | .Err(_) => (),
+                }
+                return if new_access.is_empty() { .None } else { .Some(new_access) }
+            }
+            .None
+        },
+        .Err(_) => {
+            lib_mcp_oauth_mark_rejected(db, server_id, now_ms)
+            .None
+        },
+    }
+}
+
+pub fn lib_mcp_oauth_mark_rejected(db: SqliteDb, server_id: str, now_ms: i64) needs { SqliteFfi } {
+    match try {
+        let up = db.prepare("UPDATE mcp_server SET auth = NULL, auth_required = 1, updated_at = ?1 WHERE id = ?2;")?
+        defer up.finalize_quiet()
+        up.bind_i64(1, now_ms)?
+        up.bind_text(2, server_id)?
+        let _ = up.step()?
+        ()
+    } {
+        .Ok(()) | .Err(_) => (),
+    }
+}
+
+// ============================================================================
+// PART 2: Real Streamable HTTP & Legacy SSE MCP Probing (`initialize` + `tools/list`)
+// ============================================================================
+
+pub struct LibSseEvent {
+    pub event: str
+    pub data: str
+}
+
+/// Parses complete SSE event blocks (`event:` + `data:` terminated by blank line).
+pub fn lib_mcp_sse_take_events(buf: str) -> (Vec<LibSseEvent>, str) {
+    let events: Vec<LibSseEvent> = []
+    let n = buf.len()
+    let block_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let sep_len: u64 = if i + 3 < n && buf.byte(i) == '\r' && buf.byte(i + 1) == '\n'
+            && buf.byte(i + 2) == '\r' && buf.byte(i + 3) == '\n'
+        {
+            4u64
+        } else if i + 1 < n && buf.byte(i) == '\n' && buf.byte(i + 1) == '\n' {
+            2u64
+        } else {
+            0u64
+        }
+        if sep_len > 0u64 {
+            let block = host_str_slice(buf, block_start, i)
+            let lines = lib_split_lines(block)
+            let ev_name = "message"
+            let data_lines: Vec<str> = []
+            for ln in lines {
+                if ln.starts_with("event:") {
+                    ev_name = lib_trim_str(host_str_slice(ln, 6u64, ln.len()))
+                } else if ln.starts_with("data:") {
+                    data_lines.push(lib_trim_str(host_str_slice(ln, 5u64, ln.len())))
+                }
+            }
+            if !data_lines.is_empty() {
+                let dbuf = std.bytes.Bytes.with_capacity(64)
+                for di in 0..data_lines.len() {
+                    if di > 0 { dbuf.push_byte('\n') }
+                    dbuf.push_str(data_lines[di])
+                }
+                events.push(LibSseEvent { event: ev_name, data: dbuf.into_str_lossy() })
+            }
+            i += sep_len
+            block_start = i
+        } else {
+            i += 1
+        }
+    }
+    let rest = if block_start < n { host_str_slice(buf, block_start, n) } else { "" }
+    (events, rest)
+}
+
+priv fn lib_mcp_http_extract_json_rpc(resp: LibHttpResponse) -> Result<str, str> {
+    let ct = host_ascii_lower(lib_http_header_get(resp.headers, "content-type") ?? "")
+    if lib_dom_contains_str(ct, "text/event-stream") {
+        let (evs, _) = lib_mcp_sse_take_events("${resp.body}\n\n")
+        let last_json: Option<str> = .None
+        for i in 0..evs.len() {
+            if evs[i].data.starts_with("{") {
+                last_json = .Some(evs[i].data.clone())
+            }
+        }
+        return match last_json {
+            .Some(j) => .Ok(j),
+            .None => .Err("it answered, but not as an MCP server does"),
+        }
+    }
+    let t = lib_trim_str(resp.body)
+    if t.is_empty() || !t.starts_with("{") {
+        return .Err("it answered, but not as an MCP server does")
+    }
+    .Ok(t)
+}
+
+priv fn lib_mcp_parse_tools_page(
+    frame: str,
+    mut tools: Vec<LibMcpRemoteTool>,
+) -> Result<Option<str>, str> {
+    let b = host_str_bytes(frame)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try c.next_doc() else {
+        return .Err("it answered, but not as an MCP server does")
+    }
+    if acp_json_opt_field(doc, "error") is .Some(ef) {
+        return .Err(acp_json_opt_str(ef, "message") ?? "the MCP server refused")
+    }
+    let .Some(res_c) = acp_json_opt_field(doc, "result") else {
+        return .Err("it answered, but not as an MCP server does")
+    }
+    let .Some(tarr_init) = acp_json_opt_field(res_c, "tools") else {
+        return .Err("it did not answer with a list of tools")
+    }
+    if acp_json_kind_or_null(tarr_init) != .Array {
+        return .Err("it did not answer with a list of tools")
+    }
+    let tarr = tarr_init
+    loop {
+        let .Some(te) = acp_json_next_elem(mut tarr) else { break }
+        if acp_json_opt_str(te, "name") is .Some(tname) && !tname.is_empty() {
+            let tdesc = acp_json_opt_str(te, "description") ?? ""
+            let tschema = match acp_json_opt_field(te, "inputSchema") {
+                .Some(sc) => match try sc.raw() {
+                    .Ok(r) => {
+                        let sb = std.bytes.Bytes.with_capacity(r.len)
+                        sb.push_bytes(r)
+                        sb.into_str_lossy()
+                    },
+                    .Err(_) => "{}",
+                },
+                .None => "{}",
+            }
+            tools.push(LibMcpRemoteTool {
+                name: tname,
+                description: tdesc,
+                input_schema_json: tschema,
+            })
+        }
+        continue
+    }
+    match acp_json_opt_str(res_c, "nextCursor") {
+        .Some(nc) if !nc.is_empty() => .Ok(.Some(nc)),
+        _ => .Ok(.None),
+    }
+}
+
+priv fn lib_mcp_parse_init_reply(frame: str) -> Result<(str, Option<str>, Option<str>), str> {
+    let b = host_str_bytes(frame)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try c.next_doc() else {
+        return .Err("it answered, but not as an MCP server does")
+    }
+    if acp_json_opt_field(doc, "error") is .Some(ef) {
+        return .Err(acp_json_opt_str(ef, "message") ?? "the MCP server refused")
+    }
+    let .Some(res_c) = acp_json_opt_field(doc, "result") else {
+        return .Err("it answered, but not as an MCP server does")
+    }
+    let proto = acp_json_opt_str(res_c, "protocolVersion") ?? LIB_MCP_PROTOCOL_VERSION
+    let sname: Option<str> = .None
+    let sver: Option<str> = .None
+    if acp_json_opt_field(res_c, "serverInfo") is .Some(si) {
+        sname = acp_json_opt_str(si, "name")
+        sver = acp_json_opt_str(si, "version")
+    }
+    .Ok((proto, sname, sver))
+}
+
+priv fn lib_mcp_build_http_headers(
+    custom_headers: Vec<(str, str)>,
+    bearer_opt: Option<str>,
+    proto_ver: str,
+    session_id: Option<str>,
+    is_sse_post: bool,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !is_sse_post {
+        out.push(("Content-Type", "application/json"))
+        out.push(("Accept", "application/json, text/event-stream"))
+        out.push(("Mcp-Protocol-Version", proto_ver.clone()))
+    } else {
+        out.push(("Content-Type", "application/json"))
+    }
+    let has_auth = false
+    for i in 0..custom_headers.len() {
+        let (k, v) = custom_headers[i]
+        if host_eq_ci(k, "authorization") { has_auth = true }
+        out.push((k.clone(), v.clone()))
+    }
+    if !has_auth {
+        if bearer_opt is .Some(tok) && !tok.is_empty() {
+            out.push(("Authorization", "Bearer $tok"))
+        }
+    }
+    if !is_sse_post {
+        if session_id is .Some(sid) && !sid.is_empty() {
+            out.push(("Mcp-Session-Id", sid.clone()))
+        }
+    }
+    out
+}
+
+priv fn lib_mcp_header_secrets(custom_headers: Vec<(str, str)>, bearer_opt: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..custom_headers.len() {
+        let (_, v) = custom_headers[i]
+        if !v.is_empty() { out.push(v.clone()) }
+    }
+    if bearer_opt is .Some(t) && !t.is_empty() {
+        out.push(t.clone())
+    }
+    out
+}
+
+priv fn lib_mcp_probe_fail(
+    why: str,
+    detail: str,
+    step: str,
+    secrets: Vec<str>,
+    server_name: Option<str>,
+    server_version: Option<str>,
+    start_ns: u64,
+) -> LibMcpProbeOutcome needs { std.sys.Clock } {
+    let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+    LibMcpProbeOutcome {
+        ok: false,
+        why: why.clone(),
+        detail: lib_mcp_scrub_secrets(detail, secrets),
+        step: step.clone(),
+        server_name: server_name.clone(),
+        server_version: server_version.clone(),
+        elapsed_ms: elapsed,
+        tools: [],
+        silent_clean_exit: false,
+    }
+}
+
+/// Real Streamable HTTP MCP probe (`POST initialize` -> `notifications/initialized` -> paginated `tools/list`).
+pub fn lib_mcp_http_probe_and_list(
+    url: str,
+    custom_headers: Vec<(str, str)>,
+    bearer_opt: Option<str>,
+    timeout_ms: u64,
+) -> LibMcpProbeOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let secrets = lib_mcp_header_secrets(custom_headers, bearer_opt)
+    let eff_ms = if timeout_ms == 0 { LIB_MCP_HTTP_TIMEOUT_MS } else { timeout_ms }
+
+    let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$LIB_MCP_PROTOCOL_VERSION\",\"capabilities\":{},\"clientInfo\":{\"name\":\"yuki\",\"version\":${std.json.encode<str>(SERVER_VERSION)}}}}"
+    let init_hdrs = lib_mcp_build_http_headers(custom_headers, bearer_opt, LIB_MCP_PROTOCOL_VERSION, .None, false)
+    let init_resp = match lib_http_request("POST", url, init_hdrs, .Some(init_body), eff_ms) {
+        .Ok(r) => r,
+        .Err((why, detail)) => return lib_mcp_probe_fail(why, detail, "initialize", secrets, .None, .None, start_ns),
+    }
+    if init_resp.status == 401u16 {
+        return lib_mcp_probe_fail("auth", "the server asked for a sign-in", "initialize", secrets, .None, .None, start_ns)
+    }
+    if init_resp.status < 200u16 || init_resp.status >= 300u16 {
+        return lib_mcp_probe_fail("http", "the server answered ${init_resp.status}", "initialize", secrets, .None, .None, start_ns)
+    }
+    let session_id = lib_http_header_get(init_resp.headers, "mcp-session-id")
+    let init_frame = match lib_mcp_http_extract_json_rpc(init_resp) {
+        .Ok(f) => f,
+        .Err(m) => return lib_mcp_probe_fail("protocol", m, "initialize", secrets, .None, .None, start_ns),
+    }
+    let (proto_ver, server_name, server_version) = match lib_mcp_parse_init_reply(init_frame) {
+        .Ok(v) => v,
+        .Err(m) => return lib_mcp_probe_fail("protocol", m, "initialize", secrets, .None, .None, start_ns),
+    }
+
+    let note_hdrs = lib_mcp_build_http_headers(custom_headers, bearer_opt, proto_ver, session_id, false)
+    let _ = lib_http_request("POST", url, note_hdrs, .Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), eff_ms)
+
+    let tools: Vec<LibMcpRemoteTool> = []
+    let cursor_opt: Option<str> = .None
+    let req_id: u64 = 2
+    for _ in 0..5 {
+        let params = match cursor_opt {
+            .Some(c) => "{\"cursor\":${std.json.encode<str>(c)}}",
+            .None => "{}",
+        }
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":\"tools/list\",\"params\":$params}"
+        let hdrs = lib_mcp_build_http_headers(custom_headers, bearer_opt, proto_ver, session_id, false)
+        let resp = match lib_http_request("POST", url, hdrs, .Some(body), eff_ms) {
+            .Ok(r) => r,
+            .Err((why, detail)) => return lib_mcp_probe_fail(why, detail, "tools/list", secrets, server_name, server_version, start_ns),
+        }
+        if resp.status == 401u16 {
+            return lib_mcp_probe_fail("auth", "the server asked for a sign-in", "tools/list", secrets, server_name, server_version, start_ns)
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return lib_mcp_probe_fail("http", "the server answered ${resp.status}", "tools/list", secrets, server_name, server_version, start_ns)
+        }
+        let frame = match lib_mcp_http_extract_json_rpc(resp) {
+            .Ok(f) => f,
+            .Err(m) => return lib_mcp_probe_fail("protocol", m, "tools/list", secrets, server_name, server_version, start_ns),
+        }
+        match lib_mcp_parse_tools_page(frame, mut tools) {
+            .Ok(.Some(nc)) => {
+                cursor_opt = .Some(nc)
+                req_id += 1
+            },
+            .Ok(.None) => break,
+            .Err(m) => return lib_mcp_probe_fail("protocol", m, "tools/list", secrets, server_name, server_version, start_ns),
+        }
+    }
+    let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+    LibMcpProbeOutcome {
+        ok: true, why: "", detail: "", step: "",
+        server_name, server_version, elapsed_ms: elapsed, tools, silent_clean_exit: false,
+    }
+}
+
+priv fn lib_mcp_sse_match_rpc_id(events: Vec<LibSseEvent>, want_id: u64) -> Option<str> {
+    let want_str = "$want_id"
+    for i in 0..events.len() {
+        let d = events[i].data
+        if !d.starts_with("{") { continue }
+        let b = host_str_bytes(d)
+        let c = std.json.Cursor.new(b.view_of())
+        if (try c.next_doc()) is .Ok(.Some(doc)) {
+            if acp_json_opt_field(doc, "id") is .Some(id_f) {
+                let got = match try id_f.as_u64() {
+                    .Ok(n) => "$n",
+                    .Err(_) => acp_json_as_str_opt(id_f) ?? "",
+                }
+                if got == want_str {
+                    return .Some(d.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lib_mcp_sse_decode_chunked_stream(mut raw_buf: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw_buf.len())
+    let pos: u64 = 0
+    let n = raw_buf.len()
+    while pos < n {
+        let .Some(nl) = host_str_find_byte(raw_buf, '\n', pos) else { break }
+        let line_end = if nl > pos && raw_buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let sz_end = match host_str_find_byte(raw_buf, ';', pos) {
+            .Some(si) if si < line_end => si,
+            _ => line_end,
+        }
+        let hex_s = host_str_slice(raw_buf, pos, sz_end).trim().clone()
+        if hex_s.is_empty() {
+            pos = nl + 1
+            continue
+        }
+        let chunk_len: u64 = 0
+        let hex_ok = for k in 0..hex_s.len() {
+            let b = hex_s.byte(k)
+            let d = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10u8).to_u64()
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A' + 10u8).to_u64()
+            } else {
+                break false
+            }
+            chunk_len = chunk_len * 16 + d
+        } else { true }
+        if !hex_ok { break }
+        let data_start = nl + 1
+        if chunk_len == 0u64 {
+            pos = if data_start + 1 < n && raw_buf.byte(data_start) == '\r' && raw_buf.byte(data_start + 1) == '\n' {
+                data_start + 2
+            } else {
+                n
+            }
+            break
+        }
+        let data_end = data_start + chunk_len
+        let after = if data_end + 1 < n && raw_buf.byte(data_end) == '\r' && raw_buf.byte(data_end + 1) == '\n' {
+            data_end + 2
+        } else if data_end < n && raw_buf.byte(data_end) == '\n' {
+            data_end + 1
+        } else {
+            break
+        }
+        out.push_str(host_str_slice(raw_buf, data_start, data_end))
+        pos = after
+    }
+    raw_buf = if pos >= n { "" } else { host_str_slice(raw_buf, pos, n) }
+    out.into_str_lossy()
+}
+
+priv fn lib_mcp_sse_read_until(
+    sse_fd: i32,
+    is_chunked: bool,
+    mut raw_buf: str,
+    mut sse_buf: str,
+    mut seen_events: Vec<LibSseEvent>,
+    want_endpoint: bool,
+    want_rpc_id: Option<u64>,
+    deadline_ns: u64,
+) -> Result<str, (str, str)> needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if want_endpoint {
+            for i in 0..seen_events.len() {
+                if seen_events[i].event == "endpoint" && !seen_events[i].data.is_empty() {
+                    return .Ok(seen_events[i].data.clone())
+                }
+            }
+        }
+        if want_rpc_id is .Some(rid) {
+            if lib_mcp_sse_match_rpc_id(seen_events, rid) is .Some(frame) {
+                return .Ok(frame)
+            }
+        }
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        match host_fd_read(sse_fd, mut chunk) {
+            .Done { n } => {
+                if n > 0 {
+                    let piece = chunk.into_str_lossy()
+                    let decoded = if is_chunked {
+                        raw_buf = "$raw_buf$piece"
+                        lib_mcp_sse_decode_chunked_stream(mut raw_buf)
+                    } else {
+                        piece
+                    }
+                    if !decoded.is_empty() {
+                        let appended = "$sse_buf$decoded"
+                        let (evs, rest) = lib_mcp_sse_take_events(appended)
+                        sse_buf = rest
+                        for i in 0..evs.len() {
+                            seen_events.push(LibSseEvent { event: evs[i].event.clone(), data: evs[i].data.clone() })
+                        }
+                    }
+                }
+            },
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    return .Err(("timeout", "the server did not answer in time"))
+                }
+                std.sys.Clock.sleep(std.time.millis(3i64))
+            },
+            .Eof => return .Err(("exited", "the server closed the SSE connection")),
+            .Err { msg } => return .Err(("unreachable", msg)),
+        }
+    }
+}
+
+/// Real Legacy SSE MCP probe (`GET` `Accept: text/event-stream` -> `event: endpoint` ->
+/// `POST` `initialize` + `notifications/initialized` + paginated `tools/list` matched on the SSE stream).
+pub fn lib_mcp_sse_probe_and_list(
+    url: str,
+    custom_headers: Vec<(str, str)>,
+    bearer_opt: Option<str>,
+    timeout_ms: u64,
+) -> LibMcpProbeOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let secrets = lib_mcp_header_secrets(custom_headers, bearer_opt)
+    let eff_ms = if timeout_ms == 0 { LIB_MCP_HTTP_TIMEOUT_MS } else { timeout_ms }
+    let deadline_ns = start_ns + eff_ms * 1_000_000u64
+
+    let parsed = match lib_http_parse_url(url) {
+        .Ok(u) => u,
+        .Err(m) => return lib_mcp_probe_fail("unreachable", m, "connect", secrets, .None, .None, start_ns),
+    }
+    let is_lo = lib_http_is_loopback_host(parsed.host)
+    if !is_lo && lib_http_is_offline_env() {
+        return lib_mcp_probe_fail("unreachable", "offline mode blocks non-loopback network request", "connect", secrets, .None, .None, start_ns)
+    }
+    if parsed.scheme != "http" || !is_lo {
+        return lib_mcp_http_probe_and_list(url, custom_headers, bearer_opt, eff_ms)
+    }
+
+    let addr = match lib_http_connect_addr(parsed) {
+        .Ok(a) => a,
+        .Err(m) => return lib_mcp_probe_fail("unreachable", m, "connect", secrets, .None, .None, start_ns),
+    }
+    let sock = match try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })) {
+        .Ok(s) => s,
+        .Err(err) => {
+            let (w, d) = lib_http_classify_connect_err(err)
+            return lib_mcp_probe_fail(w, d, "connect", secrets, .None, .None, start_ns)
+        },
+    }
+    let sse_fd = std.os.into_raw(move sock)
+    defer host_fd_close(sse_fd)
+    let sf = std.os.from_raw(sse_fd)
+    std.sys.Net.set_nonblocking(sf, true) ?? ()
+    let _ = std.os.into_raw(move sf)
+
+    let req = std.bytes.Bytes.with_capacity(256)
+    req.push_str("GET ${parsed.path_and_query} HTTP/1.1\r\nHost: ${parsed.host}:${parsed.port}\r\nAccept: text/event-stream\r\n")
+    let has_auth = false
+    for i in 0..custom_headers.len() {
+        let (k, v) = custom_headers[i]
+        if host_eq_ci(k, "authorization") { has_auth = true }
+        req.push_str("$k: $v\r\n")
+    }
+    if !has_auth {
+        if bearer_opt is .Some(tok) && !tok.is_empty() {
+            req.push_str("Authorization: Bearer $tok\r\n")
+        }
+    }
+    req.push_str("\r\n")
+    if lib_http_write_all(sse_fd, req, deadline_ns) is .Err(m) {
+        return lib_mcp_probe_fail("unreachable", m, "connect", secrets, .None, .None, start_ns)
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let sep_opt: Option<(u64, u64)> = .None
+    loop {
+        if lib_http_find_hdr_sep(rx) is .Some(sp) {
+            sep_opt = .Some(sp)
+            break
+        }
+        match host_fd_read(sse_fd, mut rx) {
+            .Done { .. } => continue,
+            .WouldBlock => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    return lib_mcp_probe_fail("timeout", "the server did not answer in time", "connect", secrets, .None, .None, start_ns)
+                }
+                std.sys.Clock.sleep(std.time.millis(3i64))
+            },
+            .Eof | .Err { .. } => break,
+        }
+    }
+    let .Some((sep_at, sep_len)) = sep_opt else {
+        return lib_mcp_probe_fail("protocol", "incomplete SSE HTTP response", "connect", secrets, .None, .None, start_ns)
+    }
+    let head_b = std.bytes.Bytes.with_capacity(sep_at)
+    for k in 0..sep_at { head_b.push_byte(rx.byte(k)) }
+    let (status, resp_hdrs) = match lib_http_parse_head_block(head_b.into_str_lossy()) {
+        .Ok(p) => p,
+        .Err(m) => return lib_mcp_probe_fail("protocol", m, "connect", secrets, .None, .None, start_ns),
+    }
+    if status == 401u16 {
+        return lib_mcp_probe_fail("auth", "the server asked for a sign-in", "connect", secrets, .None, .None, start_ns)
+    }
+    if status < 200u16 || status >= 300u16 {
+        return lib_mcp_probe_fail("http", "the server answered $status", "connect", secrets, .None, .None, start_ns)
+    }
+    let is_chunked = match lib_http_header_get(resp_hdrs, "transfer-encoding") {
+        .Some(te) => lib_dom_contains_str(host_ascii_lower(te), "chunked"),
+        .None => false,
+    }
+    let rem_b = std.bytes.Bytes.with_capacity(rx.len() - (sep_at + sep_len))
+    rem_b.push_bytes(rx.view_range(sep_at + sep_len, rx.len()))
+    let rem_str = rem_b.into_str_lossy()
+    let raw_buf = if is_chunked { rem_str.clone() } else { "" }
+    let initial_payload = if is_chunked {
+        lib_mcp_sse_decode_chunked_stream(mut raw_buf)
+    } else {
+        rem_str
+    }
+    let (init_evs, sse_buf) = lib_mcp_sse_take_events(initial_payload)
+    let seen_events = init_evs
+
+    let raw_ep = match lib_mcp_sse_read_until(sse_fd, is_chunked, mut raw_buf, mut sse_buf, mut seen_events, true, .None, deadline_ns) {
+        .Ok(ep) => ep,
+        .Err((why, detail)) => return lib_mcp_probe_fail(why, detail, "connect", secrets, .None, .None, start_ns),
+    }
+    let post_url = match lib_http_resolve_url(url, raw_ep) {
+        .Ok(u) => u,
+        .Err(m) => return lib_mcp_probe_fail("protocol", m, "connect", secrets, .None, .None, start_ns),
+    }
+
+    let post_hdrs = lib_mcp_build_http_headers(custom_headers, bearer_opt, LIB_MCP_PROTOCOL_VERSION, .None, true)
+    let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$LIB_MCP_PROTOCOL_VERSION\",\"capabilities\":{},\"clientInfo\":{\"name\":\"yuki\",\"version\":${std.json.encode<str>(SERVER_VERSION)}}}}"
+    match lib_http_request("POST", post_url, post_hdrs, .Some(init_body), eff_ms) {
+        .Ok(r) if r.status == 401u16 => return lib_mcp_probe_fail("auth", "the server asked for a sign-in", "initialize", secrets, .None, .None, start_ns),
+        .Ok(r) if r.status >= 200u16 && r.status < 300u16 => (),
+        .Ok(r) => return lib_mcp_probe_fail("http", "the server answered ${r.status}", "initialize", secrets, .None, .None, start_ns),
+        .Err((why, detail)) => return lib_mcp_probe_fail(why, detail, "initialize", secrets, .None, .None, start_ns),
+    }
+    let init_frame = match lib_mcp_sse_read_until(sse_fd, is_chunked, mut raw_buf, mut sse_buf, mut seen_events, false, .Some(1u64), deadline_ns) {
+        .Ok(f) => f,
+        .Err((why, detail)) => return lib_mcp_probe_fail(why, detail, "initialize", secrets, .None, .None, start_ns),
+    }
+    let (_, server_name, server_version) = match lib_mcp_parse_init_reply(init_frame) {
+        .Ok(v) => v,
+        .Err(m) => return lib_mcp_probe_fail("protocol", m, "initialize", secrets, .None, .None, start_ns),
+    }
+    let _ = lib_http_request("POST", post_url, post_hdrs, .Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), eff_ms)
+
+    let tools: Vec<LibMcpRemoteTool> = []
+    let cursor_opt: Option<str> = .None
+    let req_id: u64 = 2
+    for _ in 0..5 {
+        let params = match cursor_opt {
+            .Some(c) => "{\"cursor\":${std.json.encode<str>(c)}}",
+            .None => "{}",
+        }
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":\"tools/list\",\"params\":$params}"
+        match lib_http_request("POST", post_url, post_hdrs, .Some(body), eff_ms) {
+            .Ok(r) if r.status >= 200u16 && r.status < 300u16 => (),
+            .Ok(r) => return lib_mcp_probe_fail(if r.status == 401u16 { "auth" } else { "http" }, "the server answered ${r.status}", "tools/list", secrets, server_name, server_version, start_ns),
+            .Err((why, detail)) => return lib_mcp_probe_fail(why, detail, "tools/list", secrets, server_name, server_version, start_ns),
+        }
+        let list_frame = match lib_mcp_sse_read_until(sse_fd, is_chunked, mut raw_buf, mut sse_buf, mut seen_events, false, .Some(req_id), deadline_ns) {
+            .Ok(f) => f,
+            .Err((why, detail)) => return lib_mcp_probe_fail(why, detail, "tools/list", secrets, server_name, server_version, start_ns),
+        }
+        match lib_mcp_parse_tools_page(list_frame, mut tools) {
+            .Ok(.Some(nc)) => {
+                cursor_opt = .Some(nc)
+                req_id += 1
+            },
+            .Ok(.None) => break,
+            .Err(m) => return lib_mcp_probe_fail("protocol", m, "tools/list", secrets, server_name, server_version, start_ns),
+        }
+    }
+    let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+    LibMcpProbeOutcome {
+        ok: true, why: "", detail: "", step: "",
+        server_name, server_version, elapsed_ms: elapsed, tools, silent_clean_exit: false,
+    }
+}

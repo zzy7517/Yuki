@@ -280,7 +280,7 @@ priv fn lib_dom_skill_encode_view(
     db: SqliteDb,
     data_dir: str,
     row: LibDomSkillRow,
-) -> str needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs } fails { ServerError } {
     let folder = lib_dom_skill_folder(data_dir, row.id)
     let cur_hash_opt = lib_dom_skill_tree_hash(folder)
     let missing = cur_hash_opt.is_none()
@@ -290,15 +290,9 @@ priv fn lib_dom_skill_encode_view(
     }
     let projects = lib_dom_skill_projects_for(db, row.id)?
     let kept = lib_dom_skill_kept_places(db, row.id)?
-
-    // Build syncedRuntimes from runtime:<id> agent assignments + kept placements.
-    let synced_rts: Vec<str> = []
-    for i in 0..row.agents.len() {
-        let a = row.agents[i]
-        if a.starts_with("runtime:") && a.len() > 8 {
-            synced_rts.push(a[8..a.len()].clone())
-        }
-    }
+    let (placements_json, shared_rts, synced_rts) = lib_dom_skill_project_placements(
+        db, data_dir, row, projects, kept, missing,
+    )
 
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"id\":")
@@ -349,20 +343,13 @@ priv fn lib_dom_skill_encode_view(
         },
         .None => out.push_str("null"),
     }
-    // Placements: emit `kept` placements recorded via `skills.resolve(choice: "keep")`.
-    out.push_str(",\"placements\":[")
-    for i in 0..kept.len() {
-        if i > 0 { out.push_byte(',') }
-        let place = kept[i]
-        out.push_str("{\"where\":")
-        out.push_str(std.json.encode<str>(place))
-        out.push_str(",\"scope\":\"user\",\"runtime\":null,\"directory\":")
-        out.push_str(std.json.encode<str>(place))
-        out.push_str(",\"agents\":[],\"state\":\"kept\",\"conflict\":null,\"detail\":null}")
-    }
-    out.push_str("],\"projects\":")
+    out.push_str(",\"placements\":")
+    out.push_str(placements_json)
+    out.push_str(",\"projects\":")
     out.push_str(host_json_encode_str_array(projects))
-    out.push_str(",\"origin\":\"catalog\",\"nativePlaces\":[],\"nativeRuntimes\":[],\"sharedRuntimes\":[],\"syncedRuntimes\":")
+    out.push_str(",\"origin\":\"catalog\",\"nativePlaces\":[],\"nativeRuntimes\":[],\"sharedRuntimes\":")
+    out.push_str(host_json_encode_str_array(shared_rts))
+    out.push_str(",\"syncedRuntimes\":")
     out.push_str(host_json_encode_str_array(synced_rts))
     out.push_byte('}')
     out.into_str_lossy()
@@ -619,7 +606,7 @@ priv fn lib_dom_skill_handle_create(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
     let asked = (acp_json_opt_str(doc, "name") ?? "").trim().clone()
     let norm = lib_skill_folder_name(asked)
     if asked.is_empty() || norm != asked || norm == "." || norm == ".." {
@@ -722,7 +709,7 @@ priv fn lib_dom_skill_handle_remove(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "skills.remove requires id", problem_code: .Some("bad_args") }
@@ -733,11 +720,17 @@ priv fn lib_dom_skill_handle_remove(
             problem_code: .Some("nativeOwned"),
         }
     }
-    let _row = match try lib_dom_skill_get_row(db, id) {
+    let row = match try lib_dom_skill_get_row(db, id) {
         .Ok(.Some(r)) => r,
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    // Retract all Yuki-owned disk placements BEFORE removing library folder and DB rows (M-108).
+    let touched_projects: Vec<str> = match try lib_dom_skill_projects_for(db, id) {
+        .Ok(ps) => ps,
+        .Err(_) => [],
+    }
+    lib_dom_skill_retract_all(db, data_dir, id, row.name, now_ms)
     let del_res: Result<(), ServerError> = try {
         db.with_transaction() {
             let s1 = db.prepare("DELETE FROM skill_kept WHERE skill_id = ?1;")?
@@ -763,6 +756,9 @@ priv fn lib_dom_skill_handle_remove(
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
     lib_dom_rm_tree_quiet(lib_dom_skill_folder(data_dir, id))
+    for pid in touched_projects {
+        lib_dom_skill_sync_project_excludes(db, data_dir, pid)
+    }
     let result_json = "{\"id\":${std.json.encode<str>(id)}}"
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "skills", name: "skills:removed", data_json: result_json.clone(), at_ms: now_ms },
@@ -774,17 +770,15 @@ priv fn lib_dom_skill_handle_read(
     db: SqliteDb,
     data_dir: str,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "skills.read requires id", problem_code: .Some("bad_args") }
     }
-    let _row = match try lib_dom_skill_get_row(db, id) {
-        .Ok(.Some(r)) => r,
-        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    let folder = match lib_dom_skill_readable_folder(db, data_dir, id) {
+        .Ok(f) => f,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let folder = lib_dom_skill_folder(data_dir, id)
     match lib_skill_preview_file(folder, "SKILL.md", LIB_DOM_SKILL_MAX_TEXT_BYTES) {
         .Ok { content } => .Ok { result_json: "{\"text\":${std.json.encode<str>(content)}}", events: [] },
         .Rejected { reason } => .Err {
@@ -799,7 +793,7 @@ priv fn lib_dom_skill_handle_save(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     let .Some(text) = acp_json_opt_str(doc, "text") else {
         return .Err { message: "skills.save requires id and text", problem_code: .Some("bad_args") }
@@ -883,6 +877,8 @@ priv fn lib_dom_skill_handle_save(
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    // Reconcile disk placements on save (handles rename retraction and marked-copy rewrite).
+    lib_dom_skill_reconcile(db, data_dir, updated, .Some(current.name), true, now_ms)
     let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
         .Ok(j) => j,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -898,17 +894,15 @@ priv fn lib_dom_skill_handle_files(
     db: SqliteDb,
     data_dir: str,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "skills.files requires id", problem_code: .Some("bad_args") }
     }
-    let _row = match try lib_dom_skill_get_row(db, id) {
-        .Ok(.Some(r)) => r,
-        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    let folder = match lib_dom_skill_readable_folder(db, data_dir, id) {
+        .Ok(f) => f,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let folder = lib_dom_skill_folder(data_dir, id)
     let files: Vec<LibDomSkillFileEntry> = []
     lib_dom_skill_walk_files(folder, "", mut files)
     let w = std.json.Writer.with_capacity(64 + files.len() * 64)
@@ -930,7 +924,7 @@ priv fn lib_dom_skill_handle_read_file(
     db: SqliteDb,
     data_dir: str,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     let raw_path = acp_json_opt_str(doc, "path") ?? ""
     if id.is_empty() {
@@ -939,10 +933,9 @@ priv fn lib_dom_skill_handle_read_file(
     if raw_path.is_empty() {
         return .Err { message: "write which file of the skill", problem_code: .Some("badPath") }
     }
-    let _row = match try lib_dom_skill_get_row(db, id) {
-        .Ok(.Some(r)) => r,
-        .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    let folder = match lib_dom_skill_readable_folder(db, data_dir, id) {
+        .Ok(f) => f,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
     }
     // Normalize backslashes to forward slashes before PM 086 component-by-component lstat check.
     let norm_b = std.bytes.Bytes.with_capacity(raw_path.len())
@@ -951,7 +944,6 @@ priv fn lib_dom_skill_handle_read_file(
         norm_b.push_byte(if c == '\\' { '/' } else { c })
     }
     let rel_path = norm_b.into_str_lossy()
-    let folder = lib_dom_skill_folder(data_dir, id)
 
     match lib_skill_preview_file(folder, rel_path, LIB_DOM_SKILL_MAX_TEXT_BYTES) {
         .Ok { content } => {
@@ -985,7 +977,7 @@ priv fn lib_dom_skill_handle_set_agents(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "skills.setAgents requires id", problem_code: .Some("bad_args") }
@@ -994,6 +986,18 @@ priv fn lib_dom_skill_handle_set_agents(
         .Ok(.Some(v)) => lib_dom_dedup_strs(v),
         .Ok(.None) => return .Err { message: "skills.setAgents requires agents array", problem_code: .Some("bad_args") },
         .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    if id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        match lib_dom_skill_sync_native_agents(db, data_dir, id, agents, now_ms) {
+            .Ok(vjson) => {
+                let result_json = "{\"skill\":$vjson}"
+                let evs: Vec<HostWireOutboundEvent> = [
+                    HostWireOutboundEvent { target: "skills", name: "skills:updated", data_json: result_json.clone(), at_ms: now_ms },
+                ]
+                return .Ok { result_json, events: move evs }
+            },
+            .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
     }
     let _cur = match try lib_dom_skill_get_row(db, id) {
         .Ok(.Some(r)) => r,
@@ -1019,6 +1023,7 @@ priv fn lib_dom_skill_handle_set_agents(
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    lib_dom_skill_reconcile(db, data_dir, updated, .None, false, now_ms)
     let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
         .Ok(j) => j,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -1035,7 +1040,7 @@ priv fn lib_dom_skill_handle_add_to_project(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let project_id = acp_json_opt_str(doc, "projectId") ?? ""
     let id = acp_json_opt_str(doc, "id") ?? ""
     if project_id.is_empty() || id.is_empty() {
@@ -1074,6 +1079,7 @@ priv fn lib_dom_skill_handle_add_to_project(
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    lib_dom_skill_reconcile(db, data_dir, updated, .None, false, now_ms)
     let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
         .Ok(j) => j,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -1090,13 +1096,13 @@ priv fn lib_dom_skill_handle_remove_from_project(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let project_id = acp_json_opt_str(doc, "projectId") ?? ""
     let id = acp_json_opt_str(doc, "id") ?? ""
     if project_id.is_empty() || id.is_empty() {
         return .Err { message: "skills.removeFromProject requires projectId and id", problem_code: .Some("bad_args") }
     }
-    let _row = match try lib_dom_skill_get_row(db, id) {
+    let row = match try lib_dom_skill_get_row(db, id) {
         .Ok(.Some(r)) => r,
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -1114,6 +1120,7 @@ priv fn lib_dom_skill_handle_remove_from_project(
     if del_res is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
+    lib_dom_skill_retract_project(db, data_dir, project_id, row, now_ms)
     let updated = match try lib_dom_skill_get_row(db, id) {
         .Ok(.Some(r)) => r,
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
@@ -1135,7 +1142,7 @@ priv fn lib_dom_skill_handle_resolve(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     let where_key = (acp_json_opt_str(doc, "where") ?? "").trim().clone()
     let choice = acp_json_opt_str(doc, "choice") ?? ""
@@ -1145,10 +1152,15 @@ priv fn lib_dom_skill_handle_resolve(
             problem_code: .Some("bad_args"),
         }
     }
-    let _row = match try lib_dom_skill_get_row(db, id) {
+    let row = match try lib_dom_skill_get_row(db, id) {
         .Ok(.Some(r)) => r,
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if choice == "library" {
+        if lib_dom_skill_backup_conflict(db, data_dir, row, where_key, now_ms) is .Err(msg) {
+            return .Err { message: msg, problem_code: .Some("io_error") }
+        }
     }
     let res: Result<(), ServerError> = try {
         if choice == "keep" {
@@ -1176,6 +1188,7 @@ priv fn lib_dom_skill_handle_resolve(
         .Ok(.None) => return .Err { message: "no such skill: $id", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
+    lib_dom_skill_reconcile(db, data_dir, updated, .None, false, now_ms)
     let vjson = match try lib_dom_skill_encode_view(db, data_dir, updated) {
         .Ok(j) => j,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },

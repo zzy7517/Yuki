@@ -102,7 +102,7 @@ priv fn lib_mcp_transport_to_str(t: LibMcpTransport) -> str {
 
 priv fn lib_mcp_transport_from_str(s: str) -> LibMcpTransport {
     let low = host_ascii_lower(lib_trim_str(s))
-    if low == "http" || low == "streamable-http" || low == "streamable_http" {
+    if low == "http" || low == "streamable-http" || low == "streamable_http" || low == "remote" {
         .Http
     } else if low == "sse" {
         .Sse
@@ -326,6 +326,32 @@ priv fn lib_mcp_parse_kv_object(mut c: std.json.Cursor) -> Vec<LibMcpKv> {
 priv fn lib_mcp_parse_json_def(obj: std.json.Cursor) -> Option<LibMcpDef> {
     let cmd = acp_json_opt_str(obj, "command")
     let args: Vec<str> = []
+    if cmd is .None {
+        if acp_json_opt_field(obj, "command") is .Some(carr_init) {
+            if acp_json_kind_or_null(carr_init) == .Array {
+                let carr = carr_init
+                loop {
+                    match acp_json_next_elem(mut carr) {
+                        .Some(el) => {
+                            let s: Option<str> = try {
+                                .Some(el.as_str()?)
+                            } catch {
+                                std.json.Bad { .. } => .None,
+                            }
+                            if s is .Some(v) {
+                                if cmd is .None {
+                                    cmd = .Some(v)
+                                } else {
+                                    args.push(v)
+                                }
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+        }
+    }
     if acp_json_opt_field(obj, "args") is .Some(arr_init) {
         let arr = arr_init
         loop {
@@ -683,6 +709,7 @@ pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDi
     let lines = lib_split_lines(raw)
     let entries: Vec<LibMcpDiscoveredEntry> = []
     let cur_server: Option<str> = .None
+    let cur_array_idx: Option<u64> = .None
     let cur_sub: str = ""
     let unread = false
     let open_truncated_server: Option<str> = .None
@@ -693,13 +720,34 @@ pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDi
             continue
         }
         if s.byte(0) == 91 {
+            let is_array_tbl = s.len() >= 2 && s.byte(1) == 91
             match lib_mcp_parse_toml_header_parts(s) {
                 .Some(parts) => {
-                    if parts.len() >= 2 && parts[0] == "mcp_servers" {
+                    if is_array_tbl && parts.len() == 1 && parts[0] == "mcp_servers" {
+                        cur_server = .None
+                        cur_sub = ""
+                        let new_idx = entries.len()
+                        entries.push(LibMcpDiscoveredEntry {
+                            runtime: runtime.clone(),
+                            file_path: file_path.clone(),
+                            name: "",
+                            def: LibMcpDef {
+                                transport: .Stdio,
+                                command: .None,
+                                args: [],
+                                url: .None,
+                                env: [],
+                                headers: [],
+                            },
+                        })
+                        cur_array_idx = .Some(new_idx)
+                    } else if parts.len() >= 2 && parts[0] == "mcp_servers" {
+                        cur_array_idx = .None
                         cur_server = .Some(parts[1].clone())
                         cur_sub = if parts.len() >= 3 { parts[2].clone() } else { "" }
                         let _ = lib_mcp_find_or_add_toml_entry(mut entries, runtime, file_path, parts[1])
                     } else {
+                        cur_array_idx = .None
                         cur_server = .None
                         cur_sub = ""
                     }
@@ -734,6 +782,33 @@ pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDi
             unread = true
             open_truncated_server = cur_server
             break
+        }
+        if cur_array_idx is .Some(aidx) {
+            if key == "name" {
+                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
+                    entries[aidx].name = v
+                }
+            } else if key == "command" {
+                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
+                    entries[aidx].def.command = .Some(v)
+                }
+            } else if key == "url" {
+                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
+                    entries[aidx].def.url = .Some(v)
+                    if entries[aidx].def.command is .None {
+                        entries[aidx].def.transport = .Http
+                    }
+                }
+            } else if key == "type" || key == "transport" {
+                if lib_mcp_toml_unquote(val_raw) is .Some(v) {
+                    entries[aidx].def.transport = lib_mcp_transport_from_str(v)
+                }
+            } else if key == "args" {
+                if lib_mcp_toml_parse_str_array(val_raw) is .Some(arr) {
+                    entries[aidx].def.args = arr
+                }
+            }
+            continue
         }
         if cur_server is .Some(srv_name) {
             let idx = lib_mcp_find_or_add_toml_entry(mut entries, runtime, file_path, srv_name)
@@ -811,7 +886,7 @@ pub fn lib_mcp_discover_toml(runtime: str, file_path: str, raw: str) -> LibMcpDi
         if drop_it {
             continue
         }
-        let valid = if e.def.transport == .Stdio {
+        let valid = !e.name.is_empty() && if e.def.transport == .Stdio {
             e.def.command is .Some(_)
         } else {
             e.def.url is .Some(_)

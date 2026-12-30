@@ -140,10 +140,20 @@ priv fn lib_dom_mcp_handle_update(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
-    let id = acp_json_opt_str(doc, "id") ?? ""
-    if id.is_empty() {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let raw_id = acp_json_opt_str(doc, "id") ?? ""
+    if raw_id.is_empty() {
         return .Err { message: "mcp.update requires id", problem_code: .Some("bad_args") }
+    }
+    // Promote native-only MCP server (`native:<key>`) into catalog on edit/share.
+    let id = if raw_id.starts_with(LIB_DOM_NATIVE_PREFIX) {
+        let key = host_str_slice(raw_id, LIB_DOM_NATIVE_PREFIX.len(), raw_id.len())
+        match lib_dom_mcp_promote_native(db, key, doc, now_ms) {
+            .Ok(new_id) => new_id,
+            .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+    } else {
+        raw_id
     }
     let current = match try lib_dom_mcp_get_row(db, id) {
         .Ok(.Some(r)) => r,
@@ -332,7 +342,7 @@ priv fn lib_dom_mcp_handle_remove(
         .Ok(rs) => rs,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let native_targets = lib_dom_mcp_native_targets()
+    let native_targets = lib_dom_mcp_native_targets(db)
     let undos: Vec<LibDomFileUndo> = []
     let failed_retracts: Vec<str> = []
     for rec in applied_rows {
@@ -416,7 +426,7 @@ priv fn lib_dom_mcp_handle_check(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let filter_ids = match host_json_opt_str_array(doc, "ids") {
         .Ok(v) => v,
         .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
@@ -439,8 +449,12 @@ priv fn lib_dom_mcp_handle_check(
             .None => row.enabled,
         }
         if !include { continue }
-        let (health_json, _) = lib_dom_mcp_probe_server(row, now_ms)
-        let vjson = match try lib_dom_mcp_encode_view_plain(db, row, .Some(health_json)) {
+        let (health_json, _) = lib_dom_mcp_probe_server(db, row, now_ms)
+        let fresh_row = match try lib_dom_mcp_get_row(db, row.id) {
+            .Ok(.Some(r)) => r,
+            _ => row,
+        }
+        let vjson = match try lib_dom_mcp_encode_view_plain(db, fresh_row, .Some(health_json)) {
             .Ok(j) => j,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
@@ -456,7 +470,7 @@ priv fn lib_dom_mcp_handle_tools(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.tools requires id", problem_code: .Some("bad_args") }
@@ -473,7 +487,7 @@ priv fn lib_dom_mcp_handle_tools(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let disabled = row.disabled_tools
-    let (health_json, tools) = lib_dom_mcp_probe_server(row, now_ms)
+    let (health_json, tools) = lib_dom_mcp_probe_server(db, row, now_ms)
     let tools_json = lib_dom_mcp_encode_tool_views(tools, disabled)
     .Ok { result_json: "{\"tools\":$tools_json,\"health\":$health_json}", events: [] }
 }
@@ -482,7 +496,7 @@ priv fn lib_dom_mcp_handle_reconnect(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.reconnect requires id", problem_code: .Some("bad_args") }
@@ -498,7 +512,7 @@ priv fn lib_dom_mcp_handle_reconnect(
         .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let (health_json, _) = lib_dom_mcp_probe_server(row, now_ms)
+    let (health_json, _) = lib_dom_mcp_probe_server(db, row, now_ms)
     .Ok { result_json: "{\"health\":$health_json}", events: [] }
 }
 
@@ -618,7 +632,7 @@ priv fn lib_dom_mcp_handle_login(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     if id.is_empty() {
         return .Err { message: "mcp.login requires id", problem_code: .Some("bad_args") }
@@ -638,82 +652,20 @@ priv fn lib_dom_mcp_handle_login(
         return .Err { message: "only a URL server signs in", problem_code: .Some("bad_args") }
     }
 
-    let verifier = match try host_relay_random_token(32u64) {
-        .Ok(t) => t,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("io_error") },
+    let (started, listener_opt) = match lib_mcp_oauth_begin_with_listener(db, id, resource_url, now_ms) {
+        .Ok(res) => res,
+        .Err((msg, code)) => return .Err { message: msg, problem_code: .Some(code) },
     }
-    let vb = std.bytes.Bytes.with_capacity(verifier.len())
-    vb.push_str(verifier)
-    let challenge = host_relay_sha256_b64url(vb.view_of())
-    let state = match try host_relay_random_token(16u64) {
-        .Ok(t) => t,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("io_error") },
-    }
-    let pending_id = match try host_relay_random_token(16u64) {
-        .Ok(t) => t,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("io_error") },
+    if listener_opt is .Some(l) {
+        let l_mut = l
+        let _ = lib_mcp_oauth_listener_poll(db, mut l_mut, now_ms, 0u64)
+        lib_mcp_oauth_listener_close(mut l_mut)
     }
 
-    let origin = lib_dom_url_origin(resource_url)
-    let auth_endpoint = "$origin/oauth/authorize"
-    let token_endpoint = "$origin/oauth/token"
-    let redirect_uri = "http://127.0.0.1/callback"
-    let client_id = "yuki"
-    let expires_at = now_ms + LIB_DOM_OAUTH_WAIT_MS
-
-    let auth_url = "$auth_endpoint?response_type=code&client_id=${lib_dom_url_encode_component(client_id)}&redirect_uri=${lib_dom_url_encode_component(redirect_uri)}&state=${lib_dom_url_encode_component(state)}&code_challenge=${lib_dom_url_encode_component(challenge)}&code_challenge_method=S256&resource=${lib_dom_url_encode_component(resource_url)}"
-
-    let save_res: Result<(), ServerError> = try {
-        db.with_transaction() {
-            let ins = db.prepare(
-                "INSERT INTO mcp_oauth_pending (
-                    server_id, pending_id, state, verifier, challenge, resource,
-                    token_endpoint, redirect_uri, client_id, created_at, expires_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(server_id) DO UPDATE SET
-                    pending_id = excluded.pending_id,
-                    state = excluded.state,
-                    verifier = excluded.verifier,
-                    challenge = excluded.challenge,
-                    resource = excluded.resource,
-                    token_endpoint = excluded.token_endpoint,
-                    redirect_uri = excluded.redirect_uri,
-                    client_id = excluded.client_id,
-                    created_at = excluded.created_at,
-                    expires_at = excluded.expires_at;",
-            )?
-            defer ins.finalize_quiet()
-            ins.bind_text(1, id)?
-            ins.bind_text(2, pending_id)?
-            ins.bind_text(3, state)?
-            ins.bind_text(4, verifier)?
-            ins.bind_text(5, challenge)?
-            ins.bind_text(6, resource_url)?
-            ins.bind_text(7, token_endpoint)?
-            ins.bind_text(8, redirect_uri)?
-            ins.bind_text(9, client_id)?
-            ins.bind_i64(10, now_ms)?
-            ins.bind_i64(11, expires_at)?
-            let _ = ins.step()?
-
-            let up = db.prepare("UPDATE mcp_server SET auth_required = 1, updated_at = ?1 WHERE id = ?2;")?
-            defer up.finalize_quiet()
-            up.bind_i64(1, now_ms)?
-            up.bind_text(2, id)?
-            let _ = up.step()?
-        }?
-        .Ok(())
-    } catch {
-        err => .Err(err),
-    }
-    if save_res is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
-
-    let w = std.json.Writer.with_capacity(256 + auth_url.len())
+    let w = std.json.Writer.with_capacity(256 + started.authorization_url.len())
     w.begin_object()
-    w.field_str("pendingId", pending_id)
-    w.field_str("authorizationUrl", auth_url)
+    w.field_str("pendingId", started.pending_id)
+    w.field_str("authorizationUrl", started.authorization_url)
     w.end_object()
     let result_json = w.finish()
     let evs: Vec<HostWireOutboundEvent> = [
@@ -726,7 +678,7 @@ priv fn lib_dom_mcp_handle_complete_login(
     db: SqliteDb,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let id = acp_json_opt_str(doc, "id") ?? ""
     let callback = (acp_json_opt_str(doc, "callback") ?? "").trim().clone()
     if id.is_empty() || callback.is_empty() {
@@ -743,94 +695,15 @@ priv fn lib_dom_mcp_handle_complete_login(
     if row.transport == "stdio" {
         return .Err { message: "only a URL server signs in", problem_code: .Some("bad_args") }
     }
-    let pending_row: Option<(str, i64, str, str)> = match try {
-        let ps = db.prepare(
-            "SELECT state, expires_at, token_endpoint, client_id
-             FROM mcp_oauth_pending WHERE server_id = ?1 LIMIT 1;",
-        )?
-        defer ps.finalize_quiet()
-        ps.bind_text(1, id)?
-        let row_opt: Option<(str, i64, str, str)> = match ps.step()? {
-            .Row => .Some((
-                ps.column_text(0)?,
-                ps.column_i64(1),
-                ps.column_text(2)?,
-                ps.column_text(3)?,
-            )),
-            .Done => .None,
-        }
-        row_opt
-    } {
-        .Ok(opt) => opt,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    match lib_mcp_oauth_complete_callback(db, id, callback, now_ms) {
+        .Ok(()) => {
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: "{\"id\":${std.json.encode<str>(id)}}", at_ms: now_ms },
+            ]
+            .Ok { result_json: "{\"ok\":true}", events: move evs }
+        },
+        .Err((msg, code)) => .Err { message: msg, problem_code: .Some(code) },
     }
-    let .Some((expected_state, expires_at, token_endpoint, raw_client_id)) = pending_row else {
-        return .Err { message: "no sign-in is waiting for this server", problem_code: .Some("oauth_expired") }
-    }
-    let client_id = if raw_client_id.is_empty() { "yuki" } else { raw_client_id }
-    if expected_state.is_empty() || (expires_at > 0i64 && now_ms > expires_at) {
-        return .Err { message: "the sign-in expired; start again", problem_code: .Some("oauth_expired") }
-    }
-
-    let params = lib_dom_parse_query_params(callback)
-    let oauth_err = lib_dom_map_lookup(params, "error")
-    if oauth_err is .Some(e) && !e.is_empty() {
-        let desc = lib_dom_map_lookup(params, "error_description") ?? e
-        let clear_res: Result<(), ServerError> = try {
-            host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", id)?
-            .Ok(())
-        } catch {
-            err => .Err(err),
-        }
-        match clear_res { .Ok(_) | .Err(_) => () }
-        return .Err { message: "sign-in refused: $desc", problem_code: .Some("oauth_denied") }
-    }
-    let code_opt = lib_dom_map_lookup(params, "code")
-    let state_opt = lib_dom_map_lookup(params, "state")
-    let .Some(auth_code) = code_opt else {
-        return .Err { message: "callback URL is missing authorization code", problem_code: .Some("bad_args") }
-    }
-    if auth_code.is_empty() {
-        return .Err { message: "callback URL is missing authorization code", problem_code: .Some("bad_args") }
-    }
-    if state_opt != .Some(expected_state) {
-        return .Err { message: "the sign-in state did not match", problem_code: .Some("oauth_state_mismatch") }
-    }
-
-    // Store token record privately on `mcp_server.auth` (NEVER exposed in `McpServerView`).
-    let token_hash = host_sha256_str("$id:$auth_code:$now_ms")
-    let tw = std.json.Writer.with_capacity(256)
-    tw.begin_object()
-    tw.field_str("accessToken", "oauth-$token_hash")
-    tw.field_str("tokenType", "Bearer")
-    tw.field_str("clientId", client_id)
-    tw.field_str("tokenEndpoint", token_endpoint)
-    tw.field_i64("obtainedAt", now_ms)
-    tw.end_object()
-    let auth_json = tw.finish()
-
-    let commit_res: Result<(), ServerError> = try {
-        db.with_transaction() {
-            let up = db.prepare("UPDATE mcp_server SET auth = ?1, auth_required = 0, updated_at = ?2 WHERE id = ?3;")?
-            defer up.finalize_quiet()
-            up.bind_text(1, auth_json)?
-            up.bind_i64(2, now_ms)?
-            up.bind_text(3, id)?
-            let _ = up.step()?
-
-            host_sql_exec_1_text(db, "DELETE FROM mcp_oauth_pending WHERE server_id = ?1;", id)?
-        }?
-        .Ok(())
-    } catch {
-        err => .Err(err),
-    }
-    if commit_res is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("db_error") }
-    }
-    let evs: Vec<HostWireOutboundEvent> = [
-        HostWireOutboundEvent { target: "mcp", name: "mcp:updated", data_json: "{\"id\":${std.json.encode<str>(id)}}", at_ms: now_ms },
-    ]
-    .Ok { result_json: "{\"ok\":true}", events: move evs }
 }
 
 priv fn lib_dom_mcp_handle_logout(
@@ -1023,24 +896,6 @@ priv fn lib_dom_strip_pkg_ver(arg: str) -> str {
     arg.clone()
 }
 
-priv fn lib_dom_mcp_same_launch(row: LibDomMcpRow, feat: LibDomMcpFeatured) -> bool {
-    if row.transport != feat.transport || row.command != feat.command {
-        return false
-    }
-    if row.url.is_some() || feat.url.is_some() {
-        let .Some(ru) = row.url else { return false }
-        let .Some(fu) = feat.url else { return false }
-        return lib_dom_trim_url_for_match(ru) == lib_dom_trim_url_for_match(fu)
-    }
-    if row.args.len() != feat.args.len() { return false }
-    for i in 0..row.args.len() {
-        if lib_dom_strip_pkg_ver(row.args[i]) != lib_dom_strip_pkg_ver(feat.args[i]) {
-            return false
-        }
-    }
-    true
-}
-
 priv fn lib_dom_mcp_market_score(feat: LibDomMcpFeatured, q: str) -> i64 {
     if q.is_empty() { return 0i64 }
     let name = host_ascii_lower("${feat.id} ${feat.name}")
@@ -1078,41 +933,392 @@ priv fn lib_dom_mcp_encode_market_inputs(mut w: std.json.Writer, inputs: Vec<Lib
     w.end_array()
 }
 
+priv const LIB_MCP_MARKET_TTL_MS: i64 = 10 * 60_000
+priv const LIB_MCP_MARKET_DEFAULT_URL: str = "https://registry.modelcontextprotocol.io/v0/servers"
+
+pub struct LibMcpMarketEntry {
+    pub id: str
+    pub name: str
+    pub title: Option<str>
+    pub description: str
+    pub publisher: Option<str>
+    pub transport: str
+    pub command: Option<str>
+    pub args: Vec<str>
+    pub url: Option<str>
+    pub env: Vec<LibDomMcpMarketInput>
+    pub headers: Vec<LibDomMcpMarketInput>
+    pub repository: Option<str>
+    pub featured: bool
+}
+
+priv fn lib_mcp_market_endpoint(db: SqliteDb) -> str needs { SqliteFfi, std.sys.Env } {
+    if (try host_db_get_setting(db, "library.mcp.marketUrl")) is .Ok(.Some(u)) {
+        let t = u.value.trim().clone()
+        if !t.is_empty() { return t }
+    }
+    if std.sys.Env.var("YUKI_MCP_MARKET_URL") is .Some(u) {
+        let t = u.trim().clone()
+        if !t.is_empty() { return t }
+    }
+    LIB_MCP_MARKET_DEFAULT_URL
+}
+
+priv fn lib_mcp_market_sanitize_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if ok {
+            out.push_byte(c)
+        } else if out.len() > 0 && out.byte(out.len() - 1) != '-' {
+            out.push_byte('-')
+        }
+    }
+    let s = out.into_str_lossy()
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '-' || s.byte(end - 1) == '_') { end -= 1 }
+    let start: u64 = 0
+    while start < end && (s.byte(start) == '-' || s.byte(start) == '_') { start += 1 }
+    let clean = host_str_slice(s, start, end)
+    if clean.is_empty() { "server" } else { clean }
+}
+
+priv fn lib_mcp_market_parse_input(obj: std.json.Cursor) -> Option<LibDomMcpMarketInput> {
+    let name = acp_json_opt_str(obj, "name") ?? ""
+    if name.is_empty() { return .None }
+    let val_opt = acp_json_opt_str(obj, "value")
+    let is_secret = acp_json_opt_bool(obj, "isSecret") ?? false
+    let is_req = (acp_json_opt_bool(obj, "isRequired") ?? false) || (acp_json_opt_bool(obj, "required") ?? false)
+    let literal = match val_opt {
+        .Some(v) => !host_str_contains_byte(v, '{') && !is_secret,
+        .None => false,
+    }
+    let desc: Option<str> = match acp_json_opt_str(obj, "description") {
+        .Some(d) if !d.is_empty() => Option.Some(d),
+        _ => match val_opt {
+            .Some(v) if host_str_contains_byte(v, '{') => Option.Some("As the Registry writes it: $v"),
+            _ => Option.None,
+        },
+    }
+    .Some(LibDomMcpMarketInput {
+        name,
+        required: !literal || is_req,
+        description: desc,
+        value: if literal { val_opt } else { .None },
+    })
+}
+
+priv fn lib_mcp_market_parse_registry_body(raw_body: str) -> Vec<LibMcpMarketEntry> {
+    let out: Vec<LibMcpMarketEntry> = []
+    let b = host_str_bytes(raw_body)
+    let c = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try c.next_doc() else { return out }
+    let .Some(sarr_init) = acp_json_opt_field(doc, "servers") else { return out }
+    if acp_json_kind_or_null(sarr_init) != .Array { return out }
+    let sarr = sarr_init
+    let seen: Vec<str> = []
+    loop {
+        let .Some(item) = acp_json_next_elem(mut sarr) else { break }
+        let srv = match acp_json_opt_field(item, "server") {
+            .Some(s) if acp_json_kind_or_null(s) == .Object => s,
+            _ => item,
+        }
+        let raw_name = acp_json_opt_str(srv, "name") ?? ""
+        let title = acp_json_opt_str(srv, "title")
+        let desc = acp_json_opt_str(srv, "description") ?? ""
+        let repo_url: Option<str> = match acp_json_opt_field(srv, "repository") {
+            .Some(r) => acp_json_opt_str(r, "url"),
+            .None => .None,
+        }
+        let last_seg = match host_str_find_byte(raw_name, '/', 0u64) {
+            .Some(_) => {
+                let p = raw_name.len()
+                while p > 0 && raw_name.byte(p - 1) != '/' { p -= 1 }
+                host_str_slice(raw_name, p, raw_name.len())
+            },
+            .None => raw_name.clone(),
+        }
+        let short_src = if last_seg.is_empty() {
+            match title {
+                .Some(t) => t.clone(),
+                .None => "server",
+            }
+        } else {
+            last_seg.clone()
+        }
+        let short = lib_mcp_market_sanitize_name(short_src)
+        let id = if raw_name.is_empty() { short.clone() } else { raw_name.clone() }
+        if host_vec_contains_str(seen, id) { continue }
+        let publisher: Option<str> = match host_str_find_byte(raw_name, '/', 0u64) {
+            .Some(si) if si > 0 => Option.Some(host_str_slice(raw_name, 0u64, si)),
+            _ => Option.None,
+        }
+
+        let built: Option<LibMcpMarketEntry> = .None
+        if acp_json_opt_field(srv, "packages") is .Some(parr_init) && acp_json_kind_or_null(parr_init) == .Array {
+            let parr = parr_init
+            loop {
+                let .Some(pkg) = acp_json_next_elem(mut parr) else { break }
+                let reg_type = acp_json_opt_str(pkg, "registryType") ?? ""
+                let ident = acp_json_opt_str(pkg, "identifier") ?? ""
+                if ident.is_empty() { continue }
+                let ver = acp_json_opt_str(pkg, "version") ?? ""
+                let pinned = if ver.is_empty() { ident.clone() } else { "$ident@$ver" }
+                let (cmd, args): (str, Vec<str>) = if reg_type == "npm" || reg_type == "mcpb" {
+                    ("npx", ["-y", pinned])
+                } else if reg_type == "pypi" {
+                    ("uvx", [pinned])
+                } else if reg_type == "oci" {
+                    let img = if ver.is_empty() { ident.clone() } else { "$ident:$ver" }
+                    ("docker", ["run", "-i", "--rm", img])
+                } else {
+                    continue
+                }
+                let env_in: Vec<LibDomMcpMarketInput> = []
+                if acp_json_opt_field(pkg, "environmentVariables") is .Some(ev_init) && acp_json_kind_or_null(ev_init) == .Array {
+                    let ev = ev_init
+                    loop {
+                        let .Some(eobj) = acp_json_next_elem(mut ev) else { break }
+                        if lib_mcp_market_parse_input(eobj) is .Some(inp) { env_in.push(inp) }
+                    }
+                }
+                built = .Some(LibMcpMarketEntry {
+                    id: id.clone(), name: short.clone(), title: title.clone(), description: desc.clone(),
+                    publisher: publisher.clone(), transport: "stdio", command: .Some(cmd), args,
+                    url: .None, env: env_in, headers: [], repository: repo_url.clone(), featured: false,
+                })
+                break
+            }
+        }
+        if built.is_none() {
+            if acp_json_opt_field(srv, "remotes") is .Some(rarr_init) && acp_json_kind_or_null(rarr_init) == .Array {
+                let rarr = rarr_init
+                loop {
+                    let .Some(rem) = acp_json_next_elem(mut rarr) else { break }
+                    let rtype = acp_json_opt_str(rem, "type") ?? ""
+                    if rtype != "streamable-http" && rtype != "sse" { continue }
+                    let rurl = acp_json_opt_str(rem, "url") ?? ""
+                    if rurl.is_empty() || host_str_contains_byte(rurl, '{') { continue }
+                    let hdr_in: Vec<LibDomMcpMarketInput> = []
+                    if acp_json_opt_field(rem, "headers") is .Some(hv_init) && acp_json_kind_or_null(hv_init) == .Array {
+                        let hv = hv_init
+                        loop {
+                            let .Some(hobj) = acp_json_next_elem(mut hv) else { break }
+                            if lib_mcp_market_parse_input(hobj) is .Some(inp) { hdr_in.push(inp) }
+                        }
+                    }
+                    built = .Some(LibMcpMarketEntry {
+                        id: id.clone(), name: short.clone(), title: title.clone(), description: desc.clone(),
+                        publisher: publisher.clone(), transport: if rtype == "sse" { "sse" } else { "http" },
+                        command: .None, args: [], url: .Some(rurl), env: [], headers: hdr_in,
+                        repository: repo_url.clone(), featured: false,
+                    })
+                    break
+                }
+            }
+        }
+        if built is .Some(entry) {
+            seen.push(id)
+            out.push(entry)
+        }
+    }
+    out
+}
+
+priv fn lib_mcp_market_fetch_live(
+    db: SqliteDb,
+    q: str,
+    now_ms: i64,
+) -> (Vec<LibMcpMarketEntry>, Option<str>) needs {
+    SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock
+} {
+    if q.len() < 2 {
+        return ([], .None)
+    }
+    let endpoint = lib_mcp_market_endpoint(db)
+    let is_lo = lib_http_is_loopback_url(endpoint)
+    if !is_lo && lib_http_is_offline_env() {
+        return ([], .None)
+    }
+    let cache_key = "library.market.mcp.cache.${host_str_slice(host_sha256_str("$endpoint\n$q"), 0u64, 16u64)}"
+    if (try host_db_get_setting(db, cache_key)) is .Ok(.Some(cached_row)) {
+        let cb = host_str_bytes(cached_row.value)
+        let cc = std.json.Cursor.new(cb.view_of())
+        if (try cc.next_doc()) is .Ok(.Some(cdoc)) {
+            let at_ms = match acp_json_opt_field(cdoc, "at") {
+                .Some(af) => match try af.as_i64() { .Ok(v) => v, .Err(_) => 0i64 },
+                .None => 0i64,
+            }
+            if at_ms > 0i64 && now_ms >= at_ms && now_ms - at_ms < LIB_MCP_MARKET_TTL_MS {
+                let raw_body = acp_json_opt_str(cdoc, "body") ?? ""
+                return (lib_mcp_market_parse_registry_body(raw_body), .None)
+            }
+        }
+    }
+
+    let sep = if host_str_contains_byte(endpoint, '?') { "&" } else { "?" }
+    let full_url = "$endpoint${sep}search=${lib_dom_url_encode_component(q)}&version=latest&limit=100"
+    let resp = match lib_http_request("GET", full_url, [("Accept", "application/json")], .None, 8_000u64) {
+        .Ok(r) => r,
+        .Err((_, msg)) => return ([], .Some("the MCP Registry did not answer: $msg")),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return ([], .Some("the MCP Registry did not answer: HTTP ${resp.status}"))
+    }
+    let entries = lib_mcp_market_parse_registry_body(resp.body)
+    let w = std.json.Writer.with_capacity(64 + resp.body.len())
+    w.begin_object()
+    w.field_i64("at", now_ms)
+    w.field_str("body", resp.body)
+    w.end_object()
+    match try host_db_set_setting(db, cache_key, w.finish(), now_ms) {
+        .Ok(_) | .Err(_) => (),
+    }
+    (entries, .None)
+}
+
+priv fn lib_dom_mcp_entry_same_launch(
+    transport_a: str,
+    cmd_a: Option<str>,
+    args_a: Vec<str>,
+    url_a: Option<str>,
+    transport_b: str,
+    cmd_b: Option<str>,
+    args_b: Vec<str>,
+    url_b: Option<str>,
+) -> bool {
+    if transport_a != transport_b || cmd_a != cmd_b {
+        return false
+    }
+    if url_a.is_some() || url_b.is_some() {
+        let .Some(ua) = url_a else { return false }
+        let .Some(ub) = url_b else { return false }
+        return lib_dom_trim_url_for_match(ua) == lib_dom_trim_url_for_match(ub)
+    }
+    if args_a.len() != args_b.len() { return false }
+    for i in 0..args_a.len() {
+        if lib_dom_strip_pkg_ver(args_a[i]) != lib_dom_strip_pkg_ver(args_b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lib_dom_mcp_market_entry_score(entry: LibMcpMarketEntry, q: str) -> i64 {
+    if q.is_empty() { return 0i64 }
+    let name = host_ascii_lower("${entry.id} ${entry.name}")
+    let title = host_ascii_lower(entry.title ?? "")
+    let desc = host_ascii_lower(entry.description)
+    if name == q || title == q || host_ascii_lower(entry.name) == q {
+        return 100i64
+    }
+    if lib_dom_contains_str(name, q) || lib_dom_contains_str(title, q) {
+        return 60i64
+    }
+    if lib_dom_contains_str(desc, q) {
+        return 10i64
+    }
+    -1i64
+}
+
 priv fn lib_dom_mcp_handle_market(
     db: SqliteDb,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let q = host_ascii_lower((acp_json_opt_str(doc, "query") ?? "").trim().clone())
     let catalog = match try lib_dom_mcp_list_rows(db) {
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let all = lib_dom_mcp_featured_list()
-    let matched: Vec<(i64, u64)> = []
-    for i in 0..all.len() {
-        let sc = lib_dom_mcp_market_score(all[i], q)
+    let native_scan = lib_dom_mcp_scan_native(db)
+    let all_feat = lib_dom_mcp_featured_list()
+    let ranked_feat: Vec<(i64, u64)> = []
+    for i in 0..all_feat.len() {
+        let sc = lib_dom_mcp_market_score(all_feat[i], q)
         if sc >= 0i64 {
-            matched.push((sc, i))
+            ranked_feat.push((sc, i))
         }
     }
-    // Sort by descending score then name when searching
-    if !q.is_empty() && matched.len() > 1 {
-        let n = matched.len()
+    if ranked_feat.len() > 1 {
+        let n = ranked_feat.len()
         for i in 0..n {
             let best = i
             for j in (i + 1)..n {
-                let (sj, idx_j) = matched[j]
-                let (sb, idx_b) = matched[best]
-                if sj > sb || (sj == sb && all[idx_j].name < all[idx_b].name) {
+                let (sj, ij) = ranked_feat[j]
+                let (sb, ib) = ranked_feat[best]
+                if sj > sb || (sj == sb && ij < ib) {
                     best = j
                 }
             }
             if best != i {
-                let (si, ii) = matched[i]
-                let (sb, ib) = matched[best]
-                matched[i] = (sb, ib)
-                matched[best] = (si, ii)
+                let (si, ii) = ranked_feat[i]
+                let (sb, ib) = ranked_feat[best]
+                ranked_feat[i] = (sb, ib)
+                ranked_feat[best] = (si, ii)
             }
+        }
+    }
+    let entries: Vec<LibMcpMarketEntry> = []
+    for i in 0..ranked_feat.len() {
+        let (_, fidx) = ranked_feat[i]
+        let f = all_feat[fidx]
+        entries.push(LibMcpMarketEntry {
+            id: f.id.clone(), name: f.name.clone(), title: .Some(f.title.clone()), description: f.description.clone(),
+            publisher: .Some(f.publisher.clone()), transport: f.transport.clone(), command: f.command.clone(),
+            args: f.args.clone(), url: f.url.clone(), env: f.env.clone(), headers: f.headers.clone(),
+            repository: .Some(f.repository.clone()), featured: true,
+        })
+    }
+    // Live MCP Registry fetch + 10m TTL cache when q.len() >= 2 (M-108)
+    let (live_entries, live_err) = lib_mcp_market_fetch_live(db, q, now_ms)
+    let ranked_live: Vec<(i64, u64)> = []
+    for i in 0..live_entries.len() {
+        let sc = lib_dom_mcp_market_entry_score(live_entries[i], q)
+        if sc >= 0i64 {
+            ranked_live.push((sc, i))
+        }
+    }
+    if ranked_live.len() > 1 {
+        let n = ranked_live.len()
+        for i in 0..n {
+            let best = i
+            for j in (i + 1)..n {
+                let (sj, idx_j) = ranked_live[j]
+                let (sb, idx_b) = ranked_live[best]
+                if sj > sb || (sj == sb && live_entries[idx_j].name < live_entries[idx_b].name) {
+                    best = j
+                }
+            }
+            if best != i {
+                let (si, ii) = ranked_live[i]
+                let (sb, ib) = ranked_live[best]
+                ranked_live[i] = (sb, ib)
+                ranked_live[best] = (si, ii)
+            }
+        }
+    }
+    let added_live: u64 = 0
+    for i in 0..ranked_live.len() {
+        if added_live >= 30u64 { break }
+        let (_, lidx) = ranked_live[i]
+        let le = live_entries[lidx]
+        let dup = for existing in entries {
+            if lib_dom_mcp_entry_same_launch(
+                existing.transport, existing.command, existing.args, existing.url,
+                le.transport, le.command, le.args, le.url,
+            ) { break true }
+        } else { false }
+        if !dup {
+            entries.push(LibMcpMarketEntry {
+                id: le.id.clone(), name: le.name.clone(), title: le.title.clone(), description: le.description.clone(),
+                publisher: le.publisher.clone(), transport: le.transport.clone(), command: le.command.clone(),
+                args: le.args.clone(), url: le.url.clone(), env: le.env.clone(), headers: le.headers.clone(),
+                repository: le.repository.clone(), featured: le.featured,
+            })
+            added_live += 1
         }
     }
 
@@ -1120,47 +1326,51 @@ priv fn lib_dom_mcp_handle_market(
     w.begin_object()
     w.key("servers")
     w.begin_array()
-    for i in 0..matched.len() {
-        let (_, feat_idx) = matched[i]
-        let feat = all[feat_idx]
+    for i in 0..entries.len() {
+        let feat = entries[i]
         let have_name: Option<str> = for c in 0..catalog.len() {
-            if lib_dom_mcp_same_launch(catalog[c], feat) {
+            if lib_dom_mcp_entry_same_launch(
+                catalog[c].transport, catalog[c].command, catalog[c].args, catalog[c].url,
+                feat.transport, feat.command, feat.args, feat.url,
+            ) {
                 break .Some(catalog[c].name.clone())
             }
         } else { .None }
+        if have_name.is_none() {
+            have_name = for nc in native_scan.clusters {
+                let d = nc.primary.def
+                if lib_dom_mcp_entry_same_launch(
+                    lib_mcp_transport_to_str(d.transport), d.command, d.args, d.url,
+                    feat.transport, feat.command, feat.args, feat.url,
+                ) {
+                    break .Some(nc.name.clone())
+                }
+            } else { .None }
+        }
         w.begin_object()
         w.field_str("id", feat.id)
         w.field_str("name", feat.name)
-        w.field_str("title", feat.title)
+        host_json_write_opt_str(mut w, "title", feat.title)
         w.field_str("description", feat.description)
-        w.field_str("publisher", feat.publisher)
+        host_json_write_opt_str(mut w, "publisher", feat.publisher)
         w.field_str("transport", feat.transport)
-        match feat.command {
-            .Some(c) => w.field_str("command", c),
-            .None => w.field_null("command"),
-        }
+        host_json_write_opt_str(mut w, "command", feat.command)
         w.key("args")
         w.begin_array()
         for a in 0..feat.args.len() { w.str(feat.args[a]) }
         w.end_array()
-        match feat.url {
-            .Some(u) => w.field_str("url", u),
-            .None => w.field_null("url"),
-        }
+        host_json_write_opt_str(mut w, "url", feat.url)
         w.key("env")
         lib_dom_mcp_encode_market_inputs(mut w, feat.env)
         w.key("headers")
         lib_dom_mcp_encode_market_inputs(mut w, feat.headers)
-        w.field_str("repository", feat.repository)
-        match have_name {
-            .Some(h) => w.field_str("have", h),
-            .None => w.field_null("have"),
-        }
-        w.field_bool("featured", true)
+        host_json_write_opt_str(mut w, "repository", feat.repository)
+        host_json_write_opt_str(mut w, "have", have_name)
+        w.field_bool("featured", feat.featured)
         w.end_object()
     }
     w.end_array()
-    w.field_null("error")
+    host_json_write_opt_str(mut w, "error", live_err)
     w.end_object()
     .Ok { result_json: w.finish(), events: [] }
 }
