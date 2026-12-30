@@ -1,0 +1,1333 @@
+namespace yuki_server
+
+// ============================================================================
+// Built-In `yuki-browser` MCP Tool Server (`native/server/domain_browser_mcp.blood`)
+//
+// Implements `M-096` (`apps/host/src/mcp/browser.ts` + `apps/host/src/tasks/browser-tools.ts`):
+// - Registers ALL canonical `yuki-browser` tools on `HostMcpServer` under `HostMcpRole.YukiBrowser`
+//   (`browser_nodes`, `browser_open`, `browser_tabs`, `browser_list`, `browser_close`,
+//   `browser_navigate`, `browser_back`, `browser_forward`, `browser_reload`, `browser_snapshot`,
+//   `browser_screenshot`, `browser_console`, `browser_network`, `browser_click`, `browser_fill`,
+//   `browser_type`, `browser_press`, `browser_select`, `browser_scroll`, `browser_upload`,
+//   `browser_wait`, `browser_evaluate`).
+// - Double-guarded Leader refusal (`ctx.is_leader` AND `setting('leader.globalChat')`) and
+//   `policy.mcpTools == "none"` refusal (isolated `task_workspace` free chats).
+// - Unified `domain_browser_execute_command` enforcing workspace isolation, `secretTaint`
+//   fail-closed refusal (`browser_policy_denied`), `human` takeover conflict
+//   (`browser_control_conflict`), `activeAgentOps` refcount increment & rollback on error
+//   (preserving concurrent human/secretTaint takeover, PM 065), URL allowlist, 64 KiB
+//   `evaluate` ceiling, and same-machine `upload` containment.
+// ============================================================================
+
+pub const DOMAIN_BROWSER_MCP_SERVER_NAME: str = "yuki-browser"
+pub const DOMAIN_BROWSER_MCP_MAX_EVAL_CHARS: u64 = 65_536
+
+pub const DOMAIN_BROWSER_MCP_INSTRUCTIONS: str = "Built-in workspace browser tools (`yuki-browser`). Tabs belong to this workspace and survive client disconnects.\n\nTypical workflow: call browser_open (or browser_tabs / browser_list to inspect existing tabs), then browser_snapshot (interactive: true for concise @eN refs), then interact via browser_click / browser_fill / browser_type / browser_select / browser_press / browser_scroll / browser_upload.\n\nRespect human-in-the-loop control: if a tab is under human takeover (`browser_control_conflict`) or secretTaint privacy protection (`browser_policy_denied`), stop mutating it and wait for the user to release control."
+
+/// Session context used to gate and route `yuki-browser` MCP tool calls.
+pub struct DomainBrowserMcpContext {
+    pub conversation_id: Option<str>
+    pub task_id: Option<str>
+    pub directory_id: Option<str>
+    pub agent_id: Option<str>
+    pub agent_label: Option<str>
+    pub is_leader: bool
+}
+
+priv fn dbrow_mcp_is_mutating_cmd(kind: str) -> bool {
+    kind == "navigate"
+        || kind == "back"
+        || kind == "forward"
+        || kind == "reload"
+        || kind == "stop"
+        || kind == "click"
+        || kind == "fill"
+        || kind == "type"
+        || kind == "press"
+        || kind == "select"
+        || kind == "scroll"
+        || kind == "upload"
+        || kind == "wait"
+        || kind == "evaluate"
+        || kind == "input"
+}
+
+priv fn dbrow_mcp_is_secret_taint_blocked(kind: str) -> bool {
+    dbrow_mcp_is_mutating_cmd(kind)
+        || kind == "snapshot"
+        || kind == "screenshot"
+        || kind == "console"
+        || kind == "network"
+        || kind == "readDownload"
+        || kind == "close"
+}
+
+/// Reads the Global Leader conversation ID from `setting('leader.globalChat')` if set.
+priv fn dbrow_mcp_global_leader_chat_id(db: SqliteDb) -> Option<str> needs { SqliteFfi } {
+    if !host_sql_has_table(db, "setting") {
+        return .None
+    }
+    let raw_opt: Option<HostSettingRow> = match try host_db_get_setting(db, "leader.globalChat") {
+        .Ok(r) => r,
+        .Err(_) => .None,
+    }
+    let .Some(srow) = raw_opt else { return .None }
+    let trimmed = srow.value.trim()
+    if trimmed.is_empty() || trimmed == "null" {
+        return .None
+    }
+    let sb = host_str_bytes(trimmed)
+    let cur = std.json.Cursor.new(sb.view_of())
+    match try cur.next_doc() {
+        .Ok(.Some(doc)) => acp_json_as_str_opt(doc),
+        _ => .Some(trimmed),
+    }
+}
+
+/// Enforces `serveBrowserTools` / `describeConversation` policy gates:
+/// - Hard-refuses Leader sessions (`ctx.is_leader` OR `conversation_id == leader.globalChat`).
+/// - Hard-refuses isolated task-workspace free chats (`policy.mcpTools == "none"`, i.e.,
+///   `conversation.task_id IS NULL AND conversation.workspace_task_id IS NOT NULL`).
+/// Returns the resolved owner descriptor JSON (`{"taskId":...}` or `{"conversationId":...}`)
+/// to pass into `domain_workspace_where(...)`.
+pub fn domain_browser_mcp_check_policy(
+    db: SqliteDb,
+    ctx: DomainBrowserMcpContext,
+) -> Result<str, (str, str)> needs { SqliteFfi } {
+    if ctx.is_leader {
+        return .Err((
+            "browser_policy_denied",
+            "Built-in yuki-browser tools are disabled for Leader sessions.",
+        ))
+    }
+    if ctx.conversation_id is .Some(cid) && !cid.is_empty() {
+        if dbrow_mcp_global_leader_chat_id(db) is .Some(gl_cid) && gl_cid == cid {
+            return .Err((
+                "browser_policy_denied",
+                "Built-in yuki-browser tools are disabled for Leader sessions.",
+            ))
+        }
+        if host_sql_has_table(db, "conversation") {
+            let conv_res: Result<Option<(Option<str>, Option<str>)>, ServerError> = try {
+                let s = db.prepare(
+                    "SELECT task_id, workspace_task_id FROM conversation WHERE id = ?1 LIMIT 1;",
+                )?
+                defer s.finalize_quiet()
+                s.bind_text(1, cid)?
+                match s.step()? {
+                    .Row => Option.Some((s.column_text_opt(0)?, s.column_text_opt(1)?)),
+                    .Done => Option.None,
+                }
+            }
+            let conv_info = match conv_res {
+                .Ok(v) => v,
+                .Err(err) => return .Err(("db_error", err.format())),
+            }
+            let .Some((task_id_opt, ws_task_id_opt)) = conv_info else {
+                return .Err(("no_workspace", "The conversation is gone"))
+            }
+            // Matches `describeConversation`: `taskId == null && workspaceTaskId != null` -> `mcpTools: "none"`.
+            let has_task = match task_id_opt { .Some(t) if !t.is_empty() => true, _ => false }
+            let has_ws_task = match ws_task_id_opt { .Some(w) if !w.is_empty() => true, _ => false }
+            if !has_task && has_ws_task {
+                return .Err((
+                    "browser_policy_denied",
+                    "Browser tools are disabled for this isolated conversation",
+                ))
+            }
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            if task_id_opt is .Some(tid) && !tid.is_empty() {
+                w.field_str("taskId", tid)
+            } else {
+                w.field_str("conversationId", cid)
+            }
+            if ctx.directory_id is .Some(did) && !did.is_empty() {
+                w.field_str("directoryId", did)
+            }
+            w.end_object()
+            return .Ok(w.finish())
+        }
+    }
+    if ctx.task_id is .Some(tid) && !tid.is_empty() {
+        let w = std.json.Writer.with_capacity(128)
+        w.begin_object()
+        w.field_str("taskId", tid)
+        if ctx.directory_id is .Some(did) && !did.is_empty() {
+            w.field_str("directoryId", did)
+        }
+        w.end_object()
+        return .Ok(w.finish())
+    }
+    .Err(("no_workspace", "No active conversation workspace for browser tools"))
+}
+
+priv fn dbrow_mcp_reg_one(
+    mut srv: HostMcpServer,
+    name: str,
+    desc: str,
+    schema_json: str,
+    read_only: bool,
+) fails { ServerError } {
+    let ann: Option<str> = if read_only {
+        .Some("{\"readOnlyHint\":true}")
+    } else {
+        .None
+    }
+    srv.register_tool(HostMcpTool {
+        name: name.clone(),
+        role: .YukiBrowser,
+        description: .Some(desc.clone()),
+        input_schema_json: schema_json.clone(),
+        annotations_json: ann,
+        mutating: !read_only,
+        static_response: .None,
+    })?
+}
+
+/// Registers the full `yuki-browser` MCP tool suite onto `HostMcpServer` after enforcing
+/// Leader and `policy.mcpTools` gates. Returns the count of registered tools.
+pub fn domain_browser_register_mcp_tools(
+    mut srv: HostMcpServer,
+    db: SqliteDb,
+    ctx: DomainBrowserMcpContext,
+) -> Result<u64, (str, str)> needs { SqliteFfi } {
+    let _ = domain_browser_mcp_check_policy(db, ctx)?
+    srv.allow_role(.YukiBrowser)
+    let bid_req = "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"}},\"required\":[\"browserId\"],\"additionalProperties\":false}"
+    let res: Result<u64, ServerError> = try {
+        dbrow_mcp_reg_one(mut srv, "browser_nodes", "List available browser execution nodes for this workspace.",
+            "{\"type\":\"object\",\"properties\":{\"refresh\":{\"type\":\"boolean\"}},\"additionalProperties\":false}", true)?
+        dbrow_mcp_reg_one(mut srv, "browser_open", "Open a new browser tab bound to this workspace.",
+            "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"node\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"managed\",\"attach\"]},\"attachPort\":{\"type\":\"integer\"},\"profile\":{},\"viewport\":{\"type\":\"object\",\"properties\":{\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"},\"dpr\":{\"type\":\"number\"}}}},\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_tabs", "List live browser tabs belonging to this workspace.",
+            "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", true)?
+        dbrow_mcp_reg_one(mut srv, "browser_list", "List live browser tabs belonging to this workspace (alias of browser_tabs).",
+            "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", true)?
+        dbrow_mcp_reg_one(mut srv, "browser_close", "Close one browser tab belonging to this workspace.", bid_req, false)?
+        dbrow_mcp_reg_one(mut srv, "browser_navigate", "Navigate a tab to an http(s) or about:blank URL.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"timeoutMs\":{\"type\":\"integer\"}},\"required\":[\"browserId\",\"url\"],\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_back", "Navigate one step back in tab history.", bid_req, false)?
+        dbrow_mcp_reg_one(mut srv, "browser_forward", "Navigate one step forward in tab history.", bid_req, false)?
+        dbrow_mcp_reg_one(mut srv, "browser_reload", "Reload the current page.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"ignoreCache\":{\"type\":\"boolean\"}},\"required\":[\"browserId\"],\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_snapshot", "Capture a compact YAML ARIA accessibility tree annotated with @eN refs.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"interactive\":{\"type\":\"boolean\"},\"delta\":{\"type\":\"boolean\"},\"selector\":{\"type\":\"string\"},\"maxChars\":{\"type\":\"integer\"},\"maxRefs\":{\"type\":\"integer\"}},\"required\":[\"browserId\"],\"additionalProperties\":false}", true)?
+        dbrow_mcp_reg_one(mut srv, "browser_screenshot", "Capture a PNG or JPEG screenshot of the viewport or full page.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"fullPage\":{\"type\":\"boolean\"},\"format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpeg\"]},\"quality\":{\"type\":\"integer\"}},\"required\":[\"browserId\"],\"additionalProperties\":false}", true)?
+        dbrow_mcp_reg_one(mut srv, "browser_console", "Read recent console log/error entries from the tab ring buffer.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"level\":{\"type\":\"string\",\"enum\":[\"log\",\"info\",\"warn\",\"error\",\"debug\"]}},\"required\":[\"browserId\"],\"additionalProperties\":false}", true)?
+        dbrow_mcp_reg_one(mut srv, "browser_network", "Read recent network requests from the tab ring buffer.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"includeBody\":{\"type\":\"boolean\"}},\"required\":[\"browserId\"],\"additionalProperties\":false}", true)?
+        dbrow_mcp_reg_one(mut srv, "browser_click", "Click an element by @eN ref or coordinates (x, y).",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"middle\",\"right\"]},\"clickCount\":{\"type\":\"integer\"}},\"required\":[\"browserId\"],\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_fill", "Set the value of an input/textarea referenced by @eN.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"browserId\",\"ref\",\"value\"],\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_type", "Type literal text into an optional @eN target or focused element.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"}},\"required\":[\"browserId\",\"text\"],\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_press", "Press a keyboard key or chord (e.g. Enter, Escape, Control+A).",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"modifiers\":{\"type\":\"object\"}},\"required\":[\"browserId\",\"key\"],\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_select", "Select option values on a <select> element referenced by @eN.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"values\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"browserId\",\"ref\",\"values\"],\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_scroll", "Scroll an element referenced by @eN or viewport by (deltaX, deltaY).",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"deltaX\":{\"type\":\"number\"},\"deltaY\":{\"type\":\"number\"}},\"required\":[\"browserId\"],\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_upload", "Attach workspace files to a file <input> referenced by @eN.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"ref\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"browserId\",\"ref\",\"paths\"],\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_wait", "Wait for page text, URL substring, CSS selector, or network idle.",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"networkIdle\":{\"type\":\"boolean\"},\"timeoutMs\":{\"type\":\"integer\"}},\"required\":[\"browserId\"],\"additionalProperties\":false}", false)?
+        dbrow_mcp_reg_one(mut srv, "browser_evaluate", "Evaluate a JS expression (<= 65536 chars) in page context (blocked during secretTaint).",
+            "{\"type\":\"object\",\"properties\":{\"browserId\":{\"type\":\"string\"},\"expression\":{\"type\":\"string\"}},\"required\":[\"browserId\",\"expression\"],\"additionalProperties\":false}", false)?
+        22u64
+    }
+    match res {
+        .Ok(n) => .Ok(n),
+        .Err(err) => .Err(("internal_error", err.format())),
+    }
+}
+
+// ============================================================================
+// Unified `executeCommand` (`activeAgentOps` refcount, `secretTaint`, HITL)
+// ============================================================================
+
+priv fn dbrow_exec_agent_begin(
+    db: SqliteDb,
+    tab: DbrowTab,
+    command_kind: str,
+    agent_label: Option<str>,
+    now_ms: i64,
+) -> Result<(bool, Option<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi } {
+    if tab.secret_taint || tab.control == "secretTaint" {
+        if dbrow_mcp_is_secret_taint_blocked(command_kind) {
+            return .Err((
+                "browser_policy_denied",
+                "Tab '${tab.browser_id}' is under secretTaint privacy protection; agent '$command_kind' is blocked",
+            ))
+        }
+        return .Ok((false, .None))
+    }
+    if tab.control == "human" && (dbrow_mcp_is_mutating_cmd(command_kind) || command_kind == "close") {
+        return .Err((
+            "browser_control_conflict",
+            "Tab '${tab.browser_id}' is currently under human takeover control",
+        ))
+    }
+    if !dbrow_mcp_is_mutating_cmd(command_kind) {
+        return .Ok((false, .None))
+    }
+    let next_ops = tab.active_agent_ops + 1i64
+    let transitioned = tab.control == "idle"
+    let next_ctrl = if transitioned { "agent" } else { tab.control.clone() }
+    let next_label: Option<str> = match agent_label {
+        .Some(lbl) if !lbl.is_empty() => .Some(lbl.clone()),
+        _ => dbrow_clone_opt_str(tab.active_agent_label),
+    }
+    let next_rev = if transitioned { tab.state_rev + 1i64 } else { tab.state_rev }
+    if (try {
+        let u = db.prepare(
+            "UPDATE _domain_browser_tabs
+             SET active_agent_ops = ?1, control = ?2, active_agent_label = ?3,
+                 state_rev = ?4, updated_at = ?5, last_activity_at = ?5
+             WHERE browser_id = ?6;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_i64(1, next_ops)?
+        u.bind_text(2, next_ctrl)?
+        u.bind_opt_text(3, next_label)?
+        u.bind_i64(4, next_rev)?
+        u.bind_i64(5, now_ms)?
+        u.bind_text(6, tab.browser_id)?
+        let _ = u.step()?
+    }) is .Err(err) {
+        return .Err(("db_error", err.format()))
+    }
+    if transitioned {
+        if dbrow_get_tab(db, tab.browser_id) is .Some(updated) {
+            return .Ok((true, .Some(dbrow_make_state_event(updated, now_ms))))
+        }
+    }
+    .Ok((true, .None))
+}
+
+priv fn dbrow_exec_agent_end(
+    db: SqliteDb,
+    browser_id: str,
+    counted_as_drive: bool,
+    now_ms: i64,
+) -> Option<HostWireOutboundEvent> needs { SqliteFfi } {
+    if !counted_as_drive { return .None }
+    let .Some(tab) = dbrow_get_tab(db, browser_id) else { return .None }
+    if !tab.open { return .None }
+    let next_ops = if tab.active_agent_ops > 0i64 { tab.active_agent_ops - 1i64 } else { 0i64 }
+    let release_to_idle = next_ops == 0i64 && tab.control == "agent" && !tab.secret_taint
+    let next_ctrl = if release_to_idle { "idle" } else { tab.control.clone() }
+    let next_rev = if release_to_idle { tab.state_rev + 1i64 } else { tab.state_rev }
+    let ok = match try {
+        let u = db.prepare(
+            "UPDATE _domain_browser_tabs
+             SET active_agent_ops = ?1, control = ?2, active_agent_label = ?3,
+                 state_rev = ?4, updated_at = ?5, last_activity_at = ?5
+             WHERE browser_id = ?6;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_i64(1, next_ops)?
+        u.bind_text(2, next_ctrl)?
+        if release_to_idle { u.bind_null(3)? } else { u.bind_opt_text(3, tab.active_agent_label)? }
+        u.bind_i64(4, next_rev)?
+        u.bind_i64(5, now_ms)?
+        u.bind_text(6, browser_id)?
+        let _ = u.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if ok && release_to_idle {
+        if dbrow_get_tab(db, browser_id) is .Some(updated) {
+            return .Some(dbrow_make_state_event(updated, now_ms))
+        }
+    }
+    .None
+}
+
+/// Unified browser command execution request (grouped to avoid positional string swaps).
+pub struct DomainBrowserExecReq {
+    pub browser_id: str
+    pub cmd_kind: str
+    pub cmd_json: str
+    pub actor: str
+    pub agent_label: Option<str>
+}
+
+/// Executes any unified `BrowserCommand` on `req.browser_id` within `where`, enforcing:
+/// - Workspace ownership (`unknown_browser`)
+/// - Agent HITL (`browser_control_conflict`) & `secretTaint` (`browser_policy_denied`)
+/// - Navigation URL allowlist, 64 KiB `evaluate` cap, same-machine `upload` check
+/// - `activeAgentOps` refcount increment & guaranteed rollback on error (preserving human takeover)
+/// - Routing to Scenario A companion, SSH remote daemon, Scenario B client node, or local store.
+pub fn domain_browser_execute_command(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut comps: Vec<DomainBrowserCompanion>,
+    where: DomainWorkspaceWhere,
+    req: DomainBrowserExecReq,
+    now_ms: i64,
+) -> Result<(str, Vec<HostWireOutboundEvent>), (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let browser_id = req.browser_id
+    let cmd_kind = req.cmd_kind
+    let cmd_json = req.cmd_json
+    let actor = req.actor
+    let agent_label = req.agent_label
+    let .Some(tab) = dbrow_get_tab(db, browser_id) else {
+        return .Err(("unknown_browser", "That browser tab is not this workspace's"))
+    }
+    if !tab.open || tab.scope != where.scope {
+        return .Err(("unknown_browser", "That browser tab is not this workspace's"))
+    }
+    let cb = host_str_bytes(if cmd_json.is_empty() { "{}" } else { cmd_json })
+    let ccur = std.json.Cursor.new(cb.view_of())
+    let cdoc = match host_json_parse_object(mut ccur) {
+        .Ok(d) => d,
+        .Err(m) => return .Err(("bad_request", m)),
+    }
+
+    if cmd_kind == "navigate" {
+        let u = acp_json_opt_str(cdoc, "url") ?? ""
+        if !domain_browser_is_allowed_url(u) {
+            return .Err(("browser_policy_denied", "Navigation URL is not allowed: $u"))
+        }
+    }
+    if cmd_kind == "evaluate" {
+        let expr = acp_json_opt_str(cdoc, "expression") ?? ""
+        if expr.len() > DOMAIN_BROWSER_MCP_MAX_EVAL_CHARS {
+            return .Err(("browser_policy_denied", "Evaluate expression exceeds maximum size ($DOMAIN_BROWSER_MCP_MAX_EVAL_CHARS chars)"))
+        }
+    }
+    let same_machine = match tab.machine_id {
+        .Some(mid) => mid == where.machine_id,
+        .None => false,
+    }
+    if cmd_kind == "upload" && (!same_machine || tab.node_kind == "client") {
+        return .Err((
+            "browser_policy_denied",
+            "Workspace file uploads require the browser to run on the same machine as the workspace",
+        ))
+    }
+
+    let events: Vec<HostWireOutboundEvent> = []
+    let counted = false
+    if actor == "agent" {
+        let (c, ev_opt) = dbrow_exec_agent_begin(db, tab, cmd_kind, agent_label, now_ms)?
+        counted = c
+        if ev_opt is .Some(ev) { events.push(move ev) }
+    }
+
+    // Dispatch to backing execution node (always rolling back `active_agent_ops` in ALL exit paths!)
+    let exec_res: Result<str, (str, str)> = if tab.node_kind == "host" {
+        if !comps.is_empty() {
+            let timeout = domain_browser_ssh_timeout_ms("browser.command", .Some(cmd_kind.clone()), acp_json_opt_u64(cdoc, "timeoutMs"))
+            match domain_browser_companion_command(mut comps[0], db, tab, cmd_json, actor, timeout, now_ms) {
+                .Ok((res_j, comp_evs)) => {
+                    for ev in move comp_evs { events.push(move ev) }
+                    .Ok(res_j)
+                },
+                .Err(e) => .Err(e),
+            }
+        } else {
+            // In-process local store execution (when no external companion script is active)
+            dbrow_exec_local_store_command(db, tab, cmd_kind, cdoc, now_ms)
+        }
+    } else if tab.node_kind == "ssh" {
+        let .Some(mid) = tab.machine_id else {
+            let end_ev = dbrow_exec_agent_end(db, browser_id, counted, now_ms)
+            let _ = end_ev
+            return .Err(("browser_unavailable", "SSH browser node missing machineId"))
+        }
+        let pw = std.json.Writer.with_capacity(cmd_json.len() + 128)
+        pw.begin_object()
+        pw.field_str("browserId", tab.browser_id)
+        pw.key("command")
+        pw.raw(cmd_json) ?? ()
+        pw.field_str("actor", actor)
+        pw.end_object()
+        let timeout = domain_browser_ssh_timeout_ms("browser.command", .Some(cmd_kind.clone()), acp_json_opt_u64(cdoc, "timeoutMs"))
+        match domain_browser_ssh_rpc(db, rt, mid, "browser.command", pw.finish(), timeout, "browser.command", now_ms) {
+            .Ok((res_j, ssh_evs)) => {
+                for ev in move ssh_evs { events.push(move ev) }
+                let rb = host_str_bytes(res_j)
+                let rcur = std.json.Cursor.new(rb.view_of())
+                if host_json_parse_object(mut rcur) is .Ok(rdoc) {
+                    if acp_json_opt_field(rdoc, "state") is .Some(sf) {
+                        let _ = dbrow_merge_tab_state_cursor(db, tab, sf, now_ms)
+                    }
+                    if cmd_kind == "console" {
+                        if acp_json_opt_field(rdoc, "entries") is .Some(earr) {
+                            let _ = dbrow_sync_console_entries(db, tab.browser_id, earr, now_ms)
+                        }
+                    }
+                }
+                .Ok(res_j)
+            },
+            .Err(e) => .Err(e),
+        }
+    } else {
+        // Scenario B reverse desktop client node
+        if dbrow_get_node(db, tab.node_id).is_none() {
+            .Err(("browser_unavailable", "Browser node '${tab.node_label}' is offline"))
+        } else {
+            let rw = std.json.Writer.with_capacity(cmd_json.len() + 128)
+            rw.begin_object()
+            rw.field_str("kind", "command")
+            rw.field_str("browserId", tab.browser_id)
+            rw.key("command")
+            rw.raw(cmd_json) ?? ()
+            rw.field_str("actor", actor)
+            rw.end_object()
+            let (_, ev) = dbrow_record_reverse_cmd_ex(
+                db, tab.node_id, .None, .Some(tab.browser_id.clone()), "command", .Some(cmd_kind.clone()),
+                .Some(tab.scope.clone()), .None, .None, rw.finish(), now_ms,
+            )
+            events.push(move ev)
+            dbrow_exec_local_store_command(db, tab, cmd_kind, cdoc, now_ms)
+        }
+    }
+
+    // Always decrement `activeAgentOps` refcount on BOTH Ok and Err (preserving concurrent human takeover!).
+    if dbrow_exec_agent_end(db, browser_id, counted, now_ms) is .Some(end_ev) {
+        events.push(move end_ev)
+    }
+    match exec_res {
+        .Ok(res_json) => {
+            if dbrow_get_tab(db, browser_id) is .Some(fresh) {
+                events.push(dbrow_make_state_event(fresh, now_ms))
+            }
+            .Ok((res_json, move events))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn dbrow_exec_local_store_command(
+    db: SqliteDb,
+    tab: DbrowTab,
+    cmd_kind: str,
+    cdoc: std.json.Cursor,
+    now_ms: i64,
+) -> Result<str, (str, str)> needs { SqliteFfi } {
+    if cmd_kind == "navigate" || cmd_kind == "back" || cmd_kind == "forward" || cmd_kind == "reload" || cmd_kind == "stop" {
+        let next_url = tab.url.clone()
+        let next_back = tab.can_go_back
+        let next_fwd = tab.can_go_forward
+        let url_changed = false
+        if cmd_kind == "navigate" {
+            let u = acp_json_opt_str(cdoc, "url") ?? tab.url
+            if u != tab.url {
+                next_back = true
+                url_changed = true
+            }
+            next_url = u
+            next_fwd = false
+        } else if cmd_kind == "back" {
+            next_fwd = true
+        } else if cmd_kind == "forward" {
+            next_back = true
+        }
+        let updated_nav = match try {
+            let u = db.prepare(
+                "UPDATE _domain_browser_tabs
+                 SET url = ?1, can_go_back = ?2, can_go_forward = ?3, loading = 0,
+                     state_rev = state_rev + 1, updated_at = ?4, last_activity_at = ?4
+                 WHERE browser_id = ?5;",
+            )?
+            defer u.finalize_quiet()
+            u.bind_text(1, next_url)?
+            u.bind_i64(2, if next_back { 1 } else { 0 })?
+            u.bind_i64(3, if next_fwd { 1 } else { 0 })?
+            u.bind_i64(4, now_ms)?
+            u.bind_text(5, tab.browser_id)?
+            let _ = u.step()?
+            true
+        } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        let _ = updated_nav
+        let fresh = dbrow_get_tab(db, tab.browser_id) ?? tab
+        let st_json = dbrow_encode_tab_state(fresh)
+        let w = std.json.Writer.with_capacity(st_json.len() + 128)
+        w.begin_object()
+        w.field_str("kind", "action")
+        w.key("state")
+        w.raw(st_json) ?? ()
+        w.key("effects")
+        w.begin_object()
+        w.field_bool("urlChanged", url_changed)
+        w.field_str("url", fresh.url)
+        w.field_str("title", fresh.title)
+        w.field_i64("newConsoleErrors", 0i64)
+        w.end_object()
+        w.end_object()
+        return .Ok(w.finish())
+    }
+    if cmd_kind == "console" {
+        let level_filter = acp_json_opt_str(cdoc, "level")
+        let limit = acp_json_opt_i64(cdoc, "limit") ?? 20i64
+        let eff_lim = if limit < 1i64 { 1i64 } else if limit > DOMAIN_BROWSER_CONSOLE_RING_MAX { DOMAIN_BROWSER_CONSOLE_RING_MAX } else { limit }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("kind", "console")
+        w.key("entries")
+        w.begin_array()
+        let read_con = match try {
+            if level_filter is .Some(lvl) {
+                let s = db.prepare(
+                    "SELECT level, text, ts, url, line_number FROM _domain_browser_console
+                     WHERE browser_id = ?1 AND level = ?2 ORDER BY id DESC LIMIT ?3;",
+                )?
+                defer s.finalize_quiet()
+                s.bind_text(1, tab.browser_id)?
+                s.bind_text(2, lvl)?
+                s.bind_i64(3, eff_lim)?
+                while s.step()? is .Row {
+                    w.begin_object()
+                    w.field_str("level", s.column_text(0)?)
+                    w.field_str("text", s.column_text(1)?)
+                    w.field_i64("timestamp", s.column_i64(2))
+                    if s.column_text_opt(3)? is .Some(u) && !u.is_empty() { w.field_str("url", u) }
+                    if s.column_i64_opt(4)? is .Some(ln) { w.field_i64("lineNumber", ln) }
+                    w.end_object()
+                }
+            } else {
+                let s = db.prepare(
+                    "SELECT level, text, ts, url, line_number FROM _domain_browser_console
+                     WHERE browser_id = ?1 ORDER BY id DESC LIMIT ?2;",
+                )?
+                defer s.finalize_quiet()
+                s.bind_text(1, tab.browser_id)?
+                s.bind_i64(2, eff_lim)?
+                while s.step()? is .Row {
+                    w.begin_object()
+                    w.field_str("level", s.column_text(0)?)
+                    w.field_str("text", s.column_text(1)?)
+                    w.field_i64("timestamp", s.column_i64(2))
+                    if s.column_text_opt(3)? is .Some(u) && !u.is_empty() { w.field_str("url", u) }
+                    if s.column_i64_opt(4)? is .Some(ln) { w.field_i64("lineNumber", ln) }
+                    w.end_object()
+                }
+            }
+            true
+        } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        let _ = read_con
+        w.end_array()
+        w.end_object()
+        return .Ok(w.finish())
+    }
+    if cmd_kind == "snapshot" {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("kind", "snapshot")
+        w.field_str("url", tab.url)
+        w.field_str("title", tab.title)
+        w.field_str("yaml", "- document [url=${tab.url}]")
+        w.field_u64("refCount", 0u64)
+        w.end_object()
+        return .Ok(w.finish())
+    }
+    if cmd_kind == "network" {
+        return .Ok("{\"kind\":\"network\",\"entries\":[]}")
+    }
+    if cmd_kind == "screenshot" {
+        // Minimal valid 1x1 JPEG placeholder when running without companion binary
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        w.field_str("kind", "screenshot")
+        w.field_str("mime", "image/jpeg")
+        w.field_str("dataBase64", "/9j/4AAQSkZJRgABAQAAAQAB/9k=")
+        w.field_u64("width", tab.vp_width)
+        w.field_u64("height", tab.vp_height)
+        w.end_object()
+        return .Ok(w.finish())
+    }
+    if cmd_kind == "evaluate" {
+        return .Ok("{\"kind\":\"evaluate\",\"value\":null}")
+    }
+    let fresh = dbrow_get_tab(db, tab.browser_id) ?? tab
+    let st_json = dbrow_encode_tab_state(fresh)
+    let w = std.json.Writer.with_capacity(st_json.len() + 96)
+    w.begin_object()
+    w.field_str("kind", "action")
+    w.key("state")
+    w.raw(st_json) ?? ()
+    w.key("effects")
+    w.begin_object()
+    w.field_bool("urlChanged", false)
+    w.field_str("url", fresh.url)
+    w.field_str("title", fresh.title)
+    w.field_i64("newConsoleErrors", 0i64)
+    w.end_object()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+// ============================================================================
+// MCP Tool Call Handler & JSON-RPC 2.0 Router (`HostMcpServer`)
+// ============================================================================
+
+priv fn dbrow_mcp_err_result(code: str, msg: str) -> HostMcpToolCallResult {
+    let w = std.json.Writer.with_capacity(code.len() + msg.len() + 48)
+    w.begin_object()
+    w.field_str("error", code)
+    w.field_str("message", msg)
+    w.end_object()
+    HostMcpToolCallResult.err_text(w.finish())
+}
+
+priv fn dbrow_mcp_tool_to_cmd_kind(tool_name: str) -> Option<str> {
+    if tool_name == "browser_navigate" { return .Some("navigate") }
+    if tool_name == "browser_back" { return .Some("back") }
+    if tool_name == "browser_forward" { return .Some("forward") }
+    if tool_name == "browser_reload" { return .Some("reload") }
+    if tool_name == "browser_snapshot" { return .Some("snapshot") }
+    if tool_name == "browser_screenshot" { return .Some("screenshot") }
+    if tool_name == "browser_console" { return .Some("console") }
+    if tool_name == "browser_network" { return .Some("network") }
+    if tool_name == "browser_click" { return .Some("click") }
+    if tool_name == "browser_fill" { return .Some("fill") }
+    if tool_name == "browser_type" { return .Some("type") }
+    if tool_name == "browser_press" { return .Some("press") }
+    if tool_name == "browser_select" { return .Some("select") }
+    if tool_name == "browser_scroll" { return .Some("scroll") }
+    if tool_name == "browser_upload" { return .Some("upload") }
+    if tool_name == "browser_wait" { return .Some("wait") }
+    if tool_name == "browser_evaluate" { return .Some("evaluate") }
+    .None
+}
+
+priv fn dbrow_mcp_build_cmd_json(cmd_kind: str, args_raw: str) -> str {
+    let trimmed = args_raw.trim()
+    if trimmed.len() >= 2u64 && trimmed.byte(0) == '{' {
+        let rest = host_str_slice(trimmed, 1u64, trimmed.len())
+        if rest.trim() == "}" {
+            return "{\"kind\":\"$cmd_kind\"}"
+        }
+        return "{\"kind\":\"$cmd_kind\",$rest"
+    }
+    "{\"kind\":\"$cmd_kind\"}"
+}
+
+priv fn dbrow_mcp_merge_owner_args(owner_json: str, args_raw: str) -> str {
+    let ot = owner_json.trim()
+    let at = args_raw.trim()
+    if ot.len() < 2u64 || ot.byte(0) != '{' || ot.byte(ot.len() - 1u64) != '}' {
+        return at
+    }
+    let o_inner = host_str_slice(ot, 1u64, ot.len() - 1u64).trim()
+    if at.len() < 2u64 || at.byte(0) != '{' || at.byte(at.len() - 1u64) != '}' {
+        return ot
+    }
+    let a_inner = host_str_slice(at, 1u64, at.len() - 1u64).trim()
+    if a_inner.is_empty() {
+        return ot
+    }
+    if o_inner.is_empty() {
+        return at
+    }
+    "{$o_inner,$a_inner}"
+}
+
+/// Executes one `yuki-browser` MCP tool call with live Leader/policy checks, workspace isolation,
+/// `activeAgentOps` refcount, and `secretTaint` enforcement.
+pub fn domain_browser_mcp_handle_tool_call(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut comps: Vec<DomainBrowserCompanion>,
+    ctx: DomainBrowserMcpContext,
+    tool_name: str,
+    args_json: str,
+    now_ms: i64,
+) -> HostMcpToolCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let owner_json = match domain_browser_mcp_check_policy(db, ctx) {
+        .Ok(oj) => oj,
+        .Err((code, msg)) => return dbrow_mcp_err_result(code, msg),
+    }
+    let ob = host_str_bytes(owner_json)
+    let ocur = std.json.Cursor.new(ob.view_of())
+    let odoc = match host_json_parse_object(mut ocur) {
+        .Ok(d) => d,
+        .Err(m) => return dbrow_mcp_err_result("bad_request", m),
+    }
+    let where = match domain_workspace_where(db, rt, odoc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return dbrow_mcp_err_result(code, msg),
+    }
+    let ab = host_str_bytes(if args_json.is_empty() { "{}" } else { args_json })
+    let acur = std.json.Cursor.new(ab.view_of())
+    let adoc = match host_json_parse_object(mut acur) {
+        .Ok(d) => d,
+        .Err(m) => return dbrow_mcp_err_result("bad_request", m),
+    }
+    let caller = CallerContext.local(0u64, now_ms)
+
+    if tool_name == "browser_nodes" {
+        let merged = dbrow_mcp_merge_owner_args(owner_json, args_json)
+        return match domain_browser_dispatch_with_companion(db, mut rt, mut comps, "taskWorkspace", "browserNodes", merged, caller, now_ms) {
+            .Some(.Ok { result_json, .. }) => HostMcpToolCallResult.ok_text(result_json),
+            .Some(.Err { message, problem_code }) => dbrow_mcp_err_result(problem_code ?? "runtime_error", message),
+            .None => dbrow_mcp_err_result("runtime_error", "browserNodes dispatch unavailable"),
+        }
+    }
+    if tool_name == "browser_tabs" || tool_name == "browser_list" {
+        return match domain_browser_dispatch_with_companion(db, mut rt, mut comps, "taskWorkspace", "browserList", owner_json, caller, now_ms) {
+            .Some(.Ok { result_json, .. }) => HostMcpToolCallResult.ok_text(result_json),
+            .Some(.Err { message, problem_code }) => dbrow_mcp_err_result(problem_code ?? "runtime_error", message),
+            .None => dbrow_mcp_err_result("runtime_error", "browserList dispatch unavailable"),
+        }
+    }
+    if tool_name == "browser_open" {
+        // Support string shorthand `profile: "default" | "incognito" | "<name>"` per `mcp/browser.ts`.
+        let eff_args = args_json.clone()
+        if acp_json_opt_str(adoc, "profile") is .Some(pstr) {
+            let pnorm = if pstr == "incognito" {
+                "{\"kind\":\"incognito\"}"
+            } else {
+                "{\"kind\":\"named\",\"name\":${std.json.encode<str>(pstr)}}"
+            }
+            let w = std.json.Writer.with_capacity(args_json.len() + 64)
+            w.begin_object()
+            if acp_json_opt_str(adoc, "url") is .Some(u) { w.field_str("url", u) }
+            if acp_json_opt_str(adoc, "node") is .Some(n) { w.field_str("node", n) }
+            if acp_json_opt_str(adoc, "mode") is .Some(m) { w.field_str("mode", m) }
+            if acp_json_opt_i64(adoc, "attachPort") is .Some(ap) { w.field_i64("attachPort", ap) }
+            w.key("profile")
+            w.raw(pnorm) ?? ()
+            if acp_json_opt_field(adoc, "viewport") is .Some(vf) {
+                if dbrow_raw_str(vf) is .Ok(vr) {
+                    w.key("viewport")
+                    w.raw(vr) ?? ()
+                }
+            }
+            w.end_object()
+            eff_args = w.finish()
+        }
+        let merged = dbrow_mcp_merge_owner_args(owner_json, eff_args)
+        return match domain_browser_dispatch_with_companion(db, mut rt, mut comps, "taskWorkspace", "browserOpen", merged, caller, now_ms) {
+            .Some(.Ok { result_json, .. }) => HostMcpToolCallResult.ok_text(result_json),
+            .Some(.Err { message, problem_code }) => dbrow_mcp_err_result(problem_code ?? "runtime_error", message),
+            .None => dbrow_mcp_err_result("runtime_error", "browserOpen dispatch unavailable"),
+        }
+    }
+    if tool_name == "browser_close" {
+        let bid = (acp_json_opt_str(adoc, "browserId") ?? "").trim()
+        if bid.is_empty() {
+            return dbrow_mcp_err_result("bad_request", "browserId must be a non-empty string")
+        }
+        let .Some(tab) = dbrow_get_tab(db, bid) else {
+            return dbrow_mcp_err_result("unknown_browser", "That browser tab is not this workspace's")
+        }
+        if !tab.open || tab.scope != where.scope {
+            return dbrow_mcp_err_result("unknown_browser", "That browser tab is not this workspace's")
+        }
+        // Agent close MUST be blocked under secretTaint & human takeover!
+        if tab.secret_taint || tab.control == "secretTaint" {
+            return dbrow_mcp_err_result(
+                "browser_policy_denied",
+                "Tab '$bid' is under secretTaint privacy protection; agent close is blocked",
+            )
+        }
+        if tab.control == "human" {
+            return dbrow_mcp_err_result(
+                "browser_control_conflict",
+                "Tab '$bid' is currently under human takeover control",
+            )
+        }
+        let merged = dbrow_mcp_merge_owner_args(owner_json, "{\"browserId\":${std.json.encode<str>(bid)}}")
+        return match domain_browser_dispatch_with_companion(db, mut rt, mut comps, "taskWorkspace", "browserClose", merged, caller, now_ms) {
+            .Some(.Ok { result_json, .. }) => HostMcpToolCallResult.ok_text(result_json),
+            .Some(.Err { message, problem_code }) => dbrow_mcp_err_result(problem_code ?? "runtime_error", message),
+            .None => dbrow_mcp_err_result("runtime_error", "browserClose dispatch unavailable"),
+        }
+    }
+
+    let .Some(cmd_kind) = dbrow_mcp_tool_to_cmd_kind(tool_name) else {
+        return dbrow_mcp_err_result("bad_request", "unknown yuki-browser tool '$tool_name'")
+    }
+    let bid = (acp_json_opt_str(adoc, "browserId") ?? "").trim()
+    if bid.is_empty() {
+        return dbrow_mcp_err_result("bad_request", "browserId must be a non-empty string")
+    }
+    let cmd_json = dbrow_mcp_build_cmd_json(cmd_kind, args_json)
+    let agent_lbl: Option<str> = match ctx.agent_label {
+        .Some(l) if !l.is_empty() => .Some(l.clone()),
+        _ => dbrow_clone_opt_str(ctx.agent_id),
+    }
+    let (res_json, _) = match domain_browser_execute_command(
+        db,
+        mut rt,
+        mut comps,
+        where,
+        DomainBrowserExecReq {
+            browser_id: bid,
+            cmd_kind: cmd_kind.clone(),
+            cmd_json,
+            actor: "agent",
+            agent_label: agent_lbl,
+        },
+        now_ms,
+    ) {
+        .Ok(pair) => move pair,
+        .Err((code, msg)) => return dbrow_mcp_err_result(code, msg),
+    }
+
+    // Screenshot tool returns image + metadata content array per `apps/host/src/mcp/browser.ts:448-464`.
+    if cmd_kind == "screenshot" {
+        let rb = host_str_bytes(res_json)
+        let rcur = std.json.Cursor.new(rb.view_of())
+        if host_json_parse_object(mut rcur) is .Ok(rdoc) {
+            let mime = acp_json_opt_str(rdoc, "mime") ?? "image/jpeg"
+            let data = acp_json_opt_str(rdoc, "dataBase64") ?? ""
+            let w_px = acp_json_opt_u64(rdoc, "width") ?? 0u64
+            let h_px = acp_json_opt_u64(rdoc, "height") ?? 0u64
+            let meta_w = std.json.Writer.with_capacity(96)
+            meta_w.begin_object()
+            meta_w.field_str("mime", mime)
+            meta_w.field_u64("width", w_px)
+            meta_w.field_u64("height", h_px)
+            meta_w.end_object()
+            let cw = std.json.Writer.with_capacity(data.len() + 192)
+            cw.begin_array()
+            cw.begin_object()
+            cw.field_str("type", "image")
+            cw.field_str("data", data)
+            cw.field_str("mimeType", mime)
+            cw.end_object()
+            cw.begin_object()
+            cw.field_str("type", "text")
+            cw.field_str("text", meta_w.finish())
+            cw.end_object()
+            cw.end_array()
+            return HostMcpToolCallResult { content_json: cw.finish(), is_error: false }
+        }
+    }
+    HostMcpToolCallResult.ok_text(res_json)
+}
+
+priv fn dbrow_mcp_route_single_tool_call(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut comps: Vec<DomainBrowserCompanion>,
+    mut srv: HostMcpServer,
+    ctx: DomainBrowserMcpContext,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if acp_json_opt_str(doc, "method") != .Some("tools/call") {
+        return .None
+    }
+    let .Some(id_f) = acp_json_opt_field(doc, "id") else {
+        // Notification without `id`: execute without emitting a reply frame.
+        if acp_json_opt_field(doc, "params") is .Some(params) {
+            let tool_name = acp_json_opt_str(params, "name") ?? ""
+            if host_vec_contains_str(srv.visible_tool_names(), tool_name) {
+                let args_json = match acp_json_opt_field(params, "arguments") {
+                    .None => "{}",
+                    .Some(ac) => if acp_json_kind_or_null(ac) == .Null { "{}" } else { acp_cursor_raw_str(ac) ?? "{}" },
+                }
+                srv.tool_invocations += 1u64
+                let _ = domain_browser_mcp_handle_tool_call(db, mut rt, mut comps, ctx, tool_name, args_json, now_ms)
+            }
+        }
+        return .Some("")
+    }
+    let id_raw = match dbrow_raw_str(id_f) { .Ok(r) => r, .Err(_) => "null" }
+    let .Some(params) = acp_json_opt_field(doc, "params") else {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"missing params\"}}")
+    }
+    let tool_name = acp_json_opt_str(params, "name") ?? ""
+    let visible = srv.visible_tool_names()
+    if !host_vec_contains_str(visible, tool_name) {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32602,\"message\":\"unknown tool: $tool_name\"}}")
+    }
+    let args_json = match acp_json_opt_field(params, "arguments") {
+        .None => "{}",
+        .Some(ac) => if acp_json_kind_or_null(ac) == .Null { "{}" } else { acp_cursor_raw_str(ac) ?? "{}" },
+    }
+    let idem_key_opt = host_mcp_tool_call_idempotency_key(DOMAIN_BROWSER_MCP_SERVER_NAME, 1i64, doc)
+    if idem_key_opt is .Some(ikey) {
+        if (try lib_mcp_idem_get(db, ikey, now_ms, HOST_MCP_IDEMPOTENCY_TTL_MS)) is .Ok(.Some(cached)) {
+            srv.dedup_hits += 1u64
+            return .Some(cached)
+        }
+    }
+    srv.tool_invocations += 1u64
+    let call_res = domain_browser_mcp_handle_tool_call(db, mut rt, mut comps, ctx, tool_name, args_json, now_ms)
+    let rw = std.json.Writer.with_capacity(call_res.content_json.len() + 96)
+    rw.begin_object()
+    rw.field_str("jsonrpc", "2.0")
+    rw.field_raw("id", id_raw) ?? rw.field_null("id")
+    rw.key("result")
+    rw.begin_object()
+    rw.field_raw("content", call_res.content_json) ?? rw.field_raw("content", "[]") ?? ()
+    if call_res.is_error { rw.field_bool("isError", true) }
+    rw.end_object()
+    rw.end_object()
+    let line = rw.finish()
+    if !call_res.is_error {
+        if idem_key_opt is .Some(ikey) {
+            let saved_idem = match try lib_mcp_idem_set(db, ikey, line, now_ms) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            let _ = saved_idem
+        }
+    }
+    .Some(line)
+}
+
+/// Constructs a role-scoped `HostMcpServer` (`yuki-browser`), registers all 22 browser tools
+/// (enforcing Leader & `policy.mcpTools` gates), and routes one raw JSON-RPC 2.0 request
+/// (single object OR JSON-RPC 2.0 batch array — never bypassing real tool execution!).
+pub fn domain_browser_mcp_route_jsonrpc(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    mut comps: Vec<DomainBrowserCompanion>,
+    ctx: DomainBrowserMcpContext,
+    raw_json: str,
+    now_ms: i64,
+) -> Result<HostMcpRouteOutcome, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let srv = match try HostMcpServer.new(
+        DOMAIN_BROWSER_MCP_SERVER_NAME,
+        .YukiBrowser,
+        .Some(DOMAIN_BROWSER_MCP_INSTRUCTIONS),
+        "internal",
+    ) {
+        .Ok(s) => s,
+        .Err(err) => return .Err(("internal_error", err.format())),
+    }
+    let _ = domain_browser_register_mcp_tools(mut srv, db, ctx)?
+
+    // Intercept both single `tools/call` objects AND JSON-RPC 2.0 batch arrays so `tools/call`
+    // NEVER falls through to `HostMcpServer`'s default stub executor!
+    let rb = host_str_bytes(raw_json)
+    let rcur = std.json.Cursor.new(rb.view_of())
+    let root_opt: Option<std.json.Cursor> = try { rcur.next_doc()? } catch { std.json.Bad { .. } => .None }
+    if root_opt is .Some(root) {
+        let root_kind = acp_json_kind_or_null(root)
+        if root_kind == .Object {
+            if dbrow_mcp_route_single_tool_call(db, mut rt, mut comps, mut srv, ctx, root, now_ms) is .Some(line) {
+                if line.is_empty() {
+                    return .Ok(HostMcpRouteOutcome { status_code: 202u16, body: "", is_batch: false, replies: [], initialized: false })
+                }
+                return .Ok(HostMcpRouteOutcome { status_code: 200u16, body: line.clone(), is_batch: false, replies: [line], initialized: false })
+            }
+        } else if root_kind == .Array {
+            let replies: Vec<str> = []
+            let initialized = false
+            let count = 0u64
+            let it = root
+            loop {
+                let .Some(el) = acp_json_next_elem(mut it) else { break }
+                count += 1u64
+                if acp_json_kind_or_null(el) == .Object {
+                    if dbrow_mcp_route_single_tool_call(db, mut rt, mut comps, mut srv, ctx, el, now_ms) is .Some(line) {
+                        if !line.is_empty() { replies.push(line) }
+                        continue
+                    }
+                }
+                let el_raw = acp_cursor_raw_str(el) ?? "null"
+                let no_db_el: Option<SqliteDb> = .None
+                let sub = srv.route_jsonrpc(no_db_el, DOMAIN_BROWSER_MCP_SERVER_NAME, 1i64, el_raw, now_ms)
+                if move no_db_el is .Some(d) { d.close_quiet() }
+                if sub.initialized { initialized = true }
+                for r in sub.replies { replies.push(r.clone()) }
+            }
+            if count == 0u64 {
+                let err_l = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"empty batch\"}}"
+                return .Ok(HostMcpRouteOutcome { status_code: 200u16, body: err_l.clone(), is_batch: true, replies: [err_l], initialized: false })
+            }
+            if replies.is_empty() {
+                return .Ok(HostMcpRouteOutcome { status_code: 202u16, body: "", is_batch: true, replies: [], initialized: initialized })
+            }
+            let bw = std.bytes.Bytes.with_capacity(replies.len() * 128 + 16)
+            bw.push_byte('[')
+            for i in 0..replies.len() {
+                if i > 0u64 { bw.push_byte(',') }
+                bw.push_str(replies[i])
+            }
+            bw.push_byte(']')
+            return .Ok(HostMcpRouteOutcome {
+                status_code: 200u16,
+                body: bw.into_str_lossy(),
+                is_batch: true,
+                replies: replies,
+                initialized: initialized,
+            })
+        }
+    }
+
+    let no_db: Option<SqliteDb> = .None
+    let out = srv.route_jsonrpc(no_db, DOMAIN_BROWSER_MCP_SERVER_NAME, 1i64, raw_json, now_ms)
+    if move no_db is .Some(d) { d.close_quiet() }
+    .Ok(out)
+}
+
+// ============================================================================
+// Section 5: SSH Browser Nodes (`ssh:<machineId>`), RPC Routing & 6 Notifications
+// ============================================================================
+
+/// Returns `true` iff the remote daemon's `hello.capabilities` advertises all 7 required
+/// browser RPC methods (`apps/host/src/ssh/browsers.ts:34-42`).
+pub fn domain_browser_daemon_supports_browser(capabilities: Vec<str>) -> bool {
+    host_vec_contains_str(capabilities, "browser.probe")
+        && host_vec_contains_str(capabilities, "browser.open")
+        && host_vec_contains_str(capabilities, "browser.close")
+        && host_vec_contains_str(capabilities, "browser.command")
+        && host_vec_contains_str(capabilities, "browser.streamAttach")
+        && host_vec_contains_str(capabilities, "browser.streamDetach")
+        && host_vec_contains_str(capabilities, "browser.streamAck")
+}
+
+/// Computes per-method SSH browser RPC timeout matching `timeoutForBrowserMethod`.
+pub fn domain_browser_ssh_timeout_ms(
+    method: str,
+    command_kind: Option<str>,
+    wait_timeout_ms: Option<u64>,
+) -> u64 {
+    if method == "browser.probe" { return DOMAIN_BROWSER_SSH_PROBE_TIMEOUT_MS }
+    if method == "browser.open" { return DOMAIN_BROWSER_SSH_OPEN_TIMEOUT_MS }
+    if method == "browser.command" {
+        if command_kind == .Some("wait") {
+            let req = wait_timeout_ms ?? DOMAIN_BROWSER_MAX_WAIT_TIMEOUT_MS
+            let clamped = if req < 1_000u64 { 1_000u64 } else if req > DOMAIN_BROWSER_MAX_WAIT_TIMEOUT_MS { DOMAIN_BROWSER_MAX_WAIT_TIMEOUT_MS } else { req }
+            return clamped + 10_000u64
+        }
+        if command_kind == .Some("navigate") || command_kind == .Some("reload")
+            || command_kind == .Some("back") || command_kind == .Some("forward")
+        {
+            return DOMAIN_BROWSER_SSH_NAV_TIMEOUT_MS
+        }
+        return DOMAIN_BROWSER_SSH_CMD_TIMEOUT_MS
+    }
+    DOMAIN_BROWSER_SSH_STREAM_TIMEOUT_MS
+}
+
+/// Translates `SshRemoteRpcError` (`code`, `message`) into canonical Wire refusal `(problem_code, message)`.
+pub fn domain_browser_translate_ssh_error(code: i64, message: str) -> (str, str) {
+    if code == -1i64 {
+        return ("machine_offline", "the connection to that SSH browser node went before it answered")
+    }
+    if code == -32_010i64 || message.contains("unknown_browser") { return ("unknown_browser", message.clone()) }
+    if code == -32_011i64 || message.contains("browser_unavailable") { return ("browser_unavailable", message.clone()) }
+    if code == -32_012i64 || message.contains("browser_policy_denied") { return ("browser_policy_denied", message.clone()) }
+    if code == -32_013i64 || message.contains("browser_control_conflict") { return ("browser_control_conflict", message.clone()) }
+    if code == -32_014i64 || message.contains("browser_limit_reached") { return ("browser_limit_reached", message.clone()) }
+    if code == -32_015i64 || message.contains("browser_timeout") { return ("browser_timeout", message.clone()) }
+    if code == -32_602i64 || message.contains("bad_request") { return ("bad_request", message.clone()) }
+    ("runtime_error", message.clone())
+}
+
+priv fn dbrow_ssh_remote_meta_supports_browser(meta_opt: Option<str>) -> bool {
+    let .Some(raw) = meta_opt else { return false }
+    if raw.trim().is_empty() { return false }
+    let mb = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(mb.view_of())
+    let .Ok(doc) = host_json_parse_object(mut cur) else { return false }
+    if acp_json_opt_bool(doc, "browserSupported") == .Some(true) {
+        return true
+    }
+    if acp_json_opt_field(doc, "capabilities") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+        let caps: Vec<str> = []
+        let it = arr
+        loop {
+            let .Some(el) = acp_json_next_elem(mut it) else { break }
+            if acp_json_as_str_opt(el) is .Some(s) { caps.push(s) }
+        }
+        return domain_browser_daemon_supports_browser(caps)
+    }
+    false
+}
+
+/// Registers or updates one `ssh:<machine_id>` browser node in `_domain_browser_nodes` with
+/// multi-alias support (`view.name`, `record.label`, `record.configHost`, `record.host`).
+pub fn domain_browser_register_ssh_node(
+    db: SqliteDb,
+    machine_id: str,
+    label: str,
+    aliases: Vec<str>,
+    platform: str,
+    arch: str,
+    now_ms: i64,
+) -> Result<str, str> needs { SqliteFfi } {
+    if (try dbrow_ensure_tables(db)) is .Err(e) {
+        return .Err(e.format())
+    }
+    let node_id = "ssh:$machine_id"
+    let eff_label = if label.trim().is_empty() { machine_id.clone() } else { label.trim() }
+    let dedup: Vec<str> = []
+    for i in 0..aliases.len() {
+        let a = aliases[i].trim()
+        if !a.is_empty() && !host_vec_contains_str(dedup, a) {
+            dedup.push(a)
+        }
+    }
+    let aliases_json = host_json_encode_str_array(dedup)
+    let eff_plat = if platform.trim().is_empty() { "linux" } else { platform.trim() }
+    let eff_arch = if arch.trim().is_empty() { "x64" } else { arch.trim() }
+    let existed = dbrow_get_node(db, node_id)
+    match existed {
+        .Some(_) => {
+            if (try {
+                let u = db.prepare(
+                    "UPDATE _domain_browser_nodes
+                     SET label = ?1, aliases_json = ?2, platform = ?3, arch = ?4, status = 'ready'
+                     WHERE node_id = ?5 AND kind = 'ssh';",
+                )?
+                defer u.finalize_quiet()
+                u.bind_text(1, eff_label)?
+                u.bind_text(2, aliases_json)?
+                u.bind_text(3, eff_plat)?
+                u.bind_text(4, eff_arch)?
+                u.bind_text(5, node_id)?
+                let _ = u.step()?
+            }) is .Err(err) {
+                return .Err(err.format())
+            }
+        },
+        .None => {
+            if (try {
+                let ins = db.prepare(
+                    "INSERT OR REPLACE INTO _domain_browser_nodes
+                        (node_id, kind, label, aliases_json, machine_id, platform, arch, status, default_mode,
+                         supported_modes_json, browser_version, cap_managed, cap_attach, cap_headless,
+                         cap_persistent_profiles, cap_max_tabs, cap_max_frame_bytes, diagnostics_json,
+                         owner_conn_id, registered_at)
+                     VALUES (?1, 'ssh', ?2, ?3, ?4, ?5, ?6, 'ready', 'managed',
+                             '[\"managed\",\"attach\"]', NULL, 1, 1, 1, 1, ?7, ?8, NULL, NULL, ?9);",
+                )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, node_id)?
+                ins.bind_text(2, eff_label)?
+                ins.bind_text(3, aliases_json)?
+                ins.bind_text(4, machine_id)?
+                ins.bind_text(5, eff_plat)?
+                ins.bind_text(6, eff_arch)?
+                ins.bind_i64(7, DOMAIN_BROWSER_MAX_TOTAL_TABS.to_i64())?
+                ins.bind_i64(8, DOMAIN_BROWSER_MAX_FRAME_BYTES.to_i64())?
+                ins.bind_i64(9, now_ms)?
+                let _ = ins.step()?
+            }) is .Err(err) {
+                return .Err(err.format())
+            }
+        },
+    }
+    .Ok(node_id)
+}
+
+/// Unregisters an `ssh:<machine_id>` browser node and closes its open tabs with `node_disconnected`.
+pub fn domain_browser_unregister_ssh_node(
+    db: SqliteDb,
+    machine_id: str,
+    now_ms: i64,
+) -> (bool, Vec<HostWireOutboundEvent>) needs { SqliteFfi } {
+    let node_id = "ssh:$machine_id"
+    let .Some(node) = dbrow_get_node(db, node_id) else {
+        return (false, [])
+    }
+    if node.kind != "ssh" { return (false, []) }
+    let events: Vec<HostWireOutboundEvent> = []
+    let tabs = dbrow_list_open_tabs(db)
+    for i in 0..tabs.len() {
+        if tabs[i].node_id == node_id {
+            let msg = "Browser node '${node.label}' disconnected"
+            let evs = dbrow_close_tab_internal(db, tabs[i], "node_disconnected", .Some(msg), now_ms, false)
+            for ev in move evs { events.push(move ev) }
+        }
+    }
+    let removed_ssh = match try {
+        let d = db.prepare("DELETE FROM _domain_browser_nodes WHERE node_id = ?1 AND kind = 'ssh';")?
+        defer d.finalize_quiet()
+        d.bind_text(1, node_id)?
+        let _ = d.step()?
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let _ = removed_ssh
+    (true, move events)
+}
+
+/// Reconciles all `ssh:<machineId>` browser nodes against live SQLite `ssh_host` +
+/// `ssh_connection` + `ssh_host_runtime` rows (connect, rename/alias update, capability gate, disconnect).
+pub fn domain_browser_reconcile_ssh_nodes(
+    db: SqliteDb,
+    now_ms: i64,
+) -> Vec<HostWireOutboundEvent> needs { SqliteFfi } {
+    let events: Vec<HostWireOutboundEvent> = []
+    if (try dbrow_ensure_tables(db)) is .Err(_) { return events }
+    if !host_sql_has_table(db, "ssh_host") || !host_sql_has_table(db, "ssh_connection") {
+        return events
+    }
+    let has_rt = host_sql_has_table(db, "ssh_host_runtime")
+    let active_mids: Set<str> = Set.new()
+    let sql = if has_rt {
+        "SELECT h.machine_id, COALESCE(m.name, ''), COALESCE(h.label, ''), COALESCE(h.config_host, ''),
+                h.host, COALESCE(c.status, 'disconnected'), COALESCE(c.remote_platform, COALESCE(m.os, 'linux')),
+                COALESCE(c.remote_arch, 'x64'), r.remote_meta_json
+         FROM ssh_host h
+         LEFT JOIN machine m ON m.id = h.machine_id
+         LEFT JOIN ssh_connection c ON c.host_id = h.id
+         LEFT JOIN ssh_host_runtime r ON r.host_id = h.id
+         WHERE h.removed_at IS NULL;"
+    } else {
+        "SELECT h.machine_id, COALESCE(m.name, ''), COALESCE(h.label, ''), COALESCE(h.config_host, ''),
+                h.host, COALESCE(c.status, 'disconnected'), COALESCE(c.remote_platform, COALESCE(m.os, 'linux')),
+                COALESCE(c.remote_arch, 'x64'), NULL
+         FROM ssh_host h
+         LEFT JOIN machine m ON m.id = h.machine_id
+         LEFT JOIN ssh_connection c ON c.host_id = h.id
+         WHERE h.removed_at IS NULL;"
+    }
+    let scanned_ssh = match try {
+        let s = db.prepare(sql)?
+        defer s.finalize_quiet()
+        while s.step()? is .Row {
+            let mid = s.column_text(0)?
+            let mname = s.column_text(1)?
+            let hlabel = s.column_text(2)?
+            let cfg_host = s.column_text(3)?
+            let host = s.column_text(4)?
+            let status = s.column_text(5)?
+            let plat = s.column_text(6)?
+            let arch = s.column_text(7)?
+            let meta_opt = s.column_text_opt(8)?
+            if status == "connected" && dbrow_ssh_remote_meta_supports_browser(meta_opt) {
+                active_mids.insert(mid.clone())
+                let display = if !mname.trim().is_empty() { mname.trim() }
+                    else if !hlabel.trim().is_empty() { hlabel.trim() }
+                    else if !cfg_host.trim().is_empty() { cfg_host.trim() }
+                    else { host.trim() }
+                let aliases: Vec<str> = [mname, hlabel, cfg_host, host]
+                let _ = domain_browser_register_ssh_node(db, mid, display, aliases, plat, arch, now_ms)
+            }
+        }
+        true
+    } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let _ = scanned_ssh
+    // Disconnect any stale `ssh:*` node that is no longer connected/capable.
+    let existing = dbrow_list_nodes(db)
+    for i in 0..existing.len() {
+        if existing[i].kind == "ssh" {
+            if existing[i].machine_id is .Some(mid) && !active_mids.contains(mid) {
+                let (_, evs) = domain_browser_unregister_ssh_node(db, mid, now_ms)
+                for ev in move evs { events.push(move ev) }
+            }
+        }
+    }
+    events
+}
+

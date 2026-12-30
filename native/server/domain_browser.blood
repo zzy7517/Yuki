@@ -891,14 +891,43 @@ priv fn dbrow_resolve_node(
             return .Ok(dbrow_clone_node(nodes[i]))
         }
     }
-    // Label match for non-client nodes (never let a client presentation label shadow an SSH alias)
+    // Multi-alias (`label`, `configHost`, `host`) exact-before-CI lookup for non-client nodes
+    // (never let a client presentation label shadow an SSH alias when that machine goes offline!).
     let lower_sel = host_ascii_lower(sel)
-    let matches: Vec<DbrowNode> = []
+    let exact_matches: Vec<DbrowNode> = []
+    let ci_matches: Vec<DbrowNode> = []
     for i in 0..nodes.len() {
-        if nodes[i].kind != "client" && host_ascii_lower(nodes[i].label) == lower_sel {
-            matches.push(dbrow_clone_node(nodes[i]))
+        if nodes[i].kind == "client" {
+            continue
+        }
+        let candidates: Vec<str> = []
+        if !nodes[i].label.trim().is_empty() {
+            candidates.push(nodes[i].label.trim())
+        }
+        let aliases = dbrow_node_aliases(nodes[i])
+        for a in aliases {
+            if !a.is_empty() && !host_vec_contains_str(candidates, a) {
+                candidates.push(a.clone())
+            }
+        }
+        let hit_exact = false
+        let hit_ci = false
+        for c in candidates {
+            if c == sel {
+                hit_exact = true
+                break
+            }
+            if host_ascii_lower(c) == lower_sel {
+                hit_ci = true
+            }
+        }
+        if hit_exact {
+            exact_matches.push(dbrow_clone_node(nodes[i]))
+        } else if hit_ci {
+            ci_matches.push(dbrow_clone_node(nodes[i]))
         }
     }
+    let matches = if !exact_matches.is_empty() { exact_matches } else { ci_matches }
     if matches.len() > 1 {
         return .Err(("bad_request", "Multiple browser nodes match '$sel'; specify an explicit nodeId"))
     }
@@ -915,10 +944,12 @@ priv fn dbrow_resolve_node(
 // Standard Module Exports: `dispatch`, `project_state`, `on_socket_drop`, `shutdown`
 // ============================================================================
 
-/// Dispatches all 14 `D17 Browser` canonical P1 ops (`browserHost.*` [3] + `taskWorkspace.browser*` [11]).
-pub fn domain_browser_dispatch(
+/// Dispatches all 14 `D17 Browser` canonical P1 ops (`browserHost.*` [3] + `taskWorkspace.browser*` [11])
+/// with an optional persistent Scenario A `DomainBrowserCompanion` supervisor (`comps` len 0 or 1).
+pub fn domain_browser_dispatch_with_companion(
     db: SqliteDb,
     mut rt: HostRuntimeState,
+    mut comps: Vec<DomainBrowserCompanion>,
     target: str,
     action: str,
     args_raw: str,
@@ -926,8 +957,15 @@ pub fn domain_browser_dispatch(
     now_ms: i64,
 ) -> Option<HostApiCallResult> needs {
     SqliteFfi,
+    std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
 } {
+    let is_internal_local = caller.device_id.is_none()
+        && target == "browserHost"
+        && (action == "mcpRoute" || action == "sweep")
     let is_host = target == "browserHost"
         && (action == "register" || action == "unregister" || action == "reply")
     let is_ws = target == "taskWorkspace"
@@ -942,7 +980,7 @@ pub fn domain_browser_dispatch(
             || action == "browserInput"
             || action == "browserControl"
             || action == "browserConsole")
-    if !is_host && !is_ws {
+    if !is_host && !is_ws && !is_internal_local {
         return .None
     }
     let args_b = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
@@ -952,52 +990,121 @@ pub fn domain_browser_dispatch(
         .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("bad_request") }),
     }
 
+    if is_internal_local {
+        if action == "mcpRoute" {
+            let ctx = DomainBrowserMcpContext {
+                conversation_id: acp_json_opt_str(doc, "conversationId"),
+                task_id: acp_json_opt_str(doc, "taskId"),
+                directory_id: acp_json_opt_str(doc, "directoryId"),
+                agent_id: acp_json_opt_str(doc, "agentId"),
+                agent_label: acp_json_opt_str(doc, "agentLabel"),
+                is_leader: acp_json_opt_bool(doc, "isLeader") ?? false,
+            }
+            let payload_raw = match acp_json_opt_field(doc, "rpc") {
+                .Some(rf) => match dbrow_raw_str(rf) { .Ok(r) => r, .Err(_) => "{}" },
+                .None => acp_json_opt_str(doc, "rpcJson") ?? "{}",
+            }
+            return match domain_browser_mcp_route_jsonrpc(db, mut rt, mut comps, ctx, payload_raw, now_ms) {
+                .Ok(out) => .Some(.Ok { result_json: out.body, events: [] }),
+                .Err((code, msg)) => .Some(.Err { message: msg, problem_code: .Some(code) }),
+            }
+        }
+        // `action == "sweep"`: sweep 30s deferred client timeouts + 45m tab idle + 10m companion idle
+        let (settled, timeout_evs) = domain_browser_sweep_pending_cmds(db, mut rt, now_ms)
+        let events: Vec<HostWireOutboundEvent> = []
+        for ev in move timeout_evs { events.push(move ev) }
+        let reaped_count: u64 = 0u64
+        let comp_reaped = false
+        if !comps.is_empty() {
+            let (reaped, did_reap, comp_evs) = domain_browser_companion_tick_idle(mut comps[0], db, now_ms)
+            reaped_count = reaped.len()
+            comp_reaped = did_reap
+            for ev in move comp_evs { events.push(move ev) }
+        } else {
+            let (reaped, sweep_evs) = domain_browser_sweep_idle_tabs(db, now_ms)
+            reaped_count = reaped.len()
+            for ev in move sweep_evs { events.push(move ev) }
+        }
+        let w = std.json.Writer.with_capacity(96)
+        w.begin_object()
+        w.field_u64("timedOutCommands", settled.len())
+        w.field_u64("reapedTabs", reaped_count)
+        w.field_bool("companionReaped", comp_reaped)
+        w.end_object()
+        return .Some(.Ok { result_json: w.finish(), events: move events })
+    }
+
     if is_host {
         if action == "register" {
-            return .Some(dbrow_handle_host_register(db, doc, caller, now_ms))
+            return .Some(dbrow_handle_host_register(db, mut rt, doc, caller, now_ms))
         }
         if action == "unregister" {
-            return .Some(dbrow_handle_host_unregister(db, doc, caller, now_ms))
+            return .Some(dbrow_handle_host_unregister(db, mut rt, doc, caller, now_ms))
         }
         if action == "reply" {
-            return .Some(dbrow_handle_host_reply(db, doc, caller, now_ms))
+            return .Some(dbrow_handle_host_reply(db, mut rt, doc, caller, now_ms))
         }
     }
 
     if action == "browserNodes" {
-        return .Some(dbrow_handle_nodes(db, rt, doc, now_ms))
+        return .Some(dbrow_handle_nodes(db, rt, mut comps, doc, now_ms))
     }
     if action == "browserList" {
         return .Some(dbrow_handle_list(db, rt, doc, now_ms))
     }
     if action == "browserOpen" {
-        return .Some(dbrow_handle_open(db, rt, doc, now_ms))
+        return .Some(dbrow_handle_open(db, mut rt, mut comps, doc, caller, now_ms))
     }
     if action == "browserClose" {
-        return .Some(dbrow_handle_close(db, rt, doc, now_ms))
+        return .Some(dbrow_handle_close(db, mut rt, mut comps, doc, caller, now_ms))
     }
     if action == "browserAttach" {
-        return .Some(dbrow_handle_attach(db, rt, doc, caller, now_ms))
+        return .Some(dbrow_handle_attach(db, mut rt, mut comps, doc, caller, now_ms))
     }
     if action == "browserDetach" {
-        return .Some(dbrow_handle_detach(db, rt, doc, now_ms))
+        return .Some(dbrow_handle_detach(db, mut rt, mut comps, doc, caller, now_ms))
     }
     if action == "browserFrameAck" {
-        return .Some(dbrow_handle_frame_ack(db, rt, doc, now_ms))
+        return .Some(dbrow_handle_frame_ack(db, mut rt, mut comps, doc, caller, now_ms))
     }
     if action == "browserNavigate" {
-        return .Some(dbrow_handle_navigate(db, rt, doc, now_ms))
+        return .Some(dbrow_handle_navigate(db, mut rt, mut comps, doc, caller, now_ms))
     }
     if action == "browserInput" {
-        return .Some(dbrow_handle_input(db, rt, doc, now_ms))
+        return .Some(dbrow_handle_input(db, mut rt, mut comps, doc, caller, now_ms))
     }
     if action == "browserControl" {
-        return .Some(dbrow_handle_control(db, rt, doc, now_ms))
+        return .Some(dbrow_handle_control(db, mut rt, mut comps, doc, caller, now_ms))
     }
     if action == "browserConsole" {
-        return .Some(dbrow_handle_console(db, rt, doc))
+        return .Some(dbrow_handle_console(db, mut rt, mut comps, doc, caller, now_ms))
     }
     .None
+}
+
+/// Dispatches all 14 `D17 Browser` canonical P1 ops (`browserHost.*` [3] + `taskWorkspace.browser*` [11]).
+pub fn domain_browser_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs {
+    SqliteFfi,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let comps: Vec<DomainBrowserCompanion> = []
+    let res = domain_browser_dispatch_with_companion(db, mut rt, mut comps, target, action, args_raw, caller, now_ms)
+    for c in move comps {
+        domain_browser_companion_close(move c, 500u64)
+    }
+    res
 }
 
 /// Projects BOTH browser dynamic state target families:
@@ -1193,6 +1300,7 @@ pub fn domain_browser_shutdown(
             "DELETE FROM _domain_browser_viewers;
              DELETE FROM _domain_browser_pending_cmds;
              DELETE FROM _domain_browser_console;
+             DELETE FROM _domain_browser_downloads;
              DELETE FROM _domain_browser_tabs;
              DELETE FROM _domain_browser_nodes;",
         )?
@@ -1206,5 +1314,387 @@ pub fn domain_browser_shutdown(
 }
 
 // ============================================================================
-// Scenario A: On-Demand `browser-agent.mjs` 5-Frame NDJSON Stdio Companion Bridge
-// (`ready` / `command` / `result` / `event` / `shutdown`, 0 idle processes at startup!)
+// Section 4: Scenario B Async Deferred Reply Correlation (`M-095` / `M-097`)
+// ============================================================================
+
+/// Settled Wire reply produced when a deferred Scenario B `browserHost.reply(kind:"result")`
+/// resolves or hits its 30s timeout.
+pub struct DomainBrowserSettledReply {
+    pub conn_id: u64
+    pub request_id: str
+    pub command_id: str
+    pub frame_json: str
+}
+
+/// Correlates an inbound `browserHost.reply(kind:"result")` against `_domain_browser_pending_cmds`:
+/// - Enforces 30s `deadline_at` timeout.
+/// - Rebinds real companion `browserId` on `open` (hard-refusing duplicate `browserId`).
+/// - Merges real companion `state`, syncs real `console` entries, and relays `downloadChunk`s into
+///   `domain_attachments_save`!
+/// - Propagates real CDP/launch errors and settles deferred Wire replies keyed by `commandId`.
+pub fn domain_browser_correlate_client_result(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    node_id: str,
+    cmd_id: str,
+    ok_flag: bool,
+    payload_raw: str,
+    now_ms: i64,
+) -> Result<(bool, Vec<HostWireOutboundEvent>, Option<DomainBrowserSettledReply>), (str, str)> needs { SqliteFfi, std.sys.Fs } {
+    let .Some(pending) = dbrow_get_pending_cmd(db, cmd_id) else {
+        return .Ok((false, [], .None))
+    }
+    if pending.node_id != node_id || pending.status != "pending" {
+        return .Ok((false, [], .None))
+    }
+    if pending.deadline_at > 0i64 && now_ms > pending.deadline_at {
+        let marked = match try {
+            let u = db.prepare("UPDATE _domain_browser_pending_cmds SET status = 'timeout' WHERE command_id = ?1;")?
+            defer u.finalize_quiet()
+            u.bind_text(1, cmd_id)?
+            let _ = u.step()?
+            true
+        } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        let _ = marked
+        return .Ok((false, [], .None))
+    }
+    if (try {
+        let u = if ok_flag {
+            db.prepare("UPDATE _domain_browser_pending_cmds SET status = 'ok', result_json = ?1 WHERE command_id = ?2;")?
+        } else {
+            db.prepare("UPDATE _domain_browser_pending_cmds SET status = 'error', error_json = ?1 WHERE command_id = ?2;")?
+        }
+        defer u.finalize_quiet()
+        u.bind_text(1, payload_raw)?
+        u.bind_text(2, cmd_id)?
+        let _ = u.step()?
+    }) is .Err(err) {
+        return .Err(("db_error", err.format()))
+    }
+
+    let events: Vec<HostWireOutboundEvent> = []
+    let settled: Option<DomainBrowserSettledReply> = .None
+    let pb = host_str_bytes(if payload_raw.is_empty() { "{}" } else { payload_raw })
+    let pcur = std.json.Cursor.new(pb.view_of())
+    let pdoc_opt: Option<std.json.Cursor> = match host_json_parse_object(mut pcur) {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None,
+    }
+
+    // 1. Handle chunked Scenario B `readDownload` relay (`M-097`)
+    if dbrow_download_get_by_cmd(db, cmd_id) is .Some(dl) {
+        if !ok_flag {
+            let err_msg = match pdoc_opt {
+                .Some(d) => acp_json_opt_str(d, "message") ?? "Download failed on client node",
+                .None => "Download failed on client node",
+            }
+            dbrow_download_delete(db, dl.download_id)
+            events.push(dbrow_make_download_failed_event(dl.browser_id, dl.download_id, dl.filename, dl.url, err_msg, now_ms))
+            return .Ok((true, move events, .None))
+        }
+        if pdoc_opt is .Some(d) {
+            let total_b = acp_json_opt_u64(d, "totalBytes") ?? 0u64
+            let chunk_b64 = acp_json_opt_str(d, "dataBase64") ?? ""
+            let is_eof = acp_json_opt_bool(d, "eof") ?? true
+            if total_b > DOMAIN_ATTACH_MAX_BYTES {
+                dbrow_download_delete(db, dl.download_id)
+                let dw = std.json.Writer.with_capacity(128)
+                dw.begin_object()
+                dw.field_str("kind", "command")
+                dw.field_str("browserId", dl.browser_id)
+                dw.field_str("actor", "human")
+                dw.key("command")
+                dw.begin_object()
+                dw.field_str("kind", "discardDownload")
+                dw.field_str("downloadId", dl.download_id)
+                dw.end_object()
+                dw.end_object()
+                events.push(dbrow_record_reverse_cmd(db, node_id, .Some(dl.browser_id.clone()), "command", dw.finish(), now_ms))
+                events.push(dbrow_make_download_failed_event(
+                    dl.browser_id, dl.download_id, dl.filename, dl.url,
+                    "Download exceeds maximum relay size ($DOMAIN_ATTACH_MAX_BYTES bytes)", now_ms,
+                ))
+                return .Ok((true, move events, .None))
+            }
+            let prev_bytes = if dl.data_b64.is_empty() {
+                std.bytes.Bytes.new()
+            } else {
+                match try host_base64_decode(dl.data_b64) { .Ok(b) => move b, .Err(_) => std.bytes.Bytes.new() }
+            }
+            let part = match try host_base64_decode(chunk_b64) {
+                .Ok(b) => move b,
+                .Err(err) => {
+                    dbrow_download_delete(db, dl.download_id)
+                    events.push(dbrow_make_download_failed_event(dl.browser_id, dl.download_id, dl.filename, dl.url, err.format(), now_ms))
+                    return .Ok((true, move events, .None))
+                },
+            }
+            if prev_bytes.len() + part.len() > DOMAIN_ATTACH_MAX_BYTES {
+                dbrow_download_delete(db, dl.download_id)
+                events.push(dbrow_make_download_failed_event(
+                    dl.browser_id, dl.download_id, dl.filename, dl.url,
+                    "Download exceeds maximum relay size ($DOMAIN_ATTACH_MAX_BYTES bytes)", now_ms,
+                ))
+                return .Ok((true, move events, .None))
+            }
+            prev_bytes.push_bytes(part.view_of())
+            if is_eof || part.len() == 0u64 {
+                dbrow_download_delete(db, dl.download_id)
+                if dbrow_get_tab(db, dl.browser_id) is .Some(tab) && tab.open {
+                    events.push(domain_browser_relay_completed_download_bytes(
+                        db, rt.subs.data_dir, tab, dl.download_id, dl.filename, dl.url, prev_bytes.view_of(), now_ms,
+                    ))
+                }
+            } else {
+                let next_offset = prev_bytes.len()
+                let rw = std.json.Writer.with_capacity(256)
+                rw.begin_object()
+                rw.field_str("kind", "command")
+                rw.field_str("browserId", dl.browser_id)
+                rw.field_str("actor", "human")
+                rw.key("command")
+                rw.begin_object()
+                rw.field_str("kind", "readDownload")
+                rw.field_str("downloadId", dl.download_id)
+                rw.field_u64("offset", next_offset)
+                rw.field_u64("maxBytes", DOMAIN_BROWSER_DOWNLOAD_CHUNK_BYTES)
+                rw.field_bool("discardOnEof", true)
+                rw.end_object()
+                rw.end_object()
+                let (next_cid, ev) = dbrow_record_reverse_cmd_ex(
+                    db, node_id, .None, .Some(dl.browser_id.clone()), "command", .Some("readDownload"),
+                    .None, .None, .None, rw.finish(), now_ms,
+                )
+                let _ = dbrow_download_upsert(db, DbrowDownloadRelay {
+                    download_id: dl.download_id,
+                    browser_id: dl.browser_id,
+                    node_id: dl.node_id,
+                    filename: dl.filename,
+                    url: dl.url,
+                    command_id: .Some(next_cid),
+                    total_received: next_offset.to_i64(),
+                    data_b64: host_base64_encode(prev_bytes.view_of()),
+                    started_at: dl.started_at,
+                })
+                events.push(move ev)
+            }
+        }
+        return .Ok((true, move events, .None))
+    }
+
+    // 2. Correlate real companion `browserId` / state / console / errors on open & commands!
+    let eff_bid = pending.browser_id.clone()
+    let deferred_result_json: Option<str> = .None
+    if ok_flag {
+        if pdoc_opt is .Some(d) {
+            if pending.kind == "open" {
+                if acp_json_opt_str(d, "browserId") is .Some(real_bid) && !real_bid.is_empty() {
+                    if pending.browser_id is .Some(prov_bid) && prov_bid != real_bid {
+                        match dbrow_rebind_tab_browser_id(db, prov_bid, real_bid) {
+                            .Ok(_) => eff_bid = .Some(real_bid.clone()),
+                            .Err((code, msg)) => {
+                                if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
+                                    let frame = host_wire_encode_reply_err(rid, msg, .Some(code))
+                                    let _ = rt.wire.enqueue_text(cid, frame)
+                                    settled = .Some(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd_id.clone(), frame_json: frame })
+                                }
+                                return .Ok((true, move events, settled))
+                            },
+                        }
+                    }
+                }
+                if eff_bid is .Some(bid) {
+                    if dbrow_get_tab(db, bid) is .Some(tab) {
+                        if acp_json_opt_field(d, "state") is .Some(sf) {
+                            if dbrow_merge_tab_state_cursor(db, tab, sf, now_ms) is .Ok(.Some(upd)) {
+                                events.push(dbrow_make_state_event(upd, now_ms))
+                            }
+                        }
+                        let fresh = dbrow_get_tab(db, bid) ?? tab
+                        let info_json = dbrow_encode_tab_info(db, fresh)
+                        let w = std.json.Writer.with_capacity(info_json.len() + 32)
+                        w.begin_object()
+                        w.key("browser")
+                        w.raw(info_json) ?? ()
+                        w.end_object()
+                        deferred_result_json = .Some(w.finish())
+                    }
+                }
+            } else if pending.kind == "command" {
+                if eff_bid is .Some(bid) {
+                    if dbrow_get_tab(db, bid) is .Some(tab) {
+                        if acp_json_opt_field(d, "state") is .Some(sf) {
+                            if dbrow_merge_tab_state_cursor(db, tab, sf, now_ms) is .Ok(.Some(upd)) {
+                                events.push(dbrow_make_state_event(upd, now_ms))
+                            }
+                        }
+                        if acp_json_opt_str(d, "kind") == .Some("console") {
+                            if acp_json_opt_field(d, "entries") is .Some(earr) {
+                                let _ = dbrow_sync_console_entries(db, bid, earr, now_ms)
+                            }
+                        }
+                        let fresh = dbrow_get_tab(db, bid) ?? tab
+                        if pending.sub_kind == .Some("navigate") || pending.sub_kind == .Some("control") {
+                            let st_json = dbrow_encode_tab_state(fresh)
+                            let w = std.json.Writer.with_capacity(st_json.len() + 32)
+                            w.begin_object()
+                            w.key("state")
+                            w.raw(st_json) ?? ()
+                            w.end_object()
+                            deferred_result_json = .Some(w.finish())
+                        } else if pending.sub_kind == .Some("input") {
+                            let w = std.json.Writer.with_capacity(64)
+                            w.begin_object()
+                            w.field_bool("ok", true)
+                            if acp_json_opt_str(d, "clipboardText") is .Some(ct) {
+                                w.field_str("clipboardText", ct)
+                            }
+                            w.end_object()
+                            deferred_result_json = .Some(w.finish())
+                        } else {
+                            deferred_result_json = .Some(payload_raw.clone())
+                        }
+                    }
+                }
+            } else if pending.kind == "streamAttach" {
+                if eff_bid is .Some(bid) {
+                    if dbrow_get_tab(db, bid) is .Some(tab) {
+                        if acp_json_opt_field(d, "state") is .Some(sf) {
+                            if dbrow_merge_tab_state_cursor(db, tab, sf, now_ms) is .Ok(.Some(upd)) {
+                                events.push(dbrow_make_state_event(upd, now_ms))
+                            }
+                        }
+                        let fresh = dbrow_get_tab(db, bid) ?? tab
+                        let info_json = dbrow_encode_tab_info(db, fresh)
+                        let w = std.json.Writer.with_capacity(info_json.len() + 96)
+                        w.begin_object()
+                        w.key("browser")
+                        w.raw(info_json) ?? ()
+                        w.field_i64("lastSeq", acp_json_opt_i64(d, "lastSeq") ?? fresh.last_seq)
+                        w.field_u64("maxFrameBytes", acp_json_opt_u64(d, "maxFrameBytes") ?? DOMAIN_BROWSER_MAX_FRAME_BYTES)
+                        w.field_u64("ackWindow", acp_json_opt_u64(d, "ackWindow") ?? DOMAIN_BROWSER_STREAM_ACK_WINDOW)
+                        w.end_object()
+                        deferred_result_json = .Some(w.finish())
+                    }
+                }
+            } else if pending.kind == "close" {
+                deferred_result_json = .Some("{\"closed\":true}")
+            } else {
+                deferred_result_json = .Some(payload_raw.clone())
+            }
+        }
+        if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
+            let res_j = deferred_result_json ?? payload_raw.clone()
+            let frame = host_wire_encode_reply_ok(rid, res_j)
+            let _ = rt.wire.enqueue_text(cid, frame)
+            settled = .Some(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd_id.clone(), frame_json: frame })
+        }
+    } else {
+        // Error reply: if a deferred `open` failed, roll back the provisional tab and propagate real CDP/launch error!
+        let err_code = match pdoc_opt {
+            .Some(d) => acp_json_opt_str(d, "code") ?? "runtime_error",
+            .None => "runtime_error",
+        }
+        let err_msg = match pdoc_opt {
+            .Some(d) => acp_json_opt_str(d, "message") ?? "Client browser command failed",
+            .None => "Client browser command failed",
+        }
+        if pending.request_id is .Some(rid) && pending.caller_conn_id is .Some(cid) {
+            if pending.kind == "open" {
+                if pending.browser_id is .Some(prov_bid) {
+                    if dbrow_get_tab(db, prov_bid) is .Some(tab) {
+                        let evs = dbrow_close_tab_internal(db, tab, "error", .Some(err_msg.clone()), now_ms, false)
+                        for ev in move evs { events.push(move ev) }
+                    }
+                }
+            }
+            let frame = host_wire_encode_reply_err(rid, err_msg, .Some(err_code))
+            let _ = rt.wire.enqueue_text(cid, frame)
+            settled = .Some(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd_id.clone(), frame_json: frame })
+        }
+    }
+    .Ok((true, move events, settled))
+}
+
+/// Sweeps pending Scenario B reverse commands past their 30s deadline, rolling back unconfirmed
+/// deferred `open` tabs and enqueueing `browser_timeout` refusal frames to waiting WS callers.
+pub fn domain_browser_sweep_pending_cmds(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    now_ms: i64,
+) -> (Vec<DomainBrowserSettledReply>, Vec<HostWireOutboundEvent>) needs { SqliteFfi } {
+    let settled: Vec<DomainBrowserSettledReply> = []
+    let events: Vec<HostWireOutboundEvent> = []
+    if !dbrow_has_tables(db) {
+        return (settled, events)
+    }
+    let expired: Vec<DbrowPendingCmd> = match try {
+        let s = db.prepare(
+            "SELECT command_id, node_id, browser_id, kind, sub_kind, scope, request_id,
+                    caller_conn_id, command_json, issued_at, deadline_at, status, result_json, error_json
+             FROM _domain_browser_pending_cmds
+             WHERE status = 'pending' AND deadline_at > 0 AND deadline_at <= ?1;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_i64(1, now_ms)?
+        let out: Vec<DbrowPendingCmd> = []
+        while s.step()? is .Row {
+            out.push(DbrowPendingCmd {
+                command_id: s.column_text(0)?,
+                node_id: s.column_text(1)?,
+                browser_id: s.column_text_opt(2)?,
+                kind: s.column_text(3)?,
+                sub_kind: s.column_text_opt(4)?,
+                scope: s.column_text_opt(5)?,
+                request_id: s.column_text_opt(6)?,
+                caller_conn_id: match s.column_i64_opt(7)? {
+                    .Some(v) => .Some(v.to_u64()),
+                    .None => .None,
+                },
+                command_json: s.column_text(8)?,
+                issued_at: s.column_i64(9),
+                deadline_at: s.column_i64(10),
+                status: s.column_text(11)?,
+                result_json: s.column_text_opt(12)?,
+                error_json: s.column_text_opt(13)?,
+            })
+        }
+        out
+    } {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    for i in 0..expired.len() {
+        let cmd = expired[i]
+        let marked = match try {
+            let u = db.prepare("UPDATE _domain_browser_pending_cmds SET status = 'timeout' WHERE command_id = ?1;")?
+            defer u.finalize_quiet()
+            u.bind_text(1, cmd.command_id)?
+            let _ = u.step()?
+            true
+        } {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        let _ = marked
+        if cmd.request_id is .Some(rid) && cmd.caller_conn_id is .Some(cid) {
+            if cmd.kind == "open" {
+                if cmd.browser_id is .Some(prov_bid) {
+                    if dbrow_get_tab(db, prov_bid) is .Some(tab) {
+                        let evs = dbrow_close_tab_internal(db, tab, "error", .Some("Client browser open timed out"), now_ms, false)
+                        for ev in move evs { events.push(move ev) }
+                    }
+                }
+            }
+            let msg = "Client browser node '${cmd.node_id}' timed out executing '${cmd.kind}'"
+            let frame = host_wire_encode_reply_err(rid, msg, .Some("browser_timeout"))
+            let _ = rt.wire.enqueue_text(cid, frame)
+            settled.push(DomainBrowserSettledReply { conn_id: cid, request_id: rid.clone(), command_id: cmd.command_id.clone(), frame_json: frame })
+        }
+    }
+    (settled, move events)
+}
+
