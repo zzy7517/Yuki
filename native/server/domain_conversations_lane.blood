@@ -1,0 +1,1271 @@
+namespace yuki_server
+
+// ============================================================================
+// D19 Conversations Lane, TurnQueue, TaskSchedule, Steers, Native Asks,
+// Workspace Drafts Bridge & Message Projection Folding/Security
+// (`native/server/domain_conversations_lane.blood` · Tier L5)
+//
+// Implements:
+//   - M-061: `data.channel.replyTo` secret stripping, `foldTaskProcess`,
+//            512 KiB / 2 MiB history page byte budgets
+//   - M-084: `_domain_workspace_drafts` lookup, discard, and first-send promotion
+//   - M-054: Per-lane FIFO `ConvLaneQueue` + two-phase `steer_intent` -> RPC ->
+//            atomic `confirm` / `fallback` + `domain_conv_steers_recover()`
+//   - M-059: `TaskSchedule` lane policy for task & bug-review conversations
+//            (`send` / `stop` / `retry` / `pendingMemberStatus`) + per-turn
+//            graceful `session/cancel` (`'stopping'`, `withdrawHold`, `Steers.withdraw`)
+//   - M-063: Native asks bridge (`ask:<msg>:<req>`) to `inbox_item` +
+//            `AppRequestCancelled` cleanup + option+freeform text preservation
+// ============================================================================
+
+priv const CONV_PAGE_BYTES: u64 = 524_288
+priv const CONV_TASK_PAGE_BYTES: u64 = 2_097_152
+priv const CONV_ACTIVITY_LABEL_MAX: u64 = 120
+
+// ============================================================================
+// 1. Message Projection Security (`replyTo` Strip) & `foldTaskProcess` (M-061)
+// ============================================================================
+
+/// Returns the wire history byte budget: 2 MiB for task conversations, 512 KiB otherwise.
+pub fn conv_history_page_budget(is_task: bool) -> u64 {
+    if is_task { CONV_TASK_PAGE_BYTES } else { CONV_PAGE_BYTES }
+}
+
+/// Strips secret webhook `data.channel.replyTo` before projecting any message over the Wire.
+/// DingTalk `sessionWebhook` / platform reply tokens stay host-private (M-061 security fix).
+pub fn conv_strip_channel_reply_to(data_json: str) -> str {
+    if data_json.is_empty() || !domain_conv_find_substr(data_json, "\"replyTo\"").is_some() {
+        return data_json.clone()
+    }
+    let bytes = host_str_bytes(data_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return data_json.clone() }
+    let .Some(doc) = doc_opt else { return data_json.clone() }
+    if acp_json_kind_or_null(doc) != .Object { return data_json.clone() }
+    if acp_json_opt_field(doc, "channel").is_none() { return data_json.clone() }
+
+    let w = std.json.Writer.with_capacity(data_json.len())
+    w.begin_object()
+    let it = doc
+    loop {
+        let entry_opt = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(entry) = entry_opt else { break }
+        let k = entry.key_str() ?? ""
+        if k == "channel" && acp_json_kind_or_null(entry.value) == .Object {
+            w.key("channel")
+            w.begin_object()
+            let cit = entry.value
+            loop {
+                let ce_opt = try { cit.next_field()? } catch { std.json.Bad { .. } => break }
+                let .Some(ce) = ce_opt else { break }
+                let ck = ce.key_str() ?? ""
+                if ck == "replyTo" {
+                    continue
+                }
+                if (try acp_cursor_raw_str(ce.value)) is .Ok(raw_v) {
+                    w.field_raw(ck, raw_v) ?? ()
+                }
+            }
+            w.end_object()
+        } else {
+            if (try acp_cursor_raw_str(entry.value)) is .Ok(raw_v) {
+                w.field_raw(k, raw_v) ?? ()
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn conv_is_generative_ui_tool(name: str) -> bool {
+    name == "show_widget"
+        || name == "render_ui"
+        || host_ends_with(name, "__show_widget")
+        || host_ends_with(name, "__render_ui")
+}
+
+priv fn conv_slice_utf8_prefix(s: str, max_cp: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < s.len() && count < max_cp {
+        let dec = std.text.decode_char(s, i)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        let end = if i + step <= s.len() { i + step } else { s.len() }
+        for k in i..end { out.push_byte(s.byte(k)) }
+        i = end
+        count += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn conv_fold_activity_array(arr_cur: std.json.Cursor) -> str {
+    let label_keys: Vec<str> = [
+        "command", "cmd", "file_path", "path", "file",
+        "pattern", "query", "glob", "url", "title", "artifact_id",
+    ]
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    let it = arr_cur
+    while acp_json_next_elem(mut it) is .Some(call) {
+        if acp_json_kind_or_null(call) != .Object {
+            if (try acp_cursor_raw_str(call)) is .Ok(raw) {
+                w.raw(raw) ?? ()
+            }
+            continue
+        }
+        let tool_name = acp_json_opt_str(call, "name") ?? ""
+        w.begin_object()
+        if acp_json_opt_field(call, "id") is .Some(idf) {
+            if (try acp_cursor_raw_str(idf)) is .Ok(r) { w.field_raw("id", r) ?? () }
+        }
+        if acp_json_opt_field(call, "name") is .Some(nf) {
+            if (try acp_cursor_raw_str(nf)) is .Ok(r) { w.field_raw("name", r) ?? () }
+        }
+        if acp_json_opt_field(call, "status") is .Some(sf) {
+            if (try acp_cursor_raw_str(sf)) is .Ok(r) { w.field_raw("status", r) ?? () }
+        }
+        w.key("input")
+        w.begin_object()
+        if acp_json_opt_field(call, "input") is .Some(inp) && acp_json_kind_or_null(inp) == .Object {
+            for ki in 0..label_keys.len() {
+                let lk = label_keys[ki]
+                if acp_json_opt_str(inp, lk) is .Some(v) {
+                    w.field_str(lk, conv_slice_utf8_prefix(v, CONV_ACTIVITY_LABEL_MAX))
+                }
+            }
+        }
+        w.end_object()
+        if conv_is_generative_ui_tool(tool_name) {
+            if acp_json_opt_field(call, "details") is .Some(df) {
+                if (try acp_cursor_raw_str(df)) is .Ok(r) { w.field_raw("details", r) ?? () }
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn conv_fold_process_array(arr_cur: std.json.Cursor) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_array()
+    let it = arr_cur
+    while acp_json_next_elem(mut it) is .Some(step) {
+        if acp_json_kind_or_null(step) == .Object && acp_json_opt_str(step, "type") == .Some("thinking") {
+            w.begin_object()
+            w.field_str("type", "thinking")
+            w.field_str("text", "")
+            w.end_object()
+        } else if (try acp_cursor_raw_str(step)) is .Ok(raw) {
+            w.raw(raw) ?? ()
+        }
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Port of `views.ts:foldTaskProcess`. Defers heavy private thinking/tool details on task
+/// execution agent rows while keeping order, steer boundaries, folded labels, and inline widgets.
+pub fn conv_fold_task_process(m: DomainMessageRow) -> DomainMessageRow {
+    if m.author != "agent" {
+        return domain_conv_clone_message(m)
+    }
+    let bytes = host_str_bytes(if m.data_json.is_empty() { "{}" } else { m.data_json })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return domain_conv_clone_message(m) }
+    let .Some(doc) = doc_opt else { return domain_conv_clone_message(m) }
+    if acp_json_kind_or_null(doc) != .Object { return domain_conv_clone_message(m) }
+
+    let has_run_id = match acp_json_opt_str(doc, "taskRunId") {
+        .Some(rid) => !rid.is_empty(),
+        .None => false,
+    }
+    if !has_run_id {
+        return domain_conv_clone_message(m)
+    }
+    let has_act = match acp_json_opt_field(doc, "activity") {
+        .Some(f) => acp_json_kind_or_null(f) == .Array,
+        .None => false,
+    }
+    let has_proc = match acp_json_opt_field(doc, "process") {
+        .Some(f) => acp_json_kind_or_null(f) == .Array,
+        .None => false,
+    }
+    if m.thinking.is_empty() && !has_act && !has_proc {
+        return domain_conv_clone_message(m)
+    }
+
+    let w = std.json.Writer.with_capacity(256 + m.data_json.len())
+    w.begin_object()
+    let saw_deferred = false
+    let it = doc
+    loop {
+        let entry_opt = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(entry) = entry_opt else { break }
+        let k = entry.key_str() ?? ""
+        if k == "processDeferred" {
+            saw_deferred = true
+            w.field_bool("processDeferred", true)
+        } else if k == "activity" && acp_json_kind_or_null(entry.value) == .Array {
+            w.field_raw("activity", conv_fold_activity_array(entry.value)) ?? ()
+        } else if k == "process" && acp_json_kind_or_null(entry.value) == .Array {
+            w.field_raw("process", conv_fold_process_array(entry.value)) ?? ()
+        } else {
+            if (try acp_cursor_raw_str(entry.value)) is .Ok(raw_v) {
+                w.field_raw(k, raw_v) ?? ()
+            }
+        }
+    }
+    if !saw_deferred {
+        w.field_bool("processDeferred", true)
+    }
+    w.end_object()
+
+    DomainMessageRow {
+        id: m.id.clone(),
+        conversation_id: m.conversation_id.clone(),
+        seq: m.seq,
+        kind: m.kind.clone(),
+        author: m.author.clone(),
+        agent_id: match m.agent_id { .Some(a) => .Some(a.clone()), .None => .None },
+        text: m.text.clone(),
+        thinking: if !m.thinking.is_empty() { "…" } else { "" },
+        status: m.status.clone(),
+        revision: m.revision,
+        mentions_json: m.mentions_json.clone(),
+        root_message_id: match m.root_message_id { .Some(r) => .Some(r.clone()), .None => .None },
+        reply_to_id: match m.reply_to_id { .Some(r) => .Some(r.clone()), .None => .None },
+        data_json: w.finish(),
+        created_at: m.created_at,
+        updated_at: m.updated_at,
+    }
+}
+
+/// Returns `true` iff a stopped agent reply produced zero text, thinking, activity, or non-steer process steps.
+pub fn conv_is_empty_stopped_reply(m: DomainMessageRow) -> bool {
+    if m.author != "agent" || m.kind != "message" || m.status != "stopped" {
+        return false
+    }
+    if !m.text.trim().is_empty() || !m.thinking.trim().is_empty() {
+        return false
+    }
+    let bytes = host_str_bytes(if m.data_json.is_empty() { "{}" } else { m.data_json })
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return true }
+    if acp_json_kind_or_null(doc) != .Object { return true }
+    if acp_json_opt_field(doc, "activity") is .Some(af) && acp_json_kind_or_null(af) == .Array {
+        let ait = af
+        if acp_json_next_elem(mut ait).is_some() {
+            return false
+        }
+    }
+    if acp_json_opt_field(doc, "process") is .Some(pf) && acp_json_kind_or_null(pf) == .Array {
+        let pit = pf
+        while acp_json_next_elem(mut pit) is .Some(step) {
+            if acp_json_kind_or_null(step) == .Object {
+                if acp_json_opt_str(step, "type") != .Some("steer") {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// 2. Workspace Drafts Bridge (`_domain_workspace_drafts`, M-084)
+// ============================================================================
+
+priv fn conv_has_temp_table(db: SqliteDb, table_name: str) -> bool needs { SqliteFfi } {
+    match try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = ?1 LIMIT 1;",
+        table_name,
+    ) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+/// Loads a workspace draft staged by `taskWorkspace.sessionCreate` in `_domain_workspace_drafts`
+/// so `conversations.<id>` projection, `attach`/`unattach`/`attachment`, `dictation`, `commands`,
+/// `setSteward`, `discardDraft`, and first-send promotion work seamlessly (M-084).
+pub fn conv_load_workspace_draft(
+    db: SqliteDb,
+    cid: str,
+) -> Option<DomainConvRow> needs { SqliteFfi } fails { ServerError } {
+    if !conv_has_temp_table(db, "_domain_workspace_drafts") {
+        return .None
+    }
+    let stmt = db.prepare(
+        "SELECT conversation_id, task_id, directory_id, machine_id, agent_id, name, name_source, created_at, updated_at
+         FROM _domain_workspace_drafts
+         WHERE conversation_id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, cid)?
+    let .Row = stmt.step()? else { return .None }
+    let d_cid = stmt.column_text(0)?
+    let d_tid = stmt.column_text_opt(1)? ?? ""
+    let d_did = stmt.column_text_opt(2)? ?? ""
+    let _d_mid = stmt.column_text_opt(3)? ?? ""
+    let d_aid = stmt.column_text_opt(4)?
+    let d_name = stmt.column_text_opt(5)? ?? ""
+    let d_ns = stmt.column_text_opt(6)? ?? "agent"
+    let d_ca = stmt.column_i64(7)
+    let d_ua = stmt.column_i64(8)
+
+    // Resolve owning project from the task row, falling back to agent_home project if any.
+    let pid = match host_sql_query_opt_text_1(db, "SELECT project_id FROM task WHERE id = ?1 LIMIT 1;", d_tid)? {
+        .Some(p) if !p.is_empty() => p,
+        _ => match d_aid {
+            .Some(aid) => host_sql_query_opt_text_1(
+                db,
+                "SELECT id FROM project WHERE kind = 'agent_home' AND owner_agent_id = ?1 AND deleted_at IS NULL LIMIT 1;",
+                aid,
+            )? ?? "",
+            .None => "",
+        },
+    }
+    let agents: Vec<str> = match d_aid {
+        .Some(a) if !a.is_empty() => [a.clone()],
+        _ => [],
+    }
+    let dirs: Vec<str> = if !d_did.is_empty() { [d_did.clone()] } else { [] }
+    .Some(DomainConvRow {
+        id: d_cid,
+        project_id: pid,
+        kind: "group",
+        name: d_name,
+        name_source: d_ns,
+        goal: "",
+        decided: "",
+        steward_id: d_aid,
+        direct_agent_id: .None,
+        model_override: .None,
+        archived: false,
+        archived_at: .None,
+        deleted_at: .None,
+        read_seq: 0i64,
+        last_seq: 0i64,
+        scope: "free",
+        main: false,
+        own_context: true,
+        task_id: .None,
+        workspace_task_id: .Some(d_tid),
+        workspace_directory_id: if d_did.is_empty() { .None } else { .Some(d_did) },
+        swarm_id: .None,
+        created_at: d_ca,
+        updated_at: d_ua,
+        is_draft: true,
+        draft_dir_ids: dirs,
+        draft_agent_ids: agents,
+    })
+}
+
+/// Removes a workspace draft row from `_domain_workspace_drafts` when promoted or discarded.
+pub fn conv_delete_workspace_draft(db: SqliteDb, cid: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    if !conv_has_temp_table(db, "_domain_workspace_drafts") {
+        return false
+    }
+    let del = db.prepare("DELETE FROM _domain_workspace_drafts WHERE conversation_id = ?1;")?
+    defer del.finalize_quiet()
+    del.bind_text(1, cid)?
+    let _ = del.step()?
+    db.query_i64("SELECT changes();")? > 0i64
+}
+
+/// Updates steward/name on a `_domain_workspace_drafts` row if present (returns true if updated).
+pub fn conv_update_workspace_draft_steward(
+    db: SqliteDb,
+    cid: str,
+    agent_id: str,
+    next_name: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if !conv_has_temp_table(db, "_domain_workspace_drafts") {
+        return false
+    }
+    let upd = db.prepare(
+        "UPDATE _domain_workspace_drafts SET agent_id = ?1, name = ?2, updated_at = ?3 WHERE conversation_id = ?4;",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_text(1, agent_id)?
+    upd.bind_text(2, next_name)?
+    upd.bind_i64(3, now_ms)?
+    upd.bind_text(4, cid)?
+    let _ = upd.step()?
+    db.query_i64("SELECT changes();")? > 0i64
+}
+
+/// Checks whether a draft carries pending fork metadata (`_conv_fork_meta`) locking agent switch.
+pub fn conv_draft_is_fork_locked(db: SqliteDb, cid: str) -> bool needs { SqliteFfi } {
+    if !conv_has_temp_table(db, "_conv_fork_meta") {
+        return false
+    }
+    match try host_sql_exists_1(db, "SELECT 1 FROM _conv_fork_meta WHERE conversation_id = ?1 LIMIT 1;", cid) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+// ============================================================================
+// 3. Per-Lane FIFO TurnQueue & Two-Phase SteerDeliveries (M-054)
+// ============================================================================
+
+pub struct ConvLaneEnqueueReq {
+    pub conversation_id: str
+    pub user_msg_id: str
+    pub reply_id: str
+    pub agent_id: str
+}
+
+/// Enqueues a queued agent reply into BOTH durable `conversation_input` (if absent) AND
+/// `rt.pending_replies` in FIFO order (M-054: used by `send`, `rewind`, `retry`, `deliverNow`,
+/// `editQueuedUnlock`, `editQueuedSave`, and `Mentions.wake`).
+pub fn conv_lane_enqueue_reply(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    req: ConvLaneEnqueueReq,
+) needs { SqliteFfi } fails { ServerError } {
+    let exists = host_sql_exists_1(db, "SELECT 1 FROM conversation_input WHERE reply_id = ?1 LIMIT 1;", req.reply_id)?
+    if !exists {
+        let ins = db.prepare(
+            "INSERT INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh)
+             VALUES (?1, ?2, ?3, ?4, NULL, 0);",
+        )?
+        defer ins.finalize_quiet()
+        ins.bind_text(1, req.conversation_id)?
+        ins.bind_text(2, req.user_msg_id)?
+        ins.bind_text(3, req.reply_id)?
+        ins.bind_text(4, req.agent_id)?
+        let _ = ins.step()?
+    }
+    if !host_vec_contains_str(rt.pending_replies, req.reply_id) {
+        rt.pending_replies.push(req.reply_id.clone())
+    }
+}
+
+/// Enqueues all still-queued replies of a queued user message into `rt.pending_replies`
+/// (called when releasing an editing lease via `editQueuedUnlock` or `editQueuedSave`).
+pub fn conv_lane_reschedule_message_replies(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    cid: str,
+    user_msg_id: str,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, agent_id FROM message
+         WHERE conversation_id = ?1 AND reply_to_id = ?2 AND author = 'agent' AND status = 'queued'
+         ORDER BY seq ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, cid)?
+    stmt.bind_text(2, user_msg_id)?
+    let scheduled: u64 = 0
+    while stmt.step()? is .Row {
+        let rid = stmt.column_text(0)?
+        let aid = stmt.column_text_opt(1)? ?? ""
+        if !aid.is_empty() {
+            conv_lane_enqueue_reply(db, mut rt, ConvLaneEnqueueReq {
+                conversation_id: cid.clone(),
+                user_msg_id: user_msg_id.clone(),
+                reply_id: rid,
+                agent_id: aid,
+            })?
+            scheduled += 1u64
+        }
+    }
+    scheduled
+}
+
+/// Checks if a message has any pending unconfirmed `steer_intent` row.
+pub fn conv_steer_is_pending(db: SqliteDb, message_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    host_sql_exists_1(db, "SELECT 1 FROM steer_intent WHERE message_id = ?1 LIMIT 1;", message_id)?
+}
+
+/// Withdraws all pending `steer_intent` rows targeting `reply_id` (called by `conversations.stop`).
+pub fn conv_steer_withdraw(db: SqliteDb, reply_id: str) needs { SqliteFfi } fails { ServerError } {
+    host_sql_exec_1_text(db, "DELETE FROM steer_intent WHERE reply_id = ?1;", reply_id)?
+}
+
+/// Phase 1: Plans a durable `steer_intent` row inside the user message transaction.
+pub fn conv_steer_plan_tx(
+    db: SqliteDb,
+    message_id: str,
+    agent_id: str,
+    reply_id: str,
+) needs { SqliteFfi } fails { ServerError } {
+    let ins = db.prepare(
+        "INSERT OR IGNORE INTO steer_intent (message_id, agent_id, reply_id) VALUES (?1, ?2, ?3);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, message_id)?
+    ins.bind_text(2, agent_id)?
+    ins.bind_text(3, reply_id)?
+    let _ = ins.step()?
+}
+
+/// Phase 2a: Marks `steer_intent` as sending with a fresh `input_id` and `seen` seq BEFORE RPC.
+pub fn conv_steer_begin_sending(
+    db: SqliteDb,
+    message_id: str,
+    agent_id: str,
+    input_id: str,
+    seen_seq: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let upd = db.prepare(
+        "UPDATE steer_intent SET input_id = ?1, seen = ?2
+         WHERE message_id = ?3 AND agent_id = ?4 AND input_id IS NULL;",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_text(1, input_id)?
+    upd.bind_i64(2, seen_seq)?
+    upd.bind_text(3, message_id)?
+    upd.bind_text(4, agent_id)?
+    let _ = upd.step()?
+    db.query_i64("SELECT changes();")? > 0i64
+}
+
+/// Phase 2b (confirmed): Atomically removes `steer_intent`, adds `agent_id` to `data.joined`
+/// and `data.joinedReplies[agent_id] = reply_id`, and advances `participant.last_seq = MAX(last_seq, seen)`.
+pub fn conv_steer_confirm_tx(
+    db: SqliteDb,
+    message_id: str,
+    agent_id: str,
+    reply_id: str,
+    seen_opt: Option<i64>,
+    tracked: bool,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if tracked {
+        let del = db.prepare("DELETE FROM steer_intent WHERE message_id = ?1 AND agent_id = ?2;")?
+        defer del.finalize_quiet()
+        del.bind_text(1, message_id)?
+        del.bind_text(2, agent_id)?
+        let _ = del.step()?
+        if db.query_i64("SELECT changes();")? == 0i64 {
+            return false
+        }
+    }
+    let .Some(msg) = domain_conv_load_message(db, message_id)? else {
+        return false
+    }
+    let b = host_str_bytes(if msg.data_json.is_empty() { "{}" } else { msg.data_json })
+    let cur = std.json.Cursor.new(b.view_of())
+    let joined: Vec<str> = match try cur.next_doc() {
+        .Ok(.Some(d)) => domain_conv_json_str_array(d, "joined"),
+        _ => [],
+    }
+    if !host_vec_contains_str(joined, agent_id) {
+        joined.push(agent_id.clone())
+    }
+    let joined_json = host_json_encode_str_array(joined)
+
+    // Merge `joinedReplies[agent_id] = reply_id` while preserving existing entries.
+    let jr_w = std.json.Writer.with_capacity(96)
+    jr_w.begin_object()
+    let b2 = host_str_bytes(if msg.data_json.is_empty() { "{}" } else { msg.data_json })
+    let cur2 = std.json.Cursor.new(b2.view_of())
+    if (try cur2.next_doc()) is .Ok(.Some(d2)) {
+        if acp_json_opt_field(d2, "joinedReplies") is .Some(jrf) && acp_json_kind_or_null(jrf) == .Object {
+            let jit = jrf
+            loop {
+                let je_opt = try { jit.next_field()? } catch { std.json.Bad { .. } => break }
+                let .Some(je) = je_opt else { break }
+                let jk = je.key_str() ?? ""
+                if jk != agent_id {
+                    if acp_json_as_str_opt(je.value) is .Some(jv) {
+                        jr_w.field_str(jk, jv)
+                    }
+                }
+            }
+        }
+    }
+    jr_w.field_str(agent_id, reply_id)
+    jr_w.end_object()
+    let jr_json = jr_w.finish()
+
+    let upd = db.prepare(
+        "UPDATE message
+         SET data = json_set(data, '$.joined', json(?1), '$.joinedReplies', json(?2)),
+             revision = revision + 1, updated_at = ?3
+         WHERE id = ?4;",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_text(1, joined_json)?
+    upd.bind_text(2, jr_json)?
+    upd.bind_i64(3, now_ms)?
+    upd.bind_text(4, message_id)?
+    let _ = upd.step()?
+
+    let advance_seq = seen_opt ?? msg.seq
+    let sp = db.prepare(
+        "UPDATE participant SET last_seq = MAX(last_seq, ?1) WHERE conversation_id = ?2 AND agent_id = ?3;",
+    )?
+    defer sp.finalize_quiet()
+    sp.bind_i64(1, advance_seq)?
+    sp.bind_text(2, msg.conversation_id)?
+    sp.bind_text(3, agent_id)?
+    let _ = sp.step()?
+    true
+}
+
+/// Phase 2b (fallback): Atomically removes `steer_intent`, appends `agent_id` to `data.woke`,
+/// and reserves a queued reply (non-task) + `conversation_input` row.
+pub fn conv_steer_fallback_tx(
+    db: SqliteDb,
+    message_id: str,
+    agent_id: str,
+    is_task: bool,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let del = db.prepare("DELETE FROM steer_intent WHERE message_id = ?1 AND agent_id = ?2;")?
+    defer del.finalize_quiet()
+    del.bind_text(1, message_id)?
+    del.bind_text(2, agent_id)?
+    let _ = del.step()?
+    if db.query_i64("SELECT changes();")? == 0i64 {
+        return .None
+    }
+    let .Some(msg) = domain_conv_load_message(db, message_id)? else {
+        return .None
+    }
+    let b = host_str_bytes(if msg.data_json.is_empty() { "{}" } else { msg.data_json })
+    let cur = std.json.Cursor.new(b.view_of())
+    let woke: Vec<str> = match try cur.next_doc() {
+        .Ok(.Some(d)) => domain_conv_json_str_array(d, "woke"),
+        _ => [],
+    }
+    if !host_vec_contains_str(woke, agent_id) {
+        woke.push(agent_id.clone())
+    }
+    let woke_json = host_json_encode_str_array(woke)
+    let um = db.prepare(
+        "UPDATE message SET data = json_set(data, '$.woke', json(?1)), revision = revision + 1, updated_at = ?2 WHERE id = ?3;",
+    )?
+    defer um.finalize_quiet()
+    um.bind_text(1, woke_json)?
+    um.bind_i64(2, now_ms)?
+    um.bind_text(3, message_id)?
+    let _ = um.step()?
+
+    if is_task {
+        let iq = db.prepare(
+            "INSERT OR IGNORE INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh)
+             VALUES (?1, ?2, NULL, NULL, NULL, 0);",
+        )?
+        defer iq.finalize_quiet()
+        iq.bind_text(1, msg.conversation_id)?
+        iq.bind_text(2, message_id)?
+        let _ = iq.step()?
+        return .None
+    }
+    let next = db.prepare(
+        "UPDATE conversation SET last_seq = last_seq + 1, updated_at = ?1 WHERE id = ?2 RETURNING last_seq;",
+    )?
+    defer next.finalize_quiet()
+    next.bind_i64(1, now_ms)?
+    next.bind_text(2, msg.conversation_id)?
+    let .Row = next.step()? else { return .None }
+    let seq = next.column_i64(0)
+    .Some(domain_conv_insert_reply(db, msg.conversation_id, agent_id, message_id, seq, "queued", now_ms)?)
+}
+
+priv fn conv_steer_mark_unknown_tx(
+    db: SqliteDb,
+    message_id: str,
+    agent_id: str,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let del = db.prepare("DELETE FROM steer_intent WHERE message_id = ?1 AND agent_id = ?2;")?
+    defer del.finalize_quiet()
+    del.bind_text(1, message_id)?
+    del.bind_text(2, agent_id)?
+    let _ = del.step()?
+    if db.query_i64("SELECT changes();")? == 0i64 {
+        return
+    }
+    let .Some(msg) = domain_conv_load_message(db, message_id)? else { return }
+    let next = db.prepare(
+        "UPDATE conversation SET last_seq = last_seq + 1, updated_at = ?1 WHERE id = ?2 RETURNING last_seq;",
+    )?
+    defer next.finalize_quiet()
+    next.bind_i64(1, now_ms)?
+    next.bind_text(2, msg.conversation_id)?
+    let .Row = next.step()? else { return }
+    let seq = next.column_i64(0)
+    let rid = domain_conv_next_id(db, "reply", now_ms)?
+    let ins = db.prepare(
+        "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'message', 'agent', ?4, ?5, '', 'failed', 1, '[]', ?6, ?7, '{\"code\":\"delivery_unknown\"}', ?8, ?8);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, rid)?
+    ins.bind_text(2, msg.conversation_id)?
+    ins.bind_i64(3, seq)?
+    ins.bind_text(4, agent_id)?
+    ins.bind_text(5, "Delivery is uncertain. Check the conversation before sending this message again.")?
+    ins.bind_text(6, msg.root_message_id ?? msg.id.clone())?
+    ins.bind_text(7, msg.id)?
+    ins.bind_i64(8, now_ms)?
+    let _ = ins.step()?
+}
+
+/// Startup recovery for durable `steer_intent` rows (port of `steers.ts:SteerDeliveries.recover()`).
+/// - `outcome == 'accepted'` or already in `joinedReplies`/`joined`: confirms & advances `last_seq`.
+/// - `input_id IS NULL` or `outcome == 'rejected'`: atomically falls back to queued reply / `conversation_input`.
+/// - `input_id IS NOT NULL` and `outcome IS NULL`: stamps failed `delivery_unknown` reply (never replays!).
+pub fn domain_conv_steers_recover(db: SqliteDb, now_ms: i64) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    domain_conv_ensure_temp_tables(db)?
+    let stmt = db.prepare(
+        "SELECT i.message_id, i.agent_id, i.reply_id, i.input_id, i.seen, i.outcome, c.task_id
+         FROM steer_intent i
+         JOIN message m ON m.id = i.message_id
+         JOIN conversation c ON c.id = m.conversation_id
+         ORDER BY i.seq ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let rows: Vec<(str, str, str, Option<str>, Option<i64>, Option<str>, bool)> = []
+    while stmt.step()? is .Row {
+        rows.push((
+            stmt.column_text(0)?,
+            stmt.column_text(1)?,
+            stmt.column_text(2)?,
+            stmt.column_text_opt(3)?,
+            stmt.column_i64_opt(4)?,
+            stmt.column_text_opt(5)?,
+            stmt.column_text_opt(6)?.is_some(),
+        ))
+    }
+    let recovered_replies: Vec<str> = []
+    for i in 0..rows.len() {
+        let (mid, aid, rid, input_id, seen, outcome, is_task) = rows[i]
+        let .Some(msg) = domain_conv_load_message(db, mid)? else { continue }
+        let already_joined = {
+            let b = host_str_bytes(if msg.data_json.is_empty() { "{}" } else { msg.data_json })
+            let cur = std.json.Cursor.new(b.view_of())
+            match try cur.next_doc() {
+                .Ok(.Some(d)) => {
+                    let jr_match = match acp_json_opt_field(d, "joinedReplies") {
+                        .Some(jrf) => acp_json_opt_str(jrf, aid) == .Some(rid.clone()),
+                        .None => false,
+                    }
+                    jr_match || host_vec_contains_str(domain_conv_json_str_array(d, "joined"), aid)
+                },
+                _ => false,
+            }
+        }
+        if outcome == .Some("accepted") || already_joined {
+            db.with_transaction() {
+                let _ = conv_steer_confirm_tx(db, mid, aid, rid, seen, true, now_ms)?
+            }?
+        } else if input_id.is_none() || outcome == .Some("rejected") {
+            let fallback_opt = db.with_transaction() {
+                conv_steer_fallback_tx(db, mid, aid, is_task, now_ms)?
+            }?
+            if fallback_opt is .Some(new_rid) {
+                recovered_replies.push(new_rid)
+            }
+        } else {
+            db.with_transaction() {
+                conv_steer_mark_unknown_tx(db, mid, aid, now_ms)?
+            }?
+        }
+    }
+    recovered_replies
+}
+
+// ============================================================================
+// 4. TaskSchedule Lane Policy & Per-Turn Graceful Cancel (M-059)
+// ============================================================================
+
+pub struct ConvTaskScheduleInfo {
+    pub task_id: str
+    pub is_review_chat: bool
+}
+
+/// Resolves whether `conv` is governed by `TaskSchedule` (task execution chat or bug-review chat).
+pub fn conv_task_schedule_for(
+    db: SqliteDb,
+    conv: DomainConvRow,
+) -> Option<ConvTaskScheduleInfo> needs { SqliteFfi } fails { ServerError } {
+    if conv.task_id is .Some(tid) && !tid.is_empty() {
+        let is_review = host_sql_exists_1(
+            db,
+            "SELECT 1 FROM task_bug_review WHERE review_task_id = ?1 LIMIT 1;",
+            tid,
+        )?
+        return .Some(ConvTaskScheduleInfo { task_id: tid.clone(), is_review_chat: is_review })
+    }
+    if conv.scope == "task" {
+        if host_sql_query_opt_text_1(
+            db,
+            "SELECT task_id FROM task_bug_review WHERE conversation_id = ?1 LIMIT 1;",
+            conv.id,
+        )? is .Some(parent_tid) && !parent_tid.is_empty() {
+            return .Some(ConvTaskScheduleInfo { task_id: parent_tid, is_review_chat: true })
+        }
+        if host_sql_query_opt_text_1(
+            db,
+            "SELECT bug_review_task_id FROM conversation WHERE id = ?1 LIMIT 1;",
+            conv.id,
+        )? is .Some(br_tid) && !br_tid.is_empty() {
+            return .Some(ConvTaskScheduleInfo { task_id: br_tid, is_review_chat: true })
+        }
+    }
+    .None
+}
+
+/// Reports `"queued"` on a task execution conversation's executor member when an executor
+/// `task_run` is `queued`/`starting` and no message row is active yet (`TaskSchedule.pendingMemberStatus`).
+pub fn conv_task_pending_member_status(
+    db: SqliteDb,
+    conv: DomainConvRow,
+    agent_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let .Some(tid) = conv.task_id else { return .None }
+    if tid.is_empty() || conv.steward_id != .Some(agent_id.clone()) {
+        return .None
+    }
+    let has_open = host_sql_exists_1(
+        db,
+        "SELECT 1 FROM task_run WHERE task_id = ?1 AND agent_id IS NULL AND status IN ('queued', 'starting') LIMIT 1;",
+        tid,
+    )?
+    if has_open { .Some("queued") } else { .None }
+}
+
+/// Returns `true` iff `task_id` is a container plan task (has children and `runs_with_children = 0`).
+pub fn conv_task_is_plan(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let rwc = host_sql_query_opt_i64_1(db, "SELECT runs_with_children FROM task WHERE id = ?1 LIMIT 1;", task_id)? ?? 0i64
+    if rwc != 0i64 {
+        return false
+    }
+    host_sql_exists_1(db, "SELECT 1 FROM task WHERE parent_id = ?1 LIMIT 1;", task_id)?
+}
+
+/// Validates that `task_id` has an available executable executor (`TaskSchedule.#requireExecutor`).
+pub fn conv_task_require_executor(
+    db: SqliteDb,
+    task_id: str,
+    conv: DomainConvRow,
+) -> Result<(), (str, str)> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT status, archived_at, runs_with_children FROM task WHERE id = ?1 LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    let .Row = stmt.step()? else {
+        return .Err(("This task has no available executor.", "task_unavailable"))
+    }
+    let status = stmt.column_text(0)?
+    let archived = stmt.column_i64_opt(1)?.is_some()
+    let rwc = stmt.column_i64(2) != 0i64
+    let workable = status == "todo" || status == "in_progress" || status == "in_review" || status == "later"
+    let steward_ok = match conv.steward_id { .Some(s) => !s.is_empty(), .None => false }
+    let has_children = host_sql_exists_1(db, "SELECT 1 FROM task WHERE parent_id = ?1 LIMIT 1;", task_id)?
+    if !workable || archived || (has_children && !rwc) || !steward_ok {
+        return .Err(("This task has no available executor.", "task_unavailable"))
+    }
+    .Ok(())
+}
+
+/// Checks whether `text` matches a currently active host plugin slash command (e.g. `/review`).
+pub fn conv_matches_plugin_slash(rt: HostRuntimeState, text: str) -> bool {
+    let line = text.trim()
+    if !line.starts_with("/") || host_str_contains_byte(line, '\n') {
+        return false
+    }
+    let .Some(mgr) = rt.subs.plugins else { return false }
+    let end: u64 = 1
+    while end < line.len() {
+        let b = line.byte(end)
+        if b == ' ' || b == '\t' || b == '\r' { break }
+        end += 1u64
+    }
+    let cmd = host_ascii_lower(host_str_slice(line, 1u64, end))
+    if cmd.is_empty() { return false }
+    for i in 0..mgr.active.len() {
+        let act = mgr.active[i]
+        for j in 0..act.actions.len() {
+            if act.actions[j].slash is .Some(sl) && host_eq_ci(sl, cmd) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub struct ConvTaskInputReq {
+    pub task_id: str
+    pub conversation_id: str
+    pub user_msg_id: str
+    pub delivery_mode: str
+}
+
+/// Enqueues a task executor `task_run` (if none is open) and preempts any open `bug_review` run
+/// when a non-queued user message arrives in a task execution conversation (`TaskSchedule.record`).
+pub fn conv_task_record_input_tx(
+    db: SqliteDb,
+    req: ConvTaskInputReq,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    // Queue the user message into `conversation_input` with `reply_id = NULL` (task lane owns reply reservation).
+    let iq = db.prepare(
+        "INSERT OR IGNORE INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh)
+         VALUES (?1, ?2, NULL, NULL, NULL, 0);",
+    )?
+    defer iq.finalize_quiet()
+    iq.bind_text(1, req.conversation_id)?
+    iq.bind_text(2, req.user_msg_id)?
+    let _ = iq.step()?
+
+    // Preempt open bug review runs on non-queued user input (`runner.preemptReview`).
+    if req.delivery_mode != "queue" {
+        let pr = db.prepare(
+            "UPDATE task_run SET status = 'interrupted', finished_at = ?1
+             WHERE task_id = ?2 AND role = 'bug_review' AND status IN ('queued', 'starting', 'running');",
+        )?
+        defer pr.finalize_quiet()
+        pr.bind_i64(1, now_ms)?
+        pr.bind_text(2, req.task_id)?
+        let _ = pr.step()?
+    }
+
+    // Resume `in_review` or `later` task back to `in_progress` when user writes to executor.
+    let ut = db.prepare(
+        "UPDATE task SET status = 'in_progress', updated_at = ?1
+         WHERE id = ?2 AND status IN ('in_review', 'later');",
+    )?
+    defer ut.finalize_quiet()
+    ut.bind_i64(1, now_ms)?
+    ut.bind_text(2, req.task_id)?
+    let _ = ut.step()?
+
+    // Queue an executor `task_run` if none is open (never spawns a duplicate chat session!).
+    let has_open_exec = host_sql_exists_1(
+        db,
+        "SELECT 1 FROM task_run WHERE task_id = ?1 AND agent_id IS NULL AND role <> 'bug_review' AND status IN ('queued', 'starting', 'running') LIMIT 1;",
+        req.task_id,
+    )?
+    if !has_open_exec {
+        let run_id = domain_conv_next_id(db, "run", now_ms)?
+        let mid = host_sql_query_opt_text_1(db, "SELECT machine_id FROM task WHERE id = ?1 LIMIT 1;", req.task_id)?
+        let ir = db.prepare(
+            "INSERT INTO task_run (id, task_id, machine_id, agent_id, status, role, created_at)
+             VALUES (?1, ?2, ?3, NULL, 'queued', 'executor', ?4);",
+        )?
+        defer ir.finalize_quiet()
+        ir.bind_text(1, run_id)?
+        ir.bind_text(2, req.task_id)?
+        ir.bind_opt_text(3, mid)?
+        ir.bind_i64(4, now_ms)?
+        let _ = ir.step()?
+    }
+}
+
+/// Checks whether a failed task reply has already been retried by a subsequent executor run.
+pub fn conv_task_reply_was_retried(
+    db: SqliteDb,
+    task_id: str,
+    failed_msg: DomainMessageRow,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let b = host_str_bytes(if failed_msg.data_json.is_empty() { "{}" } else { failed_msg.data_json })
+    let cur = std.json.Cursor.new(b.view_of())
+    let run_id_opt: Option<str> = match try cur.next_doc() {
+        .Ok(.Some(d)) => acp_json_opt_str(d, "taskRunId"),
+        _ => .None,
+    }
+    let .Some(failed_rid) = run_id_opt else { return false }
+    let stmt = db.prepare(
+        "SELECT id FROM task_run WHERE task_id = ?1 AND agent_id IS NULL ORDER BY created_at ASC, rowid ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, task_id)?
+    let seen_failed = false
+    while stmt.step()? is .Row {
+        let id = stmt.column_text(0)?
+        if seen_failed {
+            return true
+        }
+        if id == failed_rid {
+            seen_failed = true
+        }
+    }
+    false
+}
+
+/// Checks `TaskSchedule.acceptsInput(reply)`: false for `taskReport` or `delivery-*` runs.
+pub fn conv_task_accepts_input(data_json: str) -> bool {
+    let b = host_str_bytes(if data_json.is_empty() { "{}" } else { data_json })
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return true }
+    if acp_json_opt_bool(doc, "taskReport") == .Some(true) {
+        return false
+    }
+    if acp_json_opt_str(doc, "taskRunId") is .Some(rid) && host_starts_with(rid, "delivery-") {
+        return false
+    }
+    true
+}
+
+/// Interrupts open executor runs, clears pending task inputs if no open run exists, and full-stops
+/// any task Swarm when stopping a task conversation (`TaskSchedule.stopPending`).
+pub fn conv_task_stop_pending_tx(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    sched: ConvTaskScheduleInfo,
+    cid: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let intr = db.prepare(
+        "UPDATE task_run SET status = 'interrupted', finished_at = ?1
+         WHERE task_id = ?2 AND agent_id IS NULL AND role <> 'bug_review' AND status IN ('queued', 'starting', 'running');",
+    )?
+    defer intr.finalize_quiet()
+    intr.bind_i64(1, now_ms)?
+    intr.bind_text(2, sched.task_id)?
+    let _ = intr.step()?
+
+    if !sched.is_review_chat {
+        let dc = db.prepare("DELETE FROM conversation_input WHERE conversation_id = ?1 AND reviewer_id IS NULL;")?
+        defer dc.finalize_quiet()
+        dc.bind_text(1, cid)?
+        let _ = dc.step()?
+        if host_sql_query_opt_text_1(
+            db,
+            "SELECT id FROM swarm WHERE task_id = ?1 AND retired = 0 AND is_current_for_task = 1 LIMIT 1;",
+            sched.task_id,
+        )? is .Some(sw_id) && !sw_id.is_empty() {
+            let _ = domain_swarms_full_stop_swarm(db, mut rt, sw_id, "task_stopped", false, now_ms)
+        }
+    }
+}
+
+/// Sends a graceful per-turn cancel (`abort` / `withdrawHold`) to a live session WITHOUT killing
+/// the underlying child process (M-059). Returns `true` if a live session received graceful cancel.
+pub fn conv_graceful_cancel_live_turn(
+    mut rt: HostRuntimeState,
+    cid: str,
+    reply_id: str,
+    is_queued: bool,
+) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let op = if is_queued { "withdrawHold" } else { "abort" }
+    for i in 0..rt.sessions.len() {
+        let s = rt.sessions[i]
+        let cid_match = s.conversation_id == .Some(cid.clone())
+        let tid_match = is_queued || s.active_turn_id == .Some(reply_id.clone())
+        if !cid_match || !tid_match || !host_api_session_is_live(s) {
+            continue
+        }
+        let b = std.mem.replace(mut rt.sessions[i].backend, .Closed)
+        let args = if is_queued {
+            "{\"id\":${std.json.encode<str>(reply_id)}}"
+        } else {
+            "{\"turnId\":${std.json.encode<str>(reply_id)}}"
+        }
+        let sent = match move b {
+            .Closed => false,
+            .Local { client } => {
+                let ok = (try client.control(op, std.json.Cursor.new(args))) is .Ok(_)
+                api_restore_backend(mut rt.sessions[i], .Local { client: move client })
+                ok
+            },
+            .Broker { conn, gen_fp, native_id, capabilities } => {
+                let side: Vec<DriverEvent> = []
+                let ok = host_broker_session_control(mut conn, HostBrokerControlReq {
+                    native_id: native_id.clone(), host_id: rt.sessions[i].session_id.clone(), op: op.clone(), args_json: args.clone(),
+                }, 3_000u64, mut side) is .Ok(_)
+                for ev in move side { conn.pending_events.push(move ev) }
+                api_restore_backend(mut rt.sessions[i], .Broker { conn: move conn, gen_fp, native_id, capabilities })
+                ok
+            },
+            .Remote { bridge } => {
+                let side_evs: Vec<DriverEvent> = []
+                let pw = std.json.Writer.with_capacity(128)
+                pw.begin_object()
+                pw.field_str("sessionId", rt.sessions[i].session_id)
+                pw.field_str("op", op)
+                pw.field_raw("args", args) ?? ()
+                pw.end_object()
+                let ok = api_remote_rpc_call(
+                    mut bridge, "session.control", pw.finish(), rt.sessions[i].session_id, 3_000u64, mut side_evs,
+                ) is .Ok(_)
+                api_remote_stash_events(mut bridge, move side_evs)
+                api_restore_backend(mut rt.sessions[i], .Remote { bridge: move bridge })
+                ok
+            },
+        }
+        if sent {
+            if !is_queued {
+                rt.cancelled_turns.insert(reply_id.clone())
+            }
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 5. Native Asks Bridge (`ask:<msg>:<req>` -> `inbox_item`, M-063)
+// ============================================================================
+
+/// Mirrors a runtime native ask into `message.data.ask`, transitions `working -> waiting_for_input`,
+/// and upserts an `inbox_item` row with canonical ID `ask:<replyId>:<requestId>` (M-063).
+pub fn conv_observe_native_ask(
+    db: SqliteDb,
+    cid: str,
+    reply_id: str,
+    ask_json_opt: Option<str>,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let .Some(ask_json) = ask_json_opt else {
+        return conv_clear_native_ask(db, reply_id, .None, now_ms)?
+    }
+    let .Some(row) = domain_conv_load_message(db, reply_id)? else { return false }
+    if row.conversation_id != cid || row.status == "done" || row.status == "failed" || row.status == "stopped" {
+        return false
+    }
+    let ab = host_str_bytes(ask_json)
+    let ac = std.json.Cursor.new(ab.view_of())
+    let req_id = match try ac.next_doc() {
+        .Ok(.Some(adoc)) => acp_json_opt_str(adoc, "requestId") ?? "",
+        _ => "",
+    }
+    if req_id.is_empty() { return false }
+    let title = match try {
+        let ab2 = host_str_bytes(ask_json)
+        let ac2 = std.json.Cursor.new(ab2.view_of())
+        match ac2.next_doc()? {
+            .Some(adoc2) => if acp_json_opt_field(adoc2, "questions") is .Some(qf) && acp_json_kind_or_null(qf) == .Array {
+                let qit = qf
+                match acp_json_next_elem(mut qit) {
+                    .Some(q0) => acp_json_opt_str(q0, "question") ?? acp_json_opt_str(q0, "header") ?? "Question",
+                    .None => "Question",
+                }
+            } else {
+                "Question"
+            },
+            .None => "Question",
+        }
+    } {
+        .Ok(t) if !t.is_empty() => t,
+        _ => "Question",
+    }
+    let task_id_opt = host_sql_query_opt_text_1(db, "SELECT task_id FROM conversation WHERE id = ?1 LIMIT 1;", cid)?
+    let ask_inbox_id = "ask:$reply_id:$req_id"
+
+    db.with_transaction() {
+        let um = db.prepare(
+            "UPDATE message
+             SET data = json_set(data, '$.ask', json(?1)),
+                 status = CASE WHEN status = 'working' THEN 'waiting_for_input' ELSE status END,
+                 revision = revision + 1, updated_at = ?2
+             WHERE id = ?3;",
+        )?
+        defer um.finalize_quiet()
+        um.bind_text(1, ask_json)?
+        um.bind_i64(2, now_ms)?
+        um.bind_text(3, reply_id)?
+        let _ = um.step()?
+
+        let ui = db.prepare(
+            "INSERT INTO inbox_item (id, task_id, kind, unread, archived, title, detail, status, actor_agent, conversation_id, message_id, source_id, at, surfaced_at)
+             VALUES (?1, ?2, 'question', 1, 0, ?3, '', 'open', ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT (id) DO UPDATE SET unread = 1, archived = 0, title = excluded.title, status = 'open', at = excluded.at, surfaced_at = excluded.surfaced_at;",
+        )?
+        defer ui.finalize_quiet()
+        ui.bind_text(1, ask_inbox_id)?
+        ui.bind_opt_text(2, task_id_opt)?
+        ui.bind_text(3, title)?
+        ui.bind_opt_text(4, row.agent_id)?
+        ui.bind_text(5, cid)?
+        ui.bind_text(6, reply_id)?
+        ui.bind_text(7, req_id)?
+        ui.bind_i64(8, now_ms)?
+        let _ = ui.step()?
+    }?
+    true
+}
+
+/// Reconciles any `waiting_for_input` messages carrying `data.ask` into canonical `ask:<msg>:<req>`
+/// `inbox_item` rows on boot/restore so Inbox stays synchronized with live chat asks (M-063).
+pub fn conv_sync_pending_native_asks(db: SqliteDb, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, conversation_id, json_extract(data, '$.ask')
+         FROM message
+         WHERE status = 'waiting_for_input' AND json_extract(data, '$.ask') IS NOT NULL;",
+    )?
+    defer stmt.finalize_quiet()
+    let rows: Vec<(str, str, str)> = []
+    while stmt.step()? is .Row {
+        let mid = stmt.column_text(0)?
+        let cid = stmt.column_text(1)?
+        let ask_j = stmt.column_text_opt(2)? ?? ""
+        if !ask_j.is_empty() {
+            rows.push((mid, cid, ask_j))
+        }
+    }
+    for i in 0..rows.len() {
+        let (mid, cid, ask_j) = rows[i]
+        let _ = conv_observe_native_ask(db, cid, mid, .Some(ask_j.clone()), now_ms)?
+    }
+}
+
+/// Clears a pending native ask (on answer, `AppRequestCancelled`, or turn end): removes `data.ask`,
+/// restores `waiting_for_input -> working`, and archives the `ask:<replyId>:<reqId>` inbox item.
+pub fn conv_clear_native_ask(
+    db: SqliteDb,
+    reply_id: str,
+    expected_req_id: Option<str>,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = domain_conv_load_message(db, reply_id)? else { return false }
+    let cur_req_id: Option<str> = {
+        let b = host_str_bytes(if row.data_json.is_empty() { "{}" } else { row.data_json })
+        let cur = std.json.Cursor.new(b.view_of())
+        match try cur.next_doc() {
+            .Ok(.Some(doc)) => match acp_json_opt_field(doc, "ask") {
+                .Some(af) => acp_json_opt_str(af, "requestId"),
+                .None => .None,
+            },
+            _ => .None,
+        }
+    }
+    if expected_req_id is .Some(exp) {
+        if cur_req_id is .Some(cur) && cur != exp {
+            return false
+        }
+    }
+    let um = db.prepare(
+        "UPDATE message
+         SET data = json_remove(data, '$.ask'),
+             status = CASE WHEN status = 'waiting_for_input' THEN 'working' ELSE status END,
+             revision = revision + 1, updated_at = ?1
+         WHERE id = ?2;",
+    )?
+    defer um.finalize_quiet()
+    um.bind_i64(1, now_ms)?
+    um.bind_text(2, reply_id)?
+    let _ = um.step()?
+
+    match expected_req_id {
+        .Some(rid) => {
+            let aid = "ask:$reply_id:$rid"
+            let di = db.prepare("UPDATE inbox_item SET archived = 1, unread = 0, status = 'resolved' WHERE id = ?1;")?
+            defer di.finalize_quiet()
+            di.bind_text(1, aid)?
+            let _ = di.step()?
+        },
+        .None => {
+            let prefix = "ask:$reply_id:%"
+            let di = db.prepare("UPDATE inbox_item SET archived = 1, unread = 0, status = 'canceled' WHERE id LIKE ?1;")?
+            defer di.finalize_quiet()
+            di.bind_text(1, prefix)?
+            let _ = di.step()?
+        },
+    }
+    cur_req_id.is_some() || row.status == "waiting_for_input"
+}

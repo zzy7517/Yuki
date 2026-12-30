@@ -607,6 +607,42 @@ pub fn domain_prompts_dispatch(
     .None
 }
 
+/// Lists `(slug, description)` for prompt shortcuts applicable to the given optional scope
+/// (`project_id`, `machine_id`, `runtime`) ordered by `slug ASC, created_at ASC`.
+/// Used by `conversations.commands` and `conversations.inventory` (`prompt_shortcut.slug`, M-062).
+pub fn domain_prompts_list_for_slash(
+    db: SqliteDb,
+    project_id: Option<str>,
+    machine_id: Option<str>,
+    runtime: Option<str>,
+) -> Vec<(str, str)> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT slug, description, project_id, machine_id, runtime
+         FROM prompt_shortcut
+         ORDER BY slug ASC, created_at ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<(str, str)> = []
+    while stmt.step()? is .Row {
+        let slug = stmt.column_text(0)?
+        let desc = stmt.column_text_opt(1)? ?? ""
+        let row_pid = stmt.column_text_opt(2)?
+        let row_mid = stmt.column_text_opt(3)?
+        let row_rt = stmt.column_text_opt(4)?
+        if row_pid is .Some(rp) && !rp.is_empty() {
+            if project_id != .Some(rp) { continue }
+        }
+        if row_mid is .Some(rm) && !rm.is_empty() {
+            if machine_id != .Some(rm) { continue }
+        }
+        if row_rt is .Some(rr) && !rr.is_empty() {
+            if runtime != .Some(rr) { continue }
+        }
+        out.push((slug, desc))
+    }
+    out
+}
+
 /// Projects state target `prompts` -> `{ list }`.
 pub fn domain_prompts_project_state(
     db: SqliteDb,

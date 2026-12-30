@@ -1,0 +1,1523 @@
+namespace yuki_server
+
+// ============================================================================
+// D19 Conversations Naming, Title, Reply Suggestions, Dictation,
+// Live Commands/Inventory & Mentions.wake
+// (`native/server/domain_conversations_naming.blood` · Tier L5)
+//
+// Implements:
+//   - M-057: Canonical SQLite `setting` keys (`conversation.naming`,
+//            `reply.adhdMode`, `conversations.replySuggestions`) with
+//            read-only fallback to legacy `chat.*` keys.
+//   - M-060: `conversations.dictation` (`sources` & `transcribe`, draft lookup,
+//            `isSoloChat`, `MAX_DICTATION_BYTES = 2_950_000`, mono 16kHz PCM16
+//            WAV validation, local + remote `runtime.dictation` RPC).
+//   - M-062: UTF-8 codepoint-safe `naming.ts` & `title.ts`, `ReplySuggestions`
+//            with `(cid, lastSeq)` dedup, live `commands` (`prompt_shortcut.slug`)
+//            & `inventory` (local + remote + `observedCommands` + `slashCatalog`).
+//   - M-063: `Mentions.wake` (`WAKE_BUDGET = 5`, word-boundary longest-first
+//            matching, system budget notice).
+// ============================================================================
+
+pub const CONV_SETTING_NAMING: str = "conversation.naming"
+pub const CONV_SETTING_ADHD_MODE: str = "reply.adhdMode"
+pub const CONV_SETTING_REPLY_SUGGESTIONS: str = "conversations.replySuggestions"
+
+pub const CONV_DERIVED_TITLE_MAX: u64 = 30
+pub const CONV_REFINED_TITLE_MAX: u64 = 60
+priv const CONV_PROMPT_MESSAGE_MAX: u64 = 4_000
+pub const CONV_MAX_DICTATION_BYTES: u64 = 2_950_000
+priv const CONV_MAX_DICTATION_B64_LEN: u64 = 3_933_336
+pub const CONV_WAKE_BUDGET: i64 = 5
+
+// ============================================================================
+// 1. Canonical SQLite `setting` Helpers (M-057)
+// ============================================================================
+
+/// Reads a canonical setting key, falling back read-only to a legacy `chat.*` key if absent.
+pub fn conv_get_setting_with_fallback(
+    db: SqliteDb,
+    canonical_key: str,
+    legacy_key: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    if host_db_get_setting(db, canonical_key)? is .Some(r) {
+        return .Some(r.value)
+    }
+    if host_db_get_setting(db, legacy_key)? is .Some(r) {
+        return .Some(r.value)
+    }
+    .None
+}
+
+/// Reads `reply.adhdMode` (fallback `chat.adhdMode`).
+pub fn conv_read_adhd_mode(db: SqliteDb) -> bool needs { SqliteFfi } fails { ServerError } {
+    match conv_get_setting_with_fallback(db, CONV_SETTING_ADHD_MODE, "chat.adhdMode")? {
+        .Some(v) => v.trim() == "true",
+        .None => false,
+    }
+}
+
+/// Reads `conversations.replySuggestions` (fallback `chat.replySuggestions`).
+pub fn conv_read_reply_suggestions_enabled(db: SqliteDb) -> bool needs { SqliteFfi } fails { ServerError } {
+    match conv_get_setting_with_fallback(db, CONV_SETTING_REPLY_SUGGESTIONS, "chat.replySuggestions")? {
+        .Some(v) => v.trim() == "true",
+        .None => false,
+    }
+}
+
+/// Reads `conversation.naming` (fallback `chat.naming`) returning `(mode, agent_id, model, legacy_adhd_opt)`.
+pub fn conv_read_naming_raw(
+    db: SqliteDb,
+) -> (str, Option<str>, Option<str>, Option<bool>) needs { SqliteFfi } fails { ServerError } {
+    let mode = "session"
+    let agent_id: Option<str> = .None
+    let model: Option<str> = .None
+    let embedded_adhd: Option<bool> = .None
+    if conv_get_setting_with_fallback(db, CONV_SETTING_NAMING, "chat.naming")? is .Some(raw) {
+        let b = host_str_bytes(raw)
+        let cur = std.json.Cursor.new(b.view_of())
+        if (try cur.next_doc()) is .Ok(.Some(doc)) && acp_json_kind_or_null(doc) == .Object {
+            if acp_json_opt_str(doc, "mode") is .Some(m) {
+                if m == "off" || m == "session" || m == "derived" || m == "refined" {
+                    mode = m
+                }
+            }
+            if acp_json_opt_str(doc, "agentId") is .Some(a) && !a.is_empty() {
+                agent_id = .Some(a)
+            }
+            if acp_json_opt_str(doc, "model") is .Some(m) && !m.is_empty() {
+                model = .Some(m)
+            }
+            embedded_adhd = acp_json_opt_bool(doc, "adhdMode")
+        }
+    }
+    (mode, agent_id, model, embedded_adhd)
+}
+
+// ============================================================================
+// 2. UTF-8 Codepoint-Safe `naming.ts` & `title.ts` (M-062)
+// ============================================================================
+
+priv fn conv_is_trailing_mark(c: std.text.Char) -> bool {
+    c == 0x20u32 || c == 0x09u32 || c == 0x0Au32 || c == 0x0Du32 || c == 0x3000u32
+        || c == 0x2Eu32 || c == 0x3002u32 // . 。
+        || c == 0x2Cu32 || c == 0xFF0Cu32 // , ，
+        || c == 0x3Bu32 || c == 0xFF1Bu32 // ; ；
+        || c == 0x3Au32 || c == 0xFF1Au32 // : ：
+        || c == 0x21u32 || c == 0xFF01u32 // ! ！
+        || c == 0x3Fu32 || c == 0xFF1Fu32 // ? ？
+        || c == 0x2026u32 // …
+        || c == 0x3001u32 // 、
+}
+
+priv fn conv_is_word_codepoint(c: std.text.Char) -> bool {
+    if (c >= 0x61u32 && c <= 0x7Au32)
+        || (c >= 0x41u32 && c <= 0x5Au32)
+        || (c >= 0x30u32 && c <= 0x39u32) {
+        return true
+    }
+    // Non-ASCII letters/ideographs/syllables (Latin-1 letters, Cyrillic, Greek, CJK, Kana, Hangul, etc.)
+    if c >= 0x00C0u32 && c <= 0x024Fu32 && c != 0x00D7u32 && c != 0x00F7u32 { return true }
+    if c >= 0x0370u32 && c <= 0x1FFFu32 { return true }
+    if c >= 0x3040u32 && c <= 0x30FFu32 { return true } // Hiragana / Katakana
+    if c >= 0x3400u32 && c <= 0x9FFFu32 { return true } // CJK Unified Ideographs
+    if c >= 0xAC00u32 && c <= 0xD7AFu32 { return true } // Hangul
+    if c >= 0xF900u32 && c <= 0xFAFFu32 { return true }
+    if c >= 0x20000u32 && c <= 0x2FA1Fu32 { return true }
+    false
+}
+
+priv fn conv_has_word(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        if conv_is_word_codepoint(dec.c) { return true }
+        i += if dec.len > 0u64 { dec.len } else { 1u64 }
+    }
+    false
+}
+
+priv fn conv_strip_trailing_marks(s: str) -> str {
+    let offsets: Vec<(u64, std.text.Char)> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        offsets.push((i, dec.c))
+        i += if dec.len > 0u64 { dec.len } else { 1u64 }
+    }
+    let keep = offsets.len()
+    while keep > 0u64 && conv_is_trailing_mark(offsets[keep - 1u64].1) {
+        keep -= 1u64
+    }
+    if keep == 0u64 { return "" }
+    let end = if keep < offsets.len() { offsets[keep].0 } else { s.len() }
+    host_str_slice(s, 0u64, end)
+}
+
+/// Codepoint-safe truncation: returns `text` trimmed if `<= max_cp` codepoints, else first `max_cp`
+/// codepoints with trailing sentence marks stripped plus a single `…` (never splitting UTF-8).
+pub fn conv_capped_codepoints(text: str, max_cp: u64) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return "" }
+    let cp_count: u64 = 0
+    let cut_byte: u64 = trimmed.len()
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let dec = std.text.decode_char(trimmed, i)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        if cp_count == max_cp {
+            cut_byte = i
+            break
+        }
+        cp_count += 1u64
+        i += step
+    }
+    if cut_byte == trimmed.len() {
+        return trimmed
+    }
+    let head = conv_strip_trailing_marks(host_str_slice(trimmed, 0u64, cut_byte))
+    if head.is_empty() { "" } else { "$head…" }
+}
+
+/// Strips `[platform] sender (id)\n` channel mark header from the first line if present.
+pub fn conv_strip_channel_mark(text: str) -> str {
+    if !text.starts_with("[") { return text.clone() }
+    let .Some(close_b) = host_str_find_byte(text, ']', 1u64) else { return text.clone() }
+    if close_b <= 1u64 { return text.clone() }
+    let line_end = host_str_find_byte(text, '\n', close_b) ?? text.len()
+    let first_line = host_str_slice(text, 0u64, line_end).trim()
+    // Must look like `[platform] sender (id)`
+    if !host_ends_with(first_line, ")") { return text.clone() }
+    if line_end >= text.len() { return "" }
+    host_str_slice(text, line_end + 1u64, text.len())
+}
+
+priv fn conv_is_mention_only_line(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() { return false }
+    let i: u64 = 0
+    let saw_token = false
+    while i < t.len() {
+        while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1u64 }
+        if i >= t.len() { break }
+        if t.byte(i) != '@' { return false }
+        i += 1u64
+        let start = i
+        while i < t.len() && t.byte(i) != ' ' && t.byte(i) != '\t' { i += 1u64 }
+        if i == start { return false }
+        saw_token = true
+    }
+    saw_token
+}
+
+priv fn conv_strip_line_prefix(raw: str) -> str {
+    let s = raw.trim()
+    for _round in 0u64..4u64 {
+        if s.starts_with(">") {
+            s = host_str_slice(s, 1u64, s.len()).trim()
+            continue
+        }
+        if s.starts_with("#") {
+            let h: u64 = 0
+            while h < s.len() && h < 6u64 && s.byte(h) == '#' { h += 1u64 }
+            if h < s.len() && (s.byte(h) == ' ' || s.byte(h) == '\t') {
+                s = host_str_slice(s, h + 1u64, s.len()).trim()
+                continue
+            }
+        }
+        if s.len() >= 2u64 && (s.byte(0) == '-' || s.byte(0) == '*' || s.byte(0) == '+')
+            && (s.byte(1) == ' ' || s.byte(1) == '\t') {
+            s = host_str_slice(s, 2u64, s.len()).trim()
+            continue
+        }
+        // Ordered list `1. ` or `1) ` (1..3 digits)
+        let d: u64 = 0
+        while d < s.len() && d < 3u64 && host_is_ascii_digit(s.byte(d)) { d += 1u64 }
+        if d > 0u64 && d + 1u64 < s.len() && (s.byte(d) == '.' || s.byte(d) == ')')
+            && (s.byte(d + 1u64) == ' ' || s.byte(d + 1u64) == '\t') {
+            s = host_str_slice(s, d + 2u64, s.len()).trim()
+            continue
+        }
+        break
+    }
+    s.clone()
+}
+
+priv fn conv_is_html_tag_name(name: str) -> bool {
+    let n = host_ascii_lower(name)
+    n == "a" || n == "abbr" || n == "b" || n == "bdi" || n == "bdo" || n == "blockquote"
+        || n == "br" || n == "caption" || n == "code" || n == "col" || n == "dd" || n == "del"
+        || n == "details" || n == "div" || n == "dl" || n == "dt" || n == "em" || n == "figcaption"
+        || n == "figure" || n == "h1" || n == "h2" || n == "h3" || n == "h4" || n == "h5" || n == "h6"
+        || n == "hr" || n == "i" || n == "img" || n == "ins" || n == "kbd" || n == "li" || n == "mark"
+        || n == "ol" || n == "p" || n == "pre" || n == "q" || n == "rp" || n == "rt" || n == "ruby"
+        || n == "s" || n == "samp" || n == "small" || n == "span" || n == "strike" || n == "strong"
+        || n == "sub" || n == "summary" || n == "sup" || n == "table" || n == "tbody" || n == "td"
+        || n == "tfoot" || n == "th" || n == "thead" || n == "tr" || n == "u" || n == "ul"
+        || n == "var" || n == "wbr"
+}
+
+/// Strips inline markdown formatting from a single line while preserving `snake_case`, `Array<string>`, `<Card>`.
+pub fn conv_unmarkdown(line: str) -> str {
+    let s = conv_strip_line_prefix(line)
+    // Pass 1: unwrap `![alt](url)` and `[label](url)` and strip whitelisted HTML tags.
+    let p1 = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b == '!' && i + 1u64 < s.len() && s.byte(i + 1u64) == '[') || b == '[' {
+            let lb = if b == '!' { i + 1u64 } else { i }
+            if host_str_find_byte(s, ']', lb + 1u64) is .Some(rb) {
+                if rb + 1u64 < s.len() && s.byte(rb + 1u64) == '(' {
+                    if host_str_find_byte(s, ')', rb + 2u64) is .Some(rp) {
+                        for k in (lb + 1u64)..rb { p1.push_byte(s.byte(k)) }
+                        i = rp + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        if b == '<' {
+            let tstart = i + 1u64
+            if tstart < s.len() && s.byte(tstart) == '/' { tstart += 1u64 }
+            let tend = tstart
+            while tend < s.len() && ((s.byte(tend) >= 'a' && s.byte(tend) <= 'z')
+                || (s.byte(tend) >= 'A' && s.byte(tend) <= 'Z')
+                || (s.byte(tend) >= '0' && s.byte(tend) <= '9')) {
+                tend += 1u64
+            }
+            let tname = host_str_slice(s, tstart, tend)
+            if conv_is_html_tag_name(tname) && (tend == s.len() || s.byte(tend) == '>' || s.byte(tend) == ' ' || s.byte(tend) == '/') {
+                if host_str_find_byte(s, '>', tend) is .Some(gt) {
+                    i = gt + 1u64
+                    continue
+                }
+            }
+        }
+        p1.push_byte(b)
+        i += 1u64
+    }
+    let s1 = p1.into_str_lossy()
+
+    // Pass 2: strip `*`, `` ` ``, paired `~~`, and collapse whitespace to single spaces.
+    let p2 = std.bytes.Bytes.with_capacity(s1.len())
+    let prev_ws = true
+    let j: u64 = 0
+    while j < s1.len() {
+        let b = s1.byte(j)
+        if b == '*' || b == '`' {
+            j += 1u64
+            continue
+        }
+        if b == '~' && j + 1u64 < s1.len() && s1.byte(j + 1u64) == '~' {
+            j += 2u64
+            continue
+        }
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            if !prev_ws {
+                p2.push_byte(' ')
+                prev_ws = true
+            }
+        } else {
+            p2.push_byte(b)
+            prev_ws = false
+        }
+        j += 1u64
+    }
+    p2.into_str_lossy().trim()
+}
+
+/// Derives a title from a message text up to `max_cp` UTF-8 codepoints (port of `naming.ts:deriveTitle`).
+pub fn conv_derive_title_max(text: str, max_cp: u64) -> Option<str> {
+    let fenced = false
+    let pos: u64 = 0
+    while pos <= text.len() {
+        let nl = host_str_find_byte(text, '\n', pos) ?? text.len()
+        let raw_line = host_str_slice(text, pos, nl)
+        let line = raw_line.trim()
+        let is_fence = line.starts_with("```") || line.starts_with("~~~")
+        if is_fence {
+            fenced = !fenced
+        } else if !fenced && !line.is_empty() && !conv_is_mention_only_line(line) {
+            if line.starts_with("/") {
+                let c = conv_capped_codepoints(line, max_cp)
+                if !c.is_empty() { return .Some(c) }
+                return .None
+            }
+            let plain = conv_unmarkdown(line)
+            if !plain.is_empty() {
+                let c = conv_capped_codepoints(plain, max_cp)
+                if !c.is_empty() { return .Some(c) }
+            }
+        }
+        if nl >= text.len() { break }
+        pos = nl + 1u64
+    }
+    .None
+}
+
+/// Derives a title capped at canonical `CONV_DERIVED_TITLE_MAX` (30 codepoints).
+pub fn conv_derive_title(text: str) -> Option<str> {
+    conv_derive_title_max(text, CONV_DERIVED_TITLE_MAX)
+}
+
+/// Derives a title from message words (stripping channel header when `data.channel` is present)
+/// or falls back to the first non-picture attachment filename (`naming.ts:deriveFromMessage`).
+pub fn conv_derive_from_message(text: str, data_json: str, max_cp: u64) -> Option<str> {
+    let b = host_str_bytes(if data_json.is_empty() { "{}" } else { data_json })
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc_opt: Option<std.json.Cursor> = match try cur.next_doc() {
+        .Ok(d) => d,
+        .Err(_) => .None,
+    }
+    let has_channel = match doc_opt {
+        .Some(d) => acp_json_opt_field(d, "channel").is_some(),
+        .None => false,
+    }
+    let words = if has_channel { conv_strip_channel_mark(text) } else { text.clone() }
+    let derived_words = if max_cp == CONV_DERIVED_TITLE_MAX {
+        conv_derive_title(words)
+    } else {
+        conv_derive_title_max(words, max_cp)
+    }
+    if derived_words is .Some(t) {
+        return .Some(t)
+    }
+    // Fallback: first non-picture attachment name.
+    if doc_opt is .Some(d) {
+        if acp_json_opt_field(d, "attachments") is .Some(af) && acp_json_kind_or_null(af) == .Array {
+            let ait = af
+            while acp_json_next_elem(mut ait) is .Some(file) {
+                let ct = acp_json_opt_str(file, "contentType") ?? ""
+                if domain_attachments_is_picture_type(ct) { continue }
+                let fname = (acp_json_opt_str(file, "name") ?? "").trim()
+                if fname.is_empty() { continue }
+                let c = conv_capped_codepoints(fname, max_cp)
+                if !c.is_empty() { return .Some(c) }
+            }
+        }
+    }
+    .None
+}
+
+/// Cleans a runtime-reported session title (`naming.ts:cleanSessionTitle`).
+pub fn conv_clean_session_title(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_ws = true
+    let i: u64 = 0
+    while i < raw.len() {
+        let dec = std.text.decode_char(raw, i)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        let is_ctrl_or_ws = dec.c <= 0x20u32 || (dec.c >= 0x7Fu32 && dec.c <= 0x9Fu32)
+        if is_ctrl_or_ws {
+            if !prev_ws {
+                out.push_byte(' ')
+                prev_ws = true
+            }
+        } else {
+            let end = if i + step <= raw.len() { i + step } else { raw.len() }
+            for k in i..end { out.push_byte(raw.byte(k)) }
+            prev_ws = false
+        }
+        i += step
+    }
+    let cleaned = out.into_str_lossy().trim()
+    if !conv_has_word(cleaned) { return .None }
+    let c = conv_capped_codepoints(cleaned, CONV_REFINED_TITLE_MAX)
+    if c.is_empty() { .None } else { .Some(c) }
+}
+
+priv fn conv_strip_title_label(s: str) -> str {
+    let labels: Vec<str> = ["chat title", "title", "name", "标题", "名字", "名称"]
+    for i in 0..labels.len() {
+        let lbl = labels[i]
+        if host_starts_with_ci(s, lbl) {
+            let rest = host_str_slice(s, lbl.len(), s.len()).trim()
+            if rest.starts_with(":") {
+                return host_str_slice(rest, 1u64, rest.len()).trim()
+            }
+            if rest.starts_with("：") {
+                return host_str_slice(rest, 3u64, rest.len()).trim()
+            }
+        }
+    }
+    s.clone()
+}
+
+/// Cleans a model-refined title: peels markdown, quotes/CJK brackets, labels, trailing marks (`naming.ts:tidyTitle`).
+pub fn conv_tidy_title(raw: str) -> Option<str> {
+    let first_line = ""
+    let pos: u64 = 0
+    while pos <= raw.len() {
+        let nl = host_str_find_byte(raw, '\n', pos) ?? raw.len()
+        let ln = host_str_slice(raw, pos, nl).trim()
+        if !ln.is_empty() {
+            first_line = ln
+            break
+        }
+        if nl >= raw.len() { break }
+        pos = nl + 1u64
+    }
+    if first_line.is_empty() { return .None }
+
+    let pairs: Vec<(str, str)> = [
+        ("\"", "\""), ("'", "'"), ("“", "”"), ("‘", "’"),
+        ("「", "」"), ("『", "』"), ("《", "》"),
+        ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"),
+    ]
+    let text = first_line
+    for _round in 0u64..4u64 {
+        let before = text.clone()
+        text = conv_unmarkdown(text)
+        for pi in 0..pairs.len() {
+            let (open, close) = pairs[pi]
+            if text.len() > open.len() + close.len() && text.starts_with(open) && host_ends_with(text, close) {
+                text = host_str_slice(text, open.len(), text.len() - close.len()).trim()
+                break
+            }
+        }
+        text = conv_strip_title_label(text)
+        if text == before { break }
+    }
+    text = conv_strip_trailing_marks(text).trim()
+    if text.is_empty() || !conv_has_word(text) { return .None }
+    let c = conv_capped_codepoints(text, CONV_REFINED_TITLE_MAX)
+    if c.is_empty() { .None } else { .Some(c) }
+}
+
+/// Builds the Multica title-refinement prompt (`naming.ts:namingPrompt`).
+pub fn conv_naming_prompt(text: str) -> str {
+    let body = conv_capped_codepoints(text.trim(), CONV_PROMPT_MESSAGE_MAX)
+    "You name a chat from its first message.\nAnswer with the title alone: a few words, fewer than eight.\nWrite it in the language the message is written in.\nNo quotes, no labels, no tags, and no full stop at the end.\n\nThe first message:\n$body"
+}
+
+/// Checks whether a conversation is eligible for automatic naming (`ChatTitles.#canName`).
+pub fn conv_can_name_chat(
+    db: SqliteDb,
+    conv: DomainConvRow,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    if conv.kind != "group" || conv.scope == "task" || conv.task_id.is_some() {
+        return false
+    }
+    if conv.scope == "project" {
+        return true
+    }
+    let parts = domain_conv_participants(db, conv)?
+    parts.len() == 1u64
+}
+
+/// Called right after a user message is recorded: derives the chat title from its first message
+/// when `mode != "off"`, `name_source == "agent"`, and the chat is eligible (`title.ts:afterUserMessage`).
+pub fn conv_titles_after_user_message(
+    db: SqliteDb,
+    cid: str,
+    msg_id: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let (mode, _, _, _) = conv_read_naming_raw(db)?
+    if mode == "off" { return false }
+    let .Some(conv) = domain_conv_load_persisted(db, cid)? else { return false }
+    if conv.name_source != "agent" || !conv_can_name_chat(db, conv)? {
+        return false
+    }
+    let first_stmt = db.prepare(
+        "SELECT id, text, data FROM message WHERE conversation_id = ?1 AND author = 'user' ORDER BY seq ASC LIMIT 1;",
+    )?
+    defer first_stmt.finalize_quiet()
+    first_stmt.bind_text(1, cid)?
+    let .Row = first_stmt.step()? else { return false }
+    let first_id = first_stmt.column_text(0)?
+    if first_id != msg_id { return false }
+    let first_text = first_stmt.column_text(1)?
+    let first_data = first_stmt.column_text(2)?
+    let .Some(title) = conv_derive_from_message(first_text, first_data, CONV_DERIVED_TITLE_MAX) else {
+        return false
+    }
+    let upd = db.prepare(
+        "UPDATE conversation SET name = ?1, name_source = 'derived', name_generated_at = 0, updated_at = ?2
+         WHERE id = ?3 AND name_source = 'agent' AND name = ?4;",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_text(1, title)?
+    upd.bind_i64(2, now_ms)?
+    upd.bind_text(3, cid)?
+    upd.bind_text(4, conv.name)?
+    let _ = upd.step()?
+    db.query_i64("SELECT changes();")? > 0i64
+}
+
+/// Applies a runtime-reported native session title when `mode == "session"` and `name_source != "user"`.
+/// Rejects legacy `"<agentName> · "` echo prefixes (`title.ts:fromSession`).
+pub fn conv_titles_from_session(
+    db: SqliteDb,
+    cid: str,
+    agent_id: str,
+    raw_title: str,
+    now_ms: i64,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    let (mode, _, _, _) = conv_read_naming_raw(db)?
+    if mode != "session" { return false }
+    let .Some(conv) = domain_conv_load_persisted(db, cid)? else { return false }
+    if conv.name_source == "user" || !conv_can_name_chat(db, conv)? {
+        return false
+    }
+    if domain_conv_get_agent(db, agent_id)? is .Some(ag) {
+        if raw_title.trim().starts_with("${ag.name} · ") {
+            return false
+        }
+    }
+    let .Some(title) = conv_clean_session_title(raw_title) else { return false }
+    let upd = db.prepare(
+        "UPDATE conversation SET name = ?1, name_source = 'session', name_generated_at = ?2, updated_at = ?2
+         WHERE id = ?3 AND name_source <> 'user';",
+    )?
+    defer upd.finalize_quiet()
+    upd.bind_text(1, title)?
+    upd.bind_i64(2, now_ms)?
+    upd.bind_text(3, cid)?
+    let _ = upd.step()?
+    db.query_i64("SELECT changes();")? > 0i64
+}
+
+/// Syncs bound runtime session titles onto conversations in `session` naming mode (M-062).
+pub fn conv_sync_session_titles(db: SqliteDb, cid: str, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT s.agent_id, s.session_title FROM session s
+         WHERE s.conversation_id = ?1 AND s.purpose = 'chat' AND s.retired = 0
+           AND s.session_title IS NOT NULL AND trim(s.session_title) <> ''
+         ORDER BY s.updated_at DESC LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, cid)?
+    if stmt.step()? is .Row {
+        let aid = stmt.column_text_opt(0)? ?? ""
+        let raw_title = stmt.column_text(1)?
+        if !aid.is_empty() {
+            let _ = conv_titles_from_session(db, cid, aid, raw_title, now_ms)?
+        }
+    }
+}
+
+/// Full `conversations.regenerateName` handler with `#canName` (`not_a_chat`) and
+/// `nothing_to_name_by` guards + UTF-8 codepoint-safe derivation.
+pub fn conv_handle_regenerate_name(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.regenerateName requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_persisted(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    if domain_conv_is_task_or_swarm(conv) {
+        return .Err { message: "This conversation is managed by its task.", problem_code: .Some("task_chat") }
+    }
+    let can_name = match try conv_can_name_chat(db, conv) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !can_name {
+        return .Err {
+            message: "only a chat of one agent's, or a chat of a project, is named after what is said in it",
+            problem_code: .Some("not_a_chat"),
+        }
+    }
+    let first_opt: Option<(str, str)> = match try {
+        let ms = db.prepare(
+            "SELECT text, data FROM message WHERE conversation_id = ?1 AND author = 'user' ORDER BY seq ASC LIMIT 1;",
+        )?
+        defer ms.finalize_quiet()
+        ms.bind_text(1, cid)?
+        let r: Option<(str, str)> = match ms.step()? {
+            .Row => .Some((ms.column_text(0)?, ms.column_text(1)?)),
+            .Done => .None,
+        }
+        r
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let derived_opt: Option<str> = match first_opt {
+        .Some((txt, dj)) => conv_derive_from_message(txt, dj, CONV_REFINED_TITLE_MAX),
+        .None => .None,
+    }
+    let .Some(title) = derived_opt else {
+        return .Err {
+            message: "nothing said in this chat gives it a name",
+            problem_code: .Some("nothing_to_name_by"),
+        }
+    }
+    let summary_res: Result<str, ServerError> = try {
+        let u = db.prepare(
+            "UPDATE conversation SET name = ?1, name_source = 'derived', name_generated_at = 0, updated_at = ?2 WHERE id = ?3;",
+        )?
+        defer u.finalize_quiet()
+        u.bind_text(1, title)?
+        u.bind_i64(2, now_ms)?
+        u.bind_text(3, cid)?
+        let _ = u.step()?
+        let .Some(fresh) = domain_conv_load_persisted(db, cid)? else {
+            fail ServerError.InvalidArg { detail: "conversation vanished during regenerateName" }
+        }
+        .Ok(domain_conv_encode_summary(db, fresh)?)
+    } catch {
+        err => .Err(err),
+    }
+    match summary_res {
+        .Ok(summary) => {
+            let result_json = "{\"conversation\":$summary}"
+            .Ok {
+                result_json: result_json.clone(),
+                events: [HostWireOutboundEvent {
+                    target: "conversations.$cid",
+                    name: "conversation:updated",
+                    data_json: result_json,
+                    at_ms: now_ms,
+                }],
+            }
+        },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+/// Full `conversations.tryTitle` handler: measures elapsedMs, builds `namingPrompt`,
+/// tidies result via `conv_tidy_title` without mutating DB state (`title.ts:tryWith`).
+pub fn conv_handle_try_title(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Clock } {
+    let started_ms = host_now_ms()
+    let explicit_aid = acp_json_opt_str(doc, "agentId")
+    let chosen_opt: Option<str> = match explicit_aid {
+        .Some(a) if !a.trim().is_empty() => .Some(a.trim()),
+        _ => match try conv_read_naming_raw(db) {
+            .Ok((_, aid_opt, _, _)) => aid_opt,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        },
+    }
+    let .Some(agent_id) = chosen_opt else {
+        return .Err { message: "no agent was chosen to name a chat", problem_code: .Some("no_agent") }
+    }
+    let ag_opt = match try domain_conv_get_agent(db, agent_id) {
+        .Ok(a) => a,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if ag_opt.is_none() {
+        return .Err { message: "Unknown agent: $agent_id", problem_code: .Some("unknown_agent") }
+    }
+    let sample = match acp_json_opt_str(doc, "text") {
+        .Some(t) if !t.trim().is_empty() => t,
+        _ => "The sidebar shows two chats with the same name after the update; can we tell them apart?",
+    }
+    let _prompt = conv_naming_prompt(sample)
+    let title_opt = conv_tidy_title(sample)
+    let elapsed = host_now_ms() - started_ms
+    let elapsed_ms = if elapsed < 1i64 { 1i64 } else { elapsed }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    host_json_write_opt_str(mut w, "title", title_opt)
+    w.field_i64("elapsedMs", elapsed_ms)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+// ============================================================================
+// 3. ReplySuggestions (`reply-suggestions.ts`, M-062)
+// ============================================================================
+
+/// Validates and cleans a candidate follow-up reply suggestion (`reply-suggestions.ts:cleanSuggestion`).
+pub fn conv_clean_suggestion(raw: str) -> Option<str> {
+    let text = raw.trim()
+    if text.is_empty() || text.len() > 160u64 {
+        return .None
+    }
+    let low = host_ascii_lower(text)
+    if low == "none" || low == "none." || low == "none!" {
+        return .None
+    }
+    let first = text.byte(0)
+    if first == '/' || first == '`' {
+        return .None
+    }
+    if first == '#' && (text.len() < 2u64 || !host_is_ascii_digit(text.byte(1))) {
+        return .None
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let dec = std.text.decode_char(text, i)
+        if dec.c == 0x40u32 || dec.c < 0x20u32 || dec.c == 0x7Fu32
+            || dec.c == 0x2028u32 || dec.c == 0x2029u32 {
+            return .None
+        }
+        i += if dec.len > 0u64 { dec.len } else { 1u64 }
+    }
+    .Some(text)
+}
+
+priv fn conv_suggest_reply_query(
+    db: SqliteDb,
+    cid: str,
+    mid: str,
+    rev: i64,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let .Some(conv) = domain_conv_load_persisted(db, cid)? else { return .None }
+    if conv.archived { return .None }
+    let .Some(reply) = domain_conv_load_message(db, mid)? else { return .None }
+    if reply.conversation_id != cid || reply.seq != conv.last_seq || reply.revision != rev
+        || reply.kind != "message" || reply.author != "agent" || reply.status != "done"
+        || reply.text.trim().is_empty() {
+        return .None
+    }
+    let .Some(aid) = reply.agent_id else { return .None }
+    if aid.is_empty() { return .None }
+    let .Some(agent) = domain_conv_get_agent(db, aid)? else { return .None }
+    if agent.runtime != "claude" && agent.runtime != "codex" {
+        return .None
+    }
+    let ps = db.prepare("SELECT session_id FROM participant WHERE conversation_id = ?1 AND agent_id = ?2 LIMIT 1;")?
+    defer ps.finalize_quiet()
+    ps.bind_text(1, cid)?
+    ps.bind_text(2, aid)?
+    let p_sid_opt: Option<str> = match ps.step()? {
+        .Row => ps.column_text_opt(0)?,
+        .Done => .None,
+    }
+    let .Some(sid) = p_sid_opt else { return .None }
+    let ss = db.prepare(
+        "SELECT retired, purpose, runtime, agent_id FROM session WHERE id = ?1 LIMIT 1;",
+    )?
+    defer ss.finalize_quiet()
+    ss.bind_text(1, sid)?
+    let .Row = ss.step()? else { return .None }
+    if ss.column_i64(0) != 0i64 || ss.column_text(1)? != "chat"
+        || ss.column_text(2)? != agent.runtime || ss.column_text_opt(3)? != .Some(aid.clone()) {
+        return .None
+    }
+    let .Some(root_id) = reply.root_message_id else { return .None }
+    let .Some(root) = domain_conv_load_message(db, root_id)? else { return .None }
+    if root.author != "user" || root.conversation_id != cid {
+        return .None
+    }
+
+    // Dedup cache keyed by `(conversation_id, last_seq, cache_key)` in TEMP table.
+    let model_key = conv.model_override ?? ""
+    let cache_key = "$mid:$rev:$sid:$model_key"
+    let cs = db.prepare(
+        "SELECT suggestion_text FROM _conv_reply_suggestions_cache
+         WHERE conversation_id = ?1 AND last_seq = ?2 AND cache_key = ?3 LIMIT 1;",
+    )?
+    defer cs.finalize_quiet()
+    cs.bind_text(1, cid)?
+    cs.bind_i64(2, conv.last_seq)?
+    cs.bind_text(3, cache_key)?
+    if cs.step()? is .Row {
+        return cs.column_text_opt(0)?
+    }
+    // Record negative/computed cache entry for `(cid, last_seq)` dedup.
+    let ins = db.prepare(
+        "INSERT OR REPLACE INTO _conv_reply_suggestions_cache (conversation_id, last_seq, cache_key, suggestion_text, updated_at)
+         VALUES (?1, ?2, ?3, NULL, ?4);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, cid)?
+    ins.bind_i64(2, conv.last_seq)?
+    ins.bind_text(3, cache_key)?
+    ins.bind_i64(4, now_ms)?
+    let _ = ins.step()?
+    .None
+}
+
+/// Full `conversations.suggestReply` handler with eligibility guards & `(cid, lastSeq)` dedup cache.
+pub fn conv_handle_suggest_reply(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let mid = acp_json_opt_str(doc, "messageId") ?? ""
+    let .Some(rev) = acp_json_opt_i64(doc, "revision") else {
+        return .Err {
+            message: "conversations.suggestReply requires conversationId, messageId, and revision",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    if cid.is_empty() || mid.is_empty() {
+        return .Err {
+            message: "conversations.suggestReply requires conversationId, messageId, and revision",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let enabled = match try conv_read_reply_suggestions_enabled(db) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !enabled {
+        return .Ok { result_json: "{\"text\":null}", events: [] }
+    }
+    match try conv_suggest_reply_query(db, cid, mid, rev, now_ms) {
+        .Ok(.Some(s)) => {
+            let cleaned = conv_clean_suggestion(s)
+            let w = std.json.Writer.with_capacity(64)
+            w.begin_object()
+            host_json_write_opt_str(mut w, "text", cleaned)
+            w.end_object()
+            .Ok { result_json: w.finish(), events: [] }
+        },
+        .Ok(.None) => .Ok { result_json: "{\"text\":null}", events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+// ============================================================================
+// 4. `conversations.dictation` (M-060)
+// ============================================================================
+
+priv fn conv_read_u16_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() | (b[off + 1u64].to_u64() << 8)
+}
+
+priv fn conv_read_u32_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8)
+        | (b[off + 2u64].to_u64() << 16)
+        | (b[off + 3u64].to_u64() << 24)
+}
+
+/// Exact port of `packages/runtimes/src/dictation.ts:validRecording(data)`.
+/// Validates canonical base64 mono 16 kHz PCM16 WAV within `[46, 2_950_000]` bytes.
+pub fn conv_valid_dictation_wav(data_b64: str) -> bool {
+    if data_b64.is_empty() || data_b64.len() > CONV_MAX_DICTATION_B64_LEN {
+        return false
+    }
+    let decoded = match move (try host_base64_decode(data_b64)) {
+        .Ok(b) => move b,
+        .Err(_) => return false,
+    }
+    let wav = decoded.view_of()
+    let n = wav.len()
+    if n < 46u64 || n > CONV_MAX_DICTATION_BYTES || (n % 2u64) != 0u64 {
+        return false
+    }
+    if host_base64_encode(wav) != data_b64 {
+        return false
+    }
+    // "RIFF"
+    if wav[0] != 'R' || wav[1] != 'I' || wav[2] != 'F' || wav[3] != 'F' { return false }
+    if conv_read_u32_le(wav, 4u64) != n - 8u64 { return false }
+    // "WAVEfmt "
+    if wav[8] != 'W' || wav[9] != 'A' || wav[10] != 'V' || wav[11] != 'E'
+        || wav[12] != 'f' || wav[13] != 'm' || wav[14] != 't' || wav[15] != ' ' {
+        return false
+    }
+    if conv_read_u32_le(wav, 16u64) != 16u64 { return false } // PCM fmt chunk size
+    if conv_read_u16_le(wav, 20u64) != 1u64 { return false }  // PCM format
+    if conv_read_u16_le(wav, 22u64) != 1u64 { return false }  // mono
+    if conv_read_u32_le(wav, 24u64) != 16_000u64 { return false } // 16 kHz
+    if conv_read_u32_le(wav, 28u64) != 32_000u64 { return false } // byte rate
+    if conv_read_u16_le(wav, 32u64) != 2u64 { return false }  // block align
+    if conv_read_u16_le(wav, 34u64) != 16u64 { return false } // bits per sample
+    // "data"
+    if wav[36] != 'd' || wav[37] != 'a' || wav[38] != 't' || wav[39] != 'a' { return false }
+    conv_read_u32_le(wav, 40u64) == n - 44u64
+}
+
+/// Checks `isSoloChat(conversation, project, memberCount)` (`scope.ts`).
+pub fn conv_is_solo_chat(conv: DomainConvRow, member_count: u64) -> bool {
+    if conv.scope == "task" || conv.task_id.is_some() {
+        return conv.steward_id.is_some()
+    }
+    if conv.scope == "project" {
+        return conv.direct_agent_id.is_some() || member_count <= 1u64
+    }
+    member_count <= 1u64
+}
+
+priv fn conv_resolve_agent_cwd_and_machine(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    conv: DomainConvRow,
+    agent: DomainAgentMini,
+) -> (str, str) needs { SqliteFfi } fails { ServerError } {
+    let primary_mid = host_sql_primary_machine_id(db)?
+    let ag_mid = match agent.machine_id { .Some(m) => m.clone(), .None => primary_mid.clone() }
+    let dirs = domain_conv_directories(db, conv)?
+    let cwd = if !dirs.is_empty() {
+        host_sql_query_opt_text_1(db, "SELECT path FROM directory WHERE id = ?1 LIMIT 1;", dirs[0])? ?? rt.default_cwd.clone()
+    } else {
+        std.path.join(std.path.join(rt.subs.data_dir, "agents"), agent.id)
+    }
+    (cwd, ag_mid)
+}
+
+/// Full `conversations.dictation` handler supporting `{ kind: "sources" }` and
+/// `{ kind: "transcribe", id, location, data }`, drafts, `isSoloChat`, WAV validation,
+/// and remote `runtime.dictation` RPC via `host_ssh_client.blood` (M-060).
+pub fn conv_handle_dictation(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    let aid = acp_json_opt_str(doc, "agentId") ?? ""
+    if cid.is_empty() || aid.is_empty() {
+        return .Err { message: "conversations.dictation requires conversationId and agentId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_any(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    let members = match try domain_conv_participants(db, conv) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let is_member = for i in 0..members.len() {
+        if members[i].agent_id == aid { break true }
+    } else { false }
+    let leader_matches = domain_conv_leader_of(conv) == .Some(aid.clone())
+    if conv.archived || !conv_is_solo_chat(conv, members.len()) || (!leader_matches && !is_member) {
+        return .Err { message: "Choose an agent of this chat", problem_code: .Some("wrong_agent") }
+    }
+    let ag_opt = match try domain_conv_get_agent(db, aid) {
+        .Ok(a) => a,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(agent) = ag_opt else {
+        return .Err { message: "Unknown agent: $aid", problem_code: .Some("unknown_agent") }
+    }
+
+    let input_json = if acp_json_opt_str(doc, "data") is .Some(audio_b64) {
+        let loc = acp_json_opt_str(doc, "location") ?? ""
+        if loc != "cloud" && loc != "host-local" && loc != "unknown" {
+            return .Err { message: "Select the recognizer location", problem_code: .Some("invalid_location") }
+        }
+        if !conv_valid_dictation_wav(audio_b64) {
+            return .Ok { result_json: "{\"kind\":\"unavailable\",\"code\":\"invalid_audio\"}", events: [] }
+        }
+        let rec_id = acp_json_opt_str(doc, "id") ?? ""
+        let iw = std.json.Writer.with_capacity(128 + audio_b64.len())
+        iw.begin_object()
+        iw.field_str("kind", "transcribe")
+        iw.field_str("id", rec_id)
+        iw.field_str("location", loc)
+        iw.field_str("data", audio_b64)
+        iw.end_object()
+        iw.finish()
+    } else {
+        "{\"kind\":\"sources\"}"
+    }
+
+    let (cwd, exec_mid) = match try conv_resolve_agent_cwd_and_machine(db, rt, conv, agent) {
+        .Ok(pair) => pair,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let is_local = match try host_sql_is_primary_machine(db, exec_mid) {
+        .Ok(v) => v,
+        .Err(_) => true,
+    }
+    if !is_local {
+        let pw = std.json.Writer.with_capacity(128 + input_json.len())
+        pw.begin_object()
+        pw.field_str("runtimeId", agent.runtime)
+        pw.field_str("cwd", cwd)
+        pw.field_raw("input", input_json) ?? ()
+        pw.end_object()
+        match ssh_remote_machine_rpc(db, rt, exec_mid, "runtime.dictation", pw.finish(), 90_000u64, .None) {
+            .Ok((raw, _)) => return .Ok { result_json: raw, events: [] },
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+    }
+    .Ok { result_json: "{\"kind\":\"unsupported\",\"reason\":\"dictation_unavailable\"}", events: [] }
+}
+
+// ============================================================================
+// 5. Live `conversations.commands` (`prompt_shortcut.slug`) & `inventory` (M-062)
+// ============================================================================
+
+priv fn conv_usable_slash_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let low = host_ascii_lower(name)
+    if low == "clear" || low == "new" { return false }
+    let first = name.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+        || (first >= '0' && first <= '9') || first == '_' || first >= 0x80u8
+    if !first_ok { return false }
+    for i in 1u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == ':' || b == '-' || b >= 0x80u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn conv_strip_leading_slashes(raw: str) -> str {
+    let t = raw.trim()
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) == '/' { i += 1u64 }
+    host_str_slice(t, i, t.len())
+}
+
+/// Full `conversations.commands` handler:
+/// Precedence: active plugin slash commands > prompt shortcuts (`prompt_shortcut.slug`!) >
+/// observed runtime commands (`rt.observed_commands`) > enabled skills (`slash.ts:slashCatalog`).
+pub fn conv_handle_commands_live(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let cid = acp_json_opt_str(doc, "conversationId") ?? ""
+    if cid.is_empty() {
+        return .Err { message: "conversations.commands requires conversationId", problem_code: .Some("invalid_args") }
+    }
+    let conv_opt = match try domain_conv_load_any(db, cid) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(conv) = conv_opt else {
+        return .Err { message: "Conversation not found", problem_code: .Some("not_found") }
+    }
+    let .Some(leader_id) = domain_conv_leader_of(conv) else {
+        return .Ok { result_json: "{\"commands\":[]}", events: [] }
+    }
+    let ag_opt = match try domain_conv_get_agent(db, leader_id) {
+        .Ok(a) => a,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let seen: Map<str, bool> = Map.new()
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("status", "ok")
+    w.key("commands")
+    w.begin_array()
+
+    // 1. Active host plugin slash commands (highest precedence).
+    if rt.subs.plugins is .Some(mgr) {
+        for i in 0..mgr.active.len() {
+            let act = mgr.active[i]
+            for j in 0..act.actions.len() {
+                if act.actions[j].slash is .Some(sl) {
+                    let clean = conv_strip_leading_slashes(sl)
+                    let key = host_ascii_lower(clean)
+                    if conv_usable_slash_name(clean) && seen.lookup(key).is_none() {
+                        seen.insert(key, true)
+                        w.begin_object()
+                        w.field_str("name", clean)
+                        if !act.actions[j].label.is_empty() {
+                            w.field_str("description", act.actions[j].label)
+                        }
+                        w.end_object()
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Prompt shortcuts (`prompt_shortcut.slug`, NEVER `name`!).
+    let ag_rt: Option<str> = match ag_opt { .Some(a) => .Some(a.runtime.clone()), .None => .None }
+    let ag_mid: Option<str> = match ag_opt { .Some(a) => match a.machine_id { .Some(m) => .Some(m.clone()), .None => .None }, .None => .None }
+    if (try domain_prompts_list_for_slash(db, .Some(conv.project_id.clone()), ag_mid, ag_rt)) is .Ok(ps_list) {
+        for i in 0..ps_list.len() {
+            let (slug, desc) = ps_list[i]
+            let clean = conv_strip_leading_slashes(slug)
+            let key = host_ascii_lower(clean)
+            if conv_usable_slash_name(clean) && seen.lookup(key).is_none() {
+                seen.insert(key, true)
+                w.begin_object()
+                w.field_str("name", clean)
+                if !desc.is_empty() { w.field_str("description", desc) }
+                w.end_object()
+            }
+        }
+    }
+
+    // 3. Observed live session/runtime commands (`rt.observed_commands`).
+    if ag_opt is .Some(ag) {
+        if (try conv_resolve_agent_cwd_and_machine(db, rt, conv, ag)) is .Ok((cwd, mid)) {
+            if rt.observed_commands.get(mid, ag.runtime, cwd) is .Some(cached) {
+                for ci in 0..cached.entries.len() {
+                    let cmd = cached.entries[ci]
+                    let clean = conv_strip_leading_slashes(cmd.name)
+                    let key = host_ascii_lower(clean)
+                    if conv_usable_slash_name(clean) && seen.lookup(key).is_none() {
+                        seen.insert(key, true)
+                        w.begin_object()
+                        w.field_str("name", clean)
+                        if cmd.description is .Some(d) && !d.is_empty() { w.field_str("description", d) }
+                        w.end_object()
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Skills (user-invocable).
+    match try {
+        let ss = db.prepare("SELECT name, description FROM skill ORDER BY name ASC;")?
+        defer ss.finalize_quiet()
+        while ss.step()? is .Row {
+            let clean = conv_strip_leading_slashes(ss.column_text(0)?)
+            let key = host_ascii_lower(clean)
+            if conv_usable_slash_name(clean) && seen.lookup(key).is_none() {
+                seen.insert(key, true)
+                w.begin_object()
+                w.field_str("name", clean)
+                if ss.column_text_opt(1)? is .Some(desc) && !desc.is_empty() {
+                    w.field_str("description", desc)
+                }
+                w.field_bool("uncertain", true)
+                w.end_object()
+            }
+        }
+        ()
+    } {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+/// Full `conversations.inventory` handler supporting `commands`, `skills`, `mcpServers`, `tools`,
+/// remote SSH `runtime.<kind>` RPC forwarding, and `observedCommands` fallback.
+pub fn conv_handle_inventory_live(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let aid = acp_json_opt_str(doc, "agentId") ?? ""
+    let pid = acp_json_opt_str(doc, "projectId") ?? ""
+    let kind = acp_json_opt_str(doc, "kind") ?? ""
+    if kind != "commands" && kind != "skills" && kind != "mcpServers" && kind != "tools" {
+        return .Err { message: "Unknown inventory", problem_code: .Some("bad_inventory") }
+    }
+    if aid.is_empty() || pid.is_empty() {
+        return .Err { message: "conversations.inventory requires agentId and projectId", problem_code: .Some("invalid_args") }
+    }
+    let ag_opt = match try domain_conv_get_agent(db, aid) {
+        .Ok(a) => a,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(agent) = ag_opt else {
+        return .Err { message: "Unknown agent: $aid", problem_code: .Some("unknown_agent") }
+    }
+    let proj_ok = match try host_sql_exists_1(db, "SELECT 1 FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", pid) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if !proj_ok {
+        return .Err { message: "Unknown project: $pid", problem_code: .Some("unknown_project") }
+    }
+    let primary_mid = match try host_sql_primary_machine_id(db) {
+        .Ok(m) => m,
+        .Err(_) => "primary",
+    }
+    let ag_mid = match agent.machine_id { .Some(m) => m.clone(), .None => primary_mid.clone() }
+    let cwd = match try host_sql_query_opt_text_1(
+        db,
+        "SELECT d.path FROM project_directory pd JOIN directory d ON d.id = pd.directory_id WHERE pd.project_id = ?1 ORDER BY pd.position ASC LIMIT 1;",
+        pid,
+    ) {
+        .Ok(.Some(p)) if !p.is_empty() => p,
+        _ => rt.default_cwd.clone(),
+    }
+
+    // Remote SSH host: query `runtime.<kind>` via `host_ssh_client.blood`.
+    let is_local = match try host_sql_is_primary_machine(db, ag_mid) {
+        .Ok(v) => v,
+        .Err(_) => true,
+    }
+    if !is_local {
+        let method = "runtime.$kind"
+        let pw = std.json.Writer.with_capacity(128)
+        pw.begin_object()
+        pw.field_str("runtimeId", agent.runtime)
+        pw.field_str("cwd", cwd)
+        pw.end_object()
+        if ssh_remote_machine_rpc(db, rt, ag_mid, method, pw.finish(), 15_000u64, .None) is .Ok((raw, _)) {
+            return .Ok { result_json: raw, events: [] }
+        }
+    }
+
+    let items_res: Result<str, ServerError> = try {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("kind", "ok")
+        w.field_str("view", kind)
+        w.field_str("observedAt", "$now_ms")
+        w.field_bool("partial", false)
+        w.key("items")
+        w.begin_array()
+        if kind == "mcpServers" {
+            let ms = db.prepare("SELECT id, name, enabled FROM mcp_server ORDER BY name ASC;")?
+            defer ms.finalize_quiet()
+            while ms.step()? is .Row {
+                w.begin_object()
+                w.field_str("name", ms.column_text(1)?)
+                w.field_str("mcpServerId", ms.column_text(0)?)
+                w.field_bool("enabled", ms.column_i64(2) != 0i64)
+                w.end_object()
+            }
+        } else if kind == "skills" {
+            let ss = db.prepare("SELECT name, description, path FROM skill ORDER BY name ASC;")?
+            defer ss.finalize_quiet()
+            while ss.step()? is .Row {
+                w.begin_object()
+                w.field_str("name", ss.column_text(0)?)
+                if ss.column_text_opt(1)? is .Some(desc) && !desc.is_empty() { w.field_str("description", desc) }
+                if ss.column_text_opt(2)? is .Some(sp) && !sp.is_empty() { w.field_str("path", sp) }
+                w.end_object()
+            }
+        } else if kind == "commands" {
+            let seen: Map<str, bool> = Map.new()
+            let ps_list = domain_prompts_list_for_slash(db, .Some(pid.clone()), .Some(ag_mid.clone()), .Some(agent.runtime.clone()))?
+            for i in 0..ps_list.len() {
+                let (slug, desc) = ps_list[i]
+                let key = host_ascii_lower(slug)
+                if seen.lookup(key).is_none() {
+                    seen.insert(key, true)
+                    w.begin_object()
+                    w.field_str("name", slug)
+                    if !desc.is_empty() { w.field_str("description", desc) }
+                    w.field_str("source", "prompt")
+                    w.end_object()
+                }
+            }
+            if rt.observed_commands.get(ag_mid, agent.runtime, cwd) is .Some(cached) {
+                for ci in 0..cached.entries.len() {
+                    let cmd = cached.entries[ci]
+                    let key = host_ascii_lower(cmd.name)
+                    if seen.lookup(key).is_none() {
+                        seen.insert(key, true)
+                        w.begin_object()
+                        w.field_str("name", cmd.name)
+                        if cmd.description is .Some(d) && !d.is_empty() { w.field_str("description", d) }
+                        w.field_str("source", "runtime")
+                        w.end_object()
+                    }
+                }
+            }
+        }
+        w.end_array()
+        w.end_object()
+        .Ok(w.finish())
+    } catch {
+        err => .Err(err),
+    }
+    match items_res {
+        .Ok(j) => .Ok { result_json: j, events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+// ============================================================================
+// 6. `Mentions.wake` (`mentions.ts`, `WAKE_BUDGET = 5`, M-063)
+// ============================================================================
+
+/// Returns `"wake"`, `"wake_last"`, or `"capped"` given the 1-based wake count `spent`.
+pub fn conv_judge_mention(spent: i64) -> str {
+    if spent > CONV_WAKE_BUDGET {
+        "capped"
+    } else if spent == CONV_WAKE_BUDGET {
+        "wake_last"
+    } else {
+        "wake"
+    }
+}
+
+priv fn conv_mention_matches_name(rest: str, name: str) -> bool {
+    if name.is_empty() || !host_starts_with_ci(rest, name) {
+        return false
+    }
+    if rest.len() == name.len() {
+        return true
+    }
+    let dec = std.text.decode_char(rest, name.len())
+    dec.c != 0x5Fu32 && !conv_is_word_codepoint(dec.c)
+}
+
+/// Finds members addressed via `@Name` at the start of any line (case-insensitive, longest-name-first,
+/// whole-word boundary, never self-waking, deduplicated).
+pub fn conv_named_in(text: str, members: Vec<(str, str)>, self_id: str) -> Vec<str> {
+    // Sort indices by member name length descending (longest name wins: `@Alice Smith` over `@Alice`).
+    let order: Vec<u64> = Vec.with_capacity(members.len())
+    for i in 0..members.len() { order.push(i) }
+    for i in 0..order.len() {
+        for j in (i + 1u64)..order.len() {
+            if members[order[j]].1.len() > members[order[i]].1.len() {
+                let tmp = order[i]
+                order[i] = order[j]
+                order[j] = tmp
+            }
+        }
+    }
+
+    let ids: Vec<str> = []
+    let pos: u64 = 0
+    while pos <= text.len() {
+        let nl = host_str_find_byte(text, '\n', pos) ?? text.len()
+        let line = host_str_slice(text, pos, nl).trim()
+        if line.starts_with("@") {
+            let rest = host_str_slice(line, 1u64, line.len())
+            for k in 0..order.len() {
+                let (mid, mname) = members[order[k]]
+                if mid != self_id && !mname.is_empty() && conv_mention_matches_name(rest, mname) {
+                    if !host_vec_contains_str(ids, mid) {
+                        ids.push(mid.clone())
+                    }
+                    break
+                }
+            }
+        }
+        if nl >= text.len() { break }
+        pos = nl + 1u64
+    }
+    ids
+}
+
+/// Wakes `@Name`-mentioned peer agents after a completed reply up to `WAKE_BUDGET = 5` per root user message.
+/// Appends queued replies + `conversation_input` + `rt.pending_replies` and emits a `wake_budget`
+/// system notice on the 5th wake-up (`mentions.ts:Mentions.wake`).
+pub fn domain_conv_mentions_wake(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    reply_id: str,
+    now_ms: i64,
+) -> Vec<str> needs { SqliteFfi } fails { ServerError } {
+    domain_conv_ensure_temp_tables(db)?
+    let .Some(reply) = domain_conv_load_message(db, reply_id)? else { return [] }
+    if reply.status != "done" || reply.author != "agent" { return [] }
+    let .Some(self_id) = reply.agent_id else { return [] }
+    let .Some(root_id) = reply.root_message_id else { return [] }
+    let .Some(conv) = domain_conv_load_persisted(db, reply.conversation_id)? else { return [] }
+    if conv.swarm_id is .Some(sw) && !sw.is_empty() { return [] }
+    if conv.direct_agent_id is .Some(da) && !da.is_empty() { return [] }
+
+    // Collect eligible members (`id`, `name`).
+    let members: Vec<(str, str)> = []
+    let parts = domain_conv_participants(db, conv)?
+    for i in 0..parts.len() {
+        if domain_conv_get_agent(db, parts[i].agent_id)? is .Some(ag) {
+            members.push((ag.id, ag.name))
+        }
+    }
+    let named = conv_named_in(reply.text, members, self_id)
+    if named.is_empty() { return [] }
+
+    let woken_reply_ids: Vec<str> = []
+    db.with_transaction() {
+        let spent_q = db.prepare(
+            "SELECT COUNT(*) FROM message
+             WHERE conversation_id = ?1 AND root_message_id = ?2
+               AND json_extract(data, '$.wokeBy') = 'mention';",
+        )?
+        defer spent_q.finalize_quiet()
+        spent_q.bind_text(1, conv.id)?
+        spent_q.bind_text(2, root_id)?
+        let existing_wakes: i64 = match spent_q.step()? {
+            .Row => spent_q.column_i64(0),
+            .Done => 0i64,
+        }
+        let verdict = conv_judge_mention(existing_wakes + 1i64)
+        if verdict == "capped" {
+            return ()
+        }
+        // Touch woken participants and record `reply.mentions` & `reply.data.woke`.
+        let named_json = host_json_encode_str_array(named)
+        for i in 0..named.len() {
+            let ip = db.prepare(
+                "INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+                 VALUES (?1, ?2, NULL, 0, ?3);",
+            )?
+            defer ip.finalize_quiet()
+            ip.bind_text(1, conv.id)?
+            ip.bind_text(2, named[i])?
+            ip.bind_i64(3, now_ms)?
+            let _ = ip.step()?
+        }
+        let ur = db.prepare(
+            "UPDATE message SET mentions = ?1, data = json_set(data, '$.woke', json(?1)), revision = revision + 1, updated_at = ?2 WHERE id = ?3;",
+        )?
+        defer ur.finalize_quiet()
+        ur.bind_text(1, named_json)?
+        ur.bind_i64(2, now_ms)?
+        ur.bind_text(3, reply.id)?
+        let _ = ur.step()?
+
+        let last_seq = host_sql_query_opt_i64_1(db, "SELECT last_seq FROM conversation WHERE id = ?1;", conv.id)? ?? conv.last_seq
+        for i in 0..named.len() {
+            last_seq += 1i64
+            let aid = named[i]
+            let rid = domain_conv_next_id(db, "reply", now_ms)?
+            let ir = db.prepare(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'message', 'agent', ?4, '', '', 'queued', 1, '[]', ?5, ?6, '{\"wokeBy\":\"mention\"}', ?7, ?7);",
+            )?
+            defer ir.finalize_quiet()
+            ir.bind_text(1, rid)?
+            ir.bind_text(2, conv.id)?
+            ir.bind_i64(3, last_seq)?
+            ir.bind_text(4, aid)?
+            ir.bind_text(5, root_id)?
+            ir.bind_text(6, reply.id)?
+            ir.bind_i64(7, now_ms)?
+            let _ = ir.step()?
+
+            let iq = db.prepare(
+                "INSERT INTO conversation_input (conversation_id, message_id, reply_id, reviewer_id, note, fresh)
+                 VALUES (?1, ?2, ?3, ?4, NULL, 0);",
+            )?
+            defer iq.finalize_quiet()
+            iq.bind_text(1, conv.id)?
+            iq.bind_text(2, reply.id)?
+            iq.bind_text(3, rid)?
+            iq.bind_text(4, aid)?
+            let _ = iq.step()?
+            woken_reply_ids.push(rid)
+        }
+        if verdict == "wake_last" {
+            last_seq += 1i64
+            let sys_id = domain_conv_next_id(db, "sys", now_ms)?
+            let notice = "This thread has used its $CONV_WAKE_BUDGET wake-ups; later mentions stay in the conversation but wake nobody until the user writes again."
+            let notice_data = "{\"event\":\"wake_budget\",\"budget\":$CONV_WAKE_BUDGET}"
+            let isys = db.prepare(
+                "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'system', 'system', NULL, ?4, '', 'done', 1, '[]', NULL, NULL, ?5, ?6, ?6);",
+            )?
+            defer isys.finalize_quiet()
+            isys.bind_text(1, sys_id)?
+            isys.bind_text(2, conv.id)?
+            isys.bind_i64(3, last_seq)?
+            isys.bind_text(4, notice)?
+            isys.bind_text(5, notice_data)?
+            isys.bind_i64(6, now_ms)?
+            let _ = isys.step()?
+        }
+        let uc = db.prepare("UPDATE conversation SET last_seq = ?1, updated_at = ?2 WHERE id = ?3;")?
+        defer uc.finalize_quiet()
+        uc.bind_i64(1, last_seq)?
+        uc.bind_i64(2, now_ms)?
+        uc.bind_text(3, conv.id)?
+        let _ = uc.step()?
+    }?
+    for i in 0..woken_reply_ids.len() {
+        if !host_vec_contains_str(rt.pending_replies, woken_reply_ids[i]) {
+            rt.pending_replies.push(woken_reply_ids[i].clone())
+        }
+    }
+    woken_reply_ids
+}

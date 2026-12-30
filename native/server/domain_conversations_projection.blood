@@ -71,9 +71,6 @@ priv fn domain_conv_valid_leader_avatar(seed: str) -> bool {
     if host_base64_encode(decoded.view_of()) != b64 {
         return false
     }
-    if mime == "image/avif" {
-        return decoded.len() >= 12u64
-    }
     domain_attachments_validate_media_header(mime, decoded.view_of()) is .Ok(_)
 }
 
@@ -316,36 +313,17 @@ priv fn domain_conv_project_archive_settings_json(
 priv fn domain_conv_project_reply_suggestions_json(
     db: SqliteDb,
 ) -> str needs { SqliteFfi } fails { ServerError } {
-    let .Some(srow) = host_db_get_setting(db, "chat.replySuggestions")? else {
-        return "false"
-    }
-    if srow.value.trim() == "true" { "true" } else { "false" }
+    if conv_read_reply_suggestions_enabled(db)? { "true" } else { "false" }
 }
 
 priv fn domain_conv_project_naming_settings_json(
     db: SqliteDb,
 ) -> str needs { SqliteFfi } fails { ServerError } {
-    let adhd = match host_db_get_setting(db, "chat.adhdMode")? {
-        .Some(r) => r.value.trim() == "true",
-        .None => false,
-    }
-    let mode = "session"
-    let agent_id: Option<str> = .None
-    let model: Option<str> = .None
-    if host_db_get_setting(db, "chat.naming")? is .Some(r) {
-        let b = host_str_bytes(r.value)
-        let cur = std.json.Cursor.new(b.view_of())
-        if (try cur.next_doc()) is .Ok(.Some(doc)) {
-            if acp_json_opt_str(doc, "mode") is .Some(m) {
-                if m == "off" || m == "session" || m == "derived" || m == "refined" {
-                    mode = m
-                }
-            }
-            agent_id = acp_json_opt_str(doc, "agentId")
-            model = acp_json_opt_str(doc, "model")
-            if acp_json_opt_bool(doc, "adhdMode") is .Some(a) {
-                adhd = a
-            }
+    let adhd = conv_read_adhd_mode(db)?
+    let (mode, agent_id, model, embedded_adhd) = conv_read_naming_raw(db)?
+    if !adhd {
+        if embedded_adhd is .Some(a) {
+            adhd = a
         }
     }
     let w = std.json.Writer.with_capacity(128)
@@ -545,7 +523,10 @@ priv fn domain_conv_project_timeline_json(
     if c.is_draft {
         return "{\"messages\":[],\"hasMore\":false,\"held\":[]}"
     }
-    let (msgs, has_more) = domain_conv_load_messages_page(db, c.id, .None, .None, DOMAIN_CONV_HISTORY_DEFAULT_LIMIT)?
+    let is_task = c.task_id.is_some()
+    let (msgs, has_more) = domain_conv_load_messages_page_budgeted(
+        db, c.id, .None, .None, DOMAIN_CONV_HISTORY_DEFAULT_LIMIT, is_task, is_task,
+    )?
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"messages\":[")
     for i in 0..msgs.len() {
@@ -665,7 +646,38 @@ priv fn domain_conv_project_usage_json(
     let cost_text = stmt.column_text_opt(9)? ?? "0"
     let unpriced = reqs - priced_cnt
 
-    let out = std.bytes.Bytes.with_capacity(256)
+    // M-061: Populate per-member usage breakdown grouped by `agent_id`.
+    let m_stmt = db.prepare(
+        "SELECT
+            agent_id,
+            COUNT(*) AS reqs,
+            COALESCE(SUM(COALESCE(input, 0)), 0) AS s_in,
+            COALESCE(SUM(COALESCE(output, 0)), 0) AS s_out,
+            COALESCE(SUM(COALESCE(cache_read, 0)), 0) AS s_cr,
+            COALESCE(SUM(COALESCE(cache_write, 0)), 0) AS s_cw,
+            COALESCE(SUM(COALESCE(reasoning, 0)), 0) AS s_reas,
+            SUM(CASE WHEN reasoning IS NOT NULL THEN 1 ELSE 0 END) AS has_reas,
+            COALESCE(SUM(COALESCE(total, COALESCE(input, 0) + COALESCE(output, 0) + COALESCE(cache_read, 0) + COALESCE(cache_write, 0))), 0) AS s_tot,
+            SUM(CASE
+                WHEN (provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308)
+                  OR (price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308)
+                THEN 1 ELSE 0 END) AS priced_cnt,
+            CAST(COALESCE(SUM(
+                CASE
+                    WHEN provider_cost IS NOT NULL AND typeof(provider_cost) IN ('integer','real') AND provider_cost >= 0 AND provider_cost < 1e308 THEN provider_cost
+                    WHEN price_known = 1 AND cost IS NOT NULL AND typeof(cost) IN ('integer','real') AND cost >= 0 AND cost < 1e308 THEN cost
+                    ELSE 0.0
+                END
+            ), 0.0) AS TEXT) AS cost_text
+         FROM usage
+         WHERE conversation_id = ?1
+         GROUP BY agent_id
+         ORDER BY s_tot DESC, agent_id ASC;",
+    )?
+    defer m_stmt.finalize_quiet()
+    m_stmt.bind_text(1, cid)?
+
+    let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"conversationId\":")
     out.push_str(std.json.encode<str>(cid))
     out.push_str(",\"requests\":")
@@ -686,7 +698,49 @@ priv fn domain_conv_project_usage_json(
     if priced_cnt > 0i64 { out.push_str(cost_text) } else { out.push_str("null") }
     out.push_str(",\"unpriced\":")
     out.push_i64(unpriced)
-    out.push_str(",\"members\":[]}")
+    out.push_str(",\"members\":[")
+    let m_idx: u64 = 0
+    while m_stmt.step()? is .Row {
+        if m_idx > 0u64 { out.push_byte(',') }
+        let m_aid = m_stmt.column_text_opt(0)?
+        let m_reqs = m_stmt.column_i64(1)
+        let m_in = m_stmt.column_i64(2)
+        let m_out = m_stmt.column_i64(3)
+        let m_cr = m_stmt.column_i64(4)
+        let m_cw = m_stmt.column_i64(5)
+        let m_reas = m_stmt.column_i64(6)
+        let m_has_reas = m_stmt.column_i64(7)
+        let m_tot = m_stmt.column_i64(8)
+        let m_priced = m_stmt.column_i64(9)
+        let m_cost = m_stmt.column_text_opt(10)? ?? "0"
+        let m_unpriced = m_reqs - m_priced
+        out.push_str("{\"agentId\":")
+        match m_aid {
+            .Some(a) => out.push_str(std.json.encode<str>(a)),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"requests\":")
+        out.push_i64(m_reqs)
+        out.push_str(",\"input\":")
+        out.push_i64(m_in)
+        out.push_str(",\"output\":")
+        out.push_i64(m_out)
+        out.push_str(",\"cacheRead\":")
+        out.push_i64(m_cr)
+        out.push_str(",\"cacheWrite\":")
+        out.push_i64(m_cw)
+        out.push_str(",\"reasoning\":")
+        if m_has_reas > 0i64 { out.push_i64(m_reas) } else { out.push_str("null") }
+        out.push_str(",\"total\":")
+        out.push_i64(m_tot)
+        out.push_str(",\"cost\":")
+        if m_priced > 0i64 { out.push_str(m_cost) } else { out.push_str("null") }
+        out.push_str(",\"unpriced\":")
+        out.push_i64(m_unpriced)
+        out.push_byte('}')
+        m_idx += 1u64
+    }
+    out.push_str("]}")
     out.into_str_lossy()
 }
 
@@ -818,7 +872,18 @@ priv fn domain_conv_handle_ensure_global_leader(
         }
         let chosen_opt = match requested {
             .Some(req_id) => domain_conv_get_agent(db, req_id)?,
-            .None => domain_conv_pick_initial_global_leader(db)?,
+            .None => {
+                let initial = domain_conv_pick_initial_global_leader(db)?
+                // M-058: Never implicitly seat an agent whose runtime cannot lead (`canLead`).
+                if initial is .Some(init_ag) && !domain_agents_can_lead(init_ag.runtime) {
+                    db.exec("ROLLBACK") ?? ()
+                    return .Err {
+                        message: "${init_ag.name} cannot be the global Leader. Choose an agent for the global Leader chat.",
+                        problem_code: .Some("global_leader_required"),
+                    }
+                }
+                initial
+            },
         }
         let .Some(agent) = chosen_opt else {
             db.exec("ROLLBACK") ?? ()
@@ -847,6 +912,14 @@ priv fn domain_conv_handle_ensure_global_leader(
         ins_c.bind_text(4, agent.id)?
         ins_c.bind_i64(5, now_ms)?
         let _ = ins_c.step()?
+
+        let ins_cp = db.prepare(
+            "INSERT OR IGNORE INTO conversation_project (conversation_id, project_id, position) VALUES (?1, ?2, 0);",
+        )?
+        defer ins_cp.finalize_quiet()
+        ins_cp.bind_text(1, cid)?
+        ins_cp.bind_text(2, home_pid)?
+        let _ = ins_cp.step()?
 
         let ins_d = db.prepare(
             "INSERT OR IGNORE INTO conversation_directory (conversation_id, directory_id, position) VALUES (?1, ?2, 0);",
@@ -984,6 +1057,17 @@ priv fn domain_conv_handle_switch_global_leader(
         upd.bind_text(4, cid)?
         let _ = upd.step()?
 
+        let del_cp = db.prepare("DELETE FROM conversation_project WHERE conversation_id = ?1;")?
+        defer del_cp.finalize_quiet()
+        del_cp.bind_text(1, cid)?
+        let _ = del_cp.step()?
+
+        let ins_cp = db.prepare("INSERT INTO conversation_project (conversation_id, project_id, position) VALUES (?1, ?2, 0);")?
+        defer ins_cp.finalize_quiet()
+        ins_cp.bind_text(1, cid)?
+        ins_cp.bind_text(2, home_pid)?
+        let _ = ins_cp.step()?
+
         let del_d = db.prepare("DELETE FROM conversation_directory WHERE conversation_id = ?1;")?
         defer del_d.finalize_quiet()
         del_d.bind_text(1, cid)?
@@ -995,14 +1079,13 @@ priv fn domain_conv_handle_switch_global_leader(
         ins_d.bind_text(2, home_did)?
         let _ = ins_d.step()?
 
-        let del_p = db.prepare("DELETE FROM participant WHERE conversation_id = ?1 AND agent_id = ?2;")?
+        let del_p = db.prepare("DELETE FROM participant WHERE conversation_id = ?1;")?
         defer del_p.finalize_quiet()
         del_p.bind_text(1, cid)?
-        del_p.bind_text(2, prev_aid)?
         let _ = del_p.step()?
 
         let ins_p = db.prepare(
-            "INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?1, ?2, NULL, 0, ?3);",
+            "INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?1, ?2, NULL, 0, ?3);",
         )?
         defer ins_p.finalize_quiet()
         ins_p.bind_text(1, cid)?
@@ -1025,7 +1108,10 @@ priv fn domain_conv_handle_switch_global_leader(
     let result_json = "{\"globalLeader\":{\"conversationId\":${std.json.encode<str>(cid)},\"agentId\":${std.json.encode<str>(next_aid)}}}"
     .Ok {
         result_json: result_json.clone(),
-        events: [HostWireOutboundEvent { target: "conversations", name: "conversation:updated", data_json: result_json, at_ms: now_ms }],
+        events: [
+            HostWireOutboundEvent { target: "conversations", name: "conversation:updated", data_json: result_json.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "channels", name: "channels:updated", data_json: result_json, at_ms: now_ms },
+        ],
     }
 }
 
@@ -1078,6 +1164,10 @@ priv fn domain_conv_handle_set_leader_profile(
     w.field_str("avatarSeed", next_avatar)
     w.end_object()
     let json = w.finish()
+    // M-064: Suppress no-op writes & wire events when profile is unchanged.
+    if next_name == cur_name && next_avatar == cur_avatar {
+        return .Ok { result_json: json, events: [] }
+    }
     if (try host_db_set_setting(db, "leader.profile", json, now_ms)) is .Err(err) {
         return .Err { message: err.format(), problem_code: .Some("db_error") }
     }
@@ -1134,6 +1224,26 @@ priv fn domain_conv_handle_switch_project_agent(
     if next_agent.system_role.is_some() {
         return .Err { message: "Choose a project agent.", problem_code: .Some("unknown_agent") }
     }
+    // M-058: Check project archived & machine compatibility guards before switching project agent.
+    let proj_meta: Option<(bool, str, str)> = match try {
+        let ps = db.prepare("SELECT archived, COALESCE(project_mode, 'local'), COALESCE(machine_id, 'primary') FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+        defer ps.finalize_quiet()
+        ps.bind_text(1, conv.project_id)?
+        let r: Option<(bool, str, str)> = match ps.step()? {
+            .Row => .Some((ps.column_i64(0) != 0i64, ps.column_text(1)?, ps.column_text(2)?)),
+            .Done => .None,
+        }
+        r
+    } {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some((proj_archived, proj_mode, proj_mid)) = proj_meta else {
+        return .Err { message: "Choose an active project chat.", problem_code: .Some("not_addressable_here") }
+    }
+    if proj_archived {
+        return .Err { message: "Choose an active project chat.", problem_code: .Some("not_addressable_here") }
+    }
     if prev_aid == next_aid {
         let summary = match try domain_conv_encode_summary(db, conv) {
             .Ok(s) => s,
@@ -1141,8 +1251,25 @@ priv fn domain_conv_handle_switch_project_agent(
         }
         return .Ok { result_json: "{\"conversation\":$summary}", events: [] }
     }
+    let primary_mid = match try host_sql_primary_machine_id(db) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let next_mid = next_agent.machine_id ?? primary_mid.clone()
+    if proj_mode != "git" && !api_same_machine(next_mid, proj_mid, primary_mid) {
+        return .Err {
+            message: "Agent '${next_agent.name}' runs on machine '$next_mid', not project machine '$proj_mid'.",
+            problem_code: .Some("agent_other_machine"),
+        }
+    }
 
     if conv.is_draft {
+        if conv_draft_is_fork_locked(db, cid) {
+            return .Err {
+                message: "Send a message before switching agents on a forked chat.",
+                problem_code: .Some("fork_agent_locked"),
+            }
+        }
         let new_name = if conv.name_source == "agent" { next_agent.name.clone() } else { conv.name.clone() }
         if (try {
             let u = db.prepare(
@@ -1170,7 +1297,15 @@ priv fn domain_conv_handle_switch_project_agent(
         return .Ok { result_json: "{\"conversation\":$summary}", events: [] }
     }
 
-    let busy = match try domain_conv_is_busy(db, rt, cid) {
+    let pending_req = match try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM agent_request WHERE from_conversation_id = ?1 AND status IN ('queued', 'working') LIMIT 1;",
+        cid,
+    ) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let busy = pending_req || match try domain_conv_is_busy(db, rt, cid) {
         .Ok(b) => b,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
@@ -1178,15 +1313,27 @@ priv fn domain_conv_handle_switch_project_agent(
         return .Err { message: "Finish the active reply before switching agents.", problem_code: .Some("leader_busy") }
     }
 
+    let prev_name = match try domain_conv_get_agent(db, prev_aid) {
+        .Ok(.Some(pa)) => pa.name,
+        _ => prev_aid.clone(),
+    }
     if (try {
         db.exec("BEGIN IMMEDIATE")?
         errdefer { db.exec("ROLLBACK") ?? () }
-        let u = db.prepare("UPDATE conversation SET steward_id = ?1, own_context = 1, model_override = NULL, updated_at = ?2 WHERE id = ?3;")?
-        defer u.finalize_quiet()
-        u.bind_text(1, next_aid)?
-        u.bind_i64(2, now_ms)?
-        u.bind_text(3, cid)?
-        let _ = u.step()?
+        // M-058: Replace old participant cleanly (never leaving 2 participants on a project chat).
+        let del_p = db.prepare("DELETE FROM participant WHERE conversation_id = ?1;")?
+        defer del_p.finalize_quiet()
+        del_p.bind_text(1, cid)?
+        let _ = del_p.step()?
+
+        let ip = db.prepare(
+            "INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?1, ?2, NULL, 0, ?3);",
+        )?
+        defer ip.finalize_quiet()
+        ip.bind_text(1, cid)?
+        ip.bind_text(2, next_aid)?
+        ip.bind_i64(3, now_ms)?
+        let _ = ip.step()?
 
         let ret_s = db.prepare("UPDATE session SET retired = 1, updated_at = ?1 WHERE conversation_id = ?2 AND purpose = 'chat' AND retired = 0;")?
         defer ret_s.finalize_quiet()
@@ -1194,14 +1341,36 @@ priv fn domain_conv_handle_switch_project_agent(
         ret_s.bind_text(2, cid)?
         let _ = ret_s.step()?
 
-        let ip = db.prepare(
-            "INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?1, ?2, NULL, 0, ?3);",
+        // Append `agent_switched` system notice row (handoff boundary).
+        let next_seq = (host_sql_query_opt_i64_1(db, "SELECT last_seq FROM conversation WHERE id = ?1;", cid)? ?? conv.last_seq) + 1i64
+        let sys_id = domain_conv_next_id(db, "sys", now_ms)?
+        let sw_w = std.json.Writer.with_capacity(128)
+        sw_w.begin_object()
+        sw_w.field_str("event", "agent_switched")
+        sw_w.field_str("previousAgentId", prev_aid)
+        sw_w.field_str("agentId", next_aid)
+        sw_w.end_object()
+        let im = db.prepare(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'system', 'system', NULL, ?4, '', 'done', 1, '[]', NULL, NULL, ?5, ?6, ?6);",
         )?
-        defer ip.finalize_quiet()
-        ip.bind_text(1, cid)?
-        ip.bind_text(2, next_aid)?
-        ip.bind_i64(3, now_ms)?
-        let _ = ip.step()?
+        defer im.finalize_quiet()
+        im.bind_text(1, sys_id)?
+        im.bind_text(2, cid)?
+        im.bind_i64(3, next_seq)?
+        im.bind_text(4, "$prev_name → ${next_agent.name}")?
+        im.bind_text(5, sw_w.finish())?
+        im.bind_i64(6, now_ms)?
+        let _ = im.step()?
+
+        let u = db.prepare("UPDATE conversation SET steward_id = ?1, own_context = 1, model_override = NULL, last_seq = ?2, read_seq = MAX(read_seq, ?2), updated_at = ?3 WHERE id = ?4;")?
+        defer u.finalize_quiet()
+        u.bind_text(1, next_aid)?
+        u.bind_i64(2, next_seq)?
+        u.bind_i64(3, now_ms)?
+        u.bind_text(4, cid)?
+        let _ = u.step()?
+
         db.exec("COMMIT")?
         ()
     }) is .Err(err) {
@@ -1247,12 +1416,12 @@ priv fn domain_conv_handle_switch_task_agent(
     let .Some(tid) = conv.task_id else {
         return .Err { message: "Choose a task with an executor.", problem_code: .Some("task_unavailable") }
     }
-    let task_info: Option<(Option<str>, Option<str>, Option<i64>, str)> = match try {
-        let s = db.prepare("SELECT assignee_agent, project_id, archived_at, execution_mode FROM task WHERE id = ?1 LIMIT 1;")?
+    let task_info: Option<(Option<str>, Option<str>, Option<i64>, str, Option<str>)> = match try {
+        let s = db.prepare("SELECT assignee_agent, project_id, archived_at, execution_mode, machine_id FROM task WHERE id = ?1 LIMIT 1;")?
         defer s.finalize_quiet()
         s.bind_text(1, tid)?
-        let r: Option<(Option<str>, Option<str>, Option<i64>, str)> = match s.step()? {
-            .Row => .Some((s.column_text_opt(0)?, s.column_text_opt(1)?, s.column_i64_opt(2)?, s.column_text(3)?)),
+        let r: Option<(Option<str>, Option<str>, Option<i64>, str, Option<str>)> = match s.step()? {
+            .Row => .Some((s.column_text_opt(0)?, s.column_text_opt(1)?, s.column_i64_opt(2)?, s.column_text(3)?, s.column_text_opt(4)?)),
             .Done => .None,
         }
         r
@@ -1260,39 +1429,87 @@ priv fn domain_conv_handle_switch_task_agent(
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let .Some((assignee_opt, task_pid_opt, task_arch, exec_mode)) = task_info else {
+    let .Some((assignee_opt, task_pid_opt, task_arch, exec_mode, task_mid_opt)) = task_info else {
         return .Err { message: "Choose a task with an executor.", problem_code: .Some("task_unavailable") }
     }
-    if conv.archived || task_arch.is_some() {
+    // Guard 1 (M-063): project kind='project', not archived, matches chat, not archived task/chat, not plan task.
+    let proj_ok: Option<(str, bool, str, str)> = match task_pid_opt {
+        .Some(tpid) if !tpid.is_empty() && tpid == conv.project_id => match try {
+            let ps = db.prepare("SELECT kind, archived, COALESCE(project_mode, 'local'), COALESCE(machine_id, 'primary') FROM project WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;")?
+            defer ps.finalize_quiet()
+            ps.bind_text(1, tpid)?
+            let r: Option<(str, bool, str, str)> = match ps.step()? {
+                .Row => .Some((ps.column_text(0)?, ps.column_i64(1) != 0i64, ps.column_text(2)?, ps.column_text(3)?)),
+                .Done => .None,
+            }
+            r
+        } {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        },
+        _ => .None,
+    }
+    let .Some((pkind, parch, pmode, pmid)) = proj_ok else {
         return .Err { message: "Choose a task with an executor.", problem_code: .Some("task_unavailable") }
     }
+    let is_plan = match try conv_task_is_plan(db, tid) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if pkind != "project" || parch || conv.archived || task_arch.is_some() || is_plan {
+        return .Err { message: "Choose a task with an executor.", problem_code: .Some("task_unavailable") }
+    }
+    // Guard 2: executor & steward match `previousAgentId`.
     let cur_assignee = assignee_opt ?? ""
     let cur_steward = conv.steward_id ?? ""
     if cur_assignee != prev_aid || cur_steward != prev_aid {
         return .Err { message: "The executor changed. Select the agent again.", problem_code: .Some("leader_changed") }
     }
-    if prev_aid != next_aid && exec_mode == "swarm" {
-        return .Err { message: "Cannot switch executor agent while a Swarm is active on this task.", problem_code: .Some("swarm_active") }
-    }
-    let open_run = match try {
-        let rs = db.prepare("SELECT 1 FROM task_run WHERE task_id = ?1 AND status IN ('queued', 'starting', 'running') LIMIT 1;")?
-        defer rs.finalize_quiet()
-        rs.bind_text(1, tid)?
-        rs.step()? is .Row
-    } {
+    // Guard 3: no open task_run, no active timeline rows, no waiting task_question, no queued conversation_input.
+    let open_run = match try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM task_run WHERE task_id = ?1 AND status IN ('queued', 'starting', 'running') LIMIT 1;",
+        tid,
+    ) {
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let busy = open_run || match try domain_conv_is_busy(db, rt, cid) {
+    let waiting_q = match try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM task_question WHERE task_id = ?1 AND status = 'pending' LIMIT 1;",
+        tid,
+    ) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let pending_in = match try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM conversation_input WHERE conversation_id = ?1 AND reviewer_id IS NULL LIMIT 1;",
+        cid,
+    ) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let busy = open_run || waiting_q || pending_in || match try domain_conv_is_busy(db, rt, cid) {
         .Ok(b) => b,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     if busy {
         return .Err { message: "Finish the pending work before switching agents.", problem_code: .Some("leader_busy") }
     }
-    if task_pid_opt is .Some(tpid) && tpid != conv.project_id {
-        return .Err { message: "Choose a task with an executor.", problem_code: .Some("task_unavailable") }
+    // Guard 4: cannot switch executor agent while a Swarm is active on this task.
+    let is_swarm_conv = (conv.swarm_id is .Some(sw) && !sw.is_empty()) || match try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM swarm WHERE task_id = ?1 AND retired = 0 AND is_current_for_task = 1 LIMIT 1;",
+        tid,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => false,
     }
+    if prev_aid != next_aid && (exec_mode == "swarm" || is_swarm_conv) {
+        return .Err { message: "Cannot switch executor agent while a Swarm is active on this task.", problem_code: .Some("swarm_active") }
+    }
+    // Guard 5: next agent must exist and have no `system_role`.
     let next_opt = match try domain_conv_get_agent(db, next_aid) {
         .Ok(a) => a,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
@@ -1302,6 +1519,22 @@ priv fn domain_conv_handle_switch_task_agent(
     }
     if next_agent.system_role.is_some() {
         return .Err { message: "Choose a project agent.", problem_code: .Some("unknown_agent") }
+    }
+    // Guard 6: machine compatibility (`executorOn`).
+    let primary_mid = match try host_sql_primary_machine_id(db) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let next_mid = next_agent.machine_id ?? primary_mid.clone()
+    let expected_mid = match task_mid_opt {
+        .Some(tm) if !tm.is_empty() => tm,
+        _ => if pmode != "git" { pmid } else { next_mid.clone() },
+    }
+    if !api_same_machine(next_mid, expected_mid, primary_mid) {
+        return .Err {
+            message: "Agent '${next_agent.name}' runs on machine '$next_mid', not task machine '$expected_mid'.",
+            problem_code: .Some("agent_other_machine"),
+        }
     }
     if prev_aid != next_aid && !domain_conv_can_switch_runtime_live(rt, cid, next_agent.runtime) {
         return .Err { message: "Finish the pending work before switching agents.", problem_code: .Some("leader_busy") }
@@ -1334,21 +1567,42 @@ priv fn domain_conv_handle_switch_task_agent(
                 let _ = ut.step()?
             }
             if prev_aid != next_aid {
-                let uc = db.prepare("UPDATE conversation SET steward_id = ?1, updated_at = ?2 WHERE id = ?3;")?
-                defer uc.finalize_quiet()
-                uc.bind_text(1, next_aid)?
-                uc.bind_i64(2, now_ms)?
-                uc.bind_text(3, cid)?
-                let _ = uc.step()?
+                let dp = db.prepare("DELETE FROM participant WHERE conversation_id = ?1;")?
+                defer dp.finalize_quiet()
+                dp.bind_text(1, cid)?
+                let _ = dp.step()?
 
                 let ip = db.prepare(
-                    "INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?1, ?2, NULL, 0, ?3);",
+                    "INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?1, ?2, NULL, 0, ?3);",
                 )?
                 defer ip.finalize_quiet()
                 ip.bind_text(1, cid)?
                 ip.bind_text(2, next_aid)?
                 ip.bind_i64(3, now_ms)?
                 let _ = ip.step()?
+
+                let uc = db.prepare("UPDATE conversation SET steward_id = ?1, own_context = 1, updated_at = ?2 WHERE id = ?3;")?
+                defer uc.finalize_quiet()
+                uc.bind_text(1, next_aid)?
+                uc.bind_i64(2, now_ms)?
+                uc.bind_text(3, cid)?
+                let _ = uc.step()?
+            } else if has_model_field {
+                // Sync conversation.model_override for this task chat and any active Swarm member chats.
+                let us = db.prepare(
+                    "UPDATE conversation SET model_override = ?1, updated_at = ?2
+                     WHERE id = ?3 OR id IN (
+                       SELECT sm.conversation_id FROM swarm_member sm
+                       JOIN swarm sw ON sw.id = sm.swarm_id
+                       WHERE sw.task_id = ?4 AND sw.retired = 0 AND sm.conversation_id <> ''
+                     );",
+                )?
+                defer us.finalize_quiet()
+                us.bind_opt_text(1, model_opt)?
+                us.bind_i64(2, now_ms)?
+                us.bind_text(3, cid)?
+                us.bind_text(4, tid)?
+                let _ = us.step()?
             }
             db.exec("COMMIT")?
             ()
@@ -1362,7 +1616,11 @@ priv fn domain_conv_handle_switch_task_agent(
     let json = "{\"taskId\":${std.json.encode<str>(tid)}}"
     .Ok {
         result_json: json.clone(),
-        events: [HostWireOutboundEvent { target: "conversations.$cid", name: "task:agent_switched", data_json: json, at_ms: now_ms }],
+        events: [
+            HostWireOutboundEvent { target: "tasks", name: "task:agent_switched", data_json: json.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "tasks.$tid", name: "task:agent_switched", data_json: json.clone(), at_ms: now_ms },
+            HostWireOutboundEvent { target: "conversations.$cid", name: "task:agent_switched", data_json: json, at_ms: now_ms },
+        ],
     }
 }
 
