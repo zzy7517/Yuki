@@ -68,6 +68,7 @@ pub struct SwarmStopPlan {
     pub board_tail: i64
     pub stop_epoch: u64
     pub active_worker_conv_ids: Vec<str>
+    pub cancelled_replies: Vec<str> = []
 }
 
 /// Durable full-stop fence record persisted in `setting('swarm.fence.<swarm_id>')`
@@ -1096,7 +1097,34 @@ pub fn swarm_stop_all_tx(
                 ups.bind_text(2, cid)?
                 ups.bind_i64(3, plan.board_tail)?
                 let _ = ups.step()?
+                // The queued -> stopped trigger removes conversation_input in the fence transaction.
+                let stop = db.prepare(
+                    "UPDATE message SET status='stopped', updated_at=?2
+                     WHERE conversation_id=?1 AND author='agent' AND status='queued' RETURNING id;",
+                )?
+                defer stop.finalize_quiet()
+                stop.bind_text(1, cid)?
+                stop.bind_i64(2, now_ms)?
+                while stop.step()? is .Row { plan.cancelled_replies.push(stop.column_text(0)?) }
             }
+        }
+        if !state.task_id.is_empty() && ds_has_table(db, "task_run") {
+            let cancel = db.prepare(
+                "UPDATE task_run SET status='interrupted', finished_at=?2
+                 WHERE task_id=?1 AND status='queued' AND id IN
+                    (SELECT message_id FROM conversation_input WHERE reply_id IS NULL);",
+            )?
+            defer cancel.finalize_quiet()
+            cancel.bind_text(1, state.task_id)?
+            cancel.bind_i64(2, now_ms)?
+            let _ = cancel.step()?
+            let clear = db.prepare(
+                "DELETE FROM conversation_input WHERE reply_id IS NULL AND message_id IN
+                    (SELECT id FROM task_run WHERE task_id=?1 AND status='interrupted');",
+            )?
+            defer clear.finalize_quiet()
+            clear.bind_text(1, state.task_id)?
+            let _ = clear.step()?
         }
         if has_setting {
             sw_upsert_setting_stmt(db, sw_fence_key(state.id), fence_json, now_ms)?
@@ -1274,7 +1302,25 @@ pub fn swarm_commit_delivery_tx(
                 data.field_str("from", sender)
             }
             data.end_object()
-            conv_enqueue_system_tx(db, conv_id, worker, delivery.text, data.finish(), std.sys.Clock.wall().ns / 1_000_000)?
+            let at = std.sys.Clock.wall().ns / 1_000_000
+            let input_id = conv_enqueue_system_tx(db, conv_id, worker, delivery.text, data.finish(), at)?
+            // A coordinator input is consumed by the task pump, never by chat.
+            // Use the same id so input, executor and cursor commit together.
+            if worker.is_none() && !task_id.is_empty() && ds_has_table(db, "task_run") {
+                let run = db.prepare(
+                    "INSERT INTO task_run(id,task_id,machine_id,status,waits_for_deps,role,created_at)
+                     SELECT ?1,id,machine_id,'queued',1,'executor',?3 FROM task
+                     WHERE id=?2 AND execution_mode='swarm' AND status IN ('todo','in_progress') AND archived_at IS NULL;",
+                )?
+                defer run.finalize_quiet()
+                run.bind_text(1, input_id)?
+                run.bind_text(2, task_id)?
+                run.bind_i64(3, at)?
+                let _ = run.step()?
+                if db.query_i64("SELECT changes();")? != 1 {
+                    fail ServerError.Assertion { detail: "swarm task is no longer active" }
+                }
+            }
 
             let cursor = db.prepare(
                 "INSERT INTO swarm_delivery (swarm_id, conversation_id, woke_at, nudged_at)

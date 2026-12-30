@@ -2450,39 +2450,6 @@ priv fn dt_fail_on_dep_outcome(outcome: HostDepAddOutcome) fails { ServerError }
     fail ServerError.InvalidArg { detail: "invalid_dependency|invalid task dependency edge" }
 }
 
-priv fn dt_persist_swarm_tail_cursors(
-    db: SqliteDb,
-    state: SwarmState,
-    board_tail: i64,
-) needs { SqliteFfi } fails { ServerError } {
-    if board_tail <= 0 { return }
-    db.with_transaction() {
-        let chk = db.prepare("SELECT 1 FROM conversation WHERE id = ?1 LIMIT 1;")?
-        defer chk.finalize_quiet()
-        let ups = db.prepare(
-            "INSERT INTO swarm_delivery (swarm_id, conversation_id, woke_at, nudged_at)
-             VALUES (?1, ?2, ?3, ?3)
-             ON CONFLICT(swarm_id, conversation_id) DO UPDATE SET
-               woke_at = max(woke_at, excluded.woke_at),
-               nudged_at = max(nudged_at, excluded.nudged_at);",
-        )?
-        defer ups.finalize_quiet()
-        for i in 0..state.members.len() {
-            let cid = state.members[i].conversation_id
-            if cid.is_empty() { continue }
-            chk.reset()?
-            chk.bind_text(1, cid)?
-            if chk.step()? is .Row {
-                ups.reset()?
-                ups.bind_text(1, state.id)?
-                ups.bind_text(2, cid)?
-                ups.bind_i64(3, board_tail)?
-                let _ = ups.step()?
-            }
-        }
-    }?
-}
-
 priv fn dt_encode_swarm_changed_event(state: SwarmState) -> str {
     let w = std.json.Writer.with_capacity(160)
     w.begin_object()
@@ -2513,6 +2480,7 @@ priv fn dt_stop_task_swarm_post_commit(
     now_ms: i64,
     mut evs: Vec<HostWireOutboundEvent>,
 ) -> Result<Vec<str>, ServerError> needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    domain_swarms_restore_from_db(db, mut rt)
     let stopped_workers: Vec<str> = []
     let .Some(sid) = rt.subs.swarms.current_swarm_for_task(tid) else {
         return .Ok(move stopped_workers)
@@ -2534,21 +2502,13 @@ priv fn dt_stop_task_swarm_post_commit(
             stopped_workers.push(m.name.clone())
         }
     }
-    let plan = swarm_stop_all(mut state)
-    if retire {
-        state.retired = true
-    }
-    rt.subs.swarms.register(state)
-    if (try dt_persist_swarm_tail_cursors(db, state, plan.board_tail)) is .Err(err) {
-        return .Err(err)
-    }
-    for wi in 0..plan.active_worker_conv_ids.len() {
-        let _ = host_api_reap_sessions_for_conversation(mut rt, plan.active_worker_conv_ids[wi], reason)
+    if domain_swarms_full_stop_swarm(db, mut rt, sid, reason, retire, now_ms) is .Err((_, detail)) {
+        return .Err(ServerError.InvalidArg { detail })
     }
     evs.push(HostWireOutboundEvent {
         target: "swarms",
         name: "swarm_changed",
-        data_json: dt_encode_swarm_changed_event(state),
+        data_json: dt_encode_swarm_changed_event(rt.subs.swarms.swarms[idx]),
         at_ms: now_ms,
     })
     .Ok(move stopped_workers)
@@ -3729,10 +3689,10 @@ priv fn dt_handle_update(
                 let evs: Vec<HostWireOutboundEvent> = []
                 for i in 0..ids.len() {
                     let cid = ids[i]
-                    let _ = host_api_reap_sessions_for_task(mut rt, cid, "cancelled")
                     if dt_stop_task_swarm_post_commit(db, mut rt, cid, true, "task_cancelled", now_ms, mut evs) is .Err(err) {
                         return .Err { message: err.format(), problem_code: .Some("db_error") }
                     }
+                    let _ = host_api_reap_sessions_for_task(mut rt, cid, "cancelled")
                     evs.push(HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: details[i].clone(), at_ms: now_ms })
                     evs.push(HostWireOutboundEvent { target: "tasks.$cid", name: "task:updated", data_json: details[i].clone(), at_ms: now_ms })
                 }
@@ -3928,15 +3888,18 @@ priv fn dt_handle_interrupt(
     }
     match tx_res {
         .Ok(.Ok((detail, rsid))) => {
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
+                HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
+            ]
+            if dt_stop_task_swarm_post_commit(db, mut rt, tid, false, "interrupted", now_ms, mut evs) is .Err(err) {
+                return .Err { message: err.format(), problem_code: .Some("db_error") }
+            }
             if rsid is .Some(sid) {
                 let _ = host_api_cancel_session_live(db, mut rt, sid, "interrupted", now_ms)
             } else {
                 let _ = host_api_reap_sessions_for_task(mut rt, tid, "interrupted")
             }
-            let evs: Vec<HostWireOutboundEvent> = [
-                HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
-                HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
-            ]
             .Ok { result_json: "{\"task\":$detail}", events: move evs }
         },
         .Ok(.Err((code, message))) => .Err { message, problem_code: .Some(code) },
@@ -3998,11 +3961,6 @@ priv fn dt_handle_stop(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    // 2. Post-commit reap task ACP sessions.
-    let _ = host_api_reap_sessions_for_task(mut rt, tid, "stopped")
-
-    // 3. PM 132 Full Stop on task's active Swarm (board-tail fence + paused + persist `swarm_delivery`
-    //    + reap workers without killing + emit `swarm_changed`).
     let evs: Vec<HostWireOutboundEvent> = [
         HostWireOutboundEvent { target: "tasks", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
         HostWireOutboundEvent { target: "tasks.$tid", name: "task:updated", data_json: detail.clone(), at_ms: now_ms },
@@ -4012,6 +3970,7 @@ priv fn dt_handle_stop(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
+    let _ = host_api_reap_sessions_for_task(mut rt, tid, "stopped")
     let out = std.bytes.Bytes.with_capacity(256 + detail.len())
     out.push_str("{\"task\":")
     out.push_str(detail)

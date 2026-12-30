@@ -2191,7 +2191,10 @@ priv fn host_db_commit_live_turn_tx(
                     } else {
                         "blocked"
                     }
-                    let tu = db.prepare("UPDATE task SET status = ?1, updated_at = ?2 WHERE id = ?3;")?
+                    let tu = db.prepare(
+                        "UPDATE task SET status = ?1, updated_at = ?2 WHERE id = ?3
+                         AND (execution_mode <> 'swarm' OR (?1 <> 'done' AND status='in_progress'));",
+                    )?
                     let tu_err: Option<ServerError> = try {
                         tu.bind_text(1, task_status)?
                         tu.bind_i64(2, c.at)?

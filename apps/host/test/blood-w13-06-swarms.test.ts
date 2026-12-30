@@ -339,8 +339,8 @@ describe.skipIf(!hasBloodBin)(
       const homeDir = makeTempDir("yuki-w13-06-home-");
       const dataDir = makeTempDir("yuki-w13-06-data-");
       const repoDir = makeTempDir("yuki-w13-06-repo-");
-      const groupWorkDir = makeTempDir("yuki-w13-06-group-");
-      const reviewerWorkDir = makeTempDir("yuki-w13-06-rev-");
+      const groupWorkDir = mkdtempSync(join(repoDir, "yuki-w13-06-group-"));
+      const reviewerWorkDir = mkdtempSync(join(repoDir, "yuki-w13-06-rev-"));
       writeFileSync(join(repoDir, "README.md"), "# W13-06 Swarm\n", "utf8");
 
       const host = await startTestHost(dataDir, homeDir);
@@ -350,6 +350,15 @@ describe.skipIf(!hasBloodBin)(
 
       const { agentId, taskId, swarmId, taskRunId, coordConvId } =
         await seedSwarmTask(client, repoDir, "Parallel Swarm");
+
+      await expect(
+        client.wire.call("swarms", "add", {
+          swarmId,
+          name: "outside",
+          agentId,
+          workdir: homeDir,
+        }),
+      ).rejects.toThrow();
 
       // Spawn numbered worker group `worker-1`, `worker-2` + single worker `reviewer`.
       const spawnGroup = await wireCallRecord(client, "swarms", "add", {
@@ -532,6 +541,17 @@ describe.skipIf(!hasBloodBin)(
           .get(swarmId, coordConvId);
         expect(asNum(coordDeliv?.woke_at)).toBeGreaterThanOrEqual(3);
 
+        await waitUntil(() => {
+          const completed = db
+            .prepare(
+              "SELECT COUNT(*) AS n FROM task_run r JOIN session s ON s.id=r.session_id WHERE r.task_id=? AND r.status='completed' AND s.native_id IS NOT NULL",
+            )
+            .get(taskId);
+          return asNum(completed?.n) >= 1;
+        }, "coordinator received board message through task ACP");
+        expect(
+          db.prepare("SELECT status FROM task WHERE id=?").get(taskId)?.status,
+        ).toBe("in_progress");
         // Verify snapshot `plan.tasks` exposes aggregated subtask summaries.
         const snap = await wireCallRecord(client, "swarms", "get", { swarmId });
         const planObj = isRecord(snap.plan) ? snap.plan : {};
@@ -590,7 +610,7 @@ describe.skipIf(!hasBloodBin)(
       const homeDir = makeTempDir("yuki-w13-06-stop-home-");
       const dataDir = makeTempDir("yuki-w13-06-stop-data-");
       const repoDir = makeTempDir("yuki-w13-06-stop-repo-");
-      const workerDir = makeTempDir("yuki-w13-06-stop-wd-");
+      const workerDir = mkdtempSync(join(repoDir, "yuki-w13-06-stop-wd-"));
       writeFileSync(join(repoDir, "README.md"), "# W13-06 Stop\n", "utf8");
 
       // Host #1: create swarm, spawn worker-1 & worker-2, run pre-stop message, then full-stop!
@@ -644,13 +664,11 @@ describe.skipIf(!hasBloodBin)(
         db1.close();
       }
 
-      // Trigger full-stop (`swarms.stopAll`): atomically persists stop_epoch + board_tail in swarm_delivery & setting!
-      const stopRes = await wireCallRecord(client1, "swarms", "stopAll", {
-        swarmId,
+      // Use the same public stop operation as the task panel.
+      const stopRes = await wireCallRecord(client1, "tasks", "stop", {
+        taskId,
       });
-      expect(stopRes.paused).toBe(true);
-      expect(asNum(stopRes.stopEpoch)).toBe(1);
-      expect(asNum(stopRes.boardTail)).toBeGreaterThanOrEqual(1);
+      expect(stopRes.stoppedWorkers).toEqual(["worker-1", "worker-2"]);
 
       // Shut down Host #1 completely to simulate a real process restart!
       client1.close();
@@ -790,10 +808,10 @@ describe.skipIf(!hasBloodBin)(
       const homeDir = makeTempDir("yuki-w13-06-dir-home-");
       const dataDir = makeTempDir("yuki-w13-06-dir-data-");
       const repoDir = makeTempDir("yuki-w13-06-dir-repo-");
-      const liveDir = makeTempDir("yuki-w13-06-live-");
-      const delDir = makeTempDir("yuki-w13-06-del-");
-      const swapDir = makeTempDir("yuki-w13-06-swap-");
-      const linkDir = makeTempDir("yuki-w13-06-link-");
+      const liveDir = mkdtempSync(join(repoDir, "yuki-w13-06-live-"));
+      const delDir = mkdtempSync(join(repoDir, "yuki-w13-06-del-"));
+      const swapDir = mkdtempSync(join(repoDir, "yuki-w13-06-swap-"));
+      const linkDir = mkdtempSync(join(repoDir, "yuki-w13-06-link-"));
       const decoyDir = makeTempDir("yuki-w13-06-decoy-");
       writeFileSync(join(repoDir, "README.md"), "# W13-06 LostDir\n", "utf8");
 

@@ -819,7 +819,7 @@ pub fn domain_swarms_bind_task_coordinator(
     let q = match try db.prepare(
         "SELECT t.title, t.status, t.execution_mode, COALESCE(t.assignee_agent, t.created_by_agent, ''),
                 COALESCE(t.project_id, 'proj-default'), t.archived_at,
-                COALESCE(d.path, ''), COALESCE(a.runtime, 'codex'), COALESCE(t.model_override, a.model, 'acp-default'),
+                CASE WHEN t.workspace_mode='worktree' THEN COALESCE(w.path,'') ELSE COALESCE(d.path,'') END, COALESCE(a.runtime, 'codex'), COALESCE(t.model_override, a.model, 'acp-default'),
                 (SELECT r.id FROM task_run r WHERE r.task_id = t.id ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1),
                 (SELECT c.id FROM conversation c WHERE c.task_id = t.id AND c.deleted_at IS NULL ORDER BY c.created_at ASC LIMIT 1)
          FROM task t
@@ -861,7 +861,10 @@ pub fn domain_swarms_bind_task_coordinator(
         return .Err(("swarm_not_allowed", "task '$tid' is not in swarm execution mode"))
     }
 
-    let eff_cwd = if !dir_path.is_empty() { dir_path } else { rt.subs.default_cwd.clone() }
+    if dir_path.is_empty() {
+        return .Err(("bad_cwd", "task has no prepared workspace"))
+    }
+    let eff_cwd = dir_path
     let eff_run_id = match task_run_id_opt {
         .Some(rid) if !rid.trim().is_empty() => rid.trim(),
         _ => match latest_run_opt {
@@ -916,8 +919,9 @@ pub fn domain_swarms_bind_task_coordinator(
         },
     }
 
+    let next_run = state.task_run_id != eff_run_id
     state.task_run_id = eff_run_id.clone()
-    if state.task_cwd.is_empty() {
+    if state.task_cwd.is_empty() || next_run {
         state.task_cwd = eff_cwd.clone()
     }
     let coord_conv = match existing_conv_opt {
@@ -932,18 +936,18 @@ pub fn domain_swarms_bind_task_coordinator(
             } else {
                 coord_conv = state.members[i].conversation_id.clone()
             }
-            if state.members[i].session_id.is_empty() {
+            if next_run || state.members[i].session_id.is_empty() {
                 state.members[i].session_id = coord_sid.clone()
             } else {
                 coord_sid = state.members[i].session_id.clone()
             }
-            if state.members[i].agent_id.is_empty() {
+            if next_run || state.members[i].agent_id.is_empty() {
                 state.members[i].agent_id = agent_id.clone()
             }
-            if state.members[i].cwd.is_empty() {
+            if next_run || state.members[i].cwd.is_empty() {
                 state.members[i].cwd = eff_cwd.clone()
             }
-            if state.members[i].dir_identity.is_none() {
+            if next_run || state.members[i].dir_identity.is_none() {
                 state.members[i].dir_identity = dir_id_opt
             }
             break
@@ -1289,6 +1293,12 @@ pub fn domain_swarms_spawn_worker(
             _ => state.task_cwd.clone(),
         },
     }
+    // Resolve both paths before comparison to include symlinks in parent components.
+    let root = std.sys.Fs.resolve(state.task_cwd) ?? ""
+    let actual = std.sys.Fs.resolve(eff_cwd) ?? ""
+    if root.is_empty() || !ws_is_under_dir(actual, root) {
+        return .Err(("bad_cwd", "worker directory is outside the task workspace"))
+    }
     // W13-06 Req 3: Refuse to spawn into missing, unreadable, or symlinked directory; pin (dev, ino)!
     let .Some(dir_id) = swarm_read_dir_identity(eff_cwd) else {
         return .Err(("bad_cwd", "worker working directory '$eff_cwd' is missing, unreadable, or a symlink"))
@@ -1558,14 +1568,9 @@ pub fn domain_swarms_full_stop_swarm(
     }
     rt.subs.swarms.register(state)
 
-    // Cancel queued unstarted turns for all members BEFORE reaping active sessions.
-    for mi in 0..state.members.len() {
-        let cid = state.members[mi].conversation_id
-        if !cid.is_empty() {
-            if (try ds_cancel_queued_replies_for_conv(db, mut rt, cid, .None, now_ms)) is .Err(err) {
-                return .Err(("db_error", err.format()))
-            }
-        }
+    for id in plan.cancelled_replies {
+        host_tx_vec_remove(mut rt.pending_replies, id)
+        let _ = rt.cancelled_turns.insert(id.clone())
     }
 
     // Reap active worker sessions & coordinator session AFTER durable fence commit.

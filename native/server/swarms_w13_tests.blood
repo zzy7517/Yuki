@@ -86,8 +86,8 @@ test "W13-06 Req 1: coordinator + multi-worker sessions share Task RunRef, route
         let tmp = std.r#test.TempDir.with_prefix("w13-06-life")?
         defer tmp.close_quiet()
         let repo_dir = std.path.join(tmp.path(), "repo")
-        let group_dir = std.path.join(tmp.path(), "work-group")
-        let rev_dir = std.path.join(tmp.path(), "work-rev")
+        let group_dir = std.path.join(repo_dir, "work-group")
+        let rev_dir = std.path.join(repo_dir, "work-rev")
         std.sys.Fs.make_dir_all(repo_dir)?
         std.sys.Fs.make_dir_all(group_dir)?
         std.sys.Fs.make_dir_all(rev_dir)?
@@ -249,7 +249,7 @@ test "W13-06 Req 2: full-stop atomically persists stop_epoch + board_tail BEFORE
         let tmp = std.r#test.TempDir.with_prefix("w13-06-fence")?
         defer tmp.close_quiet()
         let repo_dir = std.path.join(tmp.path(), "repo")
-        let work_dir = std.path.join(tmp.path(), "work")
+        let work_dir = std.path.join(repo_dir, "work")
         std.sys.Fs.make_dir_all(repo_dir)?
         std.sys.Fs.make_dir_all(work_dir)?
 
@@ -293,11 +293,19 @@ test "W13-06 Req 2: full-stop atomically persists stop_epoch + board_tail BEFORE
             let stale_snapshot = state_pre.clone()
             rt1.subs.swarms.register(state_pre)
 
+            // A restart after the fence commits must not restore a queued worker.
+            db.exec("INSERT INTO message(id, conversation_id, seq, kind, author, agent_id, text, status, created_at, updated_at)
+                     VALUES ('waiting-worker','$w2_conv',1,'message','agent','ag-coord','','queued',2250,2250);
+                     INSERT INTO conversation_input(conversation_id,message_id,reply_id)
+                     VALUES ('$w2_conv','waiting-worker','waiting-worker');")?
+            rt1.pending_replies.push("waiting-worker")
             // Full-stop atomically persists stop_epoch=1 + board_tail=2 into swarm_delivery & setting BEFORE reaping!
             let plan = match domain_swarms_full_stop_swarm(db, mut rt1, sw_id, "swarm_full_stop", false, 2300) {
                 .Ok(p) => p,
                 .Err((_, msg)) => { fail ServerError.Assertion { detail: msg } },
             }
+            assert rt1.pending_replies.is_empty()
+            assert db.query_i64("SELECT COUNT(*) FROM conversation_input WHERE reply_id='waiting-worker';")? == 0
             assert plan.stop_epoch == 1
             assert plan.board_tail == 2
             assert sw13_count_by_2(db, "SELECT woke_at FROM swarm_delivery WHERE swarm_id = ?1 AND conversation_id = ?2;", sw_id, w1_conv)? == 2
@@ -330,7 +338,8 @@ test "W13-06 Req 2: full-stop atomically persists stop_epoch + board_tail BEFORE
         assert wake_after_restart.suppressed_by_fence
         assert wake_after_restart.woken_members.is_empty()
         assert rt2.pending_replies.is_empty()
-        assert sw13_count_by_2(db, "SELECT COUNT(*) FROM message WHERE conversation_id IN (?1, ?2);", w1_conv, w2_conv)? == 0
+        assert sw13_count_by_2(db, "SELECT COUNT(*) FROM message WHERE conversation_id IN (?1, ?2);", w1_conv, w2_conv)? == 1
+        assert db.query_i64("SELECT count(*) FROM message WHERE id='waiting-worker' AND status='stopped';")? == 1
 
         // Reconciling a stale snapshot loaded from disk after restart MUST ALSO suppress #1 and #2!
         let .Some(disk_stale) = swarm_state_from_json(stale_snapshot_json) else { assert false; return }
@@ -350,8 +359,8 @@ test "W13-06 Req 2: full-stop atomically persists stop_epoch + board_tail BEFORE
         )
         assert post3 is .Some(.Ok { .. })
         assert sw13_count_by_2(db, "SELECT woke_at FROM swarm_delivery WHERE swarm_id = ?1 AND conversation_id = ?2;", sw_id, w1_conv)? == 3
-        // worker-2 STILL has ZERO messages (old #2 never re-woken)!
-        assert sw13_count_by_1(db, "SELECT COUNT(*) FROM message WHERE conversation_id = ?1;", w2_conv)? == 0
+        // Only the stopped reply remains for worker-2.
+        assert sw13_count_by_1(db, "SELECT COUNT(*) FROM message WHERE conversation_id = ?1;", w2_conv)? == 1
 
         // `swarms.end` persists stop_epoch=2 + done_seq fence BEFORE reaping and survives another restart!
         let end_res = domain_swarms_dispatch(
@@ -372,12 +381,12 @@ test "W13-06 Req 3: lost-directory detection (deleted, replaced dev:ino, symlink
         let tmp = std.r#test.TempDir.with_prefix("w13-06-lostdir")?
         defer tmp.close_quiet()
         let repo_dir = std.path.join(tmp.path(), "repo")
-        let ok_dir = std.path.join(tmp.path(), "wd-ok")
-        let del_dir = std.path.join(tmp.path(), "wd-del")
-        let swap_dir = std.path.join(tmp.path(), "wd-swap")
-        let moved_dir = std.path.join(tmp.path(), "wd-swap-moved")
-        let link_dir = std.path.join(tmp.path(), "wd-link")
-        let decoy_dir = std.path.join(tmp.path(), "wd-decoy")
+        let ok_dir = std.path.join(repo_dir, "wd-ok")
+        let del_dir = std.path.join(repo_dir, "wd-del")
+        let swap_dir = std.path.join(repo_dir, "wd-swap")
+        let moved_dir = std.path.join(repo_dir, "wd-swap-moved")
+        let link_dir = std.path.join(repo_dir, "wd-link")
+        let decoy_dir = std.path.join(repo_dir, "wd-decoy")
         std.sys.Fs.make_dir_all(repo_dir)?
         std.sys.Fs.make_dir_all(ok_dir)?
         std.sys.Fs.make_dir_all(del_dir)?
@@ -605,7 +614,7 @@ test "W13-06 #830-2 & #830-3: group spawn atomic pre-validation prevents orphane
         let tmp = std.r#test.TempDir.with_prefix("w13-06-atomicspawn")?
         defer tmp.close_quiet()
         let repo_dir = std.path.join(tmp.path(), "repo")
-        let wd = std.path.join(tmp.path(), "wd")
+        let wd = std.path.join(repo_dir, "wd")
         std.sys.Fs.make_dir_all(repo_dir)?
         std.sys.Fs.make_dir_all(wd)?
 

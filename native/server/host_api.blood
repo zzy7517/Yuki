@@ -2027,12 +2027,24 @@ priv fn api_run_task(
     if !agent_target.is_local_ready() || !dir_target.is_local_ready() || !proj_target.is_local_ready() {
         fail ServerError.InvalidArg { detail: "task owner unavailable on this host" }
     }
-    if q.column_text(7)? != "single" {
-        fail ServerError.InvalidArg { detail: "task requires a swarm coordinator" }
-    }
+    let swarm = q.column_text(7)? == "swarm"
     let cwd = if q.column_text(6)? == "worktree" {
         task_checkout(db, tid, rt.worktrees_dir)?
     } else { q.column_text_opt(8)? ?? rt.default_cwd.clone() }
+    let prompt = q.column_text(0)?
+    if swarm {
+        let input = db.prepare(
+            "SELECT m.text FROM conversation_input i JOIN message m ON m.id=i.message_id
+             JOIN conversation c ON c.id=i.conversation_id WHERE i.message_id=?1 AND c.task_id=?2 AND i.reply_id IS NULL;",
+        )?
+        defer input.finalize_quiet()
+        input.bind_text(1, run)?
+        input.bind_text(2, tid)?
+        if input.step()? is .Row { prompt = input.column_text(0)? }
+        if domain_swarms_bind_task_coordinator(db, mut rt, tid, .Some(run.clone()), at) is .Err((_, reason)) {
+            fail ServerError.InvalidArg { detail: reason }
+        }
+    }
     let sid = "sess-$run"
     let aid = q.column_text(2)?
     let runtime = q.column_text(3)?
@@ -2071,6 +2083,12 @@ priv fn api_run_task(
         start.bind_i64(4, at)?
         let _ = start.step()?
         if db.query_i64("SELECT changes();")? != 1 { fail ServerError.InvalidArg { detail: "task no longer queued" } }
+        if swarm {
+            let pop = db.prepare("DELETE FROM conversation_input WHERE message_id=?1 AND reply_id IS NULL;")?
+            defer pop.finalize_quiet()
+            pop.bind_text(1, run)?
+            let _ = pop.step()?
+        }
         let upd = db.prepare("UPDATE task SET status='in_progress', updated_at=?2 WHERE id=?1;")?
         defer upd.finalize_quiet()
         upd.bind_text(1, tid)?
