@@ -239,9 +239,6 @@ export function processRole(argv) {
   if (argv.some((arg) => arg.endsWith("/broker-main.ts"))) {
     return "nodeBroker";
   }
-  if (argv.some((arg) => arg.endsWith("/oar-adapter.ts"))) {
-    return "adapter";
-  }
   if (argv.some((arg) => arg.endsWith("/local-mcp-shim.mjs"))) {
     return "shim";
   }

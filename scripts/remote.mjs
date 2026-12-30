@@ -6,7 +6,7 @@
  * but a Node to run them:
  *
  * - `yuki-remote.cjs`, the program, with everything the daemon needs in it —
- *   `@botiverse/oar`, `@yuki/places`, `@yuki/reposcan`, `@yuki/runtimes` and the
+ *   `@yuki/browser-engine`, `@yuki/places`, `@yuki/reposcan`, `@yuki/runtimes` and the
  *   packages they pull in. The host sends it as it is and names the build by its sha256
  *   (`apps/host/src/ssh/deploy.ts`), and the daemon says the same hash of itself in `hello`.
  * - `yuki-remote-relay.cjs`, the relay alone (`relay-main.ts`): a few kilobytes, run by the
@@ -14,16 +14,12 @@
  *   program's file the relay took 160 ms and 87 MB for what is a copy between two streams, where
  *   alone it takes 45 ms and 51 MB, little more than node itself.
  *
- * CommonJS, and minified. CommonJS because an ESM bundle must hoist every static import of a
- * lazily loaded module to its top level, and oar imports the Pi SDK statically in a module it
- * loads only for the Pi runtime: the file then cannot even be loaded where that SDK is not
- * (the spike's finding). In CommonJS the `require()` stays inside the module's lazy initializer.
- * oar's optional dependencies are left out on purpose (the Pi SDK alone would be 18 MB), and the
- * daemon says the Pi runtime is not in the build.
+ * CommonJS, and minified. CommonJS keeps optional runtime SDK `require()` calls inside lazy
+ * initializers instead of hoisting static imports to the top level, so optional SDKs (such as
+ * the Pi SDK, omitted on purpose to keep the single-file bundle small) do not break loading.
  *
  * What is bundled is named in the file: a line at its top, and `node yuki-remote.cjs
- * licenses`, which prints every package's notice (oar is Apache-2.0; undici, zod, the ACP SDK
- * and js-yaml, which oar depends on, are MIT), gathered here from each package's own files.
+ * licenses`, which prints every package's notice, gathered here from each package's own files.
  *
  * `import.meta` does not exist in CommonJS: the properties the sources use (`url`,
  * `resolve`, `dir`, `dirname`) are bound by esbuild to names the banner defines from
@@ -88,17 +84,9 @@ const esbuild = await import(
 const appPackage = JSON.parse(
   input("apps/remote/package.json").toString("utf8"),
 );
-// oar's manifest does not export itself: read where the package is linked.
-const oarPackage = JSON.parse(
-  input("apps/remote/node_modules/@botiverse/oar/package.json").toString(
-    "utf8",
-  ),
-);
 
 /**
- * oar's optional dependencies and optional peers: the Pi SDK, Cursor's SDK, DSH's own MCP
- * client. They are absent on most machines and oar imports them only on first use of that
- * runtime; `@deepseek-ai/dsh-mcp-client` is not even declared (the DSH runtime imports it).
+ * Optional runtime SDKs excluded from the single-file remote bundle.
  */
 const external = ["@earendil-works/*", "@cursor/sdk", "@deepseek-ai/*"];
 
@@ -154,7 +142,7 @@ const shims = [
 ];
 const banner = [
   `/*! yuki-remote ${appPackage.version}: Yuki's remote program (Apache-2.0; the repository's LICENSE).`,
-  ` * Bundles @botiverse/oar ${oarPackage.version} (Apache-2.0) and the packages it depends on, @yuki/browser-engine, @yuki/places (MIT), @yuki/reposcan and @yuki/runtimes (Apache-2.0) and their packages;`,
+  ` * Bundles @yuki/browser-engine, @yuki/places (MIT), @yuki/reposcan and @yuki/runtimes (Apache-2.0) and their packages;`,
   ` * the notice of each is printed by: node yuki-remote.cjs licenses`,
   ` * A single CommonJS file so that a machine needs nothing but Node to run it; do not edit: built by scripts/remote.mjs. */`,
   ...shims,
@@ -168,7 +156,6 @@ mkdirSync(dist, { recursive: true });
 const outfile = join(dist, "yuki-remote.cjs");
 const relayOutfile = join(dist, "yuki-remote-relay.cjs");
 const defines = (licenses) => ({
-  __OAR_VERSION__: JSON.stringify(oarPackage.version),
   __REMOTE_VERSION__: JSON.stringify(appPackage.version),
   __LICENSES__: JSON.stringify(licenses),
 });
@@ -385,7 +372,6 @@ const meta = {
     bytes: relayBytes.length,
     sha256: relaySha256,
   },
-  oar: oarPackage.version,
   version: appPackage.version,
   builtAt: new Date().toISOString(),
   minify,

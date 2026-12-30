@@ -239,7 +239,7 @@ describe("the relay", { timeout: 60_000 }, () => {
     await daemon.close();
   });
 
-  it("is small: a few kilobytes, and nothing of oar in it", async () => {
+  it("is small: a few kilobytes, and carries no runtime bundle in it", async () => {
     const bundle = await built();
     const bytes = readFileSync(bundle.relay);
     expect(bytes.length).toBeLessThan(16 * 1024);
@@ -247,9 +247,9 @@ describe("the relay", { timeout: 60_000 }, () => {
     expect(bundle.meta.relay.bytes).toBe(bytes.length);
     const program = readFileSync(bundle.program, "utf8");
     // The program names what it bundles, and prints the notices on request.
-    expect(program).toContain("@botiverse/oar");
+    expect(program).toContain("@yuki/runtimes");
     expect(bundle.meta.notices.map((one) => one.name)).toContain(
-      "@botiverse/oar",
+      "@yuki/runtimes",
     );
     expect(bundle.meta.notices.every((one) => one.license !== "UNKNOWN")).toBe(
       true,

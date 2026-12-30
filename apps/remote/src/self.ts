@@ -21,7 +21,6 @@ import {
 } from "@yuki/remote-protocol";
 
 /** Filled in by the build (`scripts/remote.mjs`, esbuild's `define`); read through, so the sources run alone too. */
-declare const __OAR_VERSION__: string | undefined;
 declare const __REMOTE_VERSION__: string | undefined;
 
 export const NAME = "yuki-remote";
@@ -81,13 +80,6 @@ export function selfPath(): string {
   return fileURLToPath(import.meta.url);
 }
 
-export function oarVersion(): string {
-  return built(
-    "oar",
-    typeof __OAR_VERSION__ === "undefined" ? undefined : __OAR_VERSION__,
-  );
-}
-
 export function version(): string {
   return built(
     "version",
@@ -106,7 +98,6 @@ export function identity() {
     name: NAME,
     version: version(),
     protocol: PROTOCOL,
-    oar: oarVersion(),
     node: process.version,
     execPath: process.execPath,
     bundle: selfPath(),

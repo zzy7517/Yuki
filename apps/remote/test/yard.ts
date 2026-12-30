@@ -43,7 +43,7 @@ export interface Built {
       license: string;
       notice?: string;
     }[];
-    oar: string;
+    version: string;
   };
 }
 

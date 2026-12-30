@@ -355,10 +355,6 @@ function makeBundleFixture(t) {
   };
   put("scripts/remote.mjs", readFileSync(join(repo, "scripts/remote.mjs")));
   put("apps/remote/package.json", '{"version":"1.0.0"}');
-  put(
-    "apps/remote/node_modules/@botiverse/oar/package.json",
-    '{"version":"1.0.0"}',
-  );
   put("tsconfig.base.json", "{}");
   put("apps/remote/tsconfig.json", '{"extends":"../../tsconfig.base.json"}');
   put("apps/remote/src/main.ts", "console.log(__LIBRARY_MIGRATIONS__);");
@@ -635,7 +631,7 @@ test("the relocated host loads its real entry and local broker outside the works
   );
   assert.equal(shim.status, 0, shim.stderr);
   if (process.platform !== "win32") {
-    const fallback = spawnSync(
+    const brokerCheck = spawnSync(
       process.execPath,
       [
         "--import",
@@ -643,15 +639,16 @@ test("the relocated host loads its real entry and local broker outside the works
         "--input-type=module",
         "-e",
         `
-        import { pathToFileURL } from "node:url";
+        import { defaultBrokerFingerprint } from "./src/local-daemon/broker-main.ts";
         import { LocalDaemon } from "./src/local-daemon/index.ts";
+        const fp = defaultBrokerFingerprint();
+        if (!/^[0-9a-f]{12}$/u.test(fp)) throw new Error("Invalid broker fingerprint: " + fp);
         const daemon = new LocalDaemon({
           dataDir: process.env.HOME, primaryId: "host", store: { run: () => ({changes: 0}) },
-          options: { backend: "blood", bloodServerBin: process.execPath, fingerprint: "packaged", runtimeAdapters: {mode: "auto",env:{PATH:""}} },
+          warn: () => {},
+          options: { backend: "node", fingerprint: fp },
         });
-        const launch = await daemon.resolveBloodLaunch({runtime:"codex",model:null}, {machineId:null,model:null});
-        if (launch?.driverProtocol !== "oar") throw new Error("Missing adapter fallback");
-        await import(pathToFileURL(launch.oarArgs[2]).href);
+        if (daemon.fingerprint !== fp) throw new Error("Mismatched LocalDaemon fingerprint");
       `,
       ],
       {
@@ -661,7 +658,7 @@ test("the relocated host loads its real entry and local broker outside the works
         timeout: 10_000,
       },
     );
-    assert.equal(fallback.status, 0, fallback.stderr);
+    assert.equal(brokerCheck.status, 0, brokerCheck.stderr);
   }
 });
 

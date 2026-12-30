@@ -2,8 +2,6 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as oar from "@botiverse/oar";
-import * as kernel from "@botiverse/oar/kernel";
 import type { Registry } from "@yuki/runtimes";
 import { scriptedRuntime } from "../../host/test/fixtures/oar-free-testing";
 import { afterEach, describe, expect, it } from "vitest";
@@ -110,8 +108,6 @@ describe("remote daemon isolated agent profiles", () => {
         list: () => [claudeRuntime],
       },
       warn: () => undefined,
-      oar,
-      kernel,
     });
 
     const profileId = randomUUID();

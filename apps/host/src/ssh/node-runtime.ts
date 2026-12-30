@@ -72,8 +72,8 @@ export const NODE_BUILDS: Record<NodeTarget, Record<NodeKind, NodeArchive>> = {
 const NODE_DIST = `https://nodejs.org/dist/v${NODE_VERSION}`;
 
 /**
- * The least Node the remote program runs on: what the program is made of asks for, as oar does
- * (`engines.node` of `@botiverse/oar`, `>=24.0.0`; a test holds this to it). A machine with an
+ * The least Node the remote program runs on: what Yuki asks for (`engines.node` in the
+ * repository's root `package.json`, `>=24.0.0`; a test holds this to it). A machine with an
  * older one, on the PATH of a command or of its login shell, is brought this one instead.
  */
 export const MIN_NODE = 24;

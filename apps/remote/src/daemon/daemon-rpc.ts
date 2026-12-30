@@ -115,6 +115,7 @@ export function daemonHandlers(deps: DaemonDeps): DaemonHandlers {
       hello: ({ reply }) => {
         reply({
           ...self,
+          oar: "yuki-native",
           own: { ...own },
           capabilities: Object.keys(handling),
           runtimes: services.registry.list().map((runtime) => runtime.id),

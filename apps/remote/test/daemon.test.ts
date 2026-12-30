@@ -584,7 +584,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     const hello = await client.ask<{
       sha256: string;
       protocol: number;
-      oar: string;
+      version: string;
       capabilities: string[];
       runtimes: string[];
       idleMs: number;
@@ -592,7 +592,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     }>("hello");
     expect(hello.protocol).toBe(1);
     expect(hello.sha256).toBe(bundle.sha256);
-    expect(hello.oar).toBe(bundle.meta.oar);
+    expect(hello.version).toBe(bundle.meta.version);
     expect(hello.capabilities).toEqual(
       expect.arrayContaining([
         "session.start",

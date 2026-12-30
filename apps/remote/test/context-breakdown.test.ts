@@ -65,7 +65,7 @@ module.exports = async function ({ oar, kernel: kernelNamespace }) {
           resources: async () => ({ rss: 42_000, processes: 1 }),
           nativeSessionFile: async () => "/tmp/" + id + "-calls-" + calls + ".jsonl",
           dispose: async () => {
-            kernel.exited(0, null);
+            kernel.processExited(0);
           },
         };
         if (mode === "ok") {

@@ -1,6 +1,6 @@
 /*
  * The Node the host brings to a machine that has none (`ssh/node-runtime.ts`): pinned to no less
- * than what the remote program is made of asks for (oar's `engines.node`), fetched into a
+ * than what the remote program is made of asks for (Yuki's root `engines.node`), fetched into a
  * directory under the data directory that the host makes itself (nothing else does, and a first
  * real connection found none there), checked by its checksum, and refused in a sentence for a page
  * when it cannot be had, with what the fetch program said kept for the Details of the host alone.
@@ -32,27 +32,28 @@ import {
 } from "../src/ssh/node-runtime";
 import { reads } from "./sentence";
 
-/** What `@botiverse/oar` asks for of a Node, as its package says of it where a workspace keeps it. */
-function oar(): { version: string; node: string } {
-  const here = join(import.meta.dirname, "..");
-  for (const at of [
-    join(here, "node_modules", "@botiverse", "oar"),
-    join(here, "..", "remote", "node_modules", "@botiverse", "oar"),
-    join(here, "..", "..", "node_modules", "@botiverse", "oar"),
-  ]) {
-    try {
-      const parsed = JSON.parse(
-        readFileSync(join(at, "package.json"), "utf8"),
-      ) as {
-        version: string;
-        engines: { node: string };
-      };
-      return { version: parsed.version, node: parsed.engines.node };
-    } catch {
-      // Not kept there: the next place.
-    }
+/** What Yuki's root `package.json` asks for of a Node (`engines.node`). */
+function workspaceNodeEngine(): { node: string } {
+  const rootManifest = join(
+    import.meta.dirname,
+    "..",
+    "..",
+    "..",
+    "package.json",
+  );
+  const parsed: unknown = JSON.parse(readFileSync(rootManifest, "utf8"));
+  const engines =
+    typeof parsed === "object" && parsed !== null && "engines" in parsed
+      ? parsed.engines
+      : undefined;
+  const node =
+    typeof engines === "object" && engines !== null && "node" in engines
+      ? engines.node
+      : undefined;
+  if (typeof node !== "string" || node === "") {
+    throw new Error("root package.json does not declare engines.node");
   }
-  throw new Error("@botiverse/oar is nowhere a test can read its package");
+  return { node };
 }
 
 /** A stand-in for a release: a small archive, and a fetch that gives it as curl is asked to. */
@@ -159,16 +160,15 @@ describe("the Node the host brings", () => {
   });
 
   it("is pinned to no less than the Node the remote program is made of runs on", () => {
-    const { version, node } = oar();
+    const { node } = workspaceNodeEngine();
     const least = Number(/>=\s*(\d+)/u.exec(node)?.[1]);
     expect(Number.isInteger(least)).toBe(true);
-    // oar says of itself what Node it runs on; the host may ask for more, never for less.
-    expect(version).toMatch(/^\d+\.\d+\.\d+$/u);
+    // Root package.json declares what Node Yuki runs on; the host may ask for more, never for less.
     expect(MIN_NODE).toBeGreaterThanOrEqual(least);
     expect(nodeOk(`v${least}.0.0`)).toBe(true);
     expect(nodeOk(`${MIN_NODE}`)).toBe(true);
     // A Node older than that, on a machine's PATH or on its login shell's, is not run on: Node is
-    // brought instead (a 22 was taken before, which oar does not run on).
+    // brought instead (a 22 was taken before, which Yuki's runtime floor does not accept).
     expect(nodeOk(`v${least - 1}.99.9`)).toBe(false);
     expect(nodeOk("v22.22.3")).toBe(false);
     expect(nodeOk("")).toBe(false);

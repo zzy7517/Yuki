@@ -43,7 +43,6 @@ import {
 } from "@yuki/client-contracts";
 
 import { Places } from "@yuki/places";
-import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { availableInstallation, directory } from "./rpc";
 import type { WorktreeDeps } from "./worktree-rpc";
@@ -80,7 +79,6 @@ import {
   type InstallationSnapshot,
   type ListModelsResult,
   type Registry,
-  type Seat,
 } from "@yuki/runtimes";
 import {
   detectRustAcceleration,
@@ -102,8 +100,7 @@ import {
   type RemoteProfileRef,
   type ReplyOf,
 } from "@yuki/remote-protocol";
-
-type Runtime = Seat["runtime"];
+import { loadExtraRuntimes, type Runtime } from "./runtime-api";
 
 /** How long a git the host asks of has, and the most it may say. */
 const GIT_MS = 20_000;
@@ -243,7 +240,7 @@ export interface ServiceOptions {
   readonly login: LoginShellCapture;
   /** Base environment combined with `login.overlay` without mutating `process.env`. Defaults to `process.env`. */
   readonly env?: Readonly<NodeJS.ProcessEnv> | undefined;
-  /** A module of runtimes to add to oar's own (a test's scripted CLI); given the oar namespace, returning runtimes. */
+  /** A module of runtimes to add to the daemon's registry (a test's scripted CLI), returning runtimes. */
   readonly withRuntimes?: string | undefined;
   /** Runtime offering build flavor: `"remote"` omits Pi SDK; `"host"` includes all local runtimes. */
   readonly build?: "host" | "remote" | undefined;
@@ -251,8 +248,6 @@ export interface ServiceOptions {
   readonly registry?: Registry | undefined;
   /** Where a line about the work goes (the daemon's log). Nothing here fails a request because of one. */
   readonly warn?: ((message: string) => void) | undefined;
-  readonly oar: typeof import("@botiverse/oar");
-  readonly kernel: typeof import("@botiverse/oar/kernel");
 }
 
 export async function makeServices(options: ServiceOptions): Promise<Services> {
@@ -282,20 +277,14 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     }
   }
 
-  let extra: Runtime[] = [];
+  let extra: readonly Runtime[] = [];
   if (options.withRuntimes !== undefined && options.withRuntimes !== "") {
     // The host's own choice of file, on the user's machine: a CommonJS module exporting a
-    // function of the oar namespace. (`import.meta.url` is this file's URL in the sources, and
-    // the build gives the bundle the same for its own path.)
-    const loaded = createRequire(import.meta.url)(
-      options.withRuntimes,
-    ) as (names: {
-      oar: typeof import("@botiverse/oar");
-      kernel: typeof import("@botiverse/oar/kernel");
-    }) => Runtime[] | Promise<Runtime[]>;
-    extra = await loaded({ oar: options.oar, kernel: options.kernel });
+    // factory receiving Yuki's runtime and session-kernel helpers. (`import.meta.url` is this
+    // file's URL in the sources, and the build gives the bundle the same for its own path.)
+    extra = await loadExtraRuntimes(options.withRuntimes, import.meta.url);
   }
-  // What this machine offers: oar's, less the SDKs this build leaves out, plus Cursor CLI and
+  // What this machine offers: Yuki's runtime offering, less the SDKs this build leaves out, plus
   // whatever the host handed in (`--with-runtimes`).
   const offer = offered({
     build: options.build ?? "remote",

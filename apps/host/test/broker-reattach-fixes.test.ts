@@ -2034,15 +2034,17 @@ rl.on("line", (line) => {
       "package.json": JSON.stringify({ name: "@yuki/host", version: "1.0.0" }),
       "node_modules/@yuki/remote/package.json": JSON.stringify({
         name: "@yuki/remote",
-        dependencies: { "@yuki/mcp-bridge": "*", "@botiverse/oar": "0.159.1" },
+        dependencies: {
+          "@yuki/mcp-bridge": "*",
+          "@vendor/runtime-adapter": "1.0.0",
+        },
         version: "1.0.0",
       }),
-      "node_modules/@botiverse/oar/package.json": JSON.stringify({
-        name: "@botiverse/oar",
-        version: "0.159.1",
+      "node_modules/@vendor/runtime-adapter/package.json": JSON.stringify({
+        name: "@vendor/runtime-adapter",
+        version: "1.0.0",
       }),
-      "node_modules/@botiverse/oar/dist/community/vibe/session.js":
-        "// patched v1",
+      "node_modules/@vendor/runtime-adapter/dist/session.js": "// patched v1",
       "node_modules/@yuki/mcp-bridge/package.json": JSON.stringify({
         name: "@yuki/mcp-bridge",
       }),
@@ -2090,8 +2092,7 @@ rl.on("line", (line) => {
       writeFileSync(path, expectPresent(files[`node_modules/@yuki/${name}`]));
     }
     // A patch can change the installed adapter without changing its published version.
-    const adapter =
-      "node_modules/@botiverse/oar/dist/community/vibe/session.js";
+    const adapter = "node_modules/@vendor/runtime-adapter/dist/session.js";
     writeFileSync(join(runtimeB, adapter), "// patched v2");
     expect(
       defaultBrokerFingerprint(join(runtimeB, "src", "local-daemon")),
@@ -2107,7 +2108,7 @@ rl.on("line", (line) => {
     );
     expect(fpAfterDaemonEdit).not.toBe(fpA);
 
-    // Modifying deployed host package.json (e.g. upgraded @botiverse/oar) MUST change it too.
+    // Modifying deployed host package.json (e.g. upgraded external dependency) MUST change it too.
     writeFileSync(
       join(runtimeB, "package.json"),
       JSON.stringify({ name: "@yuki/host", version: "1.0.1" }),
