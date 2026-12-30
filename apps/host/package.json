@@ -26,7 +26,6 @@
     "@yuki/machine-library": "*",
     "@yuki/mcp-bridge": "*",
     "@yuki/places": "*",
-    "@yuki/relay": "*",
     "@yuki/relay-contract": "*",
     "@yuki/remote": "*",
     "@yuki/remote-protocol": "*",

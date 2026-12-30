@@ -4,8 +4,8 @@
  *
  * Verifies real OS processes with ZERO Node Host:
  * 1. `wss://` fail-closed boundary (refuses to silently downgrade to cleartext `ws://`).
- * 2. Wrong `--relay-join-secret` rejected by real `apps/relay` with zero secret leakage.
- * 3. Real `apps/relay` + real `yuki-server host` + real `yuki-server relay-bridge`:
+ * 2. Wrong `--relay-join-secret` rejected by real `yuki-server relay` with zero secret leakage.
+ * 3. Real `yuki-server relay` + real `yuki-server host` + real `yuki-server relay-bridge`:
  *    - Persistent `0600` `relay-keypair.json` + valid `yuki://pair?v=2&code=...` offer.
  *    - Real `@yuki/relay-contract` E2EE v1 (`E2eeSession.forClient`) pairing + host Ed25519
  *      proof verification + Wire `hello` + RPC round-trip (`auth.status`, `projects.create/list`).
@@ -46,7 +46,10 @@ import {
   type E2eeHello,
   type E2eeReady,
 } from "@yuki/relay-contract";
-import { startRelayServer, type RelayServer } from "@yuki/relay/server";
+import {
+  startBloodRelayServer,
+  type BloodRelayServer,
+} from "@yuki/relay-contract/blood-server";
 import {
   chmodSync,
   existsSync,
@@ -379,7 +382,7 @@ describe.skipIf(process.platform === "win32")(
   () => {
     const dirs: string[] = [];
     const children: ChildProcess[] = [];
-    const relays: RelayServer[] = [];
+    const relays: BloodRelayServer[] = [];
     const sockets: WebSocket[] = [];
     const extraServers: Server[] = [];
 
@@ -749,16 +752,17 @@ describe.skipIf(process.platform === "win32")(
       expect(existsSync(devboxWssReady)).toBe(false);
       expect(devboxWssProc.output()).toMatch(/wss:\/\//iu);
 
-      // 1b. Wrong join secret against real apps/relay: rejected fail-closed & secret never logged.
+      // 1b. Wrong join secret against real yuki-server relay: rejected fail-closed & secret never logged.
       const relayDir = makeTempDir("yuki-w10-badsec-relay-");
       const bridgeDir = makeTempDir("yuki-w10-badsec-bridge-");
       const realSecret = "top-secret-relay-join-987654";
       const wrongSecret = "wrong-join-secret-do-not-log-123456";
-      const relay = await startRelayServer({
+      const relay = await startBloodRelayServer({
         port: 0,
         hostname: "127.0.0.1",
         dbPath: `${relayDir}/relay.sqlite`,
         joinSecret: realSecret,
+        serverBin: bloodServerBin,
       });
       relays.push(relay);
 
@@ -777,14 +781,14 @@ describe.skipIf(process.platform === "win32")(
       ]);
 
       await sleep(350);
-      expect(relay.hosts()).toBe(0);
+      expect(await relay.hosts()).toBe(0);
 
       bridge.child.kill("SIGTERM");
       expect(await bridge.exited).toEqual({ code: 0, signal: null });
       expect(bridge.output()).not.toContain(wrongSecret);
       expect(bridge.output()).not.toContain(realSecret);
 
-      // 1c. Real loopback wss:// TLS 1.2+ handshake against real apps/relay behind a loopback TLS terminator:
+      // 1c. Real loopback wss:// TLS 1.2+ handshake against real yuki-server relay behind a loopback TLS terminator:
       //     - Untrusted CA MUST be rejected (relay.hosts() remains 0, zero silent downgrade).
       //     - Verified CA (YUKI_TLS_CA_FILE) MUST complete TLS + Relay control handshake (relay.hosts() === 1).
       const tlsDir = makeTempDir("yuki-s5-wss-tls-");
@@ -812,7 +816,7 @@ describe.skipIf(process.platform === "win32")(
             { YUKI_TLS_CA_FILE: wrongCaCrt },
           );
           await sleep(400);
-          expect(relay.hosts()).toBe(0);
+          expect(await relay.hosts()).toBe(0);
           badBridge.child.kill("SIGTERM");
           expect(await badBridge.exited).toEqual({ code: 0, signal: null });
 
@@ -851,7 +855,7 @@ describe.skipIf(process.platform === "win32")(
           const tlsReady = parseJsonRecord(readFileSync(tlsReadyFile, "utf8"));
           expect(tlsReady.ready).toBe(true);
           expect(tlsReady.relayUrl).toBe(`wss://127.0.0.1:${String(tlsPort)}`);
-          expect(relay.hosts()).toBe(1);
+          expect(await relay.hosts()).toBe(1);
 
           goodBridge.child.kill("SIGTERM");
           expect(await goodBridge.exited).toEqual({ code: 0, signal: null });
@@ -861,7 +865,7 @@ describe.skipIf(process.platform === "win32")(
       }
     });
 
-    test("2. relay-bridge E2E: real apps/relay + yuki-server host + E2EE v1 pairing, Wire hello/RPC, device reconnect, bad-sig refusal, relay drop/reconnect, and clean SIGTERM shutdown", async () => {
+    test("2. relay-bridge E2E: real yuki-server relay + yuki-server host + E2EE v1 pairing, Wire hello/RPC, device reconnect, bad-sig refusal, relay drop/reconnect, and clean SIGTERM shutdown", async () => {
       const relayDir = makeTempDir("yuki-w10-relay-");
       const hostDir = makeTempDir("yuki-w10-host-");
       const bridgeDir = makeTempDir("yuki-w10-bridge-");
@@ -869,12 +873,13 @@ describe.skipIf(process.platform === "win32")(
       const hostAuthToken = "wave10-host-token-abc";
       const relayDbPath = `${relayDir}/relay.sqlite`;
 
-      // Boot real apps/relay server.
-      const relay1 = await startRelayServer({
+      // Boot real yuki-server relay server.
+      const relay1 = await startBloodRelayServer({
         port: 0,
         hostname: "127.0.0.1",
         dbPath: relayDbPath,
         joinSecret,
+        serverBin: bloodServerBin,
       });
       relays.push(relay1);
       const relayPort = relay1.port;
@@ -909,13 +914,13 @@ describe.skipIf(process.platform === "win32")(
       ]);
 
       await vi.waitFor(
-        () => {
+        async () => {
           if (bridge.child.exitCode !== null) {
             throw new Error(
               `relay-bridge exited early (${String(bridge.child.exitCode)}): ${bridge.output()}`,
             );
           }
-          expect(relay1.hosts()).toBe(1);
+          expect(await relay1.hosts()).toBe(1);
           expect(existsSync(readyFile)).toBe(true);
           expect(existsSync(offerFile)).toBe(true);
         },
@@ -943,7 +948,7 @@ describe.skipIf(process.platform === "win32")(
       const pairNonce = stringField(offerData, "pairNonce");
       const inviteToken = stringField(offerData, "inviteToken");
 
-      // 2a. Pair a real E2EE v1 client via apps/relay -> relay-bridge -> yuki-server host!
+      // 2a. Pair a real E2EE v1 client via yuki-server relay -> relay-bridge -> yuki-server host!
       const deviceId = "dev_wave10_phone_01";
       const deviceKeyPair = await generateEd25519KeyPair();
       const resumeToken = randomTokenB64Url(32);
@@ -1038,17 +1043,18 @@ describe.skipIf(process.platform === "win32")(
       }
 
       await sleep(120);
-      const relay2 = await startRelayServer({
+      const relay2 = await startBloodRelayServer({
         port: relayPort,
         hostname: "127.0.0.1",
         dbPath: relayDbPath,
         joinSecret,
+        serverBin: bloodServerBin,
       });
       relays.push(relay2);
 
       await vi.waitFor(
-        () => {
-          expect(relay2.hosts()).toBe(1);
+        async () => {
+          expect(await relay2.hosts()).toBe(1);
           const refreshed = parseJsonRecord(readFileSync(readyFile, "utf8"));
           expect(
             numberField(refreshed, "reconnectCount"),
@@ -1084,8 +1090,8 @@ describe.skipIf(process.platform === "win32")(
       bridge.child.kill("SIGTERM");
       expect(await bridge.exited).toEqual({ code: 0, signal: null });
       await vi.waitFor(
-        () => {
-          expect(relay2.hosts()).toBe(0);
+        async () => {
+          expect(await relay2.hosts()).toBe(0);
         },
         { timeout: 5000, interval: 25 },
       );
@@ -2228,11 +2234,12 @@ describe.skipIf(process.platform === "win32")(
         activeInviteCount: 1,
         invites: [{ inviteId: "inv_legacy_active", scopes: ["read"] }],
       });
-      const relay = await startRelayServer({
+      const relay = await startBloodRelayServer({
         port: 0,
         hostname: "127.0.0.1",
         dbPath: `${relayDir}/relay.sqlite`,
         joinSecret,
+        serverBin: bloodServerBin,
       });
       relays.push(relay);
 
@@ -2311,13 +2318,13 @@ describe.skipIf(process.platform === "win32")(
       ]);
 
       await vi.waitFor(
-        () => {
+        async () => {
           if (bridge.child.exitCode !== null) {
             throw new Error(
               `relay-bridge exited early (${String(bridge.child.exitCode)}): ${bridge.output()}`,
             );
           }
-          expect(relay.hosts()).toBe(1);
+          expect(await relay.hosts()).toBe(1);
           expect(existsSync(relayReadyFile)).toBe(true);
           expect(existsSync(relayOfferFile)).toBe(true);
         },
@@ -2585,11 +2592,12 @@ describe.skipIf(process.platform === "win32")(
       const authToken = "wave11b-inproc-master-token";
       const joinSecret = "wave11b-inproc-join-secret";
 
-      const relay = await startRelayServer({
+      const relay = await startBloodRelayServer({
         port: 0,
         hostname: "127.0.0.1",
         dbPath: `${relayDir}/relay.sqlite`,
         joinSecret,
+        serverBin: bloodServerBin,
       });
       relays.push(relay);
 

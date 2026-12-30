@@ -172,7 +172,7 @@ function appImports(file: string, contents: string): string[] {
 
 const apps = new Set(readdirSync("apps"));
 const publicEntries = new Set(
-  ["remote", "relay"].flatMap((dir) => {
+  ["remote"].flatMap((dir) => {
     const { name, exports }: { name: string; exports: Record<string, string> } =
       JSON.parse(readFileSync(`apps/${dir}/package.json`, "utf8"));
     return Object.keys(exports).map((key) => name + key.slice(1));

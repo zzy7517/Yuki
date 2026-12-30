@@ -6,7 +6,7 @@
  * 2. Live pairing offers (`yuki://pair?v=2&code=...`) via both `relay.createPairingCode` and
  *    Devbox Unix socket `POST /phone`, TTL expiry refusal, immediate live-connection eviction &
  *    resume-credential invalidation on `relay.revokeDevice`, and clean re-pairing.
- * 3. Offline-Mac live task execution over real `apps/relay` + real standalone persistent Devbox
+ * 3. Offline-Mac live task execution over real `yuki-server relay` + real standalone persistent Devbox
  *    `yuki-server host --relay --devbox` + `mock-acp-agent.mjs` + real `@yuki/relay-contract` E2EE:
  *    Mac Host is completely stopped (`SIGTERM` + PID dead), phone creates & runs a brand-new task
  *    over E2EE Relay, ACP creates & modifies a workspace file on Devbox, phone receives real-time
@@ -33,7 +33,10 @@ import {
   type E2eeHello,
   type E2eeReady,
 } from "@yuki/relay-contract";
-import { startRelayServer, type RelayServer } from "@yuki/relay/server";
+import {
+  startBloodRelayServer,
+  type BloodRelayServer,
+} from "@yuki/relay-contract/blood-server";
 import {
   chmodSync,
   existsSync,
@@ -332,7 +335,7 @@ describe.skipIf(process.platform === "win32")(
   () => {
     const dirs: string[] = [];
     const children: ChildProcess[] = [];
-    const relays: RelayServer[] = [];
+    const relays: BloodRelayServer[] = [];
     const sockets: WebSocket[] = [];
 
     afterEach(async () => {
@@ -764,11 +767,12 @@ describe.skipIf(process.platform === "win32")(
       const macAuthToken = "w13-08-mac-token-alpha";
       const devboxAuthToken = "w13-08-devbox-token-alpha";
 
-      const relay = await startRelayServer({
+      const relay = await startBloodRelayServer({
         port: 0,
         hostname: "127.0.0.1",
         dbPath: `${relayDir}/relay.sqlite`,
         joinSecret,
+        serverBin: bloodServerBin,
       });
       relays.push(relay);
 
@@ -988,7 +992,7 @@ esac
       if (offer1 === undefined) {
         throw new Error("expected valid PairingOfferV2");
       }
-      await sleepMs(80); // allow bridge 20ms poll tick to complete `invite-create` on apps/relay
+      await sleepMs(80); // allow bridge 20ms poll tick to complete `invite-create` on yuki-server relay
 
       const phone1Id = "dev_w13_phone_01";
       const phone1Key = await generateEd25519KeyPair();
@@ -1118,12 +1122,13 @@ esac
       const macAuthToken = "w13-08-mac-token-live";
       const devboxAuthToken = "w13-08-devbox-token-live";
 
-      // 1. Start real `apps/relay`, Mac Host, and standalone persistent Devbox Host with mock ACP agent!
-      const relay = await startRelayServer({
+      // 1. Start real `yuki-server relay`, Mac Host, and standalone persistent Devbox Host with mock ACP agent!
+      const relay = await startBloodRelayServer({
         port: 0,
         hostname: "127.0.0.1",
         dbPath: `${relayDir}/relay.sqlite`,
         joinSecret,
+        serverBin: bloodServerBin,
       });
       relays.push(relay);
 

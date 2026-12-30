@@ -11,7 +11,6 @@ on:
       - "packages/native/**"
       - "packages/relay-core/**"
       - "packages/relay-contract/**"
-      - "apps/relay/**"
       - "apps/relay-cloudflare/**"
       - "packages/mcp-bridge/**"
       - "packages/machine-library/src/mcp/**"

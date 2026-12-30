@@ -583,11 +583,7 @@ function stageHost(root, runtime) {
           "node_modules",
           name,
         );
-        stage(
-          (["remote", "relay"].includes(folder) ? "apps/" : "packages/") +
-            folder,
-          pkg,
-        );
+        stage((folder === "remote" ? "apps/" : "packages/") + folder, pkg);
         symlinkSync(relative(dirname(link), pkg), link);
       } else {
         symlinkSync(join(from, "node_modules", name), link);
