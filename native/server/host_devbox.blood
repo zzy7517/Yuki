@@ -1336,15 +1336,17 @@ priv fn devbox_try_handle_http(
             },
         }
         if revoked {
-            if (try host_relay_random_token(12u64)) is .Ok(req_id) {
-                match try host_relay_queue_pending_revoke(db, dev_id, "rev-$req_id", now_ms) {
-                    .Ok(()) => (),
-                    .Err(_) => {
-                        devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "application/json", "{\"ok\":false,\"error\":\"revoke_queue_failed\"}")
-                        conn.handled = true
-                        return true
-                    },
-                }
+            let rev_req_id = match try host_relay_random_token(12u64) {
+                .Ok(tok) => "rev-$tok",
+                .Err(_) => "rev-$dev_id-$now_ms",
+            }
+            match try host_relay_queue_pending_revoke(db, dev_id, rev_req_id, now_ms) {
+                .Ok(()) => (),
+                .Err(_) => {
+                    devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "application/json", "{\"ok\":false,\"error\":\"revoke_queue_failed\"}")
+                    conn.handled = true
+                    return true
+                },
             }
         }
         let w = std.json.Writer.with_capacity(128)

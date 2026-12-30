@@ -38,6 +38,7 @@ priv struct DrelaySshHostInfo {
     updated_at: i64
     machine_status: str
     ssh_last_test_ok: Option<bool>
+    machine_home: Option<str>
 }
 
 priv struct DrelayPersistedConfig {
@@ -705,12 +706,27 @@ priv fn drelay_trim_trailing_slash(p: str) -> str {
     drelay_sub(p, 0u64, end)
 }
 
-priv fn drelay_isolated_devbox_data_dir(mac_data_dir: str, host_id: str) -> str {
+priv fn drelay_isolated_devbox_data_dir(
+    mac_data_dir: str,
+    machine_home: Option<str>,
+    host_id: str,
+) -> str {
     let slug = drelay_safe_dir_slug(host_id)
     let mac_clean = drelay_trim_trailing_slash(mac_data_dir)
-    let candidate = "~/.yuki/devbox-hosts/$slug"
+    let candidate = match machine_home {
+        .Some(h) => {
+            let trimmed = h.trim()
+            if !trimmed.is_empty() && trimmed.byte(0) == '/' {
+                let base = drelay_trim_trailing_slash(trimmed)
+                "$base/.yuki/devbox-hosts/$slug"
+            } else {
+                "/var/tmp/yuki-devbox-hosts/$slug"
+            }
+        },
+        .None => "/var/tmp/yuki-devbox-hosts/$slug",
+    }
     if drelay_trim_trailing_slash(candidate) == mac_clean {
-        return "~/.yuki/devbox-hosts/isolated-$slug"
+        return "$candidate-isolated"
     }
     candidate
 }
@@ -720,7 +736,7 @@ priv fn drelay_lookup_ssh_host_info(
     host_id: str,
 ) -> Option<DrelaySshHostInfo> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
-        "SELECT sh.id, sh.machine_id, sh.label, sh.host, sh.updated_at, m.status, sh.last_test_ok
+        "SELECT sh.id, sh.machine_id, sh.label, sh.host, sh.updated_at, m.status, sh.last_test_ok, m.home
          FROM ssh_host sh
          JOIN machine m ON m.id = sh.machine_id
          WHERE sh.id = ?1 AND sh.removed_at IS NULL
@@ -742,6 +758,7 @@ priv fn drelay_lookup_ssh_host_info(
                 updated_at: stmt.column_i64(4),
                 machine_status: stmt.column_text(5)?,
                 ssh_last_test_ok: ok_opt,
+                machine_home: stmt.column_text_opt(7)?,
             })
         },
         .Done => .None,
@@ -751,7 +768,7 @@ priv fn drelay_lookup_ssh_host_info(
 priv fn drelay_list_online_ssh_hosts(db: SqliteDb) -> Vec<DrelaySshHostInfo> needs { SqliteFfi } fails { ServerError } {
     let out: Vec<DrelaySshHostInfo> = []
     let stmt = db.prepare(
-        "SELECT sh.id, sh.machine_id, sh.label, sh.host, sh.updated_at, m.status, sh.last_test_ok
+        "SELECT sh.id, sh.machine_id, sh.label, sh.host, sh.updated_at, m.status, sh.last_test_ok, m.home
          FROM ssh_host sh
          JOIN machine m ON m.id = sh.machine_id
          WHERE sh.removed_at IS NULL AND m.kind = 'ssh' AND m.status = 'online' AND sh.last_test_ok = 1
@@ -774,6 +791,7 @@ priv fn drelay_list_online_ssh_hosts(db: SqliteDb) -> Vec<DrelaySshHostInfo> nee
                     updated_at: stmt.column_i64(4),
                     machine_status: stmt.column_text(5)?,
                     ssh_last_test_ok: ok_opt,
+                    machine_home: stmt.column_text_opt(7)?,
                 })
                 continue
             },
@@ -846,88 +864,164 @@ priv fn drelay_auto_setup_ssh_host(
         }
     }
 
-    let devbox_data_dir = drelay_isolated_devbox_data_dir(mac_data_dir, info.host_id)
+    let devbox_data_dir = drelay_isolated_devbox_data_dir(mac_data_dir, info.machine_home, info.host_id)
     let socket_path = std.path.join(devbox_data_dir, "host.sock")
     let preserved_runs = drelay_active_mac_runs_on_machine(db, info.machine_id)?
 
-    // Generate a standalone Devbox cryptographic identity (distinct from Mac Host identity!).
-    let raw_x = try {
-        std.sys.Random.bytes(32u64)?
-    } catch {
-        err => fail ServerError.Io { context: "devbox.autosetup_rand", detail: "getentropy failed: ${err.code}" },
-    }
-    let raw_ed = try {
-        std.sys.Random.bytes(32u64)?
-    } catch {
-        err => fail ServerError.Io { context: "devbox.autosetup_rand", detail: "getentropy failed: ${err.code}" },
-    }
-    let x_arr: [u8; 32] = [0u8; 32]
-    let ed_arr: [u8; 32] = [0u8; 32]
-    for i in 0u64..32u64 {
-        x_arr[i] = raw_x[i]
-        ed_arr[i] = raw_ed[i]
-    }
-    let dbx_xpub_b64 = host_relay_b64url_encode(std.crypto.x25519_public(x_arr))
-    let dbx_epub_b64 = host_relay_b64url_encode(std.crypto.ed25519_public(ed_arr))
-    let dbx_relay_host_id = host_relay_derive_host_id(dbx_xpub_b64)?
-    if dbx_relay_host_id == mac_identity.relay_host_id {
-        fail ServerError.Assertion { detail: "devbox identity collided with Mac host identity" }
+    let offer_key = "${DRELAY_DEVBOX_OFFER_PREFIX}${info.host_id}"
+    let pair_key = "${DRELAY_DEVBOX_PAIR_PREFIX}${info.host_id}"
+
+    // Preserve any already-staged real remote Devbox offer / pair_offer for the current
+    // `sshHostUpdatedAt` and `relayUrl` — NEVER clobber real remote offers with ephemeral keys!
+    let staged_offer_host_id: Option<str> = .None
+    let keep_staged_offer = false
+    if host_db_get_setting(db, offer_key)? is .Some(orow) {
+        let ob = std.bytes.Bytes.with_capacity(orow.value.len())
+        ob.push_str(orow.value)
+        let ocur = std.json.Cursor.new(ob.view_of())
+        if (try ocur.next_doc()) is .Ok(.Some(odoc)) {
+            let rid = acp_json_opt_str(odoc, "relayHostId") ?? ""
+            let ourl = acp_json_opt_str(odoc, "url") ?? ""
+            let oexp = acp_json_opt_i64(odoc, "expiresAt") ?? 0i64
+            let oxpub = acp_json_opt_str(odoc, "hostX25519PubB64") ?? ""
+            let oepub = acp_json_opt_str(odoc, "hostEd25519PubB64") ?? ""
+            let ononce = acp_json_opt_str(odoc, "pairNonce") ?? ""
+            if host_relay_valid_device_id(rid)
+                && rid != mac_identity.relay_host_id
+                && ourl == relay_url
+                && oexp > now_ms
+                && !oxpub.is_empty()
+                && !oepub.is_empty()
+                && !ononce.is_empty()
+            {
+                keep_staged_offer = true
+                staged_offer_host_id = .Some(rid)
+            }
+        }
     }
 
-    let pair_nonce = host_relay_random_token(24u64)?
-    let invite_token = host_relay_random_token(32u64)?
-    let expires_at = now_ms + HOST_RELAY_INVITE_TTL_MS
-    let host_name = if !info.label.trim().is_empty() { info.label.trim() } else { info.host.clone() }
+    let keep_staged_pair = false
+    let staged_pair_host_id: Option<str> = .None
+    if host_db_get_setting(db, pair_key)? is .Some(prow) {
+        let pb = std.bytes.Bytes.with_capacity(prow.value.len())
+        pb.push_str(prow.value)
+        let pcur = std.json.Cursor.new(pb.view_of())
+        if (try pcur.next_doc()) is .Ok(.Some(pdoc)) {
+            let puri = acp_json_opt_str(pdoc, "uri") ?? ""
+            let pexp = acp_json_opt_i64(pdoc, "expiresAt") ?? 0i64
+            let piexp = acp_json_opt_i64(pdoc, "inviteExpiresAt") ?? pexp
+            let ver_ok = match acp_json_opt_i64(pdoc, "sshHostUpdatedAt") {
+                .Some(v) => v == info.updated_at,
+                .None => true,
+            }
+            if ver_ok && drelay_starts_with_ci(puri, "yuki://pair?") && relay_pair_deadline(now_ms, pexp, piexp) > 0i64 {
+                keep_staged_pair = true
+                if acp_json_opt_str(pdoc, "relayHostId") is .Some(prid) {
+                    if host_relay_valid_device_id(prid) && prid != mac_identity.relay_host_id {
+                        staged_pair_host_id = .Some(prid)
+                    }
+                }
+            }
+        }
+    }
 
-    // Canonical 8-field DevboxOffer (ZERO joinSecret).
-    let ow = std.json.Writer.with_capacity(384)
-    ow.begin_object()
-    ow.field_str("relayHostId", dbx_relay_host_id)
-    ow.field_str("hostX25519PubB64", dbx_xpub_b64)
-    ow.field_str("hostEd25519PubB64", dbx_epub_b64)
-    ow.field_str("hostName", host_name)
-    ow.field_str("pairNonce", pair_nonce)
-    ow.field_i64("expiresAt", expires_at)
-    ow.field_i64("relayEpoch", relay_epoch)
-    ow.field_str("url", relay_url)
-    ow.end_object()
-    let offer_json = ow.finish()
+    let new_offer_json: Option<str> = .None
+    let new_pair_offer_json: Option<str> = .None
+    let dbx_relay_host_id = match staged_offer_host_id {
+        .Some(id) => id,
+        .None => match staged_pair_host_id {
+            .Some(id) => id,
+            .None => "",
+        },
+    }
 
-    // Canonical PairingOfferV2 `yuki://pair?v=2&code=...` (ZERO joinSecret).
-    let pw = std.json.Writer.with_capacity(512)
-    pw.begin_object()
-    pw.field_i64("v", 2i64)
-    pw.field_str("relayHostId", dbx_relay_host_id)
-    pw.field_str("hostName", host_name)
-    pw.field_str("hostX25519PubB64", dbx_xpub_b64)
-    pw.field_str("hostEd25519PubB64", dbx_epub_b64)
-    pw.key("directOrigins")
-    pw.begin_array()
-    pw.end_array()
-    pw.field_str("pairNonce", pair_nonce)
-    pw.field_i64("expiresAt", expires_at)
-    pw.key("relay")
-    pw.begin_object()
-    pw.field_str("url", relay_url)
-    pw.field_i64("relayEpoch", relay_epoch)
-    pw.field_str("inviteToken", invite_token)
-    pw.field_i64("inviteExpiresAt", expires_at)
-    pw.end_object()
-    pw.field_str("mode", "relay-only")
-    pw.end_object()
-    let p_bytes = pw.finish_bytes()
-    let p_code = host_relay_b64url_encode(p_bytes.view_of())
-    let pair_uri = "yuki://pair?v=2&code=$p_code"
+    if !keep_staged_offer || !keep_staged_pair || dbx_relay_host_id.is_empty() {
+        // Generate a standalone Devbox cryptographic identity (distinct from Mac Host identity!).
+        let raw_x = try {
+            std.sys.Random.bytes(32u64)?
+        } catch {
+            err => fail ServerError.Io { context: "devbox.autosetup_rand", detail: "getentropy failed: ${err.code}" },
+        }
+        let raw_ed = try {
+            std.sys.Random.bytes(32u64)?
+        } catch {
+            err => fail ServerError.Io { context: "devbox.autosetup_rand", detail: "getentropy failed: ${err.code}" },
+        }
+        let x_arr: [u8; 32] = [0u8; 32]
+        let ed_arr: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            x_arr[i] = raw_x[i]
+            ed_arr[i] = raw_ed[i]
+        }
+        let dbx_xpub_b64 = host_relay_b64url_encode(std.crypto.x25519_public(x_arr))
+        let dbx_epub_b64 = host_relay_b64url_encode(std.crypto.ed25519_public(ed_arr))
+        let gen_host_id = host_relay_derive_host_id(dbx_xpub_b64)?
+        if gen_host_id == mac_identity.relay_host_id {
+            fail ServerError.Assertion { detail: "devbox identity collided with Mac host identity" }
+        }
+        if dbx_relay_host_id.is_empty() {
+            dbx_relay_host_id = gen_host_id.clone()
+        }
 
-    let po = std.json.Writer.with_capacity(pair_uri.len() + 128)
-    po.begin_object()
-    po.field_str("uri", pair_uri)
-    po.field_i64("expiresAt", expires_at)
-    po.field_i64("inviteExpiresAt", expires_at)
-    po.field_i64("sshHostUpdatedAt", info.updated_at)
-    po.field_str("relayHostId", dbx_relay_host_id)
-    po.end_object()
-    let pair_offer_json = po.finish()
+        let pair_nonce = host_relay_random_token(24u64)?
+        let invite_token = host_relay_random_token(32u64)?
+        let expires_at = now_ms + HOST_RELAY_INVITE_TTL_MS
+        let host_name = if !info.label.trim().is_empty() { info.label.trim() } else { info.host.clone() }
+
+        if !keep_staged_offer {
+            // Canonical 8-field DevboxOffer (ZERO joinSecret).
+            let ow = std.json.Writer.with_capacity(384)
+            ow.begin_object()
+            ow.field_str("relayHostId", gen_host_id)
+            ow.field_str("hostX25519PubB64", dbx_xpub_b64)
+            ow.field_str("hostEd25519PubB64", dbx_epub_b64)
+            ow.field_str("hostName", host_name)
+            ow.field_str("pairNonce", pair_nonce)
+            ow.field_i64("expiresAt", expires_at)
+            ow.field_i64("relayEpoch", relay_epoch)
+            ow.field_str("url", relay_url)
+            ow.end_object()
+            new_offer_json = .Some(ow.finish())
+        }
+
+        if !keep_staged_pair {
+            // Canonical PairingOfferV2 `yuki://pair?v=2&code=...` (ZERO joinSecret).
+            let pw = std.json.Writer.with_capacity(512)
+            pw.begin_object()
+            pw.field_i64("v", 2i64)
+            pw.field_str("relayHostId", gen_host_id)
+            pw.field_str("hostName", host_name)
+            pw.field_str("hostX25519PubB64", dbx_xpub_b64)
+            pw.field_str("hostEd25519PubB64", dbx_epub_b64)
+            pw.key("directOrigins")
+            pw.begin_array()
+            pw.end_array()
+            pw.field_str("pairNonce", pair_nonce)
+            pw.field_i64("expiresAt", expires_at)
+            pw.key("relay")
+            pw.begin_object()
+            pw.field_str("url", relay_url)
+            pw.field_i64("relayEpoch", relay_epoch)
+            pw.field_str("inviteToken", invite_token)
+            pw.field_i64("inviteExpiresAt", expires_at)
+            pw.end_object()
+            pw.field_str("mode", "relay-only")
+            pw.end_object()
+            let p_bytes = pw.finish_bytes()
+            let p_code = host_relay_b64url_encode(p_bytes.view_of())
+            let pair_uri = "yuki://pair?v=2&code=$p_code"
+
+            let po = std.json.Writer.with_capacity(pair_uri.len() + 128)
+            po.begin_object()
+            po.field_str("uri", pair_uri)
+            po.field_i64("expiresAt", expires_at)
+            po.field_i64("inviteExpiresAt", expires_at)
+            po.field_i64("sshHostUpdatedAt", info.updated_at)
+            po.field_str("relayHostId", gen_host_id)
+            po.end_object()
+            new_pair_offer_json = .Some(po.finish())
+        }
+    }
 
     let sw = std.json.Writer.with_capacity(512)
     sw.begin_object()
@@ -960,12 +1054,14 @@ priv fn drelay_auto_setup_ssh_host(
     sw.end_object()
     let setup_json = sw.finish()
 
-    let offer_key = "${DRELAY_DEVBOX_OFFER_PREFIX}${info.host_id}"
-    let pair_key = "${DRELAY_DEVBOX_PAIR_PREFIX}${info.host_id}"
     db.with_transaction({ =>
         let _ = host_db_set_setting(db, setup_key, setup_json.clone(), now_ms)?
-        let _ = host_db_set_setting(db, offer_key, offer_json, now_ms)?
-        let _ = host_db_set_setting(db, pair_key, pair_offer_json, now_ms)?
+        if new_offer_json is .Some(ojson) {
+            let _ = host_db_set_setting(db, offer_key, ojson, now_ms)?
+        }
+        if new_pair_offer_json is .Some(pjson) {
+            let _ = host_db_set_setting(db, pair_key, pjson, now_ms)?
+        }
     })?
     .Some(setup_json)
 }
@@ -1326,10 +1422,12 @@ priv fn drelay_handle_revoke_device(
     }
     if revoked {
         host_subsystems_queue_revoked_device(mut rt.subs, device_id)
-        if (try host_relay_random_token(12u64)) is .Ok(req_id) {
-            if (try host_relay_queue_pending_revoke(db, device_id, "rev-$req_id", now_ms)) is .Err(err) {
-                return .Err { message: err.format(), problem_code: .Some("db_error") }
-            }
+        let rev_req_id = match try host_relay_random_token(12u64) {
+            .Ok(tok) => "rev-$tok",
+            .Err(_) => "rev-$device_id-$now_ms",
+        }
+        if (try host_relay_queue_pending_revoke(db, device_id, rev_req_id, now_ms)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
         }
     }
     let ev_w = std.json.Writer.with_capacity(128)

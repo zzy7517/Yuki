@@ -851,6 +851,42 @@ pub fn host_relay_set_device_scopes(
     })?
 }
 
+/// Atomically registers an E2EE paired device and applies its granted `scopes` fail-closed.
+/// If applying non-default `scopes` fails for any reason, immediately revokes `device_id`
+/// in `yuki.sqlite` and queues `relay.pending_revoke.<device_id>` so the device is NEVER
+/// left active with escalated `["*"]` admin permissions!
+pub fn host_relay_finalize_e2ee_pair_device(
+    db: SqliteDb,
+    input: DeviceRegisterE2eeInput,
+    granted_scopes: Option<Vec<str>>,
+    now_ms: i64,
+) -> Result<(), ServerError> needs { SqliteFfi } {
+    let dev_id = input.device_id.clone()
+    if (try device_store_register_e2ee(db, input, now_ms)) is .Err(err) {
+        return .Err(err)
+    }
+    if granted_scopes is .Some(scopes) {
+        if (try host_relay_set_device_scopes(db, dev_id, scopes, now_ms)) is .Err(err) {
+            let rollback_detail = ""
+            if (try device_store_revoke(db, dev_id, now_ms)) is .Err(rev_err) {
+                rollback_detail = "rollback revoke failed: ${rev_err.format()}"
+            }
+            if (try host_relay_queue_pending_revoke(db, dev_id, "rev-scope-$dev_id-$now_ms", now_ms)) is .Err(q_err) {
+                let q_msg = "queue revoke failed: ${q_err.format()}"
+                rollback_detail = if rollback_detail == "" { q_msg } else { "$rollback_detail; $q_msg" }
+            }
+            if rollback_detail != "" {
+                return .Err(ServerError.Io {
+                    context: "relay.pair_scope_rollback",
+                    detail: "${err.format()}; $rollback_detail",
+                })
+            }
+            return .Err(err)
+        }
+    }
+    .Ok(())
+}
+
 priv fn relay_encode_wire_call_error(request_id: str, code: str, message: str) -> str {
     let w = std.json.Writer.with_capacity(192)
     w.begin_object()
@@ -866,9 +902,9 @@ priv fn relay_encode_wire_call_error(request_id: str, code: str, message: str) -
     w.finish()
 }
 
-/// Enforces `CallerContext` scopes (`read` / `client` / admin restrictions) and `local_only`
-/// guards on incoming Wire JSON frames sent by a paired Relay or Devbox device BEFORE
-/// forwarding to the local `yuki-server host` upstream socket.
+/// Enforces `CallerContext` scopes (`read` / `client` / admin restrictions), `local_only`
+/// guards, strict JSON validity, and canonical Wire op allowlisting on incoming Wire JSON
+/// frames sent by a paired Relay or Devbox device BEFORE forwarding upstream.
 /// Returns `.Some(error_reply_json)` when denied, or `.None` when permitted.
 pub fn host_relay_check_wire_frame_scope(
     db: SqliteDb,
@@ -892,7 +928,10 @@ pub fn host_relay_check_wire_frame_scope(
     let cur = std.json.Cursor.new(b.view_of())
     let doc = match try cur.next_doc() {
         .Ok(.Some(d)) => d,
-        _ => return .None,
+        _ => return .Some("{\"type\":\"error\",\"code\":\"invalid_frame\",\"message\":\"malformed Wire JSON frame\"}"),
+    }
+    if !(acp_json_kind_or_null(doc) is .Object) {
+        return .Some("{\"type\":\"error\",\"code\":\"invalid_frame\",\"message\":\"Wire frame must be a JSON object\"}")
     }
     let op_name = acp_json_opt_str(doc, "op") ?? ""
     let caller = CallerContext.paired(0u64, dev.id, transport, .Some(dev.scopes), .None, now_ms)
@@ -914,7 +953,9 @@ pub fn host_relay_check_wire_frame_scope(
                 "local desktop required for $target.$action",
             ))
         }
-    } else if op_name == "subscribe" {
+        return .None
+    }
+    if op_name == "subscribe" {
         let target = acp_json_opt_str(doc, "target") ?? ""
         if !caller_permits_target_read(caller, target) {
             let w = std.json.Writer.with_capacity(160)
@@ -925,8 +966,18 @@ pub fn host_relay_check_wire_frame_scope(
             w.end_object()
             return .Some(w.finish())
         }
+        return .None
     }
-    .None
+    if op_name == "hello" || op_name == "unsubscribe" || op_name == "ping" || op_name == "pong" {
+        return .None
+    }
+    let ew = std.json.Writer.with_capacity(160)
+    ew.begin_object()
+    ew.field_str("type", "error")
+    ew.field_str("code", "unknown_op")
+    ew.field_str("message", "unsupported Wire op '$op_name'")
+    ew.end_object()
+    .Some(ew.finish())
 }
 
 // ============================================================================
@@ -3701,6 +3752,8 @@ pub fn host_relay_run_bridge(
                                                                             )) is .Ok(()) {
                                                                                 pair_offer_written = true
                                                                             }
+                                                                        } else {
+                                                                            let _ = relay_nonce_claim(mut nonces, pi.pair_nonce, .Relay, tick_ms)
                                                                         }
                                                                     }
                                                                 }
@@ -3710,6 +3763,7 @@ pub fn host_relay_run_bridge(
                                                                 if pending_db_invites.remove(rid) is .Some(dbi) {
                                                                     if !ok || dbi.expires_at <= tick_ms {
                                                                         let _ = nonce_scopes.remove(dbi.pair_nonce)
+                                                                        let _ = relay_nonce_claim(mut nonces, dbi.pair_nonce, .Relay, tick_ms)
                                                                     }
                                                                     match try host_db_delete_setting(db, dbi.setting_key) {
                                                                         .Ok(_) => (),
@@ -3775,7 +3829,8 @@ pub fn host_relay_run_bridge(
                                                                             relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "credential_install_failed")
                                                                         } else {
                                                                             leg.auth_in_flight = false
-                                                                            let reg_ok = (try device_store_register_e2ee(
+                                                                            let granted_scopes = nonce_scopes.remove(pi.pair_nonce)
+                                                                            let finalize_res = host_relay_finalize_e2ee_pair_device(
                                                                                 db,
                                                                                 DeviceRegisterE2eeInput {
                                                                                     device_id: pi.device_id.clone(),
@@ -3783,19 +3838,13 @@ pub fn host_relay_run_bridge(
                                                                                     pub_key: pi.device_pub_key_b64.clone(),
                                                                                     transport: "relay",
                                                                                 },
+                                                                                granted_scopes,
                                                                                 tick_ms,
-                                                                            )) is .Ok(_)
-                                                                            if !reg_ok {
-                                                                                relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_id_exists")
+                                                                            )
+                                                                            if finalize_res is .Err(err) {
+                                                                                std.sys.Stdio.eprintln("yuki-server relay-bridge: finalize paired device '${pi.device_id}' failed: ${err.format()}")
+                                                                                relay_fail_leg(mut leg, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_register_failed")
                                                                             } else {
-                                                                                if nonce_scopes.remove(pi.pair_nonce) is .Some(granted_scopes) {
-                                                                                    if !granted_scopes.is_empty() {
-                                                                                        match try host_relay_set_device_scopes(db, pi.device_id, granted_scopes, tick_ms) {
-                                                                                            .Ok(()) => (),
-                                                                                            .Err(err) => std.sys.Stdio.eprintln("yuki-server relay-bridge: set device scopes failed: ${err.format()}"),
-                                                                                        }
-                                                                                    }
-                                                                                }
                                                                                 leg.authenticated = true
                                                                                 leg.device_id = .Some(pi.device_id.clone())
                                                                                 let conn_devs = relay_collect_connected_devices(legs)

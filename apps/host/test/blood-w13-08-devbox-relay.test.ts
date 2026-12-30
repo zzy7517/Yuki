@@ -777,8 +777,8 @@ describe.skipIf(process.platform === "win32")(
         const mdb = new DatabaseSync(`${macDir}/yuki.sqlite`);
         try {
           mdb.exec(`
-            INSERT INTO machine (id, kind, name, status, fingerprint, created_at)
-            VALUES ('mach-dbx-1', 'ssh', 'devbox-1', 'online', 'SHA256:devbox-fp-1', 1000);
+            INSERT INTO machine (id, kind, name, status, fingerprint, home, created_at)
+            VALUES ('mach-dbx-1', 'ssh', 'devbox-1', 'online', 'SHA256:devbox-fp-1', '/home/devbox-e2e', 1000);
             INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at, last_test_ok)
             VALUES ('sh-dbx-1', 'mach-dbx-1', 'Devbox 1', 'devbox-1.internal', 22, 'manual', 1000, 7777, 1);
             INSERT INTO task (id, title, description, status, machine_id, workspace_mode, created_at, updated_at)
@@ -852,7 +852,12 @@ describe.skipIf(process.platform === "win32")(
             const setup = parseJsonRecord(stringField(setupRow, "value"));
             expect(setup.preserveMacSshRuns).toBe(true);
             expect(setup.preservedMacRunIds).toEqual(["run-mac-ssh-keep"]);
-            expect(stringField(setup, "devboxDataDir")).not.toBe(macDir);
+            const devboxDataDir = stringField(setup, "devboxDataDir");
+            expect(devboxDataDir).toBe(
+              "/home/devbox-e2e/.yuki/devbox-hosts/sh-dbx-1",
+            );
+            expect(devboxDataDir.startsWith("~")).toBe(false);
+            expect(devboxDataDir).not.toBe(macDir);
             expect(arrayField(setup, "launchArgs")).toEqual(
               expect.arrayContaining([
                 "host",

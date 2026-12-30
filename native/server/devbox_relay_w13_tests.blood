@@ -21,11 +21,11 @@ test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SS
         let now = 1_767_100_000_000i64
         let _ = host_db_ensure_primary_machine(db, "mac-owner", .Some(tmp.path()), server_platform(), now)?
         db.exec(
-            "INSERT INTO machine (id, kind, name, status, fingerprint, created_at)
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, created_at)
              VALUES
-               ('mach-online', 'ssh', 'devbox-alpha', 'online', 'SHA256:alpha-fp', 1000),
-               ('mach-offline', 'ssh', 'devbox-offline', 'offline', 'SHA256:off-fp', 1000),
-               ('mach-unverified', 'ssh', 'devbox-bad', 'online', 'SHA256:bad-fp', 1000);
+               ('mach-online', 'ssh', 'devbox-alpha', 'online', 'SHA256:alpha-fp', '/home/devbox-user', 1000),
+               ('mach-offline', 'ssh', 'devbox-offline', 'offline', 'SHA256:off-fp', '/home/off-user', 1000),
+               ('mach-unverified', 'ssh', 'devbox-bad', 'online', 'SHA256:bad-fp', '/home/bad-user', 1000);
              INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at, last_test_ok, last_test_kind)
              VALUES
                ('sh-online', 'mach-online', 'Devbox Alpha', 'alpha.internal', 22, 'manual', 1000, 5000, 1, NULL),
@@ -84,12 +84,14 @@ test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SS
         assert host_db_get_setting(db, "devbox.autosetup.sh-offline")?.is_none()
         assert host_db_get_setting(db, "devbox.autosetup.sh-mismatch")?.is_none()
 
-        // 3. Auto-setup uses isolated Devbox data dir (distinct from Mac data_dir) & distinct relayHostId,
-        //    and Mac-owned SSH run stays completely untouched (`running`).
+        // 3. Auto-setup uses absolute `machine.home` path (NEVER literal `~`), distinct from Mac data_dir &
+        //    distinct relayHostId, and Mac-owned SSH run stays completely untouched (`running`).
         let .Some(setup_row) = host_db_get_setting(db, "devbox.autosetup.sh-online")? else {
             assert false
             return
         }
+        assert setup_row.value.contains("\"/home/devbox-user/.yuki/devbox-hosts/sh-online\"")
+        assert !setup_row.value.contains("\"~/.yuki")
         assert !setup_row.value.contains(tmp.path())
         assert !setup_row.value.contains(join_secret)
         let mac_id = host_relay_load_or_create_identity(tmp.path())?
@@ -428,5 +430,113 @@ test "W13-08 R3: E2EE Wire-frame scope gate enforces read/client/admin limits an
             now + 25,
         )
         assert rev_call is .Some(msg) && msg.contains("\"code\":\"device_revoked\"")
+
+        // Verifier P0 regressions: malformed JSON, non-object JSON, and unknown Wire `op` MUST fail closed!
+        let bad_json = host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "NOT_JSON{{{",
+            now + 30,
+        )
+        assert bad_json is .Some(msg) && msg.contains("\"code\":\"invalid_frame\"")
+        let non_obj = host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "[1,2,3]",
+            now + 30,
+        )
+        assert non_obj is .Some(msg) && msg.contains("\"code\":\"invalid_frame\"")
+        let unknown_op = host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "{\"op\":\"admin_backdoor\",\"target\":\"relay\"}",
+            now + 30,
+        )
+        assert unknown_op is .Some(msg) && msg.contains("\"code\":\"unknown_op\"")
+        // Canonical non-call ops (`hello`, `unsubscribe`, `ping`, `pong`) pass cleanly.
+        assert host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "{\"op\":\"hello\",\"protocolVersion\":2}",
+            now + 30,
+        ).is_none()
+
+        // Verifier P0 regression: `host_relay_finalize_e2ee_pair_device` fails closed & immediately revokes
+        // the newly inserted device if applying `granted_scopes` fails (ZERO silent escalation to `["*"]`)!
+        let fail_res = host_relay_finalize_e2ee_pair_device(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_scope_fail_closed",
+                device_name: "Must Revoke On Scope Err",
+                pub_key: "Ed25519FailClosedKeyAAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            .Some([]),
+            now + 40,
+        )
+        assert fail_res is .Err(_)
+        assert !device_store_is_active(db, "dev_scope_fail_closed", now + 41)
+        assert host_db_get_setting(db, "${HOST_RELAY_PENDING_REVOKE_PREFIX}dev_scope_fail_closed")?.is_some()
+    }
+}
+
+test "W13-08 Verifier P1 regression: auto-setup preserves pre-staged remote Devbox offers and expands machine.home (never literal ~)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-08-staged")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_400_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "mac-host", .Some(tmp.path()), server_platform(), now)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, created_at)
+             VALUES
+               ('mach-staged', 'ssh', 'devbox-staged', 'online', 'SHA256:staged-fp', '/srv/devbox-home', 1000),
+               ('mach-nohome', 'ssh', 'devbox-nohome', 'online', 'SHA256:nohome-fp', NULL, 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at, last_test_ok)
+             VALUES
+               ('sh-staged', 'mach-staged', 'Staged Devbox', 'staged.internal', 22, 'manual', 1000, 8888, 1),
+               ('sh-nohome', 'mach-nohome', 'NoHome Devbox', 'nohome.internal', 22, 'manual', 1000, 8889, 1);",
+        )?
+
+        // Pre-stage a real remote Devbox offer & pair_offer before enabling remote access!
+        let exp = now + 300_000i64
+        let staged_offer = "{\"relayHostId\":\"RealDevboxHost01\",\"hostX25519PubB64\":\"RealXPubB64\",\"hostEd25519PubB64\":\"RealEdPubB64\",\"hostName\":\"Staged Devbox\",\"pairNonce\":\"real-nonce-1\",\"expiresAt\":$exp,\"relayEpoch\":1,\"url\":\"wss://relay.staged.test\"}"
+        let staged_pair = "{\"uri\":\"yuki://pair?v=2&code=REALSTAGEDPAIR\",\"expiresAt\":$exp,\"inviteExpiresAt\":$exp,\"sshHostUpdatedAt\":8888,\"relayHostId\":\"RealDevboxHost01\"}"
+        let _ = host_db_set_setting(db, "devbox.offer.sh-staged", staged_offer, now)?
+        let _ = host_db_set_setting(db, "devbox.pair_offer.sh-staged", staged_pair, now)?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":\"wss://relay.staged.test\",\"joinSecret\":\"sec-staged\"}",
+            owner, now + 10,
+        ) {
+            .Some(.Ok { .. }) => (),
+            _ => assert false,
+        }
+
+        // Pre-staged real Devbox offer & pair_offer MUST NOT be clobbered!
+        let .Some(after_offer) = host_db_get_setting(db, "devbox.offer.sh-staged")? else { assert false; return }
+        assert after_offer.value == staged_offer
+        let .Some(after_pair) = host_db_get_setting(db, "devbox.pair_offer.sh-staged")? else { assert false; return }
+        assert after_pair.value == staged_pair
+
+        // Auto-setup MUST adopt the staged `RealDevboxHost01` AND expand `machine.home` to an absolute path!
+        let .Some(setup_staged) = host_db_get_setting(db, "devbox.autosetup.sh-staged")? else { assert false; return }
+        assert setup_staged.value.contains("\"devboxRelayHostId\":\"RealDevboxHost01\"")
+        assert setup_staged.value.contains("\"/srv/devbox-home/.yuki/devbox-hosts/sh-staged\"")
+        assert !setup_staged.value.contains("\"~/.yuki")
+
+        // When `machine.home` is NULL, auto-setup STILL uses an absolute path (NEVER literal `~`)!
+        let .Some(setup_nohome) = host_db_get_setting(db, "devbox.autosetup.sh-nohome")? else { assert false; return }
+        assert setup_nohome.value.contains("\"/var/tmp/yuki-devbox-hosts/sh-nohome\"")
+        assert !setup_nohome.value.contains("\"~/.yuki")
     }
 }
