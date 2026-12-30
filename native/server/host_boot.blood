@@ -938,6 +938,17 @@ priv fn host_try_handle_http(
             return true
         },
     }
+    if meta.auth_token is .None && !host_loopback_origin_allowed(headers_text, meta.port) {
+        host_write_http_response(
+            mut conn.outbox,
+            403u16,
+            "Forbidden",
+            "application/json; charset=utf-8",
+            host_json_error("origin not allowed"),
+        )
+        conn.handled = true
+        return true
+    }
     // Fail-closed Bearer token gate BEFORE routing or WebSocket upgrade (matches access.ts):
     // - `host_auth_check` admits `/up` and valid master `--auth-token` (or loopback dev mode when `.None`).
     // - `POST /api/v1/pairing/redeem` is explicitly public (rate-limited, single-use invite check inside handler).

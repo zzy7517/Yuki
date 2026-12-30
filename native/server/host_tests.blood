@@ -361,6 +361,15 @@ test "host_wire pure Blood SHA-1, Base64, and RFC 6455 Sec-WebSocket-Accept vect
     assert host_base64_encode(abc.view_of()) == "YWJj"
 }
 
+test "host loopback origin must match the listener before upgrade" {
+    let request = "GET /ws HTTP/1.1\r\nHost: localhost:8788"
+    assert host_loopback_origin_allowed(request, 8788)
+    assert host_loopback_origin_allowed("${request}\r\nOrigin: http://localhost:8788", 8788)
+    assert !host_loopback_origin_allowed("${request}\r\nOrigin: http://localhost:8788", 8000)
+    assert !host_loopback_origin_allowed("${request}\r\nOrigin: http://127.0.0.1:8788", 8788)
+    assert !host_loopback_origin_allowed("GET /wire HTTP/1.1\r\nHost: example.invalid\r\nOrigin: http://example.invalid", 80)
+}
+
 test "host_wire auth gate, WebSocket upgrade check, RFC 6455 frames, fragmentation, and caps" {
     let hdr_ok = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nAuthorization: Bearer secret-token-123456\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13"
     assert host_auth_check(hdr_ok, .None, "/ws")

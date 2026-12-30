@@ -308,6 +308,14 @@ pub fn host_header_get(headers_text: str, target_name: str) -> Option<str> {
     .None
 }
 
+/// Native clients omit Origin. A browser must address this exact loopback listener.
+pub fn host_loopback_origin_allowed(headers: str, port: u16) -> bool {
+    let .Some(origin) = host_header_get(headers, "origin") else { return true }
+    let .Some(host) = host_header_get(headers, "host") else { return false }
+    let suffix = if port == 80 { "" } else { ":${port}" }
+    (host == "127.0.0.1${suffix}" || host == "localhost${suffix}") && origin == "http://${host}"
+}
+
 priv fn wire_header_contains_token_ci(val: str, token: str) -> bool {
     let len = val.len()
     let pos: u64 = 0

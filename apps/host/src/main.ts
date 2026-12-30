@@ -1,13 +1,14 @@
 /*
- * The host's entry: the flags, the startup line, and the signals. Everything it does is `host.ts`;
- * this only decides what to ask of it and keeps it alive.
+ * The host's entry: the flags, the startup line, and the signals. Select the backend before loading the Node Host.
  */
 import { existsSync, readdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { startupLines } from "./announce";
-import { DEFAULT_PORT, defaultDataDir, startHost, VERSION } from "./host";
+import { DEFAULT_PORT, VERSION } from "./host-defaults";
+import { execBloodHost, resolveHostBackend } from "./blood-host-launcher";
 
 interface Flags {
   port?: number | undefined;
@@ -38,7 +39,8 @@ const FORCE_MS = 30_000;
 const short = (commit: string): string => commit.slice(0, 7);
 
 const HELP = `Yuki host ${VERSION}: agents on runtimes (Claude Code, Codex, ...), in conversations.
-The host is started by its supervisor ("pnpm start"), which is what lets it update itself.
+The Node host supports updates via its supervisor ("pnpm start").
+YUKI_HOST_BACKEND=blood runs the standalone loopback host (--port and --data-dir).
 
   --port <n>            the port to listen on (default ${DEFAULT_PORT}; 0 takes any free one)
   --host <addr>         the interface to listen on (default 127.0.0.1; beyond loopback the token gate is on)
@@ -173,14 +175,39 @@ async function main(): Promise<number> {
     console.log(HELP);
     return 0;
   }
+  const backend = resolveHostBackend();
   if (parsed.version) {
+    // The supervisor uses --version to verify that the upgraded Node Host loads.
+    if (backend.backend === "node") {
+      await import("./host");
+    }
     console.log(VERSION);
     return 0;
   }
+  const dataDir = parsed.dataDir ?? join(homedir(), ".yuki");
+  if (backend.backend === "blood") {
+    if (
+      (parsed.hostname !== undefined && parsed.hostname !== "127.0.0.1") ||
+      parsed.devbox ||
+      parsed.relayUrl !== undefined ||
+      parsed.relayJoinSecret !== undefined ||
+      parsed.tokenFile !== undefined ||
+      parsed.allowOrigins.length > 0 ||
+      parsed.webDir !== undefined ||
+      parsed.worktreesDir !== undefined ||
+      parsed.checkout !== undefined
+    ) {
+      throw new Error(
+        "Blood Host supports only --data-dir, --port and --host 127.0.0.1. Use the Node Host for --devbox, Relay or other options.",
+      );
+    }
+    return execBloodHost(backend, dataDir, parsed.port ?? DEFAULT_PORT);
+  }
+  const { startHost } = await import("./host");
   const webDir = parsed.webDir ?? builtClient();
   const host = await startHost({
     devbox: parsed.devbox,
-    dataDir: parsed.dataDir ?? defaultDataDir(),
+    dataDir,
     ...(parsed.worktreesDir === undefined
       ? {}
       : { worktreesDir: parsed.worktreesDir }),

@@ -8,15 +8,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  chmodSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-} from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import process from "node:process";
 import {
@@ -337,22 +329,20 @@ function validatePositiveInt(
 
 function buildHostArgs(
   options: StandaloneBloodHostOptions,
-  dataDir: string,
-  migrationsDir: string,
-  port: number,
-  readyFile: string,
+  readyFile?: string,
 ): string[] {
   const args = [
     "host",
     "--data-dir",
-    dataDir,
+    resolvePath(options.dataDir),
     "--migrations-dir",
-    migrationsDir,
+    resolvePath(nonEmpty(options.migrationsDir) ?? defaultMigrationsDir()),
     "--port",
-    String(port),
-    "--ready-file",
-    readyFile,
+    String(options.port ?? 0),
   ];
+  if (readyFile !== undefined) {
+    args.push("--ready-file", readyFile);
+  }
   if (options.authToken !== undefined) {
     args.push("--auth-token", options.authToken);
   }
@@ -368,35 +358,42 @@ function buildHostArgs(
       args.push("--plugin-arg", arg);
     }
   }
-  const httpTimeoutMs = validatePositiveInt(
-    options.httpTimeoutMs,
-    "httpTimeoutMs",
-  );
-  if (httpTimeoutMs !== undefined) {
-    args.push("--http-timeout-ms", String(httpTimeoutMs));
-  }
-  const wsIdleTimeoutMs = validatePositiveInt(
-    options.wsIdleTimeoutMs,
-    "wsIdleTimeoutMs",
-  );
-  if (wsIdleTimeoutMs !== undefined) {
-    args.push("--ws-idle-timeout-ms", String(wsIdleTimeoutMs));
-  }
-  const wsMaxFrameBytes = validatePositiveInt(
-    options.wsMaxFrameBytes,
-    "wsMaxFrameBytes",
-  );
-  if (wsMaxFrameBytes !== undefined) {
-    args.push("--ws-max-frame-bytes", String(wsMaxFrameBytes));
-  }
-  const wsMaxOutboxBytes = validatePositiveInt(
-    options.wsMaxOutboxBytes,
-    "wsMaxOutboxBytes",
-  );
-  if (wsMaxOutboxBytes !== undefined) {
-    args.push("--ws-max-outbox-bytes", String(wsMaxOutboxBytes));
+  for (const [key, flag] of [
+    ["httpTimeoutMs", "--http-timeout-ms"],
+    ["wsIdleTimeoutMs", "--ws-idle-timeout-ms"],
+    ["wsMaxFrameBytes", "--ws-max-frame-bytes"],
+    ["wsMaxOutboxBytes", "--ws-max-outbox-bytes"],
+  ] as const) {
+    const value = validatePositiveInt(options[key], key);
+    if (value !== undefined) {
+      args.push(flag, String(value));
+    }
   }
   return args;
+}
+
+/** Replace the CLI process. Blood owns the listener, signals and exit status. */
+export function execBloodHost(
+  backend: Extract<ResolvedHostBackend, { backend: "blood" }>,
+  dataDir: string,
+  port: number,
+): never {
+  if (process.execve === undefined) {
+    throw new Error("Blood Host requires Node with execve support");
+  }
+  const env = { ...process.env };
+  delete env.YUKI_SUPERVISOR;
+  delete env.YUKI_SUPERVISOR_TOKEN;
+  if (backend.sqliteLib !== undefined) {
+    env.YUKI_SQLITE_LIB = backend.sqliteLib;
+  }
+  const args = buildHostArgs({
+    dataDir,
+    port,
+    acpCmd: nonEmpty(env.YUKI_ACP_COMMAND),
+    acpArgs: nonEmpty(env.YUKI_ACP_ARGS)?.split(/\s+/u),
+  });
+  return process.execve(backend.binaryPath, [backend.binaryPath, ...args], env);
 }
 
 /**
@@ -451,11 +448,28 @@ export async function launchStandaloneBloodHost(
     );
   }
 
-  const baseEnv: NodeJS.ProcessEnv = {
+  const ownsReadyFile = options.readyFile === undefined;
+  const output = nonEmpty(options.readyFile);
+  if (!ownsReadyFile && output === undefined) {
+    throw new Error("readyFile must be a non-empty file path when specified");
+  }
+  const readyFile =
+    output === undefined
+      ? join(dataDir, `.blood-host-ready-${randomUUID()}.json`)
+      : resolvePath(output);
+  const args = buildHostArgs({ ...options, dataDir, migrationsDir }, readyFile);
+  // Blood publishes with an exclusive link. Never unlink an earlier owner's output.
+  if (lstatSync(readyFile, { throwIfNoEntry: false }) !== undefined) {
+    throw new Error(
+      `readyFile already exists (file, directory or symlink): ${readyFile}`,
+    );
+  }
+
+  const childEnv: NodeJS.ProcessEnv = {
     ...(options.env ?? process.env),
     YUKI_HOST_BACKEND: "blood",
   };
-  const resolved = resolveHostBackend(baseEnv, {
+  const resolved = resolveHostBackend(childEnv, {
     bloodServerBin: options.bloodServerBin,
     sqliteLib: options.sqliteLib,
   });
@@ -463,45 +477,11 @@ export async function launchStandaloneBloodHost(
     throw new Error("Failed to resolve standalone Blood Host backend");
   }
 
-  const ownsReadyFile = options.readyFile === undefined;
-  let readyFile = "";
-  if (options.readyFile === undefined) {
-    readyFile = join(dataDir, `.blood-host-ready-${randomUUID()}.json`);
-  } else {
-    const trimmedReadyFile = nonEmpty(options.readyFile);
-    if (trimmedReadyFile === undefined) {
-      throw new Error("readyFile must be a non-empty file path when specified");
-    }
-    readyFile = resolvePath(trimmedReadyFile);
-    let existingReady: ReturnType<typeof lstatSync> | null = null;
-    try {
-      existingReady = lstatSync(readyFile);
-    } catch {
-      existingReady = null;
-    }
-    if (
-      existingReady !== null &&
-      (existingReady.isDirectory() || existingReady.isSymbolicLink())
-    ) {
-      throw new Error(
-        `readyFile must not be an existing directory or symlink: ${readyFile}`,
-      );
-    }
-  }
-
-  const dataDirExisted = existsSync(dataDir);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  if (!dataDirExisted) {
-    chmodSync(dataDir, 0o700);
-  }
-  removeFileQuietly(readyFile);
-
-  const childEnv: NodeJS.ProcessEnv = { ...baseEnv };
   if (resolved.sqliteLib !== undefined) {
     childEnv.YUKI_SQLITE_LIB = resolved.sqliteLib;
   }
 
-  const args = buildHostArgs(options, dataDir, migrationsDir, port, readyFile);
   const child = spawn(resolved.binaryPath, args, {
     stdio: ["ignore", "pipe", "pipe"],
     env: childEnv,
@@ -619,14 +599,7 @@ export async function launchStandaloneBloodHost(
   const stop = async (
     timeoutMs: number = shutdownTimeoutMs,
   ): Promise<StandaloneBloodHostExit> => {
-    stopPromise ??= (async (): Promise<StandaloneBloodHostExit> => {
-      detach();
-      try {
-        return await terminateChild(child, exitPromise, timeoutMs);
-      } finally {
-        cleanupReady();
-      }
-    })();
+    stopPromise ??= terminateChild(child, exitPromise, timeoutMs);
     const exit = await stopPromise;
     return exit;
   };
@@ -643,12 +616,9 @@ export async function launchStandaloneBloodHost(
     };
   }
   void (async (): Promise<void> => {
-    try {
-      await exitPromise;
-    } finally {
-      detach();
-      cleanupReady();
-    }
+    await exitPromise;
+    detach();
+    cleanupReady();
   })();
 
   return {

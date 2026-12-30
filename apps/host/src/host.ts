@@ -70,11 +70,7 @@ import {
   sqlNullableText,
   rowOf,
 } from "@yuki/host-core/store";
-
-export const VERSION = "0.1.0";
-
-/** The port the host listens on when none is given. */
-export const DEFAULT_PORT = 8788;
+import { DEFAULT_PORT, VERSION } from "./host-defaults";
 
 /**
  * The checkout the host runs from: the root of the working tree this file is in. It is what
@@ -226,9 +222,6 @@ export interface Host {
    */
   stop(): Promise<void>;
 }
-
-/** Where a host that was not told otherwise keeps everything. */
-export const defaultDataDir = (): string => join(homedir(), ".yuki");
 
 export async function startHost(options: HostOptions): Promise<Host> {
   const warn =

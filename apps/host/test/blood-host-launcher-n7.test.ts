@@ -8,6 +8,7 @@
  *   unless `YUKI_REQUIRE_BLOOD_BIN=1` or `YUKI_TEST_SERVER_BIN` is set.
  * - Uses isolated temporary directories and loopback TCP only. NEVER touches `~/.yuki`.
  */
+import { spawnSync } from "node:child_process";
 import { PROTOCOL_VERSION } from "@yuki/client-wire-proto";
 import {
   chmodSync,
@@ -231,6 +232,89 @@ describe("N7 Standalone Blood Host Launcher — resolveHostBackend", () => {
 });
 
 describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
+  it("validates options before resolving a binary or touching caller files", async () => {
+    const dir = makeTempDir("yuki-n7-owned-");
+    const dataDir = join(dir, "new");
+    const readyFile = join(dir, "baseline.json");
+    writeFileSync(readyFile, "baseline");
+    const options = { dataDir, readyFile, bloodServerBin: process.execPath };
+    await expect(
+      launchStandaloneBloodHost({
+        ...options,
+        readyFile: "  ",
+        bloodServerBin: join(dir, "missing"),
+      }),
+    ).rejects.toThrow(/readyFile/u);
+    await expect(
+      launchStandaloneBloodHost({ ...options, httpTimeoutMs: 0 }),
+    ).rejects.toThrow(/httpTimeoutMs/u);
+    expect(readFileSync(readyFile, "utf8")).toBe("baseline");
+    await expect(launchStandaloneBloodHost(options)).rejects.toThrow(
+      /readyFile/u,
+    );
+    expect(readFileSync(readyFile, "utf8")).toBe("baseline");
+    expect(existsSync(dataDir)).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "selects the native host at the CLI before loading Node runtimes",
+    () => {
+      const dir = makeTempDir("yuki-n7-cli-");
+      const bin = join(dir, "server");
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s\\n" "$@"\nexit 42\n', {
+        mode: 0o700,
+      });
+      const guard = join(dir, "guard.mjs");
+      writeFileSync(
+        guard,
+        `import { registerHooks } from "node:module";
+      registerHooks({resolve(name, context, next) {
+        if (name.startsWith("@botiverse/oar")) throw Error("loaded OAR");
+        return next(name, context);
+      }});`,
+      );
+      const run = (...args: string[]): ReturnType<typeof spawnSync> =>
+        spawnSync(
+          process.execPath,
+          [
+            "--import",
+            "tsx",
+            "--import",
+            guard,
+            "src/main.ts",
+            "--data-dir",
+            dir,
+            "--port",
+            "0",
+            ...args,
+          ],
+          {
+            cwd: join(repoRoot, "apps/host"),
+            timeout: 5000,
+            env: {
+              HOME: dir,
+              YUKI_HOST_BACKEND: "blood",
+              YUKI_BLOOD_SERVER_BIN: bin,
+            },
+          },
+        );
+      const launched = run("--host", "127.0.0.1");
+      expect(launched.status, launched.stderr.toString()).toBe(42);
+      expect(launched.stdout.toString().trim().split("\n")).toEqual([
+        "host",
+        "--data-dir",
+        dir,
+        "--migrations-dir",
+        migrationsDir,
+        "--port",
+        "0",
+      ]);
+      const unsupported = run("--devbox");
+      expect(unsupported.status).not.toBe(42);
+      expect(unsupported.stderr.toString()).toContain("--devbox");
+    },
+  );
+
   it("rejects invalid launch arguments fail-closed before spawning", async () => {
     const dir = makeTempDir("yuki-n7-invalid-");
     await expect(
@@ -432,6 +516,26 @@ const liveDescribe = hasBloodBin || requireBloodBin ? describe : describe.skip;
 liveDescribe(
   "N7 Standalone Blood Host Launcher — Live E2E (yuki-server host)",
   () => {
+    it("only accepts browser origins matching the loopback listener without a token", async () => {
+      const host = await launchStandaloneBloodHost({
+        dataDir: makeTempDir("yuki-n7-origin-"),
+        migrationsDir,
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+      });
+      handles.push(host);
+      const health = async (origin: string): Promise<number> => {
+        const response = await fetch(`${host.baseUrl}/health`, {
+          headers: { origin },
+        });
+        await response.text();
+        return response.status;
+      };
+      expect(await health(host.baseUrl)).toBe(200);
+      expect(await health("https://example.invalid")).toBe(403);
+      expect(await health("null")).toBe(403);
+    });
+
     it("boots standalone yuki-server host, serves /up + 60 honest WS hello.ops, and shuts down cleanly with 0 orphans", async () => {
       if (!hasBloodBin) {
         throw new Error(
