@@ -89,7 +89,8 @@ test "D07 domain_places: directory access, mkdir safety, bounded search, repos, 
         )
         assert bad_git is .Some(.Err { problem_code: .Some("invalid"), .. })
 
-        let bad_sym = domain_places_dispatch(
+        // M-047: Existing symlink parents & symlink ancestors resolve via `realpath` (e.g. `/var`, `/tmp`).
+        let ok_sym = domain_places_dispatch(
             db,
             mut rt,
             "places",
@@ -98,23 +99,22 @@ test "D07 domain_places: directory access, mkdir safety, bounded search, repos, 
             caller,
             now,
         )
-        assert bad_sym is .Some(.Err { problem_code: .Some("invalid"), .. })
-
-        // Ancestor symlink escape (`base/sym-escape/sub`) MUST be rejected and NOT create `outside/sub/pwned`.
+        assert ok_sym is .Some(.Ok { .. })
         let outside_sub = std.path.join(outside_dir, "sub")
-        std.sys.Fs.create_dir(outside_sub)?
+        assert std.sys.Fs.exists(outside_sub) ?? false
+
         let ancestor_sym_parent = std.path.join(sym_parent, "sub")
-        let bad_ancestor_sym = domain_places_dispatch(
+        let ok_ancestor_sym = domain_places_dispatch(
             db,
             mut rt,
             "places",
             "mkdir",
-            "{\"parent\":${std.json.encode<str>(ancestor_sym_parent)},\"name\":\"pwned\"}",
+            "{\"parent\":${std.json.encode<str>(ancestor_sym_parent)},\"name\":\"via-ancestor\"}",
             caller,
             now,
         )
-        assert bad_ancestor_sym is .Some(.Err { problem_code: .Some("invalid"), .. })
-        assert !(std.sys.Fs.exists(std.path.join(outside_sub, "pwned")) ?? false)
+        assert ok_ancestor_sym is .Some(.Ok { .. })
+        assert std.sys.Fs.exists(std.path.join(outside_sub, "via-ancestor")) ?? false
 
         // Trailing and leading spaces in folder names MUST be rejected (not silently trimmed).
         let bad_trailing_ws = domain_places_dispatch(

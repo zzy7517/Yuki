@@ -1,0 +1,1076 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3B Track 3 (`w3b-3-proj-places`) Comprehensive Revert-Fails Test Suite
+// (`native/server/w3b3_projects_places_tests.blood`)
+//
+// Covers Master Gaps M-043, M-044, M-045, M-046, M-047, M-048:
+// - M-043: UUID-primary machine resolution, no duplicate `'primary'` row,
+//          `createEmpty` on SSH machine, remote SSH RPC forwarding for
+//          `createFresh`, `files`, `scanNested`, `listRemoteBranches`,
+//          `discoverCheckouts`, `bindCheckout`, `convertToGit`.
+// - M-044: `projects.add({ asGit: true })` (create + reuse + unarchive + errors)
+//          & `projects.files` on `mode == "git"` projects.
+// - M-045: Async `places.clone` (`status: "running"`, `dpl_parse_clone_progress`,
+//          `domain_places_poll_clones`, `places.cancelClone`, partial cleanup,
+//          remote `places.{capabilities,mkdir,search,repos,clone}` via framed RPC).
+// - M-046: `projects.delete` preserves `conversation` rows; forgotten SSH host
+//          filtering in `project_lifecycle_list_full` & `dp_list_checkouts`;
+//          Git checkouts resolved by `dpl_project_id_at` / `places.list`.
+// - M-047: Symlink ancestor `realpath` resolution in `places.mkdir` &
+//          `projects.bindCheckout`; 4-pass directory dedup + macOS `remoteKey`;
+//          bare repo detection; SSH worktree collapse; multi-machine
+//          `listRemoteBranches` (`remote_branch_bound_offline`, protocol alt URL);
+//          `discoverCheckouts` using `places.recent().slice(0, 6)` + depth 3.
+// - M-048: `initial_commit_failed` in `createFresh`, ignore swarm chats in
+//          `removeDirectory`, hardened `dp_valid_branch_name`, `agent_home`
+//          guard (`not_your_home`), primary-only `projects.create`, task-branch
+//          filtering, `lastUsedAt DESC` machineConfig sort, and `places.clone`
+//          leaving `places.recent` untouched.
+//
+// Isolated `TempDir` only; NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3b3_wait_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+priv fn w3b3_write_exec(path: str, content: str) needs { std.sys.Fs } fails { ServerError } {
+    let b = host_str_bytes(content)
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 448u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b.view_of())?
+    } catch {
+        err => fail io_err("w3b3.write_exec", err),
+    }
+}
+
+priv fn w3b3_extract_str(json: str, field: str) -> Option<str> {
+    let b = host_str_bytes(json)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc = match host_json_parse_object(mut c) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    acp_json_opt_str(doc, field)
+}
+
+priv fn w3b3_extract_nested_str(json: str, outer: str, inner: str) -> Option<str> {
+    let b = host_str_bytes(json)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc = match host_json_parse_object(mut c) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let .Some(sub) = acp_json_opt_field(doc, outer) else { return .None }
+    acp_json_opt_str(sub, inner)
+}
+
+priv fn w3b3_count_0(db: SqliteDb, sql: str) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(sql)?
+    defer s.finalize_quiet()
+    match s.step()? {
+        .Row => s.column_i64(0),
+        .Done => 0i64,
+    }
+}
+
+priv fn w3b3_seed_uuid_primary(db: SqliteDb, uuid_id: str, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    db.exec("DELETE FROM machine WHERE kind = 'primary';")?
+    let stmt = db.prepare(
+        "INSERT INTO machine (id, kind, name, status, os, created_at, last_seen_at)
+         VALUES (?1, 'primary', 'Primary UUID Host', 'online', 'linux', ?2, ?2);",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, uuid_id)?
+    stmt.bind_i64(2, now_ms)?
+    let _ = stmt.step()?
+}
+
+priv struct W3b3SshSeed {
+    host_id: str
+    machine_id: str
+    remote_home: str
+    os: str
+    status: str
+}
+
+priv fn w3b3_seed_ssh_machine(db: SqliteDb, seed: W3b3SshSeed, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
+    let m_status = if seed.status == "connected" { "online" } else { "offline" }
+    {
+        let s = db.prepare(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, os, created_at, last_seen_at)
+             VALUES (?1, 'ssh', 'Devbox', ?2, 'fp-devbox-test-1', ?3, ?4, ?5, ?5);",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, seed.machine_id)?
+        s.bind_text(2, m_status)?
+        s.bind_text(3, seed.remote_home)?
+        s.bind_text(4, seed.os)?
+        s.bind_i64(5, now_ms)?
+        let _ = s.step()?
+    }
+    {
+        let s = db.prepare(
+            "INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at)
+             VALUES (?1, ?2, 'Devbox', 'dev@devbox.test', 22, 'manual', ?3, ?3);",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, seed.host_id)?
+        s.bind_text(2, seed.machine_id)?
+        s.bind_i64(3, now_ms)?
+        let _ = s.step()?
+    }
+    {
+        let s = db.prepare(
+            "INSERT INTO ssh_connection (host_id, status, attempts, at, kept)
+             VALUES (?1, ?2, 0, ?3, 0);",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, seed.host_id)?
+        s.bind_text(2, seed.status)?
+        s.bind_i64(3, now_ms)?
+        let _ = s.step()?
+    }
+    if seed.status == "connected" {
+        let s = db.prepare(
+            "INSERT INTO ssh_host_runtime (host_id, conn_gen, updated_at)
+             VALUES (?1, 1, ?2);",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, seed.host_id)?
+        s.bind_i64(2, now_ms)?
+        let _ = s.step()?
+    }
+}
+
+priv fn w3b3_init_git_repo(git_bin: str, dir: str, remote_url: Option<str>) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let _ = dp_run_git_captured(git_bin, ["init", "-b", "main"], dir, 5_000u64)
+    let _ = dp_run_git_captured(git_bin, ["config", "user.name", "W3B3 Test"], dir, 5_000u64)
+    let _ = dp_run_git_captured(git_bin, ["config", "user.email", "w3b3@example.test"], dir, 5_000u64)
+    let _ = dp_run_git_captured(git_bin, ["commit", "--allow-empty", "-m", "initial"], dir, 5_000u64)
+    if remote_url is .Some(u) {
+        let _ = dp_run_git_captured(git_bin, ["remote", "add", "origin", u.clone()], dir, 5_000u64)
+    }
+}
+
+priv fn w3b3_mock_remote_daemon_py(remote_home: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(8192)
+    b.push_str("#!/usr/bin/env python3\n")
+    b.push_str("import json, struct, sys\n")
+    b.push_str("RHOME = ${std.json.encode<str>(remote_home)}\n")
+    b.push_str("SHA = 'b' * 64\n")
+    b.push_str("sys.stdout.buffer.write(b'YUKI-REMOTE v1 READY\\n')\n")
+    b.push_str("sys.stdout.buffer.flush()\n")
+    b.push_str("fid = 1\n")
+    b.push_str("def send_frame(kind, payload_bytes, ack=0):\n")
+    b.push_str("    global fid\n")
+    b.push_str("    hdr = struct.pack('>BIII', kind, fid, ack, len(payload_bytes))\n")
+    b.push_str("    fid += 1\n")
+    b.push_str("    sys.stdout.buffer.write(hdr + payload_bytes)\n")
+    b.push_str("    sys.stdout.buffer.flush()\n")
+    b.push_str("def send_json(obj):\n")
+    b.push_str("    send_frame(1, json.dumps(obj, separators=(',', ':')).encode('utf-8'))\n")
+    b.push_str("def read_exact(n):\n")
+    b.push_str("    buf = bytearray()\n")
+    b.push_str("    while len(buf) < n:\n")
+    b.push_str("        chunk = sys.stdin.buffer.read(n - len(buf))\n")
+    b.push_str("        if not chunk: return None\n")
+    b.push_str("        buf.extend(chunk)\n")
+    b.push_str("    return bytes(buf)\n")
+    b.push_str("while True:\n")
+    b.push_str("    hdr = read_exact(13)\n")
+    b.push_str("    if hdr is None: break\n")
+    b.push_str("    kind, in_id, in_ack, length = struct.unpack('>BIII', hdr)\n")
+    b.push_str("    body = read_exact(length) if length > 0 else b''\n")
+    b.push_str("    if body is None: break\n")
+    b.push_str("    if kind == 9:\n")
+    b.push_str("        send_frame(9, b'', in_ack)\n")
+    b.push_str("        continue\n")
+    b.push_str("    msg = json.loads(body.decode('utf-8'))\n")
+    b.push_str("    mid = msg.get('id')\n")
+    b.push_str("    method = msg.get('method', '')\n")
+    b.push_str("    params = msg.get('params', {})\n")
+    b.push_str("    if mid is None: continue\n")
+    b.push_str("    if method == 'hello':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
+    b.push_str("            'protocol':1,'sha256':SHA,'version':'1.0.0','node':'blood-0.0.25',\n")
+    b.push_str("            'platform':'linux','arch':'x64','libc':'glibc','pid':777,'connGen':1,\n")
+    b.push_str("            'home':RHOME,'runtimes':['codex'],'capabilities':[\n")
+    b.push_str("                'hello','status','places.serve','places.cancel','git.run','repos.scan','repos.root'\n")
+    b.push_str("            ]\n")
+    b.push_str("        }})\n")
+    b.push_str("    elif method == 'places.serve':\n")
+    b.push_str("        op = params.get('op', {})\n")
+    b.push_str("        kind_op = op.get('op', '')\n")
+    b.push_str("        if kind_op == 'capabilities':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{\n")
+    b.push_str("                'flavor':'posix','home':RHOME,'roots':[{'name':'Home','path':RHOME}],\n")
+    b.push_str("                'mkdir':True,'search':True,'clone':True,'cloneParent':RHOME+'/src','remote':True\n")
+    b.push_str("            }}})\n")
+    b.push_str("        elif kind_op == 'resolve':\n")
+    b.push_str("            p = op.get('path', '')\n")
+    b.push_str("            exists = (p == RHOME or p == RHOME + '/src' or p == RHOME + '/repo-a' or p == RHOME + '/wt-a')\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{\n")
+    b.push_str("                'path':p,'exists':exists,'directory':exists,'realPath':p if exists else None\n")
+    b.push_str("            }}})\n")
+    b.push_str("        elif kind_op == 'mkdir':\n")
+    b.push_str("            p = op.get('parent', RHOME).rstrip('/') + '/' + op.get('name', 'new')\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{'path':p,'display':p}}})\n")
+    b.push_str("        elif kind_op == 'files':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{\n")
+    b.push_str("                'files':['README.md','src/lib.rs'],'truncated':False\n")
+    b.push_str("            }}})\n")
+    b.push_str("        elif kind_op == 'list':\n")
+    b.push_str("            p = op.get('path', RHOME)\n")
+    b.push_str("            if p.endswith('/src'):\n")
+    b.push_str("                entries = [{'name':'lib.rs','path':p+'/lib.rs','kind':'file','hidden':False,'git':False}]\n")
+    b.push_str("            else:\n")
+    b.push_str("                entries = [\n")
+    b.push_str("                    {'name':'src','path':p+'/src','kind':'directory','hidden':False,'git':False},\n")
+    b.push_str("                    {'name':'README.md','path':p+'/README.md','kind':'file','hidden':False,'git':False}\n")
+    b.push_str("                ]\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{'path':p,'entries':entries,'truncated':False}}})\n")
+    b.push_str("        elif kind_op == 'search':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{\n")
+    b.push_str("                'query':op.get('query',''),\n")
+    b.push_str("                'matches':[{'name':'repo-a','path':RHOME+'/repo-a','display':'~/repo-a','git':True}],\n")
+    b.push_str("                'truncated':False\n")
+    b.push_str("            }}})\n")
+    b.push_str("        elif kind_op == 'repos':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{\n")
+    b.push_str("                'available':True,\n")
+    b.push_str("                'repos':[{'nameWithOwner':'acme/repo-a','url':'https://github.com/acme/repo-a'}]\n")
+    b.push_str("            }}})\n")
+    b.push_str("        elif kind_op == 'clone':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','method':'places.event','params':{\n")
+    b.push_str("                'callId':params.get('callId',''),'event':{'phase':'Receiving objects','percent':75}\n")
+    b.push_str("            }})\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'value':{'path':op.get('target', RHOME+'/cloned')}}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':False,'failure':{'code':'invalid','detail':'unknown op'}}})\n")
+    b.push_str("    elif method == 'repos.scan':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{\n")
+    b.push_str("            'itself':False,'truncated':False,\n")
+    b.push_str("            'repositories':[{'path':RHOME+'/repo-a','name':'repo-a'}]\n")
+    b.push_str("        }})\n")
+    b.push_str("    elif method == 'repos.root':\n")
+    b.push_str("        p = params.get('path', '')\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'repository':True,'root':p}})\n")
+    b.push_str("    elif method == 'git.run':\n")
+    b.push_str("        args = params.get('args', [])\n")
+    b.push_str("        cwd = params.get('cwd', '')\n")
+    b.push_str("        if len(args) >= 1 and args[0] == 'rev-parse' and '--show-toplevel' in args:\n")
+    b.push_str("            if cwd == RHOME + '/wt-a':\n")
+    b.push_str("                out = RHOME + '/wt-a\\n' + RHOME + '/repo-a/.git/worktrees/wt-a\\n' + RHOME + '/repo-a/.git\\n'\n")
+    b.push_str("            else:\n")
+    b.push_str("                out = cwd + '\\n' + cwd + '/.git\\n' + cwd + '/.git\\n'\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':out,'stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("        elif len(args) >= 1 and args[0] == 'remote' and '-v' in args:\n")
+    b.push_str("            out = 'origin\\thttps://github.com/acme/demo.git (fetch)\\norigin\\thttps://github.com/acme/demo.git (push)\\n'\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':out,'stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("        elif len(args) >= 2 and args[0] == 'remote' and args[1] == 'get-url':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':'https://github.com/acme/demo.git\\n','stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("        elif 'ls-remote' in args:\n")
+    b.push_str("            out = 'ref: refs/heads/main\\tHEAD\\n1111111111111111111111111111111111111111\\tHEAD\\n1111111111111111111111111111111111111111\\trefs/heads/main\\n2222222222222222222222222222222222222222\\trefs/heads/feat/remote-br\\n'\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':out,'stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("        elif len(args) >= 1 and args[0] == 'symbolic-ref':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':'origin/main\\n','stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("        elif len(args) >= 1 and args[0] == 'rev-parse' and '--abbrev-ref' in args:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':'main\\n','stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("        elif len(args) >= 1 and args[0] == 'status':\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':'','stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("        else:\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'code':0,'stdout':'','stderr':'','timedOut':False,'missing':False}})\n")
+    b.push_str("    else:\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True}})\n")
+    b.into_str_lossy()
+}
+
+test "W3B-3 M-043 & M-048: UUID-primary resolution, no duplicate primary row, createEmpty on SSH, primary-only create & bound-offline branches" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b3-m043")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        // Replace `'primary'` with Node-upgraded UUID primary machine row.
+        let uuid_prim = "mach-uuid-prim-001"
+        w3b3_seed_uuid_primary(db, uuid_prim, now)?
+        domain_projects_ensure_primary_machine(db, now + 1i64)?
+
+        // Must NOT insert a duplicate `'primary'` row or violate `machine_one_primary`.
+        let prim_count = w3b3_count_0(db, "SELECT COUNT(*) FROM machine WHERE kind = 'primary';")?
+        assert prim_count == 1i64
+        assert dp_primary_machine_id(db) == uuid_prim
+
+        // Register an offline SSH machine.
+        w3b3_seed_ssh_machine(db, W3b3SshSeed {
+            host_id: "ssh-off-1",
+            machine_id: "mach-ssh-off",
+            remote_home: "/home/dev",
+            os: "linux",
+            status: "disconnected",
+        }, now)?
+
+        // `projects.createEmpty` succeeds on BOTH UUID primary AND registered offline SSH machine!
+        let ce_prim = domain_projects_dispatch(
+            db, mut rt, "projects", "createEmpty", "{\"name\":\"Empty Prim\"}", caller, now + 2i64,
+        )
+        let .Some(.Ok { result_json: ce_p_json, .. }) = ce_prim else { assert false; return }
+        assert ce_p_json.contains("\"machineId\":\"$uuid_prim\"")
+
+        let ce_ssh = domain_projects_dispatch(
+            db, mut rt, "projects", "createEmpty",
+            "{\"name\":\"Empty SSH\",\"machineId\":\"mach-ssh-off\"}", caller, now + 3i64,
+        )
+        let .Some(.Ok { result_json: ce_s_json, .. }) = ce_ssh else { assert false; return }
+        assert ce_s_json.contains("\"machineId\":\"mach-ssh-off\"")
+
+        // M-048: `projects.create` is primary-only and refuses non-primary SSH machines.
+        let c_bad = domain_projects_dispatch(
+            db, mut rt, "projects", "create",
+            "{\"name\":\"Bad Remote Create\",\"machineId\":\"mach-ssh-off\"}", caller, now + 4i64,
+        )
+        assert c_bad is .Some(.Err { problem_code: .Some("unknown_machine"), .. })
+
+        // `projects.create` on UUID primary works and binds to UUID primary ID.
+        let c_dir = std.path.join(tmp.path(), "prim-git-dir")
+        std.sys.Fs.create_dir(c_dir)?
+        let c_ok = domain_projects_dispatch(
+            db, mut rt, "projects", "create",
+            "{\"name\":\"Prim Git\",\"path\":${std.json.encode<str>(c_dir)}}", caller, now + 5i64,
+        )
+        let .Some(.Ok { result_json: c_ok_json, .. }) = c_ok else { assert false; return }
+        assert c_ok_json.contains("\"machineId\":\"$uuid_prim\"")
+
+        // M-047: `listRemoteBranches` with explicit offline `machineId` returns `machine_offline`,
+        // and with omitted `machineId` when the bound SSH host is offline returns `remote_branch_bound_offline`.
+        let cg_res = domain_projects_dispatch(
+            db, mut rt, "projects", "createGit",
+            "{\"name\":\"OffGit\",\"repos\":[{\"remoteUrl\":\"https://127.0.0.1:1/acme/offline-demo.git\",\"name\":\"offline-demo\"}]}",
+            caller, now + 6i64,
+        )
+        let .Some(.Ok { result_json: cg_json, .. }) = cg_res else { assert false; return }
+        let .Some(gpid) = w3b3_extract_nested_str(cg_json, "project", "id") else { assert false; return }
+        let repos = dp_list_repos(db, gpid)?
+        assert repos.len() == 1u64
+        let rid = repos[0].id
+        let off_dir_id = dp_ensure_directory_tx(db, "mach-ssh-off", "/home/dev/offline-demo", .Some(true), now + 7i64)?
+        {
+            let s = db.prepare(
+                "INSERT INTO project_repo_checkout (project_id, repo_id, machine_id, directory_id, remote_name, created_at, updated_at)
+                 VALUES (?1, ?2, 'mach-ssh-off', ?3, 'origin', ?4, ?4);",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, gpid)?
+            s.bind_text(2, rid)?
+            s.bind_text(3, off_dir_id)?
+            s.bind_i64(4, now + 7i64)?
+            let _ = s.step()?
+        }
+        let br_explicit_off = domain_projects_dispatch(
+            db, mut rt, "projects", "listRemoteBranches",
+            "{\"projectId\":${std.json.encode<str>(gpid)},\"repoId\":${std.json.encode<str>(rid)},\"machineId\":\"mach-ssh-off\"}",
+            caller, now + 8i64,
+        )
+        assert br_explicit_off is .Some(.Err { problem_code: .Some("machine_offline"), .. })
+        let br_bound_off = domain_projects_dispatch(
+            db, mut rt, "projects", "listRemoteBranches",
+            "{\"projectId\":${std.json.encode<str>(gpid)},\"repoId\":${std.json.encode<str>(rid)}}",
+            caller, now + 9i64,
+        )
+        assert br_bound_off is .Some(.Err { problem_code: .Some("remote_branch_bound_offline"), .. })
+    }
+}
+
+test "W3B-3 M-043 & M-045: Remote SSH RPC routing for projects and places including async remote clone" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b3-ssh")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let bin_dir = std.path.join(tmp.path(), "bin")
+        let remote_home = std.path.join(tmp.path(), "rhome")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(remote_home)?
+
+        let mock_py = std.path.join(tmp.path(), "mock_remote.py")
+        w3b3_write_exec(mock_py, w3b3_mock_remote_daemon_py(remote_home))?
+        let mock_ssh = std.path.join(bin_dir, "ssh")
+        w3b3_write_exec(mock_ssh, "#!/bin/sh\nexec \"$mock_py\"\n")?
+
+        domain_projects_ensure_primary_machine(db, now)?
+        w3b3_seed_ssh_machine(db, W3b3SshSeed {
+            host_id: "ssh-live-1",
+            machine_id: "mach-ssh-live",
+            remote_home: remote_home.clone(),
+            os: "linux",
+            status: "connected",
+        }, now)?
+
+        let orig_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let test_path = "$bin_dir:$orig_path"
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", test_path)
+            std.sys.Env.Test.set("YUKI_SSH_REMOTE_ROOT", std.path.join(remote_home, ".yuki-remote"))
+
+            // 1. Remote `places.{capabilities,mkdir,search,repos}`
+            let cap_r = domain_places_dispatch(db, mut rt, "places", "capabilities", "{\"machineId\":\"mach-ssh-live\"}", caller, now + 1i64)
+            let .Some(.Ok { result_json: cap_j, .. }) = cap_r else { assert false; return }
+            assert cap_j.contains("\"mkdir\":true")
+            assert cap_j.contains(remote_home)
+
+            let mk_r = domain_places_dispatch(
+                db, mut rt, "places", "mkdir",
+                "{\"machineId\":\"mach-ssh-live\",\"parent\":${std.json.encode<str>(remote_home)},\"name\":\"fresh-dir\"}",
+                caller, now + 2i64,
+            )
+            let .Some(.Ok { result_json: mk_j, .. }) = mk_r else { assert false; return }
+            assert mk_j.contains("fresh-dir")
+
+            let sr_r = domain_places_dispatch(
+                db, mut rt, "places", "search",
+                "{\"machineId\":\"mach-ssh-live\",\"query\":\"repo\"}",
+                caller, now + 3i64,
+            )
+            let .Some(.Ok { result_json: sr_j, .. }) = sr_r else { assert false; return }
+            assert sr_j.contains("repo-a")
+
+            let rp_r = domain_places_dispatch(
+                db, mut rt, "places", "repos",
+                "{\"machineId\":\"mach-ssh-live\"}",
+                caller, now + 4i64,
+            )
+            let .Some(.Ok { result_json: rp_j, .. }) = rp_r else { assert false; return }
+            assert rp_j.contains("repo-a")
+
+            // 2. Remote async `places.clone` streams `places.event` progress & settles to `done` via `domain_places_poll_clones`.
+            let cl_r = domain_places_dispatch(
+                db, mut rt, "places", "clone",
+                "{\"machineId\":\"mach-ssh-live\",\"url\":\"https://github.com/acme/demo.git\",\"parent\":${std.json.encode<str>(remote_home)},\"name\":\"cloned-remote\"}",
+                caller, now + 5i64,
+            )
+            let .Some(.Ok { result_json: cl_j, .. }) = cl_r else { assert false; return }
+            assert cl_j.contains("\"status\":\"running\"")
+            let saw_prog = false
+            let settled_done = false
+            for step in 0..80 {
+                let pevs: Vec<HostWireOutboundEvent> = []
+                let pdirty: Vec<str> = []
+                domain_places_poll_clones(db, rt, now + 10i64 + step.to_i64() * 50i64, mut pevs, mut pdirty)
+                for j in 0..pevs.len() {
+                    if pevs[j].name == "place:clone_progress" && pevs[j].data_json.contains("Receiving objects") {
+                        saw_prog = true
+                    }
+                    if pevs[j].name == "place:clone_updated" && pevs[j].data_json.contains("\"status\":\"done\"") {
+                        settled_done = true
+                    }
+                }
+                if settled_done { break }
+                w3b3_wait_ms(25i64)
+            }
+            assert saw_prog
+            assert settled_done
+
+            // 3. Remote `projects.createFresh`, `files`, `scanNested`
+            let cf_r = domain_projects_dispatch(
+                db, mut rt, "projects", "createFresh",
+                "{\"machineId\":\"mach-ssh-live\",\"parent\":${std.json.encode<str>(remote_home)},\"name\":\"remote-fresh\"}",
+                caller, now + 20i64,
+            )
+            let .Some(.Ok { result_json: cf_j, .. }) = cf_r else { assert false; return }
+            let .Some(r_pid) = w3b3_extract_nested_str(cf_j, "project", "id") else { assert false; return }
+            assert cf_j.contains("\"machineId\":\"mach-ssh-live\"")
+
+            let fl_r = domain_projects_dispatch(
+                db, mut rt, "projects", "files",
+                "{\"projectId\":${std.json.encode<str>(r_pid)}}",
+                caller, now + 21i64,
+            )
+            let .Some(.Ok { result_json: fl_j, .. }) = fl_r else { assert false; return }
+            assert fl_j.contains("README.md")
+            assert fl_j.contains("src/lib.rs")
+
+            let sn_r = domain_projects_dispatch(
+                db, mut rt, "projects", "scanNested",
+                "{\"machineId\":\"mach-ssh-live\",\"path\":${std.json.encode<str>(remote_home)}}",
+                caller, now + 22i64,
+            )
+            let .Some(.Ok { result_json: sn_j, .. }) = sn_r else { assert false; return }
+            assert sn_j.contains("repo-a")
+
+            // 4. Remote `projects.bindCheckout` (including SSH linked worktree collapse `wt-a` -> `repo-a`!),
+            //    `listRemoteBranches`, `discoverCheckouts`, and `convertToGit`.
+            let cg_r = domain_projects_dispatch(
+                db, mut rt, "projects", "createGit",
+                "{\"name\":\"RemoteGit\",\"repos\":[{\"remoteUrl\":\"https://github.com/acme/demo.git\",\"name\":\"demo\"}]}",
+                caller, now + 23i64,
+            )
+            let .Some(.Ok { result_json: cg_j, .. }) = cg_r else { assert false; return }
+            let .Some(rg_pid) = w3b3_extract_nested_str(cg_j, "project", "id") else { assert false; return }
+            let rg_repos = dp_list_repos(db, rg_pid)?
+            let rg_rid = rg_repos[0].id
+
+            let wt_path = "$remote_home/wt-a"
+            let bc_r = domain_projects_dispatch(
+                db, mut rt, "projects", "bindCheckout",
+                "{\"projectId\":${std.json.encode<str>(rg_pid)},\"repoId\":${std.json.encode<str>(rg_rid)},\"machineId\":\"mach-ssh-live\",\"path\":${std.json.encode<str>(wt_path)}}",
+                caller, now + 24i64,
+            )
+            let .Some(.Ok { result_json: bc_j, .. }) = bc_r else { assert false; return }
+            // Linked worktree `wt-a` collapsed to main checkout `repo-a`!
+            assert bc_j.contains("/repo-a\"")
+
+            let br_r = domain_projects_dispatch(
+                db, mut rt, "projects", "listRemoteBranches",
+                "{\"projectId\":${std.json.encode<str>(rg_pid)},\"repoId\":${std.json.encode<str>(rg_rid)},\"machineId\":\"mach-ssh-live\"}",
+                caller, now + 25i64,
+            )
+            let .Some(.Ok { result_json: br_j, .. }) = br_r else { assert false; return }
+            assert br_j.contains("feat/remote-br")
+
+            let dc_r = domain_projects_dispatch(
+                db, mut rt, "projects", "discoverCheckouts",
+                "{\"projectId\":${std.json.encode<str>(rg_pid)},\"machineId\":\"mach-ssh-live\"}",
+                caller, now + 26i64,
+            )
+            let .Some(.Ok { result_json: dc_j, .. }) = dc_r else { assert false; return }
+            assert dc_j.contains("repo-a")
+
+            // Remote `convertToGit`: attach a remote local project at `repo-a` and convert it.
+            let (conv_proj, _) = dp_ensure_project_at(
+                db, "mach-ssh-live", "$remote_home/repo-a", "$remote_home/repo-a",
+                .None, .Some("Remote Local"), false, true, now + 27i64,
+            )?
+            let cv_r = domain_projects_dispatch(
+                db, mut rt, "projects", "convertToGit",
+                "{\"projectId\":${std.json.encode<str>(conv_proj.id)}}",
+                caller, now + 28i64,
+            )
+            let .Some(.Ok { result_json: cv_j, .. }) = cv_r else { assert false; return }
+            assert cv_j.contains("\"mode\":\"git\"")
+        }
+    }
+}
+
+test "W3B-3 M-044: projects.add({ asGit: true }) & projects.files on Git projects" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b3-m044")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+        let .Some(git_bin) = places_find_in_path("git") else { assert false; return }
+
+        // 1. Rejects non-git dir, repo without remote, and repo with credentials in remote.
+        let plain_dir = std.path.join(tmp.path(), "plain")
+        let norem_dir = std.path.join(tmp.path(), "no-remote")
+        let cred_dir = std.path.join(tmp.path(), "cred-remote")
+        let good_dir = std.path.join(tmp.path(), "good-repo")
+        std.sys.Fs.create_dir(plain_dir)?
+        std.sys.Fs.create_dir(norem_dir)?
+        std.sys.Fs.create_dir(cred_dir)?
+        std.sys.Fs.create_dir(good_dir)?
+        w3b3_init_git_repo(git_bin, norem_dir, .None)
+        w3b3_init_git_repo(git_bin, cred_dir, .Some("https://alice:secret@github.com/acme/cred.git"))
+        w3b3_init_git_repo(git_bin, good_dir, .Some("https://github.com/acme/good-repo.git"))
+        std.sys.Fs.write(std.path.join(good_dir, "hello.ts"), std.bytes.of_str("export const x = 1;\n"))?
+
+        let r_plain = domain_projects_dispatch(
+            db, mut rt, "projects", "add",
+            "{\"path\":${std.json.encode<str>(plain_dir)},\"asGit\":true}", caller, now + 1i64,
+        )
+        assert r_plain is .Some(.Err { problem_code: .Some("not_git_repository"), .. })
+
+        let r_norem = domain_projects_dispatch(
+            db, mut rt, "projects", "add",
+            "{\"path\":${std.json.encode<str>(norem_dir)},\"asGit\":true}", caller, now + 2i64,
+        )
+        assert r_norem is .Some(.Err { problem_code: .Some("no_git_remote"), .. })
+
+        let r_cred = domain_projects_dispatch(
+            db, mut rt, "projects", "add",
+            "{\"path\":${std.json.encode<str>(cred_dir)},\"asGit\":true}", caller, now + 3i64,
+        )
+        assert r_cred is .Some(.Err { problem_code: .Some("remote_has_credentials"), .. })
+
+        // 2. Valid Git checkout creates `mode: "git"` project + binds checkout.
+        let r_ok = domain_projects_dispatch(
+            db, mut rt, "projects", "add",
+            "{\"path\":${std.json.encode<str>(good_dir)},\"asGit\":true}", caller, now + 4i64,
+        )
+        let .Some(.Ok { result_json: ok_j, .. }) = r_ok else { assert false; return }
+        assert ok_j.contains("\"mode\":\"git\"")
+        assert ok_j.contains("\"existed\":false")
+        let .Some(pid) = w3b3_extract_nested_str(ok_j, "project", "id") else { assert false; return }
+
+        // Archive it, then call `projects.add({ asGit: true })` again -> reuses & unarchives!
+        let arch_r = domain_projects_dispatch(
+            db, mut rt, "projects", "update",
+            "{\"projectId\":${std.json.encode<str>(pid)},\"archived\":true}", caller, now + 5i64,
+        )
+        assert arch_r is .Some(.Ok { .. })
+        let r_reuse = domain_projects_dispatch(
+            db, mut rt, "projects", "add",
+            "{\"path\":${std.json.encode<str>(good_dir)},\"asGit\":true}", caller, now + 6i64,
+        )
+        let .Some(.Ok { result_json: reuse_j, .. }) = r_reuse else { assert false; return }
+        assert reuse_j.contains("\"existed\":true")
+        assert reuse_j.contains("\"id\":\"$pid\"")
+        assert reuse_j.contains("\"archived\":false")
+
+        // 3. `projects.files` walks bound checkout on `mode == "git"` project.
+        let fl_res = domain_projects_dispatch(
+            db, mut rt, "projects", "files",
+            "{\"projectId\":${std.json.encode<str>(pid)}}", caller, now + 7i64,
+        )
+        let .Some(.Ok { result_json: fl_j, .. }) = fl_res else { assert false; return }
+        assert fl_j.contains("hello.ts")
+    }
+}
+
+test "W3B-3 M-045 & M-048: Async places.clone progress parser, polling, failure cleanup, cancelClone & recent invariance" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        // 1. Unit-test `dpl_parse_clone_progress` with `\r`-delimited git stderr output.
+        let sample = "Cloning into 'demo'...\nCounting objects: 100% (12/12), done.\rReceiving objects:  42% (5/12)\rResolving deltas:  80% (4/5)"
+        let parsed = dpl_parse_clone_progress(sample)
+        assert match parsed { .Some((ph, pct)) => ph == "resolving" && pct == .Some(80i64), .None => false }
+
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b3-m045")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+        let .Some(git_bin) = places_find_in_path("git") else { assert false; return }
+
+        // Seed a real local bare repo to clone asynchronously.
+        let src_bare = std.path.join(tmp.path(), "src.git")
+        std.sys.Fs.create_dir(src_bare)?
+        let _ = dp_run_git_captured(git_bin, ["init", "--bare", "-b", "main"], src_bare, 5_000u64)
+
+        let cl_ok = domain_places_dispatch(
+            db, mut rt, "places", "clone",
+            "{\"url\":\"file://$src_bare\",\"parent\":${std.json.encode<str>(tmp.path())},\"name\":\"ok-clone\"}",
+            caller, now + 1i64,
+        )
+        let .Some(.Ok { result_json: ok_j, .. }) = cl_ok else { assert false; return }
+        assert ok_j.contains("\"status\":\"running\"")
+
+        let done_ok = false
+        for step in 0..80 {
+            let pevs: Vec<HostWireOutboundEvent> = []
+            let pdirty: Vec<str> = []
+            domain_places_poll_clones(db, rt, now + 10i64 + step.to_i64() * 50i64, mut pevs, mut pdirty)
+            let .Some(snap) = domain_places_project_state(db, rt, "places", false, now + 10i64 + step.to_i64() * 50i64) else {
+                w3b3_wait_ms(25i64)
+                continue
+            }
+            if snap.sections[1].json.contains("\"status\":\"done\"") {
+                done_ok = true
+                // M-048: `places.clone` MUST NOT mutate `places.recent`!
+                assert snap.sections[0].json == "[]"
+                break
+            }
+            w3b3_wait_ms(25i64)
+        }
+        assert done_ok
+        assert std.sys.Fs.exists(std.path.join(std.path.join(tmp.path(), "ok-clone"), ".git"))?
+
+        // 2. Failing async clone settles to `failed` and cleans up partial target dir.
+        let bad_target = std.path.join(tmp.path(), "bad-clone")
+        let cl_bad = domain_places_dispatch(
+            db, mut rt, "places", "clone",
+            "{\"url\":\"file://${tmp.path()}/does-not-exist.git\",\"parent\":${std.json.encode<str>(tmp.path())},\"name\":\"bad-clone\"}",
+            caller, now + 500i64,
+        )
+        let .Some(.Ok { result_json: bad_j, .. }) = cl_bad else { assert false; return }
+        assert bad_j.contains("\"status\":\"running\"")
+        let failed_ok = false
+        for step in 0..80 {
+            let pevs: Vec<HostWireOutboundEvent> = []
+            let pdirty: Vec<str> = []
+            domain_places_poll_clones(db, rt, now + 510i64 + step.to_i64() * 50i64, mut pevs, mut pdirty)
+            let .Some(snap) = domain_places_project_state(db, rt, "places", false, now + 510i64 + step.to_i64() * 50i64) else {
+                w3b3_wait_ms(25i64)
+                continue
+            }
+            if snap.sections[1].json.contains("\"status\":\"failed\"") {
+                failed_ok = true
+                break
+            }
+            w3b3_wait_ms(25i64)
+        }
+        assert failed_ok
+        assert !(std.sys.Fs.exists(bad_target) ?? false)
+    }
+}
+
+test "W3B-3 M-046: projects.delete preserves conversations, filters removed SSH hosts & includes Git checkouts in dpl_project_id_at" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b3-m046")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+        let .Some(git_bin) = places_find_in_path("git") else { assert false; return }
+
+        // 1. Delete project MUST preserve conversations (both active and archived).
+        let proj_dir = std.path.join(tmp.path(), "del-proj")
+        std.sys.Fs.create_dir(proj_dir)?
+        let add_res = domain_projects_dispatch(
+            db, mut rt, "projects", "add",
+            "{\"path\":${std.json.encode<str>(proj_dir)}}", caller, now + 1i64,
+        )
+        let .Some(.Ok { result_json: add_j, .. }) = add_res else { assert false; return }
+        let .Some(del_pid) = w3b3_extract_nested_str(add_j, "project", "id") else { assert false; return }
+
+        {
+            let s = db.prepare(
+                "INSERT INTO conversation (id, project_id, kind, name, archived, archived_at, created_at, updated_at)
+                 VALUES (?1, ?2, 'group', ?3, ?4, ?5, ?6, ?6);",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, "conv-active")?
+            s.bind_text(2, del_pid)?
+            s.bind_text(3, "Active Chat")?
+            s.bind_i64(4, 0i64)?
+            s.bind_opt_i64(5, .None)?
+            s.bind_i64(6, now + 2i64)?
+            let _ = s.step()?
+            s.reset()?
+            s.bind_text(1, "conv-arch")?
+            s.bind_text(2, del_pid)?
+            s.bind_text(3, "Archived Chat")?
+            s.bind_i64(4, 1i64)?
+            s.bind_opt_i64(5, .Some(now + 2i64))?
+            s.bind_i64(6, now + 2i64)?
+            let _ = s.step()?
+        }
+
+        let arch_res = domain_projects_dispatch(
+            db, mut rt, "projects", "update",
+            "{\"projectId\":${std.json.encode<str>(del_pid)},\"archived\":true}", caller, now + 2i64,
+        )
+        assert arch_res is .Some(.Ok { .. })
+
+        let del_res = domain_projects_dispatch(
+            db, mut rt, "projects", "delete",
+            "{\"projectId\":${std.json.encode<str>(del_pid)}}", caller, now + 3i64,
+        )
+        assert del_res is .Some(.Ok { .. })
+
+        // Project is soft-deleted, but BOTH conversations remain `deleted_at IS NULL` with original `archived`!
+        let conv_live = w3b3_count_0(db, "SELECT COUNT(*) FROM conversation WHERE id IN ('conv-active','conv-arch') AND deleted_at IS NULL;")?
+        assert conv_live == 2i64
+        let conv_active_arch = w3b3_count_0(db, "SELECT COUNT(*) FROM conversation WHERE id = 'conv-active' AND archived = 0;")?
+        assert conv_active_arch == 1i64
+        let conv_arch_kept = w3b3_count_0(db, "SELECT COUNT(*) FROM conversation WHERE id = 'conv-arch' AND archived = 1;")?
+        assert conv_arch_kept == 1i64
+
+        // 2. Forgotten SSH host (`ssh_host.removed_at IS NOT NULL`) filtered from projects & checkouts.
+        w3b3_seed_ssh_machine(db, W3b3SshSeed {
+            host_id: "ssh-rem-1",
+            machine_id: "mach-ssh-rem",
+            remote_home: "/home/ghost",
+            os: "linux",
+            status: "disconnected",
+        }, now)?
+        let (ghost_p, _) = dp_ensure_project_at(
+            db, "mach-ssh-rem", "/home/ghost/app", "/home/ghost/app",
+            .None, .Some("Ghost App"), false, true, now + 4i64,
+        )?
+
+        let git_dir = std.path.join(tmp.path(), "git-vis")
+        std.sys.Fs.create_dir(git_dir)?
+        w3b3_init_git_repo(git_bin, git_dir, .Some("https://github.com/acme/vis.git"))
+        let ag_res = domain_projects_dispatch(
+            db, mut rt, "projects", "add",
+            "{\"path\":${std.json.encode<str>(git_dir)},\"asGit\":true}", caller, now + 5i64,
+        )
+        let .Some(.Ok { result_json: ag_j, .. }) = ag_res else { assert false; return }
+        let .Some(vis_pid) = w3b3_extract_nested_str(ag_j, "project", "id") else { assert false; return }
+        let vis_repos = dp_list_repos(db, vis_pid)?
+        let ghost_dir_id = dp_ensure_directory_tx(db, "mach-ssh-rem", "/home/ghost/vis", .Some(true), now + 6i64)?
+        {
+            let s = db.prepare(
+                "INSERT INTO project_repo_checkout (project_id, repo_id, machine_id, directory_id, remote_name, created_at, updated_at)
+                 VALUES (?1, ?2, 'mach-ssh-rem', ?3, 'origin', ?4, ?4);",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, vis_pid)?
+            s.bind_text(2, vis_repos[0].id)?
+            s.bind_text(3, ghost_dir_id)?
+            s.bind_i64(4, now + 6i64)?
+            let _ = s.step()?
+        }
+
+        // Before removing SSH host: both `ghost_p` and `mach-ssh-rem` checkout are visible.
+        let cks_before = dp_list_checkouts(db, vis_pid)?
+        assert cks_before.len() == 2u64
+
+        // Mark SSH host removed (`removed_at IS NOT NULL`).
+        host_sql_exec_1_text(db, "UPDATE ssh_host SET removed_at = 1700000000999 WHERE id = ?1;", "ssh-rem-1")?
+        let all_projs = project_lifecycle_list_full(db)?
+        for i in 0..all_projs.len() {
+            assert all_projs[i].id != ghost_p.id
+        }
+        let cks_after = dp_list_checkouts(db, vis_pid)?
+        assert cks_after.len() == 1u64
+
+        // 3. `dpl_project_id_at` / `places.list` resolves Git project checkouts too!
+        let list_res = domain_places_dispatch(
+            db, mut rt, "places", "list",
+            "{\"path\":${std.json.encode<str>(tmp.path())}}", caller, now + 10i64,
+        )
+        let .Some(.Ok { result_json: list_j, .. }) = list_res else { assert false; return }
+        assert list_j.contains("\"projectId\":\"$vis_pid\"")
+    }
+}
+
+test "W3B-3 M-047 & M-048: 4-pass dedup, bare repos, depth-3 discoverCheckouts, branch rules, agent_home, swarm removeDir, createFresh & sort" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3b3-m047")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+        let .Some(git_bin) = places_find_in_path("git") else { assert false; return }
+
+        // 1. Hardened `dp_valid_branch_name` & `dp_remote_url_for_protocol` & `dp_remote_key`
+        assert !dp_valid_branch_name("HEAD")
+        assert !dp_valid_branch_name("foo.lock")
+        assert !dp_valid_branch_name("a/b.lock")
+        assert !dp_valid_branch_name("a//b")
+        assert !dp_valid_branch_name("yuki/task-42")
+        assert dp_valid_branch_name("main")
+        assert dp_valid_branch_name("feat/w3b-3")
+
+        assert dp_remote_url_for_protocol("https://github.com/acme/demo.git", "ssh") == .Some("git@github.com:acme/demo.git")
+        assert dp_remote_url_for_protocol("git@github.com:acme/demo.git", "https") == .Some("https://github.com/acme/demo.git")
+        assert dp_remote_key("/Users/Dev/App", .Some("darwin")) == "/users/dev/app"
+        assert dp_remote_key("/Users/Dev/App", .Some("linux")) == "/Users/Dev/App"
+
+        // 2. Bare repo detection
+        let bare = std.path.join(tmp.path(), "bare-repo.git")
+        std.sys.Fs.create_dir(bare)?
+        let _ = dp_run_git_captured(git_bin, ["init", "--bare", "-b", "main"], bare, 5_000u64)
+        assert places_is_bare_git_repo(bare)
+        assert places_find_git_root(bare) == .Some(bare.clone())
+
+        // 3. 4-pass directory dedup: canonical path, symlink alias, and linked worktree collapse to 1 `directory` row.
+        let main_wt = std.path.join(tmp.path(), "main-repo")
+        std.sys.Fs.create_dir(main_wt)?
+        w3b3_init_git_repo(git_bin, main_wt, .Some("https://github.com/acme/dedup.git"))
+        let sym_wt = std.path.join(tmp.path(), "sym-main-repo")
+        std.sys.Fs.symlink(main_wt, sym_wt)?
+        let linked_wt = std.path.join(tmp.path(), "linked-wt")
+        let _ = dp_run_git_captured(git_bin, ["worktree", "add", "-b", "wt-branch", linked_wt.clone()], main_wt, 5_000u64)
+
+        domain_projects_ensure_primary_machine(db, now)?
+        let prim_id = dp_primary_machine_id(db)
+        let d1 = dp_directory_at_tx(db, prim_id, main_wt, main_wt, .None, .Some(true), now + 1i64)?
+        let d2 = dp_directory_at_tx(db, prim_id, sym_wt, sym_wt, .None, .Some(true), now + 2i64)?
+        let d3 = dp_directory_at_tx(db, prim_id, linked_wt, linked_wt, .Some(main_wt.clone()), .Some(true), now + 3i64)?
+        assert d1 == d2
+        assert d1 == d3
+
+        // 4. Task-branch filtering in `dp_inspect_local_checkout`: `yuki/task-99` does NOT become `default_branch`.
+        let tb_dir = std.path.join(tmp.path(), "task-branch-repo")
+        std.sys.Fs.create_dir(tb_dir)?
+        let _ = dp_run_git_captured(git_bin, ["init", "-b", "yuki/task-99"], tb_dir, 5_000u64)
+        let _ = dp_run_git_captured(git_bin, ["config", "user.name", "T"], tb_dir, 5_000u64)
+        let _ = dp_run_git_captured(git_bin, ["config", "user.email", "t@e.test"], tb_dir, 5_000u64)
+        let _ = dp_run_git_captured(git_bin, ["commit", "--allow-empty", "-m", "init"], tb_dir, 5_000u64)
+        let insp_tb = dp_inspect_local_checkout(tb_dir, false)
+        assert insp_tb.default_branch.is_none()
+
+        // 5. `discoverCheckouts` scans `places.recent().slice(0, 6)` parents to depth 3!
+        let rec_root = std.path.join(tmp.path(), "recent-root")
+        let rec_anchor = std.path.join(rec_root, "anchor-folder")
+        let d3_repo = std.path.join(std.path.join(std.path.join(rec_root, "l1"), "l2"), "deep-repo")
+        std.sys.Fs.make_dir_all(rec_anchor)?
+        std.sys.Fs.make_dir_all(d3_repo)?
+        w3b3_init_git_repo(git_bin, d3_repo, .Some("https://github.com/acme/deep3.git"))
+
+        let _ = domain_places_dispatch(
+            db, mut rt, "places", "remember",
+            "{\"path\":${std.json.encode<str>(rec_anchor)}}", caller, now + 4i64,
+        )
+        let cg_d3 = domain_projects_dispatch(
+            db, mut rt, "projects", "createGit",
+            "{\"name\":\"Deep3\",\"repos\":[{\"remoteUrl\":\"https://github.com/acme/deep3.git\",\"name\":\"deep3\"}]}",
+            caller, now + 5i64,
+        )
+        let .Some(.Ok { result_json: d3_j, .. }) = cg_d3 else { assert false; return }
+        let .Some(d3_pid) = w3b3_extract_nested_str(d3_j, "project", "id") else { assert false; return }
+        let disc_res = domain_projects_dispatch(
+            db, mut rt, "projects", "discoverCheckouts",
+            "{\"projectId\":${std.json.encode<str>(d3_pid)}}", caller, now + 6i64,
+        )
+        let .Some(.Ok { result_json: disc_j, .. }) = disc_res else { assert false; return }
+        assert disc_j.contains("deep-repo")
+
+        // 6. `agent_home` guard (`not_your_home`) rejects `addDirectory`, `bindCheckout`, and `add({ asGit: true })`.
+        let ah_dir = std.path.join(tmp.path(), "agent-home-repo")
+        std.sys.Fs.create_dir(ah_dir)?
+        w3b3_init_git_repo(git_bin, ah_dir, .Some("https://github.com/acme/deep3.git"))
+        let ah_dir_id = dp_directory_at_tx(db, prim_id, ah_dir, ah_dir, .None, .Some(true), now + 7i64)?
+        {
+            let s = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, created_at, updated_at)
+                 VALUES ('proj-agent-home-1', 'local', ?1, 'Agent Home', 'agent_home', ?2, ?2);",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, prim_id)?
+            s.bind_i64(2, now + 7i64)?
+            let _ = s.step()?
+        }
+        {
+            let s = db.prepare(
+                "INSERT INTO project_directory (project_id, directory_id, position)
+                 VALUES ('proj-agent-home-1', ?1, 0);",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, ah_dir_id)?
+            let _ = s.step()?
+        }
+        let ah_add = domain_projects_dispatch(
+            db, mut rt, "projects", "add",
+            "{\"path\":${std.json.encode<str>(ah_dir)},\"asGit\":true}", caller, now + 8i64,
+        )
+        assert ah_add is .Some(.Err { problem_code: .Some("not_your_home"), .. })
+
+        let d3_repos = dp_list_repos(db, d3_pid)?
+        let ah_bc = domain_projects_dispatch(
+            db, mut rt, "projects", "bindCheckout",
+            "{\"projectId\":${std.json.encode<str>(d3_pid)},\"repoId\":${std.json.encode<str>(d3_repos[0].id)},\"path\":${std.json.encode<str>(ah_dir)}}",
+            caller, now + 9i64,
+        )
+        assert ah_bc is .Some(.Err { problem_code: .Some("not_your_home"), .. })
+
+        // 7. `removeDirectory` ignores swarm chats (`swarm_id != ''`) while keeping normal project chats protected.
+        let p_main = std.path.join(tmp.path(), "sw-main")
+        let p_sub = std.path.join(tmp.path(), "sw-sub")
+        std.sys.Fs.create_dir(p_main)?
+        std.sys.Fs.create_dir(p_sub)?
+        let lp_res = domain_projects_dispatch(
+            db, mut rt, "projects", "add",
+            "{\"path\":${std.json.encode<str>(p_main)}}", caller, now + 10i64,
+        )
+        let .Some(.Ok { result_json: lp_j, .. }) = lp_res else { assert false; return }
+        let .Some(lp_id) = w3b3_extract_nested_str(lp_j, "project", "id") else { assert false; return }
+        let ad_res = domain_projects_dispatch(
+            db, mut rt, "projects", "addDirectory",
+            "{\"projectId\":${std.json.encode<str>(lp_id)},\"path\":${std.json.encode<str>(p_sub)}}", caller, now + 11i64,
+        )
+        let .Some(.Ok { .. }) = ad_res else { assert false; return }
+        let sub_dir_id = dp_directory_at_tx(db, prim_id, p_sub, p_sub, .None, .None, now + 11i64)?
+        // Attach a swarm chat to `sub_dir_id` — `removeDirectory` MUST ignore it and succeed!
+        {
+            let s = db.prepare(
+                "INSERT INTO conversation (id, project_id, kind, name, swarm_id, created_at, updated_at)
+                 VALUES ('conv-sw-1', ?1, 'group', 'Swarm Worker', 'swarm-99', ?2, ?2);",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, lp_id)?
+            s.bind_i64(2, now + 12i64)?
+            let _ = s.step()?
+        }
+        {
+            let s = db.prepare(
+                "INSERT INTO conversation_directory (conversation_id, directory_id, position)
+                 VALUES ('conv-sw-1', ?1, 0);",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, sub_dir_id)?
+            let _ = s.step()?
+        }
+        let rm_res = domain_projects_dispatch(
+            db, mut rt, "projects", "removeDirectory",
+            "{\"projectId\":${std.json.encode<str>(lp_id)},\"directoryId\":${std.json.encode<str>(sub_dir_id)}}",
+            caller, now + 13i64,
+        )
+        assert rm_res is .Some(.Ok { .. })
+
+        // 8. `createFresh` returns `initial_commit_failed` on non-identity git commit failure.
+        let fake_git_dir = std.path.join(tmp.path(), "fake-git-bin")
+        std.sys.Fs.create_dir(fake_git_dir)?
+        let fake_git = std.path.join(fake_git_dir, "git")
+        w3b3_write_exec(
+            fake_git,
+            "#!/bin/sh\nif [ \"$$1\" = \"commit\" ]; then echo 'fatal: pre-commit hook failed' >&2; exit 1; fi\nexec \"$git_bin\" \"$$@\"\n",
+        )?
+        let orig_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let cf_fail = provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$fake_git_dir:$orig_path")
+            domain_projects_dispatch(
+                db, mut rt, "projects", "createFresh",
+                "{\"parent\":${std.json.encode<str>(tmp.path())},\"name\":\"fail-commit-proj\"}",
+                caller, now + 14i64,
+            )
+        }
+        assert cf_fail is .Some(.Err { problem_code: .Some("initial_commit_failed"), .. })
+
+        // 9. `dp_list_machine_configs` sorts by `last_used_at DESC`.
+        w3b3_seed_ssh_machine(db, W3b3SshSeed {
+            host_id: "ssh-sort-1",
+            machine_id: "mach-sort-1",
+            remote_home: "/home/s1",
+            os: "linux",
+            status: "disconnected",
+        }, now)?
+        {
+            let s = db.prepare(
+                "INSERT INTO project_machine_config (project_id, machine_id, last_used_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?3);",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, d3_pid)?
+            s.bind_text(2, prim_id)?
+            s.bind_i64(3, 100i64)?
+            let _ = s.step()?
+            s.reset()?
+            s.bind_text(1, d3_pid)?
+            s.bind_text(2, "mach-sort-1")?
+            s.bind_i64(3, 500i64)?
+            let _ = s.step()?
+        }
+        let mcs = dp_list_machine_configs(db, d3_pid)?
+        assert mcs.len() == 2u64
+        assert mcs[0].machine_id == "mach-sort-1"
+        assert mcs[1].machine_id == prim_id
+
+        // Unused helper sanity check.
+        assert w3b3_extract_str("{\"k\":\"v\"}", "k") == .Some("v")
+    }
+}

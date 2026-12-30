@@ -196,6 +196,549 @@ priv fn dp_is_safe_ssh_user(u: str) -> bool {
     true
 }
 
+// ============================================================================
+// M-043 Machine Resolution, Remote Daemon RPCs & M-047 Path Dedup Helpers
+// ============================================================================
+
+priv fn dp_primary_machine_id(db: SqliteDb) -> str needs { SqliteFfi } {
+    match try host_sql_primary_machine_id(db) {
+        .Ok(id) if !id.is_empty() => id,
+        _ => "primary",
+    }
+}
+
+priv fn dp_is_primary(db: SqliteDb, machine_id: str) -> bool needs { SqliteFfi } {
+    match try host_sql_is_primary_machine(db, machine_id) {
+        .Ok(v) => v,
+        .Err(_) => machine_id == "primary",
+    }
+}
+
+/// Resolves optional nullable `machineId` from `doc` against `machine` table.
+/// Returns `(resolved_machine_id, is_primary)` or `.Err(unknown_machine | invalid_args | db_error)`.
+priv fn dp_resolve_machine_arg(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> Result<(str, bool), HostApiCallResult> needs { SqliteFfi } {
+    let primary_id = dp_primary_machine_id(db)
+    let raw_mid = match host_json_opt_nullable_str(doc, "machineId") {
+        .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
+        .Ok(_) => return .Ok((primary_id, true)),
+        .Err(m) => return .Err(.Err { message: m, problem_code: .Some("invalid_args") }),
+    }
+    let is_prim = match try host_sql_is_primary_machine(db, raw_mid) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    if is_prim {
+        return .Ok((if raw_mid == "primary" { primary_id } else { raw_mid }, true))
+    }
+    let exists = match try host_sql_exists_1(db, "SELECT 1 FROM machine WHERE id = ?1 LIMIT 1;", raw_mid) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    if !exists {
+        return .Err(.Err { message: "Unknown machine $raw_mid", problem_code: .Some("unknown_machine") })
+    }
+    .Ok((raw_mid, false))
+}
+
+priv fn dp_machine_home(db: SqliteDb, rt: HostRuntimeState, machine_id: str) -> str needs { SqliteFfi, std.sys.Env } {
+    if dp_is_primary(db, machine_id) {
+        return places_primary_home(rt.default_cwd)
+    }
+    match try host_sql_query_opt_text_1(db, "SELECT home FROM machine WHERE id = ?1 LIMIT 1;", machine_id) {
+        .Ok(.Some(h)) if !h.trim().is_empty() => h.trim(),
+        _ => "/",
+    }
+}
+
+priv fn dp_machine_os(db: SqliteDb, machine_id: str) -> Option<str> needs { SqliteFfi } {
+    if dp_is_primary(db, machine_id) {
+        return .None
+    }
+    match try host_sql_query_opt_text_1(db, "SELECT os FROM machine WHERE id = ?1 LIMIT 1;", machine_id) {
+        .Ok(.Some(o)) if !o.trim().is_empty() => .Some(host_ascii_lower(o.trim())),
+        _ => .None,
+    }
+}
+
+priv fn dp_machine_online(db: SqliteDb, machine_id: str) -> bool needs { SqliteFfi } {
+    if dp_is_primary(db, machine_id) {
+        return true
+    }
+    match try dssh_find_host_by_machine(db, machine_id) {
+        .Ok(.Some(h)) => match try dssh_get_connection(db, h.id, h.created_at) {
+            .Ok(conn) => conn.status == "connected",
+            .Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn dp_machine_display_name(db: SqliteDb, machine_id: str) -> str needs { SqliteFfi } {
+    if dp_is_primary(db, machine_id) {
+        return match try host_sql_query_opt_text_1(db, "SELECT name FROM machine WHERE id = ?1 LIMIT 1;", machine_id) {
+            .Ok(.Some(n)) if !n.trim().is_empty() => n.trim(),
+            _ => "local",
+        }
+    }
+    if (try dssh_find_host_by_machine(db, machine_id)) is .Ok(.Some(h)) {
+        if !h.label.trim().is_empty() {
+            return h.label.trim()
+        }
+        if !h.host.trim().is_empty() {
+            return h.host.trim()
+        }
+    }
+    match try host_sql_query_opt_text_1(db, "SELECT name FROM machine WHERE id = ?1 LIMIT 1;", machine_id) {
+        .Ok(.Some(n)) if !n.trim().is_empty() => n.trim(),
+        _ => machine_id.clone(),
+    }
+}
+
+/// Comparison key matching `@yuki/reposcan:compareKey` (`M-047`).
+priv fn dp_compare_key(raw: str) -> str {
+    let win_like = (raw.len() >= 3u64 && raw.byte(1) == ':' && (raw.byte(2) == '\\' || raw.byte(2) == '/'))
+        || host_starts_with(raw, "\\\\")
+        || host_starts_with(raw, "//")
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_slash = false
+    for i in 0..raw.len() {
+        let raw_b = raw.byte(i)
+        let b = if win_like && raw_b == '\\' { '/' } else { raw_b }
+        if b == '/' {
+            if !prev_slash {
+                out.push_byte('/')
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(if win_like { host_ascii_lower_byte(b) } else { b })
+            prev_slash = false
+        }
+    }
+    let s = out.into_str_lossy()
+    let trimmed = if s == "/" { s } else { host_trim_trailing_slash(s) }
+    if host_starts_with(raw, "\\\\") || host_starts_with(raw, "//") {
+        let rest = if host_starts_with(trimmed, "/") { host_str_slice(trimmed, 1u64, trimmed.len()) } else { trimmed }
+        "//$rest"
+    } else {
+        trimmed
+    }
+}
+
+priv fn dp_real_key(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(path) {
+        .Ok(r) => .Some(dp_compare_key(r)),
+        .Err(_) => .None,
+    }
+}
+
+/// Remote SSH path comparison key matching `apps/host/src/project-rules.ts:remoteKey` (`M-047`).
+/// Folds ASCII case ONLY on macOS (`os == "darwin"`).
+priv fn dp_remote_key(raw: str, os: Option<str>) -> str {
+    let trimmed = host_trim_trailing_slash(raw)
+    if os == .Some("darwin") { host_ascii_lower(trimmed) } else { trimmed }
+}
+
+/// Returns `true` iff `branch` is a Yuki task branch (`yuki/task-<N>` or `yuki/task-<N>-...`).
+priv fn dp_is_task_branch_name(branch: str) -> bool {
+    let t = branch.trim()
+    let pfx = "yuki/task-"
+    if !host_starts_with(t, pfx) || t.len() <= pfx.len() {
+        return false
+    }
+    let i = pfx.len()
+    let saw_digit = false
+    while i < t.len() && host_is_ascii_digit(t.byte(i)) {
+        saw_digit = true
+        i += 1u64
+    }
+    if !saw_digit {
+        return false
+    }
+    i == t.len() || t.byte(i) == '-'
+}
+
+/// Derives an alternate HTTPS or SSH URL from a sanitized remote (`packages/client-contracts/src/places/github.ts:remoteUrlForProtocol`).
+priv fn dp_remote_url_for_protocol(raw: str, protocol: str) -> Option<str> {
+    let san = match dp_sanitize_git_remote(raw) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let .Some(slash) = host_str_find_byte(san.canonical_key, '/', 0u64) else { return .None }
+    if slash == 0u64 || slash + 1u64 >= san.canonical_key.len() {
+        return .None
+    }
+    let host_port = host_str_slice(san.canonical_key, 0u64, slash)
+    let path = host_str_slice(san.canonical_key, slash + 1u64, san.canonical_key.len())
+    let has_port = host_str_contains_byte(host_port, ':')
+    if protocol == "https" {
+        return .Some("https://$host_port/$path.git")
+    }
+    if protocol == "ssh" {
+        return if has_port {
+            .Some("ssh://git@$host_port/$path.git")
+        } else {
+            .Some("git@$host_port:$path.git")
+        }
+    }
+    .None
+}
+
+/// Checks if `dir_id` is linked to any non-deleted `agent_home` project (`M-048`).
+priv fn dp_directory_owned_by_agent_home(
+    db: SqliteDb,
+    dir_id: str,
+) -> bool needs { SqliteFfi } fails { ServerError } {
+    host_sql_exists_1(
+        db,
+        "SELECT 1 FROM project_directory pd
+         JOIN project p ON p.id = pd.project_id
+         WHERE pd.directory_id = ?1 AND p.kind = 'agent_home' AND p.deleted_at IS NULL
+         LIMIT 1;",
+        dir_id,
+    )?
+}
+
+/// 4-pass local directory deduplication (`compareKey` -> `compareKey(root)` -> `realKey` ->
+/// `mainCheckout`), matching `ProjectDirectories.directoryAt` (`M-047`).
+priv fn dp_directory_at_tx(
+    db: SqliteDb,
+    machine_id: str,
+    typed_path: str,
+    root_path: str,
+    main_checkout_opt: Option<str>,
+    git_opt: Option<bool>,
+    now_ms: i64,
+) -> str needs { SqliteFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
+    let rows: Vec<(str, str, Option<bool>)> = []
+    {
+        let s = db.prepare("SELECT id, path, git FROM directory WHERE machine_id = ?1 ORDER BY created_at ASC, id ASC;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, machine_id)?
+        while s.step()? is .Row {
+            let g_opt: Option<bool> = if s.column_is_null(2)? { .None } else { .Some(s.column_i64(2) != 0i64) }
+            rows.push((s.column_text(0)?, s.column_text(1)?, g_opt))
+        }
+    }
+    let matched_id: Option<str> = .None
+    let matched_had_git = false
+
+    // Pass 1: compareKey(typed_path)
+    let typed_key = dp_compare_key(typed_path)
+    for i in 0..rows.len() {
+        if dp_compare_key(rows[i].1) == typed_key {
+            matched_id = .Some(rows[i].0.clone())
+            matched_had_git = rows[i].2.is_some()
+            break
+        }
+    }
+    // Pass 2: compareKey(root_path)
+    let root_key = dp_compare_key(root_path)
+    if matched_id.is_none() && root_key != typed_key {
+        for i in 0..rows.len() {
+            if dp_compare_key(rows[i].1) == root_key {
+                matched_id = .Some(rows[i].0.clone())
+                matched_had_git = rows[i].2.is_some()
+                break
+            }
+        }
+    }
+    // Pass 3: realKey(root_path)
+    if matched_id.is_none() {
+        if dp_real_key(root_path) is .Some(rk) {
+            for i in 0..rows.len() {
+                if dp_real_key(rows[i].1) == .Some(rk.clone()) {
+                    matched_id = .Some(rows[i].0.clone())
+                    matched_had_git = rows[i].2.is_some()
+                    break
+                }
+            }
+        }
+    }
+    // Pass 4: linked worktree mainCheckout collapse
+    if matched_id.is_none() {
+        if main_checkout_opt is .Some(mc) {
+            let mc_key = dp_compare_key(mc)
+            let mc_real = dp_real_key(mc)
+            for i in 0..rows.len() {
+                let path_hit = dp_compare_key(rows[i].1) == mc_key
+                    || (mc_real.is_some() && dp_real_key(rows[i].1) == mc_real)
+                if path_hit && (rows[i].2 ?? true) {
+                    matched_id = .Some(rows[i].0.clone())
+                    matched_had_git = rows[i].2.is_some()
+                    break
+                }
+            }
+        }
+    }
+
+    if matched_id is .Some(existing_id) {
+        if !matched_had_git && git_opt is .Some(g) {
+            let upd = db.prepare("UPDATE directory SET git = ?1, updated_at = ?2 WHERE id = ?3;")?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, if g { 1i64 } else { 0i64 })?
+            upd.bind_i64(2, now_ms)?
+            upd.bind_text(3, existing_id)?
+            let _ = upd.step()?
+        }
+        return existing_id
+    }
+    dp_ensure_directory_tx(db, machine_id, root_path, git_opt, now_ms)?
+}
+
+/// Remote SSH directory lookup/insert using OS-aware `dp_remote_key` (case-folding on macOS only).
+priv fn dp_remote_directory_at_tx(
+    db: SqliteDb,
+    machine_id: str,
+    path: str,
+    git_opt: Option<bool>,
+    now_ms: i64,
+) -> str needs { SqliteFfi, std.sys.Random } fails { ServerError } {
+    let os = dp_machine_os(db, machine_id)
+    let key = dp_remote_key(path, os)
+    let found_id: Option<str> = .None
+    let had_git = false
+    {
+        let s = db.prepare("SELECT id, path, git FROM directory WHERE machine_id = ?1 ORDER BY created_at ASC, id ASC;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, machine_id)?
+        while s.step()? is .Row {
+            let rpath = s.column_text(1)?
+            if rpath == path || dp_remote_key(rpath, os) == key {
+                found_id = .Some(s.column_text(0)?)
+                had_git = !(s.column_is_null(2)?)
+                break
+            }
+        }
+    }
+    if found_id is .Some(eid) {
+        if !had_git && git_opt is .Some(g) {
+            let upd = db.prepare("UPDATE directory SET git = ?1, updated_at = ?2 WHERE id = ?3;")?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, if g { 1i64 } else { 0i64 })?
+            upd.bind_i64(2, now_ms)?
+            upd.bind_text(3, eid)?
+            let _ = upd.step()?
+        }
+        return eid
+    }
+    dp_ensure_directory_tx(db, machine_id, path, git_opt, now_ms)?
+}
+
+priv fn dp_remote_git_run(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    args: Vec<str>,
+    cwd: str,
+    limit_ms: u64,
+) -> Result<(i32, str, str, bool, bool), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("args")
+    w.begin_array()
+    for i in 0..args.len() {
+        w.str(args[i])
+    }
+    w.end_array()
+    w.field_str("cwd", cwd)
+    w.field_i64("limitMs", limit_ms.to_i64())
+    w.end_object()
+    let rpc_timeout = limit_ms + 10_000u64
+    let (raw, _) = match ssh_remote_machine_rpc(
+        db,
+        rt,
+        machine_id,
+        "git.run",
+        w.finish(),
+        rpc_timeout,
+        .Some("git.run"),
+    ) {
+        .Ok(p) => p,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc = match host_json_parse_object(mut c) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(.Err { message: "Invalid remote git.run response", problem_code: .Some("other") }),
+    }
+    let code = match acp_json_opt_i64(doc, "code") { .Some(v) => v.to_i32(), .None => -1i32 }
+    let stdout = acp_json_opt_str(doc, "stdout") ?? ""
+    let stderr = acp_json_opt_str(doc, "stderr") ?? ""
+    let timed_out = acp_json_bool_or(doc, "timedOut", false)
+    let missing = acp_json_bool_or(doc, "missing", false)
+    .Ok((code, stdout, stderr, timed_out, missing))
+}
+
+priv fn dp_remote_repos_scan(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    path: str,
+) -> Result<str, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let params = "{\"path\":${std.json.encode<str>(path)}}"
+    match ssh_remote_machine_rpc(db, rt, machine_id, "repos.scan", params, 20_000u64, .Some("repos.scan")) {
+        .Ok((raw, _)) => .Ok(raw),
+        .Err((code, msg)) => .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+}
+
+priv fn dp_remote_repos_root(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    path: str,
+) -> Result<(Option<str>, bool), HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let params = "{\"path\":${std.json.encode<str>(path)}}"
+    let (raw, _) = match ssh_remote_machine_rpc(db, rt, machine_id, "repos.root", params, 15_000u64, .Some("repos.root")) {
+        .Ok(p) => p,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    let b = host_str_bytes(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let doc = match host_json_parse_object(mut c) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(.Err { message: "Invalid remote repos.root response", problem_code: .Some("other") }),
+    }
+    .Ok((acp_json_opt_str(doc, "root"), acp_json_bool_or(doc, "repository", false)))
+}
+
+priv fn dp_parse_three_rev_parse_lines(stdout: str) -> Option<(str, str, str)> {
+    let parts: Vec<str> = []
+    let pos: u64 = 0u64
+    let n = stdout.len()
+    while pos <= n {
+        let end = pos
+        while end < n && stdout.byte(end) != '\n' {
+            end += 1u64
+        }
+        let line = host_str_slice(stdout, pos, end).trim()
+        pos = end + 1u64
+        if !line.is_empty() {
+            parts.push(line)
+        }
+    }
+    if parts.len() == 3u64 {
+        .Some((parts[0].clone(), parts[1].clone(), parts[2].clone()))
+    } else {
+        .None
+    }
+}
+
+/// Inspects a checkout on either the primary machine or a connected SSH remote daemon,
+/// collapsing linked worktrees back to their main checkout (`M-043`, `M-047`, `M-048`).
+priv fn dp_inspect_checkout_on_machine(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    machine_id: str,
+    is_primary: bool,
+    raw_path: str,
+    check_clean: bool,
+) -> Result<DpInspectedCheckout, HostApiCallResult> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if is_primary {
+        let home = places_primary_home(rt.default_cwd)
+        let dir_path = match dp_resolve_existing_dir(raw_path, home) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(dp_inspect_local_checkout(dir_path, check_clean))
+    }
+    let home = dp_machine_home(db, rt, machine_id)
+    let norm = match places_resolve_posix_path(raw_path, home) {
+        .Ok(p) => p,
+        .Err((code, msg)) => return .Err(.Err { message: msg, problem_code: .Some(code) }),
+    }
+    // Resolve repository root on remote daemon (`repos.root`).
+    let (root_opt, is_repo) = match dp_remote_repos_root(db, rt, machine_id, norm) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    if !is_repo {
+        return .Ok(DpInspectedCheckout {
+            path: root_opt ?? norm,
+            repository: false,
+            remotes: [],
+            branch: .None,
+            default_branch: .None,
+            clean: .None,
+        })
+    }
+    let root = root_opt ?? norm
+    // Collapse remote linked worktrees via `git rev-parse --show-toplevel --git-dir --git-common-dir` (`M-047`).
+    if dp_remote_git_run(
+        db,
+        rt,
+        machine_id,
+        ["rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir"],
+        root,
+        10_000u64,
+    ) is .Ok((0, dirs_out, _, false, false)) {
+        if dp_parse_three_rev_parse_lines(dirs_out) is .Some((toplevel, git_dir, common_dir)) {
+            root = toplevel
+            if git_dir != common_dir && host_ends_with(common_dir, "/.git") && common_dir.len() > 5u64 {
+                let main_root = host_str_slice(common_dir, 0u64, common_dir.len() - 5u64)
+                if !main_root.is_empty() {
+                    root = main_root
+                }
+            }
+        }
+    }
+    let remotes: Vec<DpInspectedRemote> = match dp_remote_git_run(db, rt, machine_id, ["remote", "-v"], root, 10_000u64) {
+        .Ok((0, stdout, _, false, false)) => dp_parse_git_remotes(stdout),
+        _ => [],
+    }
+    let primary_remote = if remotes.is_empty() { "origin" } else { remotes[0].name.clone() }
+    let branch: Option<str> = match dp_remote_git_run(db, rt, machine_id, ["rev-parse", "--abbrev-ref", "HEAD"], root, 10_000u64) {
+        .Ok((0, stdout, _, false, false)) => {
+            let b = stdout.trim()
+            if b.is_empty() || b == "HEAD" { .None } else { .Some(b) }
+        },
+        _ => .None,
+    }
+    let fallback_branch: Option<str> = match branch {
+        .Some(b) if !dp_is_task_branch_name(b) => .Some(b.clone()),
+        _ => .None,
+    }
+    let default_branch: Option<str> = match dp_remote_git_run(
+        db,
+        rt,
+        machine_id,
+        ["symbolic-ref", "--quiet", "--short", "refs/remotes/$primary_remote/HEAD"],
+        root,
+        10_000u64,
+    ) {
+        .Ok((0, stdout, _, false, false)) => {
+            let sym = stdout.trim()
+            let pfx = "$primary_remote/"
+            if host_starts_with(sym, pfx) && sym.len() > pfx.len() {
+                .Some(host_str_slice(sym, pfx.len(), sym.len()))
+            } else {
+                fallback_branch
+            }
+        },
+        _ => fallback_branch,
+    }
+    let clean: Option<bool> = if check_clean {
+        match dp_remote_git_run(db, rt, machine_id, ["status", "--porcelain", "--untracked-files=no"], root, 10_000u64) {
+            .Ok((0, stdout, _, false, false)) => .Some(stdout.trim().is_empty()),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    .Ok(DpInspectedCheckout {
+        path: root,
+        repository: true,
+        remotes,
+        branch,
+        default_branch,
+        clean,
+    })
+}
+
 priv fn dp_has_dotdot_segment(raw: str) -> bool {
     let n = raw.len()
     let i: u64 = 0u64
@@ -210,28 +753,6 @@ priv fn dp_has_dotdot_segment(raw: str) -> bool {
         if i > start && host_str_slice(raw, start, i) == ".." {
             return true
         }
-    }
-    false
-}
-
-priv fn dp_has_symlink_component(abs_path: str) -> bool needs { std.sys.Fs } {
-    let norm = places_normalize_posix_abs(abs_path)
-    if norm == "/" {
-        return false
-    }
-    let n = norm.len()
-    let i: u64 = 1u64
-    while i <= n {
-        while i < n && norm.byte(i) != '/' {
-            i += 1u64
-        }
-        let prefix = host_str_slice(norm, 0u64, i)
-        if (try std.sys.Fs.lstat(prefix)) is .Ok(st) {
-            if st.kind == .Symlink {
-                return true
-            }
-        }
-        i += 1u64
     }
     false
 }
@@ -535,10 +1056,16 @@ priv fn dp_list_checkouts(db: SqliteDb, project_id: str) -> Vec<DpCheckoutRecord
                 d.id, d.machine_id, d.path, d.git, d.git_default_branch, d.created_at, d.updated_at,
                 CASE WHEN m.kind <> 'primary' THEN COALESCE(m.home, '/') END
          FROM project_repo_checkout c
+         JOIN project_repo r ON r.id = c.repo_id
          JOIN directory d ON d.id = c.directory_id
          JOIN machine m ON m.id = d.machine_id
          WHERE c.project_id = ?1
-         ORDER BY c.created_at ASC, c.repo_id ASC, c.machine_id ASC;",
+           AND NOT EXISTS (
+             SELECT 1 FROM machine m2 LEFT JOIN ssh_host s ON s.machine_id = m2.id
+             WHERE m2.id = c.machine_id AND m2.kind = 'ssh'
+               AND (s.id IS NULL OR s.removed_at IS NOT NULL)
+           )
+         ORDER BY r.position ASC, c.created_at ASC, c.repo_id ASC, c.machine_id ASC;",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, project_id)?
@@ -576,7 +1103,7 @@ priv fn dp_list_machine_configs(
         "SELECT machine_id, default_agent_id, rust_acceleration, last_used_at, updated_at
          FROM project_machine_config
          WHERE project_id = ?1
-         ORDER BY machine_id ASC;",
+         ORDER BY COALESCE(last_used_at, 0) DESC, updated_at DESC, machine_id ASC;",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, project_id)?
@@ -646,15 +1173,13 @@ priv fn dp_encode_machine_config_view(m: DpMachineConfigRecord) -> str {
     w.finish()
 }
 
-/// Encodes a full `ProjectView` with real `repos`, `checkouts`, and `machineConfigs` for `mode == "git"`.
-priv fn dp_encode_project_view(
+/// Encodes a Git `ProjectView` with real `repos`, `checkouts`, and `machineConfigs`.
+/// Called by `project_lifecycle_encode_view` so local and Git encoding share one unified entrypoint (`M-048`).
+pub fn dp_encode_git_project_view(
     db: SqliteDb,
     p: FullProjectRecord,
     home: str,
 ) -> str needs { SqliteFfi } fails { ServerError } {
-    if p.mode != "git" {
-        return project_lifecycle_encode_view(db, p, home)?
-    }
     let repos = dp_list_repos(db, p.id)?
     let checkouts = dp_list_checkouts(db, p.id)?
     let mcfgs = dp_list_machine_configs(db, p.id)?
@@ -784,6 +1309,8 @@ priv fn dp_run_git_captured(
         "SSH_ASKPASS=",
         "SSH_ASKPASS_REQUIRE=never",
         "GCM_INTERACTIVE=never",
+        "LC_ALL=C",
+        "LANG=C",
         "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10",
     ]
     if std.sys.Env.var("PATH") is .Some(pv) { env_vars.push("PATH=$pv") }
@@ -964,6 +1491,10 @@ priv fn dp_inspect_local_checkout(
         },
         _ => .None,
     }
+    let fallback_branch: Option<str> = match branch {
+        .Some(b) if !dp_is_task_branch_name(b) => .Some(b.clone()),
+        _ => .None,
+    }
     let default_branch: Option<str> = match dp_run_git_captured(
         git_bin,
         ["symbolic-ref", "--quiet", "--short", "refs/remotes/$primary_remote/HEAD"],
@@ -976,10 +1507,10 @@ priv fn dp_inspect_local_checkout(
             if host_starts_with(sym, pfx) && sym.len() > pfx.len() {
                 .Some(host_str_slice(sym, pfx.len(), sym.len()))
             } else {
-                branch.clone()
+                fallback_branch
             }
         },
-        _ => branch.clone(),
+        _ => fallback_branch,
     }
     let clean: Option<bool> = if check_clean {
         match dp_run_git_captured(git_bin, ["status", "--porcelain", "--untracked-files=no"], root, 5_000u64) {
