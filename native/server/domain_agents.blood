@@ -104,22 +104,28 @@ pub fn domain_agents_can_lead(runtime: str) -> bool {
     runtime == "claude" || runtime == "codex" || runtime == "antigravity"
 }
 
-priv fn da_probe_runtime_command(item: DaRuntimeCatalogItem) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if !item.primary_cmd.is_empty() {
-        if places_find_in_path(item.primary_cmd) is .Some(p) {
-            return .Some(p)
-        }
+// A PATH hit reports installation. Only the same explicit, managed or opted-in
+// local binary that a prompt may launch can be executed for model discovery.
+priv fn da_runtime_command(db: SqliteDb, data_dir: str, item: DaRuntimeCatalogItem) -> (Option<str>, bool)
+    needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    if mcli_is_managed_vendor_runtime(item.id) {
+        let mid = host_db_primary_machine_id(db) ?? { return (.None, false) }
+        let cfg = mcli_load_config(db, mid, item.id) ?? { return (.None, false) }
+        let result = mcli_resolve_runtime(db, data_dir, cfg, .None, .None, false, 0)
+        if result.binary_path.is_some() || cfg.explicit_cli_path.is_some() { return (result.binary_path, result.ok) }
+        return (result.detected_local_path, false)
     }
-    if !item.alt_cmd.is_empty() {
-        if places_find_in_path(item.alt_cmd) is .Some(p) {
-            return .Some(p)
-        }
-    }
-    .None
+    let path = ab_resolve_vendor_cli(item.id, item.primary_cmd, item.alt_cmd, .None, ab_collect_safe_process_env())
+    (path, false)
 }
 
-priv fn da_encode_runtime_info(item: DaRuntimeCatalogItem) -> str needs { std.sys.Env, std.sys.Fs } {
-    let probed = da_probe_runtime_command(item)
+priv fn da_encode_runtime_info(
+    db: SqliteDb, mut subs: HostSubsystemsState, item: DaRuntimeCatalogItem, refresh: Option<bool>,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let (probed, runnable) = da_runtime_command(db, subs.data_dir, item)
+    let models = if runnable && probed is .Some(path) {
+        model_catalog(db, mut subs, item.id, path, refresh)
+    } else { "[]" }
     let available = probed.is_some() || item.bundled
     let status = if available { "available" } else { "missing" }
     let w = std.json.Writer.with_capacity(224)
@@ -136,8 +142,7 @@ priv fn da_encode_runtime_info(item: DaRuntimeCatalogItem) -> str needs { std.sy
         w.field_str("detail", "bundled")
     }
     w.key("models")
-    w.begin_array()
-    w.end_array()
+    w.raw(models) ?? ()
     w.end_object()
     w.finish()
 }
@@ -595,7 +600,7 @@ priv fn da_encode_deleted_agent(d: DaDeletedAgentRow) -> str {
 }
 
 priv fn da_check_machine_online(db: SqliteDb, machine_id: str) -> Result<(), HostApiCallResult> needs { SqliteFfi } {
-    if machine_id == "primary" {
+    if machine_id == "primary" || (host_db_primary_machine_id(db) ?? "") == machine_id {
         return .Ok(())
     }
     let exists = match (try {
@@ -1410,9 +1415,8 @@ priv fn da_handle_resolve_runtime(
 }
 
 priv fn da_handle_runtimes(
-    db: SqliteDb,
-    doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    db: SqliteDb, mut subs: HostSubsystemsState, doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
     let machine_id = match da_opt_nullable_str(doc, "machineId") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => "primary",
@@ -1445,23 +1449,30 @@ priv fn da_handle_runtimes(
         w.end_object()
         return .Ok { result_json: w.finish(), events: [] }
     }
-    if runtime_filter is .Some(rid) && !rid.trim().is_empty() {
-        let trimmed = rid.trim()
-        let .Some(item) = da_lookup_builtin_runtime(trimmed) else {
-            return .Err { message: "unknown runtime '$trimmed'", problem_code: .Some("unknown_runtime") }
-        }
-        let info = da_encode_runtime_info(item)
-        return .Ok { result_json: "{\"runtimes\":[$info]}", events: [] }
+    let filter = (runtime_filter ?? "").trim()
+    if !filter.is_empty() && da_lookup_builtin_runtime(filter).is_none() {
+        return .Err { message: "unknown runtime '$filter'", problem_code: .Some("unknown_runtime") }
     }
+    let fresh = acp_json_bool_or(doc, "fresh", false)
+    let result = da_runtime_rows(db, mut subs, filter, .Some(fresh))
+    .Ok { result_json: result, events: [] }
+}
 
-    let out = std.bytes.Bytes.with_capacity(2048)
-    out.push_str("{\"runtimes\":[")
-    for i in 0..catalog.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str(da_encode_runtime_info(catalog[i]))
+priv fn da_runtime_rows(
+    db: SqliteDb, mut subs: HostSubsystemsState, filter: str, refresh: Option<bool>,
+) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let w = std.json.Writer.with_capacity(2048)
+    w.begin_object()
+    w.key("runtimes")
+    w.begin_array()
+    for item in da_runtime_catalog_17() {
+        if filter.is_empty() || filter == item.id {
+            w.raw(da_encode_runtime_info(db, mut subs, item, refresh)) ?? ()
+        }
     }
-    out.push_str("]}")
-    .Ok { result_json: out.into_str_lossy(), events: [] }
+    w.end_array()
+    w.end_object()
+    w.finish()
 }
 
 priv fn da_handle_library(
@@ -1528,8 +1539,9 @@ priv fn da_handle_library(
     }
 }
 
-priv fn da_encode_runtime_account(item: DaRuntimeCatalogItem) -> str needs { std.sys.Env, std.sys.Fs } {
-    let probed = da_probe_runtime_command(item)
+priv fn da_encode_runtime_account(db: SqliteDb, data_dir: str, item: DaRuntimeCatalogItem) -> str
+    needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let (probed, _) = da_runtime_command(db, data_dir, item)
     let installed = probed.is_some() || item.bundled
     let w = std.json.Writer.with_capacity(256)
     w.begin_object()
@@ -1563,9 +1575,8 @@ priv fn da_encode_runtime_account(item: DaRuntimeCatalogItem) -> str needs { std
 }
 
 priv fn da_handle_runtime_account(
-    db: SqliteDb,
-    doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs } {
+    db: SqliteDb, rt: HostRuntimeState, doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
     let runtime = match da_opt_str(doc, "runtime") {
         .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
         .Ok(_) => return .Err { message: "agents.runtimeAccount requires runtime", problem_code: .Some("invalid_args") },
@@ -1589,7 +1600,7 @@ priv fn da_handle_runtime_account(
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
         }
     }
-    let account_json = da_encode_runtime_account(item)
+    let account_json = da_encode_runtime_account(db, rt.subs.data_dir, item)
     .Ok { result_json: "{\"account\":$account_json}", events: [] }
 }
 
@@ -1634,7 +1645,7 @@ priv fn da_handle_runtime_admin(
     }
 
     if req_action == "account" {
-        let acct = da_encode_runtime_account(item)
+        let acct = da_encode_runtime_account(db, rt.subs.data_dir, item)
         return .Ok { result_json: "{\"kind\":\"account\",\"account\":$acct}", events: [] }
     }
     let vendor_cli: Option<str> = if req_action == "check" || req_action == "plan" {
@@ -1735,9 +1746,9 @@ pub fn domain_agents_dispatch(
     if action == "delete" { return .Some(da_handle_delete(db, mut rt, doc, now_ms)) }
     if action == "setDefault" { return .Some(da_handle_set_default(db, doc, now_ms)) }
     if action == "resolveRuntime" { return .Some(da_handle_resolve_runtime(db, rt, doc, now_ms)) }
-    if action == "runtimes" { return .Some(da_handle_runtimes(db, doc)) }
+    if action == "runtimes" { return .Some(da_handle_runtimes(db, mut rt.subs, doc)) }
     if action == "library" { return .Some(da_handle_library(db, doc)) }
-    if action == "runtimeAccount" { return .Some(da_handle_runtime_account(db, doc)) }
+    if action == "runtimeAccount" { return .Some(da_handle_runtime_account(db, rt, doc)) }
     if action == "runtimeAdmin" { return .Some(da_handle_runtime_admin(db, rt, doc)) }
     .None
 }

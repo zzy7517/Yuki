@@ -57,6 +57,7 @@ priv struct HostHttpConn {
     ws_closing: bool
     ws_frag: HostWsFragmenter
     ws_deferred: Vec<str>
+    model_replies: Vec<(str, str)>
     quota_replies: Vec<(str, str)>
     auth_device_id: Option<str>
     auth_scopes: Option<Vec<str>>
@@ -75,6 +76,7 @@ priv fn HostHttpConn.new(conn_id: u64, now_ns: u64) -> HostHttpConn {
         ws_closing: false,
         ws_frag: HostWsFragmenter.new(),
         ws_deferred: [],
+        model_replies: [],
         quota_replies: [],
         auth_device_id: .None,
         auth_scopes: .None,
@@ -1725,6 +1727,17 @@ priv fn host_ws_handle_text(
             let _unordered_lane = host_registry_is_unordered(target, action)
             match host_registry_dispatch(db, mut rt, target, action, args_raw, call_caller, call_now_ms) {
                 .Ok { result_json, events } => {
+                    if target == "agents" && action == "runtimes" && !rt.subs.model_probes.is_empty() {
+                        let args = std.json.Cursor.new(args_raw)
+                        let filter = ext_str(args, "runtime").trim()
+                        if !acp_json_bool_or(args, "ids", false) && model_pending(rt.subs, filter) {
+                            if request_id is .Some(rid) {
+                                if conn.model_replies.len() >= 128 { return false }
+                                conn.model_replies.push((filter, rid.clone()))
+                            }
+                            return true
+                        }
+                    }
                     if target == "subscription" && action == "refresh" {
                         let mid = ext_str(std.json.Cursor.new(result_json), "machineId")
                         if dsub_pending(rt.subs, mid) {
@@ -2256,8 +2269,8 @@ priv fn host_fanout_events(
     max_outbox: u64,
     now_ns: u64,
     wall_ms: i64,
-) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
-    if (events.len() == 0 && dirty_targets.len() == 0) || conns.len() == 0 {
+) needs { SqliteFfi, PtyFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Poll, std.sys.Net } {
+    if conns.len() == 0 {
         return
     }
     // Coalesce duplicate targets across events and explicit mutation dirty targets,
@@ -2288,6 +2301,21 @@ priv fn host_fanout_events(
                         let frame = rt.wire.catalog.encode_ops_frame_for_caller(caller)
                         keep = host_ws_queue_text(mut conn.outbox, frame, max_outbox)
                         queued_any = keep
+                    }
+                    if !conn.model_replies.is_empty() {
+                        for (filter, rid) in move std.mem.take(mut conn.model_replies) {
+                            if model_pending(rt.subs, filter) {
+                                conn.model_replies.push((filter.clone(), rid.clone()))
+                                continue
+                            }
+                            let rows = da_runtime_rows(db, mut rt.subs, filter, .None)
+                            let reply = host_wire_encode_reply_ok(rid, rows)
+                            if !host_ws_queue_text(mut conn.outbox, reply, max_outbox) {
+                                keep = false
+                                break
+                            }
+                            queued_any = true
+                        }
                     }
                     if !conn.quota_replies.is_empty() {
                         for (mid, rid) in move std.mem.take(mut conn.quota_replies) {
@@ -3175,11 +3203,12 @@ pub fn host_boot_server(
                 dsub_poll(db, mut runtime.subs, tick_wall_ms, mut pending_events, mut pending_dirty)
             }
 
+            let models_ready = !stopping && !runtime.subs.model_probes.is_empty() && model_poll(mut runtime.subs)
             let ops_changed = !stopping && domain_plugins_poll(db, mut runtime, tick_wall_ms, mut pending_events)
             if ops_changed { pending_dirty.push("plugins") }
 
             // Fan out all outbound Wire events and reactive state updates to subscribed WebSocket connections.
-            if !stopping && (pending_events.len() > 0 || pending_dirty.len() > 0) {
+            if !stopping && (models_ready || pending_events.len() > 0 || pending_dirty.len() > 0) {
                 let fanout_wall_ms = std.sys.Clock.wall().ns / 1_000_000i64
                 host_fanout_events(db, mut poll, mut runtime, mut conns, pending_events, pending_dirty, ops_changed, meta.ws_max_outbox_bytes, now_ns, fanout_wall_ms)
             }

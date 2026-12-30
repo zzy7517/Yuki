@@ -1078,6 +1078,106 @@ suite("Wave 11B Standalone Blood Host Client Ops Parity E2E", () => {
     expect(await host2.stop()).toBe(0);
   }, 60_000);
 
+  it("discovers Claude and Codex models from the selected CLI without sending a turn", async () => {
+    const dir = mkdtempSync(`${tempBaseDir}/yuki-models-`);
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const models = `${dir}/models`;
+    writeFileSync(models, "opus");
+    writeFileSync(
+      `${dir}/vendor-claude`,
+      `#!/bin/sh
+read -r init
+case "$init" in *control_request*initialize*) ;; *) exit 1;; esac
+read -r model < "${models}" || [ -n "$model" ] || exit 1
+echo '{"type":"system","subtype":"init"}'
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"1","response":{"models":[{"value":"'"$model"'","displayName":"Choice","supportsEffort":true,"supportedEffortLevels":["low","high"]}]}}}'
+read -r unexpected && echo "$unexpected" > "${dir}/unexpected"
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      `${dir}/codex`,
+      `#!/bin/sh
+[ "$1" = app-server ] || exit 1
+read -r init
+echo '{"id":1,"result":{}}'
+read -r ready
+read -r list
+case "$list" in *model/list*) ;; *) exit 1;; esac
+echo '{"id":2,"result":{"data":[{"model":"gpt-test","id":"other","displayName":"GPT Test","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"model":"private","hidden":true}],"nextCursor":"page2"}}'
+read -r page
+case "$page" in *page2*) ;; *) exit 1;; esac
+echo '{"id":3,"result":{"data":[{"model":"quick","supportedReasoningEfforts":[{"reasoningEffort":"none"},{"reasoningEffort":"low"}]},{"model":"unknown"},{"model":"plain","supportedReasoningEfforts":[]}]}}'
+read -r unexpected && echo "$unexpected" > "${dir}/unexpected"
+`,
+      { mode: 0o755 },
+    );
+    const token = "model-discovery-host-test-token-2026";
+    const host = await spawnStandaloneHost({
+      dataDir: `${dir}/data`,
+      readyFile: `${dir}/ready.json`,
+      token,
+      extraEnv: { PATH: dir, HOME: dir },
+    });
+    cleanups.push(async () => {
+      await host.stop();
+    });
+    const client = await ParityWireClient.connect(host.wsUrl, token);
+    cleanups.push(async () => client.close());
+    await client.hello();
+    const probe = async (runtime: string, fresh = false) =>
+      arrayField(
+        await client.callOk("agents", "runtimes", { runtime, fresh }),
+        "runtimes",
+      )[0];
+    expect(await probe("codex")).toMatchObject({ models: [] });
+    await client.callOk("runtimeProfiles", "configureRuntime", {
+      runtime: "claude",
+      explicitCliPath: `${dir}/vendor-claude`,
+    });
+    await client.callOk("runtimeProfiles", "configureRuntime", {
+      runtime: "codex",
+      reuseLocalCli: true,
+    });
+    const [claude, codex] = await Promise.all([
+      probe("claude"),
+      probe("codex"),
+    ]);
+    expect(claude).toMatchObject({
+      status: "available",
+      models: [
+        {
+          id: "opus",
+          name: "Choice",
+          default: false,
+          efforts: ["low", "high"],
+        },
+      ],
+    });
+    expect(codex).toMatchObject({
+      status: "available",
+      models: [
+        { id: "gpt-test", name: "GPT Test", default: true, efforts: ["high"] },
+        { id: "quick", efforts: ["none", "low"] },
+        { id: "unknown", efforts: [], effortsUnknown: true },
+        { id: "plain", efforts: [] },
+      ],
+    });
+    writeFileSync(models, "sonnet");
+    expect(await probe("claude")).toEqual(claude);
+    expect(await probe("claude", true)).toMatchObject({
+      models: [{ id: "sonnet" }],
+    });
+    writeFileSync(models, "");
+    expect(await probe("claude", true)).toMatchObject({
+      status: "available",
+      models: [],
+    });
+    expect(existsSync(`${dir}/unexpected`)).toBe(false);
+  }, 30_000);
+
   it("enforces executable-only agents.runtimes PATH probing (rejects dirs and 0644 files)", async () => {
     expect(existsSync(bloodServerBin)).toBe(true);
     const tmpDir = mkdtempSync(`${tempBaseDir}/yuki-w11b-reg-`);
