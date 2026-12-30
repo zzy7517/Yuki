@@ -226,3 +226,31 @@ it.each(["withdraw", "abort", "merge"] as const)(
     expect(calls).not.toContain("urgent");
   },
 );
+
+it("projects missing child events in a mirror once and only for the owning ACP session", () => {
+  const { kernel, session } = harness((adapter) =>
+    sealMirror({ ...adapter, runtimeId: "vibe" }),
+  );
+  const tasks: string[] = [];
+  const off = session.events((event) => {
+    if (event.kind === "task_started") {
+      tasks.push(event.taskId);
+    }
+  });
+  const update = {
+    sessionUpdate: "tool_call",
+    toolCallId: "spawn-1",
+    _meta: { tool_name: "agents.spawn", effect_kind: "subagent" },
+  };
+  const native = { sessionId: session.id, update };
+  const body = { type: "tool_call", native, events: [] };
+  kernel.frame({ ...body, native: { ...native, sessionId: "other" } });
+  kernel.frame(body, { agentPath: ["nested"] });
+  kernel.frame(body);
+  kernel.frame({
+    ...body,
+    events: [{ kind: "task_started", taskId: "canonical", taskType: "agent" }],
+  });
+  off();
+  expect(tasks).toEqual(["spawn-1", "canonical"]);
+});

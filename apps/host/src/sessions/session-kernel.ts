@@ -3,6 +3,7 @@
  * projection (`sealSession`) for SSH/daemon session mirrors (`ssh/session-mirror.ts`,
  * `ssh/runtimes.ts`).
  */
+import { mirrorFrameEvents } from "./acp-children";
 import { randomUUID } from "node:crypto";
 import { deliverInto, identify } from "@yuki/runtimes/delivery";
 import type {
@@ -70,6 +71,7 @@ export interface SessionKernel {
 }
 
 export interface AdapterSessionInput {
+  readonly runtimeId?: string;
   readonly id: string;
   readonly capabilities: SessionCapabilities;
   prompt(input: string, options?: PromptOptions): Promise<ControlResult>;
@@ -444,6 +446,7 @@ function rememberControl(
 function projectEvents(
   record: RawEvent,
   known: KnownControl | undefined,
+  runtimeId: string | undefined,
 ): readonly Event[] {
   const envelope = {
     sessionId: record.sessionId,
@@ -453,12 +456,16 @@ function projectEvents(
     ...(record.spanId === undefined ? {} : { spanId: record.spanId }),
   };
   switch (record.kind) {
-    case "frame":
-      return record.body.events.map((event) => ({
+    case "frame": {
+      const project = (event: RuntimeEventBody): Event => ({
         ...upgradeLegacyBody(event),
         ...envelope,
         ...(record.body.elided === true ? { elided: true as const } : {}),
-      }));
+      });
+      return mirrorFrameEvents(record, runtimeId).map((event) =>
+        project(event),
+      );
+    }
     case "request":
       if (record.direction === "toApp") {
         const type =
@@ -1874,6 +1881,7 @@ export function sealSession(adapter: AdapterSessionInput): Session {
                 record.kind === "response"
                   ? actions.get(record.requestId)
                   : undefined,
+                adapter.runtimeId,
               )) {
                 emit(event);
               }

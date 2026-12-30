@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { vibeTaskViews } from "../../../apps/host/test/fixtures/oar-free-testing";
+import { vibeTaskViews } from "../src/sessions/acp-children";
 
 const listStart = {
   sessionUpdate: "tool_call",
@@ -138,5 +138,33 @@ describe("Vibe subagent task mapping", () => {
     expect(
       vibeTaskViews(spawnReady).some((event) => event.kind === "task_ended"),
     ).toBe(false);
+  });
+
+  it("projects the child session identifier from a completed vibe launch", () => {
+    expect(
+      vibeTaskViews({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "s1",
+        status: "completed",
+        _meta: {
+          tool_name: "agents.spawn",
+          effect_kind: "subagent",
+          agent: "explore",
+          task: "Scan repo",
+          child_session_id: "vibe-child-1",
+        },
+      }),
+    ).toEqual([
+      {
+        kind: "task_started",
+        taskId: "s1",
+        taskType: "agent",
+        toolCallId: "s1",
+        background: true,
+        nativeType: "explore",
+        description: "Scan repo",
+        childSessionId: "vibe-child-1",
+      },
+    ]);
   });
 });

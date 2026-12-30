@@ -1,3 +1,12 @@
+import {
+  trimmedString,
+  childIdOf,
+  parseAntigravityInvokeInput,
+  parseAntigravityManageInput,
+  extractAntigravityChildId,
+  type AntigravityPendingInvoke,
+  type AntigravityPendingManage,
+} from "./acp-children";
 import type { Event } from "./runtime-contracts";
 import type {
   NativeChildCapability,
@@ -98,129 +107,10 @@ function capabilityForRuntime(runtime: string): {
   return { capability: "live_stream", noTerminalEvent: false };
 }
 
-function parseJsonObject(
-  raw: string | undefined,
-): Record<string, unknown> | null {
-  if (raw === undefined || raw.trim() === "") {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return parsed !== null &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function trimmedString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() !== ""
-    ? value.trim()
-    : undefined;
-}
-
-interface AntigravityPendingInvoke {
-  readonly prompt?: string;
-  readonly typeName?: string;
-  readonly childSessionId?: string;
-}
-
-interface AntigravityPendingManage {
-  readonly action?: string;
-  readonly conversationIds?: readonly string[];
-}
-
 interface AntigravityListItem {
   readonly id?: string;
   readonly role?: string;
   readonly state?: string;
-}
-
-function parseAntigravityInvokeInput(
-  raw: string | undefined,
-): AntigravityPendingInvoke | undefined {
-  const obj = parseJsonObject(raw);
-  if (obj === null) {
-    return undefined;
-  }
-  const prompt = trimmedString(obj.Prompt) ?? trimmedString(obj.prompt);
-  const typeName =
-    trimmedString(obj.TypeName) ??
-    trimmedString(obj.typeName) ??
-    trimmedString(obj.type);
-  if (prompt === undefined && typeName === undefined) {
-    return undefined;
-  }
-  return {
-    ...(prompt === undefined ? {} : { prompt }),
-    ...(typeName === undefined ? {} : { typeName }),
-  };
-}
-
-function childIdOf(record: Record<string, unknown> | null): string | undefined {
-  if (record === null) {
-    return undefined;
-  }
-  return (
-    trimmedString(record.conversationId) ??
-    trimmedString(record.conversation_id) ??
-    trimmedString(record.childSessionId) ??
-    trimmedString(record.child_session_id)
-  );
-}
-
-function extractAntigravityChildId(
-  content:
-    | readonly { readonly type: string; readonly text?: string }[]
-    | undefined,
-): string | undefined {
-  for (const part of content ?? []) {
-    if (part.type !== "text" || typeof part.text !== "string") {
-      continue;
-    }
-    const match =
-      /"(?:conversationId|conversation_id|childSessionId|child_session_id)"\s*:\s*"([^"\s]+)"/u.exec(
-        part.text,
-      );
-    const id = trimmedString(match?.[1]);
-    if (id !== undefined) {
-      return id;
-    }
-  }
-  return undefined;
-}
-
-function parseAntigravityManageInput(
-  raw: string | undefined,
-): AntigravityPendingManage | undefined {
-  const obj = parseJsonObject(raw);
-  if (obj === null) {
-    return undefined;
-  }
-  const action = (
-    trimmedString(obj.Action) ?? trimmedString(obj.action)
-  )?.toLowerCase();
-  const rawIds = obj.ConversationIds ?? obj.conversationIds;
-  const conversationIds = Array.isArray(rawIds)
-    ? [
-        ...new Set(
-          rawIds.flatMap((item) => {
-            const id = trimmedString(item);
-            return id === undefined ? [] : [id];
-          }),
-        ),
-      ]
-    : undefined;
-  if (action === undefined && conversationIds === undefined) {
-    return undefined;
-  }
-  return {
-    ...(action === undefined ? {} : { action }),
-    ...(conversationIds === undefined ? {} : { conversationIds }),
-  };
 }
 
 /**

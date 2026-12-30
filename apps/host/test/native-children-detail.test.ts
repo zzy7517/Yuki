@@ -16,7 +16,7 @@ import type {
 import {
   antigravityTaskViews,
   vibeTaskViews,
-} from "./fixtures/oar-free-testing";
+} from "../src/sessions/acp-children";
 import { join } from "node:path";
 import { assert, describe, expect, it } from "vitest";
 import { section, until } from "./client";
@@ -562,7 +562,7 @@ describe("native subagent routing across runtimes", () => {
         ...failedSpawnEvents,
         ...okSpawnEvents,
       ]) {
-        emit(body);
+        emit({ ...body });
       }
     });
     try {
@@ -676,7 +676,7 @@ describe("native subagent routing across runtimes", () => {
       });
       emit({ kind: "tool_call_ended", callId: "agy-call-1", result: "ok" });
       for (const body of [...listEvents, ...failedEvents, ...ok1]) {
-        emit(body);
+        emit({ ...body });
       }
       emit({
         kind: "tool_call_started",
@@ -691,7 +691,7 @@ describe("native subagent routing across runtimes", () => {
       });
       emit({ kind: "tool_call_ended", callId: "agy-call-2", result: "ok" });
       for (const body of ok2) {
-        emit(body);
+        emit({ ...body });
       }
     });
     try {
@@ -761,7 +761,7 @@ describe("native subagent routing across runtimes", () => {
         status: "completed",
         rawInput: { Action: "kill", ConversationIds: ["agy-child-2"] },
       })) {
-        say(body);
+        say({ ...body });
       }
       expect(live.nativeChildren.view().map((v) => [v.name, v.status])).toEqual(
         [

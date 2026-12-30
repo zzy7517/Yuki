@@ -3,7 +3,7 @@ import { it, expect } from "vitest";
 import {
   antigravityTaskViews,
   vibeTaskViews,
-} from "./fixtures/oar-free-testing";
+} from "../src/sessions/acp-children";
 import type { EventBody } from "./world";
 import { NativeChildren } from "../src/sessions/native-children";
 

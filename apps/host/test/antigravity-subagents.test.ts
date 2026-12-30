@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { antigravityTaskViews } from "../../../apps/host/test/fixtures/oar-free-testing";
+import { antigravityTaskViews } from "../src/sessions/acp-children";
 
 const invokeStart = {
   sessionUpdate: "tool_call",
@@ -203,6 +203,30 @@ describe("Antigravity subagent task mapping", () => {
     ).toEqual([
       { kind: "task_ended", taskId: "child-a", status: "stopped" },
       { kind: "task_ended", taskId: "child-b", status: "stopped" },
+    ]);
+  });
+
+  it("projects the child session identifier from a completed antigravity launch", () => {
+    expect(
+      antigravityTaskViews({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "c1",
+        name: "invoke_subagent",
+        status: "completed",
+        rawInput: { Role: "Auditor", TypeName: "research" },
+        rawOutput: { conversationId: "child-1" },
+      }),
+    ).toEqual([
+      {
+        kind: "task_started",
+        taskId: "child-1",
+        taskType: "agent",
+        toolCallId: "c1",
+        background: true,
+        nativeType: "research",
+        description: "Auditor",
+        childSessionId: "child-1",
+      },
     ]);
   });
 });

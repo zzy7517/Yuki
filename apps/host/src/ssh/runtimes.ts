@@ -909,6 +909,7 @@ function sealMirror(
   // Compaction, goal operations and answers use the daemon reply directly.
   return sealSession({
     id: mirror.sessionId,
+    runtimeId: started.runtimeId,
     capabilities: started.capabilities,
     prompt: async (input: string, options?: PromptOptions) =>
       control({ op: "prompt", args: { input, options } }),
