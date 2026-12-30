@@ -1,0 +1,696 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 13-07 Unit & Integration Tests (`native/server/ssh_w13_tests.blood`)
+//
+// Covers W13-07 requirements with temp dirs ONLY (ZERO touches to `~/.yuki` or `~/.ssh`):
+// 1. Direct SSH preference & strict no-fallback to public Relay on host-key/auth failure.
+// 2. Machine identity verification & pinning, platform negotiation, SHA-256 & shell quoting.
+// 3. `ssh_conn_gen` monotonic fencing (PM 083) & disconnect continuation.
+// 4. `remote_daemon` `session.queryDispatch` passthrough, ownership verification, token sealing,
+//    open-only non-Running invariant, stale `connGen` fencing, and older-remote `Unknown` fallback.
+// 5. Remote SSH workspace PTY (`domain_terminal.blood` + `domain_ssh_terminal_launch`):
+//    refuses offline host (never falls back to local shell), hardened `ssh -tt` args,
+//    and `ssh_conn_gen` fencing.
+// ============================================================================
+
+test "W13-07 direct SSH routing NEVER falls back to public Relay on HostKey or Auth failure" {
+    // Healthy / no failure prefers direct SSH.
+    assert ssh_devbox_route_decision(SshDevboxRouteInput {
+        relay_fallback_enabled: true,
+        attached: false,
+        failure_kind: .None,
+    }) == .PreferDirectSsh
+
+    // HostKey mismatch and Auth failure MUST refuse with close code 4401, NEVER FallbackPublicRelay!
+    assert ssh_devbox_route_decision(SshDevboxRouteInput {
+        relay_fallback_enabled: true,
+        attached: false,
+        failure_kind: .Some(.HostKey),
+    }) == .RefuseNoFallback { kind: .HostKey, close_code: 4401u16 }
+    assert ssh_devbox_route_decision(SshDevboxRouteInput {
+        relay_fallback_enabled: true,
+        attached: false,
+        failure_kind: .Some(.Auth),
+    }) == .RefuseNoFallback { kind: .Auth, close_code: 4401u16 }
+
+    // Pre-attach network failures allow public Relay fallback (4410) ONLY when enabled and !attached.
+    assert ssh_devbox_route_decision(SshDevboxRouteInput {
+        relay_fallback_enabled: true,
+        attached: false,
+        failure_kind: .Some(.Refused),
+    }) == .FallbackPublicRelay { close_code: 4410u16 }
+    assert ssh_devbox_route_decision(SshDevboxRouteInput {
+        relay_fallback_enabled: true,
+        attached: false,
+        failure_kind: .Some(.Timeout),
+    }) == .FallbackPublicRelay { close_code: 4410u16 }
+    assert ssh_devbox_route_decision(SshDevboxRouteInput {
+        relay_fallback_enabled: true,
+        attached: false,
+        failure_kind: .Some(.Unreachable),
+    }) == .FallbackPublicRelay { close_code: 4410u16 }
+    assert ssh_devbox_route_decision(SshDevboxRouteInput {
+        relay_fallback_enabled: true,
+        attached: false,
+        failure_kind: .Some(.HostName),
+    }) == .FallbackPublicRelay { close_code: 4410u16 }
+
+    // Once attached (or fallback disabled), even network errors NEVER silently switch to Relay.
+    assert ssh_devbox_route_decision(SshDevboxRouteInput {
+        relay_fallback_enabled: true,
+        attached: true,
+        failure_kind: .Some(.Refused),
+    }) == .RefuseNoFallback { kind: .Refused, close_code: 4401u16 }
+    assert ssh_devbox_route_decision(SshDevboxRouteInput {
+        relay_fallback_enabled: false,
+        attached: false,
+        failure_kind: .Some(.Timeout),
+    }) == .RefuseNoFallback { kind: .Timeout, close_code: 4401u16 }
+    assert ssh_devbox_route_decision(SshDevboxRouteInput {
+        relay_fallback_enabled: true,
+        attached: false,
+        failure_kind: .Some(.Other),
+    }) == .RefuseNoFallback { kind: .Other, close_code: 4401u16 }
+}
+
+test "W13-07 machine identity verification, platform negotiation, SHA-256 eq, and shell quoting" {
+    assert ssh_verify_machine_identity(.None, "") == .Missing
+    assert ssh_verify_machine_identity(.None, "   ") == .Missing
+    assert ssh_verify_machine_identity(.None, "fp-devbox-001") == .FirstSeen
+    assert ssh_verify_machine_identity(.Some(""), "fp-devbox-001") == .FirstSeen
+    assert ssh_verify_machine_identity(.Some("fp-devbox-001"), "fp-devbox-001") == .Verified
+    assert ssh_verify_machine_identity(.Some("fp-devbox-001"), "fp-rogue-999") == .Mismatch
+
+    // Strictly anchored GNU ldd parser rejects spoofed error output.
+    let (lc1, v1) = ssh_parse_ldd_glibc("ldd (Ubuntu GLIBC 2.39-0ubuntu8) 2.39\n")
+    assert lc1 == "glibc" && v1 == .Some("2.39")
+    let (lc2, v2) = ssh_parse_ldd_glibc("musl libc (x86_64)\nVersion 1.2.4\n")
+    assert lc2 == "musl" && v2 == .None
+    let (lc3, v3) = ssh_parse_ldd_glibc("error: /opt/glibc-2.39/bin/ldd: permission denied\n")
+    assert lc3 == "unknown" && v3 == .None
+
+    assert ssh_glibc_meets_min("2.34", 2u32, 34u32)
+    assert ssh_glibc_meets_min("2.39", 2u32, 34u32)
+    assert !ssh_glibc_meets_min("2.33", 2u32, 34u32)
+    assert ssh_negotiate_remote_channel("Linux", "x86_64", "ldd (GNU libc) 2.35") is .BloodNative { .. }
+    assert ssh_negotiate_remote_channel("Linux", "x86_64", "ldd (GNU libc) 2.31") is .TwoFileJs { reason: "glibc_too_old" }
+    assert ssh_negotiate_remote_channel("Darwin", "arm64", "") is .TwoFileJs { reason: "unsupported_os" }
+    assert ssh_negotiate_remote_channel("Linux", "aarch64", "ldd (GNU libc) 2.39") is .TwoFileJs { reason: "unsupported_arch" }
+    assert ssh_negotiate_remote_channel("Linux", "x86_64", "musl libc") is .TwoFileJs { reason: "musl_libc" }
+
+    let h_lo = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let h_hi = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    let h_bad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee"
+    assert ssh_sha256_hex_eq(h_lo, h_hi)
+    assert !ssh_sha256_hex_eq(h_lo, h_bad)
+    assert !ssh_sha256_hex_eq("", "")
+    assert !ssh_sha256_hex_eq("short", "short")
+
+    assert ssh_shell_quote("/tmp/my workspace/it's here; $(id)") == "'/tmp/my workspace/it'\\''s here; $(id)'"
+}
+
+test "W13-07 ssh_conn_gen fencing rejects stale callbacks (PM 083) and preserves pinned fingerprint" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-07-gen")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        std.sys.Fs.create_dir(cfg_dir)?
+
+        let add_res = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "add",
+            "{\"name\":\"Devbox\",\"host\":\"127.0.0.1\",\"port\":2222,\"username\":\"dev\"}",
+            caller,
+            cfg_dir,
+            now,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        let add_b = dssh_str_bytes(add_json)
+        let add_c = std.json.Cursor.new(add_b.view_of())
+        let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
+        let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
+        let .Some(host_id) = acp_json_opt_str(host_obj, "id") else { assert false; return }
+        let .Some(machine_id) = acp_json_opt_str(host_obj, "machineId") else { assert false; return }
+
+        assert domain_ssh_read_conn_gen(db, host_id)? == 0u64
+
+        // Bump generation to 1 and mark connected with pinned fingerprint `fp-devbox-1`.
+        let gen1 = db.with_transaction() {
+            dssh_bump_conn_gen_tx(db, host_id, now + 1i64)?
+        }?
+        assert gen1 == 1u64
+        let applied1 = domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            gen1,
+            DsshConnectionEvent {
+                status: "connected",
+                stage: .None,
+                failure: .None,
+                remote: .Some(DsshRemoteInfo {
+                    version: "0.1.0",
+                    node_version: "blood-0.0.25",
+                    platform: "linux",
+                    arch: "x86_64",
+                    libc: .Some("glibc"),
+                }),
+                attempts: 0i64,
+                kept: true,
+                machine_status: .Some("online"),
+                machine_home: .Some("/home/dev"),
+                machine_os: .Some("linux"),
+                pin_fingerprint: .Some("fp-devbox-1"),
+                log_line: "connected gen1",
+            },
+            now + 2i64,
+        )?
+        assert applied1
+
+        // Disconnect bumps generation to 2 and leaves remote tasks untouched.
+        let disc_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "disconnect", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 10i64)
+        assert disc_res is .Some(.Ok { .. })
+        let gen2 = domain_ssh_read_conn_gen(db, host_id)?
+        assert gen2 == 2u64
+
+        // Reconnect bumps generation to 3 and marks online again.
+        let gen3 = db.with_transaction() {
+            dssh_bump_conn_gen_tx(db, host_id, now + 20i64)?
+        }?
+        assert gen3 == 3u64
+        let applied3 = domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            gen3,
+            DsshConnectionEvent {
+                status: "connected",
+                stage: .None,
+                failure: .None,
+                remote: .None,
+                attempts: 0i64,
+                kept: true,
+                machine_status: .Some("online"),
+                machine_home: .None,
+                machine_os: .None,
+                pin_fingerprint: .Some("fp-attempted-overwrite"),
+                log_line: "reattached gen3",
+            },
+            now + 21i64,
+        )?
+        assert applied3
+
+        // Pinned fingerprint MUST NOT be silently overwritten!
+        assert dssh_get_machine_fingerprint(db, machine_id)? == .Some("fp-devbox-1")
+
+        // Stale gen1 callback attempting to mark host error/offline MUST be ignored (PM 083)!
+        let stale_ok = domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            gen1,
+            DsshConnectionEvent {
+                status: "error",
+                stage: .None,
+                failure: .Some(dssh_failure_for_kind(.Timeout)),
+                remote: .None,
+                attempts: 9i64,
+                kept: false,
+                machine_status: .Some("offline"),
+                machine_home: .None,
+                machine_os: .None,
+                pin_fingerprint: .None,
+                log_line: "stale timeout should not apply",
+            },
+            now + 30i64,
+        )?
+        assert !stale_ok
+
+        // Verify live gen3 connection is still intact and connected!
+        let conn = dssh_get_connection(db, host_id, now)?
+        assert conn.status == "connected"
+        assert conn.kept
+        assert conn.failure.is_none()
+        let det_res = domain_ssh_dispatch(db, mut rt, "sshHosts", "details", "{\"hostId\":${std.json.encode<str>(host_id)}}", caller, now + 35i64)
+        let .Some(.Ok { result_json: det_json, .. }) = det_res else { assert false; return }
+        assert det_json.contains("stale ssh_conn_gen=1 ignored (current=3)")
+    }
+}
+
+test "W13-07 remote_daemon session.queryDispatch passthrough, ownership verification, token sealing, and older-remote Unknown fallback" {
+    provide { std.sys.Host, PtyFfi } {
+        // 1. Parser contract: older remote lacking `session.queryDispatch` ALWAYS returns `Unknown` (NEVER `NotAccepted`!).
+        let old_caps: Vec<str> = ["hello", "session.start", "session.attach", "session.control"]
+        let old_res = remote_parse_query_dispatch_response(
+            old_caps,
+            true,
+            "{\"status\":\"NotAccepted\",\"sealed\":true,\"verified\":true}",
+            .None,
+        )
+        assert old_res.status == .Unknown
+        assert old_res.reason == "remote_lacks_query_dispatch_capability"
+        assert !old_res.sealed && !old_res.verified
+
+        // 2. RPC error (-32601 method not found) or unverified/unsealed NotAccepted ALWAYS fails closed to `Unknown`!
+        let new_caps: Vec<str> = ["hello", "session.queryDispatch"]
+        let err_res = remote_parse_query_dispatch_response(new_caps, false, "", .Some(-32_601i64))
+        assert err_res.status == .Unknown
+        let unsealed_res = remote_parse_query_dispatch_response(
+            new_caps,
+            true,
+            "{\"status\":\"NotAccepted\",\"sealed\":false,\"verified\":true}",
+            .None,
+        )
+        assert unsealed_res.status == .Unknown
+        let ok_na = remote_parse_query_dispatch_response(
+            new_caps,
+            true,
+            "{\"status\":\"NotAccepted\",\"sealed\":true,\"verified\":true}",
+            .None,
+        )
+        assert ok_na.status == .NotAccepted && ok_na.sealed && ok_na.verified
+
+        // 3. In-process `remote_dispatch_json_frame` tests:
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-07-qdisp")?
+        defer tmp.close_quiet()
+        let paths = BrokerPaths.for_root(tmp.path())
+        broker_ensure_dirs(paths)?
+        let cfg = BrokerConfig.default_for(tmp.path(), "fp-w13-07")
+        let now_ms = broker_now_ms()
+        let state = BrokerState.new(move cfg, move paths, 1234u32, now_ms, std.sys.Clock.now())
+        let drivers = BrokerDrivers.new()
+        defer { drivers.shutdown_all(mut state.driver_registry) }
+        let remote = remote_new_ext()
+        defer { remote_shutdown_all_ptys(move remote) }
+        let cli1 = BrokerClient.new(1u64, 10i32, now_ms)
+
+        // Helper to dispatch one JSON-RPC request and decode the latest response payload from cli.outbox.
+        let req_hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}"
+        let b1 = dssh_str_bytes(req_hello)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b1.view_of())
+        let dec1 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f1, consumed: c1 } = move dec1 else { assert false; return }
+        cli1.outbox.consume(c1)
+        let hello_json = f1.payload.into_str_lossy()
+        assert hello_json.contains("\"session.queryDispatch\"")
+        assert cli1.conn_gen == 1u64
+
+        // Older remote passthrough via `remoteCapabilities` lacking `session.queryDispatch` -> MUST return `Unknown`!
+        let req_old = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-old\",\"runToken\":\"rt-old\",\"hostOwner\":\"mac-1\",\"remoteCapabilities\":[\"hello\",\"session.start\"]}}"
+        let b2 = dssh_str_bytes(req_old)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b2.view_of())
+        let dec2 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f2, consumed: c2 } = move dec2 else { assert false; return }
+        cli1.outbox.consume(c2)
+        let old_reply = f2.payload.into_str_lossy()
+        assert old_reply.contains("\"status\":\"Unknown\"")
+        assert old_reply.contains("remote_lacks_query_dispatch_capability")
+        assert !old_reply.contains("NotAccepted")
+
+        // Missing `hostOwner` -> MUST return `Unknown`, NEVER `NotAccepted`!
+        let req_no_owner = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-no-own\",\"runToken\":\"rt-no-own\"}}"
+        let b3 = dssh_str_bytes(req_no_owner)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b3.view_of())
+        let dec3 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f3, consumed: c3 } = move dec3 else { assert false; return }
+        cli1.outbox.consume(c3)
+        let no_own_reply = f3.payload.into_str_lossy()
+        assert no_own_reply.contains("\"status\":\"Unknown\"")
+        assert no_own_reply.contains("missing_host_owner")
+
+        // Verified absent dispatch with valid `hostOwner` -> returns `NotAccepted` + SEALS token!
+        let req_na = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-seal\",\"runToken\":\"rt-seal-1\",\"hostOwner\":\"mac-1\"}}"
+        let b4 = dssh_str_bytes(req_na)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b4.view_of())
+        let dec4 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f4, consumed: c4 } = move dec4 else { assert false; return }
+        cli1.outbox.consume(c4)
+        let na_reply = f4.payload.into_str_lossy()
+        assert na_reply.contains("\"status\":\"NotAccepted\"")
+        assert na_reply.contains("\"sealed\":true")
+        assert na_reply.contains("\"verified\":true")
+
+        // Late `session.start` reusing the sealed `runToken` MUST be rejected (`sealed_run_token`)
+        // even when `dispatchKey` is omitted OR changed to a different `dispatchKey`!
+        let req_late = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-sealed\",\"runtimeId\":\"blood-echo\",\"dispatchKey\":\"dk-seal\",\"runToken\":\"rt-seal-1\",\"hostOwner\":\"mac-1\"}}"
+        let b5 = dssh_str_bytes(req_late)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b5.view_of())
+        let dec5 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f5, consumed: c5 } = move dec5 else { assert false; return }
+        cli1.outbox.consume(c5)
+        assert f5.payload.into_str_lossy().contains("sealed_run_token")
+
+        let req_late_nodk = "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-sealed-nodk\",\"runtimeId\":\"blood-echo\",\"runToken\":\"rt-seal-1\"}}"
+        let b51 = dssh_str_bytes(req_late_nodk)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b51.view_of())
+        let dec51 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f51, consumed: c51 } = move dec51 else { assert false; return }
+        cli1.outbox.consume(c51)
+        assert f51.payload.into_str_lossy().contains("sealed_run_token")
+
+        let req_late_otherdk = "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-sealed-otherdk\",\"runtimeId\":\"blood-echo\",\"dispatchKey\":\"dk-different\",\"runToken\":\"rt-seal-1\"}}"
+        let b52 = dssh_str_bytes(req_late_otherdk)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b52.view_of())
+        let dec52 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f52, consumed: c52 } = move dec52 else { assert false; return }
+        cli1.outbox.consume(c52)
+        assert f52.payload.into_str_lossy().contains("sealed_run_token")
+
+        // Opening a session ONLY (`session.start` without input delivery) MUST NOT return `Running`!
+        let req_open = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session.start\",\"params\":{\"hostId\":\"h-open-only\",\"runtimeId\":\"blood-echo\",\"dispatchKey\":\"dk-open\",\"runToken\":\"rt-open-1\",\"hostOwner\":\"mac-1\"}}"
+        let b6 = dssh_str_bytes(req_open)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b6.view_of())
+        cli1.outbox.clear()
+
+        let req_q_open = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-open\",\"runToken\":\"rt-open-1\",\"hostOwner\":\"mac-1\"}}"
+        let b7 = dssh_str_bytes(req_q_open)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b7.view_of())
+        let dec7 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f7, consumed: c7 } = move dec7 else { assert false; return }
+        cli1.outbox.consume(c7)
+        let q_open_reply = f7.payload.into_str_lossy()
+        assert q_open_reply.contains("\"status\":\"NotAccepted\"")
+        assert !q_open_reply.contains("\"status\":\"Running\"")
+
+        // Now deliver real input (`session.control` op=`prompt`) with a fresh token -> queryDispatch returns Finished/Running!
+        let sids = state.sessions.keys()
+        assert sids.len() == 1u64
+        let sid = sids[0].clone()
+        let req_prompt = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"dispatchKey\":\"dk-live\",\"runToken\":\"rt-live-1\",\"hostOwner\":\"mac-1\",\"args\":{\"input\":\"hello remote\"}}}"
+        let b8 = dssh_str_bytes(req_prompt)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b8.view_of())
+        cli1.outbox.clear()
+
+        // Wrong `hostOwner` MUST return `Unknown` (`ownership_mismatch`), NEVER `NotAccepted`!
+        let req_wrong_owner = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live\",\"runToken\":\"rt-live-1\",\"hostOwner\":\"rogue-host\"}}"
+        let b9 = dssh_str_bytes(req_wrong_owner)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b9.view_of())
+        let dec9 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f9, consumed: c9 } = move dec9 else { assert false; return }
+        cli1.outbox.consume(c9)
+        let wrong_own_reply = f9.payload.into_str_lossy()
+        assert wrong_own_reply.contains("\"status\":\"Unknown\"")
+        assert wrong_own_reply.contains("ownership_mismatch")
+
+        // Matching `hostOwner` returns verified `Running` or `Finished` with sessionId + seq bounds!
+        let req_good_owner = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live\",\"runToken\":\"rt-live-1\",\"hostOwner\":\"mac-1\"}}"
+        let b10 = dssh_str_bytes(req_good_owner)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b10.view_of())
+        let dec10 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f10, consumed: c10 } = move dec10 else { assert false; return }
+        cli1.outbox.consume(c10)
+        let good_reply = f10.payload.into_str_lossy()
+        assert good_reply.contains("\"status\":\"Finished\"") || good_reply.contains("\"status\":\"Running\"")
+        assert good_reply.contains("\"verified\":true")
+        assert good_reply.contains(sid)
+
+        // Late `session.control` carrying the sealed `runToken` WITHOUT `dispatchKey` MUST also be rejected!
+        let req_ctrl_sealed = "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"runToken\":\"rt-seal-1\",\"args\":{\"input\":\"bypass\"}}}"
+        let b101 = dssh_str_bytes(req_ctrl_sealed)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b101.view_of())
+        let dec101 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f101, consumed: c101 } = move dec101 else { assert false; return }
+        cli1.outbox.consume(c101)
+        assert f101.payload.into_str_lossy().contains("sealed_run_token")
+
+        // Ambiguous/non-advancing input delivery on a live session MUST mark `delivery_uncertain` -> `Unknown`, NEVER `NotAccepted`!
+        let req_unc = "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"dispatchKey\":\"dk-uncertain\",\"runToken\":\"rt-unc-1\",\"hostOwner\":\"mac-1\",\"args\":{}}}"
+        let b102 = dssh_str_bytes(req_unc)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b102.view_of())
+        cli1.outbox.clear()
+        let req_q_unc = "{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-uncertain\",\"runToken\":\"rt-unc-1\",\"hostOwner\":\"mac-1\"}}"
+        let b103 = dssh_str_bytes(req_q_unc)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b103.view_of())
+        let dec103 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f103, consumed: c103 } = move dec103 else { assert false; return }
+        cli1.outbox.consume(c103)
+        let q_unc_reply = f103.payload.into_str_lossy()
+        assert q_unc_reply.contains("\"status\":\"Unknown\"")
+        assert q_unc_reply.contains("delivery_uncertain")
+        assert !q_unc_reply.contains("NotAccepted")
+
+        // Failed turn (`pending_final_end = Failed`) MUST report `outcome: "failed"` (NOT "completed"),
+        // even after `session.commitAck` clears `pending_final_end` AND even while a Turn 2 is running!
+        let req_t1 = "{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"dispatchKey\":\"dk-fail-t1\",\"runToken\":\"rt-fail-t1\",\"hostOwner\":\"mac-1\",\"args\":{\"input\":\"turn 1\"}}}"
+        let b104 = dssh_str_bytes(req_t1)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b104.view_of())
+        cli1.outbox.clear()
+        // Simulate a failed Turn 1 end (e.g. from ACP driver error) still active on `sid`.
+        if state.sessions.remove(sid) is .Some(s_mod) {
+            s_mod.pending_final_end = .Some(SessionRunEnd.failed("upstream_boom", .Some("provider"), .None))
+            s_mod.running = false
+            state.sessions.insert(sid.clone(), move s_mod)
+        }
+        // Reset finished_outcome on dk-fail-t1 to simulate an async ACP turn finishing via pending_final_end.
+        for di in 0..remote.dispatches.len() {
+            if remote.dispatches[di].dispatch_key == "dk-fail-t1" {
+                remote.dispatches[di].finished_outcome = .None
+                remote.dispatches[di].is_active_turn = true
+            }
+        }
+        // `session.commitAck` snapshots `pending_final_end` BEFORE broker clears it!
+        let req_ack = "{\"jsonrpc\":\"2.0\",\"id\":105,\"method\":\"session.commitAck\",\"params\":{\"sessionId\":\"h-open-only\",\"nativeId\":${std.json.encode<str>(sid)},\"turnId\":\"t1\",\"batchSeq\":1,\"connGen\":1,\"committedRemoteSeq\":1,\"committedEntrySeq\":1,\"ok\":true}}"
+        let b105 = dssh_str_bytes(req_ack)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b105.view_of())
+        cli1.outbox.clear()
+        // Now simulate Turn 2 actively running on the SAME session (`s.running = true`)!
+        if state.sessions.remove(sid) is .Some(s_mod2) {
+            s_mod2.pending_final_end = .None
+            s_mod2.running = true
+            state.sessions.insert(sid.clone(), move s_mod2)
+        }
+        let req_q_t1 = "{\"jsonrpc\":\"2.0\",\"id\":106,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-fail-t1\",\"runToken\":\"rt-fail-t1\",\"hostOwner\":\"mac-1\"}}"
+        let b106 = dssh_str_bytes(req_q_t1)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b106.view_of())
+        let dec106 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f106, consumed: c106 } = move dec106 else { assert false; return }
+        cli1.outbox.consume(c106)
+        let q_t1_reply = f106.payload.into_str_lossy()
+        assert q_t1_reply.contains("\"status\":\"Finished\"")
+        assert q_t1_reply.contains("\"outcome\":\"failed\"")
+        assert q_t1_reply.contains("upstream_boom")
+        assert !q_t1_reply.contains("\"status\":\"Running\"")
+        assert !q_t1_reply.contains("\"outcome\":\"completed\"")
+
+        // Aborted turn (`session.control` op=`abort`) MUST report `outcome: "aborted"`, NOT `"completed"`!
+        if state.sessions.remove(sid) is .Some(s_mod3) {
+            s_mod3.running = false
+            state.sessions.insert(sid.clone(), move s_mod3)
+        }
+        let req_t2 = "{\"jsonrpc\":\"2.0\",\"id\":107,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"prompt\",\"dispatchKey\":\"dk-abort-t2\",\"runToken\":\"rt-abort-t2\",\"hostOwner\":\"mac-1\",\"args\":{\"input\":\"turn 2\"}}}"
+        let b107 = dssh_str_bytes(req_t2)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b107.view_of())
+        cli1.outbox.clear()
+        for di in 0..remote.dispatches.len() {
+            if remote.dispatches[di].dispatch_key == "dk-abort-t2" {
+                remote.dispatches[di].finished_outcome = .None
+                remote.dispatches[di].is_active_turn = true
+            }
+        }
+        let req_ab = "{\"jsonrpc\":\"2.0\",\"id\":108,\"method\":\"session.control\",\"params\":{\"sessionId\":${std.json.encode<str>(sid)},\"op\":\"abort\",\"args\":{}}}"
+        let b108 = dssh_str_bytes(req_ab)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b108.view_of())
+        cli1.outbox.clear()
+        let req_q_t2 = "{\"jsonrpc\":\"2.0\",\"id\":109,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-abort-t2\",\"runToken\":\"rt-abort-t2\",\"hostOwner\":\"mac-1\"}}"
+        let b109 = dssh_str_bytes(req_q_t2)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b109.view_of())
+        let dec109 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f109, consumed: c109 } = move dec109 else { assert false; return }
+        cli1.outbox.consume(c109)
+        let q_t2_reply = f109.payload.into_str_lossy()
+        assert q_t2_reply.contains("\"status\":\"Finished\"")
+        assert q_t2_reply.contains("\"outcome\":\"aborted\"")
+        assert !q_t2_reply.contains("\"outcome\":\"completed\"")
+
+        // Newer bridge handshakes (`connGen=2`) -> older bridge (`connGen=1`) is IMMEDIATELY fenced out (`stale_owner`)!
+        let cli2 = BrokerClient.new(2u64, 11i32, now_ms)
+        let b11 = dssh_str_bytes(req_hello)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli2, b11.view_of())
+        assert cli2.conn_gen == 2u64
+        let req_stale_q = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session.queryDispatch\",\"params\":{\"dispatchKey\":\"dk-live\",\"runToken\":\"rt-live-1\",\"hostOwner\":\"mac-1\"}}"
+        let b12 = dssh_str_bytes(req_stale_q)
+        remote_dispatch_json_frame(mut state, mut drivers, mut remote, mut cli1, b12.view_of())
+        let dec12 = decode_wire_frame(cli1.outbox, WIRE_MAX_PAYLOAD_BYTES)?
+        let .Ready { frame: f12, consumed: c12 } = move dec12 else { assert false; return }
+        cli1.outbox.consume(c12)
+        assert f12.payload.into_str_lossy().contains("\"code\":\"stale_owner\"")
+
+        let clean_sids = state.sessions.keys()
+        for i in 0..clean_sids.len() {
+            if state.sessions.remove(clean_sids[i]) is .Some(s) {
+                s.ring.forget()
+            }
+        }
+    }
+}
+
+test "W13-07 remote SSH terminal launch refuses offline hosts (never falls back to local shell) and builds hardened ssh -tt args" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-07-rterm")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_700_000_000_000i64)
+        let now = 1_700_000_000_000i64
+
+        let cfg_dir = std.path.join(tmp.path(), "ssh-cfg")
+        std.sys.Fs.create_dir(cfg_dir)?
+
+        let add_res = dssh_dispatch_with_config_dir(
+            db,
+            rt,
+            "sshHosts",
+            "add",
+            "{\"name\":\"Devbox\",\"host\":\"devbox.internal\",\"port\":2222,\"username\":\"alice\"}",
+            caller,
+            cfg_dir,
+            now,
+        )
+        let .Some(.Ok { result_json: add_json, .. }) = add_res else { assert false; return }
+        let add_b = dssh_str_bytes(add_json)
+        let add_c = std.json.Cursor.new(add_b.view_of())
+        let .Some(add_doc) = add_c.next_doc()? else { assert false; return }
+        let .Some(host_obj) = acp_json_opt_field(add_doc, "host") else { assert false; return }
+        let .Some(host_id) = acp_json_opt_str(host_obj, "id") else { assert false; return }
+        let .Some(machine_id) = acp_json_opt_str(host_obj, "machineId") else { assert false; return }
+
+        // Seed remote SSH project + directory + task whose path does NOT exist locally.
+        {
+            let p = db.prepare(
+                "INSERT INTO project (id, project_mode, machine_id, name, kind, archived, description, created_at, updated_at)
+                 VALUES ('proj-ssh', 'local', ?1, 'RemoteApp', 'project', 0, '', ?2, ?2);",
+            )?
+            defer p.finalize_quiet()
+            p.bind_text(1, machine_id)?
+            p.bind_i64(2, now)?
+            let _ = p.step()?
+
+            let d = db.prepare(
+                "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+                 VALUES ('dir-ssh', ?1, '/remote/my project/app', 0, ?2, ?2);",
+            )?
+            defer d.finalize_quiet()
+            d.bind_text(1, machine_id)?
+            d.bind_i64(2, now)?
+            let _ = d.step()?
+
+            let pd = db.prepare(
+                "INSERT INTO project_directory (project_id, directory_id, position)
+                 VALUES ('proj-ssh', 'dir-ssh', 0);",
+            )?
+            defer pd.finalize_quiet()
+            let _ = pd.step()?
+
+            let t = db.prepare(
+                "INSERT INTO task (id, project_id, machine_id, title, description, status, workspace_mode, created_at, updated_at)
+                 VALUES ('task-ssh', 'proj-ssh', ?1, 'Remote Task', '', 'in_progress', 'local', ?2, ?2);",
+            )?
+            defer t.finalize_quiet()
+            t.bind_text(1, machine_id)?
+            t.bind_i64(2, now)?
+            let _ = t.step()?
+        }
+
+        // 1. Offline, connecting, AND reconnecting (even with kept=true) SSH hosts MUST refuse
+        //    terminalOpen with `no_terminal` — NEVER fall back to local shell or launch `ssh -tt`
+        //    before identity verification completes!
+        let off_open = domain_terminal_dispatch(
+            db,
+            mut rt,
+            "taskWorkspace",
+            "terminalOpen",
+            "{\"taskId\":\"task-ssh\"}",
+            caller,
+            now + 5i64,
+        )
+        assert off_open is .Some(.Err { problem_code: .Some("no_terminal"), .. })
+
+        let gen_reconn = db.with_transaction() { dssh_bump_conn_gen_tx(db, host_id, now + 6i64)? }?
+        assert domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            gen_reconn,
+            DsshConnectionEvent {
+                status: "reconnecting",
+                stage: .Some("connecting"),
+                failure: .None,
+                remote: .None,
+                attempts: 1i64,
+                kept: true,
+                machine_status: .Some("offline"),
+                machine_home: .None,
+                machine_os: .None,
+                pin_fingerprint: .None,
+                log_line: "reconnecting before identity verified",
+            },
+            now + 7i64,
+        )?
+        let reconn_open = domain_terminal_dispatch(
+            db,
+            mut rt,
+            "taskWorkspace",
+            "terminalOpen",
+            "{\"taskId\":\"task-ssh\"}",
+            caller,
+            now + 8i64,
+        )
+        assert reconn_open is .Some(.Err { problem_code: .Some("no_terminal"), .. })
+        assert domain_ssh_terminal_launch(db, rt, machine_id, "/remote/my project/app") is .Err(("no_terminal", _))
+
+        // 2. Mark SSH host connected with pinned fingerprint -> `domain_ssh_terminal_launch` builds hardened `ssh -tt` args!
+        let gen1 = db.with_transaction() { dssh_bump_conn_gen_tx(db, host_id, now + 10i64)? }?
+        assert domain_ssh_apply_connection_event(
+            db,
+            host_id,
+            gen1,
+            DsshConnectionEvent {
+                status: "connected",
+                stage: .None,
+                failure: .None,
+                remote: .None,
+                attempts: 0i64,
+                kept: true,
+                machine_status: .Some("online"),
+                machine_home: .Some("/remote"),
+                machine_os: .Some("linux"),
+                pin_fingerprint: .Some("fp-devbox-ssh"),
+                log_line: "connected for terminal test",
+            },
+            now + 11i64,
+        )?
+
+        if places_find_in_path("ssh").is_some() {
+            let launch = domain_ssh_terminal_launch(db, rt, machine_id, "/remote/my project/app")
+            let .Ok((_, args, hid, gen)) = launch else { assert false; return }
+            assert hid == host_id
+            assert gen == gen1
+            let joined = std.bytes.Bytes.with_capacity(256)
+            for i in 0..args.len() {
+                if i > 0u64 { joined.push_byte('|') }
+                joined.push_str(args[i])
+            }
+            let s = joined.into_str_lossy()
+            assert s.contains("|-tt|") || dssh_starts_with(s, "-tt|")
+            assert !s.contains("BatchMode=yes")
+            assert s.contains("StrictHostKeyChecking=yes")
+            assert s.contains("ClearAllForwardings=yes")
+            assert s.contains("ForwardAgent=no")
+            assert s.contains("ForwardX11=no")
+            assert s.contains("PermitLocalCommand=no")
+            assert s.contains("UpdateHostKeys=no")
+            assert s.contains("|--|devbox.internal|")
+            assert s.contains("cd '/remote/my project/app' && exec ")
+        }
+    }
+}

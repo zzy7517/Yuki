@@ -1042,3 +1042,260 @@ pub fn ssh_parse_g_output(stdout: str, home: str) -> SshResolvedConfig {
         strict_host_key_checking: strict,
     }
 }
+
+// ---------------------------------------------------------------- W13-07: Devbox routing, identity, deploy & shell quoting
+
+/// Direct SSH vs public Relay routing decision for Mac -> Devbox connections.
+/// Mirrors `native/transport/route.blood` and `apps/host/src/devbox/connector.ts`:
+/// - Direct SSH is always attempted first.
+/// - Host-key / machine identity mismatch (`.HostKey`) and authentication failures (`.Auth`)
+///   MUST NEVER silently fall back to public Relay (`RefuseNoFallback`, close code 4401).
+/// - Fallback to public Relay (`FallbackPublicRelay`, close code 4410) is permitted ONLY
+///   before attach (`attached == false`), when explicitly enabled, and strictly on pre-connect
+///   network failures (`.Refused | .HostName | .Unreachable | .Timeout`).
+@derive(Copy, Eq)
+pub enum SshDevboxRouteOutcome {
+    PreferDirectSsh
+    FallbackPublicRelay { close_code: u16 }
+    RefuseNoFallback { kind: SshFailureKind, close_code: u16 }
+}
+
+@derive(Copy, Eq)
+pub struct SshDevboxRouteInput {
+    pub relay_fallback_enabled: bool
+    pub attached: bool
+    pub failure_kind: Option<SshFailureKind>
+}
+
+pub fn ssh_devbox_route_decision(inp: SshDevboxRouteInput) -> SshDevboxRouteOutcome {
+    let .Some(kind) = inp.failure_kind else {
+        return .PreferDirectSsh
+    }
+    if kind == .HostKey || kind == .Auth {
+        return .RefuseNoFallback { kind, close_code: 4401u16 }
+    }
+    if inp.attached {
+        return .RefuseNoFallback { kind, close_code: 4401u16 }
+    }
+    let is_network = kind == .Refused || kind == .HostName || kind == .Unreachable || kind == .Timeout
+    if inp.relay_fallback_enabled && is_network {
+        .FallbackPublicRelay { close_code: 4410u16 }
+    } else {
+        .RefuseNoFallback { kind, close_code: 4401u16 }
+    }
+}
+
+/// Result of comparing a remote host's observed identity fingerprint against its pinned value.
+@derive(Copy, Eq)
+pub enum SshIdentityVerifyOutcome {
+    Verified
+    FirstSeen
+    Mismatch
+    Missing
+}
+
+pub fn ssh_verify_machine_identity(
+    pinned_fingerprint: Option<str>,
+    observed_fingerprint: str,
+) -> SshIdentityVerifyOutcome {
+    let obs = observed_fingerprint.trim()
+    if obs.is_empty() {
+        return .Missing
+    }
+    match pinned_fingerprint {
+        .None => .FirstSeen,
+        .Some(pin) => {
+            let p = pin.trim()
+            if p.is_empty() {
+                .FirstSeen
+            } else if p == obs {
+                .Verified
+            } else {
+                .Mismatch
+            }
+        },
+    }
+}
+
+/// Remote deployment channel negotiated from `uname -s`, `uname -m`, and `ldd --version`.
+pub enum SshRemoteChannel {
+    BloodNative { glibc_version: str }
+    TwoFileJs { reason: str }
+}
+
+priv fn ssh_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ssh_parse_u32_slice(s: str, start: u64, end: u64) -> Option<u32> {
+    if end <= start {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b = s.byte(i)
+        if !ssh_is_digit(b) {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 999_999u64 {
+            return .None
+        }
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parses `ldd --version` output into `("glibc", .Some("M.m"))`, `("musl", .None)`, or `("unknown", .None)`.
+/// Strictly anchors GNU ldd banner to line 1 (`ldd (...glibc|gnu libc|eglibc...) M.m[.p]`)
+/// so error messages containing paths like `/opt/glibc-2.39/bin/ldd` fail closed to `"unknown"`.
+pub fn ssh_parse_ldd_glibc(output: str) -> (str, Option<str>) {
+    let trimmed = output.trim()
+    if trimmed.is_empty() {
+        return ("unknown", .None)
+    }
+    let lower_all = to_ascii_lower(trimmed)
+    if contains_ascii(lower_all, "musl") {
+        return ("musl", .None)
+    }
+    let line_end: u64 = 0u64
+    while line_end < lower_all.len() && lower_all.byte(line_end) != '\n' && lower_all.byte(line_end) != '\r' {
+        line_end += 1u64
+    }
+    let line = lower_all[0..line_end].trim()
+    if !line.starts_with("ldd") {
+        return ("unknown", .None)
+    }
+    let p: u64 = 3u64
+    while p < line.len() && is_ascii_ws(line.byte(p)) {
+        p += 1u64
+    }
+    if p >= line.len() || line.byte(p) != '(' {
+        return ("unknown", .None)
+    }
+    let close = p + 1u64
+    while close < line.len() && line.byte(close) != ')' {
+        close += 1u64
+    }
+    if close >= line.len() {
+        return ("unknown", .None)
+    }
+    let brand = line[(p + 1u64)..close]
+    if !contains_ascii(brand, "glibc") && !contains_ascii(brand, "gnu libc") && !contains_ascii(brand, "eglibc") {
+        return ("unknown", .None)
+    }
+    let vs = close + 1u64
+    while vs < line.len() && is_ascii_ws(line.byte(vs)) {
+        vs += 1u64
+    }
+    if vs >= line.len() {
+        return ("unknown", .None)
+    }
+    // Parse `<major>.<minor>[.<patch>]` to end of line.
+    let maj_end = vs
+    while maj_end < line.len() && ssh_is_digit(line.byte(maj_end)) {
+        maj_end += 1u64
+    }
+    if maj_end == vs || maj_end >= line.len() || line.byte(maj_end) != '.' {
+        return ("unknown", .None)
+    }
+    let min_start = maj_end + 1u64
+    let min_end = min_start
+    while min_end < line.len() && ssh_is_digit(line.byte(min_end)) {
+        min_end += 1u64
+    }
+    if min_end == min_start {
+        return ("unknown", .None)
+    }
+    if min_end < line.len() {
+        if line.byte(min_end) != '.' {
+            return ("unknown", .None)
+        }
+        let pat_start = min_end + 1u64
+        let pat_end = pat_start
+        while pat_end < line.len() && ssh_is_digit(line.byte(pat_end)) {
+            pat_end += 1u64
+        }
+        if pat_end == pat_start || pat_end != line.len() {
+            return ("unknown", .None)
+        }
+    }
+    ("glibc", .Some(line[vs..min_end].clone()))
+}
+
+/// Checks whether dotted glibc version `ver` (`major.minor`) meets `(min_major, min_minor)`.
+pub fn ssh_glibc_meets_min(ver: str, min_major: u32, min_minor: u32) -> bool {
+    let dot_opt: Option<u64> = .None
+    for i in 0..ver.len() {
+        if ver.byte(i) == '.' {
+            dot_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(dot) = dot_opt else { return false }
+    let .Some(maj) = ssh_parse_u32_slice(ver, 0u64, dot) else { return false }
+    let .Some(min) = ssh_parse_u32_slice(ver, dot + 1u64, ver.len()) else { return false }
+    maj > min_major || (maj == min_major && min >= min_minor)
+}
+
+/// Negotiates native Blood remote daemon vs two-file JS fallback from remote platform probe.
+pub fn ssh_negotiate_remote_channel(os: str, arch: str, ldd_output: str) -> SshRemoteChannel {
+    let os_l = to_ascii_lower(os.trim())
+    if os_l != "linux" {
+        return .TwoFileJs { reason: "unsupported_os" }
+    }
+    let arch_l = to_ascii_lower(arch.trim())
+    if arch_l != "x86_64" && arch_l != "amd64" {
+        return .TwoFileJs { reason: "unsupported_arch" }
+    }
+    let (libc, ver_opt) = ssh_parse_ldd_glibc(ldd_output)
+    if libc == "musl" {
+        return .TwoFileJs { reason: "musl_libc" }
+    }
+    let .Some(ver) = ver_opt else {
+        return .TwoFileJs { reason: "unknown_libc" }
+    }
+    if !ssh_glibc_meets_min(ver, 2u32, 34u32) {
+        return .TwoFileJs { reason: "glibc_too_old" }
+    }
+    .BloodNative { glibc_version: ver }
+}
+
+priv fn ssh_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Strict 64-hex case-insensitive SHA-256 comparison (fails closed on empty/malformed digests).
+pub fn ssh_sha256_hex_eq(expected: str, actual: str) -> bool {
+    let e = expected.trim()
+    let a = actual.trim()
+    if e.len() != 64u64 || a.len() != 64u64 {
+        return false
+    }
+    for i in 0..64u64 {
+        let .Some(en) = ssh_hex_nibble(e.byte(i)) else { return false }
+        let .Some(an) = ssh_hex_nibble(a.byte(i)) else { return false }
+        if en != an {
+            return false
+        }
+    }
+    true
+}
+
+/// Verbatim POSIX single-quote escaping (`'...'`, replacing `'` with `'\''`).
+pub fn ssh_shell_quote(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8u64)
+    out.push_byte('\'')
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    out.into_str_lossy()
+}
