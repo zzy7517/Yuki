@@ -811,6 +811,12 @@ priv fn devbox_process_client_ws(
                                     conn.closing = true
                                     return true
                                 }
+                                if host_relay_check_wire_frame_scope(db, dev_id, .ScopedBearer, text, now_ms) is .Some(err_reply) {
+                                    if !host_ws_queue_text(mut conn.outbox, err_reply, config.max_outbox_bytes) {
+                                        return false
+                                    }
+                                    continue
+                                }
                             }
                             if !devbox_queue_wire_to_upstream(mut poll, mut conn, text, config.max_outbox_bytes) {
                                 host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_GOING_AWAY, "upstream_backpressure")
@@ -1042,19 +1048,26 @@ priv fn devbox_process_client_ws(
                                 },
                             }
                         } else if ptype == HOST_RELAY_E2EE_TYPE_WIRE_TEXT && conn.e2ee_authed {
+                            if !host_is_valid_utf8(plain.view_of()) {
+                                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_INVALID_PAYLOAD, "invalid_utf8")
+                                conn.closing = true
+                                return true
+                            }
+                            let wire_text = plain.into_str_lossy()
                             if conn.device_id is .Some(dev_id) {
                                 if !device_store_is_active(db, dev_id, now_ms) {
                                     host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
                                     conn.closing = true
                                     return true
                                 }
+                                if host_relay_check_wire_frame_scope(db, dev_id, .DevboxUnixE2ee, wire_text, now_ms) is .Some(err_reply) {
+                                    if !devbox_send_e2ee_server(mut conn, HOST_RELAY_E2EE_TYPE_WIRE_TEXT, err_reply, config.max_outbox_bytes) {
+                                        return false
+                                    }
+                                    continue
+                                }
                             }
-                            if !host_is_valid_utf8(plain.view_of()) {
-                                host_ws_encode_close(mut conn.outbox, HOST_WS_CLOSE_INVALID_PAYLOAD, "invalid_utf8")
-                                conn.closing = true
-                                return true
-                            }
-                            if !devbox_queue_wire_to_upstream(mut poll, mut conn, plain.into_str_lossy(), config.max_outbox_bytes) {
+                            if !devbox_queue_wire_to_upstream(mut poll, mut conn, wire_text, config.max_outbox_bytes) {
                                 host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_OVERLOADED_OR_WEDGED.to_u16(), "queue_overflow")
                                 conn.closing = true
                                 return true
@@ -1322,6 +1335,20 @@ priv fn devbox_try_handle_http(
                 return true
             },
         }
+        if revoked {
+            let rev_req_id = match try host_relay_random_token(12u64) {
+                .Ok(tok) => "rev-$tok",
+                .Err(_) => "rev-$dev_id-$now_ms",
+            }
+            match try host_relay_queue_pending_revoke(db, dev_id, rev_req_id, now_ms) {
+                .Ok(()) => (),
+                .Err(_) => {
+                    devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "application/json", "{\"ok\":false,\"error\":\"revoke_queue_failed\"}")
+                    conn.handled = true
+                    return true
+                },
+            }
+        }
         let w = std.json.Writer.with_capacity(128)
         w.begin_object()
         w.field_bool("ok", true)
@@ -1457,45 +1484,184 @@ priv fn devbox_try_handle_http(
             conn.handled = true
             return true
         }
+        let (live_epoch, live_url) = match host_relay_read_live_state(db) {
+            .Some(ls) if ls.connected && !ls.url.is_empty() => (ls.relay_epoch, ls.url),
+            _ => (1i64, ""),
+        }
         let offer_json = host_devbox_encode_offer_json(
             identity,
             config.host_name,
             pnonce,
             expires_at,
-            1,
-            "",
+            live_epoch,
+            live_url,
         )
         devbox_write_http(mut conn.outbox, 200u16, "OK", "application/json", offer_json)
         conn.handled = true
         return true
     }
     if path == "/phone" {
-        devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "relay not connected\n")
+        let live_opt = host_relay_read_live_state(db)
+        let (live_url, live_epoch) = match live_opt {
+            .Some(ls) if ls.connected && !ls.url.is_empty() => (ls.url, ls.relay_epoch),
+            _ => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "relay not connected\n")
+                conn.handled = true
+                return true
+            },
+        }
+        let inv_tok = match try host_relay_random_token(32u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let pnonce = match try host_relay_random_token(24u64) {
+            .Ok(n) => n,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let req_id_tok = match try host_relay_random_token(12u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let inv_id_tok = match try host_relay_random_token(9u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                devbox_write_http(mut conn.outbox, 503u16, "Service Unavailable", "text/plain", "")
+                conn.handled = true
+                return true
+            },
+        }
+        let ttl_ms = match host_header_get(headers_text, "x-yuki-ttl-ms") {
+            .Some(raw_ttl) => {
+                let parsed: Option<i64> = try {
+                    .Some(std.num.parse_i64(raw_ttl)?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => .None,
+                }
+                match parsed {
+                    .Some(v) if v >= 1_000i64 && v <= HOST_RELAY_INVITE_TTL_MS => v,
+                    _ => HOST_RELAY_INVITE_TTL_MS,
+                }
+            },
+            .None => HOST_RELAY_INVITE_TTL_MS,
+        }
+        let expires_at = now_ms + ttl_ms
+        let inv_b = std.bytes.Bytes.with_capacity(inv_tok.len())
+        inv_b.push_str(inv_tok)
+        let inv_hash = host_relay_sha256_b64url(inv_b.view_of())
+        let inv_scopes: Vec<str> = match host_header_get(headers_text, "x-yuki-scope") {
+            .Some(sc) if sc == "read" || sc == "client" || sc == "*" => [sc],
+            _ => ["*"],
+        }
+        let inv = UnifiedPairingInvite {
+            invite_id: "inv-$inv_id_tok",
+            invite_hash: inv_hash.clone(),
+            label: "devbox-phone-pairing",
+            scopes: inv_scopes,
+            max_uses: RELAY_INVITE_MAX_USES,
+            uses_left: RELAY_INVITE_MAX_USES,
+            expires_at,
+            revoked_at: .None,
+            redeemed_at: .None,
+            redeemed_device_id: .None,
+            created_at: now_ms,
+        }
+        let q_scopes: Vec<str> = match host_header_get(headers_text, "x-yuki-scope") {
+            .Some(sc) if sc == "read" || sc == "client" || sc == "*" => [sc],
+            _ => ["*"],
+        }
+        if (try device_store_create_invite(db, inv, now_ms)) is .Err(_) {
+            devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "text/plain", "invite persist failed\n")
+            conn.handled = true
+            return true
+        }
+        if (try host_relay_queue_pending_invite(
+            db,
+            "dbx-$req_id_tok",
+            inv_hash,
+            pnonce.clone(),
+            expires_at,
+            RELAY_INVITE_MAX_USES,
+            q_scopes,
+            now_ms,
+        )) is .Err(_) {
+            devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "text/plain", "invite queue failed\n")
+            conn.handled = true
+            return true
+        }
+        let uri = host_relay_encode_pairing_uri(
+            identity,
+            config.host_name,
+            pnonce,
+            expires_at,
+            live_url,
+            live_epoch,
+            inv_tok,
+        )
+        devbox_write_http(mut conn.outbox, 200u16, "OK", "text/plain", "$uri\n")
         conn.handled = true
         return true
     }
     if path == "/relay" {
         let url_opt = host_header_get(headers_text, "x-yuki-relay")
         let auth_opt = host_header_get(headers_text, "authorization")
-        let valid_url = match url_opt {
-            .Some(u) => devbox_starts_with(u, "wss://"),
-            .None => false,
+        let relay_url = match url_opt {
+            .Some(u) if devbox_starts_with(u, "wss://")
+                || devbox_starts_with(u, "ws://127.0.0.1:")
+                || devbox_starts_with(u, "ws://localhost:")
+                || devbox_starts_with(u, "ws://[::1]:") => u,
+            _ => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "")
+                conn.handled = true
+                return true
+            },
         }
-        let valid_secret = match auth_opt {
-            .Some(a) => devbox_starts_with(a, "Bearer ") && a.len() > 7,
-            .None => false,
+        let join_secret = match auth_opt {
+            .Some(a) if devbox_starts_with(a, "Bearer ") && a.len() > 7 => devbox_sub(a, 7, a.len()),
+            _ => {
+                devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "")
+                conn.handled = true
+                return true
+            },
         }
-        if !valid_url || !valid_secret {
-            devbox_write_http(mut conn.outbox, 400u16, "Bad Request", "text/plain", "")
+        let cw = std.json.Writer.with_capacity(256)
+        cw.begin_object()
+        cw.field_str("mode", "external")
+        cw.field_str("url", relay_url)
+        cw.field_str("joinSecret", join_secret)
+        cw.field_bool("managedLocal", false)
+        cw.field_str("status", "connecting")
+        cw.field_i64("relayEpoch", 1i64)
+        cw.field_null("error")
+        cw.end_object()
+        let cfg_json = cw.finish()
+        let saved = try {
+            db.with_transaction({ =>
+                let _ = host_db_set_setting(db, "relay.config", cfg_json, now_ms)?
+            })?
+        }
+        if saved is .Err(_) {
+            devbox_write_http(mut conn.outbox, 500u16, "Internal Server Error", "text/plain", "relay config persist failed\n")
             conn.handled = true
             return true
         }
         devbox_write_http(
             mut conn.outbox,
-            501u16,
-            "Not Implemented",
+            200u16,
+            "OK",
             "text/plain",
-            "wss:// relay termination requires external TLS proxy in native Blood\n",
+            "Relay configured. Run yuki-devbox pair once connected.\n",
         )
         conn.handled = true
         return true
@@ -1974,7 +2140,7 @@ pub fn host_devbox_serve(
             }
         }
 
-        // Sweep idle HTTP / WebSocket connections & E2EE auth challenge deadlines.
+        // Sweep idle HTTP / WebSocket connections, E2EE auth challenge deadlines, AND revoked live devices.
         if !stopping && conns.len() > 0 {
             let fds = conns.keys()
             for k in 0..fds.len() {
@@ -1982,6 +2148,14 @@ pub fn host_devbox_serve(
                 if conns.remove(cfd) is .Some(conn) {
                     let idle = if now_ms > conn.last_activity_ms { (now_ms - conn.last_activity_ms).to_u64() } else { 0u64 }
                     let age = if now_ms > conn.opened_at_ms { (now_ms - conn.opened_at_ms).to_u64() } else { 0u64 }
+                    let revoked_live = if conn.mode != .Http {
+                        match conn.device_id {
+                            .Some(did) => !device_store_is_active(db, did, now_ms),
+                            .None => false,
+                        }
+                    } else {
+                        false
+                    }
                     let timed_out = if conn.mode == .Http {
                         idle >= HOST_DEVBOX_HTTP_TIMEOUT_MS
                     } else if conn.mode == .E2eeDirect && !conn.e2ee_authed && age >= HOST_RELAY_CHALLENGE_TIMEOUT_MS {
@@ -1989,7 +2163,11 @@ pub fn host_devbox_serve(
                     } else {
                         config.idle_timeout_ms > 0 && idle >= config.idle_timeout_ms
                     }
-                    if timed_out {
+                    if revoked_live {
+                        host_ws_encode_close(mut conn.outbox, RELAY_CLOSE_BAD_CREDENTIAL.to_u16(), "device_revoked")
+                        let _ = devbox_flush_outbox(conn.fd, mut conn.outbox)
+                        devbox_close_client(mut poll, move conn, mut upstream_to_client)
+                    } else if timed_out {
                         devbox_close_client(mut poll, move conn, mut upstream_to_client)
                     } else {
                         conns.insert(cfd, move conn)

@@ -1,0 +1,542 @@
+namespace yuki_server
+
+// ============================================================================
+// W13-08 Native Blood Tests: Devbox Auto-Setup, Pairing TTL/Revocation,
+// Live State Coordination, and E2EE Device Scope Enforcement
+// ============================================================================
+
+test "W13-08 R1: Devbox auto-setup triggers only when remote access enabled + SSH host online, isolates DB, preserves Mac-owned runs, and enforces PM 126" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-08-r1")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_100_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "mac-owner", .Some(tmp.path()), server_platform(), now)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, created_at)
+             VALUES
+               ('mach-online', 'ssh', 'devbox-alpha', 'online', 'SHA256:alpha-fp', '/home/devbox-user', 1000),
+               ('mach-offline', 'ssh', 'devbox-offline', 'offline', 'SHA256:off-fp', '/home/off-user', 1000),
+               ('mach-unverified', 'ssh', 'devbox-bad', 'online', 'SHA256:bad-fp', '/home/bad-user', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at, last_test_ok, last_test_kind)
+             VALUES
+               ('sh-online', 'mach-online', 'Devbox Alpha', 'alpha.internal', 22, 'manual', 1000, 5000, 1, NULL),
+               ('sh-offline', 'mach-offline', 'Devbox Offline', 'off.internal', 22, 'manual', 1000, 5000, 0, 'refused'),
+               ('sh-mismatch', 'mach-unverified', 'Devbox Bad', 'bad.internal', 22, 'manual', 1000, 5000, 0, 'host-key');
+             INSERT INTO task (id, title, description, status, project_id, machine_id, workspace_mode, created_at, updated_at)
+             VALUES ('t-mac-ssh', 'Mac SSH Job', 'keep running', 'in_progress', NULL, 'mach-online', 'local', 1000, 1000);
+             INSERT INTO task_run (id, task_id, status, machine_id, created_at)
+             VALUES ('run-mac-ssh-1', 't-mac-ssh', 'running', 'mach-online', 1000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+
+        // 1. Remote access disabled -> online SSH host MUST NOT auto-configure!
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-online\",\"fallback\":false}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("ssh_failed"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devboxPair",
+            "{\"hostId\":\"sh-online\",\"updatedAt\":5000}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("devbox_pair_failed"), .. }) => (),
+            _ => assert false,
+        }
+        assert host_db_get_setting(db, "devbox.autosetup.sh-online")?.is_none()
+
+        // 2. Enable remote access via `relay.configure` -> ONLY online verified SSH host auto-configures!
+        let join_secret = "super-secret-relay-join-token-do-not-expose"
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":\"wss://relay.yuki.test:8443\",\"joinSecret\":\"$join_secret\"}",
+            owner, now + 100,
+        ) {
+            .Some(.Ok { events, .. }) => {
+                assert events.len() == 2
+                assert events[0].name == "relay:configured"
+                assert events[1].name == "devbox:auto_configured"
+                assert events[1].data_json.contains("\"hostId\":\"sh-online\"")
+                assert events[1].data_json.contains("\"--relay\"")
+                assert events[1].data_json.contains("\"--devbox\"")
+                assert events[1].data_json.contains("\"preserveMacSshRuns\":true")
+                assert events[1].data_json.contains("\"run-mac-ssh-1\"")
+                assert !events[1].data_json.contains(join_secret)
+            },
+            _ => assert false,
+        }
+        // Offline and identity_mismatch hosts MUST NOT auto-configure!
+        assert host_db_get_setting(db, "devbox.autosetup.sh-offline")?.is_none()
+        assert host_db_get_setting(db, "devbox.autosetup.sh-mismatch")?.is_none()
+
+        // 3. Auto-setup uses absolute `machine.home` path (NEVER literal `~`), distinct from Mac data_dir &
+        //    distinct relayHostId, and Mac-owned SSH run stays completely untouched (`running`).
+        let .Some(setup_row) = host_db_get_setting(db, "devbox.autosetup.sh-online")? else {
+            assert false
+            return
+        }
+        assert setup_row.value.contains("\"/home/devbox-user/.yuki/devbox-hosts/sh-online\"")
+        assert !setup_row.value.contains("\"~/.yuki")
+        assert !setup_row.value.contains(tmp.path())
+        assert !setup_row.value.contains(join_secret)
+        let mac_id = host_relay_load_or_create_identity(tmp.path())?
+        assert setup_row.value.contains("\"macOwnerHostId\":\"${mac_id.relay_host_id}\"")
+        assert !setup_row.value.contains("\"devboxRelayHostId\":\"${mac_id.relay_host_id}\"")
+
+        let mac_run_status_stmt = db.prepare("SELECT status FROM task_run WHERE id = 'run-mac-ssh-1';")?
+        defer mac_run_status_stmt.finalize_quiet()
+        assert mac_run_status_stmt.step()? is .Row
+        assert mac_run_status_stmt.column_text(0)? == "running"
+
+        // 4. `relay.devbox` & `relay.devboxPair` expose valid offers & `yuki://pair?v=2&code=...` URI with zero joinSecret.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-online\",\"fallback\":true}",
+            owner, now + 200,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"ticket\":\"")
+                assert result_json.contains("\"offer\":{")
+                assert result_json.contains("\"url\":\"wss://relay.yuki.test:8443\"")
+                assert !result_json.contains(join_secret)
+                assert !result_json.contains(mac_id.relay_host_id)
+            },
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devboxPair",
+            "{\"hostId\":\"sh-online\",\"updatedAt\":5000}",
+            owner, now + 210,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"uri\":\"yuki://pair?v=2&code=")
+                assert result_json.contains("\"expiresAt\":${now + 100 + HOST_RELAY_INVITE_TTL_MS}")
+                assert !result_json.contains(join_secret)
+            },
+            _ => assert false,
+        }
+
+        // 5. Idempotent: repeating `relay.configure` with same URL preserves existing Devbox identity & config.
+        let first_setup_val = setup_row.value.clone()
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":\"wss://relay.yuki.test:8443\"}",
+            owner, now + 300,
+        ) {
+            .Some(.Ok { .. }) => (),
+            _ => assert false,
+        }
+        let .Some(setup_row_2) = host_db_get_setting(db, "devbox.autosetup.sh-online")? else {
+            assert false
+            return
+        }
+        assert setup_row_2.value == first_setup_val
+
+        // 6. PM 126: changing `ssh_host.updated_at` immediately rejects stale `relay.devboxPair` calls!
+        db.exec("UPDATE ssh_host SET updated_at = 9999 WHERE id = 'sh-online';")?
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devboxPair",
+            "{\"hostId\":\"sh-online\",\"updatedAt\":5000}",
+            owner, now + 400,
+        ) {
+            .Some(.Err { problem_code: .Some("ssh_host_changed"), .. }) => (),
+            _ => assert false,
+        }
+        // Even with the new updatedAt, the stale saved offer for updatedAt=5000 MUST be rejected!
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devboxPair",
+            "{\"hostId\":\"sh-online\",\"updatedAt\":9999}",
+            owner, now + 410,
+        ) {
+            .Some(.Err { problem_code: .Some("ssh_host_changed"), .. }) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "W13-08 R2: Live RelayLiveSnapshot pairing code, TTL/scopes validation, revocation propagation & clean re-pairing" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-08-r2")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_200_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "devbox-live", .Some(tmp.path()), server_platform(), now)?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+
+        // 1. Standalone Devbox Host started via CLI `--relay` (NO `setting('relay.config')`, ONLY `rt.relay_live`):
+        let id = host_relay_load_or_create_identity(tmp.path())?
+        rt.relay_live = .Some(RelayLiveSnapshot {
+            connected: true,
+            relay_url: "ws://127.0.0.1:8787",
+            relay_host_id: id.relay_host_id.clone(),
+            host_x25519_pub_b64: id.x25519_pub_b64.clone(),
+            host_ed25519_pub_b64: id.ed25519_pub_b64.clone(),
+            relay_epoch: 3i64,
+            generation: 1i64,
+            reconnect_count: 0u64,
+            active_legs: 1u64,
+            active_devices: 1u64,
+            connected_since_ms: now,
+            last_close_code: 0u16,
+            updated_at_ms: now,
+        })
+
+        // Invalid ttlMs or empty scopes MUST fail closed.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "createPairingCode",
+            "{\"ttlMs\":100}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("bad_args"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "createPairingCode",
+            "{\"scopes\":[]}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("bad_args"), .. }) => (),
+            _ => assert false,
+        }
+
+        // Valid scoped pairing code succeeds using live `--relay` snapshot and queues `relay.pending_invite.*`!
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "createPairingCode",
+            "{\"mode\":\"relay-only\",\"ttlMs\":5000,\"scopes\":[\"client\"]}",
+            owner, now,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"uri\":\"yuki://pair?v=2&code=")
+                assert result_json.contains("\"url\":\"ws://127.0.0.1:8787\"")
+                assert result_json.contains("\"relayEpoch\":3")
+                assert result_json.contains("\"expiresAt\":${now + 5000}")
+            },
+            _ => assert false,
+        }
+        let pending_inv = db.query_i64("SELECT COUNT(*) FROM setting WHERE key GLOB 'relay.pending_invite.*';")?
+        assert pending_inv == 1
+
+        // 2. Live connected device shows `connected: true` in `relay.devices`; `relay.revokeDevice` immediately
+        //    marks revoked, flips `connected` to `false`, queues `host_subsystems_take_revoked_devices`, AND
+        //    queues `setting('relay.pending_revoke.<id>')` for Relay control-plane eviction!
+        let _ = device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "phone_live_01",
+                device_name: "Phone 1",
+                pub_key: "Ed25519PubKeyPhone01AAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            now + 100,
+        )?
+        let _ = host_db_set_setting(
+            db,
+            HOST_RELAY_LIVE_STATE_SETTING,
+            "{\"connected\":true,\"url\":\"ws://127.0.0.1:8787\",\"relayEpoch\":3,\"relayHostId\":\"${id.relay_host_id}\",\"connectedDeviceIds\":[\"phone_live_01\"],\"updatedAt\":${now + 100}}",
+            now + 100,
+        )?
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "devices", "{}", owner, now + 110) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"id\":\"phone_live_01\"")
+                assert result_json.contains("\"connected\":true")
+            },
+            _ => assert false,
+        }
+
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "revokeDevice",
+            "{\"deviceId\":\"phone_live_01\"}",
+            owner, now + 200,
+        ) {
+            .Some(.Ok { result_json, .. }) => assert result_json == "{\"revoked\":true}",
+            _ => assert false,
+        }
+        assert host_db_get_setting(db, "${HOST_RELAY_PENDING_REVOKE_PREFIX}phone_live_01")?.is_some()
+        let evicted = host_subsystems_take_revoked_devices(mut rt.subs)
+        assert evicted.len() == 1 && evicted[0] == "phone_live_01"
+
+        // Revoked device MUST show `connected: false` even before bridge updates live_state!
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "devices", "{}", owner, now + 210) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"connected\":false")
+                assert result_json.contains("\"revokedAt\":${now + 200}")
+            },
+            _ => assert false,
+        }
+
+        // 3. Clean re-pairing: revoked device ID stays blocked; fresh device ID registers cleanly.
+        assert (try device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "phone_live_01",
+                device_name: "Phone 1 Retry",
+                pub_key: "Ed25519PubKeyPhone02AAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            now + 300,
+        )) is .Err(_)
+        let repaired = device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "phone_live_02",
+                device_name: "Phone 2",
+                pub_key: "Ed25519PubKeyPhone02AAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            now + 310,
+        )?
+        assert repaired.id == "phone_live_02"
+        assert device_store_is_active(db, "phone_live_02", now + 320)
+    }
+}
+
+test "W13-08 R3: E2EE Wire-frame scope gate enforces read/client/admin limits and local_only isolation" {
+    provide { std.sys.Host, SqliteFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-08-r3")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_300_000_000i64
+        let _ = device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_scope_read_1",
+                device_name: "Read Phone",
+                pub_key: "Ed25519ReadKeyAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            now,
+        )?
+        host_relay_set_device_scopes(db, "dev_scope_read_1", ["read"], now)?
+
+        let _ = device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_scope_client_1",
+                device_name: "Client Phone",
+                pub_key: "Ed25519ClientKeyAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            now,
+        )?
+        host_relay_set_device_scopes(db, "dev_scope_client_1", ["client"], now)?
+
+        let _ = device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_scope_owner_1",
+                device_name: "Full Phone",
+                pub_key: "Ed25519OwnerKeyAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            now,
+        )?
+
+        // `read` device: read-only ops allowed, writes & admin ops & wildcard subscribe DENIED!
+        assert host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "{\"op\":\"call\",\"requestId\":\"r1\",\"target\":\"relay\",\"action\":\"status\",\"args\":{}}",
+            now + 10,
+        ).is_none()
+        let read_write = host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "{\"op\":\"call\",\"requestId\":\"r2\",\"target\":\"tasks\",\"action\":\"create\",\"args\":{}}",
+            now + 10,
+        )
+        assert read_write is .Some(msg) && msg.contains("\"code\":\"insufficient_scope\"") && msg.contains("\"requestId\":\"r2\"")
+        let read_admin = host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "{\"op\":\"call\",\"requestId\":\"r3\",\"target\":\"relay\",\"action\":\"revokeDevice\",\"args\":{\"deviceId\":\"x\"}}",
+            now + 10,
+        )
+        assert read_admin is .Some(msg) && msg.contains("\"code\":\"insufficient_scope\"")
+        let read_sub_star = host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "{\"op\":\"subscribe\",\"target\":\"*\"}",
+            now + 10,
+        )
+        assert read_sub_star is .Some(msg) && msg.contains("\"code\":\"insufficient_scope\"")
+
+        // `client` device: task/workspace ops allowed, admin ops DENIED!
+        assert host_relay_check_wire_frame_scope(
+            db, "dev_scope_client_1", .RelayE2ee,
+            "{\"op\":\"call\",\"requestId\":\"c1\",\"target\":\"tasks\",\"action\":\"create\",\"args\":{}}",
+            now + 10,
+        ).is_none()
+        assert host_relay_check_wire_frame_scope(
+            db, "dev_scope_client_1", .RelayE2ee,
+            "{\"op\":\"call\",\"requestId\":\"c2\",\"target\":\"taskWorkspace\",\"action\":\"file\",\"args\":{}}",
+            now + 10,
+        ).is_none()
+        let cli_revoke = host_relay_check_wire_frame_scope(
+            db, "dev_scope_client_1", .RelayE2ee,
+            "{\"op\":\"call\",\"requestId\":\"c3\",\"target\":\"relay\",\"action\":\"revokeDevice\",\"args\":{\"deviceId\":\"x\"}}",
+            now + 10,
+        )
+        assert cli_revoke is .Some(msg) && msg.contains("\"code\":\"insufficient_scope\"")
+        let cli_plugin = host_relay_check_wire_frame_scope(
+            db, "dev_scope_client_1", .RelayE2ee,
+            "{\"op\":\"call\",\"requestId\":\"c4\",\"target\":\"plugins\",\"action\":\"setEnabled\",\"args\":{}}",
+            now + 10,
+        )
+        assert cli_plugin is .Some(msg) && msg.contains("\"code\":\"insufficient_scope\"")
+
+        // Even `*`-scoped remote E2EE device MUST be refused `local_only` on `relay.devbox` & `relay.devboxPair`!
+        let rem_dbx = host_relay_check_wire_frame_scope(
+            db, "dev_scope_owner_1", .RelayE2ee,
+            "{\"op\":\"call\",\"requestId\":\"o1\",\"target\":\"relay\",\"action\":\"devboxPair\",\"args\":{\"hostId\":\"sh1\",\"updatedAt\":1}}",
+            now + 10,
+        )
+        assert rem_dbx is .Some(msg) && msg.contains("\"code\":\"local_only\"")
+
+        // Revoked device is immediately refused by the frame gate!
+        assert device_store_revoke(db, "dev_scope_client_1", now + 20)?
+        let rev_call = host_relay_check_wire_frame_scope(
+            db, "dev_scope_client_1", .RelayE2ee,
+            "{\"op\":\"call\",\"requestId\":\"c5\",\"target\":\"tasks\",\"action\":\"list\",\"args\":{}}",
+            now + 25,
+        )
+        assert rev_call is .Some(msg) && msg.contains("\"code\":\"device_revoked\"")
+
+        // Verifier P0 regressions: malformed JSON, non-object JSON, and unknown Wire `op` MUST fail closed!
+        let bad_json = host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "NOT_JSON{{{",
+            now + 30,
+        )
+        assert bad_json is .Some(msg) && msg.contains("\"code\":\"invalid_frame\"")
+        let non_obj = host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "[1,2,3]",
+            now + 30,
+        )
+        assert non_obj is .Some(msg) && msg.contains("\"code\":\"invalid_frame\"")
+        let unknown_op = host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "{\"op\":\"admin_backdoor\",\"target\":\"relay\"}",
+            now + 30,
+        )
+        assert unknown_op is .Some(msg) && msg.contains("\"code\":\"unknown_op\"")
+        // Canonical non-call ops (`hello`, `unsubscribe`, `ping`, `pong`) pass cleanly.
+        assert host_relay_check_wire_frame_scope(
+            db, "dev_scope_read_1", .RelayE2ee,
+            "{\"op\":\"hello\",\"protocolVersion\":2}",
+            now + 30,
+        ).is_none()
+
+        // Verifier P0 regression: `host_relay_finalize_e2ee_pair_device` fails closed & immediately revokes
+        // the newly inserted device if applying `granted_scopes` fails (ZERO silent escalation to `["*"]`)!
+        let fail_res = host_relay_finalize_e2ee_pair_device(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "dev_scope_fail_closed",
+                device_name: "Must Revoke On Scope Err",
+                pub_key: "Ed25519FailClosedKeyAAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            .Some([]),
+            now + 40,
+        )
+        assert fail_res is .Err(_)
+        assert !device_store_is_active(db, "dev_scope_fail_closed", now + 41)
+        assert host_db_get_setting(db, "${HOST_RELAY_PENDING_REVOKE_PREFIX}dev_scope_fail_closed")?.is_some()
+    }
+}
+
+test "W13-08 Verifier P1 regression: auto-setup preserves pre-staged remote Devbox offers and expands machine.home (never literal ~)" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-08-staged")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_400_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "mac-host", .Some(tmp.path()), server_platform(), now)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, fingerprint, home, created_at)
+             VALUES
+               ('mach-staged', 'ssh', 'devbox-staged', 'online', 'SHA256:staged-fp', '/srv/devbox-home', 1000),
+               ('mach-nohome', 'ssh', 'devbox-nohome', 'online', 'SHA256:nohome-fp', NULL, 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at, last_test_ok)
+             VALUES
+               ('sh-staged', 'mach-staged', 'Staged Devbox', 'staged.internal', 22, 'manual', 1000, 8888, 1),
+               ('sh-nohome', 'mach-nohome', 'NoHome Devbox', 'nohome.internal', 22, 'manual', 1000, 8889, 1);",
+        )?
+
+        // Pre-stage a real remote Devbox offer & pair_offer before enabling remote access!
+        let exp = now + 300_000i64
+        let staged_offer = "{\"relayHostId\":\"RealDevboxHost01\",\"hostX25519PubB64\":\"RealXPubB64\",\"hostEd25519PubB64\":\"RealEdPubB64\",\"hostName\":\"Staged Devbox\",\"pairNonce\":\"real-nonce-1\",\"expiresAt\":$exp,\"relayEpoch\":1,\"url\":\"wss://relay.staged.test\"}"
+        let staged_pair = "{\"uri\":\"yuki://pair?v=2&code=REALSTAGEDPAIR\",\"expiresAt\":$exp,\"inviteExpiresAt\":$exp,\"sshHostUpdatedAt\":8888,\"relayHostId\":\"RealDevboxHost01\"}"
+        let _ = host_db_set_setting(db, "devbox.offer.sh-staged", staged_offer, now)?
+        let _ = host_db_set_setting(db, "devbox.pair_offer.sh-staged", staged_pair, now)?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":\"wss://relay.staged.test\",\"joinSecret\":\"sec-staged\"}",
+            owner, now + 10,
+        ) {
+            .Some(.Ok { .. }) => (),
+            _ => assert false,
+        }
+
+        // Pre-staged real Devbox offer & pair_offer MUST NOT be clobbered!
+        let .Some(after_offer) = host_db_get_setting(db, "devbox.offer.sh-staged")? else { assert false; return }
+        assert after_offer.value == staged_offer
+        let .Some(after_pair) = host_db_get_setting(db, "devbox.pair_offer.sh-staged")? else { assert false; return }
+        assert after_pair.value == staged_pair
+
+        // Auto-setup MUST adopt the staged `RealDevboxHost01` AND expand `machine.home` to an absolute path!
+        let .Some(setup_staged) = host_db_get_setting(db, "devbox.autosetup.sh-staged")? else { assert false; return }
+        assert setup_staged.value.contains("\"devboxRelayHostId\":\"RealDevboxHost01\"")
+        assert setup_staged.value.contains("\"/srv/devbox-home/.yuki/devbox-hosts/sh-staged\"")
+        assert !setup_staged.value.contains("\"~/.yuki")
+
+        // When `machine.home` is NULL, auto-setup STILL uses an absolute path (NEVER literal `~`)!
+        let .Some(setup_nohome) = host_db_get_setting(db, "devbox.autosetup.sh-nohome")? else { assert false; return }
+        assert setup_nohome.value.contains("\"/var/tmp/yuki-devbox-hosts/sh-nohome\"")
+        assert !setup_nohome.value.contains("\"~/.yuki")
+    }
+}
