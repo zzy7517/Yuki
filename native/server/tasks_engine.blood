@@ -1278,6 +1278,7 @@ pub struct TaskBugReviewTransition {
     pub review_task_next_status: Option<str>
     pub clear_submission: bool
     pub clear_previous: bool
+    pub clear_snapshot: bool
     pub reset_verdict: bool
 }
 
@@ -1287,10 +1288,10 @@ pub struct TaskBugReviewTransition {
 /// - `VerdictClean`: settles `reviewing` -> `passed`, review subtask `done`, parent `in_review`.
 /// - `VerdictNeedsFix`: moves `reviewing` -> `waiting_fix` (below max rounds) or `escalated` (at max).
 /// - `Skip`: cancels `idle`/`reviewing`/`waiting_fix`; if `reviewing` had a pending submission,
-///   moves parent to `in_review` so human review proceeds cleanly.
+///   moves parent to `in_review` so human review proceeds cleanly; clears `snapshot_json`.
 /// - `ParentAccepted`: settles an `escalated` review subtask to `done` while keeping `escalated`.
-/// - `ParentCancelled`: cancels review and review subtask.
-/// - `HumanPreemptOrRerun`: resets non-cancelled review back to `idle` round `0` for the fresh run.
+/// - `ParentCancelled`: cancels review and review subtask and clears `snapshot_json`.
+/// - `HumanPreemptOrRerun`: resets non-cancelled review back to `idle` round `0` and clears `snapshot_json`.
 pub fn task_bug_review_transition(
     st: TaskBugReviewState,
     ev: TaskBugReviewEvent,
@@ -1308,6 +1309,7 @@ pub fn task_bug_review_transition(
         review_task_next_status: .None,
         clear_submission: false,
         clear_previous: false,
+        clear_snapshot: false,
         reset_verdict: false,
     }
     match ev {
@@ -1324,6 +1326,7 @@ pub fn task_bug_review_transition(
                     review_task_next_status: .Some("in_review"),
                     clear_submission: true,
                     clear_previous: false,
+                    clear_snapshot: false,
                     reset_verdict: false,
                 }
             }
@@ -1335,6 +1338,7 @@ pub fn task_bug_review_transition(
                 review_task_next_status: .Some("in_progress"),
                 clear_submission: false,
                 clear_previous: false,
+                clear_snapshot: false,
                 reset_verdict: true,
             }
         },
@@ -1348,6 +1352,7 @@ pub fn task_bug_review_transition(
                 review_task_next_status: .Some("done"),
                 clear_submission: true,
                 clear_previous: false,
+                clear_snapshot: true,
                 reset_verdict: false,
             }
         },
@@ -1362,6 +1367,7 @@ pub fn task_bug_review_transition(
                     review_task_next_status: .Some("todo"),
                     clear_submission: true,
                     clear_previous: false,
+                    clear_snapshot: false,
                     reset_verdict: false,
                 }
             } else {
@@ -1373,6 +1379,7 @@ pub fn task_bug_review_transition(
                     review_task_next_status: .Some("in_review"),
                     clear_submission: true,
                     clear_previous: false,
+                    clear_snapshot: false,
                     reset_verdict: false,
                 }
             }
@@ -1394,6 +1401,7 @@ pub fn task_bug_review_transition(
                 review_task_next_status: .Some("cancelled"),
                 clear_submission: phase != .Reviewing,
                 clear_previous: true,
+                clear_snapshot: true,
                 reset_verdict: false,
             }
         },
@@ -1407,6 +1415,7 @@ pub fn task_bug_review_transition(
                     review_task_next_status: .Some("done"),
                     clear_submission: true,
                     clear_previous: false,
+                    clear_snapshot: true,
                     reset_verdict: false,
                 }
             } else {
@@ -1423,6 +1432,7 @@ pub fn task_bug_review_transition(
                 review_task_next_status: .Some("cancelled"),
                 clear_submission: true,
                 clear_previous: true,
+                clear_snapshot: true,
                 reset_verdict: false,
             }
         },
@@ -1436,6 +1446,7 @@ pub fn task_bug_review_transition(
                 review_task_next_status: .Some("todo"),
                 clear_submission: true,
                 clear_previous: true,
+                clear_snapshot: true,
                 reset_verdict: true,
             }
         },

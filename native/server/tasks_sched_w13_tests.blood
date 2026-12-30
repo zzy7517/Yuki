@@ -198,8 +198,13 @@ test "W13-05 bug review gate, snapshot guard, skip release, and escalated subtas
                VALUES ('p-br', 'm-br', 'BrProj', 'project', 100, 100);
              INSERT INTO task (id, title, description, status, assignee_agent, project_id, machine_id, workspace_mode, runs_with_children, created_at, updated_at)
                VALUES ('t-parent', 'Feature', 'impl', 'in_progress', 'a-br', 'p-br', 'm-br', 'local', 1, 100, 100),
-                      ('t-rev', 'Bug Review', 'review', 'in_progress', 'a-br', 'p-br', 'm-br', 'local', 0, 100, 100);
+                      ('t-rev', 'Bug Review', 'review', 'in_progress', 'a-br', 'p-br', 'm-br', 'local', 0, 100, 100),
+                      ('t-down', 'Downstream After Review', 'dep', 'todo', 'a-br', 'p-br', 'm-br', 'local', 0, 100, 100);
              UPDATE task SET parent_id = 't-parent' WHERE id = 't-rev';
+             INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at)
+               VALUES ('t-down', 't-parent', 0, 100);
+             INSERT INTO task_run (id, task_id, machine_id, status, queue_reason, waits_for_deps, role, created_at)
+               VALUES ('r-down-1', 't-down', 'm-br', 'queued', 'waiting_deps', 1, 'executor', 100);
              INSERT INTO task_bug_review (task_id, review_task_id, spec_json, resolved_agent_id, phase, round, max_rounds, submission, snapshot_json, updated_at)
                VALUES ('t-parent', 't-rev', '{\"enabled\":true,\"maxRounds\":2}', 'a-br', 'reviewing', 1, 2, 'Ready for review', '{\"head\":\"abc\"}', 100);",
         )?
@@ -210,7 +215,7 @@ test "W13-05 bug review gate, snapshot guard, skip release, and escalated subtas
         let r_det = domain_tasks_encode_detail(db, "t-rev")? ?? ""
         assert r_det.contains("\"bugReviewTarget\":") && r_det.contains("\"taskId\":\"t-parent\"")
 
-        // While snapshot_json IS NOT NULL, tasks.rerun MUST fail closed with review_guarded!
+        // While snapshot_json IS NOT NULL in active reviewing phase, tasks.rerun MUST fail closed with review_guarded!
         let r_guard = domain_tasks_dispatch(
             db, mut rt, "tasks", "rerun",
             "{\"taskId\":\"t-parent\"}",
@@ -221,21 +226,48 @@ test "W13-05 bug review gate, snapshot guard, skip release, and escalated subtas
             _ => false,
         }
 
-        // tasks.skipBugReview cancels review subtask and releases parent from in_progress -> in_review!
-        db.exec("UPDATE task_bug_review SET snapshot_json = NULL WHERE task_id = 't-parent';")?
-        assert domain_tasks_dispatch(
+        // Calling tasks.skipBugReview DIRECTLY while snapshot_json IS NOT NULL:
+        // 1. Clears snapshot_json = NULL & cancels review subtask,
+        // 2. Releases parent from in_progress -> in_review,
+        // 3. Auto-wakes downstream t-down (clearing queue_reason to NULL),
+        // 4. Emits task:updated events for t-parent, t-rev, AND t-down,
+        // 5. Allows subsequent tasks.rerun on t-parent without permanent review_guarded brick!
+        let skip_res = domain_tasks_dispatch(
             db, mut rt, "tasks", "skipBugReview",
             "{\"taskId\":\"t-parent\"}",
             caller, 2200i64,
-        ) is .Some(.Ok { .. })
+        )
+        let .Some(.Ok { events: skip_evs, .. }) = skip_res else { assert false; return }
         assert db.query_text("SELECT phase FROM task_bug_review WHERE task_id = 't-parent';")? == "cancelled"
+        assert db.query_i64("SELECT COUNT(*) FROM task_bug_review WHERE task_id = 't-parent' AND snapshot_json IS NULL;")? == 1i64
         assert db.query_text("SELECT status FROM task WHERE id = 't-rev';")? == "cancelled"
         assert db.query_text("SELECT status FROM task WHERE id = 't-parent';")? == "in_review"
+        assert db.query_i64("SELECT COUNT(*) FROM task_run WHERE id = 'r-down-1' AND queue_reason IS NULL;")? == 1i64
+
+        let saw_parent = false
+        let saw_rev = false
+        let saw_down = false
+        for i in 0..skip_evs.len() {
+            if skip_evs[i].name == "task:updated" {
+                if skip_evs[i].target == "tasks.t-parent" { saw_parent = true }
+                if skip_evs[i].target == "tasks.t-rev" { saw_rev = true }
+                if skip_evs[i].target == "tasks.t-down" { saw_down = true }
+            }
+        }
+        assert saw_parent && saw_rev && saw_down
+
+        // Subsequent tasks.rerun on t-parent MUST succeed (snapshot_json cleared & terminal phase not guarded)!
+        assert domain_tasks_dispatch(
+            db, mut rt, "tasks", "rerun",
+            "{\"taskId\":\"t-parent\",\"clientMutationId\":\"post-skip-rerun-1\"}",
+            caller, 2250i64,
+        ) is .Some(.Ok { .. })
 
         // Escalated review subtask settles to done when parent is accepted (status = 'done').
         db.exec(
-            "UPDATE task SET status = 'in_review' WHERE id IN ('t-parent', 't-rev');
-             UPDATE task_bug_review SET phase = 'escalated', round = 2 WHERE task_id = 't-parent';",
+            "UPDATE task_run SET status = 'completed' WHERE task_id = 't-parent';
+             UPDATE task SET status = 'in_review' WHERE id IN ('t-parent', 't-rev');
+             UPDATE task_bug_review SET phase = 'escalated', round = 2, snapshot_json = '{\"head\":\"stale\"}' WHERE task_id = 't-parent';",
         )?
         assert domain_tasks_dispatch(
             db, mut rt, "tasks", "update",
@@ -244,6 +276,7 @@ test "W13-05 bug review gate, snapshot guard, skip release, and escalated subtas
         ) is .Some(.Ok { .. })
         assert db.query_text("SELECT status FROM task WHERE id = 't-rev';")? == "done"
         assert db.query_text("SELECT phase FROM task_bug_review WHERE task_id = 't-parent';")? == "escalated"
+        assert db.query_i64("SELECT COUNT(*) FROM task_bug_review WHERE task_id = 't-parent' AND snapshot_json IS NULL;")? == 1i64
     }
 }
 
@@ -305,7 +338,7 @@ test "W13-05 schedules: UUID primary reuse, PM 179 pre-start recheck & purge, an
         ) is .Some(.Ok { .. })
         assert rt.pending_schedules.len() == 1u64
 
-        // 3. PM 179: Pausing before dispatch purges rt.pending_schedules AND revokes unstarted schedule_run!
+        // 3. PM 179: Pausing an active schedule before dispatch revokes unstarted schedule_run & purges pending_schedules!
         assert domain_schedules_dispatch(
             db, mut rt, "schedules", "pause",
             "{\"id\":\"$sid\"}",
@@ -313,6 +346,23 @@ test "W13-05 schedules: UUID primary reuse, PM 179 pre-start recheck & purge, an
         ) is .Some(.Ok { .. })
         assert rt.pending_schedules.len() == 0u64
         assert db.query_i64("SELECT COUNT(*) FROM schedule_run WHERE schedule_id = '$sid';")? == 0i64
+
+        // 3b. Calling schedules.pause on an ALREADY-paused schedule with a pending manual runNow
+        //     MUST NOT purge rt.pending_schedules (which would strand an orphaned 'running' DB row)!
+        assert domain_schedules_dispatch(
+            db, mut rt, "schedules", "runNow",
+            "{\"id\":\"$sid\"}",
+            caller, 3160i64,
+        ) is .Some(.Ok { .. })
+        assert rt.pending_schedules.len() == 1u64
+        assert db.query_i64("SELECT COUNT(*) FROM schedule_run WHERE schedule_id = '$sid' AND status = 'running';")? == 1i64
+        assert domain_schedules_dispatch(
+            db, mut rt, "schedules", "pause",
+            "{\"id\":\"$sid\"}",
+            caller, 3170i64,
+        ) is .Some(.Ok { .. })
+        assert rt.pending_schedules.len() == 1u64
+        assert db.query_i64("SELECT COUNT(*) FROM schedule_run WHERE schedule_id = '$sid' AND status = 'running';")? == 1i64
 
         // 4. PM 179 pure pre-start re-check: paused auto trigger aborts, deleted aborts,
         //    retargeted aborts, remote Unknown aborts, remote Running aborts, remote NotAccepted proceeds!

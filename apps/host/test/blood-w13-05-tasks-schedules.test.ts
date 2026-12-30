@@ -433,10 +433,20 @@ describe.skipIf(!hasBloodBin)(
           db.prepare("SELECT status FROM task WHERE id=?").get(taskC)?.status,
         ).toBe("in_progress");
 
-        // Simulate active bug review awaiting submission, then skipBugReview -> parent moves to `in_review`!
+        // Simulate active bug review awaiting submission with snapshot lock:
+        // 1. tasks.rerun MUST be refused (`review_guarded`) while snapshot_json is held,
+        // 2. tasks.skipBugReview directly clears snapshot_json, cancels review, releases parent -> `in_review`,
+        // 3. Subsequent tasks.rerun succeeds cleanly (no permanent review_guarded brick)!
         db.exec(
-          `UPDATE task_bug_review SET phase = 'reviewing', round = 1, submission = 'Implemented C' WHERE task_id = '${taskC}';`,
+          `UPDATE task_bug_review SET phase = 'reviewing', round = 1, submission = 'Implemented C', snapshot_json = '{"head":"abc"}' WHERE task_id = '${taskC}';`,
         );
+        await expect(
+          client.wire.call("tasks", "rerun", {
+            taskId: taskC,
+            clientMutationId: "w13-05-rerun-c-guarded",
+          }),
+        ).rejects.toThrow(/review_guarded|verification/iu);
+
         const skipRes = await checkedCall(client, "tasks", "skipBugReview", {
           taskId: taskC,
         });
@@ -445,9 +455,28 @@ describe.skipIf(!hasBloodBin)(
         );
         expect(
           db
-            .prepare("SELECT phase FROM task_bug_review WHERE task_id=?")
-            .get(taskC)?.phase,
-        ).toBe("cancelled");
+            .prepare(
+              "SELECT phase, snapshot_json FROM task_bug_review WHERE task_id=?",
+            )
+            .get(taskC),
+        ).toEqual({ phase: "cancelled", snapshot_json: null });
+
+        // Post-skip rerun MUST succeed and complete cleanly!
+        await checkedCall(client, "tasks", "rerun", {
+          taskId: taskC,
+          clientMutationId: "w13-05-rerun-c-post-skip",
+        });
+        await waitUntil(
+          () =>
+            Number(
+              db
+                .prepare(
+                  "SELECT COUNT(*) AS n FROM task_run WHERE task_id=? AND status='completed'",
+                )
+                .get(taskC)?.n ?? 0,
+            ) === 2,
+          "post-skip rerun on C completes",
+        );
 
         // Final human acceptance settles C -> `done`.
         await checkedCall(client, "tasks", "update", {

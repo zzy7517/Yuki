@@ -1519,20 +1519,27 @@ priv fn dsched_handle_update(
     }
 }
 
-priv fn dsched_purge_pending(mut rt: HostRuntimeState, schedule_id: str) -> Vec<str> {
+priv fn dsched_collect_pending_run_ids(rt: HostRuntimeState, schedule_id: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in 0..rt.pending_schedules.len() {
+        let (sid, rid) = rt.pending_schedules[i]
+        if sid == schedule_id {
+            ids.push(rid.clone())
+        }
+    }
+    ids
+}
+
+priv fn dsched_purge_pending(mut rt: HostRuntimeState, schedule_id: str) {
     let kept: Vec<(str, str)> = []
-    let purged: Vec<str> = []
     let prev = std.mem.replace(mut rt.pending_schedules, [])
     for pair in move prev {
         let (sid, rid) = pair
-        if sid == schedule_id {
-            purged.push(rid)
-        } else {
+        if sid != schedule_id {
             kept.push((sid, rid))
         }
     }
     rt.pending_schedules = move kept
-    purged
 }
 
 priv fn dsched_status_enum(raw: str) -> SchedStatus {
@@ -1574,8 +1581,8 @@ priv fn dsched_handle_pause(
     }) is .Some(err) {
         return err
     }
-    // PM 179: cancel any unstarted queued dispatch for this schedule before it opens a session.
-    let purged_run_ids = dsched_purge_pending(mut rt, id)
+    // Idempotent no-op when already paused: NEVER purge pending manual `runNow` entries
+    // before returning, or their `schedule_run` rows would be stranded as `'running'`!
     if current.status == "paused" {
         let view_json = match try dsched_encode_view(db, current) {
             .Ok(v) => v,
@@ -1583,6 +1590,9 @@ priv fn dsched_handle_pause(
         }
         return .Ok { result_json: "{\"schedule\":$view_json}", events: [] }
     }
+    // PM 179: inspect queued unstarted runs, revoke them in the same SQLite transaction as
+    // `status = 'paused'`, and purge `rt.pending_schedules` ONLY after SQLite commits.
+    let pending_run_ids = dsched_collect_pending_run_ids(rt, id)
     let upd_res: Result<DschedRecord, ServerError> = try {
         db.with_transaction({ =>
             let stmt = db.prepare(
@@ -1594,13 +1604,13 @@ priv fn dsched_handle_pause(
             stmt.bind_i64(1, now_ms)?
             stmt.bind_text(2, id)?
             let _ = stmt.step()?
-            // PM 179: revoke any unstarted pre-dispatch automatic run that was purged from pending queue.
-            for pi in 0..purged_run_ids.len() {
+            // PM 179: revoke any unstarted pre-dispatch run queued for this schedule.
+            for pi in 0..pending_run_ids.len() {
                 let del_r = db.prepare(
                     "DELETE FROM schedule_run WHERE id = ?1 AND schedule_id = ?2 AND status = 'running' AND conversation_id IS NULL;",
                 )?
                 defer del_r.finalize_quiet()
-                del_r.bind_text(1, purged_run_ids[pi])?
+                del_r.bind_text(1, pending_run_ids[pi])?
                 del_r.bind_text(2, id)?
                 let _ = del_r.step()?
             }
@@ -1611,7 +1621,10 @@ priv fn dsched_handle_pause(
         })?
     }
     let paused = match upd_res {
-        .Ok(r) => r,
+        .Ok(r) => {
+            dsched_purge_pending(mut rt, id)
+            r
+        },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let view_json = match try dsched_encode_view(db, paused) {
@@ -1780,7 +1793,7 @@ priv fn dsched_handle_delete(
     }
     let deleted = match del_res {
         .Ok(.Deleted) => {
-            let _ = dsched_purge_pending(mut rt, id)
+            dsched_purge_pending(mut rt, id)
             true
         },
         .Ok(.NotFound) => false,

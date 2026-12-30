@@ -529,7 +529,12 @@ priv fn dt_run_status_to_u32(raw: str) -> u32 {
 }
 
 priv fn dt_has_review_snapshot_lock(db: SqliteDb, task_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
-    let s = db.prepare("SELECT 1 FROM task_bug_review WHERE task_id = ?1 AND snapshot_json IS NOT NULL LIMIT 1;")?
+    let s = db.prepare(
+        "SELECT 1 FROM task_bug_review
+         WHERE task_id = ?1 AND snapshot_json IS NOT NULL
+           AND phase IN ('idle', 'reviewing', 'waiting_fix')
+         LIMIT 1;",
+    )?
     defer s.finalize_quiet()
     s.bind_text(1, task_id)?
     s.step()? is .Row
@@ -3512,8 +3517,9 @@ priv fn dt_apply_bug_review_event_tx(
              submission = CASE WHEN ?3 = 1 THEN NULL ELSE submission END,
              previous_json = CASE WHEN ?4 = 1 THEN NULL ELSE previous_json END,
              last_verdict = CASE WHEN ?5 = 1 THEN NULL ELSE last_verdict END,
-             updated_at = ?6
-         WHERE task_id = ?7;",
+             snapshot_json = CASE WHEN ?6 = 1 THEN NULL ELSE snapshot_json END,
+             updated_at = ?7
+         WHERE task_id = ?8;",
     )?
     defer upd.finalize_quiet()
     upd.bind_text(1, tr.next_phase.as_str())?
@@ -3521,8 +3527,9 @@ priv fn dt_apply_bug_review_event_tx(
     upd.bind_i64(3, if tr.clear_submission { 1i64 } else { 0i64 })?
     upd.bind_i64(4, if tr.clear_previous { 1i64 } else { 0i64 })?
     upd.bind_i64(5, if tr.reset_verdict { 1i64 } else { 0i64 })?
-    upd.bind_i64(6, now_ms)?
-    upd.bind_text(7, parent_tid)?
+    upd.bind_i64(6, if tr.clear_snapshot { 1i64 } else { 0i64 })?
+    upd.bind_i64(7, now_ms)?
+    upd.bind_text(8, parent_tid)?
     let _ = upd.step()?
 
     if tr.parent_next_status is .Some(p_st) {
@@ -5461,9 +5468,9 @@ priv fn dt_handle_skip_bug_review(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    let tx_res: Result<Result<(str, str), (str, str)>, ServerError> = try {
+    let tx_res: Result<Result<(str, str, Vec<(str, str)>), (str, str)>, ServerError> = try {
         db.exec("BEGIN IMMEDIATE;")?
-        let inner: Result<Result<(str, str), (str, str)>, ServerError> = try {
+        let inner: Result<Result<(str, str, Vec<(str, str)>), (str, str)>, ServerError> = try {
             // Accept either the parent task id or the bug-review subtask id.
             let bs = db.prepare(
                 "SELECT task_id, review_task_id FROM task_bug_review
@@ -5480,7 +5487,10 @@ priv fn dt_handle_skip_bug_review(
                     match dt_apply_bug_review_event_tx(db, parent_tid, .Skip, now_ms)? {
                         .None => .Ok(.Err(("No pending Bug Review", "no_bug_review"))),
                         .Some(_) => {
-                            let run_tid = review_tid_opt ?? parent_tid.clone()
+                            let run_tid = match review_tid_opt {
+                                .Some(rtid) => rtid.clone(),
+                                .None => parent_tid.clone(),
+                            }
                             let ir = db.prepare(
                                 "UPDATE task_run
                                  SET status = 'interrupted', finished_at = ?1, error = 'Bug Review skipped.'
@@ -5492,9 +5502,35 @@ priv fn dt_handle_skip_bug_review(
                             let _ = ir.step()?
 
                             let _ = domain_tasks_log_activity(db, parent_tid, .None, "run_interrupted", "user", .None, .Some("Bug Review skipped."), "{\"action\":\"skipped\"}", .None, now_ms)?
-                            let _ = domain_tasks_propagate_parents_tx(db, now_ms)?
+                            let prop_ids = domain_tasks_propagate_parents_tx(db, now_ms)?
+                            let seen_ids: Map<str, u32> = Map.new()
+                            let affected_ids: Vec<str> = []
+                            seen_ids.insert(parent_tid.clone(), 1u32)
+                            affected_ids.push(parent_tid.clone())
+                            if review_tid_opt is .Some(rtid) && seen_ids.lookup(rtid).is_none() {
+                                seen_ids.insert(rtid.clone(), 1u32)
+                                affected_ids.push(rtid.clone())
+                            }
+                            if seen_ids.lookup(req_tid).is_none() {
+                                seen_ids.insert(req_tid.clone(), 1u32)
+                                affected_ids.push(req_tid.clone())
+                            }
+                            for pi in 0..prop_ids.len() {
+                                let pid = prop_ids[pi]
+                                if seen_ids.lookup(pid).is_none() {
+                                    seen_ids.insert(pid.clone(), 1u32)
+                                    affected_ids.push(pid.clone())
+                                }
+                            }
+                            let updated_details: Vec<(str, str)> = []
+                            for ai in 0..affected_ids.len() {
+                                let aid = affected_ids[ai]
+                                if domain_tasks_encode_detail(db, aid)? is .Some(adet) {
+                                    updated_details.push((aid.clone(), adet))
+                                }
+                            }
                             match domain_tasks_encode_detail(db, req_tid)? {
-                                .Some(detail) => .Ok(.Ok((detail, run_tid))),
+                                .Some(detail) => .Ok(.Ok((detail, run_tid, move updated_details))),
                                 .None => .Ok(.Err(("task '$req_tid' not found", "not_found"))),
                             }
                         },
@@ -5505,9 +5541,9 @@ priv fn dt_handle_skip_bug_review(
             err => .Err(err),
         }
         match move inner {
-            .Ok(.Ok(pair)) => {
+            .Ok(.Ok(triple)) => {
                 db.exec("COMMIT;")?
-                .Ok(.Ok(pair))
+                .Ok(.Ok(move triple))
             },
             .Ok(.Err(refusal)) => {
                 db.exec("ROLLBACK;") ?? ()
@@ -5523,7 +5559,7 @@ priv fn dt_handle_skip_bug_review(
     }
 
     match tx_res {
-        .Ok(.Ok((detail, run_tid))) => {
+        .Ok(.Ok((detail, run_tid, updated_details))) => {
             let _ = host_api_reap_sessions_for_task(mut rt, run_tid, "bug_review_skipped")
             let result_json = "{\"task\":$detail}"
             let evs: Vec<HostWireOutboundEvent> = [
@@ -5534,6 +5570,21 @@ priv fn dt_handle_skip_bug_review(
                     at_ms: now_ms,
                 },
             ]
+            for ui in 0..updated_details.len() {
+                let (uid, udet) = updated_details[ui]
+                evs.push(HostWireOutboundEvent {
+                    target: "tasks",
+                    name: "task:updated",
+                    data_json: udet.clone(),
+                    at_ms: now_ms,
+                })
+                evs.push(HostWireOutboundEvent {
+                    target: "tasks.$uid",
+                    name: "task:updated",
+                    data_json: udet.clone(),
+                    at_ms: now_ms,
+                })
+            }
             .Ok { result_json, events: move evs }
         },
         .Ok(.Err((msg, code))) => .Err { message: msg, problem_code: .Some(code) },
