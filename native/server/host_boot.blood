@@ -266,13 +266,6 @@ priv fn host_write_fd(fd: i32, tx: std.bytes.Bytes, from: u64) -> HostIoStep nee
     step
 }
 
-priv fn host_write_stdout_line(line: str) needs { std.sys.Stdio } {
-    let b = std.bytes.Bytes.with_capacity(line.len() + 1)
-    b.push_str(line)
-    b.push_byte('\n')
-    std.sys.Stdio.write_out(b.view_of()) ?? ()
-}
-
 priv fn host_find_header_end(buf: std.bytes.Bytes) -> Option<u64> {
     let n = buf.len()
     if n < 4 {
@@ -290,20 +283,8 @@ priv fn host_find_header_end(buf: std.bytes.Bytes) -> Option<u64> {
     .None
 }
 
-priv fn host_ascii_lower(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
 priv fn host_eq_ignore_case(a: str, b: str) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    for i in 0..a.len() {
-        if host_ascii_lower(a.byte(i)) != host_ascii_lower(b.byte(i)) {
-            return false
-        }
-    }
-    true
+    host_eq_ci(a, b)
 }
 
 priv enum HostHeaderParse {
@@ -2982,7 +2963,7 @@ pub fn host_boot_server(
             if supervisor_cfg is .Some(sup) {
                 let _ = domain_upgrade_supervisor_ready(sup, running_commit, meta.port)
             }
-            host_write_stdout_line(
+            host_stdio_write_line(
                 "yuki-server host listening on http://${meta.display_host}:${meta.port} (bind=${meta.bind_host} ws=/ws web=${meta.web_dir.is_some()} auth=${meta.auth_token.is_some()} relay=${config.relay_url.is_some()} devbox=${config.devbox} pid=${meta.pid} migrations=${meta.schema_migrations} sqlite=${meta.sqlite_version})",
             )
         }
@@ -3731,7 +3712,7 @@ pub fn host_db_check_cli(
     w.field_u64("definitionCount", report.snapshot.definition_count)
     w.field_str("reason", report.reason)
     w.end_object()
-    host_write_stdout_line(w.finish())
+    host_stdio_write_line(w.finish())
 
     if report.ok {
         0u8
