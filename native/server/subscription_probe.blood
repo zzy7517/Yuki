@@ -4,6 +4,7 @@ namespace yuki_server
 // from the host loop so a slow vendor cannot block unrelated Wire connections.
 priv struct DsubProbe {
     machine_id: str
+    is_primary: bool
     connection_at: Option<i64>
     reading: DsubReading
     deadline: u64
@@ -36,9 +37,12 @@ priv fn dsub_failure(mut r: DsubReading, reason: str) {
 priv fn dsub_rpc_reason(code: Option<i64>, data: Option<str>) -> str {
     let reason = ext_str(std.json.Cursor.new(data ?? "{}"), "reason")
     for key in ["not_installed","not_signed_in","credentials_missing","credentials_expired","credentials_rejected",
-        "scope_missing","no_subscription","usage_unsupported","rate_limited","timeout","unreadable"] {
+        "scope_missing","no_subscription","usage_unsupported","machine_offline","provider_error",
+        "rate_limited","timeout","unreadable","unknown"] {
         if reason == key { return key.clone() }
     }
+    if reason == "unsupported_auth_mode" { return "no_subscription" }
+    if reason == "capability_unavailable" { return "usage_unsupported" }
     if code == .Some(-32601) { return "usage_unsupported" }
     if reason == "not_authenticated" { return "not_signed_in" }
     if code == .Some(429) { return "rate_limited" }
@@ -69,7 +73,16 @@ priv fn dsub_display(raw: str, fallback: str) -> str {
 }
 
 priv fn dsub_ms(c: std.json.Cursor, key: str) -> Option<i64> {
-    let sec = acp_json_opt_i64(c, key) ?? 0
+    let sec = match acp_json_opt_i64(c, key) {
+        .Some(v) => v,
+        .None => match acp_json_opt_field(c, key) {
+            .Some(f) => match try f.as_f64() {
+                .Ok(v) if v.is_finite() && v > 0.0 && v <= 9_007_199_254_740.0 => v.to_i64(),
+                _ => 0i64,
+            },
+            .None => 0i64,
+        },
+    }
     if sec <= 0 || sec > 9_007_199_254_740 { return .None }
     .Some(sec * 1000)
 }
@@ -168,7 +181,7 @@ priv fn dsub_step(mut job: DsubProbe) -> Option<str> needs { std.sys.Clock } {
                     std.sys.IoError { .. } => 0u64,
                 }
                 if got == 0 {
-                    return .Some(if job.machine_id != "primary" && !job.initialized { "machine_offline" } else { "provider_error" })
+                    return .Some(if !job.is_primary && !job.initialized { "machine_offline" } else { "provider_error" })
                 }
                 continue
             },
@@ -207,6 +220,55 @@ priv fn dsub_remote(db: SqliteDb, mid: str) -> Option<(DsshHostRow, i64)> needs 
     .None
 }
 
+/// Verifies an isolated local profile's home directory is present, non-symlinked, private (0700),
+/// and actually readable by this process BEFORE spawning an adapter so an unreadable or missing
+/// isolated account reports an explicit account-scoped failure and NEVER falls back to the
+/// local default account.
+priv fn dsub_verify_isolated_profile(
+    data_dir: str,
+    src: str,
+    id: str,
+) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Fs } {
+    if !(src == "codex" || src == "claude") || !domain_attachments_valid_id(id) {
+        return .Err("usage_unsupported")
+    }
+    let home = std.path.join(domain_runtime_profiles_dir(data_dir, src, id), "home")
+    if dpl_has_symlink_component(home) {
+        return .Err("credentials_missing")
+    }
+    match try std.sys.Fs.lstat(home) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Err("credentials_missing"),
+        .Err(_) => return .Err("unreadable"),
+        .Ok(st) => {
+            if st.kind != .Dir || (st.mode & 63u16) != 0u16 {
+                return .Err("credentials_missing")
+            }
+            // Reject directories missing owner read/traverse bits (e.g. chmod 000):
+            // launching an adapter with an unreadable CODEX_HOME/CLAUDE_CONFIG_DIR
+            // could cause a vendor CLI to silently fall back to $HOME.
+            if (st.mode & 0o500u16) != 0o500u16 {
+                return .Err("unreadable")
+            }
+        },
+    }
+    if (try std.sys.Fs.list(home)) is .Err(_) {
+        return .Err("unreadable")
+    }
+    let .Some(profile_env) = rp_adapter_env(data_dir, src, id) else {
+        return .Err("credentials_missing")
+    }
+    let expected_prefix = if src == "codex" { "CODEX_HOME=" } else { "CLAUDE_CONFIG_DIR=" }
+    let has_override = for entry in profile_env {
+        if entry.starts_with(expected_prefix) { break true }
+    } else {
+        false
+    }
+    if !has_override {
+        return .Err("credentials_missing")
+    }
+    .Ok(move profile_env)
+}
+
 priv fn dsub_probe_source(
     db: SqliteDb, mut rt: HostRuntimeState, mid: str, r: DsubReading,
 ) -> str needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
@@ -222,17 +284,19 @@ priv fn dsub_probe_source(
     let bin = ""
     let env = domain_upgrade_sanitized_child_env()
     let generation: Option<i64> = .None
-    if mid == "primary" {
+    let is_primary = dsub_is_primary_machine(db, mid)?
+    if is_primary {
+        if r.profile_id is .Some(id) {
+            match dsub_verify_isolated_profile(rt.subs.data_dir, src, id) {
+                .Ok(profile_env) => { env = move profile_env },
+                .Err(reason) => return reason,
+            }
+        }
         let .Some(path) = places_find_in_path(adapter) else {
             return if places_find_in_path(dsub_binary_for_source(src)).is_some() { "usage_unsupported" } else { "not_installed" }
         }
         bin = path
         if src == "antigravity" { args.push("acp") }
-        if r.profile_id is .Some(id) {
-            if !(src == "codex" || src == "claude") || !domain_attachments_valid_id(id) { return "usage_unsupported" }
-            let .Some(profile_env) = rp_adapter_env(rt.subs.data_dir, src, id) else { return "credentials_missing" }
-            env = profile_env
-        }
     } else {
         let .Some((h, at)) = dsub_remote(db, mid)? else { return "machine_offline" }
         generation = .Some(at)
@@ -268,7 +332,7 @@ priv fn dsub_probe_source(
         return "provider_error"
     }
     rt.subs.quota_probes.push(DsubProbe {
-        machine_id: mid.clone(), connection_at: generation, reading: dsub_clone_reading(r),
+        machine_id: mid.clone(), is_primary, connection_at: generation, reading: dsub_clone_reading(r),
         deadline: std.sys.Clock.now() + 30_000_000_000u64, initialized: false,
         child: move child, output: std.bytes.Bytes.with_capacity(4096),
     })

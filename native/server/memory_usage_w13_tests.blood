@@ -1,0 +1,540 @@
+namespace yuki_server
+
+// ============================================================================
+// W13-11: Memory, Accounting & Subscription Parity Tests
+//
+// Isolated TempDir only; NEVER touches `~/.yuki`.
+// Covers:
+// 1. Memory: two projects with identical content verifying strict authorization
+//    isolation on recall, incremental cursor indexing from `host_db`, visibility
+//    refresh (PM 166), recall budget/truncation bounds, and zero writes to the
+//    session ledger.
+// 2. Usage & accounting: real session usage, cache read/write/1h, cacheSavings
+//    parity with `yuki_price`, model normalization, PM 200 provider_cost priority,
+//    SQLite rollback + event replay ZERO double-charge on
+//    `(session_id, native_root, thread_id, request_key)`, and zero writes to the
+//    session ledger.
+// 3. Subscription probe: quota + reset time (`resetsAt`, `durationMs`, float
+//    seconds) parity and explicit account-scoped failures for unreadable/missing/
+//    remote isolated accounts — NEVER silently substituting the local default.
+// ============================================================================
+
+test "W13-11 memory: identical two-project isolation, incremental cursor sync, recall budget, and zero session ledger writes" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-mem")?
+        defer tmp.close_quiet()
+
+        let host_db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer host_db.close_quiet()
+        let _ = host_apply_migrations(host_db, host_embedded_migrations())?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(host_db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_000_000_000i64)
+        let now = 1_767_000_000_000i64
+
+        // Two active projects with identical content + one agent.
+        let _ = host_db_create_project(host_db, "proj-alpha", "Alpha", std.path.join(tmp.path(), "alpha"), now)?
+        let _ = host_db_create_project(host_db, "proj-beta", "Beta", std.path.join(tmp.path(), "beta"), now + 1)?
+        let _ = host_db_ensure_default_agent(host_db, "ag-mem", "MemAgent", "codex", now)?
+
+        host_db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, archived, created_at, updated_at) VALUES
+               ('conv-alpha', 'proj-alpha', 'group', 'Alpha Chat', 'project', 0, $now, $now),
+               ('conv-beta',  'proj-beta',  'group', 'Beta Chat',  'project', 0, $now, $now);
+             INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, purpose, remote_seq, usage_seq, created_at, updated_at) VALUES
+               ('sess-alpha', 'ag-mem', 'conv-alpha', 'codex', '/tmp/a', 'chat', 17, 9, $now, $now),
+               ('sess-beta',  'ag-mem', 'conv-beta',  'codex', '/tmp/b', 'chat', 23, 11, $now, $now);",
+        )?
+
+        // Build identical payloads (including secret + rare entity + CJK + >16,000-char long event).
+        let shared_msg = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Shared decision blue-phoenix-42 架构决策蓝凤凰 password=top_secret_w13_pw\"}]}"
+        let long_buf = std.bytes.Bytes.with_capacity(17_500u64)
+        long_buf.push_str("{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"LONG_START_MARKER blue-phoenix-42 ")
+        for _ in 0..1650 {
+            long_buf.push_str("0123456789")
+        }
+        long_buf.push_str(" LONG_END_MARKER\"}]}")
+        let shared_long = long_buf.into_str_lossy()
+
+        {
+            let ins = host_db.prepare(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?
+            defer ins.finalize_quiet()
+            // Alpha entries
+            ins.bind_text(1, "sess-alpha")?
+            ins.bind_i64(2, 1i64)?
+            ins.bind_text(3, "e-a-1")?
+            ins.bind_text(4, shared_msg)?
+            ins.bind_i64(5, now + 10)?
+            let _ = ins.step()?
+            ins.reset()?
+            ins.bind_text(1, "sess-alpha")?
+            ins.bind_i64(2, 2i64)?
+            ins.bind_text(3, "e-a-2")?
+            ins.bind_text(4, shared_long)?
+            ins.bind_i64(5, now + 20)?
+            let _ = ins.step()?
+            ins.reset()?
+            // Beta identical entries
+            ins.bind_text(1, "sess-beta")?
+            ins.bind_i64(2, 1i64)?
+            ins.bind_text(3, "e-b-1")?
+            ins.bind_text(4, shared_msg)?
+            ins.bind_i64(5, now + 10)?
+            let _ = ins.step()?
+            ins.reset()?
+            ins.bind_text(1, "sess-beta")?
+            ins.bind_i64(2, 2i64)?
+            ins.bind_text(3, "e-b-2")?
+            ins.bind_text(4, shared_long)?
+            ins.bind_i64(5, now + 20)?
+            let _ = ins.step()?
+        }
+
+        // Scoped caller without memory access is refused.
+        let denied = CallerContext {
+            conn_id: 2u64,
+            device_id: .Some("dev-limited"),
+            transport: .LocalLoopback,
+            scopes: .Some(["usage"]),
+            peer_uid: .None,
+            authenticated_at_ms: now,
+        }
+        assert domain_memory_dispatch(host_db, mut rt, "memory", "overview", "{}", denied, now)
+            is .Some(.Err { problem_code: .Some("insufficient_scope"), .. })
+
+        // 1. Incremental sync happens automatically on `memory.overview` (NO manual sync call!).
+        let .Some(.Ok { result_json: ov_json, .. }) =
+            domain_memory_dispatch(host_db, mut rt, "memory", "overview", "{}", caller, now + 30)
+        else { assert false; return }
+        let ov_val = std.json.Value.parse(ov_json)?
+        assert (ov_val.get("totalSessions")?.as_i64() ?? 0) == 2
+
+        // Session ledger in host_db MUST remain untouched (NEVER written by memory!).
+        assert host_db.query_i64("SELECT remote_seq FROM session WHERE id = 'sess-alpha';")? == 17
+        assert host_db.query_i64("SELECT usage_seq FROM session WHERE id = 'sess-alpha';")? == 9
+        assert host_db.query_i64("SELECT remote_seq FROM session WHERE id = 'sess-beta';")? == 23
+        assert host_db.query_i64("SELECT usage_seq FROM session WHERE id = 'sess-beta';")? == 11
+
+        // 2. Identical content recall isolation: Alpha search sees ONLY Alpha; Beta sees ONLY Beta!
+        let .Some(.Ok { result_json: sr_alpha, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "searchSessions",
+            "{\"scope\":\"project:proj-alpha\",\"query\":\"blue-phoenix-42\"}",
+            caller, now + 40,
+        ) else { assert false; return }
+        assert sr_alpha.contains("\"scope\":\"project:proj-alpha\"")
+        assert sr_alpha.contains("\"sessionId\":\"conv:conv-alpha\"")
+        assert !sr_alpha.contains("proj-beta")
+        assert !sr_alpha.contains("conv:conv-beta")
+        assert !sr_alpha.contains("top_secret_w13_pw")
+
+        let .Some(.Ok { result_json: sr_beta, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "searchSessions",
+            "{\"scope\":\"project:proj-beta\",\"query\":\"blue-phoenix-42\"}",
+            caller, now + 41,
+        ) else { assert false; return }
+        assert sr_beta.contains("\"scope\":\"project:proj-beta\"")
+        assert sr_beta.contains("\"sessionId\":\"conv:conv-beta\"")
+        assert !sr_beta.contains("proj-alpha")
+        assert !sr_beta.contains("conv:conv-alpha")
+        assert !sr_beta.contains("top_secret_w13_pw")
+
+        // Extract Alpha & Beta event IDs for cross-project readEvents & budget verification.
+        let alpha_hits = std.json.Value.parse(sr_alpha)?.get("hits")?
+        let beta_hits = std.json.Value.parse(sr_beta)?.get("hits")?
+        assert alpha_hits.len() == 2
+        assert beta_hits.len() == 2
+        let alpha_long_id = alpha_hits.at(0)?.get("eventId")?.as_i64() ?? 0
+        let beta_first_id = beta_hits.at(0)?.get("eventId")?.as_i64() ?? 0
+        assert alpha_long_id > 0 && beta_first_id > 0 && alpha_long_id != beta_first_id
+
+        // Long event snippet MUST be strictly bounded (<= 190 UTF-16 units) with ellipsis.
+        let long_snippet = alpha_hits.at(0)?.get("snippet")?.as_str() ?? ""
+        assert !long_snippet.is_empty()
+        assert mem_utf8_to_utf16(long_snippet).len() <= 190u64
+
+        // Cross-project readEvents MUST return empty array; owning scope returns bounded slice.
+        let .Some(.Ok { result_json: cross_ev, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readEvents",
+            "{\"scope\":\"project:proj-alpha\",\"eventIds\":[$beta_first_id]}",
+            caller, now + 42,
+        ) else { assert false; return }
+        assert std.json.Value.parse(cross_ev)?.get("events")?.len() == 0
+
+        let .Some(.Ok { result_json: own_ev, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readEvents",
+            "{\"scope\":\"project:proj-alpha\",\"eventIds\":[$alpha_long_id],\"offset\":0,\"limit\":64}",
+            caller, now + 43,
+        ) else { assert false; return }
+        let own_item = std.json.Value.parse(own_ev)?.get("events")?.at(0)?
+        assert (own_item.get("hasMore")?.as_bool() ?? false)
+        assert (own_item.get("totalLength")?.as_i64() ?? 0) > 16_000
+        assert mem_utf8_to_utf16(own_item.get("text")?.as_str() ?? "").len() == 64u64
+
+        // Cross-project readSession refused; owning scope paginates with truncation metadata.
+        assert domain_memory_dispatch(
+            host_db, mut rt, "memory", "readSession",
+            "{\"scope\":\"project:proj-alpha\",\"sessionId\":\"conv:conv-beta\"}",
+            caller, now + 44,
+        ) is .Some(.Err { problem_code: .Some("memory_session_not_found"), .. })
+
+        let .Some(.Ok { result_json: page_json, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "readSession",
+            "{\"scope\":\"project:proj-alpha\",\"sessionId\":\"conv:conv-alpha\",\"fromSeq\":1,\"toSeq\":1}",
+            caller, now + 45,
+        ) else { assert false; return }
+        let page_doc = std.json.Value.parse(page_json)?
+        assert page_doc.get("events")?.len() == 1
+        assert (page_doc.get("hasMore")?.as_bool() ?? false)
+        assert (page_doc.get("truncated")?.as_bool() ?? false)
+        assert (page_doc.get("nextFromSeq")?.as_i64() ?? 0) == 2
+
+        // 3. Incremental cursor indexing: append new entry to Alpha -> synced without duplicating earlier rows!
+        let mdb_check = mem_dom_open_db(tmp.path())?
+        defer mdb_check.close_quiet()
+        let cur_before = mem_read_cursor(mdb_check, "session_entry")?.last_rowid
+        assert cur_before > 0
+
+        {
+            let ins = host_db.prepare(
+                "INSERT INTO session_entry (session_id, seq, entry_id, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, "sess-alpha")?
+            ins.bind_i64(2, 3i64)?
+            ins.bind_text(3, "e-a-3")?
+            ins.bind_text(4, "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Incremental cursor marker delta-quartz-88\"}]}")?
+            ins.bind_i64(5, now + 50)?
+            let _ = ins.step()?
+        }
+
+        let .Some(.Ok { result_json: sr_inc, .. }) = domain_memory_dispatch(
+            host_db, mut rt, "memory", "searchSessions",
+            "{\"scope\":\"project:proj-alpha\",\"query\":\"delta-quartz-88\"}",
+            caller, now + 55,
+        ) else { assert false; return }
+        assert std.json.Value.parse(sr_inc)?.get("hits")?.len() == 1
+        let cur_after = mem_read_cursor(mdb_check, "session_entry")?.last_rowid
+        assert cur_after > cur_before
+        // Alpha has 3 events total (no duplicates), Beta still has 2.
+        assert mdb_check.query_i64("SELECT event_count FROM memory_sessions WHERE id = 'conv:conv-alpha';")? == 3
+        assert mdb_check.query_i64("SELECT event_count FROM memory_sessions WHERE id = 'conv:conv-beta';")? == 2
+
+        // 4. Precheck recall isolation & strict token/char budget bounds.
+        let pre_alpha = mem_precheck(mdb_check, MemPrecheckOptions {
+            authorized_scopes: ["project:proj-alpha"],
+            query: "remember blue-phoenix-42 delta-quartz-88",
+            current_session_id: .None,
+            exclude_source_id: .None,
+            exclude_recent: 0u32,
+            max_clues: 3u32,
+            max_tokens: 90u32,
+        })?
+        assert pre_alpha.clues.len() >= 1
+        assert pre_alpha.estimated_tokens <= 90u32
+        for i in 0..pre_alpha.clues.len() {
+            assert pre_alpha.clues[i].scope == "project:proj-alpha"
+        }
+
+        let note_bounded = mem_format_prompt_note(mdb_check, MemPromptNoteOptions {
+            authorized_scopes: ["project:proj-alpha"],
+            exclude_session_id: .None,
+            max_chars: 180u64,
+            precheck_query: .None,
+            precheck_max_clues: 3u32,
+            precheck_max_tokens: 90u32,
+        })?
+        assert mem_utf8_to_utf16(note_bounded).len() <= 180u64
+        assert !note_bounded.contains("conv:conv-beta")
+
+        // 5. Archiving Beta hides it immediately on read (PM 166) and refuses scope.
+        host_db.exec("UPDATE project SET archived = 1 WHERE id = 'proj-beta';")?
+        assert domain_memory_dispatch(
+            host_db, mut rt, "memory", "readScope",
+            "{\"scope\":\"project:proj-beta\"}",
+            caller, now + 60,
+        ) is .Some(.Err { problem_code: .Some("memory_scope"), .. })
+        let .Some(.Ok { result_json: ov_after, .. }) =
+            domain_memory_dispatch(host_db, mut rt, "memory", "overview", "{}", caller, now + 61)
+        else { assert false; return }
+        assert (std.json.Value.parse(ov_after)?.get("totalSessions")?.as_i64() ?? 0) == 1
+
+        // Re-verify session ledger in host_db was NEVER touched across all memory ops!
+        assert host_db.query_i64("SELECT remote_seq FROM session WHERE id = 'sess-alpha';")? == 17
+        assert host_db.query_i64("SELECT usage_seq FROM session WHERE id = 'sess-alpha';")? == 9
+    }
+}
+
+test "W13-11 usage: cache savings parity, model normalization, rollback & replay zero double-charge" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-usage")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_767_100_000_000i64
+        let owner = CallerContext.local(1u64, now)
+
+        let _ = host_db_create_project(db, "proj-u", "UsageProj", std.path.join(tmp.path(), "u"), now)?
+        let _ = host_db_ensure_default_agent(db, "ag-u", "UsageAgent", "claude", now)?
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, archived, created_at, updated_at)
+             VALUES ('conv-u', 'proj-u', 'group', 'Usage Chat', 'project', 0, $now, $now);
+             INSERT INTO session (id, agent_id, conversation_id, runtime, cwd, purpose, remote_seq, usage_seq, created_at, updated_at)
+             VALUES ('sess-u', 'ag-u', 'conv-u', 'claude', '/tmp/u', 'chat', 5, 5, $now, $now);",
+        )?
+
+        // 1. SQLite ROLLBACK leaves ZERO usage rows and does NOT advance session cursors!
+        db.exec("BEGIN IMMEDIATE;")?
+        db.exec(
+            "INSERT INTO usage (at, session_id, agent_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, total, cache_reported, cost, price_known, provider_cost, status, native_root, thread_id, turn_id, request_key, usage_source)
+             VALUES ($now, 'sess-u', 'ag-u', 'anthropic', 'claude-sonnet-4-6', 1000, 500, 0, 0, 0, 1500, 0, 0, 0, 0.25, 'ok', 'root-rb', 'root-rb', 't-rb', 'rk-rb', 'live');",
+        )?
+        db.exec("ROLLBACK;")?
+        assert db.query_i64("SELECT COUNT(*) FROM usage;")? == 0
+        assert db.query_i64("SELECT remote_seq FROM session WHERE id = 'sess-u';")? == 5
+
+        // 2. Event replay idempotency via `host_db_commit_live_turn` (3x identical commits -> 1 row!).
+        let commit = HostLiveTurnCommit {
+            session_id: "sess-u",
+            conversation_id: .None,
+            task_id: .None,
+            task_run_id: .None,
+            agent_id: "ag-u",
+            native_id: "native-root-1",
+            turn_id: "turn-1",
+            user_entry_id: "u-entry-1",
+            user_text: "hello",
+            assistant_entry_id: "a-entry-1",
+            assistant_text: "world",
+            status: "completed",
+            error: .None,
+            request_key: "req-idem-1",
+            provider: "claude",
+            model: "anthropic/claude-sonnet-4-6:high",
+            input: 100_000,
+            output: 50_000,
+            remote_seq: 10,
+            usage_seq: 10,
+            charged_input: 100_000,
+            charged_output: 50_000,
+            at: now - 10_000,
+        }
+        let r1 = host_db_commit_live_turn(db, commit, .None)?
+        let r2 = host_db_commit_live_turn(db, commit, .None)?
+        let r3 = host_db_commit_live_turn(db, commit, .None)?
+        assert r1.usage_inserted == 1
+        assert r2.usage_inserted == 0
+        assert r3.usage_inserted == 0
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE request_key = 'req-idem-1';")? == 1
+        assert db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 'sess-u';")? == 2
+
+        // 3. Replay idempotency on `(session_id, native_root, thread_id, request_key)` with cache read/write/1h + provider_cost!
+        let insert_cache_sql =
+            "INSERT INTO usage (at, session_id, agent_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, total, cache_reported, cost, price_known, provider_cost, status, native_root, thread_id, turn_id, request_key, usage_source)
+             VALUES ($now, 'sess-u', 'ag-u', 'anthropic', 'claude-sonnet-4-5-20250929', 100000, 50000, 400000, 100000, 40000, 650000, 1, 0.0, 0, 1.25, 'ok', 'native-root-1', 'native-root-1', 'turn-2', 'req-cache-1', 'live')
+             ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;"
+        db.exec(insert_cache_sql)?
+        db.exec(insert_cache_sql)?
+        db.exec(insert_cache_sql)?
+        assert db.query_i64("SELECT COUNT(*) FROM usage WHERE request_key = 'req-cache-1';")? == 1
+
+        // 4. Verify exact `yuki_price` parity on cache_read/cache_write/cache_write_1h + provider_cost + model normalization:
+        //    - Row 1 (`anthropic/claude-sonnet-4-6:high`, no provider_cost):
+        //      catalog (input=3, output=15) -> (100k*3 + 50k*15)/1e6 = 1.05 USD, cache_savings = 0.0
+        //    - Row 2 (`claude-sonnet-4-5-20250929`, provider_cost=1.25, cache_read=400k, cw=100k, cw1h=40k):
+        //      authoritative cost = 1.25 USD, provider_cost = 1.25 USD,
+        //      cache_savings = (400k*(3-0.3) - (60k*(3.75-3) + 40k*(6.0-3))) / 1e6 = (1080k - 165k)/1e6 = 0.915 USD!
+        let rows = dusage_load_rows_since(db, now - DUSAGE_WIN_30D_MS)?
+        assert rows.len() == 2
+        let cat = dusage_builtin_catalog()
+        let empty_c: Vec<DusageCustomPrice> = []
+        let ev0 = dusage_evaluate_row(rows[0], empty_c, cat)
+        let ev1 = dusage_evaluate_row(rows[1], empty_c, cat)
+        assert ev0.price_known
+        assert (ev0.cost * 1_000_000.0 + 0.5).to_i64() == 1_050_000
+        assert ev1.price_known
+        assert (ev1.cost * 1_000_000.0 + 0.5).to_i64() == 1_250_000
+        assert (ev1.provider_cost * 1_000_000.0 + 0.5).to_i64() == 1_250_000
+        assert (ev1.cache_savings * 1_000_000.0 + 0.5).to_i64() == 915_000
+
+        // 5. Project full `usage` state target & run usage ops; verify session ledger is NEVER modified!
+        let .Some(snap) = domain_usage_project_state(db, rt, "usage", false, now) else { assert false; return }
+        assert snap.sections.len() == 9
+        let models_val = std.json.Value.parse(snap.sections[3].json)?
+        assert models_val.len() == 2
+        assert snap.sections[3].json.contains("\"cacheRead\":400000")
+        assert snap.sections[3].json.contains("\"cacheWrite\":100000")
+        assert snap.sections[3].json.contains("\"cacheWrite1h\":40000")
+
+        let _ = domain_usage_dispatch(
+            db, mut rt, "usage", "setCustomPrice",
+            "{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"input\":4,\"output\":20,\"cacheRead\":0.4,\"cacheWrite\":5,\"cacheWrite1h\":8}",
+            owner, now + 100,
+        )
+        let _ = domain_usage_dispatch(db, mut rt, "usage", "refreshPricing", "{}", owner, now + 200)
+        // Session ledger MUST remain identical (remote_seq=10, usage_seq=10, 2 session_entry rows).
+        assert db.query_i64("SELECT remote_seq FROM session WHERE id = 'sess-u';")? == 10
+        assert db.query_i64("SELECT usage_seq FROM session WHERE id = 'sess-u';")? == 10
+        assert db.query_i64("SELECT COUNT(*) FROM session_entry WHERE session_id = 'sess-u';")? == 2
+    }
+}
+
+test "W13-11 subscription: quota & reset time parity and strict account-scoped failure without local default fallback" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-sub")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1_767_200_000_000i64)
+        let now = 1_767_200_000_000i64
+
+        // 1. Quota & reset time parsing parity (including 0% usage, float epoch seconds, shortest-first sorting).
+        let snap_r = dsub_idle_reading("codex", .None, .None)
+        let snap_payload = "{\"fetchedAtEpochSeconds\":1767200000.0,\"rateLimited\":false,\"rateLimits\":[{\"scope\":{\"providerId\":\"acp\",\"accountId\":\"hidden@invalid.test\"},\"planName\":\"plus\",\"limitId\":\"account\",\"windows\":[{\"usedPercent\":42.5,\"label\":\"Weekly\",\"windowDurationSeconds\":604800,\"resetsAtEpochSeconds\":1767804800.0},{\"usedPercent\":0,\"label\":\"5h\",\"windowDurationSeconds\":18000.0,\"resetsAtEpochSeconds\":1767218000}]}]}"
+        let snap_err = dsub_snapshot(mut snap_r, std.json.Cursor.new(snap_payload))
+        assert snap_err.is_empty()
+        assert snap_r.status == "ok"
+        assert snap_r.plan == .Some("plus")
+        assert snap_r.sampled_at == .Some(1_767_200_000_000i64)
+        assert !snap_r.pools_json.contains("hidden@invalid.test")
+        let pools_val = std.json.Value.parse(snap_r.pools_json)?
+        let wins = pools_val.at(0)?.get("windows")?
+        assert wins.len() == 2
+        // Shortest window (5h, 0% used) sorted first!
+        assert (wins.at(0)?.get("durationMs")?.as_i64() ?? 0) == 18_000_000
+        assert (wins.at(0)?.get("resetsAt")?.as_i64() ?? 0) == 1_767_218_000_000
+        assert (wins.at(0)?.get("usedRatio")?.as_f64() ?? -1.0) == 0.0
+        assert (wins.at(1)?.get("durationMs")?.as_i64() ?? 0) == 604_800_000
+        assert (wins.at(1)?.get("resetsAt")?.as_i64() ?? 0) == 1_767_804_800_000
+
+        // Malformed usedPercent MUST return `"unreadable"`.
+        let bad_r = dsub_idle_reading("codex", .None, .None)
+        assert dsub_snapshot(
+            mut bad_r,
+            std.json.Cursor.new("{\"rateLimits\":[{\"scope\":{\"providerId\":\"acp\"},\"limitId\":\"account\",\"windows\":[{\"usedPercent\":150,\"label\":\"bad\",\"windowDurationSeconds\":18000,\"resetsAtEpochSeconds\":1767218000}]}]}"),
+        ) == "unreadable"
+
+        // RPC reason mappings match client-contracts.
+        assert dsub_rpc_reason(.Some(-32000), .Some("{\"reason\":\"unsupported_auth_mode\"}")) == "no_subscription"
+        assert dsub_rpc_reason(.Some(-32000), .Some("{\"reason\":\"capability_unavailable\"}")) == "usage_unsupported"
+        assert dsub_rpc_reason(.Some(-32000), .Some("{\"reason\":\"not_authenticated\"}")) == "not_signed_in"
+        assert dsub_rpc_reason(.Some(-32000), .Some("{\"reason\":\"machine_offline\"}")) == "machine_offline"
+
+        // 2. Seed a valid cached reading for local default `("primary", "codex", None)` (`usedRatio: 0.11`).
+        let default_cache = DsubMachineCache {
+            magpie_detected: false,
+            magpie_unread: false,
+            readings: [DsubReading {
+                source: "codex",
+                profile_id: .None,
+                profile_label: .None,
+                brand_id: .None,
+                via_magpie: false,
+                status: "ok",
+                pools_json: "[{\"scope\":\"account\",\"id\":\"account\",\"windows\":[{\"id\":\"window:0\",\"label\":\"5h\",\"usedRatio\":0.11,\"durationMs\":18000000,\"resetsAt\":1767218000000}]}]",
+                sampled_at: .Some(now),
+                read_at: .Some(now),
+                asked_at: .Some(now),
+                plan: .Some("plus"),
+                rate_limited: false,
+                reason: .None,
+            }],
+            magpie_accounts: [],
+        }
+        dsub_save_cache(db, "primary", default_cache, now)?
+
+        // 3. Local isolated profile with missing/corrupted home dir MUST fail explicitly with `credentials_missing`
+        //    and NEVER silently substitute the local default `0.11` reading!
+        db.exec(
+            "INSERT INTO runtime_profile (id, machine_id, runtime, label, shared_host_assets, created_at, updated_at)
+             VALUES ('prof-missing', 'primary', 'codex', 'MissingHome', 0, $now, $now);",
+        )?
+        let .Some(.Ok { result_json: miss_json, .. }) = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"codex\",\"profileId\":\"prof-missing\",\"force\":true}",
+            caller, now + 1000,
+        ) else { assert false; return }
+        let miss_doc = std.json.Value.parse(miss_json)?
+        let miss_prof = miss_doc.get("profileReadings")?.at(0)?
+        assert (miss_prof.get("profileId")?.as_str() ?? "") == "prof-missing"
+        assert (miss_prof.get("status")?.as_str() ?? "") == "unavailable"
+        assert (miss_prof.get("reason")?.as_str() ?? "") == "credentials_missing"
+        assert miss_prof.get("pools")?.len() == 0
+        // Local default reading stays completely separate & intact!
+        assert miss_json.contains("\"usedRatio\":0.11")
+
+        // Unknown / deleted profile MUST be refused (`unknown_profile`), NEVER falling back to local default.
+        assert domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"primary\",\"source\":\"codex\",\"profileId\":\"prof-nonexistent\",\"force\":true}",
+            caller, now + 1100,
+        ) is .Some(.Err { problem_code: .Some("unknown_profile"), .. })
+
+        // 4. Remote SSH machine (offline & online) + remote isolated profile MUST report explicit
+        //    account-scoped failure and NEVER silently substitute the local default `0.11` reading!
+        let _ = domain_ssh_dispatch(db, mut rt, "sshHosts", "add", "{\"host\":\"isolated.invalid\"}", caller, now + 1200)
+        let machines = dsub_known_machines(db)?
+        assert machines.len() == 2
+        let remote_mid = machines[1]
+        db.exec(
+            "INSERT INTO runtime_profile (id, machine_id, runtime, label, shared_host_assets, created_at, updated_at)
+             VALUES ('prof-remote', '$remote_mid', 'codex', 'RemoteIsolated', 0, $now, $now);",
+        )?
+
+        // Offline remote default & offline remote isolated profile -> `machine_offline`, NEVER local default!
+        let .Some(.Ok { result_json: rem_off_json, .. }) = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"$remote_mid\",\"source\":\"codex\",\"profileId\":\"prof-remote\",\"force\":true}",
+            caller, now + 1300,
+        ) else { assert false; return }
+        let rem_off_prof = std.json.Value.parse(rem_off_json)?.get("profileReadings")?.at(0)?
+        assert (rem_off_prof.get("profileId")?.as_str() ?? "") == "prof-remote"
+        assert (rem_off_prof.get("status")?.as_str() ?? "") == "error"
+        assert (rem_off_prof.get("reason")?.as_str() ?? "") == "machine_offline"
+        assert rem_off_prof.get("pools")?.len() == 0
+        assert !rem_off_json.contains("0.11")
+
+        // Connect remote host and re-refresh remote isolated profile past floor -> explicit `usage_unsupported`!
+        let hosts = dssh_list_hosts(db)?
+        assert hosts.len() == 1
+        let _ = domain_ssh_dispatch(
+            db, mut rt, "sshHosts", "connect",
+            "{\"hostId\":${std.json.encode<str>(hosts[0].id)}}",
+            caller, now + 1400,
+        )
+        let .Some(.Ok { result_json: rem_on_json, .. }) = domain_subscription_dispatch(
+            db, mut rt, "subscription", "refresh",
+            "{\"machineId\":\"$remote_mid\",\"source\":\"codex\",\"profileId\":\"prof-remote\",\"force\":true}",
+            caller, now + 35_000,
+        ) else { assert false; return }
+        let rem_on_prof = std.json.Value.parse(rem_on_json)?.get("profileReadings")?.at(0)?
+        assert (rem_on_prof.get("profileId")?.as_str() ?? "") == "prof-remote"
+        assert (rem_on_prof.get("status")?.as_str() ?? "") == "unavailable"
+        assert (rem_on_prof.get("reason")?.as_str() ?? "") == "usage_unsupported"
+        assert rem_on_prof.get("pools")?.len() == 0
+        assert !rem_on_json.contains("0.11")
+    }
+}
