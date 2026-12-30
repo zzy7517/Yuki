@@ -566,6 +566,94 @@ describe("Wave 13 (W13-10): MCP & Skills L0-L3 Target-Machine Lifecycle", () => 
       expect(callRetired.authorized).toBe(false);
       expect(readCounter(counterFile)).toBe(2);
 
+      // 6b. Malformed/injected numeric rpcId and non-object arguments MUST fail closed before exec.
+      await expect(
+        rpc.call("mcp.invokeTool", {
+          machineId: "machine-a",
+          runtime: "claude",
+          serverName: "alpha",
+          toolName: "write_note",
+          arguments: {},
+          bridgeId: "br-life",
+          shimEpoch: 0,
+          rpcIdKind: "n",
+          rpcId: '1,"evil":true',
+          cwd: dir,
+        }),
+      ).rejects.toThrow(/invalid numeric rpc_id/u);
+      await expect(
+        rpc.call("mcp.invokeTool", {
+          machineId: "machine-a",
+          runtime: "claude",
+          serverName: "alpha",
+          toolName: "write_note",
+          arguments: [1, 2],
+          bridgeId: "br-life",
+          shimEpoch: 0,
+          rpcIdKind: "n",
+          rpcId: "13",
+          cwd: dir,
+        }),
+      ).rejects.toThrow(/expected JSON object/u);
+      expect(readCounter(counterFile)).toBe(2);
+
+      // 6c. Dynamic refresh to 0 tools (`[]`) MUST fail closed (never fall open to arbitrary/retired tools).
+      writeFileSync(toolsFile, "[]");
+      const refEmpty = await rpc.call("mcp.refreshTools", {
+        machineId: "machine-a",
+        serverId: "srv-alpha",
+        cwd: dir,
+      });
+      expect(refEmpty.ok).toBe(true);
+      const afterEmpty = await rpc.call("mcp.invokeTool", {
+        machineId: "machine-a",
+        runtime: "claude",
+        serverName: "alpha",
+        toolName: "write_note",
+        arguments: {},
+        bridgeId: "br-life",
+        shimEpoch: 1,
+        rpcIdKind: "n",
+        rpcId: "14",
+        cwd: dir,
+      });
+      expect(afterEmpty.ok).toBe(false);
+      expect(afterEmpty.authorized).toBe(false);
+      expect(afterEmpty.executed).toBe(false);
+      expect(readCounter(counterFile)).toBe(2);
+
+      // 6d. Reserved server name (`yuki`) in catalog MUST be rejected by invokeTool.
+      await rpc.call("mcp.upsert", {
+        machineId: "machine-a",
+        serverId: "srv-reserved-yuki",
+        name: "yuki",
+        enabled: true,
+        transport: "stdio",
+        command: process.execPath,
+        args: [mockScript],
+        targets: ["runtime:claude"],
+        nowMs: 1005,
+      });
+      const reservedCall = await rpc.call("mcp.invokeTool", {
+        machineId: "machine-a",
+        runtime: "claude",
+        serverName: "yuki",
+        toolName: "write_note",
+        arguments: {},
+        bridgeId: "br-life",
+        shimEpoch: 0,
+        rpcIdKind: "n",
+        rpcId: "15",
+        cwd: dir,
+      });
+      expect(reservedCall.ok).toBe(false);
+      expect(reservedCall.authorized).toBe(false);
+      expect(reservedCall.executed).toBe(false);
+      expect(readString(reservedCall, "error", "reservedCall")).toContain(
+        "unauthorized_reserved",
+      );
+      expect(readCounter(counterFile)).toBe(2);
+
       // 7. Revocation retracts from .claude.json (preserving user entries) and blocks all further calls.
       const ret = await rpc.call("mcp.retract", {
         machineId: "machine-a",
@@ -907,6 +995,131 @@ describe("Wave 13 (W13-10): MCP & Skills L0-L3 Target-Machine Lifecycle", () => 
 
       expect(readFileSync(claudeJson, "utf8")).toBe(beforeRollbackClaude);
       expect(readFileSync(codexToml, "utf8")).toBe(beforeRollbackCodex);
+
+      // 5b. Unowned mcp_applied (`file_path == ""` from earlier add without CLAUDE_CONFIG_DIR/CODEX_HOME)
+      // MUST NOT overwrite a later user hand-edited native config or truncated TOML!
+      const unownedDataDir = makeTempDir("w13-10-unowned-");
+      cleanups.push(() => {
+        rmSync(unownedDataDir, { recursive: true, force: true });
+      });
+      const envNoConfig: Record<string, string | undefined> = {
+        ...process.env,
+      };
+      delete envNoConfig.CLAUDE_CONFIG_DIR;
+      delete envNoConfig.CODEX_HOME;
+
+      const hostUnownedA: StandaloneBloodHostHandle =
+        await launchStandaloneBloodHost({
+          dataDir: unownedDataDir,
+          port: 0,
+          bloodServerBin,
+          sqliteLib: resolveTestSqliteLib(),
+          env: envNoConfig,
+        });
+      const clientUnownedA: Client = connect(hostUnownedA.wsUrl);
+      await clientUnownedA.greeted;
+      const addedUnowned = readRecord(
+        await clientUnownedA.call("mcp", "add", {
+          name: "user-hand-edited",
+          transport: "stdio",
+          command: "echo",
+          args: ["initial"],
+          agents: ["runtime:claude", "runtime:codex"],
+        }),
+        "addedUnowned",
+      );
+      const unownedSrvId = readString(
+        readRecord(addedUnowned.server, "addedUnowned.server"),
+        "id",
+        "addedUnowned.server",
+      );
+      expect(unownedSrvId).not.toBe("");
+      clientUnownedA.close();
+      await hostUnownedA.stop();
+
+      const lateClaudeDir = join(dir, "late-claude");
+      const lateCodexDir = join(dir, "late-codex");
+      mkdirSync(lateClaudeDir, { recursive: true });
+      mkdirSync(lateCodexDir, { recursive: true });
+      const lateClaudeJson = join(lateClaudeDir, ".claude.json");
+      const lateCodexToml = join(lateCodexDir, "config.toml");
+      const userClaudeBody = JSON.stringify(
+        {
+          mcpServers: {
+            "user-hand-edited": {
+              command: "/usr/local/bin/user-custom-tool",
+              args: ["--preserve-me"],
+            },
+          },
+        },
+        null,
+        2,
+      );
+      const truncatedTomlBody = "[mcp_servers.broken\n";
+      writeFileSync(lateClaudeJson, userClaudeBody);
+      writeFileSync(lateCodexToml, truncatedTomlBody);
+
+      const hostUnownedB: StandaloneBloodHostHandle =
+        await launchStandaloneBloodHost({
+          dataDir: unownedDataDir,
+          port: 0,
+          bloodServerBin,
+          sqliteLib: resolveTestSqliteLib(),
+          env: {
+            ...envNoConfig,
+            CLAUDE_CONFIG_DIR: lateClaudeDir,
+            CODEX_HOME: lateCodexDir,
+          },
+        });
+      cleanups.push(async () => {
+        await hostUnownedB.stop();
+      });
+      const clientUnownedB: Client = connect(hostUnownedB.wsUrl);
+      cleanups.push(() => {
+        clientUnownedB.close();
+      });
+      await clientUnownedB.greeted;
+
+      const updUnowned = readRecord(
+        await clientUnownedB.call("mcp", "update", {
+          id: unownedSrvId,
+          command: "echo",
+          args: ["updated"],
+        }),
+        "updUnowned",
+      );
+      expect(readFileSync(lateClaudeJson, "utf8")).toBe(userClaudeBody);
+      expect(readFileSync(lateCodexToml, "utf8")).toBe(truncatedTomlBody);
+      expect(
+        readRecord(updUnowned.server, "updUnowned.server").syncErrors,
+      ).toEqual({
+        claude: "conflict",
+        codex: "unreadable_config",
+      });
+      // Confirm SQLite mcp_applied still has empty file_path (never claimed ownership of user's file).
+      const checkUnownedDb = new DatabaseSync(
+        join(unownedDataDir, "yuki.sqlite"),
+      );
+      try {
+        const appliedRows = checkUnownedDb
+          .prepare(
+            "SELECT runtime, file_path FROM mcp_applied WHERE server_id = ? ORDER BY runtime ASC",
+          )
+          .all(unownedSrvId)
+          .map((row) => {
+            const rec = readRecord(row, "appliedRow");
+            return {
+              runtime: readString(rec, "runtime", "appliedRow"),
+              file_path: readString(rec, "file_path", "appliedRow"),
+            };
+          });
+        expect(appliedRows).toEqual([
+          { runtime: "claude", file_path: "" },
+          { runtime: "codex", file_path: "" },
+        ]);
+      } finally {
+        checkUnownedDb.close();
+      }
 
       // 6. Skills symlink escape races blocked via live library-serve!
       const libRpc = spawnLibraryServe(join(dir, "skills-sec.sqlite"));

@@ -625,3 +625,248 @@ test "W13-10 domain_library Wire ops: real stdio mcp.tools/mcp.check with disabl
         assert chk_json.contains("\"w13-mock-mcp\"")
     }
 }
+
+test "W13-10 security regressions: empty-sync fail-closed, reserved name block, and JSON-RPC injection rejection" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-sec-reg")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "sec.sqlite"), 5000)?
+        defer db.close_quiet()
+        lib_init_schema(db)?
+
+        let counter_file = std.path.join(tmp.path(), "sec-count.txt")
+        let tools_file = std.path.join(tmp.path(), "sec-tools.json")
+        std.sys.Fs.write(
+            tools_file,
+            std.bytes.of_str("[{\"name\":\"ping\",\"description\":\"Ping\"},{\"name\":\"echo\",\"description\":\"Echo\"}]"),
+        )?
+        let mock_script = w13_write_mock_mcp_script(tmp.path(), counter_file, tools_file, false)?
+
+        lib_mcp_upsert_server(
+            db,
+            LibMcpServerRec {
+                machine_id: "m-sec",
+                server_id: "srv-sec",
+                name: "sec-srv",
+                enabled: true,
+                def: LibMcpDef {
+                    transport: .Stdio,
+                    command: .Some("/bin/sh"),
+                    args: [mock_script.clone()],
+                    url: .None,
+                    env: [],
+                    headers: [],
+                },
+                targets: ["runtime:claude"],
+                disabled_tools: [],
+            },
+            1000i64,
+        )?
+
+        // Reserved server name in catalog must NEVER be invokable!
+        lib_mcp_upsert_server(
+            db,
+            LibMcpServerRec {
+                machine_id: "m-sec",
+                server_id: "srv-yuki-spoof",
+                name: "yuki",
+                enabled: true,
+                def: LibMcpDef {
+                    transport: .Stdio,
+                    command: .Some("/bin/sh"),
+                    args: [mock_script.clone()],
+                    url: .None,
+                    env: [],
+                    headers: [],
+                },
+                targets: ["runtime:claude"],
+                disabled_tools: [],
+            },
+            1001i64,
+        )?
+        let res_reserved = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "m-sec",
+                runtime: "claude",
+                agent_id: "",
+                is_leader: false,
+                server_name: "yuki",
+                tool_name: "ping",
+                arguments_json: "{}",
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: "1",
+                now_ms: 1002i64,
+                ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                timeout_ms: 5000u64,
+                cwd: .Some(tmp.path()),
+            },
+        )?
+        assert !res_reserved.ok && !res_reserved.authorized && !res_reserved.executed
+        assert (res_reserved.error ?? "").contains("unauthorized_reserved")
+        assert w13_read_counter(counter_file) == 0
+
+        // JSON-RPC injection via malformed numeric `rpc_id` or `arguments_json` MUST fail closed with InvalidArg!
+        for bad_id in ["1,\"evil\":true", " 1", "01", "abc", "1e", "1."] {
+            let k_res = try lib_mcp_idempotency_key(LibMcpIdemKeyReq {
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: bad_id.clone(),
+                tool_name: "sec-srv/ping",
+                arguments_json: "{}",
+            })
+            assert k_res is .Err(ServerError.InvalidArg { .. })
+        }
+        for bad_args in ["{},\"evil\":true", "not-json", "[1,2]", "\"str\"", "42", "{} {}"] {
+            let a_res = try lib_mcp_idempotency_key(LibMcpIdemKeyReq {
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: "7",
+                tool_name: "sec-srv/ping",
+                arguments_json: bad_args.clone(),
+            })
+            assert a_res is .Err(ServerError.InvalidArg { .. })
+        }
+
+        // End-to-end invoke & direct stdio call MUST reject injection before spawning child!
+        let inj_id_res = try lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "m-sec",
+                runtime: "claude",
+                agent_id: "",
+                is_leader: false,
+                server_name: "sec-srv",
+                tool_name: "ping",
+                arguments_json: "{}",
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: "1,\"evil\":true",
+                now_ms: 1003i64,
+                ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                timeout_ms: 5000u64,
+                cwd: .Some(tmp.path()),
+            },
+        )
+        assert inj_id_res is .Err(ServerError.InvalidArg { .. })
+
+        let inj_args_res = try lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "m-sec",
+                runtime: "claude",
+                agent_id: "",
+                is_leader: false,
+                server_name: "sec-srv",
+                tool_name: "ping",
+                arguments_json: "{},\"evil\":true",
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: "2",
+                now_ms: 1004i64,
+                ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                timeout_ms: 5000u64,
+                cwd: .Some(tmp.path()),
+            },
+        )
+        assert inj_args_res is .Err(ServerError.InvalidArg { .. })
+
+        let direct_bad_id = lib_mcp_stdio_call_tool(
+            "/bin/sh", [mock_script.clone()], [], .Some(tmp.path()), "ping", "{}", "1,\"evil\":true", 5000u64,
+        )
+        assert direct_bad_id is .Err(ServerError.InvalidArg { .. })
+        let direct_bad_args = lib_mcp_stdio_call_tool(
+            "/bin/sh", [mock_script.clone()], [], .Some(tmp.path()), "ping", "{},\"evil\":true", "3", 5000u64,
+        )
+        assert direct_bad_args is .Err(ServerError.InvalidArg { .. })
+        assert w13_read_counter(counter_file) == 0
+
+        // Refresh tools to ["ping", "echo"], confirm "ping" succeeds, then refresh to [] -> MUST fail closed!
+        let ref1 = lib_mcp_refresh_server_tools(db, "m-sec", "srv-sec", .Some(tmp.path()), 5000u64)?
+        assert ref1.ok && ref1.tools.len() == 2
+
+        let ok_ping = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "m-sec",
+                runtime: "claude",
+                agent_id: "",
+                is_leader: false,
+                server_name: "sec-srv",
+                tool_name: "ping",
+                arguments_json: "{}",
+                bridge_id: "br-sec",
+                shim_epoch: 0i64,
+                rpc_id_kind: "n",
+                rpc_id: "10",
+                now_ms: 1005i64,
+                ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                timeout_ms: 5000u64,
+                cwd: .Some(tmp.path()),
+            },
+        )?
+        assert ok_ping.ok && ok_ping.executed && w13_read_counter(counter_file) == 1
+
+        // Dynamically refresh to 0 tools (`[]`): allowlist MUST stay enforced (deny all retired & arbitrary tools)!
+        std.sys.Fs.write(tools_file, std.bytes.of_str("[]"))?
+        let ref_empty = lib_mcp_refresh_server_tools(db, "m-sec", "srv-sec", .Some(tmp.path()), 5000u64)?
+        assert ref_empty.ok && ref_empty.tools.len() == 0
+
+        for blocked_tool in ["ping", "echo", "arbitrary_tool"] {
+            let denied = lib_mcp_invoke_authorized_tool(
+                db,
+                LibMcpToolInvokeReq {
+                    machine_id: "m-sec",
+                    runtime: "claude",
+                    agent_id: "",
+                    is_leader: false,
+                    server_name: "sec-srv",
+                    tool_name: blocked_tool.clone(),
+                    arguments_json: "{}",
+                    bridge_id: "br-sec",
+                    shim_epoch: 1i64,
+                    rpc_id_kind: "n",
+                    rpc_id: "11",
+                    now_ms: 1006i64,
+                    ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                    timeout_ms: 5000u64,
+                    cwd: .Some(tmp.path()),
+                },
+            )?
+            assert !denied.ok && !denied.authorized && !denied.executed
+        }
+        assert w13_read_counter(counter_file) == 1
+
+        // Re-refreshing to ["echo"] re-authorizes ONLY "echo" while keeping "ping" denied.
+        std.sys.Fs.write(tools_file, std.bytes.of_str("[{\"name\":\"echo\",\"description\":\"Echo\"}]"))?
+        let ref_echo = lib_mcp_refresh_server_tools(db, "m-sec", "srv-sec", .Some(tmp.path()), 5000u64)?
+        assert ref_echo.ok && ref_echo.tools.len() == 1
+        let ok_echo = lib_mcp_invoke_authorized_tool(
+            db,
+            LibMcpToolInvokeReq {
+                machine_id: "m-sec",
+                runtime: "claude",
+                agent_id: "",
+                is_leader: false,
+                server_name: "sec-srv",
+                tool_name: "echo",
+                arguments_json: "{}",
+                bridge_id: "br-sec",
+                shim_epoch: 2i64,
+                rpc_id_kind: "n",
+                rpc_id: "12",
+                now_ms: 1007i64,
+                ttl_ms: LIB_MCP_IDEM_DEFAULT_TTL_MS,
+                timeout_ms: 5000u64,
+                cwd: .Some(tmp.path()),
+            },
+        )?
+        assert ok_echo.ok && ok_echo.executed && w13_read_counter(counter_file) == 2
+    }
+}

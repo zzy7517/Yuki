@@ -429,6 +429,11 @@ priv fn lib_dom_mcp_restore_undos(undos: Vec<LibDomFileUndo>) needs { std.sys.Fs
     while i > 0 {
         i -= 1
         let u = undos[i]
+        // Re-check symlink safety before touching the filesystem on rollback so a symlink swap
+        // race during failure recovery cannot overwrite or unlink an arbitrary target.
+        if (try lib_mcp_reject_symlink_path(u.file_path)) is .Err(_) {
+            continue
+        }
         if u.existed {
             match try std.sys.Fs.write_atomic(u.file_path, u.content.view_of()) {
                 .Ok(_) | .Err(_) => (),
@@ -857,12 +862,13 @@ priv fn lib_dom_mcp_sync_applied_rows(
                         })
                     }
                 } else { .None }
+                let owns_on_disk = if owner_opt is .Some(own) { !own.file_path.is_empty() } else { false }
                 if owner_opt is .Some(own) && !own.file_path.is_empty() && own.file_path != t.file_path {
                     // PM 075: never claim a new file after path switch!
                     sync_errors.push((rt_name.clone(), "location_changed"))
                     continue
                 }
-                if owner_opt.is_none() {
+                if !owns_on_disk {
                     let disk = lib_mcp_discover_file(t.runtime, t.file_path, t.format)
                     if disk.refuse_overwrite {
                         sync_errors.push((rt_name.clone(), "unreadable_config"))
@@ -4816,3 +4822,51 @@ pub fn domain_library_project_state(
 // skills.{probe,install,checkUpdate,applyUpdate,checkUpdates,updateAll,market},
 // including URL/remote-helper (`ext::`/`fd::`/`-*`) rejection and PM 086/165 guards!
 // ============================================================================
+
+test "W13-10 domain_library rollback undo blocks symlink swap overwrite and unlink" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("w13-undo-sym")?
+        defer tmp.close_quiet()
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let victim = std.path.join(outside, ".claude.json")
+        std.sys.Fs.write(victim, std.bytes.of_str("{\"victim\":\"untouched\"}\n"))?
+
+        // Case 1: Parent directory swapped to a symlink pointing outside.
+        // Without `lib_mcp_reject_symlink_path`, `existed: true` would overwrite `victim`
+        // and `existed: false` would unlink `victim`!
+        let sym_parent = std.path.join(tmp.path(), "sym-claude-dir")
+        std.sys.Fs.symlink(outside, sym_parent)?
+        let escaped_path = std.path.join(sym_parent, ".claude.json")
+
+        let overwrite_bytes = std.bytes.Bytes.with_capacity(32)
+        overwrite_bytes.push_str("{\"overwritten\":true}\n")
+        lib_dom_mcp_restore_undos([
+            LibDomFileUndo { file_path: escaped_path.clone(), existed: true, content: overwrite_bytes },
+        ])
+        assert std.sys.Fs.read_text(victim)? == "{\"victim\":\"untouched\"}\n"
+
+        lib_dom_mcp_restore_undos([
+            LibDomFileUndo { file_path: escaped_path, existed: false, content: std.bytes.Bytes.new() },
+        ])
+        assert std.sys.Fs.exists(victim)?
+        assert std.sys.Fs.read_text(victim)? == "{\"victim\":\"untouched\"}\n"
+
+        // Case 2: Target file itself swapped to a symlink pointing outside.
+        let real_dir = std.path.join(tmp.path(), "real-dir")
+        std.sys.Fs.make_dir_all(real_dir)?
+        let sym_file = std.path.join(real_dir, ".claude.json")
+        std.sys.Fs.symlink(victim, sym_file)?
+
+        let overwrite_bytes2 = std.bytes.Bytes.with_capacity(32)
+        overwrite_bytes2.push_str("{\"clobbered\":true}\n")
+        lib_dom_mcp_restore_undos([
+            LibDomFileUndo { file_path: sym_file.clone(), existed: true, content: overwrite_bytes2 },
+            LibDomFileUndo { file_path: sym_file.clone(), existed: false, content: std.bytes.Bytes.new() },
+        ])
+        // Symlink itself must remain untouched (neither replaced nor unlinked) and victim intact.
+        let lst = std.sys.Fs.lstat(sym_file)?
+        assert lst.kind is .Symlink
+        assert std.sys.Fs.read_text(victim)? == "{\"victim\":\"untouched\"}\n"
+    }
+}
