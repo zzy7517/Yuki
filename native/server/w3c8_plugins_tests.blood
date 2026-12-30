@@ -1,0 +1,483 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3C Track 17 (`M-102` & `M-103`) Revert-Fails Unit & Integration Tests
+// Isolated temp dirs only; NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3c8_git_ok(cwd: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let r = ws_git_run(cwd, args, 10_000u64)?
+    if !r.ok {
+        fail ServerError.Process { detail: "git failed in $cwd (code=${r.exit_code}): ${r.stderr_retained}" }
+    }
+}
+
+priv fn w3c8_seed_git_task_fixture(
+    db: SqliteDb,
+    repo_dir: str,
+    now_ms: i64,
+) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(repo_dir, "src"))?
+    std.sys.Fs.write(std.path.join(repo_dir, "AGENTS.md"), std.bytes.of_str("# Repo Rules\nFollow strict testing.\n"))?
+    std.sys.Fs.write(std.path.join(repo_dir, "LESSONS.md"), std.bytes.of_str("# Lessons\nNever fake stubs.\n"))?
+    std.sys.Fs.write(std.path.join(repo_dir, "src/app.ts"), std.bytes.of_str("export const v = 1;\n"))?
+
+    w3c8_git_ok(repo_dir, ["init", "-b", "main"])?
+    w3c8_git_ok(repo_dir, ["config", "user.email", "test@yuki.local"])?
+    w3c8_git_ok(repo_dir, ["config", "user.name", "Yuki Test"])?
+    w3c8_git_ok(repo_dir, ["add", "."])?
+    w3c8_git_ok(repo_dir, ["commit", "-m", "initial"])?
+
+    // Introduce a real working-tree edit so status/diff/diffBatch/snapshot have real changes!
+    std.sys.Fs.write(std.path.join(repo_dir, "src/app.ts"), std.bytes.of_str("export const v = 2;\nexport const ok = true;\n"))?
+
+    db.exec("INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 100);")?
+    let primary_id = host_sql_primary_machine_id(db)?
+    let p_ins = db.prepare(
+        "INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p-w3c8', ?1, 'Demo Repo', 'project', ?2, ?2);",
+    )?
+    defer p_ins.finalize_quiet()
+    p_ins.bind_text(1, primary_id)?
+    p_ins.bind_i64(2, now_ms)?
+    let _ = p_ins.step()?
+
+    let d_ins = db.prepare(
+        "INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at) VALUES ('dir-w3c8', ?1, ?2, 1, 'main', ?3, ?3);",
+    )?
+    defer d_ins.finalize_quiet()
+    d_ins.bind_text(1, primary_id)?
+    d_ins.bind_text(2, repo_dir)?
+    d_ins.bind_i64(3, now_ms)?
+    let _ = d_ins.step()?
+    db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-w3c8', 'dir-w3c8', 0);")?
+
+    let t_ins = db.prepare(
+        "INSERT INTO task (id, number, title, description, status, project_id, machine_id, workspace_mode, execution_mode, base_branch, worktree_path, worktree_branch, created_at, updated_at)
+         VALUES ('t-w3c8', 42, 'Real Diff Review', 'Check real workspace services', 'in_progress', 'p-w3c8', ?1, 'local', 'single', 'main', ?2, 'main', ?3, ?3);",
+    )?
+    defer t_ins.finalize_quiet()
+    t_ins.bind_text(1, primary_id)?
+    t_ins.bind_text(2, repo_dir)?
+    t_ins.bind_i64(3, now_ms)?
+    let _ = t_ins.step()?
+
+    let tw_ins = db.prepare(
+        "INSERT INTO task_workspace (task_id, directory_id, position, path, branch, base_ref) VALUES ('t-w3c8', 'dir-w3c8', 0, ?1, 'main', 'main');",
+    )?
+    defer tw_ins.finalize_quiet()
+    tw_ins.bind_text(1, repo_dir)?
+    let _ = tw_ins.step()?
+
+    db.exec("INSERT INTO task_pull_request (task_id, url) VALUES ('t-w3c8', 'https://github.com/octocat/hello-world/pull/7');")?
+
+    let c1 = db.prepare(
+        "INSERT INTO conversation (id, project_id, kind, scope, task_id, workspace_task_id, name, created_at, updated_at) VALUES ('conv-exec', 'p-w3c8', 'group', 'task', 't-w3c8', NULL, 'Task Chat', ?1, ?1);",
+    )?
+    defer c1.finalize_quiet()
+    c1.bind_i64(1, now_ms)?
+    let _ = c1.step()?
+
+    let c2 = db.prepare(
+        "INSERT INTO conversation (id, project_id, kind, scope, task_id, workspace_task_id, name, created_at, updated_at) VALUES ('conv-ws-chat', 'p-w3c8', 'group', 'free', NULL, 't-w3c8', 'Workspace Side Chat', ?1, ?1);",
+    )?
+    defer c2.finalize_quiet()
+    c2.bind_i64(1, now_ms)?
+    let _ = c2.step()?
+}
+
+test "W3C-8 M-102 real host.workspace.read: resolveTaskId (workspace_task_id), getTask, listTasks, listWorkspaces, readSnapshot, readDiff, readDiffs, readProjectDocs, readPullRequestDiff" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c8-m102-ws")?
+        defer tmp.close_quiet()
+        let data_dir = std.path.join(tmp.path(), "data")
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(data_dir)?
+
+        let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_load_migrations("")?)?
+        let now_ms: i64 = 1_700_000_000_000
+        w3c8_seed_git_task_fixture(db, repo_dir, now_ms)?
+
+        let ext_db = domain_plugins_open_ext_db(data_dir)?
+        defer ext_db.close_quiet()
+        ext_register_plugin(ext_db, DPLUG_ID_CODE_REVIEW, "Code Review", "1.0.0", now_ms)?
+        let tok = ext_activate_plugin(ext_db, DPLUG_ID_CODE_REVIEW, now_ms + 1)?
+        let entries = domain_plugins_builtin_manifests("")
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let peer_events: Vec<HostWireOutboundEvent> = []
+
+        // 1. resolveTaskId via task_id AND via workspace_task_id (revert-fails!).
+        let r_exec = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"resolveTaskId\",\"params\":{\"conversationId\":\"conv-exec\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_exec is .Ok(s) && s.contains("\"taskId\":\"t-w3c8\"")
+
+        let r_ws_conv = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"resolveTaskId\",\"params\":{\"conversationId\":\"conv-ws-chat\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_ws_conv is .Ok(s2) && s2.contains("\"taskId\":\"t-w3c8\"")
+
+        // 2. getTask returns full BoardTaskDetail including number, directoryIds, and pullRequestLinks!
+        let r_task = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"getTask\",\"params\":{\"taskId\":\"t-w3c8\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_task is .Ok(tj)
+            && tj.contains("\"task\":{")
+            && tj.contains("\"number\":42")
+            && tj.contains("\"dir-w3c8\"")
+            && tj.contains("https://github.com/octocat/hello-world/pull/7")
+
+        let r_missing = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"getTask\",\"params\":{\"taskId\":\"no-such-task\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_missing is .Ok(mj) && mj == "{\"task\":null}"
+
+        // 3. listTasks & listWorkspaces return real DB projections!
+        let r_list = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"listTasks\",\"params\":{}}",
+            now_ms, mut peer_events,
+        )
+        assert r_list is .Ok(lj) && lj.contains("\"t-w3c8\"") && lj.contains("Real Diff Review")
+
+        let r_wss = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"listWorkspaces\",\"params\":{}}",
+            now_ms, mut peer_events,
+        )
+        assert r_wss is .Ok(wj) && wj.contains("\"workspaces\":[")
+
+        // 4. readSnapshot returns REAL git repo status, working changes, and +wt:<fingerprint> headSha!
+        let r_snap = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readSnapshot\",\"params\":{\"taskId\":\"t-w3c8\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_snap is .Ok(sj)
+            && sj.contains("\"taskNumber\":42")
+            && sj.contains("\"src/app.ts\"")
+            && sj.contains("+wt:")
+            && !sj.contains("0000000000000000000000000000000000000000")
+
+        // Stale committed comparison snapshot MUST be rejected with stale_comparison!
+        let r_stale = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readSnapshot\",\"params\":{\"taskId\":\"t-w3c8\",\"committed\":\"main:1111111:2222222:3333333\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_stale is .Err(ExtServeHostCallError { error_code: "stale_comparison", .. })
+
+        // 5. readDiff & readDiffs return REAL unified diff hunks!
+        let r_diff = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readDiff\",\"params\":{\"taskId\":\"t-w3c8\",\"path\":\"src/app.ts\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_diff is .Ok(dj)
+            && dj.contains("export const v = 2;")
+            && dj.contains("export const ok = true;")
+            && !dj.contains("\"hunks\":[]")
+
+        let r_diffs = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readDiffs\",\"params\":{\"taskId\":\"t-w3c8\",\"changes\":[{\"path\":\"src/app.ts\",\"from\":null}]}}",
+            now_ms, mut peer_events,
+        )
+        assert r_diffs is .Ok(bj)
+            && bj.contains("\"diffs\":[{")
+            && bj.contains("export const ok = true;")
+
+        // 6. readProjectDocs returns REAL AGENTS.md and LESSONS.md from the repo!
+        let r_docs = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readProjectDocs\",\"params\":{\"taskId\":\"t-w3c8\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_docs is .Ok(docs_j)
+            && docs_j.contains("\"AGENTS.md\"")
+            && docs_j.contains("Follow strict testing.")
+            && docs_j.contains("\"LESSONS.md\"")
+            && docs_j.contains("Never fake stubs.")
+
+        // 7. Confinement: foreign/remote project directoryId or unbound directoryId MUST be rejected with no_workspace!
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-ssh-1', 'ssh', 'remote', 'online', 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at) VALUES ('p-foreign', 'm-ssh-1', 'Foreign', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('dir-foreign-ssh', 'm-ssh-1', '/srv/secret', 1, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-foreign', 'dir-foreign-ssh', 0);
+             INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('dir-unbound', 'primary', '/tmp/unbound', 1, 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p-w3c8', 'dir-unbound', 1);",
+        )?
+        let r_foreign = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readSnapshot\",\"params\":{\"taskId\":\"t-w3c8\",\"directoryId\":\"dir-foreign-ssh\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_foreign is .Err(ExtServeHostCallError { error_code: "no_workspace", .. })
+        let r_unbound = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readDiff\",\"params\":{\"taskId\":\"t-w3c8\",\"directoryId\":\"dir-unbound\",\"path\":\"src/app.ts\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_unbound is .Err(ExtServeHostCallError { error_code: "no_workspace", .. })
+
+        // 8. readPullRequestDiff rejects unsupported hosts cleanly!
+        let r_pr_bad = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.workspace.read",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"method\":\"readPullRequestDiff\",\"params\":{\"taskId\":\"t-w3c8\",\"url\":\"https://evil.example/a/b/pull/1\"}}",
+            now_ms, mut peer_events,
+        )
+        assert r_pr_bad is .Ok(pj) && pj.contains("\"error\":\"unsupported\"")
+
+        // 8. Pure helpers: comparison snapshot parser & working change fingerprint!
+        let parsed = dplug_parse_comparison_snapshot("main:abcdef1:1234567:890abcd")
+        assert parsed is .Some(("main", "abcdef1", "1234567", "890abcd"))
+        assert dplug_parse_comparison_snapshot("bad:nothex:1234567:890abcd").is_none()
+        let fp1 = dplug_fingerprint_working_changes("[{\"path\":\"a.ts\",\"change\":\"modified\",\"plus\":2,\"minus\":1,\"staged\":false,\"unstaged\":true}]")
+        let fp2 = dplug_fingerprint_working_changes("[{\"path\":\"a.ts\",\"change\":\"modified\",\"plus\":3,\"minus\":1,\"staged\":false,\"unstaged\":true}]")
+        assert fp1.len() == 10u64 && fp2.len() == 10u64 && fp1 != fp2
+    }
+}
+
+test "W3C-8 M-102 host.reviewSession.runReadOnly selects heterogeneous reviewer and runs isolated oneshot ACP" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c8-m102-review")?
+        defer tmp.close_quiet()
+        let data_dir = std.path.join(tmp.path(), "data")
+        let home_dir = std.path.join(tmp.path(), "reviewer-home")
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.make_dir_all(home_dir)?
+
+        let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_load_migrations("")?)?
+        let now_ms: i64 = 1_700_000_000_000
+
+        // Seed primary machine, worker (claude), independent reviewer (codex), and system agent.
+        db.exec(
+            "INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, instructions, runtime, model, system_role, created_at, updated_at) VALUES
+             ('ag-worker', 'Claude Worker', '', 'claude', 'claude-sonnet-4', NULL, 1000, 1000),
+             ('ag-sys', 'Memory System', '', 'codex', 'gpt-5', 'memory', 1001, 1001),
+             ('ag-reviewer', 'Codex Reviewer', '', 'codex', 'gpt-5', NULL, 1002, 1002);",
+        )?
+        db.exec("INSERT OR IGNORE INTO machine (id, kind, name, status, created_at) VALUES ('primary', 'primary', 'local', 'online', 100);")?
+    let primary_id = host_sql_primary_machine_id(db)?
+        let p_ins = db.prepare("INSERT INTO project (id, machine_id, name, kind, owner_agent_id, created_at, updated_at) VALUES ('home-rev', ?1, 'Reviewer Home', 'agent_home', 'ag-reviewer', 1002, 1002);")?
+        defer p_ins.finalize_quiet()
+        p_ins.bind_text(1, primary_id)?
+        let _ = p_ins.step()?
+        let d_ins = db.prepare("INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('dir-rev', ?1, ?2, 0, 1002, 1002);")?
+        defer d_ins.finalize_quiet()
+        d_ins.bind_text(1, primary_id)?
+        d_ins.bind_text(2, home_dir)?
+        let _ = d_ins.step()?
+        db.exec("INSERT INTO project_directory (project_id, directory_id, position) VALUES ('home-rev', 'dir-rev', 0);")?
+
+        // Mock ACP binary responding to initialize + session/new + session/prompt cleanly.
+        let mock_acp = std.path.join(tmp.path(), "mock-review-acp.sh")
+        let mock_acp_src = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"rev-nat-1"}}\n' ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"rev-nat-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Independent review: no critical bugs."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      exit 0 ;;
+  esac
+done
+"#
+        std.sys.Fs.write(mock_acp, std.bytes.of_str(mock_acp_src))?
+
+        let ext_db = domain_plugins_open_ext_db(data_dir)?
+        defer ext_db.close_quiet()
+        ext_register_plugin(ext_db, DPLUG_ID_CODE_REVIEW, "Code Review", "1.0.0", now_ms)?
+        let tok = ext_activate_plugin(ext_db, DPLUG_ID_CODE_REVIEW, now_ms + 1)?
+        let entries = domain_plugins_builtin_manifests("")
+
+        let rt = HostRuntimeState.new(false, .Some("/bin/sh"), [mock_acp], data_dir, .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let peer_events: Vec<HostWireOutboundEvent> = []
+
+        let rev_res = domain_plugins_handle_host_callback_rt(
+            db, ext_db, mut rt, entries, "host.reviewSession.runReadOnly",
+            "{\"pluginId\":\"yuki.code-review\",\"generation\":${tok.generation},\"input\":{\"excludeAgentId\":\"ag-worker\",\"prompt\":\"Review this diff\",\"name\":\"code-review\",\"timeoutMs\":8000}}",
+            now_ms, mut peer_events,
+        )
+        assert rev_res is .Ok(rj)
+            && rj.contains("\"available\":true")
+            && rj.contains("\"reviewerLabel\":\"Codex Reviewer\"")
+            && rj.contains("\"reviewerModel\":\"gpt-5\"")
+            && rj.contains("Independent review: no critical bugs.")
+
+        // Ephemeral naming session MUST be retired immediately and NEVER bound to a user conversation!
+        let retired_cnt = db.query_i64("SELECT COUNT(*) FROM session WHERE purpose = 'naming' AND retired = 1 AND conversation_id IS NULL;")?
+        assert retired_cnt >= 1i64
+    }
+}
+
+test "W3C-8 M-103 default_enabled restore, yuki.memory-log listing, MCP plugin.callTool bridge, and domain event dispatch" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c8-m103")?
+        defer tmp.close_quiet()
+        let data_dir = std.path.join(tmp.path(), "data")
+        let plugins_dir = std.path.join(data_dir, "plugins")
+        let events_log = std.path.join(tmp.path(), "events.log")
+        std.sys.Fs.make_dir_all(plugins_dir)?
+
+        // Install 2 external plugins:
+        // 1) `ext.defaulton` (defaultEnabled: true, mcp:tools + events:read)
+        // 2) `ext.defaultoff` (defaultEnabled: false, events:read)
+        for slug in ["defon", "defoff"] {
+            let d = std.path.join(plugins_dir, slug)
+            std.sys.Fs.make_dir_all(d)?
+            std.sys.Fs.write(std.path.join(d, "index.mjs"), std.bytes.of_str("export const ok = true;\n"))?
+        }
+        std.sys.Fs.write(
+            std.path.join(std.path.join(plugins_dir, "defon"), "plugin.json"),
+            std.bytes.of_str("{\"id\":\"ext.defaulton\",\"name\":\"Default On\",\"entry\":\"index.mjs\",\"capabilities\":[\"mcp:tools\",\"events:read\"],\"defaultEnabled\":true}"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(std.path.join(plugins_dir, "defoff"), "plugin.json"),
+            std.bytes.of_str("{\"id\":\"ext.defaultoff\",\"name\":\"Default Off\",\"entry\":\"index.mjs\",\"capabilities\":[\"events:read\"],\"defaultEnabled\":false}"),
+        )?
+
+        let worker_script = r#"
+evlog="$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"host.shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      exit 0
+      ;;
+    *'"method":"plugin.activate"'*'"pluginId":"ext.defaulton"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"wireOps":[],"actions":[],"tools":[{"name":"show_widget","description":"Render widget","inputSchema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}},{"name":"render_ui","description":"Render OpenUI","inputSchema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}],"events":["domain:event"]}}\n' "$id" "$gen"
+      ;;
+    *'"method":"plugin.activate"'*'"pluginId":"yuki.generative-ui"'*|*'"method":"plugin.activate"'*'"pluginId":"yuki.code-review"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"wireOps":[],"actions":[],"tools":[],"events":[]}}\n' "$id" "$gen"
+      ;;
+    *'"method":"plugin.callTool"'*'"toolName":"show_widget"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"content":[{"type":"text","text":"Rendered widget ok"}],"isError":false}}}\n' "$id" "$gen"
+      ;;
+    *'"method":"plugin.dispatchEvent"'*)
+      gen=$(printf '%s' "$line" | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')
+      printf '%s\n' "$line" >> "$evlog"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"generation":%s,"result":{"delivered":1}}}\n' "$id" "$gen"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        let db = SqliteDb.open(std.path.join(data_dir, "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_load_migrations("")?)?
+        let now_ms: i64 = 5_000i64
+
+        // Explicitly opt out `yuki.code-review` BEFORE restore so we verify explicit `"false"` is respected!
+        let _ = host_db_set_setting(db, "plugins.enabled.yuki.code-review", "false", now_ms)?
+
+        let rt = HostRuntimeState.new(false, .None, [], data_dir, .Some("/bin/sh"), ["-c", worker_script, "_", events_log.clone()])
+        defer {
+            domain_plugins_shutdown(db, mut rt)
+            let _ = host_api_shutdown_all(db, move rt)
+        }
+
+        // 1. Fresh DB `domain_plugins_restore`:
+        //    - Enables `ext.defaulton` (defaultEnabled: true, setting absent)
+        //    - Enables `yuki.generative-ui` (defaultEnabled: true, setting absent)
+        //    - Keeps `yuki.code-review` disabled (explicit user setting `"false"` NOT overridden!)
+        //    - Keeps `ext.defaultoff` & `yuki.market-watch` disabled (defaultEnabled: false)
+        domain_plugins_restore(db, mut rt, now_ms)
+        let owner = CallerContext.local(1u64, now_ms)
+        let list_res = domain_plugins_dispatch(db, mut rt, "plugins", "list", "{}", owner, now_ms)
+        assert list_res is .Some(.Ok { result_json, .. })
+            && result_json.contains("\"id\":\"ext.defaulton\"")
+            && result_json.contains("\"id\":\"yuki.memory-log\"")
+            && result_json.contains("\"toggleable\":false")
+            && result_json.contains("\"managedBy\":\"memory\"")
+        assert rt.subs.plugins is .Some(m)
+            && dmgr_is_active(m, "ext.defaulton")
+            && dmgr_is_active(m, DPLUG_ID_GENERATIVE_UI)
+            && !dmgr_is_active(m, DPLUG_ID_CODE_REVIEW)
+            && !dmgr_is_active(m, "ext.defaultoff")
+            && !dmgr_is_active(m, DPLUG_ID_MARKET_WATCH)
+
+        // 2. `yuki.memory-log` reflects `memory.logIndexEnabled` and refuses direct toggle (`plugin_managed`)!
+        let deny_mem = domain_plugins_dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"yuki.memory-log\",\"enabled\":true}", owner, now_ms)
+        assert deny_mem is .Some(.Err { problem_code: .Some("plugin_managed"), .. })
+        let _ = host_db_set_setting(db, "memory.logIndexEnabled", "true", now_ms + 1)?
+        let snap_mem_on = domain_plugins_project_state(db, rt, "plugins", false, now_ms + 1)
+        assert snap_mem_on is .Some(sm) && sm.sections[0].json.contains("\"id\":\"yuki.memory-log\"") && sm.sections[0].json.contains("\"managedBy\":\"memory\"")
+        assert dplug_memory_log_is_enabled(db)
+
+        // 3. MCP Tool Bridge: `domain_plugins_register_mcp_tools` + `tools/list` + `tools/call` (`plugin.callTool`)!
+        let list_mcp = domain_plugins_route_mcp_jsonrpc(
+            db, mut rt, "br-1", 1i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+            now_ms + 2,
+        )
+        assert list_mcp.status_code == 200u16
+            && list_mcp.body.contains("\"show_widget\"")
+            && list_mcp.body.contains("\"render_ui\"")
+            && list_mcp.body.contains("\"required\":[\"title\"]")
+
+        let call_mcp = domain_plugins_route_mcp_jsonrpc(
+            db, mut rt, "br-1", 1i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"show_widget\",\"arguments\":{\"title\":\"Chart\"}}}",
+            now_ms + 3,
+        )
+        assert call_mcp.status_code == 200u16
+            && call_mcp.body.contains("Rendered widget ok")
+            && !call_mcp.body.contains("\"isError\":true")
+
+        // 4. Domain Event Dispatch (`task:status_changed`, `task:updated`, `workspace:changed`, `conversation:message`)!
+        let d1 = domain_plugins_dispatch_event(
+            db, mut rt,
+            "{\"kind\":\"task:status_changed\",\"taskId\":\"t-1\",\"status\":\"in_review\",\"at\":5010}",
+            now_ms + 10,
+        )
+        assert d1 == 1u64
+        let d_unknown = domain_plugins_dispatch_event(
+            db, mut rt,
+            "{\"kind\":\"unsupported:event\",\"at\":5011}",
+            now_ms + 11,
+        )
+        assert d_unknown == 0u64
+
+        // `domain_plugins_poll` also automatically forwards matching pending domain events!
+        let pending: Vec<HostWireOutboundEvent> = [
+            HostWireOutboundEvent { conn_id: .None, target: "workspaces", name: "workspace:changed", data_json: "{\"taskId\":\"t-1\"}", at_ms: now_ms + 12 },
+        ]
+        let _ = domain_plugins_poll(db, mut rt, now_ms + 12, mut pending)
+        let logged = std.sys.Fs.read_text(events_log)?
+        assert logged.contains("task:status_changed") && logged.contains("workspace:changed")
+
+        // 5. Disabling `ext.defaulton` unmounts its MCP tools immediately!
+        let dis_res = domain_plugins_dispatch(db, mut rt, "plugins", "setEnabled", "{\"pluginId\":\"ext.defaulton\",\"enabled\":false}", owner, now_ms + 20)
+        assert dis_res is .Some(.Ok { .. })
+        let list_after = domain_plugins_route_mcp_jsonrpc(
+            db, mut rt, "br-1", 1i64,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}",
+            now_ms + 21,
+        )
+        assert !list_after.body.contains("\"show_widget\"")
+    }
+}
