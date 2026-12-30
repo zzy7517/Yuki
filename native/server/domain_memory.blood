@@ -62,18 +62,172 @@ priv struct MemDomSessionRow {
     updated_at: i64
     event_count: i64
     summary: Option<str>
+    keywords_json: str
     start_seq: Option<i64>
     end_seq: Option<i64>
 }
 
-priv fn mem_dom_db_path(data_dir: str) -> str {
-    std.path.join(data_dir, "memory.sqlite")
+pub fn mem_dom_db_path(data_dir: str) -> str {
+    std.path.join(data_dir, "memory-log.db")
 }
 
-/// Opens single-writer `<data_dir>/memory.sqlite`, initializes `memory_engine` schema
-/// plus companion metadata table for `created_at` / `expires_at` / `superseded_by`.
-priv fn mem_dom_open_db(data_dir: str) -> SqliteDb needs { SqliteFfi } fails { ServerError } {
-    let mdb = SqliteDb.open(mem_dom_db_path(data_dir), 5000)?
+priv fn mem_dom_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+/// Imports any unmigrated rows from a legacy `<data_dir>/memory.sqlite` into `<data_dir>/memory-log.db`.
+priv fn mem_dom_merge_legacy_sqlite(legacy_path: str, mdb: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    let old_db = SqliteDb.open_readonly(legacy_path, 5000)?
+    defer old_db.close_quiet()
+    if !host_sql_has_table(old_db, "memory_sessions") { return }
+    mdb.with_transaction() {
+        {
+            let sel = old_db.prepare(
+                "SELECT id, scope, project_id, project_name, conversation_id, task_id, title, kind,
+                        started_at, updated_at, event_count, archived, deleted
+                 FROM memory_sessions;",
+            )?
+            defer sel.finalize_quiet()
+            let ins = mdb.prepare(
+                "INSERT OR IGNORE INTO memory_sessions
+                 (id, scope, project_id, project_name, conversation_id, task_id, title, kind,
+                  started_at, updated_at, event_count, archived, deleted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);",
+            )?
+            defer ins.finalize_quiet()
+            while sel.step()? is .Row {
+                ins.reset()?
+                ins.bind_text(1, sel.column_text(0)?)?
+                ins.bind_text(2, mem_normalize_scope(sel.column_text(1)?))?
+                ins.bind_opt_text(3, sel.column_text_opt(2)?)?
+                ins.bind_opt_text(4, sel.column_text_opt(3)?)?
+                ins.bind_opt_text(5, sel.column_text_opt(4)?)?
+                ins.bind_opt_text(6, sel.column_text_opt(5)?)?
+                ins.bind_text(7, sel.column_text(6)?)?
+                ins.bind_text(8, sel.column_text(7)?)?
+                ins.bind_i64(9, sel.column_i64(8))?
+                ins.bind_i64(10, sel.column_i64(9))?
+                ins.bind_i64(11, sel.column_i64(10))?
+                ins.bind_i64(12, sel.column_i64(11))?
+                ins.bind_i64(13, sel.column_i64(12))?
+                let _ = ins.step()?
+            }
+        }
+        if host_sql_has_table(old_db, "memory_events") {
+            let sel = old_db.prepare(
+                "SELECT id, session_id, seq, ts, role, kind, tool_name, file_path, is_error, content,
+                        source_table, source_session_id, source_entry_seq, source_revision,
+                        redacted, has_full_text, original_len
+                 FROM memory_events;",
+            )?
+            defer sel.finalize_quiet()
+            let ins = mdb.prepare(
+                "INSERT OR IGNORE INTO memory_events
+                 (id, session_id, seq, ts, role, kind, tool_name, file_path, is_error, content,
+                  source_table, source_session_id, source_entry_seq, source_revision,
+                  redacted, has_full_text, original_len)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17);",
+            )?
+            defer ins.finalize_quiet()
+            while sel.step()? is .Row {
+                let eid = sel.column_i64(0)
+                let content = sel.column_text(9)?
+                let tool = sel.column_text_opt(6)?
+                ins.reset()?
+                ins.bind_i64(1, eid)?
+                ins.bind_text(2, sel.column_text(1)?)?
+                ins.bind_i64(3, sel.column_i64(2))?
+                ins.bind_i64(4, sel.column_i64(3))?
+                ins.bind_text(5, sel.column_text(4)?)?
+                ins.bind_text(6, sel.column_text(5)?)?
+                ins.bind_opt_text(7, tool)?
+                ins.bind_opt_text(8, sel.column_text_opt(7)?)?
+                ins.bind_i64(9, sel.column_i64(8))?
+                ins.bind_text(10, content)?
+                ins.bind_text(11, sel.column_text(10)?)?
+                ins.bind_text(12, sel.column_text(11)?)?
+                ins.bind_i64(13, sel.column_i64(12))?
+                ins.bind_i64(14, sel.column_i64(13))?
+                ins.bind_i64(15, sel.column_i64(14))?
+                ins.bind_i64(16, sel.column_i64(15))?
+                ins.bind_i64(17, sel.column_i64(16))?
+                let _ = ins.step()?
+                let tstr = tool ?? ""
+                insert_fts_row(mdb, "INSERT OR IGNORE INTO memory_events_fts_u61 (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
+                insert_fts_row(mdb, "INSERT OR IGNORE INTO memory_events_fts_tri (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
+            }
+        }
+        if host_sql_has_table(old_db, "memory_event_texts") {
+            let sel = old_db.prepare("SELECT event_id, content FROM memory_event_texts;")?
+            defer sel.finalize_quiet()
+            let ins = mdb.prepare("INSERT OR IGNORE INTO memory_event_texts (event_id, content) VALUES (?1, ?2);")?
+            defer ins.finalize_quiet()
+            while sel.step()? is .Row {
+                ins.reset()?
+                ins.bind_i64(1, sel.column_i64(0))?
+                ins.bind_text(2, sel.column_text(1)?)?
+                let _ = ins.step()?
+            }
+        }
+        if host_sql_has_table(old_db, "memory_hot_cache") {
+            let sel = old_db.prepare(
+                "SELECT id, scope, cache_key, value, source_event_ids, hit_count, status, updated_at FROM memory_hot_cache;",
+            )?
+            defer sel.finalize_quiet()
+            let ins = mdb.prepare(
+                "INSERT OR IGNORE INTO memory_hot_cache
+                 (id, scope, cache_key, value, source_event_ids, hit_count, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8);",
+            )?
+            defer ins.finalize_quiet()
+            while sel.step()? is .Row {
+                ins.reset()?
+                ins.bind_text(1, sel.column_text(0)?)?
+                ins.bind_text(2, mem_normalize_scope(sel.column_text(1)?))?
+                ins.bind_text(3, sel.column_text(2)?)?
+                ins.bind_text(4, sel.column_text(3)?)?
+                ins.bind_text(5, sel.column_text(4)?)?
+                ins.bind_i64(6, sel.column_i64(5))?
+                ins.bind_text(7, sel.column_text(6)?)?
+                ins.bind_i64(8, sel.column_i64(7))?
+                let _ = ins.step()?
+            }
+        }
+    }?
+}
+
+/// Opens single-writer `<data_dir>/memory-log.db` (auto-migrating `<data_dir>/memory.sqlite`
+/// if present), initializes `memory_engine` schema plus companion metadata table.
+priv fn mem_dom_open_db(data_dir: str) -> SqliteDb needs { SqliteFfi, std.sys.Fs } fails { ServerError } {
+    let target_path = mem_dom_db_path(data_dir)
+    let legacy_path = std.path.join(data_dir, "memory.sqlite")
+    let has_target = mem_dom_file_exists(target_path)
+    let has_legacy = mem_dom_file_exists(legacy_path)
+    let should_merge_legacy = false
+    if !has_target && has_legacy {
+        // Checkpoint WAL cleanly before moving `memory.sqlite` -> `memory-log.db`.
+        if (try SqliteDb.open(legacy_path, 5000)) is .Ok(tmp_old) {
+            tmp_old.exec("PRAGMA wal_checkpoint(TRUNCATE);") ?? ()
+            tmp_old.close_quiet()
+        }
+        if (try std.sys.Fs.rename(legacy_path, target_path)) is .Ok(_) {
+            if mem_dom_file_exists("$legacy_path-wal") {
+                std.sys.Fs.rename("$legacy_path-wal", "$target_path-wal") ?? ()
+            }
+            if mem_dom_file_exists("$legacy_path-shm") {
+                std.sys.Fs.rename("$legacy_path-shm", "$target_path-shm") ?? ()
+            }
+        } else {
+            should_merge_legacy = true
+        }
+    } else if has_target && has_legacy {
+        should_merge_legacy = true
+    }
+
+    let mdb = SqliteDb.open(target_path, 5000)?
     if (try {
         mem_init_schema(mdb)?
         mdb.exec(
@@ -84,6 +238,9 @@ priv fn mem_dom_open_db(data_dir: str) -> SqliteDb needs { SqliteFfi } fails { S
                 superseded_by TEXT
              );",
         )?
+        if should_merge_legacy {
+            mem_dom_merge_legacy_sqlite(legacy_path, mdb) ?? ()
+        }
     }) is .Err(err) {
         mdb.close_quiet()
         fail err
@@ -155,14 +312,25 @@ priv fn mem_dom_sync_if_enabled(host_db: SqliteDb, mdb: SqliteDb) needs { Sqlite
     let has_host_rows = host_db.query_i64(
         "SELECT EXISTS(SELECT 1 FROM conversation) OR EXISTS(SELECT 1 FROM session_entry);",
     )? != 0i64
+    let has_tasks = host_sql_has_table(host_db, "task")
+        && match try host_db.query_i64("SELECT EXISTS(SELECT 1 FROM task);") {
+            .Ok(v) => v != 0i64,
+            .Err(_) => false,
+        }
     let cur = mem_read_cursor(mdb, "session_entry")?
-    if !has_host_rows && cur.last_rowid == 0i64 && cur.repair_through == 0i64 {
+    if !has_host_rows && !has_tasks && cur.last_rowid == 0i64 && cur.repair_through == 0i64 {
         return
     }
     let leader_id = mem_dom_global_leader_conv_id(host_db)?
     let log_disabled = match host_db_get_setting(host_db, "memory.logIndexEnabled")? {
         .Some(row) => row.value.trim() == "false",
-        .None => false,
+        .None => match host_db_get_setting(host_db, "leader.memory")? {
+            .Some(lrow) => match host_json_with_object(lrow.value, { d => acp_json_opt_bool(d, "logIndexEnabled") }) {
+                .Ok(.Some(false)) => true,
+                _ => false,
+            },
+            .None => false,
+        },
     }
     if log_disabled {
         mem_dom_refresh_visibility_only(host_db, mdb, leader_id)?
@@ -188,8 +356,8 @@ priv fn mem_dom_active_projects(host_db: SqliteDb) -> Vec<MemDomProjectInfo> nee
     out
 }
 
-/// Strictly validates browser scope: ONLY `"personal"` or `"project:<id>"` for an active
-/// (non-archived, non-deleted, `kind = 'project'`) project (PM 142 scope isolation).
+/// Strictly validates browser scope: ONLY `"personal"`, `"project:<id>"`, or Node-compat
+/// `"project-<id>"` for an active (`kind = 'project'`, non-archived, non-deleted) project.
 priv fn mem_dom_require_scope(
     host_db: SqliteDb,
     raw_scope: str,
@@ -201,8 +369,7 @@ priv fn mem_dom_require_scope(
             project_name: .None,
         })
     }
-    if trimmed.starts_with("project:") && trimmed.len() > 8 {
-        let pid = trimmed[8..trimmed.len()].clone()
+    if mem_scope_project_id(trimmed) is .Some(pid) {
         let q: Result<Option<str>, ServerError> = try {
             let stmt = host_db.prepare(
                 "SELECT name FROM project
@@ -221,7 +388,7 @@ priv fn mem_dom_require_scope(
         match q {
             .Ok(.Some(pname)) => {
                 return .Ok(MemDomScopeResolved {
-                    scope: trimmed.clone(),
+                    scope: "project:$pid",
                     project_name: .Some(pname),
                 })
             },
@@ -242,16 +409,22 @@ priv fn mem_dom_file_size(path: str) -> i64 needs { std.sys.Fs } {
     }
 }
 
-priv fn mem_dom_scope_stats(mdb: SqliteDb, scope: str) -> MemDomScopeStats needs { SqliteFfi } fails { ServerError } {
+priv fn mem_dom_scope_stats(mdb: SqliteDb, scope: str, now_ms: i64) -> MemDomScopeStats needs { SqliteFfi } fails { ServerError } {
+    let vars = mem_scope_variants(scope)
+    let ph = mem_build_qmarks(1, vars.len())
+    let now_idx = 1 + vars.len().to_i32()
     let notes_count: i64 = 0
     let notes_upd: Option<i64> = .None
     {
         let s = mdb.prepare(
-            "SELECT COUNT(*), MAX(updated_at) FROM memory_hot_cache
-             WHERE scope = ?1 AND status = 'active';",
+            "SELECT COUNT(*), MAX(c.updated_at) FROM memory_hot_cache c
+             LEFT JOIN memory_hot_cache_ext e ON e.id = c.id
+             WHERE c.scope IN ($ph) AND c.status = 'active'
+               AND (COALESCE(e.expires_at, c.expires_at) IS NULL OR COALESCE(e.expires_at, c.expires_at) > ?$now_idx);",
         )?
         defer s.finalize_quiet()
-        s.bind_text(1, scope)?
+        for i in 0..vars.len() { s.bind_text(1 + i.to_i32(), vars[i])? }
+        s.bind_i64(now_idx, now_ms)?
         if s.step()? is .Row {
             notes_count = s.column_i64(0)
             notes_upd = s.column_i64_opt(1)?
@@ -262,10 +435,10 @@ priv fn mem_dom_scope_stats(mdb: SqliteDb, scope: str) -> MemDomScopeStats needs
     {
         let s = mdb.prepare(
             "SELECT COUNT(*), MAX(updated_at) FROM memory_sessions
-             WHERE scope = ?1 AND archived = 0 AND deleted = 0;",
+             WHERE scope IN ($ph) AND archived = 0 AND deleted = 0;",
         )?
         defer s.finalize_quiet()
-        s.bind_text(1, scope)?
+        for i in 0..vars.len() { s.bind_text(1 + i.to_i32(), vars[i])? }
         if s.step()? is .Row {
             sessions_count = s.column_i64(0)
             sess_upd = s.column_i64_opt(1)?
@@ -320,22 +493,26 @@ priv fn mem_dom_encode_cache_entry(row: MemDomCacheRow, project_name: Option<str
 }
 
 priv fn mem_dom_read_cache_row(mdb: SqliteDb, scope: str, id: str) -> Option<MemDomCacheRow> needs { SqliteFfi } fails { ServerError } {
+    let vars = mem_scope_variants(scope)
+    let ph = mem_build_qmarks(2, vars.len())
     let stmt = mdb.prepare(
         "SELECT c.id, c.scope, c.cache_key, c.value, c.source_event_ids, c.hit_count, c.status,
-                e.superseded_by, COALESCE(e.created_at, c.updated_at), c.updated_at, e.expires_at
+                COALESCE(e.superseded_by, c.superseded_by),
+                COALESCE(e.created_at, NULLIF(c.created_at, 0), c.updated_at),
+                c.updated_at, COALESCE(e.expires_at, c.expires_at)
          FROM memory_hot_cache c
          LEFT JOIN memory_hot_cache_ext e ON e.id = c.id
-         WHERE c.id = ?1 AND c.scope = ?2
+         WHERE c.id = ?1 AND c.scope IN ($ph)
          LIMIT 1;",
     )?
     defer stmt.finalize_quiet()
     stmt.bind_text(1, id)?
-    stmt.bind_text(2, scope)?
+    for i in 0..vars.len() { stmt.bind_text(2 + i.to_i32(), vars[i])? }
     match stmt.step()? {
         .Done => .None,
         .Row => .Some(MemDomCacheRow {
             id: stmt.column_text(0)?,
-            scope: stmt.column_text(1)?,
+            scope: mem_normalize_scope(stmt.column_text(1)?),
             key: stmt.column_text(2)?,
             value: stmt.column_text(3)?,
             source_event_ids_json: stmt.column_text(4)?,
@@ -353,30 +530,40 @@ priv fn mem_dom_list_cache_rows(
     mdb: SqliteDb,
     scope: str,
     include_inactive: bool,
+    now_ms: i64,
 ) -> Vec<MemDomCacheRow> needs { SqliteFfi } fails { ServerError } {
+    let vars = mem_scope_variants(scope)
+    let ph = mem_build_qmarks(1, vars.len())
+    let now_idx = 1 + vars.len().to_i32()
     let sql = if include_inactive {
         "SELECT c.id, c.scope, c.cache_key, c.value, c.source_event_ids, c.hit_count, c.status,
-                e.superseded_by, COALESCE(e.created_at, c.updated_at), c.updated_at, e.expires_at
+                COALESCE(e.superseded_by, c.superseded_by),
+                COALESCE(e.created_at, NULLIF(c.created_at, 0), c.updated_at),
+                c.updated_at, COALESCE(e.expires_at, c.expires_at)
          FROM memory_hot_cache c
          LEFT JOIN memory_hot_cache_ext e ON e.id = c.id
-         WHERE c.scope = ?1
+         WHERE c.scope IN ($ph)
          ORDER BY c.updated_at DESC, c.id DESC;"
     } else {
         "SELECT c.id, c.scope, c.cache_key, c.value, c.source_event_ids, c.hit_count, c.status,
-                e.superseded_by, COALESCE(e.created_at, c.updated_at), c.updated_at, e.expires_at
+                COALESCE(e.superseded_by, c.superseded_by),
+                COALESCE(e.created_at, NULLIF(c.created_at, 0), c.updated_at),
+                c.updated_at, COALESCE(e.expires_at, c.expires_at)
          FROM memory_hot_cache c
          LEFT JOIN memory_hot_cache_ext e ON e.id = c.id
-         WHERE c.scope = ?1 AND c.status = 'active'
+         WHERE c.scope IN ($ph) AND c.status = 'active'
+           AND (COALESCE(e.expires_at, c.expires_at) IS NULL OR COALESCE(e.expires_at, c.expires_at) > ?$now_idx)
          ORDER BY c.updated_at DESC, c.id DESC;"
     }
     let stmt = mdb.prepare(sql)?
     defer stmt.finalize_quiet()
-    stmt.bind_text(1, scope)?
+    for i in 0..vars.len() { stmt.bind_text(1 + i.to_i32(), vars[i])? }
+    if !include_inactive { stmt.bind_i64(now_idx, now_ms)? }
     let out: Vec<MemDomCacheRow> = []
     while stmt.step()? is .Row {
         out.push(MemDomCacheRow {
             id: stmt.column_text(0)?,
-            scope: stmt.column_text(1)?,
+            scope: mem_normalize_scope(stmt.column_text(1)?),
             key: stmt.column_text(2)?,
             value: stmt.column_text(3)?,
             source_event_ids_json: stmt.column_text(4)?,
@@ -447,9 +634,12 @@ priv fn mem_dom_encode_session_summary(
         .Some(s) => w.field_str("summary", s),
         .None => w.field_null("summary"),
     }
-    w.key("keywords")
-    w.begin_array()
-    w.end_array()
+    let kw_raw = if row.keywords_json.is_empty() { "[]" } else { row.keywords_json }
+    w.field_raw("keywords", kw_raw) ?? {
+        w.key("keywords")
+        w.begin_array()
+        w.end_array()
+    }
     w.key("toolsUsed")
     w.begin_array()
     for i in 0..tools.len() {
@@ -501,38 +691,6 @@ priv fn mem_dom_slice_chars(text: str, offset: u64, limit: u64) -> (str, u64, bo
     (slice, total, has_more)
 }
 
-priv fn mem_dom_escape_like(term: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(term.len() + 4)
-    b.push_byte('%')
-    for i in 0..term.len() {
-        let c = term.byte(i)
-        if c == 0u8 { continue }
-        if c == '%' || c == '_' || c == '\\' {
-            b.push_byte('\\')
-        }
-        b.push_byte(c)
-    }
-    b.push_byte('%')
-    b.into_str_lossy()
-}
-
-priv fn mem_dom_fts_literal(term: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(term.len() + 2)
-    b.push_byte('"')
-    for i in 0..term.len() {
-        let c = term.byte(i)
-        if c == 0u8 { continue }
-        if c == '"' {
-            b.push_byte('"')
-            b.push_byte('"')
-        } else {
-            b.push_byte(c)
-        }
-    }
-    b.push_byte('"')
-    b.into_str_lossy()
-}
-
 // ============================================================================
 // Handlers for ALL 8 Canonical P0 `memory.*` Ops
 // ============================================================================
@@ -540,6 +698,7 @@ priv fn mem_dom_fts_literal(term: str) -> str {
 priv fn mem_dom_handle_overview(
     host_db: SqliteDb,
     data_dir: str,
+    now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let mdb = match try mem_dom_open_db(data_dir) {
         .Ok(d) => d,
@@ -554,7 +713,7 @@ priv fn mem_dom_handle_overview(
         .Ok(p) => p,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let personal_stats = match try mem_dom_scope_stats(mdb, MEM_DOM_PERSONAL) {
+    let personal_stats = match try mem_dom_scope_stats(mdb, MEM_DOM_PERSONAL, now_ms) {
         .Ok(st) => st,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
     }
@@ -563,7 +722,7 @@ priv fn mem_dom_handle_overview(
     for i in 0..active_projects.len() {
         let p = active_projects[i]
         let sc = "project:${p.id}"
-        let st = match try mem_dom_scope_stats(mdb, sc) {
+        let st = match try mem_dom_scope_stats(mdb, sc, now_ms) {
             .Ok(s) => s,
             .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
         }
@@ -663,13 +822,15 @@ priv fn mem_dom_handle_read_scope(
     host_db: SqliteDb,
     data_dir: str,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let raw_scope = acp_json_opt_str(doc, "scope") ?? ""
     let resolved = match mem_dom_require_scope(host_db, raw_scope) {
         .Ok(r) => r,
         .Err(err_res) => return err_res,
     }
     let include_inactive = acp_json_opt_bool(doc, "includeInactive") ?? false
+    let include_lt = acp_json_opt_bool(doc, "includeLongTerm") ?? true
     let raw_limit = acp_json_opt_i64(doc, "sessionLimit") ?? 50i64
     let session_limit = if raw_limit < 1i64 { 1i64 } else if raw_limit > 100i64 { 100i64 } else { raw_limit }
     let lt_page = acp_json_opt_i64(doc, "longTermPage") ?? 1i64
@@ -686,30 +847,33 @@ priv fn mem_dom_handle_read_scope(
         return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
     }
 
-    let entries = match try mem_dom_list_cache_rows(mdb, resolved.scope, include_inactive) {
+    let entries = match try mem_dom_list_cache_rows(mdb, resolved.scope, include_inactive, now_ms) {
         .Ok(rows) => rows,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
     }
 
+    let vars = mem_scope_variants(resolved.scope)
+    let sc_ph = mem_build_qmarks(1, vars.len())
+    let lim_idx = 1 + vars.len().to_i32()
     let sessions_res: Result<Vec<MemDomSessionRow>, ServerError> = try {
         let stmt = mdb.prepare(
             "SELECT s.id, s.scope, s.project_id, s.project_name, s.conversation_id, s.task_id,
                     s.title, s.kind, s.started_at, s.updated_at, s.event_count,
-                    idx.summary, idx.start_seq, idx.end_seq
+                    idx.summary, COALESCE(idx.keywords, '[]'), idx.start_seq, idx.end_seq
              FROM memory_sessions s
              LEFT JOIN memory_session_index idx ON idx.session_id = s.id
-             WHERE s.scope = ?1 AND s.archived = 0 AND s.deleted = 0
+             WHERE s.scope IN ($sc_ph) AND s.archived = 0 AND s.deleted = 0
              ORDER BY s.updated_at DESC
-             LIMIT ?2;",
+             LIMIT ?$lim_idx;",
         )?
         defer stmt.finalize_quiet()
-        stmt.bind_text(1, resolved.scope)?
-        stmt.bind_i64(2, session_limit)?
+        for i in 0..vars.len() { stmt.bind_text(1 + i.to_i32(), vars[i])? }
+        stmt.bind_i64(lim_idx, session_limit)?
         let out: Vec<MemDomSessionRow> = []
         while stmt.step()? is .Row {
             out.push(MemDomSessionRow {
                 id: stmt.column_text(0)?,
-                scope: stmt.column_text(1)?,
+                scope: mem_normalize_scope(stmt.column_text(1)?),
                 project_id: stmt.column_text_opt(2)?,
                 project_name: stmt.column_text_opt(3)?,
                 conversation_id: stmt.column_text_opt(4)?,
@@ -720,8 +884,9 @@ priv fn mem_dom_handle_read_scope(
                 updated_at: stmt.column_i64(9),
                 event_count: stmt.column_i64(10),
                 summary: stmt.column_text_opt(11)?,
-                start_seq: stmt.column_i64_opt(12)?,
-                end_seq: stmt.column_i64_opt(13)?,
+                keywords_json: stmt.column_text(12)?,
+                start_seq: stmt.column_i64_opt(13)?,
+                end_seq: stmt.column_i64_opt(14)?,
             })
         }
         .Ok(out)
@@ -732,6 +897,27 @@ priv fn mem_dom_handle_read_scope(
         .Ok(s) => s,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("memory_unavailable") },
     }
+
+    let lt_json_opt: Option<str> = if include_lt {
+        match try mem_load_longterm_config(host_db, data_dir) {
+            .Ok((lt_cfg, _)) if lt_cfg.provider == "mastra" => {
+                match try mem_mastra_inspect(data_dir, resolved.scope, lt_page) {
+                    .Ok((txt, more)) => {
+                        let lw = std.json.Writer.with_capacity(128 + txt.len())
+                        lw.begin_object()
+                        lw.field_str("provider", "mastra")
+                        lw.field_bool("enabled", lt_cfg.enabled)
+                        lw.field_str("text", txt)
+                        lw.field_bool("hasMore", more)
+                        lw.end_object()
+                        .Some(lw.finish())
+                    },
+                    .Err(_) => .None,
+                }
+            },
+            _ => .None,
+        }
+    } else { .None }
 
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"entries\":[")
@@ -748,7 +934,12 @@ priv fn mem_dom_handle_read_scope(
         }
         out.push_str(sjson)
     }
-    out.push_str("]}")
+    out.push_byte(']')
+    if lt_json_opt is .Some(ltj) {
+        out.push_str(",\"longTerm\":")
+        out.push_str(ltj)
+    }
+    out.push_byte('}')
     .Ok { result_json: out.into_str_lossy(), events: [] }
 }
 
@@ -757,7 +948,7 @@ priv fn mem_dom_handle_set_note(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
     let raw_scope = acp_json_opt_str(doc, "scope") ?? ""
     let resolved = match mem_dom_require_scope(host_db, raw_scope) {
         .Ok(r) => r,
@@ -854,8 +1045,8 @@ priv fn mem_dom_handle_set_note(
             {
                 let ins = mdb.prepare(
                     "INSERT INTO memory_hot_cache
-                     (id, scope, cache_key, value, source_event_ids, hit_count, status, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 'active', ?6);",
+                     (id, scope, cache_key, value, source_event_ids, hit_count, status, created_at, updated_at, expires_at, superseded_by)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 'active', ?6, ?6, ?7, NULL);",
                 )?
                 defer ins.finalize_quiet()
                 ins.bind_text(1, note_id)?
@@ -864,6 +1055,7 @@ priv fn mem_dom_handle_set_note(
                 ins.bind_text(4, redacted_val)?
                 ins.bind_text(5, source_ids_json)?
                 ins.bind_i64(6, now_ms)?
+                ins.bind_opt_i64(7, expires_at)?
                 let _ = ins.step()?
             }
             {
@@ -912,7 +1104,7 @@ priv fn mem_dom_handle_remove_note(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let raw_scope = acp_json_opt_str(doc, "scope") ?? ""
     let resolved = match mem_dom_require_scope(host_db, raw_scope) {
         .Ok(r) => r,
@@ -965,7 +1157,7 @@ priv fn mem_dom_handle_restore_note(
     data_dir: str,
     doc: std.json.Cursor,
     now_ms: i64,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let raw_scope = acp_json_opt_str(doc, "scope") ?? ""
     let resolved = match mem_dom_require_scope(host_db, raw_scope) {
         .Ok(r) => r,
@@ -989,7 +1181,11 @@ priv fn mem_dom_handle_restore_note(
     let .Some(row) = existing else {
         return .Ok { result_json: "{\"restored\":false,\"entry\":null}", events: [] }
     }
-    if row.status == "active" {
+    let is_expired = match row.expires_at {
+        .Some(exp) => exp <= now_ms,
+        .None => false,
+    }
+    if row.status == "active" && !is_expired {
         return .Ok { result_json: "{\"restored\":false,\"entry\":null}", events: [] }
     }
 
@@ -1038,7 +1234,10 @@ priv fn mem_dom_handle_restore_note(
 
             {
                 let act = mdb.prepare(
-                    "UPDATE memory_hot_cache SET status = 'active', updated_at = ?1
+                    "UPDATE memory_hot_cache
+                     SET status = 'active', superseded_by = NULL,
+                         expires_at = CASE WHEN expires_at IS NOT NULL AND expires_at <= ?1 THEN NULL ELSE expires_at END,
+                         updated_at = ?1
                      WHERE id = ?2 AND scope = ?3;",
                 )?
                 defer act.finalize_quiet()
@@ -1051,11 +1250,14 @@ priv fn mem_dom_handle_restore_note(
                 let ext = mdb.prepare(
                     "INSERT INTO memory_hot_cache_ext (id, created_at, expires_at, superseded_by)
                      VALUES (?1, ?2, NULL, NULL)
-                     ON CONFLICT(id) DO UPDATE SET superseded_by = NULL;",
+                     ON CONFLICT(id) DO UPDATE SET
+                       superseded_by = NULL,
+                       expires_at = CASE WHEN memory_hot_cache_ext.expires_at IS NOT NULL AND memory_hot_cache_ext.expires_at <= ?3 THEN NULL ELSE memory_hot_cache_ext.expires_at END;",
                 )?
                 defer ext.finalize_quiet()
                 ext.bind_text(1, note_id)?
                 ext.bind_i64(2, row.created_at)?
+                ext.bind_i64(3, now_ms)?
                 let _ = ext.step()?
             }
         }?
@@ -1080,7 +1282,7 @@ priv fn mem_dom_handle_read_events(
     host_db: SqliteDb,
     data_dir: str,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let raw_scope = acp_json_opt_str(doc, "scope") ?? ""
     let resolved = match mem_dom_require_scope(host_db, raw_scope) {
         .Ok(r) => r,
@@ -1217,7 +1419,7 @@ priv fn mem_dom_handle_search_sessions(
     host_db: SqliteDb,
     data_dir: str,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let raw_scope = acp_json_opt_str(doc, "scope") ?? ""
     let resolved = match mem_dom_require_scope(host_db, raw_scope) {
         .Ok(r) => r,
@@ -1239,175 +1441,45 @@ priv fn mem_dom_handle_search_sessions(
         return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
     }
 
-    let terms = mem_extract_terms(query, false)
-    let search_terms: Vec<str> = []
-    for i in 0..terms.len() {
-        search_terms.push(terms[i].term.clone())
-    }
-    if search_terms.is_empty() {
-        search_terms.push(query.clone())
-    }
-
-    // Collect matching event rows strictly inside `resolved.scope` and active sessions.
-    let seen_ids: Vec<i64> = []
-    let hit_jsons: Vec<str> = []
-
-    let query_res: Result<(), ServerError> = try {
-        // 1. FTS5 unicode61 search on first extracted term (fast index path)
-        for ti in 0..search_terms.len() {
-            if hit_jsons.len().to_i64() >= limit { break }
-            let term = search_terms[ti]
-            let fts_q = mem_dom_fts_literal(term)
-            let fts_stmt = mdb.prepare(
-                "SELECT e.id, e.session_id, s.scope, s.project_name, e.seq, e.ts, e.role, e.kind,
-                        e.tool_name, s.title, e.content, e.original_len, e.has_full_text
-                 FROM memory_events_fts_u61 f
-                 JOIN memory_events e ON e.id = f.rowid
-                 JOIN memory_sessions s ON s.id = e.session_id
-                 WHERE memory_events_fts_u61 MATCH ?1
-                   AND s.scope = ?2 AND s.archived = 0 AND s.deleted = 0
-                 ORDER BY e.ts DESC, e.id DESC
-                 LIMIT ?3;",
-            )?
-            defer fts_stmt.finalize_quiet()
-            fts_stmt.bind_text(1, fts_q)?
-            fts_stmt.bind_text(2, resolved.scope)?
-            fts_stmt.bind_i64(3, limit)?
-            while fts_stmt.step()? is .Row {
-                if hit_jsons.len().to_i64() >= limit { break }
-                let eid = fts_stmt.column_i64(0)
-                let dup = for k in 0..seen_ids.len() { if seen_ids[k] == eid { break true } } else { false }
-                if dup { continue }
-                seen_ids.push(eid)
-                let content = fts_stmt.column_text(10)?
-                let raw_orig = fts_stmt.column_i64(11)
-                let orig_len = if raw_orig > 0 { raw_orig.to_u64() } else { mem_utf8_to_utf16(content).len() }
-                let has_full = fts_stmt.column_i64(12) != 0
-                let snippet = mem_build_snippet(
-                    content,
-                    orig_len,
-                    has_full,
-                    search_terms.slice(0, search_terms.len()),
-                    180u32,
-                    .None,
-                ).text
-                let w = std.json.Writer.with_capacity(256 + snippet.len())
-                w.begin_object()
-                w.field_i64("eventId", eid)
-                w.field_str("sessionId", fts_stmt.column_text(1)?)
-                w.field_str("scope", fts_stmt.column_text(2)?)
-                let pn: Option<str> = match fts_stmt.column_text_opt(3)? {
-                    .Some(p) if !p.is_empty() => .Some(p),
-                    _ => match resolved.project_name {
-                        .Some(rpn) => .Some(rpn.clone()),
-                        .None => .None,
-                    },
-                }
-                if pn is .Some(pname) {
-                    w.field_str("projectName", pname)
-                }
-                w.field_i64("seq", fts_stmt.column_i64(4))
-                w.field_i64("ts", fts_stmt.column_i64(5))
-                w.field_str("role", fts_stmt.column_text(6)?)
-                w.field_str("kind", fts_stmt.column_text(7)?)
-                match fts_stmt.column_text_opt(8)? {
-                    .Some(tn) => w.field_str("toolName", tn),
-                    .None => w.field_null("toolName"),
-                }
-                w.field_str("sessionTitle", fts_stmt.column_text(9)?)
-                w.field_str("snippet", snippet)
-                w.end_object()
-                hit_jsons.push(w.finish())
-            }
+    let hits = mem_search_events(
+        mdb,
+        [resolved.scope],
+        query,
+        MemSearchOptions { limit, role: .None, kind: .None, session_id: .None },
+    )
+    let w = std.json.Writer.with_capacity(64 + hits.len() * 256u64)
+    w.begin_object()
+    w.key("hits")
+    w.begin_array()
+    for i in 0..hits.len() {
+        let h = hits[i]
+        w.begin_object()
+        w.field_i64("eventId", h.event_id)
+        w.field_str("sessionId", h.session_id)
+        w.field_str("scope", h.scope)
+        match h.project_name {
+            .Some(p) if !p.is_empty() => w.field_str("projectName", p),
+            _ => if resolved.project_name is .Some(rpn) { w.field_str("projectName", rpn) },
         }
-
-        // 2. LIKE fallback (handles CJK substrings, punctuation-heavy identifiers, short terms)
-        if hit_jsons.len().to_i64() < limit {
-            let pat = mem_dom_escape_like(query)
-            let like_stmt = mdb.prepare(
-                "SELECT e.id, e.session_id, s.scope, s.project_name, e.seq, e.ts, e.role, e.kind,
-                        e.tool_name, s.title, e.content, e.original_len, e.has_full_text
-                 FROM memory_events e
-                 JOIN memory_sessions s ON s.id = e.session_id
-                 WHERE s.scope = ?1 AND s.archived = 0 AND s.deleted = 0
-                   AND (e.content LIKE ?2 ESCAPE '\\' OR COALESCE(e.tool_name, '') LIKE ?2 ESCAPE '\\')
-                 ORDER BY e.ts DESC, e.id DESC
-                 LIMIT ?3;",
-            )?
-            defer like_stmt.finalize_quiet()
-            like_stmt.bind_text(1, resolved.scope)?
-            like_stmt.bind_text(2, pat)?
-            like_stmt.bind_i64(3, limit)?
-            while like_stmt.step()? is .Row {
-                if hit_jsons.len().to_i64() >= limit { break }
-                let eid = like_stmt.column_i64(0)
-                let dup = for k in 0..seen_ids.len() { if seen_ids[k] == eid { break true } } else { false }
-                if dup { continue }
-                seen_ids.push(eid)
-                let content = like_stmt.column_text(10)?
-                let raw_orig = like_stmt.column_i64(11)
-                let orig_len = if raw_orig > 0 { raw_orig.to_u64() } else { mem_utf8_to_utf16(content).len() }
-                let has_full = like_stmt.column_i64(12) != 0
-                let snippet = mem_build_snippet(
-                    content,
-                    orig_len,
-                    has_full,
-                    search_terms.slice(0, search_terms.len()),
-                    180u32,
-                    .None,
-                ).text
-                let w = std.json.Writer.with_capacity(256 + snippet.len())
-                w.begin_object()
-                w.field_i64("eventId", eid)
-                w.field_str("sessionId", like_stmt.column_text(1)?)
-                w.field_str("scope", like_stmt.column_text(2)?)
-                let pn: Option<str> = match like_stmt.column_text_opt(3)? {
-                    .Some(p) if !p.is_empty() => .Some(p),
-                    _ => match resolved.project_name {
-                        .Some(rpn) => .Some(rpn.clone()),
-                        .None => .None,
-                    },
-                }
-                if pn is .Some(pname) {
-                    w.field_str("projectName", pname)
-                }
-                w.field_i64("seq", like_stmt.column_i64(4))
-                w.field_i64("ts", like_stmt.column_i64(5))
-                w.field_str("role", like_stmt.column_text(6)?)
-                w.field_str("kind", like_stmt.column_text(7)?)
-                match like_stmt.column_text_opt(8)? {
-                    .Some(tn) => w.field_str("toolName", tn),
-                    .None => w.field_null("toolName"),
-                }
-                w.field_str("sessionTitle", like_stmt.column_text(9)?)
-                w.field_str("snippet", snippet)
-                w.end_object()
-                hit_jsons.push(w.finish())
-            }
-        }
-        .Ok(())
-    } catch {
-        err => .Err(err),
+        w.field_i64("seq", h.seq)
+        w.field_i64("ts", h.ts)
+        w.field_str("role", h.role)
+        w.field_str("kind", h.kind)
+        host_json_write_opt_str(mut w, "toolName", h.tool_name)
+        w.field_str("sessionTitle", h.session_title)
+        w.field_str("snippet", h.snippet)
+        w.end_object()
     }
-    if query_res is .Err(err) {
-        return .Err { message: err.format(), problem_code: .Some("memory_unavailable") }
-    }
-
-    let out = std.bytes.Bytes.with_capacity(64 + hit_jsons.len() * 256)
-    out.push_str("{\"hits\":[")
-    for i in 0..hit_jsons.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str(hit_jsons[i])
-    }
-    out.push_str("]}")
-    .Ok { result_json: out.into_str_lossy(), events: [] }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
 }
 
 priv fn mem_dom_handle_read_session(
     host_db: SqliteDb,
     data_dir: str,
     doc: std.json.Cursor,
-) -> HostApiCallResult needs { SqliteFfi } {
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
     let raw_scope = acp_json_opt_str(doc, "scope") ?? ""
     let resolved = match mem_dom_require_scope(host_db, raw_scope) {
         .Ok(r) => r,
@@ -1617,10 +1689,10 @@ pub fn domain_memory_dispatch(
     }
     let data_dir = rt.subs.data_dir.clone()
     if action == "overview" {
-        return .Some(mem_dom_handle_overview(db, data_dir))
+        return .Some(mem_dom_handle_overview(db, data_dir, now_ms))
     }
     if action == "readScope" {
-        return .Some(mem_dom_handle_read_scope(db, data_dir, doc))
+        return .Some(mem_dom_handle_read_scope(db, data_dir, doc, now_ms))
     }
     if action == "setNote" {
         return .Some(mem_dom_handle_set_note(db, data_dir, doc, now_ms))

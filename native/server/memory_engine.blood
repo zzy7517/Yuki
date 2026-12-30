@@ -111,13 +111,28 @@ pub fn mem_init_schema(mem_db: SqliteDb) needs { SqliteFfi } fails { ServerError
             session_id TEXT PRIMARY KEY REFERENCES memory_sessions (id) ON DELETE CASCADE,
             scope TEXT NOT NULL,
             summary TEXT NOT NULL,
+            keywords TEXT NOT NULL DEFAULT '[]',
+            tools_used TEXT NOT NULL DEFAULT '[]',
             start_seq INTEGER NOT NULL,
             end_seq INTEGER NOT NULL,
             event_count INTEGER NOT NULL,
+            source TEXT NOT NULL DEFAULT 'auto',
             updated_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS memory_session_index_scope_updated
             ON memory_session_index (scope, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS memory_topic_pointers (
+            id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            hint TEXT NOT NULL,
+            session_id TEXT NOT NULL REFERENCES memory_sessions (id) ON DELETE CASCADE,
+            start_seq INTEGER NOT NULL,
+            end_seq INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS memory_topic_pointers_scope_topic_session
+            ON memory_topic_pointers (scope, topic, session_id);
         CREATE TABLE IF NOT EXISTS memory_hot_cache (
             id TEXT PRIMARY KEY,
             scope TEXT NOT NULL,
@@ -126,11 +141,40 @@ pub fn mem_init_schema(mem_db: SqliteDb) needs { SqliteFfi } fails { ServerError
             source_event_ids TEXT NOT NULL DEFAULT '[]',
             hit_count INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'invalidated')),
-            updated_at INTEGER NOT NULL
+            superseded_by TEXT,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            expires_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS memory_hot_cache_scope_status
-            ON memory_hot_cache (scope, status, hit_count DESC, updated_at DESC);",
+            ON memory_hot_cache (scope, status, hit_count DESC, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS memory_events_file_path
+            ON memory_events (file_path) WHERE file_path IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS memory_events_is_error
+            ON memory_events (is_error, ts DESC) WHERE is_error = 1;",
     )?
+    if !host_table_has_col(mem_db, "memory_sessions", "history_revision")? {
+        mem_db.exec("ALTER TABLE memory_sessions ADD COLUMN history_revision INTEGER NOT NULL DEFAULT 0;")?
+    }
+    if !host_table_has_col(mem_db, "memory_session_index", "keywords")? {
+        mem_db.exec("ALTER TABLE memory_session_index ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]';")?
+    }
+    if !host_table_has_col(mem_db, "memory_session_index", "tools_used")? {
+        mem_db.exec("ALTER TABLE memory_session_index ADD COLUMN tools_used TEXT NOT NULL DEFAULT '[]';")?
+    }
+    if !host_table_has_col(mem_db, "memory_session_index", "source")? {
+        mem_db.exec("ALTER TABLE memory_session_index ADD COLUMN source TEXT NOT NULL DEFAULT 'auto';")?
+    }
+    if !host_table_has_col(mem_db, "memory_hot_cache", "created_at")? {
+        mem_db.exec("ALTER TABLE memory_hot_cache ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;")?
+    }
+    if !host_table_has_col(mem_db, "memory_hot_cache", "expires_at")? {
+        mem_db.exec("ALTER TABLE memory_hot_cache ADD COLUMN expires_at INTEGER;")?
+    }
+    if !host_table_has_col(mem_db, "memory_hot_cache", "superseded_by")? {
+        mem_db.exec("ALTER TABLE memory_hot_cache ADD COLUMN superseded_by TEXT;")?
+    }
+    mem_import_node_legacy_tables(mem_db)?
 }
 
 /// Reads the independent memory progress cursor for `source_name`.
@@ -280,7 +324,8 @@ priv fn insert_fts_row(mem_db: SqliteDb, sql: str, event_id: i64, content: str, 
 // Replay-idempotent insert into `memory_events` + dual FTS5 indexes with ADR-0010 pre-storage redaction.
 priv fn append_memory_event(
     mem_db: SqliteDb, session_id: str, ts: i64, role: str, kind: str, tool_name: Option<str>,
-    raw_content: str, source_table: str, source_session_id: str, source_entry_seq: i64, source_revision: i64,
+    file_path: Option<str>, is_error: bool, raw_content: str,
+    source_table: str, source_session_id: str, source_entry_seq: i64, source_revision: i64,
 ) -> bool needs { SqliteFfi } fails { ServerError } {
     let scrubbed = mem_redact_secrets(raw_content)
     let raw_u = mem_utf8_to_utf16(scrubbed.text)
@@ -306,7 +351,7 @@ priv fn append_memory_event(
                 session_id, seq, ts, role, kind, tool_name, file_path, is_error,
                 content, source_table, source_session_id, source_entry_seq,
                 source_revision, redacted, has_full_text, original_len
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);",
         )?
         defer ins.finalize_quiet()
         ins.bind_text(1, session_id)?
@@ -315,14 +360,16 @@ priv fn append_memory_event(
         ins.bind_text(4, role)?
         ins.bind_text(5, kind)?
         ins.bind_opt_text(6, tool_name)?
-        ins.bind_text(7, stored_content)?
-        ins.bind_text(8, source_table)?
-        ins.bind_text(9, source_session_id)?
-        ins.bind_i64(10, source_entry_seq)?
-        ins.bind_i64(11, source_revision)?
-        ins.bind_i64(12, is_redacted)?
-        ins.bind_i64(13, has_full)?
-        ins.bind_i64(14, orig_len.to_i64())?
+        ins.bind_opt_text(7, file_path)?
+        ins.bind_i64(8, if is_error { 1i64 } else { 0i64 })?
+        ins.bind_text(9, stored_content)?
+        ins.bind_text(10, source_table)?
+        ins.bind_text(11, source_session_id)?
+        ins.bind_i64(12, source_entry_seq)?
+        ins.bind_i64(13, source_revision)?
+        ins.bind_i64(14, is_redacted)?
+        ins.bind_i64(15, has_full)?
+        ins.bind_i64(16, orig_len.to_i64())?
         let _ = ins.step()?
     }
 
@@ -402,19 +449,30 @@ priv fn rebuild_session_index(mem_db: SqliteDb, session_id: str) needs { SqliteF
     let count: i64 = 0
     let first_text = ""
     let last_text = ""
+    let kw_texts: Vec<str> = []
+    let tools_used: Vec<str> = []
     {
-        let estmt = mem_db.prepare("SELECT seq, ts, content FROM memory_events WHERE session_id = ?1 ORDER BY seq ASC;")?
+        let estmt = mem_db.prepare("SELECT seq, ts, tool_name, content FROM memory_events WHERE session_id = ?1 ORDER BY seq ASC;")?
         defer estmt.finalize_quiet()
         estmt.bind_text(1, session_id)?
         while estmt.step()? is .Row {
             let seq = estmt.column_i64(0)
             let ts = estmt.column_i64(1)
-            let content = estmt.column_text(2)?
+            let tname = estmt.column_text_opt(2)?
+            let content = estmt.column_text(3)?
             if count == 0 { first_seq = seq; first_text = content.clone() }
+            if kw_texts.len() < 40u64 { kw_texts.push(content.clone()) }
+            if tname is .Some(tn) && !tn.is_empty() && tools_used.len() < 12u64 && !host_vec_contains_str(tools_used, tn) {
+                tools_used.push(tn)
+            }
             last_seq = seq; last_ts = ts; last_text = content; count += 1
         }
     }
     if count == 0 { return }
+
+    let keywords = mem_extract_session_keywords(kw_texts.slice(0, kw_texts.len()))
+    let kw_json = host_json_encode_str_array(keywords)
+    let tools_json = host_json_encode_str_array(tools_used)
 
     let fu = mem_utf8_to_utf16(first_text)
     let fc = collapse_ws_vec(fu.slice(0, fu.len()))
@@ -435,20 +493,26 @@ priv fn rebuild_session_index(mem_db: SqliteDb, session_id: str) needs { SqliteF
     }
 
     let istmt = mem_db.prepare(
-        "INSERT INTO memory_session_index (session_id, scope, summary, start_seq, end_seq, event_count, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO memory_session_index (session_id, scope, summary, keywords, tools_used, start_seq, end_seq, event_count, source, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'auto', ?9)
          ON CONFLICT(session_id) DO UPDATE SET
-           scope = excluded.scope, summary = excluded.summary, start_seq = excluded.start_seq,
-           end_seq = excluded.end_seq, event_count = excluded.event_count, updated_at = excluded.updated_at;",
+           scope = excluded.scope,
+           summary = CASE WHEN memory_session_index.source = 'llm' AND memory_session_index.end_seq = excluded.end_seq THEN memory_session_index.summary ELSE excluded.summary END,
+           keywords = excluded.keywords, tools_used = excluded.tools_used,
+           start_seq = excluded.start_seq, end_seq = excluded.end_seq, event_count = excluded.event_count,
+           source = CASE WHEN memory_session_index.source = 'llm' AND memory_session_index.end_seq = excluded.end_seq THEN 'llm' ELSE 'auto' END,
+           updated_at = excluded.updated_at;",
     )?
     defer istmt.finalize_quiet()
     istmt.bind_text(1, session_id)?
     istmt.bind_text(2, scope)?
     istmt.bind_text(3, sb.into_str_lossy())?
-    istmt.bind_i64(4, first_seq)?
-    istmt.bind_i64(5, last_seq)?
-    istmt.bind_i64(6, count)?
-    istmt.bind_i64(7, last_ts)?
+    istmt.bind_text(4, kw_json)?
+    istmt.bind_text(5, tools_json)?
+    istmt.bind_i64(6, first_seq)?
+    istmt.bind_i64(7, last_seq)?
+    istmt.bind_i64(8, count)?
+    istmt.bind_i64(9, last_ts)?
     let _ = istmt.step()?
 }
 
@@ -525,6 +589,8 @@ priv struct DecodedEntryPayload {
     role: str
     kind: str
     tool_name: Option<str>
+    file_path: Option<str>
+    is_error: bool
     content: str
 }
 
@@ -532,6 +598,18 @@ priv fn decode_entry_payload(raw: str) -> DecodedEntryPayload {
     if raw.len() > 0 && raw.byte(0) == '{' {
         let role_raw = extract_json_string_field(raw, "role")
         let tool_name = extract_json_string_field(raw, "toolName")
+        let is_err = raw.contains("\"isError\":true") || raw.contains("\"is_error\":true")
+        if raw.contains("\"type\":\"toolCall\"") || raw.contains("\"type\": \"toolCall\"") {
+            let tname = extract_json_string_field(raw, "name") ?? tool_name ?? "tool_call"
+            let fp_opt = extract_json_string_field(raw, "file_path")
+            if fp_opt.is_none() { fp_opt = extract_json_string_field(raw, "filePath") }
+            if fp_opt.is_none() { fp_opt = extract_json_string_field(raw, "path") }
+            if fp_opt.is_none() { fp_opt = extract_json_string_field(raw, "target_file") }
+            if fp_opt.is_none() { fp_opt = extract_json_string_field(raw, "filename") }
+            return DecodedEntryPayload {
+                role: "assistant", kind: "tool_call", tool_name: .Some(tname), file_path: fp_opt, is_error: false, content: raw.clone(),
+            }
+        }
         if extract_json_string_field(raw, "text") is .Some(txt) {
             let (role, kind) = match role_raw {
                 .Some("user") => ("user", "user_msg"),
@@ -539,10 +617,12 @@ priv fn decode_entry_payload(raw: str) -> DecodedEntryPayload {
                 .Some("tool") => ("tool", "tool_result"),
                 _ => ("assistant", "assistant_msg"),
             }
-            return DecodedEntryPayload { role, kind, tool_name, content: txt }
+            let err_txt = is_err || host_starts_with(txt.trim(), "Error:") || host_starts_with(txt.trim(), "Command failed")
+            let is_err_res = kind == "tool_result" && err_txt
+            return DecodedEntryPayload { role, kind, tool_name, file_path: .None, is_error: is_err_res, content: txt }
         }
     }
-    DecodedEntryPayload { role: "assistant", kind: "assistant_msg", tool_name: .None, content: raw.clone() }
+    DecodedEntryPayload { role: "assistant", kind: "assistant_msg", tool_name: .None, file_path: .None, is_error: false, content: raw.clone() }
 }
 
 priv struct HostConvRow {
@@ -830,7 +910,7 @@ pub fn mem_sync_from_host(
             let sid = "conv:$conv_id"
             let dec = decode_entry_payload(r.message)
             if append_memory_event(
-                mem_db, sid, r.created_at, dec.role, dec.kind, dec.tool_name, dec.content,
+                mem_db, sid, r.created_at, dec.role, dec.kind, dec.tool_name, dec.file_path, dec.is_error, dec.content,
                 "session_entry", r.rt_session_id, r.seq, 0,
             )? {
                 synced_events += 1
@@ -839,6 +919,13 @@ pub fn mem_sync_from_host(
                 skipped_duplicates += 1
             }
         }
+
+        // Sync additional host tables with independent cursors: `message`, `task`, `task_activity` (M-106).
+        let extra_synced = mem_sync_extra_tables_tx(
+            host_db, mem_db, visible_ids.slice(0, visible_ids.len()),
+            backfill_ids.slice(0, backfill_ids.len()), mut touched_sessions,
+        )?
+        synced_events += extra_synced
 
         for i in 0..touched_sessions.len() { rebuild_session_index(mem_db, touched_sessions[i])? }
         write_cursor(
@@ -867,7 +954,7 @@ pub fn mem_replay_session_entries(mem_db: SqliteDb, entries: [MemReplayEntry]) -
                 .Some(e.conversation_id.clone()), .None, e.session_title, "chat", e.ts, e.ts, false, false,
             )?
             if append_memory_event(
-                mem_db, sid, e.ts, e.role, e.kind, e.tool_name.clone(), e.content,
+                mem_db, sid, e.ts, e.role, e.kind, e.tool_name.clone(), .None, false, e.content,
                 "session_entry", e.source_session_id, e.source_entry_seq, 0,
             )? {
                 inserted_count += 1
@@ -951,8 +1038,9 @@ priv fn build_placeholders(start_idx: i32, count: u64) -> str {
 pub fn mem_read_event_text(
     db: SqliteDb, authorized_scopes: [str], event_id: i64,
 ) -> Option<str> needs { SqliteFfi } fails { ServerError } {
-    if authorized_scopes.len() == 0 { return .None }
-    let scopes = build_placeholders(2, authorized_scopes.len())
+    let expanded = mem_expand_scopes(authorized_scopes)
+    if expanded.len() == 0 { return .None }
+    let scopes = build_placeholders(2, expanded.len())
     let stmt = db.prepare(
         "SELECT CASE WHEN e.has_full_text THEN t.content ELSE e.content END
          FROM memory_events e JOIN memory_sessions s ON s.id = e.session_id
@@ -961,8 +1049,8 @@ pub fn mem_read_event_text(
     )?
     defer stmt.finalize_quiet()
     stmt.bind_i64(1, event_id)?
-    for i in 0..authorized_scopes.len() {
-        stmt.bind_text(2 + i.to_i32(), authorized_scopes[i])?
+    for i in 0..expanded.len() {
+        stmt.bind_text(2 + i.to_i32(), expanded[i])?
     }
     if stmt.step()? is .Row { stmt.column_text_opt(0)? } else { .None }
 }
@@ -1179,11 +1267,12 @@ priv fn record_term_hits(
 
 /// Runs authorized-scope 0-token historical precheck against `mem_db` (SQLite FTS5 + LIKE).
 pub fn mem_precheck(mem_db: SqliteDb, opts: MemPrecheckOptions) -> MemPrecheckResult needs { SqliteFfi } fails { ServerError } {
-    if opts.authorized_scopes.len() == 0 {
+    let expanded = mem_expand_scopes(opts.authorized_scopes.slice(0, opts.authorized_scopes.len()))
+    if expanded.len() == 0 {
         return MemPrecheckResult { clues: [], text: "", estimated_tokens: 0, recall_cue_detected: false }
     }
     let recall_cue = mem_has_recall_cue(opts.query)
-    let scopes = opts.authorized_scopes.slice(0, opts.authorized_scopes.len())
+    let scopes = expanded.slice(0, expanded.len())
     let global_leader = vec_contains_str(scopes, "personal")
     let extracted = mem_extract_terms(opts.query, global_leader)
     if extracted.len() == 0 {
@@ -1214,19 +1303,36 @@ pub fn mem_precheck(mem_db: SqliteDb, opts: MemPrecheckOptions) -> MemPrecheckRe
 /// Formats an authorized-scope L0 hot cache + L1 session index prompt note within `max_chars`
 /// (line-granular truncation), optionally appending precheck clues within `precheck_max_tokens`.
 pub fn mem_format_prompt_note(mem_db: SqliteDb, opts: MemPromptNoteOptions) -> str needs { SqliteFfi } fails { ServerError } {
-    if opts.authorized_scopes.len() == 0 { return "" }
-    let scopes = opts.authorized_scopes.slice(0, opts.authorized_scopes.len())
+    mem_format_prompt_note_at(mem_db, opts, .None)?
+}
+
+priv fn mem_format_prompt_note_at(
+    mem_db: SqliteDb,
+    opts: MemPromptNoteOptions,
+    now_ms_opt: Option<i64>,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let expanded = mem_expand_scopes(opts.authorized_scopes.slice(0, opts.authorized_scopes.len()))
+    if expanded.len() == 0 { return "" }
+    let scopes = expanded.slice(0, expanded.len())
     let scope_ph = build_placeholders(1, scopes.len())
     let max_chars = if opts.max_chars == 0 { MEM_DEFAULT_PROMPT_MAX_CHARS } else { opts.max_chars }
 
     let hot_lines: Vec<str> = []
     {
+        let now_idx = 1 + scopes.len().to_i32()
+        let exp_clause = match now_ms_opt {
+            .Some(_) => "(expires_at IS NULL OR expires_at > ?$now_idx)",
+            .None => "(expires_at IS NULL OR expires_at > CAST(strftime('%s', 'now') AS INTEGER) * 1000)",
+        }
         let stmt = mem_db.prepare(
             "SELECT cache_key, value, updated_at FROM memory_hot_cache
-             WHERE scope IN ($scope_ph) AND status = 'active' ORDER BY hit_count DESC, updated_at DESC LIMIT 12;",
+             WHERE scope IN ($scope_ph) AND status = 'active'
+               AND $exp_clause
+             ORDER BY hit_count DESC, updated_at DESC LIMIT 12;",
         )?
         defer stmt.finalize_quiet()
         for i in 0..scopes.len() { stmt.bind_text(1 + i.to_i32(), scopes[i])? }
+        if now_ms_opt is .Some(now_ms) { stmt.bind_i64(now_idx, now_ms)? }
         while stmt.step()? is .Row {
             hot_lines.push("- ${stmt.column_text(0)?}: ${stmt.column_text(1)?} (recorded: ${format_utc_date(stmt.column_i64(2))})")
         }
@@ -1468,15 +1574,21 @@ pub fn mem_run_probe(work_dir: str) -> MemProbeReport needs { SqliteFfi } fails 
     }
 }
 
-/// CLI entrypoint for `yuki-server memory-probe [--dir <temp-dir>]` (always isolated in TempDir).
-pub fn mem_dispatch_probe(args: Vec<str>) -> u8 needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// CLI entrypoint for `yuki-server memory-probe [--dir <temp-dir>] [--extended]` (always isolated in TempDir).
+pub fn mem_dispatch_probe(
+    args: Vec<str>,
+) -> u8 needs { SqliteFfi, TlsFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let dir_override: Option<str> = .None
+    let extended = false
     let idx: u64 = 1
     while idx < args.len() {
         if args[idx] == "--dir" {
             if idx + 1 >= args.len() { std.sys.Stdio.eprintln("yuki-server: --dir requires a path"); return 2 }
             dir_override = .Some(args[idx + 1].clone())
             idx += 2
+        } else if args[idx] == "--extended" {
+            extended = true
+            idx += 1
         } else {
             std.sys.Stdio.eprintln("yuki-server: unexpected argument '${args[idx]}' for memory-probe")
             return 2
@@ -1492,6 +1604,11 @@ pub fn mem_dispatch_probe(args: Vec<str>) -> u8 needs { SqliteFfi, std.sys.Env, 
     }
     let outcome: u8 = try {
         let r = mem_run_probe(tmp.path())?
+        if extended {
+            if !domain_memory_run_extended_probe(tmp.path()) {
+                fail ServerError.Assertion { detail: "extended W3C-9 memory probe failed" }
+            }
+        }
         let line = "ok memory rollback=${r.rolled_back_indexed} committed=${r.committed_indexed} replay_dups=${r.replay_duplicates} catchup=${r.catchup_indexed} tail_reuse=${r.tail_reuse_indexed} cursor_rb=${r.rollback_cursor_preserved} scope_a=${r.project_a_hits} scope_b=${r.project_b_hits} leaks=${r.cross_project_leaks} mandatory_id=${r.mandatory_id_hits} budget_tok=${r.budget_tokens} note_chars=${r.prompt_note_chars} remote_seq_intact=${r.remote_seq_intact}\n"
         let b = std.bytes.Bytes.with_capacity(line.len())
         b.push_str(line)
@@ -1502,4 +1619,99 @@ pub fn mem_dispatch_probe(args: Vec<str>) -> u8 needs { SqliteFfi, std.sys.Env, 
     }
     tmp.close_quiet()
     outcome
+}
+
+/// One-time idempotent migration from Node `memory-log.db` tables (`sessions`, `events`,
+/// `session_index`, `hot_cache`, `topic_pointers`) into `memory_*`, normalizing `project-<id>`.
+priv fn mem_import_node_legacy_tables(mem_db: SqliteDb) needs { SqliteFfi } fails { ServerError } {
+    if !host_sql_has_table(mem_db, "sessions") { return }
+    if mem_read_cursor(mem_db, "node_legacy_migrated")?.last_rowid != 0i64 { return }
+    mem_db.with_transaction() {
+        {
+            let sel = mem_db.prepare(
+                "SELECT id, scope, project_id, project_name, conversation_id, task_id, title, kind, started_at, updated_at, event_count, archived, deleted FROM sessions;",
+            )?
+            defer sel.finalize_quiet()
+            let ins = mem_db.prepare(
+                "INSERT OR IGNORE INTO memory_sessions (id, scope, project_id, project_name, conversation_id, task_id, title, kind, started_at, updated_at, event_count, archived, deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);",
+            )?
+            defer ins.finalize_quiet()
+            while sel.step()? is .Row {
+                ins.reset()?
+                ins.bind_text(1, sel.column_text(0)?)?; ins.bind_text(2, mem_normalize_scope(sel.column_text(1)?))?
+                ins.bind_opt_text(3, sel.column_text_opt(2)?)?; ins.bind_opt_text(4, sel.column_text_opt(3)?)?
+                ins.bind_opt_text(5, sel.column_text_opt(4)?)?; ins.bind_opt_text(6, sel.column_text_opt(5)?)?
+                ins.bind_text(7, sel.column_text(6)?)?; ins.bind_text(8, sel.column_text(7)?)?
+                ins.bind_i64(9, sel.column_i64(8))?; ins.bind_i64(10, sel.column_i64(9))?
+                ins.bind_i64(11, sel.column_i64(10))?; ins.bind_i64(12, sel.column_i64(11))?; ins.bind_i64(13, sel.column_i64(12))?
+                let _ = ins.step()?
+            }
+        }
+        if host_sql_has_table(mem_db, "events") {
+            let sel = mem_db.prepare(
+                "SELECT id, session_id, seq, ts, role, kind, tool_name, file_path, is_error, content, COALESCE(source_table, 'legacy'), COALESCE(source_id, CAST(id AS TEXT)), COALESCE(source_revision, 0), redacted, has_full_text FROM events;",
+            )?
+            defer sel.finalize_quiet()
+            let ins = mem_db.prepare(
+                "INSERT OR IGNORE INTO memory_events (id, session_id, seq, ts, role, kind, tool_name, file_path, is_error, content, source_table, source_session_id, source_entry_seq, source_revision, redacted, has_full_text, original_len) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17);",
+            )?
+            defer ins.finalize_quiet()
+            while sel.step()? is .Row {
+                let eid = sel.column_i64(0); let content = sel.column_text(9)?; let tool = sel.column_text_opt(6)?
+                ins.reset()?
+                ins.bind_i64(1, eid)?; ins.bind_text(2, sel.column_text(1)?)?; ins.bind_i64(3, sel.column_i64(2))?
+                ins.bind_i64(4, sel.column_i64(3))?; ins.bind_text(5, sel.column_text(4)?)?; ins.bind_text(6, sel.column_text(5)?)?
+                ins.bind_opt_text(7, tool)?; ins.bind_opt_text(8, sel.column_text_opt(7)?)?; ins.bind_i64(9, sel.column_i64(8))?
+                ins.bind_text(10, content)?; ins.bind_text(11, sel.column_text(10)?)?; ins.bind_text(12, sel.column_text(11)?)?
+                ins.bind_i64(13, sel.column_i64(2))?; ins.bind_i64(14, sel.column_i64(12))?; ins.bind_i64(15, sel.column_i64(13))?
+                ins.bind_i64(16, sel.column_i64(14))?; ins.bind_i64(17, mem_utf8_to_utf16(content).len().to_i64())?
+                let _ = ins.step()?
+                let tstr = tool ?? ""
+                insert_fts_row(mem_db, "INSERT OR IGNORE INTO memory_events_fts_u61 (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
+                insert_fts_row(mem_db, "INSERT OR IGNORE INTO memory_events_fts_tri (rowid, content, tool_name) VALUES (?1, ?2, ?3);", eid, content, tstr)?
+            }
+        }
+        if host_sql_has_table(mem_db, "session_index") {
+            let sel = mem_db.prepare("SELECT session_id, scope, summary, keywords, tools_used, start_seq, end_seq, event_count, source, updated_at FROM session_index;")?
+            defer sel.finalize_quiet()
+            let ins = mem_db.prepare("INSERT OR IGNORE INTO memory_session_index (session_id, scope, summary, keywords, tools_used, start_seq, end_seq, event_count, source, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);")?
+            defer ins.finalize_quiet()
+            while sel.step()? is .Row {
+                ins.reset()?
+                ins.bind_text(1, sel.column_text(0)?)?; ins.bind_text(2, mem_normalize_scope(sel.column_text(1)?))?
+                ins.bind_text(3, sel.column_text(2)?)?; ins.bind_text(4, sel.column_text(3)?)?; ins.bind_text(5, sel.column_text(4)?)?
+                ins.bind_i64(6, sel.column_i64(5))?; ins.bind_i64(7, sel.column_i64(6))?; ins.bind_i64(8, sel.column_i64(7))?
+                ins.bind_text(9, sel.column_text(8)?)?; ins.bind_i64(10, sel.column_i64(9))?
+                let _ = ins.step()?
+            }
+        }
+        if host_sql_has_table(mem_db, "hot_cache") {
+            let sel = mem_db.prepare("SELECT id, scope, cache_key, value, source_event_ids, hit_count, status, superseded_by, created_at, updated_at, expires_at FROM hot_cache;")?
+            defer sel.finalize_quiet()
+            let ins = mem_db.prepare("INSERT OR IGNORE INTO memory_hot_cache (id, scope, cache_key, value, source_event_ids, hit_count, status, superseded_by, created_at, updated_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);")?
+            defer ins.finalize_quiet()
+            while sel.step()? is .Row {
+                ins.reset()?
+                ins.bind_text(1, sel.column_text(0)?)?; ins.bind_text(2, mem_normalize_scope(sel.column_text(1)?))?
+                ins.bind_text(3, sel.column_text(2)?)?; ins.bind_text(4, sel.column_text(3)?)?; ins.bind_text(5, sel.column_text(4)?)?
+                ins.bind_i64(6, sel.column_i64(5))?; ins.bind_text(7, sel.column_text(6)?)?; ins.bind_opt_text(8, sel.column_text_opt(7)?)?
+                ins.bind_i64(9, sel.column_i64(8))?; ins.bind_i64(10, sel.column_i64(9))?; ins.bind_opt_i64(11, sel.column_i64_opt(10)?)?
+                let _ = ins.step()?
+            }
+        }
+        if host_sql_has_table(mem_db, "topic_pointers") {
+            let sel = mem_db.prepare("SELECT id, scope, topic, hint, session_id, start_seq, end_seq, updated_at FROM topic_pointers;")?
+            defer sel.finalize_quiet()
+            let ins = mem_db.prepare("INSERT OR IGNORE INTO memory_topic_pointers (id, scope, topic, hint, session_id, start_seq, end_seq, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);")?
+            defer ins.finalize_quiet()
+            while sel.step()? is .Row {
+                ins.reset()?
+                ins.bind_text(1, sel.column_text(0)?)?; ins.bind_text(2, mem_normalize_scope(sel.column_text(1)?))?
+                ins.bind_text(3, sel.column_text(2)?)?; ins.bind_text(4, sel.column_text(3)?)?; ins.bind_text(5, sel.column_text(4)?)?
+                ins.bind_i64(6, sel.column_i64(5))?; ins.bind_i64(7, sel.column_i64(6))?; ins.bind_i64(8, sel.column_i64(7))?
+                let _ = ins.step()?
+            }
+        }
+        write_cursor(mem_db, "node_legacy_migrated", MemCursorState { last_rowid: 1i64, last_token: "v1", repair_through: 0i64, repair_next: 0i64 }, 0i64)?
+    }?
 }

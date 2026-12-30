@@ -1,0 +1,1738 @@
+namespace yuki_server
+
+// ============================================================================
+// M-104 & M-106 Memory Prompt Injection, Dual-FTS5 Search & MCP Tools
+// (`native/server/domain_memory_mcp.blood`)
+//
+// Exports:
+//   - `mem_search_events`: Dual FTS5 (`unicode61` + `trigram`) + BM25 +
+//     stopword-filtered OR-fallback + LIKE fallback search (`search.ts` parity).
+//   - `mem_format_inspect`: Paged L0 + L1 formatter (`directory.ts:formatInspect`).
+//   - `mem_sql_query_readonly`: C-authorizer + strict AST-validated read-only
+//     SQL over scope-filtered views (`v_sessions`, `v_events`, `v_session_index`,
+//     `v_topic_pointers`, `v_hot_cache`).
+//   - `domain_memory_prompt_note`: Full turn prompt note combining 4-table sync,
+//     L0/L1 directory, 0-token precheck, and EverOS/Mastra long-term recall.
+//   - `domain_memory_register_mcp_tools` & `domain_memory_handle_mcp_tool`:
+//     5 `memory_*` MCP tools on `HostMcpServer`:
+//       `memory_search`, `memory_read`, `memory_hot_cache_set`,
+//       `memory_hot_cache_list`, `memory_sql_query`.
+// ============================================================================
+
+priv const MEM_SQL_DEFAULT_MAX_ROWS: i64 = 100
+priv const MEM_SQL_MAX_ROWS: i64 = 200
+priv const MEM_SQL_MAX_BYTES: u64 = 32_000
+
+pub struct MemDomainPromptNoteOptions {
+    pub authorized_scopes: Vec<str>
+    pub exclude_session_id: Option<str>
+    pub exclude_source_id: Option<str>
+    pub query: str
+    pub fresh: bool
+    pub include_precheck: bool
+    pub max_chars: u64
+    pub precheck_max_clues: u32
+    pub precheck_max_tokens: u32
+    pub now_ms: i64
+    pub everos_base_url: Option<str>
+}
+
+pub struct MemMcpContext {
+    pub authorized_scopes: Vec<str>
+    pub write_scope: str
+    pub current_session_id: Option<str>
+}
+
+// ============================================================================
+// M-106: Dual FTS5 (`unicode61` + `trigram`) + BM25 + OR-Fallback Search
+// ============================================================================
+
+priv struct MemRawSearchRow {
+    id: i64
+    session_id: str
+    scope: str
+    project_name: Option<str>
+    seq: i64
+    ts: i64
+    role: str
+    kind: str
+    tool_name: Option<str>
+    content: str
+    session_title: str
+    bm25: f64
+}
+
+priv fn mem_build_fts_and_query(query: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(query.len() + 16)
+    let i: u64 = 0u64
+    let n = query.len()
+    let count: u64 = 0u64
+    while i < n {
+        while i < n && (query.byte(i) == ' ' || query.byte(i) == '\t' || query.byte(i) == '\n' || query.byte(i) == '\r') {
+            i += 1
+        }
+        if i >= n { break }
+        let s = i
+        while i < n && query.byte(i) != ' ' && query.byte(i) != '\t' && query.byte(i) != '\n' && query.byte(i) != '\r' {
+            i += 1
+        }
+        let tok = std.bytes.Bytes.with_capacity(i - s)
+        for k in s..i {
+            let b = query.byte(k)
+            if b != '"' && b != 0u8 { tok.push_byte(b) }
+        }
+        let ts = tok.into_str_lossy().trim()
+        if ts.is_empty() { continue }
+        if count > 0u64 { out.push_byte(' ') }
+        out.push_byte('"')
+        out.push_str(ts)
+        out.push_byte('"')
+        count += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn mem_build_fts_or_query(terms: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let count: u64 = 0u64
+    for i in 0..terms.len() {
+        let t = terms[i]
+        if t.is_empty() { continue }
+        if count > 0u64 { out.push_str(" OR ") }
+        out.push_byte('"')
+        for k in 0..t.len() {
+            let b = t.byte(k)
+            if b == '"' || b == 0u8 { continue }
+            out.push_byte(b)
+        }
+        out.push_byte('"')
+        count += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn mem_search_query_fts(
+    mdb: SqliteDb,
+    table: str,
+    match_expr: str,
+    scopes: [str],
+    opts: MemSearchOptions,
+    row_limit: i64,
+) -> Vec<MemRawSearchRow> needs { SqliteFfi } {
+    if match_expr.is_empty() || scopes.len() == 0 { return [] }
+    let sc_ph = mem_build_qmarks(2, scopes.len())
+    let next_idx = 2 + scopes.len().to_i32()
+    let extra = std.bytes.Bytes.new()
+    let role_idx: i32 = 0
+    let kind_idx: i32 = 0
+    let sid_idx: i32 = 0
+    if opts.role is .Some(r) && !r.is_empty() {
+        role_idx = next_idx; next_idx += 1
+        extra.push_str(" AND e.role = ?$role_idx")
+    }
+    if opts.kind is .Some(k) && !k.is_empty() {
+        kind_idx = next_idx; next_idx += 1
+        extra.push_str(" AND e.kind = ?$kind_idx")
+    }
+    if opts.session_id is .Some(s) && !s.is_empty() {
+        sid_idx = next_idx; next_idx += 1
+        extra.push_str(" AND e.session_id = ?$sid_idx")
+    }
+    let lim_idx = next_idx
+    let extra_sql = extra.into_str_lossy()
+    let sql = "SELECT e.id, e.session_id, s.scope, s.project_name, e.seq, e.ts,
+                      e.role, e.kind, e.tool_name, e.content, s.title,
+                      CAST(bm25($table) AS TEXT)
+               FROM $table f
+               JOIN memory_events e ON e.id = f.rowid
+               JOIN memory_sessions s ON s.id = e.session_id
+               WHERE $table MATCH ?1
+                 AND s.scope IN ($sc_ph) AND s.archived = 0 AND s.deleted = 0$extra_sql
+               ORDER BY ROUND(bm25($table), 4) ASC, e.ts DESC, e.id DESC
+               LIMIT ?$lim_idx;"
+    try {
+        let stmt = mdb.prepare(sql)?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, match_expr)?
+        for i in 0..scopes.len() { stmt.bind_text(2 + i.to_i32(), scopes[i])? }
+        if role_idx > 0 { if opts.role is .Some(r) { stmt.bind_text(role_idx, r)? } }
+        if kind_idx > 0 { if opts.kind is .Some(k) { stmt.bind_text(kind_idx, k)? } }
+        if sid_idx > 0 { if opts.session_id is .Some(s) { stmt.bind_text(sid_idx, s)? } }
+        stmt.bind_i64(lim_idx, row_limit)?
+        let out: Vec<MemRawSearchRow> = []
+        while stmt.step()? is .Row {
+            let bm_str = stmt.column_text_opt(11)? ?? "0"
+            let bm = std.num.parse_f64(bm_str) ?? 0.0
+            out.push(MemRawSearchRow {
+                id: stmt.column_i64(0),
+                session_id: stmt.column_text(1)?,
+                scope: mem_normalize_scope(stmt.column_text(2)?),
+                project_name: stmt.column_text_opt(3)?,
+                seq: stmt.column_i64(4),
+                ts: stmt.column_i64(5),
+                role: stmt.column_text(6)?,
+                kind: stmt.column_text(7)?,
+                tool_name: stmt.column_text_opt(8)?,
+                content: stmt.column_text(9)?,
+                session_title: stmt.column_text(10)?,
+                bm25: bm,
+            })
+        }
+        out
+    } catch {
+        ServerError.Sqlite { .. } | ServerError.Io { .. } | ServerError.Framing { .. }
+        | ServerError.Timeout { .. } | ServerError.Cancelled { .. } | ServerError.Process { .. }
+        | ServerError.InvalidArg { .. } | ServerError.Assertion { .. } => [],
+    }
+}
+
+priv fn mem_escape_like_term(term: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(term.len() + 4)
+    b.push_byte('%')
+    for i in 0..term.len() {
+        let c = term.byte(i)
+        if c == 0u8 { continue }
+        if c == '%' || c == '_' || c == '\\' { b.push_byte('\\') }
+        b.push_byte(c)
+    }
+    b.push_byte('%')
+    b.into_str_lossy()
+}
+
+priv fn mem_search_query_like(
+    mdb: SqliteDb,
+    terms: [str],
+    scopes: [str],
+    opts: MemSearchOptions,
+    row_limit: i64,
+) -> Vec<MemRawSearchRow> needs { SqliteFfi } {
+    if terms.len() == 0 || scopes.len() == 0 { return [] }
+    let clauses = std.bytes.Bytes.new()
+    let idx: i32 = 1
+    for i in 0..terms.len() {
+        if i > 0 { clauses.push_str(" OR ") }
+        let p1 = idx; let p2 = idx + 1; idx += 2
+        clauses.push_str("(e.content LIKE ?$p1 ESCAPE '\\' OR COALESCE(e.tool_name, '') LIKE ?$p2 ESCAPE '\\')")
+    }
+    let sc_start = idx
+    let sc_ph = mem_build_qmarks(sc_start, scopes.len())
+    idx += scopes.len().to_i32()
+    let extra = std.bytes.Bytes.new()
+    let role_idx: i32 = 0
+    let kind_idx: i32 = 0
+    let sid_idx: i32 = 0
+    if opts.role is .Some(r) && !r.is_empty() {
+        role_idx = idx; idx += 1
+        extra.push_str(" AND e.role = ?$role_idx")
+    }
+    if opts.kind is .Some(k) && !k.is_empty() {
+        kind_idx = idx; idx += 1
+        extra.push_str(" AND e.kind = ?$kind_idx")
+    }
+    if opts.session_id is .Some(s) && !s.is_empty() {
+        sid_idx = idx; idx += 1
+        extra.push_str(" AND e.session_id = ?$sid_idx")
+    }
+    let lim_idx = idx
+    let sql = "SELECT e.id, e.session_id, s.scope, s.project_name, e.seq, e.ts,
+                      e.role, e.kind, e.tool_name, e.content, s.title
+               FROM memory_events e
+               JOIN memory_sessions s ON s.id = e.session_id
+               WHERE (${clauses.into_str_lossy()})
+                 AND s.scope IN ($sc_ph) AND s.archived = 0 AND s.deleted = 0${extra.into_str_lossy()}
+               ORDER BY e.ts DESC, e.id DESC
+               LIMIT ?$lim_idx;"
+    try {
+        let stmt = mdb.prepare(sql)?
+        defer stmt.finalize_quiet()
+        let bi: i32 = 1
+        for i in 0..terms.len() {
+            let pat = mem_escape_like_term(terms[i])
+            stmt.bind_text(bi, pat)?
+            stmt.bind_text(bi + 1, pat)?
+            bi += 2
+        }
+        for i in 0..scopes.len() { stmt.bind_text(sc_start + i.to_i32(), scopes[i])? }
+        if role_idx > 0 { if opts.role is .Some(r) { stmt.bind_text(role_idx, r)? } }
+        if kind_idx > 0 { if opts.kind is .Some(k) { stmt.bind_text(kind_idx, k)? } }
+        if sid_idx > 0 { if opts.session_id is .Some(s) { stmt.bind_text(sid_idx, s)? } }
+        stmt.bind_i64(lim_idx, row_limit)?
+        let out: Vec<MemRawSearchRow> = []
+        while stmt.step()? is .Row {
+            out.push(MemRawSearchRow {
+                id: stmt.column_i64(0),
+                session_id: stmt.column_text(1)?,
+                scope: mem_normalize_scope(stmt.column_text(2)?),
+                project_name: stmt.column_text_opt(3)?,
+                seq: stmt.column_i64(4),
+                ts: stmt.column_i64(5),
+                role: stmt.column_text(6)?,
+                kind: stmt.column_text(7)?,
+                tool_name: stmt.column_text_opt(8)?,
+                content: stmt.column_text(9)?,
+                session_title: stmt.column_text(10)?,
+                bm25: 0.0,
+            })
+        }
+        out
+    } catch {
+        ServerError.Sqlite { .. } | ServerError.Io { .. } | ServerError.Framing { .. }
+        | ServerError.Timeout { .. } | ServerError.Cancelled { .. } | ServerError.Process { .. }
+        | ServerError.InvalidArg { .. } | ServerError.Assertion { .. } => [],
+    }
+}
+
+priv fn mem_push_search_hit(
+    mut hits: Vec<MemSearchHit>,
+    mut seen_ids: Vec<i64>,
+    row: MemRawSearchRow,
+    query: str,
+    limit: u64,
+) {
+    if hits.len() >= limit { return }
+    for i in 0..seen_ids.len() { if seen_ids[i] == row.id { return } }
+    seen_ids.push(row.id)
+    let pname: Option<str> = if row.scope == "personal" {
+        .None
+    } else {
+        match row.project_name {
+            .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone()),
+            _ => .None,
+        }
+    }
+    hits.push(MemSearchHit {
+        event_id: row.id,
+        session_id: row.session_id.clone(),
+        scope: row.scope.clone(),
+        project_name: pname,
+        seq: row.seq,
+        ts: row.ts,
+        role: row.role.clone(),
+        kind: row.kind.clone(),
+        tool_name: row.tool_name.clone(),
+        session_title: row.session_title.clone(),
+        snippet: mem_make_search_snippet(row.content, query, 180u64),
+    })
+}
+
+priv fn mem_collect_or_rows(
+    rows: [MemRawSearchRow],
+    seen_ids: [i64],
+    mut cand_ids: Vec<i64>,
+    mut cands: Vec<MemRawSearchRow>,
+) {
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let already = for k in 0..seen_ids.len() { if seen_ids[k] == r.id { break true } } else { false }
+        if already { continue }
+        let found: Option<u64> = for k in 0..cand_ids.len() { if cand_ids[k] == r.id { break .Some(k) } } else { .None }
+        match found {
+            .Some(idx) => {
+                if r.bm25 < cands[idx].bm25 { cands[idx].bm25 = r.bm25 }
+            },
+            .None => {
+                cand_ids.push(r.id)
+                cands.push(r.clone())
+            },
+        }
+    }
+}
+
+/// Dual-FTS5 (`unicode61` + `trigram`) + BM25 + stopword-filtered OR-fallback + LIKE search.
+pub fn mem_search_events(
+    mdb: SqliteDb,
+    authorized_scopes: [str],
+    query: str,
+    opts: MemSearchOptions,
+) -> Vec<MemSearchHit> needs { SqliteFfi } {
+    let trimmed = query.trim()
+    let expanded = mem_expand_scopes(authorized_scopes)
+    if expanded.is_empty() || trimmed.is_empty() { return [] }
+    let limit_i64 = if opts.limit < 1i64 { 15i64 } else if opts.limit > 50i64 { 50i64 } else { opts.limit }
+    let limit = limit_i64.to_u64()
+    let sc_slice = expanded.slice(0, expanded.len())
+
+    let hits: Vec<MemSearchHit> = []
+    let seen_ids: Vec<i64> = []
+
+    // 1. Strict AND FTS5 unicode61 (BM25 ranked)
+    let fts_and = mem_build_fts_and_query(trimmed)
+    let u61_rows = mem_search_query_fts(mdb, "memory_events_fts_u61", fts_and, sc_slice, opts, limit_i64)
+    for i in 0..u61_rows.len() { mem_push_search_hit(mut hits, mut seen_ids, u61_rows[i], trimmed, limit) }
+
+    // 2. Strict AND FTS5 trigram for >= 3-char queries (CJK & substring symbols)
+    if mem_utf8_to_utf16(trimmed).len() >= 3u64 && hits.len() < limit {
+        let tri_rows = mem_search_query_fts(mdb, "memory_events_fts_tri", fts_and, sc_slice, opts, limit_i64)
+        for i in 0..tri_rows.len() { mem_push_search_hit(mut hits, mut seen_ids, tri_rows[i], trimmed, limit) }
+    }
+
+    // 3. Multi-word stopword-filtered FTS5 OR fallback + BM25/freshness re-ranking
+    if hits.len() < limit {
+        let or_terms = mem_extract_search_or_terms(trimmed)
+        if or_terms.len() >= 2u64 {
+            let cand_lim = if limit_i64 * 4i64 < 40i64 { 40i64 } else if limit_i64 * 4i64 > 200i64 { 200i64 } else { limit_i64 * 4i64 }
+            let cands: Vec<MemRawSearchRow> = []
+            let cand_ids: Vec<i64> = []
+            let r_u61 = mem_search_query_fts(mdb, "memory_events_fts_u61", mem_build_fts_or_query(or_terms.slice(0, or_terms.len())), sc_slice, opts, cand_lim)
+            mem_collect_or_rows(r_u61.slice(0, r_u61.len()), seen_ids.slice(0, seen_ids.len()), mut cand_ids, mut cands)
+            let tri_terms: Vec<str> = []
+            let cjk2_terms: Vec<str> = []
+            for i in 0..or_terms.len() {
+                let ulen = mem_utf8_to_utf16(or_terms[i]).len()
+                if ulen >= 3u64 { tri_terms.push(or_terms[i].clone()) }
+                else if mem_has_cjk(or_terms[i]) && ulen == 2u64 && cjk2_terms.len() < 4u64 {
+                    cjk2_terms.push(or_terms[i].clone())
+                }
+            }
+            if !tri_terms.is_empty() {
+                let r_tri = mem_search_query_fts(mdb, "memory_events_fts_tri", mem_build_fts_or_query(tri_terms.slice(0, tri_terms.len())), sc_slice, opts, cand_lim)
+                mem_collect_or_rows(r_tri.slice(0, r_tri.len()), seen_ids.slice(0, seen_ids.len()), mut cand_ids, mut cands)
+            }
+            if !cjk2_terms.is_empty() {
+                let r_lk = mem_search_query_like(mdb, cjk2_terms.slice(0, cjk2_terms.len()), sc_slice, opts, cand_lim)
+                mem_collect_or_rows(r_lk.slice(0, r_lk.len()), seen_ids.slice(0, seen_ids.len()), mut cand_ids, mut cands)
+            }
+            if !cands.is_empty() {
+                let max_ts: i64 = 0
+                for i in 0..cands.len() { if cands[i].ts > max_ts { max_ts = cands[i].ts } }
+                let lower_terms: Vec<str> = []
+                for i in 0..or_terms.len() { lower_terms.push(host_ascii_lower(or_terms[i])) }
+                let scores: Vec<f64> = Vec.with_capacity(cands.len())
+                let ord: Vec<u64> = Vec.with_capacity(cands.len())
+                for i in 0..cands.len() {
+                    let c = cands[i]
+                    let hay = host_ascii_lower("${c.content}\n${c.tool_name ?? ""}")
+                    let matched: i64 = 0
+                    for ti in 0..lower_terms.len() { if hay.contains(lower_terms[ti]) { matched += 1 } }
+                    let m_eff = if matched < 1i64 { 1.0 } else { matched.to_f64() }
+                    let raw_bm = if -c.bm25 > 0.0 { -c.bm25 } else { 0.0 }
+                    let bm_norm = raw_bm / (raw_bm + 5.0)
+                    let age_days = if max_ts > c.ts { (max_ts - c.ts).to_f64() / 86_400_000.0 } else { 0.0 }
+                    let fresh_norm = 1.0 / (1.0 + age_days / 30.0)
+                    scores.push(m_eff * 100.0 + bm_norm * 30.0 + fresh_norm * 15.0)
+                    ord.push(i)
+                }
+                ord.sort_by { a, b =>
+                    if scores[b] > scores[a] { return .Greater }
+                    if scores[b] < scores[a] { return .Less }
+                    if cands[b].ts != cands[a].ts { return cands[b].ts.cmp(cands[a].ts) }
+                    cands[b].id.cmp(cands[a].id)
+                }
+                for k in 0..ord.len() {
+                    if hits.len() >= limit { break }
+                    mem_push_search_hit(mut hits, mut seen_ids, cands[ord[k]], trimmed, limit)
+                }
+            }
+        }
+    }
+
+    // 4. Short CJK (<3 chars) or zero-hit LIKE fallback
+    if hits.len() < limit && (mem_has_cjk(trimmed) || hits.is_empty()) {
+        let like_rows = mem_search_query_like(mdb, [trimmed.clone()], sc_slice, opts, limit_i64)
+        for i in 0..like_rows.len() { mem_push_search_hit(mut hits, mut seen_ids, like_rows[i], trimmed, limit) }
+    }
+    hits
+}
+
+// ============================================================================
+// M-106: Paged L0 + L1 Inspection (`directory.ts:formatInspect` parity)
+// ============================================================================
+
+/// Formats paged L0 hot cache (page 1 only) + L1 session directory (`pageSize = 10`).
+pub fn mem_format_inspect(
+    mdb: SqliteDb,
+    authorized_scopes: [str],
+    page: i64,
+    now_ms: i64,
+) -> (str, bool) needs { SqliteFfi } fails { ServerError } {
+    let expanded = mem_expand_scopes(authorized_scopes)
+    if expanded.is_empty() || page < 1i64 { return ("", false) }
+    let sc_ph = mem_build_qmarks(1, expanded.len())
+    let page_size: i64 = 10i64
+    let hot_lines: Vec<str> = []
+    if page == 1i64 {
+        let now_idx = 1 + expanded.len().to_i32()
+        let stmt = mdb.prepare(
+            "SELECT c.cache_key, c.value, c.source_event_ids
+             FROM memory_hot_cache c
+             LEFT JOIN memory_hot_cache_ext e ON e.id = c.id
+             WHERE c.scope IN ($sc_ph) AND c.status = 'active'
+               AND (COALESCE(e.expires_at, c.expires_at) IS NULL OR COALESCE(e.expires_at, c.expires_at) > ?$now_idx)
+             ORDER BY c.hit_count DESC, c.updated_at DESC
+             LIMIT 20;",
+        )?
+        defer stmt.finalize_quiet()
+        for i in 0..expanded.len() { stmt.bind_text(1 + i.to_i32(), expanded[i])? }
+        stmt.bind_i64(now_idx, now_ms)?
+        while stmt.step()? is .Row {
+            let k = stmt.column_text(0)?
+            let v = stmt.column_text(1)?
+            let src = stmt.column_text(2)?
+            let ref_tag = if src.len() > 2u64 && src != "[]" { " [events $src]" } else { "" }
+            hot_lines.push("• $k: $v$ref_tag")
+        }
+    }
+
+    let fetch_lim = page * page_size + 1i64
+    let lim_idx = 1 + expanded.len().to_i32()
+    let idx_rows: Vec<str> = []
+    {
+        let stmt = mdb.prepare(
+            "SELECT i.session_id, i.start_seq, i.end_seq, i.event_count, i.summary
+             FROM memory_session_index i
+             JOIN memory_sessions s ON s.id = i.session_id
+             WHERE s.scope IN ($sc_ph) AND s.archived = 0 AND s.deleted = 0
+             ORDER BY i.updated_at DESC
+             LIMIT ?$lim_idx;",
+        )?
+        defer stmt.finalize_quiet()
+        for i in 0..expanded.len() { stmt.bind_text(1 + i.to_i32(), expanded[i])? }
+        stmt.bind_i64(lim_idx, fetch_lim)?
+        while stmt.step()? is .Row {
+            idx_rows.push(
+                "• ${stmt.column_text(0)?} [seq ${stmt.column_i64(1)}..${stmt.column_i64(2)}, ${stmt.column_i64(3)} events]: ${stmt.column_text(4)?}",
+            )
+        }
+    }
+    let start_i = ((page - 1i64) * page_size).to_u64()
+    let end_i = (page * page_size).to_u64()
+    let has_more = idx_rows.len() > end_i
+    let slice_end = if end_i < idx_rows.len() { end_i } else { idx_rows.len() }
+    let has_slice = start_i < slice_end
+    if hot_lines.is_empty() && !has_slice {
+        return ("", false)
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    if !hot_lines.is_empty() {
+        out.push_str("L0 Hot Cache")
+        for i in 0..hot_lines.len() { out.push_byte('\n'); out.push_str(hot_lines[i]) }
+    }
+    if has_slice {
+        if out.len() > 0u64 { out.push_str("\n\n") }
+        out.push_str("L1 Session Directory (L2 Raw Log Index)")
+        for i in start_i..slice_end { out.push_byte('\n'); out.push_str(idx_rows[i]) }
+    }
+    (out.into_str_lossy(), has_more)
+}
+
+// ============================================================================
+// M-104: Authorizer + Read-Only Enforced `memory_sql_query`
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum MemSqlTokKind {
+    Word
+    Ident
+    StrLit
+    Punct
+}
+
+priv struct MemSqlTok {
+    kind: MemSqlTokKind
+    text: str
+    start: u64
+    end: u64
+}
+
+priv fn mem_sql_tokenize(sql: str) -> Result<Vec<MemSqlTok>, str> {
+    let out: Vec<MemSqlTok> = []
+    let n = sql.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = sql.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8 || b == 11u8 {
+            i += 1; continue
+        }
+        if b == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            i += 2
+            while i < n && sql.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            i += 2
+            let closed = false
+            while i + 1 < n {
+                if sql.byte(i) == '*' && sql.byte(i + 1) == '/' { i += 2; closed = true; break }
+                i += 1
+            }
+            if !closed { return .Err("unclosed block comment") }
+            continue
+        }
+        if b == '\'' {
+            let s = i; i += 1
+            let closed = false
+            while i < n {
+                if sql.byte(i) == '\'' {
+                    if i + 1 < n && sql.byte(i + 1) == '\'' { i += 2; continue }
+                    i += 1; closed = true; break
+                }
+                i += 1
+            }
+            if !closed { return .Err("unclosed string literal") }
+            out.push(MemSqlTok { kind: .StrLit, text: host_str_slice(sql, s, i), start: s, end: i })
+            continue
+        }
+        if b == '"' || b == '`' || b == '[' {
+            let close_b: u8 = if b == '[' { ']' } else { b }
+            let s = i; i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                if sql.byte(i) == close_b {
+                    if close_b != ']' && i + 1 < n && sql.byte(i + 1) == close_b { buf.push_byte(close_b); i += 2; continue }
+                    i += 1; closed = true; break
+                }
+                buf.push_byte(sql.byte(i)); i += 1
+            }
+            if !closed { return .Err("unclosed quoted identifier") }
+            out.push(MemSqlTok { kind: .Ident, text: buf.into_str_lossy(), start: s, end: i })
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (b >= '0' && b <= '9') {
+            let s = i
+            while i < n {
+                let c = sql.byte(i)
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+                    i += 1
+                } else { break }
+            }
+            out.push(MemSqlTok { kind: .Word, text: host_str_slice(sql, s, i), start: s, end: i })
+            continue
+        }
+        out.push(MemSqlTok { kind: .Punct, text: host_str_slice(sql, i, i + 1u64), start: i, end: i + 1u64 })
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn mem_sql_is_allowed_view(lower: str) -> bool {
+    lower == "v_sessions" || lower == "v_events" || lower == "v_session_index"
+        || lower == "v_topic_pointers" || lower == "v_hot_cache"
+}
+
+priv fn mem_sql_view_columns(view_lower: str) -> Vec<str> {
+    if view_lower == "v_sessions" {
+        return ["id", "scope", "project_id", "project_name", "conversation_id", "task_id", "title", "kind", "started_at", "updated_at", "event_count"]
+    }
+    if view_lower == "v_events" {
+        return ["id", "session_id", "scope", "seq", "ts", "role", "kind", "tool_name", "file_path", "is_error", "content", "redacted", "has_full_text"]
+    }
+    if view_lower == "v_session_index" {
+        return ["session_id", "scope", "summary", "keywords", "tools_used", "start_seq", "end_seq", "event_count", "source", "updated_at"]
+    }
+    if view_lower == "v_topic_pointers" {
+        return ["id", "scope", "topic", "hint", "session_id", "start_seq", "end_seq", "updated_at"]
+    }
+    if view_lower == "v_hot_cache" {
+        return ["id", "scope", "cache_key", "value", "source_event_ids", "hit_count", "status", "superseded_by", "created_at", "updated_at", "expires_at"]
+    }
+    []
+}
+
+priv fn mem_sql_is_allowed_fn(lower: str) -> bool {
+    lower == "abs" || lower == "avg" || lower == "char" || lower == "coalesce" || lower == "count"
+        || lower == "date" || lower == "datetime" || lower == "glob" || lower == "group_concat"
+        || lower == "hex" || lower == "ifnull" || lower == "iif" || lower == "instr"
+        || lower == "json" || lower == "json_array_length" || lower == "json_extract"
+        || lower == "json_type" || lower == "json_valid" || lower == "julianday"
+        || lower == "length" || lower == "like" || lower == "lower" || lower == "ltrim"
+        || lower == "max" || lower == "min" || lower == "nullif" || lower == "replace"
+        || lower == "round" || lower == "rtrim" || lower == "strftime" || lower == "substr"
+        || lower == "substring" || lower == "sum" || lower == "time" || lower == "total"
+        || lower == "trim" || lower == "typeof" || lower == "unicode" || lower == "upper"
+}
+
+priv fn mem_sql_is_forbidden_kw(lower: str) -> bool {
+    lower == "insert" || lower == "update" || lower == "delete" || lower == "drop" || lower == "alter"
+        || lower == "create" || lower == "attach" || lower == "detach" || lower == "pragma"
+        || lower == "vacuum" || lower == "reindex" || lower == "replace" || lower == "trigger"
+        || lower == "savepoint" || lower == "release" || lower == "rollback" || lower == "commit"
+        || lower == "begin" || lower == "with" || lower == "explain" || lower == "load_extension"
+        || lower == "sqlite_master" || lower == "sqlite_schema" || lower == "sqlite_temp_master"
+        || lower == "sqlite_temp_schema" || lower == "sqlite_sequence"
+        || lower == "memory_sessions" || lower == "memory_events" || lower == "memory_event_texts"
+        || lower == "memory_events_fts_u61" || lower == "memory_events_fts_tri"
+        || lower == "memory_session_index" || lower == "memory_topic_pointers"
+        || lower == "memory_hot_cache" || lower == "memory_hot_cache_ext" || lower == "memory_cursor"
+        || lower == "sessions" || lower == "events" || lower == "event_texts"
+        || lower == "events_fts_u61" || lower == "events_fts_tri" || lower == "session_index"
+        || lower == "topic_pointers" || lower == "hot_cache" || lower == "sync_cursor"
+}
+
+priv fn mem_sql_is_kw_before_paren(lower: str) -> bool {
+    lower == "in" || lower == "exists" || lower == "case" || lower == "when" || lower == "cast"
+        || lower == "as" || lower == "on" || lower == "where" || lower == "and" || lower == "or"
+        || lower == "not" || lower == "values" || lower == "over" || lower == "filter"
+        || lower == "with" || lower == "select" || lower == "from" || lower == "join"
+        || lower == "having" || lower == "group" || lower == "order" || lower == "limit"
+        || lower == "union" || lower == "except" || lower == "intersect" || lower == "distinct"
+        || lower == "between" || lower == "is" || lower == "like" || lower == "glob"
+        || lower == "then" || lower == "else" || lower == "using"
+}
+
+priv fn mem_sql_literal(v: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len() + 2)
+    b.push_byte('\'')
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c == '\'' { b.push_byte('\''); b.push_byte('\'') } else { b.push_byte(c) }
+    }
+    b.push_byte('\'')
+    b.into_str_lossy()
+}
+
+priv fn mem_sql_quote_ident(name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(name.len() + 2)
+    b.push_byte('"')
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '"' { b.push_byte('"'); b.push_byte('"') } else { b.push_byte(c) }
+    }
+    b.push_byte('"')
+    b.into_str_lossy()
+}
+
+priv fn mem_sql_validate_and_rewrite(
+    sql: str,
+) -> Result<(str, Vec<str>), str> {
+    let toks = mem_sql_tokenize(sql)?
+    if toks.is_empty() { return .Err("SQL query is empty") }
+    let eff_len = toks.len()
+    for i in 0..toks.len() {
+        if toks[i].kind == .Punct && toks[i].text == ";" {
+            if i + 1 < toks.len() {
+                return .Err("Only a single SELECT statement is allowed")
+            }
+            eff_len = i
+        }
+    }
+    if eff_len == 0u64 { return .Err("SQL query is empty") }
+    let first_low = host_ascii_lower(toks[0].text)
+    if first_low != "select" {
+        return .Err("Only a single SELECT statement is allowed")
+    }
+
+    // Validate tokens: no forbidden keywords/tables, only allowed views in FROM/JOIN/comma-join, only allowed functions.
+    let first_view = ""
+    let from_depth: i32 = -1
+    let cur_depth: i32 = 0
+    for i in 0..eff_len {
+        let t = toks[i]
+        let low = host_ascii_lower(t.text)
+        if t.kind == .Punct && t.text == "(" { cur_depth += 1 }
+        else if t.kind == .Punct && t.text == ")" {
+            if cur_depth == from_depth { from_depth = -1 }
+            cur_depth -= 1
+        }
+        if (t.kind == .Word || t.kind == .Ident) && mem_sql_is_forbidden_kw(low) {
+            return .Err("SQL statement or table not permitted: ${t.text}")
+        }
+        if t.kind == .Word && cur_depth == from_depth
+            && (low == "where" || low == "group" || low == "having" || low == "order"
+                || low == "limit" || low == "union" || low == "except" || low == "intersect")
+        {
+            from_depth = -1
+        }
+        let is_table_pos = (t.kind == .Word && (low == "from" || low == "join"))
+            || (t.kind == .Punct && t.text == "," && cur_depth == from_depth)
+        if is_table_pos {
+            if t.kind == .Word && low == "from" { from_depth = cur_depth }
+            if i + 1 >= eff_len { return .Err("Incomplete FROM/JOIN clause") }
+            let nxt = toks[i + 1]
+            if nxt.kind == .Punct && nxt.text == "(" { continue }
+            if i + 2 < eff_len && toks[i + 2].kind == .Punct && toks[i + 2].text == "." {
+                return .Err("Direct schema-qualified table access is denied")
+            }
+            let vlow = host_ascii_lower(nxt.text)
+            if !mem_sql_is_allowed_view(vlow) {
+                return .Err("Table not permitted (use v_sessions, v_events, v_session_index, v_topic_pointers, v_hot_cache): ${nxt.text}")
+            }
+            if first_view.is_empty() { first_view = vlow }
+        }
+        if (t.kind == .Word || t.kind == .Ident) && i + 1 < eff_len && toks[i + 1].kind == .Punct && toks[i + 1].text == "(" {
+            if !mem_sql_is_kw_before_paren(low) && !mem_sql_is_allowed_fn(low) {
+                return .Err("SQL function not permitted: ${t.text}")
+            }
+        }
+    }
+
+    // Parse top-level SELECT projection list up to top-level FROM.
+    let proj_start: u64 = 1u64
+    let distinct_prefix = ""
+    if proj_start < eff_len && toks[proj_start].kind == .Word && host_ascii_lower(toks[proj_start].text) == "distinct" {
+        distinct_prefix = "DISTINCT "
+        proj_start += 1
+    }
+    let depth: i32 = 0
+    let from_idx: Option<u64> = .None
+    for i in proj_start..eff_len {
+        let t = toks[i]
+        if t.kind == .Punct && t.text == "(" { depth += 1 }
+        else if t.kind == .Punct && t.text == ")" { depth -= 1 }
+        else if depth == 0 && t.kind == .Word && host_ascii_lower(t.text) == "from" {
+            from_idx = .Some(i)
+            break
+        }
+    }
+    let proj_end = from_idx ?? eff_len
+    if proj_end <= proj_start { return .Err("Empty SELECT projection") }
+    let clean_sql_end = toks[eff_len - 1].end
+    let clean_sql = host_str_slice(sql, toks[0].start, clean_sql_end)
+    let tail_from = match from_idx {
+        .Some(fi) => host_str_slice(sql, toks[fi].start, clean_sql_end),
+        .None => "",
+    }
+
+    // Check for `SELECT *` or `SELECT alias.*`
+    let is_star = (proj_end == proj_start + 1u64 && toks[proj_start].kind == .Punct && toks[proj_start].text == "*")
+        || (proj_end == proj_start + 3u64 && toks[proj_start + 1].text == "." && toks[proj_start + 2].text == "*")
+    if is_star {
+        let cols = mem_sql_view_columns(first_view)
+        if cols.is_empty() { return .Err("Cannot expand SELECT * without a known view") }
+        return .Ok((clean_sql, cols))
+    }
+
+    // Split top-level comma-separated items and normalize aliases
+    let item_starts: Vec<u64> = [proj_start]
+    let item_ends: Vec<u64> = []
+    depth = 0
+    for i in proj_start..proj_end {
+        let t = toks[i]
+        if t.kind == .Punct && t.text == "(" { depth += 1 }
+        else if t.kind == .Punct && t.text == ")" { depth -= 1 }
+        else if depth == 0 && t.kind == .Punct && t.text == "," {
+            item_ends.push(i)
+            item_starts.push(i + 1u64)
+        }
+    }
+    item_ends.push(proj_end)
+
+    let cols: Vec<str> = []
+    let rew = std.bytes.Bytes.with_capacity(clean_sql.len() + 64)
+    rew.push_str("SELECT ")
+    rew.push_str(distinct_prefix)
+    for k in 0..item_starts.len() {
+        let s = item_starts[k]
+        let e = item_ends[k]
+        if e <= s { return .Err("Empty projection item") }
+        if k > 0 { rew.push_str(", ") }
+        let raw_item = host_str_slice(sql, toks[s].start, toks[e - 1].end)
+        let col_name = ""
+        let needs_alias = false
+        if e - s >= 3 && toks[e - 2].kind == .Word && host_ascii_lower(toks[e - 2].text) == "as"
+            && (toks[e - 1].kind == .Word || toks[e - 1].kind == .Ident)
+        {
+            col_name = toks[e - 1].text.clone()
+        } else if e - s == 1 && (toks[s].kind == .Word || toks[s].kind == .Ident) {
+            col_name = toks[s].text.clone()
+        } else if e - s == 3 && toks[s + 1].kind == .Punct && toks[s + 1].text == "."
+            && (toks[s + 2].kind == .Word || toks[s + 2].kind == .Ident)
+        {
+            col_name = toks[s + 2].text.clone()
+        } else {
+            col_name = "col_$k"
+            needs_alias = true
+        }
+        cols.push(col_name.clone())
+        rew.push_str(raw_item)
+        if needs_alias {
+            rew.push_str(" AS ")
+            rew.push_str(mem_sql_quote_ident(col_name))
+        }
+    }
+    if !tail_from.is_empty() {
+        rew.push_byte(' ')
+        rew.push_str(tail_from)
+    }
+    .Ok((rew.into_str_lossy(), cols))
+}
+
+/// Executes a single read-only SQL SELECT strictly over scope-filtered memory views
+/// (`v_sessions`, `v_events`, `v_session_index`, `v_topic_pointers`, `v_hot_cache`)
+/// enforced by BOTH our SQL AST validator AND `SqliteDb.open_readonly`'s C authorizer!
+pub fn mem_sql_query_readonly(
+    mem_db_path: str,
+    authorized_scopes: [str],
+    sql: str,
+    max_rows_opt: Option<i64>,
+) -> Result<str, str> needs { SqliteFfi } {
+    let trimmed = sql.trim()
+    if trimmed.is_empty() { return .Err("SQL query is empty") }
+    let expanded = mem_expand_scopes(authorized_scopes)
+    if expanded.is_empty() {
+        return .Ok("{\"columns\":[],\"rows\":[],\"truncated\":false}")
+    }
+    let max_rows = match max_rows_opt {
+        .Some(v) => if v < 1i64 { 1i64 } else if v > MEM_SQL_MAX_ROWS { MEM_SQL_MAX_ROWS } else { v },
+        .None => MEM_SQL_DEFAULT_MAX_ROWS,
+    }
+    let (rewritten_select, cols) = mem_sql_validate_and_rewrite(trimmed)?
+
+    let scope_in_b = std.bytes.Bytes.new()
+    for i in 0..expanded.len() {
+        if i > 0 { scope_in_b.push_str(", ") }
+        scope_in_b.push_str(mem_sql_literal(expanded[i]))
+    }
+    let scope_in = scope_in_b.into_str_lossy()
+
+    let jo = std.bytes.Bytes.new()
+    jo.push_str("json_object(")
+    for i in 0..cols.len() {
+        if i > 0 { jo.push_str(", ") }
+        jo.push_str(mem_sql_literal(cols[i]))
+        jo.push_str(", __q.")
+        jo.push_str(mem_sql_quote_ident(cols[i]))
+    }
+    jo.push_byte(')')
+
+    let full_sql = "WITH
+        v_sessions AS (
+            SELECT id, scope, project_id, project_name, conversation_id, task_id, title, kind, started_at, updated_at, event_count
+            FROM memory_sessions WHERE scope IN ($scope_in) AND archived = 0 AND deleted = 0
+        ),
+        v_events AS (
+            SELECT e.id, e.session_id, s.scope, e.seq, e.ts, e.role, e.kind, e.tool_name, e.file_path, e.is_error, e.content, e.redacted, e.has_full_text
+            FROM memory_events e JOIN memory_sessions s ON s.id = e.session_id
+            WHERE s.scope IN ($scope_in) AND s.archived = 0 AND s.deleted = 0
+        ),
+        v_session_index AS (
+            SELECT i.session_id, i.scope, i.summary, i.keywords, i.tools_used, i.start_seq, i.end_seq, i.event_count, i.source, i.updated_at
+            FROM memory_session_index i JOIN memory_sessions s ON s.id = i.session_id
+            WHERE s.scope IN ($scope_in) AND s.archived = 0 AND s.deleted = 0
+        ),
+        v_topic_pointers AS (
+            SELECT p.id, p.scope, p.topic, p.hint, p.session_id, p.start_seq, p.end_seq, p.updated_at
+            FROM memory_topic_pointers p JOIN memory_sessions s ON s.id = p.session_id
+            WHERE s.scope IN ($scope_in) AND s.archived = 0 AND s.deleted = 0
+        ),
+        v_hot_cache AS (
+            SELECT c.id, c.scope, c.cache_key, c.value, c.source_event_ids, c.hit_count, c.status,
+                   COALESCE(e.superseded_by, c.superseded_by) AS superseded_by,
+                   COALESCE(e.created_at, c.created_at, c.updated_at) AS created_at,
+                   c.updated_at, COALESCE(e.expires_at, c.expires_at) AS expires_at
+            FROM memory_hot_cache c LEFT JOIN memory_hot_cache_ext e ON e.id = c.id
+            WHERE c.scope IN ($scope_in)
+        )
+        SELECT ${jo.into_str_lossy()} FROM ($rewritten_select) AS __q LIMIT ${max_rows + 1i64}"
+
+    let reader = match try SqliteDb.open_readonly(mem_db_path, 2000) {
+        .Ok(r) => r,
+        .Err(err) => return .Err("failed opening read-only memory db: ${err.format()}"),
+    }
+    defer reader.close_quiet()
+
+    let rows: Vec<str> = []
+    let total_bytes: u64 = 0u64
+    let truncated = false
+    let q_res: Result<(), ServerError> = try {
+        let stmt = reader.prepare(full_sql)?
+        defer stmt.finalize_quiet()
+        while stmt.step()? is .Row {
+            if rows.len().to_i64() >= max_rows {
+                truncated = true
+                break
+            }
+            let rjson = stmt.column_text(0)?
+            if total_bytes + rjson.len() > MEM_SQL_MAX_BYTES && !rows.is_empty() {
+                truncated = true
+                break
+            }
+            total_bytes += rjson.len()
+            rows.push(rjson)
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if q_res is .Err(err) {
+        return .Err(err.format())
+    }
+    let out = std.bytes.Bytes.with_capacity(128 + total_bytes)
+    out.push_str("{\"columns\":")
+    out.push_str(host_json_encode_str_array(cols))
+    out.push_str(",\"rows\":[")
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(rows[i])
+    }
+    out.push_str("],\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_byte('}')
+    .Ok(out.into_str_lossy())
+}
+
+// ============================================================================
+// M-104: Live Turn Prompt Injection Helper (`domain_memory_prompt_note`)
+// ============================================================================
+
+/// Combines 4-table `mem_sync_from_host` + L0/L1 `mem_format_prompt_note` +
+/// 0-token `mem_precheck` + EverOS/Mastra long-term search note for live turns.
+pub fn domain_memory_prompt_note(
+    host_db: SqliteDb,
+    data_dir: str,
+    opts: MemDomainPromptNoteOptions,
+    mut breaker: MemReadCircuitBreaker,
+) -> str needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
+    if opts.authorized_scopes.is_empty() { return "" }
+    let (cfg, kept) = match try mem_load_longterm_config(host_db, data_dir) {
+        .Ok(p) => p,
+        .Err(_) => return "",
+    }
+    let include_lt = cfg.enabled && (opts.fresh || cfg.provider == "everos") && mem_is_preference_text(opts.query)
+    let include_dir = opts.fresh
+    let include_pre = opts.include_precheck && !opts.query.trim().is_empty()
+    let include_log = cfg.log_index_enabled && (include_dir || include_pre)
+    if !include_lt && !include_log { return "" }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    // 1. Long-term memory (EverOS Cloud v2 with 20m breaker, or Mastra local)
+    if include_lt {
+        let lt_items: Vec<(str, str)> = []
+        if cfg.provider == "everos" {
+            if kept is .Present { key } {
+                let ecfg = MemEverosConfig {
+                    base_url: match opts.everos_base_url { .Some(u) => u.clone(), .None => MEM_EVEROS_DEFAULT_BASE_URL },
+                    api_key: key,
+                    owner: if cfg.owner.is_empty() { "yuki" } else { cfg.owner },
+                    timeout_sec: 3i64,
+                }
+                let q_u = mem_utf8_to_utf16(opts.query)
+                let q_cut = mem_utf16_to_utf8(q_u.slice(0, if q_u.len() > 800u64 { 800u64 } else { q_u.len() }))
+                for i in 0..opts.authorized_scopes.len() {
+                    let sc = mem_normalize_scope(opts.authorized_scopes[i])
+                    if mem_everos_search_with_breaker(mut breaker, ecfg, sc, q_cut, opts.now_ms) is .Ok(txt) {
+                        if !txt.trim().is_empty() { lt_items.push((sc, txt)) }
+                    }
+                }
+            }
+        } else {
+            for i in 0..opts.authorized_scopes.len() {
+                let sc = mem_normalize_scope(opts.authorized_scopes[i])
+                if (try mem_mastra_search(data_dir, sc, opts.query)) is .Ok(txt) {
+                    if !txt.trim().is_empty() { lt_items.push((sc, txt)) }
+                }
+            }
+        }
+        let lt_note = mem_format_longterm_note(lt_items.slice(0, lt_items.len()))
+        if !lt_note.is_empty() { out.push_str(lt_note) }
+    }
+
+    // 2. SQLite three-tier log index (sync + L0/L1 directory + 0-token precheck)
+    if include_log {
+        if (try mem_dom_open_db(data_dir)) is .Ok(mdb) {
+            defer mdb.close_quiet()
+            mem_dom_sync_if_enabled(host_db, mdb) ?? ()
+            let note_res: Result<str, ServerError> = try {
+                if include_dir {
+                    mem_format_prompt_note_at(mdb, MemPromptNoteOptions {
+                        authorized_scopes: opts.authorized_scopes.clone(),
+                        exclude_session_id: opts.exclude_session_id.clone(),
+                        max_chars: opts.max_chars,
+                        precheck_query: if include_pre { .Some(opts.query.clone()) } else { .None },
+                        precheck_max_clues: opts.precheck_max_clues,
+                        precheck_max_tokens: opts.precheck_max_tokens,
+                    }, .Some(opts.now_ms))?
+                } else {
+                    mem_precheck(mdb, MemPrecheckOptions {
+                        authorized_scopes: opts.authorized_scopes.clone(),
+                        query: opts.query.clone(),
+                        current_session_id: opts.exclude_session_id.clone(),
+                        exclude_source_id: opts.exclude_source_id.clone(),
+                        exclude_recent: MEM_DEFAULT_EXCLUDE_RECENT,
+                        max_clues: opts.precheck_max_clues,
+                        max_tokens: opts.precheck_max_tokens,
+                    })?.text
+                }
+            }
+            if note_res is .Ok(sq_note) && !sq_note.is_empty() {
+                out.push_str(sq_note)
+                out.push_str("\n\n")
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// M-104: 5 `memory_*` MCP Tools on `HostMcpServer`
+// ============================================================================
+
+/// Registers `memory_search`, `memory_read`, `memory_hot_cache_set`, `memory_hot_cache_list`,
+/// and authorizer/read-only-enforced `memory_sql_query` on `HostMcpServer`.
+pub fn domain_memory_register_mcp_tools(mut srv: HostMcpServer) fails { ServerError } {
+    srv.allow_role(.Memory)
+    srv.register_tool(HostMcpTool {
+        name: "memory_search",
+        role: .Memory,
+        description: .Some("Full-text search (SQLite FTS5 unicode61 + trigram + BM25) across L2 memory logs in authorized scopes."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"role\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"}},\"required\":[\"query\"],\"additionalProperties\":false}",
+        annotations_json: .Some("{\"readOnlyHint\":true,\"idempotentHint\":true}"),
+        mutating: false,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "memory_read",
+        role: .Memory,
+        description: .Some("Read verbatim L2 logs via session_id + from_seq/to_seq, session_id + around_seq, or event_id + offset/limit."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"from_seq\":{\"type\":\"integer\"},\"to_seq\":{\"type\":\"integer\"},\"around_seq\":{\"type\":\"integer\"},\"before\":{\"type\":\"integer\"},\"after\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"},\"event_id\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"additionalProperties\":false}",
+        annotations_json: .Some("{\"readOnlyHint\":true,\"idempotentHint\":true}"),
+        mutating: false,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "memory_hot_cache_set",
+        role: .Memory,
+        description: .Some("Save or supersede a secret-redacted L0 hot-cache fact in the current write scope."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"source_event_ids\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"expires_at\":{\"type\":\"integer\"}},\"required\":[\"key\",\"value\"],\"additionalProperties\":false}",
+        annotations_json: .Some("{\"readOnlyHint\":false,\"idempotentHint\":false}"),
+        mutating: true,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "memory_hot_cache_list",
+        role: .Memory,
+        description: .Some("List L0 hot-cache entries in authorized scopes (filters expired entries unless include_inactive is true)."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"include_inactive\":{\"type\":\"boolean\"}},\"additionalProperties\":false}",
+        annotations_json: .Some("{\"readOnlyHint\":true,\"idempotentHint\":true}"),
+        mutating: false,
+        static_response: .None,
+    })?
+    srv.register_tool(HostMcpTool {
+        name: "memory_sql_query",
+        role: .Memory,
+        description: .Some("Run a single read-only SQL SELECT query over scope-filtered memory views (v_sessions, v_events, v_session_index, v_topic_pointers, v_hot_cache)."),
+        input_schema_json: "{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"},\"max_rows\":{\"type\":\"integer\"}},\"required\":[\"sql\"],\"additionalProperties\":false}",
+        annotations_json: .Some("{\"readOnlyHint\":true,\"idempotentHint\":true}"),
+        mutating: false,
+        static_response: .None,
+    })?
+}
+
+priv fn mem_mcp_exec_read(
+    mdb: SqliteDb,
+    ctx: MemMcpContext,
+    doc: std.json.Cursor,
+) -> HostMcpToolCallResult needs { SqliteFfi } {
+    let expanded = mem_expand_scopes(ctx.authorized_scopes.slice(0, ctx.authorized_scopes.len()))
+    if expanded.is_empty() { return HostMcpToolCallResult.err_text("Memory access is outside authorized scope") }
+    let sc_ph = mem_build_qmarks(2, expanded.len())
+    let event_id_opt = acp_json_opt_i64(doc, "event_id")
+    let session_id_opt = acp_json_opt_str(doc, "session_id")
+    let around_opt = acp_json_opt_i64(doc, "around_seq")
+    let from_opt = acp_json_opt_i64(doc, "from_seq")
+    let to_opt = acp_json_opt_i64(doc, "to_seq")
+
+    // Mode 1: event_id full-text slice
+    if event_id_opt is .Some(eid) {
+        if session_id_opt.is_some() || around_opt.is_some() || from_opt.is_some() || to_opt.is_some() {
+            return HostMcpToolCallResult.err_text("event_id cannot be combined with session_id or seq window parameters")
+        }
+        if eid < 1i64 { return HostMcpToolCallResult.err_text("event_id must be a positive integer") }
+        let offset = acp_json_opt_i64(doc, "offset") ?? 0i64
+        let limit = acp_json_opt_i64(doc, "limit") ?? 24_000i64
+        if offset < 0i64 || limit < 1i64 || limit > 48_000i64 {
+            return HostMcpToolCallResult.err_text("offset/limit out of range")
+        }
+        let q: Result<Option<str>, ServerError> = try {
+            let stmt = mdb.prepare(
+                "SELECT e.id, e.session_id, s.scope, e.seq, e.ts, e.role, e.kind, e.redacted, e.has_full_text,
+                        CASE WHEN e.has_full_text THEN COALESCE(t.content, e.content) ELSE e.content END
+                 FROM memory_events e
+                 JOIN memory_sessions s ON s.id = e.session_id
+                 LEFT JOIN memory_event_texts t ON t.event_id = e.id
+                 WHERE e.id = ?1 AND s.scope IN ($sc_ph) AND s.archived = 0 AND s.deleted = 0
+                 LIMIT 1;",
+            )?
+            defer stmt.finalize_quiet()
+            stmt.bind_i64(1, eid)?
+            for i in 0..expanded.len() { stmt.bind_text(2 + i.to_i32(), expanded[i])? }
+            match stmt.step()? {
+                .Done => .Ok(.None),
+                .Row => {
+                    let sid = stmt.column_text(1)?
+                    let full = stmt.column_text(9)?
+                    let (sliced, total, has_more) = mem_dom_slice_chars(full, offset.to_u64(), limit.to_u64())
+                    let w = std.json.Writer.with_capacity(256 + sliced.len())
+                    w.begin_object()
+                    w.field_i64("eventId", stmt.column_i64(0))
+                    w.field_str("sessionId", sid)
+                    w.field_str("scope", mem_normalize_scope(stmt.column_text(2)?))
+                    w.field_i64("seq", stmt.column_i64(3))
+                    w.field_i64("ts", stmt.column_i64(4))
+                    w.field_str("role", stmt.column_text(5)?)
+                    w.field_str("kind", stmt.column_text(6)?)
+                    w.field_bool("redacted", stmt.column_i64(7) != 0)
+                    w.field_bool("hasFullText", stmt.column_i64(8) != 0)
+                    w.field_str("text", sliced)
+                    w.field_u64("totalLength", total)
+                    w.field_i64("offset", offset)
+                    w.field_i64("limit", limit)
+                    w.field_bool("hasMore", has_more)
+                    if ctx.current_session_id == .Some(sid.clone()) { w.field_bool("isCurrentSession", true) }
+                    w.end_object()
+                    .Ok(.Some(w.finish()))
+                },
+            }
+        } catch { err => .Err(err) }
+        return match q {
+            .Ok(.Some(j)) => HostMcpToolCallResult.ok_text(j),
+            .Ok(.None) => HostMcpToolCallResult.err_text("Event not found or outside authorized scope: $eid"),
+            .Err(err) => HostMcpToolCallResult.err_text(err.format()),
+        }
+    }
+
+    // Mode 2 & 3: session window (`around_seq` or `from_seq`/`to_seq`)
+    let sid = (session_id_opt ?? "").trim()
+    if sid.is_empty() { return HostMcpToolCallResult.err_text("Either session_id or event_id is required") }
+    let (from_seq, to_seq) = if around_opt is .Some(anchor) {
+        if from_opt.is_some() || to_opt.is_some() {
+            return HostMcpToolCallResult.err_text("around_seq cannot be combined with from_seq or to_seq")
+        }
+        if anchor < 1i64 { return HostMcpToolCallResult.err_text("around_seq must be a positive integer") }
+        let before = acp_json_opt_i64(doc, "before") ?? 3i64
+        let after = acp_json_opt_i64(doc, "after") ?? 3i64
+        if before < 0i64 || before > 50i64 || after < 0i64 || after > 50i64 {
+            return HostMcpToolCallResult.err_text("before/after must be between 0 and 50")
+        }
+        let fs = if anchor > before { anchor - before } else { 1i64 }
+        (fs, anchor + after)
+    } else {
+        let fs = from_opt ?? 1i64
+        if fs < 1i64 { return HostMcpToolCallResult.err_text("from_seq must be a positive integer") }
+        let raw_to = to_opt ?? (fs + 49i64)
+        if raw_to < fs { return HostMcpToolCallResult.err_text("to_seq must be >= from_seq") }
+        let ts = if raw_to > fs + 99i64 { fs + 99i64 } else { raw_to }
+        (fs, ts)
+    }
+    let max_chars = acp_json_opt_i64(doc, "max_chars") ?? 24_000i64
+    let char_cap: u64 = if max_chars < 256i64 { 256u64 } else if max_chars > 48_000i64 { 48_000u64 } else { max_chars.to_u64() }
+
+    let res: Result<Option<str>, ServerError> = try {
+        let meta = mdb.prepare(
+            "SELECT title, scope, event_count FROM memory_sessions
+             WHERE id = ?1 AND scope IN ($sc_ph) AND archived = 0 AND deleted = 0 LIMIT 1;",
+        )?
+        defer meta.finalize_quiet()
+        meta.bind_text(1, sid)?
+        for i in 0..expanded.len() { meta.bind_text(2 + i.to_i32(), expanded[i])? }
+        match meta.step()? {
+            .Done => .Ok(.None),
+            .Row => {
+                let title = meta.column_text(0)?
+                let scope = mem_normalize_scope(meta.column_text(1)?)
+                let total_ev = meta.column_i64(2)
+
+                let stmt = mdb.prepare(
+                    "SELECT id, seq, ts, role, kind, tool_name, content, redacted, has_full_text
+                     FROM memory_events WHERE session_id = ?1 AND seq >= ?2 AND seq <= ?3 ORDER BY seq ASC;",
+                )?
+                defer stmt.finalize_quiet()
+                stmt.bind_text(1, sid)?
+                stmt.bind_i64(2, from_seq)?
+                stmt.bind_i64(3, to_seq)?
+                let evs = std.bytes.Bytes.with_capacity(512)
+                evs.push_byte('[')
+                let count: u64 = 0
+                let used_chars: u64 = 0
+                let truncated = false
+                while stmt.step()? is .Row {
+                    let content = stmt.column_text(6)?
+                    if used_chars + content.len() > char_cap && count > 0u64 {
+                        truncated = true
+                        break
+                    }
+                    used_chars += content.len()
+                    if count > 0u64 { evs.push_byte(',') }
+                    let ew = std.json.Writer.with_capacity(192 + content.len())
+                    ew.begin_object()
+                    ew.field_i64("id", stmt.column_i64(0))
+                    ew.field_i64("seq", stmt.column_i64(1))
+                    ew.field_i64("ts", stmt.column_i64(2))
+                    ew.field_str("role", stmt.column_text(3)?)
+                    ew.field_str("kind", stmt.column_text(4)?)
+                    host_json_write_opt_str(mut ew, "toolName", stmt.column_text_opt(5)?)
+                    ew.field_str("content", content)
+                    ew.field_bool("redacted", stmt.column_i64(7) != 0)
+                    ew.field_bool("hasFullText", stmt.column_i64(8) != 0)
+                    ew.end_object()
+                    evs.push_str(ew.finish())
+                    count += 1
+                }
+                evs.push_byte(']')
+                let w = std.json.Writer.with_capacity(256 + evs.len())
+                w.begin_object()
+                w.field_str("sessionId", sid)
+                w.field_str("title", title)
+                w.field_str("scope", scope)
+                w.field_raw("events", evs.into_str_lossy()) ?? ()
+                w.field_bool("truncated", truncated)
+                w.field_i64("totalEvents", total_ev)
+                if ctx.current_session_id == .Some(sid.clone()) { w.field_bool("isCurrentSession", true) }
+                w.end_object()
+                .Ok(.Some(w.finish()))
+            },
+        }
+    } catch { err => .Err(err) }
+    match res {
+        .Ok(.Some(j)) => HostMcpToolCallResult.ok_text(j),
+        .Ok(.None) => HostMcpToolCallResult.err_text("Session not found or outside authorized scope: $sid"),
+        .Err(err) => HostMcpToolCallResult.err_text(err.format()),
+    }
+}
+
+/// Executes any of the 5 `memory_*` MCP tools (`memory_search`, `memory_read`,
+/// `memory_hot_cache_set`, `memory_hot_cache_list`, `memory_sql_query`) for `HostMcpServer`.
+pub fn domain_memory_handle_mcp_tool(
+    host_db: SqliteDb,
+    data_dir: str,
+    ctx: MemMcpContext,
+    tool_name: str,
+    args_json: str,
+    now_ms: i64,
+) -> Option<HostMcpToolCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    if tool_name != "memory_search" && tool_name != "memory_read"
+        && tool_name != "memory_hot_cache_set" && tool_name != "memory_hot_cache_list"
+        && tool_name != "memory_sql_query"
+    {
+        return .None
+    }
+    if ctx.authorized_scopes.is_empty() {
+        return .Some(HostMcpToolCallResult.err_text("Memory access is outside authorized scope"))
+    }
+    let mdb = match try mem_dom_open_db(data_dir) {
+        .Ok(d) => d,
+        .Err(err) => return .Some(HostMcpToolCallResult.err_text(err.format())),
+    }
+    defer mdb.close_quiet()
+    if (try mem_dom_sync_if_enabled(host_db, mdb)) is .Err(err) {
+        return .Some(HostMcpToolCallResult.err_text(err.format()))
+    }
+
+    let b = host_str_bytes(if args_json.is_empty() { "{}" } else { args_json })
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(HostMcpToolCallResult.err_text(msg)),
+    }
+
+    if tool_name == "memory_search" {
+        let query = (acp_json_opt_str(doc, "query") ?? "").trim()
+        if query.is_empty() { return .Some(HostMcpToolCallResult.err_text("query is required")) }
+        let hits = mem_search_events(
+            mdb,
+            ctx.authorized_scopes.slice(0, ctx.authorized_scopes.len()),
+            query,
+            MemSearchOptions {
+                limit: acp_json_opt_i64(doc, "limit") ?? 15i64,
+                role: acp_json_opt_str(doc, "role"),
+                kind: acp_json_opt_str(doc, "kind"),
+                session_id: acp_json_opt_str(doc, "session_id"),
+            },
+        )
+        let w = std.json.Writer.with_capacity(256 + hits.len() * 192u64)
+        w.begin_object()
+        w.key("hits")
+        w.begin_array()
+        for i in 0..hits.len() {
+            let h = hits[i]
+            w.begin_object()
+            w.field_i64("eventId", h.event_id)
+            w.field_str("sessionId", h.session_id)
+            w.field_str("scope", h.scope)
+            if h.project_name is .Some(pn) { w.field_str("projectName", pn) }
+            w.field_i64("seq", h.seq)
+            w.field_i64("ts", h.ts)
+            w.field_str("role", h.role)
+            w.field_str("kind", h.kind)
+            host_json_write_opt_str(mut w, "toolName", h.tool_name)
+            w.field_str("sessionTitle", h.session_title)
+            w.field_str("snippet", h.snippet)
+            if ctx.current_session_id == .Some(h.session_id.clone()) { w.field_bool("isCurrentSession", true) }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return .Some(HostMcpToolCallResult.ok_text(w.finish()))
+    }
+
+    if tool_name == "memory_read" {
+        return .Some(mem_mcp_exec_read(mdb, ctx, doc))
+    }
+
+    if tool_name == "memory_hot_cache_set" {
+        let key = (acp_json_opt_str(doc, "key") ?? "").trim()
+        let value = (acp_json_opt_str(doc, "value") ?? "").trim()
+        if key.is_empty() || value.is_empty() {
+            return .Some(HostMcpToolCallResult.err_text("key and value are required"))
+        }
+        let write_scope = mem_normalize_scope(ctx.write_scope)
+        let redacted_key = mem_redact_secrets(key).text
+        let redacted_val = mem_redact_secrets(value).text
+        let src_ids = match acp_json_opt_field(doc, "source_event_ids") {
+            .Some(f) if acp_json_kind_or_null(f) == .Array => {
+                let arr = f
+                let w = std.json.Writer.with_capacity(64)
+                w.begin_array()
+                loop {
+                    let .Some(el) = acp_json_next_elem(mut arr) else { break }
+                    if (try el.as_i64()) is .Ok(n) && n > 0 { w.i64(n) }
+                }
+                w.end_array()
+                w.finish()
+            },
+            _ => "[]",
+        }
+        let expires_at = acp_json_opt_i64(doc, "expires_at")
+        let note_id = match try host_random_id("hc_", 6u64) {
+            .Ok(id) => id,
+            .Err(_) => "hc_$now_ms",
+        }
+        let res: Result<(), ServerError> = try {
+            mdb.with_transaction() {
+                let sup = mdb.prepare(
+                    "UPDATE memory_hot_cache SET status = 'superseded', superseded_by = ?1, updated_at = ?2
+                     WHERE scope = ?3 AND cache_key = ?4 AND status = 'active';",
+                )?
+                defer sup.finalize_quiet()
+                sup.bind_text(1, note_id)?
+                sup.bind_i64(2, now_ms)?
+                sup.bind_text(3, write_scope)?
+                sup.bind_text(4, redacted_key)?
+                let _ = sup.step()?
+
+                let ins = mdb.prepare(
+                    "INSERT INTO memory_hot_cache
+                     (id, scope, cache_key, value, source_event_ids, hit_count, status, created_at, updated_at, expires_at, superseded_by)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 'active', ?6, ?6, ?7, NULL);",
+                )?
+                defer ins.finalize_quiet()
+                ins.bind_text(1, note_id)?
+                ins.bind_text(2, write_scope)?
+                ins.bind_text(3, redacted_key)?
+                ins.bind_text(4, redacted_val)?
+                ins.bind_text(5, src_ids)?
+                ins.bind_i64(6, now_ms)?
+                ins.bind_opt_i64(7, expires_at)?
+                let _ = ins.step()?
+            }?
+            .Ok(())
+        } catch { err => .Err(err) }
+        if res is .Err(err) { return .Some(HostMcpToolCallResult.err_text(err.format())) }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.key("entry")
+        w.begin_object()
+        w.field_str("id", note_id)
+        w.field_str("scope", write_scope)
+        w.field_str("key", redacted_key)
+        w.field_str("value", redacted_val)
+        w.field_raw("sourceEventIds", src_ids) ?? ()
+        w.field_str("status", "active")
+        w.field_i64("createdAt", now_ms)
+        w.field_i64("updatedAt", now_ms)
+        host_json_write_opt_i64(mut w, "expiresAt", expires_at)
+        w.end_object()
+        w.end_object()
+        return .Some(HostMcpToolCallResult.ok_text(w.finish()))
+    }
+
+    if tool_name == "memory_hot_cache_list" {
+        let include_inactive = acp_json_opt_bool(doc, "include_inactive") ?? false
+        let expanded = mem_expand_scopes(ctx.authorized_scopes.slice(0, ctx.authorized_scopes.len()))
+        let sc_ph = mem_build_qmarks(1, expanded.len())
+        let now_idx = 1 + expanded.len().to_i32()
+        let sql = if include_inactive {
+            "SELECT c.id, c.scope, c.cache_key, c.value, c.source_event_ids, c.hit_count, c.status,
+                    COALESCE(e.superseded_by, c.superseded_by), COALESCE(e.created_at, c.created_at, c.updated_at),
+                    c.updated_at, COALESCE(e.expires_at, c.expires_at)
+             FROM memory_hot_cache c LEFT JOIN memory_hot_cache_ext e ON e.id = c.id
+             WHERE c.scope IN ($sc_ph)
+             ORDER BY c.hit_count DESC, c.updated_at DESC;"
+        } else {
+            "SELECT c.id, c.scope, c.cache_key, c.value, c.source_event_ids, c.hit_count, c.status,
+                    COALESCE(e.superseded_by, c.superseded_by), COALESCE(e.created_at, c.created_at, c.updated_at),
+                    c.updated_at, COALESCE(e.expires_at, c.expires_at)
+             FROM memory_hot_cache c LEFT JOIN memory_hot_cache_ext e ON e.id = c.id
+             WHERE c.scope IN ($sc_ph) AND c.status = 'active'
+               AND (COALESCE(e.expires_at, c.expires_at) IS NULL OR COALESCE(e.expires_at, c.expires_at) > ?$now_idx)
+             ORDER BY c.hit_count DESC, c.updated_at DESC;"
+        }
+        let rows_res: Result<str, ServerError> = try {
+            let stmt = mdb.prepare(sql)?
+            defer stmt.finalize_quiet()
+            for i in 0..expanded.len() { stmt.bind_text(1 + i.to_i32(), expanded[i])? }
+            if !include_inactive { stmt.bind_i64(now_idx, now_ms)? }
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("entries")
+            w.begin_array()
+            while stmt.step()? is .Row {
+                w.begin_object()
+                w.field_str("id", stmt.column_text(0)?)
+                w.field_str("scope", mem_normalize_scope(stmt.column_text(1)?))
+                w.field_str("key", stmt.column_text(2)?)
+                w.field_str("value", stmt.column_text(3)?)
+                w.field_raw("sourceEventIds", stmt.column_text(4)?) ?? ()
+                w.field_i64("hitCount", stmt.column_i64(5))
+                w.field_str("status", stmt.column_text(6)?)
+                host_json_write_opt_str(mut w, "supersededBy", stmt.column_text_opt(7)?)
+                w.field_i64("createdAt", stmt.column_i64(8))
+                w.field_i64("updatedAt", stmt.column_i64(9))
+                host_json_write_opt_i64(mut w, "expiresAt", stmt.column_i64_opt(10)?)
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            .Ok(w.finish())
+        } catch { err => .Err(err) }
+        return match rows_res {
+            .Ok(j) => .Some(HostMcpToolCallResult.ok_text(j)),
+            .Err(err) => .Some(HostMcpToolCallResult.err_text(err.format())),
+        }
+    }
+
+    // tool_name == "memory_sql_query"
+    let sql = acp_json_opt_str(doc, "sql") ?? ""
+    let max_rows = acp_json_opt_i64(doc, "max_rows")
+    match mem_sql_query_readonly(
+        mem_dom_db_path(data_dir),
+        ctx.authorized_scopes.slice(0, ctx.authorized_scopes.len()),
+        sql,
+        max_rows,
+    ) {
+        .Ok(j) => .Some(HostMcpToolCallResult.ok_text(j)),
+        .Err(msg) => .Some(HostMcpToolCallResult.err_text(msg)),
+    }
+}
+
+/// Self-contained extended probe invoked by `yuki-server memory-probe --extended`,
+/// exercising all 6 W3C-9 exported APIs cleanly in an isolated temp directory.
+pub fn domain_memory_run_extended_probe(
+    work_dir: str,
+) -> bool needs { SqliteFfi, TlsFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    try {
+        let host_db = SqliteDb.open(std.path.join(work_dir, "host-ext.sqlite"), 5000)?
+        defer host_db.close_quiet()
+        let _ = host_apply_migrations(host_db, host_embedded_migrations())?
+        let now = host_now_ms()
+        host_db.exec(
+            "INSERT OR IGNORE INTO project (id, project_mode, machine_id, name, kind, description, created_at, updated_at)
+             VALUES ('ext-p', 'git', NULL, 'ExtProj', 'project', 'ext', $now, $now);",
+        )?
+        let _ = host_db_ensure_default_agent(host_db, "ext-ag", "ExtAg", "codex", now)?
+
+        // 1. Key rotation & discardProject & Mastra local queue/flush
+        let _ = domain_memory_set_everos_key(host_db, work_dir, "ev-key-alpha-123", .Some(false), .Some("mastra"), now)
+        let _ = mem_mastra_enqueue(host_db, "m-1", "project-ext-p", now)?
+        let _ = domain_memory_discard_project(host_db, "ext-p", now)?
+        let _ = mem_mastra_flush(host_db, work_dir, now)?
+
+        // 2. Provider test & long-term read
+        let sqlite_ok = domain_memory_test_provider(host_db, work_dir, "sqlite", .None, .None, .None, now)
+        let _ = domain_memory_read_longterm(host_db, work_dir, "project-ext-p", 1i64, .Some("log_index"), .None, now)
+
+        // 3. Prompt note & MCP tools
+        let cb = MemReadCircuitBreaker.new()
+        let _ = domain_memory_prompt_note(
+            host_db,
+            work_dir,
+            MemDomainPromptNoteOptions {
+                authorized_scopes: ["project-ext-p"],
+                exclude_session_id: .None,
+                exclude_source_id: .None,
+                query: "check preferences",
+                fresh: true,
+                include_precheck: true,
+                max_chars: 1000u64,
+                precheck_max_clues: 3u32,
+                precheck_max_tokens: 200u32,
+                now_ms: now,
+                everos_base_url: .None,
+            },
+            mut cb,
+        )
+        let srv = HostMcpServer.new("memory", .Memory, .None, "tok")?
+        domain_memory_register_mcp_tools(mut srv)?
+        let ctx = MemMcpContext {
+            authorized_scopes: ["project:ext-p"],
+            write_scope: "project:ext-p",
+            current_session_id: .None,
+        }
+        let _ = domain_memory_handle_mcp_tool(host_db, work_dir, ctx, "memory_hot_cache_list", "{}", now)
+        let ecfg = MemEverosConfig { base_url: "http://127.0.0.1:1/api/v2/memory", api_key: "k", owner: "o", timeout_sec: 1i64 }
+        let _ = mem_everos_write(ecfg, "personal", [])
+        if !sqlite_ok {
+            let _ = mem_everos_delete(ecfg, "personal", "s")
+        }
+        sqlite_ok
+    } catch {
+        ServerError.Sqlite { .. } | ServerError.Io { .. } | ServerError.Framing { .. }
+        | ServerError.Timeout { .. } | ServerError.Cancelled { .. } | ServerError.Process { .. }
+        | ServerError.InvalidArg { .. } | ServerError.Assertion { .. } => false,
+    }
+}
+
+// ============================================================================
+// M-106: Independent `message` Cursor Sync (In-Flight Pending + History Revision)
+// ============================================================================
+
+priv fn mem_parse_i64_array(raw: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if raw.is_empty() || raw == "[]" { return out }
+    let b = host_str_bytes(raw)
+    let cur = std.json.Cursor.new(b.view_of())
+    if (try cur.next_doc()) is .Ok(.Some(doc)) {
+        if acp_json_kind_or_null(doc) == .Array {
+            let arr = doc
+            loop {
+                let .Some(el) = acp_json_next_elem(mut arr) else { break }
+                if (try el.as_i64()) is .Ok(n) && n > 0 { out.push(n) }
+            }
+        }
+    }
+    out
+}
+
+priv fn mem_encode_i64_array(items: [i64]) -> str {
+    let w = std.json.Writer.with_capacity(16 + items.len() * 8u64)
+    w.begin_array()
+    for i in 0..items.len() { w.i64(items[i]) }
+    w.end_array()
+    w.finish()
+}
+
+priv fn mem_is_inflight_msg_status(s: str) -> bool {
+    s == "queued" || s == "working" || s == "waiting_for_input" || s == "stopping"
+}
+
+priv fn mem_msg_data_is_channel_or_invalid(data: str) -> bool {
+    let t = data.trim()
+    if t.is_empty() || t == "{}" { return false }
+    let b = host_str_bytes(t)
+    let cur = std.json.Cursor.new(b.view_of())
+    let doc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return true,
+    }
+    if acp_json_kind_or_null(doc) != .Object { return true }
+    match acp_json_opt_field(doc, "channel") {
+        .None => false,
+        .Some(cf) => {
+            let k = acp_json_kind_or_null(cf)
+            if k == .Null { false }
+            else if k == .Bool { (try cf.as_bool()) == .Ok(true) }
+            else if k == .Str { !(acp_json_as_str_opt(cf) ?? "").is_empty() }
+            else { true }
+        },
+    }
+}
+
+priv fn mem_sync_messages_tx(
+    host_db: SqliteDb,
+    mem_db: SqliteDb,
+    visible_conv_ids: [str],
+    backfill_conv_ids: [str],
+    mut touched_sessions: Vec<str>,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    if !host_sql_has_table(host_db, "message") { return 0u64 }
+    let has_rev = host_table_has_col(host_db, "message", "text_revision")?
+    let has_hist_rev = host_table_has_col(host_db, "conversation", "history_revision")?
+    let max_rid = host_db.query_i64("SELECT COALESCE(MAX(rowid), 0) FROM message;")?
+    let prev = mem_read_cursor(mem_db, "message")?
+    let msg_cursor = prev.last_rowid
+    let prev_pending = mem_parse_i64_array(prev.last_token)
+    if max_rid < msg_cursor {
+        msg_cursor = if has_hist_rev { max_rid } else { 0i64 }
+        if !has_hist_rev { prev_pending = [] }
+    }
+    let replay_convs: Vec<str> = []
+    for i in 0..backfill_conv_ids.len() { replay_convs.push(backfill_conv_ids[i].clone()) }
+    if has_hist_rev {
+        let hsel = host_db.prepare("SELECT id, history_revision FROM conversation;")?
+        defer hsel.finalize_quiet()
+        while hsel.step()? is .Row {
+            let cid = hsel.column_text(0)?
+            let hrev = hsel.column_i64(1)
+            if !vec_contains_str(visible_conv_ids, cid) { continue }
+            let sid = "conv:$cid"
+            let saved_rev = host_sql_query_opt_i64_1(mem_db, "SELECT history_revision FROM memory_sessions WHERE id = ?1 LIMIT 1;", sid)? ?? 0i64
+            if saved_rev != hrev {
+                if !host_vec_contains_str(replay_convs, cid) { replay_convs.push(cid) }
+                let upd = mem_db.prepare("UPDATE memory_sessions SET history_revision = ?1 WHERE id = ?2;")?
+                defer upd.finalize_quiet()
+                upd.bind_i64(1, hrev)?; upd.bind_text(2, sid)?
+                let _ = upd.step()?
+            }
+        }
+    }
+    let rev_expr = if has_rev { "text_revision, CASE WHEN text_revision > 0 THEN updated_at ELSE created_at END" } else { "0, created_at" }
+    let next_cursor = msg_cursor
+    let next_pending: Vec<i64> = []
+    let latest_ts: i64 = 0
+    let synced: u64 = 0u64
+
+    {
+        let extra_or = if !prev_pending.is_empty() { " OR rowid IN (${mem_build_qmarks(2, prev_pending.len())})" } else { "" }
+        let stmt = host_db.prepare("SELECT rowid, id, conversation_id, kind, author, text, data, status, $rev_expr FROM message WHERE rowid > ?1$extra_or ORDER BY rowid ASC;")?
+        defer stmt.finalize_quiet()
+        stmt.bind_i64(1, msg_cursor)?
+        for i in 0..prev_pending.len() { stmt.bind_i64(2 + i.to_i32(), prev_pending[i])? }
+        synced += mem_ingest_msg_stmt(stmt, mem_db, visible_conv_ids, mut next_cursor, mut next_pending, mut latest_ts, mut touched_sessions)?
+    }
+    if !replay_convs.is_empty() && msg_cursor > 0i64 {
+        let ph = mem_build_qmarks(1, replay_convs.len())
+        let lim_idx = 1 + replay_convs.len().to_i32()
+        let stmt = host_db.prepare("SELECT rowid, id, conversation_id, kind, author, text, data, status, $rev_expr FROM message WHERE conversation_id IN ($ph) AND rowid <= ?$lim_idx AND kind IN ('message', 'mention') AND author IN ('user', 'agent') ORDER BY rowid ASC;")?
+        defer stmt.finalize_quiet()
+        for i in 0..replay_convs.len() { stmt.bind_text(1 + i.to_i32(), replay_convs[i])? }
+        stmt.bind_i64(lim_idx, msg_cursor)?
+        synced += mem_ingest_msg_stmt(stmt, mem_db, visible_conv_ids, mut next_cursor, mut next_pending, mut latest_ts, mut touched_sessions)?
+    }
+    if next_pending.len() > 500u64 {
+        let min_p = next_pending[0]
+        for i in 1..next_pending.len() { if next_pending[i] < min_p { min_p = next_pending[i] } }
+        let back = if min_p > 0i64 { min_p - 1i64 } else { 0i64 }
+        if back < next_cursor { next_cursor = back }
+        next_pending = []
+    }
+    write_cursor(
+        mem_db, "message",
+        MemCursorState { last_rowid: next_cursor, last_token: mem_encode_i64_array(next_pending.slice(0, next_pending.len())), repair_through: 0i64, repair_next: 0i64 },
+        latest_ts,
+    )?
+    synced
+}
+
+priv fn mem_ingest_msg_stmt(
+    stmt: SqliteStmt,
+    mem_db: SqliteDb,
+    visible_conv_ids: [str],
+    mut next_cursor: i64,
+    mut next_pending: Vec<i64>,
+    mut latest_ts: i64,
+    mut touched_sessions: Vec<str>,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let added: u64 = 0u64
+    while stmt.step()? is .Row {
+        let rid = stmt.column_i64(0); let mid = stmt.column_text(1)?; let cid = stmt.column_text(2)?
+        let kind = stmt.column_text(3)?; let author = stmt.column_text(4)?; let text = stmt.column_text(5)?
+        let data = stmt.column_text_opt(6)? ?? "{}"; let status = stmt.column_text(7)?
+        let text_rev = stmt.column_i64(8); let ts = stmt.column_i64(9)
+        if rid > next_cursor { next_cursor = rid }
+        if ts > latest_ts { latest_ts = ts }
+        if mem_is_inflight_msg_status(status) {
+            if !vec_contains_i64(next_pending.slice(0, next_pending.len()), rid) { next_pending.push(rid) }
+            continue
+        }
+        if status != "done" || (kind != "message" && kind != "mention") || (author != "user" && author != "agent") || text.trim().is_empty() { continue }
+        if !vec_contains_str(visible_conv_ids, cid) || mem_msg_data_is_channel_or_invalid(data) { continue }
+        let sid = "conv:$cid"
+        let role = if author == "user" { "user" } else { "assistant" }
+        let ekind = if author == "user" { "user_msg" } else { "assistant_msg" }
+        if append_memory_event(mem_db, sid, ts, role, ekind, .None, .None, false, text, "message", mid, 0i64, text_rev)? {
+            added += 1u64
+            if !host_vec_contains_str(touched_sessions, sid) { touched_sessions.push(sid) }
+        }
+    }
+    added
+}

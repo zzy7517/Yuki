@@ -1537,3 +1537,263 @@ pub fn mem_redact_secrets(raw: str) -> MemRedactedText {
     MemRedactedText { text: s5, redacted: changed }
 }
 
+// ---------------------------------------------------------------------------
+// M-106: Scope Normalization, Dual-FTS5 Search Terms & Session Keyword Extraction
+// ---------------------------------------------------------------------------
+
+pub struct MemSearchOptions {
+    pub limit: i64
+    pub role: Option<str>
+    pub kind: Option<str>
+    pub session_id: Option<str>
+}
+
+pub struct MemSearchHit {
+    pub event_id: i64
+    pub session_id: str
+    pub scope: str
+    pub project_name: Option<str>
+    pub seq: i64
+    pub ts: i64
+    pub role: str
+    pub kind: str
+    pub tool_name: Option<str>
+    pub session_title: str
+    pub snippet: str
+}
+
+/// Extracts project ID from either `"project:<id>"` or Node-legacy `"project-<id>"`.
+pub fn mem_scope_project_id(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if (host_starts_with(t, "project:") || host_starts_with(t, "project-")) && t.len() > 8u64 {
+        return .Some(host_str_slice(t, 8u64, t.len()))
+    }
+    .None
+}
+
+/// Normalizes `"project-<id>"` and `"project:<id>"` to canonical `"project:<id>"`; preserves `"personal"`.
+pub fn mem_normalize_scope(raw: str) -> str {
+    let t = raw.trim()
+    if t == "personal" { return "personal" }
+    match mem_scope_project_id(t) {
+        .Some(pid) => "project:$pid",
+        .None => t.clone(),
+    }
+}
+
+/// Returns both `"project:<id>"` and `"project-<id>"` variants for a project scope so queries
+/// read Node-created and Blood-created rows seamlessly without cross-project leakage.
+pub fn mem_scope_variants(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    if t.is_empty() { return [] }
+    if t == "personal" { return ["personal"] }
+    match mem_scope_project_id(t) {
+        .Some(pid) => ["project:$pid", "project-$pid"],
+        .None => [t.clone()],
+    }
+}
+
+/// Expands a list of authorized scopes into deduplicated canonical + legacy variants.
+pub fn mem_expand_scopes(scopes: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..scopes.len() {
+        let vars = mem_scope_variants(scopes[i])
+        for j in 0..vars.len() {
+            if !host_vec_contains_str(out, vars[j]) {
+                out.push(vars[j].clone())
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` iff `text` contains at least one CJK character (Han / Kana / Hangul).
+pub fn mem_has_cjk(text: str) -> bool {
+    let u = mem_utf8_to_utf16(text)
+    for i in 0..u.len() { if is_cjk(u[i]) { return true } }
+    false
+}
+
+priv fn is_search_delim(c: u16) -> bool {
+    is_ecmascript_ws(c) || c == 44 || c == 0xFF0C || c == 0x3001 || c == 59 || c == 0xFF1B || c == 124
+}
+
+priv fn is_trim_term_punct(c: u16) -> bool {
+    c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || c == 60 || c == 62
+        || c == 39 || c == 96 || c == 0x201C || c == 0x201D || c == 0x2018 || c == 0x2019
+        || c == 63 || c == 33 || c == 0xFF1F || c == 0xFF01 || c == 46 || c == 0x3002 || c == 58 || c == 0xFF1A
+}
+
+priv fn mem_str_in_list(s: str, list: str) -> bool {
+    let n = list.len()
+    let sl = s.len()
+    let i: u64 = 0
+    while i < n {
+        let st = i
+        while i < n && list.byte(i) != ' ' { i += 1 }
+        if i - st == sl {
+            let eq = for k in 0..sl { if list.byte(st + k) != s.byte(k) { break false } } else { true }
+            if eq { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_search_or_en_stop(s: str) -> bool {
+    mem_str_in_list(host_ascii_lower(s), "a an and are as at be been being but by can could did do does for from had has have help how if in into is it its may might not of on or our please should that the their them then there these they this those to was we were what when where which who whom why will with would you your")
+}
+
+priv fn is_search_or_zh_stop(s: str) -> bool {
+    mem_str_in_list(s, "的 了 吗 呢 啊 吧 呀 在 是 有 和 与 跟 或 把 被 给 让 从 到 对 向 于 我 你 他 她 它 我们 你们 他们 这个 那个 这些 那些 什么 怎么 怎么样 如何 为什么 哪里 哪儿 哪个 哪些 帮我 帮忙 请问 一下 看一下 查一下 找一下 看下 查下 找下 可以 能否 是不是 有没有")
+}
+
+priv fn u16_matches_lit(u: [u16], pos: u64, end: u64, lit: str) -> bool {
+    let lu = mem_utf8_to_utf16(lit)
+    if pos + lu.len() > end { return false }
+    for k in 0..lu.len() { if u[pos + k] != lu[k] { return false } }
+    true
+}
+
+priv fn match_or_cjk_particle(u: [u16], pos: u64, end: u64) -> u64 {
+    let rem = end - pos
+    if rem >= 5 && (u16_matches_lit(u, pos, end, "帮我查一下") || u16_matches_lit(u, pos, end, "帮我看一下") || u16_matches_lit(u, pos, end, "帮我找一下")) { return 5 }
+    if rem >= 3 && (u16_matches_lit(u, pos, end, "查一下") || u16_matches_lit(u, pos, end, "看一下") || u16_matches_lit(u, pos, end, "找一下") || u16_matches_lit(u, pos, end, "为什么") || u16_matches_lit(u, pos, end, "怎么样")) { return 3 }
+    if rem >= 2 && (u16_matches_lit(u, pos, end, "帮我") || u16_matches_lit(u, pos, end, "请问") || u16_matches_lit(u, pos, end, "怎么") || u16_matches_lit(u, pos, end, "如何") || u16_matches_lit(u, pos, end, "什么") || u16_matches_lit(u, pos, end, "哪个") || u16_matches_lit(u, pos, end, "哪些") || u16_matches_lit(u, pos, end, "哪里")) { return 2 }
+    if u16_matches_lit(u, pos, end, "的") || u16_matches_lit(u, pos, end, "了") || u16_matches_lit(u, pos, end, "吗") || u16_matches_lit(u, pos, end, "呢") || u16_matches_lit(u, pos, end, "啊") || u16_matches_lit(u, pos, end, "吧")
+        || u16_matches_lit(u, pos, end, "和") || u16_matches_lit(u, pos, end, "与") || u16_matches_lit(u, pos, end, "或") || u16_matches_lit(u, pos, end, "在") || u16_matches_lit(u, pos, end, "是") || u16_matches_lit(u, pos, end, "把") || u16_matches_lit(u, pos, end, "被")
+    { return 1 }
+    0
+}
+
+priv fn push_cjk_or_part(u: [u16], s0: u64, e0: u64, mut seen: Vec<str>, mut out: Vec<str>) {
+    if e0 > s0 && e0 - s0 >= 2 && out.len() < 12u64 {
+        let part = mem_utf16_to_utf8(u[s0..e0])
+        if !is_search_or_zh_stop(part) && !host_vec_contains_str(seen, part) {
+            seen.push(part.clone()); out.push(part)
+        }
+    }
+}
+
+/// Extracts up to 12 stopword-filtered terms for multi-word FTS5 OR fallback (`search.ts` parity).
+pub fn mem_extract_search_or_terms(query: str) -> Vec<str> {
+    let u = mem_utf8_to_utf16(query)
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    let n = u.len()
+    let i: u64 = 0
+    while i < n && out.len() < 12u64 {
+        while i < n && (is_search_delim(u[i]) || u[i] == 34) { i += 1 }
+        if i >= n { break }
+        let rs = i
+        while i < n && !is_search_delim(u[i]) { i += 1 }
+        let re = i
+        // Split mixed CJK / non-CJK runs
+        let p = rs
+        while p < re && out.len() < 12u64 {
+            if u[p] == 34 { p += 1; continue }
+            let want_cjk = is_cjk(u[p])
+            let cs = p
+            while p < re && u[p] != 34 && is_cjk(u[p]) == want_cjk { p += 1 }
+            let ce = p
+            while cs < ce && is_trim_term_punct(u[cs]) { cs += 1 }
+            while ce > cs && is_trim_term_punct(u[ce - 1]) { ce -= 1 }
+            if cs >= ce { continue }
+            if want_cjk {
+                let cur = cs; let k = cs
+                while k < ce && out.len() < 12u64 {
+                    let plen = match_or_cjk_particle(u.slice(0, n), k, ce)
+                    if plen > 0 { push_cjk_or_part(u.slice(0, n), cur, k, mut seen, mut out); k += plen; cur = k } else { k += 1 }
+                }
+                push_cjk_or_part(u.slice(0, n), cur, ce, mut seen, mut out)
+            } else {
+                let has_an = for k in cs..ce { if is_alnum(u[k]) { break true } } else { false }
+                if !has_an || ce - cs < 2 { continue }
+                let term = mem_utf16_to_utf8(u.slice(cs, ce))
+                let lower = host_ascii_lower(term)
+                if is_search_or_en_stop(lower) || host_vec_contains_str(seen, lower) { continue }
+                seen.push(lower); out.push(term)
+            }
+        }
+    }
+    out
+}
+
+/// Builds a search snippet around the earliest query token (`search.ts` `makeSnippet` parity).
+pub fn mem_make_search_snippet(content: str, query: str, max_len: u64) -> str {
+    let raw_u = mem_utf8_to_utf16(content)
+    let clean = collapse_ws_vec(raw_u.slice(0, raw_u.len()))
+    let clen = clean.len()
+    if clen <= max_len { return mem_utf16_to_utf8(clean.slice(0, clen)) }
+    let terms = mem_extract_search_or_terms(query)
+    if terms.is_empty() && !query.trim().is_empty() { terms.push(query.trim().clone()) }
+    let hit_idx = find_snippet_hit(clean.slice(0, clen), .None, terms.slice(0, terms.len()))
+    if hit_idx == MEM_NOT_FOUND {
+        let take = if max_len < clen { max_len } else { clen }
+        return "${mem_utf16_to_utf8(clean.slice(0, take))}…"
+    }
+    let start = if hit_idx > 60 { hit_idx - 60 } else { 0 }
+    let end = if start + max_len < clen { start + max_len } else { clen }
+    let out: Vec<u16> = []
+    if start > 0 { out.push(0x2026) }
+    for k in start..end { out.push(clean[k]) }
+    if end < clen { out.push(0x2026) }
+    mem_utf16_to_utf8(out.slice(0, out.len()))
+}
+
+priv fn is_kw_stopword(s: str) -> bool {
+    mem_str_in_list(host_ascii_lower(s), "true false null undefined const return function import export from with that this have been will what when where which about into done error")
+}
+
+priv fn bump_kw_count(tok: str, mut counts: Map<str, i64>, mut keys: Vec<str>) {
+    if tok.len() < 2 || is_kw_stopword(tok) { return }
+    match counts.get_view(tok) {
+        .Some(c) => counts.insert(tok.clone(), c + 1i64),
+        .None => { counts.insert(tok.clone(), 1i64); keys.push(tok.clone()) },
+    }
+}
+
+/// Extracts top-12 session keywords (identifiers, backticked symbols, CJK phrases; `session-index.ts` parity).
+pub fn mem_extract_session_keywords(texts: [str]) -> Vec<str> {
+    let counts: Map<str, i64> = Map.new()
+    let keys: Vec<str> = []
+    let max_texts = if texts.len() > 40 { 40 } else { texts.len() }
+    for ti in 0..max_texts {
+        let u = mem_utf8_to_utf16(texts[ti])
+        let n = if u.len() > 500 { 500 } else { u.len() }
+        let i: u64 = 0
+        while i < n {
+            let c = u[i]
+            if c == 96 {
+                let j = i + 1
+                while j < n && j - i <= 49 && u[j] != 96 { j += 1 }
+                if j < n && u[j] == 96 && j - (i + 1) >= 2 && j - (i + 1) <= 48 {
+                    bump_kw_count(mem_utf16_to_utf8(u.slice(i + 1, j)).trim(), mut counts, mut keys)
+                    i = j + 1; continue
+                }
+                i += 1
+            } else if is_alpha(c) || c == 95 {
+                let j = i + 1
+                while j < n && j - i < 41 && (is_ascii_tok_char(u[j]) || u[j] == 46 || u[j] == 47 || u[j] == 58 || u[j] == 45) { j += 1 }
+                if j - i >= 4 { bump_kw_count(mem_utf16_to_utf8(u.slice(i, j)), mut counts, mut keys) }
+                i = j
+            } else if c >= 0x4E00 && c <= 0x9FFF {
+                let j = i + 1
+                while j < n && j - i < 8 && u[j] >= 0x4E00 && u[j] <= 0x9FFF { j += 1 }
+                if j - i >= 2 { bump_kw_count(mem_utf16_to_utf8(u.slice(i, j)), mut counts, mut keys) }
+                i = j
+            } else { i += 1 }
+        }
+    }
+    keys.sort_by { a, b =>
+        let ca = counts.get_view(a) ?? 0i64
+        let cb = counts.get_view(b) ?? 0i64
+        if cb != ca { return cb.cmp(ca) }
+        a.cmp(b)
+    }
+    let out: Vec<str> = []
+    let cap = if keys.len() > 12 { 12 } else { keys.len() }
+    for i in 0..cap { out.push(keys[i].clone()) }
+    out
+}
+
