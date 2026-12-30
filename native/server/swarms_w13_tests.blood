@@ -5,7 +5,7 @@ namespace yuki_server
 // Full-Stop Fence & Lost-Dir Reporting Native Blood Tests.
 //
 // Strictly isolated to temporary directories (`std.r#test.TempDir`) +
-// embedded 84 migrations. NEVER touches live `~/.yuki`.
+// embedded 85 migrations. NEVER touches live `~/.yuki`.
 // ============================================================================
 
 priv fn sw13_contains(haystack: str, needle: str) -> bool {
@@ -24,13 +24,7 @@ priv fn sw13_contains(haystack: str, needle: str) -> bool {
 }
 
 priv fn sw13_count_by_1(db: SqliteDb, sql: str, p1: str) -> i64 needs { SqliteFfi } fails { ServerError } {
-    let s = db.prepare(sql)?
-    defer s.finalize_quiet()
-    s.bind_text(1, p1)?
-    match s.step()? {
-        .Row => s.column_i64(0),
-        .Done => 0i64,
-    }
+    host_sql_query_opt_i64_1(db, sql, p1)? ?? 0i64
 }
 
 priv fn sw13_count_by_2(db: SqliteDb, sql: str, p1: str, p2: str) -> i64 needs { SqliteFfi } fails { ServerError } {
@@ -262,7 +256,7 @@ test "W13-06 Req 2: full-stop atomically persists stop_epoch + board_tail BEFORE
         let sw_id = ""
         let w1_conv = ""
         let w2_conv = ""
-        let stale_snapshot_json = ""
+        let stale_snapshot_opt: Option<SwarmState> = .None
         {
             let rt1 = HostRuntimeState.new(false, .None, [], repo_dir, .None, [])
             defer { let _ = host_api_shutdown_all(db, move rt1) }
@@ -289,7 +283,7 @@ test "W13-06 Req 2: full-stop atomically persists stop_epoch + board_tail BEFORE
             let seq1 = swarm_append_post(mut state_pre, "coordinator", "@worker-1 old job 1", ["worker-1"], "brief")
             let seq2 = swarm_append_post(mut state_pre, "coordinator", "@worker-2 old job 2", ["worker-2"], "brief")
             assert seq1 == 1 && seq2 == 2
-            stale_snapshot_json = swarm_state_to_json(state_pre)
+            stale_snapshot_opt = .Some(state_pre.clone())
             let stale_snapshot = state_pre.clone()
             rt1.subs.swarms.register(state_pre)
 
@@ -299,7 +293,7 @@ test "W13-06 Req 2: full-stop atomically persists stop_epoch + board_tail BEFORE
                      INSERT INTO conversation_input(conversation_id,message_id,reply_id)
                      VALUES ('$w2_conv','waiting-worker','waiting-worker');")?
             rt1.pending_replies.push("waiting-worker")
-            // Full-stop atomically persists stop_epoch=1 + board_tail=2 into swarm_delivery & setting BEFORE reaping!
+            // Full-stop atomically persists stop_epoch=1 + board_tail=2 into swarm_delivery & swarm table BEFORE reaping!
             let plan = match domain_swarms_full_stop_swarm(db, mut rt1, sw_id, "swarm_full_stop", false, 2300) {
                 .Ok(p) => p,
                 .Err((_, msg)) => { fail ServerError.Assertion { detail: msg } },
@@ -310,6 +304,11 @@ test "W13-06 Req 2: full-stop atomically persists stop_epoch + board_tail BEFORE
             assert plan.board_tail == 2
             assert sw13_count_by_2(db, "SELECT woke_at FROM swarm_delivery WHERE swarm_id = ?1 AND conversation_id = ?2;", sw_id, w1_conv)? == 2
             assert sw13_count_by_2(db, "SELECT woke_at FROM swarm_delivery WHERE swarm_id = ?1 AND conversation_id = ?2;", sw_id, w2_conv)? == 2
+            // Verify normalized 0085 tables were written and ZERO swarm.* keys exist in setting!
+            assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'swarm.%';")? == 0
+            assert sw13_count_by_1(db, "SELECT COUNT(*) FROM swarm WHERE id = ?1;", sw_id)? == 1
+            assert sw13_count_by_1(db, "SELECT COUNT(*) FROM swarm_member WHERE swarm_id = ?1;", sw_id)? == 3
+            assert sw13_count_by_1(db, "SELECT COUNT(*) FROM swarm_post WHERE swarm_id = ?1;", sw_id)? == 2
             let .Some(fence) = swarm_load_fence(db, sw_id)? else { assert false; return }
             assert fence.stop_epoch == 1
             assert fence.board_tail == 2
@@ -342,7 +341,7 @@ test "W13-06 Req 2: full-stop atomically persists stop_epoch + board_tail BEFORE
         assert db.query_i64("SELECT count(*) FROM message WHERE id='waiting-worker' AND status='stopped';")? == 1
 
         // Reconciling a stale snapshot loaded from disk after restart MUST ALSO suppress #1 and #2!
-        let .Some(disk_stale) = swarm_state_from_json(stale_snapshot_json) else { assert false; return }
+        let .Some(disk_stale) = stale_snapshot_opt else { assert false; return }
         swarm_restore_deliveries(db, mut disk_stale)?
         assert disk_stale.paused
         assert disk_stale.stop_epoch == 1
@@ -522,7 +521,7 @@ test "W13-06 Req 4: owner-only coordinator actions reject paired devices & prese
     }
 }
 
-test "W13-06 #830-1: cold restart honors setting('swarm.task.<tid>') so superseded sw_old never hijacks newer sw_new" {
+test "W13-06 #830-1: cold restart honors swarm.is_current_for_task so superseded sw_old never hijacks newer sw_new" {
     provide { std.sys.Host, SqliteFfi, PtyFfi } {
         let tmp = std.r#test.TempDir.with_prefix("w13-06-superseded")?
         defer tmp.close_quiet()
@@ -584,6 +583,9 @@ test "W13-06 #830-1: cold restart honors setting('swarm.task.<tid>') so supersed
             stop_board_tail: 0,
         }
         swarm_persist_state_tx(db, sw_new, 2000)?
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'swarm.%';")? == 0
+        assert db.query_i64("SELECT is_current_for_task FROM swarm WHERE id = 'sw_0000000001';")? == 0
+        assert db.query_i64("SELECT is_current_for_task FROM swarm WHERE id = 'sw_0000000002';")? == 1
 
         // Cold restart: fresh HostRuntimeState with EMPTY `rt.subs.swarms`.
         let rt_fresh = HostRuntimeState.new(false, .None, [], repo_dir, .None, [])
@@ -703,5 +705,109 @@ test "W13-06 #830-2 & #830-3: group spawn atomic pre-validation prevents orphane
         )
         assert ended_spawn is .Err(("swarm_inactive", _))
         assert sw13_count_by_1(db, "SELECT COUNT(*) FROM conversation WHERE id = ?1;", "conv-$sw_id-worker-4")? == 0
+    }
+}
+
+test "0085 swarm/swarm_member/swarm_post normalized round-trip, retirement, and FK cascade with zero setting rows" {
+    provide { std.sys.Host, SqliteFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("w2-4-0085-swarm")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let st = SwarmState {
+            id: "sw_0085_rt",
+            task_id: "task-0085",
+            title: "Normalized Swarm",
+            project_cwd: "/proj",
+            task_cwd: "/proj/wt",
+            paused: false,
+            retired: false,
+            done_seq: .Some(2),
+            next_seq: 3,
+            stop_epoch: 4,
+            members: [
+                SwarmMember {
+                    name: "coordinator",
+                    role: .Coordinator,
+                    conversation_id: "conv-0085-coord",
+                    agent_id: "ag-1",
+                    cwd: "/proj/wt",
+                    workdir: .None,
+                    killed: false,
+                    done: true,
+                    last_read_seq: 2,
+                    woke_at: 2,
+                    nudged_at: 1,
+                    has_intro: false,
+                    intro_through: 0,
+                    session_id: "sess-0085-coord",
+                    group: .None,
+                    parent: .None,
+                    dir_identity: .Some(SwarmDirIdentity { dev: 17u64, ino: 4242u64 }),
+                    lost_dir_reason: .None,
+                    subtask_result: .Some("all green"),
+                    running: false,
+                },
+                SwarmMember {
+                    name: "worker-1",
+                    role: .Worker,
+                    conversation_id: "conv-0085-w1",
+                    agent_id: "ag-2",
+                    cwd: "/proj/wt/w1",
+                    workdir: .Some("/proj/wt/w1"),
+                    killed: false,
+                    done: false,
+                    last_read_seq: 1,
+                    woke_at: 1,
+                    nudged_at: 0,
+                    has_intro: true,
+                    intro_through: 1,
+                    session_id: "sess-0085-w1",
+                    group: .Some("worker"),
+                    parent: .Some("coordinator"),
+                    dir_identity: .Some(SwarmDirIdentity { dev: 17u64, ino: 9999u64 }),
+                    lost_dir_reason: .Some("missing"),
+                    subtask_result: .None,
+                    running: true,
+                },
+            ],
+            posts: [
+                SwarmPost { seq: 1, agent: "coordinator", text: "@worker-1 start", to: ["worker-1"], kind: "brief" },
+                SwarmPost { seq: 2, agent: "coordinator", text: "[done] all green", to: [], kind: "done" },
+            ],
+            task_run_id: "trun-0085",
+            stop_board_tail: 1,
+        }
+        swarm_persist_state_tx(db, st, 5000)?
+
+        // Zero legacy setting rows; exact normalized counts in 0085 tables.
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'swarm.%';")? == 0
+        assert swarm_load_current_task_swarm_id(db, "task-0085")? == .Some("sw_0085_rt")
+        let loaded = swarm_load_persisted_swarms(db)?
+        assert loaded.len() == 1
+        let got = loaded[0]
+        assert got.id == "sw_0085_rt" && got.task_run_id == "trun-0085" && got.done_seq == .Some(2)
+        assert got.stop_epoch == 4u64 && got.stop_board_tail == 1i64
+        assert got.members.len() == 2
+        assert got.members[0].name == "coordinator" && got.members[0].role is .Coordinator
+        assert got.members[0].dir_identity == .Some(SwarmDirIdentity { dev: 17u64, ino: 4242u64 })
+        assert got.members[0].subtask_result == .Some("all green")
+        assert got.members[1].name == "worker-1" && got.members[1].group == .Some("worker")
+        assert got.members[1].parent == .Some("coordinator") && got.members[1].workdir == .Some("/proj/wt/w1")
+        assert got.members[1].lost_dir_reason == .Some("missing") && got.members[1].has_intro
+        assert got.posts.len() == 2 && got.posts[0].to.len() == 1 && got.posts[0].to[0] == "worker-1"
+
+        // Retiring clears is_current_for_task and preserves ON DELETE CASCADE cleanup.
+        st.retired = true
+        swarm_persist_state_tx(db, st, 6000)?
+        assert swarm_load_current_task_swarm_id(db, "task-0085")?.is_none()
+        let .Some(fence) = swarm_load_fence(db, "sw_0085_rt")? else { assert false; return }
+        assert fence.retired && fence.stop_epoch == 4u64 && fence.board_tail == 1i64
+
+        host_sql_exec_1_text(db, "DELETE FROM swarm WHERE id = ?1;", "sw_0085_rt")?
+        assert sw13_count_by_1(db, "SELECT COUNT(*) FROM swarm_member WHERE swarm_id = ?1;", "sw_0085_rt")? == 0
+        assert sw13_count_by_1(db, "SELECT COUNT(*) FROM swarm_post WHERE swarm_id = ?1;", "sw_0085_rt")? == 0
     }
 }
