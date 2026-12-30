@@ -44,9 +44,7 @@ pub struct SshSentinelReader {
     pub done: bool
 }
 
-pub fn SshSentinelReader.new() -> SshSentinelReader {
-    SshSentinelReader { preamble: "", done: false }
-}
+pub fn SshSentinelReader.new() -> SshSentinelReader { SshSentinelReader { preamble: "", done: false } }
 
 pub fn SshSentinelReader.feed(mut r: SshSentinelReader, mut buf: std.bytes.Bytes) -> SshSentinelRead {
     if r.done { return .Ready { preamble: "" } }
@@ -201,9 +199,7 @@ pub struct SshRemoteSessionMap {
     pub sessions: Map<str, SshRemoteSessionCursor>
 }
 
-pub fn SshRemoteSessionMap.new() -> SshRemoteSessionMap {
-    SshRemoteSessionMap { owner_client_id: 0u64, sessions: Map.new() }
-}
+pub fn SshRemoteSessionMap.new() -> SshRemoteSessionMap { SshRemoteSessionMap { owner_client_id: 0u64, sessions: Map.new() } }
 
 pub enum SshRemoteNotification {
     SessionRecord { session_id: str, seq: i64, record_json: str }
@@ -233,83 +229,25 @@ pub fn ssh_decode_notification(method: str, params_json: str) -> SshRemoteNotifi
     }
     if method == "session.record" {
         let rec_json = match acp_json_opt_field(doc, "record") {
-            .Some(rc) => match try acp_cursor_raw_str(rc) { .Ok(s) => s, .Err(_) => "{}" },
-            .None => "{}",
+            .Some(rc) => match try acp_cursor_raw_str(rc) { .Ok(s) => s, .Err(_) => "{}" }, .None => "{}",
         }
-        return .SessionRecord {
-            session_id: acp_json_opt_str(doc, "sessionId") ?? "",
-            seq: acp_json_opt_i64(doc, "seq") ?? -1i64,
-            record_json: rec_json,
-        }
+        return .SessionRecord { session_id: acp_json_opt_str(doc, "sessionId") ?? "", seq: acp_json_opt_i64(doc, "seq") ?? -1i64, record_json: rec_json }
     }
-    if method == "session.gap" {
-        return .SessionGap {
-            session_id: acp_json_opt_str(doc, "sessionId") ?? "",
-            earliest_seq: acp_json_opt_i64(doc, "earliestSeq") ?? 0i64,
-            last_seq: acp_json_opt_i64(doc, "lastSeq") ?? -1i64,
-        }
-    }
-    if method == "session.closed" {
-        return .SessionClosed {
-            session_id: acp_json_opt_str(doc, "sessionId") ?? "",
-            reason: acp_json_opt_str(doc, "reason") ?? "closed",
-            last_seq: acp_json_opt_i64(doc, "lastSeq") ?? -1i64,
-        }
-    }
-    if method == "session.record_left_out" {
-        return .SessionRecordLeftOut {
-            kind: acp_json_opt_str(doc, "kind") ?? "record",
-            bytes: acp_json_opt_i64(doc, "bytes") ?? 0i64,
-        }
-    }
+    if method == "session.gap" { return .SessionGap { session_id: acp_json_opt_str(doc, "sessionId") ?? "", earliest_seq: acp_json_opt_i64(doc, "earliestSeq") ?? 0i64, last_seq: acp_json_opt_i64(doc, "lastSeq") ?? -1i64 } }
+    if method == "session.closed" { return .SessionClosed { session_id: acp_json_opt_str(doc, "sessionId") ?? "", reason: acp_json_opt_str(doc, "reason") ?? "closed", last_seq: acp_json_opt_i64(doc, "lastSeq") ?? -1i64 } }
+    if method == "session.record_left_out" { return .SessionRecordLeftOut { kind: acp_json_opt_str(doc, "kind") ?? "record", bytes: acp_json_opt_i64(doc, "bytes") ?? 0i64 } }
     if method == "session.approvalRequest" { return .SessionApprovalRequest { params_json: params_json.clone() } }
-    if method == "session.commitBatch" {
-        return .SessionCommitBatch {
-            batch_seq: acp_json_opt_u64(doc, "batchSeq") ?? 0u64,
-            turn_id: acp_json_opt_str(doc, "turnId") ?? "",
-            to_remote_seq: acp_json_opt_i64(doc, "toRemoteSeq") ?? -1i64,
-            is_final: acp_json_bool_or(doc, "final", false),
-        }
-    }
-    if method == "session.controlResult" {
-        return .SessionControlResult {
-            op: acp_json_opt_str(doc, "op") ?? "",
-            outcome: acp_json_opt_str(doc, "outcome") ?? "",
-            turn_id: acp_json_opt_str(doc, "turnId") ?? "",
-            id: acp_json_opt_str(doc, "id") ?? "",
-            params_json: params_json.clone(),
-        }
-    }
+    if method == "session.commitBatch" { return .SessionCommitBatch { batch_seq: acp_json_opt_u64(doc, "batchSeq") ?? 0u64, turn_id: acp_json_opt_str(doc, "turnId") ?? "", to_remote_seq: acp_json_opt_i64(doc, "toRemoteSeq") ?? -1i64, is_final: acp_json_bool_or(doc, "final", false) } }
+    if method == "session.controlResult" { return .SessionControlResult { op: acp_json_opt_str(doc, "op") ?? "", outcome: acp_json_opt_str(doc, "outcome") ?? "", turn_id: acp_json_opt_str(doc, "turnId") ?? "", id: acp_json_opt_str(doc, "id") ?? "", params_json: params_json.clone() } }
     if method == "daemon.stopping" { return .DaemonStopping { why: acp_json_opt_str(doc, "why") ?? "asked to" } }
-    if method == "mcp.open" {
-        return .McpOpen {
-            bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "",
-            name: acp_json_opt_str(doc, "name") ?? "",
-            url: acp_json_opt_str(doc, "url") ?? "",
-            session_id: acp_json_opt_str(doc, "sessionId") ?? "",
-        }
-    }
-    if method == "mcp.write" {
-        return .McpWrite { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", data: acp_json_opt_str(doc, "data") ?? "" }
-    }
-    if method == "mcp.close" {
-        return .McpClose { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", reason: acp_json_opt_str(doc, "reason") ?? "closed" }
-    }
-    if method == "mcp.hostLost" {
-        return .McpHostLost {
-            bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "",
-            session_id: acp_json_opt_str(doc, "sessionId") ?? "",
-            reason: acp_json_opt_str(doc, "reason") ?? "host_lost",
-        }
-    }
+    if method == "mcp.open" { return .McpOpen { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", name: acp_json_opt_str(doc, "name") ?? "", url: acp_json_opt_str(doc, "url") ?? "", session_id: acp_json_opt_str(doc, "sessionId") ?? "" } }
+    if method == "mcp.write" { return .McpWrite { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", data: acp_json_opt_str(doc, "data") ?? "" } }
+    if method == "mcp.close" { return .McpClose { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", reason: acp_json_opt_str(doc, "reason") ?? "closed" } }
+    if method == "mcp.hostLost" { return .McpHostLost { bridge_id: acp_json_opt_str(doc, "bridgeId") ?? "", session_id: acp_json_opt_str(doc, "sessionId") ?? "", reason: acp_json_opt_str(doc, "reason") ?? "host_lost" } }
     if method == "machine.resources" { return .MachineResources { params_json: params_json.clone() } }
     if method == "places.event" { return .PlacesEvent { params_json: params_json.clone() } }
-    if method == "schedules.runUpdated" || method == "schedules.runDiscarded" {
-        return .ScheduleEvent { method: method.clone(), params_json: params_json.clone() }
-    }
-    if host_starts_with(method, "browser.") {
-        return .BrowserEvent { method: method.clone(), params_json: params_json.clone() }
-    }
+    if method == "schedules.runUpdated" || method == "schedules.runDiscarded" { return .ScheduleEvent { method: method.clone(), params_json: params_json.clone() } }
+    if host_starts_with(method, "browser.") { return .BrowserEvent { method: method.clone(), params_json: params_json.clone() } }
     .Generic { method: method.clone(), params_json: params_json.clone() }
 }
 
@@ -360,13 +298,8 @@ priv fn ssh_read_stdout_slice(mut child: std.sys.IoChild, mut scratch: std.bytes
     }
 }
 
-pub fn SshRemoteClient.has_capability(c: SshRemoteClient, cap: str) -> bool {
-    host_vec_contains_str(c.hello.capabilities, cap)
-}
-
-pub fn SshRemoteClient.is_ended(c: SshRemoteClient) -> bool {
-    c.ended_reason.is_some()
-}
+pub fn SshRemoteClient.has_capability(c: SshRemoteClient, cap: str) -> bool { host_vec_contains_str(c.hello.capabilities, cap) }
+pub fn SshRemoteClient.is_ended(c: SshRemoteClient) -> bool { c.ended_reason.is_some() }
 
 pub fn SshRemoteClient.send_frame(mut c: SshRemoteClient, kind: u8, payload: [u8]) fails { ServerError } {
     if c.ended_reason.is_some() {
@@ -434,6 +367,14 @@ priv fn ssh_client_record_notif(mut c: SshRemoteClient, move notif: SshRemoteNot
                 }
             }
             c.pending_notifications.push(.SessionRecord { session_id, seq, record_json })
+        },
+        .SessionClosed { session_id, reason, last_seq } => {
+            if !session_id.is_empty() { let _ = c.attached.remove(session_id) }
+            c.pending_notifications.push(.SessionClosed { session_id, reason, last_seq })
+        },
+        .SessionGap { session_id, earliest_seq, last_seq } => {
+            if !session_id.is_empty() { let _ = c.attached.remove(session_id) }
+            c.pending_notifications.push(.SessionGap { session_id, earliest_seq, last_seq })
         },
         .SessionRecordLeftOut { kind, bytes } => {
             c.notes.push("a record ($kind) was too large ($bytes bytes) and was left out on the remote machine")
@@ -823,9 +764,7 @@ pub fn SshSessionMirror.apply(
     .Ok(true)
 }
 
-pub fn SshSessionMirror.mark_closed(mut m: SshSessionMirror, reason: str) {
-    m.closed_reason = .Some(reason.clone())
-}
+pub fn SshSessionMirror.mark_closed(mut m: SshSessionMirror, reason: str) { m.closed_reason = .Some(reason.clone()) }
 
 pub fn SshSessionMirror.replay_after(m: SshSessionMirror, after_seq: i64) -> Vec<SshMirrorRecord> {
     let out: Vec<SshMirrorRecord> = []
@@ -860,9 +799,7 @@ pub struct SshSessionReplay {
     pub pending_gen: Map<str, u64>
 }
 
-pub fn SshSessionReplay.new(client_id: u64) -> SshSessionReplay {
-    SshSessionReplay { current_client_id: client_id, next_attempt_gen: 1u64, mirrors: Map.new(), pending_gen: Map.new() }
-}
+pub fn SshSessionReplay.new(client_id: u64) -> SshSessionReplay { SshSessionReplay { current_client_id: client_id, next_attempt_gen: 1u64, mirrors: Map.new(), pending_gen: Map.new() } }
 
 pub fn SshSessionReplay.disconnect(mut rp: SshSessionReplay) { rp.pending_gen = Map.new() }
 
@@ -998,6 +935,12 @@ pub fn ssh_replay_attach_session(
         .Ok(g) => g,
         .Err(msg) => return .Err(SshRemoteRpcError { code: -1i64, message: msg, data_json: .None }),
     }
+    if !opts.restart && opts.after_seq_hint >= 0i64 {
+        if replay.mirrors.remove(session_id) is .Some(mir) {
+            if mir.last_seq == -1i64 && mir.first.is_none() { mir.resync(opts.after_seq_hint + 1i64) }
+            replay.mirrors.insert(session_id.clone(), move mir)
+        }
+    }
     let first_res = client.rpc_call("session.attach", ssh_build_attach_params(session_id, opts.host_id, opts.runtime_id, opts.after_seq_hint, opts.claim_bridges), 10_000u64)
     let d1 = std.mem.replace(mut client.pending_notifications, [])
     let all_notifs = ssh_ingest_replay_notifications(mut replay, client.client_id, session_id, move d1)
@@ -1020,6 +963,7 @@ pub fn ssh_replay_attach_session(
                     .Err(msg) => .Err(SshRemoteRpcError { code: BROKER_ERR_GAP, message: msg, data_json: .None }),
                 }
             } else if err.message.contains("past the end") {
+                replay.mirrors.insert(session_id.clone(), SshSessionMirror.new(session_id, .Some(0i64)))
                 let retry = client.rpc_call("session.attach", ssh_build_attach_params(session_id, opts.host_id, opts.runtime_id, -1i64, opts.claim_bridges), 10_000u64)
                 let d2 = std.mem.replace(mut client.pending_notifications, [])
                 let more = ssh_ingest_replay_notifications(mut replay, client.client_id, session_id, move d2)
@@ -1029,7 +973,27 @@ pub fn ssh_replay_attach_session(
         },
     }
     match final_res {
-        .Ok(raw) => { let _ = replay.complete_attach(client.client_id, session_id, attempt_gen); .Ok((raw, move all_notifs)) },
+        .Ok(raw) => {
+            let rb = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
+            let rcur = std.json.Cursor.new(rb.view_of())
+            let sid_ok = match try rcur.next_doc() {
+                .Ok(.Some(doc)) => match acp_json_opt_str(doc, "sessionId") {
+                    .Some(rsid) => rsid == session_id,
+                    .None => true,
+                },
+                _ => false,
+            }
+            let closed_err: Option<str> = match try replay.mirrors.get(session_id) {
+                .Ok(mir) => match mir.closed_reason { .Some(r) => .Some(r.clone()), .None => .None },
+                .Err(_) => .None,
+            }
+            if !sid_ok || closed_err.is_some() {
+                replay.fail_resume(client.client_id, session_id, attempt_gen)
+                return .Err(SshRemoteRpcError { code: -1i64, message: closed_err ?? "Unexpected session replay response", data_json: .None })
+            }
+            let _ = replay.complete_attach(client.client_id, session_id, attempt_gen)
+            .Ok((raw, move all_notifs))
+        },
         .Err(err) => { replay.fail_resume(client.client_id, session_id, attempt_gen); .Err(err) },
     }
 }
@@ -1351,6 +1315,40 @@ priv fn ssh_mcp_err_result(line: str, msg: str, sid: Option<str>, warn: str) -> 
     SshMcpForwardResult { ok: false, lines: ssh_mcp_jsonrpc_error_lines(line, BROKER_ERR_BRIDGE_DISCONNECTED, msg), mcp_session_id: sid_owned, warning: .Some(warn.clone()) }
 }
 
+priv fn ssh_decode_http_chunked(body: str) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let pos: u64 = 0u64
+    let n = body.len()
+    loop {
+        if pos >= n { return .Err("truncated chunked body") }
+        let cr_opt: Option<u64> = .None
+        for i in pos..n {
+            if i + 1u64 < n && body.byte(i) == '\r' && body.byte(i + 1u64) == '\n' { cr_opt = .Some(i); break }
+        }
+        let .Some(cr) = cr_opt else { return .Err("missing chunk size CRLF") }
+        let hex_end = host_str_find_byte(body, ';', pos) ?? cr
+        let sz_str = host_str_slice(body, pos, if hex_end < cr { hex_end } else { cr }).trim()
+        if sz_str.is_empty() { return .Err("empty chunk size") }
+        let sz: u64 = 0u64
+        for j in 0..sz_str.len() {
+            let b = sz_str.byte(j)
+            let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
+                else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
+                else { return .Err("invalid chunk size hex") }
+            if sz > WIRE_MAX_PAYLOAD_BYTES { return .Err("chunk size overflow") }
+            sz = (sz << 4) | d
+        }
+        let data_start = cr + 2u64
+        if sz == 0u64 { return .Ok(out.into_str_lossy()) }
+        if data_start + sz + 2u64 > n { return .Err("truncated chunk payload") }
+        for k in 0..sz { out.push_byte(body.byte(data_start + k)) }
+        if body.byte(data_start + sz) != '\r' || body.byte(data_start + sz + 1u64) != '\n' { return .Err("missing chunk trailer CRLF") }
+        pos = data_start + sz + 2u64
+        continue
+    }
+}
+
 pub fn ssh_mcp_forward_http_loopback(
     url: str, headers: Vec<(str, str)>, mcp_session_id: Option<str>, line: str, timeout_sec: i64,
 ) -> SshMcpForwardResult needs { std.sys.Net } {
@@ -1373,10 +1371,14 @@ pub fn ssh_mcp_forward_http_loopback(
         return ssh_mcp_err_result(line, "failed sending to host MCP server", mcp_session_id, "HTTP send failed")
     }
     let rx = std.bytes.Bytes.with_capacity(4096)
-    for _ in 0..64 {
+    let max_http = WIRE_MAX_PAYLOAD_BYTES + 16_384u64
+    let truncated = false
+    loop {
         let got = try { std.sys.Net.recv_upto(fd, mut rx, 16_384u64)? } catch { std.sys.IoError { .. } => 0u64 }
         if got == 0u64 { break }
+        if rx.len() > max_http { truncated = true; break }
     }
+    if truncated { return ssh_mcp_err_result(line, "host MCP response exceeded 4 MiB limit", mcp_session_id, "MCP HTTP response overflow") }
     let raw = rx.into_str_lossy()
     let sep_opt: Option<u64> = .None
     for i in 0..raw.len() {
@@ -1384,12 +1386,11 @@ pub fn ssh_mcp_forward_http_loopback(
             sep_opt = .Some(i); break
         }
     }
-    let .Some(sep) = sep_opt else {
-        return ssh_mcp_err_result(line, "malformed HTTP response from MCP server", mcp_session_id, "malformed HTTP response")
-    }
+    let .Some(sep) = sep_opt else { return ssh_mcp_err_result(line, "malformed HTTP response from MCP server", mcp_session_id, "malformed HTTP response") }
     let head = host_str_slice(raw, 0u64, sep)
-    let resp_body = host_str_slice(raw, sep + 4u64, raw.len()).trim()
+    let raw_body = host_str_slice(raw, sep + 4u64, raw.len())
     let next_sid: Option<str> = match mcp_session_id { .Some(v) => .Some(v.clone()), .None => .None }
+    let is_chunked = false
     let pos: u64 = 0u64
     while pos < head.len() {
         let nl = host_str_find_byte(head, '\n', pos) ?? head.len()
@@ -1397,12 +1398,20 @@ pub fn ssh_mcp_forward_http_loopback(
         if host_starts_with_ci(hline, "mcp-session-id:") {
             let v = host_str_slice(hline, 15u64, hline.len()).trim()
             if !v.is_empty() { next_sid = .Some(v) }
+        } else if host_starts_with_ci(hline, "transfer-encoding:") && host_ascii_lower(hline).contains("chunked") {
+            is_chunked = true
         }
         pos = nl + 1u64
     }
     if !(host_starts_with(head, "HTTP/1.1 2") || host_starts_with(head, "HTTP/1.0 2")) {
         return ssh_mcp_err_result(line, "host MCP server returned error status", next_sid, "MCP HTTP non-2xx")
     }
+    let resp_body = if is_chunked {
+        match ssh_decode_http_chunked(raw_body) {
+            .Ok(dec) => dec.trim(),
+            .Err(msg) => return ssh_mcp_err_result(line, "malformed chunked HTTP response from MCP server", next_sid, msg),
+        }
+    } else { raw_body.trim() }
     let out_lines: Vec<str> = []
     if !resp_body.is_empty() {
         if resp_body.byte(0u64) == '{' || resp_body.byte(0u64) == '[' {
@@ -1423,9 +1432,7 @@ pub fn ssh_mcp_forward_http_loopback(
     SshMcpForwardResult { ok: true, lines: out_lines, mcp_session_id: next_sid, warning: .None }
 }
 
-pub fn SshMcpBridge.new() -> SshMcpBridge {
-    SshMcpBridge { entries: Map.new(), session_bridges: Map.new(), warnings: [] }
-}
+pub fn SshMcpBridge.new() -> SshMcpBridge { SshMcpBridge { entries: Map.new(), session_bridges: Map.new(), warnings: [] } }
 
 pub fn SshMcpBridge.register(mut mb: SshMcpBridge, bridge_id: str, name: str, url: str, headers: Vec<(str, str)>, session_id: str) {
     mb.entries.insert(bridge_id.clone(), SshMcpBridgeEntry {
@@ -1595,13 +1602,11 @@ priv fn ssh_run_script_with_stdin(
         .Err(err) => return .Err("failed to spawn ssh transfer: ${err.kind.message()}"),
     }
     let child_pid = child.pid()
-    if stdin_opt is .Some(bytes) {
-        if (try child.write_all(bytes)) is .Err(err) {
-            child.abort(); let _ = wait_pid_gone(child_pid, 500)
-            return .Err("failed writing transfer bytes: ${err.kind.message()}")
-        }
+    let write_err: Option<str> = if stdin_opt is .Some(bytes) {
+        let werr: Option<str> = match try child.write_all(bytes) { .Ok(_) => .None, .Err(err) => .Some(err.kind.message()) }
         child.close_stdin()
-    }
+        werr
+    } else { .None }
     let limit = if timeout_ms > 0u64 { timeout_ms } else { SSH_TRANSFER_TIMEOUT_MS }
     let deadline = std.sys.Clock.now() + limit * 1_000_000u64
     let out_buf = std.bytes.Bytes.with_capacity(512)
@@ -1634,7 +1639,13 @@ priv fn ssh_run_script_with_stdin(
         continue
     }
     child.abort(); let _ = wait_pid_gone(child_pid, 200)
-    .Ok((exit_code ?? -1i32, out_buf.into_str_lossy(), err_buf.redacted_text()))
+    let code = exit_code ?? -1i32
+    let out_str = out_buf.into_str_lossy()
+    let err_str = err_buf.redacted_text()
+    if write_err is .Some(werr) && (code == 0i32 || (out_str.is_empty() && err_str.is_empty())) {
+        return .Err("failed writing transfer bytes: $werr")
+    }
+    .Ok((code, out_str, err_str))
 }
 
 priv fn ssh_upload_verified_bytes(

@@ -105,8 +105,30 @@ priv fn w3a5_mock_daemon_py() -> str {
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32004,'message':'skills unavailable'}})\n")
     b.push_str("    elif method == 'session.attach':\n")
     b.push_str("        attach_calls += 1\n")
+    b.push_str("        sid = params.get('sessionId', 'sess-gap')\n")
     b.push_str("        after_seq = params.get('afterSeq', -1)\n")
-    b.push_str("        if after_seq < 9:\n")
+    b.push_str("        if sid == 'sess-fresh':\n")
+    b.push_str("            for s in (6, 7):\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','method':'session.record','params':{\n")
+    b.push_str("                    'sessionId':'sess-fresh','seq':s,'record':{\n")
+    b.push_str("                        'sessionId':'sess-fresh','seq':s,'kind':'frame','agentPath':[],'receivedAt':3000+s,\n")
+    b.push_str("                        'body':{'type':'blood/driver_event','events':[]}\n")
+    b.push_str("                    }\n")
+    b.push_str("                }})\n")
+    b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'sess-fresh','hostId':'h1','fromSeq':5,'toSeq':7,'dead':False}})\n")
+    b.push_str("        elif sid == 'sess-past':\n")
+    b.push_str("            if after_seq >= 0:\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32008,'message':'afterSeq is past the end'}})\n")
+    b.push_str("            else:\n")
+    b.push_str("                for s in (0, 1):\n")
+    b.push_str("                    send_json({'jsonrpc':'2.0','method':'session.record','params':{\n")
+    b.push_str("                        'sessionId':'sess-past','seq':s,'record':{\n")
+    b.push_str("                            'sessionId':'sess-past','seq':s,'kind':'frame','agentPath':[],'receivedAt':4000+s,\n")
+    b.push_str("                            'body':{'type':'blood/driver_event','events':[]}\n")
+    b.push_str("                        }\n")
+    b.push_str("                    }})\n")
+    b.push_str("                send_json({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'sess-past','hostId':'h1','fromSeq':-1,'toSeq':1,'dead':False}})\n")
+    b.push_str("        elif after_seq < 9:\n")
     b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32001,'message':'gap','data':{'earliestSeq':10,'lastSeq':11}}})\n")
     b.push_str("        else:\n")
     b.push_str("            for s in (10, 11):\n")
@@ -117,6 +139,10 @@ priv fn w3a5_mock_daemon_py() -> str {
     b.push_str("                    }\n")
     b.push_str("                }})\n")
     b.push_str("            send_json({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'sess-gap','hostId':'h1','fromSeq':9,'toSeq':11,'dead':False,'attachCalls':attach_calls}})\n")
+    b.push_str("    elif method == 'emit.detach':\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','method':'session.closed','params':{'sessionId':'sess-att-close','reason':'done','lastSeq':2}})\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','method':'session.gap','params':{'sessionId':'sess-att-gap','earliestSeq':9,'lastSeq':10}})\n")
+    b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'result':{'ok':True}})\n")
     b.push_str("    else:\n")
     b.push_str("        send_json({'jsonrpc':'2.0','id':mid,'error':{'code':-32008,'message':'unknown method'}})\n")
     b.into_str_lossy()
@@ -239,6 +265,42 @@ test "W3A-5 persistent SshRemoteClient framing, ack flow control, keepalive, Ses
             assert false
             return
         }
+
+        // 3b. Fresh `SshSessionReplay` mid-stream resume (`after_seq_hint = 5` -> `seq = 6, 7`)
+        //     and `"past the end"` retry (`afterSeq = -1` -> `seq = 0, 1`) keep mirror healthy!
+        let fresh_replay = SshSessionReplay.new(client.client_id)
+        let fresh_res = ssh_replay_attach_session(
+            mut client, mut fresh_replay, "sess-fresh",
+            SshReplayAttachOpts { host_id: "h1", runtime_id: "codex", after_seq_hint: 5i64, claim_bridges: false, restart: false },
+        )
+        assert fresh_res is .Ok(_)
+        if (try fresh_replay.mirrors.get("sess-fresh")) is .Ok(fmir) {
+            assert fmir.closed_reason.is_none()
+            assert fmir.last_seq == 7i64
+            let ra = fmir.replay_after(5i64)
+            assert ra.len() == 2u64 && ra[0].seq == 6i64 && ra[1].seq == 7i64
+        } else { client.close(); assert false; return }
+
+        let past_replay = SshSessionReplay.new(client.client_id)
+        let past_res = ssh_replay_attach_session(
+            mut client, mut past_replay, "sess-past",
+            SshReplayAttachOpts { host_id: "h1", runtime_id: "codex", after_seq_hint: 9i64, claim_bridges: false, restart: false },
+        )
+        assert past_res is .Ok(_)
+        if (try past_replay.mirrors.get("sess-past")) is .Ok(pmir) {
+            assert pmir.closed_reason.is_none()
+            assert pmir.last_seq == 1i64
+            let pra = pmir.replay_after(-1i64)
+            assert pra.len() == 2u64 && pra[0].seq == 0i64 && pra[1].seq == 1i64
+        } else { client.close(); assert false; return }
+
+        // 3c. `session.closed` and `session.gap` detach `client.attached`.
+        client.attached.insert("sess-att-close", 2i64)
+        client.attached.insert("sess-att-gap", 2i64)
+        assert client.rpc_call("emit.detach", "{}", 5_000u64) is .Ok(_)
+        let _ = client.poll_notifications(0u64)
+        assert !client.attached.contains("sess-att-close")
+        assert !client.attached.contains("sess-att-gap")
 
         // 4. `ThinRuntime` proxy: inventory caching (TTL) + models + commands + catalog unsupported fallback.
         let thin = SshThinRuntime.new("mach-1", "codex", client.hello.capabilities)
@@ -391,6 +453,12 @@ test "W3A-5 McpBridge forwarding, canonical JSON idempotency cache, shim_epoch b
         py.push_str("        n = int(self.headers.get('Content-Length', '0'))\n")
         py.push_str("        req = json.loads(self.rfile.read(n).decode('utf-8'))\n")
         py.push_str("        resp = json.dumps({'jsonrpc':'2.0','id':req.get('id'),'result':{'hits':hits}}, separators=(',', ':')).encode('utf-8')\n")
+        py.push_str("        if self.path == '/mcp-chunked':\n")
+        py.push_str("            p1, p2 = resp[:12], resp[12:]\n")
+        py.push_str("            raw = f'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nTransfer-Encoding: chunked\\r\\nmcp-session-id: mcp-chunk-{hits}\\r\\nConnection: close\\r\\n\\r\\n'.encode('ascii')\n")
+        py.push_str("            raw += f'{len(p1):x}\\r\\n'.encode('ascii') + p1 + b'\\r\\n' + f'{len(p2):x}\\r\\n'.encode('ascii') + p2 + b'\\r\\n0\\r\\n\\r\\n'\n")
+        py.push_str("            self.wfile.write(raw)\n")
+        py.push_str("            return\n")
         py.push_str("        self.send_response(200)\n")
         py.push_str("        self.send_header('Content-Type', 'application/json')\n")
         py.push_str("        self.send_header('mcp-session-id', 'mcp-sess-' + str(hits))\n")
@@ -442,6 +510,12 @@ test "W3A-5 McpBridge forwarding, canonical JSON idempotency cache, shim_epoch b
         let _ = mb.handle_notification(db, .McpClose { bridge_id: "br-1", reason: "shim_exited" }, now + 200i64)
         let r3 = mb.handle_notification(db, .McpWrite { bridge_id: "br-1", data: line_a }, now + 300i64)
         assert r3.len() == 1u64 && r3[0].1.contains("\\\"hits\\\":2")
+
+        // Chunked HTTP/1.1 response is decoded cleanly (never silently dropped!).
+        let chunked_url = "http://127.0.0.1:$port_str/mcp-chunked"
+        mb.register("br-chunk", "yuki", chunked_url, [], "sess-1")
+        let r_chunk = mb.handle_notification(db, .McpWrite { bridge_id: "br-chunk", data: "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/list\"}" }, now + 350i64)
+        assert r_chunk.len() == 1u64 && r_chunk[0].1.contains("\\\"hits\\\":3")
 
         // `mcp.hostLost`, `mcp.claim`, `mcp.close`, and SQLite sweep.
         let _ = mb.handle_notification(db, .McpHostLost { bridge_id: "br-1", session_id: "sess-1", reason: "disconnect" }, now + 400i64)
@@ -525,5 +599,25 @@ test "W3A-5 remote putBytes (0600 atomic rename + same-size skip) & sendLayerPac
         let wrong_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
         std.sys.Fs.write_atomic(std.path.join(pkg_dir, "$wrong_sha.tar.gz"), host_str_bytes("corrupted").view_of())?
         assert ssh_send_layer_package(spec, pkg_dir, wrong_sha, 10_000u64) is .Err(_)
+
+        // Early remote exit causing stdin EPIPE surfaces real remote stderr instead of masking it!
+        let fail_ssh = w3a5_write_exec_script(
+            tmp.path(),
+            "mock_ssh_epipe.sh",
+            "#!/bin/sh\necho 'remote_mkdir_denied' >&2\nexit 1\n",
+        )?
+        let fail_spec = HostRemoteSshSpec {
+            machine_id: "mach-xfer", ssh_host_id: "ssh-xfer", owner_host_id: "primary",
+            ssh_conn_gen: 1u64, ssh_bin: fail_ssh, base_args: [],
+            remote_root: std.path.join(rem_home, ".yuki-remote"),
+            socket_path: std.path.join(rem_home, ".yuki-remote/blood/agent.sock"),
+            binary_path: "yuki-server", remote_home: .Some(rem_home),
+        }
+        let big = std.bytes.Bytes.with_capacity(262_144)
+        for _ in 0..262_144 { big.push_byte('x') }
+        match ssh_put_bytes(fail_spec, ["attachments", "big-fail.bin"], big.view_of(), 10_000u64) {
+            .Err(msg) => assert msg.contains("remote_mkdir_denied"),
+            .Ok(_) => assert false,
+        }
     }
 }
