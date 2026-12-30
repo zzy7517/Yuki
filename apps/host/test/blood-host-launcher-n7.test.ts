@@ -340,6 +340,41 @@ describe("N7 Standalone Blood Host Launcher — failure surfacing", () => {
     await expect(
       launchStandaloneBloodHost({
         dataDir: dir,
+        migrationsDir,
+        host: "   ",
+      }),
+    ).rejects.toThrow(/host/u);
+    await expect(
+      launchStandaloneBloodHost({
+        dataDir: dir,
+        migrationsDir,
+        webDir: join(dir, "no-such-web-dir"),
+      }),
+    ).rejects.toThrow(/webDir/u);
+    await expect(
+      launchStandaloneBloodHost({
+        dataDir: dir,
+        migrationsDir,
+        tokenFile: "   ",
+      }),
+    ).rejects.toThrow(/tokenFile/u);
+    await expect(
+      launchStandaloneBloodHost({
+        dataDir: dir,
+        migrationsDir,
+        worktreesDir: "   ",
+      }),
+    ).rejects.toThrow(/worktreesDir/u);
+    await expect(
+      launchStandaloneBloodHost({
+        dataDir: dir,
+        migrationsDir,
+        allowOrigins: ["https://ok.example\r\nX-Injected: 1"],
+      }),
+    ).rejects.toThrow(/allowOrigins/u);
+    await expect(
+      launchStandaloneBloodHost({
+        dataDir: dir,
         migrationsDir: join(dir, "no-such-migrations"),
       }),
     ).rejects.toThrow(/migrationsDir/u);

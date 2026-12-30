@@ -35,7 +35,12 @@ export interface ResolveHostBackendOptions {
 export interface StandaloneBloodHostOptions {
   readonly dataDir: string;
   readonly migrationsDir?: string | undefined;
+  readonly host?: string | undefined;
   readonly port?: number | undefined;
+  readonly webDir?: string | undefined;
+  readonly tokenFile?: string | undefined;
+  readonly allowOrigins?: readonly string[] | undefined;
+  readonly worktreesDir?: string | undefined;
   readonly authToken?: string | undefined;
   readonly acpCmd?: string | undefined;
   readonly acpArgs?: readonly string[] | undefined;
@@ -52,6 +57,16 @@ export interface StandaloneBloodHostOptions {
   readonly wsIdleTimeoutMs?: number | undefined;
   readonly wsMaxFrameBytes?: number | undefined;
   readonly wsMaxOutboxBytes?: number | undefined;
+}
+
+export interface ExecBloodHostOptions {
+  readonly dataDir: string;
+  readonly port: number;
+  readonly host?: string | undefined;
+  readonly webDir?: string | undefined;
+  readonly tokenFile?: string | undefined;
+  readonly allowOrigins?: readonly string[] | undefined;
+  readonly worktreesDir?: string | undefined;
 }
 
 export interface StandaloneBloodHostExit {
@@ -233,7 +248,24 @@ function tryReadReadyFile(path: string): ReadyPayload | null {
   return { port, pid };
 }
 
+function connectHostForBind(bindHost: string | undefined): string {
+  const trimmed = nonEmpty(bindHost);
+  if (trimmed === undefined) {
+    return "127.0.0.1";
+  }
+  const unbracketed = trimmed.replaceAll(/^\[|\]$/gu, "");
+  const lower = unbracketed.toLowerCase();
+  if (lower === "0.0.0.0" || lower === "127.0.0.1" || lower === "localhost") {
+    return "127.0.0.1";
+  }
+  if (lower === "::" || lower === "::1") {
+    return "[::1]";
+  }
+  return unbracketed.includes(":") ? `[${unbracketed}]` : unbracketed;
+}
+
 async function probeHealthUp(
+  connectHost: string,
   port: number,
   timeoutMs: number,
 ): Promise<boolean> {
@@ -245,7 +277,7 @@ async function probeHealthUp(
     Math.max(100, Math.min(timeoutMs, 2000)),
   );
   try {
-    const res = await fetch(`http://127.0.0.1:${String(port)}/up`, {
+    const res = await fetch(`http://${connectHost}:${String(port)}/up`, {
       signal: controller.signal,
     });
     return res.status === 200;
@@ -340,6 +372,28 @@ function buildHostArgs(
     "--port",
     String(options.port ?? 0),
   ];
+  const host = nonEmpty(options.host);
+  if (host !== undefined && host !== "127.0.0.1") {
+    args.push("--host", host);
+  }
+  const webDir = nonEmpty(options.webDir);
+  if (webDir !== undefined) {
+    args.push("--web-dir", resolvePath(webDir));
+  }
+  const tokenFile = nonEmpty(options.tokenFile);
+  if (tokenFile !== undefined) {
+    args.push("--token-file", resolvePath(tokenFile));
+  }
+  for (const origin of options.allowOrigins ?? []) {
+    const trimmed = origin.trim();
+    if (trimmed !== "") {
+      args.push("--allow-origin", trimmed);
+    }
+  }
+  const worktreesDir = nonEmpty(options.worktreesDir);
+  if (worktreesDir !== undefined) {
+    args.push("--worktrees-dir", resolvePath(worktreesDir));
+  }
   if (readyFile !== undefined) {
     args.push("--ready-file", readyFile);
   }
@@ -375,8 +429,7 @@ function buildHostArgs(
 /** Replace the CLI process. Blood owns the listener, signals and exit status. */
 export function execBloodHost(
   backend: Extract<ResolvedHostBackend, { backend: "blood" }>,
-  dataDir: string,
-  port: number,
+  options: ExecBloodHostOptions,
 ): never {
   if (process.execve === undefined) {
     throw new Error("Blood Host requires Node with execve support");
@@ -388,8 +441,13 @@ export function execBloodHost(
     env.YUKI_SQLITE_LIB = backend.sqliteLib;
   }
   const args = buildHostArgs({
-    dataDir,
-    port,
+    dataDir: options.dataDir,
+    port: options.port,
+    host: options.host,
+    webDir: options.webDir,
+    tokenFile: options.tokenFile,
+    allowOrigins: options.allowOrigins,
+    worktreesDir: options.worktreesDir,
     acpCmd: nonEmpty(env.YUKI_ACP_COMMAND),
     acpArgs: nonEmpty(env.YUKI_ACP_ARGS)?.split(/\s+/u),
   });
@@ -414,6 +472,41 @@ export async function launchStandaloneBloodHost(
   const port = options.port ?? 0;
   if (!Number.isInteger(port) || port < 0 || port > 65_535) {
     throw new Error(`port must be an integer in 0..65535, got ${String(port)}`);
+  }
+  if (options.host !== undefined && options.host.trim() === "") {
+    throw new Error("host must be non-empty when specified");
+  }
+  if (options.webDir !== undefined) {
+    const wd = nonEmpty(options.webDir);
+    if (wd === undefined) {
+      throw new Error(
+        "webDir must be a non-empty directory path when specified",
+      );
+    }
+    const resolvedWebDir = resolvePath(wd);
+    if (!isDirectory(resolvedWebDir)) {
+      throw new Error(
+        `webDir does not exist or is not a directory: ${resolvedWebDir}`,
+      );
+    }
+  }
+  if (options.tokenFile !== undefined && options.tokenFile.trim() === "") {
+    throw new Error("tokenFile must be a non-empty file path when specified");
+  }
+  if (
+    options.worktreesDir !== undefined &&
+    options.worktreesDir.trim() === ""
+  ) {
+    throw new Error(
+      "worktreesDir must be a non-empty directory path when specified",
+    );
+  }
+  for (const origin of options.allowOrigins ?? []) {
+    if (origin.trim() === "" || /[\r\n\0]/u.test(origin)) {
+      throw new Error(
+        "allowOrigins entries must be non-empty without control characters",
+      );
+    }
   }
   if (options.authToken !== undefined && options.authToken.trim() === "") {
     throw new Error("authToken must be non-empty when specified");
@@ -543,6 +636,7 @@ export async function launchStandaloneBloodHost(
     }
   };
 
+  const connectHost = connectHostForBind(options.host);
   const deadline = Date.now() + readyTimeoutMs;
   let boundPort: number | null = null;
   try {
@@ -567,7 +661,7 @@ export async function launchStandaloneBloodHost(
         ready.pid === child.pid
       ) {
         const remaining = Math.max(100, deadline - Date.now());
-        if (await probeHealthUp(ready.port, remaining)) {
+        if (await probeHealthUp(connectHost, ready.port, remaining)) {
           boundPort = ready.port;
           break;
         }
@@ -624,9 +718,9 @@ export async function launchStandaloneBloodHost(
   return {
     pid,
     port: boundPort,
-    baseUrl: `http://127.0.0.1:${String(boundPort)}`,
-    wsUrl: `ws://127.0.0.1:${String(boundPort)}/ws`,
-    wireUrl: `ws://127.0.0.1:${String(boundPort)}/wire`,
+    baseUrl: `http://${connectHost}:${String(boundPort)}`,
+    wsUrl: `ws://${connectHost}:${String(boundPort)}/ws`,
+    wireUrl: `ws://${connectHost}:${String(boundPort)}/wire`,
     readyFile,
     binaryPath: resolved.binaryPath,
     exitPromise,

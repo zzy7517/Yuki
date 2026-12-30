@@ -9,6 +9,9 @@ priv const HOST_HTTP_DEFAULT_TIMEOUT_MS: u64 = 5_000
 priv const HOST_HTTP_MAX_TIMEOUT_MS: u64 = 3_600_000
 priv const HOST_WS_DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000
 priv const HOST_WS_MAX_IDLE_TIMEOUT_MS: u64 = 86_400_000
+priv const HOST_STATIC_MAX_FILE_BYTES: u64 = 67_108_864
+priv const HOST_MIN_TOKEN_FILE_LEN: u64 = 16
+priv const HOST_TOKEN_FILE_MAX_BYTES: u64 = 4_096
 
 /// Configuration for the standalone N7 Blood Host (`yuki-server host`).
 pub struct HostBootConfig {
@@ -16,6 +19,11 @@ pub struct HostBootConfig {
     pub migrations_dir: str
     pub port: u16
     pub ready_file: Option<str>
+    pub host: str = "127.0.0.1"
+    pub web_dir: Option<str> = .None
+    pub token_file: Option<str> = .None
+    pub allow_origins: Vec<str> = []
+    pub worktrees_dir: Option<str> = .None
     pub http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
     pub ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
     pub ws_max_frame_bytes: u64 = HOST_WS_DEFAULT_MAX_FRAME_BYTES
@@ -70,6 +78,11 @@ priv fn HostHttpConn.new(conn_id: u64, now_ns: u64) -> HostHttpConn {
 priv struct HostHttpMeta {
     pid: u32
     port: u16
+    bind_host: str
+    display_host: str
+    web_dir: Option<str>
+    worktrees_dir: str
+    allow_origins: Vec<str>
     lock_path: str
     sqlite_version: str
     schema_migrations: u64
@@ -311,13 +324,13 @@ priv fn host_sub(text: str, start: u64, end: u64) -> str {
     b.into_str_lossy()
 }
 
-priv fn host_strip_query(target: str) -> str {
+priv fn host_split_query(target: str) -> (str, str) {
     for i in 0..target.len() {
         if target.byte(i) == '?' {
-            return host_sub(target, 0, i)
+            return (host_sub(target, 0, i), host_sub(target, i + 1, target.len()))
         }
     }
-    target.clone()
+    (target.clone(), "")
 }
 
 priv fn host_is_method_token(s: str) -> bool {
@@ -333,7 +346,7 @@ priv fn host_is_method_token(s: str) -> bool {
     true
 }
 
-priv fn host_parse_request_line(headers_text: str) -> Option<(str, str)> {
+priv fn host_parse_request_line(headers_text: str) -> Option<(str, str, str)> {
     let first_end: u64 = 0
     while first_end < headers_text.len()
         && headers_text.byte(first_end) != '\r'
@@ -368,7 +381,15 @@ priv fn host_parse_request_line(headers_text: str) -> Option<(str, str)> {
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return .None
     }
-    .Some((method, host_strip_query(raw_target)))
+    let (path, query) = host_split_query(raw_target)
+    .Some((method, path, query))
+}
+
+priv fn host_write_cors_headers(mut out: std.bytes.Bytes, cors_origin: Option<str>) {
+    if cors_origin is .Some(origin) {
+        out.push_str("Access-Control-Allow-Origin: $origin\r\n")
+        out.push_str("Vary: Origin\r\n")
+    }
 }
 
 priv fn host_write_http_response(
@@ -377,13 +398,755 @@ priv fn host_write_http_response(
     reason: str,
     content_type: str,
     body: str,
+    cors_origin: Option<str>,
 ) {
     out.push_str("HTTP/1.1 $status $reason\r\n")
     out.push_str("Content-Type: $content_type\r\n")
     out.push_str("Content-Length: ${body.len()}\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
     out.push_str("Cache-Control: no-store\r\n")
+    host_write_cors_headers(mut out, cors_origin)
     out.push_str("Connection: close\r\n\r\n")
     out.push_str(body)
+}
+
+priv fn host_write_http_bytes_response(
+    mut out: std.bytes.Bytes,
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: [u8],
+    is_head: bool,
+    cache_control: str,
+    cors_origin: Option<str>,
+) {
+    out.push_str("HTTP/1.1 $status $reason\r\n")
+    out.push_str("Content-Type: $content_type\r\n")
+    out.push_str("Content-Length: ${body.len}\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Cache-Control: $cache_control\r\n")
+    host_write_cors_headers(mut out, cors_origin)
+    out.push_str("Connection: close\r\n\r\n")
+    if !is_head && body.len > 0 {
+        out.push_bytes(body)
+    }
+}
+
+priv fn host_write_cors_preflight(mut out: std.bytes.Bytes, origin: str) {
+    out.push_str("HTTP/1.1 204 No Content\r\n")
+    out.push_str("Access-Control-Allow-Origin: $origin\r\n")
+    out.push_str("Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n")
+    out.push_str("Access-Control-Allow-Headers: Authorization, Content-Type, X-Yuki-Token\r\n")
+    out.push_str("Access-Control-Max-Age: 600\r\n")
+    out.push_str("Vary: Origin\r\n")
+    out.push_str("Content-Length: 0\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+}
+
+// ============================================================================
+// Bind Address Parsing, Token File Handling, Origin/CORS & Static Web Serving
+// ============================================================================
+
+priv fn host_has_ctrl_or_ws(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_has_header_crlf_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 0u8 || c == '\r' || c == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_strip_brackets(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '[' && s.byte(s.len() - 1) == ']' {
+        host_sub(s, 1, s.len() - 1)
+    } else {
+        s.clone()
+    }
+}
+
+priv fn host_parse_bind_addr(
+    raw_host: str,
+    port: u16,
+) -> (std.sys.SocketAddr, bool, str, str) fails { ServerError } {
+    let trimmed = raw_host.trim()
+    if trimmed.is_empty() || host_has_ctrl_or_ws(trimmed) {
+        fail ServerError.InvalidArg { detail: "invalid --host '$raw_host'" }
+    }
+    let unbracketed = host_strip_brackets(trimmed)
+    if host_eq_ignore_case(unbracketed, "localhost") {
+        let addr = std.sys.SocketAddr.localhost(port)
+        return (addr, true, "127.0.0.1", "127.0.0.1")
+    }
+    let addr = try {
+        std.sys.SocketAddr.parse_ip(unbracketed, port)?
+    } catch {
+        std.Malformed { .. } => fail ServerError.InvalidArg {
+            detail: "invalid --host '$raw_host' (expected IPv4/IPv6 address or localhost)",
+        },
+    }
+    let bind_text = addr.ip().text()
+    let (is_loopback, display_host) = match addr {
+        .V4 { ip, .. } => {
+            let oct = ip.octets()
+            let lo = oct[0] == 127u8
+            let is_unspec = oct[0] == 0u8 && oct[1] == 0u8 && oct[2] == 0u8 && oct[3] == 0u8
+            let disp = if is_unspec { "127.0.0.1" } else { bind_text.clone() }
+            (lo, disp)
+        },
+        .V6 { ip, .. } => {
+            let oct = ip.octets()
+            let is_v6_lo = oct[0] == 0u8 && oct[1] == 0u8 && oct[2] == 0u8 && oct[3] == 0u8
+                && oct[4] == 0u8 && oct[5] == 0u8 && oct[6] == 0u8 && oct[7] == 0u8
+                && oct[8] == 0u8 && oct[9] == 0u8 && oct[10] == 0u8 && oct[11] == 0u8
+                && oct[12] == 0u8 && oct[13] == 0u8 && oct[14] == 0u8 && oct[15] == 1u8
+            let is_v4_mapped_lo = oct[0] == 0u8 && oct[1] == 0u8 && oct[2] == 0u8 && oct[3] == 0u8
+                && oct[4] == 0u8 && oct[5] == 0u8 && oct[6] == 0u8 && oct[7] == 0u8
+                && oct[8] == 0u8 && oct[9] == 0u8 && oct[10] == 255u8 && oct[11] == 255u8
+                && oct[12] == 127u8
+            let is_unspec = oct[0] == 0u8 && oct[1] == 0u8 && oct[2] == 0u8 && oct[3] == 0u8
+                && oct[4] == 0u8 && oct[5] == 0u8 && oct[6] == 0u8 && oct[7] == 0u8
+                && oct[8] == 0u8 && oct[9] == 0u8 && oct[10] == 0u8 && oct[11] == 0u8
+                && oct[12] == 0u8 && oct[13] == 0u8 && oct[14] == 0u8 && oct[15] == 0u8
+            let disp = if is_unspec { "[::1]" } else { "[$bind_text]" }
+            (is_v6_lo || is_v4_mapped_lo, disp)
+        },
+    }
+    (addr, is_loopback, bind_text, display_host)
+}
+
+priv fn host_generate_csprng_hex_token() -> str needs { std.sys.Random } fails { ServerError } {
+    let raw = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        err => fail ServerError.Io { context: "host.token_random", detail: "CSPRNG failed: ${err.code}" },
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..raw.len() {
+        let v = raw[i]
+        out.push_byte(hex.byte(((v >> 4) & 15u8).to_u64()))
+        out.push_byte(hex.byte((v & 15u8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn host_load_or_create_token_file(
+    path: str,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    if path.is_empty() || host_has_header_crlf_or_nul(path) {
+        fail ServerError.InvalidArg { detail: "invalid --token-file path" }
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind != .File || st.nlink != 1 {
+                fail ServerError.InvalidArg {
+                    detail: "token file must be a regular file with one link (not symlink or directory): $path",
+                }
+            }
+            let raw = try {
+                std.sys.Fs.read_regular_bounded_nofollow(path, HOST_TOKEN_FILE_MAX_BYTES)?
+            } catch {
+                err => fail io_err("host.token_file.read", err),
+            }
+            if !host_is_valid_utf8(raw.view_of()) {
+                fail ServerError.InvalidArg { detail: "token file is not valid UTF-8: $path" }
+            }
+            let tok = raw.into_str_lossy().trim()
+            if tok.len() < HOST_MIN_TOKEN_FILE_LEN || host_has_ctrl_or_ws(tok) {
+                fail ServerError.InvalidArg {
+                    detail: "token file must contain a single token of at least $HOST_MIN_TOKEN_FILE_LEN characters: $path",
+                }
+            }
+            tok
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            if std.path.OsPath.from_str(path).parent() is .Some(parent_bytes) {
+                let pb = std.bytes.Bytes.with_capacity(parent_bytes.len)
+                pb.push_bytes(parent_bytes)
+                let parent_str = pb.into_str_lossy()
+                if !parent_str.is_empty() && parent_str != path {
+                    host_ensure_private_dir(parent_str)?
+                }
+            }
+            let tok = host_generate_csprng_hex_token()?
+            let buf = std.bytes.Bytes.with_capacity(tok.len() + 1)
+            buf.push_str(tok)
+            buf.push_byte('\n')
+            host_publish_new(path, buf.view_of())?
+            tok
+        },
+        .Err(err) => fail io_err("host.token_file.lstat", err),
+    }
+}
+
+priv fn host_is_valid_port_str(s: str) -> bool {
+    if s.is_empty() || s.len() > 5 || !host_is_ascii_digits(s) {
+        return false
+    }
+    let n = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return false,
+    }
+    n >= 1u64 && n <= 65_535u64
+}
+
+priv fn host_is_loopback_origin(origin: str) -> bool {
+    if !host_starts_with(origin, "http://") {
+        return false
+    }
+    let rest = host_sub(origin, 7, origin.len())
+    if rest == "127.0.0.1" {
+        return true
+    }
+    if host_starts_with(rest, "127.0.0.1:") {
+        return host_is_valid_port_str(host_sub(rest, 10, rest.len()))
+    }
+    if host_eq_ignore_case(rest, "localhost") {
+        return true
+    }
+    if rest.len() > 10 && host_eq_ignore_case(host_sub(rest, 0, 10), "localhost:") {
+        return host_is_valid_port_str(host_sub(rest, 10, rest.len()))
+    }
+    if rest == "[::1]" {
+        return true
+    }
+    if host_starts_with(rest, "[::1]:") {
+        return host_is_valid_port_str(host_sub(rest, 6, rest.len()))
+    }
+    false
+}
+
+priv enum HostOriginCheck {
+    NoOrigin
+    Allowed { origin: str }
+    Forbidden
+}
+
+priv fn host_count_header(headers_text: str, target_name: str) -> u64 {
+    let count: u64 = 0
+    let len = headers_text.len()
+    let pos: u64 = 0
+    while pos < len && headers_text.byte(pos) != '\n' {
+        pos += 1
+    }
+    if pos < len {
+        pos += 1
+    }
+    while pos < len {
+        let end = pos
+        while end < len && headers_text.byte(end) != '\n' {
+            end += 1
+        }
+        let line_end = if end > pos && headers_text.byte(end - 1) == '\r' { end - 1 } else { end }
+        let colon = pos
+        while colon < line_end && headers_text.byte(colon) != ':' {
+            colon += 1
+        }
+        if colon > pos && colon < line_end {
+            let name = host_sub(headers_text, pos, colon).trim()
+            if host_eq_ignore_case(name, target_name) {
+                count += 1
+            }
+        }
+        pos = end + 1
+    }
+    count
+}
+
+priv fn host_check_origin(headers_text: str, meta: HostHttpMeta) -> HostOriginCheck {
+    let origin_count = host_count_header(headers_text, "origin")
+    if origin_count == 0 {
+        return .NoOrigin
+    }
+    if origin_count > 1 {
+        return .Forbidden
+    }
+    let .Some(origin) = host_header_get(headers_text, "origin") else {
+        return .Forbidden
+    }
+    if origin.is_empty() || host_has_header_crlf_or_nul(origin) {
+        return .Forbidden
+    }
+    if host_loopback_origin_allowed(headers_text, meta.port) {
+        return .Allowed { origin }
+    }
+    for i in 0..meta.allow_origins.len() {
+        if meta.allow_origins[i] == origin {
+            return .Allowed { origin }
+        }
+    }
+    if host_is_loopback_origin(origin) {
+        return .Allowed { origin }
+    }
+    if meta.auth_token.is_some() {
+        if host_header_get(headers_text, "host") is .Some(host_hdr) {
+            if !host_hdr.is_empty() && !host_has_ctrl_or_ws(host_hdr) {
+                if origin == "http://$host_hdr" || origin == "https://$host_hdr" {
+                    return .Allowed { origin }
+                }
+            }
+        }
+    }
+    .Forbidden
+}
+
+priv fn host_boot_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+priv enum HostPathDecode {
+    Ok { decoded: str }
+    Forbidden
+    BadRequest
+}
+
+priv fn host_url_decode_path(raw: str) -> HostPathDecode {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 || b == '\\' {
+            return .Forbidden
+        }
+        if b == '%' {
+            if i + 2 >= raw.len() {
+                return .BadRequest
+            }
+            let hi = host_boot_hex_val(raw.byte(i + 1))
+            let lo = host_boot_hex_val(raw.byte(i + 2))
+            if hi < 0 || lo < 0 {
+                return .BadRequest
+            }
+            let decoded_b = ((hi << 4) | lo).to_u8()
+            if decoded_b == 0u8 || decoded_b == '\\' {
+                return .Forbidden
+            }
+            out.push_byte(decoded_b)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    if !host_is_valid_utf8(out.view_of()) {
+        return .BadRequest
+    }
+    .Ok { decoded: out.into_str_lossy() }
+}
+
+priv fn host_url_decode_param(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' {
+            if i + 2 >= raw.len() {
+                return .None
+            }
+            let hi = host_boot_hex_val(raw.byte(i + 1))
+            let lo = host_boot_hex_val(raw.byte(i + 2))
+            if hi < 0 || lo < 0 {
+                return .None
+            }
+            out.push_byte(((hi << 4) | lo).to_u8())
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    if !host_is_valid_utf8(out.view_of()) {
+        return .None
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn host_cookie_secret(master_token: str) -> str {
+    host_sha256_str("yuki-cookie:$master_token")
+}
+
+priv fn host_extract_cookie(headers_text: str, target_name: str) -> Option<str> {
+    let .Some(hdr) = host_header_get(headers_text, "cookie") else { return .None }
+    let pos: u64 = 0
+    let len = hdr.len()
+    while pos < len {
+        let end = pos
+        while end < len && hdr.byte(end) != ';' {
+            end += 1
+        }
+        let part = host_sub(hdr, pos, end).trim()
+        let eq: u64 = 0
+        while eq < part.len() && part.byte(eq) != '=' {
+            eq += 1
+        }
+        if eq > 0 && eq < part.len() {
+            let k = host_sub(part, 0, eq).trim()
+            if k == target_name {
+                return .Some(host_sub(part, eq + 1, part.len()).trim())
+            }
+        }
+        pos = end + 1
+    }
+    .None
+}
+
+priv fn host_cookie_auth_matches(headers_text: str, master_token: str) -> bool {
+    let expected = host_cookie_secret(master_token)
+    if host_extract_cookie(headers_text, "yuki_session") is .Some(v) {
+        if host_token_matches(v, expected) {
+            return true
+        }
+    }
+    if host_extract_cookie(headers_text, "__Secure-yuki_session") is .Some(v) {
+        if host_token_matches(v, expected) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_query_token_and_rest(query: str) -> (Option<str>, str) {
+    if query.is_empty() {
+        return (.None, "")
+    }
+    let found: Option<str> = .None
+    let rest = std.bytes.Bytes.with_capacity(query.len())
+    let pos: u64 = 0
+    let len = query.len()
+    while pos < len {
+        let end = pos
+        while end < len && query.byte(end) != '&' {
+            end += 1
+        }
+        let part = host_sub(query, pos, end)
+        let eq: u64 = 0
+        while eq < part.len() && part.byte(eq) != '=' {
+            eq += 1
+        }
+        let key = host_sub(part, 0, eq)
+        if key == "token" && found.is_none() {
+            let raw_val = if eq < part.len() { host_sub(part, eq + 1, part.len()) } else { "" }
+            found = .Some(raw_val)
+        } else if !part.is_empty() {
+            if rest.len() > 0 {
+                rest.push_byte('&')
+            }
+            rest.push_str(part)
+        }
+        pos = end + 1
+    }
+    (found, rest.into_str_lossy())
+}
+
+priv fn host_is_https_forwarded(headers_text: str) -> bool {
+    let .Some(proto) = host_header_get(headers_text, "x-forwarded-proto") else { return false }
+    let end: u64 = 0
+    while end < proto.len() && proto.byte(end) != ',' {
+        end += 1
+    }
+    host_eq_ignore_case(host_sub(proto, 0, end).trim(), "https")
+}
+
+priv fn host_write_cookie_trade_redirect(
+    mut out: std.bytes.Bytes,
+    path: str,
+    rest_query: str,
+    master_token: str,
+    secure: bool,
+    cors_origin: Option<str>,
+) {
+    // Strip all leading slashes to prevent protocol-relative `//evil.com` open redirect.
+    let start: u64 = 0
+    while start < path.len() && path.byte(start) == '/' {
+        start += 1
+    }
+    let clean_tail = host_sub(path, start, path.len())
+    let location = if rest_query.is_empty() {
+        "/$clean_tail"
+    } else {
+        "/$clean_tail?$rest_query"
+    }
+    let cookie_val = host_cookie_secret(master_token)
+    let cookie_name = if secure { "__Secure-yuki_session" } else { "yuki_session" }
+    let secure_attr = if secure { "; Secure" } else { "" }
+    out.push_str("HTTP/1.1 303 See Other\r\n")
+    out.push_str("Location: $location\r\n")
+    out.push_str("Set-Cookie: $cookie_name=$cookie_val; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000$secure_attr\r\n")
+    out.push_str("Cache-Control: no-store\r\n")
+    out.push_str("Content-Length: 0\r\n")
+    host_write_cors_headers(mut out, cors_origin)
+    out.push_str("Connection: close\r\n\r\n")
+}
+
+priv fn host_boot_trim_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    host_sub(p, 0, end)
+}
+
+priv fn host_path_is_under(target: str, root: str) -> bool {
+    if root == "/" {
+        return !target.is_empty() && target.byte(0) == '/'
+    }
+    if target == root {
+        return true
+    }
+    target.len() > root.len()
+        && host_starts_with(target, root)
+        && target.byte(root.len()) == '/'
+}
+
+priv fn host_mime_for_path(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let name_start = match last_slash {
+        .Some(pos) => pos + 1,
+        .None => 0u64,
+    }
+    let last_dot: Option<u64> = .None
+    for i in name_start..path.len() {
+        if path.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot_pos) = last_dot else {
+        return "application/octet-stream"
+    }
+    if dot_pos <= name_start {
+        return "application/octet-stream"
+    }
+    let ext = host_sub(path, dot_pos, path.len())
+    if host_eq_ignore_case(ext, ".html") || host_eq_ignore_case(ext, ".htm") { return "text/html; charset=utf-8" }
+    if host_eq_ignore_case(ext, ".js") || host_eq_ignore_case(ext, ".mjs") { return "application/javascript; charset=utf-8" }
+    if host_eq_ignore_case(ext, ".css") { return "text/css; charset=utf-8" }
+    if host_eq_ignore_case(ext, ".json") || host_eq_ignore_case(ext, ".map") { return "application/json; charset=utf-8" }
+    if host_eq_ignore_case(ext, ".webmanifest") { return "application/manifest+json" }
+    if host_eq_ignore_case(ext, ".wasm") { return "application/wasm" }
+    if host_eq_ignore_case(ext, ".svg") { return "image/svg+xml" }
+    if host_eq_ignore_case(ext, ".png") { return "image/png" }
+    if host_eq_ignore_case(ext, ".jpg") || host_eq_ignore_case(ext, ".jpeg") { return "image/jpeg" }
+    if host_eq_ignore_case(ext, ".gif") { return "image/gif" }
+    if host_eq_ignore_case(ext, ".webp") { return "image/webp" }
+    if host_eq_ignore_case(ext, ".avif") { return "image/avif" }
+    if host_eq_ignore_case(ext, ".ico") { return "image/x-icon" }
+    if host_eq_ignore_case(ext, ".woff") { return "font/woff" }
+    if host_eq_ignore_case(ext, ".woff2") { return "font/woff2" }
+    if host_eq_ignore_case(ext, ".ttf") { return "font/ttf" }
+    if host_eq_ignore_case(ext, ".otf") { return "font/otf" }
+    if host_eq_ignore_case(ext, ".txt") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn host_segment_has_extension(seg: str) -> bool {
+    if seg.is_empty() {
+        return false
+    }
+    let last_dot: Option<u64> = .None
+    for i in 0..seg.len() {
+        if seg.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    match last_dot {
+        .Some(pos) => pos > 0,
+        .None => false,
+    }
+}
+
+priv enum HostStaticLookup {
+    Found { canon_path: str }
+    NotFound
+    Forbidden
+}
+
+priv fn host_resolve_contained_file(
+    canon_root: str,
+    segments: Vec<str>,
+) -> HostStaticLookup needs { std.sys.Fs } {
+    let cur = canon_root.clone()
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            return .Forbidden
+        }
+        cur = std.path.join(cur, seg)
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    let resolved = match try std.sys.Fs.resolve(cur) {
+                        .Ok(r) => r,
+                        .Err(_) => return .Forbidden,
+                    }
+                    if !host_path_is_under(resolved, canon_root) {
+                        return .Forbidden
+                    }
+                }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => {
+                return .NotFound
+            },
+            .Err(_) => return .Forbidden,
+        }
+    }
+    let canon = match try std.sys.Fs.resolve(cur) {
+        .Ok(c) => c.clone(),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => {
+            return .NotFound
+        },
+        .Err(_) => return .Forbidden,
+    }
+    if !host_path_is_under(canon, canon_root) {
+        return .Forbidden
+    }
+    match try std.sys.Fs.stat(canon) {
+        .Ok(st) => if st.kind == .File { .Found { canon_path: canon } } else { .NotFound },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) | .Err(std.sys.IoError { kind: .NotDir, .. }) => .NotFound,
+        .Err(_) => .Forbidden,
+    }
+}
+
+priv fn host_is_reserved_http_path(path: str) -> bool {
+    path == "/up"
+        || path == "/health"
+        || path == "/version"
+        || path == "/ready"
+        || path == "/ws"
+        || path == "/wire"
+        || path == "/api"
+        || host_starts_with(path, "/api/")
+}
+
+priv fn host_try_serve_static(
+    canon_root: str,
+    method: str,
+    path: str,
+    cors_origin: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    if method != "GET" && method != "HEAD" {
+        return false
+    }
+    if host_is_reserved_http_path(path) {
+        return false
+    }
+    let is_head = method == "HEAD"
+    let decoded = match host_url_decode_path(path) {
+        .Ok { decoded } => decoded,
+        .Forbidden => {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+            return true
+        },
+        .BadRequest => {
+            host_write_http_response(mut out, 400u16, "Bad Request", "application/json; charset=utf-8", host_json_error("bad_path"), cors_origin)
+            return true
+        },
+    }
+    let segments: Vec<str> = []
+    let pos: u64 = 0
+    while pos < decoded.len() {
+        while pos < decoded.len() && decoded.byte(pos) == '/' {
+            pos += 1
+        }
+        if pos >= decoded.len() {
+            break
+        }
+        let end = pos
+        while end < decoded.len() && decoded.byte(end) != '/' {
+            end += 1
+        }
+        let seg = host_sub(decoded, pos, end)
+        if seg == ".." {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+            return true
+        }
+        if seg != "." {
+            segments.push(seg)
+        }
+        pos = end
+    }
+
+    let trailing_slash = decoded.is_empty() || decoded.byte(decoded.len() - 1) == '/'
+    let has_ext = !trailing_slash && segments.len() > 0 && host_segment_has_extension(segments[segments.len() - 1])
+    let is_root_req = segments.is_empty()
+
+    let target_lookup = if is_root_req {
+        let idx_segs: Vec<str> = ["index.html"]
+        host_resolve_contained_file(canon_root, idx_segs)
+    } else {
+        host_resolve_contained_file(canon_root, segments)
+    }
+
+    let resolved_path: Option<str> = match target_lookup {
+        .Found { canon_path } => .Some(canon_path),
+        .Forbidden => {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+            return true
+        },
+        .NotFound => {
+            if is_root_req || has_ext {
+                .None
+            } else {
+                // SPA fallback ONLY for extensionless navigation routes!
+                let idx_segs: Vec<str> = ["index.html"]
+                match host_resolve_contained_file(canon_root, idx_segs) {
+                    .Found { canon_path } => .Some(canon_path),
+                    .Forbidden => {
+                        host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+                        return true
+                    },
+                    .NotFound => .None,
+                }
+            }
+        },
+    }
+
+    let .Some(file_path) = resolved_path else {
+        host_write_http_response(mut out, 404u16, "Not Found", "application/json; charset=utf-8", host_json_error("not_found"), cors_origin)
+        return true
+    }
+
+    let data = match try std.sys.Fs.read_regular_bounded_nofollow(file_path, HOST_STATIC_MAX_FILE_BYTES) {
+        .Ok(b) => b,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            host_write_http_response(mut out, 404u16, "Not Found", "application/json; charset=utf-8", host_json_error("not_found"), cors_origin)
+            return true
+        },
+        .Err(_) => {
+            host_write_http_response(mut out, 403u16, "Forbidden", "application/json; charset=utf-8", host_json_error("forbidden"), cors_origin)
+            return true
+        },
+    }
+
+    let mime = host_mime_for_path(file_path)
+    host_write_http_bytes_response(mut out, 200u16, "OK", mime, data.view_of(), is_head, "no-cache", cors_origin)
+    true
 }
 
 priv fn host_json_error(msg: str) -> str {
@@ -502,51 +1265,64 @@ priv fn host_dispatch_http(
     path: str,
     body: str,
     auth_scopes: Option<Vec<str>>,
+    cors_origin: Option<str>,
     mut out: std.bytes.Bytes,
     mut out_events: Vec<HostWireOutboundEvent>,
 ) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if method == "GET" && path == "/up" {
-        host_write_http_response(mut out, 200u16, "OK", "text/plain; charset=utf-8", "ok\n")
+    let is_head = method == "HEAD"
+    if (method == "GET" || is_head) && path == "/up" {
+        let up_bytes = std.bytes.Bytes.with_capacity(3)
+        up_bytes.push_str("ok\n")
+        host_write_http_bytes_response(mut out, 200u16, "OK", "text/plain; charset=utf-8", up_bytes.view_of(), is_head, "no-store", cors_origin)
         return
     }
     if method == "GET" && path == "/health" {
-        let w = std.json.Writer.with_capacity(128)
+        let w = std.json.Writer.with_capacity(160)
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("status", "ok")
         w.field_str("engine", "blood")
         w.field_u64("pid", meta.pid.to_u64())
+        w.field_str("host", meta.bind_host)
+        w.field_bool("webDirEnabled", meta.web_dir.is_some())
         w.field_str("sqliteVersion", meta.sqlite_version)
         w.end_object()
-        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish())
+        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish(), cors_origin)
         return
     }
     if method == "GET" && path == "/version" {
-        let w = std.json.Writer.with_capacity(128)
+        let w = std.json.Writer.with_capacity(256)
         w.begin_object()
         w.field_str("name", "yuki")
         w.field_str("engine", "blood")
         w.field_str("version", SERVER_VERSION)
         w.field_u64("pid", meta.pid.to_u64())
+        w.field_str("host", meta.bind_host)
+        w.field_bool("webDirEnabled", meta.web_dir.is_some())
+        w.field_str("worktreesDir", meta.worktrees_dir)
         w.field_str("sqliteVersion", meta.sqlite_version)
         w.end_object()
-        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish())
+        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish(), cors_origin)
         return
     }
     if method == "GET" && path == "/ready" {
-        let w = std.json.Writer.with_capacity(256)
+        let w = std.json.Writer.with_capacity(320)
         w.begin_object()
         w.field_bool("ready", true)
         w.field_str("engine", "blood")
         w.field_u64("pid", meta.pid.to_u64())
+        w.field_str("host", meta.bind_host)
         w.field_u64("port", meta.port.to_u64())
+        w.field_bool("webDirEnabled", meta.web_dir.is_some())
+        w.field_str("worktreesDir", meta.worktrees_dir)
+        w.field_bool("authRequired", meta.auth_token.is_some())
         w.field_u64("lockOwnerPid", meta.pid.to_u64())
         w.field_u64("schemaMigrations", meta.schema_migrations)
         w.field_str("latestMigrationId", meta.latest_migration_id)
         w.field_str("latestMigrationSha256", meta.latest_migration_sha256)
         w.field_str("sqliteVersion", meta.sqlite_version)
         w.end_object()
-        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish())
+        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish(), cors_origin)
         return
     }
     if method == "GET" && path == "/api/n7/status" {
@@ -560,6 +1336,7 @@ priv fn host_dispatch_http(
                     "Internal Server Error",
                     "application/json; charset=utf-8",
                     host_json_error(err.format()),
+                    cors_origin,
                 )
                 return
             },
@@ -587,30 +1364,36 @@ priv fn host_dispatch_http(
         w.field_i64("usageTurns", counts.usage_turns)
         w.end_object()
         w.end_object()
-        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish())
+        host_write_http_response(mut out, 200u16, "OK", "application/json; charset=utf-8", w.finish(), cors_origin)
         return
     }
     if method == "POST" && path == "/api/n7/commit-turn" {
         let (code, reason, payload) = host_handle_commit_turn(db, body)
-        host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload)
+        host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
         return
     }
     if method == "POST" && path == "/api/n7/project" {
         let (code, reason, payload) = host_handle_create_project(db, body)
-        host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload)
+        host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
         return
     }
     if host_api_try_http(db, mut rt, method, path, body, auth_scopes, mut out_events) is .Some((code, reason, payload)) {
-        host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload)
+        host_write_http_response(mut out, code, reason, "application/json; charset=utf-8", payload, cors_origin)
         return
     }
-    if method != "GET" && method != "POST" {
+    if meta.web_dir is .Some(web_root) {
+        if host_try_serve_static(web_root, method, path, cors_origin, mut out) {
+            return
+        }
+    }
+    if method != "GET" && method != "POST" && method != "HEAD" {
         host_write_http_response(
             mut out,
             405u16,
             "Method Not Allowed",
             "application/json; charset=utf-8",
             host_json_error("method_not_allowed"),
+            cors_origin,
         )
         return
     }
@@ -620,6 +1403,7 @@ priv fn host_dispatch_http(
         "Not Found",
         "application/json; charset=utf-8",
         host_json_error("not_found"),
+        cors_origin,
     )
 }
 
@@ -912,6 +1696,7 @@ priv fn host_try_handle_http(
             "Payload Too Large",
             "application/json; charset=utf-8",
             host_json_error("request_too_large"),
+            .None,
         )
         conn.handled = true
         return true
@@ -924,8 +1709,8 @@ priv fn host_try_handle_http(
     let hdr_bytes = std.bytes.Bytes.with_capacity(hdr_end)
     hdr_bytes.push_bytes(conn.inbox.view_range(0, hdr_end))
     let headers_text = hdr_bytes.into_str_lossy()
-    let (method, path) = match host_parse_request_line(headers_text) {
-        .Some(pair) => pair,
+    let (method, path, query) = match host_parse_request_line(headers_text) {
+        .Some(triple) => triple,
         .None => {
             host_write_http_response(
                 mut conn.outbox,
@@ -933,28 +1718,104 @@ priv fn host_try_handle_http(
                 "Bad Request",
                 "application/json; charset=utf-8",
                 host_json_error("malformed HTTP request line"),
+                .None,
             )
             conn.handled = true
             return true
         },
     }
-    if meta.auth_token is .None && !host_loopback_origin_allowed(headers_text, meta.port) {
+    let origin_check = host_check_origin(headers_text, meta)
+    let origin_forbidden = origin_check is .Forbidden
+    let cors_origin: Option<str> = match origin_check {
+        .Allowed { origin } => .Some(origin.clone()),
+        _ => .None,
+    }
+    if origin_forbidden && path != "/up" {
         host_write_http_response(
             mut conn.outbox,
             403u16,
             "Forbidden",
             "application/json; charset=utf-8",
             host_json_error("origin not allowed"),
+            .None,
         )
         conn.handled = true
         return true
     }
-    // Fail-closed Bearer token gate BEFORE routing or WebSocket upgrade (matches access.ts):
-    // - `host_auth_check` admits `/up` and valid master `--auth-token` (or loopback dev mode when `.None`).
+    if method == "OPTIONS" {
+        if cors_origin is .Some(origin) {
+            host_write_cors_preflight(mut conn.outbox, origin)
+        } else {
+            host_write_http_response(
+                mut conn.outbox,
+                405u16,
+                "Method Not Allowed",
+                "application/json; charset=utf-8",
+                host_json_error("method_not_allowed"),
+                .None,
+            )
+        }
+        conn.handled = true
+        return true
+    }
+
+    // Browser `/?token=...` one-shot cookie exchange (matches `apps/host/src/access.ts`).
+    // Never applies to WebSocket endpoints `/ws` or `/wire`.
+    if meta.auth_token is .Some(master_tok)
+        && method == "GET"
+        && path != "/ws"
+        && path != "/wire"
+        && path != "/up"
+        && path != "/manifest.webmanifest"
+    {
+        let (offered_opt, rest_query) = host_query_token_and_rest(query)
+        if offered_opt is .Some(offered_raw) {
+            let offered_ok = match host_url_decode_param(offered_raw) {
+                .Some(offered) => host_token_matches(offered, master_tok),
+                .None => false,
+            }
+            if !offered_ok {
+                host_write_http_response(
+                    mut conn.outbox,
+                    401u16,
+                    "Unauthorized",
+                    "application/json; charset=utf-8",
+                    host_json_error("unauthorized"),
+                    cors_origin,
+                )
+                conn.handled = true
+                return true
+            }
+            host_write_cookie_trade_redirect(
+                mut conn.outbox,
+                path,
+                rest_query,
+                master_tok,
+                host_is_https_forwarded(headers_text),
+                cors_origin,
+            )
+            conn.handled = true
+            return true
+        }
+    }
+
+    // Fail-closed Bearer / cookie token gate BEFORE routing or WebSocket upgrade (matches access.ts):
+    // - `host_auth_check` admits `/up` and valid master token (or loopback dev mode when `.None`).
+    // - `/manifest.webmanifest` is public so browsers can read PWA manifest without credentials.
     // - `POST /api/v1/pairing/redeem` is explicitly public (rate-limited, single-use invite check inside handler).
+    // - Valid `yuki_session` / `__Secure-yuki_session` cookie matches master cookie hash in constant time.
     // - Otherwise, fall back to constant-time verification of active scoped device tokens from `<data-dir>/pairing.sqlite`.
     let is_public_redeem = method == "POST" && path == "/api/v1/pairing/redeem"
-    if !host_auth_check(headers_text, meta.auth_token, path) && !is_public_redeem {
+    let is_public_manifest = (method == "GET" || method == "HEAD") && path == "/manifest.webmanifest"
+    let cookie_ok = match meta.auth_token {
+        .Some(master_tok) => host_cookie_auth_matches(headers_text, master_tok),
+        .None => false,
+    }
+    if !host_auth_check(headers_text, meta.auth_token, path)
+        && !cookie_ok
+        && !is_public_redeem
+        && !is_public_manifest
+    {
         let auth_ok = match host_extract_request_token(headers_text) {
             .Some(cand) => {
                 let auth_now_ms = std.sys.Clock.wall().ns / 1_000_000i64
@@ -976,6 +1837,7 @@ priv fn host_try_handle_http(
                 "Unauthorized",
                 "application/json; charset=utf-8",
                 host_json_error("unauthorized"),
+                cors_origin,
             )
             conn.handled = true
             return true
@@ -998,6 +1860,7 @@ priv fn host_try_handle_http(
                 "Bad Request",
                 "application/json; charset=utf-8",
                 host_json_error(detail),
+                cors_origin,
             )
             conn.handled = true
             return true
@@ -1014,6 +1877,7 @@ priv fn host_try_handle_http(
                 "Bad Request",
                 "application/json; charset=utf-8",
                 host_json_error(detail),
+                cors_origin,
             )
             conn.handled = true
             return true
@@ -1025,6 +1889,7 @@ priv fn host_try_handle_http(
                 "Not Implemented",
                 "application/json; charset=utf-8",
                 host_json_error(detail),
+                cors_origin,
             )
             conn.handled = true
             return true
@@ -1041,6 +1906,7 @@ priv fn host_try_handle_http(
             "Forbidden",
             "application/json; charset=utf-8",
             host_json_error("forbidden"),
+            cors_origin,
         )
         conn.handled = true
         return true
@@ -1052,6 +1918,7 @@ priv fn host_try_handle_http(
             "Payload Too Large",
             "application/json; charset=utf-8",
             host_json_error("body_too_large"),
+            cors_origin,
         )
         conn.handled = true
         return true
@@ -1069,6 +1936,7 @@ priv fn host_try_handle_http(
                 "Bad Request",
                 "application/json; charset=utf-8",
                 host_json_error("invalid UTF-8 in HTTP request body"),
+                cors_origin,
             )
             conn.handled = true
             return true
@@ -1083,7 +1951,7 @@ priv fn host_try_handle_http(
         },
         .None => .None,
     }
-    host_dispatch_http(db, mut rt, meta, method, path, body_text, req_scopes, mut conn.outbox, mut out_events)
+    host_dispatch_http(db, mut rt, meta, method, path, body_text, req_scopes, cors_origin, mut conn.outbox, mut out_events)
     conn.handled = true
     true
 }
@@ -1247,10 +2115,13 @@ priv fn host_write_ready_file(
     w.field_bool("ready", true)
     w.field_str("engine", "blood")
     w.field_u64("pid", meta.pid.to_u64())
+    w.field_str("host", meta.bind_host)
     w.field_u64("port", meta.port.to_u64())
-    w.field_str("url", "http://127.0.0.1:${meta.port}")
-    w.field_str("wsUrl", "ws://127.0.0.1:${meta.port}/ws")
+    w.field_str("url", "http://${meta.display_host}:${meta.port}")
+    w.field_str("wsUrl", "ws://${meta.display_host}:${meta.port}/ws")
     w.field_str("dataDir", data_dir)
+    w.field_bool("webDirEnabled", meta.web_dir.is_some())
+    w.field_str("worktreesDir", meta.worktrees_dir)
     w.field_bool("authRequired", meta.auth_token.is_some())
     w.field_i64("protocolVersion", HOST_WIRE_PROTOCOL_VERSION)
     w.field_u64("lockOwnerPid", meta.pid.to_u64())
@@ -1289,6 +2160,59 @@ pub fn host_boot_server(
     std.sys.Random,
     std.sys.Stdio,
 } fails { ServerError } {
+    let (bind_addr, is_loopback, bind_host, display_host) = host_parse_bind_addr(config.host, config.port)?
+    if !is_loopback && config.auth_token.is_none() && config.token_file.is_none() {
+        fail ServerError.InvalidArg {
+            detail: "non-loopback --host '${config.host}' requires --auth-token or --token-file",
+        }
+    }
+    for i in 0..config.allow_origins.len() {
+        let ao = config.allow_origins[i]
+        if ao.is_empty() || host_has_header_crlf_or_nul(ao) {
+            fail ServerError.InvalidArg { detail: "invalid --allow-origin value" }
+        }
+    }
+    let resolved_web_dir: Option<str> = match config.web_dir {
+        .Some(raw_wd) => {
+            if raw_wd.is_empty() || host_has_header_crlf_or_nul(raw_wd) {
+                fail ServerError.InvalidArg { detail: "invalid --web-dir path" }
+            }
+            let canon_wd = try {
+                std.sys.Fs.resolve(raw_wd)?
+            } catch {
+                err => fail io_err("host.web_dir", err),
+            }
+            let wd_st = try {
+                std.sys.Fs.stat(canon_wd)?
+            } catch {
+                err => fail io_err("host.web_dir.stat", err),
+            }
+            if wd_st.kind != .Dir {
+                fail ServerError.InvalidArg { detail: "--web-dir is not a directory: $raw_wd" }
+            }
+            .Some(host_boot_trim_slash(canon_wd))
+        },
+        .None => .None,
+    }
+    let resolved_worktrees_dir = match config.worktrees_dir {
+        .Some(raw_wt) => {
+            if raw_wt.is_empty() || host_has_header_crlf_or_nul(raw_wt) {
+                fail ServerError.InvalidArg { detail: "invalid --worktrees-dir path" }
+            }
+            match try std.sys.Fs.lstat(raw_wt) {
+                .Ok(wt_st) => {
+                    if wt_st.kind != .Dir {
+                        fail ServerError.InvalidArg { detail: "--worktrees-dir exists and is not a directory: $raw_wt" }
+                    }
+                },
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+                .Err(err) => fail io_err("host.worktrees_dir", err),
+            }
+            std.path.normalize(raw_wt)
+        },
+        .None => std.path.join(config.data_dir, "worktrees"),
+    }
+
     let sqlite_ver = host_require_product_sqlite()?
     // Load & validate migrations directory BEFORE touching data_dir or yuki.sqlite on disk!
     let migrations = host_load_migrations(config.migrations_dir)?
@@ -1319,6 +2243,27 @@ pub fn host_boot_server(
         }
     }
     let lock = host_acquire_exclusive_lock(lock_path)?
+
+    // Resolve effective auth token after acquiring host.lock (fail-closed on symlink/unreadable/short file).
+    let effective_auth_token: Option<str> = match config.auth_token {
+        .Some(tok) => .Some(tok.clone()),
+        .None => match config.token_file {
+            .Some(tf) => match try host_load_or_create_token_file(tf) {
+                .Ok(tok) => .Some(tok),
+                .Err(err) => {
+                    lock.release()
+                    fail err
+                },
+            },
+            .None => .None,
+        },
+    }
+    if !is_loopback && effective_auth_token.is_none() {
+        lock.release()
+        fail ServerError.InvalidArg {
+            detail: "non-loopback --host '${config.host}' requires a non-empty auth token",
+        }
+    }
 
     // Pre-validate an existing DB strictly READ-ONLY before opening RW (zero disk mutation on refusal!).
     let db_exists = match try std.sys.Fs.exists(db_path) {
@@ -1361,9 +2306,9 @@ pub fn host_boot_server(
         fail err
     }
 
-    // Bind loopback TCP ONLY AFTER lock, migration, and integrity checks all passed!
+    // Bind TCP ONLY AFTER lock, auth token, migration, and integrity checks all passed!
     let listener = match try std.sys.Net.listen(
-        std.sys.SocketAddr.localhost(config.port),
+        bind_addr,
         std.sys.ListenOptions {},
     ) {
         .Ok(fd) => fd,
@@ -1425,19 +2370,25 @@ pub fn host_boot_server(
     }
 
     let pid = std.os.current_pid()
+    let allow_origins_copy: Vec<str> = Vec.with_capacity(config.allow_origins.len())
+    for i in 0..config.allow_origins.len() {
+        allow_origins_copy.push(config.allow_origins[i].clone())
+    }
     let meta = HostHttpMeta {
         pid,
         port: bound_port,
+        bind_host,
+        display_host,
+        web_dir: resolved_web_dir,
+        worktrees_dir: resolved_worktrees_dir,
+        allow_origins: allow_origins_copy,
         lock_path: lock_path.clone(),
         sqlite_version: sqlite_ver,
         schema_migrations: mig_report.total_migrations,
         latest_migration_id: mig_report.latest_id,
         latest_migration_sha256: mig_report.latest_checksum,
         probe_token: std.sys.Env.var("YUKI_N7_TEST_TOKEN") ?? "",
-        auth_token: match config.auth_token {
-            .Some(t) => .Some(t.clone()),
-            .None => .None,
-        },
+        auth_token: effective_auth_token,
         ws_max_frame_bytes: config.ws_max_frame_bytes,
         ws_max_outbox_bytes: config.ws_max_outbox_bytes,
     }
@@ -1463,7 +2414,7 @@ pub fn host_boot_server(
     }
 
     host_write_stdout_line(
-        "yuki-server host listening on http://127.0.0.1:${meta.port} (ws=/ws pid=${meta.pid} migrations=${meta.schema_migrations} sqlite=${meta.sqlite_version})",
+        "yuki-server host listening on http://${meta.display_host}:${meta.port} (bind=${meta.bind_host} ws=/ws web=${meta.web_dir.is_some()} auth=${meta.auth_token.is_some()} pid=${meta.pid} migrations=${meta.schema_migrations} sqlite=${meta.sqlite_version})",
     )
 
     let runtime = HostRuntimeState.new(
@@ -1771,6 +2722,11 @@ pub fn host_run_cli(
     let migrations_dir = ""
     let port: u16 = 0u16
     let has_port = false
+    let host_addr = "127.0.0.1"
+    let web_dir: Option<str> = .None
+    let token_file: Option<str> = .None
+    let allow_origins: Vec<str> = []
+    let worktrees_dir: Option<str> = .None
     let ready_file: Option<str> = .None
     let http_timeout_ms: u64 = HOST_HTTP_DEFAULT_TIMEOUT_MS
     let ws_idle_timeout_ms: u64 = HOST_WS_DEFAULT_IDLE_TIMEOUT_MS
@@ -1797,6 +2753,56 @@ pub fn host_run_cli(
                     fail ServerError.InvalidArg { detail: "--migrations-dir requires a path" }
                 }
                 migrations_dir = args[idx + 1].clone()
+                idx += 2
+            } else if a == "--host" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--host requires an address" }
+                }
+                let raw_h = args[idx + 1].trim()
+                if raw_h.is_empty() {
+                    fail ServerError.InvalidArg { detail: "--host must be non-empty" }
+                }
+                host_addr = raw_h
+                idx += 2
+            } else if a == "--web-dir" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--web-dir requires a directory path" }
+                }
+                let raw_w = args[idx + 1].clone()
+                if raw_w.trim().is_empty() {
+                    fail ServerError.InvalidArg { detail: "--web-dir must be non-empty" }
+                }
+                web_dir = .Some(raw_w)
+                idx += 2
+            } else if a == "--token-file" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--token-file requires a file path" }
+                }
+                let raw_tf = args[idx + 1].clone()
+                if raw_tf.trim().is_empty() {
+                    fail ServerError.InvalidArg { detail: "--token-file must be non-empty" }
+                }
+                token_file = .Some(raw_tf)
+                idx += 2
+            } else if a == "--allow-origin" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--allow-origin requires an origin URL" }
+                }
+                let raw_ao = args[idx + 1].trim()
+                if raw_ao.is_empty() || host_has_header_crlf_or_nul(raw_ao) {
+                    fail ServerError.InvalidArg { detail: "--allow-origin must be a valid non-empty origin" }
+                }
+                allow_origins.push(raw_ao)
+                idx += 2
+            } else if a == "--worktrees-dir" {
+                if idx + 1 >= args.len() {
+                    fail ServerError.InvalidArg { detail: "--worktrees-dir requires a directory path" }
+                }
+                let raw_wt = args[idx + 1].clone()
+                if raw_wt.trim().is_empty() {
+                    fail ServerError.InvalidArg { detail: "--worktrees-dir must be non-empty" }
+                }
+                worktrees_dir = .Some(raw_wt)
                 idx += 2
             } else if a == "--port" {
                 if idx + 1 >= args.len() {
@@ -1952,6 +2958,11 @@ pub fn host_run_cli(
         migrations_dir,
         port,
         ready_file,
+        host: host_addr,
+        web_dir,
+        token_file,
+        allow_origins,
+        worktrees_dir,
         http_timeout_ms,
         ws_idle_timeout_ms,
         ws_max_frame_bytes,

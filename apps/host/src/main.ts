@@ -40,7 +40,7 @@ const short = (commit: string): string => commit.slice(0, 7);
 
 const HELP = `Yuki host ${VERSION}: agents on runtimes (Claude Code, Codex, ...), in conversations.
 The Node host supports updates via its supervisor ("pnpm start").
-YUKI_HOST_BACKEND=blood runs the standalone loopback host (--port and --data-dir).
+YUKI_HOST_BACKEND=blood runs the standalone Blood host (--port, --host, --data-dir, --worktrees-dir, --web-dir, --token-file, --allow-origin).
 
   --port <n>            the port to listen on (default ${DEFAULT_PORT}; 0 takes any free one)
   --host <addr>         the interface to listen on (default 127.0.0.1; beyond loopback the token gate is on)
@@ -185,26 +185,29 @@ async function main(): Promise<number> {
     return 0;
   }
   const dataDir = parsed.dataDir ?? join(homedir(), ".yuki");
+  const webDir = parsed.webDir ?? builtClient();
   if (backend.backend === "blood") {
     if (
-      (parsed.hostname !== undefined && parsed.hostname !== "127.0.0.1") ||
       parsed.devbox ||
       parsed.relayUrl !== undefined ||
       parsed.relayJoinSecret !== undefined ||
-      parsed.tokenFile !== undefined ||
-      parsed.allowOrigins.length > 0 ||
-      parsed.webDir !== undefined ||
-      parsed.worktreesDir !== undefined ||
       parsed.checkout !== undefined
     ) {
       throw new Error(
-        "Blood Host supports only --data-dir, --port and --host 127.0.0.1. Use the Node Host for --devbox, Relay or other options.",
+        "Blood Host does not yet support --devbox, --relay, --relay-join-secret or --checkout. Use the Node Host for those options.",
       );
     }
-    return execBloodHost(backend, dataDir, parsed.port ?? DEFAULT_PORT);
+    return execBloodHost(backend, {
+      dataDir,
+      port: parsed.port ?? DEFAULT_PORT,
+      host: parsed.hostname,
+      webDir,
+      tokenFile: parsed.tokenFile,
+      allowOrigins: parsed.allowOrigins,
+      worktreesDir: parsed.worktreesDir,
+    });
   }
   const { startHost } = await import("./host");
-  const webDir = parsed.webDir ?? builtClient();
   const host = await startHost({
     devbox: parsed.devbox,
     dataDir,
