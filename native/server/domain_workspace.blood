@@ -65,9 +65,9 @@ pub struct DomainWorkspaceWhere {
     pub is_git: bool
 }
 
-/// Returns the EXACT 15 P0 canonical Wire ops owned by `D15 Workspace`.
+/// Returns the EXACT 19 canonical non-browser Wire ops owned by `D15 Workspace` (15 P0 + 4 P1).
 pub fn domain_workspace_ops() -> Vec<HostWireOpDesc> {
-    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(15)
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(19)
     ops.push(HostWireOpDesc { name: "taskWorkspace.status", target: "taskWorkspace", action: "status", description: "Read workspace Git status, diff counts, and branch comparison" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.setComparison", target: "taskWorkspace", action: "setComparison", description: "Set or reset the remote comparison target branch for a workspace" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.diff", target: "taskWorkspace", action: "diff", description: "Read one file's working or committed unified diff" })
@@ -79,6 +79,10 @@ pub fn domain_workspace_ops() -> Vec<HostWireOpDesc> {
     ops.push(HostWireOpDesc { name: "taskWorkspace.commit", target: "taskWorkspace", action: "commit", description: "Stage and commit workspace changes with a validated commit message" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.sessionCreate", target: "taskWorkspace", action: "sessionCreate", description: "Create or resume a temporary draft session bound to a task workspace" })
     ops.push(HostWireOpDesc { name: "taskWorkspace.sessionDiscard", target: "taskWorkspace", action: "sessionDiscard", description: "Discard an unsaved temporary workspace session draft" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.pullRequest", target: "taskWorkspace", action: "pullRequest", description: "Lookup cached or linked pull/merge request status for a workspace branch" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.pullRequestDetails", target: "taskWorkspace", action: "pullRequestDetails", description: "Inspect pull request checks, mergeability, and delivery evidence for a branch" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.delivery", target: "taskWorkspace", action: "delivery", description: "Read current delivery state, PR badge, token, and available actions for a task branch" })
+    ops.push(HostWireOpDesc { name: "taskWorkspace.requestDelivery", target: "taskWorkspace", action: "requestDelivery", description: "Authorize or pause a token-checked delivery action on a task workspace" })
     ops.push(HostWireOpDesc { name: "workspaces.scan", target: "workspaces", action: "scan", description: "Scan managed worktrees and unclaimed leftovers across online machines" })
     ops.push(HostWireOpDesc { name: "workspaces.setSettings", target: "workspaces", action: "setSettings", description: "Update automatic workspace cleanup rules and keepIgnoredFiles protection" })
     ops.push(HostWireOpDesc { name: "workspaces.runNow", target: "workspaces", action: "runNow", description: "Run automatic workspace cleanup with PM 131/143/147 pre-delete rechecks" })
@@ -4961,10 +4965,737 @@ priv fn dws_handle_workspaces_remove(
 }
 
 // ============================================================================
+// Wave 12 P1 PR & Delivery Handlers (`pullRequest`, `pullRequestDetails`,
+// `delivery`, `requestDelivery`)
+// ============================================================================
+
+priv struct DwsPrView {
+    number: i64
+    url: str
+    state: str
+    title: Option<str>
+    repo: str
+}
+
+priv fn dws_normalize_pr_state(raw: str) -> str {
+    let low = dws_to_lower_ascii(raw.trim())
+    if low == "open" { return "open" }
+    if low == "draft" { return "draft" }
+    if low == "merged" { return "merged" }
+    if low == "closed" { return "closed" }
+    "open"
+}
+
+priv fn dws_encode_pr_view_into(mut w: std.json.Writer, pr: DwsPrView) {
+    w.begin_object()
+    w.field_i64("number", pr.number)
+    w.field_str("url", pr.url)
+    w.field_str("state", pr.state)
+    if pr.title is .Some(t) {
+        if !t.is_empty() {
+            w.field_str("title", t)
+        }
+    }
+    w.end_object()
+}
+
+priv fn dws_extract_repo_from_remote(remote_url: str) -> Option<str> {
+    let s = remote_url.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let clean = if s.ends_with(".git") && s.len() > 4u64 {
+        dws_slice(s, 0, s.len() - 4u64)
+    } else {
+        s.clone()
+    }
+    if clean.starts_with("https://") || clean.starts_with("http://") {
+        let off = if clean.starts_with("https://") { 8u64 } else { 7u64 }
+        let rest = dws_slice(clean, off, clean.len())
+        if dws_find_byte(rest, 0, '/') is .Some(sp) {
+            if sp + 1u64 < rest.len() {
+                return .Some(dws_slice(rest, sp + 1u64, rest.len()))
+            }
+        }
+        return .None
+    }
+    if dws_find_byte(clean, 0, ':') is .Some(cp) {
+        if cp + 1u64 < clean.len() {
+            return .Some(dws_slice(clean, cp + 1u64, clean.len()))
+        }
+    }
+    .None
+}
+
+priv fn dws_parse_pr_number_from_url(url: str) -> Option<i64> {
+    let marker = if url.contains("/-/merge_requests/") { "/-/merge_requests/" } else { "/pull/" }
+    let .Some(mp) = dws_find_substr(url, marker, 0) else { return .None }
+    let rest = dws_slice(url, mp + marker.len(), url.len())
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' {
+            end = i
+            break
+        }
+    }
+    if end == 0u64 {
+        return .None
+    }
+    dws_parse_i64(dws_slice(rest, 0, end))
+}
+
+priv fn dws_lookup_open_pr_by_url(
+    db: SqliteDb,
+    url: str,
+) -> Option<DwsPrView> needs { SqliteFfi } fails { ServerError } {
+    let s = db.prepare(
+        "SELECT number, url, state, title, repo FROM open_pull_request WHERE lower(url) = lower(?1) LIMIT 1;",
+    )?
+    defer s.finalize_quiet()
+    s.bind_text(1, url)?
+    match s.step()? {
+        .Row => .Some(DwsPrView {
+            number: s.column_i64(0),
+            url: s.column_text(1)?,
+            state: dws_normalize_pr_state(s.column_text(2)?),
+            title: s.column_text_opt(3)?,
+            repo: s.column_text(4)?,
+        }),
+        .Done => .None,
+    }
+}
+
+priv fn dws_lookup_pr_for_workspace(
+    db: SqliteDb,
+    where: DomainWorkspaceWhere,
+    repo_opt: Option<str>,
+) -> Option<DwsPrView> needs { SqliteFfi } fails { ServerError } {
+    if where.owner_kind == "task" {
+        let ls = db.prepare("SELECT url FROM task_pull_request WHERE task_id = ?1 ORDER BY id DESC LIMIT 1;")?
+        defer ls.finalize_quiet()
+        ls.bind_text(1, where.owner_id)?
+        if ls.step()? is .Row {
+            let linked = ls.column_text(0)?
+            if dws_lookup_open_pr_by_url(db, linked)? is .Some(found) {
+                return .Some(found)
+            }
+            if dws_parse_pr_number_from_url(linked) is .Some(num) {
+                return .Some(DwsPrView {
+                    number: num,
+                    url: linked,
+                    state: "open",
+                    title: .None,
+                    repo: match repo_opt { .Some(r) => r.clone(), .None => "" },
+                })
+            }
+        }
+    }
+    if repo_opt is .Some(repo) {
+        if !repo.is_empty() {
+            let rs = db.prepare(
+                "SELECT number, url, state, title, repo FROM open_pull_request
+                 WHERE lower(repo) = lower(?1) AND upper(state) = 'OPEN'
+                 ORDER BY checked_at DESC LIMIT 1;",
+            )?
+            defer rs.finalize_quiet()
+            rs.bind_text(1, repo)?
+            if rs.step()? is .Row {
+                return .Some(DwsPrView {
+                    number: rs.column_i64(0),
+                    url: rs.column_text(1)?,
+                    state: dws_normalize_pr_state(rs.column_text(2)?),
+                    title: rs.column_text_opt(3)?,
+                    repo: rs.column_text(4)?,
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn dws_read_git_head_branch(path: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match try ws_git_run(path, ["symbolic-ref", "--short", "-q", "HEAD"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => {
+            let b = r.stdout.into_str_lossy().trim()
+            if b.is_empty() { .None } else { .Some(b) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn dws_read_git_head_sha(path: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match try ws_git_run(path, ["rev-parse", "--verify", "--quiet", "HEAD"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => {
+            let h = r.stdout.into_str_lossy().trim()
+            if h.is_empty() { .None } else { .Some(h) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn dws_read_git_remote_info(path: str, remote_name: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match try ws_git_run(path, ["remote", "get-url", remote_name.clone()], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => dws_extract_repo_from_remote(r.stdout.into_str_lossy()),
+        _ => .None,
+    }
+}
+
+priv fn dws_read_worktree_digest(path: str) -> (str, bool) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match try ws_git_run(path, ["status", "--porcelain=v1"], DWS_GIT_TIMEOUT_MS) {
+        .Ok(r) if r.ok => {
+            let out = r.stdout.into_str_lossy().trim()
+            if out.is_empty() {
+                ("clean", false)
+            } else {
+                let digest = dws_slice(host_sha256_str(out), 0, 16)
+                ("dirty:$digest", true)
+            }
+        },
+        _ => ("clean", false),
+    }
+}
+
+priv fn dws_handle_pull_request(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let branch_opt = acp_json_opt_str(doc, "branch")
+    let linked_url_opt = acp_json_opt_str(doc, "linkedUrl")
+
+    if linked_url_opt is .Some(linked_url) {
+        if branch_opt.is_some() || where.owner_kind != "task" {
+            return .Err { message: "Expected a saved link for this task.", problem_code: .Some("bad_args") }
+        }
+        let saved_ok: Result<bool, ServerError> = try {
+            let s = db.prepare("SELECT 1 FROM task_pull_request WHERE task_id = ?1 AND url = ?2 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, where.owner_id)?
+            s.bind_text(2, linked_url)?
+            .Ok(s.step()? is .Row)
+        } catch {
+            err => .Err(err),
+        }
+        match saved_ok {
+            .Ok(true) => (),
+            .Ok(false) => return .Err { message: "Expected a saved link for this task.", problem_code: .Some("bad_args") },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let pr_opt: Option<DwsPrView> = match try dws_lookup_open_pr_by_url(db, linked_url) {
+            .Ok(.Some(p)) => .Some(p),
+            .Ok(.None) => match dws_parse_pr_number_from_url(linked_url) {
+                .Some(num) => .Some(DwsPrView { number: num, url: linked_url, state: "open", title: .None, repo: "" }),
+                .None => .None,
+            },
+            .Err(_) => .None,
+        }
+        let w = std.json.Writer.with_capacity(192)
+        w.begin_object()
+        match pr_opt {
+            .Some(pr) => {
+                w.key("pullRequest")
+                dws_encode_pr_view_into(mut w, pr)
+            },
+            .None => w.field_null("pullRequest"),
+        }
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    if !where.is_git {
+        return .Ok { result_json: "{\"pullRequest\":null}", events: [] }
+    }
+    let remote_name = where.remote_name ?? "origin"
+    let repo_opt = dws_read_git_remote_info(where.path, remote_name)
+    let pr_opt: Option<DwsPrView> = match try dws_lookup_pr_for_workspace(db, where, repo_opt) {
+        .Ok(p) => p,
+        .Err(_) => .None,
+    }
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    match pr_opt {
+        .Some(pr) => {
+            w.key("pullRequest")
+            dws_encode_pr_view_into(mut w, pr)
+        },
+        .None => w.field_null("pullRequest"),
+    }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dws_handle_pull_request_details(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let branch = (acp_json_opt_str(doc, "branch") ?? "").trim()
+    if branch.is_empty() {
+        return .Err { message: "taskWorkspace.pullRequestDetails requires branch", problem_code: .Some("bad_args") }
+    }
+    if !where.is_git {
+        return .Ok { result_json: "{\"details\":null,\"error\":\"branch_changed\"}", events: [] }
+    }
+    let cur_branch_opt = dws_read_git_head_branch(where.path)
+    match cur_branch_opt {
+        .Some(cb) if cb == branch => (),
+        _ => return .Ok { result_json: "{\"details\":null,\"error\":\"branch_changed\"}", events: [] },
+    }
+
+    let remote_name = where.remote_name ?? "origin"
+    let repo_opt = dws_read_git_remote_info(where.path, remote_name)
+    let pr_opt: Option<DwsPrView> = match try dws_lookup_pr_for_workspace(db, where, repo_opt) {
+        .Ok(p) => p,
+        .Err(_) => .None,
+    }
+    let .Some(pr) = pr_opt else {
+        return .Ok { result_json: "{\"details\":null,\"error\":\"unavailable\"}", events: [] }
+    }
+
+    let head_sha = dws_read_git_head_sha(where.path) ?? ""
+    let (wt_digest, _) = dws_read_worktree_digest(where.path)
+    let default_branch = where.default_branch ?? (where.base ?? "main")
+    let repo_str = if !pr.repo.is_empty() { pr.repo.clone() } else { repo_opt ?? "" }
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("details")
+    w.begin_object()
+    w.field_i64("number", pr.number)
+    w.field_str("url", pr.url)
+    w.field_str("state", pr.state)
+    if pr.title is .Some(t) {
+        if !t.is_empty() {
+            w.field_str("title", t)
+        }
+    }
+    w.field_str("baseBranch", default_branch)
+    if !head_sha.is_empty() {
+        w.field_str("headSha", head_sha)
+    }
+    w.field_str("mergeState", "unknown")
+    w.key("checks")
+    w.begin_array()
+    w.end_array()
+    w.key("comments")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+
+    if !head_sha.is_empty() {
+        w.key("delivery")
+        w.begin_object()
+        w.field_str("worktree", wt_digest)
+        w.field_str("repo", repo_str)
+        w.field_str("remoteName", remote_name)
+        w.field_str("headSha", head_sha)
+        w.field_null("remoteSha")
+        w.field_str("defaultBranch", default_branch)
+        w.field_bool("mergeReady", false)
+        w.field_bool("ciFailed", false)
+        w.field_bool("ciPassed", false)
+        w.end_object()
+    }
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+priv fn dws_is_delivery_action(a: str) -> bool {
+    a == "create" || a == "draft" || a == "push" || a == "fix" || a == "resolve" || a == "start" || a == "pause"
+}
+
+priv fn dws_is_merge_method(m: str) -> bool {
+    m == "squash" || m == "merge" || m == "rebase"
+}
+
+priv fn dws_delivery_step_phase(step: str) -> str {
+    if step == "create" || step == "draft" { return "creating" }
+    if step == "push" { return "pushing" }
+    if step == "fix" { return "fixing" }
+    if step == "resolve" { return "resolving" }
+    if step == "merge" { return "merging" }
+    if step == "notify" { return "notifying" }
+    "checking"
+}
+
+priv struct DwsDeliveryObs {
+    task_id: str
+    directory_id: str
+    branch: str
+    base: str
+    repo: str
+    head_sha: str
+    dirty: bool
+    pr: Option<DwsPrView>
+    token: str
+    grant_id: Option<str>
+    grant_phase: Option<str>
+    grant_step: Option<str>
+    grant_reason: Option<str>
+}
+
+priv fn dws_observe_delivery(
+    db: SqliteDb,
+    where: DomainWorkspaceWhere,
+    branch: str,
+) -> Result<DwsDeliveryObs, (str, str)> needs { SqliteFfi, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if where.owner_kind != "task" {
+        return .Err(("bad_args", "Delivery requires a task workspace"))
+    }
+    if !where.is_git {
+        return .Err(("not_a_repository", "Workspace is not a Git repository"))
+    }
+    let cur_branch = dws_read_git_head_branch(where.path) ?? ""
+    if cur_branch != branch {
+        return .Err(("stale_delivery", "PR or workspace changed. Refresh before continuing."))
+    }
+    let head_sha = dws_read_git_head_sha(where.path) ?? ""
+    let (wt_digest, dirty) = dws_read_worktree_digest(where.path)
+    let remote_name = where.remote_name ?? "origin"
+    let repo_opt = dws_read_git_remote_info(where.path, remote_name)
+    let repo = match repo_opt {
+        .Some(r) => r.clone(),
+        .None => "",
+    }
+    let base = match where.default_branch {
+        .Some(db_br) => db_br.clone(),
+        .None => match where.base {
+            .Some(wb) => wb.clone(),
+            .None => "main",
+        },
+    }
+    let pr_opt: Option<DwsPrView> = match try dws_lookup_pr_for_workspace(db, where, repo_opt) {
+        .Ok(p) => p,
+        .Err(_) => .None,
+    }
+    let grant_res: Result<Option<str>, ServerError> = try {
+        let s = db.prepare("SELECT delivery FROM task_workspace WHERE task_id = ?1 AND directory_id = ?2 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, where.owner_id)?
+        s.bind_text(2, where.directory_id)?
+        match s.step()? {
+            .Row => .Ok(s.column_text_opt(0)?),
+            .Done => .Ok(.None),
+        }
+    } catch {
+        err => .Err(err),
+    }
+    let grant_json_opt: Option<str> = match grant_res {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+
+    let grant_id: Option<str> = .None
+    let grant_phase: Option<str> = .None
+    let grant_step: Option<str> = .None
+    let grant_reason: Option<str> = .None
+    if grant_json_opt is .Some(gj) {
+        let gb = dws_str_bytes(gj)
+        let gc = std.json.Cursor.new(gb.view_of())
+        if (try gc.next_doc()) is .Ok(.Some(gdoc)) {
+            grant_id = acp_json_opt_str(gdoc, "id")
+            grant_phase = acp_json_opt_str(gdoc, "phase")
+            grant_step = acp_json_opt_str(gdoc, "step")
+            grant_reason = acp_json_opt_str(gdoc, "reason")
+        }
+    }
+
+    let pr_url = match pr_opt {
+        .Some(p) => p.url.clone(),
+        .None => "",
+    }
+    let gid_str = grant_id ?? ""
+    let token = dws_slice(
+        host_sha256_str("${where.owner_id}:${where.directory_id}:$branch:$base:$head_sha:$wt_digest:$pr_url:$gid_str"),
+        0,
+        16,
+    )
+    .Ok(DwsDeliveryObs {
+        task_id: where.owner_id.clone(),
+        directory_id: where.directory_id.clone(),
+        branch: branch.clone(),
+        base,
+        repo,
+        head_sha,
+        dirty,
+        pr: pr_opt,
+        token,
+        grant_id,
+        grant_phase,
+        grant_step,
+        grant_reason,
+    })
+}
+
+priv fn dws_encode_delivery_view(obs: DwsDeliveryObs) -> str {
+    let w = std.json.Writer.with_capacity(384)
+    w.begin_object()
+    if !obs.repo.is_empty() {
+        w.field_str("repo", obs.repo)
+    }
+    w.field_bool("dirty", obs.dirty)
+    if obs.pr is .Some(pr) {
+        w.key("pr")
+        dws_encode_pr_view_into(mut w, pr)
+    }
+    let is_checking = match obs.grant_phase {
+        .Some(p) => p == "checking",
+        .None => false,
+    }
+    if is_checking {
+        let tok = obs.grant_id ?? obs.token
+        w.field_str("token", tok)
+        w.field_str("base", obs.base)
+        w.key("actions")
+        w.begin_array()
+        w.str("pause")
+        w.end_array()
+        let ph = match obs.grant_step {
+            .Some(st) => dws_delivery_step_phase(st),
+            .None => "checking",
+        }
+        w.field_str("phase", ph)
+        if obs.grant_reason is .Some(r) {
+            if !r.is_empty() {
+                w.field_str("reason", r)
+            }
+        }
+    } else {
+        w.field_str("token", obs.token)
+        w.field_str("base", obs.base)
+        w.key("actions")
+        w.begin_array()
+        if !obs.dirty {
+            match obs.pr {
+                .Some(pr) => {
+                    if pr.state == "open" || pr.state == "draft" {
+                        w.str("push")
+                        w.str("start")
+                    }
+                },
+                .None => {
+                    w.str("create")
+                    w.str("draft")
+                },
+            }
+        }
+        w.end_array()
+        if obs.dirty {
+            w.field_str("reason", "dirty")
+        } else if obs.grant_phase is .Some(gp) {
+            if gp == "paused" || gp == "ready" || gp == "merged" || gp == "closed" {
+                w.field_str("phase", gp)
+            }
+            if obs.grant_reason is .Some(r) {
+                if !r.is_empty() {
+                    w.field_str("reason", r)
+                }
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn dws_handle_delivery(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let branch = (acp_json_opt_str(doc, "branch") ?? "").trim()
+    if branch.is_empty() {
+        return .Err { message: "taskWorkspace.delivery requires branch", problem_code: .Some("bad_args") }
+    }
+    let obs = match dws_observe_delivery(db, where, branch) {
+        .Ok(o) => o,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    .Ok { result_json: dws_encode_delivery_view(obs), events: [] }
+}
+
+priv fn dws_handle_request_delivery(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let action = acp_json_opt_str(doc, "action") ?? ""
+    let merge_method_opt = acp_json_opt_str(doc, "mergeMethod")
+    if !dws_is_delivery_action(action) {
+        return .Err { message: "Unknown delivery action or merge method", problem_code: .Some("bad_args") }
+    }
+    if merge_method_opt is .Some(mm) {
+        if !dws_is_merge_method(mm) {
+            return .Err { message: "Unknown delivery action or merge method", problem_code: .Some("bad_args") }
+        }
+    }
+    let token = (acp_json_opt_str(doc, "token") ?? "").trim()
+    let branch = (acp_json_opt_str(doc, "branch") ?? "").trim()
+    if token.is_empty() || branch.is_empty() {
+        return .Err { message: "taskWorkspace.requestDelivery requires branch and token", problem_code: .Some("bad_args") }
+    }
+    let where = match domain_workspace_where(db, rt, doc) {
+        .Ok(w) => w,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let obs = match dws_observe_delivery(db, where, branch) {
+        .Ok(o) => o,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+
+    let is_checking = match obs.grant_phase {
+        .Some(p) => p == "checking",
+        .None => false,
+    }
+    let expected_token = if is_checking { obs.grant_id ?? obs.token } else { obs.token }
+    if token != expected_token {
+        return .Err {
+            message: "PR or workspace changed. Refresh before continuing.",
+            problem_code: .Some("stale_delivery"),
+        }
+    }
+
+    if action == "pause" {
+        if !is_checking {
+            return .Err {
+                message: "PR or workspace changed. Refresh before continuing.",
+                problem_code: .Some("stale_delivery"),
+            }
+        }
+        let upd_res: Result<(), ServerError> = try {
+            db.exec("BEGIN IMMEDIATE;")?
+            let s = db.prepare(
+                "UPDATE task_workspace
+                 SET delivery = json_set(delivery, '$.phase', 'paused', '$.step', NULL)
+                 WHERE task_id = ?1 AND directory_id = ?2 AND delivery IS NOT NULL;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, obs.task_id)?
+            s.bind_text(2, obs.directory_id)?
+            let _ = s.step()?
+            db.exec("COMMIT;")?
+            .Ok(())
+        } catch {
+            err => {
+                db.exec("ROLLBACK;") ?? ()
+                .Err(err)
+            },
+        }
+        if upd_res is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let next_obs = match dws_observe_delivery(db, where, branch) {
+            .Ok(o) => o,
+            .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+        }
+        return .Ok { result_json: dws_encode_delivery_view(next_obs), events: [] }
+    }
+
+    if obs.dirty {
+        return .Err {
+            message: "PR or workspace changed. Refresh before continuing.",
+            problem_code: .Some("stale_delivery"),
+        }
+    }
+
+    let fix_ci = acp_json_opt_bool(doc, "fixCi") ?? false
+    let resolve_conflicts = acp_json_opt_bool(doc, "resolveConflicts") ?? false
+    let grant_id = "del-${dws_slice(host_sha256_str("${obs.task_id}:${obs.directory_id}:$branch:$now_ms:$action"), 0, 12)}"
+    let step_val: Option<str> = if action == "create" || action == "draft" || action == "push" || action == "fix" || action == "resolve" {
+        .Some(action.clone())
+    } else {
+        .None
+    }
+
+    let gw = std.json.Writer.with_capacity(384)
+    gw.begin_object()
+    gw.field_str("id", grant_id)
+    gw.field_str("branch", branch)
+    gw.field_str("binding", "${obs.repo}:${obs.base}:$branch")
+    gw.field_str("base", obs.base)
+    gw.field_str("head", obs.head_sha)
+    match obs.pr {
+        .Some(pr) => {
+            gw.key("pr")
+            dws_encode_pr_view_into(mut gw, pr)
+        },
+        .None => gw.field_null("pr"),
+    }
+    gw.field_str("action", action)
+    match merge_method_opt {
+        .Some(mm) => gw.field_str("mergeMethod", mm),
+        .None => gw.field_null("mergeMethod"),
+    }
+    if fix_ci { gw.field_i64("fixes", 0) } else { gw.field_null("fixes") }
+    if resolve_conflicts { gw.field_i64("conflicts", 0) } else { gw.field_null("conflicts") }
+    gw.field_null("notifiedHead")
+    gw.field_str("phase", "checking")
+    gw.field_null("reason")
+    gw.field_str("runId", "delivery-$now_ms")
+    match step_val {
+        .Some(sv) => gw.field_str("step", sv),
+        .None => gw.field_null("step"),
+    }
+    gw.field_str("snapshot", token)
+    gw.end_object()
+    let grant_json = gw.finish()
+
+    let save_res: Result<(), ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let s = db.prepare(
+            "UPDATE task_workspace SET delivery = ?1 WHERE task_id = ?2 AND directory_id = ?3;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, grant_json)?
+        s.bind_text(2, obs.task_id)?
+        s.bind_text(3, obs.directory_id)?
+        let _ = s.step()?
+        db.exec("COMMIT;")?
+        .Ok(())
+    } catch {
+        err => {
+            db.exec("ROLLBACK;") ?? ()
+            .Err(err)
+        },
+    }
+    if save_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let next_obs = match dws_observe_delivery(db, where, branch) {
+        .Ok(o) => o,
+        .Err((code, msg)) => return .Err { message: msg, problem_code: .Some(code) },
+    }
+    let result_json = dws_encode_delivery_view(next_obs)
+    let evs: Vec<HostWireOutboundEvent> = [
+        HostWireOutboundEvent {
+            target: "tasks.${obs.task_id}",
+            name: "workspace:delivery",
+            data_json: result_json.clone(),
+            at_ms: now_ms,
+        },
+    ]
+    .Ok { result_json, events: move evs }
+}
+
+// ============================================================================
 // Standard Domain Dispatch & State Projection (`workspaces`)
 // ============================================================================
 
-/// Dispatches all 15 `D15 Workspace` canonical P0 ops (`taskWorkspace.*` + `workspaces.*`).
+/// Dispatches all 19 `D15 Workspace` canonical non-browser ops (15 `taskWorkspace.*` + 4 `workspaces.*`).
 pub fn domain_workspace_dispatch(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -4995,6 +5726,10 @@ pub fn domain_workspace_dispatch(
             || action == "commit"
             || action == "sessionCreate"
             || action == "sessionDiscard"
+            || action == "pullRequest"
+            || action == "pullRequestDetails"
+            || action == "delivery"
+            || action == "requestDelivery"
         if !is_ours {
             return .None
         }
@@ -5036,6 +5771,18 @@ pub fn domain_workspace_dispatch(
         }
         if action == "sessionDiscard" {
             return .Some(dws_handle_session_discard(db, doc))
+        }
+        if action == "pullRequest" {
+            return .Some(dws_handle_pull_request(db, rt, doc))
+        }
+        if action == "pullRequestDetails" {
+            return .Some(dws_handle_pull_request_details(db, rt, doc))
+        }
+        if action == "delivery" {
+            return .Some(dws_handle_delivery(db, rt, doc))
+        }
+        if action == "requestDelivery" {
+            return .Some(dws_handle_request_delivery(db, rt, doc, now_ms))
         }
         return .None
     }
@@ -5346,6 +6093,164 @@ pub fn domain_workspace_project_state(
 }
 
 // ============================================================================
-// Comprehensive Real-Git & Temp-DB Unit Tests (ZERO `~/.yuki` touches!)
+// Wave 12 P1 Real-Git & Temp-DB Unit Tests (`D15 Workspace` P1, ZERO `~/.yuki`!)
 // ============================================================================
+
+test "D15 P1 domain_workspace_ops exports exact 19 canonical non-browser ops (15 taskWorkspace + 4 workspaces)" {
+    let ops = domain_workspace_ops()
+    assert ops.len() == 19u64
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..ops.len() {
+        seen.insert(ops[i].name.clone(), true)
+    }
+    assert seen.lookup("taskWorkspace.pullRequest").is_some()
+    assert seen.lookup("taskWorkspace.pullRequestDetails").is_some()
+    assert seen.lookup("taskWorkspace.delivery").is_some()
+    assert seen.lookup("taskWorkspace.requestDelivery").is_some()
+}
+
+test "D15 P1 taskWorkspace pullRequest, pullRequestDetails, delivery, and requestDelivery lifecycle" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d15-p1")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let _ = ws_git_run(repo_dir, ["init", "-b", "feat/demo"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.email", "test@example.com"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.name", "Test"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["remote", "add", "origin", "https://github.com/acme/demo.git"], DWS_GIT_TIMEOUT_MS)?
+        let f_bytes = dws_str_bytes("hello\n")
+        std.sys.Fs.write(std.path.join(repo_dir, "README.md"), f_bytes.into_vec())?
+        let _ = ws_git_run(repo_dir, ["add", "README.md"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["commit", "-m", "init"], DWS_GIT_TIMEOUT_MS)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Dev', 'claude', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Demo', 'project', 100, 100);
+             INSERT INTO directory (id, machine_id, path, git, git_default_branch, created_at, updated_at)
+               VALUES ('d1', 'm1', '$repo_dir', 1, 'main', 100, 100);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES ('p1', 'd1', 0);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, workspace_mode, created_at, updated_at)
+               VALUES ('t1', 'Ship PR', 'desc', 'in_progress', 'a1', 'p1', 'worktree', 100, 100);
+             INSERT INTO task_workspace (task_id, directory_id, position, path, branch)
+               VALUES ('t1', 'd1', 0, '$repo_dir', 'feat/demo');",
+        )?
+
+        // 1. pullRequest before any PR returns null; bad linkedUrl rejected
+        let r_pr0 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequest",
+            "{\"taskId\":\"t1\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: pr0, .. }) = r_pr0 else { assert false; return }
+        assert pr0 == "{\"pullRequest\":null}"
+
+        let r_bad_link = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequest",
+            "{\"taskId\":\"t1\",\"linkedUrl\":\"https://github.com/acme/demo/pull/99\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_bl), .. }) = r_bad_link else { assert false; return }
+        assert c_bl == "bad_args"
+
+        // 2. pullRequestDetails on wrong branch returns branch_changed; right branch w/ no PR returns unavailable
+        let r_det_wrong = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequestDetails",
+            "{\"taskId\":\"t1\",\"branch\":\"other-branch\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: dw, .. }) = r_det_wrong else { assert false; return }
+        assert dw.contains("\"error\":\"branch_changed\"")
+
+        let r_det_unavail = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequestDetails",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\"}",
+            caller, 1000i64,
+        )
+        let .Some(.Ok { result_json: du, .. }) = r_det_unavail else { assert false; return }
+        assert du.contains("\"error\":\"unavailable\"")
+
+        // 3. Seed saved PR link + open_pull_request -> pullRequest & pullRequestDetails resolve
+        db.exec(
+            "INSERT INTO task_pull_request (task_id, url) VALUES ('t1', 'https://github.com/acme/demo/pull/17');
+             INSERT INTO open_pull_request (id, repo, number, title, body, url, state, discovered_at, checked_at)
+               VALUES ('acme/demo#17', 'acme/demo', 17, 'Add feature', NULL, 'https://github.com/acme/demo/pull/17', 'OPEN', 900, 950);",
+        )?
+        let r_pr1 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequest",
+            "{\"taskId\":\"t1\",\"linkedUrl\":\"https://github.com/acme/demo/pull/17\"}",
+            caller, 1100i64,
+        )
+        let .Some(.Ok { result_json: pr1, .. }) = r_pr1 else { assert false; return }
+        assert pr1.contains("\"number\":17")
+        assert pr1.contains("\"title\":\"Add feature\"")
+
+        let r_det1 = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "pullRequestDetails",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\"}",
+            caller, 1100i64,
+        )
+        let .Some(.Ok { result_json: d1_json, .. }) = r_det1 else { assert false; return }
+        assert d1_json.contains("\"number\":17")
+        assert d1_json.contains("\"worktree\":\"clean\"")
+        assert d1_json.contains("\"repo\":\"acme/demo\"")
+
+        // 4. delivery pure read + requestDelivery (stale token rejected, valid start persisted, pause transitions to paused)
+        let r_del = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "delivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\"}",
+            caller, 1200i64,
+        )
+        let .Some(.Ok { result_json: del_json, .. }) = r_del else { assert false; return }
+        assert del_json.contains("\"dirty\":false")
+        assert del_json.contains("\"push\"")
+        assert del_json.contains("\"start\"")
+        let db_bytes = dws_str_bytes(del_json)
+        let dcur = std.json.Cursor.new(db_bytes.view_of())
+        let .Ok(.Some(ddoc)) = try dcur.next_doc() else { assert false; return }
+        let obs_token = acp_json_opt_str(ddoc, "token") ?? ""
+        assert !obs_token.is_empty()
+
+        let r_stale = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"push\",\"token\":\"wrong-token\"}",
+            caller, 1250i64,
+        )
+        let .Some(.Err { problem_code: .Some(c_st), .. }) = r_stale else { assert false; return }
+        assert c_st == "stale_delivery"
+
+        let r_req = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"push\",\"token\":${std.json.encode<str>(obs_token)}}",
+            caller, 1300i64,
+        )
+        let .Some(.Ok { result_json: req_json, .. }) = r_req else { assert false; return }
+        assert req_json.contains("\"phase\":\"pushing\"")
+        assert req_json.contains("\"actions\":[\"pause\"]")
+
+        let rb_bytes = dws_str_bytes(req_json)
+        let rcur = std.json.Cursor.new(rb_bytes.view_of())
+        let .Ok(.Some(rdoc)) = try rcur.next_doc() else { assert false; return }
+        let grant_token = acp_json_opt_str(rdoc, "token") ?? ""
+        assert !grant_token.is_empty()
+
+        let r_pause = domain_workspace_dispatch(
+            db, mut rt, "taskWorkspace", "requestDelivery",
+            "{\"taskId\":\"t1\",\"branch\":\"feat/demo\",\"action\":\"pause\",\"token\":${std.json.encode<str>(grant_token)}}",
+            caller, 1350i64,
+        )
+        let .Some(.Ok { result_json: pause_json, .. }) = r_pause else { assert false; return }
+        assert pause_json.contains("\"phase\":\"paused\"")
+    }
+}
 

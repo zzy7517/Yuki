@@ -1,0 +1,509 @@
+namespace yuki_server
+
+// ============================================================================
+// D25 Collaboration (`native/server/domain_collaboration.blood` · Layer L5)
+//
+// Canonical `@yuki/client-contracts` implementation for `collaboration.*` (2/2 P1 ops)
+// and static state target `collaboration` (`list` section), backed by
+// `yuki.sqlite:agent_request` (migration 0038).
+//
+// Wire Ops (2):
+//   - `collaboration.list`   -> `{ requests: AgentRequestView[] }`
+//   - `collaboration.cancel` -> `{ request: AgentRequestView }`
+// State Target (1):
+//   - `collaboration`        -> `{ list: AgentRequestView[] }`
+// ============================================================================
+
+priv const COLLAB_LIST_LIMIT: i64 = 200
+
+priv struct CollabRequestRow {
+    id: str
+    kind: str
+    status: str
+    text: str
+    result: Option<str>
+    detail: Option<str>
+    from_agent_id: str
+    from_project_id: Option<str>
+    from_conversation_id: Option<str>
+    to_agent_id: str
+    to_project_id: Option<str>
+    to_conversation_id: Option<str>
+    task_id: Option<str>
+    task_number: Option<i64>
+    task_title: str
+    created_at: i64
+    updated_at: i64
+}
+
+priv fn collab_str_bytes(raw: str) -> std.bytes.Bytes {
+    let src = if raw.is_empty() { "{}" } else { raw }
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_str(src)
+    b
+}
+
+priv fn collab_read_row(stmt: SqliteStmt) -> CollabRequestRow needs { SqliteFfi } fails { ServerError } {
+    CollabRequestRow {
+        id: stmt.column_text(0)?,
+        kind: stmt.column_text(1)?,
+        status: stmt.column_text(2)?,
+        text: stmt.column_text(3)?,
+        result: stmt.column_text_opt(4)?,
+        detail: stmt.column_text_opt(5)?,
+        from_agent_id: stmt.column_text(6)?,
+        from_project_id: stmt.column_text_opt(7)?,
+        from_conversation_id: stmt.column_text_opt(8)?,
+        to_agent_id: stmt.column_text(9)?,
+        to_project_id: stmt.column_text_opt(10)?,
+        to_conversation_id: stmt.column_text_opt(11)?,
+        task_id: stmt.column_text_opt(12)?,
+        task_number: stmt.column_i64_opt(13)?,
+        task_title: stmt.column_text_opt(14)? ?? "",
+        created_at: stmt.column_i64(15),
+        updated_at: stmt.column_i64(16),
+    }
+}
+
+priv fn collab_encode_opt_str(mut w: std.json.Writer, key: str, val: Option<str>) {
+    match val {
+        .Some(s) => w.field_str(key, s),
+        .None => w.field_null(key),
+    }
+}
+
+priv fn collab_encode_end(
+    mut w: std.json.Writer,
+    key: str,
+    agent_id: str,
+    project_id: Option<str>,
+    conversation_id: Option<str>,
+) {
+    w.key(key)
+    w.begin_object()
+    w.field_str("agentId", agent_id)
+    collab_encode_opt_str(mut w, "projectId", project_id)
+    collab_encode_opt_str(mut w, "conversationId", conversation_id)
+    w.end_object()
+}
+
+/// Encodes one `AgentRequestView` matching `packages/client-contracts/src/collaboration.ts`.
+priv fn collab_encode_view_into(mut w: std.json.Writer, row: CollabRequestRow) {
+    w.begin_object()
+    w.field_str("id", row.id)
+    w.field_str("kind", row.kind)
+    w.field_str("status", row.status)
+    w.field_str("text", row.text)
+    collab_encode_opt_str(mut w, "result", row.result)
+    collab_encode_opt_str(mut w, "detail", row.detail)
+    collab_encode_end(mut w, "from", row.from_agent_id, row.from_project_id, row.from_conversation_id)
+    collab_encode_end(mut w, "to", row.to_agent_id, row.to_project_id, row.to_conversation_id)
+    match (row.task_id, row.task_number) {
+        (.Some(tid), .Some(tnum)) => {
+            w.key("task")
+            w.begin_object()
+            w.field_str("id", tid)
+            w.field_i64("number", tnum)
+            w.field_str("title", row.task_title)
+            w.end_object()
+        },
+        _ => w.field_null("task"),
+    }
+    w.field_i64("createdAt", row.created_at)
+    w.field_i64("updatedAt", row.updated_at)
+    w.end_object()
+}
+
+priv fn collab_encode_view(row: CollabRequestRow) -> str {
+    let w = std.json.Writer.with_capacity(320 + row.text.len())
+    collab_encode_view_into(mut w, row)
+    w.finish()
+}
+
+priv fn collab_encode_list(rows: Vec<CollabRequestRow>) -> str {
+    let w = std.json.Writer.with_capacity(64 + rows.len() * 256)
+    w.begin_array()
+    for i in 0..rows.len() {
+        collab_encode_view_into(mut w, rows[i])
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn collab_db_get(
+    db: SqliteDb,
+    request_id: str,
+) -> Option<CollabRequestRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT r.id, r.kind, r.status, r.text, r.result, r.detail,
+                r.from_agent_id, r.from_project_id, r.from_conversation_id,
+                r.to_agent_id, r.to_project_id, r.to_conversation_id,
+                r.task_id, r.task_number, COALESCE(t.title, ''),
+                r.created_at, r.updated_at
+         FROM agent_request r
+         LEFT JOIN task t ON t.id = r.task_id
+         WHERE r.id = ?1
+         LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, request_id)?
+    match stmt.step()? {
+        .Row => .Some(collab_read_row(stmt)?),
+        .Done => .None,
+    }
+}
+
+priv fn collab_db_list(
+    db: SqliteDb,
+    project_id: Option<str>,
+    conversation_id: Option<str>,
+    task_id: Option<str>,
+) -> Vec<CollabRequestRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT r.id, r.kind, r.status, r.text, r.result, r.detail,
+                r.from_agent_id, r.from_project_id, r.from_conversation_id,
+                r.to_agent_id, r.to_project_id, r.to_conversation_id,
+                r.task_id, r.task_number, COALESCE(t.title, ''),
+                r.created_at, r.updated_at
+         FROM agent_request r
+         LEFT JOIN task t ON t.id = r.task_id
+         WHERE (?1 IS NULL OR r.from_project_id = ?1 OR r.to_project_id = ?1)
+           AND (?2 IS NULL OR r.from_conversation_id = ?2 OR r.to_conversation_id = ?2)
+           AND (?3 IS NULL OR r.task_id = ?3)
+         ORDER BY r.updated_at DESC, r.id DESC
+         LIMIT ?4;",
+    )?
+    defer stmt.finalize_quiet()
+    match project_id {
+        .Some(pid) => stmt.bind_text(1, pid)?,
+        .None => stmt.bind_null(1)?,
+    }
+    match conversation_id {
+        .Some(cid) => stmt.bind_text(2, cid)?,
+        .None => stmt.bind_null(2)?,
+    }
+    match task_id {
+        .Some(tid) => stmt.bind_text(3, tid)?,
+        .None => stmt.bind_null(3)?,
+    }
+    stmt.bind_i64(4, COLLAB_LIST_LIMIT)?
+    let out: Vec<CollabRequestRow> = []
+    while stmt.step()? is .Row {
+        out.push(collab_read_row(stmt)?)
+    }
+    out
+}
+
+priv fn collab_handle_list(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let project_id = acp_json_opt_str(doc, "projectId")
+    let conversation_id = acp_json_opt_str(doc, "conversationId")
+    let task_id = acp_json_opt_str(doc, "taskId")
+    let rows = match try collab_db_list(db, project_id, conversation_id, task_id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let list_json = collab_encode_list(rows)
+    .Ok { result_json: "{\"requests\":$list_json}", events: [] }
+}
+
+priv fn collab_handle_cancel(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let request_id = (acp_json_opt_str(doc, "requestId") ?? "").trim()
+    if request_id.is_empty() {
+        return .Err {
+            message: "collaboration.cancel requires requestId",
+            problem_code: .Some("invalid_args"),
+        }
+    }
+    let tx_res: Result<Result<CollabRequestRow, (str, str)>, ServerError> = try {
+        db.exec("BEGIN IMMEDIATE;")?
+        let inner: Result<Result<CollabRequestRow, (str, str)>, ServerError> = try {
+            match collab_db_get(db, request_id)? {
+                .None => .Ok(.Err(("no request is $request_id", "no_request"))),
+                .Some(_) => {
+                    let upd = db.prepare(
+                        "UPDATE agent_request
+                         SET status = 'cancelled',
+                             result = NULL,
+                             detail = 'cancelled from the project''s page',
+                             updated_at = ?1,
+                             brought_at = COALESCE(brought_at, ?1)
+                         WHERE id = ?2 AND status IN ('queued', 'working');",
+                    )?
+                    defer upd.finalize_quiet()
+                    upd.bind_i64(1, now_ms)?
+                    upd.bind_text(2, request_id)?
+                    let _ = upd.step()?
+                    if db.query_i64("SELECT changes();")? == 0 {
+                        .Ok(.Err((
+                            "That request is finished already: there is nothing to take back.",
+                            "request_finished",
+                        )))
+                    } else {
+                        match collab_db_get(db, request_id)? {
+                            .Some(updated) => .Ok(.Ok(updated)),
+                            .None => .Ok(.Err(("no request is $request_id", "no_request"))),
+                        }
+                    }
+                },
+            }
+        } catch {
+            err => .Err(err),
+        }
+        match move inner {
+            .Ok(.Ok(row)) => {
+                db.exec("COMMIT;")?
+                .Ok(.Ok(row))
+            },
+            .Ok(.Err(refusal)) => {
+                db.exec("ROLLBACK;") ?? ()
+                .Ok(.Err(refusal))
+            },
+            .Err(err) => {
+                db.exec("ROLLBACK;") ?? ()
+                fail err.clone()
+            },
+        }
+    } catch {
+        err => .Err(err),
+    }
+
+    match tx_res {
+        .Ok(.Ok(row)) => {
+            let view_json = collab_encode_view(row)
+            let result_json = "{\"request\":$view_json}"
+            let evs: Vec<HostWireOutboundEvent> = [
+                HostWireOutboundEvent {
+                    target: "collaboration",
+                    name: "collaboration:cancelled",
+                    data_json: result_json.clone(),
+                    at_ms: now_ms,
+                },
+            ]
+            .Ok { result_json, events: move evs }
+        },
+        .Ok(.Err((msg, code))) => .Err { message: msg, problem_code: .Some(code) },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+// ============================================================================
+// Standard Module Exports (`D25 Collaboration`)
+// ============================================================================
+
+/// Returns the exact 2 canonical P1 Wire operations for `collaboration.*`.
+pub fn domain_collaboration_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(2)
+    ops.push(HostWireOpDesc {
+        name: "collaboration.list",
+        target: "collaboration",
+        action: "list",
+        description: "List inter-agent consult/delegate requests with optional project, conversation, or task filters",
+    })
+    ops.push(HostWireOpDesc {
+        name: "collaboration.cancel",
+        target: "collaboration",
+        action: "cancel",
+        description: "Atomically cancel an unanswered queued or working inter-agent request",
+    })
+    ops
+}
+
+/// Dispatches canonical `D25 Collaboration` Wire calls (`collaboration.{list, cancel}`).
+pub fn domain_collaboration_dispatch(
+    db: SqliteDb,
+    mut _rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi } {
+    if target != "collaboration" {
+        return .None
+    }
+    if action != "list" && action != "cancel" {
+        return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "caller is not permitted to invoke collaboration.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let bytes = collab_str_bytes(args_raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let doc_opt = try {
+        cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err {
+            message: "invalid JSON arguments",
+            problem_code: .Some("invalid_args"),
+        }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "empty JSON arguments", problem_code: .Some("invalid_args") })
+    }
+    if acp_json_kind_or_null(doc) != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") })
+    }
+    if action == "list" {
+        return .Some(collab_handle_list(db, doc))
+    }
+    if action == "cancel" {
+        return .Some(collab_handle_cancel(db, doc, now_ms))
+    }
+    .None
+}
+
+/// Projects state target `collaboration` -> `{ list }`.
+pub fn domain_collaboration_project_state(
+    db: SqliteDb,
+    _rt: HostRuntimeState,
+    target: str,
+    _compact: bool,
+    _now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target != "collaboration" {
+        return .None
+    }
+    let rows = match try collab_db_list(db, .None, .None, .None) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let list_json = collab_encode_list(rows)
+    let pairs: Vec<(str, str)> = [("list", list_json)]
+    .Some(WireTargetSnapshot.from_pairs(pairs))
+}
+
+// ============================================================================
+// Unit Tests (`D25 Collaboration`) — isolated TempDir, NEVER touches ~/.yuki
+// ============================================================================
+
+test "D25 domain_collaboration_ops exports exact 2 canonical P1 ops" {
+    let ops = domain_collaboration_ops()
+    assert ops.len() == 2u64
+    assert ops[0].name == "collaboration.list"
+    assert ops[0].target == "collaboration"
+    assert ops[0].action == "list"
+    assert ops[1].name == "collaboration.cancel"
+    assert ops[1].target == "collaboration"
+    assert ops[1].action == "cancel"
+}
+
+test "D25 collaboration list filters, atomic cancel, and state target projection" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-d25-collab")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1u64, 1000i64)
+
+        // Seed machine, agents, projects, conversation, task, and agent_request rows.
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at)
+               VALUES ('a1', 'Alpha', 'claude', 'm1', 100, 100),
+                      ('a2', 'Beta', 'codex', 'm1', 100, 100);
+             INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+               VALUES ('p1', 'm1', 'Proj1', 'project', 100, 100),
+                      ('p2', 'm1', 'Proj2', 'project', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, steward_id, created_at, updated_at)
+               VALUES ('c1', 'p1', 'group', 'Chat1', 'a1', 100, 100);
+             INSERT INTO task (id, title, description, status, assignee_agent, project_id, created_at, updated_at)
+               VALUES ('t1', 'Fix auth', 'desc', 'in_progress', 'a2', 'p2', 100, 100);
+             INSERT INTO agent_request (
+               id, kind, status, text, result, detail, depth,
+               from_agent_id, from_project_id, from_conversation_id, from_reply_id,
+               to_agent_id, to_project_id, to_conversation_id, task_id, task_number,
+               created_at, updated_at, brought_at
+             ) VALUES
+               ('req-1', 'consult', 'queued', 'Check API?', NULL, NULL, 0,
+                'a1', 'p1', 'c1', NULL, 'a2', 'p2', NULL, NULL, NULL, 1000, 1000, NULL),
+               ('req-2', 'delegate', 'working', 'Implement fix', NULL, NULL, 1,
+                'a1', 'p1', 'c1', NULL, 'a2', 'p2', NULL, 't1', 7, 1100, 1200, NULL),
+               ('req-3', 'consult', 'answered', 'Old Q', 'Old A', NULL, 0,
+                'a2', 'p2', NULL, NULL, 'a1', 'p1', NULL, NULL, NULL, 900, 950, 960);",
+        )?
+
+        // 1. collaboration.list unfiltered (newest updated_at first)
+        let r_all = domain_collaboration_dispatch(db, mut rt, "collaboration", "list", "{}", caller, 2000i64)
+        let .Some(.Ok { result_json: all_json, .. }) = r_all else {
+            assert false
+            return
+        }
+        assert all_json.contains("\"id\":\"req-2\"")
+        assert all_json.contains("\"title\":\"Fix auth\"")
+        assert all_json.contains("\"number\":7")
+        assert all_json.contains("\"id\":\"req-1\"")
+        assert all_json.contains("\"id\":\"req-3\"")
+
+        // 2. collaboration.list filtered by taskId
+        let r_task = domain_collaboration_dispatch(db, mut rt, "collaboration", "list", "{\"taskId\":\"t1\"}", caller, 2000i64)
+        let .Some(.Ok { result_json: task_json, .. }) = r_task else {
+            assert false
+            return
+        }
+        assert task_json.contains("\"id\":\"req-2\"")
+        assert !task_json.contains("\"id\":\"req-1\"")
+        assert !task_json.contains("\"id\":\"req-3\"")
+
+        // 3. collaboration.list filtered by conversationId
+        let r_conv = domain_collaboration_dispatch(db, mut rt, "collaboration", "list", "{\"conversationId\":\"c1\"}", caller, 2000i64)
+        let .Some(.Ok { result_json: conv_json, .. }) = r_conv else {
+            assert false
+            return
+        }
+        assert conv_json.contains("\"id\":\"req-1\"")
+        assert conv_json.contains("\"id\":\"req-2\"")
+        assert !conv_json.contains("\"id\":\"req-3\"")
+
+        // 4. Atomic collaboration.cancel on working request succeeds
+        let r_cancel = domain_collaboration_dispatch(db, mut rt, "collaboration", "cancel", "{\"requestId\":\"req-2\"}", caller, 2500i64)
+        let .Some(.Ok { result_json: cancel_json, events: cancel_evs }) = r_cancel else {
+            assert false
+            return
+        }
+        assert cancel_json.contains("\"status\":\"cancelled\"")
+        assert cancel_json.contains("\"updatedAt\":2500")
+        assert cancel_evs.len() == 1u64
+
+        // 5. Repeating cancel on already-cancelled request atomically rejects with request_finished
+        let r_cancel_again = domain_collaboration_dispatch(db, mut rt, "collaboration", "cancel", "{\"requestId\":\"req-2\"}", caller, 2600i64)
+        let .Some(.Err { problem_code: .Some(code2), .. }) = r_cancel_again else {
+            assert false
+            return
+        }
+        assert code2 == "request_finished"
+
+        // 6. Cancel on answered request rejects with request_finished
+        let r_cancel_ans = domain_collaboration_dispatch(db, mut rt, "collaboration", "cancel", "{\"requestId\":\"req-3\"}", caller, 2600i64)
+        let .Some(.Err { problem_code: .Some(code3), .. }) = r_cancel_ans else {
+            assert false
+            return
+        }
+        assert code3 == "request_finished"
+
+        // 7. State target projection `collaboration` -> `{ list }` with 16-hex SHA-256 revision
+        let snap_opt = domain_collaboration_project_state(db, rt, "collaboration", false, 2600i64)
+        let .Some(snap) = snap_opt else {
+            assert false
+            return
+        }
+        assert snap.sections.len() == 1u64
+        assert snap.sections[0].name == "list"
+        assert snap.sections[0].revision.len() == 16u64
+        assert snap.sections[0].json.contains("\"id\":\"req-2\"")
+        assert snap.sections[0].json.contains("\"status\":\"cancelled\"")
+        assert domain_collaboration_project_state(db, rt, "other", false, 2600i64).is_none()
+    }
+}
