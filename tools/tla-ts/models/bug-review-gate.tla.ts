@@ -4,7 +4,7 @@ import {
   workspaceBusy,
   reviewPhase,
   BUG_REVIEW_TOOL,
-} from "../../../apps/host/src/tasks/bug-review-gate.ts";
+} from "../lib/bug-review-gate.ts";
 
 let executor = true;
 let queued = false;

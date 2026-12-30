@@ -11,6 +11,29 @@ export { CdpConnection, createNativeWebSocket } from "./cdp";
 export type { CdpEventHandler, CdpParams, CdpResult } from "./cdp";
 export { CdpSession } from "./cdp-session";
 
+export {
+  createBrowserHostCompanion,
+  DEFAULT_ATTACH_PORT,
+  DEFAULT_BROWSER_IDLE_TIMEOUT_MS,
+  DEFAULT_CLIENT_COMMAND_TIMEOUT_MS,
+  DEFAULT_MAX_TABS_PER_SCOPE,
+  DEFAULT_MAX_TOTAL_TABS,
+  DEFAULT_TAB_IDLE_TIMEOUT_MS,
+  DEFAULT_TAB_SWEEP_INTERVAL_MS,
+  errorToProtocolError,
+  parseCompanionCliArgs,
+  runBrowserCompanionCli,
+  runBrowserCompanionStdio,
+} from "./companion";
+export type {
+  BrowserHostCompanion,
+  BrowserHostCompanionOptions,
+  CompanionInboundFrame,
+  CompanionOutboundFrame,
+  CompanionStdioOptions,
+  LocalHostEngineFactoryInput,
+} from "./companion";
+
 export { BrowserEngine } from "./engine";
 
 export { BrowserEngineError, isBrowserEngineError } from "./errors";

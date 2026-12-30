@@ -1,4 +1,5 @@
-// Full MessageChannel integration. The fixture replaces only the outer native transport.
+// Full MessageChannel integration against Blood Host over Wire WS.
+// The fixture replaces only the outer native shell transport (`window.nsh`).
 const assert = require("node:assert/strict");
 const { existsSync, mkdtempSync, rmSync } = require("node:fs");
 const { tmpdir } = require("node:os");
@@ -14,17 +15,16 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
   const { artifactHtmlDocument } = await import(
     "../src/pages/chat/widgets/artifact-webview.ts"
   );
-  const { openDatabase, applyMigrations, loadMigrations } = await import(
-    "../../host/src/db.ts"
+  const { launchStandaloneBloodHost } = await import(
+    "../../host/src/blood-host-launcher.ts"
   );
-  const { Store } = await import("../../../packages/host-core/src/store.ts");
-  const { Artifacts } = await import("../../host/src/artifacts/index.ts");
-  const { artifactRuntime } = await import(
-    "../../host/src/artifacts/runtime.ts"
-  );
-  const { resourceChunk } = await import("../../host/src/artifacts/preview.ts");
-  const { artifactData } = await import("../../host/src/artifacts/db.ts");
-  const db = openDatabase(join(root, "host.db"));
+  const { connect } = await import("../../host/test/client.ts");
+
+  const host = await launchStandaloneBloodHost({
+    dataDir: root,
+    migrationsDir: join(__dirname, "../../host/src/migrations"),
+  });
+  const client = connect(host.wsUrl);
   const browser = await chromium.launch({
     executablePath:
       process.env.CHROMIUM ||
@@ -36,29 +36,22 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
     args: ["--disable-background-networking"],
   });
   t.after(async () => {
+    client.close();
     await browser.close();
-    db.close();
+    await host.stop();
   });
-  applyMigrations(
-    db,
-    loadMigrations(join(__dirname, "../../host/src/migrations")),
-  );
-  const artifacts = new Artifacts(new Store(db), {
-    dir: join(root, "artifacts"),
-  });
-  const actor = { kind: "user", agentId: null };
+  await client.greeted;
+
+  const reactSource = `import {count} from './count';export default function App(){return <button className="p-4" onClick={()=>window.yuki.sendPrompt("review")}>{count}</button>}`;
   const {
     artifact: { id },
-  } = await artifacts.write({
-    actor,
+  } = await client.call("artifacts", "create", {
     kind: "html",
     title: "React",
     filename: "Panel.tsx",
     capabilities: ["db", "assets"],
     files: [{ path: "count.ts", content: "export const count: number = 42;" }],
-    bytes: Buffer.from(
-      `import {count} from './count';export default function App(){return <button className="p-4" onClick={()=>window.yuki.sendPrompt("review")}>{count}</button>}`,
-    ),
+    content: reactSource,
   });
   const errors = [];
   const drafts = [];
@@ -86,14 +79,17 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
         },
         { message, token },
       );
-    const { text: html } = await artifacts.readText(artifactId, version);
+    const [{ text: html }, { script: runtimeScript }] = await Promise.all([
+      client.call("artifacts", "readText", { artifactId, version }),
+      client.call("artifacts", "runtime", { artifactId, version }),
+    ]);
     await page.exposeFunction("bridge", async (raw) => {
       const msg = JSON.parse(raw);
       assert.equal(msg.token, token);
       if (msg.kind === "ready") {
         await post({
           kind: "config",
-          script: artifactRuntime,
+          script: runtimeScript,
           capabilities,
           resources: true,
           hotState: artifactId === id ? handoff : undefined,
@@ -107,24 +103,24 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
         await post({
           kind: "rpc-result",
           reqId: msg.reqId,
-          value: await resourceChunk(
-            artifacts,
+          value: await client.call("artifacts", "resource", {
             artifactId,
             version,
-            msg.path,
-            msg.offset,
-            msg.module,
-          ),
+            path: msg.path,
+            offset: msg.offset,
+            module: msg.module,
+          }),
         });
       } else if (msg.kind === "page") {
         assert.ok(capabilities.includes(msg.call.capability));
         await post({
           kind: "rpc-result",
           reqId: msg.reqId,
-          value:
-            msg.call.capability === "assets"
-              ? await artifacts.asset(artifactId, msg.call.request, version)
-              : await artifactData(artifacts, artifactId, msg.call.request),
+          value: await client.call("artifacts", "page", {
+            artifactId,
+            version,
+            call: msg.call,
+          }),
         });
       } else if (msg.kind === "handoff") {
         handoff = msg.value;
@@ -200,10 +196,10 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
   await first.page.waitForFunction(() => window.saved);
   assert.deepEqual(drafts, ["review"]);
   await first.page.close();
-  await artifacts.write({
-    actor,
+  await client.call("artifacts", "create", {
     artifactId: id,
     expectedVersion: 1,
+    content: reactSource,
     files: [{ path: "count.ts", content: "export const count: number = 43;" }],
   });
   const second = await render(2);
@@ -229,19 +225,16 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
   assert.doesNotMatch(svg, /script|alert/u);
   await second.page.close();
 
-  const { artifact: demo } = await artifacts.write({
-    actor,
+  const { artifact: demo } = await client.call("artifacts", "create", {
     title: "Libraries",
     kind: "html",
-    bytes: Buffer.from(
-      `<link rel="stylesheet" href="/artifacts/_libs/katex.css">${[
-        "three.js",
-        "katex.js",
-        "d3.js",
-      ]
-        .map((name) => `<script src="/artifacts/_libs/${name}"></script>`)
-        .join("")}`,
-    ),
+    content: `<link rel="stylesheet" href="/artifacts/_libs/katex.css">${[
+      "three.js",
+      "katex.js",
+      "d3.js",
+    ]
+      .map((name) => `<script src="/artifacts/_libs/${name}"></script>`)
+      .join("")}`,
   });
   const libs = await render(1, demo.id, []);
   const result = await libs.frame.evaluate(() => {
@@ -252,13 +245,11 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
   assert.deepEqual(errors, []);
   await libs.page.close();
 
-  const { artifact: scripts } = await artifacts.write({
-    actor,
+  const { artifact: scripts } = await client.call("artifacts", "create", {
     title: "Package scripts",
     kind: "html",
-    bytes: Buffer.from(
+    content:
       '<script src="classic.js"></script><script type="module" src="src/main.js"></script>',
-    ),
     files: [
       { path: "classic.js", content: "var initial = 7;" },
       {
@@ -280,9 +271,6 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
   );
   await modules.page.close();
 
-  const { artifactTemplate } = await import(
-    "../../host/src/artifacts/templates/index.ts"
-  );
   for (const type of [
     "docs",
     "slides",
@@ -293,15 +281,16 @@ test("renders TSX and resources offline in the opaque viewer and hands off state
     "3d",
     "whiteboard",
   ]) {
-    const { title, html, capabilities } = await artifactTemplate(type);
-    const { artifact } = await artifacts.write({
-      actor,
-      title,
-      kind: "html",
-      capabilities,
-      bytes: Buffer.from(html),
-    });
-    const { page, frame } = await render(1, artifact.id, capabilities);
+    const { artifact, version } = await client.call(
+      "artifacts",
+      "createFromTemplate",
+      { type },
+    );
+    const { page, frame } = await render(
+      1,
+      artifact.id,
+      version.capabilities ?? [],
+    );
     await frame.waitForFunction(
       () => !!document.querySelector("button,canvas,input,textarea"),
     );

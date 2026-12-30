@@ -23,9 +23,12 @@ import {
   DARWIN_NODE,
   NODE_VERSION,
   REMOTE_BUNDLE_FILES,
+  REQUIRED_ARTIFACT_TEMPLATES,
+  SERVER_ASSET_PATHS,
   UNIVERSAL_MACOS_ARCHES,
   assertBloodRuntime,
   assertEmbedded,
+  assertEmbeddedAssets,
   assertEmbeddedBloodBinaries,
   assertEmbeddedRemote,
   assertUniversalRuntime,
@@ -34,6 +37,7 @@ import {
   createUniversalBinary,
   deployHostArgs,
   embedBloodBinaries,
+  embedServerAssets,
   findMachOBinaries,
   hostLayout,
   isMachOHeader,
@@ -97,6 +101,7 @@ test("places the launcher beside the nsh bundle and Node beside the host", () =>
     layout.bloodSqlite,
     "/App/Contents/Resources/host/bin/libsqlite3.dylib",
   );
+  assert.equal(layout.assets, "/App/Contents/Resources/host/assets");
 });
 
 test("the launcher starts the packaged host with the matching Node", () => {
@@ -265,7 +270,22 @@ function setReadOnlyRecursive(rootDir, readOnly) {
   walk(rootDir);
 }
 
-test("a bundle without the host payload, universal native packages, or remote dist is not a packaged desktop host", (t) => {
+function writeValidAssetsFixture(assetsDir) {
+  const libsDir = join(assetsDir, SERVER_ASSET_PATHS.artifactsLibs);
+  const templatesDir = join(assetsDir, SERVER_ASSET_PATHS.artifactsTemplates);
+  mkdirSync(libsDir, { recursive: true });
+  mkdirSync(templatesDir, { recursive: true });
+  writeFileSync(join(libsDir, "fonts.css"), "body{}");
+  for (const name of REQUIRED_ARTIFACT_TEMPLATES) {
+    writeFileSync(join(templatesDir, name), "<!doctype html><title>T</title>");
+  }
+  writeFileSync(
+    join(assetsDir, SERVER_ASSET_PATHS.bundledPrices),
+    Buffer.from([31, 139, 8, 0]),
+  );
+}
+
+test("a bundle without the host payload, universal native packages, assets, or remote dist is not a packaged desktop host", (t) => {
   assert.throws(() => assertEmbedded("/missing/Yuki.app"), /missing/u);
 
   const bundle = mkdtempSync(join(tmpdir(), "yuki-bundle-"));
@@ -279,6 +299,7 @@ test("a bundle without the host payload, universal native packages, or remote di
     layout.node("x64"),
     join(layout.runtime, "supervisor.mjs"),
     join(layout.runtime, "desktop-launch.mjs"),
+    join(layout.runtime, "browser-agent.mjs"),
   ]) {
     mkdirSync(resolve(file, ".."), { recursive: true });
     writeFileSync(file, "stub");
@@ -290,6 +311,9 @@ test("a bundle without the host payload, universal native packages, or remote di
   assert.throws(() => assertEmbedded(bundle), /missing Darwin native/u);
 
   mkdirSync(join(pnpmDir, "@esbuild+darwin-x64@0.28.2"), { recursive: true });
+  assert.throws(() => assertEmbedded(bundle), /missing.*artifacts-libs/u);
+
+  writeValidAssetsFixture(layout.assets);
   assert.throws(
     () => assertEmbedded(bundle),
     /missing.*yuki-remote\.meta\.json/u,
@@ -297,6 +321,46 @@ test("a bundle without the host payload, universal native packages, or remote di
 
   writeValidRemoteFixture(layout.remoteDist);
   assert.equal(assertEmbedded(bundle).runtime, layout.runtime);
+});
+
+test("embedServerAssets copies native/server/assets and packaging uses @yuki/browser-engine companion", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-server-assets-"));
+  t.after(() => {
+    setReadOnlyRecursive(dir, false);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const repoRoot = resolve(import.meta.dirname, "..");
+  const layout = hostLayout(join(dir, "Yuki.app", "Contents", "Resources"));
+  embedServerAssets(repoRoot, layout.assets);
+  assertEmbeddedAssets(layout.host);
+
+  setReadOnlyRecursive(layout.assets, true);
+  assertEmbeddedAssets(layout.host);
+  setReadOnlyRecursive(layout.assets, false);
+
+  rmSync(join(layout.assets, SERVER_ASSET_PATHS.bundledPrices));
+  assert.throws(
+    () => assertEmbeddedAssets(layout.host),
+    /missing.*bundled-prices\.json\.gz/u,
+  );
+
+  const packagingSrc = readFileSync(
+    resolve(import.meta.dirname, "./mac-desktop-host.mjs"),
+    "utf8",
+  );
+  assert.ok(
+    packagingSrc.includes("packages/browser-engine/bin/browser-agent.mjs"),
+  );
+  assert.ok(!packagingSrc.includes("apps/host/browser-agent.mjs"));
+  assert.ok(!packagingSrc.includes("apps/host/src/browser-companion.ts"));
+  assert.ok(!packagingSrc.includes("apps/host/src/artifacts/"));
+
+  const agentBin = readFileSync(
+    resolve(repoRoot, "packages/browser-engine/bin/browser-agent.mjs"),
+    "utf8",
+  );
+  assert.ok(agentBin.includes("runBrowserCompanionCli"));
+  assert.ok(!agentBin.includes("apps/host/src/browser-companion.ts"));
 });
 
 test("assertEmbeddedRemote rejects missing, malformed, escaped, empty, or hash-mismatched remote artifacts", (t) => {

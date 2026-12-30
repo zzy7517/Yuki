@@ -1,4 +1,4 @@
-// The host's pipe, connection half — REAL code: apps/host/src/pipe/connection.ts, wire-service.ts,
+// The host's pipe, connection half — tools/tla-ts/lib/pipe-connection.ts, wire-service.ts,
 // registry.ts, state-sender.ts, pacer.ts, ring.ts and packages/client-wire-proto/src/index.ts.
 //
 // What is modeled here rather than checked:
@@ -8,7 +8,7 @@
 //
 // The rules under test are the five in connection.ts's header comment.
 import { clientHello } from "../../../packages/client-wire-proto/src/index.ts";
-import { createConnection } from "../../../apps/host/src/pipe/connection.ts";
+import { createConnection } from "../lib/pipe-connection.ts";
 import { createWire } from "../../../packages/host-core/src/pipe/wire-service.ts";
 
 type Kind = "a" | "b" | "u" | "p" | "x" | "f";

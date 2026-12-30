@@ -12,7 +12,6 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { scriptedRuntime } from "../../../apps/host/test/fixtures/oar-free-testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   accountUsageOf,
@@ -43,20 +42,46 @@ afterEach(async () => {
   }
 });
 
-function stubRuntime(overrides: Partial<Runtime> = {}): Runtime {
-  const base = scriptedRuntime({
+interface StubRuntimeOverrides {
+  readonly installation?: Runtime["installation"];
+  readonly credentials?: Runtime["credentials"];
+  readonly login?: Runtime["login"];
+  readonly logout?: Runtime["logout"];
+  readonly accountUsage?: Runtime["accountUsage"];
+}
+
+const unsupportedInventory = async (): Promise<{
+  readonly kind: "unsupported";
+  readonly code: "native_query_unavailable";
+  readonly reason: string;
+}> => ({
+  kind: "unsupported",
+  code: "native_query_unavailable",
+  reason: "stub",
+});
+
+function stubRuntime(overrides: StubRuntimeOverrides = {}): Runtime {
+  const runtime: Runtime = {
     id: "claude",
     brand: { name: "Claude Code", icon: null },
-    turn: async () => undefined,
-  });
-  return {
-    ...base,
-    installation: async () => ({
-      kind: "available",
-      via: "executable",
-      command: "claude",
-    }),
-    credentials: {
+    execution: "in_process",
+    placement: "auto",
+    withPlacement: () => runtime,
+    skills: unsupportedInventory,
+    commands: unsupportedInventory,
+    mcpServers: unsupportedInventory,
+    tools: unsupportedInventory,
+    session: async () => {
+      throw new Error("stubRuntime.session is not expected in profile tests");
+    },
+    installation:
+      overrides.installation ??
+      (async () => ({
+        kind: "available",
+        via: "executable",
+        command: "claude",
+      })),
+    credentials: overrides.credentials ?? {
       scope: "single_account",
       management: "native",
       signInPaste: "code",
@@ -64,8 +89,13 @@ function stubRuntime(overrides: Partial<Runtime> = {}): Runtime {
       env: [],
       stores: [],
     },
-    ...overrides,
+    ...(overrides.login !== undefined ? { login: overrides.login } : {}),
+    ...(overrides.logout !== undefined ? { logout: overrides.logout } : {}),
+    ...(overrides.accountUsage !== undefined
+      ? { accountUsage: overrides.accountUsage }
+      : {}),
   };
+  return runtime;
 }
 
 describe("AgentProfileStore & environment isolation", () => {
