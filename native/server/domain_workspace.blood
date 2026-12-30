@@ -90,6 +90,62 @@ pub fn domain_workspace_ops() -> Vec<HostWireOpDesc> {
 // String / JSON / Path Helpers
 // ============================================================================
 
+priv fn dws_utf8_char_width(lead: u8) -> u64 {
+    if lead < 0x80u8 { return 1 }
+    if (lead & 0xE0u8) == 0xC0u8 { return 2 }
+    if (lead & 0xF0u8) == 0xE0u8 { return 3 }
+    if (lead & 0xF8u8) == 0xF0u8 { return 4 }
+    1
+}
+
+/// Floors `max_len` to a valid UTF-8 character boundary within `bytes` so truncation
+/// never splits a multi-byte UTF-8 sequence or emits U+FFFD.
+priv fn dws_utf8_floor_bytes(bytes: [u8], max_len: u64) -> u64 {
+    let n = bytes.len()
+    let end = if max_len > n { n } else { max_len }
+    if end == 0 || end == n {
+        return end
+    }
+    // Walk back past any trailing continuation bytes (10xxxxxx) to the leading byte.
+    let lead_pos = end
+    while lead_pos > 0 && (bytes[lead_pos - 1] & 0xC0u8) == 0x80u8 {
+        lead_pos -= 1
+    }
+    if lead_pos == 0 {
+        return 0
+    }
+    let start = lead_pos - 1
+    let w = dws_utf8_char_width(bytes[start])
+    if start + w > end {
+        start
+    } else {
+        end
+    }
+}
+
+/// Floors `max_end` (relative to `start`) to a valid UTF-8 character boundary within `s`.
+priv fn dws_utf8_floor_str(s: str, start: u64, max_end: u64) -> u64 {
+    let n = s.len()
+    let end = if max_end > n { n } else { max_end }
+    if end <= start || end == n {
+        return end
+    }
+    let lead_pos = end
+    while lead_pos > start && (s.byte(lead_pos - 1) & 0xC0u8) == 0x80u8 {
+        lead_pos -= 1
+    }
+    if lead_pos <= start {
+        return start
+    }
+    let cstart = lead_pos - 1
+    let w = dws_utf8_char_width(s.byte(cstart))
+    if cstart + w > end {
+        cstart
+    } else {
+        end
+    }
+}
+
 priv fn dws_slice(s: str, start: u64, end: u64) -> str {
     if end <= start || start >= s.len() {
         return ""
@@ -1554,7 +1610,8 @@ priv fn dws_parse_unified_diff(path: str, raw_out: str) -> Option<DwsDiffView> {
                     let body = dws_slice(line, 1, line.len())
                     let clipped = if body.len() > DWS_LINE_CHARS_MAX {
                         truncated = true
-                        dws_slice(body, 0, DWS_LINE_CHARS_MAX)
+                        let cut = dws_utf8_floor_str(body, 0, DWS_LINE_CHARS_MAX)
+                        dws_slice(body, 0, cut)
                     } else {
                         body
                     }
@@ -1714,7 +1771,7 @@ priv fn dws_snapshot_file(
     }
     let slice = raw_bytes.view_of()
     let truncated = slice.len() > DWS_FILE_BYTES_MAX
-    let capped_len = if truncated { DWS_FILE_BYTES_MAX } else { slice.len() }
+    let capped_len = if truncated { dws_utf8_floor_bytes(slice, DWS_FILE_BYTES_MAX) } else { slice.len() }
 
     if dws_bytes_has_nul(slice) {
         return .Ok(DwsFileSnapshot {
@@ -1776,7 +1833,8 @@ priv fn dws_snapshot_file(
             let line_len = line_end - pos
             if line_len > DWS_LINE_CHARS_MAX {
                 truncated = true
-                lines.push(dws_slice(text, pos, pos + DWS_LINE_CHARS_MAX))
+                let cut = dws_utf8_floor_str(text, pos, pos + DWS_LINE_CHARS_MAX)
+                lines.push(dws_slice(text, pos, cut))
             } else {
                 lines.push(dws_slice(text, pos, line_end))
             }
@@ -2245,6 +2303,10 @@ priv fn dws_handle_status_for_where(
     let cmp_behind: Option<i64> = .None
     let committed_json: Option<str> = .None
     let summary_scope = "working"
+    let summary_files: u64 = parsed.entries.len()
+    let summary_plus: i64 = total_plus
+    let summary_minus: i64 = total_minus
+    let summary_complete: bool = complete
 
     if cmp_range_opt is .Some(range) {
         summary_scope = "branch"
@@ -2285,6 +2347,68 @@ priv fn dws_handle_status_for_where(
             merged
         } else {
             []
+        }
+
+        // Compute net branch-to-disk summary (`netSummary` parity in workspace-status.ts):
+        // tracks net diff from comparison `range.base` to disk plus any untracked files.
+        let has_tracked_working = false
+        let untracked_count: u64 = 0
+        for wi in 0..parsed.entries.len() {
+            if parsed.entries[wi].change == "untracked" {
+                untracked_count += 1
+            } else {
+                has_tracked_working = true
+            }
+        }
+        let net_paths: Map<str, bool> = Map.new()
+        let net_plus: i64 = 0
+        let net_minus: i64 = 0
+        let net_ok = true
+        if !has_tracked_working {
+            for ri in 0..raw_changes.len() {
+                let it = raw_changes[ri]
+                net_paths.insert(it.path.clone(), true)
+                if it.plus > 0 { net_plus += it.plus }
+                if it.minus > 0 { net_minus += it.minus }
+            }
+        } else {
+            match try ws_git_run(
+                where.path,
+                ["--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--numstat", "-z", range.base.clone(), "--"],
+                DWS_GIT_TIMEOUT_MS,
+            ) {
+                .Ok(nr) if nr.ok => {
+                    let net_map = dws_parse_numstat_z(nr.stdout.view_of())
+                    let nkeys = net_map.keys()
+                    for ni in 0..nkeys.len() {
+                        let k = nkeys[ni]
+                        net_paths.insert(k.clone(), true)
+                        if net_map.lookup(k) is .Some((p, m)) {
+                            if p > 0 { net_plus += p }
+                            if m > 0 { net_minus += m }
+                        }
+                    }
+                },
+                _ => {
+                    net_ok = false
+                },
+            }
+        }
+        if net_ok {
+            for wi in 0..changes.len() {
+                let ch = changes[wi]
+                if ch.change == "untracked" {
+                    net_paths.insert(ch.path.clone(), true)
+                    if ch.plus > 0 { net_plus += ch.plus }
+                    if ch.minus > 0 { net_minus += ch.minus }
+                }
+            }
+            summary_files = net_paths.keys().len()
+            summary_plus = net_plus
+            summary_minus = net_minus
+            summary_complete = complete && (untracked_count == 0 || !truncated)
+        } else {
+            summary_complete = false
         }
 
         // Ahead / behind counts
@@ -2389,13 +2513,13 @@ priv fn dws_handle_status_for_where(
     out.push_str(",\"truncated\":")
     out.push_str(if truncated { "true" } else { "false" })
     out.push_str(",\"summary\":{\"files\":")
-    out.push_u64(parsed.entries.len())
+    out.push_u64(summary_files)
     out.push_str(",\"plus\":")
-    out.push_i64(total_plus)
+    out.push_i64(summary_plus)
     out.push_str(",\"minus\":")
-    out.push_i64(total_minus)
+    out.push_i64(summary_minus)
     out.push_str(",\"complete\":")
-    out.push_str(if complete { "true" } else { "false" })
+    out.push_str(if summary_complete { "true" } else { "false" })
     out.push_str(",\"scope\":")
     out.push_str(std.json.encode<str>(summary_scope))
     out.push_str("},\"comparison\":{\"branches\":[")
@@ -3026,7 +3150,10 @@ priv fn dws_handle_save(
     let (pid, nonce) = std.sys.Fs.temp_seed(full_path)
     let tmp_path = std.path.join(parent_dir, ".yuki-save-$pid-$nonce")
     let tmp_os = std.path.OsPath.from_str(tmp_path)
-    let fd = match try std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 384) {
+    // Preserve existing file mode (`base.mode`, e.g. 0o755 / 0o644) instead of clobbering to 0o600!
+    let base_perm = base.mode & 511u32
+    let preserve_mode = if base_perm != 0u32 { base_perm } else { 420u32 }
+    let fd = match try std.sys.Fs.open_mode_os(tmp_os, .CreateNew, preserve_mode) {
         .Ok(f) => move f,
         .Err(_) => return .Err { message: "Could not create temp file for save", problem_code: .Some("file_io") },
     }
@@ -3034,6 +3161,7 @@ priv fn dws_handle_save(
     let write_err: Option<str> = try {
         defer std.sys.Fs.close(move fd) ?? ()
         std.sys.Fs.write_all(fd, out_bytes.view_of())?
+        std.sys.Fs.sync(fd, .Ordered)?
         .None
     } catch {
         err => .Some(err.kind.message()),
@@ -3734,11 +3862,18 @@ priv fn dws_inspect_local_worktree(
         _ => .None,
     }
     let ahead: Option<i64> = match base_opt {
-        .Some(b) if !b.is_empty() => match try ws_git_run(wt_path, ["rev-list", "--count", "$b..HEAD"], DWS_GIT_TIMEOUT_MS) {
-            .Ok(r) if r.ok => dws_parse_i64(r.stdout.into_str_lossy()),
-            _ => .None,
+        .Some(b_raw) => {
+            let b = b_raw.trim()
+            if !b.is_empty() && !dws_starts_with(b, "-") && ws_is_valid_branch_ref(b) {
+                match try ws_git_run(wt_path, ["rev-list", "--count", "--end-of-options", "$b..HEAD"], DWS_GIT_TIMEOUT_MS) {
+                    .Ok(r) if r.ok => dws_parse_i64(r.stdout.into_str_lossy()),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
         },
-        _ => .None,
+        .None => .None,
     }
     let risk = match try ws_at_risk_ignored_files(wt_path, project_path, DWS_GIT_TIMEOUT_MS) {
         .Ok(r) => r,
@@ -4085,6 +4220,8 @@ priv fn dws_encode_run_row(
 }
 
 /// Two-phase PM 131 / PM 143 / PM 147 worktree removal for a claimed task worktree.
+/// Only closes bound PTY terminals AFTER pre-delete live rechecks & removal succeed,
+/// and returns emitted terminal `exit` events for caller propagation.
 priv fn dws_take_one_claimed(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -4094,20 +4231,17 @@ priv fn dws_take_one_claimed(
     discard_changes: bool,
     discard_ignored_files: bool,
     now_ms: i64,
-) -> (str, str) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (str, str, Vec<HostWireOutboundEvent>) needs { SqliteFfi, PtyFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let key = dws_task_key(one.task_id, one.directory_id)
     // PM 131: Non-reentrant per-task cleanup mutex on `rt.subs.cleanup_lock`.
     let .Some(lock_tok) = rt.subs.cleanup_lock.try_acquire(one.task_id) else {
-        return ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("run-going"), .None, .None))
+        return ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("run-going"), .None, .None), [])
     }
     defer {
         let _ = rt.subs.cleanup_lock.release(one.task_id, lock_tok)
     }
 
-    // Close any open PTY terminals bound to this workspace scope before deleting worktree!
     let scope = dws_make_scope(DwsScopeParts { owner_kind: "task", owner_id: one.task_id.clone(), directory_id: one.directory_id.clone(), machine_id: one.machine_id.clone() })
-    let _ = domain_terminal_close_for_scope(db, mut rt, scope, now_ms)
-
     let guard = WsCleanupGuard.new()
     let live_settings = dws_read_settings(db)
     let eff_keep_ignored = task_effective_keep_ignored(TaskKeepIgnoredPolicy {
@@ -4147,40 +4281,43 @@ priv fn dws_take_one_claimed(
     ) {
         .Ok(o) => o,
         .Err(err) => {
-            return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())))
+            return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())), [])
         },
     }
 
     match outcome {
         .Removed { branch_deleted } => {
+            // Only close bound PTYs AFTER pre-delete rechecks & removal succeeded!
+            let term_evs = domain_terminal_close_for_scope(db, mut rt, scope, now_ms)
             if (try dws_clear_worktree_path(db, one.task_id, one.directory_id, one.path, branch_deleted)) is .Err(err) {
-                return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())))
+                return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())), move term_evs)
             }
             let _ = dws_forget_cached_key(db, key)
             let br_state = if branch_deleted { "deleted" } else if one.branch.is_some() { "kept" } else { "none" }
-            ("removed", dws_encode_run_row(key, "removed", rule_opt, .None, .Some(br_state), .None))
+            ("removed", dws_encode_run_row(key, "removed", rule_opt, .None, .Some(br_state), .None), move term_evs)
         },
         .Absent => {
+            let term_evs = domain_terminal_close_for_scope(db, mut rt, scope, now_ms)
             if (try dws_clear_worktree_path(db, one.task_id, one.directory_id, one.path, false)) is .Err(err) {
-                return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())))
+                return ("failed", dws_encode_run_row(key, "failed", rule_opt, .None, .None, .Some(err.format())), move term_evs)
             }
             let _ = dws_forget_cached_key(db, key)
-            ("removed", dws_encode_run_row(key, "removed", rule_opt, .None, .Some("none"), .None))
+            ("removed", dws_encode_run_row(key, "removed", rule_opt, .None, .Some("none"), .None), move term_evs)
         },
         .SkippedBusy | .AbortedRunning => {
-            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("run-going"), .None, .None))
+            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("run-going"), .None, .None), [])
         },
         .AbortedReclaimed | .AbortedIdentityChanged | .AbortedProjectRoot => {
-            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("missing"), .None, .None))
+            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("missing"), .None, .None), [])
         },
         .KeptUncommitted => {
-            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("uncommitted"), .None, .None))
+            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("uncommitted"), .None, .None), [])
         },
         .KeptIgnoredFiles { .. } => {
-            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("ignored-files"), .None, .None))
+            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("ignored-files"), .None, .None), [])
         },
         .KeptUnreadable => {
-            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("unreadable"), .None, .None))
+            ("kept", dws_encode_run_row(key, "kept", rule_opt, .Some("unreadable"), .None, .None), [])
         },
     }
 }
@@ -4248,7 +4385,11 @@ priv fn dws_handle_workspaces_scan(
                             }
                             if (try std.sys.Fs.lstat(cand)) is .Ok(cst) && cst.kind == .Dir {
                                 let lkey = dws_leftover_key(primary_id, cand)
-                                let lfacts = dws_inspect_local_worktree(cand, .None, .None)
+                                let lproj_path: Option<str> = match try dws_get_directory(db, bucket_name) {
+                                    .Ok(.Some(dir_rec)) => .Some(dir_rec.path),
+                                    _ => .None,
+                                }
+                                let lfacts = dws_inspect_local_worktree(cand, lproj_path, .None)
                                 let _ = dws_cache_facts(db, lkey, lfacts, now_ms)
                                 let ins_err: Option<ServerError> = try {
                                     let ins = db.prepare(
@@ -4375,6 +4516,25 @@ priv fn dws_handle_workspaces_set_settings(
     .Ok { result_json: "{\"settings\":$sjson}", events: [] }
 }
 
+priv fn dws_generate_run_id(now_ms: i64) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = match try std.sys.Random.bytes(4u64) {
+        .Ok(b) => b,
+        .Err(_) => {
+            let fb: Vec<u8> = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+            fb
+        },
+    }
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("wcr-$now_ms-")
+    for i in 0..4 {
+        let v = raw[i]
+        out.push_byte(hex_digits.byte((v >> 4).to_u64()))
+        out.push_byte(hex_digits.byte((v & 0x0Fu8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
 priv fn dws_handle_workspaces_run_now(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -4385,8 +4545,9 @@ priv fn dws_handle_workspaces_run_now(
         .Ok(r) => r,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    let run_id = "wcr-$now_ms"
+    let run_id = dws_generate_run_id(now_ms)
     let rows_json: Vec<str> = []
+    let out_events: Vec<HostWireOutboundEvent> = []
     let removed_n: i64 = 0
     let kept_n: i64 = 0
     let failed_n: i64 = 0
@@ -4482,7 +4643,7 @@ priv fn dws_handle_workspaces_run_now(
             continue
         }
         let live_settings = dws_read_settings(db)
-        let (outcome, row_str) = dws_take_one_claimed(
+        let (outcome, row_str, term_evs) = dws_take_one_claimed(
             db,
             mut rt,
             live,
@@ -4492,6 +4653,9 @@ priv fn dws_handle_workspaces_run_now(
             false,
             now_ms,
         )
+        for tev in move term_evs {
+            out_events.push(move tev)
+        }
         rows_json.push(row_str)
         if outcome == "removed" {
             removed_n += 1
@@ -4560,7 +4724,7 @@ priv fn dws_handle_workspaces_run_now(
     out.push_str("},\"rows\":")
     out.push_str(rows_str)
     out.push_byte('}')
-    .Ok { result_json: out.into_str_lossy(), events: [] }
+    .Ok { result_json: out.into_str_lossy(), events: move out_events }
 }
 
 priv fn dws_manual_cause_str(code: u32) -> str {
@@ -4599,6 +4763,7 @@ priv fn dws_handle_workspaces_remove(
     let primary_id = dws_primary_machine_id(db)
 
     let rows_json: Vec<str> = []
+    let out_events: Vec<HostWireOutboundEvent> = []
     for ki in 0..keys.len() {
         let key = keys[ki]
         if dws_starts_with(key, "task:") {
@@ -4649,7 +4814,7 @@ priv fn dws_handle_workspaces_remove(
                 rows_json.push(dws_encode_run_row(key, "kept", .None, .Some(dws_manual_cause_str(decision)), .None, .None))
                 continue
             }
-            let (_outcome, row_str) = dws_take_one_claimed(
+            let (_outcome, row_str, term_evs) = dws_take_one_claimed(
                 db,
                 mut rt,
                 one,
@@ -4659,14 +4824,17 @@ priv fn dws_handle_workspaces_remove(
                 discard_ignored,
                 now_ms,
             )
+            for tev in move term_evs {
+                out_events.push(move tev)
+            }
             rows_json.push(row_str)
         } else if dws_starts_with(key, "leftover:") {
-            let leftover_path_opt: Option<str> = if dws_has_temp_table(db, "_domain_workspace_leftovers") {
-                let lres: Result<Option<str>, ServerError> = try {
-                    let s = db.prepare("SELECT path FROM _domain_workspace_leftovers WHERE ws_key = ?1 LIMIT 1;")?
+            let leftover_info_opt: Option<(str, str)> = if dws_has_temp_table(db, "_domain_workspace_leftovers") {
+                let lres: Result<Option<(str, str)>, ServerError> = try {
+                    let s = db.prepare("SELECT path, project_dir_id FROM _domain_workspace_leftovers WHERE ws_key = ?1 LIMIT 1;")?
                     defer s.finalize_quiet()
                     s.bind_text(1, key)?
-                    if s.step()? is .Row { Option.Some(s.column_text(0)?) } else { Option.None }
+                    if s.step()? is .Row { Option.Some((s.column_text(0)?, s.column_text(1)?)) } else { Option.None }
                 }
                 match lres {
                     .Ok(v) => v,
@@ -4675,9 +4843,13 @@ priv fn dws_handle_workspaces_remove(
             } else {
                 .None
             }
-            let .Some(lpath) = leftover_path_opt else {
+            let .Some((lpath, lproj_dir_id)) = leftover_info_opt else {
                 rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None))
                 continue
+            }
+            let lproj_path: Option<str> = match try dws_get_directory(db, lproj_dir_id) {
+                .Ok(.Some(dir_rec)) => .Some(dir_rec.path),
+                _ => .None,
             }
             // Check if reclaimed by any task since scan!
             let live_claims = dws_read_live_ws_claims(db)
@@ -4689,7 +4861,7 @@ priv fn dws_handle_workspaces_remove(
                 rows_json.push(dws_encode_run_row(key, "kept", .None, .Some("missing"), .None, .None))
                 continue
             }
-            let facts = dws_inspect_local_worktree(lpath, .None, .None)
+            let facts = dws_inspect_local_worktree(lpath, lproj_path, .None)
             let live_settings = dws_read_settings(db)
             let decision = task_workspace_manual_verdict(TaskManualCleanupInput {
                 is_leftover: true,
@@ -4730,13 +4902,14 @@ priv fn dws_handle_workspaces_remove(
             } else if decision != 0 {
                 rows_json.push(dws_encode_run_row(key, "kept", .None, .Some(dws_manual_cause_str(decision)), .None, .None))
             } else {
-                // Present leftover: remove via `ws_safe_take_away_worktree_live` with live claim recheck!
+                // Present leftover: remove via `ws_safe_take_away_worktree_live` with live claim recheck
+                // and resolved project_path so `ws_at_risk_ignored_files` compares against main checkout!
                 let guard = WsCleanupGuard.new()
                 let req = WsTakeRequest {
                     task_id: key.clone(),
                     directory_id: "",
                     worktree_path: lpath.clone(),
-                    project_path: .None,
+                    project_path: match lproj_path { .Some(p) => .Some(p.clone()), .None => .None },
                     expected_dir_identity: .None,
                     discard_changes,
                     keep_ignored_files: task_effective_keep_ignored(TaskKeepIgnoredPolicy {
@@ -4785,7 +4958,7 @@ priv fn dws_handle_workspaces_remove(
         out.push_str(rows_json[i])
     }
     out.push_str("]}")
-    .Ok { result_json: out.into_str_lossy(), events: [] }
+    .Ok { result_json: out.into_str_lossy(), events: move out_events }
 }
 
 // ============================================================================
@@ -5526,5 +5699,157 @@ test "D15 regressions: plain non-git folder, binary/missing file, committed diff
         let r_rm_run = domain_workspace_dispatch(db, mut rt, "workspaces", "remove", "{\"keys\":[\"task:task-1:dir-1\"],\"discardChanges\":true,\"discardIgnoredFiles\":true}", caller, 40_007)
         let .Some(.Ok { result_json: rm_run_json, .. }) = r_rm_run else { fail ServerError.Assertion { detail: "remove running failed" } }
         assert dws_contains_substr(rm_run_json, "\"cause\":\"run-going\"")
+    }
+}
+
+test "D15 verifier-6 regressions: git rev-list option injection, save mode preservation, branch summary net counts, UTF-8 truncation, same-ms runNow, leftover project_path, and PTY kept-on-abort + exit events" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-dws-v6")?
+        defer tmp.close_quiet()
+
+        let remote_bare = std.path.join(tmp.path(), "remote.git")
+        let repo_dir = std.path.join(tmp.path(), "main-repo")
+        let wt_dir = std.path.join(tmp.path(), "wt-task-1")
+        let wt_leftover = std.path.join(tmp.path(), "worktrees/dir-1/wt-leftover")
+        std.sys.Fs.make_dir_all(remote_bare)?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "worktrees/dir-1"))?
+
+        dws_test_git(remote_bare, ["init", "--bare", "-q", "-b", "main"])?
+        dws_test_git(repo_dir, ["init", "-q", "-b", "main"])?
+        dws_test_git(repo_dir, ["config", "user.name", "Test User"])?
+        dws_test_git(repo_dir, ["config", "user.email", "test@example.com"])?
+        dws_test_git(repo_dir, ["remote", "add", "origin", remote_bare.clone()])?
+        std.sys.Fs.write(std.path.join(repo_dir, ".gitignore"), std.bytes.of_str(".env.local\n"))?
+        std.sys.Fs.write(std.path.join(repo_dir, ".env.local"), std.bytes.of_str("SHARED_SECRET=1\n"))?
+        // Create executable script (0o755) + normal file (0o644)
+        {
+            let sh_os = std.path.OsPath.from_str(std.path.join(repo_dir, "run.sh"))
+            let sh_fd = std.sys.Fs.open_mode_os(sh_os, .CreateNew, 493u32)? // 0o755
+            defer std.sys.Fs.close(move sh_fd) ?? ()
+            std.sys.Fs.write_all(sh_fd, std.bytes.of_str("#!/bin/sh\necho old\n").view_of())?
+        }
+        let sh_st0 = std.sys.Fs.lstat(std.path.join(repo_dir, "run.sh"))?
+        let expected_exec_mode = sh_st0.mode & 511u16
+        assert (expected_exec_mode & 64u16) != 0u16 // owner +x set
+
+        dws_test_git(repo_dir, ["add", "-A"])?
+        dws_test_git(repo_dir, ["commit", "-q", "-m", "init"])?
+        dws_test_git(repo_dir, ["push", "-q", "-u", "origin", "main"])?
+
+        // Create worktree for task-1 and commit a 3-line file on branch `yuki/1` (clean working tree!)
+        dws_test_git(repo_dir, ["worktree", "add", "-q", "-b", "yuki/1", wt_dir.clone()])?
+        std.sys.Fs.write(std.path.join(wt_dir, "feature.txt"), std.bytes.of_str("line1\nline2\nline3\n"))?
+        dws_test_git(wt_dir, ["add", "feature.txt"])?
+        dws_test_git(wt_dir, ["commit", "-q", "-m", "add feature"])?
+
+        // Create multi-byte UTF-8 long line (>2000 bytes) straddling byte 2000 mid-character (`中` = 3 bytes, 667 * 3 = 2001)
+        let cjk_buf = std.bytes.Bytes.with_capacity(2100)
+        for _ in 0..700 { cjk_buf.push_str("中") }
+        cjk_buf.push_byte('\n')
+        std.sys.Fs.write(std.path.join(wt_dir, "long_cjk.txt"), cjk_buf.into_vec())?
+        dws_test_git(wt_dir, ["add", "long_cjk.txt"])?
+        dws_test_git(wt_dir, ["commit", "-q", "-m", "add cjk"])?
+
+        // Put unique ignored file in wt_dir (differs from main-repo) to test keepIgnoredFiles + PTY preservation!
+        std.sys.Fs.write(std.path.join(wt_dir, ".env.local"), std.bytes.of_str("UNIQUE_SECRET=99\n"))?
+
+        // Create unclaimed leftover worktree containing IDENTICAL copy of `.env.local` as main-repo!
+        dws_test_git(repo_dir, ["worktree", "add", "-q", "-b", "yuki/leftover", wt_leftover.clone()])?
+        std.sys.Fs.write(std.path.join(wt_leftover, ".env.local"), std.bytes.of_str("SHARED_SECRET=1\n"))?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        dws_test_seed_db(db, repo_dir, .Some(wt_dir.clone()), 50_000)?
+        db.exec("UPDATE task SET status = 'done' WHERE id = 'task-1';")?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let caller = CallerContext.local(1, 50_000)
+
+        // Finding 1 [HIGH Security]: Git option injection via base_opt (`--max-count=0`) MUST be rejected (ahead == null)
+        let inj_facts = dws_inspect_local_worktree(wt_dir, .Some(repo_dir.clone()), .Some("--max-count=0"))
+        assert inj_facts.ahead.is_none()
+        let ok_facts = dws_inspect_local_worktree(wt_dir, .Some(repo_dir.clone()), .Some("main"))
+        assert ok_facts.ahead == .Some(2)
+
+        // Finding 5 [MEDIUM]: clean working tree on ahead branch MUST report net branch summary (files=2, plus=4, scope="branch")
+        let r_st = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "status", "{\"taskId\":\"task-1\"}", caller, 50_001)
+        let .Some(.Ok { result_json: st_json, .. }) = r_st else { fail ServerError.Assertion { detail: "status failed" } }
+        assert dws_contains_substr(st_json, "\"scope\":\"branch\"")
+        assert dws_contains_substr(st_json, "\"files\":2")
+        assert dws_contains_substr(st_json, "\"plus\":4")
+        // Verify committed diff stale_comparison rejection
+        let r_stale_cmp = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "diff", "{\"taskId\":\"task-1\",\"path\":\"feature.txt\",\"committed\":\"origin/main:0000000:0000000:0000000\"}", caller, 50_002)
+        assert r_stale_cmp is .Some(.Err { problem_code: .Some("stale_comparison"), .. })
+
+        // Finding 6c [LOW]: UTF-8 safe truncation at DWS_LINE_CHARS_MAX never emits U+FFFD
+        let r_cjk = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"task-1\",\"path\":\"long_cjk.txt\"}", caller, 50_003)
+        let .Some(.Ok { result_json: cjk_json, .. }) = r_cjk else { fail ServerError.Assertion { detail: "cjk file failed" } }
+        assert dws_contains_substr(cjk_json, "\"truncated\":true")
+        assert !dws_contains_substr(cjk_json, "\u{FFFD}")
+
+        // Finding 3 [HIGH Data Integrity]: save preserves executable mode (0o755) without clobbering to 0o600
+        let r_sh = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "file", "{\"taskId\":\"task-1\",\"path\":\"run.sh\"}", caller, 50_004)
+        let .Some(.Ok { result_json: sh_json, .. }) = r_sh else { fail ServerError.Assertion { detail: "read run.sh failed" } }
+        let sh_b = dws_str_bytes(sh_json)
+        let sh_cur = std.json.Cursor.new(sh_b.view_of())
+        let sh_doc = match dws_parse_json_doc(mut sh_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let sh_edit = acp_json_opt_field(sh_doc, "edit") ?? fail ServerError.Assertion { detail: "missing edit" }
+        let sh_ver = acp_json_opt_str(sh_edit, "version") ?? ""
+        let r_sh_save = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "save", "{\"taskId\":\"task-1\",\"path\":\"run.sh\",\"version\":\"$sh_ver\",\"text\":\"#!/bin/sh\\necho new\\n\"}", caller, 50_005)
+        assert r_sh_save is .Some(.Ok { .. })
+        let sh_st_after = std.sys.Fs.lstat(std.path.join(wt_dir, "run.sh"))?
+        assert (sh_st_after.mode & 511u16) == expected_exec_mode
+        // Commit run.sh edit so worktree is clean again (only .env.local ignored file remains at risk)
+        let r_com = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "commit", "{\"taskId\":\"task-1\",\"message\":\"update script\"}", caller, 50_006)
+        assert r_com is .Some(.Ok { .. })
+
+        // Finding 6a [LOW]: two `workspaces.runNow` calls in the EXACT SAME millisecond both succeed (no PK collision!)
+        let r_rn1 = domain_workspace_dispatch(db, mut rt, "workspaces", "runNow", "{}", caller, 50_010)
+        let r_rn2 = domain_workspace_dispatch(db, mut rt, "workspaces", "runNow", "{}", caller, 50_010)
+        assert r_rn1 is .Some(.Ok { .. })
+        assert r_rn2 is .Some(.Ok { .. })
+        let run_cnt = db.query_i64("SELECT COUNT(*) FROM workspace_cleanup_run;")?
+        assert run_cnt == 2
+
+        // Finding 6d [LOW]: leftover removal passes resolved project_path (`dir-1` -> main-repo),
+        // so identical `.env.local` copy is recognized as saved and leftover removes cleanly under keepIgnoredFiles=true!
+        let r_scan = domain_workspace_dispatch(db, mut rt, "workspaces", "scan", "{}", caller, 50_011)
+        assert r_scan is .Some(.Ok { .. })
+        let primary_id = dws_primary_machine_id(db)
+        let lkey = dws_leftover_key(primary_id, wt_leftover)
+        let r_rm_lo = domain_workspace_dispatch(db, mut rt, "workspaces", "remove", "{\"keys\":[${std.json.encode<str>(lkey)}]}", caller, 50_012)
+        let .Some(.Ok { result_json: lo_json, .. }) = r_rm_lo else { fail ServerError.Assertion { detail: "leftover remove failed" } }
+        assert dws_contains_substr(lo_json, "\"outcome\":\"removed\"")
+        assert !std.sys.Fs.exists(wt_leftover)?
+
+        // Finding 4 [MEDIUM]: Open live PTY in task-1 worktree; aborted/kept remove MUST NOT kill PTY,
+        // while successful remove MUST close PTY AND propagate terminal `exit` event!
+        let r_topen = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\"}", caller, 50_013)
+        let .Some(.Ok { result_json: to_json, .. }) = r_topen else { fail ServerError.Assertion { detail: "terminalOpen failed" } }
+        let to_b = dws_str_bytes(to_json)
+        let to_cur = std.json.Cursor.new(to_b.view_of())
+        let to_doc = match dws_parse_json_doc(mut to_cur) { .Ok(d) => d, .Err(e) => fail ServerError.Assertion { detail: e } }
+        let tid = acp_json_opt_str(to_doc, "terminalId") ?? ""
+        assert !tid.is_empty()
+
+        // Attempt remove without discardIgnoredFiles -> KEPT, and PTY MUST STAY ALIVE!
+        let r_kept = domain_workspace_dispatch(db, mut rt, "workspaces", "remove", "{\"keys\":[\"task:task-1:dir-1\"]}", caller, 50_014)
+        assert r_kept is .Some(.Ok { .. })
+        assert rt.subs.has_active_ptys()
+        assert domain_terminal_project_state(db, rt, "taskWorkspace.terminals.$tid", false, 50_015).is_some()
+
+        // Now remove WITH discardIgnoredFiles=true -> REMOVED, PTY closed, AND exit event propagated!
+        let r_removed = domain_workspace_dispatch(db, mut rt, "workspaces", "remove", "{\"keys\":[\"task:task-1:dir-1\"],\"discardIgnoredFiles\":true}", caller, 50_016)
+        let .Some(.Ok { result_json: rem_json, events: rem_evs }) = r_removed else { fail ServerError.Assertion { detail: "remove with discard failed" } }
+        assert dws_contains_substr(rem_json, "\"outcome\":\"removed\"")
+        assert !rt.subs.has_active_ptys()
+        let saw_exit_ev = for ei in 0..rem_evs.len() {
+            if rem_evs[ei].target == "taskWorkspace.terminals.$tid" && rem_evs[ei].name == "exit" {
+                break true
+            }
+        } else { false }
+        assert saw_exit_ev
     }
 }

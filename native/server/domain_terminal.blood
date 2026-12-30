@@ -53,7 +53,9 @@ pub fn domain_terminal_ops() -> Vec<HostWireOpDesc> {
 // ============================================================================
 
 /// Appends `chunk` to a bounded 64 KiB ring buffer `(ring_text, ring_end)`,
-/// advancing `ring_end` monotonically and trimming oldest bytes on a valid UTF-8 boundary.
+/// advancing `ring_end` monotonically by UTF-16 code units (matching `task-workspace.ts`,
+/// TS host `set.ts`, and client `unseenSlice` deduplication) and trimming oldest bytes
+/// strictly on a valid UTF-8 character boundary.
 pub fn domain_terminal_ring_append(
     ring_text: str,
     ring_end: u64,
@@ -62,7 +64,7 @@ pub fn domain_terminal_ring_append(
     if chunk.is_empty() {
         return (ring_text.clone(), ring_end)
     }
-    let next_end = ring_end + chunk.len()
+    let next_end = ring_end + dws_utf16_len(chunk, chunk.len())
     let combined_len = ring_text.len() + chunk.len()
     if combined_len <= DOMAIN_TERMINAL_RING_MAX_BYTES {
         let b = std.bytes.Bytes.with_capacity(combined_len)
@@ -477,6 +479,10 @@ priv fn dterm_parse_dim(
         .Ok(v) => v,
         .Err(_) => return .Err("terminal $key must be an integer from $low to $high"),
     }
+    // Enforce u64 bounds BEFORE narrowing to u32 so upper-32-bit wrap (e.g. 4294967376) is rejected!
+    if val < low.to_u64() || val > high.to_u64() {
+        return .Err("terminal $key must be an integer from $low to $high")
+    }
     match pty_validate_cell(val.to_u32(), low, high) {
         .Some(v) => .Ok(v),
         .None => .Err("terminal $key must be an integer from $low to $high"),
@@ -876,23 +882,36 @@ test "D16 terminal ops catalog exposes exact 5 canonical P0 ops" {
     assert names.lookup("taskWorkspace.terminalClose").is_some()
 }
 
-test "D16 64 KiB sequenced ring buffer preserves tail, UTF-8 boundaries, and monotonic end offset" {
-    let chunk_a = std.bytes.Bytes.with_capacity(40_000)
-    for _ in 0..40_000 { chunk_a.push_byte('A') }
-    let s_a = chunk_a.into_str_lossy()
+test "D16 64 KiB sequenced ring buffer preserves UTF-16 end offsets and multi-byte CJK/emoji UTF-8 trim boundaries" {
+    // 1. Multi-byte CJK ("你好世界" = 12 UTF-8 bytes, 4 UTF-16 units) + 4-byte emoji ("🚀" = 4 UTF-8 bytes, 2 UTF-16 surrogate units)
+    let (u1, end1) = domain_terminal_ring_append("", 0u64, "你好世界")
+    assert u1 == "你好世界"
+    assert end1 == 4u64
+    let (u2, end2) = domain_terminal_ring_append(u1, end1, "🚀")
+    assert u2 == "你好世界🚀"
+    assert end2 == 6u64
 
-    let chunk_b = std.bytes.Bytes.with_capacity(40_000)
-    for _ in 0..40_000 { chunk_b.push_byte('B') }
-    let s_b = chunk_b.into_str_lossy()
+    // 2. Straddle 64 KiB boundary with 3-byte CJK ("中") and 4-byte emoji ("🎉"):
+    //    drop falls mid-character; trimmed tail MUST be valid UTF-8 with zero split sequences!
+    let cjk_chunk = std.bytes.Bytes.with_capacity(45_000)
+    for _ in 0..15_000 { cjk_chunk.push_str("中") } // 45,000 bytes, 15,000 UTF-16 units
+    let s_cjk = cjk_chunk.into_str_lossy()
 
-    let (t1, e1) = domain_terminal_ring_append("", 0u64, s_a)
-    assert t1.len() == 40_000
-    assert e1 == 40_000
-    let (t2, e2) = domain_terminal_ring_append(t1, e1, s_b)
-    assert t2.len() == DOMAIN_TERMINAL_RING_MAX_BYTES
-    assert e2 == 80_000
-    assert t2.byte(0) == 'A'
-    assert t2.byte(t2.len() - 1) == 'B'
+    let emoji_chunk = std.bytes.Bytes.with_capacity(40_000)
+    for _ in 0..10_000 { emoji_chunk.push_str("🎉") } // 40,000 bytes, 20,000 UTF-16 units
+    let s_emoji = emoji_chunk.into_str_lossy()
+
+    let (t1, e1) = domain_terminal_ring_append("", 0u64, s_cjk)
+    assert t1.len() == 45_000
+    assert e1 == 15_000u64
+    let (t2, e2) = domain_terminal_ring_append(t1, e1, s_emoji)
+    assert t2.len() <= DOMAIN_TERMINAL_RING_MAX_BYTES
+    assert t2.len() > DOMAIN_TERMINAL_RING_MAX_BYTES - 4
+    assert e2 == 35_000u64
+    // Leading byte must NOT be a UTF-8 continuation byte (0x80..0xBF)
+    assert (t2.byte(0) & 0xC0u8) != 0x80u8
+    let t2_bytes = dterm_str_bytes(t2)
+    assert dws_bytes_is_valid_utf8(t2_bytes.view_of())
 }
 
 test "D16 real native PTY lifecycle: open, input, resize, sequenced attach replay, cross-workspace isolation, state target, and process-group reap" {
@@ -935,6 +954,10 @@ test "D16 real native PTY lifecycle: open, input, resize, sequenced attach repla
         defer { let _ = host_api_shutdown_all(db, move rt) }
         let caller = CallerContext.local(1, 30_000)
 
+        // 1a. Reject upper-32-bit wrapped u64 dimensions before narrowing (`4294967376 == (1<<32)+80`)!
+        let r_wrap = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":4294967376,\"rows\":24}", caller, 30_000)
+        assert r_wrap is .Some(.Err { problem_code: .Some("invalid_args"), .. })
+
         // 1. Open terminal in task-1's validated workspace directory (ignores any raw cwd!)
         let r_open = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalOpen", "{\"taskId\":\"task-1\",\"cols\":100,\"rows\":30}", caller, 30_001)
         let .Some(.Ok { result_json: open_json, .. }) = r_open else {
@@ -958,7 +981,9 @@ test "D16 real native PTY lifecycle: open, input, resize, sequenced attach repla
         let r_cross = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalAttach", "{\"taskId\":\"task-2\",\"terminalId\":\"$tid\"}", caller, 30_003)
         assert r_cross is .Some(.Err { problem_code: .Some("no_terminal"), .. })
 
-        // 4. Resize via TIOCSWINSZ / SIGWINCH
+        // 4. Resize via TIOCSWINSZ / SIGWINCH (and reject u64 upper-32-bit wrap!)
+        let r_rsz_wrap = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"cols\":4294967376,\"rows\":40}", caller, 30_004)
+        assert r_rsz_wrap is .Some(.Err { problem_code: .Some("invalid_args"), .. })
         let r_resize = domain_terminal_dispatch(db, mut rt, "taskWorkspace", "terminalResize", "{\"taskId\":\"task-1\",\"terminalId\":\"$tid\",\"cols\":120,\"rows\":40}", caller, 30_004)
         let .Some(.Ok { result_json: rsz_json, .. }) = r_resize else {
             fail ServerError.Assertion { detail: "terminalResize failed" }
