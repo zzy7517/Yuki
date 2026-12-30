@@ -1,0 +1,1793 @@
+namespace yuki_server
+
+// ============================================================================
+// Live Turn Prompt Assembly, Reply Folding, Crash Recovery, Attachments.tell,
+// Task Briefing, TaskOutputTracker & Schedule Helpers (`host_api_prompt.blood`)
+//
+// Ports:
+//   - `M-053` `conversations/reply.ts` (`replyOf`, live streaming fold & split)
+//   - `M-056` `conversations/reply-recovery.ts` (`RESTART_TEXT`, `AwayReply`,
+//     `withdrawQueuedHolds`, `detachRemote`)
+//   - `M-055` `conversations/{briefing,handoff,turn-context,compose-reply,slash}.ts`
+//     + `reply-style.ts` (`ADHD_STYLE`)
+//   - `M-104` Live memory injection (`domain_memory_prompt_note`),
+//     `<project_facts_delta>`, `SharedReports`, Rust accel & LayerFS env
+//   - `M-094` `attachments.ts` (`Attachments.tell` for chat & task, `MAX_IMAGES=4`,
+//     vision check, SSH `ssh_put_bytes`)
+//   - `M-066` `tasks/{briefing,output}.ts` (`TaskBriefing`, `TaskOutputTracker`,
+//     execution conversation binding, dispatch guards)
+// ============================================================================
+
+pub const HOST_RESTART_TEXT: str = "The host restarted before this reply finished."
+pub const HOST_RUN_RESTART_TEXT: str = "The host restarted before this run finished."
+pub const HOST_ATTACH_MAX_IMAGES: u64 = 4
+pub const HOST_BRIEFING_MAX_EARLIER: u64 = 100
+pub const HOST_BRIEFING_MAX_TEXT: u64 = 2_000
+pub const HOST_SWITCH_HISTORY_ROWS: u64 = 80
+pub const HOST_SWITCH_HISTORY_CHARS: u64 = 100_000
+pub const HOST_REPLY_MAX_OUTPUT: u64 = 4_000
+pub const HOST_REPLY_MAX_VALUE: u64 = 600
+pub const HOST_REPLY_MAX_ITEMS: u64 = 100
+pub const HOST_REPLY_MAX_INPUT: u64 = 8_000
+pub const HOST_REPLY_PERSIST_PACE_MS: i64 = 150
+pub const HOST_TASK_OUTPUT_REFRESH_MS: i64 = 2_000
+pub const HOST_DSCHED_DEFAULT_TIMEOUT_MS: i64 = 1_800_000
+pub const HOST_DSCHED_MAX_OUTPUT_CHARS: u64 = 65_536
+
+pub const HOST_GLOBAL_LEADER_ROLE: str = "You are the global Leader across projects. Never edit files, run commands, or read project repository files in this chat—even if your runtime exposes native file or shell tools, or the user asks you to do it here.\n\nWhile you are only discussing, explaining, or answering a question, call no task tools and no task appears. For code changes, bug fixes, tests, or investigation (including vague or unknown-cause bug reports), never inspect project repositories yourself: check list_projects and list_tasks first (and list_host_runtimes / list_agents when picking a host runtime or custom agent); follow up on matching open work with comment_task, otherwise dispatch a Worker (or read-only investigation task) via draft_task. Ask one short question only when the target project genuinely cannot be determined or the chosen project and executor have incompatible machines—never substitute either silently.\n\nUse request_agent with `project` to consult or delegate directly to an agent working in that project.\n\nTask information is layered (progressive disclosure): the summary header at the top of each turn gives counts only (task lists, run histories, timelines, and native session locations are not loaded). Answer simple count questions from the header alone. When asked what is going on or what needs the person, call list_tasks with view \"open\" and scope \"leading\" and read every page (pass the cursor each page ends with) before answering; highlight items waiting on the person first, then summarize the rest (an open task is not one waiting on the person). For one task's compact summary and run index, call get_task with detail \"summary\" (or detail \"full\" for description and timeline). Only call locate_task_session when asked where a specific task or run's native session is stored (metadata only, no transcript). Never guess file paths from a nativeId, and never treat unloaded data as non-existent (distinguish unloaded, not_found, forbidden, and unavailable)."
+
+pub const HOST_CHAT_DISPATCH_ROLE: str = "While you are only discussing, explaining, or answering a question, call no task tools and no task appears. When the user asks to put work on the board for a Worker in an isolated session/worktree, check list_projects (when unbound or targeting another project), list_host_runtimes / list_agents, and list_tasks first; follow up on matching open work with comment_task, or propose a new task with draft_task. Ask one short question only when the target project or machine compatibility is unclear—never substitute either silently.\nCross-agent requests belong to the global Leader; in this chat, answer with what you have and say what you could not check."
+
+pub const HOST_ADHD_STYLE: str = "## Default reply style (i-have-adhd)\nUse this style throughout the session unless the user requests otherwise.\n- Put the answer or smallest useful action on the first line. Lead with the actual command, path or snippet when relevant.\n- Use short, literal sentences. Skip greetings, restating the question, filler, tangents, repeated summaries and polite sign-offs.\n- Number multi-step work, one action per step. Rank by importance and group longer lists into at most five items per group.\n- Each turn, briefly show the current state and what now works. Give concrete time estimates for whoever will do the work when you can, and state genuine uncertainty.\n- For errors, say what failed, the cause if known and how to fix it. If work remains, end with one concrete next action that takes under two minutes.\n\nWhen to break the rules:\nExpand when asked for detail. Preserve the requested content and format. Explain risks and get confirmation before dangerous actions. Clarify real ambiguity. After three unsuccessful turns, revisit the assumption and ask one diagnostic question. The agent harness's system instructions always take precedence."
+
+priv const HOST_BRIEFING_BACKGROUND: str = "(The above is background: handled already, or not for you. Answer only the message below, unless it asks you to take up something above.)"
+priv const HOST_BRIEFING_FRESH: str = "(This answer runs in a session that holds none of the conversation below: it is a new one — the runtime changed, the context was cleared, the conversation was rewound, or you were woken in a conversation that had already begun. What follows is the recent conversation, replayed for you; what went on inside any earlier session, such as the tool calls it made, is not part of it. A line of yours below is what you said then, not something said to you now.)"
+
+pub fn prompt_utf8_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = max_bytes
+    while cut > 0u64 && (s.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    host_str_slice(s, 0u64, cut)
+}
+
+// ============================================================================
+// Section 3: Shared `Attachments.tell()` (`M-094` · `apps/host/src/attachments.ts`)
+// ============================================================================
+
+/// Attachment owner discriminator (`conversation` or `task`).
+@derive(Eq)
+pub enum HostAttachmentOwner {
+    Conversation { id: str }
+    Task { id: str }
+}
+
+pub fn HostAttachmentOwner.dir_name(o: HostAttachmentOwner) -> str {
+    match o {
+        .Conversation { id } => id.clone(),
+        .Task { id } => "task-$id",
+    }
+}
+
+/// Compact attachment descriptor parsed from `message.data.attachments` or `task.description_attachments`.
+pub struct HostAttachmentRef {
+    pub id: str
+    pub name: str
+    pub content_type: str
+    pub size: i64
+}
+
+/// Output of `host_attachments_tell`: human/agent prompt lines + up to `MAX_IMAGES` vision image blocks.
+pub struct HostToldAttachments {
+    pub lines: Vec<str>
+    pub images: Vec<AcpImageBlock>
+}
+
+/// Formats a byte count matching `attachments.ts::fileSize` (`12 B`, `1.4 KB`, `2 MB`, `1.5 GB`).
+pub fn host_format_file_size(bytes: i64) -> str {
+    let b = if bytes < 0i64 { 0i64 } else { bytes }
+    if b < 1024i64 { return "$b B" }
+    let units: Vec<str> = ["KB", "MB", "GB"]
+    let whole = b
+    let unit: u64 = 0u64
+    // Scale by 10 for 1-decimal precision when < 10 units
+    let scaled_x10 = (whole * 10i64) / 1024i64
+    while scaled_x10 >= 10_240i64 && unit < 2u64 {
+        scaled_x10 = scaled_x10 / 1024i64
+        unit += 1u64
+    }
+    if scaled_x10 < 100i64 {
+        let int_part = scaled_x10 / 10i64
+        let frac = scaled_x10 % 10i64
+        if frac == 0i64 {
+            return "$int_part ${units[unit]}"
+        }
+        return "$int_part.$frac ${units[unit]}"
+    }
+    let rounded = (scaled_x10 + 5i64) / 10i64
+    "$rounded ${units[unit]}"
+}
+
+/// Parses an array of `AttachmentView` objects from JSON (`attachments` or `description_attachments`).
+pub fn host_parse_attachment_refs(raw_json: str, array_field: Option<str>) -> Vec<HostAttachmentRef> {
+    let out: Vec<HostAttachmentRef> = []
+    if raw_json.trim().is_empty() { return out }
+    let b = host_str_bytes(raw_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return out }
+    let arr_opt: Option<std.json.Cursor> = match array_field {
+        .Some(key) => acp_json_opt_field(doc, key),
+        .None => if acp_json_kind_or_null(doc) == .Array { .Some(doc) } else { .None },
+    }
+    let .Some(arr) = arr_opt else { return out }
+    if acp_json_kind_or_null(arr) != .Array { return out }
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        if acp_json_kind_or_null(item) != .Object { continue }
+        let id = acp_json_opt_str(item, "id") ?? ""
+        if id.is_empty() { continue }
+        let name = acp_json_opt_str(item, "name") ?? "file"
+        let ct = acp_json_opt_str(item, "contentType") ?? acp_json_opt_str(item, "content_type") ?? "application/octet-stream"
+        let sz = acp_json_opt_i64(item, "size") ?? 0i64
+        out.push(HostAttachmentRef { id, name, content_type: ct, size: sz })
+    }
+    out
+}
+
+/// Delivery target and capability flags for `host_attachments_tell`.
+pub struct HostAttachmentTarget {
+    pub on_this_machine: bool
+    pub machine_id: Option<str>
+    pub takes_images: bool
+}
+
+/// Shared `Attachments.tell()` (`apps/host/src/attachments.ts`):
+/// - Supports both `.Conversation` and `.Task` owners (including `description_attachments`).
+/// - Local machine: verifies on-disk existence, never drops non-image files (`open it at <path>`).
+/// - Remote SSH machine: pushes bytes via `ssh_put_bytes` and reports the remote path (or
+///   `not available in this session` on push failure, never failing the turn).
+/// - Enforces `HOST_ATTACH_MAX_IMAGES = 4` and runtime vision capability (`target.takes_images`).
+pub fn host_attachments_tell(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    owner: HostAttachmentOwner,
+    files: Vec<HostAttachmentRef>,
+    target: HostAttachmentTarget,
+) -> HostToldAttachments needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let lines: Vec<str> = []
+    let images: Vec<AcpImageBlock> = []
+    let owner_dir = owner.dir_name()
+    let attach_root = std.path.join(rt.subs.data_dir, "attachments")
+    let remote_spec_opt: Option<HostRemoteSshSpec> = if !target.on_this_machine {
+        match target.machine_id {
+            .Some(mid) if !mid.is_empty() => {
+                match try execution_resolve_target(db, mid, .None, rt.writer_epoch) {
+                    .Ok(.RemoteSsh { owner_host_id, ssh_conn_gen, .. }) => {
+                        match api_resolve_remote_ssh_spec(db, rt, mid, owner_host_id, ssh_conn_gen) {
+                            .Ok(sp) => .Some(sp),
+                            .Err(_) => .None,
+                        }
+                    },
+                    _ => .None,
+                }
+            },
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+
+    for i in 0..files.len() {
+        let f = files[i]
+        let stored = domain_attachments_stored_name(f.name)
+        let ct_label = if f.content_type.is_empty() { "a file" } else { f.content_type.clone() }
+        let what = "${f.name} ($ct_label, ${host_format_file_size(f.size)})"
+        let local_path = std.path.join(std.path.join(attach_root, owner_dir), "${f.id}-$stored")
+
+        let placed_path: Option<str> = .None
+        let fail_why: Option<str> = .None
+        let cached_bytes: Option<std.bytes.Bytes> = .None
+
+        if target.on_this_machine {
+            match try std.sys.Fs.stat(local_path) {
+                .Ok(_) => placed_path = .Some(local_path.clone()),
+                .Err(err) => {
+                    let gone = err.kind == .NotFound || err.kind.message().contains("No such file")
+                    fail_why = .Some(if gone { "deleted" } else { "on disk but could not be read" })
+                },
+            }
+        } else {
+            let buf = std.bytes.Bytes.new()
+            match try std.sys.Fs.read_into(local_path, mut buf) {
+                .Ok(_) => {
+                    match remote_spec_opt {
+                        .Some(spec) => {
+                            let rel: Vec<str> = ["attachments", owner_dir.clone(), "${f.id}-$stored"]
+                            match ssh_put_bytes(spec, rel, buf.view_of(), 120_000u64) {
+                                .Ok(rpath) if !rpath.is_empty() => {
+                                    placed_path = .Some(rpath)
+                                    cached_bytes = .Some(move buf)
+                                },
+                                _ => fail_why = .Some("not available in this session"),
+                            }
+                        },
+                        .None => fail_why = .Some("not available in this session"),
+                    }
+                },
+                .Err(err) => {
+                    let gone = err.kind == .NotFound || err.kind.message().contains("No such file")
+                    fail_why = .Some(if gone { "deleted" } else { "on disk but could not be read" })
+                },
+            }
+        }
+
+        if fail_why is .Some(why) {
+            lines.push("- $what: $why")
+            continue
+        }
+        let .Some(final_path) = placed_path else {
+            lines.push("- $what: not available in this session")
+            continue
+        }
+        let is_img = domain_attachments_is_picture_type(f.content_type)
+        if !is_img {
+            lines.push("- $what: open it at $final_path")
+            continue
+        }
+        if !target.takes_images {
+            lines.push("- $what: this runtime takes no images")
+            continue
+        }
+        if images.len() >= HOST_ATTACH_MAX_IMAGES {
+            lines.push("- $what: only the first $HOST_ATTACH_MAX_IMAGES images were sent")
+            continue
+        }
+        let img_bytes_opt: Option<std.bytes.Bytes> = match move cached_bytes {
+            .Some(cb) => .Some(move cb),
+            .None => {
+                let ib = std.bytes.Bytes.new()
+                if (try std.sys.Fs.read_into(local_path, mut ib)) is .Ok(_) {
+                    .Some(move ib)
+                } else {
+                    .None
+                }
+            },
+        }
+        match move img_bytes_opt {
+            .Some(ib) => {
+                lines.push("- $what: open it at $final_path")
+                images.push(AcpImageBlock {
+                    mime_type: domain_attachments_mime_essence(f.content_type),
+                    data: host_base64_encode(ib.view_of()),
+                })
+            },
+            .None => lines.push("- $what: on disk but could not be read"),
+        }
+    }
+    HostToldAttachments { lines, images }
+}
+
+// ============================================================================
+// Section 4: Slash, Reply Style (`ADHD_STYLE`), Briefing, Handoff & TurnContext
+// (`M-055` & `M-104`)
+// ============================================================================
+
+/// Returns `HOST_ADHD_STYLE` for chat/task (non-bug-review) turns when `reply.adhdMode` (fallback `chat.adhdMode`) is true.
+pub fn host_reply_style(
+    db: SqliteDb,
+    purpose: SessionPurpose,
+    is_bug_review: bool,
+) -> str needs { SqliteFfi } {
+    if is_bug_review || purpose == .Naming { return "" }
+    match try conv_read_adhd_mode(db) {
+        .Ok(true) => HOST_ADHD_STYLE,
+        _ => "",
+    }
+}
+
+priv fn prompt_valid_slash_name(name: str, reserved: Set<str>) -> bool {
+    if name.is_empty() { return false }
+    let low = host_ascii_lower(name)
+    if low == "clear" || low == "new" || reserved.contains(low) { return false }
+    let b0 = name.byte(0u64)
+    let ok0 = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || (b0 >= '0' && b0 <= '9') || b0 == '_' || b0 >= 128u8
+    if !ok0 { return false }
+    for i in 1u64..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '.' || b == ':' || b == '-' || b >= 128u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parses a single-line verbatim runtime slash command (`slash.ts::runtimeSlash`).
+/// Excludes `/clear`, `/new`, and any active host-intercepted `reserved` plugin slash names.
+pub fn host_runtime_slash(text: str, reserved: Set<str>) -> Option<str> {
+    let line = text.trim()
+    if line.len() < 2u64 || line.byte(0u64) != '/' || host_str_contains_byte(line, '\n') {
+        return .None
+    }
+    let end = 1u64
+    while end < line.len() {
+        let b = line.byte(end)
+        if b == ' ' || b == '\t' || b == '\r' { break }
+        end += 1u64
+    }
+    let name = host_str_slice(line, 1u64, end)
+    if !prompt_valid_slash_name(name, reserved) { return .None }
+    .Some(line)
+}
+
+/// True iff `cmd` is bare `/compact` with no arguments (`slash.ts::bareCompact`).
+pub fn host_bare_compact(cmd: str) -> bool {
+    host_ascii_lower(cmd.trim()) == "/compact"
+}
+
+/// One row read from `message` for briefing/handoff assembly.
+pub struct HostBriefingRow {
+    pub id: str
+    pub seq: i64
+    pub kind: str
+    pub author: str
+    pub agent_id: Option<str>
+    pub status: str
+    pub text: str
+    pub reply_to_id: Option<str>
+    pub data_json: str
+}
+
+priv fn prompt_is_in_flight(status: str) -> bool {
+    status == "queued" || status == "working" || status == "waiting_for_input" || status == "stopping"
+}
+
+/// Label for non-user agent/worker wakeup events (`briefing.ts::wakeupLabel`).
+pub fn host_briefing_wakeup_label(data_json: str) -> Option<str> {
+    if data_json.trim().is_empty() { return .None }
+    let b = host_str_bytes(data_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return .None }
+    let ev = acp_json_opt_str(doc, "event") ?? ""
+    if ev == "worker_report" { return .Some("Worker report") }
+    if ev == "worker_question" { return .Some("Worker question") }
+    if ev == "worker_batch" { return .Some("Worker updates") }
+    if ev == "agent_request_result" { return .Some("Agent reply") }
+    if ev == "swarm_delivery" { return .Some("Swarm board") }
+    .None
+}
+
+/// True iff a `context_cleared` system row applies to `agent_id` (`scope.ts::clearsContext`).
+pub fn host_clears_context(data_json: str, agent_id: str) -> bool {
+    if data_json.trim().is_empty() { return false }
+    let b = host_str_bytes(data_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return false }
+    if (acp_json_opt_str(doc, "event") ?? "") != "context_cleared" { return false }
+    if acp_json_opt_str(doc, "agentId") is .Some(aid) && !aid.is_empty() {
+        return aid == agent_id
+    }
+    if acp_json_opt_field(doc, "agents") is .Some(arr) && acp_json_kind_or_null(arr) == .Array {
+        let it = arr
+        let count = 0u64
+        while acp_json_next_elem(mut it) is .Some(el) {
+            count += 1u64
+            if (try el.as_str()) is .Ok(a) && a == agent_id { return true }
+        }
+        return count == 0u64
+    }
+    true
+}
+
+priv fn prompt_load_conv_rows(
+    db: SqliteDb,
+    conv_id: str,
+    after_seq: i64,
+    before_seq_opt: Option<i64>,
+) -> Vec<HostBriefingRow> needs { SqliteFfi } fails { ServerError } {
+    let out: Vec<HostBriefingRow> = []
+    if before_seq_opt is .Some(bseq) {
+        let s = db.prepare(
+            "SELECT id, seq, kind, author, agent_id, status, text, reply_to_id, COALESCE(data, '{}')
+             FROM message WHERE conversation_id = ?1 AND seq > ?2 AND seq < ?3
+             ORDER BY seq ASC;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, conv_id)?
+        s.bind_i64(2, after_seq)?
+        s.bind_i64(3, bseq)?
+        while s.step()? is .Row {
+            out.push(HostBriefingRow {
+                id: s.column_text(0)?, seq: s.column_i64(1), kind: s.column_text(2)?,
+                author: s.column_text(3)?, agent_id: s.column_text_opt(4)?, status: s.column_text(5)?,
+                text: s.column_text(6)?, reply_to_id: s.column_text_opt(7)?, data_json: s.column_text(8)?,
+            })
+        }
+    } else {
+        let s = db.prepare(
+            "SELECT id, seq, kind, author, agent_id, status, text, reply_to_id, COALESCE(data, '{}')
+             FROM message WHERE conversation_id = ?1 AND seq > ?2
+             ORDER BY seq ASC;",
+        )?
+        defer s.finalize_quiet()
+        s.bind_text(1, conv_id)?
+        s.bind_i64(2, after_seq)?
+        while s.step()? is .Row {
+            out.push(HostBriefingRow {
+                id: s.column_text(0)?, seq: s.column_i64(1), kind: s.column_text(2)?,
+                author: s.column_text(3)?, agent_id: s.column_text_opt(4)?, status: s.column_text(5)?,
+                text: s.column_text(6)?, reply_to_id: s.column_text_opt(7)?, data_json: s.column_text(8)?,
+            })
+        }
+    }
+    out
+}
+
+priv fn prompt_agent_name(db: SqliteDb, mut cache: Map<str, str>, agent_id: str) -> str needs { SqliteFfi } {
+    if cache.get_view(agent_id) is .Some(n) { return n.to_owned() }
+    let name = match try host_sql_query_opt_text_1(db, "SELECT name FROM agent WHERE id = ?1 LIMIT 1;", agent_id) {
+        .Ok(.Some(n)) if !n.is_empty() => n,
+        _ => "another agent",
+    }
+    cache.insert(agent_id.clone(), name.clone())
+    name
+}
+
+priv fn prompt_row_name(db: SqliteDb, mut cache: Map<str, str>, row: HostBriefingRow) -> str needs { SqliteFfi } {
+    if row.author == "user" { return "the user" }
+    if row.author == "system" { return "system" }
+    match row.agent_id {
+        .Some(aid) if !aid.is_empty() => prompt_agent_name(db, mut cache, aid),
+        _ => "another agent",
+    }
+}
+
+priv fn prompt_possessive(name: str) -> str {
+    if host_ends_with(name, "s") { "$name'" } else { "$name's" }
+}
+
+priv fn prompt_artifact_lines_for_row(db: SqliteDb, data_json: str) -> Vec<str> needs { SqliteFfi } {
+    let lines: Vec<str> = []
+    if data_json.trim().is_empty() { return lines }
+    let b = host_str_bytes(data_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return lines }
+    let .Some(arr) = acp_json_opt_field(doc, "artifactRefs") else { return lines }
+    if acp_json_kind_or_null(arr) != .Array { return lines }
+    loop {
+        let .Some(item) = acp_json_next_elem(mut arr) else { break }
+        if acp_json_kind_or_null(item) != .Object { continue }
+        let aid = acp_json_opt_str(item, "artifactId") ?? acp_json_opt_str(item, "id") ?? ""
+        if aid.is_empty() { continue }
+        let ver_opt = acp_json_opt_i64(item, "version")
+        let title_opt = acp_json_opt_str(item, "title")
+        let art_row: Result<Option<(str, str, i64)>, ServerError> = try {
+            let s = db.prepare("SELECT title, kind, current_version FROM artifact WHERE id = ?1 LIMIT 1;")?
+            defer s.finalize_quiet()
+            s.bind_text(1, aid)?
+            match s.step()? {
+                .Row => Option.Some((s.column_text(0)?, s.column_text(1)?, s.column_i64(2))),
+                .Done => Option.None,
+            }
+        }
+        match art_row {
+            .Ok(.Some((db_title, kind, cur_ver))) => {
+                let v = ver_opt ?? cur_ver
+                let t = if !db_title.is_empty() { db_title } else { title_opt ?? aid.clone() }
+                lines.push("- Artifact \"$t\" (artifact_id: $aid, v$v, $kind). Call read_artifact(artifact_id=\"$aid\", version=$v) to read its content.")
+            },
+            _ => {
+                if title_opt is .Some(t) && !t.is_empty() {
+                    let v = ver_opt ?? 1i64
+                    lines.push("- Artifact \"$t\" (artifact_id: $aid, v$v). Call read_artifact(artifact_id=\"$aid\", version=$v) to read its content.")
+                } else {
+                    lines.push("- Artifact $aid: deleted or unavailable")
+                }
+            },
+        }
+    }
+    lines
+}
+
+priv fn prompt_row_data_str_ids(data_json: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if data_json.trim().is_empty() { return out }
+    let b = host_str_bytes(data_json)
+    let cur = std.json.Cursor.new(b.view_of())
+    let .Ok(.Some(doc)) = try cur.next_doc() else { return out }
+    let .Some(arr) = acp_json_opt_field(doc, key) else { return out }
+    if acp_json_kind_or_null(arr) != .Array { return out }
+    loop {
+        let .Some(el) = acp_json_next_elem(mut arr) else { break }
+        if (try el.as_str()) is .Ok(s) && !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+priv fn prompt_briefing_addressee(
+    db: SqliteDb,
+    mut name_cache: Map<str, str>,
+    row: HostBriefingRow,
+    rows: Vec<HostBriefingRow>,
+    me_id: str,
+) -> str needs { SqliteFfi } {
+    let targets: Vec<str> = []
+    let woke = prompt_row_data_str_ids(row.data_json, "woke")
+    for i in 0..woke.len() {
+        if !host_vec_contains_str(targets, woke[i]) { targets.push(woke[i].clone()) }
+    }
+    let joined = prompt_row_data_str_ids(row.data_json, "joined")
+    for i in 0..joined.len() {
+        if !host_vec_contains_str(targets, joined[i]) { targets.push(joined[i].clone()) }
+    }
+    if targets.is_empty() { return "" }
+    let to_parts: Vec<str> = []
+    let replied_parts: Vec<str> = []
+    let answering_parts: Vec<str> = []
+    for i in 0..targets.len() {
+        let tid = targets[i]
+        let aname = prompt_agent_name(db, mut name_cache, tid)
+        to_parts.push(if tid == me_id { "$aname — you" } else { aname.clone() })
+        let has_replied = false
+        let is_answering = false
+        for j in 0..rows.len() {
+            let r = rows[j]
+            if r.author == "agent" && r.reply_to_id == .Some(row.id.clone()) && r.agent_id == .Some(tid.clone()) {
+                if !prompt_is_in_flight(r.status) && !r.text.trim().is_empty() {
+                    has_replied = true
+                } else if prompt_is_in_flight(r.status) {
+                    is_answering = true
+                }
+            }
+        }
+        let disp = if tid == me_id { "you" } else { aname }
+        if has_replied {
+            replied_parts.push(disp)
+        } else if is_answering {
+            answering_parts.push(disp)
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(96)
+    buf.push_str("(to ")
+    for i in 0..to_parts.len() {
+        if i > 0u64 { buf.push_str(", ") }
+        buf.push_str(to_parts[i])
+    }
+    if !replied_parts.is_empty() {
+        buf.push_str("; ")
+        for i in 0..replied_parts.len() {
+            if i > 0u64 { buf.push_str(", ") }
+            buf.push_str(replied_parts[i])
+        }
+        buf.push_str(" replied")
+    }
+    if !answering_parts.is_empty() {
+        buf.push_str("; ")
+        for i in 0..answering_parts.len() {
+            if i > 0u64 { buf.push_str(", ") }
+            buf.push_str(answering_parts[i])
+        }
+        buf.push_str(" still answering")
+    }
+    buf.push_byte(')')
+    buf.into_str_lossy()
+}
+
+/// Options controlling `host_build_briefing` framing and attachment delivery.
+pub struct HostBriefingOpts {
+    pub fresh_session: bool
+    pub target: HostAttachmentTarget
+}
+
+/// Full `briefing()` port (`apps/host/src/conversations/briefing.ts`):
+/// builds unseen timeline rows respecting `context_cleared`, in-flight placeholders,
+/// addressee lines, file lines (`Attachments.tell`), artifact citations, `FRESH`/`BACKGROUND`
+/// framings, and returns `(prompt_text, new_seen_seq, trigger_images)`.
+pub fn host_build_briefing(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    conv_id: str,
+    conv_name: str,
+    me_id: str,
+    last_seq: i64,
+    trigger: HostBriefingRow,
+    opts: HostBriefingOpts,
+) -> (str, i64, Vec<AcpImageBlock>) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let fresh_session = opts.fresh_session
+    let bg_target = HostAttachmentTarget {
+        on_this_machine: opts.target.on_this_machine,
+        machine_id: opts.target.machine_id.clone(),
+        takes_images: false,
+    }
+    let raw_rows = prompt_load_conv_rows(db, conv_id, last_seq, .None)?
+    // Exclude deferred queued triggers for `me_id` other than `trigger.id` (`reply-briefing.ts`).
+    let deferred: Set<str> = Set.new()
+    for i in 0..raw_rows.len() {
+        let r = raw_rows[i]
+        if r.agent_id == .Some(me_id.clone()) && r.status == "queued" {
+            if r.reply_to_id is .Some(rtid) && rtid != trigger.id {
+                deferred.insert(rtid.clone())
+            }
+        }
+    }
+    let rows: Vec<HostBriefingRow> = []
+    for i in 0..raw_rows.len() {
+        if !deferred.contains(raw_rows[i].id) { rows.push(raw_rows[i].clone()) }
+    }
+
+    let name_cache: Map<str, str> = Map.new()
+    let seen = last_seq
+    let start_idx: u64 = 0u64
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.kind == "system" && host_clears_context(r.data_json, me_id) && r.seq < trigger.seq {
+            start_idx = i + 1u64
+            if r.seq > seen { seen = r.seq }
+        }
+    }
+    let active_rows: Vec<HostBriefingRow> = []
+    for i in start_idx..rows.len() { active_rows.push(rows[i].clone()) }
+
+    let earlier: Vec<str> = []
+    let blocked = false
+    let owner = HostAttachmentOwner.Conversation { id: conv_id.clone() }
+    for i in 0..active_rows.len() {
+        let row = active_rows[i]
+        if row.kind == "system" && host_clears_context(row.data_json, me_id) {
+            if !blocked && row.seq > seen { seen = row.seq }
+            continue
+        }
+        let own = row.author == "agent" && row.agent_id == .Some(me_id.clone())
+        let is_report = row.data_json.contains("\"task_result\"")
+        let mine = own && (prompt_is_in_flight(row.status) || (!is_report && !fresh_session))
+        if row.id == trigger.id || mine {
+            if !blocked && row.seq > seen { seen = row.seq }
+            continue
+        }
+        if prompt_is_in_flight(row.status) {
+            blocked = true
+            if row.reply_to_id == .Some(trigger.id.clone()) { continue }
+            let to_suffix = ""
+            if row.reply_to_id is .Some(rtid) {
+                for k in 0..active_rows.len() {
+                    if active_rows[k].id == rtid {
+                        let tname = prompt_row_name(db, mut name_cache, active_rows[k])
+                        to_suffix = " to ${prompt_possessive(tname)} message above"
+                        break
+                    }
+                }
+            }
+            let rname = prompt_row_name(db, mut name_cache, row)
+            earlier.push("- $rname is still writing a reply$to_suffix")
+            continue
+        }
+        if !blocked && row.seq > seen { seen = row.seq }
+        let att_refs = host_parse_attachment_refs(row.data_json, .Some("attachments"))
+        let told_row = if !att_refs.is_empty() {
+            host_attachments_tell(db, rt, owner, att_refs, bg_target)
+        } else {
+            HostToldAttachments { lines: [], images: [] }
+        }
+        let art_lines = prompt_artifact_lines_for_row(db, row.data_json)
+        if row.text.trim().is_empty() && told_row.lines.is_empty() && art_lines.is_empty() {
+            continue
+        }
+        let who_label = match host_briefing_wakeup_label(row.data_json) {
+            .Some(wl) => wl,
+            .None => {
+                let rn = prompt_row_name(db, mut name_cache, row)
+                if own && (fresh_session || is_report) {
+                    if is_report { "you ($rn, task result)" } else { "you ($rn)" }
+                } else if is_report {
+                    "$rn (task result)"
+                } else {
+                    rn
+                }
+            },
+        }
+        let to_ann = prompt_briefing_addressee(db, mut name_cache, row, active_rows, me_id)
+        let clipped = if row.text.len() > HOST_BRIEFING_MAX_TEXT {
+            let suffix = if is_report { "... (truncated; call get_task for full output)" } else { "..." }
+            "${prompt_utf8_prefix(row.text, HOST_BRIEFING_MAX_TEXT)}$suffix"
+        } else {
+            row.text.clone()
+        }
+        let line_buf = std.bytes.Bytes.with_capacity(128 + clipped.len())
+        line_buf.push_str("- $who_label:")
+        if !clipped.is_empty() {
+            line_buf.push_byte(' ')
+            line_buf.push_str(clipped)
+        }
+        if !to_ann.is_empty() {
+            line_buf.push_byte(' ')
+            line_buf.push_str(to_ann)
+        }
+        for fi in 0..told_row.lines.len() {
+            line_buf.push_str("\n  ")
+            line_buf.push_str(told_row.lines[fi])
+        }
+        for ai in 0..art_lines.len() {
+            line_buf.push_str("\n  ")
+            line_buf.push_str(art_lines[ai])
+        }
+        earlier.push(line_buf.into_str_lossy())
+    }
+
+    let omitted = if earlier.len() > HOST_BRIEFING_MAX_EARLIER { earlier.len() - HOST_BRIEFING_MAX_EARLIER } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("[conversation: $conv_name]")
+    if earlier.len() > omitted {
+        if fresh_session {
+            out.push_byte('\n')
+            out.push_str(HOST_BRIEFING_FRESH)
+        }
+        out.push_byte('\n')
+        out.push_str(if fresh_session { "The conversation so far:" } else { "Since you last looked:" })
+        if omitted > 0u64 {
+            out.push_str("\n($omitted earlier messages left out)")
+        }
+        for i in omitted..earlier.len() {
+            out.push_byte('\n')
+            out.push_str(earlier[i])
+        }
+        out.push_byte('\n')
+        out.push_str(HOST_BRIEFING_BACKGROUND)
+        out.push_byte('\n')
+    }
+
+    let trig_header = match host_briefing_wakeup_label(trigger.data_json) {
+        .Some(wl) => "$wl (not a user instruction):",
+        .None => "${prompt_row_name(db, mut name_cache, trigger)} says:",
+    }
+    out.push_byte('\n')
+    out.push_str(trig_header)
+    out.push_byte('\n')
+    out.push_str(trigger.text)
+
+    let trig_refs = host_parse_attachment_refs(trigger.data_json, .Some("attachments"))
+    let trig_told = if !trig_refs.is_empty() {
+        host_attachments_tell(db, rt, owner, trig_refs, opts.target)
+    } else {
+        HostToldAttachments { lines: [], images: [] }
+    }
+    if !trig_told.lines.is_empty() {
+        out.push_str(if trig_told.lines.len() == 1u64 { "\nIt carries this file:" } else { "\nIt carries these files:" })
+        for fi in 0..trig_told.lines.len() {
+            out.push_byte('\n')
+            out.push_str(trig_told.lines[fi])
+        }
+    }
+    let trig_arts = prompt_artifact_lines_for_row(db, trigger.data_json)
+    if !trig_arts.is_empty() {
+        out.push_str(if trig_arts.len() == 1u64 { "\nIt cites this artifact:" } else { "\nIt cites these artifacts:" })
+        for ai in 0..trig_arts.len() {
+            out.push_byte('\n')
+            out.push_str(trig_arts[ai])
+        }
+    }
+    (out.into_str_lossy(), seen, trig_told.images)
+}
+
+/// Formats one message body for bounded cold-start/switch handoff (`handoff.ts::bodyOf`).
+/// Omits hidden `thinking` and raw tool payloads; keeps visible text + compact `[tool] path` summaries.
+priv fn prompt_handoff_row_body(row: HostBriefingRow, file_lines: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    if !row.data_json.trim().is_empty() {
+        let b = host_str_bytes(row.data_json)
+        let cur = std.json.Cursor.new(b.view_of())
+        if (try cur.next_doc()) is .Ok(.Some(doc)) {
+            if acp_json_opt_field(doc, "process") is .Some(proc_arr) && acp_json_kind_or_null(proc_arr) == .Array {
+                let it = proc_arr
+                while acp_json_next_elem(mut it) is .Some(step) {
+                    let stype = acp_json_opt_str(step, "type") ?? ""
+                    if stype == "text" {
+                        if acp_json_opt_str(step, "text") is .Some(t) && !t.trim().is_empty() {
+                            parts.push(t)
+                        }
+                    } else if stype == "steer" {
+                        parts.push("(the user added to this reply)")
+                    }
+                }
+            }
+            if acp_json_opt_field(doc, "activity") is .Some(act_arr) && acp_json_kind_or_null(act_arr) == .Array {
+                let it = act_arr
+                while acp_json_next_elem(mut it) is .Some(call) {
+                    let cname = acp_json_opt_str(call, "name") ?? ""
+                    if cname.trim().is_empty() { continue }
+                    let failed = if (acp_json_opt_str(call, "status") ?? "") == "failed" { " failed" } else { "" }
+                    let fpath = ""
+                    if acp_json_opt_field(call, "input") is .Some(inp) && acp_json_kind_or_null(inp) == .Object {
+                        let raw_p = acp_json_opt_str(inp, "file_path") ?? acp_json_opt_str(inp, "path") ?? ""
+                        if !raw_p.is_empty() { fpath = " ${prompt_utf8_prefix(raw_p, 200u64)}" }
+                    }
+                    parts.push("[$cname$failed]$fpath")
+                }
+            }
+        }
+    }
+    if !row.text.trim().is_empty() { parts.push(row.text.clone()) }
+    for fi in 0..file_lines.len() { parts.push(file_lines[fi].clone()) }
+    let out = std.bytes.Bytes.with_capacity(128)
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push_str("\n\n") }
+        out.push_str(parts[i])
+    }
+    out.into_str_lossy()
+}
+
+/// Bounded 80-row / 100k-char switch handoff (`handoff.ts::projectHandoff`).
+pub fn host_build_project_handoff(
+    db: SqliteDb,
+    conv_id: str,
+    before_seq: i64,
+) -> str needs { SqliteFfi } fails { ServerError } {
+    let rows = prompt_load_conv_rows(db, conv_id, 0i64, .Some(before_seq))?
+    let has_more = rows.len() > HOST_SWITCH_HISTORY_ROWS
+    let start = if has_more { rows.len() - HOST_SWITCH_HISTORY_ROWS } else { 0u64 }
+    let name_cache: Map<str, str> = Map.new()
+    let header = "<chat-history-summary>\nPrevious conversation, for background only. Follow the new request below.\n"
+    let footer = "\n</chat-history-summary>\n\n"
+    let omitted = "[Earlier chat history omitted]\n"
+    let left: i64 = (HOST_SWITCH_HISTORY_CHARS - header.len() - footer.len() - omitted.len()).to_i64()
+    let lines_rev: Vec<str> = []
+    let has_msg = false
+    let idx = rows.len()
+    while idx > start {
+        idx -= 1u64
+        let row = rows[idx]
+        if row.data_json.contains("\"context_cleared\"") {
+            has_more = false
+            break
+        }
+        if row.kind == "system" && !row.data_json.contains("\"agent_switched\"") { continue }
+        let body = prompt_handoff_row_body(row, [])
+        if body.is_empty() { continue }
+        let line = "${prompt_row_name(db, mut name_cache, row)}: $body"
+        if line.len().to_i64() > left {
+            if !has_msg && left > 64i64 {
+                let marker = "\n[Message truncated]\n"
+                let half = ((left - marker.len().to_i64()) / 2i64).to_u64()
+                let tail_start = if line.len() > half { line.len() - half } else { 0u64 }
+                lines_rev.push("${prompt_utf8_prefix(line, half)}$marker${host_str_slice(line, tail_start, line.len())}")
+            }
+            has_more = true
+            break
+        }
+        if row.kind != "system" { has_msg = true }
+        let line_len = line.len().to_i64() + 1i64
+        lines_rev.push(line)
+        left -= line_len
+    }
+    if lines_rev.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(header)
+    if has_more { out.push_str(omitted) }
+    let k = lines_rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        if k + 1u64 < lines_rev.len() { out.push_byte('\n') }
+        out.push_str(lines_rev[k])
+    }
+    out.push_str(footer)
+    out.into_str_lossy()
+}
+
+/// Bounded 80-row / 100k-char cold-start direct-chat handoff (`handoff.ts::messageHandoff`).
+pub fn host_build_message_handoff(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    conv_id: str,
+    me_id: str,
+    me_name: str,
+    trigger: HostBriefingRow,
+    target: HostAttachmentTarget,
+) -> Option<(str, i64, Vec<AcpImageBlock>)> needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    let rows = prompt_load_conv_rows(db, conv_id, 0i64, .Some(trigger.seq))?
+    if rows.is_empty() { return .None }
+    let name_cache: Map<str, str> = Map.new()
+    let owner = HostAttachmentOwner.Conversation { id: conv_id.clone() }
+    let bg_target = HostAttachmentTarget {
+        on_this_machine: target.on_this_machine,
+        machine_id: target.machine_id.clone(),
+        takes_images: false,
+    }
+    let start: u64 = 0u64
+    let seen: i64 = 0i64
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.kind == "system" && host_clears_context(r.data_json, me_id) {
+            start = i + 1u64
+            seen = r.seq
+        }
+    }
+    let all_entries: Vec<str> = []
+    let blocked = false
+    for i in start..rows.len() {
+        let r = rows[i]
+        if prompt_is_in_flight(r.status) {
+            blocked = true
+            all_entries.push("${prompt_row_name(db, mut name_cache, r)} is still writing a reply.")
+            continue
+        }
+        if !blocked && r.seq > seen { seen = r.seq }
+        let refs = host_parse_attachment_refs(r.data_json, .Some("attachments"))
+        let told = if !refs.is_empty() {
+            host_attachments_tell(db, rt, owner, refs, bg_target)
+        } else { HostToldAttachments { lines: [], images: [] } }
+        let body = prompt_handoff_row_body(r, told.lines)
+        if body.is_empty() { continue }
+        all_entries.push("${prompt_row_name(db, mut name_cache, r)}:\n$body")
+    }
+    if all_entries.is_empty() { return .None }
+    if !blocked && trigger.seq > seen { seen = trigger.seq }
+
+    let omitted = all_entries.len() > HOST_SWITCH_HISTORY_ROWS
+    let win_start = if omitted { all_entries.len() - HOST_SWITCH_HISTORY_ROWS } else { 0u64 }
+    let full_hdr = "You are $me_name. Every message of this conversation is below, oldest first. Continue from it."
+    let bound_hdr = "You are $me_name. Recent messages of this conversation are below, oldest first. Continue from them."
+    let omitted_line = "[Earlier chat history omitted]"
+
+    let trig_refs = host_parse_attachment_refs(trigger.data_json, .Some("attachments"))
+    let trig_told = if !trig_refs.is_empty() {
+        host_attachments_tell(db, rt, owner, trig_refs, target)
+    } else { HostToldAttachments { lines: [], images: [] } }
+    let trig_arts = prompt_artifact_lines_for_row(db, trigger.data_json)
+    let tb = std.bytes.Bytes.with_capacity(128 + trigger.text.len())
+    tb.push_str("${prompt_row_name(db, mut name_cache, trigger)}:\n${trigger.text}")
+    if !trig_told.lines.is_empty() || !trig_arts.is_empty() {
+        tb.push_byte('\n')
+        for fi in 0..trig_told.lines.len() { tb.push_byte('\n'); tb.push_str(trig_told.lines[fi]) }
+        for ai in 0..trig_arts.len() { tb.push_byte('\n'); tb.push_str(trig_arts[ai]) }
+    }
+    let trigger_block = tb.into_str_lossy()
+    let hdr_max = if full_hdr.len() > bound_hdr.len() { full_hdr.len() } else { bound_hdr.len() }
+    let left: i64 = HOST_SWITCH_HISTORY_CHARS.to_i64() - hdr_max.to_i64() - omitted_line.len().to_i64() - trigger_block.len().to_i64() - 16i64
+    let kept_rev: Vec<str> = []
+    let idx = all_entries.len()
+    while idx > win_start {
+        idx -= 1u64
+        let entry = all_entries[idx].clone()
+        if entry.len().to_i64() > left {
+            if kept_rev.is_empty() && left > 64i64 {
+                let marker = "\n[Message truncated]\n"
+                let half = ((left - marker.len().to_i64()) / 2i64).to_u64()
+                let tail_start = if entry.len() > half { entry.len() - half } else { 0u64 }
+                kept_rev.push("${prompt_utf8_prefix(entry, half)}$marker${host_str_slice(entry, tail_start, entry.len())}")
+            }
+            omitted = true
+            break
+        }
+        let entry_len = entry.len().to_i64() + 1i64
+        kept_rev.push(entry)
+        left -= entry_len
+    }
+    if kept_rev.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(if omitted { bound_hdr } else { full_hdr })
+    out.push_str("\n\n")
+    if omitted {
+        out.push_str(omitted_line)
+        out.push_byte('\n')
+    }
+    let k = kept_rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push_str(kept_rev[k])
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+    out.push_str(trigger_block)
+    .Some((out.into_str_lossy(), seen, trig_told.images))
+}
+
+/// Builds `TurnContext.snapshot` system instructions (`turn-context.ts` + `reply-style.ts`):
+/// includes `GLOBAL_LEADER_ROLE` + `leader.instructions`, `CHAT_DISPATCH_ROLE`, direct/task/swarm
+/// identity headers, `agent.instructions`, and `ADHD_STYLE` when `reply.adhdMode` is enabled.
+pub fn host_turn_context_instructions(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    agent: HostAgentRow,
+    conv_id_opt: Option<str>,
+    project_id_opt: Option<str>,
+    purpose: SessionPurpose,
+    is_bug_review: bool,
+) -> str needs { SqliteFfi } {
+    let parts: Vec<str> = []
+    let style = host_reply_style(db, purpose, is_bug_review)
+    let proj_name = match project_id_opt {
+        .Some(pid) if !pid.is_empty() => match try host_db_get_project(db, pid) {
+            .Ok(.Some(p)) => p.name,
+            _ => "",
+        },
+        _ => "",
+    }
+    if conv_id_opt is .Some(cid) && !cid.is_empty() {
+        let is_global = match try domain_conv_get_global_leader(db) {
+            .Ok(.Some((gid, gaid))) => gid == cid && gaid == agent.id,
+            _ => false,
+        }
+        let conv_meta: Result<Option<(Option<str>, Option<str>, Option<str>, Option<str>, str)>, ServerError> = try {
+            let s = db.prepare(
+                "SELECT direct_agent_id, swarm_id, workspace_task_id, task_id, scope
+                 FROM conversation WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+            )?
+            defer s.finalize_quiet()
+            s.bind_text(1, cid)?
+            match s.step()? {
+                .Row => Option.Some((
+                    s.column_text_opt(0)?, s.column_text_opt(1)?, s.column_text_opt(2)?,
+                    s.column_text_opt(3)?, s.column_text(4)?,
+                )),
+                .Done => Option.None,
+            }
+        }
+        if is_global {
+            let leader_extra: Option<str> = match try host_db_get_setting(db, "leader.instructions") {
+                .Ok(.Some(srow)) if !srow.value.trim().is_empty() => .Some(srow.value.trim()),
+                _ => .None,
+            }
+            parts.push("In this conversation you are ${agent.name}.")
+            parts.push(session_global_leader_role_prompt(leader_extra))
+            parts.push(HOST_GLOBAL_LEADER_ROLE.clone())
+        } else if conv_meta is .Ok(.Some((direct_opt, swarm_opt, ws_tid_opt, c_tid_opt, scope))) {
+            if c_tid_opt.is_none() && ws_tid_opt is .Some(wt) && !wt.is_empty() {
+                parts.push("You are ${agent.name} in an independent free chat working inside a task's directory.\nOnly you reply here. This chat is separate from the task's main execution chat and does not change the task's status or create tasks.")
+            } else if swarm_opt is .Some(sw_id) && !sw_id.is_empty() {
+                let mname = agent.name.clone()
+                let stitle = sw_id.clone()
+                for si in 0..rt.subs.swarms.swarms.len() {
+                    let sw = rt.subs.swarms.swarms[si]
+                    if sw.id == sw_id {
+                        stitle = sw.title.clone()
+                        for mi in 0..sw.members.len() {
+                            if sw.members[mi].conversation_id == cid {
+                                mname = sw.members[mi].name.clone()
+                                break
+                            }
+                        }
+                        break
+                    }
+                }
+                parts.push(swarm_worker_identity_header(mname, stitle))
+            } else if direct_opt is .Some(da) && !da.is_empty() {
+                parts.push("You are ${agent.name} in a direct conversation with the user in project \"$proj_name\". You are an agent working in this project; the global Leader coordinates projects.")
+                parts.push("Only you can reply here. @names in your reply are plain text.")
+                parts.push("This chat has its own independent context.")
+                parts.push(HOST_CHAT_DISPATCH_ROLE.clone())
+            } else {
+                parts.push("In this conversation you are ${agent.name}. The user, and the other members, address you by that name.")
+                if scope == "project" && !proj_name.is_empty() {
+                    parts.push("You are working in the project \"$proj_name\" because you were named. The project has no Leader of its own: the global Leader coordinates projects, and you answer the person here.")
+                    parts.push("To bring another agent in, start a line of your reply with @ and their name (as in \"@Name: ...\"): they are woken, read your reply, and answer here. Any agent that can work in this project can be named.")
+                }
+                parts.push(HOST_CHAT_DISPATCH_ROLE.clone())
+            }
+        }
+    }
+    if !agent.instructions.trim().is_empty() {
+        parts.push(agent.instructions.trim())
+    }
+    if !style.is_empty() {
+        parts.push(style)
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push_str("\n\n") }
+        out.push_str(parts[i])
+    }
+    out.into_str_lossy()
+}
+
+/// Complete assembled turn payload produced by `host_compose_chat_turn_prompt`.
+pub struct HostComposedTurnPrompt {
+    pub prompt: str
+    pub images: Vec<AcpImageBlock>
+    pub seen_seq: i64
+    pub verbatim: bool
+    pub is_compact: bool
+    pub model_override: Option<str>
+    pub extra_env_pairs: Vec<(str, str)>
+    pub rust_sig: str
+    pub facts_delta_snaps: Vec<DtFactsCursorSnap>
+    pub shared_reports_cursor: Option<(str, str, i64, str)>
+    pub cwd_changed: bool
+}
+
+/// Computes the full live memory prompt note (EverOS/Mastra + 4-table sync + L0/L1 + 0-token precheck)
+/// via `domain_memory_prompt_note` (`M-104`).
+pub fn host_api_live_memory_note(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    scopes: Vec<str>,
+    exclude_session_id: Option<str>,
+    exclude_source_id: Option<str>,
+    query: str,
+    fresh: bool,
+    now_ms: i64,
+) -> str needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
+    if scopes.is_empty() { return "" }
+    domain_memory_prompt_note(
+        db,
+        rt.subs.data_dir,
+        MemDomainPromptNoteOptions {
+            authorized_scopes: scopes.clone(),
+            exclude_session_id: exclude_session_id.clone(),
+            exclude_source_id: exclude_source_id.clone(),
+            query: query.clone(),
+            fresh,
+            include_precheck: true,
+            max_chars: 4_000u64,
+            precheck_max_clues: 6u32,
+            precheck_max_tokens: 600u32,
+            now_ms,
+            everos_base_url: .None,
+        },
+        mut rt.memory_breaker,
+    )
+}
+
+/// Full live chat turn prompt assembler (`compose-reply.ts` + `reply-turn.ts` + `M-104` + `M-094`).
+pub fn host_compose_chat_turn_prompt(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    conv_id: str,
+    agent: HostAgentRow,
+    trigger_id: str,
+    part_last_seq: i64,
+    part_session_id: Option<str>,
+    cwd: str,
+    target: HostAttachmentTarget,
+    memory_note_override: Option<str>,
+    now_ms: i64,
+) -> HostComposedTurnPrompt needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { ServerError } {
+    let .Some(conv) = host_db_get_conversation(db, conv_id)? else {
+        fail ServerError.InvalidArg { detail: "conversation '$conv_id' not found" }
+    }
+    let trig_opt: Option<HostBriefingRow> = {
+        let ts = db.prepare(
+            "SELECT id, seq, kind, author, agent_id, status, text, reply_to_id, COALESCE(data, '{}')
+             FROM message WHERE id = ?1 AND conversation_id = ?2 LIMIT 1;",
+        )?
+        defer ts.finalize_quiet()
+        ts.bind_text(1, trigger_id)?
+        ts.bind_text(2, conv_id)?
+        match ts.step()? {
+            .Row => .Some(HostBriefingRow {
+                id: ts.column_text(0)?, seq: ts.column_i64(1), kind: ts.column_text(2)?,
+                author: ts.column_text(3)?, agent_id: ts.column_text_opt(4)?, status: ts.column_text(5)?,
+                text: ts.column_text(6)?, reply_to_id: ts.column_text_opt(7)?, data_json: ts.column_text(8)?,
+            }),
+            .Done => .None,
+        }
+    }
+    let .Some(trigger) = trig_opt else {
+        fail ServerError.InvalidArg { detail: "trigger message '$trigger_id' not found" }
+    }
+
+    // Check `cwd`-change clear (`reply-turn.ts`): non-task session whose cwd changed must be cleared.
+    let cwd_changed = false
+    if conv.scope != "task" {
+        if part_session_id is .Some(psid) && !psid.is_empty() {
+            if host_db_get_session(db, psid)? is .Some(srow) && !srow.cwd.is_empty() && srow.cwd != cwd {
+                host_db_retire_session(db, psid, now_ms)?
+                let clr = db.prepare("UPDATE participant SET session_id = NULL, last_seq = 0 WHERE conversation_id = ?1 AND agent_id = ?2;")?
+                defer clr.finalize_quiet()
+                clr.bind_text(1, conv_id)?
+                clr.bind_text(2, agent.id)?
+                let _ = clr.step()?
+                cwd_changed = true
+            }
+        }
+    }
+
+    let eff_last_seq = if cwd_changed { 0i64 } else { part_last_seq }
+    let fresh = cwd_changed || part_session_id.is_none() || eff_last_seq == 0i64
+    let extra_meta: (Option<str>, Option<str>) = {
+        let s = db.prepare("SELECT direct_agent_id, swarm_id FROM conversation WHERE id = ?1 LIMIT 1;")?
+        defer s.finalize_quiet()
+        s.bind_text(1, conv_id)?
+        match s.step()? {
+            .Row => (s.column_text_opt(0)?, s.column_text_opt(1)?),
+            .Done => (.None, .None),
+        }
+    }
+    let (direct_agent_opt, swarm_id_opt) = extra_meta
+    let is_direct = direct_agent_opt is .Some(da) && !da.is_empty()
+    let is_swarm_worker = swarm_id_opt is .Some(sw) && !sw.is_empty()
+    let is_global_leader = match domain_conv_get_global_leader(db)? {
+        .Some((gid, gaid)) => gid == conv_id && gaid == agent.id,
+        .None => false,
+    }
+
+    // Determine solo/direct verbatim slash routing.
+    let part_cnt = host_sql_query_opt_i64_1(db, "SELECT COUNT(*) FROM participant WHERE conversation_id = ?1;", conv_id)? ?? 1i64
+    let solo = is_direct || part_cnt <= 1i64
+    let trig_has_files = !host_parse_attachment_refs(trigger.data_json, .Some("attachments")).is_empty()
+    let reserved_slashes: Set<str> = Set.new()
+    let slash_cmd: Option<str> = if solo && !trig_has_files && !session_is_continuation_id(trigger.id) {
+        host_runtime_slash(trigger.text, reserved_slashes)
+    } else {
+        .None
+    }
+
+    // Check switched-agent handoff (`projectHandoff`) or cold-start direct handoff (`messageHandoff`).
+    let transferred: Option<(str, i64, Vec<AcpImageBlock>)> = if is_direct && fresh {
+        let has_switch = host_sql_exists_1(
+            db,
+            "SELECT 1 FROM message WHERE conversation_id = ?1 AND kind = 'system' AND json_extract(data, '$.event') = 'agent_switched' LIMIT 1;",
+            conv_id,
+        )?
+        if has_switch || (conv.steward_id.is_some() && conv.steward_id != direct_agent_opt) {
+            let bg = host_build_project_handoff(db, conv_id, trigger.seq)?
+            if !bg.is_empty() {
+                let owner = HostAttachmentOwner.Conversation { id: conv_id.clone() }
+                let trig_refs = host_parse_attachment_refs(trigger.data_json, .Some("attachments"))
+                let told = if !trig_refs.is_empty() {
+                    host_attachments_tell(db, rt, owner, trig_refs, target)
+                } else { HostToldAttachments { lines: [], images: [] } }
+                let tb = std.bytes.Bytes.with_capacity(bg.len() + trigger.text.len() + 64)
+                tb.push_str(bg)
+                tb.push_str(trigger.text)
+                for fi in 0..told.lines.len() { tb.push_byte('\n'); tb.push_str(told.lines[fi]) }
+                .Some((tb.into_str_lossy(), trigger.seq, told.images))
+            } else {
+                .None
+            }
+        } else {
+            host_build_message_handoff(db, rt, conv_id, agent.id, agent.name, trigger, target)?
+        }
+    } else {
+        .None
+    }
+
+    let verbatim = transferred.is_none() && slash_cmd.is_some()
+    let is_compact = match slash_cmd { .Some(c) if verbatim => host_bare_compact(c), _ => false }
+    let empty_imgs: Vec<AcpImageBlock> = []
+    let (body_text, seen_seq, images) = match move transferred {
+        .Some(t) => move t,
+        .None => match slash_cmd {
+            .Some(cmd) => (cmd, trigger.seq, move empty_imgs),
+            .None => host_build_briefing(
+                db, rt, conv_id, conv.name, agent.id, eff_last_seq, trigger,
+                HostBriefingOpts { fresh_session: fresh, target: target.clone() },
+            )?,
+        },
+    }
+
+    // Env overlays: Rust acceleration (`domain_rust_resolve_for_project`) + LayerFS (`remote_rt_layerfs_session_env`).
+    let rust_res = domain_rust_resolve_for_project(db, rt, conv.project_id, target.machine_id)
+    let extra_env: Vec<(str, str)> = rust_res.env_pairs.clone()
+    let env_map: Map<str, str> = Map.new()
+    for ei in 0..extra_env.len() { env_map.insert(extra_env[ei].0.clone(), extra_env[ei].1.clone()) }
+    if remote_rt_layerfs_session_env(cwd, env_map) is .Some((lk, lv)) {
+        extra_env.push((lk, lv))
+    }
+
+    if verbatim {
+        return HostComposedTurnPrompt {
+            prompt: body_text,
+            images,
+            seen_seq,
+            verbatim: true,
+            is_compact,
+            model_override: conv.model_override,
+            extra_env_pairs: extra_env,
+            rust_sig: rust_res.signature,
+            facts_delta_snaps: [],
+            shared_reports_cursor: .None,
+            cwd_changed,
+        }
+    }
+
+    // Non-verbatim enrichments: Rust prompt note, `<project_facts_delta>`, `SharedReports`, `domain_memory_prompt_note`.
+    let prefix = std.bytes.Bytes.with_capacity(512)
+    if rust_res.prompt_note is .Some(rnote) && !rnote.is_empty() {
+        prefix.push_str(rnote)
+        prefix.push_str("\n\n")
+    }
+
+    let facts_snaps: Vec<DtFactsCursorSnap> = []
+    if is_global_leader && trigger.author == "user" {
+        if (try dt_orch_build_facts_delta(db, conv_id, now_ms)) is .Ok(.Some(dig)) {
+            if !dig.text.is_empty() {
+                prefix.push_str(dig.text)
+                prefix.push_str("\n\n")
+            }
+            facts_snaps = dig.snaps
+        }
+    }
+
+    let reports_cursor: Option<(str, str, i64, str)> = .None
+    if !is_swarm_worker && !conv.project_id.is_empty() {
+        if (try dt_orch_shared_reports_for(db, conv.project_id, agent.id, conv_id, trigger.seq, now_ms)) is .Ok(.Some(rd)) {
+            if !rd.text.is_empty() { prefix.push_str(rd.text) }
+            reports_cursor = .Some((conv.project_id.clone(), agent.id.clone(), rd.seen_at, rd.seen_id))
+        }
+    }
+
+    let is_channel_msg = trigger.data_json.contains("\"channel\"")
+    if trigger.author == "user" && !is_channel_msg {
+        if memory_note_override is .Some(mn) && !mn.is_empty() {
+            prefix.push_str(mn)
+        }
+    }
+
+    prefix.push_str(body_text)
+    HostComposedTurnPrompt {
+        prompt: prefix.into_str_lossy(),
+        images,
+        seen_seq,
+        verbatim: false,
+        is_compact: false,
+        model_override: conv.model_override,
+        extra_env_pairs: extra_env,
+        rust_sig: rust_res.signature,
+        facts_delta_snaps: facts_snaps,
+        shared_reports_cursor: reports_cursor,
+        cwd_changed,
+    }
+}
+
+// ============================================================================
+// Section 5: Task Execution Binding, `TaskBriefing`, Guards & `TaskOutputTracker`
+// (`M-066`)
+// ============================================================================
+
+priv struct HostTaskOutputRun {
+    pub run_id: str
+    pub active: bool
+    pub last_sent_ms: i64
+}
+
+/// Throttled ephemeral `task:output` emitter (`apps/host/src/tasks/output.ts`).
+pub struct HostTaskOutputTracker {
+    priv runs: Map<str, HostTaskOutputRun>
+    pub refresh_ms: i64
+}
+
+pub fn HostTaskOutputTracker.new() -> HostTaskOutputTracker {
+    HostTaskOutputTracker { runs: Map.new(), refresh_ms: HOST_TASK_OUTPUT_REFRESH_MS }
+}
+
+priv fn prompt_push_task_output(mut out: Vec<HostWireOutboundEvent>, task_id: str, run_id: str, state: str, now_ms: i64) {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_str("taskId", task_id)
+    w.field_str("runId", run_id)
+    w.field_str("state", state)
+    w.end_object()
+    out.push(HostWireOutboundEvent {
+        target: "tasks",
+        name: "task:output",
+        data_json: w.finish(),
+        at_ms: now_ms,
+    })
+}
+
+/// Activity transition reported to `HostTaskOutputTracker.note`.
+@derive(Copy, Eq)
+pub enum HostTaskOutputMode {
+    ActiveExecutor
+    IdleExecutor
+    IdleNonExecutor
+}
+
+pub fn HostTaskOutputTracker.note(
+    mut trk: HostTaskOutputTracker,
+    task_id: str,
+    run_id: str,
+    mode: HostTaskOutputMode,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    let active = mode == .ActiveExecutor
+    let is_executor_run = mode != .IdleNonExecutor
+    let existing: Option<HostTaskOutputRun> = match trk.runs.get_view(task_id) {
+        .Some(e) => .Some(HostTaskOutputRun { run_id: e.run_id.clone(), active: e.active, last_sent_ms: e.last_sent_ms }),
+        .None => .None,
+    }
+    if !active {
+        if existing is .Some(ex) && ex.run_id != run_id { return }
+        if existing is .Some(ex) && ex.run_id == run_id && !ex.active { return }
+        if existing.is_none() && !is_executor_run { return }
+        if is_executor_run {
+            trk.runs.insert(task_id.clone(), HostTaskOutputRun { run_id: run_id.clone(), active: false, last_sent_ms: now_ms })
+        } else {
+            let _ = trk.runs.remove(task_id)
+        }
+        prompt_push_task_output(mut out, task_id, run_id, "idle", now_ms)
+        return
+    }
+    if !is_executor_run {
+        if existing is .Some(ex) && ex.run_id == run_id && ex.active {
+            let _ = trk.runs.remove(task_id)
+            prompt_push_task_output(mut out, task_id, run_id, "idle", now_ms)
+        }
+        return
+    }
+    if existing is .Some(ex) && ex.run_id != run_id && ex.active {
+        prompt_push_task_output(mut out, task_id, ex.run_id, "idle", now_ms)
+    }
+    let same_active = match existing { .Some(ex) => ex.run_id == run_id && ex.active, .None => false }
+    let prev_sent = match existing { .Some(ex) => ex.last_sent_ms, .None => 0i64 }
+    let should_emit = !same_active || (now_ms - prev_sent) >= trk.refresh_ms
+    let last_sent = if should_emit { now_ms } else { prev_sent }
+    trk.runs.insert(task_id.clone(), HostTaskOutputRun { run_id: run_id.clone(), active: true, last_sent_ms: last_sent })
+    if should_emit {
+        prompt_push_task_output(mut out, task_id, run_id, "active", now_ms)
+    }
+}
+
+pub fn HostTaskOutputTracker.clear_task(
+    mut trk: HostTaskOutputTracker,
+    task_id: str,
+    now_ms: i64,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    if trk.runs.remove(task_id) is .Some(ex) && ex.active {
+        prompt_push_task_output(mut out, task_id, ex.run_id, "idle", now_ms)
+    }
+}
+
+/// Checks dispatch guards for a queued task run (`M-066`: `cleanup_lock`, `plan` task, unanswered question).
+/// Returns `.Some(reason)` if the run must wait/skip, or `.None` when clear to start.
+pub fn host_task_guard_can_dispatch(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    task_id: str,
+) -> Option<str> needs { SqliteFfi } {
+    if rt.subs.cleanup_lock.is_taking(task_id) {
+        return .Some("cleanup_lock")
+    }
+    if (try conv_task_is_plan(db, task_id)) is .Ok(true) {
+        return .Some("is_plan")
+    }
+    if (try host_sql_exists_1(
+        db,
+        "SELECT 1 FROM task_question WHERE task_id = ?1 AND status = 'pending' LIMIT 1;",
+        task_id,
+    )) is .Ok(true) {
+        return .Some("open_question")
+    }
+    .None
+}
+
+/// Ensures the execution conversation (`scope = 'task'`) exists for `task_id` and binds `agent_id`.
+pub fn host_ensure_task_execution_chat(
+    db: SqliteDb,
+    task_id: str,
+    project_id_opt: Option<str>,
+    task_title: str,
+    agent_id: str,
+    now_ms: i64,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let existing = host_sql_query_opt_text_1(
+        db,
+        "SELECT id FROM conversation WHERE task_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1;",
+        task_id,
+    )?
+    let cid = match existing {
+        .Some(c) if !c.is_empty() => c,
+        _ => {
+            let .Some(pid) = project_id_opt else { return .None }
+            if pid.is_empty() { return .None }
+            let new_cid = "conv-task-$task_id"
+            let ins = db.prepare(
+                "INSERT OR IGNORE INTO conversation (id, project_id, task_id, kind, name, scope, steward_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'group', ?4, 'task', ?5, ?6, ?6);",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, new_cid)?
+            ins.bind_text(2, pid)?
+            ins.bind_text(3, task_id)?
+            ins.bind_text(4, if task_title.is_empty() { "Task $task_id" } else { task_title })?
+            ins.bind_text(5, agent_id)?
+            ins.bind_i64(6, now_ms)?
+            let _ = ins.step()?
+            new_cid
+        },
+    }
+    let ip = db.prepare(
+        "INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at)
+         VALUES (?1, ?2, NULL, 0, ?3);",
+    )?
+    defer ip.finalize_quiet()
+    ip.bind_text(1, cid)?
+    ip.bind_text(2, agent_id)?
+    ip.bind_i64(3, now_ms)?
+    let _ = ip.step()?
+    .Some(cid)
+}
+
+/// Options controlling `host_build_task_briefing` mode and attachment delivery.
+pub struct HostTaskBriefingOpts {
+    pub is_review: bool
+    pub carries_on: bool
+    pub target: HostAttachmentTarget
+}
+
+/// Full `TaskBriefing` assembly (`apps/host/src/tasks/briefing.ts` + `M-066` + `M-094` + `M-104`).
+pub fn host_build_task_briefing(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    task_id: str,
+    agent: HostAgentRow,
+    cwd: str,
+    branch_opt: Option<str>,
+    opts: HostTaskBriefingOpts,
+    extra_words: Option<str>,
+    memory_note_override: Option<str>,
+    now_ms: i64,
+) -> (str, Vec<AcpImageBlock>, Vec<(str, str)>, str) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { ServerError } {
+    let is_review = opts.is_review
+    let carries_on = opts.carries_on
+    let ts = db.prepare(
+        "SELECT t.number, t.title, t.description, t.project_id, t.execution_mode,
+                t.origin_conversation_id, COALESCE(t.description_attachments, '[]'),
+                t.layerfs_machine_id, COALESCE(p.description, ''), COALESCE(p.name, '')
+         FROM task t LEFT JOIN project p ON p.id = t.project_id
+         WHERE t.id = ?1 LIMIT 1;",
+    )?
+    defer ts.finalize_quiet()
+    ts.bind_text(1, task_id)?
+    if ts.step()? is .Done {
+        let fb = match extra_words { .Some(w) => w.clone(), .None => "" }
+        return (fb, [], [], "off")
+    }
+    let tnum = ts.column_i64(0)
+    let ttitle = ts.column_text(1)?
+    let tdesc = ts.column_text(2)?
+    let pid_opt = ts.column_text_opt(3)?
+    let exec_mode = ts.column_text(4)?
+    let origin_cid = ts.column_text_opt(5)?
+    let desc_att_json = ts.column_text(6)?
+    let layer_mid = ts.column_text_opt(7)?
+    let proj_desc = ts.column_text(8)?
+    let is_swarm = exec_mode == "swarm"
+    let is_layerfs = remote_rt_inside_layer_workspace(cwd)
+
+    let sections: Vec<str> = []
+    if is_review {
+        if carries_on {
+            sections.push("Review the latest result of task #$tnum, \"$ttitle\". Your previous review is above.")
+        } else {
+            sections.push("You are ${agent.name}. Review the result of task #$tnum, \"$ttitle\". Read the work and give feedback.")
+            let d = if tdesc.trim().is_empty() { "(no description)" } else { tdesc.trim() }
+            sections.push("## The task\n\n$d")
+        }
+        let loc_line = match branch_opt {
+            .Some(br) if !br.is_empty() => "$cwd (the branch $br)",
+            _ => cwd.clone(),
+        }
+        sections.push("## Where the work is\n\n$loc_line. The executor works there too. Leave the work unchanged during review.")
+        sections.push("## Answering\n\n- comment_task posts your answer in the task's thread, in your name; the user and the executor read it there. Stop once you have posted your review.\n- If you stop without comment_task, what you said last is posted as your answer.\n- get_task shows the whole task with its timeline.")
+    } else if !carries_on {
+        sections.push("Task #$tnum \"$ttitle\"")
+        let d = if tdesc.trim().is_empty() { "(no description)" } else { tdesc.trim() }
+        sections.push("## The task\n\n$d")
+        if origin_cid is .Some(ocid) && !ocid.is_empty() {
+            if host_db_get_conversation(db, ocid)? is .Some(oc) {
+                sections.push("Source chat: \"${oc.name}\" (${oc.id}).")
+            }
+        }
+        if !proj_desc.trim().is_empty() {
+            sections.push("## The project\n\nThe user's own description of the project you are working in, written for the agents that take its tasks:\n\n${proj_desc.trim()}")
+        }
+        if layer_mid is .Some(lm) && !lm.is_empty() {
+            sections.push("## Where you work\n\n$cwd is a private task directory. Keep the build and permanent installation outside this directory and all project checkouts. Ask the user before choosing either location.")
+        } else {
+            let where_body = match branch_opt {
+                .Some(br) if !br.is_empty() => {
+                    if is_layerfs {
+                        "You work in $cwd, an independent Git repository on branch $br. Commit your work here. Local commits stay in this workspace. Push or open a pull request only when authorized."
+                    } else {
+                        "You work in $cwd, a git worktree of the project on the branch $br. Commit your work there; the worktree stays after you finish, for the user to review. The worktree is a new checkout: files the project ignores (node_modules, .env) are not in it, so install whatever the task needs."
+                    }
+                },
+                _ => "You work in the project's directory, $cwd, itself: your changes are made in place.",
+            }
+            sections.push("## Where you work\n\n$where_body")
+        }
+        let rep = if is_swarm {
+            "Normal coordination turns keep this task in_progress while Swarm workers run. When all work is landed and verified, close the Swarm and move this task to in_review by calling swarm_post with \"[done] <summary>\" (no leading @mention) or calling finish_task once with your summary. For decisions, ask_user pauses the task until the user answers."
+        } else {
+            "When the work is ready for review, call finish_task once with your summary. For decisions, ask_user pauses the task until the user answers."
+        }
+        sections.push("## Reporting\n\n$rep\nDo not merge into main unless explicitly requested.")
+    } else if extra_words.is_none() {
+        sections.push("Open get_task and answer the latest request on the task timeline.")
+    }
+
+    if !is_review && is_swarm && !carries_on {
+        sections.push("## Swarm Coordinator Mode\n\n$SWARM_COORDINATOR_SKILL")
+    }
+
+    // `description_attachments` via shared `Attachments.tell` (`M-094`).
+    let images: Vec<AcpImageBlock> = []
+    if !carries_on {
+        let refs = host_parse_attachment_refs(desc_att_json, .None)
+        if !refs.is_empty() {
+            let told = host_attachments_tell(
+                db, rt, HostAttachmentOwner.Task { id: task_id.clone() },
+                refs, opts.target,
+            )
+            if !told.lines.is_empty() {
+                let fb = std.bytes.Bytes.with_capacity(128)
+                fb.push_str(if told.lines.len() == 1u64 { "The description carries this file:" } else { "The description carries these files:" })
+                for fi in 0..told.lines.len() { fb.push_byte('\n'); fb.push_str(told.lines[fi]) }
+                sections.push(fb.into_str_lossy())
+            }
+            for im in move told.images { images.push(move im) }
+        }
+    }
+
+    if is_layerfs {
+        sections.push("LayerFS workspaces: $cwd. Do not run pnpm install or delete node_modules there. If dependencies change, test a copy of your changes in a temporary checkout on a regular filesystem.")
+    }
+
+    let rust_res = match pid_opt {
+        .Some(pid) if !pid.is_empty() => domain_rust_resolve_for_project(db, rt, pid, opts.target.machine_id),
+        _ => RustProjectResolution { desired: false, signature: "off", binary_path: .None, env_pairs: [], prompt_note: .None },
+    }
+    let extra_env: Vec<(str, str)> = rust_res.env_pairs.clone()
+    let env_map: Map<str, str> = Map.new()
+    for ei in 0..extra_env.len() { env_map.insert(extra_env[ei].0.clone(), extra_env[ei].1.clone()) }
+    if remote_rt_layerfs_session_env(cwd, env_map) is .Some((lk, lv)) {
+        extra_env.push((lk, lv))
+    }
+    if rust_res.prompt_note is .Some(rnote) && !rnote.is_empty() {
+        sections.push(rnote)
+    }
+
+    // Memory injection for tasks (`M-104`).
+    if !is_review && memory_note_override is .Some(mem_note) && !mem_note.is_empty() {
+        sections.push(mem_note.clone())
+    }
+    let _ = now_ms
+
+    if extra_words is .Some(ew) && !ew.trim().is_empty() {
+        sections.push(ew.trim())
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    for i in 0..sections.len() {
+        if i > 0u64 { out.push_str("\n\n") }
+        out.push_str(sections[i])
+    }
+    (out.into_str_lossy(), images, extra_env, rust_res.signature)
+}
+
+/// Resolves a remote machine schedule directory (moved from `host_api_turns.blood` to keep it <= 1,800 lines).
+pub fn api_schedule_directory_for_machine(
+    db: SqliteDb,
+    project_id: str,
+    directory_id: str,
+    machine_id: str,
+) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    {
+        let stmt = db.prepare(
+            "SELECT d.path FROM project_directory p
+             JOIN directory d ON d.id = p.directory_id
+             WHERE p.project_id = ?1 AND d.id = ?2 AND d.machine_id = ?3
+             LIMIT 1;",
+        )?
+        defer stmt.finalize_quiet()
+        stmt.bind_text(1, project_id)?
+        stmt.bind_text(2, directory_id)?
+        stmt.bind_text(3, machine_id)?
+        if stmt.step()? is .Row {
+            return .Some(stmt.column_text(0)?)
+        }
+    }
+    if host_sql_has_table(db, "project_repo_checkout") {
+        let rc = db.prepare(
+            "SELECT d.path FROM project_repo_checkout c
+             JOIN directory d ON d.id = c.directory_id
+             WHERE c.project_id = ?1 AND d.id = ?2 AND c.machine_id = ?3
+             LIMIT 1;",
+        )?
+        defer rc.finalize_quiet()
+        rc.bind_text(1, project_id)?
+        rc.bind_text(2, directory_id)?
+        rc.bind_text(3, machine_id)?
+        if rc.step()? is .Row {
+            return .Some(rc.column_text(0)?)
+        }
+    }
+    let fallback = db.prepare("SELECT path FROM directory WHERE id = ?1 AND machine_id = ?2 LIMIT 1;")?
+    defer fallback.finalize_quiet()
+    fallback.bind_text(1, directory_id)?
+    fallback.bind_text(2, machine_id)?
+    if fallback.step()? is .Row { .Some(fallback.column_text(0)?) } else { .None }
+}
+
+/// Forwards live driver events to `HostTaskOutputTracker` (`M-066`).
+pub fn api_note_task_output_events(
+    task_id_opt: Option<str>,
+    task_run_id_opt: Option<str>,
+    events: Vec<DriverEvent>,
+    now_ms: i64,
+    mut task_output: HostTaskOutputTracker,
+    mut out: Vec<HostWireOutboundEvent>,
+) {
+    let .Some(ot_tid) = task_id_opt else { return }
+    let .Some(ot_rid) = task_run_id_opt else { return }
+    for i in 0..events.len() {
+        let at = if events[i].received_at_ms > 0 { events[i].received_at_ms.to_i64() } else { now_ms }
+        let is_active = match events[i].payload {
+            .TurnStarted { .. } | .TextDelta { .. } | .ThinkingDelta { .. } | .ToolCallStarted { .. } | .ToolCallFinished { .. } => true,
+            _ => false,
+        }
+        let is_idle = match events[i].payload {
+            .AppRequest { .. } | .TurnEnded { .. } | .Exited { .. } => true,
+            _ => false,
+        }
+        if is_active {
+            task_output.note(ot_tid, ot_rid, .ActiveExecutor, at, mut out)
+        } else if is_idle {
+            task_output.note(ot_tid, ot_rid, .IdleNonExecutor, at, mut out)
+        }
+    }
+}
+
+/// Pre-fetches the live `domain_memory_prompt_note` for a queued chat reply (`M-104`).
+pub fn api_prefetch_reply_memory(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    reply_id: str,
+    at: i64,
+) -> Option<str> needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
+    let row_res: Result<Option<(str, str, str, str, str, Option<str>, Option<str>, i64)>, ServerError> = try {
+        let q = db.prepare(
+            "SELECT m.conversation_id, m.agent_id, u.id, u.author, u.text, c.project_id, p.session_id, COALESCE(p.last_seq, 0)
+             FROM message m JOIN message u ON u.id = m.reply_to_id AND u.conversation_id = m.conversation_id
+             JOIN conversation c ON c.id = m.conversation_id
+             LEFT JOIN participant p ON p.conversation_id = c.id AND p.agent_id = m.agent_id
+             WHERE m.id = ?1 LIMIT 1;",
+        )?
+        defer q.finalize_quiet()
+        q.bind_text(1, reply_id)?
+        match q.step()? {
+            .Row => Option.Some((
+                q.column_text(0)?, q.column_text(1)?, q.column_text(2)?, q.column_text(3)?,
+                q.column_text(4)?, q.column_text_opt(5)?, q.column_text_opt(6)?, q.column_i64(7),
+            )),
+            .Done => Option.None,
+        }
+    }
+    let .Ok(.Some((cid, aid, uid, author, utext, pid_opt, psid_opt, last_seq))) = row_res else { return .None }
+    if author != "user" { return .None }
+    let is_global = match try domain_conv_get_global_leader(db) {
+        .Ok(.Some((gid, gaid))) => gid == cid && gaid == aid,
+        _ => false,
+    }
+    let scopes: Vec<str> = []
+    if is_global { scopes.push("global") }
+    if pid_opt is .Some(pid) && !pid.is_empty() { scopes.push("project:$pid") }
+    if scopes.is_empty() { return .None }
+    let fresh = psid_opt.is_none() || last_seq == 0i64
+    let note = host_api_live_memory_note(db, mut rt, scopes, psid_opt, .Some(uid), utext, fresh, at)
+    if note.is_empty() { .None } else { .Some(note) }
+}
+
+/// Pre-fetches the live `domain_memory_prompt_note` for a queued task run (`M-104`).
+pub fn api_prefetch_task_memory(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    task_id: str,
+    at: i64,
+) -> Option<str> needs { SqliteFfi, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, TlsFfi } {
+    let row_res: Result<Option<(str, str, Option<str>)>, ServerError> = try {
+        let q = db.prepare("SELECT title, description, project_id FROM task WHERE id = ?1 LIMIT 1;")?
+        defer q.finalize_quiet()
+        q.bind_text(1, task_id)?
+        match q.step()? {
+            .Row => Option.Some((q.column_text(0)?, q.column_text(1)?, q.column_text_opt(2)?)),
+            .Done => Option.None,
+        }
+    }
+    let .Ok(.Some((title, desc, pid_opt))) = row_res else { return .None }
+    let .Some(pid) = pid_opt else { return .None }
+    if pid.is_empty() { return .None }
+    let note = host_api_live_memory_note(db, mut rt, ["project:$pid"], .None, .Some(task_id.clone()), "$title\n$desc", true, at)
+    if note.is_empty() { .None } else { .Some(note) }
+}

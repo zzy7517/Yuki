@@ -61,6 +61,9 @@ pub struct HostLiveTurnCommit {
     pub at: i64
     pub batch: Option<SessionCommitBatch> = .None
     pub context_saved: Option<SessionContextSaved> = .None
+    pub reply_snap: Option<HostReplySnapshot> = .None
+    pub fork_session: Option<str> = .None
+    pub fork_anchor: Option<str> = .None
 }
 
 /// Outcome of attempting an atomic `Pending -> Claimed` CAS transition on `execution_dispatch`.
@@ -551,7 +554,14 @@ priv fn host_db_commit_live_turn_tx(
     // the turn id, so a retry cannot append a second pair or finish a newer reply.
     if c.conversation_id is .Some(cid) && (!has_a || c.batch.is_some()) {
         let status = if c.status == "aborted" { "stopped" } else if c.status == "failed" { "failed" } else { "done" }
-        if status == "failed" && c.assistant_text.is_empty() {
+        let code_opt: Option<str> = if status == "failed" { .Some("failed") } else if status == "stopped" { .Some("stopped") } else { .None }
+        if c.reply_snap is .Some(snap) {
+            let final_snap = snap
+            if status == "failed" && final_snap.text.is_empty() {
+                final_snap.text = acp_reply_failure_text(c.error)
+            }
+            host_db_finish_reply_full(db, c.turn_id, status, final_snap, code_opt, c.error, c.fork_session, c.fork_anchor, c.at)?
+        } else if status == "failed" && c.assistant_text.is_empty() {
             host_db_finish_reply(db, c.turn_id, status, acp_reply_failure_text(c.error), c.at)?
         } else {
             host_db_finish_reply(db, c.turn_id, status, c.assistant_text, c.at)?
@@ -568,50 +578,34 @@ priv fn host_db_commit_live_turn_tx(
     }
     let after_usage = db.query_i64("SELECT COUNT(*) FROM usage;")?
 
-    // 7. Atomically settle `task_run` + `task` status if this turn belongs to a task run.
+    // 7. Atomically settle `task_run` + `task` status via `dt_finish_task_run_tx` (`M-065`/`M-066`):
+    // failure/abort/cancel ONLY update `task_run.status` (NEVER cancelling `task.status`);
+    // completed non-swarm executor runs transition to `in_review` or trigger Bug Review.
     if c.task_run_id is .Some(rid) && !rid.is_empty() {
-        let run_status = if c.status == "aborted" {
-            "interrupted"
-        } else if c.status == "failed" {
-            "failed"
-        } else {
-            "completed"
+        let run_st = if c.status == "aborted" { "interrupted" } else if c.status == "failed" { "failed" } else { "completed" }
+        let exec_mode = match c.task_id {
+            .Some(tid) if !tid.is_empty() => host_sql_query_opt_text_1(db, "SELECT execution_mode FROM task WHERE id = ?1 LIMIT 1;", tid)? ?? "single",
+            _ => "single",
         }
-        {
-            let tr = db.prepare(
-                "UPDATE task_run SET status = ?1, error = ?2, last_event_at = ?3, finished_at = ?4, reported = 1 WHERE id = ?5;",
-            )?
+        if c.task_id is .Some(tid) && !tid.is_empty() && !(exec_mode == "swarm" && run_st == "completed") {
+            let sum_opt: Option<str> = if run_st == "completed" && !c.assistant_text.trim().is_empty() { .Some(c.assistant_text.clone()) } else { .None }
+            let _ = dt_finish_task_run_tx(db, tid, rid, run_st, c.error, sum_opt, .None, c.at)?
+        } else {
+            let tr = db.prepare("UPDATE task_run SET status = ?1, error = ?2, last_event_at = ?3, finished_at = ?4, reported = 1 WHERE id = ?5;")?
             defer tr.finalize_quiet()
-            tr.bind_text(1, run_status)?
+            tr.bind_text(1, run_st)?
             tr.bind_opt_text(2, host_db_nonempty_opt(c.error))?
             tr.bind_i64(3, c.at)?
             tr.bind_i64(4, c.at)?
             tr.bind_text(5, rid)?
             let _ = tr.step()?
         }
-        if c.task_id is .Some(tid) && !tid.is_empty() {
-            let task_status = if c.status == "completed" {
-                "done"
-            } else if c.status == "aborted" {
-                "cancelled"
-            } else {
-                "blocked"
-            }
-            let tu = db.prepare(
-                "UPDATE task SET status = ?1, updated_at = ?2 WHERE id = ?3
-                 AND (execution_mode <> 'swarm' OR (?1 <> 'done' AND status='in_progress'));",
-            )?
-            defer tu.finalize_quiet()
-            tu.bind_text(1, task_status)?
-            tu.bind_i64(2, c.at)?
-            tu.bind_text(3, tid)?
-            let _ = tu.step()?
-        }
     }
 
     if schedule_run_id is .Some(id) {
-        let status = if c.status == "completed" { "completed" } else { "failed" }
-        host_db_settle_schedule_run(db, id, status, .Some(c.assistant_text.clone()), c.error, c.at)?
+        let status = if c.status == "completed" { "succeeded" } else { "failed" }
+        let capped = prompt_utf8_prefix(c.assistant_text, HOST_DSCHED_MAX_OUTPUT_CHARS)
+        host_db_settle_schedule_run(db, id, status, .Some(capped), c.error, c.at)?
     }
 
     HostTurnCommitResult {
@@ -1276,10 +1270,25 @@ pub fn host_db_sweep_orphaned_runs(
 ) needs { SqliteFfi } fails { ServerError } {
     db.with_transaction() {
         let primary_mid = host_db_primary_machine_id(db)?
-        // A prompt may already have run. Never replay it after losing its process.
+        // Settle local `'stopping' -> 'stopped'` and stamp `RESTART_TEXT` + `data.code='restart'` on interrupted local replies (`M-056`).
+        {
+            let stopping = db.prepare(
+                "UPDATE message SET status='stopped', data=json_remove(COALESCE(NULLIF(data,''),'{}'),'$.ask'), revision=revision+1, updated_at=?1
+                 WHERE author='agent' AND status='stopping'
+                   AND agent_id IN (SELECT id FROM agent WHERE COALESCE(machine_id,'primary') IN ('primary', ?2))
+                   AND conversation_id IN (SELECT c.id FROM conversation c LEFT JOIN project p ON p.id=c.project_id
+                     WHERE COALESCE(p.machine_id,'primary') IN ('primary', ?2) AND c.scope <> 'task');",
+            )?
+            defer stopping.finalize_quiet()
+            stopping.bind_i64(1, at)?
+            stopping.bind_text(2, primary_mid)?
+            let _ = stopping.step()?
+        }
         {
             let replies = db.prepare(
-                "UPDATE message SET status='failed', revision=revision+1, updated_at=?1
+                "UPDATE message SET status='failed', text=COALESCE(NULLIF(text,''), ?3),
+                     data=json_set(json_remove(COALESCE(NULLIF(data,''),'{}'),'$.ask'),'$.code','restart'),
+                     revision=revision+1, text_revision=text_revision+1, updated_at=?1
                  WHERE author='agent' AND status IN ('working','waiting_for_input')
                    AND agent_id IN (SELECT id FROM agent WHERE COALESCE(machine_id,'primary') IN ('primary', ?2))
                    AND conversation_id IN (SELECT c.id FROM conversation c LEFT JOIN project p ON p.id=c.project_id
@@ -1288,9 +1297,11 @@ pub fn host_db_sweep_orphaned_runs(
             defer replies.finalize_quiet()
             replies.bind_i64(1, at)?
             replies.bind_text(2, primary_mid)?
+            replies.bind_text(3, HOST_RESTART_TEXT)?
             let _ = replies.step()?
         }
 
+        let run_reason = if reason.trim().is_empty() { HOST_RUN_RESTART_TEXT } else { reason }
         {
             let su = db.prepare(
                 "UPDATE schedule_run SET status = 'failed', finished_at = ?1, error = COALESCE(error, ?2)
@@ -1298,7 +1309,7 @@ pub fn host_db_sweep_orphaned_runs(
             )?
             defer su.finalize_quiet()
             su.bind_i64(1, at)?
-            su.bind_text(2, reason)?
+            su.bind_text(2, run_reason)?
             su.bind_text(3, primary_mid)?
             let _ = su.step()?
         }
@@ -1311,7 +1322,7 @@ pub fn host_db_sweep_orphaned_runs(
             )?
             defer tu.finalize_quiet()
             tu.bind_i64(1, at)?
-            tu.bind_text(2, reason)?
+            tu.bind_text(2, run_reason)?
             tu.bind_text(3, primary_mid)?
             let _ = tu.step()?
         }
@@ -1731,61 +1742,4 @@ pub fn host_db_set_session_title(
     stmt.bind_bool(3, from_session)?
     let _ = stmt.step()?
     db.query_i64("SELECT changes();")? > 0
-}
-
-/// Reconciles Codex native JSONL usage entries into `usage` (`accounting.ts` `reconcile`).
-pub fn host_db_reconcile_codex_usage(
-    db: SqliteDb,
-    row: HostSessionRow,
-    task_run_id: Option<str>,
-    requests: Vec<SessionUsageDelta>,
-    at: i64,
-) -> u64 needs { SqliteFfi } fails { ServerError } {
-    let .Some(native_root) = row.native_id else { return 0u64 }
-    if row.runtime != "codex" || native_root.is_empty() || requests.is_empty() { return 0u64 }
-    let inserted: u64 = 0u64
-    db.with_transaction() {
-        for d in requests {
-            let before = db.query_i64("SELECT COUNT(*) FROM usage;")?
-            let u_stmt = db.prepare(
-                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
-                   input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
-                   price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
-                   request_key, usage_source)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'codex', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, 0, CAST(?16 AS REAL), 'ok', NULL,
-                   ?17, ?18, ?19, ?20, ?21, 'native')
-                 ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
-            )?
-            defer u_stmt.finalize_quiet()
-            u_stmt.bind_i64(1, if d.at_ms > 0 { d.at_ms } else { at })?
-            u_stmt.bind_text(2, row.id)?
-            u_stmt.bind_text(3, row.agent_id)?
-            u_stmt.bind_opt_text(4, host_db_nonempty_opt(row.conversation_id))?
-            u_stmt.bind_opt_text(5, host_db_nonempty_opt(row.task_id))?
-            u_stmt.bind_opt_text(6, host_db_nonempty_opt(task_run_id))?
-            u_stmt.bind_text(7, if d.model.is_empty() { row.model.clone() ?? "codex" } else { d.model })?
-            u_stmt.bind_i64(8, d.usage.input)?
-            u_stmt.bind_i64(9, d.usage.output)?
-            u_stmt.bind_i64(10, d.usage.cache_read)?
-            u_stmt.bind_i64(11, d.usage.cache_write)?
-            u_stmt.bind_opt_i64(12, d.cache_write_1h)?
-            u_stmt.bind_opt_i64(13, d.usage.reasoning)?
-            u_stmt.bind_i64(14, d.usage.total_tokens)?
-            u_stmt.bind_bool(15, d.cache_reported)?
-            match d.provider_cost {
-                .Some(pc) => u_stmt.bind_text(16, "$pc")?,
-                .None => u_stmt.bind_null(16)?,
-            }
-            u_stmt.bind_text(17, native_root)?
-            u_stmt.bind_text(18, if d.thread.is_empty() { native_root.clone() } else { d.thread })?
-            u_stmt.bind_opt_text(19, host_db_nonempty_opt(d.parent))?
-            u_stmt.bind_opt_text(20, host_db_nonempty_opt(d.span_id))?
-            u_stmt.bind_text(21, d.idempotency_key)?
-            let _ = u_stmt.step()?
-            if db.query_i64("SELECT COUNT(*) FROM usage;")? > before {
-                inserted += 1u64
-            }
-        }
-    }?
-    inserted
 }
