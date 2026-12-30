@@ -882,14 +882,21 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
         isRecord(shaRollbackDet) ? String(shaRollbackDet.log) : "",
       ).toContain("sha256_mismatch");
 
-      // 9. Post-promote rollback: a `--version`-only stub that passes `--version` but fails framed `hello`
-      //    MUST NOT replace `versions/current` (restored to `goodVersionDir`)!
+      // A second deploy wins while the first candidate fails its framed hello.
       client3.close();
       await host3.stop();
+      const winner = join(rootDir, "concurrent-version");
+      mkdirSync(winner);
       const versionOnlyStub = join(rootDir, "version-only-stub");
       writeFileSync(
         versionOnlyStub,
-        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "yuki-server 0.0.0-stub"; exit 0; fi\nexit 1\n',
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "--version" ]; then echo "yuki-server 0.0.0-stub"; exit 0; fi',
+          `ln -sfn "${winner}" "${currentLink}"`,
+          "exit 1",
+          "",
+        ].join("\n"),
         { mode: 0o755 },
       );
       const host4 = await launchStandaloneBloodHost({
@@ -910,15 +917,13 @@ describe("Wave 13-07 SSH real handshake, deploy/rollback, remote PTY, reattach &
       clients.push(client4);
       await client4.greeted;
       await client4.wire.call("sshHosts", "connect", { hostId });
-      expect(readlinkSync(currentLink)).toBe(goodVersionDir);
+      expect(readlinkSync(currentLink)).toBe(winner);
       const postRollbackDet = await client4.wire.call("sshHosts", "details", {
         hostId,
       });
       expect(
         isRecord(postRollbackDet) ? String(postRollbackDet.log) : "",
-      ).toContain(
-        "post-deploy hello failed; atomic rollback restored previous binary",
-      );
+      ).toContain("candidate hello failed; retained previous binary");
 
       // Verify clean shutdown of the deployed remote daemon.
       const bridgeStop = new BridgeClient(bloodServerBin, remoteSocket);

@@ -2462,7 +2462,7 @@ priv struct DsshDeployOutcome {
 
 /// Deploys `candidate_bin` over SSH into `<remote_root>/versions/blood-<sha256>/yuki-server`
 /// with exclusive staging, SHA-256 verification BEFORE `chmod`/`mv`, health-check BEFORE
-/// atomic `versions/current` symlink swap, and automatic rollback preserving previous good binary.
+/// publication. The caller switches current only after the framed daemon hello.
 priv fn dssh_deploy_blood_remote(
     ssh_bin: str,
     base_args: Vec<str>,
@@ -2487,7 +2487,7 @@ priv fn dssh_deploy_blood_remote(
     }
     let q_root = ssh_shell_quote(remote_root)
     let q_sha = ssh_shell_quote(expected_sha)
-    let script = "ROOT=$q_root; EXP=$q_sha; mkdir -p \"$$ROOT/versions\" \"$$ROOT/blood\" || exit 1; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); STAGE=$$(mktemp -d \"$$ROOT/staging.XXXXXX\") || exit 1; trap 'rm -rf \"$$STAGE\"' EXIT; cat > \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\twrite_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; ACTUAL=$$(sha256sum \"$$STAGE/yuki-server\" | awk '{print $$1}'); if [ \"$$ACTUAL\" != \"$$EXP\" ]; then printf 'YUKI_DEPLOY_ERR\\tsha256_mismatch\\t%s\\t%s\\n' \"$$ACTUAL\" \"$$PREV\"; exit 1; fi; chmod 0755 \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\tchmod_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; VER_OUT=$$(\"$$STAGE/yuki-server\" --version 2>&1); RC=$$?; if [ \"$$RC\" -ne 0 ] || ! printf '%s' \"$$VER_OUT\" | grep -q 'yuki-server'; then printf 'YUKI_DEPLOY_ERR\\thealth_check_failed\\t%s\\t%s\\n' \"$$RC\" \"$$PREV\"; exit 1; fi; ( flock -x 9; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); VDIR=\"$$ROOT/versions/blood-$$EXP\"; mkdir -p \"$$VDIR\" && mv -f \"$$STAGE/yuki-server\" \"$$VDIR/yuki-server\" && ln -sfn \"$$VDIR\" \"$$ROOT/versions/.current.tmp.$$$$\" && mv -Tf \"$$ROOT/versions/.current.tmp.$$$$\" \"$$ROOT/versions/current\" && printf 'YUKI_DEPLOY_OK\\t%s\\t%s\\t%s\\n' \"$$VDIR/yuki-server\" \"$$ACTUAL\" \"$$PREV\" ) 9>\"$$ROOT/deploy.lock\""
+    let script = "ROOT=$q_root; EXP=$q_sha; mkdir -p \"$$ROOT/versions\" \"$$ROOT/blood\" || exit 1; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); STAGE=$$(mktemp -d \"$$ROOT/staging.XXXXXX\") || exit 1; trap 'rm -rf \"$$STAGE\"' EXIT; cat > \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\twrite_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; ACTUAL=$$(sha256sum \"$$STAGE/yuki-server\" | awk '{print $$1}'); if [ \"$$ACTUAL\" != \"$$EXP\" ]; then printf 'YUKI_DEPLOY_ERR\\tsha256_mismatch\\t%s\\t%s\\n' \"$$ACTUAL\" \"$$PREV\"; exit 1; fi; chmod 0755 \"$$STAGE/yuki-server\" || { printf 'YUKI_DEPLOY_ERR\\tchmod_failed\\t\\t%s\\n' \"$$PREV\"; exit 1; }; VER_OUT=$$(\"$$STAGE/yuki-server\" --version 2>&1); RC=$$?; if [ \"$$RC\" -ne 0 ] || ! printf '%s' \"$$VER_OUT\" | grep -q 'yuki-server'; then printf 'YUKI_DEPLOY_ERR\\thealth_check_failed\\t%s\\t%s\\n' \"$$RC\" \"$$PREV\"; exit 1; fi; ( flock -x 9 || exit 1; PREV=$$(readlink \"$$ROOT/versions/current\" 2>/dev/null || true); VDIR=\"$$ROOT/versions/blood-$$EXP\"; mkdir -p \"$$VDIR\" && mv -f \"$$STAGE/yuki-server\" \"$$VDIR/yuki-server\" && printf 'YUKI_DEPLOY_OK\\t%s\\t%s\\t%s\\n' \"$$VDIR/yuki-server\" \"$$ACTUAL\" \"$$PREV\" ) 9>\"$$ROOT/deploy.lock\""
     let cmd = std.sys.command(ssh_bin)
     for i in 0..base_args.len() {
         std.sys.arg(mut cmd, base_args[i])
@@ -2550,47 +2550,21 @@ priv fn dssh_deploy_blood_remote(
     }
 }
 
-/// Atomically restores `<remote_root>/versions/current` to `prev_target` under `deploy.lock`
-/// when a newly promoted binary fails post-promote daemon start or framed `hello` verification.
-priv fn dssh_rollback_current_symlink(
+/// Publish only if no concurrent deployment changed the previously observed pointer.
+priv fn dssh_publish_candidate(
     ssh_bin: str,
     base_args: Vec<str>,
     remote_root: str,
+    binary_path: str,
     prev_target: str,
 ) -> bool needs { std.sys.Process, std.sys.Clock } {
-    if prev_target.is_empty() {
-        return false
-    }
-    let q_root = ssh_shell_quote(remote_root)
-    let q_prev = ssh_shell_quote(prev_target)
-    let script = "ROOT=$q_root; PREV=$q_prev; [ -d \"$$PREV\" ] || exit 1; ( flock -x 9; ln -sfn \"$$PREV\" \"$$ROOT/versions/.current.rb.$$$$\" && mv -Tf \"$$ROOT/versions/.current.rb.$$$$\" \"$$ROOT/versions/current\" && printf 'YUKI_ROLLBACK_OK\\n' ) 9>\"$$ROOT/deploy.lock\""
+    let .Ok(candidate) = try std.path.parent(binary_path) else { return false }
+    let script = "ROOT=${ssh_shell_quote(remote_root)}; NEW=${ssh_shell_quote(candidate)}; PREV=${ssh_shell_quote(prev_target)}; cd \"$$ROOT/versions\" || exit 1; ( flock -x 9 || exit 1; CUR=$$(readlink current 2>/dev/null || true); [ \"$$CUR\" = \"$$NEW\" ] && exit 0; [ \"$$CUR\" = \"$$PREV\" ] || exit 1; ln -s \"$$NEW\" .current.$$$$ && mv -Tf .current.$$$$ current ) 9>../deploy.lock"
     let cmd = std.sys.command(ssh_bin)
-    for i in 0..base_args.len() {
-        std.sys.arg(mut cmd, base_args[i])
-    }
+    for arg in base_args { std.sys.arg(mut cmd, arg) }
     std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
     match dssh_run_captured(cmd, DSSH_TEST_TIMEOUT_MS) {
-        .Ok((code, stdout, _, timed_out)) => !timed_out && code == 0 && stdout.contains("YUKI_ROLLBACK_OK"),
-        .Err(_) => false,
-    }
-}
-
-/// Removes a broken first-time `<remote_root>/versions/current` symlink under `deploy.lock`
-/// when no previous good generation existed and post-promote daemon start / `hello` failed.
-priv fn dssh_remove_broken_current_symlink(
-    ssh_bin: str,
-    base_args: Vec<str>,
-    remote_root: str,
-) -> bool needs { std.sys.Process, std.sys.Clock } {
-    let q_root = ssh_shell_quote(remote_root)
-    let script = "ROOT=$q_root; ( flock -x 9; rm -f \"$$ROOT/versions/current\" && printf 'YUKI_UNLINK_OK\\n' ) 9>\"$$ROOT/deploy.lock\""
-    let cmd = std.sys.command(ssh_bin)
-    for i in 0..base_args.len() {
-        std.sys.arg(mut cmd, base_args[i])
-    }
-    std.sys.arg(mut cmd, "sh -c ${ssh_shell_quote(script)}")
-    match dssh_run_captured(cmd, DSSH_TEST_TIMEOUT_MS) {
-        .Ok((code, stdout, _, timed_out)) => !timed_out && code == 0 && stdout.contains("YUKI_UNLINK_OK"),
+        .Ok((code, _, _, timed_out)) => !timed_out && code == 0,
         .Err(_) => false,
     }
 }
@@ -3088,7 +3062,7 @@ priv fn dssh_handle_connect(
         _ => .None,
     }
 
-    let promoted_from_prev: Option<str> = .None
+    let staged_with_previous: Option<str> = .None
     if channel is .BloodNative { .. } && deploy_bin_opt is .Some(local_bin) {
         if (try domain_ssh_apply_connection_event(
             db,
@@ -3167,9 +3141,7 @@ priv fn dssh_handle_connect(
             }
         } else if !dep.binary_path.is_empty() {
             remote_bin_path = dep.binary_path
-            if !dep.previous_target.is_empty() {
-                promoted_from_prev = .Some(dep.previous_target)
-            }
+            staged_with_previous = .Some(dep.previous_target)
         }
     }
 
@@ -3196,15 +3168,17 @@ priv fn dssh_handle_connect(
         .None
     }
 
-    // Post-promote health gate: if a newly promoted binary failed daemon start or framed `hello`
-    // (e.g. a `--version`-only stub), atomically roll back `versions/current` to `prev_target`!
-    if remote_hello_opt.is_none() && promoted_from_prev is .Some(prev_target) {
-        if dssh_rollback_current_symlink(ssh_bin, base_args, remote_root, prev_target) {
+    if staged_with_previous is .Some(prev_target) {
+        if remote_hello_opt.is_some() {
+            if !dssh_publish_candidate(ssh_bin, base_args, remote_root, remote_bin_path, prev_target) {
+                remote_hello_opt = .None
+            }
+        } else if !prev_target.is_empty() {
             remote_bin_path = std.path.join(prev_target, "yuki-server")
             if (try dssh_append_log(
                 db,
                 host_id,
-                "post-deploy hello failed; atomic rollback restored previous binary ($prev_target)",
+                "candidate hello failed; retained previous binary ($prev_target)",
                 now_ms,
             )) is .Err(err) {
                 return .Err { message: err.format(), problem_code: .Some("db_error") }
@@ -3229,9 +3203,6 @@ priv fn dssh_handle_connect(
     // and remote-daemon start / framed `hello` failed even after any rollback attempt: NEVER
     // fabricate `connected`/`online` with `daemonPid=0`!
     if deploy_bin_opt.is_some() && channel is .BloodNative { .. } && remote_hello_opt.is_none() {
-        if promoted_from_prev.is_none() {
-            let _ = dssh_remove_broken_current_symlink(ssh_bin, base_args, remote_root)
-        }
         if (try domain_ssh_apply_connection_event(
             db,
             host_id,
