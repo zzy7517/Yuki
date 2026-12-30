@@ -430,9 +430,70 @@ priv fn ra_repo_url() -> str needs { std.sys.Env } {
     HUACNLEE_CARGO_REPO
 }
 
+priv fn ra_is_loopback_http(url: str) -> bool {
+    let low = host_ascii_lower(url.trim())
+    host_starts_with(low, "http://127.0.0.1:")
+        || host_starts_with(low, "http://127.0.0.1/")
+        || host_starts_with(low, "http://localhost:")
+        || host_starts_with(low, "http://localhost/")
+        || host_starts_with(low, "http://[::1]:")
+        || host_starts_with(low, "http://[::1]/")
+}
+
+/// Builds hardened `curl` arguments: always `-q` (disables `~/.curlrc` hijacking),
+/// and `--proto =https --tlsv1.2` for all non-loopback URLs.
+pub fn domain_rust_curl_args(url: str, extra: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["-q"]
+    if !ra_is_loopback_http(url) {
+        args.push("--proto")
+        args.push("=https")
+        args.push("--tlsv1.2")
+    }
+    args.push("-fsSL")
+    args.push("-A")
+    args.push("yuki-rust-acceleration")
+    for i in 0..extra.len() {
+        args.push(extra[i].clone())
+    }
+    args.push(url.clone())
+    args
+}
+
+/// Verifies a `.tar.gz` archive before extraction: rejects symlinks, hardlinks, device nodes,
+/// absolute paths, backslash paths, and `..` traversal (`unsafe_archive` protection).
+pub fn domain_rust_verify_tar_archive(archive_path: str) -> Result<(), (str, str)> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let vlist_res = match try ws_cmd_run("tar", .None, ["-tvzf", archive_path.clone()], [("TAR_OPTIONS", "")], 30_000u64, 1_048_576u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Err(("unsafe_archive", "Failed to inspect release archive")),
+    }
+    let ventries = vlist_res.lines()
+    for vi in 0..ventries.len() {
+        let vl = ventries[vi].trim()
+        if vl.is_empty() { continue }
+        let mode_ch = vl.byte(0)
+        if mode_ch != '-' && mode_ch != 'd' {
+            return .Err(("unsafe_archive", "Release archive contains a non-regular entry (symlink/hardlink/device)."))
+        }
+    }
+    let list_res = match try ws_cmd_run("tar", .None, ["-tzf", archive_path.clone()], [("TAR_OPTIONS", "")], 30_000u64, 1_048_576u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Err(("unsafe_archive", "Failed to inspect release archive")),
+    }
+    let entries = list_res.lines()
+    for i in 0..entries.len() {
+        let e = entries[i].trim()
+        if e.is_empty() { continue }
+        if e.byte(0) == '/' || e.byte(0) == '\\' || host_str_contains_byte(e, '\\') || dws_contains_substr(e, "..") {
+            return .Err(("unsafe_archive", "Release archive contains an unsafe path."))
+        }
+    }
+    .Ok(())
+}
+
 priv fn ra_fetch_latest_version() -> Result<str, (str, str)> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let url = "${ra_repo_url()}/releases/latest"
-    let r = match try ws_cmd_run("curl", .None, ["-fsSL", "-A", "yuki-rust-acceleration", "-w", "\n__FINAL_URL__:%{url_effective}", url], [], 15_000u64, 262_144u64) {
+    let curl_args = domain_rust_curl_args(url, ["-w", "\n__FINAL_URL__:%{url_effective}"])
+    let r = match try ws_cmd_run("curl", .None, curl_args, [], 15_000u64, 262_144u64) {
         .Ok(res) if res.ok => res.stdout.into_str_lossy(),
         _ => return .Err(("download_failed", "Failed to query latest huacnlee/cargo release.")),
     }
@@ -713,7 +774,8 @@ priv fn ra_install_local(
     defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
 
     let sums_path = std.path.join(stage_dir, "SHA256SUMS")
-    let dl_sums = match try ws_cmd_run("curl", .None, ["-fsSL", "-A", "yuki-rust-acceleration", "-o", sums_path.clone(), "$base_url/SHA256SUMS"], [], 30_000u64, 65_536u64) {
+    let sums_args = domain_rust_curl_args("$base_url/SHA256SUMS", ["-o", sums_path.clone()])
+    let dl_sums = match try ws_cmd_run("curl", .None, sums_args, [], 30_000u64, 65_536u64) {
         .Ok(r) if r.ok => true,
         _ => false,
     }
@@ -729,7 +791,8 @@ priv fn ra_install_local(
     }
 
     let archive_path = std.path.join(stage_dir, asset)
-    let dl_arc = match try ws_cmd_run("curl", .None, ["-fsSL", "-A", "yuki-rust-acceleration", "-o", archive_path.clone(), "$base_url/$asset"], [], 120_000u64, 4096u64) {
+    let arc_args = domain_rust_curl_args("$base_url/$asset", ["-o", archive_path.clone()])
+    let dl_arc = match try ws_cmd_run("curl", .None, arc_args, [], 120_000u64, 4096u64) {
         .Ok(r) if r.ok => true,
         _ => false,
     }
@@ -745,19 +808,8 @@ priv fn ra_install_local(
         return .Err(("checksum_mismatch", "SHA-256 mismatch for $asset"))
     }
 
-    // Verify archive entries before extracting (`unsafe_archive` protection)
-    let list_res = match try ws_cmd_run("tar", .None, ["-tzf", archive_path.clone()], [("TAR_OPTIONS", "")], 30_000u64, 1_048_576u64) {
-        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
-        _ => return .Err(("unsafe_archive", "Failed to inspect release archive")),
-    }
-    let entries = list_res.lines()
-    for i in 0..entries.len() {
-        let e = entries[i].trim()
-        if e.is_empty() { continue }
-        if e.byte(0) == '/' || e.byte(0) == '\\' || dws_contains_substr(e, "..") {
-            return .Err(("unsafe_archive", "Release archive contains an unsafe path."))
-        }
-    }
+    // Verify archive entries (regular files/dirs only; no symlinks/hardlinks/traversal) before extracting
+    domain_rust_verify_tar_archive(archive_path)?
     let unpack_dir = std.path.join(stage_dir, "unpacked")
     if (try std.sys.Fs.make_dir_all(unpack_dir)) is .Err(err) {
         return .Err(("unsafe_archive", "Failed creating unpack directory: ${err.kind.message()}"))
@@ -768,8 +820,9 @@ priv fn ra_install_local(
     }
 
     let staged_bin = std.path.join(unpack_dir, "cargo")
-    if !ra_is_executable(staged_bin) {
-        return .Err(("invalid_binary", "Cargo binary missing in archive"))
+    match try std.sys.Fs.lstat(staged_bin) {
+        .Ok(st) if st.kind == .File && st.nlink == 1u64 && (st.mode & 0x0049u16) != 0u16 => (),
+        _ => return .Err(("invalid_binary", "Cargo binary missing, non-regular, or hardlinked in archive")),
     }
     let cv_opt = ra_read_version_line(.Some(staged_bin.clone()))
     let .Some(cv) = cv_opt else {
@@ -1111,7 +1164,6 @@ pub fn domain_rust_acceleration_dispatch(
     std.sys.Clock,
     std.sys.Random,
 } {
-    let _ = caller
     if target != "rustAcceleration" {
         return .None
     }
@@ -1119,8 +1171,19 @@ pub fn domain_rust_acceleration_dispatch(
     let is_canonical = for i in 0..known.len() {
         if known[i].action == action { break true }
     } else { false }
-    if !is_canonical && action != "_resolveForProject" {
+    let is_internal = action == "_resolveForProject"
+    if !is_canonical && !is_internal {
         return .None
+    }
+    if is_internal {
+        if !dws_is_internal_caller(caller) {
+            return .None
+        }
+    } else if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "Scope does not allow $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
     }
     let ab = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let ac = std.json.Cursor.new(ab.view_of())

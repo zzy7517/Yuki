@@ -696,7 +696,7 @@ priv fn lfs_unpack_local_package(
         if (try std.sys.Fs.make_dir_all(pkg_dir)) is .Err(_) {
             return .Some("downloadFailed")
         }
-        let dl = match try ws_cmd_run("curl", .None, ["-fsSL", "--max-redirs", "0", "-o", archive_path.clone(), args.url.clone()], [], 300_000u64, 4096u64) {
+        let dl = match try ws_cmd_run("curl", .None, ["-q", "--proto", "=https", "--tlsv1.2", "-fsSL", "--max-redirs", "0", "-o", archive_path.clone(), args.url.clone()], [], 300_000u64, 4096u64) {
             .Ok(r) if r.ok => true,
             _ => false,
         }
@@ -708,6 +708,19 @@ priv fn lfs_unpack_local_package(
     }
     if host_sha256_hex(raw.view_of()) != args.sha256 {
         return .Some("checksumFailed")
+    }
+    let vlist_res = match try ws_cmd_run("tar", .None, ["-tvzf", archive_path.clone()], [("TAR_OPTIONS", "")], 60_000u64, 2_097_152u64) {
+        .Ok(r) if r.ok => r.stdout.into_str_lossy(),
+        _ => return .Some("checksumFailed"),
+    }
+    let vlines = vlist_res.lines()
+    for vi in 0..vlines.len() {
+        let vl = vlines[vi].trim()
+        if vl.is_empty() { continue }
+        let mode_ch = vl.byte(0)
+        if mode_ch != '-' && mode_ch != 'd' {
+            return .Some("checksumFailed")
+        }
     }
     let list_res = match try ws_cmd_run("tar", .None, ["-tzf", archive_path.clone()], [("TAR_OPTIONS", "")], 60_000u64, 2_097_152u64) {
         .Ok(r) if r.ok => r.stdout.into_str_lossy(),

@@ -430,7 +430,6 @@ pub fn domain_layerfs_dispatch(
     std.sys.Clock,
     std.sys.Random,
 } {
-    let _ = caller
     if target != "layerfs" {
         return .None
     }
@@ -441,6 +440,16 @@ pub fn domain_layerfs_dispatch(
     let is_internal = action == "_onReply" || action == "_reclaimSlot" || action == "_checkpointActive"
     if !is_canonical && !is_internal {
         return .None
+    }
+    if is_internal {
+        if !dws_is_internal_caller(caller) {
+            return .None
+        }
+    } else if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "Scope does not allow $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
     }
     let ab = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let ac = std.json.Cursor.new(ab.view_of())

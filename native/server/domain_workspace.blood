@@ -1247,6 +1247,12 @@ priv fn dws_ensure_temp_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerE
 // ============================================================================
 
 /// Dispatches all 19 `D15 Workspace` canonical non-browser ops (15 `taskWorkspace.*` + 4 `workspaces.*`).
+/// Strictly verifies an in-process internal host caller (`conn_id == 0`, no paired device,
+/// local loopback) for unadvertised internal `_*` dispatch hooks.
+priv fn dws_is_internal_caller(caller: CallerContext) -> bool {
+    caller.conn_id == 0u64 && caller.device_id.is_none() && caller.transport == .LocalLoopback
+}
+
 pub fn domain_workspace_dispatch(
     db: SqliteDb,
     mut rt: HostRuntimeState,
@@ -1264,7 +1270,6 @@ pub fn domain_workspace_dispatch(
     std.sys.Clock,
     std.sys.Random,
 } {
-    let _ = caller
     if target == "layerfs" {
         return domain_layerfs_dispatch(db, mut rt, target, action, args_raw, caller, now_ms)
     }
@@ -1392,6 +1397,9 @@ pub fn domain_workspace_dispatch(
             return .Some(domain_layerfs_unmount_finished(db, mut rt, mid_opt, false, now_ms))
         }
         if action == "_pollDelivery" {
+            if !dws_is_internal_caller(caller) {
+                return .None
+            }
             let evs = domain_workspace_poll_delivery(db, rt, now_ms)
             return .Some(.Ok { result_json: "{\"polled\":true}", events: move evs })
         }

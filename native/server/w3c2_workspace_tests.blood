@@ -233,7 +233,10 @@ test "W3C2 M-081 delivery policy available/permitted/advance 3-attempt caps, pro
 
         // Fail the queued run and verify 30s poller settles delivery to paused(failed)!
         db.exec("UPDATE task_run SET status = 'failed' WHERE task_id = 't1' AND id LIKE 'yuki-delivery-%';")?
-        let poll_res = domain_workspace_dispatch(db, mut rt, "workspaces", "_pollDelivery", "{}", caller, 2000i64)
+        // WS/external caller (`conn_id >= 1`) MUST NOT access internal `workspaces._pollDelivery`!
+        assert domain_workspace_dispatch(db, mut rt, "workspaces", "_pollDelivery", "{}", caller, 2000i64).is_none()
+        let internal_caller = CallerContext.local(0u64, 2000i64)
+        let poll_res = domain_workspace_dispatch(db, mut rt, "workspaces", "_pollDelivery", "{}", internal_caller, 2000i64)
         let .Some(.Ok { result_json: poll_json, events: poll_evs }) = poll_res else { assert false; return }
         assert poll_json.contains("\"polled\":true") && poll_evs.len() == 1u64
         let phase_after = db.query_text("SELECT json_extract(delivery, '$.phase') FROM task_workspace WHERE task_id = 't1' AND directory_id = 'd1';")?
@@ -873,5 +876,119 @@ test "W3C2 M-087 Bug Review has_children exclusion, ownsBranch, branchPrefix val
         let nm_res = domain_workspace_dispatch(db, mut rt, "taskWorkspace", "status", "{\"taskId\":\"t-git-nomatch\"}", caller, 1000i64)
         let .Some(.Err { problem_code: .Some(c_nm), .. }) = nm_res else { assert false; return }
         assert c_nm == "no_workspace"
+    }
+}
+
+// ============================================================================
+// Security Hardening Regression Tests (#1083): Internal Hook Gating, Scope Enforcement & Archive/Curl Hardening
+// ============================================================================
+
+test "W3C2 security: internal _* hooks reject WS/paired callers, read-scoped paired device gets insufficient_scope, and tar symlink/hardlink rejected as unsafe_archive" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3c2-sec")?
+        defer tmp.close_quiet()
+        let db = w3c2_open_db(tmp.path())?
+        defer db.close_quiet()
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+
+        db.exec("INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m1', 'primary', 'local', 'online', 100);")?
+
+        let ws_caller = CallerContext.local(1u64, 1000i64)
+        let paired_read = CallerContext {
+            conn_id: 2u64,
+            device_id: .Some("dev-iphone"),
+            transport: .ScopedBearer,
+            scopes: .Some(["read"]),
+            peer_uid: .None,
+            authenticated_at_ms: 1000i64,
+        }
+        let paired_star = CallerContext {
+            conn_id: 3u64,
+            device_id: .Some("dev-ipad"),
+            transport: .ScopedBearer,
+            scopes: .Some(["*"]),
+            peer_uid: .None,
+            authenticated_at_ms: 1000i64,
+        }
+        let internal_caller = CallerContext.local(0u64, 1000i64)
+
+        // 1. ALL 5 unadvertised `_*` internal hooks MUST return `.None` to WS & paired callers!
+        assert domain_workspace_dispatch(db, mut rt, "workspaces", "_pollDelivery", "{}", ws_caller, 1000i64).is_none()
+        assert domain_workspace_dispatch(db, mut rt, "workspaces", "_pollDelivery", "{}", paired_star, 1000i64).is_none()
+        assert domain_workspace_dispatch(db, mut rt, "layerfs", "_reclaimSlot", "{\"machineId\":\"m1\"}", ws_caller, 1000i64).is_none()
+        assert domain_workspace_dispatch(db, mut rt, "layerfs", "_reclaimSlot", "{\"machineId\":\"m1\"}", paired_star, 1000i64).is_none()
+        assert domain_workspace_dispatch(db, mut rt, "layerfs", "_onReply", "{\"conversationId\":\"c1\"}", ws_caller, 1000i64).is_none()
+        assert domain_workspace_dispatch(db, mut rt, "layerfs", "_checkpointActive", "{}", ws_caller, 1000i64).is_none()
+        assert domain_workspace_dispatch(db, mut rt, "rustAcceleration", "_resolveForProject", "{\"projectId\":\"p1\"}", ws_caller, 1000i64).is_none()
+        assert domain_workspace_dispatch(db, mut rt, "rustAcceleration", "_resolveForProject", "{\"projectId\":\"p1\"}", paired_star, 1000i64).is_none()
+
+        // In-process internal caller (`conn_id == 0`) IS allowed!
+        assert domain_workspace_dispatch(db, mut rt, "workspaces", "_pollDelivery", "{}", internal_caller, 1000i64).is_some()
+        assert domain_workspace_dispatch(db, mut rt, "layerfs", "_checkpointActive", "{}", internal_caller, 1000i64).is_some()
+        assert domain_workspace_dispatch(db, mut rt, "rustAcceleration", "_resolveForProject", "{\"projectId\":\"p1\"}", internal_caller, 1000i64).is_some()
+
+        // 2. Read-scoped paired device MUST be rejected with `insufficient_scope` on mutating `layerfs.*` and `rustAcceleration.*` ops!
+        let r_li = domain_workspace_dispatch(db, mut rt, "layerfs", "install", "{\"machineId\":\"m1\"}", paired_read, 1000i64)
+        let .Some(.Err { problem_code: .Some(c_li), .. }) = r_li else { assert false; return }
+        assert c_li == "insufficient_scope"
+
+        let r_ll = domain_workspace_dispatch(db, mut rt, "layerfs", "setLimit", "{\"machineId\":\"m1\",\"maxWorkspaces\":16}", paired_read, 1000i64)
+        let .Some(.Err { problem_code: .Some(c_ll), .. }) = r_ll else { assert false; return }
+        assert c_ll == "insufficient_scope"
+
+        let r_re = domain_workspace_dispatch(db, mut rt, "rustAcceleration", "setEnabled", "{\"enabled\":true}", paired_read, 1000i64)
+        let .Some(.Err { problem_code: .Some(c_re), .. }) = r_re else { assert false; return }
+        assert c_re == "insufficient_scope"
+
+        let r_ri = domain_workspace_dispatch(db, mut rt, "rustAcceleration", "install", "{}", paired_read, 1000i64)
+        let .Some(.Err { problem_code: .Some(c_ri), .. }) = r_ri else { assert false; return }
+        assert c_ri == "insufficient_scope"
+
+        // Read-only `status` IS allowed for read-scoped paired device
+        let r_ls = domain_workspace_dispatch(db, mut rt, "layerfs", "status", "{\"machineId\":\"m1\"}", paired_read, 1000i64)
+        let .Some(.Ok { .. }) = r_ls else { assert false; return }
+        let r_rs = domain_workspace_dispatch(db, mut rt, "rustAcceleration", "status", "{}", paired_read, 1000i64)
+        let .Some(.Ok { .. }) = r_rs else { assert false; return }
+
+        // 3. Hardened curl arguments: `-q` always present; `--proto =https --tlsv1.2` for non-loopback; loopback HTTP allowed!
+        let https_args = domain_rust_curl_args("https://github.com/huacnlee/cargo/releases/latest", [])
+        assert https_args.len() >= 5u64 && https_args[0] == "-q"
+        assert host_vec_contains_str(https_args, "--proto") && host_vec_contains_str(https_args, "=https") && host_vec_contains_str(https_args, "--tlsv1.2")
+        let loop_args = domain_rust_curl_args("http://127.0.0.1:18080/releases/latest", [])
+        assert !loop_args.is_empty() && loop_args[0] == "-q" && !host_vec_contains_str(loop_args, "=https")
+
+        // 4. `domain_rust_verify_tar_archive`: rejects symlink AND hardlink entries with `unsafe_archive`, accepts clean regular tarball!
+        let tar_src = std.path.join(tmp.path(), "tar-src")
+        std.sys.Fs.make_dir_all(tar_src)?
+        let regular_f = std.path.join(tar_src, "cargo")
+        std.sys.Fs.write(regular_f, host_str_bytes("#!/bin/sh\necho ok\n").into_vec())?
+
+        let good_tar = std.path.join(tmp.path(), "good.tar.gz")
+        let _ = ws_cmd_run("tar", .Some(tar_src.clone()), ["-czf", good_tar.clone(), "cargo"], [], 10_000u64, 4096u64)?
+        assert domain_rust_verify_tar_archive(good_tar) is .Ok(())
+
+        // Symlink archive MUST be rejected as `unsafe_archive`
+        let sym_dir = std.path.join(tmp.path(), "tar-sym")
+        std.sys.Fs.make_dir_all(sym_dir)?
+        let _ = ws_cmd_run("ln", .Some(sym_dir.clone()), ["-s", "/etc/passwd", "cargo"], [], 5_000u64, 1024u64)?
+        let sym_tar = std.path.join(tmp.path(), "sym.tar.gz")
+        let _ = ws_cmd_run("tar", .Some(sym_dir.clone()), ["-czf", sym_tar.clone(), "cargo"], [], 10_000u64, 4096u64)?
+        match domain_rust_verify_tar_archive(sym_tar) {
+            .Err((code, _)) => assert code == "unsafe_archive",
+            .Ok(()) => assert false,
+        }
+
+        // Hardlink archive MUST be rejected as `unsafe_archive`
+        let hl_dir = std.path.join(tmp.path(), "tar-hl")
+        std.sys.Fs.make_dir_all(hl_dir)?
+        std.sys.Fs.write(std.path.join(hl_dir, "real"), host_str_bytes("x").into_vec())?
+        let _ = ws_cmd_run("ln", .Some(hl_dir.clone()), ["real", "cargo"], [], 5_000u64, 1024u64)?
+        let hl_tar = std.path.join(tmp.path(), "hl.tar.gz")
+        let _ = ws_cmd_run("tar", .Some(hl_dir.clone()), ["-czf", hl_tar.clone(), "real", "cargo"], [], 10_000u64, 4096u64)?
+        match domain_rust_verify_tar_archive(hl_tar) {
+            .Err((code, _)) => assert code == "unsafe_archive",
+            .Ok(()) => assert false,
+        }
     }
 }
