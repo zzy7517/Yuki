@@ -1,10 +1,11 @@
 # Yuki 服务端 Blood 迁移手册
 
-**Blood Host 运行服务端。Yuki 用 Blood 实现 ACP Client 和 Lody 扩展协议，直接复用 LodyAI 的厂商 Adapter，最终彻底移除 `@botiverse/oar`。** 接手新一轮开发时，先读[第三阶段原生服务端计划](#native-server)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
+**Blood Host 运行服务端。Yuki 用 Blood 实现 ACP Client 和 Lody 扩展协议，直接复用 LodyAI 的厂商 Adapter。`@botiverse/oar` 已在 Wave 9 移除。** 接手新一轮开发时，先读[Wave 13–15 任务和验收](#waves-13-15)，再查[第三阶段分工](#native-parallel)。验收以生产入口、状态归属、旧实现退出和功能等价为准。第二阶段的 Wasm 规则和回放用例作为已有基础。
 
 **所有步骤以现有的 `blood-migration-guide` 为开发和集成分支。** 该分支已同步 #455–#459。开工时由 T01 按 N0 核验并发布实际开发基线 SHA。可直接在该分支开发，也可从这个 SHA 切出[临时 worktree](#native-branch) 并行开发。每项完成后都合回 `blood-migration-guide`，不单独向 `main` 交付。
 
 - [第三阶段 · 将 Yuki 服务端迁移到 Blood（N0–N7）](#native-server)
+- [Wave 13–15 · 补齐执行链路、实机验收与切换默认入口](#waves-13-15)
 - [后续待办 · Windows 原生 Blood Host](#windows-native-host)
 - [N2 · Blood ACP Client、Lody 扩展与 Adapter 接入](#native-acp)
 - [13 个任务与联合验收](#native-parallel) · [按任务生成文件清单](#native-files)
@@ -28,18 +29,18 @@
 
 **目标架构**。Blood 负责启动、客户端连接、存储、会话、任务、远端执行和恢复。仅使用 ACP Agent 时，关闭 Yuki 的 Node Host 仍能聊天、执行工具和任务、重启续聊。JS 插件可按需使用独立进程，插件进程退出不能中断其他会话。外部 Agent 自身的运行时与 Yuki 的服务端分开核算。
 
-**进度快照 · 2026-12-30 · Wave 12（N7 独立 Host 全量 292 项规范 Static Ops、32/32 常规 State Targets 与 S1–S5/F1–F5 收口）**（Linux x64 临时目录 + 离线夹具 + 本机回环实测）。
+**进度快照 · 2026-12-30 · Wave 12**。Linux x64 使用临时目录、离线夹具和本机回环验证。下文区分 Node Host 调用 Blood 子服务与独立 Blood Host。首批 macOS、Linux 切换条件见 [Wave 14](#wave-14)。
 
 **Wave 9 复审**（[复盘 196](../postmortem/196-leader-driver-retired.md)）。Linux x64 和 Apple Silicon 在存在可执行的 `yuki-server` 时自动选择 Blood Broker。本机 Codex、Claude 的受限启动使用内置 `leader-acp`，复用 [Leader 权限策略](../packages/runtimes/src/leader.ts)。两文件 SSH 部署由 Node 守护进程直接托管 Claude 和受限 Codex，见[复盘 197](../postmortem/197-ssh-cli-session.md)。已撤销 `YUKI_RUNTIME_ADAPTERS=oar`。验收时分开记录注册、启动、首轮、重连，不能从注册表的 17/16 项推断可用性。
 
-- **已验证并接入生产路径（Linux x64）**：
+- **Linux x64 已验证的入口**：
   - **N0–N1**：Linux x64 `LocalDaemon` 默认选用 Blood `yuki-server broker`（`ece59c47`），已补齐并发 ACP `session.start` 与 `N=1/20/100` 配对基准（`f99ad500`、[运行基线](blood-n0-baseline.md)）、版本代次隔离及握手超时回收测试（[blood-broker-n1.test.ts](../apps/host/test/blood-broker-n1.test.ts)、[blood-cutover-default-n3.test.ts](../apps/host/test/blood-cutover-default-n3.test.ts)）。
   - **N2（Wave 9 完成 OAR 全仓退场）**：正式 `startHost()` 已将 Lody 厂商 Adapter（`codex`、`claude`）、Tier-1 原生 ACP CLI（`opencode`、`antigravity`、`grok`、`vibe`、`codebuddy`、`devin`、`kimi`）及 `acp` / `acp.<slug>` 路由到 Blood ACP Client + Lody 扩展（`52edc06c`、`778b15cf`，见[blood-oar-exit-n2.test.ts](../apps/host/test/blood-oar-exit-n2.test.ts) 与[OAR 退场台账](blood-oar-exit-ledger.md)）。Wave 9 已彻底删除 `apps/remote/src/daemon/oar-adapter.ts`、`packages/runtimes/src/oar-boundary.ts`、Blood Broker 过渡 OAR 分支、`patches/@botiverse__oar@0.159.1.patch` 及 `pnpm-workspace.yaml` / `pnpm-lock.yaml` 中的全部 `@botiverse/oar` 记录（全仓代码、测试、脚本、配置与锁文件 **0** 处依赖/引用）；缺依赖或旧 `"oar"` 协议均失败关闭。
   - **N3**：完成正式 Host 会话语义对照、6 行故障注入矩阵、任务审批重启恢复与 `sessions/blood/*` 拆分（`27544391`、`8838aaeb`，见[blood-n3-parity.test.ts](../apps/host/test/blood-n3-parity.test.ts)、[blood-cp1-formal-host.test.ts](../apps/host/test/blood-cp1-formal-host.test.ts)）。
   - **N4–N6**：Linux x64 Host 生产装配已接入 `yuki-server` 的 `tasks-serve`、`workspace-serve`、`pty-serve`、`memory-serve`、`library-serve`、`remote-daemon`（含 SSH 原子部署）及按需隔离的 `blood-plugin-host.ts`（见[blood-n4-n5-prod-wire.test.ts](../apps/host/test/blood-n4-n5-prod-wire.test.ts)、[blood-n5-remote-ssh.test.ts](../apps/host/test/blood-n5-remote-ssh.test.ts)、[blood-n6-prod-wire.test.ts](../apps/host/test/blood-n6-prod-wire.test.ts)、[blood-terminal-n5.test.ts](../apps/host/test/blood-terminal-n5.test.ts)、[blood-memory-n5.test.ts](../apps/host/test/blood-memory-n5.test.ts)、[blood-schedules-t12.test.ts](../apps/host/test/blood-schedules-t12.test.ts)、[blood-cross-path-e2e.test.ts](../apps/host/test/blood-cross-path-e2e.test.ts)）。
-  - **N7（Wave 11A–12 收口至 292 项规范静态 `hello.ops`、32/32 常规 State Targets、S1–S5 与 F1–F5 全部完成）**：独立 `yuki-server host` 已在 84 个内嵌编译迁移的 `yuki.sqlite` 上收口全部 **27** 个领域模块、**292** 项规范静态 `hello.ops`（`175` P0 + `117` Wave 12 P1/S3/S4，`hello.ops \ OPERATION_ACTIONS === ∅`，**0** 项非规范旧 op）、**32/32** 常规响应式 state targets（**19** 项 Eager 静态目标 + **5** 项按需静态目标 + **8** 类动态目标家族，经 TypeScript `TypeChecker` `runtime-schema-validator.ts` 0 漂移校验）、S1 单写者纪元与迁移一致性、S2 原生安全边界、S3 浏览器 14 ops + 2 动态目标家族与按需伴生协议、S4 生产隔离 JS 插件真实调用链（含动态 `wireOps` 三层命名空间隔离）、S5 `dlopen` TLS `wss://` shim / musl 静态 SQLite 守卫 / Universal `Yuki.app` 零 JIT 签名与六平台矩阵（[blood-platform-matrix.md](blood-platform-matrix.md)）、以及主进程内 `--host`、`--web-dir`、`--token-file`、`--allow-origin`、`--worktrees-dir`、`--relay`、`--relay-join-secret`、`--devbox`、`--checkout`、`--dev` 全量参数与 `/upgrade/status`、`/upgrade/verification` HTTP 路由（见[blood-contract-catalog.test.ts](../apps/host/test/blood-contract-catalog.test.ts)、[blood-n7-client-bootstrap.test.ts](../apps/host/test/blood-n7-client-bootstrap.test.ts)、[blood-n7-browser-s3.test.ts](../apps/host/test/blood-n7-browser-s3.test.ts)、[blood-n7-plugins-s4.test.ts](../apps/host/test/blood-n7-plugins-s4.test.ts)、[blood-n7-relay-devbox.test.ts](../apps/host/test/blood-n7-relay-devbox.test.ts)、[blood-n7-legacy-disabled.test.ts](../apps/host/test/blood-n7-legacy-disabled.test.ts)、[blood-macos-smoke.mjs](../scripts/blood-macos-smoke.mjs) 与[N7 对齐矩阵](blood-n7-parity-matrix.md)）。
+  - **N7（Wave 11–12）**。独立 Host 实现 27 个领域模块，注册 292 个静态操作和 32 类常规状态目标，含 19 项首屏、5 项按需静态和 8 类动态目标。见[协议对齐矩阵](blood-n7-parity-matrix.md)、[执行回归](../postmortem/212-host-turn-dispatch.md)和[收尾任务](#waves-13-15)。接口注册和类型检查只证明协议覆盖，实际执行与平台发布分别验收。
 - **尚未完成 / 尚未真机验证的边界**：
-  - 默认主机入口与旧 Node Host 回滚路径**按计划继续保留**（`YUKI_HOST_BACKEND` 默认仍为 `node`，未删除旧 Node Host 代码）：待 macOS Apple Silicon / Intel Mac 真机与 GitHub Actions CI 完成实测验收后再评估切换默认值与清理旧路径。
+  - 默认主机入口与旧 Node Host 回滚路径**按计划继续保留**（`YUKI_HOST_BACKEND` 默认仍为 `node`，未删除旧 Node Host 代码）：按 Wave 14 的实机结果逐平台切换，仍有用户依赖的入口继续保留。
   - 真实在线厂商 CLI、真实远端 OpenSSH 机器（`YUKI_SSH_LAB`）、真实手机 Relay 配对、macOS Apple Silicon / Intel Mac / Linux arm64 / Windows 原生编译与签名/公证/升级包均**未实测**。**首批跨平台与全量切主联合验收尚未通过。**
 
 **验证独立主机**。先用 `node scripts/native.mjs server:build` 构建本机二进制，再用私有临时数据目录启动。以下命令适用于 macOS 和 Linux 的源码检出。
@@ -48,13 +49,13 @@
 YUKI_HOST_BACKEND=blood pnpm --filter @yuki/host serve --data-dir "$(mktemp -d)" --port 0
 ```
 
-用输出的地址请求 `/version`，确认 `engine` 为 `blood`。CLI 在加载 Node Host 前把进程交给原生服务，已完整支持 `--host`、`--web-dir`、`--token-file`、`--allow-origin`、`--worktrees-dir`、`--relay`、`--relay-join-secret`、`--devbox`、`--checkout` 与 `--dev`。测试 ACP 时可设置 `YUKI_ACP_COMMAND` 和按空白分隔的 `YUKI_ACP_ARGS`。默认仍启动 Node Host。
+用输出的地址请求 `/version`，确认 `engine` 为 `blood`。CLI 在加载 Node Host 前把进程交给原生服务，已完整支持 `--host`、`--web-dir`、`--token-file`、`--allow-origin`、`--worktrees-dir`、`--relay`、`--relay-join-secret`、`--devbox`、`--checkout` 与 `--dev`。当前独立 Host 的[执行入口](../native/server/host_api.blood)需要显式指定 ACP 命令。测试可设置 `YUKI_ACP_COMMAND` 和按空白分隔的 `YUKI_ACP_ARGS`。这条路径只验证已指定命令时的执行。W13-02 还要验证两个变量都未设置的首次启动。默认仍启动 Node Host。
 
 勾选只表示该条所列范围有证据。第一、二阶段的 Wasm 成果与第三阶段原生接管分别记录。
 
 先按[任务表](#native-parallel)分配负责人，再用[单项任务提示词](#native-prompt)交接。T01–T13 是可以并行推进的工作，N0–N7 是原生服务端的验收阶段。第二阶段的 [P0–P6](#roadmap) 仅用于追溯已有 Wasm 行为。
 
-[原 N0 契约](blood-n0-contracts.md)的 B.1 双后端、CP1 双驱动对照和 N7 保留 OAR 适配进程描述的是旧计划。后续执行以下 [N2](#native-acp) 和 N7 退出条件。T02 负责 OAR 退场，T03 只依赖规范化的驱动事件。
+[原 N0 契约](blood-n0-contracts.md)的 B.1 双后端、CP1 双驱动对照和 N7 保留 OAR 适配进程描述的是旧计划。后续执行以下 [N2](#native-acp) 和 N7 退出条件。OAR 已在 Wave 9 退场。T02 负责执行和协议转换，T03 只依赖规范化的驱动事件。
 
 ### 最终运行结构
 
@@ -249,7 +250,7 @@ git ls-tree -r --name-only "$base" -- apps/host/src/{sessions,local-daemon} apps
 
 #### 分支与临时 worktree
 
-**N0–N7、T01–T13、T09 的 L0–L3，以及后续修复、联调和文档更新，都以 `blood-migration-guide` 为唯一集成分支。** 单人可以直接在该分支开发。多人并行时，每项从该分支已确认的提交创建独立临时分支和 worktree，避免多个工作树同时检出同一个分支。
+**Wave 13–15、N0–N7、T01–T13、T09 的 L0–L3，以及后续修复、联调和文档更新，都以 `blood-migration-guide` 为唯一集成分支。** 单人可以直接在该分支开发。多人并行时，每项从该分支已确认的提交创建独立临时分支和 worktree，避免多个工作树同时检出同一个分支。
 
 **主线已同步。** `blood-migration-guide` 已包含 #455–#459。[主线提交 `ce8eb4f5`](https://github.com/zzy7517/Yuki/pull/459) 用于复查文件清单，[合并提交 `d626e135`](https://github.com/zzy7517/Yuki/commit/d626e135078aba9a0ccbfe5ab5b07728820499a8) 用于核验同步记录。后续任务使用 T01 发布的实际基线。
 
@@ -325,7 +326,7 @@ cp -R native/transport "$work/probe"
 
 ### N2 · 用 Blood 实现 ACP Client 和 Lody 扩展，复用厂商 Adapter（T02、T03）
 
-T02 负责 ACP 握手、能力协商、进程、输入输出和错误。T03 负责轮次、队列、提交位置与恢复。每个会话只允许一个驱动。启动结果未知时不得切换后端重试。
+T02 负责 ACP 握手、能力协商、进程、输入输出和错误。T03 负责轮次、队列、提交位置与恢复。每个会话只允许一个驱动。启动结果未知时不得切换后端重试。下面的勾选项限于各自标明的驱动或 Broker 测试。独立 Host 的自动安装、随包交付和交互回传按 [W13-01 至 W13-03](#waves-13-15) 验收。
 
 #### 接入边界
 
@@ -405,7 +406,7 @@ pnpm exec vitest run \
 
 #### N5 · 执行机器、终端、工作区、用量与记忆（T03、T05–T08、T11）
 
-- [x] Linux 上通过 [Host 资源服务](../apps/host/test/blood-resources.test.ts)调用 Blood `machine.resources`，核对 ACP 进程树归属。原生 PTY 已用真实 shell 验证交互、取消和退出，正式终端入口仍待接通。
+- [x] Linux 上通过 [Host 资源服务](../apps/host/test/blood-resources.test.ts)调用 Blood `machine.resources`，核对 ACP 进程树归属。原生 PTY 已用真实 shell 验证交互、取消和退出，独立主机已覆盖[本机终端入口](../apps/host/test/blood-n7-client-bootstrap.test.ts)。远端见 W13-07。
 - [x] Linux x64 Host 生产装配已将任务/蜂群（`tasks-serve`）、工作区/LayerFS（`workspace-serve`）、PTY 终端（`pty-serve`）与记忆日志（`memory-serve`）接入编译版 `yuki-server`，并提供独立 `remote-daemon` 与原子 SSH 部署路径（离线夹具验证见[blood-n4-n5-prod-wire.test.ts](../apps/host/test/blood-n4-n5-prod-wire.test.ts)、[blood-n5-remote-ssh.test.ts](../apps/host/test/blood-n5-remote-ssh.test.ts)、[blood-terminal-n5.test.ts](../apps/host/test/blood-terminal-n5.test.ts)、[blood-memory-n5.test.ts](../apps/host/test/blood-memory-n5.test.ts)；真实 SSH 宿主机、真实手机与非 Linux 平台未测）。
 - [ ] **机器与远端执行**。接管机器注册、SSH 配置、部署、直连、重试、接回、PTY、进程树与资源统计。验证 Mac 直连 Devbox、断开 SSH 后续跑、独立 Devbox Host 经 Relay 接入手机。区分远端 daemon 和可独立接受配对的 Host。真实 SSH 与手机验证单独记证据。
 - [x] 原生 Git 清理补扫后复查丢弃授权，读取中途发生 EIO 时停止。见[复盘 147](../postmortem/147-worktree-final-policy.md)。
@@ -428,12 +429,87 @@ pnpm exec vitest run \
 
 #### N7 · 切换主进程、存储与发布链路（T01 牵头，全体复验）
 
-- [x] [独立 Blood Host 端到端验收](../apps/host/test/blood-n7-full-host-e2e.test.ts)、[客户端 CRUD/查询对齐](../apps/host/test/blood-n7-client-parity.test.ts)、[Web/Auth 启动对齐](../apps/host/test/blood-n7-web-auth.test.ts)、[原生 Relay/Devbox 子命令](../apps/host/test/blood-n7-relay-devbox.test.ts)与[独立启动器](../apps/host/src/blood-host-launcher.ts)（`YUKI_HOST_BACKEND=blood`，[blood-host-launcher-n7.test.ts](../apps/host/test/blood-host-launcher-n7.test.ts)）已在 Linux x64 离线夹具上验证零 Node Host / 零 OAR 启动 84 迁移 `yuki.sqlite`、RFC 6455 WebSocket、83 项 `hello.ops`、8 目标初始 `hello.state`、静态 Web 与鉴权、`relay-bridge`/`devbox-serve`、隔离插件崩溃不中断会话及 `SIGTERM` 零孤儿退出；默认仍保持 `YUKI_HOST_BACKEND=node` 直到补齐剩余客户端 ops、主进程内 Relay/Devbox 装配并在真机完成切主验证。
+- [x] Linux x64 隔离环境已验证[独立启动器](../apps/host/test/blood-host-launcher-n7.test.ts)、[内嵌迁移与服务启动](../apps/host/test/blood-n7-full-host-e2e.test.ts)、[Web 鉴权](../apps/host/test/blood-n7-web-auth.test.ts)、[Relay 与 Devbox 子命令](../apps/host/test/blood-n7-relay-devbox.test.ts)及[旧入口禁用](../apps/host/test/blood-n7-legacy-disabled.test.ts)。当前协议规模见 [Wave 12 快照](#native-server)，桌面默认入口仍为 Node Host。
 - [ ] 从 [main.ts](../apps/host/src/main.ts)、[host.ts](../apps/host/src/host.ts) 和 [product.ts](../apps/host/src/product.ts) 逐项追踪启动与退出。接管设置、设备、账号、服务注册、迁移、数据库、HTTP、Wire、事件订阅、升级和资源释放。核对[客户端协议](adr/0012-client-protocol.md)与[中继](subsystems/relay.md)。不能遗漏仍由旧主机定时触发的后台任务。
 - [x] [旧 Host 升级演练](blood-n7-sqlite-acceptance.md)验证同结构回滚保留已确认写入，结构或迁移校验值变化时停止自动降级。
 - [ ] 切换数据库前停止旧写入，排空或隔离旧代会话，验证备份可恢复。迁移失败不发布新服务。成功后核对行数、关联、游标及旧客户端行为。旧版本读不了新库时，先提供可验证的降级或数据转换方案，禁止用旧备份直接覆盖升级后新增的数据。
 - [ ] 桌面包逐架构检查签名、公证、安装后首次启动及升级。Linux 检查实际 libc 下限。若 SSH 远端随包增加原生文件，先提交版本协商、平台选择、校验、缓存与原子回滚方案并更新部署测试。保留未升级远端的两文件通道及中继体积约束。
 - [ ] 在干净安装环境检查依赖树、桌面与 SSH 产物、进程树，确认无直接或间接 OAR 依赖、旧适配进程或回退入口。分别验证标准 ACP 直连和外部 Lody Adapter，记录实际启动命令及运行依赖。关闭 Node Host 自动启动，经 Blood Host 和 Blood ACP 完成聊天、任务、工具审批、取消、重启和接回。终止 JS 插件宿主，确认无关会话继续。清除旧启动器、打包项、依赖和回退开关。
+
+<a id="waves-13-15"></a>
+
+### Wave 13–15 · 从安装到独立 Blood Host 接管
+
+[Wave 13 开发](#wave-13) · [Wave 14 实机验收](#wave-14) · [Wave 15 切换与清理](#wave-15)
+
+**先做 macOS 和 Linux。** 用户安装 Yuki，选择 Codex 或 Claude，按提示登录或配置凭据，就能开始聊天。内置路径无需用户安装 Node、npm、ACP 扩展或另填启动命令。用户仍能指定自己的 CLI，原生 ACP 和自定义 Agent 保留各自的入口。[Windows 原生支持](#windows-native-host)另行排期。
+
+**核对基线**为 [`66be2e38`](https://github.com/zzy7517/Yuki/tree/66be2e38cecb961c2784e9e94306bd73838528b1)。以下任务沿用 [T01–T13 分工](#native-parallel)和[分支约定](#native-branch)。每一步都从最新 `blood-migration-guide` 开发，可切临时 worktree，统一交回该分支。W 编号表示本轮交付，T 编号表示长期模块归属。
+
+#### 已验证的起点
+
+- [x] [独立 Host 注册表](../native/server/host_registry.blood)已有 292 个静态操作和 32 类常规状态目标。可用[契约测试](../apps/host/test/blood-contract-catalog.test.ts)核对名称、类型和动态子会话订阅。功能验收还要检查操作产生的外部结果。
+- [x] Linux x64 的[离线回归](../apps/host/test/blood-n7-client-bootstrap.test.ts)已验证显式指定 ACP 命令后的聊天、本机单人任务重跑、手动与自动计划、启动失败、取消排队消息和重启续排。[无头客户端](../apps/host/test/blood-live-host-bootstrap.test.ts)已在正常和强制退出后重连。
+- [x] [插件双客户端隔离](../apps/host/test/blood-n7-plugin-wire.test.ts)、[本机和模拟 SSH 额度](../postmortem/210-subscription-quota-probe.md)、[本机启停保留远端运行记录](../postmortem/208-host-restart-remote-runs.md)已有回归。真实厂商、SSH、手机和安装包证据另记在 Wave 14。
+
+<a id="wave-13"></a>
+
+#### Wave 13 · 接通实际执行
+
+先由 T01 确认共用的启动参数、驱动回执和机器身份接口。各负责人可以用同一份离线夹具并行开发。各模块负责人交付调用方和测试，T01 统一合入 Host 入口，避免多人同时改 `host_api.blood`、`host_boot.blood` 和注册表。每项合回前都要从真实客户端或 Wire 入口复验，不能止于模块单测。
+
+首个联合验收场景用空数据目录安装 Yuki。选择 Codex 后看到 CLI 安装进度，完成授权后给 Leader 发第一条消息。再建普通聊天，让工具在临时目录写一份文件，先拒绝再批准，核对落盘次数。退出并重开后确认历史保留，换 Claude 重跑。若安装、登录或请求失败，主机返回对应原因和可执行的下一步，客户端只显示主机声明的能力。
+
+##### W13-01 · Blood 管理厂商 CLI，T02 负责
+
+- [ ] 在**执行机器**上解析运行时。用户明确指定的 CLI 优先，指定无效时显示路径错误。否则使用已验证的托管版本，缺失时自动安装。识别现有本机 CLI，允许用户选择复用，禁止覆盖用户自行安装的文件。自定义 ACP 命令只用于相应配置。
+- [ ] 按平台、架构和版本选择官方来源，下载到临时目录，核对固定摘要或签名后原子切换。并发首次启动只安装一次。安装与升级可查看进度、取消和重试。运行中的会话继续使用原版本，更新失败保留上一份可用版本。已安装时离线可启动，首次离线时明确指出缺项。
+- [ ] 在设置中区分安装、登录、可用、失败，显示机器、来源和版本。切换账号时隔离凭据和缓存，测试连接与额度查询使用同一账号。用空目录、损坏缓存、下载中断、并发启动、路径含空格和双账号切换验收。自动化测试用本机回环下载源和临时目录。
+
+##### W13-02 · 随包交付 Adapter，T02 负责，T01 配合打包
+
+- [ ] 先用[已验证版本](acp-extensions.md)的 LodyAI Codex、Claude Adapter 构建独立入口。记录上游提交、依赖锁、产物摘要、许可证与署名。随桌面包提供兼容的 JS 运行环境，按需拉起。厂商 CLI 由 W13-01 管理。原生 ACP Agent 直接启动，不重复包一层 Adapter。
+- [ ] 由 Blood 根据机器、运行时、账号和角色生成一份启动配置，交付可执行文件、参数数组、工作目录及授权附加目录、必要环境、模型、推理强度、系统提示和工具。聊天、任务、计划、重连复用同一解析流程。保留[受限 Leader 的权限检查](../postmortem/196-leader-driver-retired.md)。不把凭据写进命令行、日志、诊断包或版本清单。
+- [ ] 桌面包、独立 Linux 服务和 SSH 目标分别验证资源定位。远端按目标平台安装或同步匹配的 Adapter 与运行环境，复用版本缓存。旧远端保留两文件兼容通道。对照[现有运行时目录](../apps/host/src/runtime-adapters.ts)逐个列出内置、原生直连、自定义及暂不支持的路径和原因。
+- [ ] 使用未安装全局 Node、npm 和 Adapter 的隔离环境，不设置 `YUKI_ACP_COMMAND`。分别启动普通聊天、受限 Leader、任务和计划，验证实际调用的程序、参数、账号与首条回复。再测缺包、错误版本和进程退出。保留显式命令测试作为独立用例。
+
+##### W13-03 · 双向 ACP 交互，T02 负责驱动，T03 管理轮次，T10 接入聊天
+
+- [ ] 复用 [Blood ACP Client](../native/server/acp_client.blood) 和 [Broker](../native/server/broker_rpc.blood) 已有实现。每项能力优先使用协商成功的标准稳定方法，其次为明确启用的标准实验方法，最后使用已声明的 Lody 扩展。每次只选一种传输。未知扩展不影响基础聊天，协议升级单独验证。
+- [ ] 从[聊天答复入口](../native/server/domain_conversations.blood)追到活跃 ACP 请求。工具授权与用户问答分别处理。按连接代次、会话、轮次和请求 ID 匹配，验证批准、拒绝、单选、多选、文本、超时及撤回。回包丢失时保留结果未知，禁止重复执行工具。旧连接或重复答复不得关闭新请求。见[复盘 180](../postmortem/180-acp-form-approval-mismatch.md)。
+- [ ] 按 [ADR-0001](adr/0001-default-steer-while-running.md) 接通运行中插话、排队和停止。记录请求接收、实际应用、拒绝或失败，覆盖换轮、断线、迟到回执与取消。验证 Agent 实际收到对应输入、客户端显示正确状态，且用量只计一次。
+- [ ] 用原版 Codex、Claude Adapter 加离线厂商夹具和一个无 Lody 扩展的标准 ACP Agent 回放同一组操作。测试双方能力不同、请求乱序和单端断开。直接断言进程收到的帧和工具执行次数，再核对订阅与重启后的记录。
+
+**Lody 参考实现**固定在 `3a06d14e83`。参考[构建入口](https://github.com/LodyAI/Lody/blob/3a06d14e839feb049feb3fd72eb39bfefe0737e0/apps/cli/vite.config.ts#L132-L139)、[运行时安装](https://github.com/LodyAI/Lody/blob/3a06d14e839feb049feb3fd72eb39bfefe0737e0/apps/cli/src/agent/managed-agent-runtime.ts#L1080-L1155)、[启动配置](https://github.com/LodyAI/Lody/blob/3a06d14e839feb049feb3fd72eb39bfefe0737e0/apps/cli/src/agent/setting.ts#L811-L835)和[交互驱动](https://github.com/LodyAI/Lody/tree/3a06d14e839feb049feb3fd72eb39bfefe0737e0/apps/cli/src/agent/drivers)。复用上游 Adapter，安装逻辑与 ACP 客户端由 Blood 实现。T02 维护唯一的连接和请求表，T03 维护唯一的会话状态。JS 进程不参与 Yuki 的调度和记账。
+
+##### 其他并行任务
+
+- [ ] **W13-04 会话与恢复 · T03、T10**。验证图文和附件、上下文压缩、子代理、空闲切换运行时、渠道与协作消息去重。断开后先查原 Broker 的执行状态，再从已提交游标接回。覆盖待审批重启、提交成功但回执丢失和父轮先结束。禁止重复发起外部动作。
+- [ ] **W13-05 任务与计划 · T04、T12**。让多依赖任务经历阻塞、唤醒、人工答复、审核、重试、取消和最终结算。手动与自动计划复用任务所属机器和运行配置。启动前复查暂停与删除，远端结果未知时先核实。验证重启后没有重复派发或并发清理。
+- [ ] **W13-06 蜂群 · T04**。接通 [Host 任务执行入口](../native/server/host_api.blood)与蜂群协调器。实际启动 Leader 和多个 Worker，验证并行执行、点名、子任务归并、全停、重启和旧消息不再唤醒。Worker 失去目录时停止并报告。
+- [ ] **W13-07 SSH · T06、T07**。从 [sshHosts.connect](../native/server/domain_ssh.blood) 走到实际握手、校验、部署、启动、断线续跑和接回。Mac 优先 SSH 直连 Devbox。身份变化或鉴权失败时禁止自动改走公网。验证远端 PTY、进程归属、部署失败回滚及旧连接迟到回调。
+- [ ] **W13-08 Devbox 与手机 · T11、T06**。已启用远程访问时，首次 SSH 连接自动配置独立常驻 Host。设置页显示配对链接和二维码，支持过期、撤销和重配。验证手机经 Cloudflare Relay 在 Mac 离线时新建任务、读回最新文件并接收实时输出。仅有 SSH daemon 存活或能看历史均不算通过。
+- [ ] **W13-09 工作区 · T05**。扩展[单仓库分配](../native/server/task_checkout.blood)到多仓库和远端，复核目录身份、基线、分支冲突及 LayerFS 回收。部分准备失败后能续用已确认目录。删除前重查实时占用、未跟踪与忽略文件，验证用户文件保留。
+- [ ] **W13-10 MCP 与 Skills · T09**。执行 [L0–L3](#machine-library)。在目标机器验证安装、授权、实际注入、调用、撤回及动态刷新。检查未授权工具不可见、断线重放不重复执行、用户手改配置未丢失。
+- [ ] **W13-11 记忆、记账和订阅 · T08、T03、T02**。用两项目同名内容验证授权召回、增量索引与预算。对照真实会话的用量、缓存、费用、额度和重置时间。验证回滚与重放不重计，远端独立账号不可读时明确报告，禁止使用本机默认账号代查。
+- [ ] **W13-12 客户端差分 · T01 组织，各模块提供场景**。按[协议目录](../packages/client-contracts/src/operation-catalog.ts)记录每项操作、订阅及拒绝行为。用独立临时库分别跑基线和候选，比较返回、事件、外部动作和重启结果。以[已有差分](../apps/host/test/blood-node-differential.test.ts)和[客户端对照](../apps/host/test/blood-n7-client-parity.test.ts)为起点，覆盖[插件隔离](../apps/host/test/blood-n7-plugins-s4.test.ts)、不可变工件、附件权限和[现有浏览器调用](../apps/host/test/blood-n7-browser-s3.test.ts)。逐项复核 13 个可选辅助操作和 20 个历史操作的调用方。
+
+**并行顺序**。W13-01、02、03 各自先交付离线测试，联合跑通首次安装到首条回复。W13-04、05、06 共用这一条启动路径。W13-07 向 08、09 提供远端部署和连接。10、11 独立准备资源与数据夹具。12 从第一天收集基线，逐批接入全部路径。T01 统一跑[验收及回滚](#native-acceptance)，未通过的场景保留未勾选状态。
+
+<a id="wave-14"></a>
+
+#### Wave 14 · macOS 与 Linux 实机验收
+
+- [ ] **干净安装**。先测 Apple Silicon 和 Linux x64，再按[平台矩阵](blood-platform-matrix.md)分别记录 Intel Mac、Linux arm64、musl。脱离源码树验证动态依赖、安装升级及服务启动。macOS 另验签名和公证，保留[原生冒烟测试](../scripts/blood-macos-smoke.mjs)的真机输出。确认没有 Node Host 进程，分别列出按需启动的 Adapter、插件与浏览器进程。
+- [ ] **真实操作**。在授权的测试账号和隔离数据目录中，分别用 Codex、Claude 和一个原生 ACP Agent 完成聊天、工具审批、取消、任务和恢复。用真实 OpenSSH 与手机跑 W13-07、08，核实任务在哪台机器执行。实机结果与离线 CI 分开记录。
+- [ ] **数据与性能**。从脱敏旧库升级，检查单写者、行数、关联和游标。模拟升级失败、进程崩溃和回滚，确认已提交写入不丢失。按[统一验收](#native-acceptance)对比 1、20、100 会话的首条输出、工具往返、恢复、吞吐、p50/p95 和整棵进程树内存，保存复现命令及异常记录。
+
+<a id="wave-15"></a>
+
+#### Wave 15 · 按平台切换并删除旧实现
+
+- [ ] **切换默认入口**。只在 Wave 14 已通过的平台将桌面、CLI 和常驻服务默认切到 Blood。先排空或接回旧会话，停止旧写入，校验新主机就绪。启动失败时只退回可读当前数据的已验证版本，禁止覆盖升级后新增的数据。
+- [ ] **清理与复验**。用最新调用清单逐项删除已被接管的 Node Host 业务、远端守护进程、重复状态、打包项、测试替身和后端开关。确认无调用方后再删历史协议。仍被其他平台或旧远端使用的入口单列负责人和退出条件。保留 nsh、上游 Adapter、隔离插件、浏览器伴生进程和 Cloudflare Worker。禁用已退场入口后重跑核心场景和 CI，提交符号删除清单与平台证据。
 
 <a id="windows-native-host"></a>
 
@@ -467,11 +543,12 @@ pnpm exec vitest run \
 
 ### 给开发者的单项任务提示词
 
-从[任务表](#native-parallel)选一行，填入编号、基线和对应验收阶段。T09 同时执行 [L0–L3](#machine-library)。
+从 [Wave 13–15](#waves-13-15) 选一个交付项，按[任务表](#native-parallel)填入负责人、基线和对应验收阶段。T09 同时执行 [L0–L3](#machine-library)。
 
 ```text
-你负责 Yuki Blood 原生服务端的 [T 编号与名称]，交付 [用户操作 → 可观察结果]。
-阅读 docs/blood-server-migration.md 的分工、分支约定、[N 阶段] 和统一验收。
+你负责 Yuki Blood 原生服务端的 [Wave 交付项 / T 编号与名称]，交付 [用户操作 → 可观察结果]。
+阅读 docs/blood-server-migration.md 的 Wave 13–15、分工、分支约定、[N 阶段] 和统一验收。
+先做 macOS 和 Linux。Windows 原生支持另行安排，保留现有 Windows 入口。
 blood-migration-guide 已同步 #455–#459。按 N0 核对 T01 发布的 [完整基线 SHA]，无需重复合并。
 所有步骤都在该分支开发，允许从该 SHA 切出独立临时分支和 worktree 并行开发。
 按 N0 核对基线，交付前同步最新 blood-migration-guide 并重测，PR 只合回该分支。
@@ -483,7 +560,9 @@ blood-migration-guide 已同步 #455–#459。按 N0 核对 T01 发布的 [完�
 在 Blood 接管完整行为后删除原实现、旧装配与重复缓存。禁止保留第二套业务判断。
 T02 用 Blood 实现 ACP Client 与 Lody 扩展，直接复用 LodyAI 的 Codex、Claude Adapter。
 按 N2 分别验证标准 ACP 和扩展路径。其他模块只依赖 T02 的驱动接口。
-逐个运行时移除 OAR，最终删除全部 OAR 依赖和 OAR 适配进程，保留独立的厂商 Adapter。
+OAR 已移除。内置 Adapter 随包交付，厂商 CLI 在执行机器上托管，用户只需选择 Agent 并授权。
+涉及 W13-01 至 03 时，清除测试环境中的显式 ACP 命令，从安装包启动，核对实际进程和双向回执。
+同时保留指定命令的离线测试。分别列出已验证、未接通和待实机验证的能力。
 浏览器实现延期。保留必要的 SDK 和平台边界，逐项说明用途。测试使用隔离目录。
 
 用相同输入比较基线与候选的结果、错误、顺序和副作用。真实调用方接通后禁用旧入口复验。
