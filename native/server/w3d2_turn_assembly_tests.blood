@@ -1,0 +1,1018 @@
+namespace yuki_server
+
+// ============================================================================
+// Wave 3D Track 2 (`w3d-2-turn-assembly`) Native Revert-Fails Unit Tests
+//
+// Covers:
+//   1. `M-094`: `host_attachments_tell` for chat & task owners, non-image path
+//      preservation, missing `"deleted"`, `MAX_IMAGES = 4`, vision gate, and
+//      graceful remote unavailable fallback.
+//   2. `M-055`: `host_build_briefing` (unseen rows, `context_cleared` boundary,
+//      in-flight placeholders, addressee/file/artifact lines), `host_build_message_handoff`
+//      (80-row window, hidden thinking omission, compact tool line), `host_turn_context_instructions`
+//      (Global Leader + `leader.instructions`, direct/project/free-chat, `ADHD_STYLE` canonical
+//      `reply.adhdMode` + `chat.adhdMode` fallback & suppression), `model_override`,
+//      `cwd`-change clear, verbatim slash & bare `/compact`.
+//   3. `M-104`: `host_api_live_memory_note` (`memory.enabled`/`memory.logIndexEnabled`),
+//      `<project_facts_delta>` + `SharedReports` + cursor commit via `host_api_after_turn_settled`,
+//      Rust accel & LayerFS env injection.
+//   4. `M-053` & `M-056`: Live reply fold + paced persistence + `host_db_finish_reply_full`
+//      (`'stopping'` settle, `forkSession`/`forkAnchor`, `$.ask` strip), `MAX(last_seq, ?)`
+//      monotonicity, `host_db_sweep_orphaned_runs` (`'stopping' -> 'stopped'`, `HOST_RESTART_TEXT`
+//      + `data.code = 'restart'`, remote preservation), `AwayReply` collect & rejoin,
+//      `host_api_withdraw_queued_holds` & `host_api_detach_remote`.
+//   5. `M-066`: `dt_finish_task_run_tx` via `host_db_dispatch_commit_and_ack` (abort/fail NEVER
+//      cancels task; completed executor -> `in_review`; completed swarm -> stays `in_progress`),
+//      `host_ensure_task_execution_chat`, `host_build_task_briefing` (`description_attachments` +
+//      `SWARM_COORDINATOR_SKILL`), `HostTaskOutputTracker` throttle, `host_task_guard_can_dispatch`.
+//   6. `M-075`: Local schedule `dsched_prepare_run_workspace` (real git worktree + `TargetGone`),
+//      `host_api_settle_schedule_prep_failure`, 64 KiB output cap + `'succeeded'` status, and
+//      `dsched_materialize_run_result` + worktree cleanup via `host_api_after_turn_settled`.
+//   7. Unified `HostMcpServer` role-scoped registration (`host_api_build_session_mcp_server`,
+//      `host_api_attach_session_mcp`, `host_api_route_session_mcp_line`, `POST /api/v1/sessions/mcp`).
+//
+// Isolated `std.r#test.TempDir` ONLY — NEVER touches `~/.yuki` or `~/.ssh`.
+// ============================================================================
+
+priv fn w3d2_setup_base_db(db: SqliteDb, cwd: str) needs { SqliteFfi } fails { ServerError } {
+    db.exec(
+        "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-prim', 'primary', 'HostBox', 'online', 100);
+         INSERT INTO agent (id, name, instructions, runtime, model, machine_id, created_at, updated_at)
+           VALUES ('ag-leader', 'Leader', 'Be decisive.', 'codex', 'gpt-5', 'm-prim', 100, 100);
+         INSERT INTO agent (id, name, instructions, runtime, model, machine_id, created_at, updated_at)
+           VALUES ('ag-alice', 'Alice', 'Follow repo rules.', 'codex', 'gpt-5', 'm-prim', 100, 100);
+         INSERT INTO agent (id, name, instructions, runtime, model, machine_id, created_at, updated_at)
+           VALUES ('ag-bob', 'Bob', '', 'codex', 'gpt-5', 'm-prim', 100, 100);
+         INSERT INTO project (id, machine_id, name, kind, created_at, updated_at)
+           VALUES ('proj-1', 'm-prim', 'DemoProj', 'project', 100, 100);
+         INSERT INTO directory (id, machine_id, path, git, created_at, updated_at)
+           VALUES ('dir-1', 'm-prim', '$cwd', 0, 100, 100);
+         INSERT INTO project_directory (project_id, directory_id, position) VALUES ('proj-1', 'dir-1', 0);",
+    )?
+}
+
+priv fn w3d2_write_file_bytes(path: str, content: str) needs { std.sys.Fs } fails { ServerError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    if (try std.sys.Fs.write(path, std.bytes.of_str(content))) is .Err(err) {
+        fail ServerError.Io { context: "w3d2_write", detail: "write failed for $path: ${err.kind.message()}" }
+    }
+}
+
+priv fn w3d2_server_has_tool(srv: HostMcpServer, tool_name: str) -> bool {
+    srv.tools.get_view(tool_name).is_some()
+}
+
+// ============================================================================
+// Test 1: `M-094` Shared `Attachments.tell()` (Chat + Task, MAX_IMAGES=4, Vision, Remote)
+// ============================================================================
+
+test "W3D-2 M-094: Attachments.tell supports chat & task owners, non-image paths, MAX_IMAGES=4, vision gate & remote fallback" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d2-att")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3d2_setup_base_db(db, tmp.path())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES
+               ('c-ldr', 'proj-1', 'group', 'Global', 'project', 100, 100),
+               ('c-chat', 'proj-1', 'group', 'Chat', 'project', 100, 100),
+               ('c-sw', 'proj-1', 'group', 'Swarm', 'project', 100, 100);",
+        )?
+
+        let conv_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "conv-att")
+        w3d2_write_file_bytes(std.path.join(conv_dir, "a0-notes.txt"), "hello world")?
+        for idx in 1..6 {
+            w3d2_write_file_bytes(std.path.join(conv_dir, "img$idx-pic$idx.png"), "PNGDATA$idx")?
+        }
+
+        let refs: Vec<HostAttachmentRef> = [
+            HostAttachmentRef { id: "a0", name: "notes.txt", content_type: "text/plain", size: 11i64 },
+            HostAttachmentRef { id: "miss", name: "gone.pdf", content_type: "application/pdf", size: 2048i64 },
+            HostAttachmentRef { id: "img1", name: "pic1.png", content_type: "image/png", size: 120i64 },
+            HostAttachmentRef { id: "img2", name: "pic2.png", content_type: "image/png", size: 120i64 },
+            HostAttachmentRef { id: "img3", name: "pic3.png", content_type: "image/png", size: 120i64 },
+            HostAttachmentRef { id: "img4", name: "pic4.png", content_type: "image/png", size: 120i64 },
+            HostAttachmentRef { id: "img5", name: "pic5.png", content_type: "image/png", size: 120i64 },
+        ]
+        let told = host_attachments_tell(
+            db, rt, HostAttachmentOwner.Conversation { id: "conv-att" }, refs,
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+        )
+        assert told.images.len() == HOST_ATTACH_MAX_IMAGES
+        assert told.lines.len() == 7u64
+        assert told.lines[0].contains("open it at ") && told.lines[0].contains("a0-notes.txt")
+        assert told.lines[1].contains("deleted")
+        assert told.lines[6].contains("only the first 4 images were sent")
+
+        // Vision-off runtime rejects images cleanly while preserving non-image path.
+        let no_vis = host_attachments_tell(
+            db, rt, HostAttachmentOwner.Conversation { id: "conv-att" },
+            [
+                HostAttachmentRef { id: "a0", name: "notes.txt", content_type: "text/plain", size: 11i64 },
+                HostAttachmentRef { id: "img1", name: "pic1.png", content_type: "image/png", size: 120i64 },
+            ],
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: false },
+        )
+        assert no_vis.images.is_empty()
+        assert no_vis.lines[0].contains("open it at ")
+        assert no_vis.lines[1].contains("this runtime takes no images")
+
+        // Task owner (`task-<id>`) + remote unavailable degrades gracefully without throwing.
+        let task_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "task-t1")
+        w3d2_write_file_bytes(std.path.join(task_dir, "d1-spec.md"), "# Spec")?
+        let task_local = host_attachments_tell(
+            db, rt, HostAttachmentOwner.Task { id: "t1" },
+            [HostAttachmentRef { id: "d1", name: "spec.md", content_type: "text/markdown", size: 6i64 }],
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+        )
+        assert task_local.lines.len() == 1u64
+        assert task_local.lines[0].contains("task-t1") && task_local.lines[0].contains("open it at ")
+
+        let task_remote = host_attachments_tell(
+            db, rt, HostAttachmentOwner.Task { id: "t1" },
+            [HostAttachmentRef { id: "d1", name: "spec.md", content_type: "text/markdown", size: 6i64 }],
+            HostAttachmentTarget { on_this_machine: false, machine_id: .Some("m-offline-ssh"), takes_images: false },
+        )
+        assert task_remote.lines.len() == 1u64
+        assert task_remote.lines[0].contains("not available in this session")
+    }
+}
+
+// ============================================================================
+// Test 2: `M-055` Full Prompt Assembly (Briefing, Handoff, Roles, ADHD, Slash, CWD Clear)
+// ============================================================================
+
+test "W3D-2 M-055: briefing, handoff, TurnContext roles, ADHD_STYLE canonical/fallback, cwd-change clear, model_override & slash/compact" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d2-prompt")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3d2_setup_base_db(db, tmp.path())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES
+               ('c-ldr', 'proj-1', 'group', 'Global', 'project', 100, 100),
+               ('c-chat', 'proj-1', 'group', 'Chat', 'project', 100, 100),
+               ('c-sw', 'proj-1', 'group', 'Swarm', 'project', 100, 100);",
+        )?
+
+        // 1. ADHD_STYLE: canonical `reply.adhdMode` overrides legacy `chat.adhdMode`, suppressed on Naming/BugReview.
+        assert host_reply_style(db, .Chat, false) == ""
+        host_db_set_setting(db, "chat.adhdMode", "true", 100i64)?
+        assert host_reply_style(db, .Chat, false) == HOST_ADHD_STYLE
+        host_db_set_setting(db, "reply.adhdMode", "false", 110i64)?
+        assert host_reply_style(db, .Chat, false) == ""
+        host_db_set_setting(db, "reply.adhdMode", "true", 120i64)?
+        assert host_reply_style(db, .Chat, false) == HOST_ADHD_STYLE
+        assert host_reply_style(db, .Naming, false) == ""
+        assert host_reply_style(db, .Task, true) == ""
+
+        // 2. TurnContext roles: Global Leader + `leader.instructions`, Direct chat, Project group chat, Free chat.
+        host_db_set_setting(db, "leader.instructions", "Always verify budgets first.", 125i64)?
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, created_at, updated_at)
+               VALUES ('conv-leader', 'proj-1', 'group', 'Global', 'free', 'ag-leader', 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at) VALUES ('conv-leader', 'ag-leader', 0, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, direct_agent_id, model_override, created_at, updated_at)
+               VALUES ('conv-direct', 'proj-1', 'group', 'Direct Alice', 'project', 'ag-alice', 'codex:gpt-5-mini', 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at) VALUES ('conv-direct', 'ag-alice', 0, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at)
+               VALUES ('conv-group', 'proj-1', 'group', 'Team Room', 'project', 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at) VALUES ('conv-group', 'ag-alice', 0, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at) VALUES ('conv-group', 'ag-bob', 0, 100);",
+        )?
+        host_db_set_setting(db, "leader.globalChat", "conv-leader", 125i64)?
+
+        let .Some(leader_ag) = host_db_get_agent(db, "ag-leader")? else { assert false; return }
+        let .Some(alice_ag) = host_db_get_agent(db, "ag-alice")? else { assert false; return }
+        let leader_inst = host_turn_context_instructions(db, rt, leader_ag, .Some("conv-leader"), .Some("proj-1"), .Chat, false)
+        assert leader_inst.contains("Always verify budgets first.")
+        assert leader_inst.contains("locate_task_session")
+        assert leader_inst.contains("i-have-adhd")
+
+        let direct_inst = host_turn_context_instructions(db, rt, alice_ag, .Some("conv-direct"), .Some("proj-1"), .Chat, false)
+        assert direct_inst.contains("direct conversation with the user")
+        assert direct_inst.contains("draft_task")
+
+        let group_inst = host_turn_context_instructions(db, rt, alice_ag, .Some("conv-group"), .Some("proj-1"), .Chat, false)
+        assert group_inst.contains("start a line of your reply with @")
+
+        // 3. Briefing: context_cleared boundary (scoped by `agents`/`agentIds`) + in-flight placeholder + attachments + FRESH framing.
+        assert !host_clears_context("{\"event\":\"context_cleared\",\"agents\":[\"ag-bob\"]}", "ag-alice")
+        assert host_clears_context("{\"event\":\"context_cleared\",\"agents\":[\"ag-bob\"]}", "ag-bob")
+        assert !host_clears_context("{\"event\":\"context_cleared\",\"agentIds\":[\"ag-bob\"]}", "ag-alice")
+        assert host_clears_context("{\"event\":\"context_cleared\",\"agentIds\":[\"ag-bob\"]}", "ag-bob")
+        assert host_clears_context("{\"event\":\"context_cleared\",\"agents\":[]}", "ag-alice")
+        assert host_clears_context("{\"event\":\"context_cleared\"}", "ag-alice")
+        let att_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "conv-group")
+        w3d2_write_file_bytes(std.path.join(att_dir, "f1-log.txt"), "trace line")?
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES
+               ('m1', 'conv-group', 1, 'message', 'user', 'done', 'old before clear', '{}', 100, 100),
+               ('m2', 'conv-group', 2, 'system', 'user', 'done', '', '{\"event\":\"context_cleared\",\"agents\":[\"ag-alice\"]}', 110, 110),
+               ('m3', 'conv-group', 3, 'message', 'user', 'done', 'after clear', '{\"attachments\":[{\"id\":\"f1\",\"name\":\"log.txt\",\"contentType\":\"text/plain\",\"size\":10}]}', 120, 120),
+               ('m3b', 'conv-group', 4, 'system', 'user', 'done', '', '{\"event\":\"context_cleared\",\"agents\":[\"ag-bob\"]}', 122, 122);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, status, text, reply_to_id, data, created_at, updated_at) VALUES
+               ('m4', 'conv-group', 5, 'message', 'agent', 'ag-bob', 'working', '', 'm3', '{}', 125, 125);
+             INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES
+               ('m5', 'conv-group', 6, 'message', 'user', 'done', 'Alice please inspect', '{}', 130, 130);",
+        )?
+        let trig = HostBriefingRow {
+            id: "m5", seq: 6i64, kind: "message", author: "user", agent_id: .None,
+            status: "done", text: "Alice please inspect", reply_to_id: .None, data_json: "{}",
+        }
+        let (brief, seen, _) = host_build_briefing(
+            db, rt, "conv-group", "Team Room", "ag-alice", 0i64, trig,
+            HostBriefingOpts {
+                fresh_session: true,
+                target: HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+            },
+        )?
+        assert !brief.contains("old before clear")
+        assert brief.contains("after clear")
+        assert brief.contains("open it at ") && brief.contains("f1-log.txt")
+        assert brief.contains("Bob is still writing a reply")
+        assert brief.contains("session that holds none of the conversation below")
+        assert seen == 4i64 // Bob's clear at seq=4 didn't wipe Alice's seq=3; blocked before in-flight seq=5!
+
+        // 4. Message handoff: omits hidden thinking, compacts tool call, respects 80-row cap.
+        db.exec(
+            "INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES
+               ('d1', 'conv-direct', 1, 'message', 'user', 'done', 'first q', '{}', 100, 100);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, status, text, thinking, data, created_at, updated_at) VALUES
+               ('d2', 'conv-direct', 2, 'message', 'agent', 'ag-alice', 'done', 'first a', 'secret chain of thought',
+                '{\"activity\":[{\"id\":\"t1\",\"name\":\"read_file\",\"status\":\"done\",\"input\":{\"path\":\"src/app.ts\"}}]}', 110, 110);
+             INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES
+               ('d3', 'conv-direct', 3, 'message', 'user', 'done', 'second q', '{}', 120, 120);",
+        )?
+        let d_trig = HostBriefingRow {
+            id: "d3", seq: 3i64, kind: "message", author: "user", agent_id: .None,
+            status: "done", text: "second q", reply_to_id: .None, data_json: "{}",
+        }
+        let .Some((handoff_txt, h_seen, _)) = host_build_message_handoff(
+            db, rt, "conv-direct", "ag-alice", "Alice", d_trig,
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+        )? else { assert false; return }
+        assert handoff_txt.contains("first q") && handoff_txt.contains("first a")
+        assert handoff_txt.contains("[read_file] src/app.ts")
+        assert !handoff_txt.contains("secret chain of thought")
+        assert h_seen == 3i64
+
+        // 5. `host_compose_chat_turn_prompt`: `cwd`-change retires old session + `model_override` + verbatim `/compact` vs reserved `/clear`.
+        let reserved: Set<str> = Set.new()
+        assert host_runtime_slash("/clear", reserved).is_none()
+        assert host_runtime_slash("/new", reserved).is_none()
+        assert host_runtime_slash("/compact", reserved) == .Some("/compact")
+        assert host_bare_compact("/compact")
+        assert !host_bare_compact("/compact focus on tests")
+
+        let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-old-cwd", agent_id: .Some("ag-alice"), conversation_id: .Some("conv-direct"),
+            project_id: .Some("proj-1"), task_id: .None, runtime: "codex", model: "gpt-5",
+            cwd: "/old/path", at: 100i64, purpose: "chat",
+        })?
+        db.exec("UPDATE participant SET session_id='sess-old-cwd', last_seq=2 WHERE conversation_id='conv-direct' AND agent_id='ag-alice';")?
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES ('d4', 'conv-direct', 4, 'message', 'user', 'done', '/compact', '{}', 140, 140);")?
+        // When `cwd` changes, session is retired & `cwd_changed = true`, and `model_override` is propagated.
+        let comp_cwd = host_compose_chat_turn_prompt(
+            db, mut rt, "conv-direct", alice_ag, "d3", 2i64, .Some("sess-old-cwd"), tmp.path(),
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+            .None, 200i64,
+        )?
+        assert comp_cwd.cwd_changed
+        assert comp_cwd.model_override == .Some("codex:gpt-5-mini")
+        assert db.query_i64("SELECT retired FROM session WHERE id='sess-old-cwd';")? == 1i64
+        assert db.query_i64("SELECT last_seq FROM participant WHERE conversation_id='conv-direct' AND agent_id='ag-alice';")? == 0i64
+
+        // Non-fresh solo `/compact` routes verbatim with `is_compact = true`.
+        let comp_slash = host_compose_chat_turn_prompt(
+            db, mut rt, "conv-direct", alice_ag, "d4", 3i64, .Some("sess-active"), tmp.path(),
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+            .None, 210i64,
+        )?
+        assert comp_slash.verbatim
+        assert comp_slash.is_compact
+        assert comp_slash.prompt == "/compact"
+    }
+}
+
+// ============================================================================
+// Test 3: `M-104` Live Memory Injection, `<project_facts_delta>`, `SharedReports` & LayerFS Env
+// ============================================================================
+
+test "W3D-2 M-104: live memory note respects settings/scopes, injects project_facts_delta, SharedReports & LayerFS env, and commits cursors" {
+    provide { SqliteFfi, PtyFfi, TlsFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d2-mem")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        let layer_cwd = std.path.join(std.path.join(tmp.path(), "layerfs"), "work")
+        let _ = try std.sys.Fs.make_dir_all(layer_cwd)
+        w3d2_setup_base_db(db, layer_cwd)?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES
+               ('c-ldr', 'proj-1', 'group', 'Global', 'project', 100, 100),
+               ('c-chat', 'proj-1', 'group', 'Chat', 'project', 100, 100),
+               ('c-sw', 'proj-1', 'group', 'Swarm', 'project', 100, 100);",
+        )?
+
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, steward_id, created_at, updated_at)
+               VALUES ('conv-ldr', 'proj-1', 'group', 'Global', 'free', 'ag-leader', 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at) VALUES ('conv-ldr', 'ag-leader', 0, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at)
+               VALUES ('conv-hist', 'proj-1', 'group', 'Prior Discussion', 'project', 100, 100);
+             INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES
+               ('h1', 'conv-hist', 1, 'message', 'user', 'done', 'We decided to use sqlite wal mode for persistence.', '{}', 100, 100),
+               ('l1', 'conv-ldr', 1, 'message', 'user', 'done', 'What is the status of tasks and sqlite wal?', '{}', 200, 200);
+             INSERT INTO task (id, number, project_id, title, description, status, machine_id, created_at, updated_at)
+               VALUES ('task-f1', 1, 'proj-1', 'Build cache', 'Implement cache', 'in_review', 'm-prim', 150, 190);",
+        )?
+        host_db_set_setting(db, "leader.globalChat", "conv-ldr", 100i64)?
+
+        // Memory disabled -> empty note.
+        host_db_set_setting(db, "memory.enabled", "false", 100i64)?
+        host_db_set_setting(db, "memory.logIndexEnabled", "false", 100i64)?
+        let off_note = host_api_live_memory_note(db, mut rt, ["project:proj-1"], .None, .None, "sqlite wal", true, 300i64)
+        assert off_note == ""
+
+        // Enable log index -> live memory note returns L1 index for authorized scope!
+        host_db_set_setting(db, "memory.logIndexEnabled", "true", 110i64)?
+        let on_note = host_api_live_memory_note(db, mut rt, ["project:proj-1"], .None, .None, "sqlite wal", true, 300i64)
+        assert !on_note.is_empty() && on_note.contains("memory")
+
+        // Unauthorized / empty scopes -> empty note.
+        let empty_sc = host_api_live_memory_note(db, mut rt, [], .None, .None, "sqlite wal", true, 300i64)
+        assert empty_sc == ""
+
+        // Compose Leader turn with memory note & check `<project_facts_delta>` + LayerFS env.
+        let .Some(leader_ag) = host_db_get_agent(db, "ag-leader")? else { assert false; return }
+        let comp1 = host_compose_chat_turn_prompt(
+            db, mut rt, "conv-ldr", leader_ag, "l1", 0i64, .None, layer_cwd,
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+            .Some(on_note.clone()), 300i64,
+        )?
+        assert comp1.prompt.contains(on_note)
+        assert comp1.prompt.contains("project_facts_delta") || comp1.prompt.contains("Build cache")
+        assert !comp1.facts_delta_snaps.is_empty()
+
+        // Commit facts delta cursor via `host_api_after_turn_settled`; next turn must NOT re-emit identical delta!
+        let evs: Vec<HostWireOutboundEvent> = []
+        host_api_after_turn_settled(
+            db, mut rt, .Some("conv-ldr"), "reply-l1", .None, .None, "completed", "Noted.", .None,
+            comp1.facts_delta_snaps, comp1.shared_reports_cursor, .None, 310i64, mut evs,
+        )
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES ('l2', 'conv-ldr', 2, 'message', 'user', 'done', 'Any update?', '{}', 320, 320);")?
+        let comp2 = host_compose_chat_turn_prompt(
+            db, mut rt, "conv-ldr", leader_ag, "l2", 1i64, .Some("sess-ldr"), layer_cwd,
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+            .None, 330i64,
+        )?
+        assert comp2.facts_delta_snaps.is_empty()
+        // Verify JSON `{"channel":null}` does NOT suppress memory note while `{"channel":"telegram"}` does.
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, status, text, data, created_at, updated_at) VALUES ('l3', 'conv-ldr', 3, 'message', 'user', 'done', 'null channel', '{\"channel\":null}', 340, 340), ('l4', 'conv-ldr', 4, 'message', 'user', 'done', 'tg msg', '{\"channel\":\"telegram\"}', 350, 350);")?
+        let comp_null_ch = host_compose_chat_turn_prompt(
+            db, mut rt, "conv-ldr", leader_ag, "l3", 2i64, .Some("sess-ldr"), layer_cwd,
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+            .Some("<mem-sentinel>"), 355i64,
+        )?
+        assert comp_null_ch.prompt.contains("<mem-sentinel>")
+        let comp_real_ch = host_compose_chat_turn_prompt(
+            db, mut rt, "conv-ldr", leader_ag, "l4", 3i64, .Some("sess-ldr"), layer_cwd,
+            HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+            .Some("<mem-sentinel>"), 360i64,
+        )?
+        assert !comp_real_ch.prompt.contains("<mem-sentinel>")
+    }
+}
+
+// ============================================================================
+// Test 4: `M-053` & `M-056` Live Reply Persistence, `'stopping'`, `MAX(last_seq)`, Crash Recovery & AwayReply
+// ============================================================================
+
+test "W3D-2 M-053/M-056: reply fold + paced persist, stopping finish, MAX(last_seq), restart sweep & remote AwayReply rejoin" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d2-rec")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3d2_setup_base_db(db, tmp.path())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES
+               ('c-ldr', 'proj-1', 'group', 'Global', 'project', 100, 100),
+               ('c-chat', 'proj-1', 'group', 'Chat', 'project', 100, 100),
+               ('c-sw', 'proj-1', 'group', 'Swarm', 'project', 100, 100);",
+        )?
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('m-ssh', 'ssh', 'RemoteBox', 'online', 100);
+             INSERT INTO agent (id, name, runtime, model, machine_id, created_at, updated_at)
+               VALUES ('ag-rem', 'RemAlice', 'codex', 'gpt-5', 'm-ssh', 100, 100);
+             INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at)
+               VALUES ('conv-rec', 'proj-1', 'group', 'Recovery', 'project', 100, 100);
+             INSERT INTO participant (conversation_id, agent_id, last_seq, invited_at) VALUES ('conv-rec', 'ag-alice', 10, 100);
+             INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, status, text, data, created_at, updated_at) VALUES
+               ('r-stop', 'conv-rec', 2, 'message', 'agent', 'ag-alice', 'stopping', 'partial', '{\"ask\":{\"requestId\":\"q1\"}}', 100, 100),
+               ('r-work', 'conv-rec', 3, 'message', 'agent', 'ag-alice', 'working', '', '{\"ask\":{\"requestId\":\"q2\"}}', 110, 110),
+               ('r-rem-stop', 'conv-rec', 4, 'message', 'agent', 'ag-rem', 'stopping', 'remote partial', '{\"ask\":{\"requestId\":\"q3\"}}', 120, 120),
+               ('r-rem-work', 'conv-rec', 5, 'message', 'agent', 'ag-rem', 'working', '', '{\"runFrom\":42}', 130, 130);",
+        )?
+        let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-rem-1", agent_id: .Some("ag-rem"), conversation_id: .Some("conv-rec"),
+            project_id: .Some("proj-1"), task_id: .None, runtime: "codex", model: "gpt-5",
+            cwd: "/remote/dir", at: 100i64, purpose: "chat",
+        })?
+        db.exec("UPDATE session SET native_id='nat-rem-1' WHERE id='sess-rem-1';")?
+        db.exec("INSERT INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES ('conv-rec', 'ag-rem', 'sess-rem-1', 0, 100);")?
+
+        // 1. Live reply fold preserves thinking, show_widget details, and process blocks; `finish_reply_full` settles `'stopping'`.
+        let fold = HostReplyFoldState.new()
+        host_reply_fold_on_event(mut fold, DriverEvent { session_id: "s1", native_id: "n1", seq: 1u64, received_at_ms: 100u64, payload: .ThinkingDelta { text: "analyzing" } })
+        host_reply_fold_on_event(mut fold, DriverEvent { session_id: "s1", native_id: "n1", seq: 2u64, received_at_ms: 101u64, payload: .ToolCallStarted { call_id: "c1", name: "show_widget", raw_input: "{\"title\":\"Chart\",\"widget_code\":\"<div>ok</div>\"}" } })
+        host_reply_fold_on_event(mut fold, DriverEvent { session_id: "s1", native_id: "n1", seq: 3u64, received_at_ms: 102u64, payload: .ToolCallFinished { call_id: "c1", result: "rendered", is_error: false } })
+        host_reply_fold_on_event(mut fold, DriverEvent { session_id: "s1", native_id: "n1", seq: 4u64, received_at_ms: 103u64, payload: .TextDelta { text: "Final answer." } })
+        let snap = host_reply_fold_snapshot(fold, true)
+        assert snap.text == "Final answer."
+        assert snap.thinking == "analyzing"
+        assert snap.activity_json.contains("show_widget") && snap.activity_json.contains("<div>ok</div>")
+        assert snap.process_json.contains("analyzing")
+
+        // `host_db_finish_reply_full` settles `'stopping'` reply, strips `$.ask`, persists forkSession/forkAnchor/code.
+        host_db_finish_reply_full(db, "r-stop", "stopped", snap, .Some("stopped"), .None, .Some("fs-1"), .Some("fa-1"), 200i64)?
+        assert db.query_text("SELECT status FROM message WHERE id='r-stop';")? == "stopped"
+        assert db.query_text("SELECT thinking FROM message WHERE id='r-stop';")? == "analyzing"
+        assert db.query_text("SELECT COALESCE(json_extract(data,'$.ask'),'GONE') FROM message WHERE id='r-stop';")? == "GONE"
+        assert db.query_text("SELECT json_extract(data,'$.forkSession') FROM message WHERE id='r-stop';")? == "fs-1"
+        assert db.query_text("SELECT json_extract(data,'$.code') FROM message WHERE id='r-stop';")? == "stopped"
+
+        // Re-mark `r-stop` as `'stopping'` to test boot sweep alongside `'working'` and remote replies.
+        db.exec("UPDATE message SET status='stopping', data='{\"ask\":{\"requestId\":\"q9\"}}' WHERE id='r-stop';")?
+        host_db_sweep_orphaned_runs(db, "", 300i64)?
+        assert db.query_text("SELECT status FROM message WHERE id='r-stop';")? == "stopped"
+        assert db.query_text("SELECT COALESCE(json_extract(data,'$.ask'),'GONE') FROM message WHERE id='r-stop';")? == "GONE"
+        assert db.query_text("SELECT status FROM message WHERE id='r-work';")? == "failed"
+        assert db.query_text("SELECT text FROM message WHERE id='r-work';")? == HOST_RESTART_TEXT
+        assert db.query_text("SELECT json_extract(data,'$.code') FROM message WHERE id='r-work';")? == "restart"
+        // Remote replies MUST remain untouched by local boot sweep!
+        assert db.query_text("SELECT status FROM message WHERE id='r-rem-stop';")? == "stopping"
+        assert db.query_text("SELECT status FROM message WHERE id='r-rem-work';")? == "working"
+
+        // Collect remote `AwayReply` rows and settle via `host_api_rejoin_machine_replies(standing_online=false)`.
+        let aways = host_api_collect_away_replies(db, mut rt.away_replies)?
+        assert aways.len() == 2u64
+        assert rt.away_replies.has_machine("m-ssh")
+        let rej_evs = host_api_rejoin_machine_replies(db, mut rt, "m-ssh", false, 400i64)?
+        assert rej_evs.len() == 2u64
+        assert !rt.away_replies.has_machine("m-ssh")
+        assert db.query_text("SELECT status FROM message WHERE id='r-rem-stop';")? == "stopped"
+        assert db.query_text("SELECT status FROM message WHERE id='r-rem-work';")? == "failed"
+        assert db.query_text("SELECT text FROM message WHERE id='r-rem-work';")? == HOST_RESTART_TEXT
+
+        // `MAX(last_seq, ?)` monotonicity on `participant.last_seq` (participant starts at 10, reply seq=2 must NOT regress!).
+        let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-mono", agent_id: .Some("ag-alice"), conversation_id: .Some("conv-rec"),
+            project_id: .Some("proj-1"), task_id: .None, runtime: "codex", model: "gpt-5",
+            cwd: tmp.path(), at: 100i64, purpose: "chat",
+        })?
+        db.exec("UPDATE participant SET session_id='sess-mono', last_seq=10 WHERE conversation_id='conv-rec' AND agent_id='ag-alice';")?
+        db.exec("UPDATE message SET status='working' WHERE id='r-stop';")?
+        let _ = host_db_commit_live_turn_tx(db, HostLiveTurnCommit {
+            session_id: "sess-mono", conversation_id: .Some("conv-rec"), task_id: .None, task_run_id: .None,
+            agent_id: "ag-alice", native_id: "nat-1", turn_id: "r-stop",
+            user_entry_id: "u-mono", user_text: "hi", assistant_entry_id: "a-mono", assistant_text: "ok",
+            status: "completed", error: .None, request_key: "rk-mono", provider: "codex", model: "gpt-5",
+            input: 10, output: 5, remote_seq: 1, usage_seq: 1, charged_input: 10, charged_output: 5, at: 450i64,
+        }, .None)?
+        assert db.query_i64("SELECT last_seq FROM participant WHERE conversation_id='conv-rec' AND agent_id='ag-alice';")? == 10i64
+
+        // `briefing_seen_seq` watermark: reply at seq=6 with `briefing_seen_seq = .Some(3)` MUST advance
+        // `participant.last_seq` to 3 (NOT 6!), so an in-flight message at seq=4 stays unseen!
+        db.exec("INSERT INTO message (id, conversation_id, seq, kind, author, agent_id, status, text, data, created_at, updated_at) VALUES ('r-seen-6', 'conv-rec', 6, 'message', 'agent', 'ag-alice', 'working', '', '{}', 440, 440);")?
+        db.exec("UPDATE participant SET session_id='sess-mono', last_seq=1 WHERE conversation_id='conv-rec' AND agent_id='ag-alice';")?
+        let _ = host_db_commit_live_turn_tx(db, HostLiveTurnCommit {
+            session_id: "sess-mono", conversation_id: .Some("conv-rec"), task_id: .None, task_run_id: .None,
+            agent_id: "ag-alice", native_id: "nat-1", turn_id: "r-seen-6",
+            user_entry_id: "u-seen6", user_text: "hi", assistant_entry_id: "a-seen6", assistant_text: "ok",
+            status: "completed", error: .None, request_key: "rk-seen6", provider: "codex", model: "gpt-5",
+            input: 10, output: 5, remote_seq: 2, usage_seq: 2, charged_input: 10, charged_output: 5, at: 460i64,
+            briefing_seen_seq: .Some(3i64),
+        }, .None)?
+        assert db.query_i64("SELECT last_seq FROM participant WHERE conversation_id='conv-rec' AND agent_id='ag-alice';")? == 3i64
+
+        // Shutdown helpers: `host_api_withdraw_queued_holds` & `host_api_detach_remote`.
+        rt.pending_replies.push("queued-r1")
+        let cleared = host_api_withdraw_queued_holds(mut rt)
+        assert cleared == 1u64 && rt.pending_replies.is_empty()
+        let detached = host_api_detach_remote(mut rt)
+        assert detached == 0u64
+    }
+}
+
+// ============================================================================
+// Test 5: `M-066` Task Execution Pipeline (`dt_finish_task_run_tx`, Briefing, Output Tracker, Guards)
+// ============================================================================
+
+test "W3D-2 M-066: dt_finish_task_run_tx never cancels task on fail/abort, moves completed executor to in_review, TaskBriefing + OutputTracker + guards" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d2-task")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3d2_setup_base_db(db, tmp.path())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES
+               ('c-ldr', 'proj-1', 'group', 'Global', 'project', 100, 100),
+               ('c-chat', 'proj-1', 'group', 'Chat', 'project', 100, 100),
+               ('c-sw', 'proj-1', 'group', 'Swarm', 'project', 100, 100);",
+        )?
+
+        db.exec(
+            "INSERT INTO task (id, number, project_id, title, description, status, execution_mode, machine_id, description_attachments, created_at, updated_at) VALUES
+               ('t-abort', 1, 'proj-1', 'Abortable', 'Desc A', 'in_progress', 'single', 'm-prim', '[]', 100, 100),
+               ('t-done', 2, 'proj-1', 'Completable', 'Desc B', 'in_progress', 'single', 'm-prim',
+                '[{\"id\":\"td1\",\"name\":\"brief.txt\",\"contentType\":\"text/plain\",\"size\":12}]', 100, 100),
+               ('t-swarm', 3, 'proj-1', 'SwarmTask', 'Coordinate', 'in_progress', 'swarm', 'm-prim', '[]', 100, 100),
+               ('t-plan', 4, 'proj-1', 'PlanTask', 'Plan', 'todo', 'single', 'm-prim', '[]', 100, 100);
+             INSERT INTO task (id, number, project_id, title, description, status, execution_mode, machine_id, parent_id, created_at, updated_at)
+               VALUES ('t-plan-child', 5, 'proj-1', 'Subtask', 'Child', 'todo', 'single', 'm-prim', 't-plan', 100, 100);
+             INSERT INTO task_run (id, task_id, status, role, created_at, started_at, last_event_at) VALUES
+               ('tr-abort', 't-abort', 'running', 'executor', 100, 100, 100),
+               ('tr-done', 't-done', 'running', 'executor', 100, 100, 100),
+               ('tr-swarm', 't-swarm', 'running', 'executor', 100, 100, 100);",
+        )?
+        for (sid, tid) in [("s-ab", "t-abort"), ("s-dn", "t-done"), ("s-sw", "t-swarm")] {
+            let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+                session_id: sid.clone(), agent_id: .Some("ag-alice"), conversation_id: .None,
+                project_id: .Some("proj-1"), task_id: .Some(tid.clone()), runtime: "codex", model: "gpt-5",
+                cwd: tmp.path(), at: 100i64, purpose: "task",
+            })?
+        }
+
+        // Case A: Aborted task run -> `task_run.status = 'interrupted'`, `task.status` MUST remain `'in_progress'` (NEVER cancelled!).
+        let _ = host_db_commit_live_turn_tx(db, HostLiveTurnCommit {
+            session_id: "s-ab", conversation_id: .None, task_id: .Some("t-abort"), task_run_id: .Some("tr-abort"),
+            agent_id: "ag-alice", native_id: "nat-ab", turn_id: "tr-abort",
+            user_entry_id: "u-ab", user_text: "go", assistant_entry_id: "a-ab", assistant_text: "",
+            status: "aborted", error: .Some("user stopped"), request_key: "rk-ab", provider: "codex", model: "gpt-5",
+            input: 0, output: 0, remote_seq: 1, usage_seq: 0, charged_input: 0, charged_output: 0, at: 200i64,
+        }, .None)?
+        assert db.query_text("SELECT status FROM task_run WHERE id='tr-abort';")? == "interrupted"
+        assert db.query_text("SELECT status FROM task WHERE id='t-abort';")? == "in_progress"
+
+        // Case B: Completed non-swarm executor -> `task_run.status = 'completed'` AND `task.status = 'in_review'`!
+        let _ = host_db_commit_live_turn_tx(db, HostLiveTurnCommit {
+            session_id: "s-dn", conversation_id: .None, task_id: .Some("t-done"), task_run_id: .Some("tr-done"),
+            agent_id: "ag-alice", native_id: "nat-dn", turn_id: "tr-done",
+            user_entry_id: "u-dn", user_text: "go", assistant_entry_id: "a-dn", assistant_text: "Implemented feature.",
+            status: "completed", error: .None, request_key: "rk-dn", provider: "codex", model: "gpt-5",
+            input: 10, output: 20, remote_seq: 1, usage_seq: 0, charged_input: 10, charged_output: 20, at: 210i64,
+        }, .None)?
+        assert db.query_text("SELECT status FROM task_run WHERE id='tr-done';")? == "completed"
+        assert db.query_text("SELECT status FROM task WHERE id='t-done';")? == "in_review"
+
+        // Case C: Completed swarm coordinator turn -> `task_run.status = 'completed'`, `task.status` stays `'in_progress'`!
+        let _ = host_db_commit_live_turn_tx(db, HostLiveTurnCommit {
+            session_id: "s-sw", conversation_id: .None, task_id: .Some("t-swarm"), task_run_id: .Some("tr-swarm"),
+            agent_id: "ag-alice", native_id: "nat-sw", turn_id: "tr-swarm",
+            user_entry_id: "u-sw", user_text: "go", assistant_entry_id: "a-sw", assistant_text: "Spawned workers.",
+            status: "completed", error: .None, request_key: "rk-sw", provider: "codex", model: "gpt-5",
+            input: 5, output: 5, remote_seq: 1, usage_seq: 0, charged_input: 5, charged_output: 5, at: 220i64,
+        }, .None)?
+        assert db.query_text("SELECT status FROM task_run WHERE id='tr-swarm';")? == "completed"
+        assert db.query_text("SELECT status FROM task WHERE id='t-swarm';")? == "in_progress"
+
+        // Execution chat binding + TaskBriefing with `description_attachments` & `SWARM_COORDINATOR_SKILL`.
+        let exec_cid = host_ensure_task_execution_chat(db, "t-done", .Some("proj-1"), "Completable", "ag-alice", 230i64)?
+        assert exec_cid.is_some()
+        let t_att_dir = std.path.join(std.path.join(tmp.path(), "attachments"), "task-t-done")
+        w3d2_write_file_bytes(std.path.join(t_att_dir, "td1-brief.txt"), "spec details")?
+        let .Some(alice_ag) = host_db_get_agent(db, "ag-alice")? else { assert false; return }
+        let (tb_done, _, _, _) = host_build_task_briefing(
+            db, mut rt, "t-done", alice_ag, tmp.path(), .Some("feat/t2"),
+            HostTaskBriefingOpts {
+                is_review: false, carries_on: false,
+                target: HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+            },
+            .None, .Some("<yuki_memory_index>clue</yuki_memory_index>"), 240i64,
+        )?
+        assert tb_done.contains("Task #2 \"Completable\"")
+        assert tb_done.contains("td1-brief.txt") && tb_done.contains("open it at ")
+        assert tb_done.contains("<yuki_memory_index>clue</yuki_memory_index>")
+
+        let (tb_swarm, _, _, _) = host_build_task_briefing(
+            db, mut rt, "t-swarm", alice_ag, tmp.path(), .None,
+            HostTaskBriefingOpts {
+                is_review: false, carries_on: false,
+                target: HostAttachmentTarget { on_this_machine: true, machine_id: .Some("m-prim"), takes_images: true },
+            },
+            .None, .None, 245i64,
+        )?
+        assert tb_swarm.contains("Swarm Coordinator Mode")
+
+        // TaskOutputTracker throttling (2000ms refresh + idle emit).
+        let out_evs: Vec<HostWireOutboundEvent> = []
+        rt.task_output.note("t-done", "tr-done", .ActiveExecutor, 1_000i64, mut out_evs)
+        rt.task_output.note("t-done", "tr-done", .ActiveExecutor, 1_500i64, mut out_evs)
+        rt.task_output.note("t-done", "tr-done", .ActiveExecutor, 3_100i64, mut out_evs)
+        rt.task_output.clear_task("t-done", 3_200i64, mut out_evs)
+        assert out_evs.len() == 3u64
+        assert out_evs[0].data_json.contains("\"state\":\"active\"")
+        assert out_evs[1].data_json.contains("\"state\":\"active\"")
+        assert out_evs[2].data_json.contains("\"state\":\"idle\"")
+
+        // Dispatch guards: `is_plan`, pending `task_question`, and clear task.
+        assert host_task_guard_can_dispatch(db, rt, "t-plan") == .Some("is_plan")
+        assert host_task_guard_can_dispatch(db, rt, "t-abort").is_none()
+        db.exec(
+            "INSERT INTO task_question (id, task_id, agent_id, prompt, status, created_at, updated_at)
+               VALUES ('tq-1', 't-abort', 'ag-alice', 'Proceed?', 'pending', 300, 300);",
+        )?
+        assert host_task_guard_can_dispatch(db, rt, "t-abort") == .Some("open_question")
+
+        // Inherited parent dependency gate (`dt_task_gate_inherited`): child whose parent waits on an unfinished
+        // upstream task MUST stay queued (NOT dispatch!) when `api_run_task` runs.
+        db.exec(
+            "INSERT INTO task (id, number, project_id, title, description, status, execution_mode, machine_id, assignee_agent, created_at, updated_at) VALUES
+               ('t-up-inh', 20, 'proj-1', 'Upstream', 'u', 'todo', 'single', 'm-prim', 'ag-alice', 100, 100),
+               ('t-par-inh', 21, 'proj-1', 'Parent', 'p', 'todo', 'single', 'm-prim', 'ag-alice', 100, 100),
+               ('t-ch-inh', 22, 'proj-1', 'Child', 'c', 'todo', 'single', 'm-prim', 'ag-alice', 100, 100);
+             UPDATE task SET parent_id = 't-par-inh' WHERE id = 't-ch-inh';
+             INSERT INTO task_dependency (task_id, depends_on_id, require_done, created_at) VALUES ('t-par-inh', 't-up-inh', 1, 100);
+             INSERT INTO task_run (id, task_id, status, role, created_at) VALUES ('tr-ch-inh', 't-ch-inh', 'queued', 'executor', 100);",
+        )?
+        let res_inh = api_run_task(db, mut rt, "tr-ch-inh", "t-ch-inh", 400i64)?
+        assert res_inh is .Ok { .. }
+        assert db.query_text("SELECT status FROM task_run WHERE id='tr-ch-inh';")? == "queued"
+    }
+}
+
+// ============================================================================
+// Test 6: `M-075` Local Schedule Workspace Isolation, `TargetGone`, 64 KiB Cap & Materialization
+// ============================================================================
+
+test "W3D-2 M-075: local schedule git worktree prep, TargetGone pause, 64KiB cap, succeeded status & Inbox materialization" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d2-sched")?
+        defer tmp.close_quiet()
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let _ = try std.sys.Fs.make_dir_all(repo_dir)
+        let _ = ws_git_run(repo_dir, ["init", "-q", "-b", "main"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.email", "test@yuki.local"], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["config", "user.name", "Yuki Test"], DWS_GIT_TIMEOUT_MS)?
+        w3d2_write_file_bytes(std.path.join(repo_dir, "README.md"), "hello\n")?
+        let _ = ws_git_run(repo_dir, ["add", "."], DWS_GIT_TIMEOUT_MS)?
+        let _ = ws_git_run(repo_dir, ["commit", "-q", "-m", "init"], DWS_GIT_TIMEOUT_MS)?
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3d2_setup_base_db(db, repo_dir)?
+        db.exec("UPDATE directory SET git = 1 WHERE id = 'dir-1';")?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES
+               ('c-ldr', 'proj-1', 'group', 'Global', 'project', 100, 100),
+               ('c-chat', 'proj-1', 'group', 'Chat', 'project', 100, 100),
+               ('c-sw', 'proj-1', 'group', 'Swarm', 'project', 100, 100);",
+        )?
+
+        db.exec(
+            "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, cron, timezone, isolation, archive_on_finish, status, created_at, updated_at)
+               VALUES ('sch-1', 'Nightly Check', 'Summarize status', 'proj-1', 'dir-1', 'm-prim', 'ag-alice', 'codex', '0 9 * * *', 'UTC', 'worktree', 1, 'active', 100, 100);
+             INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, status, agent_id, runtime_id, cwd)
+               VALUES ('srun-1', 'sch-1', 'manual', 100, 100, 'running', 'ag-alice', 'codex', '$repo_dir');",
+        )?
+        let ws = dsched_prepare_run_workspace(db, rt.subs.data_dir, "sch-1", "srun-1")
+        assert ws.status == .Ready
+        let .Some(wt_cwd) = ws.cwd.clone() else { assert false; return }
+        assert wt_cwd != repo_dir && (try std.sys.Fs.stat(wt_cwd)) is .Ok(_)
+
+        // Commit turn with > 64 KiB output -> `schedule_run.status = 'succeeded'` and output capped <= 65_536 bytes!
+        let big = std.bytes.Bytes.with_capacity(70_000)
+        for _ in 0..70_000 { big.push_byte('x') }
+        let big_str = big.into_str_lossy()
+        let _ = host_db_ensure_session(db, HostEnsureSessionInput {
+            session_id: "sess-sch-1", agent_id: .Some("ag-alice"), conversation_id: .None,
+            project_id: .Some("proj-1"), task_id: .None, runtime: "codex", model: "gpt-5",
+            cwd: wt_cwd.clone(), at: 100i64, purpose: "chat",
+        })?
+        let _ = host_db_commit_live_turn_tx(db, HostLiveTurnCommit {
+            session_id: "sess-sch-1", conversation_id: .None, task_id: .None, task_run_id: .None,
+            agent_id: "ag-alice", native_id: "nat-sch", turn_id: "srun-1",
+            user_entry_id: "u-sch", user_text: "Summarize status", assistant_entry_id: "a-sch", assistant_text: big_str,
+            status: "completed", error: .None, request_key: "rk-sch", provider: "codex", model: "gpt-5",
+            input: 1, output: 2, remote_seq: 1, usage_seq: 0, charged_input: 1, charged_output: 2, at: 200i64,
+        }, .Some("srun-1"))?
+        assert db.query_text("SELECT status FROM schedule_run WHERE id='srun-1';")? == "succeeded"
+        assert db.query_i64("SELECT LENGTH(output) FROM schedule_run WHERE id='srun-1';")? <= 65_536i64
+
+        // `host_api_after_turn_settled` materializes archived own_context conversation + Inbox item + cleans up worktree!
+        let evs: Vec<HostWireOutboundEvent> = []
+        host_api_after_turn_settled(
+            db, mut rt, .None, "srun-1", .Some("sch-1"), .Some("srun-1"), "completed", "All green.", .None,
+            [], .None, .Some(ws), 210i64, mut evs,
+        )
+        let mat_cid = db.query_text("SELECT COALESCE(conversation_id, '') FROM schedule_run WHERE id='srun-1';")?
+        assert !mat_cid.is_empty()
+        assert db.query_i64("SELECT own_context FROM conversation WHERE id='$mat_cid';")? == 1i64
+        assert db.query_i64("SELECT archived FROM conversation WHERE id='$mat_cid';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM inbox_item WHERE kind='schedule' AND source_id='schedule:srun-1';")? == 1i64
+        assert (try std.sys.Fs.stat(wt_cwd)) is .Err(_)
+
+        // Missing directory -> `TargetGone` pauses schedule and fails run.
+        let gone_path = std.path.join(tmp.path(), "does-not-exist")
+        db.exec(
+            "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES ('dir-gone', 'm-prim', '$gone_path', 0, 100, 100);
+             INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, cron, timezone, isolation, archive_on_finish, status, created_at, updated_at)
+               VALUES ('sch-gone', 'Gone', 'Check', 'proj-1', 'dir-gone', 'm-prim', 'ag-alice', 'codex', '0 9 * * *', 'UTC', 'local', 1, 'active', 100, 100);
+             INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, status) VALUES ('srun-gone', 'sch-gone', 'manual', 100, 100, 'running');",
+        )?
+        let ws_gone = dsched_prepare_run_workspace(db, rt.subs.data_dir, "sch-gone", "srun-gone")
+        assert ws_gone.status == .TargetGone
+        host_api_settle_schedule_prep_failure(db, "sch-gone", "srun-gone", true, ws_gone.cwd, ws_gone.error ?? "missing", 300i64, mut evs)
+        assert db.query_text("SELECT status FROM schedule WHERE id='sch-gone';")? == "completed"
+        assert db.query_text("SELECT status FROM schedule_run WHERE id='srun-gone';")? == "failed"
+
+        // Schedule cancel + `.AppRequest` reap both clean `.git/worktrees/` via `dsched_cleanup_run_workspace`!
+        db.exec(
+            "INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, status, agent_id, runtime_id, cwd) VALUES
+               ('srun-cancel', 'sch-1', 'manual', 400, 400, 'running', 'ag-alice', 'codex', '$repo_dir'),
+               ('srun-appreq', 'sch-1', 'manual', 410, 410, 'running', 'ag-alice', 'codex', '$repo_dir');",
+        )?
+        let ws_cancel = dsched_prepare_run_workspace(db, rt.subs.data_dir, "sch-1", "srun-cancel")
+        assert ws_cancel.status == .Ready
+        let .Some(wt_cancel_path) = ws_cancel.cwd.clone() else { assert false; return }
+        let s_cancel = HostLiveSession {
+            session_id: "sess-sch-cancel", conversation_id: .None, task_id: .None, task_run_id: .None,
+            schedule_id: .Some("sch-1"), schedule_run_id: .Some("srun-cancel"), agent_id: "ag-alice",
+            provider: "codex", model: "gpt-5", conn_gen: 1u64, active_dispatch_key: .None, active_fence: .None,
+            driver_turn_fence: .None, pending_dispatch_key: .None, pending_fence: .None, last_commit_ack_json: .None,
+            engine: SessionEngine.new(SessionEngineConfig {
+                identity: SessionIdentity { session_id: "sess-sch-cancel", native_id: "n-c", runtime: "codex", conn_gen: 1u64, instance_id: 1u64 },
+                purpose: .Chat, restricted: false,
+                capabilities: SessionCapabilities { steer: false, queue: true, withdraw: false, stop_task: false, resume: false, images: .Some(false), subagent_no_terminal: false },
+                model: "gpt-5", scope: .Solo, persisted_committed_seq: .Some(0i64), persisted_baseline: .None, charged_unknown: false, now_ms: 400i64,
+            }),
+            backend: .Closed, cli_lease_id: .None, active_turn_id: .Some("srun-cancel"), active_user_text: "",
+            active_assistant_text: std.bytes.Bytes.new(), turn_input_tokens: 0, turn_output_tokens: 0,
+            cumulative_input_tokens: 0, cumulative_output_tokens: 0, remote_seq: 0, usage_seq: 0, pending_commit: .None,
+            schedule_workspace: .Some(ws_cancel), schedule_deadline_ms: .Some(2_000_000i64),
+        }
+        rt.sessions.push(move s_cancel)
+        let _ = host_api_cancel_session_live(db, mut rt, "sess-sch-cancel", "user_cancel", 420i64)
+        assert (try std.sys.Fs.stat(wt_cancel_path)) is .Err(_)
+        let wt_list_after = ws_git_run(repo_dir, ["worktree", "list"], DWS_GIT_TIMEOUT_MS)?
+        assert !wt_list_after.stdout.into_str_lossy().contains("srun-cancel")
+
+        // Schedule `.AppRequest` marks `schedule_deadline_ms = .Some(0)` and `host_api_reap_expired_schedule` settles + cleans worktree.
+        let ws_ar = dsched_prepare_run_workspace(db, rt.subs.data_dir, "sch-1", "srun-appreq")
+        assert ws_ar.status == .Ready
+        let .Some(wt_ar_path) = ws_ar.cwd.clone() else { assert false; return }
+        let ar_fence = ExecutionFence {
+            turn: TurnFence { host_epoch: rt.writer_epoch, session_id: "sess-sch-ar", turn_gen: 1u64, run_token: "tok-ar" },
+            conn_gen: 1u64,
+        }
+        let s_ar = HostLiveSession {
+            session_id: "sess-sch-ar", conversation_id: .None, task_id: .None, task_run_id: .None,
+            schedule_id: .Some("sch-1"), schedule_run_id: .Some("srun-appreq"), agent_id: "ag-alice",
+            provider: "codex", model: "gpt-5", conn_gen: 1u64, active_dispatch_key: .None, active_fence: .Some(ar_fence.clone_fence()),
+            driver_turn_fence: .Some(ar_fence.clone_fence()), pending_dispatch_key: .None, pending_fence: .None, last_commit_ack_json: .None,
+            engine: SessionEngine.new(SessionEngineConfig {
+                identity: SessionIdentity { session_id: "sess-sch-ar", native_id: "n-ar", runtime: "codex", conn_gen: 1u64, instance_id: 2u64 },
+                purpose: .Chat, restricted: false,
+                capabilities: SessionCapabilities { steer: false, queue: true, withdraw: false, stop_task: false, resume: false, images: .Some(false), subagent_no_terminal: false },
+                model: "gpt-5", scope: .Solo, persisted_committed_seq: .Some(0i64), persisted_baseline: .None, charged_unknown: false, now_ms: 430i64,
+            }),
+            backend: .Closed, cli_lease_id: .None, active_turn_id: .Some("srun-appreq"), active_user_text: "",
+            active_assistant_text: std.bytes.Bytes.new(), turn_input_tokens: 0, turn_output_tokens: 0,
+            cumulative_input_tokens: 0, cumulative_output_tokens: 0, remote_seq: 0, usage_seq: 0, pending_commit: .None,
+            schedule_workspace: .Some(ws_ar), schedule_deadline_ms: .Some(2_000_000i64),
+        }
+        api_process_driver_events(
+            db, mut s_ar, .Some(ar_fence), rt.writer_epoch,
+            [DriverEvent { session_id: "sess-sch-ar", native_id: "n-ar", seq: 1u64, received_at_ms: 435u64, payload: .AppRequest { turn_id: "srun-appreq", request_id: "req-1", kind: "approval", call_id: "c1", title: "Allow?", raw_payload: "{}" } }],
+            435i64, mut evs, mut rt.pending_replies, mut rt.observed_commands, mut rt.child_flusher,
+        )
+        assert s_ar.schedule_deadline_ms == .Some(0i64)
+        host_api_reap_expired_schedule(db, mut rt, move s_ar, 0i64, 440i64, mut evs)
+        assert db.query_text("SELECT status FROM schedule_run WHERE id='srun-appreq';")? == "failed"
+        assert (try std.sys.Fs.stat(wt_ar_path)) is .Err(_)
+    }
+}
+
+// ============================================================================
+// Test 7: Unified `HostMcpServer` Role-Scoped Registration & JSON-RPC Routing
+// ============================================================================
+
+test "W3D-2 MCP Wire: host_api_build_session_mcp_server scopes all 8 domain suites by role and routes tools/list via HTTP & bridge" {
+    provide { SqliteFfi, PtyFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w3d2-mcp")?
+        defer tmp.close_quiet()
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+        w3d2_setup_base_db(db, tmp.path())?
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        db.exec(
+            "INSERT INTO conversation (id, project_id, kind, name, scope, created_at, updated_at) VALUES
+               ('c-ldr', 'proj-1', 'group', 'Global', 'project', 100, 100),
+               ('c-chat', 'proj-1', 'group', 'Chat', 'project', 100, 100),
+               ('c-sw', 'proj-1', 'group', 'Swarm', 'project', 100, 100);",
+        )?
+
+        // GlobalLeader: tasks (incl. locate_task_session), schedules, artifacts, collab, memory — NO browser tools!
+        let b_ldr = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-ldr", role: .GlobalLeader, conversation_id: .Some("c-ldr"), task_id: .None,
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-leader", agent_label: .Some("Leader"),
+            is_leader: true, bearer_token: "tok-ldr",
+        })?
+        assert w3d2_server_has_tool(b_ldr.server, "list_tasks")
+        assert w3d2_server_has_tool(b_ldr.server, "locate_task_session")
+        assert w3d2_server_has_tool(b_ldr.server, "list_schedules")
+        assert w3d2_server_has_tool(b_ldr.server, "request_agent")
+        assert w3d2_server_has_tool(b_ldr.server, "memory_search")
+        assert !w3d2_server_has_tool(b_ldr.server, "browser_navigate")
+
+        // ProjectChat: tasks (no locate_task_session), schedules, collab, browser, memory!
+        let b_chat = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-chat", role: .ProjectChat, conversation_id: .Some("c-chat"), task_id: .None,
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-alice", agent_label: .Some("Alice"),
+            is_leader: false, bearer_token: "tok-chat",
+        })?
+        assert w3d2_server_has_tool(b_chat.server, "list_tasks")
+        assert !w3d2_server_has_tool(b_chat.server, "locate_task_session")
+        assert w3d2_server_has_tool(b_chat.server, "browser_navigate")
+        assert w3d2_server_has_tool(b_chat.server, "memory_search")
+
+        // TaskWorker: finish_task + ask_user + browser + memory — NO swarm_spawn!
+        let b_tw = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-tw", role: .TaskWorker, conversation_id: .None, task_id: .Some("t1"),
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-alice", agent_label: .Some("Alice"),
+            is_leader: false, bearer_token: "tok-tw",
+        })?
+        assert w3d2_server_has_tool(b_tw.server, "finish_task")
+        assert w3d2_server_has_tool(b_tw.server, "ask_user")
+        assert !w3d2_server_has_tool(b_tw.server, "swarm_add")
+
+        // TaskSwarmCoordinator: BOTH finish_task AND all 10 swarm_* tools!
+        let b_sc = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-sc", role: .TaskSwarmCoordinator, conversation_id: .None, task_id: .Some("t-sw"),
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-alice", agent_label: .Some("Alice"),
+            is_leader: false, bearer_token: "tok-sc",
+        })?
+        assert w3d2_server_has_tool(b_sc.server, "finish_task")
+        assert w3d2_server_has_tool(b_sc.server, "swarm_add")
+        assert w3d2_server_has_tool(b_sc.server, "swarm_post")
+
+        // SwarmWorker: swarm_* + memory — NO task board tools!
+        let b_sw = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-sw", role: .SwarmWorker, conversation_id: .Some("c-sw"), task_id: .None,
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-bob", agent_label: .Some("Bob"),
+            is_leader: false, bearer_token: "tok-sw",
+        })?
+        assert w3d2_server_has_tool(b_sw.server, "swarm_post")
+        assert w3d2_server_has_tool(b_sw.server, "memory_search")
+        assert !w3d2_server_has_tool(b_sw.server, "finish_task")
+        assert !w3d2_server_has_tool(b_sw.server, "draft_task")
+
+        // BugReviewer: STRICTLY 1 tool (`submit_bug_review`)!
+        let b_br = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-br", role: .BugReviewer, conversation_id: .None, task_id: .Some("t-br"),
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-bob", agent_label: .Some("Bob"),
+            is_leader: false, bearer_token: "tok-br",
+        })?
+        assert b_br.server.tools.len() == 1u64
+        assert w3d2_server_has_tool(b_br.server, "submit_bug_review")
+
+        // Schedule & Naming: 0 tools!
+        let b_sch = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-sch", role: .Schedule, conversation_id: .None, task_id: .None,
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-alice", agent_label: .Some("Alice"),
+            is_leader: false, bearer_token: "tok-sch",
+        })?
+        assert b_sch.server.tools.is_empty()
+        let b_nam = host_api_build_session_mcp_server(db, rt, HostSessionMcpConfig {
+            session_id: "s-nam", role: .Naming, conversation_id: .None, task_id: .None,
+            project_id: .Some("proj-1"), directory_id: .None, agent_id: "ag-alice", agent_label: .Some("Alice"),
+            is_leader: false, bearer_token: "tok-nam",
+        })?
+        assert b_nam.server.tools.is_empty()
+
+        // End-to-end JSON-RPC `tools/list` routing through live session attachment & HTTP `/api/v1/sessions/mcp`.
+        db.exec(
+            "INSERT INTO task (id, number, project_id, title, description, status, machine_id, created_at, updated_at)
+               VALUES ('t-br', 9, 'proj-1', 'Bug review', 'desc', 'in_progress', 'm-prim', 100, 100);
+             INSERT INTO task_run (id, task_id, status, role, created_at) VALUES ('tr-br', 't-br', 'running', 'bug_review', 100);",
+        )?
+        let live = HostLiveSession {
+            session_id: "s-live-mcp",
+            conversation_id: .None,
+            task_id: .Some("t-br"),
+            task_run_id: .None,
+            schedule_id: .None,
+            schedule_run_id: .None,
+            agent_id: "ag-bob",
+            provider: "codex",
+            model: "gpt-5",
+            conn_gen: 1u64,
+            active_dispatch_key: .None,
+            active_fence: .None,
+            driver_turn_fence: .None,
+            pending_dispatch_key: .None,
+            pending_fence: .None,
+            last_commit_ack_json: .None,
+            engine: SessionEngine.new(SessionEngineConfig {
+                identity: SessionIdentity {
+                    session_id: "s-live-mcp",
+                    native_id: "nat-live-mcp",
+                    runtime: "codex",
+                    conn_gen: 1u64,
+                    instance_id: 1u64,
+                },
+                purpose: .Task,
+                restricted: false,
+                capabilities: SessionCapabilities {
+                    steer: false, queue: true, withdraw: false, stop_task: false, resume: false,
+                    images: .Some(false), subagent_no_terminal: false,
+                },
+                model: "gpt-5",
+                scope: .Task,
+                persisted_committed_seq: .Some(0i64),
+                persisted_baseline: .None,
+                charged_unknown: false,
+                now_ms: 100i64,
+            }),
+            backend: .Closed,
+            cli_lease_id: .None,
+            active_turn_id: .None,
+            active_user_text: "",
+            active_assistant_text: std.bytes.Bytes.new(),
+            turn_input_tokens: 0,
+            turn_output_tokens: 0,
+            cumulative_input_tokens: 0,
+            cumulative_output_tokens: 0,
+            remote_seq: 0,
+            usage_seq: 0,
+            pending_commit: .None,
+            open_model_override: .None,
+            open_leader: false,
+            open_profile_id: .None,
+        }
+        let attached = host_api_attach_session_mcp(db, mut rt, mut live, .Task, .Some("tr-br"), .None)
+        rt.sessions.push(move live)
+        assert attached == .Some(.BugReviewer)
+        let (code, _, resp_body) = host_api_try_http_mcp(
+            db, mut rt,
+            "{\"sessionId\":\"s-live-mcp\",\"line\":\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1,\\\"method\\\":\\\"tools/list\\\",\\\"params\\\":{}}\"}",
+            500i64,
+        )
+        assert code == 200u16
+        assert resp_body.contains("submit_bug_review")
+        assert !resp_body.contains("finish_task")
+
+        // Durable SQLite `mcp_tool_idempotency` dedup through `host_api_try_http_mcp(db, ...)`.
+        let tool_call_body = "{\"sessionId\":\"s-live-mcp\",\"line\":\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":9,\\\"method\\\":\\\"tools/call\\\",\\\"params\\\":{\\\"name\\\":\\\"submit_bug_review\\\",\\\"arguments\\\":{\\\"verdict\\\":\\\"pass\\\",\\\"summary\\\":\\\"ok\\\"}}}\"}"
+        let (c1, _, _) = host_api_try_http_mcp(db, mut rt, tool_call_body, 510i64)
+        assert c1 == 200u16
+        assert db.query_i64("SELECT COUNT(*) FROM mcp_tool_idempotency;")? == 1i64
+        let (c2, _, _) = host_api_try_http_mcp(db, mut rt, tool_call_body, 520i64)
+        assert c2 == 200u16
+        assert rt.sessions[0].mcp_server is .Some(ms) && ms.dedup_hits >= 1u64
+
+        // `host_api_is_bug_review_session` matches `role == 'reviewer'` AND companion review subtasks (`dt_br_is_review_task`).
+        db.exec("INSERT INTO task_run (id, task_id, status, role, created_at) VALUES ('tr-rev', 't-br', 'running', 'reviewer', 100);")?
+        assert host_api_is_bug_review_session(db, .Some("t-br"), .Some("tr-rev"))
+        db.exec(
+            "INSERT INTO task (id, number, project_id, title, description, status, machine_id, parent_id, created_at, updated_at)
+               VALUES ('t-br-sub', 10, 'proj-1', 'Review', 'd', 'in_progress', 'm-prim', 't-br', 100, 100);
+             INSERT INTO task_bug_review (task_id, spec_json, resolved_agent_id, review_task_id, updated_at) VALUES ('t-br', '{}', 'ag-bob', 't-br-sub', 100);",
+        )?
+        assert host_api_is_bug_review_session(db, .Some("t-br-sub"), .None)
+
+        // `host_mcp_memory_tools_enabled` falls back to `leader.memory.logIndexEnabled = false`.
+        host_db_set_setting(db, "leader.memory", "{\"logIndexEnabled\":false}", 530i64)?
+        assert !host_mcp_memory_tools_enabled(db)
+        host_db_set_setting(db, "memory.logIndexEnabled", "true", 540i64)?
+        assert host_mcp_memory_tools_enabled(db)
+    }
+}

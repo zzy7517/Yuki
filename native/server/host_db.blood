@@ -343,57 +343,6 @@ pub fn host_db_get_task(
     }
 }
 
-/// Explicitly completes (or updates status of) a task and any open task run atomically.
-pub fn host_db_complete_task(
-    db: SqliteDb,
-    task_id: str,
-    status: str,
-    run_id_opt: Option<str>,
-    at: i64,
-) -> HostTaskRow needs { SqliteFfi } fails { ServerError } {
-    let valid_status = status == "done"
-        || status == "in_review"
-        || status == "cancelled"
-        || status == "blocked"
-        || status == "todo"
-        || status == "in_progress"
-    if !valid_status {
-        fail ServerError.InvalidArg { detail: "invalid task status '$status'" }
-    }
-    let existing = match host_db_get_task(db, task_id)? {
-        .Some(t) => t,
-        .None => fail ServerError.InvalidArg { detail: "task '$task_id' not found" },
-    }
-    let _ = existing.number
-    db.with_transaction() {
-        {
-            let tu = db.prepare("UPDATE task SET status = ?1, updated_at = ?2 WHERE id = ?3;")?
-            defer tu.finalize_quiet()
-            tu.bind_text(1, status)?
-            tu.bind_i64(2, at)?
-            tu.bind_text(3, task_id)?
-            let _ = tu.step()?
-        }
-        if run_id_opt is .Some(rid) && !rid.is_empty() {
-            let rstatus = if status == "cancelled" { "interrupted" } else { "completed" }
-            let ru = db.prepare(
-                "UPDATE task_run SET status = ?1, finished_at = COALESCE(finished_at, ?2), last_event_at = ?3, reported = 1 WHERE id = ?4 AND task_id = ?5;",
-            )?
-            defer ru.finalize_quiet()
-            ru.bind_text(1, rstatus)?
-            ru.bind_i64(2, at)?
-            ru.bind_i64(3, at)?
-            ru.bind_text(4, rid)?
-            ru.bind_text(5, task_id)?
-            let _ = ru.step()?
-        }
-    }?
-    match host_db_get_task(db, task_id)? {
-        .Some(row) => row,
-        .None => fail ServerError.Assertion { detail: "task '$task_id' disappeared after update" },
-    }
-}
-
 // ============================================================================
 // Scalar Settings, Task Dependencies & Schedule CRUD
 // ============================================================================
@@ -1502,4 +1451,146 @@ pub fn host_db_save_session_model(
     stmt.bind_opt_text(1, host_db_nonempty_opt(model))?
     stmt.bind_text(2, session_id)?
     let _ = stmt.step()?
+}
+
+/// Persists mid-turn live reply streaming state (`text`, `thinking`, `data.activity`, `data.process`,
+/// optional `data.forkSession`/`data.forkAnchor`) for `M-053` paced `conversations.<id>` pushes.
+pub fn host_db_persist_live_reply(
+    db: SqliteDb,
+    id: str,
+    snap: HostReplySnapshot,
+    fork_session: Option<str>,
+    fork_anchor: Option<str>,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE message
+         SET text = ?2,
+             thinking = ?3,
+             data = json_set(
+               COALESCE(NULLIF(data, ''), '{}'),
+               '$.activity', json(?4),
+               '$.process', json(?5),
+               '$.forkSession', COALESCE(?6, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.forkSession')),
+               '$.forkAnchor', COALESCE(?7, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.forkAnchor'))
+             ),
+             revision = revision + 1,
+             text_revision = text_revision + 1,
+             updated_at = ?8
+         WHERE id = ?1 AND author = 'agent' AND status IN ('working', 'waiting_for_input', 'stopping');",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    stmt.bind_text(2, snap.text)?
+    stmt.bind_text(3, snap.thinking)?
+    stmt.bind_text(4, snap.activity_json)?
+    stmt.bind_text(5, snap.process_json)?
+    stmt.bind_opt_text(6, host_db_nonempty_opt(fork_session))?
+    stmt.bind_opt_text(7, host_db_nonempty_opt(fork_anchor))?
+    stmt.bind_i64(8, at)?
+    let _ = stmt.step()?
+}
+
+/// Settles an agent reply atomically with folded `text`, `thinking`, `data.activity`, `data.process`,
+/// `data.forkSession`/`data.forkAnchor`, `data.code`/`data.error`, clearing `$.ask`, and including `'stopping'`.
+pub fn host_db_finish_reply_full(
+    db: SqliteDb,
+    id: str,
+    status: str,
+    snap: HostReplySnapshot,
+    code: Option<str>,
+    error: Option<str>,
+    fork_session: Option<str>,
+    fork_anchor: Option<str>,
+    at: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "UPDATE message
+         SET status = ?2,
+             text = ?3,
+             thinking = ?4,
+             data = json_set(
+               json_remove(COALESCE(NULLIF(data, ''), '{}'), '$.ask'),
+               '$.activity', json(?5),
+               '$.process', json(?6),
+               '$.code', COALESCE(?7, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.code')),
+               '$.error', COALESCE(?8, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.error')),
+               '$.forkSession', COALESCE(?9, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.forkSession')),
+               '$.forkAnchor', COALESCE(?10, json_extract(COALESCE(NULLIF(data, ''), '{}'), '$.forkAnchor'))
+             ),
+             revision = revision + 1,
+             text_revision = text_revision + 1,
+             updated_at = ?11
+         WHERE id = ?1 AND author = 'agent' AND status IN ('working', 'queued', 'waiting_for_input', 'stopping');",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    stmt.bind_text(2, status)?
+    stmt.bind_text(3, snap.text)?
+    stmt.bind_text(4, snap.thinking)?
+    stmt.bind_text(5, snap.activity_json)?
+    stmt.bind_text(6, snap.process_json)?
+    stmt.bind_opt_text(7, host_db_nonempty_opt(code))?
+    stmt.bind_opt_text(8, host_db_nonempty_opt(error))?
+    stmt.bind_opt_text(9, host_db_nonempty_opt(fork_session))?
+    stmt.bind_opt_text(10, host_db_nonempty_opt(fork_anchor))?
+    stmt.bind_i64(11, at)?
+    let _ = stmt.step()?
+}
+
+/// Reconciles Codex native JSONL usage entries into `usage` (`accounting.ts` `reconcile`).
+pub fn host_db_reconcile_codex_usage(
+    db: SqliteDb,
+    row: HostSessionRow,
+    task_run_id: Option<str>,
+    requests: Vec<SessionUsageDelta>,
+    at: i64,
+) -> u64 needs { SqliteFfi } fails { ServerError } {
+    let .Some(native_root) = row.native_id else { return 0u64 }
+    if row.runtime != "codex" || native_root.is_empty() || requests.is_empty() { return 0u64 }
+    let inserted: u64 = 0u64
+    db.with_transaction() {
+        for d in requests {
+            let before = db.query_i64("SELECT COUNT(*) FROM usage;")?
+            let u_stmt = db.prepare(
+                "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
+                   input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost,
+                   price_known, provider_cost, status, error, native_root, thread_id, parent_thread_id, turn_id,
+                   request_key, usage_source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'codex', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, 0, CAST(?16 AS REAL), 'ok', NULL,
+                   ?17, ?18, ?19, ?20, ?21, 'native')
+                 ON CONFLICT(session_id, native_root, thread_id, request_key) DO NOTHING;",
+            )?
+            defer u_stmt.finalize_quiet()
+            u_stmt.bind_i64(1, if d.at_ms > 0 { d.at_ms } else { at })?
+            u_stmt.bind_text(2, row.id)?
+            u_stmt.bind_text(3, row.agent_id)?
+            u_stmt.bind_opt_text(4, host_db_nonempty_opt(row.conversation_id))?
+            u_stmt.bind_opt_text(5, host_db_nonempty_opt(row.task_id))?
+            u_stmt.bind_opt_text(6, host_db_nonempty_opt(task_run_id))?
+            u_stmt.bind_text(7, if d.model.is_empty() { row.model.clone() ?? "codex" } else { d.model })?
+            u_stmt.bind_i64(8, d.usage.input)?
+            u_stmt.bind_i64(9, d.usage.output)?
+            u_stmt.bind_i64(10, d.usage.cache_read)?
+            u_stmt.bind_i64(11, d.usage.cache_write)?
+            u_stmt.bind_opt_i64(12, d.cache_write_1h)?
+            u_stmt.bind_opt_i64(13, d.usage.reasoning)?
+            u_stmt.bind_i64(14, d.usage.total_tokens)?
+            u_stmt.bind_bool(15, d.cache_reported)?
+            match d.provider_cost {
+                .Some(pc) => u_stmt.bind_text(16, "$pc")?,
+                .None => u_stmt.bind_null(16)?,
+            }
+            u_stmt.bind_text(17, native_root)?
+            u_stmt.bind_text(18, if d.thread.is_empty() { native_root.clone() } else { d.thread })?
+            u_stmt.bind_opt_text(19, host_db_nonempty_opt(d.parent))?
+            u_stmt.bind_opt_text(20, host_db_nonempty_opt(d.span_id))?
+            u_stmt.bind_text(21, d.idempotency_key)?
+            let _ = u_stmt.step()?
+            if db.query_i64("SELECT COUNT(*) FROM usage;")? > before {
+                inserted += 1u64
+            }
+        }
+    }?
+    inserted
 }

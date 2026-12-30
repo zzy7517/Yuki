@@ -130,6 +130,13 @@ priv struct HostLiveSession {
     open_rust_sig: str = "off"
     inline_instructions: Option<str> = .None
     is_draining_gen: bool = false
+    reply_fold: HostReplyFoldState = HostReplyFoldState.new()
+    mcp_server: Option<HostMcpServer> = .None
+    schedule_workspace: Option<DschedPreparedWorkspace> = .None
+    schedule_deadline_ms: Option<i64> = .None
+    pending_facts_snaps: Vec<DtFactsCursorSnap> = []
+    pending_reports_cursor: Option<(str, str, i64, str)> = .None
+    briefing_seen_seq: Option<i64> = .None
 }
 
 /// Shared standalone Blood Host runtime state owned by `host_boot.blood`.
@@ -150,6 +157,10 @@ pub struct HostRuntimeState {
     pub retirement: SessionRetirementQueue
     pub observed_commands: SessionCommandCache
     pub child_flusher: NativeChildFlushTracker
+    pub task_output: HostTaskOutputTracker
+    pub away_replies: HostAwayReplyTracker
+    pub mcp_bridge: HostMcpBridge
+    pub memory_breaker: MemReadCircuitBreaker
     pub relay_live: Option<RelayLiveSnapshot>
     pub pending_replies: Vec<str>
     pub pending_schedules: Vec<(str, str)>
@@ -193,6 +204,10 @@ pub fn HostRuntimeState.new(
         retirement: SessionRetirementQueue.new(),
         observed_commands: SessionCommandCache.new(),
         child_flusher: NativeChildFlushTracker.new(),
+        task_output: HostTaskOutputTracker.new(),
+        away_replies: HostAwayReplyTracker.new(),
+        mcp_bridge: HostMcpBridge.new(),
+        memory_breaker: MemReadCircuitBreaker.new(),
         relay_live: .None,
         pending_replies: [],
         pending_schedules: [],
@@ -628,8 +643,10 @@ pub fn host_api_cancel_session_live(
     let reply: Option<str> = match sess.active_turn_id { .Some(id) => .Some(id.clone()), _ => .None }
     let cancel_dk: Option<str> = match sess.active_dispatch_key { .Some(k) => .Some(k.clone()), .None => .None }
     let cancel_fence: Option<ExecutionFence> = match sess.active_fence { .Some(f) => .Some(f.clone_fence()), .None => .None }
+    let cancel_sched_ws: Option<DschedPreparedWorkspace> = std.mem.replace(mut sess.schedule_workspace, .None)
     if conv_id_opt is .Some(cid) && reply.is_some() { let _ = rt.retirement.end_run(cid) }
     let receipt = api_reap_session(move sess, mut rt.driver_registry, rt.subs.data_dir, reason, 250u64)
+    if cancel_sched_ws is .Some(ws) { let _ = host_api_cleanup_schedule_workspace_on_cancel(ws) }
     if cancel_dk is .Some(dk) {
         if (try host_db_dispatch_mark_failed(db, dk, cancel_fence, now_ms)) is .Err(err) {
             return .SettlementFailed { message: err.format() }
@@ -641,7 +658,11 @@ pub fn host_api_cancel_session_live(
         }
     }
     if task_id_opt is .Some(tid) && !tid.is_empty() {
-        if (try host_db_complete_task(db, tid, "cancelled", task_run_id_opt, now_ms)) is .Err(err) {
+        // M-065/M-066: cancelling a session ONLY updates `task_run.status` (NEVER cancelling `task.status`).
+        let fin_res = try db.with_transaction() {
+            let _ = dt_finish_task_run_tx(db, tid, task_run_id_opt ?? "", "interrupted", .Some(reason.clone()), .None, .None, now_ms)?
+        }
+        if fin_res is .Err(err) {
             return .SettlementFailed { message: err.format() }
         }
     }
@@ -652,6 +673,9 @@ pub fn host_api_cancel_session_live(
     }
     let receipt_json = receipt.to_json()
     let out_events: Vec<HostWireOutboundEvent> = []
+    if task_id_opt is .Some(tid) && !tid.is_empty() {
+        rt.task_output.clear_task(tid, now_ms, mut out_events)
+    }
     if conv_id_opt is .Some(cid) && !cid.is_empty() {
         out_events.push(HostWireOutboundEvent {
             target: "conversations.$cid",
@@ -924,58 +948,8 @@ pub fn host_api_session_answer_input(
 }
 
 // ============================================================================
-// Shared Session Helpers, Local ACP Open, Reconciliation & Shutdown
+// Local ACP Open, Reconciliation & Shutdown
 // ============================================================================
-
-priv fn api_parse_charged_root(charged_opt: Option<str>) -> (i64, i64) {
-    let .Some(raw) = charged_opt else { return (0, 0) }
-    if raw.is_empty() {
-        return (0, 0)
-    }
-    let bytes = host_str_bytes(raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
-    let doc_opt = try {
-        cur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => return (0, 0),
-    }
-    let .Some(doc) = doc_opt else { return (0, 0) }
-    let .Some(root) = acp_json_opt_field(doc, "root") else { return (0, 0) }
-    let inp = acp_json_opt_i64(root, "input") ?? 0
-    let out = acp_json_opt_i64(root, "output") ?? 0
-    (inp, out)
-}
-
-priv fn api_emit_for_session(
-    sess: HostLiveSession,
-    name: str,
-    data_json: str,
-    at_ms: i64,
-    mut out: Vec<HostWireOutboundEvent>,
-) {
-    out.push(HostWireOutboundEvent {
-        target: "sessions.${sess.session_id}",
-        name: name.clone(),
-        data_json: data_json.clone(),
-        at_ms,
-    })
-    if sess.conversation_id is .Some(cid) && !cid.is_empty() {
-        out.push(HostWireOutboundEvent {
-            target: "conversations.$cid",
-            name: name.clone(),
-            data_json: data_json.clone(),
-            at_ms,
-        })
-    }
-    if sess.task_id is .Some(tid) && !tid.is_empty() {
-        out.push(HostWireOutboundEvent {
-            target: "tasks.$tid",
-            name: name.clone(),
-            data_json: data_json.clone(),
-            at_ms,
-        })
-    }
-}
 
 priv fn api_open_live_session(
     db: SqliteDb,
@@ -1000,10 +974,15 @@ priv fn api_open_live_session(
     let agent_model_opt: Option<str> = .None
     let managed: Option<(str, str)> = .None
     let primary = host_db_primary_machine_id(db)?
+    let leader = if row.conversation_id is .Some(cid) && domain_conv_get_global_leader(db)? is .Some((global_id, _)) {
+        cid == global_id
+    } else { false }
+    let is_bug_review = host_api_is_bug_review_session(db, row.task_id, task_run_id)
     if host_db_get_agent(db, row.agent_id)? is .Some(agent) {
         agent_model_opt = agent.model.clone()
         effort = session_efforts_for(row.runtime, agent.thinking_level)
-        if !agent.instructions.is_empty() { instructions = .Some(agent.instructions.clone()) }
+        let built_inst = host_turn_context_instructions(db, rt, agent, row.conversation_id, row.project_id, purpose, is_bug_review)
+        if !built_inst.is_empty() { instructions = .Some(built_inst) }
         if agent.profile_id is .Some(id) {
             if domain_runtime_profiles_require_for(db, id, primary, row.runtime)? is .Err(_) {
                 fail ServerError.InvalidArg { detail: "account profile unavailable for this runtime" }
@@ -1011,18 +990,40 @@ priv fn api_open_live_session(
             profile_id = .Some(id.clone())
         }
     }
-    let launch_model = session_model_for_launch(row.model, agent_model_opt)
-    let leader = if row.conversation_id is .Some(cid) && domain_conv_get_global_leader(db)? is .Some((global_id, _)) {
-        cid == global_id
-    } else { false }
-    if leader {
-        let extra: Option<str> = match host_db_get_setting(db, "leader.instructions")? {
-            .Some(s) if !s.value.is_empty() => .Some(s.value),
-            _ => .None,
-        }
-        instructions = .Some(session_global_leader_role_prompt(extra))
+    let conv_model_ov: Option<str> = if row.conversation_id is .Some(cid) {
+        match try host_db_get_conversation(db, cid) { .Ok(.Some(c)) => c.model_override, _ => .None }
+    } else { .None }
+    let pref_model: Option<str> = match conv_model_ov {
+        .Some(m) if !m.is_empty() => .Some(m),
+        _ => row.model.clone(),
     }
-    let disallowed = session_disallowed_tools_for(SessionToolPolicy { is_leader: leader, is_bug_review: false }, row.runtime)
+    let launch_model = session_model_for_launch(pref_model, agent_model_opt)
+    // Consume `_conv_fork_meta` once on fresh open (`M-055`/`M-052`).
+    let fork_dirs: Vec<str> = []
+    let fork_session_opt: Option<str> = .None
+    let fork_anchor_opt: Option<str> = .None
+    if row.native_id.is_none() && row.conversation_id is .Some(cid) {
+        if domain_sess_consume_fork_meta(db, cid, row.id) is .Ok(.Some(fm)) {
+            fork_dirs = fm.additional_directories
+            fork_session_opt = .Some(fm.fork_from)
+            fork_anchor_opt = fm.fork_through
+        }
+    }
+    let rust_res = match row.project_id {
+        .Some(pid) if !pid.is_empty() => domain_rust_resolve_for_project(db, rt, pid, .Some(primary.clone())),
+        _ => RustProjectResolution { desired: false, signature: "off", binary_path: .None, env_pairs: [], prompt_note: .None },
+    }
+    let extra_env_strs: Vec<str> = []
+    let env_map: Map<str, str> = Map.new()
+    for ei in 0..rust_res.env_pairs.len() {
+        let (ek, ev) = rust_res.env_pairs[ei]
+        extra_env_strs.push("$ek=$ev")
+        env_map.insert(ek.clone(), ev.clone())
+    }
+    if remote_rt_layerfs_session_env(row.cwd, env_map) is .Some((lk, lv)) {
+        extra_env_strs.push("$lk=$lv")
+    }
+    let disallowed = session_disallowed_tools_for(SessionToolPolicy { is_leader: leader, is_bug_review }, row.runtime)
     let kept_on_resume = row.native_id.is_some() && session_kept_on_resume(row.runtime)
     let effective_instructions: Option<str> = if kept_on_resume { .None } else { instructions.clone() }
     let (open_req, program, args) = if !leader && rt.default_acp_cmd is .Some(program) {
@@ -1035,12 +1036,13 @@ priv fn api_open_live_session(
             },
             .None => rt.child_env.clone(),
         }
+        for ei in 0..extra_env_strs.len() { env.push(extra_env_strs[ei].clone()) }
         let req = DriverOpenRequest {
             host_id: row.id.clone(), runtime_id: row.runtime.clone(), cwd: row.cwd.clone(),
-            additional_directories: [], model: launch_model.clone(), effort: effort.clone(), open_options: "",
+            additional_directories: fork_dirs.clone(), model: launch_model.clone(), effort: effort.clone(), open_options: "",
             resume_native_id: row.native_id.clone(), append_system_prompt: effective_instructions.clone(),
             user_questions: true, goals: false, end_turn_processes_on_abort: true,
-            has_profile_env: profile_id.is_some(), has_injected_env: false, has_given_env: false,
+            has_profile_env: profile_id.is_some(), has_injected_env: !extra_env_strs.is_empty(), has_given_env: false,
             restricted: leader || !disallowed.is_empty(), env_pairs: env,
         }
         (req, program.clone(), rt.default_acp_args.clone())
@@ -1073,7 +1075,11 @@ priv fn api_open_live_session(
             .Ok(c) => c,
             .Err(e) => fail ServerError.InvalidArg { detail: "${e.message()}. Next step: install or configure '${row.runtime}' in Settings." },
         }
-        (launch.to_driver_open_request(row.id), launch.executable, launch.argv)
+        let dreq = launch.to_driver_open_request(row.id)
+        for ei in 0..extra_env_strs.len() { dreq.env_pairs.push(extra_env_strs[ei].clone()) }
+        if !extra_env_strs.is_empty() { dreq.has_injected_env = true }
+        for di in 0..fork_dirs.len() { dreq.additional_directories.push(fork_dirs[di].clone()) }
+        (dreq, launch.executable, launch.argv)
     }
     let restricted = open_req.restricted
     let purpose_str = match purpose { .Chat => "chat", .Task => "task", .Naming => "naming" }
@@ -1262,9 +1268,14 @@ priv fn api_open_live_session(
         open_leader: leader,
         open_profile_id: profile_id,
         open_dirs: open_req.additional_directories,
-        open_rust_sig: "off",
+        open_rust_sig: rust_res.signature,
         inline_instructions: inline_inst,
         is_draining_gen,
+        reply_fold: HostReplyFoldState {
+            blocks: [], activity: [], widget_inputs: Map.new(), last_persist_ms: 0i64,
+            fork_session: fork_session_opt, fork_anchor: fork_anchor_opt, dirty: false,
+            last_status: "completed", last_error: .None,
+        },
     }
 }
 
@@ -1283,44 +1294,6 @@ pub fn host_api_accept_turn_callback(
         .Some(expected) => expected.matches(incoming),
         .None => false,
     }
-}
-
-/// Reconciles any `Delivered` dispatch records on startup or reconnect against broker
-/// capabilities (`session.queryDispatchV1`) and optional query response JSON, planning
-/// safe recovery (`AttachAndReplay` / `DrainAndSettle` / `HoldUnknown` — ZERO auto-resend!).
-pub fn host_api_reconcile_delivered_dispatches(
-    db: SqliteDb,
-    broker_capabilities: Vec<str>,
-    query_responses: Map<str, str>,
-) -> Vec<(str, DispatchRecoveryAction)> needs { SqliteFfi } fails { ServerError } {
-    let delivered = host_db_list_dispatches_by_phase(db, .Delivered)?
-    let out: Vec<(str, DispatchRecoveryAction)> = []
-    let supports_query = execution_broker_supports_query_dispatch(broker_capabilities)
-    for i in 0..delivered.len() {
-        let rec = delivered[i]
-        let query_res: DispatchQueryResult = if !supports_query {
-            .Unknown { reason: "broker lacks session.queryDispatchV1" }
-        } else {
-            match query_responses.lookup(rec.dispatch_key) {
-                .Some(raw) => {
-                    let buf = host_str_bytes(raw)
-                    let cur = std.json.Cursor.new(buf.view_of())
-                    match try cur.next_doc() {
-                        .Ok(.Some(doc)) => match dispatch_query_result_from_json(doc) {
-                            .NotAccepted { sealed_token } if sealed_token != rec.run_token =>
-                                .Unknown { reason: "dispatch token mismatch" },
-                            result => move result,
-                        },
-                        _ => .Unknown { reason: "malformed queryDispatch response" },
-                    }
-                },
-                .None => .Unknown { reason: "missing queryDispatch response" },
-            }
-        }
-        let action = execution_plan_dispatch_recovery(query_res, rec.committed_remote_seq)
-        out.push((rec.dispatch_key.clone(), move action))
-    }
-    out
 }
 
 priv fn api_dispatch_source_is_active(
@@ -1351,6 +1324,7 @@ pub fn host_api_reattach_remote_dispatches(
     mut rt: HostRuntimeState,
     now_ms: i64,
 ) needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ServerError } {
+    if (try host_api_collect_away_replies(db, mut rt.away_replies)) is .Err(_) { () }
     if (try host_broker_reattach_local_dispatches(db, mut rt, now_ms)) is .Err(_) { () }
     let delivered = host_db_list_dispatches_by_phase(db, .Delivered)?
     for i in 0..delivered.len() {
@@ -1582,6 +1556,8 @@ pub fn host_api_shutdown_all(
     db: SqliteDb,
     move rt: HostRuntimeState,
 ) -> Option<ServerError> needs { SqliteFfi, PtyFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = host_api_withdraw_queued_holds(mut rt)
+    let _ = host_api_detach_remote(mut rt)
     let HostRuntimeState { driver_registry, writer_epoch, sessions, subs, .. } = move rt
     let failure: Option<ServerError> = .None
     for sess in move sessions {
@@ -1708,6 +1684,9 @@ pub fn host_api_try_http(
             .Some(snap) => .Some((200u16, "OK", snap.encode_sections_json())),
             .None => .Some((404u16, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}")),
         }
+    }
+    if method == "POST" && path == "/api/v1/sessions/mcp" && caller_is_owner(caller) {
+        return .Some(host_api_try_http_mcp(db, mut rt, body, now_ms))
     }
     if method == "POST" && path == "/api/v1/sessions/oneshot" && caller_is_owner(caller) {
         let cur = std.json.Cursor.new(body)
