@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./contracts": "./src/contracts.ts",
+    "./delivery": "./src/delivery.ts",
     "./process": "./src/process.ts"
   },
   "main": "./src/index.ts",

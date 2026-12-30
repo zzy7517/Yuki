@@ -3,50 +3,50 @@
  * for Yuki-owned runtimes (such as Cursor CLI) and local registry construction.
  */
 import { randomUUID } from "node:crypto";
-import type {
-  AdapterSession,
-  AgentStatus,
-  AvailableInstallation,
-  ControlAction,
-  ControlOutcome,
-  ControlResult,
-  Cursor,
-  DeliverOptions,
-  DeliverResult,
-  EventObserver,
-  EventsOptions,
-  Frame,
-  FrameBody,
-  InputOptions,
-  InventoryResult,
-  LocalRuntime,
-  LocalSession,
-  PlacementRequest,
-  PromptOptions,
-  QueryResult,
-  RawEvent,
-  RawEventObserver,
-  RecordEnvelope,
-  RequestBody,
-  RequestDirection,
-  RequestRecord,
-  ResponseBody,
-  ResponseRecord,
-  RunningPhase,
-  RuntimeBrand,
-  RuntimeInventories,
-  SessionCapabilityDeclaration,
-  SessionEdge,
-  SessionEvent,
-  SessionGraph,
-  SessionOpenContext,
-  SessionOptions,
-  SessionPlacement,
-  SessionUsage,
-  SteerOrQueueResult,
-  TokenTotals,
-  TurnOutcome,
-  Unsubscribe,
+import { deliverInto, identify } from "./delivery";
+import {
+  type AdapterSession,
+  type AgentStatus,
+  type AvailableInstallation,
+  type ControlAction,
+  type ControlOutcome,
+  type ControlResult,
+  type Cursor,
+  type EventObserver,
+  type EventsOptions,
+  type Frame,
+  type FrameBody,
+  type InputOptions,
+  type InventoryResult,
+  type LocalRuntime,
+  type LocalSession,
+  type PlacementRequest,
+  type PromptOptions,
+  type QueryResult,
+  type RawEvent,
+  type RawEventObserver,
+  type RecordEnvelope,
+  type RequestBody,
+  type RequestDirection,
+  type RequestRecord,
+  type ResponseBody,
+  type ResponseRecord,
+  type RunningPhase,
+  type RuntimeBrand,
+  type RuntimeInventories,
+  type SessionCapabilityDeclaration,
+  type SessionEdge,
+  type SessionEvent,
+  type SessionGraph,
+  type SessionOpenContext,
+  type SessionOptions,
+  type SessionPlacement,
+  type SessionUsage,
+  type SteerOrQueueResult,
+  type TokenTotals,
+  type TurnOutcome,
+  type Unsubscribe,
+  UnsupportedOptionError,
 } from "./contracts";
 
 export interface HeldInput {
@@ -97,19 +97,6 @@ export interface SessionKernel {
     readonly child: string;
     readonly via: "tool_call";
   };
-}
-
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
-
-function identify(
-  options: InputOptions = {},
-): InputOptions & { readonly inputId: string } {
-  const inputId = options.inputId ?? randomUUID();
-  if (!UUID_RE.test(inputId)) {
-    throw new Error("inputId must be a UUID");
-  }
-  return { ...options, inputId };
 }
 
 function emptyInputRefusal(body: RequestBody): {
@@ -1122,136 +1109,9 @@ export function sealSession(adapterSession: AdapterSession): LocalSession {
       return foldStatus(adapterSession.records(), adapterSession.id);
     },
     steerOrQueue,
-    async deliver(
-      input: string,
-      options: DeliverOptions = {},
-    ): Promise<DeliverResult> {
-      const when = options.when ?? "now";
-      if (
-        options.when === "interrupt" &&
-        (!Number.isFinite(options.maxWaitMs) || options.maxWaitMs < 0)
-      ) {
-        throw new RangeError("interrupt maxWaitMs must be finite and >= 0");
-      }
-      const identified = identify({
-        ...(options.inputId === undefined ? {} : { inputId: options.inputId }),
-        ...(options.images === undefined ? {} : { images: options.images }),
-        ...(options.origin === undefined ? {} : { origin: options.origin }),
-      });
-
-      const waitUntilIdle = async (): Promise<void> => {
-        if (sealed.status().value.kind === "idle") {
-          return;
-        }
-        await new Promise<void>((resolve) => {
-          let done = false;
-          let off: Unsubscribe | null = null;
-          const check = (): void => {
-            if (!done && sealed.status().value.kind === "idle") {
-              done = true;
-              off?.();
-              resolve();
-            }
-          };
-          off = sealed.rawEvents(() => {
-            check();
-          });
-          check();
-        });
-      };
-
-      const rejected = (outcome: ControlOutcome): DeliverResult =>
-        outcome.kind === "rejected"
-          ? {
-              landed: "rejected",
-              inputId: identified.inputId,
-              code: outcome.code,
-              reason: outcome.reason,
-              ...(outcome.failure === undefined
-                ? {}
-                : { failure: outcome.failure }),
-              result: outcome,
-            }
-          : {
-              landed: "rejected",
-              inputId: identified.inputId,
-              code: "unsupported",
-              reason: "accepted",
-              result: outcome,
-            };
-
-      const maxAttempts = 4;
-      let last: ControlOutcome | null = null;
-      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        if (when === "when_idle") {
-          await waitUntilIdle();
-        }
-        if (sealed.status().value.kind === "idle") {
-          last = await prompt(input, identified);
-          if (last.kind === "accepted") {
-            return {
-              landed: "prompted",
-              inputId: identified.inputId,
-              result: last,
-            };
-          }
-          if (last.code !== "busy") {
-            return rejected(last);
-          }
-        }
-        if (when === "when_idle") {
-          continue;
-        }
-        if (when === "interrupt" && steer === undefined) {
-          const aborted = await abort();
-          if (
-            aborted.kind === "rejected" &&
-            aborted.code !== "no_active_turn"
-          ) {
-            return rejected(aborted);
-          }
-          await waitUntilIdle();
-          continue;
-        }
-        if (when !== "after_turn" && steer !== undefined) {
-          const beforeStatus = sealed.status().value;
-          const targetSince =
-            beforeStatus.kind === "running" ? beforeStatus.sinceSeq : null;
-          const steered = await steer(input, identified);
-          if (steered.kind === "accepted") {
-            return {
-              landed: "steered",
-              inputId: identified.inputId,
-              result: steered,
-            };
-          }
-          const afterStatus = sealed.status().value;
-          const runningSince =
-            afterStatus.kind === "running" ? afterStatus.sinceSeq : null;
-          if (runningSince === null || runningSince !== targetSince) {
-            continue;
-          }
-          if (
-            steered.code !== "unsupported" &&
-            steered.code !== "no_active_turn"
-          ) {
-            return rejected(steered);
-          }
-        }
-        const queued = await queue(input, identified);
-        return queued.kind === "accepted"
-          ? { landed: "queued", inputId: identified.inputId, result: queued }
-          : rejected(queued);
-      }
-
-      return last === null
-        ? {
-            landed: "rejected",
-            inputId: identified.inputId,
-            code: "busy",
-            reason: "the session kept changing state; nothing was delivered",
-          }
-        : rejected(last);
+    deliver: async (input, options) => {
+      const result = await deliverInto(sealed, input, options);
+      return result;
     },
   };
   return sealed;
@@ -1322,10 +1182,19 @@ export function defineRuntime<const T extends LocalRuntimeDefinition>(
 ): DefinedLocalRuntime<T> {
   const execution = options.execution ?? null;
   const placementFor = (requested: PlacementRequest): SessionPlacement => {
+    if (
+      requested === "shared" ||
+      (execution !== "process" && requested !== "auto")
+    ) {
+      throw new UnsupportedOptionError(
+        "placement",
+        "This runtime does not support the requested placement",
+      );
+    }
     if (execution === "in_process") {
       return "in_process";
     }
-    return requested === "shared" ? "shared" : "isolated";
+    return "isolated";
   };
 
   const create = (requested: PlacementRequest): DefinedLocalRuntime<T> => {
@@ -1353,9 +1222,11 @@ export function defineRuntime<const T extends LocalRuntimeDefinition>(
         sessionOptions: SessionOptions,
         context?: SessionOpenContext,
       ): Promise<LocalSession> {
-        const effectiveContext: SessionOpenContext = context ?? {
+        const placement = placementFor(requested);
+        const effectiveContext: SessionOpenContext = {
+          ...context,
           requested,
-          placement: placementFor(requested),
+          placement,
         };
         const opened = await runtime.session(
           installation,

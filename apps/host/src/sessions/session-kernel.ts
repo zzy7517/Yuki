@@ -4,6 +4,7 @@
  * `ssh/runtimes.ts`).
  */
 import { randomUUID } from "node:crypto";
+import { deliverInto, identify } from "@yuki/runtimes/delivery";
 import type {
   AgentStatus,
   CompactionOutcome,
@@ -11,8 +12,6 @@ import type {
   ControlOutcome,
   ControlResult,
   Cursor,
-  DeliverOptions,
-  DeliverResult,
   Event,
   EventObserver,
   EventsOptions,
@@ -1713,19 +1712,6 @@ function createStatusFold(
 
 /* ---------------------------------------------------------------- sealSession */
 
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
-
-function identify(options: InputOptions = {}): InputOptions & {
-  readonly inputId: string;
-} {
-  const inputId = options.inputId ?? randomUUID();
-  if (!UUID_PATTERN.test(inputId)) {
-    throw new Error("inputId must be a UUID");
-  }
-  return { ...options, inputId };
-}
-
 function controlOutcomeOf(result: ControlResult): ControlOutcome {
   const { request, response } = result;
   const at = { request, response, seq: request.seq, requestId: request.id };
@@ -1771,131 +1757,6 @@ function sessionPlacement(
     }
   }
   return null;
-}
-
-async function awaitIdle(session: Session): Promise<void> {
-  if (session.status().value.kind === "idle") {
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    const off = session.events(() => {
-      if (session.status().value.kind === "idle") {
-        off();
-        resolve();
-      }
-    });
-    if (session.status().value.kind === "idle") {
-      off();
-      resolve();
-    }
-  });
-}
-
-async function deliverInto(
-  session: Session,
-  input: string,
-  options: DeliverOptions & { readonly inputId: string },
-): Promise<DeliverResult> {
-  const {
-    when = "now",
-    maxWaitMs: _wait,
-    merge: _merge,
-    ...inputOptions
-  } = options;
-  let last: ControlOutcome | null = null;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    if (when === "when_idle") {
-      await awaitIdle(session);
-    }
-    if (session.status().value.kind === "idle") {
-      last = await session.prompt(input, inputOptions);
-      if (last.kind === "accepted") {
-        return { landed: "prompted", inputId: options.inputId, result: last };
-      }
-      if (last.code !== "busy") {
-        return {
-          landed: "rejected",
-          inputId: options.inputId,
-          code: last.code,
-          reason: last.reason,
-          ...(last.failure === undefined ? {} : { failure: last.failure }),
-          result: last,
-        };
-      }
-    }
-    if (when !== "when_idle") {
-      if (session.steer !== undefined) {
-        const beforeStatus = session.status().value;
-        const target =
-          beforeStatus.kind === "running" ? beforeStatus.sinceSeq : null;
-        const steered = await session.steer(input, inputOptions);
-        if (steered.kind === "accepted") {
-          return {
-            landed: "steered",
-            inputId: options.inputId,
-            result: steered,
-          };
-        }
-        const afterStatus = session.status().value;
-        const running =
-          afterStatus.kind === "running" ? afterStatus.sinceSeq : null;
-        if (running === null || running !== target) {
-          continue;
-        }
-        if (
-          steered.code !== "unsupported" &&
-          steered.code !== "no_active_turn"
-        ) {
-          return {
-            landed: "rejected",
-            inputId: options.inputId,
-            code: steered.code,
-            reason: steered.reason,
-            ...(steered.failure === undefined
-              ? {}
-              : { failure: steered.failure }),
-            result: steered,
-          };
-        }
-      }
-      const queued = await session.queue(input, inputOptions);
-      return queued.kind === "accepted"
-        ? { landed: "queued", inputId: options.inputId, result: queued }
-        : {
-            landed: "rejected",
-            inputId: options.inputId,
-            code: queued.code,
-            reason: queued.reason,
-            ...(queued.failure === undefined
-              ? {}
-              : { failure: queued.failure }),
-            result: queued,
-          };
-    }
-  }
-  if (last !== null) {
-    return {
-      landed: "rejected",
-      inputId: options.inputId,
-      code: last.code,
-      reason: last.reason,
-      ...(last.failure === undefined ? {} : { failure: last.failure }),
-      result: last,
-    };
-  }
-  const fallback = await session.queue(input, inputOptions);
-  return fallback.kind === "accepted"
-    ? { landed: "queued", inputId: options.inputId, result: fallback }
-    : {
-        landed: "rejected",
-        inputId: options.inputId,
-        code: fallback.code,
-        reason: fallback.reason,
-        ...(fallback.failure === undefined
-          ? {}
-          : { failure: fallback.failure }),
-        result: fallback,
-      };
 }
 
 /** Derive the full `Session` API face over a mirrored/adapter session. */
@@ -2056,11 +1917,8 @@ export function sealSession(adapter: AdapterSessionInput): Session {
     > => contextUsageOf(adapter.records(), adapter.id),
     status: (): QueryResult<AgentStatus> => statusFold(adapter.records()),
     steerOrQueue,
-    deliver: async (input, options = {}): Promise<DeliverResult> => {
-      const result = await deliverInto(sealed, input, {
-        ...options,
-        inputId: identify(options).inputId,
-      });
+    deliver: async (input, options) => {
+      const result = await deliverInto(sealed, input, options);
       return result;
     },
   };

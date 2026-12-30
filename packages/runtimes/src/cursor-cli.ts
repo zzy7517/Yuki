@@ -223,6 +223,9 @@ class Live {
           {
             kind: "prompt",
             input,
+            ...(options?.carries === undefined
+              ? {}
+              : { carries: options.carries }),
             ...(options?.inputId === undefined
               ? {}
               : { inputId: options.inputId }),
@@ -258,6 +261,9 @@ class Live {
           {
             kind: "queue",
             input,
+            ...(options?.origin === undefined
+              ? {}
+              : { origin: options.origin }),
             ...(options?.inputId === undefined
               ? {}
               : { inputId: options.inputId }),
