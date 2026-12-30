@@ -292,6 +292,7 @@ priv fn dmach_encode_machine_list(
 priv fn dmach_load_active_sessions(
     db: SqliteDb,
     rt: HostRuntimeState,
+    primary_machine_id: str,
 ) -> Vec<DmachSessionInfo> needs { SqliteFfi } fails { ServerError } {
     let stmt = db.prepare(
         "SELECT s.id, s.runtime, s.agent_id, a.name, s.task_id, t.number, t.title,
@@ -301,10 +302,12 @@ priv fn dmach_load_active_sessions(
          LEFT JOIN task t ON t.id = s.task_id
          LEFT JOIN conversation c ON c.id = s.conversation_id
          WHERE s.retired = 0
+           AND (a.machine_id IS NULL OR a.machine_id = ?1)
          ORDER BY s.updated_at DESC
          LIMIT 64;",
     )?
     defer stmt.finalize_quiet()
+    stmt.bind_text(1, primary_machine_id)?
     let out: Vec<DmachSessionInfo> = []
     while stmt.step()? is .Row {
         let sid = stmt.column_text(0)?
@@ -407,7 +410,7 @@ priv fn dmach_handle_resources(
     if proc_table.len() == 0u64 {
         warnings.push("process_table_unavailable")
     }
-    let sessions = match try dmach_load_active_sessions(db, rt) {
+    let sessions = match try dmach_load_active_sessions(db, rt, machine_id) {
         .Ok(v) => v,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
@@ -491,8 +494,12 @@ test "D01 domain_machines: machines.resources live sample, offline SSH degradati
             "INSERT INTO machine (id, kind, name, status, os, created_at) VALUES ('ssh-1', 'ssh', 'gpu-node', 'online', 'linux', 1000);
              INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at)
              VALUES ('sh-1', 'ssh-1', 'GPU Node', 'gpu.internal', 22, 'manual', 1000, 1000);
-             INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('ag-1', 'Coder', 'claude', 1000, 1000);
-             INSERT INTO session (id, agent_id, runtime, cwd, created_at, updated_at) VALUES ('sess-1', 'ag-1', 'claude', '/tmp', 1000, 1000);",
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES
+               ('ag-1', 'Coder', 'claude', 'primary', 1000, 1000),
+               ('ag-ssh', 'RemoteCoder', 'claude', 'ssh-1', 1000, 1000);
+             INSERT INTO session (id, agent_id, runtime, cwd, created_at, updated_at) VALUES
+               ('sess-1', 'ag-1', 'claude', '/tmp', 1000, 1000),
+               ('sess-ssh', 'ag-ssh', 'claude', '/srv', 1000, 1000);",
         )?
 
         let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
@@ -520,6 +527,9 @@ test "D01 domain_machines: machines.resources live sample, offline SSH degradati
         assert res_json.contains("\"pressure\":")
         assert res_json.contains("\"sessionId\":\"sess-1\"")
         assert res_json.contains("\"agentName\":\"Coder\"")
+        // Regression (#677 #6): SSH-machine session MUST NOT leak into primary machine resources!
+        assert !res_json.contains("\"sessionId\":\"sess-ssh\"")
+        assert res_json.contains("\"totalLiveSessions\":1")
 
         // 2. Offline SSH machine degrades gracefully with `machine_offline` warning.
         match domain_machines_dispatch(

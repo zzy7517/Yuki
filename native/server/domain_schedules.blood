@@ -157,7 +157,7 @@ pub fn domain_schedules_dispatch(
         return .Some(dsched_handle_resume(db, doc, now_ms))
     }
     if action == "delete" {
-        return .Some(dsched_handle_delete(db, doc))
+        return .Some(dsched_handle_delete(db, doc, now_ms))
     }
     if action == "runNow" {
         return .Some(dsched_handle_run_now(db, doc, now_ms))
@@ -749,6 +749,36 @@ priv fn dsched_resolve_executor(
     }
 
     .Ok((.None, rid_clean, model_clean, think_clean))
+}
+
+priv fn dsched_check_agent_active(
+    db: SqliteDb,
+    agent_id_opt: Option<str>,
+    verb: str,
+) -> Option<HostApiCallResult> needs { SqliteFfi } {
+    let .Some(aid) = agent_id_opt else { return .None }
+    let s = match try db.prepare("SELECT deleted_at FROM agent WHERE id = ?1 LIMIT 1;") {
+        .Ok(st) => st,
+        .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    defer s.finalize_quiet()
+    if (try s.bind_text(1, aid)) is .Err(err) {
+        return .Some(.Err { message: err.format(), problem_code: .Some("db_error") })
+    }
+    let ok_agent = match try s.step() {
+        .Ok(.Row) => match try s.column_i64_opt(0) {
+            .Ok(.None) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+    if !ok_agent {
+        return .Some(.Err {
+            message: "Choose an active agent before $verb this schedule",
+            problem_code: .Some("bad_state"),
+        })
+    }
+    .None
 }
 
 priv fn dsched_count_completed_runs(db: SqliteDb, schedule_id: str) -> i64 needs { SqliteFfi } fails { ServerError } {
@@ -1360,18 +1390,23 @@ priv fn dsched_handle_update(
         }
     }
 
-    if next_status == "active" && (next_cron != current.cron || next_tz != current.timezone || next_run_at.is_none()) {
-        next_run_at = match try sched_next_run_zoned(cron_parsed, now_ms, next_tz) {
-            .Ok(.Some(t)) => .Some(t),
-            .Ok(.None) => return .Err {
-                message: "Cron expression '$next_cron' never matches in timezone '$next_tz'",
-                problem_code: .Some("bad_args"),
-            },
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
-        }
-    }
     if next_status == "active" {
+        // PM 199: NEVER allow an update (including clearing/raising `maxRuns` on a completed
+        // schedule) to leave or reactivate a schedule as `"active"` on an archived/deleted project!
+        if dsched_check_project_active(db, target.project_id) is .Some(err) {
+            return err
+        }
         next_paused_at = .None
+        if next_cron != current.cron || next_tz != current.timezone || next_run_at.is_none() {
+            next_run_at = match try sched_next_run_zoned(cron_parsed, now_ms, next_tz) {
+                .Ok(.Some(t)) => .Some(t),
+                .Ok(.None) => return .Err {
+                    message: "Cron expression '$next_cron' never matches in timezone '$next_tz'",
+                    problem_code: .Some("bad_args"),
+                },
+                .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
+            }
+        }
     }
 
     let upd_res: Result<DschedRecord, ServerError> = try {
@@ -1535,28 +1570,8 @@ priv fn dsched_handle_resume(
         return err
     }
     // Verify bound agent still exists and is not deleted.
-    if current.agent_id is .Some(aid) {
-        let s = match try db.prepare("SELECT deleted_at FROM agent WHERE id = ?1 LIMIT 1;") {
-            .Ok(st) => st,
-            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-        }
-        defer s.finalize_quiet()
-        if (try s.bind_text(1, aid)) is .Err(err) {
-            return .Err { message: err.format(), problem_code: .Some("db_error") }
-        }
-        let ok_agent = match try s.step() {
-            .Ok(.Row) => match try s.column_i64_opt(0) {
-                .Ok(.None) => true,
-                _ => false,
-            },
-            _ => false,
-        }
-        if !ok_agent {
-            return .Err {
-                message: "Choose an active agent before resuming this schedule",
-                problem_code: .Some("bad_state"),
-            }
-        }
+    if dsched_check_agent_active(db, current.agent_id, "resuming") is .Some(err) {
+        return err
     }
     if current.status == "active" {
         let view_json = match try dsched_encode_view(db, current) {
@@ -1615,9 +1630,22 @@ priv fn dsched_handle_resume(
     }
 }
 
+@derive(Copy)
+priv enum DschedDeleteTxOutcome {
+    Deleted
+    NotFound
+    Busy
+}
+
+priv enum DschedRunNowTxOutcome {
+    Started { sched: DschedRecord, run: DschedRunRecord }
+    Busy
+}
+
 priv fn dsched_handle_delete(
     db: SqliteDb,
     doc: std.json.Cursor,
+    now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
     let id = match dsched_opt_str_checked(doc, "id") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
@@ -1641,28 +1669,29 @@ priv fn dsched_handle_delete(
     }) is .Some(err) {
         return err
     }
-    // Check in-flight run before destructive delete.
-    let busy = match try dsched_has_running_run(db, id) {
-        .Ok(v) => v,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    if busy {
-        return .Err {
-            message: "Schedule '$id' has a run in progress; wait for completion before deleting",
-            problem_code: .Some("busy"),
-        }
-    }
-    let del_res: Result<bool, ServerError> = try {
+    // Atomic in-flight run check + delete inside a single `BEGIN IMMEDIATE` transaction (no TOCTOU).
+    let del_res: Result<DschedDeleteTxOutcome, ServerError> = try {
         db.with_transaction({ =>
+            if dsched_get(db, id)?.is_none() {
+                return .NotFound
+            }
+            if dsched_has_running_run(db, id)? {
+                return .Busy
+            }
             let del = db.prepare("DELETE FROM schedule WHERE id = ?1;")?
             defer del.finalize_quiet()
             del.bind_text(1, id)?
             let _ = del.step()?
-            db.query_i64("SELECT changes();")? > 0
+            if db.query_i64("SELECT changes();")? > 0 { .Deleted } else { .NotFound }
         })?
     }
     let deleted = match del_res {
-        .Ok(v) => v,
+        .Ok(.Deleted) => true,
+        .Ok(.NotFound) => false,
+        .Ok(.Busy) => return .Err {
+            message: "Schedule '$id' has a run in progress; wait for completion before deleting",
+            problem_code: .Some("busy"),
+        },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let ev_data = "{\"id\":${std.json.encode<str>(id)},\"deleted\":${if deleted { "true" } else { "false" }}}"
@@ -1673,7 +1702,7 @@ priv fn dsched_handle_delete(
                 target: "schedules",
                 name: "schedule:deleted",
                 data_json: ev_data,
-                at_ms: 0i64,
+                at_ms: now_ms,
             }]
         } else {
             []
@@ -1703,6 +1732,10 @@ priv fn dsched_handle_run_now(
     if dsched_check_project_active(db, current.project_id) is .Some(err) {
         return err
     }
+    // Verify bound agent still exists and is not deleted.
+    if dsched_check_agent_active(db, current.agent_id, "running") is .Some(err) {
+        return err
+    }
     // ADR-0013: refuse triggering remote schedules when offline.
     if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
         schedule_id: current.id.clone(),
@@ -1713,19 +1746,16 @@ priv fn dsched_handle_run_now(
     }) is .Some(err) {
         return err
     }
-    let busy = match try dsched_has_running_run(db, id) {
-        .Ok(v) => v,
-        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
-    }
-    if busy {
-        return .Err { message: "Schedule is already running", problem_code: .Some("busy") }
-    }
 
     let run_id = dsched_new_id("srun", now_ms)
     let cwd = dsched_resolve_cwd(db, current.project_id, current.directory_id)
     let cwd_opt: Option<str> = if cwd.is_empty() { .None } else { .Some(cwd) }
-    let tx_res: Result<(DschedRecord, DschedRunRecord), ServerError> = try {
+    // Atomic in-flight overlap check + run insert inside a single `BEGIN IMMEDIATE` transaction (no TOCTOU).
+    let tx_res: Result<DschedRunNowTxOutcome, ServerError> = try {
         db.with_transaction({ =>
+            if dsched_has_running_run(db, id)? {
+                return .Busy
+            }
             let ins = db.prepare(
                 "INSERT INTO schedule_run (
                    id, schedule_id, trigger, scheduled_for, started_at, finished_at, status,
@@ -1769,11 +1799,12 @@ priv fn dsched_handle_run_now(
                 output: .None,
                 error: .None,
             }
-            (updated_sched, run_rec)
+            .Started { sched: updated_sched, run: run_rec }
         })?
     }
     let (updated_sched, run_rec) = match tx_res {
-        .Ok(pair) => pair,
+        .Ok(.Started { sched, run }) => (sched, run),
+        .Ok(.Busy) => return .Err { message: "Schedule is already running", problem_code: .Some("busy") },
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
     let sched_json = match try dsched_encode_view(db, updated_sched) {
@@ -1966,13 +1997,37 @@ test "D23 domain_schedules: all 7 P0 ops, state projection, PM 199 archived refu
             _ => assert false,
         }
 
-        // 8. PM 199: archive project -> `runNow` and `resume` MUST refuse!
+        // 8. PM 199: archive project -> `runNow` and `schedules.update` reactivation MUST refuse!
         db.exec("UPDATE project SET archived = 1 WHERE id = 'proj-local';")?
         match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"$sched_id\"}", owner, now + 4000) {
             .Some(.Err { problem_code: .Some("project_archived"), .. }) => (),
             _ => assert false,
         }
+        // PM 199 regression (#677 #2): completed schedule on archived project MUST NOT reactivate via `maxRuns: null`!
+        db.exec(
+            "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, max_runs, status, next_run_at, created_at, updated_at)
+             VALUES ('sched-arch-done', 'Done', 'ping', 'proj-arch', 'dir-arch', 'primary', '0 * * * *', 'UTC', 1, 'completed', NULL, 1000, 1000);
+             INSERT INTO schedule_run (id, schedule_id, trigger, scheduled_for, started_at, finished_at, status)
+             VALUES ('srun-arch-1', 'sched-arch-done', 'schedule', 1000, 1000, 1500, 'succeeded');",
+        )?
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "update",
+            "{\"id\":\"sched-arch-done\",\"maxRuns\":null}",
+            owner, now + 4050,
+        ) {
+            .Some(.Err { problem_code: .Some("project_archived"), .. }) => (),
+            _ => assert false,
+        }
+        assert db.query_text("SELECT status FROM schedule WHERE id = 'sched-arch-done';")? == "completed"
         db.exec("UPDATE project SET archived = 0 WHERE id = 'proj-local';")?
+
+        // 8b. Regression (#677 #4): `runNow` MUST refuse when bound agent is soft-deleted!
+        db.exec("UPDATE agent SET deleted_at = 2000 WHERE id = 'ag-1';")?
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"$sched_id\"}", owner, now + 4100) {
+            .Some(.Err { problem_code: .Some("bad_state"), .. }) => (),
+            _ => assert false,
+        }
+        db.exec("UPDATE agent SET deleted_at = NULL WHERE id = 'ag-1';")?
 
         // 9. `schedules.runNow` succeeds on active project, records run, blocks concurrent runNow & delete.
         match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"$sched_id\"}", owner, now + 5000) {
@@ -2019,10 +2074,13 @@ test "D23 domain_schedules: all 7 P0 ops, state projection, PM 199 archived refu
             _ => assert false,
         }
 
-        // 12. Mark local run finished -> `schedules.delete` succeeds.
+        // 12. Mark local run finished -> `schedules.delete` succeeds with non-zero `at_ms == now_ms` (#677 #4).
         db.exec("UPDATE schedule_run SET status = 'succeeded', finished_at = 1767000006000 WHERE schedule_id = '$sched_id';")?
         match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"$sched_id\"}", owner, now + 7000) {
-            .Some(.Ok { result_json, .. }) => assert result_json == "{\"deleted\":true}",
+            .Some(.Ok { result_json, events }) => {
+                assert result_json == "{\"deleted\":true}"
+                assert events.len() == 1 && events[0].name == "schedule:deleted" && events[0].at_ms == now + 7000
+            },
             _ => assert false,
         }
         match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"$sched_id\"}", owner, now + 7100) {

@@ -466,10 +466,17 @@ priv fn drelay_load_config(db: SqliteDb) -> DrelayPersistedConfig needs { Sqlite
         _ => .None,
     }
     if leg_mode == "local" {
+        let norm_local = match leg_url {
+            .Some(u) => match drelay_normalize_url(u) {
+                .Ok(nu) => nu,
+                .Err(_) => DRELAY_DEFAULT_LOCAL_URL,
+            },
+            .None => DRELAY_DEFAULT_LOCAL_URL,
+        }
         return DrelayPersistedConfig {
             configured: true,
             mode: "local",
-            url: .Some(leg_url ?? DRELAY_DEFAULT_LOCAL_URL),
+            url: .Some(norm_local),
             join_secret: leg_secret,
             managed_local: true,
             status: "connected",
@@ -478,15 +485,27 @@ priv fn drelay_load_config(db: SqliteDb) -> DrelayPersistedConfig needs { Sqlite
         }
     }
     if leg_url is .Some(u) {
-        return DrelayPersistedConfig {
-            configured: true,
-            mode: "external",
-            url: .Some(u),
-            join_secret: leg_secret,
-            managed_local: false,
-            status: "connecting",
-            relay_epoch: 1i64,
-            error: .None,
+        return match drelay_normalize_url(u) {
+            .Ok(norm_url) => DrelayPersistedConfig {
+                configured: true,
+                mode: "external",
+                url: .Some(norm_url),
+                join_secret: leg_secret,
+                managed_local: false,
+                status: "connecting",
+                relay_epoch: 1i64,
+                error: .None,
+            },
+            .Err(err_msg) => DrelayPersistedConfig {
+                configured: false,
+                mode: "external",
+                url: .None,
+                join_secret: .None,
+                managed_local: false,
+                status: "error",
+                relay_epoch: 1i64,
+                error: .Some(err_msg),
+            },
         }
     }
     drelay_default_config()
@@ -953,6 +972,14 @@ priv fn drelay_handle_devbox(
             .Ok(.Some(d)) => d,
             _ => return .Err { message: "Invalid Devbox pairing response", problem_code: .Some("invalid_pairing") },
         }
+        // Reject any trailing tokens/garbage after the first JSON object (only clean EOF allowed).
+        match try cur.next_doc() {
+            .Ok(.None) => (),
+            _ => return .Err { message: "Invalid Devbox pairing response", problem_code: .Some("invalid_pairing") },
+        }
+        if !((try odoc.kind()) is .Ok(.Object)) {
+            return .Err { message: "Invalid Devbox pairing response", problem_code: .Some("invalid_pairing") }
+        }
         let rid = acp_json_opt_str(odoc, "relayHostId") ?? ""
         let xpub = acp_json_opt_str(odoc, "hostX25519PubB64") ?? ""
         let epub = acp_json_opt_str(odoc, "hostEd25519PubB64") ?? ""
@@ -960,11 +987,31 @@ priv fn drelay_handle_devbox(
         let hname = acp_json_opt_str(odoc, "hostName") ?? ""
         let exp = acp_json_opt_i64(odoc, "expiresAt") ?? 0
         let epoch = acp_json_opt_i64(odoc, "relayEpoch") ?? 0
-        if !host_relay_valid_device_id(rid) || xpub.is_empty() || epub.is_empty() || nonce.is_empty() || hname.is_empty() || exp <= 0 || epoch <= 0 {
+        // `DevboxOffer.url` is required string matching `""` or `^wss?://` (`apps/host/src/devbox/offer.ts`).
+        let offer_url = match drelay_opt_str_checked(odoc, "url") {
+            .Ok(.Some(u)) => u,
+            _ => return .Err { message: "Invalid Devbox pairing response", problem_code: .Some("invalid_pairing") },
+        }
+        let url_ok = offer_url.is_empty()
+            || ((drelay_starts_with_ci(offer_url, "ws://") || drelay_starts_with_ci(offer_url, "wss://"))
+                && drelay_normalize_url(offer_url) is .Ok(_))
+        if !url_ok || !host_relay_valid_device_id(rid) || xpub.is_empty() || epub.is_empty() || nonce.is_empty() || hname.is_empty() || exp <= 0 || epoch <= 0 {
             return .Err { message: "Invalid Devbox pairing response", problem_code: .Some("invalid_pairing") }
         }
+        // Re-serialize strictly the 8 canonical `DevboxOffer` fields via `std.json.Writer` (never raw-splice!).
+        let ow = std.json.Writer.with_capacity(384)
+        ow.begin_object()
+        ow.field_str("relayHostId", rid)
+        ow.field_str("hostX25519PubB64", xpub)
+        ow.field_str("hostEd25519PubB64", epub)
+        ow.field_str("hostName", hname)
+        ow.field_str("pairNonce", nonce)
+        ow.field_i64("expiresAt", exp)
+        ow.field_i64("relayEpoch", epoch)
+        ow.field_str("url", offer_url)
+        ow.end_object()
         resolved_paired_id = rid
-        offer_json_opt = .Some(row.value)
+        offer_json_opt = .Some(ow.finish())
     }
 
     let ticket = match try host_relay_random_token(32u64) {
@@ -1261,6 +1308,79 @@ test "D04 domain_relay_devbox: all 8 P0 ops, state target, unified yuki.sqlite s
             },
             _ => assert false,
         }
+
+        // 7b. Regression (#677 #1): `relay.devbox` validates `url` and re-serializes ONLY canonical 8 `DevboxOffer` fields!
+        let _ = host_db_set_setting(
+            db,
+            "devbox.offer.sh-dbx",
+            "{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1}",
+            now + 740,
+        )?
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-dbx\",\"fallback\":false}",
+            owner, now + 741,
+        ) {
+            .Some(.Err { problem_code: .Some("invalid_pairing"), .. }) => (),
+            _ => assert false,
+        }
+        let _ = host_db_set_setting(
+            db,
+            "devbox.offer.sh-dbx",
+            "{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"javascript:alert(1)\"}",
+            now + 742,
+        )?
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-dbx\",\"fallback\":false}",
+            owner, now + 743,
+        ) {
+            .Some(.Err { problem_code: .Some("invalid_pairing"), .. }) => (),
+            _ => assert false,
+        }
+        let _ = host_db_set_setting(
+            db,
+            "devbox.offer.sh-dbx",
+            "{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"wss://relay.example.com\"}GARBAGE",
+            now + 743,
+        )?
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-dbx\",\"fallback\":false}",
+            owner, now + 743,
+        ) {
+            .Some(.Err { problem_code: .Some("invalid_pairing"), .. }) => (),
+            _ => assert false,
+        }
+        let _ = host_db_set_setting(
+            db,
+            "devbox.offer.sh-dbx",
+            "{\"relayHostId\":\"abcdef123456\",\"hostX25519PubB64\":\"XPUB\",\"hostEd25519PubB64\":\"EPUB\",\"hostName\":\"devbox\",\"pairNonce\":\"nonce-1\",\"expiresAt\":1767000999000,\"relayEpoch\":1,\"url\":\"wss://relay.example.com\",\"untrustedExtra\":true}",
+            now + 744,
+        )?
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-dbx\",\"fallback\":false}",
+            owner, now + 745,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"url\":\"wss://relay.example.com\"")
+                assert !result_json.contains("untrustedExtra")
+            },
+            _ => assert false,
+        }
+
+        // 7c. Regression (#677 #5): legacy `setting('relay.url')` is normalized to `wss://` before `createPairingCode`.
+        let _ = host_db_delete_setting(db, "relay.config")?
+        let _ = host_db_set_setting(db, "relay.url", "https://Legacy.Example.com:8443/", now + 750)?
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "createPairingCode", "{}", owner, now + 751) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"url\":\"wss://legacy.example.com:8443\"")
+                assert !result_json.contains("https://")
+            },
+            _ => assert false,
+        }
+        let _ = host_db_delete_setting(db, "relay.url")?
 
         // 8. ZERO legacy device SQLite files created anywhere in `tmp`!
         assert !std.sys.Fs.exists(std.path.join(tmp.path(), "pairing.sqlite"))?
