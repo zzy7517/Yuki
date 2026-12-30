@@ -917,7 +917,25 @@ pub fn adapter_validate_argv_no_credentials(argv: Vec<str>) -> Result<(), Adapte
     .Ok(())
 }
 
-priv fn ab_manifest_has_forbidden_secret_keys(doc: std.json.Cursor) -> bool {
+priv fn ab_manifest_has_forbidden_secret_keys(doc: std.json.Cursor, depth: u64) -> bool {
+    if depth >= 16 {
+        return true
+    }
+    let kind = acp_json_kind_or_null(doc)
+    if kind == .Array {
+        let arr = doc
+        loop {
+            let .Some(elem) = acp_json_next_elem(mut arr) else { return false }
+            let ek = acp_json_kind_or_null(elem)
+            if (ek == .Object || ek == .Array) && ab_manifest_has_forbidden_secret_keys(elem, depth + 1) {
+                return true
+            }
+            continue
+        }
+    }
+    if kind != .Object {
+        return false
+    }
     let obj = doc
     loop {
         let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return false }
@@ -931,11 +949,18 @@ priv fn ab_manifest_has_forbidden_secret_keys(doc: std.json.Cursor) -> bool {
             || k == "OAUTH_TOKEN"
             || k == "ACCESSTOKEN"
             || k == "ACCESS_TOKEN"
+            || k == "AUTHTOKEN"
+            || k == "AUTH_TOKEN"
+            || k == "TOKEN"
             || k == "SECRET"
             || k == "PASSWORD"
             || k == "BEARER"
             || k == "CREDENTIALS"
         {
+            return true
+        }
+        let vk = acp_json_kind_or_null(entry.value)
+        if (vk == .Object || vk == .Array) && ab_manifest_has_forbidden_secret_keys(entry.value, depth + 1) {
             return true
         }
         continue
@@ -949,7 +974,7 @@ priv fn ab_parse_manifest_object(
     expected_version: Option<str>,
     expected_commit: Option<str>,
 ) -> Result<AdapterManifestEntry, AdapterError> {
-    if ab_manifest_has_forbidden_secret_keys(entry_doc) {
+    if ab_manifest_has_forbidden_secret_keys(entry_doc, 0) {
         return .Err(.CredentialLeakBlocked {
             detail: "adapter manifest contains forbidden credential fields",
         })
@@ -1093,7 +1118,7 @@ pub fn adapter_parse_manifest_json(
             detail: "manifest root must be a JSON object",
         })
     }
-    if ab_manifest_has_forbidden_secret_keys(doc) {
+    if ab_manifest_has_forbidden_secret_keys(doc, 0) {
         return .Err(.CredentialLeakBlocked {
             detail: "adapter manifest root contains forbidden credential fields",
         })
@@ -1320,11 +1345,11 @@ priv fn ab_locate_manifest_file(
         let root = ab_strip_trailing_slashes(bundle_roots[i])
         let per_rt_dir = std.path.join(root, runtime)
         let per_rt_manifest = std.path.join(per_rt_dir, "manifest.json")
-        if (try std.sys.Fs.lstat(per_rt_manifest)) is .Ok(st) && st.kind == .File {
+        if (try std.sys.Fs.lstat(per_rt_manifest)) is .Ok(_) {
             return .Some((per_rt_dir, per_rt_manifest))
         }
         let shared_manifest = std.path.join(root, "manifest.json")
-        if (try std.sys.Fs.lstat(shared_manifest)) is .Ok(st) && st.kind == .File {
+        if (try std.sys.Fs.lstat(shared_manifest)) is .Ok(_) {
             return .Some((root, shared_manifest))
         }
     }
@@ -1730,7 +1755,7 @@ priv fn ab_vendor_locator_env_key(runtime: str) -> Option<str> {
 priv fn ab_verify_profile_home(
     runtime: str,
     raw_home: str,
-    require_0700: bool,
+    managed_root: Option<str>,
 ) -> Result<str, AdapterError> needs { std.sys.Fs } {
     let trimmed = raw_home.trim()
     if trimmed.is_empty() || ab_has_nul(trimmed) {
@@ -1746,34 +1771,100 @@ priv fn ab_verify_profile_home(
         })
     }
     let clean = ab_strip_trailing_slashes(trimmed)
-    if dpl_has_symlink_component(clean) {
-        return .Err(.IsolationError {
-            runtime: runtime.clone(),
-            detail: "profileHome '$clean' contains a symlink component (symlinks rejected)",
-        })
-    }
-    let st = match try std.sys.Fs.lstat(clean) {
-        .Ok(s) => s,
-        .Err(_) => {
-            return .Err(.IsolationError {
-                runtime: runtime.clone(),
-                detail: "profileHome '$clean' does not exist",
-            })
+    match managed_root {
+        .Some(raw_root) => {
+            // Check ONLY the profile-relative components below `data_dir`
+            // (`agent-profiles`, `<rt>`, `<profileId>`, `home`) so symlinked
+            // ancestors above `data_dir` (e.g. macOS `/var -> /private/var`,
+            // `/tmp -> /private/tmp`, or symlinked `$HOME`) never break profiles.
+            let root = ab_strip_trailing_slashes(raw_root)
+            let prefix = "$root/"
+            if !clean.starts_with(prefix) {
+                return .Err(.IsolationError {
+                    runtime: runtime.clone(),
+                    detail: "managed profileHome '$clean' is outside dataDir '$root'",
+                })
+            }
+            let rel = ab_slice(clean, prefix.len(), clean.len())
+            let cur = root.clone()
+            let n = rel.len()
+            let pos: u64 = 0
+            while pos < n {
+                while pos < n && rel.byte(pos) == '/' {
+                    pos += 1
+                }
+                if pos >= n {
+                    break
+                }
+                let end = pos
+                while end < n && rel.byte(end) != '/' {
+                    end += 1
+                }
+                let seg = ab_slice(rel, pos, end)
+                cur = std.path.join(cur, seg)
+                let st = match try std.sys.Fs.lstat(cur) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        return .Err(.IsolationError {
+                            runtime: runtime.clone(),
+                            detail: "profile path component '$cur' does not exist",
+                        })
+                    },
+                }
+                if st.kind == .Symlink || st.kind != .Dir {
+                    return .Err(.IsolationError {
+                        runtime: runtime.clone(),
+                        detail: "profile path component '$cur' must be a real directory (symlinks rejected)",
+                    })
+                }
+                if (st.mode & 63u16) != 0u16 {
+                    return .Err(.IsolationError {
+                        runtime: runtime.clone(),
+                        detail: "profile path component '$cur' must have private 0700 permissions",
+                    })
+                }
+                pos = end
+            }
+            .Ok(clean)
+        },
+        .None => {
+            // For explicit `profile_home_override`, verify target and its immediate parent
+            // via `lstat` without walking all the way to `/`.
+            if places_parent_path(clean) is .Some(parent) && parent != "/" {
+                let pst = match try std.sys.Fs.lstat(parent) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        return .Err(.IsolationError {
+                            runtime: runtime.clone(),
+                            detail: "profileHome parent '$parent' does not exist",
+                        })
+                    },
+                }
+                if pst.kind == .Symlink || pst.kind != .Dir {
+                    return .Err(.IsolationError {
+                        runtime: runtime.clone(),
+                        detail: "profileHome parent '$parent' must be a real directory (symlinks rejected)",
+                    })
+                }
+            }
+            let st = match try std.sys.Fs.lstat(clean) {
+                .Ok(s) => s,
+                .Err(_) => {
+                    return .Err(.IsolationError {
+                        runtime: runtime.clone(),
+                        detail: "profileHome '$clean' does not exist",
+                    })
+                },
+            }
+            if st.kind == .Symlink || st.kind != .Dir {
+                return .Err(.IsolationError {
+                    runtime: runtime.clone(),
+                    detail: "profileHome '$clean' must be a real directory (symlinks rejected)",
+                })
+            }
+            .Ok(clean)
         },
     }
-    if st.kind == .Symlink || st.kind != .Dir {
-        return .Err(.IsolationError {
-            runtime: runtime.clone(),
-            detail: "profileHome '$clean' must be a real directory (symlinks rejected)",
-        })
-    }
-    if require_0700 && (st.mode & 63u16) != 0u16 {
-        return .Err(.IsolationError {
-            runtime: runtime.clone(),
-            detail: "profileHome '$clean' must have private 0700 permissions",
-        })
-    }
-    .Ok(clean)
 }
 
 /// Builds a minimal, scrubbed child process environment.
@@ -1784,7 +1875,7 @@ pub fn adapter_build_minimal_env(
     runtime: str,
     inherited: Vec<str>,
     profile_home: Option<str>,
-    require_0700: bool,
+    managed_root: Option<str>,
     role: AdapterSessionRole,
     vendor_cli_path: Option<str>,
 ) -> Result<(Vec<str>, bool, Option<str>), AdapterError> needs { std.sys.Fs } {
@@ -1796,7 +1887,7 @@ pub fn adapter_build_minimal_env(
                     detail: "runtime '$runtime' does not support isolated account profiles",
                 })
             }
-            .Some(ab_verify_profile_home(runtime, raw_h, require_0700)?)
+            .Some(ab_verify_profile_home(runtime, raw_h, managed_root)?)
         },
         .None => .None,
     }
@@ -2067,8 +2158,8 @@ pub fn adapter_build_launch_config(
     adapter_validate_argv_no_credentials(req.explicit_args)?
 
     // Resolve isolated profile home path (from explicit override or data_dir/agent-profiles).
-    let (profile_home_opt, require_0700): (Option<str>, bool) = match req.profile_home_override {
-        .Some(ph) if !ph.trim().is_empty() => (.Some(ph.trim()), false),
+    let (profile_home_opt, managed_root_opt): (Option<str>, Option<str>) = match req.profile_home_override {
+        .Some(ph) if !ph.trim().is_empty() => (.Some(ph.trim()), .None),
         _ => match req.profile_id {
             .Some(pid) if !pid.trim().is_empty() => {
                 if !domain_attachments_valid_id(pid.trim()) {
@@ -2078,9 +2169,9 @@ pub fn adapter_build_launch_config(
                     })
                 }
                 let pdir = domain_runtime_profiles_dir(req.data_dir, req.runtime_id, pid.trim())
-                (.Some(std.path.join(pdir, "home")), true)
+                (.Some(std.path.join(pdir, "home")), .Some(req.data_dir.clone()))
             },
-            _ => (.None, false),
+            _ => (.None, .None),
         },
     }
 
@@ -2141,7 +2232,7 @@ pub fn adapter_build_launch_config(
                 req.runtime_id,
                 req.inherited_env,
                 profile_home_opt,
-                require_0700,
+                managed_root_opt,
                 .RestrictedLeader,
                 .Some(cli_path.clone()),
             )?
@@ -2207,7 +2298,7 @@ pub fn adapter_build_launch_config(
             req.runtime_id,
             req.inherited_env,
             profile_home_opt,
-            require_0700,
+            managed_root_opt,
             .RestrictedLeader,
             .Some(agy_bin.clone()),
         )?
@@ -2258,7 +2349,7 @@ pub fn adapter_build_launch_config(
             req.runtime_id,
             req.inherited_env,
             profile_home_opt,
-            require_0700,
+            managed_root_opt,
             .Standard,
             req.vendor_cli_path,
         )?
@@ -2322,7 +2413,7 @@ pub fn adapter_build_launch_config(
                         req.runtime_id,
                         req.inherited_env,
                         profile_home_opt,
-                        require_0700,
+                        managed_root_opt,
                         .Standard,
                         .Some(cli_path.clone()),
                     )?
@@ -2361,7 +2452,7 @@ pub fn adapter_build_launch_config(
                         req.runtime_id,
                         req.inherited_env,
                         profile_home_opt,
-                        require_0700,
+                        managed_root_opt,
                         .Standard,
                         .Some(cli_path.clone()),
                     )?
@@ -2414,7 +2505,7 @@ pub fn adapter_build_launch_config(
                 req.runtime_id,
                 req.inherited_env,
                 profile_home_opt,
-                require_0700,
+                managed_root_opt,
                 .Standard,
                 .Some(cli_path.clone()),
             )?
@@ -2621,6 +2712,7 @@ pub fn adapter_runtime_admin_check(
     if entry.bundled_runtime {
         return ("installed", "installed", false)
     }
+    let inherited = ab_collect_safe_process_env()
     match entry.transport {
         .BundledLodyAdapter => {
             let latest = match entry.pinned_version {
@@ -2637,7 +2729,13 @@ pub fn adapter_runtime_admin_check(
             )
             match located {
                 .Ok(.BundledReady { manifest, .. }) => {
-                    let cli_ok = places_find_in_path(entry.primary_cmd).is_some()
+                    let cli_ok = ab_resolve_vendor_cli(
+                        runtime,
+                        entry.primary_cmd,
+                        entry.alt_cmd,
+                        .None,
+                        inherited,
+                    ).is_some()
                     if cli_ok {
                         (manifest.version, latest, false)
                     } else {
@@ -2649,15 +2747,25 @@ pub fn adapter_runtime_admin_check(
             }
         },
         .NativeAcpDirect => {
-            let found = places_find_in_path(entry.primary_cmd).is_some()
-                || (!entry.alt_cmd.is_empty() && places_find_in_path(entry.alt_cmd).is_some())
+            let found = ab_resolve_vendor_cli(
+                runtime,
+                entry.primary_cmd,
+                entry.alt_cmd,
+                .None,
+                inherited,
+            ).is_some()
             let st = if found { "installed" } else { "missing" }
             (st.clone(), st, false)
         },
         .CustomAcp => ("custom", "custom", false),
         .Unsupported => {
-            let found = places_find_in_path(entry.primary_cmd).is_some()
-                || (!entry.alt_cmd.is_empty() && places_find_in_path(entry.alt_cmd).is_some())
+            let found = ab_resolve_vendor_cli(
+                runtime,
+                entry.primary_cmd,
+                entry.alt_cmd,
+                .None,
+                inherited,
+            ).is_some()
             let st = if found { "installed" } else { "missing" }
             (st.clone(), st, false)
         },

@@ -1439,6 +1439,171 @@ done
         latest: "1.12.0",
         available: false,
       });
+
+      // 6. Symlinked manifest.json on SshRemoteCache MUST fail closed with symlink_blocked (NEVER downgrade to legacy-2file!).
+      const outsideMan = join(root, "outside-manifest.json");
+      writeFileSync(
+        outsideMan,
+        JSON.stringify({
+          schemaVersion: 1,
+          runtime: "codex",
+          packageName: "@lodyai/acp-extension-codex",
+          version: "1.12.0",
+          upstreamCommit: "7ff0aa3f9a15c08204bab4625c16ae0c591300a8",
+          lockfileSha256: sha256Hex("lock"),
+          entrypoint: "dist/index.js",
+          artifactSha256: sha256Hex("entry"),
+          license: "Apache-2.0",
+          attribution: "LodyAI",
+        }),
+        "utf8",
+      );
+      const sshSymDir = join(sshCacheDir, "adapters", "codex", "1.12.0");
+      mkdirSync(sshSymDir, { recursive: true });
+      symlinkSync(outsideMan, join(sshSymDir, "manifest.json"));
+      expect(
+        await sshClient.wire.call("agents", "runtimeAdmin", {
+          runtime: "codex",
+          request: { action: "check" },
+        }),
+      ).toEqual({
+        kind: "update",
+        installed: "symlink_blocked",
+        latest: "1.12.0",
+        available: true,
+      });
+
+      // 7. Nested credential keys & CODEX_ACCESS_TOKEN/CLAUDE_CODE_OAUTH_REFRESH_TOKEN literals rejected in BOTH Blood & JS!
+      rmSync(codexOut, { recursive: true, force: true });
+      mkdirSync(codexOut, { recursive: true });
+      writeFileSync(
+        join(codexOut, "manifest.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          runtime: "codex",
+          meta: { nested: [{ apiKey: "plain-nested" }] },
+        }),
+        "utf8",
+      );
+      expect(await checkCodex()).toEqual({
+        kind: "update",
+        installed: "credential_leak_blocked",
+        latest: "1.12.0",
+        available: true,
+      });
+      expect(() =>
+        execFileSync(
+          process.execPath,
+          [bundleScript, "verify", "--dir", codexOut, "--runtime", "codex"],
+          { stdio: "pipe" },
+        ),
+      ).toThrow();
+
+      for (const literal of [
+        "CODEX_ACCESS_TOKEN=secret",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN=secret",
+      ]) {
+        writeFileSync(
+          join(codexOut, "manifest.json"),
+          JSON.stringify({
+            schemaVersion: 1,
+            runtime: "codex",
+            note: literal,
+          }),
+          "utf8",
+        );
+        expect(await checkCodex()).toEqual({
+          kind: "update",
+          installed: "credential_leak_blocked",
+          latest: "1.12.0",
+          available: true,
+        });
+        expect(() =>
+          execFileSync(
+            process.execPath,
+            [bundleScript, "verify", "--dir", codexOut, "--runtime", "codex"],
+            { stdio: "pipe" },
+          ),
+        ).toThrow();
+      }
+
+      // 8. `CODEX_PATH` outside empty PATH: `check` and `plan` MUST agree, AND symlinked parent above dataDir MUST work!
+      rmSync(codexOut, { recursive: true, force: true });
+      execFileSync(
+        process.execPath,
+        [
+          bundleScript,
+          "stage",
+          "--runtime",
+          "codex",
+          "--entry",
+          src,
+          "--out",
+          codexOut,
+        ],
+        { encoding: "utf8" },
+      );
+      const emptyPathDir = join(root, "empty-path");
+      mkdirSync(emptyPathDir, { recursive: true });
+      const externalCodex = writeExecFile(
+        join(root, "external-codex-bin"),
+        "#!/bin/sh\nexit 0\n",
+      );
+      const realParent = join(root, "real-host-parent");
+      const realHostData = makePrivateDataDir(realParent, "data");
+      const symParent = join(root, "sym-host-parent");
+      symlinkSync(realParent, symParent);
+      const viaSymData = join(symParent, "data");
+
+      const locHost = await launchStandaloneBloodHost({
+        dataDir: viaSymData,
+        port: 0,
+        bloodServerBin,
+        sqliteLib: resolveTestSqliteLib(),
+        env: buildIsolatedEnv(root, [emptyPathDir], {
+          YUKI_ADAPTER_BUNDLE_DIR: bundleDir,
+          YUKI_BUNDLED_NODE_BIN: bundledNode,
+          CODEX_PATH: externalCodex,
+        }),
+      });
+      hosts.push(locHost);
+      const locClient = connectRealWire(locHost.wsUrl);
+      clients.push(locClient);
+      await locClient.greeted;
+
+      expect(
+        await locClient.wire.call("agents", "runtimeAdmin", {
+          runtime: "codex",
+          request: { action: "check" },
+        }),
+      ).toEqual({
+        kind: "update",
+        installed: "1.12.0",
+        latest: "1.12.0",
+        available: false,
+      });
+      const createdProf = await locClient.wire.call(
+        "runtimeProfiles",
+        "create",
+        { runtime: "codex", label: "SymParentProfile" },
+      );
+      const profId =
+        isRecord(createdProf) &&
+        isRecord(createdProf.profile) &&
+        typeof createdProf.profile.id === "string"
+          ? createdProf.profile.id
+          : "";
+      expect(profId).not.toBe("");
+      const symPlan = await locClient.wire.call("agents", "runtimeAdmin", {
+        runtime: "codex",
+        profileId: profId,
+        request: { action: "plan" },
+      });
+      expect(JSON.stringify(symPlan)).toContain(
+        '"source":"bundled-lody-adapter"',
+      );
+      expect(JSON.stringify(symPlan)).toContain("Sanitized launch plan ready");
+      expect(realHostData).not.toBe("");
     }, 30_000);
 
     it("surfaces adapter process crash (non-zero exit) cleanly with orphanRisk=false", async () => {

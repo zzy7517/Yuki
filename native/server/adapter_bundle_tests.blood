@@ -601,3 +601,121 @@ test "W13-02 isolated process execution via AcpClient.spawn (normal chat, schedu
         assert !creceipt.orphan_risk
     }
 }
+
+test "W13-02 verifier regressions: symlinked dataDir ancestor, symlinked manifest.json on SSH, CODEX_PATH parity, nested credential scan" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ys-w13-02-reg")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+
+        // 1. Symlinked parent ABOVE data_dir (e.g. macOS /var -> /private/var) MUST succeed,
+        //    while a symlink INSIDE agent-profiles/... or at profile_home_override MUST fail closed!
+        let real_parent = std.path.join(root, "real-parent")
+        let real_data = std.path.join(real_parent, "data")
+        let real_work = std.path.join(real_parent, "work")
+        std.sys.Fs.make_dir_all(real_data)?
+        std.sys.Fs.make_dir_all(real_work)?
+        let _ = abt_make_profile_home(real_data, "codex", "prof-sym-ok")
+        let sym_parent = std.path.join(root, "sym-parent")
+        std.sys.Fs.symlink(real_parent, sym_parent)?
+        let via_sym_data = std.path.join(sym_parent, "data")
+        let fake_codex = std.path.join(root, "ext-codex")
+        let fake_blood = std.path.join(root, "yuki-server")
+        abt_write_exec(fake_codex, "#!/bin/sh\nexit 0\n")?
+        abt_write_exec(fake_blood, "#!/bin/sh\nexit 0\n")?
+
+        let ok_req = abt_base_req(
+            "codex", real_work, via_sym_data,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "nb"), node_bin: .None, blood_server_bin: .Some(fake_blood.clone()) },
+        )
+        ok_req.role = .RestrictedLeader
+        ok_req.profile_id = .Some("prof-sym-ok")
+        ok_req.inherited_env = ["PATH=", "CODEX_PATH=$fake_codex"]
+        let .Ok(ok_cfg) = adapter_build_launch_config(move ok_req) else { assert false; return }
+        assert ok_cfg.has_profile_env && ok_cfg.vendor_cli_path == .Some(fake_codex.clone())
+
+        // profile_home_override under a symlinked ancestor (grandparent symlink, real parent & leaf) succeeds.
+        let custom_dir = std.path.join(real_parent, "custom/leaf")
+        std.sys.Fs.make_dir_all(custom_dir)?
+        let via_sym_custom = std.path.join(sym_parent, "custom/leaf")
+        let ov_ok = abt_base_req(
+            "codex", real_work, via_sym_data,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "nb"), node_bin: .None, blood_server_bin: .Some(fake_blood.clone()) },
+        )
+        ov_ok.role = .RestrictedLeader
+        ov_ok.vendor_cli_path = .Some(fake_codex.clone())
+        ov_ok.profile_home_override = .Some(via_sym_custom)
+        assert adapter_build_launch_config(move ov_ok) is .Ok(_)
+
+        // Symlink INSIDE managed profile path (`.../home`) MUST still fail with IsolationError!
+        let bad_home = std.path.join(domain_runtime_profiles_dir(real_data, "codex", "prof-sym-ok"), "home")
+        let alt_target = std.path.join(root, "alt-home")
+        std.sys.Fs.make_dir_all(alt_target)?
+        std.sys.Fs.remove_tree(bad_home)?
+        std.sys.Fs.symlink(alt_target, bad_home)?
+        let bad_prof = abt_base_req(
+            "codex", real_work, via_sym_data,
+            .ExplicitBundleDir { bundle_dir: std.path.join(root, "nb"), node_bin: .None, blood_server_bin: .Some(fake_blood) },
+        )
+        bad_prof.role = .RestrictedLeader
+        bad_prof.profile_id = .Some("prof-sym-ok")
+        bad_prof.vendor_cli_path = .Some(fake_codex)
+        assert adapter_build_launch_config(move bad_prof) is .Err(.IsolationError { .. })
+
+        // 2. Symlinked `manifest.json` MUST return SymlinkBlocked (NEVER MissingBundle or LegacyTwoFileFallback!).
+        let outside_dir = std.path.join(root, "outside")
+        let entry_src = abt_make_acp_adapter_script("ok", false)
+        std.sys.Fs.make_dir_all(outside_dir)?
+        let outside_man = std.path.join(outside_dir, "manifest.json")
+        std.sys.write_text(
+            outside_man,
+            abt_manifest_json("codex", ADAPTER_CODEX_PACKAGE, ADAPTER_CODEX_VERSION, ADAPTER_CODEX_COMMIT, "index.js", host_sha256_str(entry_src)),
+        )?
+        let exp_dir = std.path.join(root, "exp-sym")
+        let exp_codex = std.path.join(exp_dir, "codex")
+        std.sys.Fs.make_dir_all(exp_codex)?
+        std.sys.Fs.symlink(outside_man, std.path.join(exp_codex, "manifest.json"))?
+        let exp_res = adapter_locate_bundle(
+            "codex",
+            .ExplicitBundleDir { bundle_dir: exp_dir, node_bin: .None, blood_server_bin: .None },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            false,
+        )
+        assert exp_res is .Err(.SymlinkBlocked { .. })
+
+        // Same symlinked manifest on SshRemoteCache with valid legacy_remote_dir MUST NOT downgrade to LegacyTwoFileFallback!
+        let ssh_cache = std.path.join(root, "ssh-sym")
+        let ssh_codex = std.path.join(ssh_cache, "adapters/codex/${ADAPTER_CODEX_VERSION}")
+        std.sys.Fs.make_dir_all(ssh_codex)?
+        std.sys.Fs.symlink(outside_man, std.path.join(ssh_codex, "manifest.json"))?
+        let legacy_dir = std.path.join(root, "legacy-ok")
+        std.sys.Fs.make_dir_all(legacy_dir)?
+        let p_src = "/* prog */\n"
+        let r_src = "/* relay */\n"
+        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote.cjs"), p_src)?
+        std.sys.write_text(std.path.join(legacy_dir, "yuki-remote-relay.cjs"), r_src)?
+        std.sys.write_text(
+            std.path.join(legacy_dir, "yuki-remote.meta.json"),
+            "{\"file\":\"apps/remote/dist/yuki-remote.cjs\",\"sha256\":\"${host_sha256_str(p_src)}\",\"relay\":{\"file\":\"apps/remote/dist/yuki-remote-relay.cjs\",\"sha256\":\"${host_sha256_str(r_src)}\"}}",
+        )?
+        let ssh_sym_res = adapter_locate_bundle(
+            "codex",
+            .SshRemoteCache { cache_root: ssh_cache, platform: "linux", arch: "x64", legacy_remote_dir: .Some(legacy_dir) },
+            .Some(ADAPTER_CODEX_VERSION),
+            .Some(ADAPTER_CODEX_COMMIT),
+            false,
+        )
+        assert ssh_sym_res is .Err(.SymlinkBlocked { .. })
+
+        // 3. Nested credential keys in objects & arrays AND CODEX_ACCESS_TOKEN / CLAUDE_CODE_OAUTH_REFRESH_TOKEN literals MUST be rejected!
+        let nested_obj = "{\"schemaVersion\":1,\"runtime\":\"codex\",\"meta\":{\"nested\":{\"apiKey\":\"plain\"}}}"
+        assert adapter_parse_manifest_json(nested_obj, "codex", .None, .None) is .Err(.CredentialLeakBlocked { .. })
+        let nested_arr = "{\"schemaVersion\":1,\"runtime\":\"codex\",\"items\":[{\"token\":\"plain\"}]}"
+        assert adapter_parse_manifest_json(nested_arr, "codex", .None, .None) is .Err(.CredentialLeakBlocked { .. })
+        let lit_codex = "{\"schemaVersion\":1,\"runtime\":\"codex\",\"note\":\"CODEX_ACCESS_TOKEN=abc\"}"
+        assert adapter_parse_manifest_json(lit_codex, "codex", .None, .None) is .Err(.CredentialLeakBlocked { .. })
+        let lit_claude = "{\"schemaVersion\":1,\"runtime\":\"codex\",\"note\":\"CLAUDE_CODE_OAUTH_REFRESH_TOKEN=xyz\"}"
+        assert adapter_parse_manifest_json(lit_claude, "codex", .None, .None) is .Err(.CredentialLeakBlocked { .. })
+    }
+}

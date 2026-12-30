@@ -86,13 +86,16 @@ const FORBIDDEN_CREDENTIAL_KEYS = new Set([
   "OAUTH_TOKEN",
   "ACCESSTOKEN",
   "ACCESS_TOKEN",
+  "AUTHTOKEN",
+  "AUTH_TOKEN",
+  "TOKEN",
   "SECRET",
   "PASSWORD",
   "BEARER",
   "CREDENTIALS",
 ]);
 const CREDENTIAL_LITERAL_RE =
-  /(?:sk-ant-|sk-proj-|OPENAI_API_KEY=|ANTHROPIC_API_KEY=|CLAUDE_CODE_OAUTH_TOKEN=|CODEX_API_KEY=|XAI_API_KEY=|AWS_BEARER_TOKEN_BEDROCK=|Bearer\s)/u;
+  /(?:sk-ant-|sk-proj-|OPENAI_API_KEY=|ANTHROPIC_API_KEY=|CLAUDE_CODE_OAUTH_TOKEN=|CLAUDE_CODE_OAUTH_REFRESH_TOKEN=|CODEX_API_KEY=|CODEX_ACCESS_TOKEN=|XAI_API_KEY=|AWS_BEARER_TOKEN_BEDROCK=|Bearer\s)/u;
 
 function sha256Buffer(buf) {
   return createHash("sha256").update(buf).digest("hex");
@@ -153,17 +156,31 @@ function isRegularExecFile(filePath) {
   }
 }
 
+function scanNestedCredentialKeys(value, depth = 0) {
+  if (depth >= 16) {
+    throw new Error("Manifest nesting exceeds maximum allowed depth");
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      scanNestedCredentialKeys(item, depth + 1);
+    }
+    return;
+  }
+  if (typeof value === "object" && value !== null) {
+    for (const [key, nested] of Object.entries(value)) {
+      if (FORBIDDEN_CREDENTIAL_KEYS.has(key.toUpperCase())) {
+        throw new Error(`Manifest contains forbidden credential key: ${key}`);
+      }
+      scanNestedCredentialKeys(nested, depth + 1);
+    }
+  }
+}
+
 function assertNoCredentialLeak(rawText, obj) {
   if (CREDENTIAL_LITERAL_RE.test(rawText)) {
     throw new Error("Manifest contains forbidden credential literal");
   }
-  if (typeof obj === "object" && obj !== null) {
-    for (const key of Object.keys(obj)) {
-      if (FORBIDDEN_CREDENTIAL_KEYS.has(key.toUpperCase())) {
-        throw new Error(`Manifest contains forbidden credential key: ${key}`);
-      }
-    }
-  }
+  scanNestedCredentialKeys(obj, 0);
 }
 
 /**
