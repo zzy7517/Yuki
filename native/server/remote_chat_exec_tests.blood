@@ -310,3 +310,147 @@ test "P0 remote DriverEvent decode & queued reply restoration for UUID primary a
         }
     }
 }
+
+test "P0 remote launch resolution (zero local data_dir leak), answerInput connGen rebuild, and pending_events preservation" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let remote_root = "/home/dev/.yuki-remote"
+        let remote_bin = "/home/dev/.yuki-remote/versions/current/yuki-server"
+        let spec = HostRemoteSshSpec {
+            machine_id: "mach-devbox-1",
+            ssh_host_id: "ssh-1",
+            owner_host_id: "primary",
+            ssh_conn_gen: 3u64,
+            ssh_bin: "ssh",
+            base_args: [],
+            remote_root: remote_root.clone(),
+            socket_path: "$remote_root/blood/agent.sock",
+            binary_path: remote_bin.clone(),
+            remote_home: .Some("/home/dev"),
+        }
+        let empty_cfg = McliRuntimeConfig {
+            machine_id: "mach-devbox-1",
+            runtime: "codex",
+            explicit_cli_path: .None,
+            reuse_local_cli: false,
+            auto_install: false,
+            pinned_version: .None,
+            custom_acp_command: .None,
+            custom_acp_args: [],
+            registry_base_url: .None,
+            source_override: .None,
+        }
+
+        // 1. Codex remote launch with isolated profile uses remote_root (NEVER local data_dir).
+        let codex_plan = match api_resolve_remote_launch("codex", empty_cfg, spec, .Some("prof-1"), false, "sess-1") {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert codex_plan.executable == "acp-extension-codex"
+        assert !codex_plan.restricted
+        assert codex_plan.has_profile_env
+        assert codex_plan.env_pairs.len() == 1u64
+        assert codex_plan.env_pairs[0] == "CODEX_HOME=/home/dev/.yuki-remote/agent-profiles/codex/prof-1/home"
+
+        // 2. Claude remote launch with isolated profile uses CLAUDE_CONFIG_DIR under remote_root.
+        let claude_plan = match api_resolve_remote_launch("claude", empty_cfg, spec, .Some("prof-2"), false, "sess-2") {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert claude_plan.executable == "acp-extension-claude"
+        assert claude_plan.has_profile_env
+        assert claude_plan.env_pairs.len() == 1u64
+        assert claude_plan.env_pairs[0] == "CLAUDE_CONFIG_DIR=/home/dev/.yuki-remote/agent-profiles/claude/prof-2/home"
+
+        // 3. Restricted remote Leader uses remote `spec.binary_path` + `leader-acp` + `restricted: true`.
+        let leader_plan = match api_resolve_remote_launch("codex", empty_cfg, spec, .None, true, "sess-leader") {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert leader_plan.executable == remote_bin
+        assert leader_plan.restricted
+        assert leader_plan.args.len() >= 4u64
+        assert leader_plan.args[0] == "leader-acp"
+        assert leader_plan.args[1] == "codex"
+        assert leader_plan.args[2] == "codex"
+        assert leader_plan.args[3] == "sess-leader"
+
+        // 4. Path-traversal profile ID fails closed.
+        assert api_resolve_remote_launch("codex", empty_cfg, spec, .Some("../escape"), false, "sess-bad") is .Err(_)
+
+        // 5. `HostRemoteBridge.pending_events` preserves interleaved streaming/TurnEnded notifications
+        //    across `session.control` RPCs and drains them on `api_remote_poll_events`, AND
+        //    `api_remote_build_answer_input_params` carries updated `connGen` across retries.
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 5")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+        let child_pid = child.pid()
+        let bridge = HostRemoteBridge {
+            machine_id: "mach-devbox-1",
+            ssh_host_id: "ssh-1",
+            owner_host_id: "primary",
+            ssh_conn_gen: 3u64,
+            remote_conn_gen: 4u64,
+            remote_native_id: "rem-native-1",
+            remote_caps: [],
+            capabilities: DriverCapabilities.default_acp("$ACP_CLIENT_PROTOCOL_VERSION", false, .Unsupported, [], .Explicit),
+            child_pid,
+            child,
+            stdout_buf: std.bytes.Bytes.new(),
+            stderr_buf: AcpRedactedStderr.new(ACP_STDERR_CAP_BYTES),
+            next_rpc_id: 1i64,
+            next_frame_id: 1u32,
+            ack_count: 0u32,
+            last_remote_seq: -1i64,
+            pending_final_batch_seq: .None,
+            pending_final_turn_id: .None,
+            pending_final_to_seq: -1i64,
+            pending_events: [],
+            exited: false,
+        }
+
+        let form_args = "{\"requestId\":\"req-1\",\"turnId\":\"t-1\",\"action\":\"accept\",\"content\":{\"choice\":\"yes\"}}"
+        let p_before = api_remote_build_answer_input_params(bridge, form_args)
+        assert p_before.contains("\"connGen\":4")
+        assert p_before.contains("\"requestId\":\"req-1\"")
+        assert p_before.contains("\"action\":\"accept\"")
+        bridge.remote_conn_gen = 9u64
+        let p_after = api_remote_build_answer_input_params(bridge, form_args)
+        assert p_after.contains("\"connGen\":9")
+        assert !p_after.contains("\"connGen\":4")
+
+        // Simulate interleaved `session.record` notifications arriving during a `session.control` RPC.
+        let ev1 = DriverEvent { session_id: "s-live", native_id: "rem-native-1", seq: 1u64, received_at_ms: 100u64, payload: .TextDelta { text: "interleaved chunk" } }
+        let ev2 = DriverEvent { session_id: "s-live", native_id: "rem-native-1", seq: 2u64, received_at_ms: 101u64, payload: .TurnEnded { turn_id: "t-1", status: "completed", error: .None } }
+        let rec_params = "{\"sessionId\":\"rem-native-1\",\"seq\":5,\"record\":{\"kind\":\"frame\",\"body\":{\"type\":\"blood/driver_event\",\"events\":[${ev1.to_json()},${ev2.to_json()}]}}}"
+        let rb = api_str_bytes(rec_params)
+        let rcur = std.json.Cursor.new(rb.view_of())
+        let .Ok(.Some(rdoc)) = (try rcur.next_doc()) else {
+            let _ = api_remote_bridge_reap(move bridge, "s-live", .None, "host_shutdown")
+            assert false
+            return
+        }
+        let side_evs: Vec<DriverEvent> = []
+        api_remote_handle_notification(mut bridge, "session.record", rdoc, "s-live", mut side_evs)
+        api_remote_stash_events(mut bridge, move side_evs)
+        assert bridge.pending_events.len() == 2u64
+
+        // Even if the bridge closes before the next poll, `api_remote_poll_events` MUST still
+        // deliver all stashed events (never silently dropping `TextDelta` / `TurnEnded`).
+        bridge.exited = true
+        let polled = api_remote_poll_events(mut bridge, "s-live", 0u64)
+        assert polled.len() == 2u64
+        assert match polled[0].payload { .TextDelta { text } => text == "interleaved chunk", _ => false }
+        assert match polled[1].payload { .TurnEnded { turn_id, status, .. } => turn_id == "t-1" && status == "completed", _ => false }
+        assert bridge.pending_events.is_empty()
+
+        let _ = api_remote_bridge_reap(move bridge, "s-live", .None, "host_shutdown")
+    }
+}
