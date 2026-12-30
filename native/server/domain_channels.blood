@@ -46,7 +46,7 @@ pub enum ChannelInboundAdmitVerdict {
     ChannelUnavailable { reason: str }
 }
 
-/// Verdict for outbound channel mirror claim (`setting('channel.outbound.<ch>.<hash>')`).
+/// Verdict for outbound channel mirror claim (`channel_outbound_dedup`).
 @derive(Eq)
 pub enum ChannelOutboundClaimVerdict {
     Deliver { delivery_key: str }
@@ -65,7 +65,7 @@ priv fn ch_inbound_fingerprint(input: ChannelInboundAdmitInput, channel_id: str,
     host_sha256_str(w.finish())
 }
 
-priv fn ch_outbound_setting_key(channel_id: str, reply_message_id: str) -> str {
+priv fn ch_outbound_delivery_key(channel_id: str, reply_message_id: str) -> str {
     let h = host_sha256_str("$channel_id\0$reply_message_id")
     "$CH_OUTBOUND_DEDUP_PREFIX$channel_id.$h"
 }
@@ -158,8 +158,8 @@ pub fn domain_channels_admit_inbound_tx(
 }
 
 /// Atomically claims one outbound mirrored reply delivery for `(channel_id, reply_message_id)`.
-/// Persists a zero-DDL-drift dedup record in `setting('channel.outbound.<channel>.<hash>')` so
-/// reconnects, restarts, or re-enabling a channel NEVER deliver the same reply twice.
+/// Persists a dedup record in `channel_outbound_dedup` so reconnects, restarts, or re-enabling
+/// a channel NEVER deliver the same reply twice.
 pub fn domain_channels_claim_outbound_tx(
     db: SqliteDb,
     channel_id: str,
@@ -191,19 +191,29 @@ pub fn domain_channels_claim_outbound_tx(
         return .NotMirrored
     }
 
-    let dkey = ch_outbound_setting_key(ch.id, reply_message_id)
-    if host_db_get_setting(db, dkey)?.is_some() {
-        return .Deduplicated { delivery_key: dkey }
+    let dkey = ch_outbound_delivery_key(ch.id, reply_message_id)
+    let chk = db.prepare(
+        "SELECT delivery_key FROM channel_outbound_dedup WHERE channel_id = ?1 AND reply_message_id = ?2 LIMIT 1;",
+    )?
+    defer chk.finalize_quiet()
+    chk.bind_text(1, ch.id)?
+    chk.bind_text(2, reply_message_id)?
+    if chk.step()? is .Row {
+        let existing_key = chk.column_text(0)?
+        return .Deduplicated { delivery_key: if existing_key.is_empty() { dkey } else { existing_key } }
     }
 
-    let w = std.json.Writer.with_capacity(160)
-    w.begin_object()
-    w.field_str("channelId", ch.id)
-    w.field_str("conversationId", conversation_id)
-    w.field_str("replyMessageId", reply_message_id)
-    w.field_i64("deliveredAt", now_ms)
-    w.end_object()
-    let _ = host_db_set_setting(db, dkey, w.finish(), now_ms)?
+    let ins = db.prepare(
+        "INSERT INTO channel_outbound_dedup (channel_id, reply_message_id, conversation_id, delivery_key, delivered_at)
+         VALUES (?1, ?2, ?3, ?4, ?5);",
+    )?
+    defer ins.finalize_quiet()
+    ins.bind_text(1, ch.id)?
+    ins.bind_text(2, reply_message_id)?
+    ins.bind_text(3, conversation_id)?
+    ins.bind_text(4, dkey)?
+    ins.bind_i64(5, now_ms)?
+    let _ = ins.step()?
 
     let upd = db.prepare(
         "UPDATE channel SET last_reply_at = ?1, reply_error = NULL, updated_at = ?1 WHERE id = ?2;",
@@ -290,13 +300,6 @@ priv fn ch_ensure_temp_tables(db: SqliteDb) needs { SqliteFfi } fails { ServerEr
             sender_id TEXT
          );",
     )?
-}
-
-priv fn ch_str_bytes(raw: str) -> std.bytes.Bytes {
-    let src = if raw.is_empty() { "{}" } else { raw }
-    let b = std.bytes.Bytes.with_capacity(src.len())
-    b.push_str(src)
-    b
 }
 
 priv fn ch_is_valid_platform(p: str) -> bool {
@@ -417,7 +420,7 @@ priv fn ch_scrub_secret(msg_opt: Option<str>, token: str, app_key: Option<str>) 
 }
 
 priv fn ch_parse_senders_json(raw: str) -> Vec<str> {
-    let b = ch_str_bytes(raw)
+    let b = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
     let cur = std.json.Cursor.new(b.view_of())
     let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => return [] }
     let .Some(doc) = doc_opt else { return [] }
@@ -462,16 +465,6 @@ priv fn ch_parse_senders_field(doc: std.json.Cursor, key: str) -> Result<Option<
     .Ok(.Some(out))
 }
 
-priv fn ch_encode_senders_json(senders: Vec<str>) -> str {
-    let w = std.json.Writer.with_capacity(16 + senders.len() * 24)
-    w.begin_array()
-    for i in 0..senders.len() {
-        w.str(senders[i])
-    }
-    w.end_array()
-    w.finish()
-}
-
 priv fn ch_new_id(now_ms: i64) -> str needs { std.sys.Random } {
     let tok = match try host_relay_random_token(6u64) {
         .Ok(t) => t,
@@ -507,7 +500,7 @@ priv fn ch_default_agent_id(db: SqliteDb) -> Option<str> needs { SqliteFfi } fai
     if raw.is_empty() || raw == "null" {
         return .None
     }
-    let b = ch_str_bytes(raw)
+    let b = host_str_bytes(raw)
     let cur = std.json.Cursor.new(b.view_of())
     if (try cur.next_doc()) is .Ok(.Some(doc)) {
         if (try doc.as_str()) is .Ok(s) {
@@ -519,27 +512,21 @@ priv fn ch_default_agent_id(db: SqliteDb) -> Option<str> needs { SqliteFfi } fai
 }
 
 priv fn ch_has_active_agent(db: SqliteDb, agent_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
-    let stmt = db.prepare(
-        "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
-    )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, agent_id)?
-    stmt.step()? is .Row
+    host_sql_exists_1(db, "SELECT 1 FROM agent WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;", agent_id)?
 }
 
 priv fn ch_can_bind_conversation(db: SqliteDb, conv_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
     if conv_id.is_empty() {
         return false
     }
-    let stmt = db.prepare(
+    host_sql_exists_1(
+        db,
         "SELECT 1 FROM conversation
          WHERE id = ?1 AND archived = 0 AND deleted_at IS NULL
            AND task_id IS NULL AND workspace_task_id IS NULL AND swarm_id IS NULL
          LIMIT 1;",
+        conv_id,
     )?
-    defer stmt.finalize_quiet()
-    stmt.bind_text(1, conv_id)?
-    stmt.step()? is .Row
 }
 
 priv fn ch_read_row(stmt: SqliteStmt) -> ChannelDbRow needs { SqliteFfi } fails { ServerError } {
@@ -889,7 +876,7 @@ priv fn ch_handle_add(
     let id = ch_new_id(now_ms)
     let conv_id_val = conv_id_opt ?? ""
     let status = if enabled { "connecting" } else { "disabled" }
-    let senders_json = ch_encode_senders_json(senders)
+    let senders_json = host_json_encode_str_array(senders)
 
     let ins_res: Result<str, ServerError> = try {
         let stmt = db.prepare(
@@ -1054,7 +1041,7 @@ priv fn ch_handle_update_inner(
     let next_status = if next_enabled { "connecting" } else { "disabled" }
     let next_last_error: Option<str> = if token_replaced { .None } else { current.last_error.clone() }
     let next_cursor: Option<str> = if token_replaced { .None } else { current.cursor.clone() }
-    let next_senders_json = ch_encode_senders_json(next_senders)
+    let next_senders_json = host_json_encode_str_array(next_senders)
 
     let tx_res: Result<str, ServerError> = try {
         db.exec("BEGIN IMMEDIATE;")?
@@ -1226,14 +1213,8 @@ priv fn ch_handle_remove(
                 .Ok(false)
             } else {
                 ch_delete_pairing(db, channel_id)?
-                let del_out = db.prepare("DELETE FROM setting WHERE key LIKE ?1;")?
-                defer del_out.finalize_quiet()
-                del_out.bind_text(1, "$CH_OUTBOUND_DEDUP_PREFIX$channel_id.%")?
-                let _ = del_out.step()?
-                let stmt = db.prepare("DELETE FROM channel WHERE id = ?1;")?
-                defer stmt.finalize_quiet()
-                stmt.bind_text(1, channel_id)?
-                let _ = stmt.step()?
+                host_sql_exec_1_text(db, "DELETE FROM channel_outbound_dedup WHERE channel_id = ?1;", channel_id)?
+                host_sql_exec_1_text(db, "DELETE FROM channel WHERE id = ?1;", channel_id)?
                 .Ok(true)
             }
         } catch {
@@ -1381,7 +1362,7 @@ priv fn ch_handle_resolve_pair(
                                     if !already {
                                         senders.push(sender_id.clone())
                                     }
-                                    let next_json = ch_encode_senders_json(senders)
+                                    let next_json = host_json_encode_str_array(senders)
                                     let upd = db.prepare(
                                         "UPDATE channel SET allowed_senders = ?1, updated_at = ?2 WHERE id = ?3;",
                                     )?
@@ -1488,21 +1469,11 @@ pub fn domain_channels_dispatch(
             problem_code: .Some("insufficient_scope"),
         })
     }
-    let bytes = ch_str_bytes(args_raw)
+    let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let cur = std.json.Cursor.new(bytes.view_of())
-    let doc_opt = try {
-        cur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => return .Some(.Err {
-            message: "invalid JSON arguments",
-            problem_code: .Some("bad_args"),
-        }),
-    }
-    let .Some(doc) = doc_opt else {
-        return .Some(.Err { message: "empty JSON arguments", problem_code: .Some("bad_args") })
-    }
-    if acp_json_kind_or_null(doc) != .Object {
-        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("bad_args") }),
     }
     if action == "add" {
         return .Some(ch_handle_add(db, doc, now_ms))
@@ -1728,6 +1699,21 @@ test "D24 channels CRUD, secret redaction, atomic confirmPair/rejectPair, and st
         assert !snap_tg.sections[0].json.contains("123456%3AABC-DEF")
         assert !snap_tg.sections[0].json.contains("123456%3aABC-DEF")
         assert snap_tg.sections[0].json.contains("[redacted]")
+
+        // 6. 0085 `channel_outbound_dedup`: claim writes normalized table, deduplicates, zero legacy `setting`, and cleans up on remove
+        let c1_claim = domain_channels_claim_outbound_tx(db, tg_id, "c1", "reply-0085", 3550i64)?
+        assert c1_claim is .Deliver { .. }
+        let c2_claim = domain_channels_claim_outbound_tx(db, tg_id, "c1", "reply-0085", 3551i64)?
+        assert c2_claim is .Deduplicated { .. }
+        assert db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup WHERE reply_message_id = 'reply-0085';")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'channel.outbound.%';")? == 0i64
+        let r_rem_tg = domain_channels_dispatch(
+            db, mut rt, "channels", "remove",
+            "{\"channelId\":${std.json.encode<str>(tg_id)}}",
+            caller, 3560i64,
+        )
+        assert r_rem_tg is .Some(.Ok { .. })
+        assert db.query_i64("SELECT COUNT(*) FROM channel_outbound_dedup WHERE reply_message_id = 'reply-0085';")? == 0i64
 
         let r_rem = domain_channels_dispatch(
             db, mut rt, "channels", "remove",

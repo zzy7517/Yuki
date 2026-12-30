@@ -17,7 +17,6 @@ namespace yuki_server
 priv const COLLAB_LIST_LIMIT: i64 = 200
 pub const COLLAB_MAX_PER_TURN: i64 = 5
 pub const COLLAB_MAX_DEPTH: i64 = 2
-pub const COLLAB_INBOUND_DEDUP_PREFIX: str = "collab.inbound."
 
 /// Input for deduplicated inbound collaboration request creation (`agent_request`).
 @derive(Eq)
@@ -49,7 +48,7 @@ pub enum CollabDeliveryOutcome {
     NoTargetConversation
 }
 
-priv fn collab_inbound_dedup_key(input: CollabSubmitInput) -> str {
+priv fn collab_inbound_dedup_hash(input: CollabSubmitInput) -> str {
     let w = std.json.Writer.with_capacity(256)
     w.begin_array()
     w.str(input.from_agent_id)
@@ -67,12 +66,11 @@ priv fn collab_inbound_dedup_key(input: CollabSubmitInput) -> str {
         },
     }
     w.end_array()
-    let h = host_sha256_str(w.finish())
-    "$COLLAB_INBOUND_DEDUP_PREFIX$h"
+    host_sha256_str(w.finish())
 }
 
 /// Atomically submits an inbound consult/delegate collaboration request inside the caller's write tx.
-/// Deduplicates retries/replays via `setting('collab.inbound.<hash>')` so duplicate tool retries
+/// Deduplicates retries/replays via `collab_inbound_dedup` so duplicate tool retries
 /// NEVER create duplicate `agent_request` rows, while enforcing `COLLAB_MAX_DEPTH = 2` and
 /// `COLLAB_MAX_PER_TURN = 5`.
 pub fn domain_collab_submit_request_tx(
@@ -90,28 +88,30 @@ pub fn domain_collab_submit_request_tx(
         fail ServerError.InvalidArg { detail: "collaboration depth exceeds limit ($COLLAB_MAX_DEPTH)" }
     }
 
-    let dkey = collab_inbound_dedup_key(input)
-    if host_db_get_setting(db, dkey)? is .Some(existing) {
-        let existing_id = existing.value.trim()
+    let dhash = collab_inbound_dedup_hash(input)
+    if host_sql_query_opt_text_1(
+        db,
+        "SELECT request_id FROM collab_inbound_dedup WHERE dedup_hash = ?1 LIMIT 1;",
+        dhash,
+    )? is .Some(existing) {
+        let existing_id = existing.trim()
         if !existing_id.is_empty() && collab_db_get(db, existing_id)?.is_some() {
             return CollabSubmitOutcome { request_id: existing_id, deduplicated: true }
         }
     }
 
     if input.from_reply_id is .Some(frid) && !frid.is_empty() {
-        let cnt_stmt = db.prepare("SELECT COUNT(*) FROM agent_request WHERE from_reply_id = ?1;")?
-        defer cnt_stmt.finalize_quiet()
-        cnt_stmt.bind_text(1, frid)?
-        let asked = match cnt_stmt.step()? {
-            .Row => cnt_stmt.column_i64(0),
-            .Done => 0i64,
-        }
+        let asked = host_sql_query_opt_i64_1(
+            db,
+            "SELECT COUNT(*) FROM agent_request WHERE from_reply_id = ?1;",
+            frid,
+        )? ?? 0i64
         if asked >= COLLAB_MAX_PER_TURN {
             fail ServerError.InvalidArg { detail: "turn already reached collaboration limit ($COLLAB_MAX_PER_TURN)" }
         }
     }
 
-    let req_hash = host_sha256_str("$dkey:$now_ms")
+    let req_hash = host_sha256_str("collab.inbound.$dhash:$now_ms")
     let short_h = if req_hash.len() > 16u64 { req_hash[0..16].clone() } else { req_hash.clone() }
     let req_id = "creq-$now_ms-$short_h"
 
@@ -149,7 +149,16 @@ pub fn domain_collab_submit_request_tx(
     ins.bind_i64(11, now_ms)?
     let _ = ins.step()?
 
-    let _ = host_db_set_setting(db, dkey, req_id, now_ms)?
+    let ins_dedup = db.prepare(
+        "INSERT INTO collab_inbound_dedup (dedup_hash, request_id, created_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(dedup_hash) DO UPDATE SET request_id = excluded.request_id, created_at = excluded.created_at;",
+    )?
+    defer ins_dedup.finalize_quiet()
+    ins_dedup.bind_text(1, dhash)?
+    ins_dedup.bind_text(2, req_id)?
+    ins_dedup.bind_i64(3, now_ms)?
+    let _ = ins_dedup.step()?
     CollabSubmitOutcome { request_id: req_id, deduplicated: false }
 }
 
@@ -268,13 +277,6 @@ priv struct CollabRequestRow {
     updated_at: i64
 }
 
-priv fn collab_str_bytes(raw: str) -> std.bytes.Bytes {
-    let src = if raw.is_empty() { "{}" } else { raw }
-    let b = std.bytes.Bytes.with_capacity(src.len())
-    b.push_str(src)
-    b
-}
-
 priv fn collab_read_row(stmt: SqliteStmt) -> CollabRequestRow needs { SqliteFfi } fails { ServerError } {
     CollabRequestRow {
         id: stmt.column_text(0)?,
@@ -297,13 +299,6 @@ priv fn collab_read_row(stmt: SqliteStmt) -> CollabRequestRow needs { SqliteFfi 
     }
 }
 
-priv fn collab_encode_opt_str(mut w: std.json.Writer, key: str, val: Option<str>) {
-    match val {
-        .Some(s) => w.field_str(key, s),
-        .None => w.field_null(key),
-    }
-}
-
 priv fn collab_encode_end(
     mut w: std.json.Writer,
     key: str,
@@ -314,8 +309,8 @@ priv fn collab_encode_end(
     w.key(key)
     w.begin_object()
     w.field_str("agentId", agent_id)
-    collab_encode_opt_str(mut w, "projectId", project_id)
-    collab_encode_opt_str(mut w, "conversationId", conversation_id)
+    host_json_write_opt_str(mut w, "projectId", project_id)
+    host_json_write_opt_str(mut w, "conversationId", conversation_id)
     w.end_object()
 }
 
@@ -326,8 +321,8 @@ priv fn collab_encode_view_into(mut w: std.json.Writer, row: CollabRequestRow) {
     w.field_str("kind", row.kind)
     w.field_str("status", row.status)
     w.field_str("text", row.text)
-    collab_encode_opt_str(mut w, "result", row.result)
-    collab_encode_opt_str(mut w, "detail", row.detail)
+    host_json_write_opt_str(mut w, "result", row.result)
+    host_json_write_opt_str(mut w, "detail", row.detail)
     collab_encode_end(mut w, "from", row.from_agent_id, row.from_project_id, row.from_conversation_id)
     collab_encode_end(mut w, "to", row.to_agent_id, row.to_project_id, row.to_conversation_id)
     match (row.task_id, row.task_number) {
@@ -569,21 +564,11 @@ pub fn domain_collaboration_dispatch(
             problem_code: .Some("insufficient_scope"),
         })
     }
-    let bytes = collab_str_bytes(args_raw)
+    let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let cur = std.json.Cursor.new(bytes.view_of())
-    let doc_opt = try {
-        cur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => return .Some(.Err {
-            message: "invalid JSON arguments",
-            problem_code: .Some("invalid_args"),
-        }),
-    }
-    let .Some(doc) = doc_opt else {
-        return .Some(.Err { message: "empty JSON arguments", problem_code: .Some("invalid_args") })
-    }
-    if acp_json_kind_or_null(doc) != .Object {
-        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") })
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
     }
     if action == "list" {
         return .Some(collab_handle_list(db, doc))
@@ -737,5 +722,25 @@ test "D25 collaboration list filters, atomic cancel, and state target projection
         assert snap.sections[0].json.contains("\"id\":\"req-2\"")
         assert snap.sections[0].json.contains("\"status\":\"cancelled\"")
         assert domain_collaboration_project_state(db, rt, "other", false, 2600i64).is_none()
+
+        // 8. 0085 `collab_inbound_dedup`: submit writes normalized table, deduplicates replay, zero legacy `setting`
+        let sub_in = CollabSubmitInput {
+            kind: "consult",
+            text: "Check migration 0085",
+            depth: 0i64,
+            from_agent_id: "a1",
+            from_project_id: .None,
+            from_conversation_id: .Some("c1"),
+            from_reply_id: .None,
+            to_agent_id: "a2",
+            to_project_id: .None,
+            dedup_key: .Some("dk-0085"),
+        }
+        let s1 = domain_collab_submit_request_tx(db, sub_in, 2700i64)?
+        assert !s1.deduplicated
+        let s2 = domain_collab_submit_request_tx(db, sub_in, 2701i64)?
+        assert s2.deduplicated && s2.request_id == s1.request_id
+        assert db.query_i64("SELECT COUNT(*) FROM collab_inbound_dedup;")? == 1i64
+        assert db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'collab.inbound.%';")? == 0i64
     }
 }

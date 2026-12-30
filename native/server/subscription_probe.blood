@@ -71,7 +71,7 @@ priv fn dsub_rpc_reason(code: Option<i64>, data: Option<str>) -> str {
 // vendor text, arbitrary plan names and the adapter error message stay private.
 priv fn dsub_display(raw: str, fallback: str) -> str {
     if raw.is_empty() || raw.len() > 96 { return fallback.clone() }
-    let lower = dssh_ascii_lower(raw)
+    let lower = host_ascii_lower(raw)
     for bad in ["token","secret","bearer","sk-"] {
         if lower.contains(bad) { return fallback.clone() }
     }
@@ -145,7 +145,7 @@ priv fn dsub_snapshot(mut r: DsubReading, doc: std.json.Cursor) -> str {
         }
         if windows.is_empty() { continue }
         if count >= 64 { return "unreadable" }
-        let p = dssh_ascii_lower(ext_str(row, "planName"))
+        let p = host_ascii_lower(ext_str(row, "planName"))
         for key in ["free","pro","plus","business","enterprise","team","max","ultra","go","edu"] {
             if p == key { plan = .Some(p.clone()) }
         }
@@ -247,8 +247,22 @@ priv fn dsub_remote(db: SqliteDb, mid: str) -> Option<(DsshHostRow, i64)> needs 
 }
 
 priv fn dsub_remote_meta(db: SqliteDb, host_id: str) -> Option<DsubRemoteMeta> needs { SqliteFfi } fails { ServerError } {
-    let .Some(row) = host_db_get_setting(db, dssh_remote_meta_key(host_id))? else { return .None }
-    let bytes = dsub_str_bytes(row.value)
+    let raw_opt: Option<str> = match host_sql_query_opt_text_1(
+        db,
+        "SELECT remote_meta_json FROM ssh_host_runtime WHERE host_id = ?1 LIMIT 1;",
+        host_id,
+    )? {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => {
+            // TODO(w2-integrator): remove setting fallback once w2-6 lands ssh_host_runtime writes
+            match host_db_get_setting(db, "ssh.remote.$host_id")? {
+                .Some(row) => .Some(row.value),
+                .None => .None,
+            }
+        },
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let bytes = host_str_bytes(if raw.is_empty() { "{}" } else { raw })
     let cur = std.json.Cursor.new(bytes.view_of())
     let doc_opt = try { cur.next_doc()? } catch { std.json.Bad { .. } => .None }
     let .Some(doc) = doc_opt else { return .None }
@@ -299,7 +313,7 @@ priv fn dsub_spawn_bridge_rpc(
     req: DsubBridgeRpcRequest,
 ) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
     let wire_in = std.bytes.Bytes.with_capacity(req.params_json.len() + 256)
-    let hello_req = dssh_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
+    let hello_req = host_str_bytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{}}")
     let rpc_w = std.json.Writer.with_capacity(req.params_json.len() + 96)
     rpc_w.begin_object()
     rpc_w.field_str("jsonrpc", "2.0")
@@ -311,7 +325,7 @@ priv fn dsub_spawn_bridge_rpc(
         rpc_w.end_object()
     }
     rpc_w.end_object()
-    let rpc_req = dssh_str_bytes(rpc_w.finish())
+    let rpc_req = host_str_bytes(rpc_w.finish())
     let enc_res: Result<(), ServerError> = try {
         encode_wire_frame(mut wire_in, FRAME_TYPE_REGULAR, 1u32, 0u32, hello_req.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
         encode_wire_frame(mut wire_in, FRAME_TYPE_REGULAR, 2u32, 0u32, rpc_req.view_of(), WIRE_MAX_PAYLOAD_BYTES)?
@@ -363,7 +377,7 @@ priv fn dsub_bridge_step(
                 let line_b = std.bytes.Bytes.with_capacity(nl)
                 for i in 0..nl { line_b.push_byte(view[i]) }
                 let sentinel = line_b.into_str_lossy()
-                if !dssh_starts_with(sentinel, "YUKI-REMOTE v1 READY") { return .Offline }
+                if !host_starts_with(sentinel, "YUKI-REMOTE v1 READY") { return .Offline }
                 output.consume(nl + 1u64)
                 bridge_ready = true
                 continue
@@ -511,7 +525,7 @@ priv fn dsub_apply_account_read(mut r: DsubReading, raw: str) -> str {
     let .Some(wins) = acp_json_opt_field(snap, "windows") else { return "unreadable" }
     let .Some(pools) = magpie_pools_from_account_windows(wins) else { return "unreadable" }
     let plan: Option<str> = .None
-    let p = dssh_ascii_lower(ext_str(snap, "plan"))
+    let p = host_ascii_lower(ext_str(snap, "plan"))
     for key in ["free", "pro", "plus", "business", "enterprise", "team", "max", "ultra", "go", "edu"] {
         if p == key { plan = .Some(p.clone()) }
     }
@@ -590,7 +604,7 @@ priv fn dsub_probe_source(
     let bin = ""
     let env = domain_upgrade_sanitized_child_env()
     let generation: Option<i64> = .None
-    let is_primary = dsub_is_primary_machine(db, mid)?
+    let is_primary = host_sql_is_primary_machine(db, mid)?
     if is_primary {
         if r.profile_id is .Some(id) {
             match dsub_verify_isolated_profile(rt.subs.data_dir, src, id) {

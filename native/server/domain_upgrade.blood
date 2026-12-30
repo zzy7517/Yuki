@@ -1421,20 +1421,11 @@ pub fn domain_upgrade_dispatch(
     if target != "upgrade" {
         return .None
     }
-    let src = if args_raw.is_empty() { "{}" } else { args_raw }
-    let bytes = std.bytes.Bytes.with_capacity(src.len())
-    bytes.push_str(src)
+    let bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let cur = std.json.Cursor.new(bytes.view_of())
-    let doc_opt = try {
-        cur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
-    }
-    let .Some(doc) = doc_opt else {
-        return .Some(.Err { message: "empty JSON arguments", problem_code: .Some("bad_args") })
-    }
-    if acp_json_kind_or_null(doc) != .Object {
-        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("bad_args") }),
     }
     let data_dir = rt.subs.data_dir.clone()
     if action == "status" { return .Some(upg_handle_status(data_dir, now_ms)) }

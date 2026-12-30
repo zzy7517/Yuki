@@ -24,13 +24,6 @@ pub fn domain_inbox_ops() -> Vec<HostWireOpDesc> {
 // Private JSON & Helper Utilities
 // ============================================================================
 
-priv fn di_str_bytes(raw: str) -> std.bytes.Bytes {
-    let src = if raw.is_empty() { "{}" } else { raw }
-    let bytes = std.bytes.Bytes.with_capacity(src.len())
-    bytes.push_str(src)
-    bytes
-}
-
 priv fn di_parse_json_str_array(raw: str) -> Vec<str> {
     let parsed = host_json_with_doc(raw, { doc =>
         let out: Vec<str> = []
@@ -252,7 +245,7 @@ priv fn di_compute_task_review(db: SqliteDb, task_id: str) -> Option<DiReviewEnt
         let rep = false
         let check_data = mdata ?? adata
         if !check_data.is_empty() {
-            let db_bytes = di_str_bytes(check_data)
+            let db_bytes = host_str_bytes(check_data)
             let dc = std.json.Cursor.new(db_bytes.view_of())
             if (try dc.next_doc()) is .Ok(.Some(ddoc)) {
                 if acp_json_bool_or(ddoc, "taskReport", false) || (acp_json_opt_i64(ddoc, "taskReport") ?? 0) == 1 {
@@ -452,7 +445,7 @@ priv fn di_project_items_json(db: SqliteDb, now_ms: i64) -> str needs { SqliteFf
                     let carch = dm.column_i64(3) != 0
                     let ctid = dm.column_text_opt(4)?
                     if mkind == "task_draft" && !carch && !mdata.is_empty() && mdata.byte(0) == '{' {
-                        let dbytes = di_str_bytes(mdata)
+                        let dbytes = host_str_bytes(mdata)
                         let dc = std.json.Cursor.new(dbytes.view_of())
                         if (try dc.next_doc()) is .Ok(.Some(ddoc)) {
                             if !acp_json_bool_or(ddoc, "discarded", false) {
@@ -962,23 +955,11 @@ pub fn domain_inbox_dispatch(
     if action != "review" && action != "answer" && action != "markRead" {
         return .None
     }
-    let args_bytes = di_str_bytes(args_raw)
+    let args_bytes = host_str_bytes(if args_raw.is_empty() { "{}" } else { args_raw })
     let args_cur = std.json.Cursor.new(args_bytes.view_of())
-    let doc_opt = try {
-        args_cur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") }),
-    }
-    let .Some(doc) = doc_opt else {
-        return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") })
-    }
-    let doc_kind = try {
-        doc.kind()?
-    } catch {
-        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") }),
-    }
-    if doc_kind != .Object {
-        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") })
+    let doc = match host_json_parse_object(mut args_cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
     }
     if action == "review" { return .Some(di_handle_review(db, doc, now_ms)) }
     if action == "answer" { return .Some(di_handle_answer(db, doc, now_ms)) }

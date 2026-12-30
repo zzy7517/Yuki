@@ -242,16 +242,6 @@ priv fn dusage_is_finite_nonneg(v: f64) -> bool {
     v == v && v >= 0.0 && v <= 1.7976931348623157e308
 }
 
-priv fn dusage_to_lower(s: str) -> str {
-    let n = s.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    for i in 0..n {
-        let b = s.byte(i)
-        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
-    }
-    out.into_str_lossy()
-}
-
 priv fn dusage_dashed(s: str) -> str {
     let n = s.len()
     let out = std.bytes.Bytes.with_capacity(n)
@@ -263,7 +253,7 @@ priv fn dusage_dashed(s: str) -> str {
 }
 
 priv fn dusage_canonical_provider(raw: str) -> str {
-    let p = dusage_to_lower(raw.trim())
+    let p = host_ascii_lower(raw.trim())
     if p == "claude" { return "anthropic" }
     if p == "codex" { return "openai" }
     if p == "gemini" { return "google" }
@@ -405,17 +395,17 @@ priv fn dusage_match_custom_index(
     if customs.is_empty() {
         return .None
     }
-    let prov_raw = dusage_to_lower(provider.trim())
+    let prov_raw = host_ascii_lower(provider.trim())
     let prov_canon = dusage_canonical_provider(provider)
-    let mod_raw = dusage_to_lower(model.trim())
+    let mod_raw = host_ascii_lower(model.trim())
     let mod_bare = dusage_strip_model_prefix(mod_raw)
     let mod_dash = dusage_dashed(mod_bare)
 
     // 1. Exact provider + exact model.
     for i in 0..customs.len() {
         let c = customs[i]
-        let cp = dusage_to_lower(c.provider)
-        let cm = dusage_to_lower(c.model)
+        let cp = host_ascii_lower(c.provider)
+        let cm = host_ascii_lower(c.model)
         if !cp.is_empty() && (cp == prov_raw || cp == prov_canon) && cm == mod_raw {
             return .Some(i)
         }
@@ -423,15 +413,15 @@ priv fn dusage_match_custom_index(
     // 2. Wildcard provider ("") + exact model.
     for i in 0..customs.len() {
         let c = customs[i]
-        if c.provider.is_empty() && dusage_to_lower(c.model) == mod_raw {
+        if c.provider.is_empty() && host_ascii_lower(c.model) == mod_raw {
             return .Some(i)
         }
     }
     // 3. Exact provider + normalized dashed model.
     for i in 0..customs.len() {
         let c = customs[i]
-        let cp = dusage_to_lower(c.provider)
-        let cm_dash = dusage_dashed(dusage_strip_model_prefix(dusage_to_lower(c.model)))
+        let cp = host_ascii_lower(c.provider)
+        let cm_dash = dusage_dashed(dusage_strip_model_prefix(host_ascii_lower(c.model)))
         if !cp.is_empty() && (cp == prov_raw || cp == prov_canon) && cm_dash == mod_dash {
             return .Some(i)
         }
@@ -439,7 +429,7 @@ priv fn dusage_match_custom_index(
     // 4. Wildcard provider ("") + normalized dashed model.
     for i in 0..customs.len() {
         let c = customs[i]
-        let cm_dash = dusage_dashed(dusage_strip_model_prefix(dusage_to_lower(c.model)))
+        let cm_dash = dusage_dashed(dusage_strip_model_prefix(host_ascii_lower(c.model)))
         if c.provider.is_empty() && cm_dash == mod_dash {
             return .Some(i)
         }
@@ -453,7 +443,7 @@ priv fn dusage_match_catalog_index(
     model: str,
 ) -> Option<u64> {
     let prov_canon = dusage_canonical_provider(provider)
-    let mod_bare = dusage_strip_model_prefix(dusage_to_lower(model.trim()))
+    let mod_bare = dusage_strip_model_prefix(host_ascii_lower(model.trim()))
     let mod_dash = dusage_dashed(mod_bare)
     if mod_bare.is_empty() || mod_bare == "default" || mod_bare == "auto" || mod_bare == "free" {
         return .None
@@ -611,21 +601,6 @@ priv fn dusage_parse_opt_f64_text(raw_opt: Option<str>) -> Option<f64> {
     match try std.num.parse_f64(s.trim()) {
         .Ok(v) if v == v => .Some(v),
         _ => .None,
-    }
-}
-
-priv fn dusage_opt_str_checked(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
-    let obj = doc
-    loop {
-        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
-        let .Some(entry) = entry_opt else { return .Ok(.None) }
-        if (entry.key_str() ?? "") == key {
-            return match try entry.value.as_str() {
-                .Ok(s) => .Ok(.Some(s)),
-                .Err(_) => .Err("'$key' must be a string"),
-            }
-        }
-        continue
     }
 }
 
@@ -1234,13 +1209,13 @@ priv fn dusage_handle_set_custom_price(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
-    let model = match dusage_opt_str_checked(doc, "model") {
+    let model = match host_json_opt_str_checked(doc, "model") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "model must not be empty", problem_code: .Some("invalid_model") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_model") },
     }
-    let provider = match dusage_opt_str_checked(doc, "provider") {
-        .Ok(.Some(s)) => dusage_to_lower(s.trim()),
+    let provider = match host_json_opt_str_checked(doc, "provider") {
+        .Ok(.Some(s)) => host_ascii_lower(s.trim()),
         .Ok(.None) => "",
         .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
     }
@@ -1323,13 +1298,13 @@ priv fn dusage_handle_delete_custom_price(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
-    let model = match dusage_opt_str_checked(doc, "model") {
+    let model = match host_json_opt_str_checked(doc, "model") {
         .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
         .Ok(_) => return .Err { message: "model must not be empty", problem_code: .Some("invalid_model") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_model") },
     }
-    let provider = match dusage_opt_str_checked(doc, "provider") {
-        .Ok(.Some(s)) => dusage_to_lower(s.trim()),
+    let provider = match host_json_opt_str_checked(doc, "provider") {
+        .Ok(.Some(s)) => host_ascii_lower(s.trim()),
         .Ok(.None) => "",
         .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
     }

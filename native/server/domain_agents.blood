@@ -152,62 +152,7 @@ priv fn da_encode_runtime_info(
 // ============================================================================
 
 priv fn da_str_bytes(raw: str) -> std.bytes.Bytes {
-    let src = if raw.is_empty() { "{}" } else { raw }
-    let b = std.bytes.Bytes.with_capacity(src.len())
-    b.push_str(src)
-    b
-}
-
-priv fn da_opt_str(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
-    let obj = doc
-    loop {
-        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
-        let .Some(entry) = entry_opt else { return .Ok(.None) }
-        if (entry.key_str() ?? "") == key {
-            return match try entry.value.as_str() {
-                .Ok(s) => .Ok(.Some(s)),
-                .Err(_) => .Err("'$key' must be a string"),
-            }
-        }
-        continue
-    }
-}
-
-priv fn da_opt_nullable_str(doc: std.json.Cursor, key: str) -> Result<Option<Option<str>>, str> {
-    let obj = doc
-    loop {
-        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
-        let .Some(entry) = entry_opt else { return .Ok(.None) }
-        if (entry.key_str() ?? "") == key {
-            let kind = match try entry.value.kind() {
-                .Ok(k) => k,
-                .Err(_) => return .Err("invalid JSON value for '$key'"),
-            }
-            if kind == .Null {
-                return .Ok(.Some(.None))
-            }
-            return match try entry.value.as_str() {
-                .Ok(s) => .Ok(.Some(.Some(s))),
-                .Err(_) => .Err("'$key' must be a string or null"),
-            }
-        }
-        continue
-    }
-}
-
-priv fn da_opt_bool(doc: std.json.Cursor, key: str) -> Result<Option<bool>, str> {
-    let obj = doc
-    loop {
-        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
-        let .Some(entry) = entry_opt else { return .Ok(.None) }
-        if (entry.key_str() ?? "") == key {
-            return match try entry.value.as_bool() {
-                .Ok(b) => .Ok(.Some(b)),
-                .Err(_) => .Err("'$key' must be a boolean"),
-            }
-        }
-        continue
-    }
+    host_str_bytes(if raw.is_empty() { "{}" } else { raw })
 }
 
 priv fn da_valid_thinking_level(level: str) -> bool {
@@ -240,34 +185,8 @@ priv fn da_is_model_of(runtime: str, model: str) -> bool {
     !tail.into_str_lossy().trim().is_empty()
 }
 
-priv fn da_slice(s: str, start: u64, end: u64) -> str {
-    if end <= start || start >= s.len() {
-        return ""
-    }
-    let cap = if end > s.len() { s.len() } else { end }
-    let out = std.bytes.Bytes.with_capacity(cap - start)
-    for i in start..cap {
-        out.push_byte(s.byte(i))
-    }
-    out.into_str_lossy()
-}
-
 priv fn da_new_id(now_ms: i64) -> str needs { std.sys.Random } {
-    match try std.sys.Random.bytes(8) {
-        .Ok(raw) => {
-            let out = std.bytes.Bytes.with_capacity(22)
-            out.push_str("agent-")
-            for i in 0..raw.len() {
-                let b = raw[i]
-                let hi = (b >> 4) & 15u8
-                let lo = b & 15u8
-                out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
-                out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
-            }
-            out.into_str_lossy()
-        },
-        .Err(_) => "agent-$now_ms",
-    }
+    host_random_id("agent-", 8u64) ?? "agent-$now_ms"
 }
 
 priv struct DaFullAgentRow {
@@ -380,22 +299,7 @@ priv fn da_load_runtime_bindings(db: SqliteDb) -> Vec<str> needs { SqliteFfi } f
 }
 
 priv fn da_save_runtime_bindings(db: SqliteDb, ids: Vec<str>, now_ms: i64) needs { SqliteFfi } fails { ServerError } {
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_array()
-    for i in 0..ids.len() {
-        w.str(ids[i])
-    }
-    w.end_array()
-    let _ = host_db_set_setting(db, DA_RUNTIME_BINDINGS_KEY, w.finish(), now_ms)?
-}
-
-priv fn da_vec_contains(items: Vec<str>, needle: str) -> bool {
-    for i in 0..items.len() {
-        if items[i] == needle {
-            return true
-        }
-    }
-    false
+    let _ = host_db_set_setting(db, DA_RUNTIME_BINDINGS_KEY, host_json_encode_str_array(ids), now_ms)?
 }
 
 priv fn da_parse_avatar_seeds(raw_json: str) -> Vec<str> {
@@ -423,13 +327,7 @@ priv fn da_prepend_avatar_seed(existing_json: str, seed: str) -> str {
             next.push(prev[i].clone())
         }
     }
-    let w = std.json.Writer.with_capacity(128)
-    w.begin_array()
-    for i in 0..next.len() {
-        w.str(next[i])
-    }
-    w.end_array()
-    w.finish()
+    host_json_encode_str_array(next)
 }
 
 priv fn da_home_project_info(
@@ -628,7 +526,7 @@ priv fn da_handle_create(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
-    let name_raw = match da_opt_str(doc, "name") {
+    let name_raw = match host_json_opt_str_checked(doc, "name") {
         .Ok(.Some(v)) => v.trim(),
         .Ok(.None) => "",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -639,15 +537,15 @@ priv fn da_handle_create(
     if name_raw.len() > DA_MAX_NAME_LEN {
         return .Err { message: "agent name must be at most 80 characters", problem_code: .Some("name_long") }
     }
-    let instructions = match da_opt_str(doc, "instructions") {
+    let instructions = match host_json_opt_str_checked(doc, "instructions") {
         .Ok(v) => v ?? "",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let persona = match da_opt_str(doc, "persona") {
+    let persona = match host_json_opt_str_checked(doc, "persona") {
         .Ok(v) => v ?? "",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let runtime = match da_opt_str(doc, "runtime") {
+    let runtime = match host_json_opt_str_checked(doc, "runtime") {
         .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
         .Ok(_) => "claude",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -655,7 +553,7 @@ priv fn da_handle_create(
     if !domain_agents_is_valid_runtime(runtime) {
         return .Err { message: "unknown runtime '$runtime'", problem_code: .Some("unknown_runtime") }
     }
-    let machine_id = match da_opt_nullable_str(doc, "machineId") {
+    let machine_id = match host_json_opt_nullable_str(doc, "machineId") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => "primary",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -663,7 +561,7 @@ priv fn da_handle_create(
     if da_check_machine_online(db, machine_id) is .Err(e) {
         return e
     }
-    let model: Option<str> = match da_opt_nullable_str(doc, "model") {
+    let model: Option<str> = match host_json_opt_nullable_str(doc, "model") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => {
             let tm = m.trim()
             if !da_is_model_of(runtime, tm) {
@@ -674,7 +572,7 @@ priv fn da_handle_create(
         .Ok(_) => .None,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let thinking_level: Option<str> = match da_opt_nullable_str(doc, "thinkingLevel") {
+    let thinking_level: Option<str> = match host_json_opt_nullable_str(doc, "thinkingLevel") {
         .Ok(.Some(.Some(tl))) if !tl.trim().is_empty() => {
             let ttl = tl.trim()
             if !da_valid_thinking_level(ttl) {
@@ -685,7 +583,7 @@ priv fn da_handle_create(
         .Ok(_) => .None,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let profile_id: Option<str> = match da_opt_nullable_str(doc, "profileId") {
+    let profile_id: Option<str> = match host_json_opt_nullable_str(doc, "profileId") {
         .Ok(.Some(.Some(p))) if !p.trim().is_empty() => .Some(p.trim()),
         .Ok(_) => .None,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -769,7 +667,7 @@ priv fn da_handle_update(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let agent_id = match da_opt_str(doc, "agentId") {
+    let agent_id = match host_json_opt_str_checked(doc, "agentId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "agents.update requires agentId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -778,7 +676,7 @@ priv fn da_handle_update(
         .Ok(b) => b,
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
-    if da_vec_contains(bindings, agent_id) {
+    if host_vec_contains_str(bindings, agent_id) {
         return .Err {
             message: "Choose another runtime configuration instead.",
             problem_code: .Some("runtime_fixed"),
@@ -790,15 +688,15 @@ priv fn da_handle_update(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
-    let name_opt = match da_opt_str(doc, "name") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
-    let instr_opt = match da_opt_str(doc, "instructions") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
-    let persona_opt = match da_opt_str(doc, "persona") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
-    let runtime_opt = match da_opt_str(doc, "runtime") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
-    let model_opt = match da_opt_nullable_str(doc, "model") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
-    let tl_opt = match da_opt_nullable_str(doc, "thinkingLevel") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
-    let machine_opt = match da_opt_nullable_str(doc, "machineId") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
-    let profile_opt = match da_opt_nullable_str(doc, "profileId") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
-    let avatar_opt = match da_opt_str(doc, "avatarSeed") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let name_opt = match host_json_opt_str_checked(doc, "name") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let instr_opt = match host_json_opt_str_checked(doc, "instructions") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let persona_opt = match host_json_opt_str_checked(doc, "persona") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let runtime_opt = match host_json_opt_str_checked(doc, "runtime") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let model_opt = match host_json_opt_nullable_str(doc, "model") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let tl_opt = match host_json_opt_nullable_str(doc, "thinkingLevel") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let machine_opt = match host_json_opt_nullable_str(doc, "machineId") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let profile_opt = match host_json_opt_nullable_str(doc, "profileId") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
+    let avatar_opt = match host_json_opt_str_checked(doc, "avatarSeed") { .Ok(v) => v, .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") } }
 
     let current_mid = existing.machine_id ?? "primary"
     if machine_opt is .Some(m_val) {
@@ -1083,7 +981,7 @@ priv fn da_delete_agent_tx(
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } fails { ServerError } {
     let bindings = da_load_runtime_bindings(db)?
-    if da_vec_contains(bindings, agent_id) {
+    if host_vec_contains_str(bindings, agent_id) {
         return .Err {
             message: "Choose another runtime configuration instead.",
             problem_code: .Some("runtime_fixed"),
@@ -1188,7 +1086,7 @@ priv fn da_handle_delete(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let agent_id = match da_opt_str(doc, "agentId") {
+    let agent_id = match host_json_opt_str_checked(doc, "agentId") {
         .Ok(.Some(v)) if !v.trim().is_empty() => v.trim(),
         .Ok(_) => return .Err { message: "agents.delete requires agentId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1210,7 +1108,7 @@ priv fn da_handle_set_default(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi } {
-    let parsed = match da_opt_nullable_str(doc, "agentId") {
+    let parsed = match host_json_opt_nullable_str(doc, "agentId") {
         .Ok(.Some(v)) => v,
         .Ok(.None) => return .Err { message: "agents.setDefault requires agentId (string or null)", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1248,7 +1146,7 @@ priv fn da_handle_resolve_runtime(
     doc: std.json.Cursor,
     now_ms: i64,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
-    let runtime = match da_opt_str(doc, "runtime") {
+    let runtime = match host_json_opt_str_checked(doc, "runtime") {
         .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
         .Ok(_) => return .Err { message: "Choose a runtime.", problem_code: .Some("unknown_runtime") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1256,7 +1154,7 @@ priv fn da_handle_resolve_runtime(
     if !domain_agents_is_valid_runtime(runtime) {
         return .Err { message: "unknown runtime '$runtime'", problem_code: .Some("unknown_runtime") }
     }
-    let machine_id = match da_opt_nullable_str(doc, "machineId") {
+    let machine_id = match host_json_opt_nullable_str(doc, "machineId") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => "primary",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1264,7 +1162,7 @@ priv fn da_handle_resolve_runtime(
     if da_check_machine_online(db, machine_id) is .Err(e) {
         return e
     }
-    let model: Option<str> = match da_opt_nullable_str(doc, "model") {
+    let model: Option<str> = match host_json_opt_nullable_str(doc, "model") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => {
             let tm = m.trim()
             if !da_is_model_of(runtime, tm) {
@@ -1275,7 +1173,7 @@ priv fn da_handle_resolve_runtime(
         .Ok(_) => .None,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let thinking_level: Option<str> = match da_opt_nullable_str(doc, "thinkingLevel") {
+    let thinking_level: Option<str> = match host_json_opt_nullable_str(doc, "thinkingLevel") {
         .Ok(.Some(.Some(tl))) if !tl.trim().is_empty() => {
             let ttl = tl.trim()
             if !da_valid_thinking_level(ttl) {
@@ -1286,7 +1184,7 @@ priv fn da_handle_resolve_runtime(
         .Ok(_) => .None,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let profile_id: Option<str> = match da_opt_nullable_str(doc, "profileId") {
+    let profile_id: Option<str> = match host_json_opt_nullable_str(doc, "profileId") {
         .Ok(.Some(.Some(p))) if !p.trim().is_empty() => .Some(p.trim()),
         .Ok(_) => .None,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1331,7 +1229,7 @@ priv fn da_handle_resolve_runtime(
         parts.push(pl.clone())
     }
     if model is .Some(m) && m.len() > runtime.len() + 1 {
-        parts.push(da_slice(m, runtime.len() + 1, m.len()))
+        parts.push(host_str_slice(m, runtime.len() + 1, m.len()))
     }
     if thinking_level is .Some(tl) {
         parts.push(tl.clone())
@@ -1342,7 +1240,7 @@ priv fn da_handle_resolve_runtime(
         nb.push_str(parts[i])
     }
     let base_raw = nb.into_str_lossy()
-    let base_name = if base_raw.len() > 60 { da_slice(base_raw, 0, 60) } else { base_raw }
+    let base_name = if base_raw.len() > 60 { host_str_slice(base_raw, 0, 60) } else { base_raw }
 
     let chosen_name = base_name.clone()
     let suffix_n: i64 = 2
@@ -1417,7 +1315,7 @@ priv fn da_handle_resolve_runtime(
 priv fn da_handle_runtimes(
     db: SqliteDb, mut subs: HostSubsystemsState, doc: std.json.Cursor,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    let machine_id = match da_opt_nullable_str(doc, "machineId") {
+    let machine_id = match host_json_opt_nullable_str(doc, "machineId") {
         .Ok(.Some(.Some(m))) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => "primary",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1425,11 +1323,11 @@ priv fn da_handle_runtimes(
     if da_check_machine_online(db, machine_id) is .Err(e) {
         return e
     }
-    let ids_only = match da_opt_bool(doc, "ids") {
+    let ids_only = match host_json_opt_bool_checked(doc, "ids") {
         .Ok(v) => v ?? false,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let runtime_filter = match da_opt_str(doc, "runtime") {
+    let runtime_filter = match host_json_opt_str_checked(doc, "runtime") {
         .Ok(v) => v,
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
@@ -1479,12 +1377,12 @@ priv fn da_handle_library(
     db: SqliteDb,
     doc: std.json.Cursor,
 ) -> HostApiCallResult needs { SqliteFfi } {
-    let machine_id = match da_opt_str(doc, "machineId") {
+    let machine_id = match host_json_opt_str_checked(doc, "machineId") {
         .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => return .Err { message: "agents.library requires machineId", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
     }
-    let lib_target = match da_opt_str(doc, "target") {
+    let lib_target = match host_json_opt_str_checked(doc, "target") {
         .Ok(.Some(t)) if t == "mcp" || t == "skills" => t,
         .Ok(_) => return .Err { message: "Unknown library", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1577,7 +1475,7 @@ priv fn da_encode_runtime_account(db: SqliteDb, data_dir: str, item: DaRuntimeCa
 priv fn da_handle_runtime_account(
     db: SqliteDb, rt: HostRuntimeState, doc: std.json.Cursor,
 ) -> HostApiCallResult needs { SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Clock } {
-    let runtime = match da_opt_str(doc, "runtime") {
+    let runtime = match host_json_opt_str_checked(doc, "runtime") {
         .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
         .Ok(_) => return .Err { message: "agents.runtimeAccount requires runtime", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1585,7 +1483,7 @@ priv fn da_handle_runtime_account(
     let .Some(item) = da_lookup_builtin_runtime(runtime) else {
         return .Err { message: "Unknown machine runtime", problem_code: .Some("unknown_runtime") }
     }
-    let machine_id = match da_opt_str(doc, "machineId") {
+    let machine_id = match host_json_opt_str_checked(doc, "machineId") {
         .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => "primary",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1593,7 +1491,7 @@ priv fn da_handle_runtime_account(
     if da_check_machine_online(db, machine_id) is .Err(e) {
         return e
     }
-    if da_opt_str(doc, "profileId") is .Ok(.Some(pid)) && !pid.trim().is_empty() {
+    if host_json_opt_str_checked(doc, "profileId") is .Ok(.Some(pid)) && !pid.trim().is_empty() {
         match try domain_runtime_profiles_require_for(db, pid.trim(), machine_id, runtime) {
             .Ok(.Ok(_)) => (),
             .Ok(.Err(e)) => return e,
@@ -1609,7 +1507,7 @@ priv fn da_handle_runtime_admin(
     rt: HostRuntimeState,
     doc: std.json.Cursor,
 ) -> HostApiCallResult needs { std.sys.Net, std.sys.Random, SqliteFfi, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let runtime = match da_opt_str(doc, "runtime") {
+    let runtime = match host_json_opt_str_checked(doc, "runtime") {
         .Ok(.Some(r)) if !r.trim().is_empty() => r.trim(),
         .Ok(_) => return .Err { message: "agents.runtimeAdmin requires runtime", problem_code: .Some("invalid_args") },
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1617,7 +1515,7 @@ priv fn da_handle_runtime_admin(
     let .Some(item) = da_lookup_builtin_runtime(runtime) else {
         return .Err { message: "Unknown machine runtime", problem_code: .Some("unknown_runtime") }
     }
-    let machine_id = match da_opt_str(doc, "machineId") {
+    let machine_id = match host_json_opt_str_checked(doc, "machineId") {
         .Ok(.Some(m)) if !m.trim().is_empty() => m.trim(),
         .Ok(_) => "primary",
         .Err(m) => return .Err { message: m, problem_code: .Some("invalid_args") },
@@ -1625,7 +1523,7 @@ priv fn da_handle_runtime_admin(
     if da_check_machine_online(db, machine_id) is .Err(e) {
         return e
     }
-    let profile_id_opt: Option<str> = match da_opt_str(doc, "profileId") {
+    let profile_id_opt: Option<str> = match host_json_opt_str_checked(doc, "profileId") {
         .Ok(.Some(pid)) if !pid.trim().is_empty() => {
             let trimmed_pid = pid.trim()
             match try domain_runtime_profiles_require_for(db, trimmed_pid, machine_id, runtime) {
@@ -1724,22 +1622,9 @@ pub fn domain_agents_dispatch(
     }
     let bytes = da_str_bytes(args_raw)
     let cur = std.json.Cursor.new(bytes.view_of())
-    let doc_opt = try {
-        cur.next_doc()?
-    } catch {
-        std.json.Bad { .. } => {
-            return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("invalid_args") })
-        },
-    }
-    let .Some(doc) = doc_opt else {
-        return .Some(.Err { message: "expected JSON object arguments", problem_code: .Some("invalid_args") })
-    }
-    let kind = match try doc.kind() {
-        .Ok(k) => k,
-        .Err(_) => return .Some(.Err { message: "expected JSON object arguments", problem_code: .Some("invalid_args") }),
-    }
-    if kind != .Object {
-        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("invalid_args") })
+    let doc = match host_json_parse_object(mut cur) {
+        .Ok(d) => d,
+        .Err(msg) => return .Some(.Err { message: msg, problem_code: .Some("invalid_args") }),
     }
     if action == "create" { return .Some(da_handle_create(db, rt, doc, now_ms)) }
     if action == "update" { return .Some(da_handle_update(db, mut rt, doc, now_ms)) }
@@ -1780,7 +1665,7 @@ pub fn domain_agents_project_state(
     list_buf.push_byte('[')
     for i in 0..rows.len() {
         if i > 0 { list_buf.push_byte(',') }
-        let is_rt_only = da_vec_contains(bindings, rows[i].id)
+        let is_rt_only = host_vec_contains_str(bindings, rows[i].id)
         let encoded = match try da_encode_agent_view(db, rt, rows[i], def_id, is_rt_only, true) {
             .Ok(s) => s,
             .Err(_) => return .None,
