@@ -1,0 +1,2044 @@
+namespace yuki_server
+
+// ============================================================================
+// D23 Schedules (`domain_schedules.blood`)
+// ============================================================================
+//
+// Implements all 7 P0 canonical `schedules.*` Wire ops:
+//   `create`, `update`, `pause`, `resume`, `delete`, `runNow`, `runs`
+// and the `schedules` state target (`sections: { list: ScheduleView[] }`).
+//
+// Invariants enforced:
+// - Cron & timezone validation via `schedules_engine.blood` (`sched_parse_cron`,
+//   `sched_next_run_zoned`).
+// - Postmortem 199: refuses creating, resuming, retargeting, or running (`runNow`)
+//   schedules on archived or deleted projects.
+// - ADR-0013: fail-closed remote schedule guard (`sched_evaluate_guard`) — refuses
+//   mutating/running schedules on offline remote machines (never queues deferred work).
+// - Overlap prevention: refuses concurrent `runNow` and deleting while a run is `'running'`.
+
+priv struct DschedRecord {
+    id: str
+    name: str
+    prompt: str
+    project_id: str
+    directory_id: str
+    machine_id: str
+    agent_id: Option<str>
+    runtime_id: Option<str>
+    model: Option<str>
+    thinking_level: Option<str>
+    cron: str
+    timezone: str
+    isolation: str
+    archive_on_finish: bool
+    max_runs: Option<i64>
+    status: str
+    next_run_at: Option<i64>
+    last_run_at: Option<i64>
+    paused_at: Option<i64>
+    last_error: Option<str>
+    remote_synced_at: Option<i64>
+    created_by_kind: str
+    created_by_agent_id: Option<str>
+    created_by_conversation_id: Option<str>
+    created_at: i64
+    updated_at: i64
+}
+
+priv struct DschedRunRecord {
+    id: str
+    schedule_id: str
+    trigger: str
+    scheduled_for: i64
+    started_at: i64
+    finished_at: Option<i64>
+    status: str
+    conversation_id: Option<str>
+    agent_id: Option<str>
+    runtime_id: Option<str>
+    cwd: Option<str>
+    output: Option<str>
+    error: Option<str>
+}
+
+priv struct DschedTarget {
+    project_id: str
+    directory_id: str
+    machine_id: str
+    cwd: str
+}
+
+priv struct DschedGuardTarget {
+    schedule_id: str
+    machine_id: str
+    project_id: str
+    cron_expr: str
+    status_str: str
+}
+
+// ============================================================================
+// Standard Module Exports (`ops`, `dispatch`, `project_state`)
+// ============================================================================
+
+/// Returns the 7 canonical P0 `schedules.*` Wire operation descriptors.
+pub fn domain_schedules_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(7)
+    ops.push(HostWireOpDesc { name: "schedules.create", target: "schedules", action: "create", description: "Create a recurring cron schedule" })
+    ops.push(HostWireOpDesc { name: "schedules.update", target: "schedules", action: "update", description: "Update an existing schedule" })
+    ops.push(HostWireOpDesc { name: "schedules.pause", target: "schedules", action: "pause", description: "Pause an active schedule" })
+    ops.push(HostWireOpDesc { name: "schedules.resume", target: "schedules", action: "resume", description: "Resume a paused schedule" })
+    ops.push(HostWireOpDesc { name: "schedules.delete", target: "schedules", action: "delete", description: "Delete a schedule and its run history" })
+    ops.push(HostWireOpDesc { name: "schedules.runNow", target: "schedules", action: "runNow", description: "Trigger an immediate manual run of a schedule" })
+    ops.push(HostWireOpDesc { name: "schedules.runs", target: "schedules", action: "runs", description: "List execution runs for a schedule" })
+    ops
+}
+
+/// Dispatches canonical `schedules.*` calls. Returns `.None` for unrelated targets/actions.
+pub fn domain_schedules_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    if target != "schedules" {
+        return .None
+    }
+    let known = action == "create"
+        || action == "update"
+        || action == "pause"
+        || action == "resume"
+        || action == "delete"
+        || action == "runNow"
+        || action == "runs"
+    if !known {
+        return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "insufficient_scope: $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let args_bytes = std.bytes.Bytes.with_capacity(src.len())
+    args_bytes.push_str(src)
+    let args_cur = std.json.Cursor.new(args_bytes.view_of())
+    let doc_opt = try {
+        args_cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") })
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    if kind != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    }
+    let _ = rt.auth_required
+    if action == "create" {
+        return .Some(dsched_handle_create(db, doc, now_ms))
+    }
+    if action == "update" {
+        return .Some(dsched_handle_update(db, doc, now_ms))
+    }
+    if action == "pause" {
+        return .Some(dsched_handle_pause(db, doc, now_ms))
+    }
+    if action == "resume" {
+        return .Some(dsched_handle_resume(db, doc, now_ms))
+    }
+    if action == "delete" {
+        return .Some(dsched_handle_delete(db, doc))
+    }
+    if action == "runNow" {
+        return .Some(dsched_handle_run_now(db, doc, now_ms))
+    }
+    if action == "runs" {
+        return .Some(dsched_handle_runs(db, doc))
+    }
+    .None
+}
+
+/// Projects the `schedules` state target (`sections: { list: ScheduleView[] }`).
+pub fn domain_schedules_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target != "schedules" {
+        return .None
+    }
+    let _ = rt.auth_required
+    let _ = compact
+    let _ = now_ms
+    let list_json = match try dsched_encode_all_views(db) {
+        .Ok(j) => j,
+        .Err(_) => return .None,
+    }
+    .Some(WireTargetSnapshot.from_pairs([("list", list_json)]))
+}
+
+// ============================================================================
+// JSON Parsing & Strict Validation Helpers
+// ============================================================================
+
+priv fn dsched_clone_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn dsched_opt_str_checked(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(s)),
+                .Err(_) => .Err("'$key' must be a string"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dsched_opt_nullable_str(doc: std.json.Cursor, key: str) -> Result<Option<Option<str>>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Err("invalid JSON value for '$key'"),
+            }
+            if kind == .Null {
+                return .Ok(.Some(.None))
+            }
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(.Some(s))),
+                .Err(_) => .Err("'$key' must be a string or null"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dsched_opt_bool_checked(doc: std.json.Cursor, key: str) -> Result<Option<bool>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_bool() {
+                .Ok(b) => .Ok(.Some(b)),
+                .Err(_) => .Err("'$key' must be a boolean"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dsched_opt_max_runs(doc: std.json.Cursor) -> Result<Option<Option<i64>>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == "maxRuns" {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Err("maxRuns must be a positive integer"),
+            }
+            if kind == .Null {
+                return .Ok(.Some(.None))
+            }
+            return match try entry.value.as_i64() {
+                .Ok(v) if v > 0 => .Ok(.Some(.Some(v))),
+                _ => .Err("maxRuns must be a positive integer"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dsched_opt_limit(doc: std.json.Cursor) -> Result<i64, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(50i64) }
+        let .Some(entry) = entry_opt else { return .Ok(50i64) }
+        if (entry.key_str() ?? "") == "limit" {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Ok(50i64),
+            }
+            if kind == .Null {
+                return .Ok(50i64)
+            }
+            let raw = match try entry.value.as_i64() {
+                .Ok(v) => v,
+                .Err(_) => match try entry.value.as_f64() {
+                    .Ok(f) => f.to_i64(),
+                    .Err(_) => return .Ok(50i64),
+                },
+            }
+            if raw < 1 { return .Ok(1i64) }
+            if raw > 200 { return .Ok(200i64) }
+            return .Ok(raw)
+        }
+        continue
+    }
+}
+
+priv fn dsched_parse_isolation(doc: std.json.Cursor) -> Result<Option<str>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == "isolation" {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Err("isolation must be 'local' or 'worktree'"),
+            }
+            if kind == .Null {
+                return .Ok(.Some("local"))
+            }
+            return match try entry.value.as_str() {
+                .Ok(s) if s == "local" || s == "worktree" => .Ok(.Some(s)),
+                _ => .Err("isolation must be 'local' or 'worktree'"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dsched_trim_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn dsched_new_id(prefix: str, now_ms: i64) -> str needs { std.sys.Random } {
+    match try host_relay_random_token(9u64) {
+        .Ok(tok) => "$prefix-$tok",
+        .Err(_) => "$prefix-$now_ms",
+    }
+}
+
+// ============================================================================
+// SQLite Queries & Domain Helpers
+// ============================================================================
+
+priv fn dsched_primary_machine_id(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT id FROM machine WHERE kind = 'primary' ORDER BY created_at ASC LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    match stmt.step()? {
+        .Row => stmt.column_text(0)?,
+        .Done => "primary",
+    }
+}
+
+priv fn dsched_read_record(stmt: SqliteStmt) -> DschedRecord needs { SqliteFfi } fails { ServerError } {
+    let iso_raw = stmt.column_text(12)?
+    let isolation = if iso_raw == "worktree" { "worktree" } else { "local" }
+    let kind_raw = stmt.column_text_opt(21)? ?? "user"
+    let created_by_kind = if kind_raw == "agent" { "agent" } else { "user" }
+    DschedRecord {
+        id: stmt.column_text(0)?,
+        name: stmt.column_text(1)?,
+        prompt: stmt.column_text(2)?,
+        project_id: stmt.column_text(3)?,
+        directory_id: stmt.column_text(4)?,
+        machine_id: stmt.column_text(5)?,
+        agent_id: stmt.column_text_opt(6)?,
+        runtime_id: stmt.column_text_opt(7)?,
+        model: stmt.column_text_opt(8)?,
+        thinking_level: stmt.column_text_opt(9)?,
+        cron: stmt.column_text(10)?,
+        timezone: stmt.column_text(11)?,
+        isolation,
+        archive_on_finish: stmt.column_i64(13) != 0,
+        max_runs: stmt.column_i64_opt(14)?,
+        status: stmt.column_text(15)?,
+        next_run_at: stmt.column_i64_opt(16)?,
+        last_run_at: stmt.column_i64_opt(17)?,
+        paused_at: stmt.column_i64_opt(18)?,
+        last_error: stmt.column_text_opt(19)?,
+        remote_synced_at: stmt.column_i64_opt(20)?,
+        created_by_kind,
+        created_by_agent_id: stmt.column_text_opt(22)?,
+        created_by_conversation_id: stmt.column_text_opt(23)?,
+        created_at: stmt.column_i64(24),
+        updated_at: stmt.column_i64(25),
+    }
+}
+
+priv const DSCHED_SELECT_COLS: str =
+    "id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id, model, thinking_level, cron, timezone, isolation, archive_on_finish, max_runs, status, next_run_at, last_run_at, paused_at, last_error, remote_synced_at, created_by_kind, created_by_agent_id, created_by_conversation_id, created_at, updated_at"
+
+priv fn dsched_get(db: SqliteDb, id: str) -> Option<DschedRecord> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT $DSCHED_SELECT_COLS FROM schedule WHERE id = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, id)?
+    match stmt.step()? {
+        .Row => .Some(dsched_read_record(stmt)?),
+        .Done => .None,
+    }
+}
+
+priv fn dsched_is_project_deleted(db: SqliteDb, project_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT deleted_at FROM project WHERE id = ?1 LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, project_id)?
+    match stmt.step()? {
+        .Row => stmt.column_i64_opt(0)?.is_some(),
+        .Done => false,
+    }
+}
+
+priv fn dsched_get_visible(db: SqliteDb, id: str) -> Option<DschedRecord> needs { SqliteFfi } fails { ServerError } {
+    let .Some(rec) = dsched_get(db, id)? else { return .None }
+    if dsched_is_project_deleted(db, rec.project_id)? {
+        return .None
+    }
+    .Some(rec)
+}
+
+priv fn dsched_check_project_active(db: SqliteDb, project_id: str) -> Option<HostApiCallResult> needs { SqliteFfi } {
+    let stmt = match try db.prepare("SELECT archived, deleted_at FROM project WHERE id = ?1 LIMIT 1;") {
+        .Ok(s) => s,
+        .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    defer stmt.finalize_quiet()
+    if (try stmt.bind_text(1, project_id)) is .Err(err) {
+        return .Some(.Err { message: err.format(), problem_code: .Some("db_error") })
+    }
+    match try stmt.step() {
+        .Ok(.Done) => .Some(.Err {
+            message: "Project '$project_id' not found",
+            problem_code: .Some("not_found"),
+        }),
+        .Ok(.Row) => {
+            let archived = stmt.column_i64(0) != 0
+            let deleted = match try stmt.column_i64_opt(1) {
+                .Ok(v) => v.is_some(),
+                .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
+            }
+            if deleted {
+                return .Some(.Err {
+                    message: "Project '$project_id' has been deleted",
+                    problem_code: .Some("not_found"),
+                })
+            }
+            if archived {
+                return .Some(.Err {
+                    message: "Choose an active project (project '$project_id' is archived)",
+                    problem_code: .Some("project_archived"),
+                })
+            }
+            .None
+        },
+        .Err(err) => .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+}
+
+priv fn dsched_resolve_target(
+    db: SqliteDb,
+    project_id: str,
+    directory_id_opt: Option<str>,
+    prev_project_id: Option<str>,
+    prev_directory_id: Option<str>,
+) -> Result<DschedTarget, HostApiCallResult> needs { SqliteFfi } {
+    if dsched_check_project_active(db, project_id) is .Some(err) {
+        return .Err(err)
+    }
+
+    let preferred_dir: Option<str> = match directory_id_opt {
+        .Some(d) if !d.is_empty() => .Some(d.clone()),
+        _ => match (prev_project_id, prev_directory_id) {
+            (.Some(pp), .Some(pd)) if pp == project_id && !pd.is_empty() => .Some(pd.clone()),
+            _ => .None,
+        },
+    }
+
+    // 1. Check explicit or preferred directory in `project_directory JOIN directory` or `project_repo_checkout JOIN directory`.
+    if preferred_dir is .Some(dir_id) {
+        let s = match try db.prepare(
+            "SELECT d.id, d.machine_id, d.path
+             FROM directory d
+             WHERE d.id = ?2
+               AND (
+                 EXISTS (SELECT 1 FROM project_directory pd WHERE pd.project_id = ?1 AND pd.directory_id = d.id)
+                 OR EXISTS (
+                   SELECT 1 FROM project_repo pr
+                   JOIN project_repo_checkout pc ON pc.repo_id = pr.id
+                   WHERE pr.project_id = ?1 AND pc.directory_id = d.id
+                 )
+               )
+             LIMIT 1;",
+        ) {
+            .Ok(st) => st,
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        }
+        defer s.finalize_quiet()
+        if (try s.bind_text(1, project_id)) is .Err(err) {
+            return .Err(.Err { message: err.format(), problem_code: .Some("db_error") })
+        }
+        if (try s.bind_text(2, dir_id)) is .Err(err) {
+            return .Err(.Err { message: err.format(), problem_code: .Some("db_error") })
+        }
+        match try s.step() {
+            .Ok(.Row) => {
+                let did = match try s.column_text(0) { .Ok(v) => v, .Err(e) => return .Err(.Err { message: e.format(), problem_code: .Some("db_error") }) }
+                let mid = match try s.column_text(1) { .Ok(v) => v, .Err(e) => return .Err(.Err { message: e.format(), problem_code: .Some("db_error") }) }
+                let cwd = match try s.column_text(2) { .Ok(v) => v, .Err(e) => return .Err(.Err { message: e.format(), problem_code: .Some("db_error") }) }
+                return .Ok(DschedTarget { project_id: project_id.clone(), directory_id: did, machine_id: mid, cwd })
+            },
+            .Ok(.Done) => {
+                if directory_id_opt is .Some(explicit_id) && !explicit_id.is_empty() {
+                    return .Err(.Err {
+                        message: "Directory does not belong to the selected project",
+                        problem_code: .Some("bad_args"),
+                    })
+                }
+            },
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        }
+    }
+
+    // 2. Default to project's primary directory (lowest position in `project_directory`).
+    {
+        let s = match try db.prepare(
+            "SELECT d.id, d.machine_id, d.path
+             FROM project_directory pd
+             JOIN directory d ON d.id = pd.directory_id
+             WHERE pd.project_id = ?1
+             ORDER BY pd.position ASC, d.created_at ASC
+             LIMIT 1;",
+        ) {
+            .Ok(st) => st,
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        }
+        defer s.finalize_quiet()
+        if (try s.bind_text(1, project_id)) is .Err(err) {
+            return .Err(.Err { message: err.format(), problem_code: .Some("db_error") })
+        }
+        if (try s.step()) is .Ok(.Row) {
+            let did = match try s.column_text(0) { .Ok(v) => v, .Err(e) => return .Err(.Err { message: e.format(), problem_code: .Some("db_error") }) }
+            let mid = match try s.column_text(1) { .Ok(v) => v, .Err(e) => return .Err(.Err { message: e.format(), problem_code: .Some("db_error") }) }
+            let cwd = match try s.column_text(2) { .Ok(v) => v, .Err(e) => return .Err(.Err { message: e.format(), problem_code: .Some("db_error") }) }
+            return .Ok(DschedTarget { project_id: project_id.clone(), directory_id: did, machine_id: mid, cwd })
+        }
+    }
+
+    // 3. Git project fallback: first bound checkout directory in `project_repo_checkout`.
+    {
+        let s = match try db.prepare(
+            "SELECT d.id, d.machine_id, d.path
+             FROM project_repo pr
+             JOIN project_repo_checkout pc ON pc.repo_id = pr.id
+             JOIN directory d ON d.id = pc.directory_id
+             WHERE pr.project_id = ?1
+             ORDER BY pr.position ASC, pc.created_at ASC
+             LIMIT 1;",
+        ) {
+            .Ok(st) => st,
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        }
+        defer s.finalize_quiet()
+        if (try s.bind_text(1, project_id)) is .Err(err) {
+            return .Err(.Err { message: err.format(), problem_code: .Some("db_error") })
+        }
+        if (try s.step()) is .Ok(.Row) {
+            let did = match try s.column_text(0) { .Ok(v) => v, .Err(e) => return .Err(.Err { message: e.format(), problem_code: .Some("db_error") }) }
+            let mid = match try s.column_text(1) { .Ok(v) => v, .Err(e) => return .Err(.Err { message: e.format(), problem_code: .Some("db_error") }) }
+            let cwd = match try s.column_text(2) { .Ok(v) => v, .Err(e) => return .Err(.Err { message: e.format(), problem_code: .Some("db_error") }) }
+            return .Ok(DschedTarget { project_id: project_id.clone(), directory_id: did, machine_id: mid, cwd })
+        }
+    }
+
+    .Err(.Err {
+        message: "Project has no bound directory available for scheduling",
+        problem_code: .Some("bad_args"),
+    })
+}
+
+priv fn dsched_resolve_cwd(db: SqliteDb, project_id: str, directory_id: str) -> str needs { SqliteFfi } {
+    let _ = project_id
+    let s1 = match try db.prepare("SELECT path FROM directory WHERE id = ?1 LIMIT 1;") {
+        .Ok(st) => st,
+        .Err(_) => return "",
+    }
+    defer s1.finalize_quiet()
+    if (try s1.bind_text(1, directory_id)) is .Ok(_) && (try s1.step()) is .Ok(.Row) {
+        if (try s1.column_text(0)) is .Ok(p) {
+            return p
+        }
+    }
+    ""
+}
+
+/// ADR-0013 fail-closed remote schedule guard using `schedules_engine.blood::sched_evaluate_guard`.
+/// Refuses mutating/running remote machine schedules when the remote machine has no verified online
+/// connection generation (`machine_offline`, `queued_for_later: false`).
+priv fn dsched_guard_remote(
+    db: SqliteDb,
+    op: SchedGuardOp,
+    target: DschedGuardTarget,
+) -> Option<HostApiCallResult> needs { SqliteFfi } {
+    let primary_id = match try dsched_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(err) => return .Some(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    if target.machine_id == primary_id {
+        return .None
+    }
+    let status_enum = if target.status_str == "paused" {
+        SchedStatus.Paused
+    } else if target.status_str == "completed" {
+        SchedStatus.Completed
+    } else {
+        SchedStatus.Active
+    }
+    let plans: Vec<SchedPlan> = [SchedPlan {
+        id: target.schedule_id.clone(),
+        machine_id: target.machine_id.clone(),
+        project_id: target.project_id.clone(),
+        profile_id: .None,
+        cron_expr: target.cron_expr.clone(),
+        tz_offset_min: 0i32,
+        status: status_enum,
+        next_run_at: .None,
+        run_count: 0,
+        max_runs: .None,
+        in_flight: false,
+        guarded: false,
+    }]
+    let remotes: Vec<SchedRemoteMachine> = []
+    let expected_gens: Vec<SchedConnExpectation> = []
+    match sched_evaluate_guard(
+        op,
+        primary_id,
+        plans.slice(0, plans.len()),
+        .None,
+        .None,
+        remotes.slice(0, remotes.len()),
+        expected_gens.slice(0, expected_gens.len()),
+    ) {
+        .Allowed { .. } => .None,
+        .Refused { code, reason, .. } => .Some(.Err {
+            message: reason,
+            problem_code: .Some(code),
+        }),
+    }
+}
+
+priv fn dsched_resolve_executor(
+    db: SqliteDb,
+    machine_id: str,
+    agent_id_opt: Option<str>,
+    runtime_id_opt: Option<str>,
+    model_opt: Option<str>,
+    thinking_opt: Option<str>,
+) -> Result<(Option<str>, Option<str>, Option<str>, Option<str>), HostApiCallResult> needs { SqliteFfi } {
+    let primary_id = match try dsched_primary_machine_id(db) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+    }
+    let aid_clean = dsched_trim_opt(agent_id_opt)
+    let rid_clean = dsched_trim_opt(runtime_id_opt)
+    let model_clean = dsched_trim_opt(model_opt)
+    let think_clean = dsched_trim_opt(thinking_opt)
+
+    if think_clean is .Some(tl) {
+        let valid_tl = tl == "off" || tl == "minimal" || tl == "low" || tl == "medium" || tl == "high" || tl == "xhigh"
+        if !valid_tl {
+            return .Err(.Err {
+                message: "Invalid thinking level '$tl'",
+                problem_code: .Some("bad_args"),
+            })
+        }
+    }
+
+    if aid_clean is .Some(aid) {
+        let stmt = match try db.prepare(
+            "SELECT id, runtime, model, thinking_level, machine_id, system_role, deleted_at
+             FROM agent WHERE id = ?1 LIMIT 1;",
+        ) {
+            .Ok(s) => s,
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        }
+        defer stmt.finalize_quiet()
+        if (try stmt.bind_text(1, aid)) is .Err(err) {
+            return .Err(.Err { message: err.format(), problem_code: .Some("db_error") })
+        }
+        match try stmt.step() {
+            .Ok(.Done) => return .Err(.Err {
+                message: "Agent '$aid' not found",
+                problem_code: .Some("unknown_agent"),
+            }),
+            .Ok(.Row) => {
+                let deleted: Option<i64> = match try stmt.column_i64_opt(6) {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+                if deleted.is_some() {
+                    return .Err(.Err {
+                        message: "Agent '$aid' has been deleted",
+                        problem_code: .Some("unknown_agent"),
+                    })
+                }
+                let sys_role: Option<str> = match try stmt.column_text_opt(5) {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+                if sys_role.is_some() {
+                    return .Err(.Err {
+                        message: "Choose a regular agent for this schedule",
+                        problem_code: .Some("bad_args"),
+                    })
+                }
+                let ag_machine_opt: Option<str> = match try stmt.column_text_opt(4) {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+                let ag_machine = ag_machine_opt ?? primary_id
+                if ag_machine != machine_id {
+                    return .Err(.Err {
+                        message: "Choose an agent on the project's machine",
+                        problem_code: .Some("agent_other_machine"),
+                    })
+                }
+                let ag_rt = match try stmt.column_text(1) {
+                    .Ok(r) => r,
+                    .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+                }
+                let ag_model: Option<str> = match try stmt.column_text_opt(2) {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+                let ag_think: Option<str> = match try stmt.column_text_opt(3) {
+                    .Ok(v) => v,
+                    .Err(_) => .None,
+                }
+                return .Ok((
+                    .Some(aid),
+                    .Some(ag_rt),
+                    match model_clean { .Some(m) => .Some(m), .None => ag_model },
+                    match think_clean { .Some(t) => .Some(t), .None => ag_think },
+                ))
+            },
+            .Err(err) => return .Err(.Err { message: err.format(), problem_code: .Some("db_error") }),
+        }
+    }
+
+    .Ok((.None, rid_clean, model_clean, think_clean))
+}
+
+priv fn dsched_count_completed_runs(db: SqliteDb, schedule_id: str) -> i64 needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ?1 AND trigger = 'schedule' AND status != 'running';",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    match stmt.step()? {
+        .Row => stmt.column_i64(0),
+        .Done => 0,
+    }
+}
+
+priv fn dsched_last_run_status(db: SqliteDb, schedule_id: str) -> Option<str> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT status FROM schedule_run WHERE schedule_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 1;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    match stmt.step()? {
+        .Row => .Some(stmt.column_text(0)?),
+        .Done => .None,
+    }
+}
+
+priv fn dsched_has_running_run(db: SqliteDb, schedule_id: str) -> bool needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT COUNT(*) FROM schedule_run WHERE schedule_id = ?1 AND status = 'running';",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    match stmt.step()? {
+        .Row => stmt.column_i64(0) > 0,
+        .Done => false,
+    }
+}
+
+priv fn dsched_list_runs(db: SqliteDb, schedule_id: str, limit: i64) -> Vec<DschedRunRecord> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT id, schedule_id, trigger, scheduled_for, started_at, finished_at, status,
+                conversation_id, agent_id, runtime_id, cwd, output, error
+         FROM schedule_run
+         WHERE schedule_id = ?1
+         ORDER BY started_at DESC, rowid DESC
+         LIMIT ?2;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, schedule_id)?
+    stmt.bind_i64(2, limit)?
+    let out: Vec<DschedRunRecord> = []
+    while stmt.step()? is .Row {
+        let trig_raw = stmt.column_text(2)?
+        out.push(DschedRunRecord {
+            id: stmt.column_text(0)?,
+            schedule_id: stmt.column_text(1)?,
+            trigger: if trig_raw == "manual" { "manual" } else { "schedule" },
+            scheduled_for: stmt.column_i64(3),
+            started_at: stmt.column_i64(4),
+            finished_at: stmt.column_i64_opt(5)?,
+            status: stmt.column_text(6)?,
+            conversation_id: stmt.column_text_opt(7)?,
+            agent_id: stmt.column_text_opt(8)?,
+            runtime_id: stmt.column_text_opt(9)?,
+            cwd: stmt.column_text_opt(10)?,
+            output: stmt.column_text_opt(11)?,
+            error: stmt.column_text_opt(12)?,
+        })
+    }
+    out
+}
+
+// ============================================================================
+// Exact `@yuki/client-contracts` JSON Serializers (`ScheduleView`, `ScheduleRunView`)
+// ============================================================================
+
+priv fn dsched_encode_run_view(r: DschedRunRecord) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("id", r.id)
+    w.field_str("scheduleId", r.schedule_id)
+    w.field_str("trigger", r.trigger)
+    w.field_i64("scheduledFor", r.scheduled_for)
+    w.field_i64("startedAt", r.started_at)
+    match r.finished_at {
+        .Some(v) => w.field_i64("finishedAt", v),
+        .None => w.field_null("finishedAt"),
+    }
+    w.field_str("status", r.status)
+    match r.conversation_id {
+        .Some(v) => w.field_str("conversationId", v),
+        .None => w.field_null("conversationId"),
+    }
+    match r.agent_id {
+        .Some(v) => w.field_str("agentId", v),
+        .None => w.field_null("agentId"),
+    }
+    match r.runtime_id {
+        .Some(v) => w.field_str("runtimeId", v),
+        .None => w.field_null("runtimeId"),
+    }
+    match r.cwd {
+        .Some(v) => w.field_str("cwd", v),
+        .None => w.field_null("cwd"),
+    }
+    match r.output {
+        .Some(v) => w.field_str("output", v),
+        .None => w.field_null("output"),
+    }
+    match r.error {
+        .Some(v) => w.field_str("error", v),
+        .None => w.field_null("error"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn dsched_encode_view(db: SqliteDb, rec: DschedRecord) -> str needs { SqliteFfi } fails { ServerError } {
+    let cwd = dsched_resolve_cwd(db, rec.project_id, rec.directory_id)
+    let run_count = dsched_count_completed_runs(db, rec.id)?
+    let last_status = dsched_last_run_status(db, rec.id)?
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("id", rec.id)
+    w.field_str("name", rec.name)
+    w.field_str("prompt", rec.prompt)
+    w.field_str("projectId", rec.project_id)
+    w.field_str("directoryId", rec.directory_id)
+    w.field_str("machineId", rec.machine_id)
+    w.field_str("cwd", cwd)
+    match rec.agent_id {
+        .Some(v) => w.field_str("agentId", v),
+        .None => w.field_null("agentId"),
+    }
+    match rec.runtime_id {
+        .Some(v) => w.field_str("runtimeId", v),
+        .None => w.field_null("runtimeId"),
+    }
+    match rec.model {
+        .Some(v) => w.field_str("model", v),
+        .None => w.field_null("model"),
+    }
+    match rec.thinking_level {
+        .Some(v) => w.field_str("thinkingLevel", v),
+        .None => w.field_null("thinkingLevel"),
+    }
+    w.field_str("cron", rec.cron)
+    w.field_str("timezone", rec.timezone)
+    w.field_str("isolation", rec.isolation)
+    w.field_bool("archiveOnFinish", rec.archive_on_finish)
+    match rec.max_runs {
+        .Some(v) => w.field_i64("maxRuns", v),
+        .None => w.field_null("maxRuns"),
+    }
+    w.field_str("status", rec.status)
+    match rec.next_run_at {
+        .Some(v) => w.field_i64("nextRunAt", v),
+        .None => w.field_null("nextRunAt"),
+    }
+    match rec.last_run_at {
+        .Some(v) => w.field_i64("lastRunAt", v),
+        .None => w.field_null("lastRunAt"),
+    }
+    match last_status {
+        .Some(v) => w.field_str("lastRunStatus", v),
+        .None => w.field_null("lastRunStatus"),
+    }
+    w.field_i64("runCount", run_count)
+    match rec.paused_at {
+        .Some(v) => w.field_i64("pausedAt", v),
+        .None => w.field_null("pausedAt"),
+    }
+    match rec.last_error {
+        .Some(v) => w.field_str("lastError", v),
+        .None => w.field_null("lastError"),
+    }
+    match rec.remote_synced_at {
+        .Some(v) => w.field_i64("remoteSyncedAt", v),
+        .None => w.field_null("remoteSyncedAt"),
+    }
+    w.field_str("createdByKind", rec.created_by_kind)
+    match rec.created_by_agent_id {
+        .Some(v) => w.field_str("createdByAgentId", v),
+        .None => w.field_null("createdByAgentId"),
+    }
+    match rec.created_by_conversation_id {
+        .Some(v) => w.field_str("createdByConversationId", v),
+        .None => w.field_null("createdByConversationId"),
+    }
+    w.field_i64("createdAt", rec.created_at)
+    w.field_i64("updatedAt", rec.updated_at)
+    w.end_object()
+    w.finish()
+}
+
+priv fn dsched_encode_all_views(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT s.id, s.name, s.prompt, s.project_id, s.directory_id, s.machine_id, s.agent_id,
+                s.runtime_id, s.model, s.thinking_level, s.cron, s.timezone, s.isolation,
+                s.archive_on_finish, s.max_runs, s.status, s.next_run_at, s.last_run_at,
+                s.paused_at, s.last_error, s.remote_synced_at, s.created_by_kind,
+                s.created_by_agent_id, s.created_by_conversation_id, s.created_at, s.updated_at
+         FROM schedule s
+         LEFT JOIN project p ON p.id = s.project_id
+         WHERE p.deleted_at IS NULL
+         ORDER BY s.created_at DESC, s.rowid DESC;",
+    )?
+    defer stmt.finalize_quiet()
+    let rows: Vec<DschedRecord> = []
+    while stmt.step()? is .Row {
+        rows.push(dsched_read_record(stmt)?)
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(dsched_encode_view(db, rows[i])?)
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// 7 Canonical P0 Operation Handlers
+// ============================================================================
+
+priv fn dsched_handle_create(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let name_raw = match dsched_opt_str_checked(doc, "name") {
+        .Ok(.Some(s)) => s.trim(),
+        .Ok(.None) => "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let prompt_raw = match dsched_opt_str_checked(doc, "prompt") {
+        .Ok(.Some(s)) => s.trim(),
+        .Ok(.None) => return .Err { message: "Schedule prompt is required", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    if prompt_raw.is_empty() {
+        return .Err { message: "Schedule prompt is required", problem_code: .Some("bad_args") }
+    }
+    let project_id = match dsched_opt_str_checked(doc, "projectId") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "projectId is required", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let directory_id_opt = match dsched_opt_str_checked(doc, "directoryId") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let cron_raw = match dsched_opt_str_checked(doc, "cron") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "cron is required", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let timezone = match dsched_opt_str_checked(doc, "timezone") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(.Some(_)) => return .Err { message: "Timezone is required", problem_code: .Some("bad_args") },
+        .Ok(.None) => "UTC",
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let isolation = match dsched_parse_isolation(doc) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => "local",
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let archive_on_finish = match dsched_opt_bool_checked(doc, "archiveOnFinish") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => true,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("bad_args") },
+    }
+    let max_runs: Option<i64> = match dsched_opt_max_runs(doc) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("bad_args") },
+    }
+    let agent_id_in: Option<str> = match dsched_opt_nullable_str(doc, "agentId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let runtime_id_in: Option<str> = match dsched_opt_nullable_str(doc, "runtimeId") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let model_in: Option<str> = match dsched_opt_nullable_str(doc, "model") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let thinking_in: Option<str> = match dsched_opt_nullable_str(doc, "thinkingLevel") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+
+    // Validate cron expression and compute next fire time.
+    let cron_parsed = match try sched_parse_cron(cron_raw) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
+    }
+    let next_run_at = match try sched_next_run_zoned(cron_parsed, now_ms, timezone) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return .Err {
+            message: "Cron expression '$cron_raw' never matches in timezone '$timezone'",
+            problem_code: .Some("bad_args"),
+        },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
+    }
+
+    // Resolve target (enforces PM 199 archived/deleted project refusal).
+    let target = match dsched_resolve_target(db, project_id, directory_id_opt, .None, .None) {
+        .Ok(t) => t,
+        .Err(err) => return err,
+    }
+
+    // ADR-0013: refuse creating schedules targeting an offline remote machine.
+    if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
+        schedule_id: "new",
+        machine_id: target.machine_id.clone(),
+        project_id: target.project_id.clone(),
+        cron_expr: cron_raw.clone(),
+        status_str: "active",
+    }) is .Some(err) {
+        return err
+    }
+
+    // Resolve executor.
+    let (agent_id, runtime_id, model, thinking_level) = match dsched_resolve_executor(
+        db,
+        target.machine_id,
+        agent_id_in,
+        runtime_id_in,
+        model_in,
+        thinking_in,
+    ) {
+        .Ok(ex) => ex,
+        .Err(err) => return err,
+    }
+
+    let id = dsched_new_id("sched", now_ms)
+    let insert_res: Result<DschedRecord, ServerError> = try {
+        db.with_transaction({ =>
+            let ins = db.prepare(
+                "INSERT INTO schedule (
+                   id, name, prompt, project_id, directory_id, machine_id, agent_id, runtime_id,
+                   model, thinking_level, cron, timezone, isolation, archive_on_finish, max_runs,
+                   status, next_run_at, last_run_at, paused_at, last_error, remote_synced_at,
+                   created_by_kind, created_by_agent_id, created_by_conversation_id,
+                   created_at, updated_at
+                 ) VALUES (
+                   ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                   ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                   'active', ?16, NULL, NULL, NULL, NULL,
+                   'user', NULL, NULL,
+                   ?17, ?17
+                 );",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, id)?
+            ins.bind_text(2, name_raw)?
+            ins.bind_text(3, prompt_raw)?
+            ins.bind_text(4, target.project_id)?
+            ins.bind_text(5, target.directory_id)?
+            ins.bind_text(6, target.machine_id)?
+            match agent_id {
+                .Some(v) => ins.bind_text(7, v)?,
+                .None => ins.bind_null(7)?,
+            }
+            match runtime_id {
+                .Some(v) => ins.bind_text(8, v)?,
+                .None => ins.bind_null(8)?,
+            }
+            match model {
+                .Some(v) => ins.bind_text(9, v)?,
+                .None => ins.bind_null(9)?,
+            }
+            match thinking_level {
+                .Some(v) => ins.bind_text(10, v)?,
+                .None => ins.bind_null(10)?,
+            }
+            ins.bind_text(11, cron_raw)?
+            ins.bind_text(12, timezone)?
+            ins.bind_text(13, isolation)?
+            ins.bind_i64(14, if archive_on_finish { 1 } else { 0 })?
+            match max_runs {
+                .Some(m) => ins.bind_i64(15, m)?,
+                .None => ins.bind_null(15)?,
+            }
+            ins.bind_i64(16, next_run_at)?
+            ins.bind_i64(17, now_ms)?
+            let _ = ins.step()?
+            match dsched_get(db, id)? {
+                .Some(r) => r,
+                .None => fail ServerError.Assertion { detail: "schedule missing after insert" },
+            }
+        })?
+    }
+    let created = match insert_res {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = match try dsched_encode_view(db, created) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let result_json = "{\"schedule\":$view_json}"
+    .Ok {
+        result_json,
+        events: [HostWireOutboundEvent {
+            target: "schedules",
+            name: "schedule:created",
+            data_json: view_json,
+            at_ms: now_ms,
+        }],
+    }
+}
+
+priv fn dsched_handle_update(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let id = match dsched_opt_str_checked(doc, "id") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "schedules.update requires id", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let current = match try dsched_get_visible(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "Schedule '$id' not found", problem_code: .Some("unknown_schedule") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+
+    let name_opt = match dsched_opt_str_checked(doc, "name") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let prompt_opt = match dsched_opt_str_checked(doc, "prompt") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let project_id_opt = match dsched_opt_str_checked(doc, "projectId") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let directory_id_opt = match dsched_opt_str_checked(doc, "directoryId") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let cron_opt = match dsched_opt_str_checked(doc, "cron") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let tz_opt = match dsched_opt_str_checked(doc, "timezone") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let iso_opt = match dsched_parse_isolation(doc) {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let archive_opt = match dsched_opt_bool_checked(doc, "archiveOnFinish") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("bad_args") },
+    }
+    let max_runs_patch = match dsched_opt_max_runs(doc) {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("bad_args") },
+    }
+    let agent_patch = match dsched_opt_nullable_str(doc, "agentId") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let runtime_patch = match dsched_opt_nullable_str(doc, "runtimeId") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let model_patch = match dsched_opt_nullable_str(doc, "model") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let thinking_patch = match dsched_opt_nullable_str(doc, "thinkingLevel") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+
+    // Resolve target if projectId or directoryId changed.
+    let target = if project_id_opt.is_some() || directory_id_opt.is_some() {
+        let next_pid = match project_id_opt {
+            .Some(p) => p.trim(),
+            .None => current.project_id.clone(),
+        }
+        match dsched_resolve_target(
+            db,
+            next_pid,
+            directory_id_opt,
+            .Some(current.project_id.clone()),
+            .Some(current.directory_id.clone()),
+        ) {
+            .Ok(t) => t,
+            .Err(err) => return err,
+        }
+    } else {
+        DschedTarget {
+            project_id: current.project_id.clone(),
+            directory_id: current.directory_id.clone(),
+            machine_id: current.machine_id.clone(),
+            cwd: dsched_resolve_cwd(db, current.project_id, current.directory_id),
+        }
+    }
+
+    // ADR-0013: refuse mutating remote schedules when offline (both source and destination machine).
+    if dsched_guard_remote(db, .DeleteSchedule, DschedGuardTarget {
+        schedule_id: current.id.clone(),
+        machine_id: current.machine_id.clone(),
+        project_id: current.project_id.clone(),
+        cron_expr: current.cron.clone(),
+        status_str: current.status.clone(),
+    }) is .Some(err) {
+        return err
+    }
+    if target.machine_id != current.machine_id {
+        if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
+            schedule_id: current.id.clone(),
+            machine_id: target.machine_id.clone(),
+            project_id: target.project_id.clone(),
+            cron_expr: current.cron.clone(),
+            status_str: current.status.clone(),
+        }) is .Some(err) {
+            return err
+        }
+    }
+
+    let next_name = match name_opt { .Some(s) => s.trim(), .None => current.name.clone() }
+    let next_prompt = match prompt_opt { .Some(s) => s.trim(), .None => current.prompt.clone() }
+    if next_prompt.is_empty() {
+        return .Err { message: "Schedule prompt is required", problem_code: .Some("bad_args") }
+    }
+    let next_cron = match cron_opt { .Some(s) => s.trim(), .None => current.cron.clone() }
+    let next_tz = match tz_opt { .Some(s) => s.trim(), .None => current.timezone.clone() }
+    if next_tz.is_empty() {
+        return .Err { message: "Timezone is required", problem_code: .Some("bad_args") }
+    }
+    let cron_parsed = match try sched_parse_cron(next_cron) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
+    }
+
+    // Resolve executor patch.
+    let next_agent_in: Option<str> = match agent_patch {
+        .Some(v) => dsched_clone_opt_str(v),
+        .None => dsched_clone_opt_str(current.agent_id),
+    }
+    let clearing_agent = match agent_patch { .Some(.None) => true, _ => false }
+    let next_rt_in: Option<str> = match runtime_patch {
+        .Some(v) => dsched_clone_opt_str(v),
+        .None => if clearing_agent { .None } else { dsched_clone_opt_str(current.runtime_id) },
+    }
+    let next_model_in: Option<str> = match model_patch {
+        .Some(v) => dsched_clone_opt_str(v),
+        .None => dsched_clone_opt_str(current.model),
+    }
+    let next_think_in: Option<str> = match thinking_patch {
+        .Some(v) => dsched_clone_opt_str(v),
+        .None => dsched_clone_opt_str(current.thinking_level),
+    }
+
+    let (next_agent, next_rt, next_model, next_think) = match dsched_resolve_executor(
+        db,
+        target.machine_id,
+        next_agent_in,
+        next_rt_in,
+        next_model_in,
+        next_think_in,
+    ) {
+        .Ok(ex) => ex,
+        .Err(err) => return err,
+    }
+
+    let next_isolation = match iso_opt {
+        .Some(v) => v.clone(),
+        .None => current.isolation.clone(),
+    }
+    let next_archive = archive_opt ?? current.archive_on_finish
+    let next_max_runs = match max_runs_patch { .Some(v) => v, .None => current.max_runs }
+
+    let next_status = current.status.clone()
+    let next_run_at = current.next_run_at
+    let next_paused_at = current.paused_at
+
+    let max_runs_changed = next_max_runs != current.max_runs
+    if max_runs_changed && next_status != "paused" {
+        let completed = match try dsched_count_completed_runs(db, id) {
+            .Ok(c) => c,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let limit_reached = match next_max_runs {
+            .Some(lim) => completed >= lim,
+            .None => false,
+        }
+        if limit_reached || next_status == "completed" {
+            next_status = if limit_reached { "completed" } else { "active" }
+            next_run_at = .None
+        }
+    }
+
+    if next_status == "active" && (next_cron != current.cron || next_tz != current.timezone || next_run_at.is_none()) {
+        next_run_at = match try sched_next_run_zoned(cron_parsed, now_ms, next_tz) {
+            .Ok(.Some(t)) => .Some(t),
+            .Ok(.None) => return .Err {
+                message: "Cron expression '$next_cron' never matches in timezone '$next_tz'",
+                problem_code: .Some("bad_args"),
+            },
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
+        }
+    }
+    if next_status == "active" {
+        next_paused_at = .None
+    }
+
+    let upd_res: Result<DschedRecord, ServerError> = try {
+        db.with_transaction({ =>
+            let stmt = db.prepare(
+                "UPDATE schedule SET
+                   name = ?1, prompt = ?2, project_id = ?3, directory_id = ?4, machine_id = ?5,
+                   agent_id = ?6, runtime_id = ?7, model = ?8, thinking_level = ?9,
+                   cron = ?10, timezone = ?11, isolation = ?12, archive_on_finish = ?13,
+                   max_runs = ?14, status = ?15, next_run_at = ?16, paused_at = ?17,
+                   remote_synced_at = NULL, updated_at = ?18
+                 WHERE id = ?19;",
+            )?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, next_name)?
+            stmt.bind_text(2, next_prompt)?
+            stmt.bind_text(3, target.project_id)?
+            stmt.bind_text(4, target.directory_id)?
+            stmt.bind_text(5, target.machine_id)?
+            match next_agent { .Some(v) => stmt.bind_text(6, v)?, .None => stmt.bind_null(6)? }
+            match next_rt { .Some(v) => stmt.bind_text(7, v)?, .None => stmt.bind_null(7)? }
+            match next_model { .Some(v) => stmt.bind_text(8, v)?, .None => stmt.bind_null(8)? }
+            match next_think { .Some(v) => stmt.bind_text(9, v)?, .None => stmt.bind_null(9)? }
+            stmt.bind_text(10, next_cron)?
+            stmt.bind_text(11, next_tz)?
+            stmt.bind_text(12, next_isolation)?
+            stmt.bind_i64(13, if next_archive { 1 } else { 0 })?
+            match next_max_runs { .Some(m) => stmt.bind_i64(14, m)?, .None => stmt.bind_null(14)? }
+            stmt.bind_text(15, next_status)?
+            match next_run_at { .Some(t) => stmt.bind_i64(16, t)?, .None => stmt.bind_null(16)? }
+            match next_paused_at { .Some(t) => stmt.bind_i64(17, t)?, .None => stmt.bind_null(17)? }
+            stmt.bind_i64(18, now_ms)?
+            stmt.bind_text(19, id)?
+            let _ = stmt.step()?
+            match dsched_get(db, id)? {
+                .Some(r) => r,
+                .None => fail ServerError.Assertion { detail: "schedule missing after update" },
+            }
+        })?
+    }
+    let updated = match upd_res {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = match try dsched_encode_view(db, updated) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok {
+        result_json: "{\"schedule\":$view_json}",
+        events: [HostWireOutboundEvent {
+            target: "schedules",
+            name: "schedule:updated",
+            data_json: view_json,
+            at_ms: now_ms,
+        }],
+    }
+}
+
+priv fn dsched_handle_pause(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = match dsched_opt_str_checked(doc, "id") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "schedules.pause requires id", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let current = match try dsched_get_visible(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "Schedule '$id' not found", problem_code: .Some("unknown_schedule") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if current.status == "completed" {
+        return .Err { message: "Schedule is already completed", problem_code: .Some("bad_state") }
+    }
+    // ADR-0013: verify remote machine online before pausing.
+    if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
+        schedule_id: current.id.clone(),
+        machine_id: current.machine_id.clone(),
+        project_id: current.project_id.clone(),
+        cron_expr: current.cron.clone(),
+        status_str: current.status.clone(),
+    }) is .Some(err) {
+        return err
+    }
+    if current.status == "paused" {
+        let view_json = match try dsched_encode_view(db, current) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok { result_json: "{\"schedule\":$view_json}", events: [] }
+    }
+    let upd_res: Result<DschedRecord, ServerError> = try {
+        db.with_transaction({ =>
+            let stmt = db.prepare(
+                "UPDATE schedule SET status = 'paused', next_run_at = NULL, paused_at = ?1,
+                        remote_synced_at = NULL, updated_at = ?1
+                 WHERE id = ?2;",
+            )?
+            defer stmt.finalize_quiet()
+            stmt.bind_i64(1, now_ms)?
+            stmt.bind_text(2, id)?
+            let _ = stmt.step()?
+            match dsched_get(db, id)? {
+                .Some(r) => r,
+                .None => fail ServerError.Assertion { detail: "schedule missing after pause" },
+            }
+        })?
+    }
+    let paused = match upd_res {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = match try dsched_encode_view(db, paused) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok {
+        result_json: "{\"schedule\":$view_json}",
+        events: [HostWireOutboundEvent {
+            target: "schedules",
+            name: "schedule:paused",
+            data_json: view_json,
+            at_ms: now_ms,
+        }],
+    }
+}
+
+priv fn dsched_handle_resume(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs } {
+    let id = match dsched_opt_str_checked(doc, "id") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "schedules.resume requires id", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let current = match try dsched_get_visible(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "Schedule '$id' not found", problem_code: .Some("unknown_schedule") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if current.status == "completed" {
+        return .Err { message: "Schedule is already completed", problem_code: .Some("bad_state") }
+    }
+    // PM 199: refuse resuming schedules on archived or deleted projects.
+    if dsched_check_project_active(db, current.project_id) is .Some(err) {
+        return err
+    }
+    // ADR-0013: verify remote machine online before resuming.
+    if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
+        schedule_id: current.id.clone(),
+        machine_id: current.machine_id.clone(),
+        project_id: current.project_id.clone(),
+        cron_expr: current.cron.clone(),
+        status_str: current.status.clone(),
+    }) is .Some(err) {
+        return err
+    }
+    // Verify bound agent still exists and is not deleted.
+    if current.agent_id is .Some(aid) {
+        let s = match try db.prepare("SELECT deleted_at FROM agent WHERE id = ?1 LIMIT 1;") {
+            .Ok(st) => st,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        defer s.finalize_quiet()
+        if (try s.bind_text(1, aid)) is .Err(err) {
+            return .Err { message: err.format(), problem_code: .Some("db_error") }
+        }
+        let ok_agent = match try s.step() {
+            .Ok(.Row) => match try s.column_i64_opt(0) {
+                .Ok(.None) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+        if !ok_agent {
+            return .Err {
+                message: "Choose an active agent before resuming this schedule",
+                problem_code: .Some("bad_state"),
+            }
+        }
+    }
+    if current.status == "active" {
+        let view_json = match try dsched_encode_view(db, current) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        return .Ok { result_json: "{\"schedule\":$view_json}", events: [] }
+    }
+
+    let cron_parsed = match try sched_parse_cron(current.cron) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
+    }
+    let next_run_at = match try sched_next_run_zoned(cron_parsed, now_ms, current.timezone) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return .Err {
+            message: "Cron expression '${current.cron}' never matches in timezone '${current.timezone}'",
+            problem_code: .Some("bad_args"),
+        },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("bad_args") },
+    }
+    let upd_res: Result<DschedRecord, ServerError> = try {
+        db.with_transaction({ =>
+            let stmt = db.prepare(
+                "UPDATE schedule SET status = 'active', paused_at = NULL, next_run_at = ?1,
+                        remote_synced_at = NULL, updated_at = ?2
+                 WHERE id = ?3;",
+            )?
+            defer stmt.finalize_quiet()
+            stmt.bind_i64(1, next_run_at)?
+            stmt.bind_i64(2, now_ms)?
+            stmt.bind_text(3, id)?
+            let _ = stmt.step()?
+            match dsched_get(db, id)? {
+                .Some(r) => r,
+                .None => fail ServerError.Assertion { detail: "schedule missing after resume" },
+            }
+        })?
+    }
+    let resumed = match upd_res {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let view_json = match try dsched_encode_view(db, resumed) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    .Ok {
+        result_json: "{\"schedule\":$view_json}",
+        events: [HostWireOutboundEvent {
+            target: "schedules",
+            name: "schedule:resumed",
+            data_json: view_json,
+            at_ms: now_ms,
+        }],
+    }
+}
+
+priv fn dsched_handle_delete(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = match dsched_opt_str_checked(doc, "id") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "schedules.delete requires id", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let current_opt = match try dsched_get(db, id) {
+        .Ok(r) => r,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(current) = current_opt else {
+        return .Ok { result_json: "{\"deleted\":false}", events: [] }
+    }
+    // ADR-0013: verify remote machine online before deleting.
+    if dsched_guard_remote(db, .DeleteSchedule, DschedGuardTarget {
+        schedule_id: current.id.clone(),
+        machine_id: current.machine_id.clone(),
+        project_id: current.project_id.clone(),
+        cron_expr: current.cron.clone(),
+        status_str: current.status.clone(),
+    }) is .Some(err) {
+        return err
+    }
+    // Check in-flight run before destructive delete.
+    let busy = match try dsched_has_running_run(db, id) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if busy {
+        return .Err {
+            message: "Schedule '$id' has a run in progress; wait for completion before deleting",
+            problem_code: .Some("busy"),
+        }
+    }
+    let del_res: Result<bool, ServerError> = try {
+        db.with_transaction({ =>
+            let del = db.prepare("DELETE FROM schedule WHERE id = ?1;")?
+            defer del.finalize_quiet()
+            del.bind_text(1, id)?
+            let _ = del.step()?
+            db.query_i64("SELECT changes();")? > 0
+        })?
+    }
+    let deleted = match del_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let ev_data = "{\"id\":${std.json.encode<str>(id)},\"deleted\":${if deleted { "true" } else { "false" }}}"
+    .Ok {
+        result_json: "{\"deleted\":${if deleted { "true" } else { "false" }}}",
+        events: if deleted {
+            [HostWireOutboundEvent {
+                target: "schedules",
+                name: "schedule:deleted",
+                data_json: ev_data,
+                at_ms: 0i64,
+            }]
+        } else {
+            []
+        },
+    }
+}
+
+priv fn dsched_handle_run_now(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    let id = match dsched_opt_str_checked(doc, "id") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "schedules.runNow requires id", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let current = match try dsched_get_visible(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "Schedule '$id' not found", problem_code: .Some("unknown_schedule") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if current.status == "completed" {
+        return .Err { message: "Schedule is already completed", problem_code: .Some("bad_state") }
+    }
+    // PM 199: NEVER allow running schedules (including manual `runNow`) on archived projects!
+    if dsched_check_project_active(db, current.project_id) is .Some(err) {
+        return err
+    }
+    // ADR-0013: refuse triggering remote schedules when offline.
+    if dsched_guard_remote(db, .PauseSchedule, DschedGuardTarget {
+        schedule_id: current.id.clone(),
+        machine_id: current.machine_id.clone(),
+        project_id: current.project_id.clone(),
+        cron_expr: current.cron.clone(),
+        status_str: current.status.clone(),
+    }) is .Some(err) {
+        return err
+    }
+    let busy = match try dsched_has_running_run(db, id) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if busy {
+        return .Err { message: "Schedule is already running", problem_code: .Some("busy") }
+    }
+
+    let run_id = dsched_new_id("srun", now_ms)
+    let cwd = dsched_resolve_cwd(db, current.project_id, current.directory_id)
+    let cwd_opt: Option<str> = if cwd.is_empty() { .None } else { .Some(cwd) }
+    let tx_res: Result<(DschedRecord, DschedRunRecord), ServerError> = try {
+        db.with_transaction({ =>
+            let ins = db.prepare(
+                "INSERT INTO schedule_run (
+                   id, schedule_id, trigger, scheduled_for, started_at, finished_at, status,
+                   conversation_id, agent_id, runtime_id, cwd, output, error, synced_from_remote
+                 ) VALUES (
+                   ?1, ?2, 'manual', ?3, ?3, NULL, 'running',
+                   NULL, ?4, ?5, ?6, NULL, NULL, 0
+                 );",
+            )?
+            defer ins.finalize_quiet()
+            ins.bind_text(1, run_id)?
+            ins.bind_text(2, id)?
+            ins.bind_i64(3, now_ms)?
+            match current.agent_id { .Some(v) => ins.bind_text(4, v)?, .None => ins.bind_null(4)? }
+            match current.runtime_id { .Some(v) => ins.bind_text(5, v)?, .None => ins.bind_null(5)? }
+            match cwd_opt { .Some(v) => ins.bind_text(6, v)?, .None => ins.bind_null(6)? }
+            let _ = ins.step()?
+
+            let upd = db.prepare("UPDATE schedule SET last_run_at = ?1, updated_at = ?1 WHERE id = ?2;")?
+            defer upd.finalize_quiet()
+            upd.bind_i64(1, now_ms)?
+            upd.bind_text(2, id)?
+            let _ = upd.step()?
+
+            let updated_sched = match dsched_get(db, id)? {
+                .Some(r) => r,
+                .None => fail ServerError.Assertion { detail: "schedule missing after runNow" },
+            }
+            let run_rec = DschedRunRecord {
+                id: run_id.clone(),
+                schedule_id: id.clone(),
+                trigger: "manual",
+                scheduled_for: now_ms,
+                started_at: now_ms,
+                finished_at: .None,
+                status: "running",
+                conversation_id: .None,
+                agent_id: dsched_clone_opt_str(current.agent_id),
+                runtime_id: dsched_clone_opt_str(current.runtime_id),
+                cwd: dsched_clone_opt_str(cwd_opt),
+                output: .None,
+                error: .None,
+            }
+            (updated_sched, run_rec)
+        })?
+    }
+    let (updated_sched, run_rec) = match tx_res {
+        .Ok(pair) => pair,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let sched_json = match try dsched_encode_view(db, updated_sched) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let run_json = dsched_encode_run_view(run_rec)
+    .Ok {
+        result_json: "{\"schedule\":$sched_json,\"run\":$run_json}",
+        events: [HostWireOutboundEvent {
+            target: "schedules",
+            name: "schedule:run_started",
+            data_json: run_json,
+            at_ms: now_ms,
+        }],
+    }
+}
+
+priv fn dsched_handle_runs(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let id = match dsched_opt_str_checked(doc, "id") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "schedules.runs requires id", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    match try dsched_get_visible(db, id) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return .Err { message: "Schedule '$id' not found", problem_code: .Some("unknown_schedule") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let limit = match dsched_opt_limit(doc) {
+        .Ok(l) => l,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let runs = match try dsched_list_runs(db, id, limit) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"runs\":[")
+    for i in 0..runs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(dsched_encode_run_view(runs[i]))
+    }
+    out.push_str("]}")
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+// ============================================================================
+// Unit Tests (All 7 Ops, State Target, PM 199, ADR-0013 — TempDir Only)
+// ============================================================================
+
+test "D23 domain_schedules: all 7 P0 ops, state projection, PM 199 archived refusal, and ADR-0013 offline guard" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-dsched")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_000_000_000i64
+        let primary_id = host_db_ensure_primary_machine(db, "local-box", .Some(tmp.path()), server_platform(), now)?
+        assert primary_id == "primary"
+
+        // Seed active local project + directory, archived project, remote machine + project, and agent.
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('ssh-m1', 'ssh', 'remote-box', 'offline', 1000);
+             INSERT INTO project (id, machine_id, name, archived, created_at, updated_at) VALUES
+               ('proj-local', 'primary', 'Local', 0, 1000, 1000),
+               ('proj-arch', 'primary', 'Archived', 1, 1000, 1000),
+               ('proj-remote', 'ssh-m1', 'Remote', 0, 1000, 1000);
+             INSERT INTO directory (id, machine_id, path, created_at, updated_at) VALUES
+               ('dir-local', 'primary', '/tmp/local-proj', 1000, 1000),
+               ('dir-arch', 'primary', '/tmp/arch-proj', 1000, 1000),
+               ('dir-remote', 'ssh-m1', '/srv/remote-proj', 1000, 1000);
+             INSERT INTO project_directory (project_id, directory_id, position) VALUES
+               ('proj-local', 'dir-local', 0),
+               ('proj-arch', 'dir-arch', 0),
+               ('proj-remote', 'dir-remote', 0);
+             INSERT INTO agent (id, name, runtime, machine_id, created_at, updated_at) VALUES
+               ('ag-1', 'Worker', 'claude', 'primary', 1000, 1000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+
+        // 0. Exact 7 ops exported.
+        let ops = domain_schedules_ops()
+        assert ops.len() == 7
+        assert domain_schedules_dispatch(db, mut rt, "tasks", "list", "{}", owner, now).is_none()
+
+        // 1. PM 199: refuse creating schedule on archived project.
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"name\":\"Bad\",\"prompt\":\"Run check\",\"projectId\":\"proj-arch\",\"cron\":\"0 9 * * *\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("project_archived"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 2. ADR-0013: refuse creating schedule on offline remote machine.
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"name\":\"Remote\",\"prompt\":\"Check\",\"projectId\":\"proj-remote\",\"cron\":\"0 9 * * *\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("machine_offline"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 3. Invalid cron rejected fail-closed.
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"prompt\":\"Bad cron\",\"projectId\":\"proj-local\",\"cron\":\"99 99 * * *\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("bad_args"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 4. Create valid local schedule.
+        let created_json = match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"name\":\"Daily Review\",\"prompt\":\"Check status\",\"projectId\":\"proj-local\",\"agentId\":\"ag-1\",\"cron\":\"0 9 * * *\",\"timezone\":\"UTC\",\"isolation\":\"worktree\",\"archiveOnFinish\":false,\"maxRuns\":5}",
+            owner, now,
+        ) {
+            .Some(.Ok { result_json, events }) => {
+                assert events.len() == 1 && events[0].target == "schedules"
+                result_json
+            },
+            _ => { assert false; "" },
+        }
+        assert created_json.contains("\"name\":\"Daily Review\"")
+        assert created_json.contains("\"cwd\":\"/tmp/local-proj\"")
+        assert created_json.contains("\"status\":\"active\"")
+        assert created_json.contains("\"isolation\":\"worktree\"")
+        assert created_json.contains("\"archiveOnFinish\":false")
+        assert created_json.contains("\"maxRuns\":5")
+        assert created_json.contains("\"runtimeId\":\"claude\"")
+
+        // Extract created schedule id.
+        let sched_id = db.query_text("SELECT id FROM schedule WHERE name = 'Daily Review' LIMIT 1;")?
+
+        // 5. State projection `schedules` -> `list`.
+        let snap = match domain_schedules_project_state(db, rt, "schedules", false, now) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap.sections.len() == 1
+        assert snap.sections[0].name == "list"
+        assert snap.sections[0].revision.len() == 16
+        assert snap.sections[0].json.contains(sched_id)
+
+        // 6. `schedules.update` partial patch.
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "update",
+            "{\"id\":\"$sched_id\",\"name\":\"Hourly Review\",\"cron\":\"0 * * * *\",\"maxRuns\":10}",
+            owner, now + 1000,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"name\":\"Hourly Review\"")
+                assert result_json.contains("\"cron\":\"0 * * * *\"")
+                assert result_json.contains("\"maxRuns\":10")
+            },
+            _ => assert false,
+        }
+
+        // 7. `schedules.pause` -> `schedules.resume`.
+        match domain_schedules_dispatch(db, mut rt, "schedules", "pause", "{\"id\":\"$sched_id\"}", owner, now + 2000) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"status\":\"paused\"")
+                assert result_json.contains("\"nextRunAt\":null")
+            },
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "resume", "{\"id\":\"$sched_id\"}", owner, now + 3000) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"status\":\"active\"")
+                assert result_json.contains("\"pausedAt\":null")
+            },
+            _ => assert false,
+        }
+
+        // 8. PM 199: archive project -> `runNow` and `resume` MUST refuse!
+        db.exec("UPDATE project SET archived = 1 WHERE id = 'proj-local';")?
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"$sched_id\"}", owner, now + 4000) {
+            .Some(.Err { problem_code: .Some("project_archived"), .. }) => (),
+            _ => assert false,
+        }
+        db.exec("UPDATE project SET archived = 0 WHERE id = 'proj-local';")?
+
+        // 9. `schedules.runNow` succeeds on active project, records run, blocks concurrent runNow & delete.
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"$sched_id\"}", owner, now + 5000) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"trigger\":\"manual\"")
+                assert result_json.contains("\"status\":\"running\"")
+                assert result_json.contains("\"lastRunStatus\":\"running\"")
+            },
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"$sched_id\"}", owner, now + 5100) {
+            .Some(.Err { problem_code: .Some("busy"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"$sched_id\"}", owner, now + 5200) {
+            .Some(.Err { problem_code: .Some("busy"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 10. `schedules.runs` returns the manual run.
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runs", "{\"id\":\"$sched_id\",\"limit\":10}", owner, now + 5300) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"runs\":[")
+                assert result_json.contains("\"trigger\":\"manual\"")
+            },
+            _ => assert false,
+        }
+
+        // 11. ADR-0013: directly seeded remote schedule refuses pause, delete, and runNow while offline.
+        db.exec(
+            "INSERT INTO schedule (id, name, prompt, project_id, directory_id, machine_id, cron, timezone, status, created_at, updated_at)
+             VALUES ('sched-rem', 'Rem', 'ping', 'proj-remote', 'dir-remote', 'ssh-m1', '0 * * * *', 'UTC', 'active', 1000, 1000);",
+        )?
+        match domain_schedules_dispatch(db, mut rt, "schedules", "pause", "{\"id\":\"sched-rem\"}", owner, now + 6000) {
+            .Some(.Err { problem_code: .Some("machine_offline"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"sched-rem\"}", owner, now + 6100) {
+            .Some(.Err { problem_code: .Some("machine_offline"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "runNow", "{\"id\":\"sched-rem\"}", owner, now + 6200) {
+            .Some(.Err { problem_code: .Some("machine_offline"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 12. Mark local run finished -> `schedules.delete` succeeds.
+        db.exec("UPDATE schedule_run SET status = 'succeeded', finished_at = 1767000006000 WHERE schedule_id = '$sched_id';")?
+        match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"$sched_id\"}", owner, now + 7000) {
+            .Some(.Ok { result_json, .. }) => assert result_json == "{\"deleted\":true}",
+            _ => assert false,
+        }
+        match domain_schedules_dispatch(db, mut rt, "schedules", "delete", "{\"id\":\"$sched_id\"}", owner, now + 7100) {
+            .Some(.Ok { result_json, .. }) => assert result_json == "{\"deleted\":false}",
+            _ => assert false,
+        }
+
+        // 13. Scoped read-only caller refused on write op.
+        let readonly_caller = CallerContext.paired(2u64, "dev-ro", .ScopedBearer, .Some(["read"]), .None, now)
+        match domain_schedules_dispatch(
+            db, mut rt, "schedules", "create",
+            "{\"prompt\":\"x\",\"projectId\":\"proj-local\",\"cron\":\"0 * * * *\"}",
+            readonly_caller, now,
+        ) {
+            .Some(.Err { problem_code: .Some("insufficient_scope"), .. }) => (),
+            _ => assert false,
+        }
+    }
+}

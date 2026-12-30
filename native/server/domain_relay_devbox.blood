@@ -1,0 +1,1283 @@
+namespace yuki_server
+
+// ============================================================================
+// D04 Relay & Devbox (`domain_relay_devbox.blood`)
+// ============================================================================
+//
+// Implements all 8 P0 canonical `relay.*` Wire ops:
+//   `status`, `devices`, `configure`, `startLocal`, `createPairingCode`,
+//   `revokeDevice`, `devbox`, `devboxPair`
+// and the `relay` state target (`sections: { status: RelayStatusView, devices: RelayDeviceView[] }`).
+//
+// Architecture invariants enforced (Carbon §2.6, §3.3 D04, F1, F5):
+// - Unified single-DB storage on `yuki.sqlite`:
+//   `paired_device` + `setting('paired_device.meta.*' | 'pairing.invite.*' | 'relay.config')`
+//   via `device_store.blood` — ZERO writes to legacy `pairing.sqlite`,
+//   `relay-devices.sqlite`, or `devbox-devices.sqlite`!
+// - `relay.revokeDevice` atomically marks `paired_device.revoked_at` (preserving
+//   earliest timestamp) and emits a `device:revoked` outbound event for immediate
+//   connection eviction across all transport legs.
+// - `relay.devbox` and `relay.devboxPair` enforce `local_only` (refusing remote
+//   paired callers) and `ssh_host_changed` optimistic concurrency checks.
+
+priv const DRELAY_SETTING_CONFIG: str = "relay.config"
+priv const DRELAY_SETTING_URL_LEGACY: str = "relay.url"
+priv const DRELAY_SETTING_MODE_LEGACY: str = "relay.mode"
+priv const DRELAY_SETTING_SECRET_LEGACY: str = "relay.joinSecret"
+priv const DRELAY_DEVBOX_OFFER_PREFIX: str = "devbox.offer."
+priv const DRELAY_DEVBOX_PAIR_PREFIX: str = "devbox.pair_offer."
+priv const DRELAY_DEVBOX_TICKET_PREFIX: str = "devbox.ticket."
+priv const DRELAY_DEFAULT_LOCAL_URL: str = "ws://127.0.0.1:8799"
+
+priv struct DrelayPersistedConfig {
+    configured: bool
+    mode: str
+    url: Option<str>
+    join_secret: Option<str>
+    managed_local: bool
+    status: str
+    relay_epoch: i64
+    error: Option<str>
+}
+
+// ============================================================================
+// Standard Module Exports (`ops`, `dispatch`, `project_state`)
+// ============================================================================
+
+/// Returns the 8 canonical P0 `relay.*` Wire operation descriptors.
+pub fn domain_relay_devbox_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(8)
+    ops.push(HostWireOpDesc { name: "relay.status", target: "relay", action: "status", description: "Return current relay bridge connection and identity status" })
+    ops.push(HostWireOpDesc { name: "relay.devices", target: "relay", action: "devices", description: "List paired devices from unified yuki.sqlite store" })
+    ops.push(HostWireOpDesc { name: "relay.configure", target: "relay", action: "configure", description: "Configure or disable the external Yuki Relay URL and join secret" })
+    ops.push(HostWireOpDesc { name: "relay.startLocal", target: "relay", action: "startLocal", description: "Enable and start the built-in local LAN relay mode" })
+    ops.push(HostWireOpDesc { name: "relay.createPairingCode", target: "relay", action: "createPairingCode", description: "Issue a short-lived v2 pairing offer URI backed by yuki.sqlite" })
+    ops.push(HostWireOpDesc { name: "relay.revokeDevice", target: "relay", action: "revokeDevice", description: "Atomically revoke a paired device and emit connection eviction signal" })
+    ops.push(HostWireOpDesc { name: "relay.devbox", target: "relay", action: "devbox", description: "Issue a local Devbox tunnel ticket and optional offer for an SSH host" })
+    ops.push(HostWireOpDesc { name: "relay.devboxPair", target: "relay", action: "devboxPair", description: "Obtain a validated Devbox phone pairing URI for an SSH host" })
+    ops
+}
+
+/// Dispatches canonical `relay.*` calls. Returns `.None` for unrelated targets/actions.
+pub fn domain_relay_devbox_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    if target != "relay" {
+        return .None
+    }
+    let known = action == "status"
+        || action == "devices"
+        || action == "configure"
+        || action == "startLocal"
+        || action == "createPairingCode"
+        || action == "revokeDevice"
+        || action == "devbox"
+        || action == "devboxPair"
+    if !known {
+        return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "insufficient_scope: $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let args_bytes = std.bytes.Bytes.with_capacity(src.len())
+    args_bytes.push_str(src)
+    let args_cur = std.json.Cursor.new(args_bytes.view_of())
+    let doc_opt = try {
+        args_cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") })
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    if kind != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    }
+    let data_dir = rt.subs.data_dir.clone()
+    if action == "status" {
+        return .Some(drelay_handle_status(db, data_dir))
+    }
+    if action == "devices" {
+        return .Some(drelay_handle_devices(db))
+    }
+    if action == "configure" {
+        return .Some(drelay_handle_configure(db, data_dir, doc, now_ms))
+    }
+    if action == "startLocal" {
+        return .Some(drelay_handle_start_local(db, data_dir, now_ms))
+    }
+    if action == "createPairingCode" {
+        return .Some(drelay_handle_create_pairing_code(db, data_dir, doc, now_ms))
+    }
+    if action == "revokeDevice" {
+        return .Some(drelay_handle_revoke_device(db, mut rt, doc, now_ms))
+    }
+    if action == "devbox" {
+        return .Some(drelay_handle_devbox(db, doc, caller, now_ms))
+    }
+    if action == "devboxPair" {
+        return .Some(drelay_handle_devbox_pair(db, doc, caller, now_ms))
+    }
+    .None
+}
+
+/// Projects the `relay` state target (`sections: { status: RelayStatusView, devices: RelayDeviceView[] }`).
+pub fn domain_relay_devbox_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    if target != "relay" {
+        return .None
+    }
+    let _ = compact
+    let _ = now_ms
+    let status_json = match try drelay_build_status_json(db, rt.subs.data_dir) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let devices_json = match try drelay_build_devices_array_json(db) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    .Some(WireTargetSnapshot.from_pairs([
+        ("status", status_json),
+        ("devices", devices_json),
+    ]))
+}
+
+// ============================================================================
+// JSON Parsing & URL Normalization Helpers
+// ============================================================================
+
+priv fn drelay_opt_str_checked(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(s)),
+                .Err(_) => .Err("'$key' must be a string"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn drelay_opt_nullable_str(doc: std.json.Cursor, key: str) -> Result<Option<Option<str>>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            let kind = match try entry.value.kind() {
+                .Ok(k) => k,
+                .Err(_) => return .Err("invalid JSON value for '$key'"),
+            }
+            if kind == .Null {
+                return .Ok(.Some(.None))
+            }
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(.Some(s))),
+                .Err(_) => .Err("'$key' must be a string or null"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn drelay_opt_i64_checked(doc: std.json.Cursor, key: str) -> Result<Option<i64>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_i64() {
+                .Ok(v) => .Ok(.Some(v)),
+                .Err(_) => .Err("'$key' must be an integer"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn drelay_opt_bool_checked(doc: std.json.Cursor, key: str) -> Result<Option<bool>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_bool() {
+                .Ok(b) => .Ok(.Some(b)),
+                .Err(_) => .Err("'$key' must be a boolean"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn drelay_sub(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let cap = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(cap - start)
+    for i in start..cap {
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+priv fn drelay_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn drelay_starts_with_ci(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if drelay_ascii_lower(s.byte(i)) != drelay_ascii_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalizes a configured Relay URL matching `apps/host/src/relay/bridge.ts::normalizeRelayWsUrl`:
+/// accepts `ws://`, `wss://`, `http://` (-> `ws://`), `https://` (-> `wss://`), or bare `host[:port]` (-> `ws://`),
+/// strips trailing slashes/paths to origin, and rejects invalid schemes, whitespace, CRLF, or userinfo.
+priv fn drelay_normalize_url(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let clean = drelay_sub(trimmed, 0, end)
+    if clean.is_empty() {
+        return .Err("Relay URL must not be empty")
+    }
+    for i in 0..clean.len() {
+        let c = clean.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0u8 || c == '#' {
+            return .Err("Relay URL contains invalid characters")
+        }
+    }
+    let scheme = "ws"
+    let rest = clean.clone()
+    let has_scheme = for i in 0..clean.len() {
+        if i + 2 < clean.len()
+            && clean.byte(i) == ':'
+            && clean.byte(i + 1) == '/'
+            && clean.byte(i + 2) == '/'
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_scheme {
+        if drelay_starts_with_ci(clean, "ws://") {
+            scheme = "ws"
+            rest = drelay_sub(clean, 5, clean.len())
+        } else if drelay_starts_with_ci(clean, "http://") {
+            scheme = "ws"
+            rest = drelay_sub(clean, 7, clean.len())
+        } else if drelay_starts_with_ci(clean, "wss://") {
+            scheme = "wss"
+            rest = drelay_sub(clean, 6, clean.len())
+        } else if drelay_starts_with_ci(clean, "https://") {
+            scheme = "wss"
+            rest = drelay_sub(clean, 8, clean.len())
+        } else {
+            return .Err("Relay URL must use ws://, wss://, http://, or https://")
+        }
+    }
+    if rest.is_empty() {
+        return .Err("Relay URL missing host")
+    }
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = drelay_sub(rest, 0, auth_end)
+    if authority.is_empty() {
+        return .Err("Relay URL missing host")
+    }
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' {
+            return .Err("Relay URL must not contain credentials")
+        }
+    }
+    // Lowercase host portion and validate optional port.
+    let host_part = authority.clone()
+    let port_part: Option<u64> = .None
+    if authority.byte(0) == '[' {
+        let close_br: u64 = 0
+        for i in 1..authority.len() {
+            if authority.byte(i) == ']' {
+                close_br = i
+                break
+            }
+        }
+        if close_br <= 1 {
+            return .Err("Invalid IPv6 host in Relay URL")
+        }
+        host_part = drelay_sub(authority, 0, close_br + 1)
+        if close_br + 1 < authority.len() {
+            if authority.byte(close_br + 1) != ':' {
+                return .Err("Invalid port in Relay URL")
+            }
+            let pstr = drelay_sub(authority, close_br + 2, authority.len())
+            let pval_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(pstr)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            let pval = match pval_opt {
+                .Some(v) if v >= 1 && v <= 65535 => v,
+                _ => return .Err("Invalid port in Relay URL"),
+            }
+            port_part = .Some(pval)
+        }
+    } else {
+        let colon: Option<u64> = .None
+        for i in 0..authority.len() {
+            if authority.byte(i) == ':' {
+                colon = .Some(i)
+                break
+            }
+        }
+        if colon is .Some(ci) {
+            host_part = drelay_sub(authority, 0, ci)
+            let pstr = drelay_sub(authority, ci + 1, authority.len())
+            let pval_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(pstr)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            let pval = match pval_opt {
+                .Some(v) if v >= 1 && v <= 65535 => v,
+                _ => return .Err("Invalid port in Relay URL"),
+            }
+            port_part = .Some(pval)
+        }
+    }
+    if host_part.is_empty() {
+        return .Err("Relay URL missing host")
+    }
+    let lower_host = std.bytes.Bytes.with_capacity(host_part.len())
+    for i in 0..host_part.len() {
+        lower_host.push_byte(drelay_ascii_lower(host_part.byte(i)))
+    }
+    let lh = lower_host.into_str_lossy()
+    let default_port: u64 = if scheme == "wss" { 443u64 } else { 80u64 }
+    let origin = match port_part {
+        .Some(p) if p != default_port => "$scheme://$lh:$p",
+        _ => "$scheme://$lh",
+    }
+    .Ok(origin)
+}
+
+// ============================================================================
+// Unified `yuki.sqlite:setting('relay.config')` Persistence
+// ============================================================================
+
+priv fn drelay_default_config() -> DrelayPersistedConfig {
+    DrelayPersistedConfig {
+        configured: false,
+        mode: "disabled",
+        url: .None,
+        join_secret: .None,
+        managed_local: false,
+        status: "disabled",
+        relay_epoch: 1i64,
+        error: .None,
+    }
+}
+
+priv fn drelay_load_config(db: SqliteDb) -> DrelayPersistedConfig needs { SqliteFfi } fails { ServerError } {
+    if host_db_get_setting(db, DRELAY_SETTING_CONFIG)? is .Some(row) {
+        let b = std.bytes.Bytes.with_capacity(row.value.len())
+        b.push_str(row.value)
+        let cur = std.json.Cursor.new(b.view_of())
+        if (try cur.next_doc()) is .Ok(.Some(doc)) {
+            let mode = acp_json_opt_str(doc, "mode") ?? "disabled"
+            let url = acp_json_opt_str(doc, "url")
+            let join_secret = acp_json_opt_str(doc, "joinSecret")
+            let managed_local = acp_json_opt_bool(doc, "managedLocal") ?? (mode == "local")
+            let status_raw = acp_json_opt_str(doc, "status") ?? "disabled"
+            let epoch = acp_json_opt_i64(doc, "relayEpoch") ?? 1i64
+            let err = acp_json_opt_str(doc, "error")
+            let configured = url.is_some()
+            let status = if !configured {
+                "disabled"
+            } else if status_raw == "connected" || status_raw == "connecting" || status_raw == "reconnecting" || status_raw == "error" {
+                status_raw
+            } else {
+                "connecting"
+            }
+            return DrelayPersistedConfig {
+                configured,
+                mode,
+                url,
+                join_secret,
+                managed_local,
+                status,
+                relay_epoch: if epoch > 0 { epoch } else { 1i64 },
+                error: err,
+            }
+        }
+    }
+
+    // Read-only fallback for legacy Node Host keys (`relay.mode` / `relay.url` / `relay.joinSecret`).
+    let leg_mode = match host_db_get_setting(db, DRELAY_SETTING_MODE_LEGACY)? {
+        .Some(r) => r.value.trim(),
+        .None => "",
+    }
+    let leg_url: Option<str> = match host_db_get_setting(db, DRELAY_SETTING_URL_LEGACY)? {
+        .Some(r) if !r.value.trim().is_empty() => .Some(r.value.trim()),
+        _ => .None,
+    }
+    let leg_secret: Option<str> = match host_db_get_setting(db, DRELAY_SETTING_SECRET_LEGACY)? {
+        .Some(r) if !r.value.is_empty() => .Some(r.value),
+        _ => .None,
+    }
+    if leg_mode == "local" {
+        return DrelayPersistedConfig {
+            configured: true,
+            mode: "local",
+            url: .Some(leg_url ?? DRELAY_DEFAULT_LOCAL_URL),
+            join_secret: leg_secret,
+            managed_local: true,
+            status: "connected",
+            relay_epoch: 1i64,
+            error: .None,
+        }
+    }
+    if leg_url is .Some(u) {
+        return DrelayPersistedConfig {
+            configured: true,
+            mode: "external",
+            url: .Some(u),
+            join_secret: leg_secret,
+            managed_local: false,
+            status: "connecting",
+            relay_epoch: 1i64,
+            error: .None,
+        }
+    }
+    drelay_default_config()
+}
+
+priv fn drelay_save_config(
+    db: SqliteDb,
+    cfg: DrelayPersistedConfig,
+    now_ms: i64,
+) needs { SqliteFfi } fails { ServerError } {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("mode", cfg.mode)
+    match cfg.url {
+        .Some(u) => w.field_str("url", u),
+        .None => w.field_null("url"),
+    }
+    match cfg.join_secret {
+        .Some(s) => w.field_str("joinSecret", s),
+        .None => w.field_null("joinSecret"),
+    }
+    w.field_bool("managedLocal", cfg.managed_local)
+    w.field_str("status", cfg.status)
+    w.field_i64("relayEpoch", cfg.relay_epoch)
+    match cfg.error {
+        .Some(e) => w.field_str("error", e),
+        .None => w.field_null("error"),
+    }
+    w.end_object()
+    let json = w.finish()
+    db.with_transaction({ =>
+        let _ = host_db_set_setting(db, DRELAY_SETTING_CONFIG, json, now_ms)?
+    })?
+}
+
+priv fn drelay_load_identity(data_dir: str) -> HostRelayIdentity needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    host_relay_load_or_create_identity(data_dir)?
+}
+
+priv fn drelay_encode_status_json(cfg: DrelayPersistedConfig, relay_host_id: str) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("configured", cfg.configured)
+    match cfg.url {
+        .Some(u) => w.field_str("url", u),
+        .None => w.field_null("url"),
+    }
+    if cfg.managed_local {
+        w.field_bool("managedLocal", true)
+    }
+    w.field_str("status", cfg.status)
+    w.field_str("relayHostId", relay_host_id)
+    w.field_i64("relayEpoch", cfg.relay_epoch)
+    w.field_u64("activeClients", 0u64)
+    match cfg.error {
+        .Some(e) => w.field_str("error", e),
+        .None => w.field_null("error"),
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn drelay_build_status_json(
+    db: SqliteDb,
+    data_dir: str,
+) -> str needs { SqliteFfi, std.sys.Fs, std.sys.Random } fails { ServerError } {
+    let cfg = drelay_load_config(db)?
+    let identity = drelay_load_identity(data_dir)?
+    drelay_encode_status_json(cfg, identity.relay_host_id)
+}
+
+priv fn drelay_encode_device_view(d: UnifiedPairedDevice) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_str("id", d.id)
+    w.field_str("name", d.name)
+    w.field_i64("createdAt", d.created_at)
+    match d.last_seen_at {
+        .Some(t) => w.field_i64("lastSeenAt", t),
+        .None => w.field_null("lastSeenAt"),
+    }
+    match d.revoked_at {
+        .Some(t) => w.field_i64("revokedAt", t),
+        .None => w.field_null("revokedAt"),
+    }
+    w.field_bool("connected", false)
+    w.end_object()
+    w.finish()
+}
+
+priv fn drelay_build_devices_array_json(db: SqliteDb) -> str needs { SqliteFfi } fails { ServerError } {
+    let devs = device_store_list_all(db)?
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    for i in 0..devs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(drelay_encode_device_view(devs[i]))
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// 8 Canonical P0 Operation Handlers
+// ============================================================================
+
+priv fn drelay_handle_status(
+    db: SqliteDb,
+    data_dir: str,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    match try drelay_build_status_json(db, data_dir) {
+        .Ok(json) => .Ok { result_json: json, events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("relay_error") },
+    }
+}
+
+priv fn drelay_handle_devices(db: SqliteDb) -> HostApiCallResult needs { SqliteFfi } {
+    match try drelay_build_devices_array_json(db) {
+        .Ok(arr) => .Ok { result_json: "{\"devices\":$arr}", events: [] },
+        .Err(err) => .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+}
+
+priv fn drelay_handle_configure(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let url_patch: Option<str> = match drelay_opt_nullable_str(doc, "url") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => .None,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let secret_patch = match drelay_opt_nullable_str(doc, "joinSecret") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let prev = match try drelay_load_config(db) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let identity = match try drelay_load_identity(data_dir) {
+        .Ok(id) => id,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("relay_error") },
+    }
+
+    let next_cfg = match url_patch {
+        .None => drelay_default_config(),
+        .Some(raw) if raw.trim().is_empty() => drelay_default_config(),
+        .Some(raw) => {
+            let normalized = match drelay_normalize_url(raw) {
+                .Ok(u) => u,
+                .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_relay_url") },
+            }
+            let next_secret: Option<str> = match secret_patch {
+                .None => if prev.managed_local { .None } else { prev.join_secret },
+                .Some(.None) => .None,
+                .Some(.Some(s)) if s.is_empty() => .None,
+                .Some(.Some(s)) => .Some(s),
+            }
+            DrelayPersistedConfig {
+                configured: true,
+                mode: "external",
+                url: .Some(normalized),
+                join_secret: next_secret,
+                managed_local: false,
+                status: "connecting",
+                relay_epoch: prev.relay_epoch,
+                error: .None,
+            }
+        },
+    }
+
+    if (try drelay_save_config(db, next_cfg, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let status_json = drelay_encode_status_json(next_cfg, identity.relay_host_id)
+    .Ok {
+        result_json: status_json.clone(),
+        events: [HostWireOutboundEvent {
+            target: "relay",
+            name: "relay:configured",
+            data_json: status_json,
+            at_ms: now_ms,
+        }],
+    }
+}
+
+priv fn drelay_handle_start_local(
+    db: SqliteDb,
+    data_dir: str,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let identity = match try drelay_load_identity(data_dir) {
+        .Ok(id) => id,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("relay_error") },
+    }
+    let prev = match try drelay_load_config(db) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let join_secret = match try host_relay_random_token(24u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("local_relay_failed") },
+    }
+    let next_cfg = DrelayPersistedConfig {
+        configured: true,
+        mode: "local",
+        url: .Some(DRELAY_DEFAULT_LOCAL_URL),
+        join_secret: .Some(join_secret),
+        managed_local: true,
+        status: "connected",
+        relay_epoch: if prev.relay_epoch > 0 { prev.relay_epoch } else { 1i64 },
+        error: .None,
+    }
+    if (try drelay_save_config(db, next_cfg, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let status_json = drelay_encode_status_json(next_cfg, identity.relay_host_id)
+    .Ok {
+        result_json: status_json.clone(),
+        events: [HostWireOutboundEvent {
+            target: "relay",
+            name: "relay:local_started",
+            data_json: status_json,
+            at_ms: now_ms,
+        }],
+    }
+}
+
+priv fn drelay_handle_create_pairing_code(
+    db: SqliteDb,
+    data_dir: str,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Fs, std.sys.Random } {
+    let mode = match drelay_opt_str_checked(doc, "mode") {
+        .Ok(.None) => "relay-only",
+        .Ok(.Some(m)) if m == "auto" || m == "relay-only" => m,
+        .Ok(.Some(_)) => return .Err { message: "mode must be 'auto' or 'relay-only'", problem_code: .Some("bad_args") },
+        .Err(msg) => return .Err { message: msg, problem_code: .Some("bad_args") },
+    }
+    let cfg = match try drelay_load_config(db) {
+        .Ok(c) => c,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(relay_url) = cfg.url else {
+        return .Err {
+            message: "Connect this host to a relay before creating a pairing code.",
+            problem_code: .Some("relay_not_connected"),
+        }
+    }
+    if cfg.status == "disabled" || cfg.status == "error" {
+        return .Err {
+            message: "Connect this host to a relay before creating a pairing code.",
+            problem_code: .Some("relay_not_connected"),
+        }
+    }
+    let identity = match try drelay_load_identity(data_dir) {
+        .Ok(id) => id,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("relay_error") },
+    }
+    let invite_token = match try host_relay_random_token(32u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("relay_invite_failed") },
+    }
+    let pair_nonce = match try host_relay_random_token(24u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("relay_invite_failed") },
+    }
+    let invite_id_tok = match try host_relay_random_token(9u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("relay_invite_failed") },
+    }
+    let invite_id = "inv-$invite_id_tok"
+    let tok_bytes = std.bytes.Bytes.with_capacity(invite_token.len())
+    tok_bytes.push_str(invite_token)
+    let invite_hash = host_relay_sha256_b64url(tok_bytes.view_of())
+    let expires_at = now_ms + HOST_RELAY_INVITE_TTL_MS
+
+    // Persist invite strictly in unified `yuki.sqlite:setting('pairing.invite.<id>')`!
+    let invite = UnifiedPairingInvite {
+        invite_id,
+        invite_hash,
+        label: "relay-pairing",
+        scopes: ["*"],
+        max_uses: 5i64,
+        uses_left: 5i64,
+        expires_at,
+        revoked_at: .None,
+        redeemed_at: .None,
+        redeemed_device_id: .None,
+        created_at: now_ms,
+    }
+    if (try device_store_create_invite(db, invite, now_ms)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let host_name = match try db.prepare("SELECT name FROM machine WHERE kind = 'primary' LIMIT 1;") {
+        .Ok(s) => {
+            let n = if (try s.step()) is .Ok(.Row) {
+                match try s.column_text(0) {
+                    .Ok(v) => v,
+                    .Err(_) => "yuki-host",
+                }
+            } else {
+                "yuki-host"
+            }
+            s.finalize_quiet()
+            n
+        },
+        .Err(_) => "yuki-host",
+    }
+
+    // Build exact `PairingOfferV2` matching `packages/relay-contract/src/protocol.ts`.
+    let ow = std.json.Writer.with_capacity(512)
+    ow.begin_object()
+    ow.field_i64("v", 2i64)
+    ow.field_str("relayHostId", identity.relay_host_id)
+    ow.field_str("hostName", host_name)
+    ow.field_str("hostX25519PubB64", identity.x25519_pub_b64)
+    ow.field_str("hostEd25519PubB64", identity.ed25519_pub_b64)
+    ow.key("directOrigins")
+    ow.begin_array()
+    ow.end_array()
+    ow.field_str("pairNonce", pair_nonce)
+    ow.field_i64("expiresAt", expires_at)
+    ow.key("relay")
+    ow.begin_object()
+    ow.field_str("url", relay_url)
+    ow.field_i64("relayEpoch", cfg.relay_epoch)
+    ow.field_str("inviteToken", invite_token)
+    ow.field_i64("inviteExpiresAt", expires_at)
+    ow.end_object()
+    ow.field_str("mode", mode)
+    ow.end_object()
+    let offer_json = ow.finish()
+
+    let offer_bytes = std.bytes.Bytes.with_capacity(offer_json.len())
+    offer_bytes.push_str(offer_json)
+    let code_b64url = host_relay_b64url_encode(offer_bytes.view_of())
+    let uri = "yuki://pair?v=2&code=$code_b64url"
+
+    let out = std.bytes.Bytes.with_capacity(offer_json.len() + uri.len() + 64)
+    out.push_str("{\"uri\":")
+    out.push_str(std.json.encode<str>(uri))
+    out.push_str(",\"offer\":")
+    out.push_str(offer_json)
+    out.push_str(",\"expiresAt\":")
+    out.push_i64(expires_at)
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn drelay_handle_revoke_device(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let device_id = match drelay_opt_str_checked(doc, "deviceId") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "relay.revokeDevice requires deviceId", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let revoked = match try device_store_revoke(db, device_id, now_ms) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let _ = rt.auth_required
+    let ev_w = std.json.Writer.with_capacity(128)
+    ev_w.begin_object()
+    ev_w.field_str("deviceId", device_id)
+    ev_w.field_bool("revoked", revoked)
+    ev_w.field_i64("revokedAt", now_ms)
+    ev_w.end_object()
+    let ev_json = ev_w.finish()
+    .Ok {
+        result_json: "{\"revoked\":${if revoked { "true" } else { "false" }}}",
+        events: [HostWireOutboundEvent {
+            target: "relay",
+            name: "device:revoked",
+            data_json: ev_json,
+            at_ms: now_ms,
+        }],
+    }
+}
+
+priv fn drelay_lookup_ssh_host_updated_at(
+    db: SqliteDb,
+    host_id: str,
+) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT updated_at FROM ssh_host WHERE id = ?1 AND removed_at IS NULL LIMIT 1;")?
+    defer stmt.finalize_quiet()
+    stmt.bind_text(1, host_id)?
+    match stmt.step()? {
+        .Row => .Some(stmt.column_i64(0)),
+        .Done => .None,
+    }
+}
+
+priv fn drelay_handle_devbox(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, std.sys.Random } {
+    if caller.device_id.is_some() {
+        return .Err {
+            message: "Open Devbox from the local desktop",
+            problem_code: .Some("local_only"),
+        }
+    }
+    let host_id = match drelay_opt_str_checked(doc, "hostId") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "relay.devbox requires hostId", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let paired_host_id = match drelay_opt_str_checked(doc, "pairedHostId") {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let fallback = match drelay_opt_bool_checked(doc, "fallback") {
+        .Ok(.Some(b)) => b,
+        .Ok(.None) => false,
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("bad_args") },
+    }
+    let host_opt = match try drelay_lookup_ssh_host_updated_at(db, host_id) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if host_opt.is_none() {
+        return .Err {
+            message: "SSH host '$host_id' not found",
+            problem_code: .Some("unknown_ssh_host"),
+        }
+    }
+
+    let offer_json_opt: Option<str> = .None
+    let resolved_paired_id = ""
+    if paired_host_id is .Some(pid) {
+        if !host_relay_valid_device_id(pid) {
+            return .Err { message: "Invalid Devbox host id", problem_code: .Some("bad_args") }
+        }
+        resolved_paired_id = pid
+    } else {
+        // Check saved/staged Devbox offer for `host_id` (or fail closed with `ssh_failed` when offline).
+        let offer_key = "${DRELAY_DEVBOX_OFFER_PREFIX}$host_id"
+        let saved_offer = match try host_db_get_setting(db, offer_key) {
+            .Ok(v) => v,
+            .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+        }
+        let .Some(row) = saved_offer else {
+            return .Err {
+                message: "SSH host '$host_id' is unreachable for Devbox offer discovery",
+                problem_code: .Some("ssh_failed"),
+            }
+        }
+        let ob = std.bytes.Bytes.with_capacity(row.value.len())
+        ob.push_str(row.value)
+        let cur = std.json.Cursor.new(ob.view_of())
+        let odoc = match try cur.next_doc() {
+            .Ok(.Some(d)) => d,
+            _ => return .Err { message: "Invalid Devbox pairing response", problem_code: .Some("invalid_pairing") },
+        }
+        let rid = acp_json_opt_str(odoc, "relayHostId") ?? ""
+        let xpub = acp_json_opt_str(odoc, "hostX25519PubB64") ?? ""
+        let epub = acp_json_opt_str(odoc, "hostEd25519PubB64") ?? ""
+        let nonce = acp_json_opt_str(odoc, "pairNonce") ?? ""
+        let hname = acp_json_opt_str(odoc, "hostName") ?? ""
+        let exp = acp_json_opt_i64(odoc, "expiresAt") ?? 0
+        let epoch = acp_json_opt_i64(odoc, "relayEpoch") ?? 0
+        if !host_relay_valid_device_id(rid) || xpub.is_empty() || epub.is_empty() || nonce.is_empty() || hname.is_empty() || exp <= 0 || epoch <= 0 {
+            return .Err { message: "Invalid Devbox pairing response", problem_code: .Some("invalid_pairing") }
+        }
+        resolved_paired_id = rid
+        offer_json_opt = .Some(row.value)
+    }
+
+    let ticket = match try host_relay_random_token(32u64) {
+        .Ok(t) => t,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("relay_error") },
+    }
+    let tk_bytes = std.bytes.Bytes.with_capacity(ticket.len())
+    tk_bytes.push_str(ticket)
+    let tk_hash = host_relay_sha256_b64url(tk_bytes.view_of())
+    let tw = std.json.Writer.with_capacity(160)
+    tw.begin_object()
+    tw.field_str("hostId", host_id)
+    tw.field_str("pairedHostId", resolved_paired_id)
+    tw.field_bool("fallback", fallback)
+    tw.field_i64("createdAt", now_ms)
+    tw.end_object()
+    let tk_json = tw.finish()
+    let save_err = try {
+        db.with_transaction({ =>
+            let _ = host_db_set_setting(db, "${DRELAY_DEVBOX_TICKET_PREFIX}$tk_hash", tk_json, now_ms)?
+        })?
+    }
+    if save_err is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ticket\":")
+    out.push_str(std.json.encode<str>(ticket))
+    if offer_json_opt is .Some(ojson) {
+        out.push_str(",\"offer\":")
+        out.push_str(ojson)
+    }
+    out.push_byte('}')
+    .Ok { result_json: out.into_str_lossy(), events: [] }
+}
+
+priv fn drelay_handle_devbox_pair(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    caller: CallerContext,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    if caller.device_id.is_some() {
+        return .Err {
+            message: "Pair a phone from the local desktop",
+            problem_code: .Some("local_only"),
+        }
+    }
+    let host_id = match drelay_opt_str_checked(doc, "hostId") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "relay.devboxPair requires hostId", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let expected_updated_at = match drelay_opt_i64_checked(doc, "updatedAt") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err { message: "relay.devboxPair requires integer updatedAt", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m.clone(), problem_code: .Some("bad_args") },
+    }
+    let current_updated_at = match try drelay_lookup_ssh_host_updated_at(db, host_id) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err {
+            message: "SSH host '$host_id' not found",
+            problem_code: .Some("unknown_ssh_host"),
+        },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if current_updated_at != expected_updated_at {
+        return .Err {
+            message: "SSH host changed. Open pairing again.",
+            problem_code: .Some("ssh_host_changed"),
+        }
+    }
+
+    let pair_key = "${DRELAY_DEVBOX_PAIR_PREFIX}$host_id"
+    let saved_opt = match try host_db_get_setting(db, pair_key) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let .Some(saved) = saved_opt else {
+        return .Err {
+            message: "Check that the Devbox Host is running and connected to its relay.",
+            problem_code: .Some("devbox_pair_failed"),
+        }
+    }
+    let sb = std.bytes.Bytes.with_capacity(saved.value.len())
+    sb.push_str(saved.value)
+    let cur = std.json.Cursor.new(sb.view_of())
+    let pdoc = match try cur.next_doc() {
+        .Ok(.Some(d)) => d,
+        _ => return .Err { message: "Invalid Devbox pairing link", problem_code: .Some("invalid_pairing") },
+    }
+    let uri = acp_json_opt_str(pdoc, "uri") ?? ""
+    let offer_exp = acp_json_opt_i64(pdoc, "expiresAt") ?? 0i64
+    let invite_exp = acp_json_opt_i64(pdoc, "inviteExpiresAt") ?? offer_exp
+    if uri.is_empty() || !drelay_starts_with_ci(uri, "yuki://pair?") {
+        return .Err { message: "Invalid Devbox pairing link", problem_code: .Some("invalid_pairing") }
+    }
+    let deadline = relay_pair_deadline(now_ms, offer_exp, invite_exp)
+    if deadline <= 0i64 {
+        return .Err { message: "Devbox pairing link expired", problem_code: .Some("expired_pairing") }
+    }
+
+    let w = std.json.Writer.with_capacity(uri.len() + 64)
+    w.begin_object()
+    w.field_str("uri", uri)
+    w.field_i64("expiresAt", deadline)
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+// ============================================================================
+// Unit Tests (All 8 Ops, State Target, Unified yuki.sqlite — ZERO Legacy DBs)
+// ============================================================================
+
+test "D04 domain_relay_devbox: all 8 P0 ops, state target, unified yuki.sqlite storage & immediate revocation" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-drelay")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_000_000_000i64
+        let _ = host_db_ensure_primary_machine(db, "mac-studio", .Some(tmp.path()), server_platform(), now)?
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, created_at) VALUES ('ssh-dbx', 'ssh', 'devbox-1', 'offline', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at)
+             VALUES ('sh-dbx', 'ssh-dbx', 'Devbox 1', 'devbox.internal', 22, 'manual', 1000, 5000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+        let remote_caller = CallerContext.paired(2u64, "phone-001", .RelayE2ee, .Some(["*"]), .None, now)
+
+        // 0. Exact 8 ops exported.
+        assert domain_relay_devbox_ops().len() == 8
+        assert domain_relay_devbox_dispatch(db, mut rt, "machines", "resources", "{}", owner, now).is_none()
+
+        // 1. Initial `relay.status` is disabled; `relay.createPairingCode` refuses while disabled.
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "status", "{}", owner, now) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"configured\":false")
+                assert result_json.contains("\"status\":\"disabled\"")
+                assert result_json.contains("\"url\":null")
+            },
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "createPairingCode", "{}", owner, now) {
+            .Some(.Err { problem_code: .Some("relay_not_connected"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 2. `relay.configure` validates URL, normalizes https -> wss, and persists to `setting('relay.config')`.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":\"ftp://bad.example\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("bad_relay_url"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":\"https://Relay.Example.com:8443/\",\"joinSecret\":\"sec-1\"}",
+            owner, now + 100,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"configured\":true")
+                assert result_json.contains("\"url\":\"wss://relay.example.com:8443\"")
+                assert result_json.contains("\"status\":\"connecting\"")
+            },
+            _ => assert false,
+        }
+
+        // 3. `relay.startLocal` activates local managed LAN relay mode.
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "startLocal", "{}", owner, now + 200) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"configured\":true")
+                assert result_json.contains("\"managedLocal\":true")
+                assert result_json.contains("\"status\":\"connected\"")
+            },
+            _ => assert false,
+        }
+
+        // 4. `relay.createPairingCode` issues v2 `yuki://pair?v=2&code=...` URI and stores invite in `yuki.sqlite`.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "createPairingCode",
+            "{\"mode\":\"auto\"}",
+            owner, now + 300,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"uri\":\"yuki://pair?v=2&code=")
+                assert result_json.contains("\"v\":2")
+                assert result_json.contains("\"mode\":\"auto\"")
+                assert result_json.contains("\"expiresAt\":${now + 300 + HOST_RELAY_INVITE_TTL_MS}")
+            },
+            _ => assert false,
+        }
+        let inv_count = db.query_i64("SELECT COUNT(*) FROM setting WHERE key LIKE 'pairing.invite.%';")?
+        assert inv_count == 1
+
+        // 5. Register paired device in unified `yuki.sqlite:paired_device`, inspect via `relay.devices`,
+        //    then revoke via `relay.revokeDevice` and verify immediate revocation + event emission!
+        let _ = device_store_register_e2ee(
+            db,
+            DeviceRegisterE2eeInput {
+                device_id: "phone-001",
+                device_name: "My Phone",
+                pub_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                transport: "relay",
+            },
+            now + 400,
+        )?
+        assert device_store_is_active(db, "phone-001", now + 450)
+        match domain_relay_devbox_dispatch(db, mut rt, "relay", "devices", "{}", owner, now + 450) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"id\":\"phone-001\"")
+                assert result_json.contains("\"name\":\"My Phone\"")
+                assert result_json.contains("\"revokedAt\":null")
+            },
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "revokeDevice",
+            "{\"deviceId\":\"phone-001\"}",
+            owner, now + 500,
+        ) {
+            .Some(.Ok { result_json, events }) => {
+                assert result_json == "{\"revoked\":true}"
+                assert events.len() == 1
+                assert events[0].target == "relay" && events[0].name == "device:revoked"
+                assert events[0].data_json.contains("\"deviceId\":\"phone-001\"")
+            },
+            _ => assert false,
+        }
+        assert !device_store_is_active(db, "phone-001", now + 501)
+
+        // 6. State target `relay` projects exact `status` & `devices` sections.
+        let snap = match domain_relay_devbox_project_state(db, rt, "relay", false, now + 600) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap.sections.len() == 2
+        assert snap.sections[0].name == "status" && snap.sections[0].json.contains("\"managedLocal\":true")
+        assert snap.sections[1].name == "devices" && snap.sections[1].json.contains("\"revokedAt\":${now + 500}")
+
+        // 7. `relay.devbox` & `relay.devboxPair`: local_only guard, ssh_host_changed check, and valid ticket/pair URI.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-dbx\",\"pairedHostId\":\"abcdef123456\",\"fallback\":true}",
+            remote_caller, now + 700,
+        ) {
+            .Some(.Err { problem_code: .Some("local_only"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devbox",
+            "{\"hostId\":\"sh-dbx\",\"pairedHostId\":\"abcdef123456\",\"fallback\":true}",
+            owner, now + 700,
+        ) {
+            .Some(.Ok { result_json, .. }) => assert result_json.contains("\"ticket\":\""),
+            _ => assert false,
+        }
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devboxPair",
+            "{\"hostId\":\"sh-dbx\",\"updatedAt\":9999}",
+            owner, now + 710,
+        ) {
+            .Some(.Err { problem_code: .Some("ssh_host_changed"), .. }) => (),
+            _ => assert false,
+        }
+        let pair_exp = now + 120_000
+        let _ = host_db_set_setting(
+            db,
+            "devbox.pair_offer.sh-dbx",
+            "{\"uri\":\"yuki://pair?v=2&code=TESTCODE\",\"expiresAt\":$pair_exp,\"inviteExpiresAt\":$pair_exp}",
+            now + 720,
+        )?
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "devboxPair",
+            "{\"hostId\":\"sh-dbx\",\"updatedAt\":5000}",
+            owner, now + 730,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"uri\":\"yuki://pair?v=2&code=TESTCODE\"")
+                assert result_json.contains("\"expiresAt\":$pair_exp")
+            },
+            _ => assert false,
+        }
+
+        // 8. ZERO legacy device SQLite files created anywhere in `tmp`!
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), "pairing.sqlite"))?
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), "relay-devices.sqlite"))?
+        assert !std.sys.Fs.exists(std.path.join(tmp.path(), "devbox-devices.sqlite"))?
+
+        // 9. `relay.configure` with `url: null` disables relay cleanly.
+        match domain_relay_devbox_dispatch(
+            db, mut rt, "relay", "configure",
+            "{\"url\":null}",
+            owner, now + 800,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"configured\":false")
+                assert result_json.contains("\"status\":\"disabled\"")
+            },
+            _ => assert false,
+        }
+    }
+}

@@ -1,0 +1,1441 @@
+namespace yuki_server
+
+// ============================================================================
+// D02 Usage (`domain_usage.blood`)
+// ============================================================================
+//
+// Implements all 3 P0 canonical `usage.*` Wire ops:
+//   `refreshPricing`, `setCustomPrice`, `deleteCustomPrice`
+// and the `usage` state target with ALL 9 exact `@yuki/client-contracts` sections:
+//   `agents`, `days`, `providers`, `models`, `routines`, `hourly`, `since`,
+//   `customPrices`, `pricing`.
+//
+// Invariants enforced:
+// - Postmortem 200: authoritative non-negative finite `provider_cost` (including
+//   explicit `0.0` free requests) ALWAYS takes precedence over custom overrides
+//   and stored `cost`. Next priority is host-persisted `usage_custom_price`,
+//   then `price_known = 1` valid `cost`, then built-in catalog pricing. Unpriced
+//   requests keep `cost = 0.0` and increment `unpriced` + `unpricedTokens`.
+// - Sub-micro-USD precision: sums `f64` USD across all rows in every aggregate
+//   group before any rounding/micro-USD conversion (never truncating per row).
+
+priv const DUSAGE_HOUR_MS: i64 = 3_600_000
+priv const DUSAGE_WIN_5H_MS: i64 = 18_000_000
+priv const DUSAGE_WIN_24H_MS: i64 = 86_400_000
+priv const DUSAGE_WIN_7D_MS: i64 = 604_800_000
+priv const DUSAGE_WIN_30D_MS: i64 = 2_592_000_000
+priv const DUSAGE_HOURLY_WIN_MS: i64 = 5_616_000_000 // 65 days
+priv const DUSAGE_SETTING_PRICING_UPDATED_AT: str = "usage.pricing.updatedAt"
+
+priv struct DusageCustomPrice {
+    provider: str
+    model: str
+    input: f64
+    output: f64
+    cache_read: f64
+    cache_write: f64
+    cache_write_1h: f64
+    updated_at: i64
+}
+
+priv struct DusageCatalogRate {
+    provider: str
+    model: str
+    input: f64
+    output: f64
+    cache_read: f64
+    cache_write: f64
+    cache_write_1h: f64
+}
+
+priv struct DusageRawRow {
+    at: i64
+    agent_id: Option<str>
+    provider: str
+    model: str
+    input: i64
+    output: i64
+    cache_read: i64
+    cache_write: i64
+    cache_write_1h: i64
+    reasoning: i64
+    total: i64
+    cache_reported: bool
+    stored_cost: f64
+    stored_price_known: bool
+    provider_cost: Option<f64>
+    failed: bool
+}
+
+@derive(Copy)
+priv struct DusageEval {
+    cost: f64
+    provider_cost: f64
+    price_known: bool
+    cache_savings: f64
+}
+
+priv struct DusageAcc {
+    requests: i64
+    failed: i64
+    input: i64
+    output: i64
+    cache_read: i64
+    cache_write: i64
+    cache_write_1h: i64
+    reasoning: i64
+    total: i64
+    cost: f64
+    provider_cost: f64
+    unpriced: i64
+    unpriced_tokens: i64
+    cache_reported_requests: i64
+    cache_reported_prompt: i64
+    cache_reported_read: i64
+    cache_savings: f64
+}
+
+priv fn dusage_acc_empty() -> DusageAcc {
+    DusageAcc {
+        requests: 0,
+        failed: 0,
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        cache_write_1h: 0,
+        reasoning: 0,
+        total: 0,
+        cost: 0.0,
+        provider_cost: 0.0,
+        unpriced: 0,
+        unpriced_tokens: 0,
+        cache_reported_requests: 0,
+        cache_reported_prompt: 0,
+        cache_reported_read: 0,
+        cache_savings: 0.0,
+    }
+}
+
+priv fn dusage_acc_add(mut acc: DusageAcc, row: DusageRawRow, ev: DusageEval) {
+    acc.requests += 1
+    if row.failed {
+        acc.failed += 1
+    }
+    acc.input += row.input
+    acc.output += row.output
+    acc.cache_read += row.cache_read
+    acc.cache_write += row.cache_write
+    acc.cache_write_1h += row.cache_write_1h
+    acc.reasoning += row.reasoning
+    acc.total += row.total
+    if ev.price_known {
+        acc.cost = acc.cost + ev.cost
+        acc.provider_cost = acc.provider_cost + ev.provider_cost
+        acc.cache_savings = acc.cache_savings + ev.cache_savings
+    } else {
+        acc.unpriced += 1
+        acc.unpriced_tokens += row.total
+    }
+    if row.cache_reported {
+        acc.cache_reported_requests += 1
+        acc.cache_reported_prompt += row.input + row.cache_read + row.cache_write
+        acc.cache_reported_read += row.cache_read
+    }
+}
+
+// ============================================================================
+// Standard Module Exports (`ops`, `dispatch`, `project_state`)
+// ============================================================================
+
+/// Returns the 3 canonical P0 `usage.*` Wire operation descriptors.
+pub fn domain_usage_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(3)
+    ops.push(HostWireOpDesc { name: "usage.refreshPricing", target: "usage", action: "refreshPricing", description: "Refresh model pricing catalog and re-evaluate usage costs" })
+    ops.push(HostWireOpDesc { name: "usage.setCustomPrice", target: "usage", action: "setCustomPrice", description: "Upsert a host-persisted custom model price override" })
+    ops.push(HostWireOpDesc { name: "usage.deleteCustomPrice", target: "usage", action: "deleteCustomPrice", description: "Delete a host-persisted custom model price override" })
+    ops
+}
+
+/// Dispatches canonical `usage.*` calls. Returns `.None` for unrelated targets/actions.
+pub fn domain_usage_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi } {
+    if target != "usage" {
+        return .None
+    }
+    let known = action == "refreshPricing"
+        || action == "setCustomPrice"
+        || action == "deleteCustomPrice"
+    if !known {
+        return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "insufficient_scope: $target.$action",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let args_bytes = std.bytes.Bytes.with_capacity(src.len())
+    args_bytes.push_str(src)
+    let args_cur = std.json.Cursor.new(args_bytes.view_of())
+    let doc_opt = try {
+        args_cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") })
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    if kind != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    }
+    let _ = rt.auth_required
+    if action == "refreshPricing" {
+        return .Some(dusage_handle_refresh_pricing(db, now_ms))
+    }
+    if action == "setCustomPrice" {
+        return .Some(dusage_handle_set_custom_price(db, doc, now_ms))
+    }
+    if action == "deleteCustomPrice" {
+        return .Some(dusage_handle_delete_custom_price(db, doc, now_ms))
+    }
+    .None
+}
+
+/// Projects the `usage` state target with ALL 9 exact sections:
+/// `agents`, `days`, `providers`, `models`, `routines`, `hourly`, `since`, `customPrices`, `pricing`.
+pub fn domain_usage_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi } {
+    if target != "usage" {
+        return .None
+    }
+    let _ = rt.auth_required
+    let _ = compact
+    match try dusage_build_state_snapshot(db, now_ms) {
+        .Ok(snap) => .Some(snap),
+        .Err(_) => .None,
+    }
+}
+
+// ============================================================================
+// Float, String, Date, and Built-In Pricing Helpers
+// ============================================================================
+
+priv fn dusage_is_finite_nonneg(v: f64) -> bool {
+    v == v && v >= 0.0 && v <= 1.7976931348623157e308
+}
+
+priv fn dusage_to_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn dusage_dashed(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        out.push_byte(if b == '.' { '-' } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn dusage_canonical_provider(raw: str) -> str {
+    let p = dusage_to_lower(raw.trim())
+    if p == "claude" { return "anthropic" }
+    if p == "codex" { return "openai" }
+    if p == "gemini" { return "google" }
+    if p == "vibe" { return "mistral" }
+    if p == "grok" { return "xai" }
+    if p == "qwen" { return "alibaba" }
+    if p == "deepseek-ai" { return "deepseek" }
+    if p == "zhipu" { return "zhipuai" }
+    if p == "z-ai" { return "zai" }
+    if p == "bedrock" { return "amazon-bedrock" }
+    if p == "vertex" { return "google-vertex" }
+    p
+}
+
+priv fn dusage_strip_model_prefix(model_lower: str) -> str {
+    let n = model_lower.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let b = model_lower.byte(i)
+        if b == '/' || b == ':' {
+            if i + 1 < n {
+                start = i + 1
+            }
+        }
+    }
+    if start == 0 {
+        return model_lower.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        out.push_byte(model_lower.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn dusage_builtin_catalog() -> Vec<DusageCatalogRate> {
+    let cat: Vec<DusageCatalogRate> = Vec.with_capacity(14)
+    cat.push(DusageCatalogRate { provider: "anthropic", model: "claude-opus-4-6", input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25, cache_write_1h: 10.0 })
+    cat.push(DusageCatalogRate { provider: "anthropic", model: "claude-sonnet-4-6", input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75, cache_write_1h: 6.0 })
+    cat.push(DusageCatalogRate { provider: "anthropic", model: "claude-sonnet-4-5", input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75, cache_write_1h: 6.0 })
+    cat.push(DusageCatalogRate { provider: "anthropic", model: "claude-haiku-4-5", input: 1.0, output: 5.0, cache_read: 0.1, cache_write: 1.25, cache_write_1h: 2.0 })
+    cat.push(DusageCatalogRate { provider: "openai", model: "gpt-5", input: 1.25, output: 10.0, cache_read: 0.125, cache_write: 0.0, cache_write_1h: 0.0 })
+    cat.push(DusageCatalogRate { provider: "openai", model: "gpt-5-codex", input: 1.25, output: 10.0, cache_read: 0.125, cache_write: 0.0, cache_write_1h: 0.0 })
+    cat.push(DusageCatalogRate { provider: "openai", model: "gpt-4.1", input: 2.0, output: 8.0, cache_read: 0.5, cache_write: 0.0, cache_write_1h: 0.0 })
+    cat.push(DusageCatalogRate { provider: "openai", model: "o3", input: 2.0, output: 8.0, cache_read: 0.5, cache_write: 0.0, cache_write_1h: 0.0 })
+    cat.push(DusageCatalogRate { provider: "openai", model: "o4-mini", input: 1.1, output: 4.4, cache_read: 0.275, cache_write: 0.0, cache_write_1h: 0.0 })
+    cat.push(DusageCatalogRate { provider: "google", model: "gemini-2.5-pro", input: 1.25, output: 10.0, cache_read: 0.3125, cache_write: 0.0, cache_write_1h: 0.0 })
+    cat.push(DusageCatalogRate { provider: "google", model: "gemini-2.5-flash", input: 0.3, output: 2.5, cache_read: 0.075, cache_write: 0.0, cache_write_1h: 0.0 })
+    cat.push(DusageCatalogRate { provider: "deepseek", model: "deepseek-chat", input: 0.27, output: 1.1, cache_read: 0.07, cache_write: 0.0, cache_write_1h: 0.0 })
+    cat.push(DusageCatalogRate { provider: "deepseek", model: "deepseek-reasoner", input: 0.55, output: 2.19, cache_read: 0.14, cache_write: 0.0, cache_write_1h: 0.0 })
+    cat.push(DusageCatalogRate { provider: "xai", model: "grok-3", input: 3.0, output: 15.0, cache_read: 0.75, cache_write: 0.0, cache_write_1h: 0.0 })
+    cat
+}
+
+priv fn dusage_match_custom_index(
+    customs: Vec<DusageCustomPrice>,
+    provider: str,
+    model: str,
+) -> Option<u64> {
+    if customs.is_empty() {
+        return .None
+    }
+    let prov_raw = dusage_to_lower(provider.trim())
+    let prov_canon = dusage_canonical_provider(provider)
+    let mod_raw = dusage_to_lower(model.trim())
+    let mod_bare = dusage_strip_model_prefix(mod_raw)
+    let mod_dash = dusage_dashed(mod_bare)
+
+    // 1. Exact provider + exact model.
+    for i in 0..customs.len() {
+        let c = customs[i]
+        let cp = dusage_to_lower(c.provider)
+        let cm = dusage_to_lower(c.model)
+        if !cp.is_empty() && (cp == prov_raw || cp == prov_canon) && cm == mod_raw {
+            return .Some(i)
+        }
+    }
+    // 2. Wildcard provider ("") + exact model.
+    for i in 0..customs.len() {
+        let c = customs[i]
+        if c.provider.is_empty() && dusage_to_lower(c.model) == mod_raw {
+            return .Some(i)
+        }
+    }
+    // 3. Exact provider + normalized dashed model.
+    for i in 0..customs.len() {
+        let c = customs[i]
+        let cp = dusage_to_lower(c.provider)
+        let cm_dash = dusage_dashed(dusage_strip_model_prefix(dusage_to_lower(c.model)))
+        if !cp.is_empty() && (cp == prov_raw || cp == prov_canon) && cm_dash == mod_dash {
+            return .Some(i)
+        }
+    }
+    // 4. Wildcard provider ("") + normalized dashed model.
+    for i in 0..customs.len() {
+        let c = customs[i]
+        let cm_dash = dusage_dashed(dusage_strip_model_prefix(dusage_to_lower(c.model)))
+        if c.provider.is_empty() && cm_dash == mod_dash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn dusage_match_catalog_index(
+    catalog: Vec<DusageCatalogRate>,
+    provider: str,
+    model: str,
+) -> Option<u64> {
+    let prov_canon = dusage_canonical_provider(provider)
+    let mod_bare = dusage_strip_model_prefix(dusage_to_lower(model.trim()))
+    let mod_dash = dusage_dashed(mod_bare)
+    if mod_bare.is_empty() || mod_bare == "default" || mod_bare == "auto" || mod_bare == "free" {
+        return .None
+    }
+    for i in 0..catalog.len() {
+        let r = catalog[i]
+        if r.provider == prov_canon && (r.model == mod_bare || dusage_dashed(r.model) == mod_dash) {
+            return .Some(i)
+        }
+    }
+    for i in 0..catalog.len() {
+        let r = catalog[i]
+        if r.model == mod_bare || dusage_dashed(r.model) == mod_dash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn dusage_quote_rates(
+    row: DusageRawRow,
+    inp_rate: f64,
+    out_rate: f64,
+    cr_rate: f64,
+    cw_rate: f64,
+    cw1h_rate: f64,
+) -> (f64, f64) {
+    let cw1h = if row.cache_write_1h > 0 { row.cache_write_1h } else { 0 }
+    let cw5m = if row.cache_write > cw1h { row.cache_write - cw1h } else { 0 }
+    let eff_cw1h_rate = if cw1h_rate > 0.0 { cw1h_rate } else { cw_rate }
+    let cost = (row.input.to_f64() * inp_rate
+        + row.output.to_f64() * out_rate
+        + row.cache_read.to_f64() * cr_rate
+        + cw5m.to_f64() * cw_rate
+        + cw1h.to_f64() * eff_cw1h_rate) / 1_000_000.0
+    let savings = if row.cache_reported && row.cache_read > 0 && inp_rate > cr_rate {
+        row.cache_read.to_f64() * (inp_rate - cr_rate) / 1_000_000.0
+    } else {
+        0.0
+    }
+    (cost, savings)
+}
+
+/// Evaluates one usage row honoring Postmortem 200 priority:
+/// 1. Authoritative non-negative finite `provider_cost` (including explicit `0.0`) ALWAYS wins.
+/// 2. User custom price override (`usage_custom_price`).
+/// 3. Stored `cost` when `price_known = 1` and non-negative finite.
+/// 4. Built-in pricing catalog match.
+/// 5. Unpriced (`cost = 0.0, price_known = false`).
+priv fn dusage_evaluate_row(
+    row: DusageRawRow,
+    customs: Vec<DusageCustomPrice>,
+    catalog: Vec<DusageCatalogRate>,
+) -> DusageEval {
+    // Priority 1 (PM 200): authoritative provider_cost (including 0.0 free requests).
+    if row.provider_cost is .Some(pc) && dusage_is_finite_nonneg(pc) {
+        return DusageEval {
+            cost: pc,
+            provider_cost: pc,
+            price_known: true,
+            cache_savings: 0.0,
+        }
+    }
+    // Priority 2: host-persisted custom price override.
+    if dusage_match_custom_index(customs, row.provider, row.model) is .Some(idx) {
+        let c = customs[idx]
+        let (cost, savings) = dusage_quote_rates(row, c.input, c.output, c.cache_read, c.cache_write, c.cache_write_1h)
+        return DusageEval {
+            cost,
+            provider_cost: 0.0,
+            price_known: true,
+            cache_savings: savings,
+        }
+    }
+    // Priority 3: stored priced row (`price_known = 1` with valid non-negative cost).
+    if row.stored_price_known && dusage_is_finite_nonneg(row.stored_cost) {
+        return DusageEval {
+            cost: row.stored_cost,
+            provider_cost: 0.0,
+            price_known: true,
+            cache_savings: 0.0,
+        }
+    }
+    // Priority 4: built-in catalog match.
+    if dusage_match_catalog_index(catalog, row.provider, row.model) is .Some(cidx) {
+        let rate = catalog[cidx]
+        let (cost, savings) = dusage_quote_rates(row, rate.input, rate.output, rate.cache_read, rate.cache_write, rate.cache_write_1h)
+        return DusageEval {
+            cost,
+            provider_cost: 0.0,
+            price_known: true,
+            cache_savings: savings,
+        }
+    }
+    // Priority 5: unpriced.
+    DusageEval {
+        cost: 0.0,
+        provider_cost: 0.0,
+        price_known: false,
+        cache_savings: 0.0,
+    }
+}
+
+priv fn dusage_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+priv fn dusage_pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn dusage_utc_day_of(ms: i64) -> str {
+    let days = dusage_floor_div(ms, 86_400_000i64)
+    let z = days + 719468i64
+    let era = dusage_floor_div(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    let mm = dusage_pad2(m)
+    let dd = dusage_pad2(d)
+    "$year-$mm-$dd"
+}
+
+priv fn dusage_parse_opt_f64_text(raw_opt: Option<str>) -> Option<f64> {
+    let .Some(s) = raw_opt else { return .None }
+    match try std.num.parse_f64(s.trim()) {
+        .Ok(v) if v == v => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn dusage_opt_str_checked(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(s)),
+                .Err(_) => .Err("'$key' must be a string"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dusage_req_price_field(doc: std.json.Cursor, key: str, required: bool) -> Result<f64, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(entry) = entry_opt else { break }
+        if (entry.key_str() ?? "") == key {
+            let val = match try entry.value.as_f64() {
+                .Ok(f) => f,
+                .Err(_) => match try entry.value.as_i64() {
+                    .Ok(i) => i.to_f64(),
+                    .Err(_) => return .Err("$key must be a non-negative number"),
+                },
+            }
+            if !dusage_is_finite_nonneg(val) {
+                return .Err("$key must be a non-negative number")
+            }
+            return .Ok(val)
+        }
+        continue
+    }
+    if required {
+        return .Err("$key must be a non-negative number")
+    }
+    .Ok(0.0)
+}
+
+// ============================================================================
+// SQLite Queries (`usage`, `usage_custom_price`, `setting`)
+// ============================================================================
+
+priv fn dusage_load_custom_prices(db: SqliteDb) -> Vec<DusageCustomPrice> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT provider, model, CAST(input AS TEXT), CAST(output AS TEXT),
+                CAST(cache_read AS TEXT), CAST(cache_write AS TEXT),
+                CAST(cache_write_1h AS TEXT), updated_at
+         FROM usage_custom_price
+         ORDER BY model ASC, provider ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<DusageCustomPrice> = []
+    while stmt.step()? is .Row {
+        out.push(DusageCustomPrice {
+            provider: stmt.column_text(0)?,
+            model: stmt.column_text(1)?,
+            input: dusage_parse_opt_f64_text(stmt.column_text_opt(2)?) ?? 0.0,
+            output: dusage_parse_opt_f64_text(stmt.column_text_opt(3)?) ?? 0.0,
+            cache_read: dusage_parse_opt_f64_text(stmt.column_text_opt(4)?) ?? 0.0,
+            cache_write: dusage_parse_opt_f64_text(stmt.column_text_opt(5)?) ?? 0.0,
+            cache_write_1h: dusage_parse_opt_f64_text(stmt.column_text_opt(6)?) ?? 0.0,
+            updated_at: stmt.column_i64(7),
+        })
+    }
+    out
+}
+
+priv fn dusage_load_rows_since(db: SqliteDb, since_ms: i64) -> Vec<DusageRawRow> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT at, agent_id, provider, model,
+                COALESCE(input, 0), COALESCE(output, 0),
+                COALESCE(cache_read, 0), COALESCE(cache_write, 0),
+                COALESCE(cache_write_1h, 0), COALESCE(reasoning, 0),
+                COALESCE(total, 0), COALESCE(cache_reported, 0),
+                CAST(COALESCE(cost, 0) AS TEXT), COALESCE(price_known, 0),
+                CAST(provider_cost AS TEXT), status
+         FROM usage
+         WHERE at >= ?1
+         ORDER BY at ASC, id ASC;",
+    )?
+    defer stmt.finalize_quiet()
+    stmt.bind_i64(1, since_ms)?
+    let out: Vec<DusageRawRow> = []
+    while stmt.step()? is .Row {
+        let input = stmt.column_i64(4)
+        let output = stmt.column_i64(5)
+        let cache_read = stmt.column_i64(6)
+        let cache_write = stmt.column_i64(7)
+        let raw_total = stmt.column_i64(10)
+        let total = if raw_total > 0 { raw_total } else { input + output + cache_read + cache_write }
+        let pcost: Option<f64> = match dusage_parse_opt_f64_text(stmt.column_text_opt(14)?) {
+            .Some(v) if dusage_is_finite_nonneg(v) => .Some(v),
+            _ => .None,
+        }
+        let st_str = stmt.column_text(15)?
+        out.push(DusageRawRow {
+            at: stmt.column_i64(0),
+            agent_id: stmt.column_text_opt(1)?,
+            provider: stmt.column_text(2)?,
+            model: stmt.column_text(3)?,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cache_write_1h: stmt.column_i64(8),
+            reasoning: stmt.column_i64(9),
+            total,
+            cache_reported: stmt.column_i64(11) != 0,
+            stored_cost: dusage_parse_opt_f64_text(stmt.column_text_opt(12)?) ?? 0.0,
+            stored_price_known: stmt.column_i64(13) != 0,
+            provider_cost: pcost,
+            failed: st_str == "error",
+        })
+    }
+    out
+}
+
+priv fn dusage_read_since(db: SqliteDb) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare("SELECT MIN(at) FROM usage;")?
+    defer stmt.finalize_quiet()
+    match stmt.step()? {
+        .Row => stmt.column_i64_opt(0)?,
+        .Done => .None,
+    }
+}
+
+priv fn dusage_read_pricing_updated_at(db: SqliteDb) -> Option<i64> needs { SqliteFfi } fails { ServerError } {
+    let .Some(row) = host_db_get_setting(db, DUSAGE_SETTING_PRICING_UPDATED_AT)? else { return .None }
+    try {
+        .Some(std.num.parse_i64(row.value.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+// ============================================================================
+// JSON Encoding Helpers (`UsageTotals`, `CustomModelPrice`, 9 State Sections)
+// ============================================================================
+
+priv fn dusage_write_totals_fields(mut w: std.json.Writer, a: DusageAcc) {
+    w.field_i64("requests", a.requests)
+    w.field_i64("failed", a.failed)
+    w.field_i64("input", a.input)
+    w.field_i64("output", a.output)
+    w.field_i64("cacheRead", a.cache_read)
+    w.field_i64("cacheWrite", a.cache_write)
+    w.field_i64("cacheWrite1h", a.cache_write_1h)
+    w.field_i64("reasoning", a.reasoning)
+    w.field_i64("total", a.total)
+    w.field_f64("cost", a.cost)
+    w.field_f64("providerCost", a.provider_cost)
+    w.field_i64("unpriced", a.unpriced)
+    w.field_i64("unpricedTokens", a.unpriced_tokens)
+    w.field_i64("cacheReportedRequests", a.cache_reported_requests)
+    w.field_i64("cacheReportedPrompt", a.cache_reported_prompt)
+    w.field_i64("cacheReportedRead", a.cache_reported_read)
+    w.field_f64("cacheSavings", a.cache_savings)
+}
+
+priv fn dusage_write_windows(
+    mut w: std.json.Writer,
+    w5h: DusageAcc,
+    w24h: DusageAcc,
+    w7d: DusageAcc,
+    w30d: DusageAcc,
+) {
+    w.key("windows")
+    w.begin_object()
+    w.key("5h")
+    w.begin_object()
+    dusage_write_totals_fields(mut w, w5h)
+    w.end_object()
+    w.key("24h")
+    w.begin_object()
+    dusage_write_totals_fields(mut w, w24h)
+    w.end_object()
+    w.key("7d")
+    w.begin_object()
+    dusage_write_totals_fields(mut w, w7d)
+    w.end_object()
+    w.key("30d")
+    w.begin_object()
+    dusage_write_totals_fields(mut w, w30d)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn dusage_clone_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn dusage_encode_custom_price(c: DusageCustomPrice, include_applies: bool, applies: Vec<(str, str)>) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_str("provider", c.provider)
+    w.field_str("model", c.model)
+    w.field_f64("input", c.input)
+    w.field_f64("output", c.output)
+    w.field_f64("cacheRead", c.cache_read)
+    w.field_f64("cacheWrite", c.cache_write)
+    w.field_f64("cacheWrite1h", c.cache_write_1h)
+    w.field_i64("updatedAt", c.updated_at)
+    if include_applies {
+        w.key("appliesTo")
+        w.begin_array()
+        for i in 0..applies.len() {
+            let (p, m) = applies[i]
+            w.begin_object()
+            w.field_str("provider", p)
+            w.field_str("model", m)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Full 9-Section `usage` State Target Builder
+// ============================================================================
+
+priv struct DusageHourlyEntry {
+    key: str
+    hour: i64
+    agent_id: Option<str>
+    provider: str
+    model: str
+    acc: DusageAcc
+}
+
+priv struct DusageModelEntry {
+    key: str
+    provider: str
+    model: str
+    acc: DusageAcc
+}
+
+priv struct DusageDayEntry {
+    day: str
+    acc: DusageAcc
+}
+
+priv struct DusageProviderEntry {
+    provider: str
+    w5h: DusageAcc
+    w24h: DusageAcc
+    w7d: DusageAcc
+    w30d: DusageAcc
+}
+
+priv struct DusageAgentEntry {
+    key: str
+    agent_id: Option<str>
+    w5h: DusageAcc
+    w24h: DusageAcc
+    w7d: DusageAcc
+    w30d: DusageAcc
+    models: Vec<DusageModelEntry>
+}
+
+priv fn dusage_build_state_snapshot(
+    db: SqliteDb,
+    now_ms: i64,
+) -> WireTargetSnapshot needs { SqliteFfi } fails { ServerError } {
+    let customs = dusage_load_custom_prices(db)?
+    let catalog = dusage_builtin_catalog()
+    let rows = dusage_load_rows_since(db, now_ms - DUSAGE_HOURLY_WIN_MS)?
+    let evals: Vec<DusageEval> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        evals.push(dusage_evaluate_row(rows[i], customs, catalog))
+    }
+
+    let cutoff_30d = now_ms - DUSAGE_WIN_30D_MS
+    let cutoff_7d = now_ms - DUSAGE_WIN_7D_MS
+    let cutoff_24h = now_ms - DUSAGE_WIN_24H_MS
+    let cutoff_5h = now_ms - DUSAGE_WIN_5H_MS
+
+    // 1. `hourly` (65-day window).
+    let hourly_list: Vec<DusageHourlyEntry> = []
+    let hourly_idx: Map<str, u64> = Map.new()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let ev = evals[i]
+        let hour = dusage_floor_div(r.at, DUSAGE_HOUR_MS) * DUSAGE_HOUR_MS
+        let ag_tag = match r.agent_id {
+            .Some(a) => "1:$a",
+            .None => "0:",
+        }
+        let hkey = "$hour|$ag_tag|${r.provider}|${r.model}"
+        if hourly_idx.lookup(hkey) is .Some(idx) {
+            dusage_acc_add(mut hourly_list[idx].acc, r, ev)
+        } else {
+            let acc = dusage_acc_empty()
+            dusage_acc_add(mut acc, r, ev)
+            let idx = hourly_list.len()
+            hourly_idx.insert(hkey.clone(), idx)
+            hourly_list.push(DusageHourlyEntry {
+                key: hkey,
+                hour,
+                agent_id: dusage_clone_opt_str(r.agent_id),
+                provider: r.provider.clone(),
+                model: r.model.clone(),
+                acc,
+            })
+        }
+    }
+    hourly_list.sort_by { a, b => a.hour.cmp(b.hour) }
+
+    // 2. `days`, `models`, `providers`, `agents` (30-day window).
+    let day_list: Vec<DusageDayEntry> = []
+    let day_idx: Map<str, u64> = Map.new()
+    let model_list: Vec<DusageModelEntry> = []
+    let model_idx: Map<str, u64> = Map.new()
+    let prov_list: Vec<DusageProviderEntry> = []
+    let prov_idx: Map<str, u64> = Map.new()
+    let agent_list: Vec<DusageAgentEntry> = []
+    let agent_idx: Map<str, u64> = Map.new()
+
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.at < cutoff_30d {
+            continue
+        }
+        let ev = evals[i]
+
+        // Days
+        let day = dusage_utc_day_of(r.at)
+        if day_idx.lookup(day) is .Some(idx) {
+            dusage_acc_add(mut day_list[idx].acc, r, ev)
+        } else {
+            let acc = dusage_acc_empty()
+            dusage_acc_add(mut acc, r, ev)
+            let idx = day_list.len()
+            day_idx.insert(day.clone(), idx)
+            day_list.push(DusageDayEntry { day, acc })
+        }
+
+        // Models
+        let mkey = "${r.provider}|${r.model}"
+        if model_idx.lookup(mkey) is .Some(idx) {
+            dusage_acc_add(mut model_list[idx].acc, r, ev)
+        } else {
+            let acc = dusage_acc_empty()
+            dusage_acc_add(mut acc, r, ev)
+            let idx = model_list.len()
+            model_idx.insert(mkey.clone(), idx)
+            model_list.push(DusageModelEntry {
+                key: mkey.clone(),
+                provider: r.provider.clone(),
+                model: r.model.clone(),
+                acc,
+            })
+        }
+
+        // Providers
+        let p_i = match prov_idx.lookup(r.provider) {
+            .Some(idx) => idx,
+            .None => {
+                let idx = prov_list.len()
+                prov_idx.insert(r.provider.clone(), idx)
+                prov_list.push(DusageProviderEntry {
+                    provider: r.provider.clone(),
+                    w5h: dusage_acc_empty(),
+                    w24h: dusage_acc_empty(),
+                    w7d: dusage_acc_empty(),
+                    w30d: dusage_acc_empty(),
+                })
+                idx
+            },
+        }
+        dusage_acc_add(mut prov_list[p_i].w30d, r, ev)
+        if r.at >= cutoff_7d { dusage_acc_add(mut prov_list[p_i].w7d, r, ev) }
+        if r.at >= cutoff_24h { dusage_acc_add(mut prov_list[p_i].w24h, r, ev) }
+        if r.at >= cutoff_5h { dusage_acc_add(mut prov_list[p_i].w5h, r, ev) }
+
+        // Agents
+        let akey = match r.agent_id {
+            .Some(a) => "1:$a",
+            .None => "0:",
+        }
+        let a_i = match agent_idx.lookup(akey) {
+            .Some(idx) => idx,
+            .None => {
+                let idx = agent_list.len()
+                agent_idx.insert(akey.clone(), idx)
+                agent_list.push(DusageAgentEntry {
+                    key: akey.clone(),
+                    agent_id: dusage_clone_opt_str(r.agent_id),
+                    w5h: dusage_acc_empty(),
+                    w24h: dusage_acc_empty(),
+                    w7d: dusage_acc_empty(),
+                    w30d: dusage_acc_empty(),
+                    models: [],
+                })
+                idx
+            },
+        }
+        dusage_acc_add(mut agent_list[a_i].w30d, r, ev)
+        if r.at >= cutoff_7d { dusage_acc_add(mut agent_list[a_i].w7d, r, ev) }
+        if r.at >= cutoff_24h { dusage_acc_add(mut agent_list[a_i].w24h, r, ev) }
+        if r.at >= cutoff_5h { dusage_acc_add(mut agent_list[a_i].w5h, r, ev) }
+        let found_m: Option<u64> = for mi in 0..agent_list[a_i].models.len() {
+            if agent_list[a_i].models[mi].key == mkey { break .Some(mi) }
+        } else {
+            .None
+        }
+        match found_m {
+            .Some(mi) => {
+                dusage_acc_add(mut agent_list[a_i].models[mi].acc, r, ev)
+            },
+            .None => {
+                let acc = dusage_acc_empty()
+                dusage_acc_add(mut acc, r, ev)
+                agent_list[a_i].models.push(DusageModelEntry {
+                    key: mkey,
+                    provider: r.provider.clone(),
+                    model: r.model.clone(),
+                    acc,
+                })
+            },
+        }
+    }
+
+    day_list.sort_by { a, b => a.day.cmp(b.day) }
+    model_list.sort_by { a, b => b.acc.total.cmp(a.acc.total) }
+    prov_list.sort_by { a, b => b.w30d.total.cmp(a.w30d.total) }
+    agent_list.sort_by { a, b => b.w30d.total.cmp(a.w30d.total) }
+
+    // Encode Section 1: `agents`
+    let agents_w = std.json.Writer.with_capacity(512)
+    agents_w.begin_array()
+    for i in 0..agent_list.len() {
+        agent_list[i].models.sort_by { a, b => b.acc.total.cmp(a.acc.total) }
+        let ae = agent_list[i]
+        agents_w.begin_object()
+        match ae.agent_id {
+            .Some(aid) => agents_w.field_str("agentId", aid),
+            .None => agents_w.field_null("agentId"),
+        }
+        dusage_write_windows(mut agents_w, ae.w5h, ae.w24h, ae.w7d, ae.w30d)
+        agents_w.key("models")
+        agents_w.begin_array()
+        for mi in 0..ae.models.len() {
+            let m = ae.models[mi]
+            agents_w.begin_object()
+            agents_w.field_str("provider", m.provider)
+            agents_w.field_str("model", m.model)
+            dusage_write_totals_fields(mut agents_w, m.acc)
+            agents_w.end_object()
+        }
+        agents_w.end_array()
+        agents_w.end_object()
+    }
+    agents_w.end_array()
+    let agents_json = agents_w.finish()
+
+    // Encode Section 2: `days`
+    let days_w = std.json.Writer.with_capacity(256)
+    days_w.begin_array()
+    for i in 0..day_list.len() {
+        let d = day_list[i]
+        days_w.begin_object()
+        days_w.field_str("day", d.day)
+        dusage_write_totals_fields(mut days_w, d.acc)
+        days_w.end_object()
+    }
+    days_w.end_array()
+    let days_json = days_w.finish()
+
+    // Encode Section 3: `providers`
+    let prov_w = std.json.Writer.with_capacity(512)
+    prov_w.begin_array()
+    for i in 0..prov_list.len() {
+        let p = prov_list[i]
+        prov_w.begin_object()
+        prov_w.field_str("provider", p.provider)
+        dusage_write_windows(mut prov_w, p.w5h, p.w24h, p.w7d, p.w30d)
+        prov_w.end_object()
+    }
+    prov_w.end_array()
+    let providers_json = prov_w.finish()
+
+    // Encode Section 4: `models`
+    let mod_w = std.json.Writer.with_capacity(512)
+    mod_w.begin_array()
+    for i in 0..model_list.len() {
+        let m = model_list[i]
+        mod_w.begin_object()
+        mod_w.field_str("provider", m.provider)
+        mod_w.field_str("model", m.model)
+        dusage_write_totals_fields(mut mod_w, m.acc)
+        mod_w.end_object()
+    }
+    mod_w.end_array()
+    let models_json = mod_w.finish()
+
+    // Encode Section 5: `routines`
+    let routines_json = "[]"
+
+    // Encode Section 6: `hourly`
+    let hour_w = std.json.Writer.with_capacity(512)
+    hour_w.begin_array()
+    for i in 0..hourly_list.len() {
+        let h = hourly_list[i]
+        hour_w.begin_object()
+        hour_w.field_i64("hour", h.hour)
+        match h.agent_id {
+            .Some(aid) => hour_w.field_str("agentId", aid),
+            .None => hour_w.field_null("agentId"),
+        }
+        hour_w.field_str("provider", h.provider)
+        hour_w.field_str("model", h.model)
+        dusage_write_totals_fields(mut hour_w, h.acc)
+        hour_w.end_object()
+    }
+    hour_w.end_array()
+    let hourly_json = hour_w.finish()
+
+    // Encode Section 7: `since`
+    let since_json = match dusage_read_since(db)? {
+        .Some(ts) => "$ts",
+        .None => "null",
+    }
+
+    // Encode Section 8: `customPrices` (with `appliesTo` matched against distinct hourly models).
+    let applies_lists: Vec<Vec<(str, str)>> = Vec.with_capacity(customs.len())
+    for _ in 0..customs.len() {
+        applies_lists.push([])
+    }
+    let seen_pm: Map<str, bool> = Map.new()
+    for i in 0..hourly_list.len() {
+        let h = hourly_list[i]
+        let pm_key = "${h.provider}|${h.model}"
+        if seen_pm.lookup(pm_key).is_some() {
+            continue
+        }
+        seen_pm.insert(pm_key, true)
+        if dusage_match_custom_index(customs, h.provider, h.model) is .Some(cidx) {
+            applies_lists[cidx].push((h.provider.clone(), h.model.clone()))
+        }
+    }
+    let cp_out = std.bytes.Bytes.with_capacity(256)
+    cp_out.push_byte('[')
+    for i in 0..customs.len() {
+        if i > 0 { cp_out.push_byte(',') }
+        cp_out.push_str(dusage_encode_custom_price(customs[i], true, applies_lists[i]))
+    }
+    cp_out.push_byte(']')
+    let custom_prices_json = cp_out.into_str_lossy()
+
+    // Encode Section 9: `pricing`
+    let updated_at = dusage_read_pricing_updated_at(db)?
+    let pr_w = std.json.Writer.with_capacity(128)
+    pr_w.begin_object()
+    pr_w.field_u64("models", catalog.len())
+    match updated_at {
+        .Some(ts) => pr_w.field_i64("updatedAt", ts),
+        .None => pr_w.field_null("updatedAt"),
+    }
+    pr_w.field_u64("customCount", customs.len())
+    pr_w.end_object()
+    let pricing_json = pr_w.finish()
+
+    WireTargetSnapshot.from_pairs([
+        ("agents", agents_json),
+        ("days", days_json),
+        ("providers", providers_json),
+        ("models", models_json),
+        ("routines", routines_json),
+        ("hourly", hourly_json),
+        ("since", since_json),
+        ("customPrices", custom_prices_json),
+        ("pricing", pricing_json),
+    ])
+}
+
+// ============================================================================
+// 3 Canonical P0 Operation Handlers
+// ============================================================================
+
+priv fn dusage_handle_refresh_pricing(
+    db: SqliteDb,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let catalog = dusage_builtin_catalog()
+    let save_res = try {
+        db.with_transaction({ =>
+            let _ = host_db_set_setting(db, DUSAGE_SETTING_PRICING_UPDATED_AT, "$now_ms", now_ms)?
+        })?
+    }
+    if save_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("models", catalog.len())
+    w.field_i64("updatedAt", now_ms)
+    w.end_object()
+    let res_json = w.finish()
+    .Ok {
+        result_json: res_json.clone(),
+        events: [HostWireOutboundEvent {
+            target: "usage",
+            name: "usage:pricing_refreshed",
+            data_json: res_json,
+            at_ms: now_ms,
+        }],
+    }
+}
+
+priv fn dusage_handle_set_custom_price(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let model = match dusage_opt_str_checked(doc, "model") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "model must not be empty", problem_code: .Some("invalid_model") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_model") },
+    }
+    let provider = match dusage_opt_str_checked(doc, "provider") {
+        .Ok(.Some(s)) => dusage_to_lower(s.trim()),
+        .Ok(.None) => "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let input = match dusage_req_price_field(doc, "input", true) {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_price") },
+    }
+    let output = match dusage_req_price_field(doc, "output", true) {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_price") },
+    }
+    let cache_read = match dusage_req_price_field(doc, "cacheRead", false) {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_price") },
+    }
+    let cache_write = match dusage_req_price_field(doc, "cacheWrite", false) {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_price") },
+    }
+    let cache_write_1h = match dusage_req_price_field(doc, "cacheWrite1h", false) {
+        .Ok(v) => v,
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_price") },
+    }
+
+    let save_res = try {
+        db.with_transaction({ =>
+            let stmt = db.prepare(
+                "INSERT INTO usage_custom_price
+                   (provider, model, input, output, cache_read, cache_write, cache_write_1h, updated_at)
+                 VALUES (?1, ?2, CAST(?3 AS REAL), CAST(?4 AS REAL), CAST(?5 AS REAL), CAST(?6 AS REAL), CAST(?7 AS REAL), ?8)
+                 ON CONFLICT(provider, model) DO UPDATE SET
+                   input = excluded.input,
+                   output = excluded.output,
+                   cache_read = excluded.cache_read,
+                   cache_write = excluded.cache_write,
+                   cache_write_1h = excluded.cache_write_1h,
+                   updated_at = excluded.updated_at;",
+            )?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, provider)?
+            stmt.bind_text(2, model)?
+            stmt.bind_text(3, "$input")?
+            stmt.bind_text(4, "$output")?
+            stmt.bind_text(5, "$cache_read")?
+            stmt.bind_text(6, "$cache_write")?
+            stmt.bind_text(7, "$cache_write_1h")?
+            stmt.bind_i64(8, now_ms)?
+            let _ = stmt.step()?
+        })?
+    }
+    if save_res is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("db_error") }
+    }
+
+    let saved = DusageCustomPrice {
+        provider,
+        model,
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_1h,
+        updated_at: now_ms,
+    }
+    let empty_applies: Vec<(str, str)> = []
+    let res_json = dusage_encode_custom_price(saved, false, empty_applies)
+    .Ok {
+        result_json: res_json.clone(),
+        events: [HostWireOutboundEvent {
+            target: "usage",
+            name: "usage:custom_price_updated",
+            data_json: res_json,
+            at_ms: now_ms,
+        }],
+    }
+}
+
+priv fn dusage_handle_delete_custom_price(
+    db: SqliteDb,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi } {
+    let model = match dusage_opt_str_checked(doc, "model") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "model must not be empty", problem_code: .Some("invalid_model") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("invalid_model") },
+    }
+    let provider = match dusage_opt_str_checked(doc, "provider") {
+        .Ok(.Some(s)) => dusage_to_lower(s.trim()),
+        .Ok(.None) => "",
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+    let del_res: Result<bool, ServerError> = try {
+        db.with_transaction({ =>
+            let stmt = db.prepare("DELETE FROM usage_custom_price WHERE provider = ?1 AND model = ?2;")?
+            defer stmt.finalize_quiet()
+            stmt.bind_text(1, provider)?
+            stmt.bind_text(2, model)?
+            let _ = stmt.step()?
+            db.query_i64("SELECT changes();")? > 0
+        })?
+    }
+    let removed = match del_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let res_json = "{\"removed\":${if removed { "true" } else { "false" }}}"
+    .Ok {
+        result_json: res_json.clone(),
+        events: if removed {
+            [HostWireOutboundEvent {
+                target: "usage",
+                name: "usage:custom_price_deleted",
+                data_json: res_json,
+                at_ms: now_ms,
+            }]
+        } else {
+            []
+        },
+    }
+}
+
+// ============================================================================
+// Unit Tests (All 3 Ops, All 9 Sections, PM 200 Priority & Sub-Micro Precision)
+// ============================================================================
+
+test "D02 domain_usage: all 3 P0 ops, all 9 state sections, PM 200 provider-cost priority & float-sum precision" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-dusage")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let now = 1_767_000_000_000i64
+        let owner = CallerContext.local(1u64, now)
+
+        // 0. Exact 3 ops exported.
+        let ops = domain_usage_ops()
+        assert ops.len() == 3
+        assert domain_usage_dispatch(db, mut rt, "schedules", "create", "{}", owner, now).is_none()
+
+        // 1. Empty DB state projection has ALL 9 exact sections and `since: null`.
+        let empty_snap = match domain_usage_project_state(db, rt, "usage", false, now) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert empty_snap.sections.len() == 9
+        assert empty_snap.sections[0].name == "agents"
+        assert empty_snap.sections[1].name == "days"
+        assert empty_snap.sections[2].name == "providers"
+        assert empty_snap.sections[3].name == "models"
+        assert empty_snap.sections[4].name == "routines"
+        assert empty_snap.sections[5].name == "hourly"
+        assert empty_snap.sections[6].name == "since" && empty_snap.sections[6].json == "null"
+        assert empty_snap.sections[7].name == "customPrices" && empty_snap.sections[7].json == "[]"
+        assert empty_snap.sections[8].name == "pricing"
+
+        // 2. Seed PM 200 adversarial usage rows:
+        //    - Row 1: authoritative provider_cost = 1.250001 beats cost = 0 & price_known = 0
+        //    - Row 2: explicit free provider_cost = 0.0 beats cost = 9.99 & price_known = 1
+        //    - Row 3: provider_cost = NULL, price_known = 1, cost = 0.375001 -> priced
+        //    - Row 4: provider_cost = NULL, price_known = 0, cost = 10.75 (unknown model) -> UNPRICED!
+        //    - Row 5: provider_cost = -1.0 (invalid negative), price_known = 1, cost = 0.50 -> falls back to 0.50
+        //    - Rows 6-8: three sub-micro-USD requests at 0.0000004 USD each -> float sum = 0.0000012 USD
+        let t1 = now - 60_000
+        db.exec(
+            "INSERT INTO usage (at, agent_id, provider, model, input, output, cache_read, cache_write, total, cache_reported, cost, price_known, provider_cost, status) VALUES
+               ($t1, 'ag-a', 'acme', 'acme-x1', 1000, 500, 0, 0, 1500, 0, 0.0, 0, 1.250001, 'ok'),
+               ($t1, 'ag-a', 'acme', 'acme-x1', 1000, 500, 0, 0, 1500, 0, 9.99, 1, 0.0, 'ok'),
+               ($t1, 'ag-a', 'acme', 'acme-x1', 1000, 500, 0, 0, 1500, 0, 0.375001, 1, NULL, 'ok'),
+               ($t1, 'ag-a', 'acme', 'acme-unpriced', 2000, 1000, 0, 0, 3000, 0, 10.75, 0, NULL, 'ok'),
+               ($t1, 'ag-a', 'acme', 'acme-x1', 100, 100, 0, 0, 200, 0, 0.50, 1, -1.0, 'ok'),
+               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0000004, 1, NULL, 'ok'),
+               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0000004, 1, NULL, 'ok'),
+               ($t1, 'ag-b', 'micro', 'micro-m', 10, 10, 0, 0, 20, 0, 0.0000004, 1, NULL, 'ok');",
+        )?
+
+        let snap1 = match domain_usage_project_state(db, rt, "usage", false, now) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap1.sections[6].json == "$t1"
+        // Verify exact PM 200 float-sum math via `dusage_evaluate_row`:
+        // acme-x1 cost = 1.250001 + 0.0 + 0.375001 + 0.50 = 2.125002 USD (2_125_002 micros)
+        // acme-unpriced = unpriced (cost = 0, unpriced = 1, unpricedTokens = 3000)
+        // micro-m = 0.0000012 USD (1 micro after summing floats, NOT 0!)
+        let loaded = dusage_load_rows_since(db, now - DUSAGE_WIN_30D_MS)?
+        let acc_all = dusage_acc_empty()
+        let acc_micro = dusage_acc_empty()
+        let empty_customs: Vec<DusageCustomPrice> = []
+        let cat = dusage_builtin_catalog()
+        for i in 0..loaded.len() {
+            let ev = dusage_evaluate_row(loaded[i], empty_customs, cat)
+            dusage_acc_add(mut acc_all, loaded[i], ev)
+            if loaded[i].provider == "micro" {
+                dusage_acc_add(mut acc_micro, loaded[i], ev)
+            }
+        }
+        let total_micros = (acc_all.cost * 1_000_000.0 + 0.5).to_i64()
+        let micro_group_micros = (acc_micro.cost * 1_000_000.0 + 0.5).to_i64()
+        assert total_micros == 2_125_003
+        assert micro_group_micros == 1
+        assert acc_all.unpriced == 1
+        assert acc_all.unpriced_tokens == 3000
+        assert snap1.sections[3].json.contains("\"model\":\"acme-unpriced\"")
+        assert snap1.sections[3].json.contains("\"unpriced\":1")
+
+        // 3. `usage.setCustomPrice` validation + upsert + immediate re-pricing of `acme-unpriced` + `appliesTo`.
+        match domain_usage_dispatch(
+            db, mut rt, "usage", "setCustomPrice",
+            "{\"model\":\"\",\"input\":1,\"output\":2}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("invalid_model"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_usage_dispatch(
+            db, mut rt, "usage", "setCustomPrice",
+            "{\"model\":\"acme-unpriced\",\"input\":-5,\"output\":2}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("invalid_price"), .. }) => (),
+            _ => assert false,
+        }
+        match domain_usage_dispatch(
+            db, mut rt, "usage", "setCustomPrice",
+            "{\"provider\":\"ACME\",\"model\":\"acme-unpriced\",\"input\":10,\"output\":20,\"cacheRead\":1,\"cacheWrite\":2,\"cacheWrite1h\":4}",
+            owner, now + 1000,
+        ) {
+            .Some(.Ok { result_json, events }) => {
+                assert events.len() == 1 && events[0].target == "usage"
+                assert result_json.contains("\"provider\":\"acme\"")
+                assert result_json.contains("\"model\":\"acme-unpriced\"")
+            },
+            _ => assert false,
+        }
+
+        // Re-project `usage`: `acme-unpriced` is now priced AND appears in `customPrices[0].appliesTo`!
+        let snap2 = match domain_usage_project_state(db, rt, "usage", false, now + 2000) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap2.sections[7].json.contains("\"appliesTo\":[{\"provider\":\"acme\",\"model\":\"acme-unpriced\"}]")
+        assert snap2.sections[8].json.contains("\"customCount\":1")
+
+        // Verify custom price priced `acme-unpriced` (2000*10 + 1000*20)/1e6 = 0.04 USD, while `acme-x1` provider_cost STILL wins!
+        let customs_after = dusage_load_custom_prices(db)?
+        let acc_re = dusage_acc_empty()
+        for i in 0..loaded.len() {
+            dusage_acc_add(mut acc_re, loaded[i], dusage_evaluate_row(loaded[i], customs_after, cat))
+        }
+        assert acc_re.unpriced == 0
+        assert (acc_re.cost * 1_000_000.0 + 0.5).to_i64() == 2_165_003
+
+        // 4. `usage.refreshPricing` updates pricing status timestamp.
+        match domain_usage_dispatch(db, mut rt, "usage", "refreshPricing", "{}", owner, now + 3000) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"ok\":true")
+                assert result_json.contains("\"updatedAt\":${now + 3000}")
+            },
+            _ => assert false,
+        }
+        let snap3 = match domain_usage_project_state(db, rt, "usage", false, now + 3000) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap3.sections[8].json.contains("\"updatedAt\":${now + 3000}")
+
+        // 5. `usage.deleteCustomPrice` removes override.
+        match domain_usage_dispatch(
+            db, mut rt, "usage", "deleteCustomPrice",
+            "{\"provider\":\"acme\",\"model\":\"acme-unpriced\"}",
+            owner, now + 4000,
+        ) {
+            .Some(.Ok { result_json, .. }) => assert result_json == "{\"removed\":true}",
+            _ => assert false,
+        }
+        match domain_usage_dispatch(
+            db, mut rt, "usage", "deleteCustomPrice",
+            "{\"provider\":\"acme\",\"model\":\"acme-unpriced\"}",
+            owner, now + 4100,
+        ) {
+            .Some(.Ok { result_json, .. }) => assert result_json == "{\"removed\":false}",
+            _ => assert false,
+        }
+    }
+}

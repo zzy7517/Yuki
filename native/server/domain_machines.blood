@@ -1,0 +1,573 @@
+namespace yuki_server
+
+// ============================================================================
+// D01 Machines (`domain_machines.blood`)
+// ============================================================================
+//
+// Implements the P0 canonical `machines.*` Wire op:
+//   `machines.resources`
+// and the `machines` state target (`sections: { list: MachineView[] }`).
+//
+// Reuses `pty_monitor.blood` (`sysmon_sample_machine`, `sysmon_read_proc_table`)
+// across Linux `/proc` and macOS Mach `host_processor_info` / `host_statistics64` /
+// `proc_pidinfo`. Matches exact `@yuki/client-contracts` `MachineView` and
+// `MachineResourcesResult` interfaces.
+
+priv const DMACH_MAX_SESSION_ROWS: u64 = 50
+
+priv struct DmachSessionInfo {
+    session_id: str
+    runtime_id: str
+    agent_id: Option<str>
+    agent_name: Option<str>
+    task_id: Option<str>
+    task_number: Option<i64>
+    task_title: Option<str>
+    conversation_id: Option<str>
+    conversation_title: Option<str>
+    cwd: Option<str>
+    running: bool
+    started_at: i64
+    memory_bytes: Option<i64>
+    process_count: Option<u64>
+    memory_kind: str
+    quality: str
+}
+
+// ============================================================================
+// Standard Module Exports (`ops`, `dispatch`, `project_state`)
+// ============================================================================
+
+/// Returns the 1 canonical P0 `machines.*` Wire operation descriptor.
+pub fn domain_machines_ops() -> Vec<HostWireOpDesc> {
+    let ops: Vec<HostWireOpDesc> = Vec.with_capacity(1)
+    ops.push(HostWireOpDesc {
+        name: "machines.resources",
+        target: "machines",
+        action: "resources",
+        description: "Sample live CPU, memory, and active session process-tree resources for a machine",
+    })
+    ops
+}
+
+/// Dispatches canonical `machines.*` calls. Returns `.None` for unrelated targets/actions.
+pub fn domain_machines_dispatch(
+    db: SqliteDb,
+    mut rt: HostRuntimeState,
+    target: str,
+    action: str,
+    args_raw: str,
+    caller: CallerContext,
+    now_ms: i64,
+) -> Option<HostApiCallResult> needs { SqliteFfi, PtyFfi, std.sys.Fs } {
+    if target != "machines" || action != "resources" {
+        return .None
+    }
+    if !caller_permits_op(caller, target, action) {
+        return .Some(.Err {
+            message: "insufficient_scope: machines.resources",
+            problem_code: .Some("insufficient_scope"),
+        })
+    }
+    let src = if args_raw.is_empty() { "{}" } else { args_raw }
+    let args_bytes = std.bytes.Bytes.with_capacity(src.len())
+    args_bytes.push_str(src)
+    let args_cur = std.json.Cursor.new(args_bytes.view_of())
+    let doc_opt = try {
+        args_cur.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    let .Some(doc) = doc_opt else {
+        return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") })
+    }
+    let kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Some(.Err { message: "invalid JSON arguments", problem_code: .Some("bad_args") }),
+    }
+    if kind != .Object {
+        return .Some(.Err { message: "arguments must be a JSON object", problem_code: .Some("bad_args") })
+    }
+    .Some(dmach_handle_resources(db, rt, doc, now_ms))
+}
+
+/// Projects the `machines` state target (`sections: { list: MachineView[] }`).
+pub fn domain_machines_project_state(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    target: str,
+    compact: bool,
+    now_ms: i64,
+) -> Option<WireTargetSnapshot> needs { SqliteFfi, PtyFfi, std.sys.Fs } {
+    if target != "machines" {
+        return .None
+    }
+    let _ = rt.auth_required
+    let _ = compact
+    let list_json = match try dmach_encode_machine_list(db, now_ms) {
+        .Ok(j) => j,
+        .Err(_) => return .None,
+    }
+    .Some(WireTargetSnapshot.from_pairs([("list", list_json)]))
+}
+
+// ============================================================================
+// JSON Args & Platform Helpers
+// ============================================================================
+
+priv fn dmach_opt_str_checked(doc: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let obj = doc
+    loop {
+        let entry_opt = try { obj.next_field()? } catch { std.json.Bad { .. } => return .Ok(.None) }
+        let .Some(entry) = entry_opt else { return .Ok(.None) }
+        if (entry.key_str() ?? "") == key {
+            return match try entry.value.as_str() {
+                .Ok(s) => .Ok(.Some(s)),
+                .Err(_) => .Err("'$key' must be a string"),
+            }
+        }
+        continue
+    }
+}
+
+priv fn dmach_pressure_str(level: u32) -> str {
+    match level {
+        2u32 => "critical",
+        1u32 => "warning",
+        _ => "normal",
+    }
+}
+
+priv fn dmach_primary_platform_tag() -> str {
+    "${server_platform()}-${broker_arch_str()}"
+}
+
+priv fn dmach_write_resources_view(
+    mut w: std.json.Writer,
+    snap: SysmonMachineSnapshot,
+    sampled_at: i64,
+) {
+    let used = if snap.mem_total_bytes >= snap.mem_available_bytes {
+        snap.mem_total_bytes - snap.mem_available_bytes
+    } else {
+        0u64
+    }
+    let used_pct = if snap.mem_total_bytes > 0u64 {
+        (used * 100u64 + snap.mem_total_bytes / 2u64) / snap.mem_total_bytes
+    } else {
+        0u64
+    }
+    w.begin_object()
+    w.field_i64("sampledAt", sampled_at)
+    w.key("cpu")
+    w.begin_object()
+    w.field_u64("logicalCores", snap.logical_cores.to_u64())
+    w.field_null("usedCores")
+    w.field_null("percent")
+    w.end_object()
+    w.key("memory")
+    w.begin_object()
+    w.field_u64("usedBytes", used)
+    w.field_u64("totalBytes", snap.mem_total_bytes)
+    w.field_u64("availableBytes", snap.mem_available_bytes)
+    w.field_u64("usedPercent", used_pct)
+    w.field_str("pressure", dmach_pressure_str(snap.pressure_level))
+    w.end_object()
+    w.field_null("disk")
+    w.end_object()
+}
+
+// ============================================================================
+// Exact `MachineView` Projection (`machines.list`)
+// ============================================================================
+
+priv fn dmach_encode_machine_view(
+    m: HostMachineRow,
+    primary_resources: Option<SysmonMachineSnapshot>,
+    now_ms: i64,
+) -> str {
+    let is_primary = m.kind == "primary"
+    let status = if is_primary { "online" } else { "offline" }
+    let os_opt: Option<str> = if is_primary { .Some(server_platform()) } else { m.os }
+    let platform_opt: Option<str> = if is_primary { .Some(dmach_primary_platform_tag()) } else { .None }
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("id", m.id)
+    w.field_str("kind", m.kind)
+    w.field_str("name", m.name)
+    w.field_str("status", status)
+    match m.fingerprint {
+        .Some(v) => w.field_str("fingerprint", v),
+        .None => w.field_null("fingerprint"),
+    }
+    match m.home {
+        .Some(v) => w.field_str("home", v),
+        .None => w.field_null("home"),
+    }
+    match os_opt {
+        .Some(v) => w.field_str("os", v),
+        .None => w.field_null("os"),
+    }
+    w.field_i64("createdAt", m.created_at)
+    match m.last_seen_at {
+        .Some(v) => w.field_i64("lastSeenAt", v),
+        .None => if is_primary { w.field_i64("lastSeenAt", now_ms) } else { w.field_null("lastSeenAt") },
+    }
+    w.field_null("version")
+    match platform_opt {
+        .Some(v) => w.field_str("platform", v),
+        .None => w.field_null("platform"),
+    }
+    w.field_null("install")
+    w.field_null("protocol")
+    w.field_null("updateError")
+    w.field_null("tailnetNode")
+    w.field_null("build")
+    if is_primary {
+        if primary_resources is .Some(snap) {
+            w.key("resources")
+            dmach_write_resources_view(mut w, snap, now_ms)
+        } else {
+            w.field_null("resources")
+        }
+    } else {
+        w.field_null("resources")
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn dmach_encode_machine_list(
+    db: SqliteDb,
+    now_ms: i64,
+) -> str needs { SqliteFfi, PtyFfi, std.sys.Fs } fails { ServerError } {
+    let rows = host_db_list_machines(db)?
+    let primary_snap: Option<SysmonMachineSnapshot> = match try sysmon_sample_machine() {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('[')
+    let emitted: u64 = 0
+    let has_primary = !rows.is_empty() && rows[0].kind == "primary"
+    if !has_primary {
+        let synth = HostMachineRow {
+            id: "primary",
+            kind: "primary",
+            name: "local",
+            status: "online",
+            fingerprint: .None,
+            home: .None,
+            os: .Some(server_platform()),
+            created_at: now_ms,
+            last_seen_at: .Some(now_ms),
+            ssh_host: .None,
+            ssh_port: .None,
+            ssh_username: .None,
+            ssh_label: .None,
+            ssh_source: .None,
+            ssh_last_test_at: .None,
+            ssh_last_test_ok: .None,
+        }
+        out.push_str(dmach_encode_machine_view(synth, primary_snap, now_ms))
+        emitted += 1
+    }
+    for i in 0..rows.len() {
+        if emitted > 0 { out.push_byte(',') }
+        let m = rows[i]
+        let snap_opt: Option<SysmonMachineSnapshot> = if m.kind == "primary" { primary_snap } else { .None }
+        out.push_str(dmach_encode_machine_view(m, snap_opt, now_ms))
+        emitted += 1
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// `machines.resources` Handler (`MachineResourcesResult`)
+// ============================================================================
+
+priv fn dmach_load_active_sessions(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+) -> Vec<DmachSessionInfo> needs { SqliteFfi } fails { ServerError } {
+    let stmt = db.prepare(
+        "SELECT s.id, s.runtime, s.agent_id, a.name, s.task_id, t.number, t.title,
+                s.conversation_id, c.name, s.cwd, s.created_at
+         FROM session s
+         LEFT JOIN agent a ON a.id = s.agent_id
+         LEFT JOIN task t ON t.id = s.task_id
+         LEFT JOIN conversation c ON c.id = s.conversation_id
+         WHERE s.retired = 0
+         ORDER BY s.updated_at DESC
+         LIMIT 64;",
+    )?
+    defer stmt.finalize_quiet()
+    let out: Vec<DmachSessionInfo> = []
+    while stmt.step()? is .Row {
+        let sid = stmt.column_text(0)?
+        let task_id = stmt.column_text_opt(4)?
+        let conv_id: Option<str> = if task_id.is_none() { stmt.column_text_opt(7)? } else { .None }
+        let conv_title: Option<str> = if task_id.is_none() { stmt.column_text_opt(8)? } else { .None }
+        let running = match task_id {
+            .Some(tid) => host_api_has_active_turn_for_task(rt, tid),
+            .None => match conv_id {
+                .Some(cid) => host_api_has_active_turn_for_conversation(rt, cid),
+                .None => false,
+            },
+        }
+        out.push(DmachSessionInfo {
+            session_id: sid,
+            runtime_id: stmt.column_text(1)?,
+            agent_id: stmt.column_text_opt(2)?,
+            agent_name: stmt.column_text_opt(3)?,
+            task_id,
+            task_number: stmt.column_i64_opt(5)?,
+            task_title: stmt.column_text_opt(6)?,
+            conversation_id: conv_id,
+            conversation_title: conv_title,
+            cwd: stmt.column_text_opt(9)?,
+            running,
+            started_at: stmt.column_i64(10),
+            memory_bytes: .None,
+            process_count: .None,
+            memory_kind: "unavailable",
+            quality: "unavailable",
+        })
+    }
+    out.sort_by { a, b =>
+        if a.running != b.running {
+            if a.running { .Less } else { .Greater }
+        } else {
+            b.started_at.cmp(a.started_at)
+        }
+    }
+    out
+}
+
+priv fn dmach_handle_resources(
+    db: SqliteDb,
+    rt: HostRuntimeState,
+    doc: std.json.Cursor,
+    now_ms: i64,
+) -> HostApiCallResult needs { SqliteFfi, PtyFfi, std.sys.Fs } {
+    let machine_id = match dmach_opt_str_checked(doc, "machineId") {
+        .Ok(.Some(s)) if !s.trim().is_empty() => s.trim(),
+        .Ok(_) => return .Err { message: "machines.resources requires machineId", problem_code: .Some("bad_args") },
+        .Err(m) => return .Err { message: m, problem_code: .Some("bad_args") },
+    }
+
+    let machine_opt = match try host_db_get_machine(db, machine_id) {
+        .Ok(m) => m,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let is_primary = match machine_opt {
+        .Some(m) => m.kind == "primary",
+        .None => if machine_id == "primary" {
+            true
+        } else {
+            return .Err { message: "Machine '$machine_id' not found", problem_code: .Some("unknown_machine") }
+        },
+    }
+
+    // Remote / SSH machine offline graceful degradation (matches `machine-resources.ts`).
+    if !is_primary {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("machineId", machine_id)
+        w.field_i64("sampledAt", now_ms)
+        w.field_null("platform")
+        w.field_null("machine")
+        w.field_bool("sessionsSupported", false)
+        w.key("sessions")
+        w.begin_array()
+        w.end_array()
+        w.field_bool("sessionsTruncated", false)
+        w.field_u64("totalLiveSessions", 0u64)
+        w.key("warnings")
+        w.begin_array()
+        w.str("machine_offline")
+        w.end_array()
+        w.end_object()
+        return .Ok { result_json: w.finish(), events: [] }
+    }
+
+    // Primary machine: live sample via `pty_monitor.blood` (Linux `/proc` + macOS Mach/libproc).
+    let warnings: Vec<str> = []
+    let machine_snap: Option<SysmonMachineSnapshot> = match try sysmon_sample_machine() {
+        .Ok(s) => .Some(s),
+        .Err(_) => {
+            warnings.push("machine_probe_unavailable")
+            .None
+        },
+    }
+    let proc_table = sysmon_read_proc_table()
+    if proc_table.len() == 0u64 {
+        warnings.push("process_table_unavailable")
+    }
+    let sessions = match try dmach_load_active_sessions(db, rt) {
+        .Ok(v) => v,
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    let total_live = sessions.len()
+    let emit_count = if total_live > DMACH_MAX_SESSION_ROWS { DMACH_MAX_SESSION_ROWS } else { total_live }
+    let truncated = total_live > emit_count
+
+    let w = std.json.Writer.with_capacity(1024)
+    w.begin_object()
+    w.field_str("machineId", machine_id)
+    w.field_i64("sampledAt", now_ms)
+    w.field_str("platform", server_platform())
+    match machine_snap {
+        .Some(snap) => {
+            w.key("machine")
+            dmach_write_resources_view(mut w, snap, now_ms)
+        },
+        .None => w.field_null("machine"),
+    }
+    w.field_bool("sessionsSupported", true)
+    w.key("sessions")
+    w.begin_array()
+    for i in 0..emit_count {
+        let s = sessions[i]
+        w.begin_object()
+        w.field_str("sessionId", s.session_id)
+        w.field_str("runtimeId", s.runtime_id)
+        match s.agent_id { .Some(v) => w.field_str("agentId", v), .None => w.field_null("agentId") }
+        match s.agent_name { .Some(v) => w.field_str("agentName", v), .None => w.field_null("agentName") }
+        match s.task_id { .Some(v) => w.field_str("taskId", v), .None => w.field_null("taskId") }
+        match s.task_number { .Some(v) => w.field_i64("taskNumber", v), .None => w.field_null("taskNumber") }
+        match s.task_title { .Some(v) => w.field_str("taskTitle", v), .None => w.field_null("taskTitle") }
+        match s.conversation_id { .Some(v) => w.field_str("conversationId", v), .None => w.field_null("conversationId") }
+        match s.conversation_title { .Some(v) => w.field_str("conversationTitle", v), .None => w.field_null("conversationTitle") }
+        match s.cwd { .Some(v) => w.field_str("cwd", v), .None => w.field_null("cwd") }
+        w.field_bool("running", s.running)
+        w.field_i64("startedAt", s.started_at)
+        match s.memory_bytes { .Some(v) => w.field_i64("memoryBytes", v), .None => w.field_null("memoryBytes") }
+        w.field_null("cpuCores")
+        w.field_null("cpuPercentOfMachine")
+        match s.process_count { .Some(v) => w.field_u64("processCount", v), .None => w.field_null("processCount") }
+        w.field_str("memoryKind", s.memory_kind)
+        w.field_str("quality", s.quality)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("sessionsTruncated", truncated)
+    w.field_u64("totalLiveSessions", total_live)
+    w.key("warnings")
+    w.begin_array()
+    for i in 0..warnings.len() {
+        w.str(warnings[i])
+    }
+    w.end_array()
+    w.end_object()
+    .Ok { result_json: w.finish(), events: [] }
+}
+
+// ============================================================================
+// Unit Tests (`machines.resources` Live Sample & `machines` State Target)
+// ============================================================================
+
+test "D01 domain_machines: machines.resources live sample, offline SSH degradation, and MachineView state target" {
+    provide { std.sys.Host, SqliteFfi, PtyFfi } {
+        let ver_num = sqlite_version_number()?
+        if ver_num < HOST_MIN_SQLITE_VERSION_NUMBER {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ys-dmach")?
+        defer tmp.close_quiet()
+
+        let db = SqliteDb.open(std.path.join(tmp.path(), "yuki.sqlite"), 5000)?
+        defer db.close_quiet()
+        let _ = host_apply_migrations(db, host_embedded_migrations())?
+
+        let now = 1_767_000_000_000i64
+        let primary_id = host_db_ensure_primary_machine(db, "dev-host", .Some(tmp.path()), server_platform(), now)?
+        assert primary_id == "primary"
+
+        db.exec(
+            "INSERT INTO machine (id, kind, name, status, os, created_at) VALUES ('ssh-1', 'ssh', 'gpu-node', 'online', 'linux', 1000);
+             INSERT INTO ssh_host (id, machine_id, label, host, port, source, created_at, updated_at)
+             VALUES ('sh-1', 'ssh-1', 'GPU Node', 'gpu.internal', 22, 'manual', 1000, 1000);
+             INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES ('ag-1', 'Coder', 'claude', 1000, 1000);
+             INSERT INTO session (id, agent_id, runtime, cwd, created_at, updated_at) VALUES ('sess-1', 'ag-1', 'claude', '/tmp', 1000, 1000);",
+        )?
+
+        let rt = HostRuntimeState.new(false, .None, [], tmp.path(), .None, [])
+        defer { let _ = host_api_shutdown_all(db, move rt) }
+        let owner = CallerContext.local(1u64, now)
+
+        // 0. Exact 1 op exported.
+        assert domain_machines_ops().len() == 1
+        assert domain_machines_dispatch(db, mut rt, "usage", "refreshPricing", "{}", owner, now).is_none()
+
+        // 1. Live `machines.resources` on primary machine samples real CPU/memory via `pty_monitor.blood`.
+        let res_json = match domain_machines_dispatch(
+            db, mut rt, "machines", "resources",
+            "{\"machineId\":\"primary\"}",
+            owner, now,
+        ) {
+            .Some(.Ok { result_json, .. }) => result_json,
+            _ => { assert false; "" },
+        }
+        assert res_json.contains("\"machineId\":\"primary\"")
+        assert res_json.contains("\"sessionsSupported\":true")
+        assert res_json.contains("\"logicalCores\":")
+        assert res_json.contains("\"totalBytes\":")
+        assert res_json.contains("\"availableBytes\":")
+        assert res_json.contains("\"pressure\":")
+        assert res_json.contains("\"sessionId\":\"sess-1\"")
+        assert res_json.contains("\"agentName\":\"Coder\"")
+
+        // 2. Offline SSH machine degrades gracefully with `machine_offline` warning.
+        match domain_machines_dispatch(
+            db, mut rt, "machines", "resources",
+            "{\"machineId\":\"ssh-1\"}",
+            owner, now,
+        ) {
+            .Some(.Ok { result_json, .. }) => {
+                assert result_json.contains("\"machineId\":\"ssh-1\"")
+                assert result_json.contains("\"machine\":null")
+                assert result_json.contains("\"sessionsSupported\":false")
+                assert result_json.contains("\"machine_offline\"")
+            },
+            _ => assert false,
+        }
+
+        // 3. Unknown machine refused fail-closed.
+        match domain_machines_dispatch(
+            db, mut rt, "machines", "resources",
+            "{\"machineId\":\"no-such-machine\"}",
+            owner, now,
+        ) {
+            .Some(.Err { problem_code: .Some("unknown_machine"), .. }) => (),
+            _ => assert false,
+        }
+
+        // 4. `machines` state projection contains exact `MachineView` fields (`version`, `platform`, `install`, `build`, `resources`).
+        let snap = match domain_machines_project_state(db, rt, "machines", false, now) {
+            .Some(s) => s,
+            .None => { assert false; WireTargetSnapshot.from_pairs([]) },
+        }
+        assert snap.sections.len() == 1
+        assert snap.sections[0].name == "list"
+        assert snap.sections[0].revision.len() == 16
+        let list_json = snap.sections[0].json
+        assert list_json.contains("\"id\":\"primary\"")
+        assert list_json.contains("\"kind\":\"primary\"")
+        assert list_json.contains("\"status\":\"online\"")
+        assert list_json.contains("\"version\":null")
+        assert list_json.contains("\"platform\":\"${server_platform()}-${broker_arch_str()}\"")
+        assert list_json.contains("\"install\":null")
+        assert list_json.contains("\"protocol\":null")
+        assert list_json.contains("\"updateError\":null")
+        assert list_json.contains("\"tailnetNode\":null")
+        assert list_json.contains("\"build\":null")
+        assert list_json.contains("\"resources\":{")
+        // Remote SSH machine starts offline (PM 144).
+        assert list_json.contains("\"id\":\"ssh-1\"")
+        assert list_json.contains("\"status\":\"offline\"")
+    }
+}
