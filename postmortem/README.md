@@ -265,3 +265,4 @@ YYYY-MM-DD · #<Issue 或 PR 编号>
 | 214  | 2026-12-30 | [未指定 Agent 的定时计划首次执行失败](214-first-scheduled-agent.md)                                                                    | Wave 13 复核      |
 | 215  | 2026-12-30 | [SSH 握手失败时覆盖了并发部署](215-ssh-concurrent-publish.md)                                                                          | Wave 13 复核      |
 | 216  | 2026-12-30 | [已安装的 Adapter 未用于真实会话](216-managed-adapter-launch.md)                                                                       | Wave 13 复核      |
+| 217  | 2026-12-30 | [资源同步可能覆盖手改配置或移走链接外文件](217-library-ownership-check.md)                                                             | Wave 13 复核      |

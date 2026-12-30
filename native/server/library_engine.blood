@@ -4609,6 +4609,17 @@ pub fn lib_skill_standing_at(
     library_dir: str,
     target_path: str,
 ) -> LibSkillStanding needs { std.sys.Fs } {
+    // Check before recognizing an existing placement, including rewrite and retract.
+    let .Ok(parent) = try std.path.parent(target_path) else { return .Error { detail: "parent_not_a_dir" } }
+    if !parent.is_empty() {
+        match try std.sys.Fs.lstat(parent) {
+            .Ok(st) if st.kind is .Symlink => return .Error { detail: "symlink_blocked" },
+            .Ok(st) if !(st.kind is .Dir) => return .Error { detail: "parent_not_a_dir" },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Absent,
+            .Err(err) => return .Error { detail: err.kind.message() },
+            _ => (),
+        }
+    }
     let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
         .Ok(std.sys.Fs.lstat(target_path)?)
     } catch {
@@ -4830,20 +4841,6 @@ pub fn lib_skill_place(
     let parent = match try std.path.parent(req.target_path) {
         .Ok(p) => p,
         .Err(_) => fail ServerError.InvalidArg { detail: "target_path lacks parent: ${req.target_path}" },
-    }
-    if (try std.sys.Fs.lstat(parent)) is .Ok(pst) {
-        if pst.kind is .Symlink {
-            return LibSkillPlaceResult {
-                standing: .Error { detail: "symlink_blocked" },
-                backed_up_to: backed_up,
-            }
-        }
-        if !(pst.kind is .Dir) {
-            return LibSkillPlaceResult {
-                standing: .Error { detail: "parent_not_a_dir" },
-                backed_up_to: backed_up,
-            }
-        }
     }
     try {
         std.sys.Fs.make_dir_all(parent)?

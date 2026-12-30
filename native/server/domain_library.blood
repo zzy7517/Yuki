@@ -741,6 +741,28 @@ priv fn lib_dom_mcp_encode_view_plain(
     lib_dom_mcp_encode_view_with_errors(db, row, health_json_opt, [])?
 }
 
+// A path alone does not establish ownership after a user edits a managed entry.
+priv fn lib_dom_mcp_check_applied(db: SqliteDb, row: LibDomMcpRow) needs { SqliteFfi, std.sys.Fs, std.sys.Env } fails { ServerError } {
+    let targets = lib_dom_mcp_native_targets()
+    let expected = lib_dom_mcp_build_def(row.transport, row.command, row.args, row.env, row.url, row.headers)
+    let applied = lib_dom_mcp_list_applied_for_server(db, row.id)?
+    for rec in applied {
+        if rec.file_path.is_empty() { continue }
+        let .Some(t) = lib_dom_mcp_find_native_target(targets, rec.runtime) else { continue }
+        if t.file_path != rec.file_path { continue }
+        lib_mcp_reject_symlink_path(t.file_path)?
+        let disk = lib_mcp_discover_file(t.runtime, t.file_path, t.format)
+        if disk.refuse_overwrite {
+            fail ServerError.InvalidArg { detail: "unreadable_config" }
+        }
+        for entry in disk.entries {
+            if entry.name == rec.server_name && !lib_mcp_same_definition(expected, entry.def) {
+                fail ServerError.InvalidArg { detail: "conflict: MCP entry changed in ${rec.runtime}" }
+            }
+        }
+    }
+}
+
 /// Syncs catalog MCP server `server_id` to any explicitly configured native runtime configs
 /// (`CLAUDE_CONFIG_DIR/.claude.json`, `CODEX_HOME/config.toml`), preserving user hand-edited
 /// entries/comments/top-level keys, blocking symlink escapes, retaining failed retracts (PM 075),
@@ -1099,6 +1121,9 @@ priv fn lib_dom_mcp_handle_update(
         .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
     }
 
+    if (try lib_dom_mcp_check_applied(db, current)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("conflict") }
+    }
     let name = match acp_json_opt_str(doc, "name") {
         .Some(n) => n.trim().clone(),
         .None => current.name.clone(),
@@ -1264,6 +1289,14 @@ priv fn lib_dom_mcp_handle_remove(
             message: "this server lives in a runtime's own configuration; Yuki does not delete original files",
             problem_code: .Some("nativeOwned"),
         }
+    }
+    let current = match try lib_dom_mcp_get_row(db, id) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err { message: "no such MCP server", problem_code: .Some("not_found") },
+        .Err(err) => return .Err { message: err.format(), problem_code: .Some("db_error") },
+    }
+    if (try lib_dom_mcp_check_applied(db, current)) is .Err(err) {
+        return .Err { message: err.format(), problem_code: .Some("conflict") }
     }
     let applied_rows = match try lib_dom_mcp_list_applied_for_server(db, id) {
         .Ok(rs) => rs,
